@@ -384,6 +384,96 @@ class PointerReaderTests(unittest.TestCase):
                 self.assertIsNone(FEEDBACK.discover_sample_inputs([]).project)
 
 
+class MacSpellingDirectTests(unittest.TestCase):
+    """v3.1.7 H10 WP-7 direct cases (问题文档 I-018 期望 3 :1106; P3b :53, :67; owner 2026-11-07 point 5-7).
+
+    A dash or dot MAC in the device CSV is read as the lowercase colon form by setup (non-jump rows), the 90-c2 IB
+    path, c1 and the CSV side of dynamic_air_inventory; c1 no longer accepts blank-separated groups (P3b :67).
+    The workflow cases with the shared fixture live in test_cases/test_mac_entry_points_workflow.py.
+    """
+
+    V1_HEADER = (
+        "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,lo_ip"
+    )
+
+    def test_setup_accepts_dash_and_dot_eth_macs(self):
+        # Full schema v1 width so the Ethernet branch reaches its MAC checks.
+        header = self.V1_HEADER + (
+            ",vrf_default,vlan_id,svi_ip,netmask,vrr_ip,vrr_mac,vlan_ports,bgp_asn,bgp_ports,bond_ports,bond_type,"
+            "bond_mac,peerlink_ports,vrl,evpn_vrf,evpn_l3vni,evpn_l3vlan,dhcp_relay,evpn_l2vni,evpn_l2vlan,svi_ip,"
+            "netmask,vrr_ip,vrr_mac,vlan_ports"
+        )
+        tail = ",NA" * (len(header.split(",")) - 12)
+        for eth0_mac, eth1_mac in (("02-00-00-00-00-61", "0200.0000.0062"), ("0200.0000.0061", "02-00-00-00-00-62")):
+            with self.subTest(eth0_mac=eth0_mac, eth1_mac=eth1_mac), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "02-devices_config.csv"
+                path.write_text(
+                    header + "\n"
+                    f"EXAMPLE-SW01,eth,oob-leaf,192.0.2.10,24,192.0.2.1,{eth0_mac},NA,NA,NA,{eth1_mac},NA{tail}\n",
+                    encoding="utf-8",
+                )
+                with redirect_stdout(io.StringIO()):
+                    errors, _warnings = SETUP._validate_eth_csv(str(path))
+                self.assertEqual([], errors)
+
+    def test_generator_ib_path_reads_dash_and_dot_as_the_colon_form(self):
+        header = (self.V1_HEADER + ",config_method").split(",")
+        for value in ("02-00-00-00-00-71", "0200.0000.0071"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                inventory = Path(directory) / "02-devices_config.csv"
+                inventory.write_text(
+                    ",".join(header) + "\n"
+                    f"ib01.example.test,ib,NA,203.0.113.11,24,203.0.113.1,{value},NA,NA,NA,NA,NA,ztp\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.multiple(
+                    GENERATOR, _CSV_FILE=str(inventory), _load_global_document=mock.DEFAULT,
+                ) as patched, redirect_stdout(io.StringIO()):
+                    patched["_load_global_document"].return_value = ({}, 1)
+                    devices, errors = GENERATOR._load_csv_ib()
+                self.assertEqual([], errors)
+                self.assertEqual([], GENERATOR._validate_fields_ib(devices))
+                self.assertEqual("02:00:00:00:00:71", devices[0]["eth0_mac"])
+
+    def test_dhcp_normalizes_dash_and_dot_and_refuses_blank_groups(self):
+        self.assertEqual("02:00:00:00:00:81", DHCP.normalize_mac("02-00-00-00-00-81"))
+        self.assertEqual("02:00:00:00:00:81", DHCP.normalize_mac("0200.0000.0081"))
+        # P3b :67: 「O1-7 的后果：H10 接入 c1 时，c1 不再接受空白分隔的写法」
+        self.assertIsNone(DHCP.normalize_mac("02 00 00 00 00 81"))
+        record = {
+            "src": "02-devices_config.csv:2", "hostname": "EXAMPLE-LEAF01", "ip": "192.0.2.11",
+            "mac": "02 00 00 00 00 81", "type": "eth", "config_method": "ztp", "iface": "eth0", "netmask": "24",
+        }
+        _valid, errors = DHCP.validate([record])
+        self.assertTrue(any("MAC 格式无效" in error for error in errors), errors)
+
+    def test_dynamic_air_csv_side_reads_a_dot_mac_and_drops_blank_groups(self):
+        # A blank-separated cell is not a MAC under P3b point 7; the CSV side treats it as missing (not received).
+        for value, expected in (
+            ("0200.0000.0051", [(AIR_NODE, "020000000051", AIR_MAC, AIR_LEASE)]),
+            ("02 00 00 00 00 51", []),
+        ):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                inventory = root / "02-devices_config.csv"
+                inventory.write_text(
+                    self.V1_HEADER + "\n"
+                    f"{AIR_NODE},air,fw,192.0.2.30,24,192.0.2.1,{value},,,,,\n",
+                    encoding="utf-8",
+                )
+                air_json = root / "p2p-air.json"
+                air_json.write_text(json.dumps(air_document("AIR-EXAMPLE-OLD-FW01")), encoding="utf-8")
+                leases = root / "dhcpd.leases"
+                leases.write_text(
+                    f"lease {AIR_LEASE} {{\n  binding state active;\n  hardware ethernet {AIR_MAC};\n  }}\n",
+                    encoding="utf-8",
+                )
+                transitions = DYNAMIC.static_air_lease_fallbacks(inventory, air_json=air_json, leases=leases)
+                self.assertEqual(
+                    expected,
+                    [(item["hostname"], item["mac_plain"], item["mac"], item["ip"]) for item in transitions],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

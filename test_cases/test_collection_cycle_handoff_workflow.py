@@ -1178,6 +1178,8 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
         # the worker rotates its own log and cron.sh archives its data dirs through these modules
         for name in ("log_rotation.py", "collection_archive.py"):
             shutil.copy2(ROOT / "tools" / name, tools / name)
+        # v3.1.7 H10 WP-7: the ztp inventory helpers import M4 by package name (guide 2.2 #10).
+        shutil.copy2(ROOT / "tools/device_identity.py", tools / "device_identity.py")
         shutil.copy2(
             ROOT / "monitor/switch-collection-worker.py",
             monitor / "switch-collection-worker.py",

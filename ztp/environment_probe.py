@@ -15,10 +15,16 @@ import csv
 import ipaddress
 import json
 import os
-import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Callable, Iterable, NamedTuple
+
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+import tools.device_identity as device_identity
 
 
 class Identity(NamedTuple):
@@ -34,11 +40,18 @@ def _norm_hostname(value: str) -> str:
 
 
 def _norm_mac(value: str) -> str:
-    return (value or "").strip().lower().replace("-", ":")
+    """The M4 lowercase colon form (I-018); "" when missing, the trimmed text when unreadable."""
+    try:
+        return device_identity.normalize_mac(value or "")
+    except ValueError:
+        return (value or "").strip()
 
 
 def _valid_mac(value: str) -> bool:
-    return bool(re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", _norm_mac(value)))
+    try:
+        return bool(device_identity.normalize_mac(value or ""))
+    except ValueError:
+        return False
 
 
 def load_inventory(path: str, environment: str) -> list[Identity]:
@@ -66,7 +79,7 @@ def load_inventory(path: str, environment: str) -> list[Identity]:
         for row in reader:
             hostname = value(row, "hostname")
             ip = value(row, "eth0_ip")
-            mac = value(row, "eth0_mac")
+            mac = _norm_mac(value(row, "eth0_mac"))
             dev_type = value(row, "type").lower()
             if environment == "air" and dev_type not in {"", "air"}:
                 continue

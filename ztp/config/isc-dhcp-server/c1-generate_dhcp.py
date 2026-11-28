@@ -76,6 +76,10 @@ from project_contract import (
 from deployment_lock import DeploymentLockError, deployment_lock
 from ztp_service_runtime import RuntimeContractError, stop_native_ztp_monitors
 HTTP_ROOT    = os.path.dirname(TOOLS_DIR)
+# M4 needs the repository root and the package name (P3b :162); tools/ stays for the flat imports above.
+if HTTP_ROOT not in sys.path:
+    sys.path.insert(0, HTTP_ROOT)
+import tools.device_identity as device_identity
 OUTPUT_ETH   = os.path.join(SCRIPT_DIR, "dhcpd_eth.hosts")
 OUTPUT_IB    = os.path.join(SCRIPT_DIR, "dhcpd_ib.hosts")
 OUTPUT_NVL   = os.path.join(SCRIPT_DIR, "dhcpd_nvl.hosts")
@@ -122,7 +126,6 @@ def _confirm(prompt, default="y"):
 # ── 验证工具 ──────────────────────────────────────────────────────────────────
 
 _IP_RE  = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
-_MAC_RE = re.compile(r"^[0-9a-f]{12}$")
 _SAFE_DHCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _EXPECTED_DEVICE_HEADER_PREFIX = (
     "hostname", "type", "template", "eth0_ip", "netmask", "eth0_gw",
@@ -136,10 +139,14 @@ def valid_ip(s):
     return all(0 <= int(g) <= 255 for g in m.groups())
 
 def normalize_mac(s):
-    raw = re.sub(r"[:\-\s]", "", s).lower()
-    if not _MAC_RE.match(raw):
+    """M4 的小写冒号写法（I-018）；缺（空或 NA 词）为 ""，认不出为 None。
+
+    P3b :67「O1-7 的后果：H10 接入 c1 时，c1 不再接受空白分隔的写法」。
+    """
+    try:
+        return device_identity.normalize_mac(s)
+    except ValueError:
         return None
-    return ":".join(raw[i:i+2] for i in range(0, 12, 2))
 
 
 def _validate_ztp_url_prefix(value):
@@ -780,7 +787,8 @@ def validate(all_records):
         seen_hn_iface[hn_key] = src
         dynamic = bool(rec.get("dynamic"))
         ip_missing = not ip or ip.upper() == "NA"
-        mac_missing = not mac_raw or mac_raw.upper() == "NA"
+        mac = normalize_mac(mac_raw or "")
+        mac_missing = mac == ""
         if not ip_missing and not valid_ip(ip):
             errors.append(f"  {src} [{hostname}]：IP 格式无效 '{ip}'")
             continue
@@ -806,7 +814,6 @@ def validate(all_records):
             valid.append(rec)
             continue
 
-        mac = normalize_mac(mac_raw)
         if mac is None:
             errors.append(f"  {src} [{hostname}]：MAC 格式无效 '{mac_raw}'")
             continue

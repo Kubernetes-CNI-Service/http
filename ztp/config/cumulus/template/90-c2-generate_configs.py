@@ -83,6 +83,11 @@ if TOOLS_DIR not in sys.path:
 ZTP_DIR = str(Path(SCRIPT_DIR).parents[2])
 if ZTP_DIR not in sys.path:
     sys.path.insert(0, ZTP_DIR)
+# M4 needs the repository root and the package name (P3b :162); tools/ stays for the flat imports below.
+REPOSITORY_ROOT = str(Path(SCRIPT_DIR).parents[3])
+if REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, REPOSITORY_ROOT)
+import tools.device_identity as device_identity
 from project_contract import (
     AIR_OUTBOUND_ENDPOINT,
     AIR_UNCONNECTED_ENDPOINT,
@@ -2935,9 +2940,10 @@ def _populate_device_csv_interfaces(row, hostname, dev, mac_map):
     """Project one ETH CSV row's base interfaces and MAC collision owners."""
     dev["eth0_ip"] = _csv_combine_ip(row[3], row[4])
     dev["eth0_gw"] = row[5]
-    eth0_mac_raw = row[6]
-    if eth0_mac_raw and eth0_mac_raw.upper() != "NA":
-        mac_map.setdefault(eth0_mac_raw.lower(), []).append(hostname)
+    # Duplicate keys use the M4 spelling (I-018); setup already rejected unreadable values at the entry.
+    eth0_mac = device_identity.normalize_mac(row[6])
+    if eth0_mac:
+        mac_map.setdefault(eth0_mac, []).append(hostname)
     eth1_valid = (
         not _csv_na(row[7]) and not _csv_na(row[8])
         and not _csv_na(row[9])
@@ -2946,9 +2952,9 @@ def _populate_device_csv_interfaces(row, hostname, dev, mac_map):
     if eth1_valid:
         dev["eth1_ip"] = _csv_combine_ip(row[7], row[8])
         dev["eth1_gw"] = row[9]
-    eth1_mac_raw = row[10] if not _csv_na(row[10]) else ""
-    if eth1_mac_raw:
-        mac_map.setdefault(eth1_mac_raw.lower(), []).append(hostname)
+    eth1_mac = device_identity.normalize_mac(row[10])
+    if eth1_mac:
+        mac_map.setdefault(eth1_mac, []).append(hostname)
     lo_ip = row[11]
     if _csv_na(lo_ip):
         dev["lo_ip"] = lo_ip
@@ -7673,6 +7679,14 @@ def _valid_mac_ib(val):
     return bool(re.fullmatch(r'[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}', val))
 
 
+def _normalize_mac_ib(val):
+    """读入时按 M4 规整（I-018）：缺（空或 NA 词）为 ""；认不出时留原值（小写），由 _validate_fields_ib 报格式无效。"""
+    try:
+        return device_identity.normalize_mac(val)
+    except ValueError:
+        return val.lower()
+
+
 def _row_type_ib(row, type_col):
     """按 type 列判断设备类型；无 type 列时按主机名兜底。"""
     if type_col is not None and len(row) > type_col:
@@ -7768,11 +7782,11 @@ def _load_csv_ib():
                 "eth0_ip":    row[_IB_COL_ETH0_IP],
                 "eth0_pfx":   row[_IB_COL_ETH0_PFX],
                 "eth0_gw":    row[_IB_COL_ETH0_GW],
-                "eth0_mac":   row[_IB_COL_ETH0_MAC].lower(),
+                "eth0_mac":   _normalize_mac_ib(row[_IB_COL_ETH0_MAC]),
                 "eth1_ip":    row[_IB_COL_ETH1_IP]  if eth1_valid else "",
                 "eth1_pfx":   row[_IB_COL_ETH1_PFX] if eth1_valid else "",
                 "eth1_gw":    row[_IB_COL_ETH1_GW]  if eth1_valid else "",
-                "eth1_mac":   row[_IB_COL_ETH1_MAC].lower() if not _na_ib(row[_IB_COL_ETH1_MAC]) else "",
+                "eth1_mac":   _normalize_mac_ib(row[_IB_COL_ETH1_MAC]),
                 "has_eth1":   eth1_valid,
             })
 

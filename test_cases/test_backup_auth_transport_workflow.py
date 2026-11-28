@@ -396,6 +396,18 @@ print(TARGET + " ssh-ed25519 " + blob)
         path.write_text(source, encoding="utf-8")
         path.chmod(0o755)
 
+    @classmethod
+    def _stage_collector_with_m4(cls, root: Path) -> tuple[Path, Path]:
+        """v3.1.7 H10 WP-7: the staged ztp helpers import M4 by package name (guide 2.2 #10).
+
+        Kept apart from ``_stage_real_collector``, whose exact staged set
+        test_backup_bounded_delivery pins.
+        """
+        staged = cls._stage_real_collector(root)
+        (root / "tools").mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
+        return staged
+
     @staticmethod
     def _stage_real_collector(root: Path) -> tuple[Path, Path]:
         ztp = root / "ztp"
@@ -462,7 +474,7 @@ print(TARGET + " ssh-ed25519 " + blob)
                          "synthetic worker project must not resolve a real inventory")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            collector, project_output = self._stage_real_collector(root)
+            collector, project_output = self._stage_collector_with_m4(root)
             for name in ("_bounded_process.py", "_bounded_process_launcher.py"):
                 self.assertTrue((collector.parent / name).is_file(),
                                 'staged helper original missing: ' + name)
@@ -560,7 +572,7 @@ print(TARGET + " ssh-ed25519 " + blob)
     def test_real_zero_device_backup_is_rejected_by_the_worker(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            collector, _project_output = self._stage_real_collector(root)
+            collector, _project_output = self._stage_collector_with_m4(root)
             inventory = (collector.parent / "02-devices_config.csv").resolve()
             inventory.write_text(
                 "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,"
@@ -579,7 +591,7 @@ print(TARGET + " ssh-ed25519 " + blob)
     def test_real_standalone_empty_backup_never_publishes_success(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            collector, output = self._stage_real_collector(root)
+            collector, output = self._stage_collector_with_m4(root)
             inventory = (collector.parent / "02-devices_config.csv").resolve()
             inventory.write_text(
                 "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,"
@@ -607,7 +619,7 @@ print(TARGET + " ssh-ed25519 " + blob)
         sudo_hash = hashlib.sha256((SECRET + "\n").encode("utf-8")).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            collector, project_output = self._stage_real_collector(root)
+            collector, project_output = self._stage_collector_with_m4(root)
             fake_bin = root / "fake-bin"
             fake_bin.mkdir()
             fake_ssh = fake_bin / "ssh"

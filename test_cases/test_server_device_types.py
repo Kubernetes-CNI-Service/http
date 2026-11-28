@@ -510,5 +510,42 @@ class InfraServerTypesTests(unittest.TestCase):
         self.assertEqual([], only_ufm)
 
 
+class MacSpellingDirectTests(unittest.TestCase):
+    """v3.1.7 H10 WP-7 (问题文档 I-018 期望 3 :1106; P3b :53): d-hostname2mac and the monitor page's inventory side
+    read a dash or dot MAC as the lowercase colon form (links <12 lowercase digits>.yaml; ZTP report MACs match)."""
+
+    def test_publisher_links_dash_and_dot_macs_by_the_twelve_digits(self):
+        width = len(V2_HEADER)
+        for value in ("02-00-00-00-00-11", "0200.0000.0011"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                row = switch_row(width)
+                row[6] = value
+                path = write_csv(Path(directory) / "02-devices_config.csv", V2_HEADER, [row])
+                device = PUBLISHER.load_csv(str(path))[SWITCH.casefold()]
+                self.assertEqual("02:00:00:00:00:11", device["eth0_mac"])
+                self.assertEqual("020000000011.yaml", PUBLISHER._mac_filename(device["eth0_mac"]))
+
+    def test_monitor_inventory_side_matches_a_dot_mac(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = switch_row(len(V2_HEADER))
+            row[6] = "0200.0000.0011"
+            inventory = write_csv(root / "02-devices_config.csv", V2_HEADER, [row])
+            report_dir = root / "ztp-status" / "20260830_170000"
+            report_dir.mkdir(parents=True)
+            (report_dir / "report.json").write_text(json.dumps({
+                "project": "mac-spelling", "generated_at": "2026-08-30T17:00:00+08:00",
+                "devices": [{
+                    "hostname": "DISCOVERED-CUMULUS-020000000011", "type": "eth", "ip": "192.0.2.21",
+                    "mac": "02:00:00:00:00:11", "unbound_identity": True, "stages": {}, "overall": "pending",
+                }],
+            }), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = HTML.load_ztp_status(report_dir.parent, inventory)
+            self.assertEqual([SWITCH], [device["hostname"] for device in status.get("devices", [])])
+
+
 if __name__ == "__main__":
     unittest.main()

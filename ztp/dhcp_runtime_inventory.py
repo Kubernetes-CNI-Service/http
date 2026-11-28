@@ -24,6 +24,12 @@ import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+import tools.device_identity as device_identity
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_INVENTORY = SCRIPT_DIR / "config/isc-dhcp-server/02-devices_config.csv"
@@ -325,7 +331,11 @@ def inventory_macs(path: Optional[os.PathLike]):
             for row in reader:
                 for name, value in row.items():
                     if name and name.strip().casefold() in {"eth0_mac", "eth1_mac"}:
-                        mac = normalize_mac(value or "")
+                        # The CSV side follows M4 (I-018; P3b :163); lease and log MACs keep normalize_mac.
+                        try:
+                            mac = device_identity.normalize_mac(value or "")
+                        except ValueError:
+                            continue
                         if mac:
                             known.add(mac)
     except OSError:

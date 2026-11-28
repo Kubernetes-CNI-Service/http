@@ -8360,6 +8360,9 @@ class CronSingleEnvironmentSelectionTests(unittest.TestCase):
         base.mkdir(parents=True)
         (root / "ztp").mkdir()
         shutil.copy2(ROOT / "ztp/environment_probe.py", root / "ztp/environment_probe.py")
+        # v3.1.7 H10 WP-7: the probe imports M4 by package name (guide 2.2 #10).
+        (root / "tools").mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
         if inventory is not None:
             (base / "eth.csv").write_text(inventory, encoding="utf-8")
         bin_dir = root / "bin"

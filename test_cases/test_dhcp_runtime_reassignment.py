@@ -174,5 +174,23 @@ class DhcpRuntimeLeaseReassignmentTests(unittest.TestCase):
         self.assertEqual("free", devices[0]["lease_state"])
 
 
+class InventoryMacSpellingTests(unittest.TestCase):
+    """v3.1.7 H10 WP-7 第 7 条; P3b :163 (only the CSV side changes): ``inventory_macs`` reads dash and dot CSV MACs
+    as the colon form and no longer reads one-digit groups as a MAC (P3b point 7, owner 2026-11-07)."""
+
+    def test_inventory_macs_follow_the_csv_rule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inventory = Path(directory) / "02-devices_config.csv"
+            inventory.write_text(
+                "hostname,type,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_mac\n"
+                "EXAMPLE-LEAF01,eth,192.0.2.11,24,192.0.2.1,02-00-00-00-00-41,0200.0000.0042\n"
+                "EXAMPLE-LEAF02,eth,192.0.2.12,24,192.0.2.1,2:0:0:0:0:43,NA\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                {"02:00:00:00:00:41", "02:00:00:00:00:42"}, RUNTIME.inventory_macs(inventory),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

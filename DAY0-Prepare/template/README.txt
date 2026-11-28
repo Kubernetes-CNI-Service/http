@@ -138,6 +138,10 @@ NVOS 镜像精确支持 `nvos-amd64-<A.B.C>.bin` 和
   server_mgmt 是 server 的新写法；server_ufm 是 UFM 设备，只填前 7 列
   （hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac，netmask 写 23 或 /23），
   其余列留空但逗号不能省，eth0_gw、eth0_mac 必填。
+  eth0_mac、eth1_mac 可写冒号、短横线、点分（0200.0000.0001）或无分隔（020000000001），
+  大小写不限，setup 与各生成、运行脚本统一读成小写冒号写法；空、NA、N/A、none、null、tbd、-
+  算未填；空白分隔或每组一位不是 MAC。eth_jump 行的 MAC 仍只认冒号或短横线（与 load 一致），
+  vrr_mac、bond_mac 等其他 MAC 列写法不变。
   非 AIR 行由用户维护；DHCP 生成器每次原子重建全部 type=air 行并放在文件末尾。
   AIR 名称先精确匹配 Production；带站点/机柜前缀时只采用最长、最具体且唯一的
   Production hostname 后缀，最长候选并列时停止生成，避免相似短名称错误继承地址。

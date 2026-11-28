@@ -391,5 +391,43 @@ class ZtpHttpIdentityBindingTests(unittest.TestCase):
         self.assertEqual("success", canonical["stages"]["config_http"]["status"])
 
 
+class EnvironmentProbeMacSpellingTests(unittest.TestCase):
+    """v3.1.7 H10 WP-7 第 5 条 (问题文档 I-018 期望 3 :1106; P3b :53): ztp/environment_probe.py reads the
+    inventory eth0_mac and the device's MAC with one rule, so a dash or dot inventory MAC matches the colon MAC
+    read from the device."""
+
+    @staticmethod
+    def load_probe():
+        path = ROOT / "ztp/environment_probe.py"
+        spec = importlib.util.spec_from_file_location("ztp_http_identity_probe", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_dash_and_dot_inventory_macs_match_the_device(self):
+        import tempfile
+
+        probe = self.load_probe()
+        for value in ("02-00-00-00-00-34", "0200.0000.0034"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                prod_csv = Path(directory) / "prod.csv"
+                prod_csv.write_text(
+                    f"hostname,type,eth0_ip,netmask,eth0_mac\nEXAMPLE-OOB-Leaf02,eth,198.51.100.201,24,{value}\n",
+                    encoding="utf-8",
+                )
+                air_csv = Path(directory) / "air.csv"
+                air_csv.write_text(
+                    "hostname,type,eth0_ip,netmask,eth0_mac\n"
+                    "AIR-EXAMPLE-OOB-Leaf02,air,198.51.100.201,24,02:00:00:00:00:c9\n",
+                    encoding="utf-8",
+                )
+                prod = probe.load_inventory(str(prod_csv), "prod")[0]
+                air = probe.load_inventory(str(air_csv), "air")[0]
+                self.assertEqual("prod", probe.classify_identity("", "02:00:00:00:00:34", prod, air))
+                self.assertEqual("air", probe.classify_identity("", "02-00-00-00-00-C9", prod, air))
+
+
 if __name__ == "__main__":
     unittest.main()

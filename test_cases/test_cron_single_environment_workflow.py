@@ -114,6 +114,8 @@ class CronSingleEnvironmentWorkflowTests(unittest.TestCase):
         (root / "ztp").mkdir()
         for name in ("environment_probe.py", "dhcp_runtime_inventory.py", "dynamic_air_inventory.py"):
             shutil.copy2(ROOT / "ztp" / name, root / "ztp" / name)
+        # v3.1.7 H10 WP-7: the three ztp helpers import M4 by package name (guide 2.2 #10).
+        shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
         (root / "DAY0-Prepare" / direct.PROJECT / "02-devices_config.csv").write_text(inventory, encoding="utf-8")
         direct.write_exec(root / "bin/ssh", FAKE_SSH.format(python=sys.executable))
         direct.write_exec(root / "bin/python3", PYTHON.format(python=shlex.quote(sys.executable)))
@@ -195,6 +197,9 @@ class CronSingleEnvironmentWorkflowTests(unittest.TestCase):
                 (root / "ztp/backup").mkdir(parents=True)
                 for name in ("environment_probe.py", "dynamic_air_inventory.py"):
                     shutil.copy2(ROOT / "ztp" / name, root / "ztp" / name)
+                # v3.1.7 H10 WP-7: both ztp helpers import M4 by package name (guide 2.2 #10).
+                (root / "tools").mkdir()
+                shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
                 # yaml-collect.py loads its two fixed bounded-process siblings at import
                 for name in ("yaml-collect.py", "_bounded_process.py", "_bounded_process_launcher.py"):
                     shutil.copy2(ROOT / "ztp/backup" / name, root / "ztp/backup" / name)

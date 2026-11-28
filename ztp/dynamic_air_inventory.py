@@ -18,7 +18,14 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Iterable
+
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+import tools.device_identity as device_identity
 
 
 SAFE_HOSTNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
@@ -44,6 +51,17 @@ def display_mac(value: object) -> str:
     return ":".join(raw[index:index + 2] for index in range(0, 12, 2)) if raw else ""
 
 
+def _csv_mac(value: object) -> str:
+    """A device-CSV MAC by the M4 rule (I-018) as 12 plain digits; "" when missing or unreadable (not received).
+
+    The AIR JSON and lease sides keep ``normalize_mac``; the plain form is what they are compared with.
+    """
+    try:
+        return device_identity.normalize_mac(str(value or "")).replace(":", "")
+    except ValueError:
+        return ""
+
+
 def _inventory_rows(path: Path) -> list[dict[str, str]]:
     if not path.is_file():
         return []
@@ -64,7 +82,7 @@ def _valid_static_air_rows(rows: Iterable[dict[str, str]]) -> list[dict[str, str
             continue
         if not str(row.get("template") or "").strip():
             continue
-        if not normalize_mac(row.get("eth0_mac")):
+        if not _csv_mac(row.get("eth0_mac")):
             continue
         try:
             ipaddress.ip_address(str(row.get("eth0_ip") or "").strip())
@@ -205,7 +223,7 @@ def dynamic_air_devices(
         for row in canonical_air_rows
     }
     static_macs = {
-        normalize_mac(row.get("eth0_mac"))
+        _csv_mac(row.get("eth0_mac"))
         for row in canonical_air_rows
     }
     static_ips = {
@@ -267,8 +285,8 @@ def static_air_lease_fallbacks(
         for row in air_rows
     }
     by_mac = {
-        normalize_mac(row.get("eth0_mac")): row
-        for row in air_rows if normalize_mac(row.get("eth0_mac"))
+        _csv_mac(row.get("eth0_mac")): row
+        for row in air_rows if _csv_mac(row.get("eth0_mac"))
     }
     all_static_ips = {
         str(row.get("eth0_ip") or "").strip(): str(row.get("hostname") or "").strip()
@@ -281,7 +299,7 @@ def static_air_lease_fallbacks(
         row = by_name.get(node["hostname"].casefold()) or by_mac.get(node["mac_plain"])
         if row is None:
             continue
-        static_mac = normalize_mac(row.get("eth0_mac"))
+        static_mac = _csv_mac(row.get("eth0_mac"))
         if not static_mac or static_mac != node["mac_plain"]:
             continue
         lease_ip = leases_by_mac.get(static_mac, "")
@@ -300,7 +318,7 @@ def static_air_lease_fallbacks(
             "hostname": str(row.get("hostname") or "").strip(),
             "type": "air",
             "template": str(row.get("template") or "").strip(),
-            "mac": display_mac(row.get("eth0_mac")),
+            "mac": display_mac(static_mac),
             "mac_plain": static_mac,
             "ip": lease_ip,
             "configured_ip": configured_ip,

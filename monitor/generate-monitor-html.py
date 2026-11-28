@@ -57,7 +57,7 @@ from project_contract import (
     MAX_CONTINUOUS_BACKUP_INTERVAL_MINUTES,
 )
 from ztp.dynamic_air_inventory import dynamic_air_devices
-from device_identity import short_key
+from device_identity import normalize_mac, short_key
 from ztp.config_sync_authority import monitor_observation_allows_completion
 from tools.log_rotation import rotate as rotate_log_file
 
@@ -510,11 +510,14 @@ def load_ztp_status(
     current_by_mac = {}
     for item in metadata.values():
         for field in ("eth0_mac", "eth1_mac"):
-            mac_plain = re.sub(
-                r"[^0-9a-f]", "", str(item.get(field) or "").casefold()
-            )
-            if re.fullmatch(r"[0-9a-f]{12}", mac_plain):
-                current_by_mac[mac_plain] = item
+            # Inventory side by the M4 rule (I-018); the report side below keeps its own reading,
+            # so the key stays the 12 plain digits.  Unreadable values are skipped as before.
+            try:
+                mac = normalize_mac(str(item.get(field) or ""))
+            except ValueError:
+                continue
+            if mac:
+                current_by_mac[mac.replace(":", "")] = item
     reports = []
     seen: set[Path] = set()
     errors = []

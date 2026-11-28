@@ -41,6 +41,9 @@ python3 d-hostname2mac.py -y template/99-output/<时间戳>
 ```
 
 发布时会校验目录中已有的主机 YAML，并确保每个已创建的 MAC 链接都指向正确配置。
+CSV 的 eth0_mac、eth1_mac 写成冒号、短横线、点分或无分隔都可以，发布时统一读成小写冒号写法：
+MAC 链接一律命名为 `<12 位小写十六进制>.yaml`，DHCP 的 `hardware ethernet` 一律是小写冒号写法；
+认不出的 MAC 按行报错。
 CSV 中没有专属 YAML 的设备会明确告警，并在 ZTP 时回退到默认配置。
 
 每次发布 Cumulus 配置前，`d-hostname2mac.py` 比较 `default*.yaml` 与

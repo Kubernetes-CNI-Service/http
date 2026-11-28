@@ -40,6 +40,12 @@ import sys
 import tarfile
 import tempfile
 
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[3])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+import tools.device_identity as device_identity
+
 AIR_EFFECTIVE_DEFAULT_ARTIFACT = "effective-default.runtime"
 MAX_EFFECTIVE_DEFAULT_BYTES = 1024 * 1024
 
@@ -172,6 +178,13 @@ def find_csv(explicit=None, yaml_dir=None):
 def _na(val):
     return not val or val.strip().upper() == "NA"
 
+def _csv_mac(value, lineno, field):
+    """CSV 的 MAC 按 M4 规整成小写冒号写法（I-018）：缺（空或 NA 词）为 ""，认不出按 load_csv 的写法逐行报错。"""
+    try:
+        return device_identity.normalize_mac(value)
+    except ValueError:
+        raise ValueError(f"第 {lineno} 行 {field} 无效：{value!r}") from None
+
 def _row_type(row, type_col):
     """按 type 列判断设备类型；无 type 列时按主机名兜底。"""
     if type_col is not None and len(row) > type_col:
@@ -234,7 +247,7 @@ def load_csv(csv_file, *, switch_scope="all"):
             hostname_key = hostname.casefold()
             if hostname_key in devices:
                 raise ValueError(f"第 {lineno} 行 hostname 重复：{hostname!r}")
-            eth0_mac = "" if _na(row[_COL_ETH0_MAC]) else row[_COL_ETH0_MAC].lower()
+            eth0_mac = _csv_mac(row[_COL_ETH0_MAC], lineno, "eth0_mac")
             identity_pending = not eth0_mac
             if identity_pending and dev_type not in {"eth", "eth_spx", "spx", "ib", "nvl"}:
                 print(f"[WARN] 第 {lineno} 行 {dev_type} 设备 eth0_mac 为空，跳过")
@@ -247,7 +260,7 @@ def load_csv(csv_file, *, switch_scope="all"):
             eth1_valid = (not _na(row[_COL_ETH1_IP])
                           and not _na(row[_COL_ETH1_PFX])
                           and not _na(row[_COL_ETH1_GW]))
-            eth1_mac = row[_COL_ETH1_MAC].lower() if not _na(row[_COL_ETH1_MAC]) else ""
+            eth1_mac = _csv_mac(row[_COL_ETH1_MAC], lineno, "eth1_mac")
             devices[hostname_key] = {
                 "hostname":     hostname,
                 "dev_type":     dev_type,
@@ -456,7 +469,7 @@ def _check_iface(data, basename, iface, csv_ip_cidr, csv_gw):
 
 
 def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
-    mac_plain       = mac.replace(":", "").replace("-", "").lower()
+    mac_plain       = mac.replace(":", "")  # mac is already the M4 lowercase colon form (load_csv)
     link            = os.path.join(yaml_dir, f"{mac_plain}.yaml")
     expected_target = f"{host_name}.yaml"
     if os.path.islink(link):
@@ -674,7 +687,7 @@ def _update_latest_yaml(yaml_dir):
 
 
 def _mac_filename(mac):
-    return mac.replace(":", "").replace("-", "").lower() + ".yaml"
+    return mac.replace(":", "") + ".yaml"  # mac is already the M4 lowercase colon form (load_csv)
 
 
 def _nvos_dir_context(yaml_dir):

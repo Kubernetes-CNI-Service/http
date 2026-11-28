@@ -115,6 +115,10 @@ from _package_common import (
 )
 from ztp_service_runtime import RUNTIME_BACKEND_ENV, RuntimeContractError, stop_native_ztp_monitors
 import ssh_key_preparation as ssh_keys
+# M4 needs the repository root and the package name (P3b :162); tools/ stays for the flat imports above.
+if HTTP_BASE not in sys.path:
+    sys.path.insert(0, HTTP_BASE)
+import tools.device_identity as device_identity
 ZTP          = os.path.normpath(os.path.join(HERE, "..", "ztp"))
 TEMPLATE_DIR = os.path.join(HERE, "template")                # DAY0-Prepare/template/
 IMAGE_DIR    = os.path.join(HTTP_BASE, "image")               # 项目无关的共享系统镜像
@@ -1215,8 +1219,16 @@ def _valid_mask(s):
         return False
 
 
+def _eth_mac(s):
+    """非跳板行的 eth0_mac、eth1_mac 按 M4 规整（I-018；P3b 第 5～7 点）：小写冒号写法，缺（空或 NA 词）返回 ""，认不出返回 None。"""
+    try:
+        return device_identity.normalize_mac(s)
+    except ValueError:
+        return None
+
+
 def _valid_mac(s):
-    """校验 MAC 地址（xx:xx:xx:xx:xx:xx 或 xx-xx-xx-xx-xx-xx）。"""
+    """校验 MAC 地址（xx:xx:xx:xx:xx:xx 或 xx-xx-xx-xx-xx-xx）；跳板行、vrr_mac、bond_mac、evpn_vrm 仍用它（H10b-O6、H10b-O9）。"""
     s = s.strip().lower()
     return bool(re.fullmatch(r'[0-9a-f]{2}([:][0-9a-f]{2}){5}', s)
                 or re.fullmatch(r'[0-9a-f]{2}([-][0-9a-f]{2}){5}', s))
@@ -2332,10 +2344,10 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"netmask 无效（server_ufm 必填）：'{eth0_nm}'")
                     if _vna(eth0_gw) or not _valid_ip(eth0_gw):
                         e(row_n, hn, f"eth0_gw 无效（server_ufm 必填）：'{eth0_gw}'")
-                    if _vna(eth0_mac) or not _valid_mac(eth0_mac):
+                    key = _eth_mac(eth0_mac)
+                    if not key:
                         e(row_n, hn, f"eth0_mac 无效（server_ufm 必填）：'{eth0_mac}'")
                     else:
-                        key = eth0_mac.lower().replace("-", ":")
                         if key in seen_eth0_mac:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
@@ -2353,15 +2365,14 @@ def _validate_eth_csv(path):
                                 e(row_n, hn, f"eth0_ip 目前只支持 IPv4：'{eth0_ip_raw}'")
                         except ValueError:
                             e(row_n, hn, f"eth0_ip 无效：'{eth0_ip_raw}'")
-                    if not _vna(eth0_mac):
-                        if not _valid_mac(eth0_mac):
-                            e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                    key = _eth_mac(eth0_mac)
+                    if key is None:
+                        e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                    elif key:
+                        if key in seen_eth0_mac:
+                            e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
-                            key = eth0_mac.lower().replace("-", ":")
-                            if key in seen_eth0_mac:
-                                e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
-                            else:
-                                seen_eth0_mac[key] = row_n
+                            seen_eth0_mac[key] = row_n
                     continue
 
                 if is_air:
@@ -2374,12 +2385,12 @@ def _validate_eth_csv(path):
                         e(row_n, hn, "netmask 为空（AIR 设备必填）")
                     elif not _valid_mask(eth0_nm):
                         e(row_n, hn, f"netmask 无效：'{eth0_nm}'")
-                    if _vna(eth0_mac):
+                    key = _eth_mac(eth0_mac)
+                    if key == "":
                         e(row_n, hn, "eth0_mac 为空（AIR 设备必填）")
-                    elif not _valid_mac(eth0_mac):
+                    elif key is None:
                         e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                     else:
-                        key = eth0_mac.lower().replace("-", ":")
                         if key in seen_eth0_mac:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
@@ -2422,15 +2433,14 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"eth0_gw 无效：'{eth0_gw}'")
 
                 # eth0_mac（共有）
-                if not _vna(eth0_mac):
-                    if not _valid_mac(eth0_mac):
-                        e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                key = _eth_mac(eth0_mac)
+                if key is None:
+                    e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                elif key:
+                    if key in seen_eth0_mac:
+                        e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                     else:
-                        key = eth0_mac.lower().replace("-", ":")
-                        if key in seen_eth0_mac:
-                            e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
-                        else:
-                            seen_eth0_mac[key] = row_n
+                        seen_eth0_mac[key] = row_n
 
                 # eth1（可选三元组）
                 eth1_ip  = row[_COL_ETH1_IP].strip()  if len(row) > _COL_ETH1_IP  else ""
@@ -2444,7 +2454,7 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"netmask(eth1) 无效：'{eth1_nm}'")
                     if not _vna(eth1_gw) and not _valid_ip(eth1_gw):
                         e(row_n, hn, f"eth1_gw 无效：'{eth1_gw}'")
-                if not _vna(eth1_mac) and not _valid_mac(eth1_mac):
+                if _eth_mac(eth1_mac) is None:
                     e(row_n, hn, f"eth1_mac 无效：'{eth1_mac}'")
 
                 # ── ETH/SPX 专属字段（NVOS 设备跳过）────────────────────────
