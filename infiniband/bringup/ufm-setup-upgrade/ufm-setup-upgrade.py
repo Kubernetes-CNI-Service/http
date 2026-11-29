@@ -5486,14 +5486,17 @@ def check_inventory(args: argparse.Namespace) -> int:
 
 
 def resolve_selectors(args: argparse.Namespace, plan: Plan) -> tuple:
-    """(--direct-access, --refresh-host-key) as host-name sets, matched once against every server_ufm of ib.csv,
-    never only the --node one (D1b-O17 (a); D34-O5); an item that matches nothing raises SelectorError."""
+    """(--direct-access, --refresh-host-key, --node) as host-name sets, matched once against every server_ufm of ib.csv
+    (the input-incomplete ones too), never only the --node one (D1b-O17 (a); D34-O5; v3.1.7 WP-9: --node is a name
+    list, H10b-O8 (a)); no --node is None (every UFM); an item that matches nothing raises SelectorError."""
     names = plan.ufm_hostnames
     direct = login_rules.select_direct_access(args.direct_access, names) if args.direct_access else frozenset()
     refresh = frozenset(hostname_ranges.select(hostname_ranges.parse_selector(
         args.refresh_host_key, option="--refresh-host-key", allow_all=False), names)) if args.refresh_host_key \
         else frozenset()
-    return direct, refresh
+    node = frozenset(hostname_ranges.select(hostname_ranges.parse_selector(args.node, option="--node"), names)) \
+        if args.node else None
+    return direct, refresh, node
 
 
 def cmd_inputs(args: argparse.Namespace) -> int:
@@ -5504,7 +5507,7 @@ def cmd_inputs(args: argparse.Namespace) -> int:
         print(f"结果: {len(plan.errors)} 个错误{f'，{len(plan.warnings)} 个警告' if plan.warnings else ''}")
         return 1
     try:
-        direct, _refresh = resolve_selectors(args, plan)
+        direct, _refresh, _node = resolve_selectors(args, plan)   # --node is checked here too, nothing narrowed
     except hostname_ranges.SelectorError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -5583,7 +5586,7 @@ def cmd_nodes(args: argparse.Namespace) -> int:
         print("输入检查未通过，不登录任何设备")
         return 1
     try:
-        direct, refresh = resolve_selectors(args, plan)
+        direct, refresh, selected = resolve_selectors(args, plan)
     except hostname_ranges.SelectorError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -5591,8 +5594,8 @@ def cmd_nodes(args: argparse.Namespace) -> int:
     print_plan(plan, print)   # the input check comes first, before any prompt
     print_routes(plan, routes, print)
 
-    def wanted(hostname: str) -> bool:
-        return not args.node or args.node.casefold() in {hostname.casefold(), first_label(hostname)}
+    def wanted(hostname: str) -> bool:   # only the local lists below; plan.nodes stays whole (B6)
+        return selected is None or hostname in selected
     nodes = [node for node in plan.nodes if wanted(node.hostname)]
     skipped = [hostname for hostname in plan.ufm_hostnames if hostname in plan.incomplete and wanted(hostname)]
     if not nodes and not skipped:
@@ -5739,7 +5742,9 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                                                     "（opensm.conf、策略文件、root_guid.conf），有改动就 failover 并核对；"
                                                     "判出 root 时在 VIP 所在主机留一个 root 核对脚本")
     for command in (check, config_upgrade, ha_setup, ha_post):
-        command.add_argument("--node", help="只处理这一台（hostname 或第一段）；默认 ib.csv 中全部 server_ufm")
+        command.add_argument("--node", metavar="名单",
+                             help="只处理这些 UFM（逗号分隔，可用 * 和 [01-04] 数字范围、[a-d] 字母范围；不带「.」的按短名比）；"
+                                  "写法错误或没匹配上以 2 退出；默认 ib.csv 中全部 server_ufm")
         command.add_argument("--ufm-user", default="root", help="UFM 登录用户（默认 root）")
         command.add_argument("--eth-user", default="cumulus", help="OOB Leaf/Spine 登录用户")
         command.add_argument("--connect-timeout", type=int, default=5, help="SSH 连接超时秒数，1-60（默认 5）")

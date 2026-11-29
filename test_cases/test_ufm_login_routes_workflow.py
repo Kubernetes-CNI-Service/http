@@ -115,6 +115,25 @@ class UfmLoginRoutesWorkflowTests(tufm.FakeSshCase):
         self.assertEqual(calls, [], "no ssh at all")
         self.assertFalse((self.inputs / tufm.ufm.LOGS_NAME).exists())
 
+    def test_node_list_selects_by_pattern_and_names_every_unmatched_item(self):
+        # v3.1.7 H10 WP-9 (R-003): 需求文档 :119-123; P3b :120 (short names), :123 (the unmatched items together);
+        # R-012 设计 :230 (--node <名单>); H10b-O2 (a) (exit 2). The real script with tools/hostname_ranges.py.
+        result, calls = self.run_tool("check", "--node", "ufm02,ufm09,ufm1[0-9]")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("--node", result.stderr)
+        self.assertIn("ufm09, ufm1[0-9]", result.stderr)
+        self.assertEqual(calls, [], "no ssh at all")
+        self.assertFalse((self.inputs / tufm.ufm.LOGS_NAME).exists())
+        result, calls = self.run_tool("check", "--node", "*02", "--direct-access", "ufm02")
+        runs = sorted((self.inputs / tufm.ufm.LOGS_NAME).glob("*/result.json"))
+        self.assertEqual(len(runs), 1, result.stdout + result.stderr)
+        nodes = {item["hostname"]: item for item in json.loads(runs[0].read_text())["nodes"]}
+        self.assertEqual(sorted(nodes), [U2])
+        self.assertEqual(nodes[U2]["login_route"]["reason"], "DIRECT_ACCESS")
+        self.assertTrue(calls, result.stdout + result.stderr)
+        self.assertEqual([call for call in calls if "198.51.101.130" in call["target"] + call["remote"]
+                          or tufm.UFM01_LL in call["target"] + call["remote"]], [], "ufm01 is not touched")
+
 
 if __name__ == "__main__":
     unittest.main()

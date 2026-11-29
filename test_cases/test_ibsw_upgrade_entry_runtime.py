@@ -650,3 +650,145 @@ class EngineRuntimeTests(unittest.TestCase):
         self.assertEqual(outcomes["other"][0], "NOT_EXECUTED")
         self.assertTrue(outcomes["other"][1].startswith("PACKAGE_CHANGED: " + str(package)))
         self.assertEqual(engine.exit_code(world.report), 2)
+
+
+# v3.1.7 H10 WP-8 (R-003): upgrade v2 --devices is the shared selector of tools/hostname_ranges.py.  Real entry,
+# real contract, the owned fake-I/O fixture; --plan only, no switch is contacted.
+_SELECTOR_ROWS = (("example-ib01", "192.0.2.41", "02:00:00:00:00:29"), ("example-ib02", "192.0.2.42", "02:00:00:00:00:2a"),
+                  ("example-ib03", "192.0.2.43", None),     # no eth0_mac: an input-blocked row (contract)
+                  ("ew-leaf001", "192.0.2.51", "02:00:00:00:00:51"), ("ew-leaf002", "192.0.2.52", "02:00:00:00:00:52"),
+                  ("ew-leaf003", "192.0.2.53", "02:00:00:00:00:53"), ("ew-leaf004", "192.0.2.54", "02:00:00:00:00:54"),
+                  ("ib-poda-leaf01", "192.0.2.61", "02:00:00:00:00:61"), ("ib-podb-leaf01", "192.0.2.62", "02:00:00:00:00:62"),
+                  ("ib-podc-leaf01", "192.0.2.63", "02:00:00:00:00:63"),
+                  ("example-ib09.site07.example.test", "192.0.2.49", "02:00:00:00:00:49"))
+
+
+class DevicesSelectorEntryTests(unittest.TestCase):
+    def fixture(self, rows=_SELECTOR_ROWS):
+        from ibsw_upgrade_contract import InventoryDevice
+        from test_cases.ibsw_upgrade_runtime_fixture import HEADER, OwnedWorkflow
+        fixture = OwnedWorkflow(self)
+        fixture.devices = [InventoryDevice(name, address, mac) for name, address, mac in rows if mac]
+        lines = [",".join([name, "ib", "nvos", address, "24", "192.0.2.1", mac or "na"] + ["na"] * 12)
+                 for name, address, mac in rows]
+        (fixture.project / "02-devices_config.csv").write_text(HEADER + "\n" + "\n".join(lines) + "\n")
+        return fixture
+
+    @staticmethod
+    def selection(fixture):
+        """(selected devices, selected input-blocked rows) as plan.json of the run records them."""
+        import json
+        [plan] = (fixture.project / "99-output-ib_nvl/bringup/xdr-upgrade-v2-logs").glob("*/plan.json")
+        document = json.loads(plan.read_text())
+        return ([row["hostname"] for row in document["devices"]],
+                [row["hostname"] for row in document["blocked_inputs"]])
+
+    def test_devices_accepts_a_list_ranges_and_star(self):
+        # 需求文档 :119-123「模式由三种成分自由组合」; P3b :107-124 (a comma list, inventory order, an item
+        # without "." by the short name); 核对 B, B-L12: one selection over the usable and the blocked rows
+        cases = {
+            "example-ib02,example-ib01": (["example-ib01", "example-ib02"], []),
+            "*leaf*": (["ew-leaf001", "ew-leaf002", "ew-leaf003", "ew-leaf004", "ib-poda-leaf01", "ib-podb-leaf01",
+                        "ib-podc-leaf01"], []),
+            "ew-leaf[001-003]": (["ew-leaf001", "ew-leaf002", "ew-leaf003"], []),
+            "ib-pod[a-b]-leaf01": (["ib-poda-leaf01", "ib-podb-leaf01"], []),
+            "example-ib09.site07.example.test": (["example-ib09.site07.example.test"], []),
+            "ew-leaf004, ib-podc-leaf01": (["ew-leaf004", "ib-podc-leaf01"], []),
+            "example-ib01,example-ib03": (["example-ib01"], ["example-ib03"]),
+        }
+        for value, expected in cases.items():
+            with self.subTest(devices=value):
+                fixture = self.fixture()
+                code = fixture.run(["--plan", "--devices", value])
+                self.assertEqual(code, 3, fixture.out.getvalue())
+                self.assertEqual(self.selection(fixture), expected)
+
+    def test_devices_short_name_selects_a_full_name_row(self):
+        # P3b :120: an item without "." is compared with the short name, so a full-name CSV row is selected
+        for value in ("example-ib09", "EXAMPLE-IB09", "example-ib0[8-9]"):
+            with self.subTest(devices=value):
+                fixture = self.fixture()
+                self.assertEqual(fixture.run(["--plan", "--devices", value]), 3, fixture.out.getvalue())
+                self.assertEqual(self.selection(fixture), (["example-ib09.site07.example.test"], []))
+
+    def test_cancelled_glob_forms_exit_2_before_any_device(self):
+        # 需求文档 :125-132「数字范围两端必须位数相同（owner」, 「现有的其他 glob 写法不再支持…报参数错误，并提示可用
+        # 的三种写法」; the --devices check comes before the project lookup (v3.1.4 guide :1041, guide WP-8 step 2)
+        import project_contract
+        for value in ("example-ib0?", "example-ib0[12]", "example-ib0[!3]", "example-ib0[1-12]", "ib-pod[a-D]-leaf01"):
+            with self.subTest(devices=value):
+                fixture = self.fixture()
+                code = fixture.run(["--plan", "--devices", value])
+                output = fixture.out.getvalue()
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR:", output)
+                self.assertIn("--devices", output)
+                for form in ("ew-leaf*", "[001-039]", "[a-d]"):   # the three forms of 需求文档 :119-121
+                    self.assertIn(form, output)
+                self.assertNotIn("Traceback", output)
+                self.assertIsNone(fixture.ops, "no switch was contacted")
+                self.assertEqual(fixture.reports(), [])
+        fixture = self.fixture()
+        with mock.patch.object(project_contract, "active_project_dir", side_effect=AssertionError("validation order")):
+            self.assertEqual(fixture.run(["--plan", "--devices", "example-ib0?"]), 2)
+        self.assertIn("--devices", fixture.out.getvalue())
+
+    def test_unmatched_items_are_listed_together(self):
+        # P3b :123: the items that match no device are named together, one error, exit 2 (H10b-O2 (a) as for UFM)
+        fixture = self.fixture()
+        code = fixture.run(["--plan", "--devices", "example-ib01,absent-a,ew-leaf[005-009]"])
+        output = fixture.out.getvalue()
+        self.assertEqual(code, 2, output)
+        lines = [line for line in output.splitlines() if "absent-a" in line]
+        self.assertEqual(len(lines), 1, output)
+        line = lines[0]
+        self.assertTrue(line.startswith("ERROR: "), line)
+        self.assertIn("--devices", line)
+        self.assertIn("ew-leaf[005-009]", line)
+        self.assertNotIn("Traceback", output)
+        self.assertIsNone(fixture.ops, "no switch was contacted")
+        self.assertEqual(fixture.reports(), [])
+
+    def test_empty_devices_is_an_error_not_every_switch(self):
+        # DEV-4 (independent review S1): an empty --devices is a written-wrong value (exit 2, no switch), as the base
+        # contract refused an empty pattern; never "select every switch" (tools/hostname_ranges.py: an empty item is an error)
+        fixture = self.fixture()
+        code = fixture.run(["--plan", "--devices", ""])
+        output = fixture.out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn("--devices", output)
+        self.assertIn("empty", output)
+        self.assertIsNone(fixture.ops, "no switch was contacted")
+        self.assertEqual(fixture.reports(), [])
+
+    def test_duplicate_short_names_are_reported_before_the_selection(self):
+        # guide WP-8 step 3 (:1420) "先 snapshot_inventory(...)（WP-4 的短名唯一检查紧跟其后），再…调一次 select"
+        # (independent review S2): two rows with one short name and an unmatched item report the duplicate
+        fixture = self.fixture(_SELECTOR_ROWS[:2] + (("example-ib01.site08.example.test", "192.0.2.44", "02:00:00:00:00:2c"),))
+        code = fixture.run(["--plan", "--devices", "absent-a"])
+        output = fixture.out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR: duplicate short host names: example-ib01:", output)
+        self.assertNotIn("no device matches", output)
+        self.assertIsNone(fixture.ops, "no switch was contacted")
+
+    def test_blocked_devices_can_still_be_selected(self):
+        # 原则 8 (owner 2026-11-04, guide 1.2 item 10): an input-blocked row stays a candidate, as with the old glob
+        # (tools/ibsw_upgrade_contract.py::select_inventory_devices :522-524@ab54e0c)
+        for value in ("example-ib0*", "example-ib0[1-3]"):
+            with self.subTest(devices=value):
+                fixture = self.fixture()
+                self.assertEqual(fixture.run(["--plan", "--devices", value]), 3, fixture.out.getvalue())
+                self.assertEqual(self.selection(fixture),
+                                 (["example-ib01", "example-ib02", "example-ib09.site07.example.test"]
+                                  if value.endswith("*") else ["example-ib01", "example-ib02"], ["example-ib03"]))
+
+    def test_help_names_the_list_and_the_three_forms(self):
+        # guide WP-8 step 1 (the help takes the forms of tools/hostname_ranges.py); 需求文档 :137「帮助文本和用户手册
+        # 同步更新」; P3b :120 (an item without "." is a short name)
+        entry = load_entry()
+        option = next(action for action in entry.parser()._actions if "--devices" in action.option_strings)
+        text = " ".join(option.help.split())
+        for literal in ("comma list", "ew-leaf*", "ew-leaf[001-039]", "ib-pod[a-d]", "short host name"):
+            self.assertIn(literal, text)
+        self.assertNotIn("glob", text)

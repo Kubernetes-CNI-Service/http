@@ -283,3 +283,21 @@ class UpgradeProjectInventoryWorkflowTests(unittest.TestCase):
         [report] = fixture.reports()
         self.assertEqual([row["hostname"] for row in report["devices"]],
                          ["example-ib01.site07.example.test", "example-ib02.site07.example.test"])
+
+    def test_plan_with_a_devices_list_selects_only_the_listed_switches(self):
+        # v3.1.7 H10 WP-8 (R-003; 需求文档 :119-123, P3b :107-124): --plan --devices <list> through the real entry,
+        # tools/hostname_ranges.py and tools/device_identity.py; the report holds exactly the listed switches
+        from ibsw_upgrade_contract import InventoryDevice
+        from test_cases.ibsw_upgrade_runtime_fixture import HEADER
+        fixture = OwnedWorkflow(self)
+        fixture.devices.append(InventoryDevice("example-ib03.site07.example.test", "192.0.2.43", "02:00:00:00:00:2b"))
+        fixture.rows = [",".join([d.hostname, "ib", "nvos", d.address, "24", "192.0.2.1", d.mac] + ["na"] * 12)
+                        for d in fixture.devices]
+        (fixture.project / "02-devices_config.csv").write_text(HEADER + "\n" + "\n".join(fixture.rows) + "\n")
+        self.assertEqual(fixture.run(["--plan", "--devices", "example-ib03,example-ib0[1-1]"]), 3,
+                         fixture.out.getvalue())
+        [report] = fixture.reports()
+        self.assertEqual([row["hostname"] for row in report["devices"]],
+                         ["example-ib01", "example-ib03.site07.example.test"])
+        self.assertEqual(sorted(item[2] for item in fixture.ops.log if item[1] == "precheck"),
+                         ["example-ib01", "example-ib03.site07.example.test"])

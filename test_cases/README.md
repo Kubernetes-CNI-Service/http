@@ -51,6 +51,15 @@ worker 到 collector 路径；文件复制或 isolated 候选通过不等于该�
 外层测试调用可使用正式 runner 的 `-B`，内层 launcher 与 Python 测试命令仍保留固定 `-I -B`、私有 FD、
 原环境与返回码断言。现场限制及未验证范围见 `TC-REAL-BACKUP-BOUNDED-ANCHOR-001`，仍 NOT RUN。
 
+`test_device_selector_census.py` 是全仓选择器普查（需求文档 R-003 :117；v3.1.7 WP-11）：manifest `scripts` 里的
+生产文件凡定义 `--devices`（UFM 是 `--node`），就必须 import `tools.hostname_ranges`。Python 按 AST 找值恰好是这个
+字符串的常量（字面的 `add_argument`、元组加循环、手写解析都算，只在报错文字里提到的不算），bash 找以它开头的
+`case` 分支、看 `tools.hostname_ranges` 字面。白名单三项各带期限条件，由测试自己判，不成立时要求删掉那一项：
+v1 的 `upgrade.py` 与 `tools/ibsw_upgrade_driver.py`（owner 04 Q-023；driver 还在树里时成立，v3.1.9 A6 删 driver、
+把 `upgrade2.py` 改名为 `upgrade.py` 后删这两项，改名后的文件要通过普查）；`p2p-to-validation.py`（它的 `--devices`
+是 02-devices_config.csv 的路径，help 仍写这个文件名时成立，K5 改名后删）。另有一条用临时目录里的合成文件
+钉住识别口径。它扫全仓，manifest 选不到，放在 `baseline_tests` 和全仓普查清单 `census-modules.txt`。
+
 `test_image_context_safety.py` 约束 H1–H4：三份 Docker ignore 的最终、任意深度凭据规则与
 DAY0 最小重包含；镜像专用入口扫描物理目录，不能用 manifest 的选择结果证明不存在项目或
 凭据文件。AM-1–AM-6 将 gate 的 generated 路径/前缀与最终 ignore 排除绑定，四个构建支持

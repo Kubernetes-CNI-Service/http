@@ -164,7 +164,13 @@ python3 ufm-setup-upgrade.py ha-post-config --apply       # 在已有且正常�
 ```
 
 - `--input-dir` 默认是脚本所在目录；`--node` 默认是 ib.csv 中全部 `server_ufm`。
-  `ha-setup` 总是同时处理两台，不能用 `--node` 只选一台。
+  `ha-setup` 总是同时处理两台，不能用 `--node` 只选一台；名单写两台时照常执行。
+- `--node <名单>`（v3.1.7，R-003）：写法与 upgrade v2、initial-setup 的 `--devices` 相同（`tools/hostname_ranges.py`）：
+  逗号名单，每一项可用 `*`、两端位数相同的数字范围（`ufm0[1-2]`）、单个字母的范围（区分大小写）；不带「.」的项按短名比，
+  带「.」的项比清单原值。名单与 ib.csv 里全部 `server_ufm` 比（含输入不齐、本次跳过的那台：选中它时照旧记
+  `INPUT_INCOMPLETE`、不问密码）。写法错误（如 `?`、`[abc]`、`[1-12]`）或有项没匹配上时打印 `ERROR: --node: …`
+  （一次列出全部没匹配上的项），在问密码和登录之前以 **2** 退出；`check --inputs-only` 也做这一检查。
+  `--direct-access`、`--refresh-host-key` 不受 `--node` 影响。
 - `config-upgrade` 和 `ha-setup` 必须带 `--apply` 才执行；不带时是用法错误（退出码 2），
   并提示改用 `check`。只查看状态一律用 `check`。
 - 清单比对（需求文档 R-016，v3.1.6）：任何提问、建运行目录和登录之前，先比对 `ib.csv` 与总清单 02：`ib.csv` 必须是

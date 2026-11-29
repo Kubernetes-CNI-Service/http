@@ -97,6 +97,12 @@ UFM ibdiagnet 启动 → IB link（sw-link，等 180 秒）→ UFM ibdiagnet 取
   - 更正（2026-10-21）：此前 worker 路径不调用 `parse_csv_hosts`，UFM 目标文件始终为空，实际是静默不采；原先写的「会记一行说明」不成立。
   - 12-ztp-monitor 的完成交接走直接调用（`bash infiniband/cron.sh`，见 `12-ztp-monitor.py:4968-4986`），同样会采集 UFM。
 - `server_ufm` 行没有 `eth0_ip` 时只跳过这台 UFM（stderr 提示），不再让整个 IB 车道的 CSV 解析失败。
+- **`--devices` 名单**（v3.1.7，R-003，H10b-O3 (a)）：名单与交换机一样过滤 UFM 目标；设备状态页的本轮计划内 UFM 只列选中的。
+  名单含 ib.csv 里全部 `server_ufm` 行（一对 UFM 都在名单里）时，HA 状态和 ibdiagnet 照旧经 VIP 在主机上采；只含一对中的
+  一台时，这两项不启动、不登录 VIP，HA 状态记 `[UFM] SKIPPED`、ibdiagnet 记 `[UFM-IBDIAG] SKIPPED`，原因
+  「名单只含 HA 两台中的一台」，运行记录 `outcome` 为 `skipped`、`reason` 同上，不改失败计数，不算 UFM 警告。是否只选了一台
+  按本次读的清单判（直接运行读 `ib.csv`，worker 的正式一次读冻结清单副本），不按过滤前后 UFM 目标的行数判。
+  只选备节点的那一轮，页面按它自己的 `ufm-enterprise` 判（第 12 节「没有 HA 状态」），可能显示 WARNING，下一轮全选时恢复。
 - SSH 选项沿用 `cron.sh` 现有的（BatchMode、部署服务器公钥）。UFM 用 root 登录，不套用交换机的 cumulus/admin。公钥按第 11 节：先用公钥登录，失败时交互运行可输入密码，登录后部署公钥（`ufm-setup-upgrade` 通常已经装好公钥）。
 
 ### 4.2 `ufm-info.sh`（在 UFM 上执行，两台都采）

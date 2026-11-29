@@ -14,7 +14,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 usage() {
     cat <<'EOF'
-Usage: bash cron.sh [--air | --prod | --type TYPE] [--wait-lock SECONDS] [-h|--help]
+Usage: bash cron.sh [--air | --prod | --type TYPE] [--devices LIST] [--wait-lock SECONDS] [-h|--help]
 
 Collect switch information from the CSV linked in this monitor directory.
 
@@ -33,6 +33,19 @@ Options:
                 selected by the type column.
                 Without --type, auto-detect Production/AIR using the target's
                 actual hostname and eth0 MAC; IP alone is not identity.
+  --devices LIST
+                Collect only these devices of the lane: a comma list; each
+                item is literal text with * (ew-leaf*), a digit range with
+                both ends the same width (ew-leaf[001-039]) or a single-letter
+                range, case-sensitive (ib-pod[a-d]). An item without "." is
+                compared with the short host name. Usable together with --type
+                (only the rows --type keeps are matched). An item written
+                wrong or matching no device stops the run with exit 2 before
+                any login. --devices does not narrow the environment probe of
+                eth.csv (without --type it may log in to devices outside the
+                list to tell Production from AIR): give --type as well when
+                that matters. Listing only one UFM of an HA pair skips the HA
+                state and ibdiagnet (SKIPPED); both run through the VIP.
   --wait-lock SECONDS
                 Wait up to SECONDS for an existing collector to finish.
                 Default 0 keeps scheduled cron runs non-blocking.
@@ -48,10 +61,12 @@ Examples:
   bash cron.sh --type eth_spx  # inband/OOB SPX: info + link
   bash cron.sh --type spx      # SPX-network SPX: info + link
   bash infiniband/monitor/cron.sh --type server_ufm   # UFM only (ib.csv type=server_ufm)
+  bash infiniband/monitor/cron.sh --devices 'ib-leaf0[01-12],ufm01,ufm02'   # these devices only
 EOF
 }
 
 TYPE_FILTER=""
+DEVICE_SELECTOR=""   # --devices (R-003): matched once, at the filter point after the inventory is read
 COLLECTION_ENV=""
 LOCK_WAIT=0
 WORKER_CONTEXT_FD=""
@@ -98,6 +113,16 @@ while (( $# )); do
             value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
             [[ -n "$value" ]] || { echo "ERROR: --type requires a value" >&2; usage >&2; exit 2; }
             set_type_filter "$value" "--type=$value"
+            shift
+            ;;
+        --devices)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --devices requires a value" >&2; usage >&2; exit 2; }
+            DEVICE_SELECTOR="$2"
+            shift 2
+            ;;
+        --devices=*)
+            DEVICE_SELECTOR=${1#*=}
+            [[ -n "$DEVICE_SELECTOR" ]] || { echo "ERROR: --devices requires a value" >&2; usage >&2; exit 2; }
             shift
             ;;
         --wait-lock)
@@ -222,6 +247,7 @@ UFM=$(mktemp)   # populated from ib.csv: type=server_ufm (hostname|eth0_ip); nev
 INVENTORY_MACS=$(mktemp)  # hostname|eth0_mac from the inventory: the identity checked at key preparation
 DYNAMIC_AIR_IDENTITIES=$(mktemp)  # runtime hostname|authoritative eth0 MAC|runtime source (AIR + unbound Production)
 PLANNED_DEVICES=$(mktemp)  # immutable hostname set before per-device filtering
+INVENTORY_CSV=""   # the inventory this run read (live, or the worker's frozen copy): its server_ufm rows (WP-10)
 DEVICE_FAILURES=$(mktemp)  # hostname<TAB>operation<TAB>bounded reason
 CONTEXT_FILE=""
 UNQUALIFIED_CONTEXT_FILE=""
@@ -1166,6 +1192,7 @@ A4_CSV_PY
         csv="$frozen_csv"
     fi
 
+    INVENTORY_CSV="$csv"
     load_inventory_macs "$csv"
 
     if [[ -n "$TYPE_FILTER" ]]; then
@@ -2121,6 +2148,10 @@ ufm_ha_start() {
     UFM_HA_VIP=""
     UFM_HA_NODE=""
     UFM_HA_HOST=""
+    if (( UFM_PARTIAL_SELECTION )); then   # H10b-O3 (a): the VIP may be held by the UFM that is not on the list
+        log "[UFM] SKIPPED: 名单只含 HA 两台中的一台，不采集 HA 状态，不登录 VIP"
+        return 0
+    fi
     vip=$(ufm_vip); rc=$?
     if (( rc == 2 )); then
         log "[UFM] ERROR: ${BASE}/01-global.yaml 不存在：global 链接应由 setup 预先创建；不采集 HA 状态"
@@ -2336,6 +2367,10 @@ ufm_ibdiag_start() {
     UFM_RUN_REASON="本轮没有启动 ibdiagnet/iblinkinfo"
     UFM_IBDIAG_DONE_FILE=""
     UFM_IB_ANALYSIS=not_run
+    if (( UFM_PARTIAL_SELECTION )); then   # H10b-O3 (a): ibdiagnet runs on the VIP holder; not in this run
+        ufm_ibdiag_skip "名单只含 HA 两台中的一台"
+        return 0
+    fi
     if [[ ! -d "${BASE}/ufm-ibdiagnet" ]]; then
         ufm_ibdiag_error "${BASE}/ufm-ibdiagnet 不存在：数据目录链接应由 setup 预先创建"
         return 1
@@ -2696,6 +2731,7 @@ if hashlib.sha256(path.read_bytes()).hexdigest() != context["input_inventory_sha
 print(path)
 A4_MACS_PY
     ); then
+        INVENTORY_CSV="$frozen_csv"
         load_inventory_macs "$frozen_csv"
     else
         log "[A4] WARN: frozen inventory unavailable for MAC identity; hostname identity is used"
@@ -2716,6 +2752,63 @@ A4_PLAN_PY
         log "[CSV] ERROR: host parsing failed, aborting"
         exit 1
     fi
+fi
+# R-003 (v3.1.7 WP-10; H10b-O7 (a)): --devices, once, after either inventory path and before the plan is written,
+# so a planning pass already writes the selected devices and the formal pass gets the same rows again.  One
+# python3 parses the list and matches it against the host names of the five target files together
+# (tools/hostname_ranges.py; an item a --type filter removed matches nothing, H10b-O11 (a)), keeps the selected
+# rows of each file and says whether the UFMs left are only part of the server_ufm rows of the inventory this run
+# read (H10b-O3 (a)): the HA state and ibdiagnet go through the VIP, so they are skipped then.  The UFM files are
+# not compared before and after: in the formal pass the plan was filtered already.  DYNAMIC_AIR_IDENTITIES is an
+# identity table, not a target list, and is kept whole.
+UFM_PARTIAL_SELECTION=0
+if [[ -n "$DEVICE_SELECTOR" ]]; then
+    selection_rc=0
+    selection=$(python3 - "${BASE}/../.." "$DEVICE_SELECTOR" "$TYPE_FILTER" "$INVENTORY_CSV" \
+            "$ETH" "$SPX" "$IB" "$NV" "$UFM" <<'DEVICE_SELECTION_PY'
+import sys
+from pathlib import Path
+
+root, text, type_filter, inventory, *files = sys.argv[1:]
+sys.path.insert(0, root)
+from tools.hostname_ranges import SelectorError, parse_selector, select
+
+
+def name(row):
+    return row.split("|", 1)[0]
+
+
+rows = [Path(path).read_text(encoding="utf-8").splitlines() for path in files]
+hosts = list(dict.fromkeys(name(row) for lines in rows for row in lines if row.strip()))
+try:
+    chosen = set(select(parse_selector(text, option="--devices"), hosts))
+except SelectorError as error:
+    print(error)
+    raise SystemExit(2)
+for path, lines in zip(files, rows):
+    Path(path).write_text("".join(row + "\n" for row in lines if name(row) in chosen), encoding="utf-8")
+ufms = {name(row) for row in rows[-1] if name(row) in chosen}
+every = set()
+if inventory and type_filter in ("", "server_ufm"):   # the server_ufm rows as parse_csv_hosts reads them
+    lines = Path(inventory).read_text(encoding="utf-8-sig").splitlines()
+    header = ["".join(cell.split()).lower() for cell in lines[0].split(",")] if lines else []
+    if "hostname" in header and "type" in header:
+        h, t = header.index("hostname"), header.index("type")
+        for line in lines[1:]:
+            cells = line.split(",")
+            if len(cells) > max(h, t) and cells[h].strip() and not cells[h].strip().startswith("#") \
+                    and cells[t].strip().lower() == "server_ufm":
+                every.add(cells[h].strip())
+print(int(bool(ufms) and ufms != every), len(chosen))
+DEVICE_SELECTION_PY
+    ) || selection_rc=$?
+    case "$selection_rc" in
+        0) read -r UFM_PARTIAL_SELECTION selected_count <<< "$selection" ;;
+        2) log "[CSV] ERROR: ${selection}"; exit 2 ;;
+        *) log "[CSV] ERROR: --devices selection failed (python3 exit ${selection_rc})"; exit 1 ;;
+    esac
+    log "[CSV] --devices ${DEVICE_SELECTOR}: ${selected_count} device(s) selected"
+    (( UFM_PARTIAL_SELECTION )) && log "[CSV] --devices lists one UFM of the HA pair: the HA state and ibdiagnet are skipped"
 fi
 if [[ -n "$EMIT_TARGET_PLAN_FD" ]]; then
     if ! python3 - "$ETH" "$SPX" "$IB" "$NV" "$DYNAMIC_AIR_IDENTITIES" "$UFM" \

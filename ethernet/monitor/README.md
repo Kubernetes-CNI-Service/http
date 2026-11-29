@@ -179,7 +179,7 @@ setup 和 load 都**不安装 crontab**。周期采集由页面上的「持续�
 
 | 步骤 | 命令 | 说明 |
 |---|---|---|
-| 采集 | `bash ethernet/monitor/cron.sh --air\|--prod`；`bash infiniband/monitor/cron.sh [--type ib\|server_ufm]`；`bash nvlink/monitor/cron.sh` | 会连接交换机、修改其 `authorized_keys`；`--wait-lock` 等待其他采集 |
+| 采集 | `bash ethernet/monitor/cron.sh --air\|--prod`；`bash infiniband/monitor/cron.sh [--type ib\|server_ufm]`；`bash nvlink/monitor/cron.sh` | 会连接交换机、修改其 `authorized_keys`；`--wait-lock` 等待其他采集；`--devices <名单>` 只采名单里的设备 |
 | ETH 分析 | `python3 ethernet/monitor/post-collect.py --archive <归档> --environment air\|prod` | LLDP 分析后刷新页面 |
 | IB 分析 | `python3 infiniband/monitor/post-collect.py [--archive <ibdiagnet 或 iblinkinfo 文件>]` | 不带参数时取最新的一份 |
 | CVT | `python3 ztp/config/nvos/template/P2P/p2p-to-validation.py` | load 时自动生成；可单独重建 |
@@ -387,7 +387,17 @@ bash cron.sh --type eth       # 只采集普通 Ethernet info
 bash cron.sh --type eth_spx   # inband/OOB SPX：info + link
 bash cron.sh --type spx       # 独立 SPX 网络：info + link
 bash cron.sh                  # 自动判断当前可达环境（清单只有一边有效时直接选该边），再采集该环境 Ethernet
+bash cron.sh --type eth --devices 'ew-leaf[001-012],ew-spine*'   # 只采名单里的设备（v3.1.7）
 ```
+
+`--devices <名单>`（v3.1.7，R-003；三条 lane 共用 `cron.sh`，写法同 upgrade v2、initial-setup 的 `--devices` 和 UFM 的
+`--node`，`tools/hostname_ranges.py`）：逗号名单，每一项由固定文字加 `*`、两端位数相同的数字范围、单个字母的范围
+（区分大小写）自由组合；不带「.」的项按短名比。读完清单之后、输出冻结计划之前只过滤一次：ETH、SPX、IB、NV、UFM
+五份目标都只留选中的行，`--type` 留下的行之外的名字算没匹配上。写法错误或有项没匹配上时打一行 `[CSV] ERROR …`
+（一次列出全部没匹配上的项），在任何登录之前以 2 退出。可与 `--type` 同时用；`--devices` 不收窄以太网 lane 的环境
+探测（不带 `--type` 时探测可能登录名单外地址重叠的设备），需要时同时给 `--type`。名单只含一对 UFM 中的一台时，
+HA 状态和 ibdiagnet 记 SKIPPED（见 `infiniband/monitor/UFM-MONITOR.md` 4.1）。以 root 运行、重新执行为操作员时，
+`--devices` 原样带过去。
 
 显式限定环境时，清单没有 `eth0_mac` 的普通静态设备在 SSH 准备阶段仍要求实际 hostname 与清单的短名一致
 （第一个「.」之前、不分大小写；清单写全名、交换机报短名也算一致，v3.1.7 起）；

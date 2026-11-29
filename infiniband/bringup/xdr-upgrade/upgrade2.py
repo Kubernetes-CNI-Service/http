@@ -182,7 +182,10 @@ def parser():
     inputs.add_argument("--project", help="project directory with 02-devices_config.csv and 01-global.yaml")
     inputs.add_argument("--ib-csv", help="device CSV (default: project CSV or ib.csv next to this script)")
     inputs.add_argument("--global", dest="global_path", help="01-global.yaml")
-    inputs.add_argument("--devices", help="hostname glob (case-insensitive)")
+    inputs.add_argument("--devices", help="switches to work on, a comma list; each item is literal text with * "
+                                          "(ew-leaf*), a digit range with both ends the same width (ew-leaf[001-039]) "
+                                          "or a single-letter range, case-sensitive (ib-pod[a-d]); an item without "
+                                          "'.' is compared with the short host name (default: every IB row)")
     inputs.add_argument("--p2p", help="P2P XLSX/DOT/CSV with the eth0/mgmt links (default: p2p.xlsx in the project)")
     inputs.add_argument("--package-dir", help="override upgrade.package_dir")
     inputs.add_argument("--inventory-checked", action="store_true", help=argparse.SUPPRESS)
@@ -231,6 +234,13 @@ def _selected(args):
 
 def _validate(args):
     problems = []
+    args.device_selector = None
+    if args.devices is not None:            # R-003 (WP-8): the shared selector, before any project input is read
+        from tools.hostname_ranges import SelectorError, parse_selector
+        try:
+            args.device_selector = parse_selector(args.devices, option="--devices")
+        except SelectorError as error:
+            problems.append(str(error))
     if args.upgrade and not args.yes:
         problems.append("--upgrade needs --yes")
     if args.plan and args.upgrade:
@@ -396,14 +406,15 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
             print(f"ERROR: --pin-unknown-host-keys needs --known-hosts to be your own ~/.ssh/known_hosts (not a "
                   f"link): {args.known_hosts}", file=out)
             return EXIT_BAD_INPUT
-    from ibsw_upgrade_contract import (load_global_text, normalize_upgrade, plan_input_paths, select_inventory_devices,
-                                       snapshot_inventory)
+    from dataclasses import replace
+    from ibsw_upgrade_contract import load_global_text, normalize_upgrade, plan_input_paths, snapshot_inventory
     import fleet_distribution as dist
     import fleet_engine
     import fleet_link
     import fleet_ssh as ssh
     import ibsw_v2_device as ib
     from tools.device_identity import duplicate_short_names
+    from tools.hostname_ranges import SelectorError, select
 
     selected = _selected(args)
     from project_contract import ActiveProjectPointerError, active_project_dir, yaml
@@ -447,8 +458,19 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         inventory = snapshot_inventory(csv_text, global_text)
         # I-007 rule 5 (H10a-O8 (a)): short names are unique over every IB row, checked before any selection
         clashes = duplicate_short_names([device.hostname for device in inventory.devices + inventory.blocked_devices])
-        snapshot = inventory if clashes else select_inventory_devices(inventory, args.devices)
+        snapshot = inventory
+        if not clashes and args.device_selector is not None:
+            # R-003 (WP-8): one selection over the usable and the input-blocked rows together (an item that names
+            # only a blocked row is matched), split back by host name; the pinned contract is not used here
+            chosen = set(select(args.device_selector,
+                                [device.hostname for device in inventory.devices + inventory.blocked_devices]))
+            snapshot = replace(inventory, devices=tuple(item for item in inventory.devices if item.hostname in chosen),
+                               blocked_devices=tuple(item for item in inventory.blocked_devices
+                                                     if item.hostname in chosen))
         document = load_global_text(global_text)
+    except SelectorError as error:          # a ValueError: caught first, so its own reason is printed
+        print(f"ERROR: {error} (inventory {paths.csv_path})", file=out)
+        return EXIT_BAD_INPUT
     except (ValueError, UnicodeError, yaml.YAMLError):
         print(f"ERROR: invalid project inputs: {paths.csv_path}; {paths.global_path}", file=out)
         return EXIT_BAD_INPUT

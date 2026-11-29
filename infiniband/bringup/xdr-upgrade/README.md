@@ -60,6 +60,13 @@ python3 -B upgrade2.py --project <项目目录> --devices 'spine*' --upgrade -y
 - **名字规则**（v3.1.7，I-007）：每台的身份核对（含 `--pin-unknown-host-keys` 首次登记前的核对）按短名比主机名，
   eth0 MAC 照旧必须相同；清单里两行 IB 短名相同（不同域也算）时打印 `ERROR: duplicate short host names: <短名>: <主机名>, …`
   并以 2 退出，在选设备和连任何交换机之前。
+- **`--devices` 的写法**（v3.1.7，R-003）：与 initial-setup、UFM 的 `--node`、cron.sh 共用 `tools/hostname_ranges.py`。
+  一个参数里可写逗号名单（如 `example-ib01,example-ib02`），每一项由三种成分自由组合：固定文字加 `*`（`ew-leaf*`、`*spine*`）、
+  两端位数相同的数字范围（`ew-leaf[001-039]`）、单个字母的范围（`ib-pod[a-d]`，区分大小写）；R-002 的合并输出可以原样复制进来。
+  不带「.」的项按短名比（清单写全名也能用短名选中），带「.」的项比清单原值；其余部分不分大小写。
+  已取消的 glob 写法（`?`、`[abc]`、`[!a-c]`）和 `[1-12]`、`[a-D]` 这类写法在找项目之前就报 `ERROR: --devices: …` 并以 2 退出，
+  错误里列出三种写法；有项没匹配上时一次列出全部没匹配上的项（`ERROR: --devices: no device matches …`），同样以 2 退出，
+  不连任何交换机。输入被挡的设备（如缺 eth0_mac）照旧在候选里，被选中时照旧记为输入问题。
 - **多个 HTTP 地址**（2026-10-24）：`common.mgmt.http.address` 可以是一个地址或地址列表（每个 ztp-server 网络一个）。
   每台交换机用 `ip route get <交换机>` 出口上配置的那个地址下载（`[HTTP]` 一行列出）；出口上没有、有多个而无法确定、
   或者没有路由时，该设备只做只读预检，需要升级就记 FAILED（`HTTP_SERVICE_ADDRESS_NONE` / `_AMBIGUOUS` / `_NO_ROUTE`），
