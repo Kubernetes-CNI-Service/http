@@ -238,7 +238,7 @@ class UfmLoginRouteTests(UfmCliCase):
         vip_on_switch = "oob-leaf119,eth_jump,NA,198.51.101.133,23,203.0.113.254,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,"
         vip = plan_of(tufm.OTHER_ROWS + [vip_on_switch, tufm.UFM01, tufm.UFM02])
         self.assertTrue([error for error in vip.errors if "198.51.101.133（vip）" in error], vip.errors)
-        doubled = plan_of(p2p_rows=tufm.P2P_ROWS + [["ufm-01", "eno8303", "oob-leaf115", "40"]])
+        doubled = plan_of(p2p_rows=tufm.P2P_ROWS + [["ufm01", "eno8303", "oob-leaf115", "40"]])
         self.assertEqual(doubled.errors, [])
         self.assertEqual([node.hostname for node in doubled.nodes], [U2])
         self.assertIn("管理口", "; ".join(doubled.incomplete[U1]))
@@ -318,7 +318,7 @@ class UfmLoginRouteTests(UfmCliCase):
     def test_routes_classified_and_printed_before_login(self):
         # I-037 设计 :67-73; 问题文档 :1561: the table (device, path, jump and port, reason, same subnet, skip
         # reason) comes before any session and is kept in report.log and result.json.
-        rows = [row for row in tufm.P2P_ROWS if row[:2] != ["ufm-02", "8303"]]
+        rows = [row for row in tufm.P2P_ROWS if row[:2] != ["ufm02", "8303"]]
         tufm.write_xlsx(self.inputs / "p2p.xlsx", rows)
         code, out, _prompts, _runs, _calls = self.run_cli(["check", "--inputs-only"])
         self.assertEqual(code, 0, out)

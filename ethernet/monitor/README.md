@@ -38,7 +38,8 @@
      UFM 的管理口 MAC 必须出现在该设备上。`eth0_mac` 认冒号、短横线、点分、无分隔和大小写混合的写法，
      与 `tools/device_identity.py` 同一规则（I-018，共用夹具 `test_cases/fixtures/mac_spellings.tsv`）；
      有值但认不出时报 `[KEY][ETH0-MAC-INVALID]`，在任何 ssh 之前拒绝该设备。清单没有 MAC（空或 NA）时
-     退回原来的 hostname 核对；不符就跳过该设备。身份不符的标签是 `[KEY][IDENTITY-MISMATCH]`。
+     退回 hostname 核对，两边都只比短名（第一个「.」之前、不分大小写，I-007 规则 4、6，v3.1.7 起）；
+     不符就跳过该设备。身份不符的标签是 `[KEY][IDENTITY-MISMATCH]`。
    - 汇总日志和结果 JSON 的 `failed_devices[].reason` 写每台的具体原因：`hostname identity mismatch`、
      `management MAC identity mismatch`、`eth0_mac not recognised`、`authentication rejected`、
      `SSH transport or remote preparation failed` 等（I-018）。
@@ -388,7 +389,8 @@ bash cron.sh --type spx       # 独立 SPX 网络：info + link
 bash cron.sh                  # 自动判断当前可达环境（清单只有一边有效时直接选该边），再采集该环境 Ethernet
 ```
 
-显式限定环境时，清单没有 `eth0_mac` 的普通静态设备在 SSH 准备阶段仍要求实际 hostname 与清单完全一致；
+显式限定环境时，清单没有 `eth0_mac` 的普通静态设备在 SSH 准备阶段仍要求实际 hostname 与清单的短名一致
+（第一个「.」之前、不分大小写；清单写全名、交换机报短名也算一致，v3.1.7 起）；
 不再接受 `AIR-X` 清单连接到 hostname 为 `X` 的设备。清单有 `eth0_mac` 时按 MAC 核对：MAC 一致而 hostname
 第一段不同只告警（`[KEY][MAC-VERIFIED-HOSTNAME-TRANSITION][WARN]`），不拒绝。AIR-only 动态设备和刚从动态状态
 转成静态清单的过渡设备同样凭权威 eth0 MAC 通过，可保留默认 hostname。任何 MAC 不一致的目标都不会进入本轮归档。

@@ -36,7 +36,7 @@ class Identity(NamedTuple):
 
 
 def _norm_hostname(value: str) -> str:
-    return (value or "").strip().split(".", 1)[0].lower()
+    return device_identity.short_key(value or "")   # I-007 rule 6: M4's short name
 
 
 def _norm_mac(value: str) -> str:

@@ -323,7 +323,7 @@ run-id 是部署服务器为**每一次** ibdiagnet 采集生成的唯一编号�
 | 等待方式 | 触发后先等 1 分钟，然后每 5 秒检查一次，文件一出现就取回；各阶段原有的上限不变：ETH/IB/NV info 120 秒，IB/NV link 180 秒，SPX 300 秒，UFM info 120 秒，ibdiagnet 180 秒 | `retrieve_when_ready`（`RETRIEVE_FIRST_WAIT=60`、`RETRIEVE_POLL=5`）；UFM 的取回用同样的时序 |
 | 文件出现即表示采集完成 | 设备上的采集脚本把临时文件写在输出目录下的隐藏目录里，写完后同一文件系统内改名，取回时不可能拿到半个文件；`.info` 取回后还要核对 `# Collect complete`；部署服务器取回时也先写到目标目录下的隐藏子目录，核对后再改名 | `sw-info.sh`、`sw-link.sh`、`ufm-info.sh`、`retrieve_when_ready`；ibdiagnet 的完成标记 `.done` 在归档完成后才写 |
 | 部分失败 | 某些设备采集失败，不影响其他设备 | 交换机原本就是这样：失败的设备从目标文件里剔除并记录，其余设备照常打包。之前第 11 节写的「数量不等就整阶段不打包」不准确，只在重名这类异常情况下才会发生。UFM 也按同样方式处理 |
-| 身份核对 | 用管理口 MAC 确认连到的是对的设备 | 公钥准备阶段核对：交换机的 `eth0` MAC 必须等于 CSV 的 `eth0_mac`；UFM 的管理口 MAC 必须出现在设备上；CSV 的 `eth0_mac` 冒号、短横线、点分、无分隔、大小写混合都认（I-018，与 `tools/device_identity.py` 同一规则），有值但认不出时报 `[KEY][ETH0-MAC-INVALID]`，在任何 ssh 之前拒绝；CSV 没有 MAC 时退回原来的主机名核对；不符就跳过该设备，日志写这台的具体原因。MAC 对照表在直接调用路径和 worker 冻结计划路径下都会加载 |
+| 身份核对 | 用管理口 MAC 确认连到的是对的设备 | 公钥准备阶段核对：交换机的 `eth0` MAC 必须等于 CSV 的 `eth0_mac`；UFM 的管理口 MAC 必须出现在设备上；CSV 的 `eth0_mac` 冒号、短横线、点分、无分隔、大小写混合都认（I-018，与 `tools/device_identity.py` 同一规则），有值但认不出时报 `[KEY][ETH0-MAC-INVALID]`，在任何 ssh 之前拒绝；CSV 没有 MAC 时退回主机名核对，两边都只比短名（第一个「.」之前、不分大小写，v3.1.7 起）；不符就跳过该设备，日志写这台的具体原因。MAC 对照表在直接调用路径和 worker 冻结计划路径下都会加载 |
 | 先公钥、失败再要密码、然后部署公钥 | 按登录失败的设备类型提示 | 交换机原本就是这样（`deploy_ssh_keys`）；UFM 也接入同一流程。提示语改为「Ethernet 交换机 / InfiniBand 交换机 / NVLink 交换机 / UFM 服务器 <用户> 密码 (attempt N/3): 」（保留原有的 `attempt N/3` 格式，已有测试按这个格式驱动终端输入）。UFM 的失败只写日志，不进入交换机的机器结果 |
 | 清理日志的计数 | `found 0 tar.gz` 修正 | `cleanup_data_dirs` 的计数改用 `find -H`，会跟随数据目录链接 |
 | 数据目录链接缺失 | 两个 UFM 数据目录都没有时，不连接任何 UFM；只缺一个时，只停对应的阶段 | 主流程在公钥准备之前检查 |

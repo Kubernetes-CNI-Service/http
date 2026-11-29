@@ -255,6 +255,40 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.assertNotIn("unexpected password prompt", result.stderr)
         self.assertEqual(self.recorded_reasons(), {"sw-g": "authentication rejected"})
 
+    def test_missing_mac_compares_short_names_both_sides(self):
+        # v3.1.7 H10 WP-2. 问题文档 I-007 规则 4 :425「是不是同一台设备」, 规则 6 :429「统一的取短名方法」,
+        # :451「与之字节相同」, :513「每个改动点至少一条用例，覆盖四种组合」; I-018 期望 5 :1118
+        # 「主机名核对时两边都只比短名，按」. No MAC: the four combinations of full/short and case all pass,
+        # and PREPARED_ENTRY keeps the CSV value as written (cron.sh writes "<CSV name>|<login address>").
+        combinations = (
+            ("CSV full name, switch short name", "sw-k.site01.example.test", "sw-k"),
+            ("CSV short name, switch short name", "sw-k", "sw-k"),
+            ("case differs", "SW-K", "sw-k"),
+            ("switch reports the full name, CSV short name", "sw-k", "sw-k.site01.example.test"),
+        )
+        for label, csv_name, switch_name in combinations:
+            with self.subTest(label):
+                self.calls.write_text("", encoding="utf-8")
+                result = self.prepare_one(f"{csv_name}|192.0.2.20", "", switch_name, "02:00:00:00:00:20")
+                self.assertIn("__RC__=0", result.stdout, result)
+                self.assertIn(f"__PREPARED__={csv_name}|192.0.2.20\n", result.stdout)
+                self.assertNotIn("HOSTNAME-MISMATCH", result.stdout + result.stderr)
+
+    def test_missing_mac_different_short_names_still_rejected(self):
+        # v3.1.7 H10 WP-2. 问题文档 :425「是不是同一台设备」; v3.1.6 guide :1048 (exit 42 path kept)
+        for csv_name, switch_name in (("sw-k.site01.example.test", "sw-m"),
+                                      ("sw-k", "sw-m.site01.example.test"),
+                                      ("sw-k.site01.example.test", "sw-k1.site01.example.test")):
+            with self.subTest(csv=csv_name, switch=switch_name):
+                result = self.prepare_one(f"{csv_name}|192.0.2.21", "", switch_name, "02:00:00:00:00:21")
+                self.assertIn("__RC__=11", result.stdout, result)
+                self.assertIn(f"[KEY][HOSTNAME-MISMATCH][ERROR] 192.0.2.21: CSV={csv_name}, switch={switch_name}",
+                              result.stdout)
+                self.assertIn("hostname identity mismatch", result.stderr)
+                self.assertFalse((self.root / "home/.ssh/authorized_keys").exists(),
+                                 "the authorized_keys command never ran")
+                self.assertIn("__PREPARED__=\n", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

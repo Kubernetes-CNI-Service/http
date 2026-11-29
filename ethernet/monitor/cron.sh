@@ -1491,7 +1491,7 @@ if [[ -n \"\$expected_mac\" && \"\$remote_mac\" != \"\$expected_mac\" ]]; then
   echo '[KEY][ETH0-MAC-MISMATCH][ERROR] ${host}: expected=${expected_mac_plain}, switch='\"\$remote_mac_raw\"'; rejecting target' >&2
   exit 43
 fi
-if [[ \"\$expected\" != \"\$actual\" && -z \"\$expected_mac\" ]]; then
+if [[ \"\${expected%%.*}\" != \"\${actual%%.*}\" && -z \"\$expected_mac\" ]]; then
   echo '[KEY][HOSTNAME-MISMATCH][ERROR] ${host}: CSV=${name}, switch='\"\$actual_raw\"'; rejecting target' >&2
   exit 42
 fi

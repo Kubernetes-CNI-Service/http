@@ -38,7 +38,8 @@ def air_device_template(name: object, explicit: object = "") -> str:
     configured = str(explicit or "").strip()
     if configured:
         return configured
-    return "fw" if AIR_FIREWALL_NAME.search(str(name or "").strip()) else ""
+    # I-007 rule 8 (N6): a "fw" label of the domain is not a firewall; only the short name counts
+    return "fw" if AIR_FIREWALL_NAME.search(device_identity.short_name(str(name or ""))) else ""
 
 
 def normalize_mac(value: object) -> str:

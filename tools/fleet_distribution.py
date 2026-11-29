@@ -23,6 +23,12 @@ from pathlib import Path
 import secrets
 import sys
 
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+from tools.device_identity import resolve  # noqa: E402
+
 SERVER = "@server"
 UNKNOWN_GROUP = "@unknown"
 MAX_WINDOW_SECONDS = 3600
@@ -57,9 +63,10 @@ def oob_groups(p2p_path, hostnames, *, module=None):
                                        (link.right_device, link.right_port, link.left_device)):
             if setup.clean(ib_port).casefold() not in setup.IB_PORT_ALIASES:
                 continue
-            key = setup.normalize_name(ib_name)
-            host = wanted.get(key)
-            if host is None:
+            # I-007 rule 4: the CSV host with this short name; upgrade2.py refused duplicate short names first
+            host = resolve(ib_name, hostnames)
+            if host is None:   # H10a-O1: the "-" suffix rule stays the fallback (WP-1 census: this class is not 0)
+                key = setup.normalize_name(ib_name)
                 matches = [name for normalized, name in wanted.items() if setup.names_match(normalized, key)]
                 host = matches[0] if len(matches) == 1 else None
             if host is None:

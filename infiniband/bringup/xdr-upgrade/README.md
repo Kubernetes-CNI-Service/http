@@ -56,6 +56,10 @@ python3 -B upgrade2.py --project <项目目录> --devices 'spine*' --upgrade -y
   - 10G 到 100G 以下：每台直接从 ztp-server 拉，错峰窗口 `60 × ceil(N/16)` 秒，同时下载不超过接口 Gbps × 0.8；
   - 100G 及以上：错峰窗口 `60 × ceil(N/32)` 秒，不设并发上限；
   - 判定不了的接口栈按 1G 处理（接力）；`--server-link` 可以指定。
+  - P2P 管理链路与清单按短名（第一个「.」之前、不分大小写）对应 OOB leaf；对不上时仍按「带 `-` 边界的后缀」兜底（v3.1.7）。
+- **名字规则**（v3.1.7，I-007）：每台的身份核对（含 `--pin-unknown-host-keys` 首次登记前的核对）按短名比主机名，
+  eth0 MAC 照旧必须相同；清单里两行 IB 短名相同（不同域也算）时打印 `ERROR: duplicate short host names: <短名>: <主机名>, …`
+  并以 2 退出，在选设备和连任何交换机之前。
 - **多个 HTTP 地址**（2026-10-24）：`common.mgmt.http.address` 可以是一个地址或地址列表（每个 ztp-server 网络一个）。
   每台交换机用 `ip route get <交换机>` 出口上配置的那个地址下载（`[HTTP]` 一行列出）；出口上没有、有多个而无法确定、
   或者没有路由时，该设备只做只读预检，需要升级就记 FAILED（`HTTP_SERVICE_ADDRESS_NONE` / `_AMBIGUOUS` / `_NO_ROUTE`），

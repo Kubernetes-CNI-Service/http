@@ -46,6 +46,9 @@ HTTP_ROOT = ROOT
 TOOLS_DIR = ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+if str(ROOT) not in sys.path:   # M4 by package name (P3b :162; v3.1.7 H10a-O9 (a))
+    sys.path.insert(0, str(ROOT))
+from tools.device_identity import same_device, short_key  # noqa: E402
 from ztp_service_runtime import (  # noqa: E402
     RUNTIME_BACKEND_ENV,
     RuntimeContractError,
@@ -973,14 +976,15 @@ def select_devices(
     for hostname in hostnames:
         if not SAFE_HOSTNAME.fullmatch(hostname):
             raise DiagnosticError(f"unsafe hostname: {hostname!r}")
-        matches = [
+        matches = [   # I-007 rules 4, 5 (N6): by short name, exactly one
             item for item in devices
-            if str(item.get("hostname") or "") == hostname
+            if same_device(str(item.get("hostname") or ""), hostname)
             and device_in_scope(item, scope)
         ]
         if len(matches) != 1:
             raise DiagnosticError(
                 f"hostname {hostname!r} is not unique in current {scope} report"
+                f" ({len(matches)} devices with short name {short_key(hostname)!r})"
             )
         selected.append(matches[0])
     return selected
@@ -1634,7 +1638,7 @@ def collect_live_device(
             "eth0": normalize_mac(identity_lines[1] if len(identity_lines) > 1 else ""),
             "eth1": normalize_mac(identity_lines[2] if len(identity_lines) > 2 else ""),
         }
-        exact_host = remote_hostname.split(".", 1)[0].casefold() == hostname.split(".", 1)[0].casefold()
+        exact_host = same_device(remote_hostname, hostname)
         exact_mac = remote_macs.get(interface) == expected_mac
         attempts.append({
             "address": address, "interface": interface,

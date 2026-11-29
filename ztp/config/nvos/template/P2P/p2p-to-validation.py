@@ -28,6 +28,11 @@ from xml.sax.saxutils import escape, quoteattr
 CONFIG_ROOT = Path(__file__).resolve().parents[3]
 if str(CONFIG_ROOT) not in sys.path:
     sys.path.insert(0, str(CONFIG_ROOT))
+REPOSITORY_ROOT = Path(__file__).resolve().parents[5]   # M4 by package name (v3.1.7 H10a-O9 (a))
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from tools.device_identity import short_key  # noqa: E402
 
 from topology_rules import (  # noqa: E402
     load_inventory_sections,
@@ -297,7 +302,7 @@ def find_endpoint_columns(rows: list[tuple[int, dict[int, str]]]) -> tuple[int, 
 def device_name_key(value: object) -> str:
     """Names compare by their first DNS label, case-insensitively: a P2P may write `ew-leaf001` for the
     inventory's `ew-leaf001.site...`."""
-    return clean(value).split(".", 1)[0].casefold()
+    return short_key(clean(value))   # I-007 rule 6: M4's short name
 
 
 def load_device_names(path: Path) -> set[str]:

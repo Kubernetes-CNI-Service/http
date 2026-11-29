@@ -57,7 +57,7 @@ from project_contract import (
     MAX_CONTINUOUS_BACKUP_INTERVAL_MINUTES,
 )
 from ztp.dynamic_air_inventory import dynamic_air_devices
-from device_identity import normalize_mac, short_key
+from device_identity import normalize_mac, same_device, short_key, short_name
 from ztp.config_sync_authority import monitor_observation_allows_completion
 from tools.log_rotation import rotate as rotate_log_file
 
@@ -381,9 +381,17 @@ def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
                 # 设备明确属于 OOBofOOB，分类仍应跟随真实设备角色。
                 if value.get("type") != "air":
                     continue
+            # 与 setup 的 _is_matching_production_air_pair 同一规则（I-007，v3.1.7 H10a-O5 (a)）：
+            # 只配 air- 开头的行；去掉前缀后与生产名相等优先，否则取以 -<生产名> 结尾的最长者。
+            if not hostname.startswith("air-"):
+                continue
+            air_base = hostname[4:]
             matches = [
                 (name, candidate) for name, candidate in production
-                if hostname.endswith(name)
+                if name == air_base
+            ] or [
+                (name, candidate) for name, candidate in production
+                if air_base.endswith("-" + name)
             ]
             if matches:
                 _name, source = max(matches, key=lambda item: len(item[0]))
@@ -860,7 +868,7 @@ def ztp_environment(device: dict) -> str:
 
 def ztp_device_group(device: dict) -> str:
     """Classify the ordered ZTP waves using names for Ethernet and type for NVOS."""
-    hostname = str(device.get("hostname") or "").casefold()
+    hostname = short_name(str(device.get("hostname") or "")).casefold()   # I-007 rule 8: the short name only
     template = str(device.get("template") or "").casefold()
     device_type = str(device.get("type") or "").casefold()
     if "oobofoob" in hostname or "oobofoob" in template:
@@ -1571,14 +1579,27 @@ def ztp_report_devices(devices, excluded_hostnames: set[str]) -> list[dict]:
     ]
 
 
+_NAME_WARNINGS: set[tuple[str, str]] = set()   # (查找对象, 短名)：本轮已记过警告的，每轮生成开始时清空
+
+
+def short_name_matches(name: str, candidates, what: str) -> list:
+    """I-007 规则 4：短名与 name 相同的候选。多于一台时（规则 5）记一行警告（同一轮同一对象同一短名只记一次，
+    温度列按接口逐个查），调用方按没找到处理、不取其中一台。"""
+    found = [candidate for candidate in candidates if same_device(str(candidate), name)]
+    if len(found) > 1 and (what, short_key(name)) not in _NAME_WARNINGS:
+        _NAME_WARNINGS.add((what, short_key(name)))
+        log(f"[NAME] {what}中有 {len(found)} 台短名为 {short_key(name)} 的设备，不猜，按没找到处理（I-007 规则 5）")
+    return found
+
+
 def match_inventory_metadata(
     hostname: str, inventory: dict[str, dict[str, str]],
 ) -> dict[str, str]:
-    """按完整主机名或去除机架前缀后的后缀匹配设备清单。"""
+    """先按短名匹配设备清单（I-007 规则 4，同短名多台不猜）；没有时再按去除机架前缀后的后缀兜底（H10a-O1）。"""
+    same = short_name_matches(hostname, inventory, "设备清单")
+    if same:
+        return inventory[same[0]] if len(same) == 1 else {}
     normalized = hostname.casefold()
-    exact = inventory.get(normalized)
-    if exact is not None:
-        return exact
     hostname_is_air = is_air_hostname(hostname)
     matches = [
         (name, value) for name, value in inventory.items()
@@ -1589,16 +1610,14 @@ def match_inventory_metadata(
 
 
 def host_matched(log_host: str, info_hostnames) -> bool:
-    """检查 log 主机名是否与任意 info 主机名精确或后缀匹配（ETH 设备名带机架前缀）。"""
+    """检查 log 主机名是否与恰好一个 info 主机名短名相同（I-007 规则 4）；没有时再看后缀匹配（ETH 设备名带机架前缀，H10a-O1）。"""
     lh = log_host.upper()
     log_is_air = is_air_hostname(log_host)
-    for hn in info_hostnames:
-        if is_air_hostname(hn) != log_is_air:
-            continue
-        hu = hn.upper()
-        if hu == lh or hu.endswith("-" + lh):
-            return True
-    return False
+    names = [hn for hn in info_hostnames if is_air_hostname(hn) == log_is_air]
+    same = short_name_matches(log_host, names, "采集结果")
+    if same:
+        return len(same) == 1
+    return any(hn.upper().endswith("-" + lh) for hn in names)
 
 
 def align_with_inventory(
@@ -1713,7 +1732,7 @@ def infer_device_role(hostname: str) -> str:
 
     支持完整角色词、兼容的 EDIBS/EDIBLE 编码、常见 SP/LF 简写和 TOR。
     """
-    name = hostname.strip().upper()
+    name = short_name(hostname).upper()   # I-007 规则 8：只看短名
     if not name:
         return ""
 
@@ -1756,7 +1775,7 @@ def switch_role_group(hostname: str) -> str:
     explicit = infer_device_role(hostname)
     if explicit:
         return explicit
-    name = hostname.strip().upper()
+    name = short_name(hostname).upper()   # I-007 规则 8：只看短名
     if "BORDER" in name:
         return "Border"
     if "FIREWALL" in name or re.search(r"(?:^|[-_.])FW(?:[-_.]?\d+)?$", name):
@@ -3053,13 +3072,12 @@ def transceiver_reading_for_interface(
     temps_by_host: dict[str, dict[str, tuple[float, Optional[float]]]],
 ) -> Optional[tuple[float, Optional[float]]]:
     """按设备及端口查当前温度和high threshold。"""
-    host_key = ""
+    same = short_name_matches(hostname, temps_by_host, "温度数据")   # I-007 规则 4、5
+    if len(same) > 1:
+        return None
     target = hostname.lower()
-    for candidate in temps_by_host:
-        normalized = candidate.lower()
-        if normalized == target or normalized.endswith("-" + target):
-            host_key = candidate
-            break
+    host_key = same[0] if same else next(   # 机架前缀后缀兜底（H10a-O1）
+        (candidate for candidate in temps_by_host if candidate.lower().endswith("-" + target)), "")
     if not host_key:
         return None
 
@@ -3574,14 +3592,10 @@ def apply_ufm_ha_status(servers: list[dict], content: str) -> None:
     DRBD、守护进程、quorum、在线数等集群问题让两台都显示 WARNING。
     """
     status = parse_ufm_ha_status(content)
-
-    def short(name: object) -> str:
-        return str(name).split(".", 1)[0].casefold()
-
-    online = {short(name) for name in status["online"]}
-    offline = {short(name) for name in status["offline"]}
-    masters = {short(name) for name in status["masters"]}
-    slaves = {short(name) for name in status["slaves"]}
+    online = {short_key(str(name)) for name in status["online"]}
+    offline = {short_key(str(name)) for name in status["offline"]}
+    masters = {short_key(str(name)) for name in status["masters"]}
+    slaves = {short_key(str(name)) for name in status["slaves"]}
     drbd = status["drbd"]
     cluster_issues: list[str] = []
     primary_errors: list[str] = []
@@ -3621,7 +3635,7 @@ def apply_ufm_ha_status(servers: list[dict], content: str) -> None:
     for server in servers:
         if server.get("device_kind") != "ufm" or server.get("health") == "missing":
             continue
-        node = short(server.get("os_hostname") or server["hostname"])
+        node = short_key(str(server.get("os_hostname") or server["hostname"]))
         problems = list(cluster_issues)
         if node in offline:
             role, health = "离线", "error"
@@ -3630,7 +3644,7 @@ def apply_ufm_ha_status(servers: list[dict], content: str) -> None:
             errors = list(primary_errors)
             for resource in status["resources"]:
                 if (resource["name"] == "ufm-enterprise" and resource["state"] == "Started"
-                        and short(resource["node"]) != node):
+                        and short_key(str(resource["node"])) != node):
                     errors.append(f'ufm-enterprise 运行在 {resource["node"]}')
             problems = errors + problems
             health = "error" if errors else ("warning" if problems else "ok")
@@ -3912,8 +3926,8 @@ _SWITCH_UNCOUNTED_LABEL = "未绑定 / 未归类设备（不计入饼图）"
 
 
 def extract_nvlink_group(hostname: str) -> Optional[tuple[str, str]]:
-    """从 ``<组名>-nvswNN`` 主机名提取稳定的 NVSwitch 组 key 和显示名。"""
-    match = re.match(r"^(.+?)[-_.]?nvsw\d+$", hostname.strip(), re.IGNORECASE)
+    """从 ``<组名>-nvswNN`` 主机名的短名（I-007 规则 8）提取稳定的 NVSwitch 组 key 和显示名。"""
+    match = re.match(r"^(.+?)[-_.]?nvsw\d+$", short_name(hostname), re.IGNORECASE)
     if not match:
         return None
     label = match.group(1).rstrip("-_.")
@@ -9010,6 +9024,7 @@ filterTopology('itop-topo');
 def _generate_monitor_html(scope: str = "all") -> None:
     global ENVIRONMENT_SCOPE
     ENVIRONMENT_SCOPE = scope
+    _NAME_WARNINGS.clear()
     rotate_own_log()
     log("=== generate-monitor-html start ===")
     log(f"[ENV] 页面数据范围: {scope}")

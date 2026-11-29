@@ -403,6 +403,7 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     import fleet_link
     import fleet_ssh as ssh
     import ibsw_v2_device as ib
+    from tools.device_identity import duplicate_short_names
 
     selected = _selected(args)
     from project_contract import ActiveProjectPointerError, active_project_dir, yaml
@@ -443,10 +444,17 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     try:
         csv_text = Path(paths.csv_path).read_text(encoding="utf-8-sig")
         global_text = Path(paths.global_path).read_text(encoding="utf-8-sig")
-        snapshot = select_inventory_devices(snapshot_inventory(csv_text, global_text), args.devices)
+        inventory = snapshot_inventory(csv_text, global_text)
+        # I-007 rule 5 (H10a-O8 (a)): short names are unique over every IB row, checked before any selection
+        clashes = duplicate_short_names([device.hostname for device in inventory.devices + inventory.blocked_devices])
+        snapshot = inventory if clashes else select_inventory_devices(inventory, args.devices)
         document = load_global_text(global_text)
     except (ValueError, UnicodeError, yaml.YAMLError):
         print(f"ERROR: invalid project inputs: {paths.csv_path}; {paths.global_path}", file=out)
+        return EXIT_BAD_INPUT
+    if clashes:
+        print("ERROR: duplicate short host names: " + "; ".join(f"{key}: {', '.join(names)}"
+                                                               for key, names in clashes.items()), file=out)
         return EXIT_BAD_INPUT
     endpoints, listed = [], False
     policy_document = document

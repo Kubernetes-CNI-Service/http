@@ -268,11 +268,19 @@ def collected(parser, archive: Path, *, ufm: bool) -> tuple[list[dict], datetime
 
 
 def find_device(parser, host: str, devices: list[dict], inventory_names: set[str]) -> dict | None:
-    """This host's snapshot: its exact name first; a rack-prefixed name (host_matched) only when that name is
+    """This host's snapshot: the one with its short name first (I-007 rule 4); several inventory rows or snapshots
+    with that short name are never guessed (rule 5); a rack-prefixed name (host_matched) only when that name is
     not itself a device of the list and exactly one such snapshot exists."""
-    for device in devices:
-        if str(device.get("hostname") or "").casefold() == host.casefold():
-            return device
+    rows = sum(1 for name in inventory_names if parser.same_device(name, host))
+    if rows > 1:
+        say(f"{parser.short_key(host)}: {rows} inventory rows share this short name; not matched (I-007 rule 5)")
+        return None
+    same = [device for device in devices if parser.same_device(str(device.get("hostname") or ""), host)]
+    if len(same) > 1:
+        say(f"{parser.short_key(host)}: {len(same)} snapshots share this short name; not matched (I-007 rule 5)")
+        return None
+    if same:
+        return same[0]
     candidates = [device for device in devices
                   if str(device.get("hostname") or "").casefold() not in inventory_names
                   and parser.host_matched(host, [device["hostname"]])]
@@ -331,7 +339,7 @@ def build(parser, kind: str, *, inventory: list[dict], planned: set[str] | None,
         row.update({
             "Submit Date": submit_date, "Submitor": SUBMITOR, "Host Name": host,
             "OOB IP": entry.get("eth0_ip", ""), "SN": (info or {}).get("serial", "") or "",
-            "Fabric": fabric(entry.get("type", ""), entry.get("template", ""), host),
+            "Fabric": fabric(entry.get("type", ""), entry.get("template", ""), parser.short_name(host)),   # I-007 rule 8
             "Priority": priority, "Issue Description": "; ".join(issue["text"] for issue in issues),
             "Status": STATUS,
         })

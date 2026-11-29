@@ -164,7 +164,7 @@ python3 monitor/issue-tracker/switch-status.py --type ufm       # 只整理 UFM
 - 有阈值的传感器在 Max 以下不报；没有阈值的传感器在 85°C 以下不报（页面在 70–85°C 标黄，这一段不报）。
 - 列与取值（来自标准模版第 2 行表头和数据验证）：Submitor 为 `CVT`，Status 为 `New`（BasicData「HW - NV Status」），Priority 取自 `Critical,High,Medium,Low`，Fabric 取自 BasicData 的 `OOB/Inband/Compute/Storage`。RU 和 Model 在模版里是按 Host Name 查 Inventory 表的公式，行里**不出现**这两列（文件的 `formula_columns` 列出它们），同步时不得覆盖。Rack 没有数据来源，留空；OOB IP 取 `02-devices_config.csv` 的 `eth0_ip`，SN 取本轮采集。Issue Description 用英文；Not collected 的采集时间写在 `devices[].issues[].collection`，不进描述。
 - Fabric：类型为 ib、nvl、spx（独立 SPX 网络）、server_ufm 的是 Compute。eth 与 eth_spx 是 inband/OOB 交换机，按 Cumulus 模版族判断：`border`、`oob-*`、`oobofoob-*` 为 OOB，`tan-*` 为 Inband；模版不说明时再看 hostname 中以 oob/border、tan、storage 开头的词；都没有时留空。
-- 主机名匹配：先按 CSV 主机名精确匹配；只有归档里的名字本身不是清单设备时，才接受带机架前缀的名字（且只能有一个），一台设备不会拿到另一台的数据。
+- 主机名匹配：先按短名（第一个「.」之前、不分大小写；CSV 写全名、采集到短名也算同一台）匹配；清单里同短名有多行、或归档里同短名有多台时不猜，按没找到处理，并在输出里记一行写明这个短名和几台（v3.1.7，I-007 规则 4、5）。按短名没有时，只有归档里的名字本身不是清单设备时，才接受带机架前缀的名字（且只能有一个），一台设备不会拿到另一台的数据。Fabric 列按模板和主机名的短名判，域名部分不影响。
 - `cron.sh` 在页面刷新之后、REQ7 同步之前，对每种类型调用一次，传入本轮确切的归档（本轮没有该类型的归档时传 `--no-archive`），以及采集前计划的设备（`--planned`）。因此中途掉线的设备会被报为 Not collected；全部 UFM 在密钥准备阶段就失败时也一样。AIR 环境不整理；本轮没有计划某类设备时，不改动该类的文件；只采集了 Ethernet 某个子类型（`cron.sh --type eth_spx` 等）时，本轮没计划的同类设备保留上一份文件里的行，并在 `devices[].carried_from` 注明来自哪份归档。脚本的结果不影响采集结果。
 - 单独运行时（不带 `--archive`），读取该类型最新的生产归档，`02-devices_config.csv` 里该类型的全部设备都算应采集。
 - 退出码：0 表示已写入，或没有需要整理的内容；2 表示参数或输入错误，此时不写任何文件。

@@ -34,6 +34,8 @@ def converter_layout(root: Path) -> tuple[Path, Path, Path]:
     shutil.copy2(ROOT / "ztp/config/nvos/template/P2P/p2p-to-validation.py", p2p_dir / "p2p-to-validation.py")
     for name in ("topology_rules.py", "ib_topology_provenance.py"):
         shutil.copy2(ROOT / "ztp/config" / name, config / name)
+    (root / "tools").mkdir()   # the converter imports M4 by package name (v3.1.7 H10 WP-6)
+    shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
     project = root / "DAY0-Prepare/fabric-a"
     (project / "99-output-p2p").mkdir(parents=True)
     write_p2p(project / "fabric-blue.xlsx")

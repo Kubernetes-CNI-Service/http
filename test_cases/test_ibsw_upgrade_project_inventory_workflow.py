@@ -262,3 +262,24 @@ class UpgradeProjectInventoryWorkflowTests(unittest.TestCase):
                 self.assertNotIn("not-an-openssh-public-key", text)
                 self.assertIsNone(fixture.ops)
                 self.assertEqual(fixture.reports(), [])
+
+    def test_csv_full_names_and_p2p_short_names_group_by_oob_leaf(self):
+        # v3.1.7 H10 WP-4: 问题文档 I-007 :462「按 OOB leaf 分组失效，全部归入」, :425「是不是同一台设备」
+        from ibsw_upgrade_contract import InventoryDevice
+        from test_cases.ibsw_upgrade_runtime_fixture import HEADER
+        fixture = OwnedWorkflow(self)
+        fixture.devices = [InventoryDevice(device.hostname + ".site07.example.test", device.address, device.mac)
+                           for device in fixture.devices]
+        fixture.rows = [",".join([d.hostname, "ib", "nvos", d.address, "24", "192.0.2.1", d.mac] + ["na"] * 12)
+                        for d in fixture.devices]
+        (fixture.project / "02-devices_config.csv").write_text(HEADER + "\n" + "\n".join(fixture.rows) + "\n")
+        p2p = fixture.root / "p2p.csv"
+        p2p.write_text("a-node,a-port,z-node,z-port\nexample-ib01,eth0,oob-leaf01,swp1\n"
+                       "oob-leaf02,swp1,EXAMPLE-IB02,mgmt\n")
+        self.assertEqual(fixture.run(["--plan", "--p2p", str(p2p)]), 3)
+        output = fixture.out.getvalue()
+        self.assertIn("[GROUPS] oob-leaf01 1 · oob-leaf02 1", output)
+        self.assertNotIn("no management link in P2P", output)
+        [report] = fixture.reports()
+        self.assertEqual([row["hostname"] for row in report["devices"]],
+                         ["example-ib01.site07.example.test", "example-ib02.site07.example.test"])

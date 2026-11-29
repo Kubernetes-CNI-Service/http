@@ -322,10 +322,10 @@ class TemplateContractTests(unittest.TestCase):
         )
         required = (
             "core-fw-01", "edge_fw_2", "fw1", "fw-01", "fw_01",
-            "fw", "core-fw", "FW-01", "sw-fw-leaf", "oob.fw.2",
+            "fw", "core-fw", "FW-01", "sw-fw-leaf",
             "fw-01-north", "fw01x",
         )
-        excluded = ("spine-fwd-1", "myfwbox", "FWAAA", "fwd", "software-1")
+        excluded = ("spine-fwd-1", "myfwbox", "FWAAA", "fwd", "software-1", "oob.fw.2")
         nodes = {}
         for index, hostname in enumerate(required + excluded, start=1):
             nodes[hostname] = {

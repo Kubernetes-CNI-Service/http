@@ -21,8 +21,15 @@ import shlex
 import stat
 import subprocess
 import socket
+import sys
 import types
 from pathlib import Path
+
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+from tools.device_identity import same_device  # noqa: E402
 
 from ibsw_upgrade_access import _key_lines, _read_keys, _replace_keys, merge_authorized_keys, AccessHold
 from ibsw_upgrade_component import _bios_upgrade_needed, _cpld_upgrade_needed, render_declared_step
@@ -151,7 +158,8 @@ def check_identity(items, device):
     lines = out.decode("ascii", "replace").splitlines()
     if rc != 0 or err or len(lines) != 2:
         raise DeviceError("DEVICE_IDENTITY_QUERY_FAILED")
-    if lines[0].strip().casefold() != device.hostname.casefold() or lines[1].strip().lower() != device.mac.lower():
+    # I-007 rule 4 (v3.1.7 H10): the same device by short name, and the eth0 MAC stays the second condition
+    if not same_device(lines[0], device.hostname) or lines[1].strip().lower() != device.mac.lower():
         raise DeviceError("DEVICE_IDENTITY_MISMATCH")
 
 

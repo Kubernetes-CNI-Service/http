@@ -209,7 +209,8 @@ def usable(value: object) -> bool:
 
 
 def first_label(hostname: str) -> str:
-    return clean(hostname).casefold().rstrip(".").split(".", 1)[0]
+    """The short name for comparing (I-007 rule 6, v3.1.7 H10): M4's short_key of the cleaned value."""
+    return device_identity.short_key(clean(hostname))
 
 
 def normalize_mac(value: str) -> str:
@@ -474,10 +475,10 @@ def load_csv(path: Path, plan: Plan) -> None:
             plan.transits.setdefault(first_label(hostname), []).append(Transit(
                 hostname, dev_type, candidates[0].address if candidates else "", candidates, clean(row[6])))
     names = {}
-    for line_no, name in enumerate(plan.ufm_hostnames):
-        if name.casefold() in names:
-            errors.append(f"ib.csv 中 {UFM_TYPE} 的 hostname 重复: {name}")
-        names[name.casefold()] = line_no
+    for line_no, name in enumerate(plan.ufm_hostnames):   # I-007 rule 5: short names are unique
+        if device_identity.short_key(name) in names:
+            errors.append(f"ib.csv 中 {UFM_TYPE} 的 hostname 短名重复: {name}")
+        names[device_identity.short_key(name)] = line_no
     seen = {}
     for node in list(plan.nodes):
         for kind, key in (("eth0_ip", node.address), ("eth0_mac", node.mac)):
@@ -635,7 +636,9 @@ def parse_p2p_xlsx(path: Path) -> list:
 
 
 def p2p_node_key(name: str) -> str:
-    return re.sub(r"[-_]", "", first_label(name))
+    """The UFM side of a P2P link by short name only; "-" and "_" are no longer dropped (I-007 rule 7; v3.1.7 WP-1
+    census: no project needed it)."""
+    return first_label(name)
 
 
 def ufm_port_links(plan: Plan, links: list, node: UfmNode, device: str) -> dict:
@@ -707,7 +710,7 @@ BMC_PORT_NAMES = {"bmc", "idrac", "ipmi", "ilo", "imm"}
 
 
 def bind_bmc_attachments(plan: Plan, links: list) -> None:
-    """Where each UFM's BMC is cabled (P2P "ufm-01 BMC -> oob-leaf115 17"): the switch port whose FDB
+    """Where each UFM's BMC is cabled (P2P "ufm01 BMC -> oob-leaf115 17"): the switch port whose FDB
     tells whether a device answering on the IPMI address is this UFM's own BMC."""
     for node in plan.nodes:
         key, found = p2p_node_key(node.hostname), []

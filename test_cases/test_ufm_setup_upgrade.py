@@ -83,12 +83,12 @@ IPMI_PRIMARY = '          ipmi:\n            address: "198.51.101.129/23"\n'
 IPMI_SECONDARY = '          ipmi:\n            address: "198.51.101.131/23"\n'
 P2P_ROWS = [
     ["Name", "Port", "Name", "Port"],
-    ["ufm-01", "8303", "oob-leaf117", "17"],
-    ["ufm-02", "8303", "oob-leaf117", "18"],
-    ["ufm-01", "8403", "ufm-02", "8403"],
-    ["ufm-01", "BMC", "oob-leaf115", "17"],
-    ["ufm-02", "BMC", "oob-leaf115", "18"],
-    ["UFM-01", "IB0", "IBSW-SU1-Leaf01", "FNM"],
+    ["ufm01", "8303", "oob-leaf117", "17"],
+    ["ufm02", "8303", "oob-leaf117", "18"],
+    ["ufm01", "8403", "ufm02", "8403"],
+    ["ufm01", "BMC", "oob-leaf115", "17"],
+    ["ufm02", "BMC", "oob-leaf115", "18"],
+    ["UFM01", "IB0", "IBSW-SU1-Leaf01", "FNM"],
 ]
 UFM01_LL = "fe80::ff:fe00:101"   # RFC 4291 EUI-64 of 02:00:00:00:01:01
 UFM02_LL = "fe80::ff:fe00:201"   # EUI-64 of 02:00:00:00:02:01, here learnt from the ND table
@@ -362,13 +362,13 @@ class InputContractTest(unittest.TestCase):
         self.assertTrue(any("p2p.xlsx" in warning for warning in plan.warnings))
 
     def test_ambiguous_management_link_is_rejected(self):
-        rows = P2P_ROWS + [["ufm-01", "eno8303", "oob-leaf115", "40"]]
+        rows = P2P_ROWS + [["ufm01", "eno8303", "oob-leaf115", "40"]]
         plan = self.plan(p2p_rows=rows)
         self.assert_skipped(plan, "ufm01.site01.example.test", "管理口", "oob-leaf115:40")
         self.assertEqual([node.hostname for node in plan.nodes], ["ufm02.site01.example.test"])
 
     def test_p2p_peer_missing_from_csv_is_rejected(self):
-        rows = [row if row[0] != "ufm-02" or row[1] != "8303" else ["ufm-02", "8303", "oob-leaf999", "18"]
+        rows = [row if row[0] != "ufm02" or row[1] != "8303" else ["ufm02", "8303", "oob-leaf999", "18"]
                 for row in P2P_ROWS]
         # v3.1.6 B0 (问题文档 :1563; D1b-O16, O21): a peer that is not a *jump row of ib.csv is no error; the UFM
         # is logged into directly
@@ -391,8 +391,8 @@ class P2PPortNamingTest(unittest.TestCase):
     def test_management_port_spellings_all_mean_eno8303(self):
         for spelling in ("8303", "eno8303", "eth0", "ENO8303", "Eth0"):
             with self.subTest(spelling=spelling):
-                plan = self.plan([["ufm-01", spelling, "oob-leaf117", "17"],
-                                  ["ufm-02", spelling, "oob-leaf117", "18"]])
+                plan = self.plan([["ufm01", spelling, "oob-leaf117", "17"],
+                                  ["ufm02", spelling, "oob-leaf117", "18"]])
                 self.assertEqual(plan.errors, [])
                 self.assertEqual({host: a.port for host, a in plan.attachments.items()},
                                  {self.U1: "swp17", self.U2: "swp18"})
@@ -400,22 +400,22 @@ class P2PPortNamingTest(unittest.TestCase):
     def test_ha_port_spellings_all_mean_eno8403(self):
         for left, right in (("8403", "8403"), ("eno8403", "eth1"), ("eth1", "ENO8403"), ("Eth1", "eth1")):
             with self.subTest(left=left, right=right):
-                plan = self.plan([["ufm-01", "8303", "oob-leaf117", "17"],
-                                  ["ufm-02", "8303", "oob-leaf117", "18"],
-                                  ["ufm-01", left, "ufm-02", right]])
+                plan = self.plan([["ufm01", "8303", "oob-leaf117", "17"],
+                                  ["ufm02", "8303", "oob-leaf117", "18"],
+                                  ["ufm01", left, "ufm02", right]])
                 self.assertEqual(plan.errors, [])
                 self.assertEqual(plan.ha_links[self.U1][:3], (self.U2, "eno8403", "eno8403"))
                 self.assertEqual(plan.ha_links[self.U2][:3], (self.U1, "eno8403", "eno8403"))
                 self.assertFalse([w for w in plan.warnings if "eno8403" in w], plan.warnings)
 
     def test_eth1_is_inferred_as_the_ha_interface_when_alias_omits_it(self):
-        plan = self.plan([["ufm-01", "8303", "oob-leaf117", "17"]])
+        plan = self.plan([["ufm01", "8303", "oob-leaf117", "17"]])
         self.assertEqual(plan.logical, {"eth0": "eno8303", "eth1": "eno8403"})
 
     def test_explicit_eth1_alias_is_honoured(self):
         text = GLOBAL.replace("          eth0: eno8303   # 逻辑管理接口 → 实际接口\n",
                               "          eth0: eno8303\n          eth1: eno8403\n")
-        plan = self.plan([["ufm-01", "eth1", "ufm-02", "eth1"]], global_text=text)
+        plan = self.plan([["ufm01", "eth1", "ufm02", "eth1"]], global_text=text)
         self.assertEqual(plan.errors, [])
         self.assertEqual(plan.logical["eth1"], "eno8403")
         self.assertEqual(plan.ha_links[self.U1][:3], (self.U2, "eno8403", "eno8403"))
@@ -425,25 +425,25 @@ class P2PPortNamingTest(unittest.TestCase):
                                '          eno8403: "192.0.2.1/30"\n          eno12399: "192.0.2.65/30"\n')
                 .replace('          eno8403: "192.0.2.2/30"\n',
                          '          eno8403: "192.0.2.2/30"\n          eno12399: "192.0.2.66/30"\n'))
-        plan = self.plan([["ufm-01", "eth1", "ufm-02", "eth1"]], global_text=text)
+        plan = self.plan([["ufm01", "eth1", "ufm02", "eth1"]], global_text=text)
         self.assertEqual(plan.errors, [])
         self.assertNotIn("eth1", plan.logical)
         self.assertEqual(plan.ha_links, {})
         self.assertTrue([w for w in plan.warnings if "eth1" in w], plan.warnings)
 
     def test_numeric_port_never_matches_ib_interfaces(self):
-        plan = self.plan([["ufm-01", "1", "oob-leaf117", "17"], ["ufm-02", "0", "oob-leaf117", "18"]])
+        plan = self.plan([["ufm01", "1", "oob-leaf117", "17"], ["ufm02", "0", "oob-leaf117", "18"]])
         self.assertEqual(plan.attachments, {})
 
     def test_ha_port_cabled_to_a_switch_is_reported(self):
-        plan = self.plan([["ufm-01", "8303", "oob-leaf117", "17"],
-                          ["ufm-01", "8403", "oob-leaf117", "30"]])
+        plan = self.plan([["ufm01", "8303", "oob-leaf117", "17"],
+                          ["ufm01", "8403", "oob-leaf117", "30"]])
         self.assertEqual(plan.errors, [])
         self.assertNotIn(self.U1, plan.ha_links)
         self.assertTrue([w for w in plan.warnings if "eno8403" in w and "oob-leaf117" in w], plan.warnings)
 
     def test_missing_ha_link_is_a_warning(self):
-        plan = self.plan([["ufm-01", "8303", "oob-leaf117", "17"], ["ufm-02", "8303", "oob-leaf117", "18"]])
+        plan = self.plan([["ufm01", "8303", "oob-leaf117", "17"], ["ufm02", "8303", "oob-leaf117", "18"]])
         self.assertEqual(plan.errors, [])
         self.assertEqual(plan.ha_links, {})
         self.assertTrue([w for w in plan.warnings if "eno8403" in w], plan.warnings)
@@ -490,9 +490,9 @@ class StandaloneRunTest(unittest.TestCase):
                       "      ib1: 100.126.255.2/16\n"
                       "      ipmi: 198.51.101.129/23\n"
                       "    Connections:\n"
-                      "      eno8303: oob-leaf117 (203.0.112.119) swp17  [P2P ufm-01:8303]\n"
-                      "      eno8403: ufm02.site01.example.test eno8403  [P2P ufm-01:8403 - ufm-02:8403]\n"
-                      "      ipmi: oob-leaf115 (203.0.112.117) swp17  [P2P ufm-01:BMC]\n", result.stdout)
+                      "      eno8303: oob-leaf117 (203.0.112.119) swp17  [P2P ufm01:8303]\n"
+                      "      eno8403: ufm02.site01.example.test eno8403  [P2P ufm01:8403 - ufm02:8403]\n"
+                      "      ipmi: oob-leaf115 (203.0.112.117) swp17  [P2P ufm01:BMC]\n", result.stdout)
 
     def test_check_exits_nonzero_on_input_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2293,7 +2293,7 @@ class InitPureTest(unittest.TestCase):
                          '          eno8403: "192.0.2.2/30"\n          eno12399: "192.0.2.66/30"\n'))
         with tempfile.TemporaryDirectory() as tmp:
             ambiguous = ufm.build_plan(make_inputs(tmp, global_text=text, p2p_rows=[
-                ["Name", "Port", "Name", "Port"], ["ufm-01", "eth1", "ufm-02", "eth1"]]))
+                ["Name", "Port", "Name", "Port"], ["ufm01", "eth1", "ufm02", "eth1"]]))
         self.assertEqual((ambiguous.errors, ambiguous.logical.get("eth1")), ([], None))
         for node in ambiguous.nodes:
             ethernets = ufm.node_netplan(ambiguous, node)["network"]["ethernets"]

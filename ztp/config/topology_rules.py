@@ -101,7 +101,9 @@ def resolve_inventory_device_type(
         if isinstance(sections_or_patterns, dict)
         else sections_or_patterns
     )
-    candidate = name.casefold()
+    # I-007 rule 8 (N6): the globs see the short name only. This is M4's short_key (tools/device_identity.py)
+    # written out, because this module stays standard library only (test_topology_consistency pins its imports).
+    candidate = name.strip().rstrip(".").split(".", 1)[0].casefold()
     for section in sections:
         if any(
             fnmatch.fnmatchcase(candidate, pattern.casefold())

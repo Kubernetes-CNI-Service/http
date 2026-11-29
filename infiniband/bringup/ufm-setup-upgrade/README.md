@@ -139,7 +139,10 @@ servers:
 - 另外使用 global 的 `common.switch.system`（DNS/NTP/时区）和 `common.mgmt.http`（address/port，升级镜像下载地址）。
 - 主机名第一段以 `ufm01` 结尾的是安装期 primary，另一台是 secondary；不看 CSV 行序。
 - primary 与 secondary 的接口集合必须相同，同名接口必须在同一网段；所有地址不得重复。
-- P2P 中 UFM 名称按去掉 `-`/`_` 后的第一段匹配（`ufm-01` 对应 `ufm01.site01...`）。
+- P2P 与 ib.csv 的名字按短名对应（第一个「.」之前、不分大小写，P2P 写 `ufm01`、CSV 写 `ufm01.site01...` 是同一台）。
+  P2P 里 UFM 的名字要和 CSV 同短名，`ufm-01` 这种去掉 `-`/`_` 才对得上的写法不再认（v3.1.7 起）。
+- 两台 `server_ufm` 的短名不能相同（不同域、同短名也算重复），否则报错、不登录。
+- root 交换机只看主机名的短名（见下文 root port group），域名部分不影响。
 - P2P 中 UFM 一侧的端口写法统一换算成设备上的接口：`8303`、`eno8303`、`eth0` 都是 eno8303；
   `8403`、`eno8403`、`eth1` 都是 eno8403。规则：先按实际接口名，再按 alias 逻辑名，
   纯数字按以太网接口名结尾的数字唯一匹配（不会匹配 ib0/ib1）。
