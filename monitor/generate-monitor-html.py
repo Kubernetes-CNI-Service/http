@@ -6758,6 +6758,7 @@ const ACTIVE_TAB_KEY = 'network-monitor:active-tab';
 const SWITCH_VIEW_KEY = 'network-monitor:switch-view:' + window.location.pathname;
 const COLLAPSE_STATE_KEY = 'network-monitor:collapse-state:' + window.location.pathname;
 const SORT_STATE_KEY = 'network-monitor:sort-state:' + window.location.pathname;
+const ZTP_SORT_STATUS_RANK = {json.dumps(ZTP_SORT_STATUS_RANK, sort_keys=True)};
 const COLLAPSE_TOGGLE_SELECTOR = [
   '.ztp-environment', '.ztp-group',
   '.lst-env', '.lst-sec', '.lst-cat', '.topo-section > h3',
@@ -7276,6 +7277,17 @@ function closeYamlBackupDialog() {{
   if (input) input.value = '';
   if (dialog?.open) dialog.close();
 }}
+
+function clearYamlBackupPassword() {{
+  const input = document.getElementById('yaml-backup-password');
+  if (input) input.value = '';
+}}
+
+const yamlBackupDialog = document.getElementById('yaml-backup-dialog');
+yamlBackupDialog?.addEventListener('cancel', clearYamlBackupPassword);
+yamlBackupDialog?.addEventListener('close', () => {{
+  if (!yamlBackupDialog.open) clearYamlBackupPassword();
+}});
 
 async function submitYamlBackupDialog(event) {{
   event.preventDefault();
@@ -7953,6 +7965,9 @@ function renderManualZtpControl(payload) {{
         : 'pending';
       configSyncCell.innerHTML = `<span class="ztp-state ztp-${{badge}}">${{label}}</span>`;
       configSyncCell.dataset.sortStatus = badge;
+      configSyncCell.dataset.sortKind = 'status';
+      configSyncCell.dataset.sortValue = String(ZTP_SORT_STATUS_RANK[badge]);
+      configSyncCell.dataset.sortMissing = 'false';
     }}
     const failedAttempt = (
       device?.state === 'failed'
@@ -8917,7 +8932,7 @@ function restoreSortState() {{
   const state = readSortState();
   const ztp = state.ztp;
   if (ztp && Number.isInteger(ztp.column)
-      && ztp.column >= 0 && ztp.column <= 15
+      && ztp.column >= 0
       && ['text', 'ip', 'status', 'number'].includes(ztp.kind)
       && ['ascending', 'descending'].includes(ztp.direction)) {{
     const header = document.getElementById('ztp-tbl')?.tHead?.rows[0]?.cells[ztp.column];

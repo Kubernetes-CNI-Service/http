@@ -538,6 +538,14 @@ Diagram、VX/CPU/Disk 解析，以及 optimize 的 AIR/Production 边界和实�
 统一页面排序合同还覆盖 ZTP 首个显示 IPv4、完整状态等级、自然名称与缺失值，SPX/IB/NVLink
 设备组和端口、十进制/科学计数/温度，以及各表独立 ARIA/刷新持久化状态；真实浏览器验收见
 `TC-REAL-MONITOR-SORT-001`。
+`test_backup_dialog_clear` 固定配置备份对话框的口令清理：取消（Esc）时、以及 dialog 关闭且已不再打开时
+清空输入框；旧的关闭事件在重开之后才到达时不清空新输入。提交仍先取值、清空、关闭，再按手工或持续
+模式只发一次 POST，口令只进请求正文，不进日志、URL 或浏览器存储。`test_ztp_sort_restore_headers`
+固定刷新后的 ZTP 排序恢复按实际声明的可排序表头及其 kind 准入，不再以第 15 列为固定上界，第 16 列
+「总体 / 诊断」也能恢复。`test_config_sync_sort_metadata` 固定配置同步徽标实时刷新时同时写
+`data-sort-kind/value/missing/status`，取值与首渲染相同（JS 等级表由 Python `ZTP_SORT_STATUS_RANK`
+注入），两行徽标交换后排序与首渲染一致。三个模块检查生成页源码和真实 report/worker/CGI 读写，
+不执行页面 JS；浏览器里的 Esc、刷新恢复和实时排序留待真机验收（NOT RUN）。
 `test_ztp_group_handoff.py` 独立覆盖 ZTP→Switch 的四组交接：部分类型先完成即先采集、同组
 设备全部完成门禁、AIR `pending_eth` 的环境归类、unknown/`pending_nvos` 隔离、单组命令边界、
 schema 2 分组签名持久去重与 schema 1 安全重采、单组失败不阻塞兄弟组，以及自动单键和手工
