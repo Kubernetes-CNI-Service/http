@@ -1133,6 +1133,8 @@ def ipmitool(state, item, args):
         users[args[3]] = {"name": args[4], "link": False, "ipmi": False, "priv": "NO ACCESS", "enabled": False}
         if ipmi.get("lose_password_after_create"):   # ufm01 2026-10-21: the first password did not take
             ipmi.setdefault("lose_next", []).append(args[3])
+        if ipmi.get("needs_settle"):   # I-010: right after the name the BMC does not take a password yet
+            ipmi.setdefault("unsettled", []).append(args[3])
         save(state)
         return 0
     if args[:2] == ["user", "test"] and len(args) == 4:
@@ -1151,7 +1153,9 @@ def ipmitool(state, item, args):
         if first != second:
             print("Passwords do not match.")
             return 1
-        if args[3] in ipmi.get("lose_next", []) or ipmi.get("ignore_passwords"):
+        if args[3] in ipmi.get("unsettled", []):   # lost; by the next attempt the BMC has settled
+            ipmi["unsettled"].remove(args[3])
+        elif args[3] in ipmi.get("lose_next", []) or ipmi.get("ignore_passwords"):
             if args[3] in ipmi.get("lose_next", []):
                 ipmi["lose_next"].remove(args[3])
         else:
@@ -1619,6 +1623,17 @@ def main():
     name = os.environ["FAKE_UFM_NAME"]
     state = load()
     item, base = state["ufms"][name], base_dir(name)
+    if tool in ("ipmitool", "sleep"):   # v3.1.9 B3 (I-010): the order of the IPMI commands and the waits
+        with open(base + ".ipmi-events", "a") as handle:
+            handle.write(" ".join([tool] + args) + "\n")
+    if tool == "sleep":
+        if args != ["10"]:
+            os.execv("/bin/sleep", ["sleep"] + args)
+        # 指导 WP-6 第 3 项「不真睡」: the 10 s wait after a new IPMI user returns at once; a BMC that needs it
+        # (state "needs_settle") now takes the password of the users it just created.
+        item["ipmi"]["unsettled"] = []
+        save(state)
+        return 0
     if tool == "ufm_ha_cluster":
         return ufm_ha_cluster(state, item, name, args)
     if tool == "pcs":
@@ -1823,7 +1838,7 @@ FAKE_TOOL_NAMES = ("hostname", "hostnamectl", "ip", "netplan", "ipmitool", "sha2
                    "systemctl", "timedatectl", "getent", "ssh-keygen", "ssh", "ping", "wget", "tar",
                    "systemd-run", "ufm-fake-os-upgrade", "ibstat", "arping",
                    "ufm_ha_cluster", "drbdadm", "ufm_enterprise_sanity.sh", "nohup", "timeout", "docker", "pcs",
-                   "networkctl")
+                   "networkctl", "sleep")
 FAKE_TOOL = FAKE_TOOL.replace("# {networkd_units}\n", inspect.getsource(networkd_units))
 TEST_KEY_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAITESTKEYmgmtserver"
 UBUNTU_RESOLVED = "[Resolve]\n#DNS=\n#FallbackDNS=\n#Domains=\n#DNSSEC=no\n"
@@ -2600,6 +2615,56 @@ class SimulatedPhasesTest(PhasesCase):
         self.assertEqual(first.status, "STEP_FAILED_IPMI_USER", first.detail)
         self.assertIn("user test", first.facts["deferred_failures"][0]["detail"])
         self.assertEqual(dict(self.outcomes(first))["timezone"], "UNCHANGED", "the rest still ran")
+
+    def ipmi_user_events(self, name):
+        """v3.1.9 B3: the in-band IPMI commands and waits of the ipmi_user step that applied (its last `user list`
+        before the first power test over the network; a node already reachable is also read by the check pass)."""
+        events = (self.sandbox / f"{name}.ipmi-events").read_text().splitlines()
+        end = next(index for index, event in enumerate(events) if event.startswith("ipmitool -I lanplus"))
+        start = max(index for index in range(end) if events[index] == "ipmitool user list 1")
+        return events[start:end]
+
+    def test_a_new_ipmi_user_waits_10_seconds_before_its_password_an_update_does_not(self):
+        # I-010 (owner 2026-11-01): after creating the IPMI user wait 10 s, then set the password; on the two new
+        # UFMs the BMC did not take a password right after the name (needs_settle), so every run retried once.
+        self.state["ufms"]["ufm01"]["ipmi"]["needs_settle"] = True
+        results, state, _calls, logs = self.run_login(action="config_upgrade_all", ipmi_password=self.IPMI)
+        first = results["ufm01"]
+        self.assertEqual(dict(self.outcomes(first))["ipmi_user"], "CREATED", first.detail)
+        self.assertEqual(self.ipmi_user_events("ufm01"), [
+            "ipmitool user list 1", "ipmitool user set name 3 admin", "sleep 10", "ipmitool user set password 3",
+            "ipmitool channel setaccess 1 3 callin=on ipmi=on link=on privilege=4", "ipmitool user enable 3",
+            "ipmitool channel getaccess 1 3", "ipmitool user test 3 16"])
+        self.assertEqual(state["ufms"]["ufm01"]["ipmi"]["passwords"], {"3": self.IPMI})
+        self.assertNotIn("ipmi_password_retried", first.facts)
+        self.assertNotIn("已重设一次", logs)
+        # the generated script itself, as kept beside the run (the UFM session's script sequence)
+        scripts = sorted(self.run_dir.glob(f"{self.U1}-[0-9]*-ipmi-user-*.sh"))
+        self.assertEqual([path.name.split("-", 2)[2] for path in scripts][:2], ["ipmi-user-read.sh", "ipmi-user-set.sh"])
+        self.assertIn("ipmitool user set name 3 admin\nsleep 10\nipmitool user set password 3\n",
+                      scripts[1].read_text())
+        # I-010: "只在新建用户时等待，更新已有用户不等": ufm02 already has admin in ID 3, without the password.
+        self.assertEqual(dict(self.outcomes(results["ufm02"]))["ipmi_user"], "UPDATED", results["ufm02"].detail)
+        self.assertEqual(self.ipmi_user_events("ufm02"), [
+            "ipmitool user list 1", "ipmitool channel getaccess 1 3", "ipmitool user test 3 16",
+            "ipmitool user set password 3", "ipmitool channel setaccess 1 3 callin=on ipmi=on link=on privilege=4",
+            "ipmitool user enable 3", "ipmitool channel getaccess 1 3", "ipmitool user test 3 16"])
+        self.assertNotIn("sleep 10", (self.sandbox / "ufm02.ipmi-events").read_text().splitlines())
+
+    def test_the_retry_after_a_new_user_still_runs_once_without_another_wait(self):
+        # I-010: "保留现有的「校验失败再设一次」兜底；修复后如果仍然触发，照常在输出里提示"; acceptance:
+        # "第一次校验失败时，仍会再设一次".
+        self.state["ufms"]["ufm01"]["ipmi"]["lose_password_after_create"] = True
+        results, _state, _calls, logs = self.run_login(action="config_upgrade_all", ipmi_password=self.IPMI)
+        first = results["ufm01"]
+        self.assertEqual(dict(self.outcomes(first))["ipmi_user"], "CREATED", first.detail)
+        setup = ["ipmitool channel setaccess 1 3 callin=on ipmi=on link=on privilege=4", "ipmitool user enable 3",
+                 "ipmitool channel getaccess 1 3"]
+        self.assertEqual(self.ipmi_user_events("ufm01"), [
+            "ipmitool user list 1", "ipmitool user set name 3 admin", "sleep 10", "ipmitool user set password 3",
+            *setup, "ipmitool user test 3 16", "ipmitool user set password 3", *setup, "ipmitool user test 3 16"])
+        self.assertIs(first.facts["ipmi_password_retried"], True)
+        self.assertIn("密码设置后校验未通过，已重设一次并校验通过", logs)
 
     def test_ipmi_over_lan_is_switched_on_when_the_channel_access_is_disabled(self):
         # ufm01 2026-10-21: the LAN channel Access Mode was disabled, so the admin user could not manage

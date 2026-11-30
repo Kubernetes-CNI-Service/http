@@ -250,6 +250,73 @@ class IpmiTest(unittest.TestCase):
         self.assertIn("ipmitool user set password 3\n", script)
         self.assertIn("privilege=4", script)
 
+    def test_a_new_user_waits_10_seconds_between_its_name_and_its_password(self):
+        # I-010 (owner 2026-11-01): after creating the IPMI user wait 10 s, then set the password; acceptance:
+        # "新建用户时，生成的脚本在 `user set name` 和 `user set password` 之间等待 10 秒".
+        lines = host.ipmi_user_set_script(1, 3, "admin", True).splitlines()
+        self.assertEqual(lines[0], "set -eu")
+        start = lines.index("ipmitool user set name 3 admin")
+        self.assertEqual(lines[start:start + 3],
+                         ["ipmitool user set name 3 admin", "sleep 10", "ipmitool user set password 3"])
+        self.assertEqual([line for line in lines if "sleep" in line], ["sleep 10"], "one wait, only there")
+
+    def test_updating_an_existing_user_does_not_wait(self):
+        # I-010: "只在新建用户时等待，更新已有用户不等"; acceptance: "更新已有用户时，没有这段等待".
+        lines = host.ipmi_user_set_script(1, 3, "admin", False).splitlines()
+        self.assertEqual(lines[:2], ["set -eu", "ipmitool user set password 3"])
+        self.assertEqual([line for line in lines if "sleep" in line], [])
+
+
+# v3.1.9 B3 (指导 WP-6 第 3、4 项): the generated script runs under bash with recording stand-ins for ipmitool and
+# sleep, so the order and the length of the wait are checked without really sleeping.
+FAKE_IPMI_TOOL = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$FAKE_IPMI_LOG"
+if [ "$(basename "$0") $*" = "$FAKE_IPMI_FAIL" ]; then exit 1; fi
+exit 0
+"""
+
+
+class IpmiUserWaitTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        fakebin = base / "bin"
+        fakebin.mkdir()
+        for name in ("ipmitool", "sleep"):
+            (fakebin / name).write_text(FAKE_IPMI_TOOL)
+            (fakebin / name).chmod(0o755)
+        self.log = base / "calls.log"
+        self.env = dict(os.environ, PATH=f"{fakebin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                        FAKE_IPMI_LOG=str(self.log), FAKE_IPMI_FAIL="")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_set(self, create, fail=""):
+        result = subprocess.run(["/bin/bash", "-c", host.ipmi_user_set_script(1, 3, "admin", create)],
+                                env={**self.env, "FAKE_IPMI_FAIL": fail}, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
+        return result.returncode, self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_the_wait_comes_after_the_name_and_before_the_first_password(self):
+        # I-010: name, then 10 s, then the password; the rest of the user setup follows unchanged.
+        self.assertEqual(self.run_set(True), (0, [
+            "ipmitool user set name 3 admin", "sleep 10", "ipmitool user set password 3",
+            "ipmitool channel setaccess 1 3 callin=on ipmi=on link=on privilege=4", "ipmitool user enable 3",
+            "ipmitool channel getaccess 1 3"]))
+
+    def test_no_wait_and_no_password_when_the_name_was_not_set(self):
+        # 指导 WP-6 第 4 项「只在 create=True 的 name 成功后、首次 set password 前插 sleep 10；保 set -eu」.
+        code, calls = self.run_set(True, fail="ipmitool user set name 3 admin")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(calls, ["ipmitool user set name 3 admin"])
+
+    def test_an_update_runs_without_any_wait(self):
+        # I-010: "更新已有用户不等".
+        self.assertEqual(self.run_set(False), (0, [
+            "ipmitool user set password 3", "ipmitool channel setaccess 1 3 callin=on ipmi=on link=on privilege=4",
+            "ipmitool user enable 3", "ipmitool channel getaccess 1 3"]))
+
 
 class InputsTest(unittest.TestCase):
     def test_infra_settings_from_common_switch_system(self):

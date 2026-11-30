@@ -749,11 +749,12 @@ def pick_ipmi_user_id(users: list, name: str) -> tuple:
 
 
 def ipmi_user_set_script(channel: int, uid: int, name: str, create: bool) -> str:
-    """The password is not an argument: ipmitool prompts for it on the terminal."""
+    """The password is not an argument: ipmitool prompts for it on the terminal.
+    I-010 (owner 2026-11-01): a new user waits 10 s after its name before the password; an update does not wait."""
     channel, uid = int(channel), int(uid)
     lines = ["set -eu"]
     if create:
-        lines.append(f"ipmitool user set name {uid} {shlex.quote(name)}")
+        lines += [f"ipmitool user set name {uid} {shlex.quote(name)}", "sleep 10"]
     lines += [f"ipmitool user set password {uid}",
               f"ipmitool channel setaccess {channel} {uid} callin=on ipmi=on link=on privilege=4",
               f"ipmitool user enable {uid}",

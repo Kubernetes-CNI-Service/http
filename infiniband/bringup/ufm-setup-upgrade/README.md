@@ -561,6 +561,7 @@ master 的 config 会销毁旧集群并格式化 DRBD，代价很大，所以 `h
 - **公钥**：把 `publickey/*.pub`（mgmt-server.pub、laptop.pub）追加到 root 的 `authorized_keys`。之后试一次部署服务器公钥直连，不通只给警告。
 - **IPMI 用户**：核对用户槽位、权限和启用状态，再用 `ipmitool user test <id> 16` 核对密码是否就是 root 新密码。密码在 ipmitool 提示时由终端应答输入，不进命令行参数。三项都符合就不改动；否则重设。
   - 设置后再读回权限、启用状态，并用 `user test` 校验密码。ufm01 上实测过：新建用户后第一次设置的密码没有生效。所以校验不通过时会再设一次密码并重新校验，仍不通过则这一步失败（按 IPMI 失败处理：不阻断后续步骤，最后整台标为失败）。
+  - 新建用户时，设置用户名后先等 10 秒再设置密码（I-010，owner 2026-11-01：两台新 UFM 上新建后马上设置的密码都没有生效，每台都要重设一次）；更新已有用户不等。等待写在设备上执行的脚本里（`infra/ubuntu24_host.py::ipmi_user_set_script`），用户名设置失败时脚本立即停止，不等待也不设置密码。等待之后校验仍不通过时，照旧再设一次并在输出里提示。
 - **IPMI LAN**：设置时每条 `ipmitool lan set` 都执行并记录退出码和输出，成败按 `lan print` 的读回判定；失败时报错里列出每条命令的结果。
   - 同时检查 IPMI over LAN（owner 2026-10-21）：`ipmitool channel info 1` 中 volatile 与 non-volatile 的 `Access Mode` 都必须是 `always available`；不是时执行 `ipmitool lan set 1 access on` 并读回。ufm01 实测：Access Mode 为 disabled 时，admin 和 root 都无法经网络（lanplus）建立会话。
 - **IPMI 电源测试**（`ipmi_power`，只读，owner 2026-10-21）：admin 用户用于查看和管理电源。在 UFM 上执行 `ipmitool -I lanplus -H <BMC 地址> -U admin -a chassis power status`，必须返回 `Chassis Power is on/off`。
