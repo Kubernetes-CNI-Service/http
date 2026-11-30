@@ -116,7 +116,7 @@ def atomic_json(path, payload, mode=0o644):
             staged_fd = None
         temporary = f".{path.name}.{uuid.uuid4().hex}.tmp"
         staged = None
-        staged_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        staged_fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL
                             | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent_fd)
         staged = os.fstat(staged_fd)
         with os.fdopen(os.dup(staged_fd), "wb") as stream:
@@ -125,7 +125,16 @@ def atomic_json(path, payload, mode=0o644):
         if owner is not None:
             os.fchown(staged_fd, owner.st_uid, owner.st_gid)
         os.fchmod(staged_fd, permissions)
-        staged = os.fstat(staged_fd)
+        # Adopt the stage only as exactly the bytes, mode and owner set here
+        # (C212): a same-size rewrite with a restored mtime, or a mode/owner
+        # change after fchmod, is retained as evidence and never published.
+        held = os.fstat(staged_fd)
+        principal = owner or staged
+        if ((held.st_mode, held.st_uid, held.st_gid)
+                != (stat.S_IFREG | permissions, principal.st_uid, principal.st_gid)
+                or os.pread(staged_fd, len(contents) + 1, 0) != contents):
+            raise OSError("worker state stage changed")
+        staged = held
         os.fsync(staged_fd)
         named = current(temporary)
         if (named is None or not stat.S_ISREG(named.st_mode) or named.st_nlink != 1

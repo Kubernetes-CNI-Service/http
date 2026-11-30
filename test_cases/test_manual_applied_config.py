@@ -7,11 +7,12 @@ import json
 import os
 import stat
 import sys
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import time
 import unittest
 import subprocess
 from unittest import mock
@@ -252,6 +253,22 @@ class BootstrapPublicationDurabilityWorkflowTests(unittest.TestCase):
 
 def completed(stdout="", returncode=0, stderr=""):
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+@contextmanager
+def host_timezone_utc():
+    """Exercise timestamp contracts independently of the runner host zone."""
+    previous = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
 
 
 def protocol(
@@ -2299,7 +2316,120 @@ class ManualReceiptPublicationBoundaryTests(unittest.TestCase):
             self.assertEqual("good", markers[DEVICE["hostname"]]["trigger_id"])
 
 
+class ConfigSyncUnknownOutcomeTests(unittest.TestCase):
+    def test_unknown_submission_outcome_is_failed_once_without_resend(self):
+        # F21 (TEST c14778d4ed97b21f57d62d7b35e3cdefa1d781dc command-timeout /
+        # command-error cases); guide v3.1.8 WP-4 "unknown 不重发": exactly one
+        # replace is sent and nothing is promoted.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / "release"
+            release.mkdir()
+            marker = release / ".published-complete"
+            marker.write_text("ok\n", encoding="utf-8")
+            expected = release / "leaf01.yaml"
+            prior = ReplaceConfigGuardTests.config()
+            expected_text = ReplaceConfigGuardTests.config(acl_rule="drop")
+            expected.write_text(expected_text, encoding="utf-8")
+            applied_output = protocol(prior)
+            applied_reader = mock.Mock(
+                args=SimpleNamespace(command_timeout=20),
+                run=mock.Mock(return_value=completed(applied_output)),
+            )
+            prepared = {
+                "published_marker": str(marker),
+                "expected_yaml": str(expected),
+                "published_release_dir": str(release.resolve()),
+                "expected_yaml_sha256": MANUAL.normalized_nvue_config(
+                    expected_text, label="expected",
+                )[2],
+                "current_sha256": hashlib.sha256(prior.encode("utf-8")).hexdigest(),
+                "applied_fingerprint": MANUAL.collect_applied_config(
+                    applied_reader, DEVICE, "192.0.2.10",
+                )["fingerprint"],
+                "published_mac_links": [],
+            }
+            for name, reply in (
+                ("command-timeout", MANUAL.subprocess.TimeoutExpired("replace", 1)),
+                ("command-error", completed("", returncode=1)),
+            ):
+                with self.subTest(name=name), mock.patch.object(
+                    MANUAL, "connect_and_verify", return_value=("192.0.2.10", "eth0"),
+                ), mock.patch.object(MANUAL, "verify_prepared_release_binding"):
+                    client = mock.Mock(args=SimpleNamespace(command_timeout=1, ssh_password=False))
+                    client.run.side_effect = [completed(prior), completed(applied_output), reply]
+                    failed = MANUAL.trigger_one(
+                        client, DEVICE, "", root / "failures" / name,
+                        operation="replace-config", prepared=prepared,
+                        operation_id="op", trigger_id=name,
+                    )
+                    self.assertEqual("failed", failed["state"], failed)
+                    self.assertNotEqual(True, failed.get("batch_identity_verified"))
+                    self.assertFalse(failed.get("live_state_sha256"))
+                    self.assertEqual(3, client.run.call_count)  # backup, applied evidence, replace
+                    self.assertEqual(1, sum(
+                        "nv config replace" in call.args[2] for call in client.run.call_args_list
+                    ))
+                    self.assertEqual(failed, json.loads(
+                        (root / "failures" / name / "leaf01/result.json").read_text(encoding="utf-8")
+                    ))
+
+
 class ManualMarkerMonitorWorkflowTests(unittest.TestCase):
+    def test_trigger_one_preserves_aware_clock_offset_under_utc_host(self):
+        """One script must not rewrite an aware command timestamp to host UTC."""
+        # F29 (TEST 72b38ec493002672675ff4fa4c9ed9f7bc005922 "Preserve aware
+        # manual ZTP timestamp offsets"); guide v3.1.8 WP-4: a literal +05:30
+        # and a non-whole-hour negative offset are kept as given.
+        for marker in (
+            "2026-09-24T08:45:00+08:00", "2026-09-24T08:45:00+05:30",
+            "2026-09-24T08:45:00-03:30",
+        ):
+            with self.subTest(marker=marker):
+                client = mock.Mock()
+                client.args.command_timeout = 10
+                client.args.non_interactive = True
+                client.sudo_command.return_value = ("sudo -n helper", "")
+                client.run.side_effect = [completed("config\n"), completed("done\n")]
+                with tempfile.TemporaryDirectory() as directory, host_timezone_utc():
+                    with mock.patch.object(
+                        MANUAL, "connect_and_verify", return_value=("192.0.2.10", "eth0"),
+                    ), mock.patch.object(MANUAL, "datetime") as clock:
+                        clock.now.return_value = datetime.fromisoformat(marker)
+                        result = MANUAL.trigger_one(
+                            client, DEVICE, "http://192.0.2.2/ztp/ztp-bootstrap_oob.sh",
+                            Path(directory) / "manual-trigger" / "same", "manual_cli", "same",
+                        )
+                self.assertEqual("triggered", result["state"], result)
+                self.assertEqual(marker, result["started_at"])
+                self.assertEqual(marker, result["command_started_at"])
+                self.assertEqual(marker, result["finished_at"])
+
+    def test_failed_trigger_keeps_aware_clock_offset_under_utc_host(self):
+        # F29 (TEST 72b38ec493002672675ff4fa4c9ed9f7bc005922): the failure
+        # payload's finished_at uses the same aware command clock.
+        marker = "2026-09-24T08:45:00-03:30"
+        client = mock.Mock()
+        client.args.command_timeout = 10
+        client.args.non_interactive = True
+        client.sudo_command.return_value = ("sudo -n helper", "")
+        client.run.side_effect = [
+            completed("config\n"), completed("", returncode=1, stderr="refused"),
+        ]
+        with tempfile.TemporaryDirectory() as directory, host_timezone_utc():
+            with mock.patch.object(
+                MANUAL, "connect_and_verify", return_value=("192.0.2.10", "eth0"),
+            ), mock.patch.object(MANUAL, "datetime") as clock:
+                clock.now.return_value = datetime.fromisoformat(marker)
+                result = MANUAL.trigger_one(
+                    client, DEVICE, "http://192.0.2.2/ztp/ztp-bootstrap_oob.sh",
+                    Path(directory) / "manual-trigger" / "failed", "manual_cli", "failed",
+                )
+        self.assertEqual("failed", result["state"], result)
+        self.assertEqual(marker, result["started_at"])
+        self.assertEqual(marker, result["command_started_at"])
+        self.assertEqual(marker, result["finished_at"])
+
     def test_issue0014_invalid_only_result_is_rejected_with_visible_diagnostic(self):
         for label, value in (("junk", "zzz"), ("blank", "   "), ("missing", None)):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
@@ -2351,7 +2481,7 @@ class ManualMarkerMonitorWorkflowTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with mock.patch.object(
+            with host_timezone_utc(), mock.patch.object(
                 MANUAL, "connect_and_verify", return_value=("192.0.2.10", "eth0"),
             ), mock.patch.object(MANUAL, "datetime") as clock:
                 clock.now.return_value = datetime.fromisoformat(valid_marker)

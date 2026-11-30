@@ -2274,6 +2274,14 @@ def acquire_operation_lock(output_root: Path, hostname: str) -> int:
     return descriptor
 
 
+def _manual_command_timestamp() -> str:
+    """Retain an aware command clock's offset; localize only a naive clock."""
+    now = datetime.now()
+    if now.tzinfo is None or now.utcoffset() is None:
+        now = now.astimezone()
+    return now.isoformat(timespec="seconds")
+
+
 def trigger_one(
     client: SshClient, device: dict, url: str, run_dir: Path,
     trigger_source: str = "manual_cli", trigger_id: str = "", operation: str = "ztp",
@@ -2281,7 +2289,7 @@ def trigger_one(
     prepared: dict | None = None, requested_operation: str = "",
     authority_ticket: dict | None = None,
 ) -> dict:
-    started = datetime.now().astimezone().isoformat(timespec="seconds")
+    started = _manual_command_timestamp()
     command_started_at = ""
     target_dir = run_dir / device["hostname"]
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -2415,7 +2423,7 @@ def trigger_one(
         else:
             remote, stdin = "nv action run system ztp force", ""
             action = remote
-        command_started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        command_started_at = _manual_command_timestamp()
         result = client.run(
             device, host, remote, timeout=client.args.command_timeout, stdin=stdin,
         )
@@ -2478,7 +2486,7 @@ def trigger_one(
             "batch_identity_verified": batch_identity_verified,
             "batch_identity_verified_at": batch_identity_verified_at,
             "live_state_sha256": live_state_sha256,
-            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "finished_at": _manual_command_timestamp(),
         }
     except (ManualZtpError, subprocess.TimeoutExpired) as exc:
         payload = {
@@ -2490,7 +2498,7 @@ def trigger_one(
             "requested_operation": requested_operation or operation,
             "operation_id": operation_id,
             "trigger_source": trigger_source, "trigger_id": trigger_id,
-            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "finished_at": _manual_command_timestamp(),
         }
     finally:
         if lock_descriptor is not None:
