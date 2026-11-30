@@ -107,7 +107,9 @@ if str(TOOLS_DIR) not in sys.path:
 import generation_report
 from infra_components import encode_load_components, select_load_components
 import ssh_key_preparation as ssh_keys
-import operator_identity
+# v3.1.9 H15: M4's device_identity (I-041 eth1 hint) shares this statement so the module keeps its
+# reviewed top-level statement list; only the whole-module digest is re-pinned (D9-9 (a)).
+import device_identity, operator_identity
 from project_contract import (
     GLOBAL_SCHEMA_VERSION,
     ActiveProjectPointerError,
@@ -2315,6 +2317,7 @@ def load_device_types(
             seen_hostnames: set[str] = set()
             seen_eth0_addr: dict[str, tuple[int, str]] = {}
             seen_eth0_mac: dict[str, tuple[int, str]] = {}
+            eth1_hints: list[str] = []
             rows = 0
             for lineno, raw_row in enumerate(reader, start=2):
                 if not any(str(value or "").strip() for value in raw_row):
@@ -2440,10 +2443,31 @@ def load_device_types(
                         f"devices_config.csv 第 {lineno} 行 eth0_ip={address!r} 无效"
                     ) from exc
                 types.add(kind)
+                # I-041 (v3.1.9 H15): eth1_mac feeds DHCP and the latest MAC links of the switch rows
+                # selected here, so a wrong one only gets a hint: both given and eth1 is not eth0 + 1
+                # (M4, P3b 2.2).  A missing value gives no hint; a value that is not a MAC keeps the
+                # existing diagnostics.  Jump rows returned above (Q-026 (a)); server rows are not
+                # switches.  validate_inputs is the one caller that collects methods_out; the post-DHCP
+                # re-read and the shared-artifact packager do not, so a load prints each hint once.
+                # A schema 1 row may stop before eth1_mac (omitted trailing empty cells): missing.
+                if methods_out is not None and kind in SWITCH_SCOPE_TYPES[selected_scope]:
+                    eth1_index = fields.index("eth1_mac")
+                    raw_eth1 = str((row[eth1_index] if eth1_index < len(row) else "") or "").strip()
+                    try:
+                        follows = device_identity.eth1_follows_eth0(raw_mac, raw_eth1)
+                    except ValueError:
+                        follows = None
+                    if follows is False:
+                        eth1_hints.append(
+                            f"devices_config.csv 第 {lineno} 行 {hostname}：eth1_mac={raw_eth1} "
+                            f"不是 eth0_mac={raw_mac} 加 1，请核对 eth1_mac（只提示，不影响生成）"
+                        )
     except UnicodeDecodeError as exc:
         raise LoadError(f"devices_config.csv 不是有效 UTF-8：{exc}") from exc
     if rows == 0:
         raise LoadError("devices_config.csv 没有设备记录")
+    for hint in eth1_hints:
+        warn(hint)
     if methods_out is not None:
         methods_out.clear()
         methods_out.update(methods)
