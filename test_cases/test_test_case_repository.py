@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import sys
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest import mock
@@ -727,6 +729,112 @@ class Version314RegistrationTests(unittest.TestCase):
         for lane in self.plan["phase_a"]:
             if lane["lane"] in self.LANES:
                 self.assertEqual(sorted(lane["units"]), lane["units"], "free lane units must remain sorted")
+
+
+# KAT-free PUBLIC peer pin guard: TEST 5a89839 adapted to DEV (v3.1.8 guide WP-6 :237, :238).
+# One PUBLIC peer program is derived from
+# test_initial_setup_target_credentials_workflow.SSH_PROGRAM and pinned:
+# test_initial_setup_main_caller_precommit.peer_program() is the current summary peer
+# (SUMMARY_PEER_CURRENT_SHA256), test_initial_setup_target_outcome_summary's
+# _summary_current_history() reconstructs its historical base (SUMMARY_PEER_BASE_SHA256) and
+# _summary_two_target_peer() qualifies it (SUMMARY_PEER_TWO_TARGET_SHA256).  The KAT-only
+# summary workflows only reach NOT_READY when SSH_PROGRAM changes without these pins.  TEST's
+# other pin, the linkdown PEER_SHA256, belongs to an --auto module that DEV does not have.
+# The defining functions run themselves, compiled from their own syntax with their literal
+# module constants: no test module is imported and no KAT input is read.
+PEER_PIN_MODULES = {
+    "basis": "test_initial_setup_target_credentials_workflow.py",
+    "caller": "test_initial_setup_main_caller_precommit.py",
+    "summary": "test_initial_setup_target_outcome_summary.py",
+}
+SUMMARY_QUALIFICATION = ("_summary_layer", "_summary_current_history", "_summary_two_target_peer")
+SUMMARY_NOT_READY = "^NOT_READY: original PUBLIC summary peer changed$"
+
+
+def _module_literals_and_functions(name, sources=None):
+    """Literal module constants and top-level functions of one PEER_PIN_MODULES file.
+
+    ``sources`` maps a PEER_PIN_MODULES key to replacement text (tamper controls only).
+    """
+    path = CASES / PEER_PIN_MODULES[name]
+    text = (sources or {}).get(name)
+    if text is None:
+        text = path.read_text(encoding="utf-8")
+    tree = ast.parse(text, filename=str(path))
+    literals, functions = {}, {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            try:
+                literals[node.targets[0].id] = ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError, RecursionError):
+                pass
+        elif isinstance(node, ast.FunctionDef):
+            functions[node.name] = node
+    return path, literals, functions
+
+
+def defined_functions(name, function_names, sources=None, **bindings):
+    """Module-level functions compiled alone over their literal constants plus ``bindings``."""
+    path, literals, functions = _module_literals_and_functions(name, sources)
+    namespace = {"__name__": f"peer_pin_{name}", **literals, **bindings}
+    module = ast.Module(body=[functions[function] for function in function_names], type_ignores=[])
+    exec(compile(module, f"{path}::{','.join(function_names)}", "exec"), namespace)
+    return [namespace[function] for function in function_names]
+
+
+def public_summary_peer(sources=None):
+    """The caller's peer_program() over the SSH_PROGRAM literal of the basis module."""
+    _path, basis_literals, _functions = _module_literals_and_functions("basis", sources)
+    basis = SimpleNamespace(SSH_PROGRAM=basis_literals["SSH_PROGRAM"])
+    (peer_program,) = defined_functions("caller", ("peer_program",), sources, base=basis)
+    return peer_program
+
+
+def _sha256_text(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+class PublicPeerQualificationPinTests(unittest.TestCase):
+    """KAT-free check that the PUBLIC summary peer pins still match their SSH_PROGRAM source."""
+
+    def test_outcome_summary_peer_pins_match_the_current_ssh_program(self):
+        # TEST 5a89839: the pins follow the current SSH_PROGRAM; guide WP-6 :238 "PUBLIC 两文件正确".
+        caller_peer = public_summary_peer()
+        current = caller_peer()
+        _path, literals, _functions = _module_literals_and_functions("summary")
+        self.assertEqual(literals["SUMMARY_PEER_CURRENT_SHA256"], _sha256_text(current))
+        _layer, history, qualify = defined_functions("summary", SUMMARY_QUALIFICATION, hashlib=hashlib)
+        _value, historical = history(current)
+        self.assertEqual(literals["SUMMARY_PEER_BASE_SHA256"], _sha256_text(historical))
+        program = qualify(SimpleNamespace(peer_program=caller_peer))
+        self.assertNotEqual(current, program)
+        self.assertEqual(literals["SUMMARY_PEER_TWO_TARGET_SHA256"], _sha256_text(program))
+
+    def test_one_tampered_byte_in_either_public_file_is_refused(self):
+        # Guide WP-6 :238 "一项篡改负对照": one byte changed in the SSH_PROGRAM literal or in one
+        # summary pin must make the qualification refuse, never pass.
+        texts = {name: (CASES / file).read_text(encoding="utf-8") for name, file in PEER_PIN_MODULES.items()}
+        program_head = "SSH_PROGRAM = r'''import base64, fcntl,"
+        _path, literals, _functions = _module_literals_and_functions("summary")
+        cases = {"SSH_PROGRAM": ("basis", program_head, program_head.replace("base64, ", "base64,  "))}
+        for pin in ("SUMMARY_PEER_CURRENT_SHA256", "SUMMARY_PEER_BASE_SHA256"):
+            lines = [line for line in texts["summary"].splitlines(keepends=True)
+                     if line.startswith(pin + " = ")]
+            self.assertEqual(1, len(lines))
+            value = literals[pin]
+            tampered = ("0" if value[0] != "0" else "1") + value[1:]
+            cases[pin] = ("summary", lines[0], lines[0].replace(value, tampered))
+        for label, (name, old, new) in cases.items():
+            with self.subTest(tampered=label):
+                self.assertEqual(1, texts[name].count(old))
+                self.assertNotEqual(old, new)
+                sources = {name: texts[name].replace(old, new, 1)}
+                caller_peer = public_summary_peer(sources)
+                _layer, _history, qualify = defined_functions(
+                    "summary", SUMMARY_QUALIFICATION, sources, hashlib=hashlib)
+                with self.assertRaisesRegex(RuntimeError, SUMMARY_NOT_READY):
+                    qualify(SimpleNamespace(peer_program=caller_peer))
 
 
 if __name__ == "__main__":
