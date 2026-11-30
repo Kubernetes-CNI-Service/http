@@ -15,6 +15,16 @@ discovery 的真实收集来源检查这一点，并要求每个已发现模块�
 合并或跳过任何测试方法、subTest 或断言；详见 `CHANGE_AWARE_TESTING.md` 的「2026-11-06 canonical
 discovery 去重（G1，DEV 落地）」。
 
+历史 S direct/workflow 重放夹具（`test_public_s_phase_contract`、`test_public_s_phase_workflow`）各自只在
+本 unittest 模块执行期间缓存私有 checkout；模块结束时由该模块的 `tearDownModule` 清理它拥有的
+TemporaryDirectory、注销正常退出回调并清空缓存，测试成功、失败或 checkout 中途失败都一样。两个模块
+各用各的 checkout，只清理自己拥有的根，不按路径前缀删别的目录。清理失败作为测试错误传播并保留 owner，
+不得隐藏或宣布已清理。树内 TMPDIR 的真实历史重放之后仍须通过原规范目录检查，而且该 TMPDIR 下不留
+任何 `test_*.py`：规范目录扫描已有的嵌入 checkout 排除不作为夹具残留的放行理由；不得给 outputs 或
+临时名字加扫描豁免，也不得把夹具移到树外来掩盖残留。这些对照在
+`test_test_case_repository.HistoricalSFixtureLifecycleContracts`（v3.1.8 WP-7，TEST `2ba0704`），
+说明见 `CHANGE_AWARE_TESTING.md` 的「历史 S 回放夹具的模块生命周期」。
+
 本目录中的自动化测试不连接设备、不修改项目运行数据，重点检查跨目录接口，而不是替代
 真实交换机、Docker 或端到端部署测试。
 

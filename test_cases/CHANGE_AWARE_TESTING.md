@@ -832,3 +832,23 @@ jq -s 'sort_by(.duration_seconds) | reverse | .[:20]' /tmp/http-full-timings-UNI
    异常处理和相同的 FAIL/SKIP 语义；任何新 ERROR、额外 SKIP 或映射缺口都阻断采用。
 4. 批准账本始终只有一个写者；不得以多个 runner 并发写 ledger 来「加速证明」。
    分片全量（`--all --sharded`）是 runner 自己的单写者模式，见本文件的分片章节。
+
+## 历史 S 回放夹具的模块生命周期（v3.1.8 WP-7，TEST `2ba0704`）
+
+- 来历：TEST `2ba0704ca1abeb9b2a1976ff7183a99c4b545491`（2026-10-10）。TEST 当时的一次正式全量里，
+  规范目录检查（`test_all_repository_regressions_live_in_canonical_directory`）在树内 TMPDIR 下看到
+  历史 S direct 与 workflow 两个夹具的 checkout 共 150 个测试文件：两个模块把私有 checkout 缓存到
+  进程退出（`atexit`）才清理，晚到的规范目录检查仍能看到它们。
+- DEV 落地时的现状（实测）：`repository_test_paths` 已经跳过直接含 `.git` 的嵌入 checkout，同样的
+  规范目录检查在 DEV 不会因这两个夹具变红；但两个夹具同样活到进程退出，后面的模块仍能看到它们。
+- 现在：两个模块各有 `tearDownModule`，只清理本模块拥有的 TemporaryDirectory，再注销退出回调、清空
+  缓存；清理抛错照常报错并保留 owner。历史 SHA、断言、重放次数和目录扫描都不变。
+- 对照（`test_test_case_repository.HistoricalSFixtureLifecycleContracts`）：直接调用时只删本模块的根、
+  重复调用无害、旁边的非 owned sentinel 不动；清理失败可见且保留 owner；两个模块各自的 fixture，
+  一个模块结束不动另一个；checkout 中途失败时由 unittest 的模块边界释放；同一进程、树内 TMPDIR
+  的真实历史重放之后原规范目录检查通过；换顺序并重复进入（workflow→contract→workflow）时每次进入
+  各建一份，前一个模块的已经释放，TMPDIR 下不留 `test_*.py`，规范目录分母不变。
+- 分片：两个模块与 `test_test_case_repository` 在 `full_shard_plan.json` 里同是 w4 的整模块单元；
+  runner 不允许把带 `setUpModule`/`tearDownModule` 的模块拆到多个进程，这两个模块没有被拆。
+- 历史 ref：检出里没有历史 S 提交 `991a64476cfe1de2a0ab45bca8b7b6d75d5e9149` 时，这两个模块和上面的
+  真实重放对照照旧失败、不跳过；按资格报告未运行，不伪造 ref，也不用别的 clone 顶替。

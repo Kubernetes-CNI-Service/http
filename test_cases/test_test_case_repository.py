@@ -498,6 +498,323 @@ class TestCaseRepositoryTests(unittest.TestCase):
         sys.path[:] = [entry for entry in sys.path if entry != declared]
 
 
+# v3.1.8 WP-7 (PUB; TEST 2ba0704 adapted, guide :245-:247): a historical S checkout is owned by the
+# module that created it and is released at that module's own unittest boundary, after success and
+# after failure; nothing it does not own is removed, and each module keeps a fixture of its own.
+class HistoricalSFixtureLifecycleContracts(unittest.TestCase):
+    """Module-boundary lifetime of the two historical S replay fixtures."""
+
+    HISTORY_PREFIXES = {
+        "test_cases.test_public_s_phase_contract": "http-s-direct-history-",
+        "test_cases.test_public_s_phase_workflow": "http-s-workflow-history-",
+    }
+    HISTORY_CASES = {
+        "test_cases.test_public_s_phase_contract": (
+            "test_cases.test_public_s_phase_contract.PublicSPhaseDirectTests."
+            "test_literal_inventory_and_current_reviewed_bytes_are_frozen"
+        ),
+        "test_cases.test_public_s_phase_workflow": (
+            "test_cases.test_public_s_phase_workflow.PublicSPhaseWorkflowTests."
+            "test_s_stage_delta_is_exact_and_excludes_deferred_families"
+        ),
+    }
+
+    def history_modules(self):
+        from test_cases import test_public_s_phase_contract, test_public_s_phase_workflow
+        return (test_public_s_phase_contract, test_public_s_phase_workflow)
+
+    def test_direct_history_module_cleanup_removes_only_owned_root_and_resets_cache(self):
+        for history in self.history_modules():
+            with self.subTest(module=history.__name__):
+                self.assert_owned_cleanup(history)
+
+    def assert_owned_cleanup(self, history):
+        with tempfile.TemporaryDirectory(prefix="history-owner-contract-") as directory:
+            parent = Path(directory)
+            sentinel = parent / "unrelated-sentinel"
+            sentinel.write_bytes(b"independent unrelated bytes\n")
+            owner = tempfile.TemporaryDirectory(prefix="owned-history-", dir=parent)
+            checkout = Path(owner.name) / "checkout"
+            checkout.mkdir()
+            (checkout / "owned-sentinel").write_bytes(b"owned fixture\n")
+            try:
+                with mock.patch.object(history, "_S_HISTORY_TEMP", owner), \
+                        mock.patch.object(history, "_S_HISTORY_CHECKOUT", checkout):
+                    cleanup = getattr(history, "tearDownModule", None)
+                    self.assertTrue(callable(cleanup), "history module must release its owned fixture at module end")
+                    cleanup()
+                    self.assertFalse(os.path.lexists(owner.name))
+                    self.assertIsNone(history._S_HISTORY_TEMP)
+                    self.assertIsNone(history._S_HISTORY_CHECKOUT)
+                    cleanup()
+                    self.assertEqual(b"independent unrelated bytes\n", sentinel.read_bytes())
+            finally:
+                owner.cleanup()
+
+    def test_direct_history_module_cleanup_failure_remains_visible_with_owner_retained(self):
+        for history in self.history_modules():
+            with self.subTest(module=history.__name__):
+                self.assert_cleanup_failure(history)
+
+    def assert_cleanup_failure(self, history):
+        owner = mock.Mock()
+        owner.cleanup.side_effect = OSError("independent fixture cleanup refusal")
+        checkout = Path("independent-owned-checkout")
+        with mock.patch.object(history, "_S_HISTORY_TEMP", owner), \
+                mock.patch.object(history, "_S_HISTORY_CHECKOUT", checkout):
+            cleanup = getattr(history, "tearDownModule", None)
+            self.assertTrue(callable(cleanup), "history cleanup failure must fail the module")
+            with self.assertRaisesRegex(OSError, "independent fixture cleanup refusal"):
+                cleanup()
+            self.assertIs(owner, history._S_HISTORY_TEMP)
+            self.assertEqual(checkout, history._S_HISTORY_CHECKOUT)
+
+    def test_module_cleanup_unregisters_the_owner_exit_callback_only_after_cleanup(self):
+        for history in self.history_modules():
+            with self.subTest(module=history.__name__):
+                self.assert_exit_callback_released(history)
+
+    def assert_exit_callback_released(self, history):
+        checkout = Path("independent-owned-checkout")
+        owner = mock.Mock()
+        with mock.patch.object(history, "_S_HISTORY_TEMP", owner), \
+                mock.patch.object(history, "_S_HISTORY_CHECKOUT", checkout), \
+                mock.patch.object(history, "atexit") as exit_hooks:
+            cleanup = getattr(history, "tearDownModule", None)
+            self.assertTrue(callable(cleanup), "history module must release its owned fixture at module end")
+            cleanup()
+            cleanup()
+        self.assertEqual(1, owner.cleanup.call_count)
+        self.assertEqual([mock.call(owner.cleanup)], exit_hooks.unregister.call_args_list)
+        failing = mock.Mock()
+        failing.cleanup.side_effect = OSError("independent fixture cleanup refusal")
+        with mock.patch.object(history, "_S_HISTORY_TEMP", failing), \
+                mock.patch.object(history, "_S_HISTORY_CHECKOUT", checkout), \
+                mock.patch.object(history, "atexit") as exit_hooks:
+            with self.assertRaisesRegex(OSError, "independent fixture cleanup refusal"):
+                history.tearDownModule()
+        self.assertEqual([], exit_hooks.unregister.call_args_list,
+                         "a cleanup that failed keeps its exit-time retry registered")
+
+    def test_each_history_module_releases_only_its_own_fixture(self):
+        contract, workflow = self.history_modules()
+        for first, second in ((contract, workflow), (workflow, contract)):
+            with self.subTest(released=first.__name__, kept=second.__name__):
+                self.assert_only_own_fixture_released(first, second)
+
+    def assert_only_own_fixture_released(self, first, second):
+        # The temporary root is the module's real tempfile directory, and it also holds directories
+        # named like history fixtures (the other module's prefix and this module's own prefix) that
+        # this module does not own: release goes by ownership, never by name (README; guide :246).
+        with tempfile.TemporaryDirectory(prefix="history-pair-contract-") as directory:
+            parent = Path(directory)
+            lookalikes = [parent / (self.HISTORY_PREFIXES[second.__name__] + "sentinel"),
+                          parent / (self.HISTORY_PREFIXES[first.__name__] + "foreign")]
+            for lookalike in lookalikes:
+                (lookalike / "checkout").mkdir(parents=True)
+                (lookalike / "checkout" / "not-owned").write_bytes(b"name-alike fixture\n")
+            owners = [tempfile.TemporaryDirectory(prefix=self.HISTORY_PREFIXES[module.__name__], dir=directory)
+                      for module in (first, second)]
+            checkouts = [Path(owner.name) / "checkout" for owner in owners]
+            for checkout in checkouts:
+                checkout.mkdir()
+                (checkout / "owned-sentinel").write_bytes(b"owned fixture\n")
+            try:
+                with mock.patch.object(tempfile, "tempdir", directory), \
+                        mock.patch.object(first, "_S_HISTORY_TEMP", owners[0]), \
+                        mock.patch.object(first, "_S_HISTORY_CHECKOUT", checkouts[0]), \
+                        mock.patch.object(second, "_S_HISTORY_TEMP", owners[1]), \
+                        mock.patch.object(second, "_S_HISTORY_CHECKOUT", checkouts[1]):
+                    cleanup = getattr(first, "tearDownModule", None)
+                    self.assertTrue(callable(cleanup), "each history module must release its own fixture")
+                    cleanup()
+                    self.assertFalse(os.path.lexists(owners[0].name))
+                    self.assertEqual(b"owned fixture\n", (checkouts[1] / "owned-sentinel").read_bytes())
+                    self.assertIs(owners[1], second._S_HISTORY_TEMP)
+                    self.assertEqual(checkouts[1], second._S_HISTORY_CHECKOUT)
+                    for lookalike in lookalikes:
+                        self.assertEqual(b"name-alike fixture\n",
+                                         (lookalike / "checkout" / "not-owned").read_bytes(),
+                                         "a history module must not remove directories by fixture name")
+            finally:
+                for owner in owners:
+                    owner.cleanup()
+
+    def test_failed_history_checkout_is_released_at_its_own_module_boundary(self):
+        for history in self.history_modules():
+            with self.subTest(module=history.__name__):
+                self.assert_failed_checkout_released(history)
+
+    def assert_failed_checkout_released(self, history):
+        # The real historical method runs through unittest's own module handling; only its clone
+        # source is replaced by a directory that is not a repository, so the checkout fails after
+        # the module has created its owned temporary root.
+        case_id = self.HISTORY_CASES[history.__name__]
+        prefix = self.HISTORY_PREFIXES[history.__name__]
+        suite = unittest.TestLoader().loadTestsFromName(case_id)
+        result = unittest.TestResult()
+        with tempfile.TemporaryDirectory(prefix="history-boundary-contract-") as directory:
+            parent = Path(directory)
+            source = parent / "not-a-repository"
+            source.mkdir()
+            sentinel = parent / "unrelated-sentinel"
+            sentinel.write_bytes(b"independent unrelated bytes\n")
+            other_prefix = next(value for key, value in self.HISTORY_PREFIXES.items() if key != history.__name__)
+            lookalike = parent / (other_prefix + "sentinel") / "checkout"
+            lookalike.mkdir(parents=True)
+            (lookalike / "not-owned").write_bytes(b"name-alike fixture\n")
+            with mock.patch.object(tempfile, "tempdir", directory), \
+                    mock.patch.object(history, "ROOT", source), \
+                    mock.patch.object(history, "_S_HISTORY_TEMP", None), \
+                    mock.patch.object(history, "_S_HISTORY_CHECKOUT", None), \
+                    mock.patch.object(history, "atexit") as exit_hooks:
+                try:
+                    suite.run(result)
+                    left = sorted(path.name for path in parent.glob(prefix + "*"))
+                    state = (history._S_HISTORY_TEMP, history._S_HISTORY_CHECKOUT)
+                finally:
+                    if history._S_HISTORY_TEMP is not None:
+                        history._S_HISTORY_TEMP.cleanup()
+            self.assertEqual(1, result.testsRun)
+            self.assertEqual([case_id], [test.id() for test, _trace in result.failures + result.errors])
+            self.assertEqual([], left, "the failed module's owned checkout must not outlive its module")
+            self.assertEqual((None, None), state)
+            self.assertEqual(b"independent unrelated bytes\n", sentinel.read_bytes())
+            self.assertEqual(b"name-alike fixture\n", (lookalike / "not-owned").read_bytes(),
+                             "a history module must not remove directories by fixture name")
+            self.assertEqual([], list(source.iterdir()))
+            # The owned root is registered for exit-time cleanup as soon as it exists (before the
+            # checkout can fail), and the module boundary unregisters exactly that callback.
+            self.assertEqual(1, len(exit_hooks.register.call_args_list))
+            (callback,), _keywords = exit_hooks.register.call_args
+            self.assertEqual("cleanup", callback.__name__)
+            self.assertEqual(parent, Path(callback.__self__.name).parent)
+            self.assertTrue(Path(callback.__self__.name).name.startswith(prefix))
+            self.assertEqual([mock.call(callback)], exit_hooks.unregister.call_args_list)
+
+    def test_real_history_replays_then_canonical_scan_in_one_process_with_tree_local_tmpdir(self):
+        ledger = ROOT / "test_cases/script_test_approved_hashes.json"
+        before = ledger.read_bytes()
+        child = '''
+import unittest
+from test_cases import test_public_s_phase_contract as history
+from test_cases import test_public_s_phase_workflow as workflow
+ids = [
+    "test_cases.test_public_s_phase_contract.PublicSPhaseDirectTests.test_literal_inventory_and_current_reviewed_bytes_are_frozen",
+    "test_cases.test_public_s_phase_contract.PublicSPhaseDirectTests.test_s_manifest_has_exact_forward_and_reverse_closure",
+    "test_cases.test_public_s_phase_workflow.PublicSPhaseWorkflowTests.test_s_stage_delta_is_exact_and_excludes_deferred_families",
+    "test_cases.test_test_case_repository.TestCaseRepositoryTests.test_all_repository_regressions_live_in_canonical_directory",
+]
+suite = unittest.defaultTestLoader.loadTestsFromNames(ids)
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+cleared = all(module._S_HISTORY_TEMP is None and module._S_HISTORY_CHECKOUT is None
+              for module in (history, workflow))
+print("MODULE_HISTORY_CACHE_CLEARED=" + str(cleared))
+raise SystemExit(0 if result.wasSuccessful() and cleared else 1)
+'''
+        area = ROOT / "outputs/test-diagnostics"
+        area.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="history-canonical-workflow-", dir=area) as directory:
+            env = dict(os.environ, TMPDIR=directory, PYTHONPYCACHEPREFIX=str(Path(directory) / "pyc"))
+            result = subprocess.run([sys.executable, "-B", "-c", child], cwd=ROOT,
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, check=False, timeout=300)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn("MODULE_HISTORY_CACHE_CLEARED=True", result.stdout)
+            self.assertIn("Ran 4 tests in", result.stderr)
+            self.assertTrue(result.stderr.rstrip().endswith("OK"), result.stderr)
+            self.assertEqual([], list(Path(directory).glob("http-s-direct-history-*")))
+            self.assertEqual([], list(Path(directory).glob("http-s-workflow-history-*")))
+        self.assertEqual(before, ledger.read_bytes())
+
+    def test_reentered_history_modules_in_another_order_rebuild_and_release_their_own_fixtures(self):
+        # Workflow, then contract (two cases), then workflow again (two cases) in one process: each entry builds a
+        # fixture of its own exactly once and its later cases reuse it, the previous module's fixture
+        # is already gone when the next one is built, and the tree-local TMPDIR holds no test file
+        # afterwards. The canonical denominator check alone cannot see a leftover in DEV, whose scan
+        # skips embedded checkouts; the stray-test, cache and leftover assertions are the ones that do.
+        ledger = ROOT / "test_cases/script_test_approved_hashes.json"
+        before = ledger.read_bytes()
+        child = '''
+import json
+import os
+from pathlib import Path
+import unittest
+from test_cases import test_public_s_phase_contract as contract
+from test_cases import test_public_s_phase_workflow as workflow
+from test_cases.test_test_case_repository import ROOT, repository_test_paths
+
+created = []
+calls = []
+for module in (contract, workflow):
+    def record(module=module, original=module._historical_s_checkout):
+        fresh = module._S_HISTORY_CHECKOUT is None
+        owner = module._S_HISTORY_TEMP
+        checkout = original()
+        calls.append({
+            "module": module.__name__,
+            "root": module._S_HISTORY_TEMP.name,
+            "built": module._S_HISTORY_TEMP is not owner,
+        })
+        if fresh:
+            created.append({
+                "module": module.__name__,
+                "root": module._S_HISTORY_TEMP.name,
+                "others_alive": [row["root"] for row in created if os.path.lexists(row["root"])],
+            })
+        return checkout
+    module._historical_s_checkout = record
+denominator = sorted(str(path) for path in repository_test_paths(ROOT))
+ids = [
+    "test_cases.test_public_s_phase_workflow.PublicSPhaseWorkflowTests.test_s_stage_delta_is_exact_and_excludes_deferred_families",
+    "test_cases.test_public_s_phase_contract.PublicSPhaseDirectTests.test_s_manifest_has_exact_forward_and_reverse_closure",
+    "test_cases.test_public_s_phase_contract.PublicSPhaseDirectTests.test_literal_inventory_and_current_reviewed_bytes_are_frozen",
+    "test_cases.test_public_s_phase_workflow.PublicSPhaseWorkflowTests.test_s_stage_delta_is_exact_and_excludes_deferred_families",
+    "test_cases.test_public_s_phase_workflow.PublicSPhaseWorkflowTests.test_committed_s_tree_has_exact_partition_and_no_forbidden_entries",
+]
+suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromName(name) for name in ids)
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+print("HISTORY_LIFECYCLE=" + json.dumps({
+    "ok": result.wasSuccessful(),
+    "created": created,
+    "calls": calls,
+    "denominator_kept": denominator == sorted(str(path) for path in repository_test_paths(ROOT)),
+    "stray_tests": sorted(str(path) for path in Path(os.environ["TMPDIR"]).rglob("test_*.py")),
+    "cleared": [module._S_HISTORY_TEMP is None and module._S_HISTORY_CHECKOUT is None
+                for module in (contract, workflow)],
+}, sort_keys=True))
+'''
+        area = ROOT / "outputs/test-diagnostics"
+        area.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="history-reentry-workflow-", dir=area) as directory:
+            env = dict(os.environ, TMPDIR=directory, PYTHONPYCACHEPREFIX=str(Path(directory) / "pyc"))
+            result = subprocess.run([sys.executable, "-B", "-c", child], cwd=ROOT,
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, check=False, timeout=300)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            lines = [line for line in result.stdout.splitlines() if line.startswith("HISTORY_LIFECYCLE=")]
+            self.assertEqual(1, len(lines), result.stdout + result.stderr)
+            report = json.loads(lines[0].split("=", 1)[1])
+            contract, workflow = (module.__name__ for module in self.history_modules())
+            self.assertEqual([workflow, contract, workflow], [row["module"] for row in report["created"]],
+                             "every module entry must build a fixture of its own")
+            self.assertEqual(3, len({row["root"] for row in report["created"]}))
+            self.assertEqual([[], [], []], [row["others_alive"] for row in report["created"]],
+                             "the previous module's fixture must be released before the next module runs")
+            self.assertEqual([workflow, contract, contract, workflow, workflow],
+                             [row["module"] for row in report["calls"]])
+            self.assertEqual([True, True, False, True, False], [row["built"] for row in report["calls"]],
+                             "a module entry builds its historical checkout once and its later cases reuse it")
+            self.assertEqual(report["calls"][1]["root"], report["calls"][2]["root"])
+            self.assertEqual(report["calls"][3]["root"], report["calls"][4]["root"])
+            self.assertEqual([], report["stray_tests"])
+            self.assertTrue(report["denominator_kept"])
+            self.assertEqual([True, True], report["cleared"])
+            self.assertTrue(report["ok"], result.stderr)
+            self.assertEqual([], list(Path(directory).glob("http-s-*-history-*")))
+        self.assertEqual(before, ledger.read_bytes())
+
+
 class Version314RegistrationTests(unittest.TestCase):
     """r521 §5.1/5.2/9.5 and the accepted package specs: mapping, not product revalidation."""
 
