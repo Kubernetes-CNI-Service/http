@@ -981,5 +981,277 @@ class EnvironmentDisplayTests(unittest.TestCase):
         self.assertIn("restoreSortState();", document)
 
 
+class CommittedMiniInventoryReaderWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        from test_cases.test_project_contracts import mini_inventory_release_fixture
+        # This module's legacy loader pops index zero after the real entrypoint
+        # inserts tools/, inadvertently removing its production import path.
+        # Model the actual entrypoint's established tools namespace explicitly;
+        # Native LOAD's foreign-cwd isolated-interpreter cases remain separate.
+        old_path = list(sys.path)
+        sys.path.insert(0, str(ROOT / "tools"))
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), old_path))
+        self.temp = tempfile.TemporaryDirectory(prefix="mini-monitor-html-workflow-")
+        self.addCleanup(self.temp.cleanup)
+        self.project = Path(self.temp.name).resolve() / "customer"
+        self.parent, self.source, self.selected, self.parent_path = mini_inventory_release_fixture(self.project)
+        output = self.project / "99-output-p2p"
+        output.mkdir()
+        self.topology = output / "independent-air.json"
+        self.topology.write_text(json.dumps({"content": {"nodes": {
+            name: {"os": "cumulus", "management_interfaces": {"eth0": {"mac_address": mac}}}
+            for name, mac in (
+                ("AIR-picked-a", "02:00:00:00:00:21"),
+                ("AIR-picked-b", "02:00:00:00:00:22"),
+                ("AIR-baseline", "02:00:00:00:00:23"),
+            )
+        }}}), encoding="utf-8")
+
+    def test_real_monitor_and_html_use_same_committed_mini_csv_and_keep_baseline(self):
+        devices = MONITOR.read_devices(self.source, "air", air_json=self.topology, dhcp_leases=None)
+        self.assertEqual({"AIR-picked-a", "AIR-picked-b", "AIR-baseline"},
+                         {device["hostname"] for device in devices})
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology):
+            metadata = HTML.load_ztp_inventory(self.source)
+            self.assertEqual({"prod-leaf", "air-picked-a", "air-picked-b"}, set(metadata))
+            dynamic = HTML.load_dynamic_air_inventory(self.source)
+            self.assertEqual(["AIR-baseline"], [device["hostname"] for device in dynamic])
+
+    def test_present_damaged_parent_cannot_be_hidden_as_empty_html_or_full_monitor(self):
+        self.parent_path.write_bytes(b'{"release_id":"broken"}\n')
+        with self.assertRaises(ValueError):
+            MONITOR.read_devices(self.source, "air", air_json=self.topology, dhcp_leases=None)
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology):
+            with self.assertRaises(ValueError):
+                HTML.load_ztp_inventory(self.source)
+            with self.assertRaises(ValueError):
+                HTML.load_dynamic_air_inventory(self.source)
+
+    def _offline_args(self):
+        args = MONITOR.parser().parse_args([
+            str(self.project), "--offline", "--no-ssh", "--scope", "air",
+            "--air-json", str(self.topology),
+            "--output-dir", str(self.project / "observations"),
+        ])
+        for attribute in ("dhcp_log", "apache_log", "dhcp_leases"):
+            path = self.project / (attribute + ".txt")
+            path.write_bytes(b"")
+            setattr(args, attribute, path)
+        return args
+
+    def test_real_monitor_report_html_bound_selected_authority_and_mutable_report_namespace(self):
+        args = self._offline_args()
+        report_path = MONITOR.monitor_once(args, self.project)
+        report = json.loads((report_path / "report.json").read_text())
+        self.assertEqual(self.parent["release_id"], report["release_id"])
+        self.assertEqual({"AIR-picked-a", "AIR-picked-b", "AIR-baseline"},
+                         {device["hostname"] for device in report["devices"]})
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology):
+            status = HTML.load_ztp_status(args.output_dir, self.source, scope="air")
+        self.assertEqual({"AIR-picked-a", "AIR-picked-b", "AIR-baseline"},
+                         {device["hostname"] for device in status["devices"]})
+        self.assertEqual(3, sum(status["counts"].values()))
+
+    def test_late_selected_csv_rebind_cannot_publish_new_report_or_be_hidden_by_html(self):
+        args = self._offline_args()
+        original = MONITOR.read_tail
+        changed = []
+        def rebind_after_targets(path):
+            if not changed:
+                held = self.selected.with_suffix(".held.csv")
+                self.selected.rename(held)
+                self.selected.write_bytes(held.read_bytes())
+                self.selected.chmod(0o600)
+                changed.append(held)
+            return original(path)
+        with mock.patch.object(MONITOR, "read_tail", side_effect=rebind_after_targets):
+            with self.assertRaisesRegex(ValueError, "inventory.*changed|authority.*changed"):
+                MONITOR.monitor_once(args, self.project)
+        self.assertEqual(1, len(changed))
+        self.assertFalse(list(args.output_dir.glob("*/report.json")))
+        original_dynamic = HTML.dynamic_air_devices
+        def drift_while_topology(*positional, **options):
+            devices = original_dynamic(*positional, **options)
+            self.selected.write_bytes(self.selected.read_bytes() + b"\n")
+            return devices
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology), \
+                mock.patch.object(HTML, "dynamic_air_devices", side_effect=drift_while_topology):
+            with self.assertRaises(ValueError):
+                HTML.load_dynamic_air_inventory(self.source)
+
+    def test_runtime_topology_identity_qualified_bcm_kept_unknown_ufm_is_diagnostic_not_target(self):
+        topology = json.loads(self.topology.read_text())
+        topology["content"]["nodes"]["bcm-server"] = {
+            "os": "ubuntu2404", "management_interfaces": {
+                "eth0": {"mac_address": "02:00:00:00:00:41"}},
+        }
+        topology["content"]["nodes"]["ufm-server"] = {
+            "os": "ubuntu2404", "management_interfaces": {
+                "eth0": {"mac_address": "02:00:00:00:00:42"}},
+        }
+        self.topology.write_text(json.dumps(topology))
+        bcm = runtime_device("AIR-DISCOVERED-CUMULUS-020000000041", environment="air")
+        bcm.update(type="pending_eth", platform_family="cumulus", managed_ztp=True,
+                   mac="02:00:00:00:00:41", mac_plain="020000000041")
+        bcm["stages"] = {name: {"status": "pending", "detail": "", "timestamp": "", "success_index": 0}
+                         for name in ("dhcp", "bootstrap", "config_http", "ssh", "network", "version",
+                                      "config_apply", "ssh_keys", "complete")}
+        ufm = runtime_device("AIR-UNKNOWN-UNKNOWN-020000000042", environment="air")
+        ufm.update(type="unknown", platform_family="unknown", managed_ztp=False,
+                   mac="02:00:00:00:00:42", mac_plain="020000000042")
+        # DEV F02 (e4d38ce) admits DHCP runtime identities only for a DHCP-enabled
+        # release, so this independent parent is resealed in enabled mode first.
+        global_path = self.project / "01-global.yaml"
+        global_path.write_bytes(global_path.read_bytes().replace(b"status: disabled", b"status: enabled"))
+        parent = dict(self.parent)
+        parent["dhcp_status"] = "enabled"
+        parent["components"] = {"dhcp": {"release_id": "independent-dhcp", "manifest_sha256": "0" * 64}}
+        parent["inputs"] = {**parent["inputs"], "global": hashlib.sha256(global_path.read_bytes()).hexdigest()}
+        self._seal_parent(parent)
+        args = self._offline_args()
+        with mock.patch.object(MONITOR, "runtime_unknown_devices", return_value=[bcm, ufm]):
+            output = MONITOR.monitor_once(args, self.project)
+        report = json.loads((output / "report.json").read_text())
+        self.assertEqual({"AIR-picked-a", "AIR-picked-b", "AIR-baseline", bcm["hostname"]},
+                         {device["hostname"] for device in report["devices"]})
+        self.assertEqual([ufm["hostname"]], [device["hostname"] for device in report["runtime_diagnostics"]])
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology):
+            status = HTML.load_ztp_status(args.output_dir, self.source, scope="air")
+        self.assertEqual(4, sum(status["counts"].values()))
+        self.assertIn(bcm["hostname"], {device["hostname"] for device in status["devices"]})
+        self.assertEqual([ufm["hostname"]], [device["hostname"] for device in status["runtime_diagnostics"]])
+        diagnostics_html = HTML.render_runtime_inventory_diagnostics(status)
+        self.assertIn(ufm["hostname"], diagnostics_html)
+        self.assertIn("不计入主 ZTP 进度", diagnostics_html)
+        self.assertNotIn(bcm["hostname"], diagnostics_html)
+
+    def test_real_load_parent_commit_then_monitor_report_and_html_never_read_full_air_source(self):
+        from test_cases.test_load_release_transaction import LOAD
+        self.parent_path.unlink()
+        candidate = LOAD.prepare_current_release(self.project, self.parent)
+        try:
+            self.assertEqual(self.parent_path, LOAD.commit_prepared_release(candidate))
+        finally:
+            LOAD.discard_prepared_release(candidate)
+        args = self._offline_args()
+        output = MONITOR.monitor_once(args, self.project)
+        self.assertTrue((output / "report.json").is_file())
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology):
+            status = HTML.load_ztp_status(args.output_dir, self.source, scope="air")
+            self.assertEqual(["AIR-picked-a", "AIR-picked-b"], HTML.read_host_csv(self.source, {"air"}))
+        self.assertEqual({"AIR-picked-a", "AIR-picked-b", "AIR-baseline"},
+                         {device["hostname"] for device in status["devices"]})
+        self.assertEqual(3, sum(status["counts"].values()))
+
+    def test_runtime_bcm_admission_requires_one_topology_eth0_mac_and_cumulus_identity(self):
+        from tools.project_contract import topology_qualified_runtime_air_device
+        device = {"unbound_identity": True, "managed_ztp": True,
+                  "platform_family": "cumulus", "mac": "02:00:00:00:00:23"}
+        self.assertTrue(topology_qualified_runtime_air_device(device, self.topology))
+        for update in ({"platform_family": "unknown"}, {"managed_ztp": False},
+                       {"mac": "02:00:00:00:00:ff"}, {"unbound_identity": False}):
+            with self.subTest(update=update):
+                self.assertFalse(topology_qualified_runtime_air_device({**device, **update}, self.topology))
+        topology = json.loads(self.topology.read_text())
+        topology["content"]["nodes"]["independent-duplicate-bcm"] = topology["content"]["nodes"]["AIR-baseline"]
+        self.topology.write_text(json.dumps(topology))
+        self.assertFalse(topology_qualified_runtime_air_device(device, self.topology))
+
+    def test_report_publication_late_parent_rebind_keeps_hold_evidence_and_old_latest(self):
+        import os
+        args = self._offline_args()
+        first = MONITOR.monitor_once(args, self.project)
+        latest_before = os.readlink(args.output_dir / "latest")
+        first_bytes = (first / "report.json").read_bytes()
+        original = MONITOR.render_markdown
+        held = self.parent_path.with_name("independent-held-parent.json")
+        def rebind_after_report_stage(report):
+            self.parent_path.rename(held)
+            self.parent_path.write_bytes(held.read_bytes())
+            return original(report)
+        with mock.patch.object(MONITOR, "render_markdown", side_effect=rebind_after_report_stage):
+            with self.assertRaisesRegex(ValueError, "inventory.*changed|authority.*changed"):
+                MONITOR.monitor_once(args, self.project)
+        self.assertEqual(latest_before, os.readlink(args.output_dir / "latest"))
+        self.assertEqual(first_bytes, (first / "report.json").read_bytes())
+        later_reports = sorted({path.resolve() for path in args.output_dir.glob("*/report.json")
+                                if path.parent.resolve() != first.resolve()})
+        self.assertEqual(1, len(later_reports))
+        self.assertEqual("HOLD", json.loads(later_reports[0].read_text())["publication_state"])
+        self.assertTrue(held.is_file(), "old parent authority evidence must remain")
+
+    def _seal_parent(self, parent):
+        import hashlib
+        keys = ("project", "deployment_scope", "switch_scope", "inputs", "input_sources",
+                "dhcp_status", "components", "inventory")
+        if "generated_inputs" in parent:
+            keys += ("generated_inputs",)
+        parent["release_id"] = hashlib.sha256(json.dumps(
+            {key: parent[key] for key in keys}, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"),
+        ).encode()).hexdigest()[:20]
+        self.parent_path.write_text(json.dumps(parent) + "\n")
+
+    def test_nonmini_committed_full_source_keeps_all_air_and_baseline(self):
+        parent = {key: value for key, value in self.parent.items() if key != "generated_inputs"}
+        parent["inventory"] = [*parent["inventory"],
+            {"hostname": "AIR-omitted-a", "type": "air", "eth0_mac": "020000000031"},
+            {"hostname": "AIR-omitted-b", "type": "air", "eth0_mac": "020000000032"},
+        ]
+        self._seal_parent(parent)
+        self.assertEqual({"AIR-picked-a", "AIR-picked-b", "AIR-omitted-a", "AIR-omitted-b", "AIR-baseline"},
+                         {device["hostname"] for device in MONITOR.read_devices(
+                             self.source, "air", air_json=self.topology, dhcp_leases=None)})
+        self.assertEqual(["AIR-picked-a", "AIR-picked-b", "AIR-omitted-a", "AIR-omitted-b"],
+                         HTML.read_host_csv(self.source, {"air"}))
+
+    def test_new_current_generation_rejects_stale_report_before_new_cycle(self):
+        args = self._offline_args()
+        MONITOR.monitor_once(args, self.project)
+        parent = dict(self.parent)
+        parent["inventory"] = [{**record, "independent_generation": "B"} for record in parent["inventory"]]
+        self._seal_parent(parent)
+        self.assertNotEqual(self.parent["release_id"], parent["release_id"])
+        with mock.patch.object(HTML, "DEVICES_CSV", self.source), \
+                mock.patch.object(HTML, "ACTIVE_AIR_JSON", self.topology):
+            old = HTML.load_ztp_status(args.output_dir, self.source, scope="air")
+            self.assertFalse(old["available"])
+            self.assertEqual({}, old["counts"])
+            MONITOR.monitor_once(args, self.project)
+            new = HTML.load_ztp_status(args.output_dir, self.source, scope="air")
+        self.assertEqual(parent["release_id"], new["release_id"])
+        self.assertEqual(3, sum(new["counts"].values()))
+
+    def test_html_build_late_leaf_rebind_keeps_existing_page_before_atomic_publish(self):
+        output = self.project / "independent-monitor.html"
+        output.write_bytes(b"old independently qualified page\n")
+        empty = self.project / "empty"
+        empty.mkdir()
+        held = self.selected.with_name("held-effective.csv")
+        def build(*_args, **_options):  # DEV build_html also takes version_targets/planned_ports keywords
+            self.selected.rename(held)
+            self.selected.write_bytes(held.read_bytes())
+            self.selected.chmod(0o600)
+            return "unqualified new page"
+        with mock.patch.multiple(HTML,
+                DEVICES_CSV=self.source, ETH_LOG=self.source, IB_LOG=self.source, NV_LOG=self.source,
+                ACTIVE_AIR_JSON=self.topology, ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
+                IB_INFO_DIR=empty, IBL_LINK_DIR=empty, NV_INFO_DIR=empty, NVL_LINK_DIR=empty,
+                P2P_OUTPUT_DIR=empty, OUTPUT=output, LOG_FILE=self.project / "html-diagnostic.log"), \
+                mock.patch.object(HTML, "load_ztp_status", return_value={"available": False}), \
+                mock.patch.object(HTML, "build_html", side_effect=build):
+            # DEV has no render_ufm_evidence_panel (retired with the UFM panel in v3.1.6).
+            with self.assertRaisesRegex(ValueError, "inventory.*changed|authority.*changed"):
+                HTML._generate_monitor_html("air")
+        self.assertEqual(b"old independently qualified page\n", output.read_bytes())
+        self.assertTrue(held.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

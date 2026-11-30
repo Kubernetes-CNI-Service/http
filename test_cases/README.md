@@ -885,6 +885,19 @@ direct 测试验证异构角色抽样、04 显式选择优先级及逐设备原�
 验证旧 canonical 可由已校验客户源刷新，而策略/客户源漂移不会留下部分输出，也不会在 policy
 缺失时先计算 release basis。parent release 必须同时绑定 policy 与最终 04 的 SHA-256。
 
+`test_mini_target_producer_workflow.py`、`test_ztp_group_handoff_display.py` 的
+`CommittedMiniInventoryReaderWorkflowTests` 与 `test_project_contracts.py` 的
+`SelectedMiniInventoryContractTests` 共同锁定 AIR mini 的监控读者：`12-ztp-monitor.py` 与
+`monitor/generate-monitor-html.py` 只经 `tools/project_contract.py::release_inventory_for_csv`
+读取当前已提交 parent 绑定的 source/派生 CSV，AIR 目标取 parent 清单（含拓扑 baseline），
+被 mini 排除的 AIR 不进入报告、ZTP 进度、Switch 列表和完整页面。只对声明了派生 CSV 的 mini
+parent 严格绑定：其 parent、selector、派生或源 CSV 存在但损坏、漂移或与逻辑项目不一致时读者直接
+报错，不回落为全量 CSV；普通已提交项目（无派生 CSV）照旧读当前 CSV，load 后改 CSV 也不报漂移；Monitor 在
+发布 latest 前复核，晚漂移只留下 HOLD 报告和旧 latest，HTML 只采用 `published` 且 authority
+与当前一致的 AIR 报告。DHCP 启用时，只有当前拓扑唯一 eth0 MAC 的 Cumulus 运行时身份算
+额外目标，未知身份只进“运行时身份诊断（不计入主 ZTP 进度）”。workflow 用真实 `11-load.py`
+提交 parent、真实 Monitor 与真实完整页面；本机不覆盖真实 AIR 与现场 mini 生成链。
+
 同一 Docker 合同把“宿主发行版”与“容器发行版”分开验证：宿主只接受 Ubuntu 22.04 或
 24.04 的 `amd64`/`arm64` 本机 rootful Docker，其他发行版或版本在任何 Docker mutation 前
 fail closed；Dockerfile、image label、preloaded verifier 和容器内 `/etc/os-release` 始终固定

@@ -55,6 +55,9 @@ from project_contract import (
     MAX_CONTINUOUS_INTERVAL_MINUTES,
     MIN_CONTINUOUS_BACKUP_INTERVAL_MINUTES,
     MAX_CONTINUOUS_BACKUP_INTERVAL_MINUTES,
+    release_inventory_for_csv,
+    recheck_release_inventory,
+    topology_qualified_runtime_air_device,
 )
 from ztp.dynamic_air_inventory import dynamic_air_devices
 from device_identity import normalize_mac, same_device, short_key, short_name
@@ -347,9 +350,49 @@ def _diff_label(h: int) -> str:
     return f"{h // 24}d" if h % 24 == 0 else f"{h}h"
 
 
+def committed_mini_inventory(csv_path: Path):
+    """Committed mini selection for this CSV, else None (ordinary projects keep the DEV readers).
+
+    Only a parent that declares a derived CSV (generated_inputs) is a mini selection (v3.1.8 guide :199;
+    plan principle 8 keeps every ordinary committed project, including a CSV edited after load, as before).
+    A mini authority that is missing, damaged or changed raises instead of falling back to the full CSV.
+    """
+    try:
+        selected = release_inventory_for_csv(csv_path)
+    except ValueError:
+        if _declares_mini_inventory(csv_path):
+            raise
+        return None
+    if selected is None or selected.effective_path == selected.source_path:
+        return None
+    return selected
+
+
+def _declares_mini_inventory(csv_path: Path) -> bool:
+    """Whether the logical or resolved project is a mini project whose authority failed.
+
+    Mini: the committed parent declares generated_inputs, or no usable parent can be read while the
+    project still holds a derived .load-inventory-* directory (the authority is missing or damaged).
+    """
+    logical = Path(os.path.abspath(os.fspath(csv_path)))
+    for path in (logical, logical.resolve(strict=False)):
+        project = path.parent.parent if path.parent.name.startswith(".load-inventory-") else path.parent
+        try:
+            parent = json.loads((project / "99-output-ztp/current-release.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            parent = None
+        if isinstance(parent, dict) and "generated_inputs" in parent:
+            return True
+        if (not (isinstance(parent, dict) and isinstance(parent.get("inputs"), dict))
+                and any(project.glob(".load-inventory-*"))):
+            return True
+    return False
+
+
 def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
     """Return current type/template metadata used to enrich older ZTP reports."""
-    paths = [path]
+    selected_inventory = committed_mini_inventory(path)
+    paths = [selected_inventory.effective_path if selected_inventory is not None else path]
     try:
         result = {}
         for inventory_path in paths:
@@ -398,8 +441,14 @@ def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
                 source_template = source.get("template", "")
                 if not value.get("template") or "oobofoob" in source_template.casefold():
                     value["template"] = source_template
+        if selected_inventory is not None:
+            result = {key: value for key, value in result.items()
+                      if value.get("type") != "air" or key in selected_inventory.air_targets}
+            recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
         return result
-    except (OSError, UnicodeError, csv.Error):
+    except (OSError, UnicodeError, csv.Error) as exc:
+        if selected_inventory is not None:
+            raise ValueError(f"committed inventory read failed: {exc}") from exc
         return {}
 
 
@@ -411,6 +460,7 @@ def load_dynamic_air_inventory(path: Path = DEVICES_CSV) -> list[dict[str, str]]
     identity so it can render an explicit Missing placeholder before a DHCP
     lease (and therefore an SSH target) is available.
     """
+    selected_inventory = committed_mini_inventory(path)
     try:
         active_source = None
         try:
@@ -418,11 +468,18 @@ def load_dynamic_air_inventory(path: Path = DEVICES_CSV) -> list[dict[str, str]]
                 active_source = ACTIVE_AIR_JSON
         except OSError:
             pass
-        return dynamic_air_devices(
-            path.resolve(),
+        devices = dynamic_air_devices(
+            selected_inventory.effective_path if selected_inventory is not None else path.resolve(),
             air_json=active_source,
         )
-    except (OSError, UnicodeError, csv.Error, ValueError):
+        if selected_inventory is not None:
+            devices = [device for device in devices
+                       if device["hostname"].casefold() in selected_inventory.air_targets]
+            recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
+        return devices
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        if selected_inventory is not None:
+            raise ValueError(f"committed inventory topology read failed: {exc}") from exc
         return []
 
 
@@ -494,6 +551,7 @@ def load_ztp_status(
     scope: str = "all",
 ) -> dict:
     """分别读取 AIR 与 Production 的最新结构化报告并合并设备。"""
+    selected_inventory = committed_mini_inventory(inventory)
     if not directory.is_dir():
         return {"available": False, "source": "（无数据）", "generated_at": "—",
                 "project": "—", "devices": [], "counts": {}}
@@ -527,6 +585,7 @@ def load_ztp_status(
             if mac:
                 current_by_mac[mac.replace(":", "")] = item
     reports = []
+    runtime_diagnostics = []
     seen: set[Path] = set()
     errors = []
     for report_path in directory.glob("*/report.json"):
@@ -539,6 +598,19 @@ def load_ztp_status(
             devices = report.get("devices", [])
             if not isinstance(devices, list):
                 raise ValueError("devices 必须是列表")
+            if selected_inventory is not None:
+                if (report.get("scope") in {"air", "all"}
+                        and report.get("release_id") != selected_inventory.release_id):
+                    raise ValueError("AIR report release differs from committed inventory")
+                if report.get("scope") in {"air", "all"}:
+                    if report.get("publication_state") != "published":
+                        raise ValueError("AIR report inventory authority is not published")
+                    recheck_release_inventory(selected_inventory.source_path.parent,
+                                              report.get("inventory_authority"))
+                diagnostics = report.get("runtime_diagnostics", [])
+                if not isinstance(diagnostics, list):
+                    raise ValueError("runtime_diagnostics 必须是列表")
+                runtime_diagnostics.extend(item for item in diagnostics if isinstance(item, dict))
             enriched = []
             for original in devices:
                 if not isinstance(original, dict):
@@ -560,6 +632,11 @@ def load_ztp_status(
                 if current is None and not device.get("unbound_identity"):
                     continue
                 if current is None:
+                    if (selected_inventory is not None
+                            and selected_inventory.effective_path != selected_inventory.source_path
+                            and not topology_qualified_runtime_air_device(device, ACTIVE_AIR_JSON)):
+                        runtime_diagnostics.append(device)
+                        continue
                     enriched.append(device)
                     continue
                 if promoted_from_unbound:
@@ -798,12 +875,18 @@ def load_ztp_status(
         "release_generated_at": " / ".join(release_times) or "—",
         "project": " / ".join(projects) or "—", "devices": devices,
         "counts": counts,
+        "runtime_diagnostics": list({
+            str(item.get("mac") or item.get("hostname") or ""): item
+            for item in runtime_diagnostics
+        }.values()),
     }
     watch_state = _load_ztp_watch_state(
         directory, projects=projects, scope=scope,
     )
     if watch_state is not None:
         result["watch_state"] = watch_state
+    if selected_inventory is not None:
+        recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
     return result
 
 
@@ -996,6 +1079,21 @@ def ztp_completed(device: dict) -> bool:
             ):
                 return False
     return stages["complete"]["status"] == "success"
+
+
+def render_runtime_inventory_diagnostics(status: dict) -> str:
+    devices = status.get("runtime_diagnostics", [])
+    if not devices:
+        return ""
+    rows = "".join(
+        "<tr>" + "".join(f"<td>{escape(str(device.get(field) or '—'))}</td>"
+                         for field in ("hostname", "mac", "platform_family", "ip")) + "</tr>"
+        for device in devices if isinstance(device, dict)
+    )
+    return ('<details class="ztp-runtime-diagnostics"><summary>运行时身份诊断 '
+            '（不计入主 ZTP 进度）</summary><table><thead><tr>'
+            '<th>观测名称</th><th>MAC</th><th>平台指纹</th><th>地址</th>'
+            '</tr></thead><tbody>' + rows + '</tbody></table></details>')
 
 
 def render_ztp_status_rows(status: dict) -> str:
@@ -1528,6 +1626,9 @@ def _render_ztp_device_row(
 
 def read_host_csv(path: Path, types: set) -> list:
     """读取设备 CSV，按 type 列过滤并返回 hostname 列表。"""
+    selected_inventory = committed_mini_inventory(path)
+    if selected_inventory is not None:
+        path = selected_inventory.effective_path
     if not path.is_file():
         return []
     hosts = []
@@ -1550,7 +1651,10 @@ def read_host_csv(path: Path, types: set) -> list:
             h = row[hc].strip()
             t = row[tc].strip().lower()
             if h and not h.startswith("#") and t in types:
-                hosts.append(h)
+                if selected_inventory is None or t != "air" or h.casefold() in selected_inventory.air_targets:
+                    hosts.append(h)
+    if selected_inventory is not None:
+        recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
     return hosts
 
 
@@ -5692,6 +5796,7 @@ def build_html(
         air_diagram, "air", "最新 AIR 拓扑图", "*-air.html"
     )
     ztp_rows = render_ztp_status_rows(ztp_status)
+    ztp_runtime_diagnostics = render_runtime_inventory_diagnostics(ztp_status)
     ztp_counts = ztp_status.get("counts", {})
     ztp_summary = " · ".join(
         f"{label} {ztp_counts.get(name, 0)}"
@@ -6741,6 +6846,7 @@ button.ztp-chip.ztp-chip-active {{ border-color:currentColor; box-shadow:0 0 0 1
       </tr></thead>
       <tbody>{ztp_rows}</tbody>
     </table>
+    {ztp_runtime_diagnostics}
   </div>
 </div>
 
@@ -9039,6 +9145,7 @@ filterTopology('itop-topo');
 def _generate_monitor_html(scope: str = "all") -> None:
     global ENVIRONMENT_SCOPE
     ENVIRONMENT_SCOPE = scope
+    selected_inventory = committed_mini_inventory(DEVICES_CSV)
     _NAME_WARNINGS.clear()
     rotate_own_log()
     log("=== generate-monitor-html start ===")
@@ -9698,6 +9805,8 @@ def _generate_monitor_html(scope: str = "all") -> None:
         version_targets=version_targets,
         planned_ports=planned_ports,
     )
+    if selected_inventory is not None:
+        recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
     atomic_write_text(OUTPUT, html)
     log(f"完成 → {OUTPUT}  ({len(html):,} 字节)")
     log("=== generate-monitor-html end ===")

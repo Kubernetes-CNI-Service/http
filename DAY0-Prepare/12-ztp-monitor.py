@@ -59,7 +59,10 @@ from ztp_service_runtime import (  # noqa: E402
 )
 from project_contract import (resolve_device_config_method, safe_load_global_yaml,
                               MacStringSafeLoader, GlobalSafeLoader,
-                              active_project_dir, pointer_link_target)
+                              active_project_dir, pointer_link_target,
+                              recheck_release_inventory,
+                              topology_qualified_runtime_air_device)
+from mini_inventory_scope import committed_mini_inventory
 from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
 from ztp.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
 from ztp import config_sync_authority
@@ -395,6 +398,9 @@ def read_devices(
     air_json: Optional[Path] = None,
     dhcp_leases: Optional[Path] = Path("/var/lib/dhcp/dhcpd.leases"),
 ) -> list[dict[str, Any]]:
+    selected_inventory = committed_mini_inventory(csv_path)
+    if selected_inventory is not None:
+        csv_path = selected_inventory.effective_path
     # csv.DictReader cannot preserve repeated column names.  This inventory has
     # repeated SVI/EVPN field groups, so retain the positional row as well as the
     # conventional last-value mapping.
@@ -608,6 +614,10 @@ def read_devices(
             "events": [],
         })
 
+    if selected_inventory is not None:
+        devices = [device for device in devices if device["type"] != "air"
+                   or device["hostname"].casefold() in selected_inventory.air_targets]
+        recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
     if scope == "air":
         return [device for device in devices if device["type"] == "air"]
     if scope == "prod":
@@ -5108,12 +5118,17 @@ def _prune_snapshot_history(output_root: Path, keep: int = SNAPSHOT_RETENTION) -
 def write_report(report: dict[str, Any], output_root: Path,
                  switch_results: dict[str, dict[str, Any]],
                  server_logs: Optional[dict[str, str]] = None,
-                 *, operator: operator_identity.Operator | None = None) -> Path:
+                 *, operator: operator_identity.Operator | None = None,
+                 require_inventory_authority=None) -> Path:
     """Write one snapshot directory and publish it as latest.
 
     operator: the operator a root run acts for; every directory and file of the new snapshot is handed to it
     before publication (O11 ②, I-006 scheme item 4).  The latest link is left alone (links are never changed).
+    require_inventory_authority: rechecks the committed mini inventory before staging and again before latest.
     """
+    if require_inventory_authority is not None:
+        require_inventory_authority()
+        report = {**report, "publication_state": "prepared"}
     output_root.mkdir(parents=True, exist_ok=True)
     previous_dir = _latest_snapshot_dir(output_root)
     previous_state = _snapshot_state_from_dir(previous_dir)
@@ -5167,6 +5182,17 @@ def write_report(report: dict[str, Any], output_root: Path,
                     os.close(descriptor)
     latest = output_root / "latest"
     temporary = output_root / ".latest.tmp"
+    if require_inventory_authority is not None:
+        try:
+            require_inventory_authority()
+        except ValueError:
+            # Retain all original observations and the old latest. A staged
+            # report from a changed authority is forensic HOLD, not success.
+            report["publication_state"] = "HOLD"
+            (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            raise
+        report["publication_state"] = "published"
+        (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
         temporary.unlink(missing_ok=True)
         temporary.symlink_to(run_dir.name)
@@ -5211,6 +5237,9 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
     if type(dhcp_status) is not str or dhcp_status not in {"enabled", "disabled"}:
         raise ValueError("current release 缺少可信 DHCP 模式")
     dhcp_enabled = dhcp_status == "enabled"
+    selected_inventory = committed_mini_inventory(project / "02-devices_config.csv")
+    if selected_inventory is not None and selected_inventory.release_id != release["release_id"]:
+        raise ValueError("monitor inventory/current parent release identity changed")
     previous_report = _previous_report(output_root)
     switch_timezone = project_timezone(project)
     air_json = args.air_json if offline else active_air_json(ACTIVE_AIR_JSON)
@@ -5222,7 +5251,8 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         dhcp_leases=dhcp_leases,
     )
     attribution_inputs = {
-        "devices_csv": project / "02-devices_config.csv",
+        "devices_csv": (selected_inventory.effective_path if selected_inventory is not None
+                        else project / "02-devices_config.csv"),
     }
     if air_json is not None:
         attribution_inputs["air_json"] = air_json
@@ -5243,19 +5273,29 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
     )
     dhcp_text, dhcp_error = dhcp_read
     dhcp_events = parse_dhcp(dhcp_text)
+    runtime_diagnostics = []
     if dhcp_enabled:
         apply_static_runtime_lease_fallbacks(
             identity_devices,
-            project / "02-devices_config.csv",
+            selected_inventory.effective_path if selected_inventory is not None else project / "02-devices_config.csv",
             dhcp_text,
             dhcp_leases=dhcp_leases,
         )
-        identity_devices.extend(runtime_unknown_devices(
+        runtime_devices = runtime_unknown_devices(
             project / "02-devices_config.csv",
             dhcp_text,
             scope=scope,
             dhcp_leases=dhcp_leases,
-        ))
+        )
+        if selected_inventory is not None and selected_inventory.effective_path != selected_inventory.source_path:
+            admitted_runtime = []
+            for device in runtime_devices:
+                if topology_qualified_runtime_air_device(device, air_json):
+                    admitted_runtime.append(device)
+                else:
+                    runtime_diagnostics.append(device)
+            runtime_devices = admitted_runtime
+        identity_devices.extend(runtime_devices)
         apply_dynamic_dhcp_addresses(identity_devices, dhcp_events)
     if scope == "air":
         devices = [
@@ -5557,6 +5597,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         "services": services,
         "collection_attribution_state": attribution_state_status,
         "devices": devices,
+        "runtime_diagnostics": runtime_diagnostics,
         "unmatched_interactions": unmatched[-200:],
         "collection_errors": [item for item in (
             f"DHCP 日志: {dhcp_error}" if dhcp_error else "",
@@ -5565,6 +5606,14 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             *truncation_warnings,
         ) if item],
     }
+    if selected_inventory is not None:
+        recheck_release_inventory(project, selected_inventory.binding)
+        report["inventory_authority"] = selected_inventory.binding
+        return write_report(
+            report, output_root, switch_results,
+            {"dhcp": dhcp_text, "apache-access": apache_text}, operator=handoff,
+            require_inventory_authority=lambda: recheck_release_inventory(project, selected_inventory.binding),
+        )
     return write_report(
         report, output_root, switch_results,
         {"dhcp": dhcp_text, "apache-access": apache_text}, operator=handoff,

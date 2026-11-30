@@ -8870,5 +8870,132 @@ class DualYamlPublishContractTests(unittest.TestCase):
                 self.publisher._validate_air_production_yaml_pairs(str(root), devices)
 
 
+def mini_inventory_release_fixture(project):
+    """Independent tiny owner set, never populated from resolver output."""
+    project.mkdir()
+    output = project / "99-output-ztp"
+    output.mkdir()
+    private = project / ".load-inventory-independent-mini"
+    private.mkdir(mode=0o700)
+    source = project / "02-devices_config.csv"
+    selected = private / source.name
+    header = b"hostname,type,template,eth0_ip,eth0_mac\n"
+    rows = (
+        b"prod-leaf,eth,leaf,192.0.2.11,02:00:00:00:00:11\n",
+        b"AIR-picked-a,air,leaf,192.0.2.21,02:00:00:00:00:21\n",
+        b"AIR-picked-b,air,leaf,192.0.2.22,02:00:00:00:00:22\n",
+        b"AIR-omitted-a,air,leaf,192.0.2.31,02:00:00:00:00:31\n",
+        b"AIR-omitted-b,air,leaf,192.0.2.32,02:00:00:00:00:32\n",
+    )
+    source.write_bytes(header + b"".join(rows))
+    selected.write_bytes(header + b"".join(rows[:3]))
+    selected.chmod(0o600)
+    global_path = project / "01-global.yaml"
+    global_path.write_bytes(b"common:\n  mgmt:\n    dhcp-server:\n      status: disabled\n  timezone: UTC\n")
+    subnet_path = project / "02-dhcp-subnet_config.csv"
+    subnet_path.write_bytes(b"shared_network,subnet\nmini,192.0.2.0\n")
+    workbook = project / "independent P2P.xlsx"
+    with zipfile.ZipFile(workbook, "w") as archive:
+        archive.writestr("xl/workbook.xml", "<workbook/>")
+    (project / "p2p.xlsx").symlink_to(workbook.name)
+    parent = {
+        "schema_version": 2, "validation": "passed", "project": project.name,
+        "deployment_scope": "air", "switch_scope": "eth", "dhcp_status": "disabled",
+        "generated_at": "2026-10-12T00:00:00+00:00",
+        "inputs": {"devices": hashlib.sha256(source.read_bytes()).hexdigest(),
+                   "global": hashlib.sha256(global_path.read_bytes()).hexdigest(),
+                   "subnet": hashlib.sha256(subnet_path.read_bytes()).hexdigest(),
+                   "p2p": hashlib.sha256(workbook.read_bytes()).hexdigest()},
+        "input_paths": {"devices": source.name, "global": global_path.name,
+                        "subnet": subnet_path.name, "p2p": workbook.name},
+        "input_sources": {}, "components": {},
+        "inventory": [
+            {"hostname": name, "type": "air", "eth0_mac": mac, "eth1_mac": "",
+             "identity_source": origin}
+            for name, mac, origin in (
+                ("AIR-picked-a", "020000000021", "csv"),
+                ("AIR-picked-b", "020000000022", "csv"),
+                ("AIR-baseline", "020000000023", "air_json"),
+            )
+        ],
+        "generated_inputs": {"effective_devices": {
+            "path": ".load-inventory-independent-mini/02-devices_config.csv",
+            "sha256": hashlib.sha256(selected.read_bytes()).hexdigest(),
+        }},
+    }
+    keys = ("project", "deployment_scope", "switch_scope", "dhcp_status", "inputs",
+            "input_sources", "components", "inventory", "generated_inputs")
+    parent["release_id"] = hashlib.sha256(json.dumps(
+        {k: parent[k] for k in keys}, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"),
+    ).encode()).hexdigest()[:20]
+    parent_path = output / "current-release.json"
+    parent_path.write_text(json.dumps(parent) + "\n", encoding="utf-8")
+    return parent, source, selected, parent_path
+
+
+class SelectedMiniInventoryContractTests(unittest.TestCase):
+    def setUp(self):
+        from tools import project_contract
+        self.api = project_contract
+        self.temp = tempfile.TemporaryDirectory(prefix="mini-inventory-authority-")
+        self.addCleanup(self.temp.cleanup)
+        self.project = Path(self.temp.name).resolve() / "customer"
+        self.parent, self.source, self.selected, self.parent_path = mini_inventory_release_fixture(self.project)
+
+    def test_committed_effective_csv_and_parent_targets_are_independent_of_full_source(self):
+        selected = self.api.open_release_inventory(self.project)
+        self.assertEqual(self.source, selected.source_path)
+        self.assertEqual(self.selected, selected.effective_path)
+        self.assertEqual(self.parent["release_id"], selected.release_id)
+        self.assertEqual({"air-picked-a", "air-picked-b", "air-baseline"}, set(selected.air_targets))
+        self.api.recheck_release_inventory(self.project, selected.binding)
+
+    def test_report_namespace_writes_are_not_authority_drift(self):
+        selected = self.api.open_release_inventory(self.project)
+        (self.project / "monitor-output").mkdir()
+        (self.parent_path.parent / "collection-report.json").write_bytes(b"new observation\n")
+        self.api.recheck_release_inventory(self.project, selected.binding)
+
+    def test_same_bytes_leaf_and_mutable_namespace_rebind_are_authority_drift(self):
+        import stat
+        for boundary in ("effective", "parent", "output"):
+            with self.subTest(boundary=boundary):
+                selected = self.api.open_release_inventory(self.project)
+                path = {"effective": self.selected, "parent": self.parent_path,
+                        "output": self.parent_path.parent}[boundary]
+                held = path.with_name(path.name + ".held")
+                path.rename(held)
+                try:
+                    if boundary == "output":
+                        path.mkdir()
+                        (path / "current-release.json").write_bytes((held / "current-release.json").read_bytes())
+                    else:
+                        path.write_bytes(held.read_bytes())
+                        path.chmod(stat.S_IMODE(held.stat().st_mode))
+                    with self.assertRaisesRegex(ValueError, "inventory.*changed|authority.*changed"):
+                        self.api.recheck_release_inventory(self.project, selected.binding)
+                finally:
+                    if boundary == "output":
+                        (path / "current-release.json").unlink()
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    held.rename(path)
+
+    def test_damaged_parent_or_selected_csv_cannot_fallback_to_full_csv(self):
+        for boundary in ("parent", "effective", "source", "global"):
+            with self.subTest(boundary=boundary):
+                path = {"parent": self.parent_path, "effective": self.selected,
+                        "source": self.source, "global": self.project / "01-global.yaml"}[boundary]
+                before = path.read_bytes()
+                path.write_bytes(before + b"independent drift\n")
+                try:
+                    with self.assertRaises(ValueError):
+                        self.api.open_release_inventory(self.project)
+                finally:
+                    path.write_bytes(before)
+
+
 if __name__ == "__main__":
     unittest.main()
