@@ -164,9 +164,41 @@ def _runtime_locked_files(locked_type, out):
     return locked
 
 
-def parser():
-    p = argparse.ArgumentParser(prog="upgrade2.py", allow_abbrev=False,
-                                description="IB switch upgrade v2 (plan by default; --upgrade -y to change switches)")
+class _BadArguments(SystemExit):
+    """An argparse error already written out (I-001): exit code 2. run() returns it like any other input error;
+    main()'s parse before the identity step ends the process with the same code."""
+
+
+class _Parser(argparse.ArgumentParser):
+    """I-001 (v3.1.9 A5): argparse's own reason, a correct-form line taken from this parser's usage (an unknown
+    option gets the closest real one) and the usage line, written to `out` (sys.stderr when None); no
+    read-only-inspection prefix."""
+
+    def error(self, message):
+        import difflib
+        import re
+        usage = self.format_usage()
+        if message.startswith("argument "):
+            names = message[len("argument "):].split(":", 1)[0].split("/")
+            found = [match.group(1) for name in names
+                     for match in [re.search(r"\[(" + re.escape(name) + r"(?: [^\[\]]*)?)\]", usage)] if match]
+            form = found[0] if found else names[-1]
+        else:
+            known = [option for action in self._actions if action.help != argparse.SUPPRESS
+                     for option in action.option_strings]    # every real option, long forms too; never a hidden one
+            unknown = dict.fromkeys(token.split("=", 1)[0] for token in message.split(": ", 1)[-1].split())
+            hints = [f"{close[0]} (upgrade2.py has no {token})" for token in unknown    # 0.7: --apply gets no hint
+                     for close in [[option for option in difflib.get_close_matches(token, known, cutoff=0.7)
+                                    if option != token]] if close]    # a real option is never called missing
+            form = ", ".join(hints) or "only the options in the usage line below (upgrade2.py --help explains each)"
+        print(f"ERROR: {message}\ncorrect form: {form}\n{usage}", end="", file=self.out or sys.stderr)
+        raise _BadArguments(EXIT_BAD_INPUT)
+
+
+def parser(out=None):
+    p = _Parser(prog="upgrade2.py", allow_abbrev=False,
+                description="IB switch upgrade v2 (plan by default; --upgrade -y to change switches)")
+    p.out = out
     mode = p.add_argument_group("mode")
     mode.add_argument("--plan", action="store_true", help="precheck and print the plan; never writes a switch (default)")
     mode.add_argument("--upgrade", action="store_true", help="upgrade the selected components")
@@ -241,14 +273,18 @@ def _validate(args):
             args.device_selector = parse_selector(args.devices, option="--devices")
         except SelectorError as error:
             problems.append(str(error))
-    if args.upgrade and not args.yes:
-        problems.append("--upgrade needs --yes")
+    if args.upgrade and not args.yes:       # I-001: each combination error names its options and the form
+        problems.append("--upgrade needs --yes; correct form: --upgrade --yes")
     if args.plan and args.upgrade:
-        problems.append("choose --plan or --upgrade")
+        problems.append("choose --plan or --upgrade, not both; correct form: --plan (precheck only) or "
+                        "--upgrade --yes (upgrade)")
     if bool(args.identity) != bool(args.management_public_key):
-        problems.append("--identity and --management-public-key go together")
+        problems.append("--identity and --management-public-key go together; correct form: --identity IDENTITY "
+                        "--management-public-key MANAGEMENT_PUBLIC_KEY, or neither")
     if args.method == "scp" and not (args.mgmt_server and args.mgmt_user and args.scp_known_hosts):
-        problems.append("--method scp needs --mgmt-server, --mgmt-user and --scp-known-hosts")
+        problems.append("--method scp needs --mgmt-server, --mgmt-user and --scp-known-hosts; correct form: "
+                        "--method scp --mgmt-server MGMT_SERVER --mgmt-user MGMT_USER "
+                        "--scp-known-hosts SCP_KNOWN_HOSTS")
     for name, low, high in (("in_flight", 1, 64), ("check_workers", 1, 32), ("upgrade_workers", 1, 32),
                             ("probe_workers", 1, 64), ("relay_fanout", 1, 8), ("relay_transfers", 1, 64)):
         if not low <= getattr(args, name) <= high:
@@ -387,7 +423,10 @@ def _pin_unknown_host_keys(args, devices, credentials, *, editor, run_id, connec
 
 def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
          link_run=None, timings=None, home=None, presented_connector=None):
-    args = parser().parse_args(argv)
+    try:
+        args = parser(out).parse_args(argv)
+    except _BadArguments:                   # I-001: already written to `out`
+        return EXIT_BAD_INPUT
     method_ignored = args.push and args.method is not None     # U10: --push wins, said after the link line
     args.method = "push" if args.push else args.method or "http"
     problems = _validate(args)

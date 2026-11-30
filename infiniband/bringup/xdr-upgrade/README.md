@@ -123,6 +123,11 @@ python3 -B upgrade2.py --project <项目目录> --devices 'spine*' --upgrade -y
     缺证据记 `REVIEW_REQUIRED RECHECK_EVIDENCE_MISSING: ...`；`--plan` 列为 `RECHECK_NEEDED`。`dispatch.json` 现在保存下发前的健康原文；
     旧证据没有时只认当前健康正常，否则 `REVIEW_REQUIRED HEALTH_BASELINE_MISSING`。
 - **证据**在 `<项目>/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/<运行编号>/`，与 v1 的运行目录分开；目录创建后立即打印 `[RUN] evidence: <绝对路径>`，结束仍保留 `evidence:` 行。
+- **参数错误**（v3.1.9，I-001）：argparse 认不出的参数、缺值、取值不在可选范围里时，先照原样给 argparse 的原因（`ERROR: unrecognized arguments: --ignore-canary`、`ERROR: argument --method: invalid choice: …`），
+  再给一行 `correct form:`，取自本脚本 usage 里那个参数的写法（如 `--method {http,scp}`）；不认识的参数给最接近的真实参数（`--skip-canary (upgrade2.py has no --ignore-canary)`），
+  没有足够接近的就指向随后打印的 usage 行。组合错误同样写出参数和正确写法：`--upgrade needs --yes; correct form: --upgrade --yes`、
+  `choose --plan or --upgrade, not both; correct form: --plan (precheck only) or --upgrade --yes (upgrade)`，`--identity`/`--management-public-key`、`--method scp` 的缺项也一样。
+  这些都以 2 退出，不加「只读检查未完成」一类前缀，不连任何交换机、不问密码、不建运行目录；`--devices` 选择器的报错不变。
 - **退出码**：0 全部完成，3 有未完成的设备，2 输入/运行时错误、HOLD 或密码 3 次都被拒；75 只表示 `ALREADY_RUNNING`，守卫文件不安全等其他守卫错误是 2；130 中止。
 - **root 运行时切到项目属主**（v3.1.2，I-006）：规则与 `upgrade.py` 相同，见下文「root 运行时切换到项目属主」；`upgrade2.py` 直接用 `tools/operator_identity.py`，切换在运行锁之前。
 - **模块分层**（以后 nvl-sw 的配置和升级可以直接复用）：

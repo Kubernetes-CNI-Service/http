@@ -16,7 +16,14 @@ Several HTTP addresses (owner 2026-10-24): common.mgmt.http.address may be one a
 list; each switch downloads from the configured address on the ztp-server interface that
 `ip route get <switch>` leaves by, and a switch whose network has none fails closed in
 precheck without any write. The `ip` commands run against a fake routing table.
+
+Argument errors (I-001, v3.1.9 A5): an argparse error keeps argparse's reason, names the
+option and adds the correct form taken from the parser's own usage (an unknown option gets
+the closest real option); --upgrade without --yes and --plan with --upgrade name both
+options and the form to write. Exit code 2, returned like every other input error, with no
+"read-only inspection" prefix, no connection and no write.
 """
+import contextlib
 import importlib.util
 import io
 import subprocess
@@ -94,6 +101,170 @@ class EntryTest(unittest.TestCase):
         out = io.StringIO()
         self.assertEqual(entry.run(["--check-workers", "33"], out=out), 2)
         self.assertIn("--check-workers must be 1..32", out.getvalue())
+
+    # ------------------------------------------------------------ I-001 (v3.1.9 A5; 指导 WP-1)
+    # 问题文档 I-001 期望结果: 「提示应该直接说明是参数错误，并给出正确写法，例如「升级需要 --upgrade --yes」
+    # 「没有 --ignore-canary，请用 --skip-canary」」; 「「invalid arguments」应该指出是哪个参数不认识」.
+    @staticmethod
+    def bad_arguments(argv, **kwargs):
+        """run(argv) on an argument error: (the return value, or ("SystemExit", code) when run raised, the text
+        written to `out`, the text that went to sys.stderr instead)."""
+        out, stray = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(stray):
+            try:
+                result = load_entry().run(argv, out=out, **kwargs)
+            except SystemExit as error:
+                result = ("SystemExit", error.code)
+        return result, out.getvalue(), stray.getvalue()
+
+    def test_unknown_option_names_the_option_and_usage(self):
+        result, text, stray = self.bad_arguments(["--upgrade", "--yes", "--ignore-canary"])
+        self.assertIn("ERROR: unrecognized arguments: --ignore-canary\n", text)          # argparse's reason kept
+        self.assertIn("correct form: --skip-canary (upgrade2.py has no --ignore-canary)\n", text)   # I-001 example
+        self.assertIn(load_entry().parser().format_usage(), text, "the usage line of the real parser")
+        self.assertEqual(result, 2, "exit code 2, returned like every other input error")
+        self.assertEqual(stray, "", "everything goes to the run's output")
+        self.assertNotIn("inspection", text)
+        self.assertNotIn("HOLD", text)
+
+    def test_argparse_errors_keep_the_reason_and_add_the_form_of_that_option(self):
+        """指导 WP-1 4.1: argparse's own reason (unknown option, missing value, choices) plus a correct-form line
+        taken from parser()'s usage; no new option is invented."""
+        cases = (
+            (["--method", "ftp"], "argument --method: invalid choice: 'ftp' (choose from 'http', 'scp')",
+             "--method {http,scp}"),
+            (["--method="], "argument --method: invalid choice: '' (choose from 'http', 'scp')",
+             "--method {http,scp}"),                                                      # empty value
+            (["--project"], "argument --project: expected one argument", "--project PROJECT"),
+            (["--project", "--upgrade"], "argument --project: expected one argument", "--project PROJECT"),
+            (["--in-flight", "many"], "argument --in-flight: invalid int value: 'many'", "--in-flight IN_FLIGHT"),
+            (["--server-link", "3G"], "argument --server-link: invalid choice: '3G' (choose from '1G', '2G', "
+             "'10G', '20G', '25G', '40G', '50G', '100G', '200G', '400G')",
+             "--server-link {1G,2G,10G,20G,25G,40G,50G,100G,200G,400G}"),
+            (["--yes=1"], "argument -y/--yes: ignored explicit argument '1'", "-y"),        # two option strings
+            (["--inventory-checked=1"], "argument --inventory-checked: ignored explicit argument '1'",
+             "--inventory-checked"),                                                       # not in the usage
+            (["--devise", "sw01"], "unrecognized arguments: --devise sw01",
+             "--devices (upgrade2.py has no --devise)"),
+            (["--ignore-canary", "--ignore-canary"], "unrecognized arguments: --ignore-canary --ignore-canary",
+             "--skip-canary (upgrade2.py has no --ignore-canary)"),                         # said once
+            (["--ignore-canary", "--devise"], "unrecognized arguments: --ignore-canary --devise",
+             "--skip-canary (upgrade2.py has no --ignore-canary), --devices (upgrade2.py has no --devise)"),
+            (["--device=sw01"], "unrecognized arguments: --device=sw01", "--devices (upgrade2.py has no --device)"),
+            (["upgrade"], "unrecognized arguments: upgrade", "--upgrade (upgrade2.py has no upgrade)"),
+            (["devices=sw01"], "unrecognized arguments: devices=sw01",
+             "--devices (upgrade2.py has no devices)"),                     # name=value without -: the name is looked up
+            (["--upgrade", "--apply", "--yes", "--ignore-canary"],          # the I-001 command against v2
+             "unrecognized arguments: --apply --ignore-canary", "--skip-canary (upgrade2.py has no --ignore-canary)"),
+            (["--apply"], "unrecognized arguments: --apply",
+             "only the options in the usage line below (upgrade2.py --help explains each)"),  # no close option
+            (["--frobnicate"], "unrecognized arguments: --frobnicate",
+             "only the options in the usage line below (upgrade2.py --help explains each)"),
+            (["sw01"], "unrecognized arguments: sw01",
+             "only the options in the usage line below (upgrade2.py --help explains each)"),
+        )
+        usage = load_entry().parser().format_usage()
+        for argv, reason, form in cases:
+            with self.subTest(argv=argv):
+                result, text, stray = self.bad_arguments(argv)
+                self.assertEqual(text, f"ERROR: {reason}\ncorrect form: {form}\n{usage}")
+                self.assertEqual(result, 2)
+                self.assertEqual(stray, "")
+
+    def test_unknown_option_hints_a_real_option_other_than_the_word_itself(self):
+        """Review 319-A5 M1 (I-001 期望结果「指出是哪个参数不认识」「给出正确写法」): the closest real option is looked for
+        among every option the parser has, long forms included (--yes, not only -y), never a hidden one, and never the
+        word itself, so a real option is not reported as missing."""
+        fallback = "only the options in the usage line below (upgrade2.py --help explains each)"
+        cases = (
+            (["--yse"], "unrecognized arguments: --yse", "--yes (upgrade2.py has no --yse)"),   # I-001: --upgrade --yes
+            (["--yess"], "unrecognized arguments: --yess", "--yes (upgrade2.py has no --yess)"),
+            (["--devices sw01"], "unrecognized arguments: --devices sw01", fallback),       # option and value in one word
+            (["--", "--upgrade"], "unrecognized arguments: -- --upgrade", fallback),        # a real option after --
+            (["--ignore-canary"], "unrecognized arguments: --ignore-canary",
+             "--skip-canary (upgrade2.py has no --ignore-canary)"),                          # the I-001 example, unchanged
+            (["--apply"], "unrecognized arguments: --apply", fallback),                     # still no close option
+        )
+        usage = load_entry().parser().format_usage()
+        for argv, reason, form in cases:
+            with self.subTest(argv=argv):
+                result, text, stray = self.bad_arguments(argv)
+                self.assertEqual(text, f"ERROR: {reason}\ncorrect form: {form}\n{usage}")
+                self.assertEqual((result, stray), (2, ""))
+        for word in ("--devices", "--upgrade"):                   # a real option is never reported as missing
+            for argv in (["--devices sw01"], ["--", "--upgrade"]):
+                with self.subTest(argv=argv, word=word):
+                    self.assertNotIn(f"has no {word})", self.bad_arguments(argv)[1])
+        result, text, _stray = self.bad_arguments(["--inventory-chekced"])        # a hidden option is never hinted
+        self.assertTrue(text.startswith("ERROR: unrecognized arguments: --inventory-chekced\ncorrect form: "), text)
+        self.assertNotIn("--inventory-checked", text.splitlines()[1])
+        self.assertEqual(result, 2)
+
+    def test_upgrade_without_yes_names_both_flags(self):
+        result, text, _stray = self.bad_arguments(["--upgrade"])
+        self.assertEqual(text, "ERROR: --upgrade needs --yes; correct form: --upgrade --yes\n")   # I-001 example
+        self.assertEqual(result, 2)
+
+    def test_plan_and_upgrade_conflict_says_choose_one(self):
+        result, text, _stray = self.bad_arguments(["--plan", "--upgrade", "--yes"])
+        self.assertEqual(text, "ERROR: choose --plan or --upgrade, not both; correct form: --plan (precheck only) "
+                               "or --upgrade --yes (upgrade)\n")
+        self.assertEqual(result, 2)
+
+    def test_the_other_combination_errors_name_the_options_and_the_form(self):
+        """指导 WP-1 4.2: every combination error in _validate names its options and the form to write."""
+        cases = (
+            (["--identity", "id_mgmt"], "--identity and --management-public-key go together; correct form: "
+             "--identity IDENTITY --management-public-key MANAGEMENT_PUBLIC_KEY, or neither"),
+            (["--management-public-key", "id_mgmt.pub"], "--identity and --management-public-key go together; "
+             "correct form: --identity IDENTITY --management-public-key MANAGEMENT_PUBLIC_KEY, or neither"),
+            (["--method", "scp", "--mgmt-server", "192.0.2.10"], "--method scp needs --mgmt-server, --mgmt-user and "
+             "--scp-known-hosts; correct form: --method scp --mgmt-server MGMT_SERVER --mgmt-user MGMT_USER "
+             "--scp-known-hosts SCP_KNOWN_HOSTS"),
+        )
+        for argv, line in cases:
+            with self.subTest(argv=argv):
+                result, text, _stray = self.bad_arguments(argv)
+                self.assertEqual(text, f"ERROR: {line}\n")
+                self.assertEqual(result, 2)
+        result, text, _stray = self.bad_arguments(["--plan", "--upgrade"])          # every problem, in order
+        self.assertEqual(text, "ERROR: --upgrade needs --yes; correct form: --upgrade --yes\n"
+                               "ERROR: choose --plan or --upgrade, not both; correct form: --plan (precheck only) "
+                               "or --upgrade --yes (upgrade)\n")
+
+    def test_the_real_entry_reports_an_unknown_option_on_stderr(self):
+        """main() parses before the identity step (I-006); the same lines reach the operator's stderr, exit 2."""
+        done = subprocess.run([sys.executable, "-B", str(ENTRY), "--upgrade", "--yes", "--ignore-canary"],
+                              capture_output=True, text=True, timeout=60)
+        self.assertIn("ERROR: unrecognized arguments: --ignore-canary\n", done.stderr)
+        self.assertIn("correct form: --skip-canary (upgrade2.py has no --ignore-canary)\n", done.stderr)
+        self.assertIn("usage: upgrade2.py", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+
+    def test_bad_input_opens_no_connection_and_writes_nothing(self):
+        """指导 WP-1 4.3: exit code 2, no device connection, no state written (negative control: already so)."""
+        made, asked = [], []
+
+        def counting(**kwargs):
+            made.append(kwargs)
+            return self.ops_factory(**kwargs)
+        known_hosts = self.known_hosts.read_bytes()
+        project = sorted(path.name for path in self.project.iterdir())
+        for extra in (["--ignore-canary"], ["--upgrade"], ["--plan", "--upgrade", "-y"], ["--method", "ftp"],
+                      ["--project"], ["--identity", str(self.private)]):
+            argv = [item for item in self.common if extra != ["--identity", str(self.private)]
+                    or item not in ("--management-public-key", str(self.public))] + extra
+            with self.subTest(extra=extra[:1]):
+                result, text, _stray = self.bad_arguments(argv, password_reader=lambda prompt: asked.append(prompt),
+                                                          ops_factory=counting, link_run=self.ip.run)
+                self.assertIn(result, (2, ("SystemExit", 2)), text)
+                self.assertEqual((made, asked, self.ip.calls), ([], [], []), "nothing connects or asks")
+                self.assertEqual((self.fleet.commands, self.fleet.password_logins, self.fleet.presented_to),
+                                 ([], [], []))
+                self.assertEqual(sorted(path.name for path in self.project.iterdir()), project, "no run directory")
+                self.assertFalse((self.project / "99-output-ib_nvl").exists())
+                self.assertEqual(self.known_hosts.read_bytes(), known_hosts)
 
     def test_the_same_runtime_guard_as_upgrade_py_and_initial_setup(self):
         entry = load_entry()
