@@ -180,6 +180,25 @@ terminate_monitor_authority_capture_holders() {
   local stdout_reader=$4 stderr_reader=$5 report_file=$6
   local pass descriptor holder_pid pass_file="${report_file}.pass"
   [[ -d /proc/self/fd ]] || return 0
+  # Only the two bound reader roots and their actual direct read-only child
+  # are exempt. Never trust a command name, session, or arbitrary ancestry.
+  local reader_index reader_pid reader_stat reader_tail reader_pipe
+  local holder_stat holder_tail holder_parent holder_start reader_child
+  local candidate_descriptor candidate_fd flags key value extra readonly seen
+  local -a reader_roots reader_births fields
+  reader_roots=("$stdout_reader" "$stderr_reader")
+  reader_births=("" "")
+  for reader_index in 0 1; do
+    reader_pid=${reader_roots[$reader_index]}
+    case "$reader_pid" in ''|0|*[!0-9]*) continue ;; esac
+    if IFS= read -r reader_stat 2>/dev/null <"/proc/$reader_pid/stat"; then
+      reader_tail=${reader_stat##*) }
+      read -r -a fields <<<"$reader_tail"
+      if [[ ${#fields[@]} -ge 20 && ${fields[19]} != *[!0-9]* && -n ${fields[19]} ]]; then
+        reader_births[$reader_index]=${fields[19]}
+      fi
+    fi
+  done
   for pass in 1 2 3 4 5 6 7 8; do
     rm -f -- "$pass_file"
     for descriptor in /proc/[0-9]*/fd/[0-9]*; do
@@ -194,6 +213,60 @@ terminate_monitor_authority_capture_holders() {
         esac
         if [[ "$holder_pid" != "$stdout_reader" && \
               "$holder_pid" != "$stderr_reader" ]]; then
+          reader_child=false
+          if [[ ! "$descriptor" -ef "$holder_file" ]] &&
+              IFS= read -r holder_stat 2>/dev/null <"/proc/$holder_pid/stat"; then
+            holder_tail=${holder_stat##*) }
+            read -r -a fields <<<"$holder_tail"
+            holder_parent=${fields[1]:-}
+            holder_start=${fields[19]:-}
+            for reader_index in 0 1; do
+              reader_pid=${reader_roots[$reader_index]}
+              [[ -n ${reader_births[$reader_index]} && "$holder_parent" == "$reader_pid" &&
+                 -n "$holder_start" && "$holder_start" != *[!0-9]* ]] || continue
+              IFS= read -r reader_stat 2>/dev/null <"/proc/$reader_pid/stat" || continue
+              reader_tail=${reader_stat##*) }
+              read -r -a fields <<<"$reader_tail"
+              [[ ${fields[19]:-} == "${reader_births[$reader_index]}" ]] || continue
+              if [[ "$reader_index" == 0 ]]; then reader_pipe=$stdout_pipe; else reader_pipe=$stderr_pipe; fi
+              [[ "/proc/$reader_pid/fd/0" -ef "$reader_pipe" ]] || continue
+              readonly=true; seen=false
+              for candidate_descriptor in /proc/"$holder_pid"/fd/[0-9]*; do
+                [[ -e "$candidate_descriptor" ]] || continue
+                if [[ "$candidate_descriptor" -ef "$holder_file" ]]; then readonly=false; break; fi
+                if [[ "$candidate_descriptor" -ef "$stdout_pipe" || "$candidate_descriptor" -ef "$stderr_pipe" ]]; then
+                  [[ "$candidate_descriptor" -ef "$reader_pipe" ]] && seen=true
+                  flags=""; candidate_fd=${candidate_descriptor##*/}
+                  if ! while read -r key value extra; do
+                    if [[ "$key" == flags: ]]; then
+                      if [[ -n "$flags" || -n "$extra" ]]; then readonly=false; break; fi
+                      flags=$value
+                    fi
+                  done 2>/dev/null <"/proc/$holder_pid/fdinfo/$candidate_fd"; then readonly=false; fi
+                  if [[ -z "$flags" || "$flags" == *[!0-7]* || ${#flags} -gt 12 ]]; then
+                    readonly=false
+                  elif (( (8#$flags & 3) != 0 || (8#$flags & 010000000) != 0 )); then
+                    readonly=false
+                  fi
+                  [[ "$readonly" == true ]] || break
+                fi
+              done
+              [[ "$readonly" == true && "$seen" == true ]] || continue
+              # Repeat both process births and PPID after the FD inspection.
+              IFS= read -r holder_stat 2>/dev/null <"/proc/$holder_pid/stat" || continue
+              holder_tail=${holder_stat##*) }
+              read -r -a fields <<<"$holder_tail"
+              [[ ${fields[1]:-} == "$reader_pid" && ${fields[19]:-} == "$holder_start" ]] || continue
+              IFS= read -r reader_stat 2>/dev/null <"/proc/$reader_pid/stat" || continue
+              reader_tail=${reader_stat##*) }
+              read -r -a fields <<<"$reader_tail"
+              [[ ${fields[19]:-} == "${reader_births[$reader_index]}" &&
+                 "/proc/$reader_pid/fd/0" -ef "$reader_pipe" ]] || continue
+              reader_child=true
+              break
+            done
+          fi
+          [[ "$reader_child" == true ]] && continue
           : >"$report_file"
           : >"$pass_file"
           kill -KILL "$holder_pid" 2>/dev/null || true

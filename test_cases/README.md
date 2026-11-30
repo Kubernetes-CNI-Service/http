@@ -227,6 +227,14 @@ shell 采集的便携 timeout 测试替身以同一监督者持有命令、计�
 原采集时间上界、输出/token 拒绝和 holder 存活断言
 保持不变，不以单项 PASS 推断全量超时的根因已闭合。
 
+Monitor FIFO reader 清理候选保留原 4 秒 whole workflow、11 秒 reader/producer、
+4097 字节上限、stderr 与真实 detached holder 清理断言。只保护两个已绑定 timeout
+reader 的实际直接只读子进程；任何 holder 文件、FIFO 写端、O_PATH、未知或漂移身份
+仍保守拒绝。proc-table 独立模型覆盖三份原函数，采用字面正负预期，绝不读真实 proc
+或发送真实信号；模型的身份观察 UNKNOWN 必须 sticky，不能因随后匹配而消失。
+这些模型不是 Linux 原生 /proc、完整 Monitor 真实流程、root 场景或 full/check 证明。
+原生三脚本插桩失败、模型前置错误与正常断言失败各保留原件；未知状态不计 PASS。
+
 K 设置与本地提交的两进程 workflow 由父夹具持有全部私有子进程，第二次启动失败、
 就绪屏障失败或断言失败时，先终止并回收自己创建的子进程，再清理私有目录并保留
 子进程 stderr 阶段证据。子进程只能等待父夹具明确释放，不能以自己的五秒计时先释放

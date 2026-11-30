@@ -111,6 +111,40 @@ def shell_function(path: Path, name: str) -> str:
     return match.group(0)
 
 
+def private_capture_executable(
+    parent: Path,
+    name: str,
+    expected_argv: tuple[str, ...],
+    token: str,
+    returncode: int = 0,
+) -> Path:
+    if name not in ("decision-helper", "python3") or not 0 <= returncode <= 125:
+        raise ValueError("invalid private capture fixture")
+    path = parent / name
+    checks = ['[ "$#" -eq %d ] || exit 64' % len(expected_argv)]
+    checks.extend(
+        '[ "$%d" = %s ] || exit 64' % (index, shlex.quote(value))
+        for index, value in enumerate(expected_argv, 1)
+    )
+    source = (
+        "#!/bin/sh\nset -eu\n"
+        + '[ -z "${HTTP_TEST_HELPER_WARMUP:-}" ] || exit 0\n'
+        + "\n".join(checks)
+        + "\nprintf '%s' "
+        + shlex.quote(token)
+        + "\nexit "
+        + str(returncode)
+        + "\n"
+    )
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(source)
+    path.chmod(0o700)
+    # The darwin ordinary capture runs the writer under a 2.0 s deadline; a fresh file's
+    # first exec on macOS can take longer (warm_up_fresh_helper). Run it once, untimed.
+    warm_up_fresh_helper(path)
+    return path
+
+
 def _ordinary_darwin_capture_fixture(capture: str) -> str:
     """Adapt the four no-descendant ordinary workflows, preserving real capture."""
     boundary = "\ncapture_monitor_authority_decision() {\n"
@@ -130,8 +164,15 @@ def _ordinary_darwin_capture_fixture(capture: str) -> str:
   [[ -n "$fixture_tmp" && -d "$result_parent" && ! -L "$result_parent" ]] || return 1
   case "$result_parent" in "${fixture_tmp%/}/"*) ;; *) return 1 ;; esac
   case "$1" in
-    control_auth_helper|python3) declare -F "$1" >/dev/null || return 1 ;;
-    "$result_parent/installed-helper"|"$result_parent/control-auth")
+    control_auth_helper|python3)
+      # v3.1.8 WP-3 (0de94a0/bfa46e3): python3 may also be the native private
+      # executable placed first on PATH under the owned result parent.
+      declare -F "$1" >/dev/null || {
+        [[ "$1" == python3 && "$(command -v python3)" == "$result_parent/bin/python3" &&
+           -f "$result_parent/bin/python3" && ! -L "$result_parent/bin/python3" &&
+           ! -L "$result_parent/bin" && -x "$result_parent/bin/python3" ]]
+      } || return 1 ;;
+    "$result_parent/installed-helper"|"$result_parent/control-auth"|"$result_parent/decision-helper")
       [[ -f "$1" && ! -L "$1" && -x "$1" ]] || return 1 ;;
     *) return 1 ;;
   esac''')
@@ -4956,10 +4997,15 @@ preserve_apache_control_boundary
             ):
                 with self.subTest(operation=operation, phase=phase):
                     with tempfile.TemporaryDirectory() as temporary:
+                        helper = private_capture_executable(
+                            Path(temporary),
+                            "decision-helper",
+                            (f"{operation}-decision",),
+                            phase,
+                        )
                         result = run_shell(adapter + f'''
 monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
-control_auth_helper=control_auth_helper
-control_auth_helper() {{ printf '%s' {shlex.quote(phase)}; return 0; }}
+control_auth_helper={shlex.quote(os.fspath(helper))}
 run_native_monitor_authority_routine {shlex.quote(operation)}
 ''')
                     self.assertNotEqual(0, result.returncode)
@@ -5009,11 +5055,20 @@ run_native_monitor_authority_routine {shlex.quote(operation)}
         )
         doctor = shell_function(deploy, "doctor")
         with tempfile.TemporaryDirectory() as temporary:
+            private_bin = Path(temporary) / "bin"
+            private_bin.mkdir(mode=0o700)
+            private_capture_executable(
+                private_bin,
+                "python3",
+                ("/fixed/docker/hostlock.py", "--wait", "600",
+                 "--recover-monitor-authority-decision"),
+                "restart-allowed:complete;reset-invalid-cache=false",
+            )
             result = run_shell(recovery + f'''
 monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
 script_dir=/fixed/docker
 lock_wait=600
-python3() {{ printf '%s' 'restart-allowed:complete;reset-invalid-cache=false'; }}
+export PATH={shlex.quote(os.fspath(private_bin))}:"$PATH"
 say() {{ printf '%s\\n' "$*"; }}
 fail() {{ printf '[ERROR] %s\\n' "$*" >&2; return 91; }}
 recover_monitor_authority_action
@@ -5031,11 +5086,21 @@ recover_monitor_authority_action
         )
         for decision, helper_rc, expect_success in matrix:
             with self.subTest(decision=decision), tempfile.TemporaryDirectory() as temporary:
+                private_bin = Path(temporary) / "bin"
+                private_bin.mkdir(mode=0o700)
+                private_capture_executable(
+                    private_bin,
+                    "python3",
+                    ("/fixed/docker/hostlock.py", "--wait", "600",
+                     "--recover-monitor-authority-decision"),
+                    decision,
+                    helper_rc,
+                )
                 result = run_shell(recovery + f'''
 monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
 script_dir=/fixed/docker
 lock_wait=600
-python3() {{ printf '%s' {shlex.quote(decision)}; return {helper_rc}; }}
+export PATH={shlex.quote(os.fspath(private_bin))}:"$PATH"
 say() {{ printf '%s\\n' "$*"; }}
 fail() {{ printf '[ERROR] %s\\n' "$*" >&2; return 91; }}
 recover_monitor_authority_action
@@ -5069,6 +5134,47 @@ printf '%s\n' "${events[*]}"
             "preflight env auth attest ports", result.stdout.splitlines()[-1],
         )
         self.assertNotIn("PROVISION-BUG", result.stdout)
+
+    def test_private_executable_capture_rejects_argv_rc_and_extra_byte(self) -> None:
+        scripts = (
+            ROOT / "infra/infra-setup.sh",
+            ROOT / "infra/infra-teardown.sh",
+            ROOT / "infra/docker/deploy.sh",
+        )
+        token = "restart-allowed:complete;reset-invalid-cache=false"
+        cases = (
+            ("exact", ("expected",), ("expected",), token, 0, True),
+            ("wrong-argv", ("expected",), ("wrong",), token, 0, False),
+            ("nonzero", ("expected",), ("expected",), token, 7, False),
+            ("extra-byte", ("expected",), ("expected",), token + "X", 0, False),
+        )
+        for script in scripts:
+            capture = decision_capture_shell(script)
+            for label, expected_argv, actual_argv, emitted, rc, accepted in cases:
+                with self.subTest(script=script.name, case=label), tempfile.TemporaryDirectory() as temporary:
+                    helper = private_capture_executable(
+                        Path(temporary), "decision-helper", expected_argv, emitted, rc,
+                    )
+                    command = " ".join(
+                        shlex.quote(value)
+                        for value in (os.fspath(helper), *actual_argv)
+                    )
+                    result = run_shell(capture + f'''
+monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
+if capture_monitor_authority_decision {command}; then
+  printf 'accepted:<%s>\\n' "$monitor_authority_decision"
+  exit 0
+fi
+exit 9
+''')
+                    self.assertEqual(0 if accepted else 9, result.returncode, result.stderr)
+                    self.assertEqual(
+                        f"accepted:<{token}>\n" if accepted else "", result.stdout,
+                    )
+                    self.assertEqual("", result.stderr)
+                    self.assertEqual(
+                        [], list(Path(temporary).glob("http-ztp-monitor-decision.*")),
+                    )
 
     def test_shell_decision_capture_is_binary_exact_and_bounded(self) -> None:
         scripts = (
@@ -6372,6 +6478,239 @@ class ClassScopeSegmentLiteralContractTests(unittest.TestCase):
                 )
                 self.assertEqual(expected, violations)
                 self.assertEqual({"test_scoped"}, fixture_names)
+
+
+SCRIPTS = ("infra/infra-setup.sh", "infra/infra-teardown.sh", "infra/docker/deploy.sh")
+
+
+def _stat_line(pid: int, ppid: int, start: int) -> str:
+    # Linux stat ABI: state=field3, ppid=4, starttime=22. Independent literals.
+    return f"{pid} (fixture) " + " ".join(["S", str(ppid)] + ["0"] * 17 + [str(start)]) + "\n"
+
+
+class MonitorCaptureReaderFamilyProcModelTests(unittest.TestCase):
+    def _one(self, relative, scenario, expected_rc, expected_kills, fault=None,
+             *, identity_probe_unknown_once=False):
+        original = shell_function(ROOT / relative, "terminate_monitor_authority_capture_holders")
+        with tempfile.TemporaryDirectory(prefix="fifo reader model ") as name:
+            root = Path(name)
+            proc = root / "proc-table"
+            (proc / "self/fd").mkdir(parents=True, mode=0o700)
+            targets = {key: root / key for key in ("holder", "stdout.pipe", "stderr.pipe")}
+            for value in targets.values():
+                with value.open("xb"):
+                    pass
+
+            def process(pid, ppid, start, descriptors):
+                directory = proc / str(pid)
+                (directory / "fd").mkdir(parents=True, mode=0o700)
+                (directory / "fdinfo").mkdir(mode=0o700)
+                (directory / "stat").write_text(_stat_line(pid, ppid, start), encoding="ascii")
+                for number, target, flags in descriptors:
+                    (directory / "fd" / str(number)).symlink_to(targets[target])
+                    if flags is not None:
+                        (directory / "fdinfo" / str(number)).write_text("flags:\t" + flags + "\n", encoding="ascii")
+
+            process(100, 50, 1000, [(0, "stdout.pipe", "0")])
+            process(200, 50, 2000, [(0, "stderr.pipe", "0")])
+            child_parent = 100
+            descriptors = [(0, "stdout.pipe", "0")]
+            candidate = 101
+            if scenario == "nonchild":
+                candidate, child_parent = 301, 1
+            elif scenario == "write":
+                descriptors.append((7, "stderr.pipe", "1"))
+            elif scenario == "holder":
+                descriptors.append((7, "holder", "0"))
+            elif scenario == "wrong_pipe":
+                descriptors = [(0, "stderr.pipe", "0")]
+            elif scenario == "malformed":
+                descriptors = [(0, "stdout.pipe", "not-octal")]
+            elif scenario == "missing":
+                descriptors = [(0, "stdout.pipe", None)]
+            elif scenario == "opath":
+                descriptors = [(0, "stdout.pipe", "010000000")]
+            elif scenario == "deep":
+                process(150, 100, 1500, [])
+                child_parent = 150
+            elif scenario == "stderr_child":
+                # guide :211 "两路读者": the stderr reader root 200 has the direct child.
+                child_parent = 200
+                descriptors = [(0, "stderr.pipe", "0")]
+            elif scenario == "rdwr":
+                # guide :211 "非直属/未知 writer 拒绝": O_RDWR keeps a write end open.
+                descriptors = [(0, "stdout.pipe", "2")]
+            elif scenario not in ("normal", "writer", "drift"):
+                self.fail("unknown handwritten scenario")
+            process(candidate, child_parent, 1001, descriptors)
+            if scenario == "writer":
+                process(301, 1, 3001, [(1, "stdout.pipe", "1"), (8, "holder", "0")])
+
+            # This is the sole production-path transformation; no branch or
+            # assertion is replaced. The inverse is checked byte-for-byte.
+            # subprocess cwd is this private root; spaces in its absolute
+            # pathname never enter the SUT's quoted paths or unquoted glob.
+            prefix = "./proc-table/"
+            self.assertNotIn(prefix, original)
+            mapped = original.replace("/proc/", prefix)
+            self.assertEqual(original, mapped.replace(prefix, "/proc/"))
+            self.assertNotIn("/proc/", mapped)
+            fault_file = ""
+            replacement = ""
+            if fault == "root_start":
+                fault_file = str(proc / "100/stat")
+                replacement = _stat_line(100, 50, 1002)
+            elif fault == "child_start":
+                fault_file = str(proc / "101/stat")
+                replacement = _stat_line(101, 100, 1002)
+            elif fault == "child_parent":
+                fault_file = str(proc / "101/stat")
+                replacement = _stat_line(101, 200, 1001)
+            else:
+                self.assertIsNone(fault)
+            kills = root / "kills"
+            kills.write_bytes(b"")
+            quote = shlex.quote
+            identity_probe = (
+                "import os,stat,sys\n"
+                "try:\n"
+                " a=os.fstat(0); b=os.stat(sys.argv[1],follow_symlinks=False)\n"
+                "except OSError:\n"
+                " raise SystemExit(2)\n"
+                "raise SystemExit(0 if stat.S_ISREG(a.st_mode) and stat.S_ISREG(b.st_mode) "
+                "and (a.st_dev,a.st_ino)==(b.st_dev,b.st_ino) else 1)\n"
+            )
+            header = (
+                "set -u\n_MODEL_PROC_ROOT=./proc-table\n"
+                + "_MODEL_KILL_LOG=" + quote(str(kills)) + "\n"
+                + "_MODEL_PYTHON=" + quote(sys.executable) + "\n"
+                + "_MODEL_FD_CHECK=" + quote(identity_probe) + "\n"
+                + "_MODEL_FAULT_FILE=" + quote(fault_file) + "\n"
+                + "_MODEL_FAULT_TEXT=" + quote(replacement) + "\n"
+                + "_MODEL_FAULT_FIRED=0\n"
+                + "_MODEL_IDENTITY_UNKNOWN=0\n"
+                + "_MODEL_PROBE_FAIL_ONCE=" + ("1" if identity_probe_unknown_once else "0") + "\n"
+                + "_MODEL_PROBE_FAIL_FIRED=0\n"
+            )
+            controls = r'''
+kill() {
+  if [[ "$#" != 2 || "$1" != -KILL ]]; then printf 'BAD_MODEL_KILL_ARGV\n' >&2; return 64; fi
+  case "$2" in 101|301) ;; *) printf 'OUTSIDE_MODEL_PID\n' >&2; return 65 ;; esac
+  [[ -d "$_MODEL_PROC_ROOT/$2/fd" && -f "$_MODEL_PROC_ROOT/$2/stat" ]] || return 66
+  printf '%s\n' "$2" >>"$_MODEL_KILL_LOG"
+  # Model only the selected fake process closing its own capture descriptors.
+  rm -f -- "$_MODEL_PROC_ROOT/$2/fd/"*
+}
+read() {
+  local _model_is_fault=false _model_rc=0 _model_identity=0
+  if [[ -n "$_MODEL_FAULT_FILE" && "$_MODEL_FAULT_FIRED" == 0 ]]; then
+    # Darwin fdescfs -ef does not identify the underlying regular stdin file.
+    # This bounded child inherits stdin but only fstats it: no bytes/offset change.
+    if [[ "$_MODEL_PROBE_FAIL_ONCE" == 1 && "$_MODEL_PROBE_FAIL_FIRED" == 0 ]]; then
+      _MODEL_PROBE_FAIL_FIRED=1
+      _model_identity=2
+    else
+      "$_MODEL_PYTHON" -I -S -B -c "$_MODEL_FD_CHECK" "$_MODEL_FAULT_FILE"
+      _model_identity=$?
+    fi
+    case "$_model_identity" in
+      0) _model_is_fault=true ;;
+      1) ;;
+      *) _MODEL_IDENTITY_UNKNOWN=1 ;;
+    esac
+  fi
+  builtin read "$@" || _model_rc=$?
+  if [[ "$_model_is_fault" == true && "$_MODEL_FAULT_FIRED" == 0 && "$_model_rc" == 0 ]]; then
+    # Exactly one transparent builtin read before changing this private stat.
+    printf '%s' "$_MODEL_FAULT_TEXT" >"$_MODEL_FAULT_FILE"
+    _MODEL_FAULT_FIRED=1
+  fi
+  return "$_model_rc"
+}
+'''
+            command = (
+                "if terminate_monitor_authority_capture_holders "
+                + " ".join(quote(str(targets[key])) for key in ("holder", "stdout.pipe", "stderr.pipe"))
+                + " 100 200 " + quote(str(root / "report"))
+                + "; then _MODEL_RC=0; else _MODEL_RC=$?; fi\n"
+                + "printf 'MODEL_RC=%s FAULT=%s UNKNOWN=%s PROBE_FAULT=%s\\n' "
+                + "\"$_MODEL_RC\" \"$_MODEL_FAULT_FIRED\" \"$_MODEL_IDENTITY_UNKNOWN\" \"$_MODEL_PROBE_FAIL_FIRED\"\n"
+                + "if [[ $_MODEL_IDENTITY_UNKNOWN != 0 ]]; then printf 'MODEL_FD_IDENTITY_HOLD\\n' >&2; fi\n"
+            )
+            result = run_shell(
+                "cd -- " + quote(str(root)) + "\n"
+                + "PATH=/usr/bin:/bin; LANG=C; LC_ALL=C; export PATH LANG LC_ALL\n"
+                + header + controls + mapped + command,
+                timeout_seconds=5,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            # UNKNOWN is sticky and reported outside the SUT's stderr redirects.
+            # Only the explicit fixture-fault negative control expects this HOLD.
+            self.assertEqual("MODEL_FD_IDENTITY_HOLD\n" if identity_probe_unknown_once else "", result.stderr)
+            self.assertEqual(
+                f"MODEL_RC={expected_rc} FAULT={1 if fault else 0} "
+                f"UNKNOWN={int(identity_probe_unknown_once)} PROBE_FAULT={int(identity_probe_unknown_once)}\n",
+                result.stdout,
+            )
+            self.assertEqual("".join(f"{pid}\n" for pid in expected_kills), kills.read_text(encoding="ascii"))
+            self.assertEqual(expected_rc != 0, (root / "report").exists())
+            self.assertFalse((root / "report.pass").exists())
+
+    def _all(self, scenario, expected_rc, expected_kills, fault=None):
+        for relative in SCRIPTS:
+            with self.subTest(script=relative):
+                self._one(relative, scenario, expected_rc, expected_kills, fault)
+
+    def test_direct_read_only_child_is_protected(self):
+        self._all("normal", 0, ())
+
+    def test_reader_protection_does_not_protect_detached_writer(self):
+        self._all("writer", 1, (301,))
+
+    def test_read_only_nonchild_is_not_protected(self):
+        self._all("nonchild", 1, (301,))
+
+    def test_child_with_write_capture_fd_is_not_protected(self):
+        self._all("write", 1, (101,))
+
+    def test_child_with_holder_file_is_not_protected(self):
+        self._all("holder", 1, (101,))
+
+    def test_child_reading_the_wrong_pipe_is_not_protected(self):
+        self._all("wrong_pipe", 1, (101,))
+
+    def test_root_starttime_drift_is_not_protected(self):
+        self._all("drift", 1, (101,), "root_start")
+
+    def test_child_starttime_drift_is_not_protected(self):
+        self._all("drift", 1, (101,), "child_start")
+
+    def test_child_ppid_drift_is_not_protected(self):
+        self._all("drift", 1, (101,), "child_parent")
+
+    def test_bad_fdinfo_is_not_protected(self):
+        self._all("malformed", 1, (101,))
+
+    def test_missing_fdinfo_is_quiet_and_not_protected(self):
+        self._all("missing", 1, (101,))
+
+    def test_o_path_is_not_a_proved_read_only_capture_fd(self):
+        self._all("opath", 1, (101,))
+
+    def test_unknown_deeper_wrapper_is_not_protected(self):
+        self._all("deep", 1, (101,))
+
+    def test_fixture_identity_unknown_sticks_after_a_later_actual_match(self):
+        for relative in SCRIPTS:
+            with self.subTest(script=relative):
+                self._one(relative, "drift", 1, (101,), "root_start",
+                          identity_probe_unknown_once=True)
+
+    def test_stderr_reader_direct_read_only_child_is_protected(self):
+        self._all("stderr_child", 0, ())
+
+    def test_child_with_rdwr_capture_fd_is_not_protected(self):
+        self._all("rdwr", 1, (101,))
 
 
 if __name__ == "__main__":
