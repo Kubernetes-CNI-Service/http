@@ -33,6 +33,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from tools.device_identity import short_key  # noqa: E402
+from tools.hostname_ranges import compress  # noqa: E402
 
 from topology_rules import (  # noqa: E402
     load_inventory_sections,
@@ -460,11 +461,6 @@ def device_name_type(device: str) -> str:
 
 def validate_links(links: list[ExtractedLink]) -> None:
     """Print link-count summaries and reject repeated device/port endpoints."""
-    def compact_names(names: list[str], limit: int = 16) -> str:
-        if len(names) <= limit:
-            return ", ".join(names)
-        return f"{', '.join(names[:limit])}, ... (+{len(names) - limit} more)"
-
     endpoint_uses: dict[tuple[str, str], list[tuple[str, int, str, str, str, str]]] = defaultdict(list)
     device_names: dict[str, str] = {}
     device_counts: Counter[str] = Counter()
@@ -510,7 +506,7 @@ def validate_links(links: list[ExtractedLink]) -> None:
         print(f"  [WARNING] {device_type}: inconsistent link counts ({distribution_text})")
         for count in sorted(distribution):
             names = [device for device, value in devices if value == count]
-            print(f"    {count} links: {compact_names(names)}")
+            print(f"    {count} links: {', '.join(compress(names))}")   # R-002 ranges (v3.1.7 H10 WP-12)
 
     duplicates = [uses for uses in endpoint_uses.values() if len(uses) > 1]
     if not duplicates:
@@ -1100,8 +1096,8 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
                          if device_name_key(device) not in device_names
                          and (is_switch_type(rules.device_type(device))
                               or rules.device_type(device).casefold() == "ufm")}, key=natural_key)
-        if absent:
-            shown = ", ".join(absent[:16]) + (f", ... (+{len(absent) - 16} more)" if len(absent) > 16 else "")
+        if absent:   # R-002 ranges, nothing cut off (v3.1.7 H10 WP-12)
+            shown = ", ".join(compress(absent))
             print(f"WARNING: {len(absent)} switch/UFM name(s) in the P2P are not in {devices_path.name}: {shown}",
                   file=sys.stderr)
 

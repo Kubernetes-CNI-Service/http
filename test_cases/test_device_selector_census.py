@@ -102,6 +102,8 @@ class DeviceSelectorCensusTests(unittest.TestCase):
         for path in WHITELIST:
             with self.subTest(path=path):
                 self.assertIn(path, files, "a whitelisted file left the manifest: delete its entry")
+                if path == P2PV:   # guide :1629: P2PV's condition is its help below; it imports compress (WP-12)
+                    continue
                 self.assertIn("--devices", found.get(path, []),
                               "a whitelisted file no longer defines --devices without the shared module: delete "
                               "its entry")

@@ -1524,7 +1524,8 @@ def render_summary(report, *, management_key=None, user=None):
         lines.append(f"HOLD: {report['hold']}")
     if report.get("password_rejected_by"):
         held = sum(1 for row in report["devices"] if row["reason"] == PASSWORD_HOLD)
-        lines.append(f"The switch password was rejected by {', '.join(report['password_rejected_by'])}; prechecks "
+        rejected = ", ".join(compress(report["password_rejected_by"]))   # R-002 ranges (v3.1.7 H10 WP-12)
+        lines.append(f"The switch password was rejected by {rejected}; prechecks "
                      f"stopped there and nothing was written to the {held} switch(es) marked {PASSWORD_HOLD}. "
                      "Check the password and run again.")
     lines += _key_rejected_lines(report.get("key_rejected") or [], management_key, user)

@@ -4806,8 +4806,9 @@ class Session:
         found = root_ibswitches_check(parse_ibswitches(parts.get("ibswitches", "")), roots)
         if not found["readable"]:
             notes.append("ibswitches 读不到：跳过写入前核对，root 规则照常写入")
-        if found["missing"]:
-            notes.append(f"ibswitches 里缺这些 root（未上线，或主机名还没生效）：{', '.join(found['missing'])}")
+        if found["missing"]:   # R-002 ranges (v3.1.7 H10 WP-12); root_grade's copy in the root script stays plain
+            notes.append("ibswitches 里缺这些 root（未上线，或主机名还没生效）："
+                         + ", ".join(hostname_ranges.compress(found["missing"])))
         if found["extra"]:
             notes.append(f"ibswitches 里有 ib.csv 没有、但符合 root 规则的：{', '.join(found['extra'])}")
         summary = (f"{len(roots.roots)} 台 {roots.kind}，规则 {roots.rule}"

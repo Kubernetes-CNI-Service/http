@@ -28,6 +28,7 @@ _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, _REPOSITORY_ROOT)
 from tools.device_identity import resolve  # noqa: E402
+from tools.hostname_ranges import compress  # noqa: E402
 
 SERVER = "@server"
 UNKNOWN_GROUP = "@unknown"
@@ -82,7 +83,7 @@ def oob_groups(p2p_path, hostnames, *, module=None):
     missing = [host for host in hostnames if host not in found]
     if missing:
         warnings.append(f"{len(missing)} switch(es) have no management link in P2P; relayed from any holder: "
-                        + ", ".join(missing[:10]) + (" ..." if len(missing) > 10 else ""))
+                        + ", ".join(compress(missing)))   # R-002 ranges, nothing cut off (v3.1.7 H10 WP-12)
     return groups, warnings
 
 

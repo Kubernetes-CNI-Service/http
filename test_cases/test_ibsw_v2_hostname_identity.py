@@ -21,8 +21,10 @@ ENTRY = ROOT / "infiniband/bringup/xdr-upgrade/upgrade2.py"
 sys.path.insert(0, str(ROOT / "tools"))
 
 import fleet_distribution as dist  # noqa: E402
+import fleet_engine as engine  # noqa: E402
 import ibsw_v2_device as ib  # noqa: E402
 from ibsw_upgrade_contract import InventoryDevice  # noqa: E402
+import tools.hostname_ranges as hostname_ranges  # noqa: E402
 
 DOMAIN = "site07.example.test"
 MAC = "02:00:00:00:00:41"
@@ -140,6 +142,66 @@ class IbswV2HostnameIdentityTests(unittest.TestCase):
             groups, warnings = dist.oob_groups(p2p, ["sw04"])   # short names differ: r01-sw04 against sw04
         self.assertEqual(groups, {"sw04": "oob-leaf04"})
         self.assertEqual(warnings, [])
+
+
+RANGE_LINE = r"^[^\[\],]*\[[0-9A-Za-z]+-[0-9A-Za-z]+\][^\[\],]*$"   # R-002's example: <prefix>[start-end]<suffix>
+
+
+def selected(text, hostnames):
+    """The hosts a printed name list selects when it is given back as --devices (R-003 Q6 A)."""
+    return hostname_ranges.select(hostname_ranges.parse_selector(text), hostnames)
+
+
+def summary_report(password_rejected_by):
+    """A finished run's report as Engine.run returns it: two switches held after the refused password."""
+    rows = [dict(hostname=name, category="SKIPPED", reason=engine.PASSWORD_HOLD, warnings=[], performed=[],
+                 canary=False) for name in ("sw30", "sw31")]
+    return dict(family="ib", run_id="run", hold="PASSWORD_REJECTED", stopped=False, aborted=False,
+                password_rejected_by=password_rejected_by, key_rejected=[], link="link: synthetic",
+                counts={"SKIPPED": 2}, devices=rows, seconds=1.0, ssd=[])
+
+
+class NameListRangesTests(unittest.TestCase):
+    """v3.1.7 H10 WP-12 (R-002; 指导 :1680-1681 第 2、3 条): the OOB-leaf warning and the password-rejected
+    line print hostname_ranges.compress lines joined by ", " in the CSV spelling; nothing is cut off."""
+
+    def test_oob_missing_list_is_compressed(self):
+        # 需求文档 R-002 规则 1、3、5、6、9; P3b :84-96; 指导 :1680「去掉前 10 台加 ...」, :1685 形状与集合
+        hostnames = [f"IB-SW{index:02d}.{DOMAIN}" for index in range(1, 17) if index != 15] + ["ib-core01"]
+        with tempfile.TemporaryDirectory() as tmp:
+            p2p = Path(tmp) / "p2p.csv"
+            p2p.write_text("a-node,a-port,z-node,z-port\nIB-SW01,eth0,oob-leaf01,swp1\n", encoding="utf-8")
+            groups, warnings = dist.oob_groups(p2p, hostnames)
+        missing = hostnames[1:]
+        self.assertEqual(set(groups.values()), {"oob-leaf01", dist.UNKNOWN_GROUP})
+        prefix = "15 switch(es) have no management link in P2P; relayed from any holder: "
+        self.assertEqual(warnings, [prefix + f"ib-core01, IB-SW[02-14].{DOMAIN}, IB-SW16.{DOMAIN}"])
+        listed = warnings[0][len(prefix):]
+        self.assertRegex(listed.split(", ")[1], RANGE_LINE)
+        self.assertEqual(selected(listed, hostnames), missing)
+
+    def test_one_switch_without_a_management_link_is_its_plain_name(self):
+        # P3b :90「一段只有 1 台时输出原主机名」
+        with tempfile.TemporaryDirectory() as tmp:
+            p2p = Path(tmp) / "p2p.csv"
+            p2p.write_text("a-node,a-port,z-node,z-port\nsw01,eth0,oob-leaf01,swp1\n", encoding="utf-8")
+            _groups, warnings = dist.oob_groups(p2p, ["sw01", f"sw02.{DOMAIN}"])
+        self.assertEqual(warnings, ["1 switch(es) have no management link in P2P; relayed from any holder: "
+                                    f"sw02.{DOMAIN}"])
+
+    def test_password_rejected_list_is_compressed(self):
+        # 需求文档 R-002 规则 3、9; P3b :84-96; 指导 :1681「密码被拒名单用 compress」, :1685 形状与集合
+        names = [f"SW{index:02d}.{DOMAIN}" for index in (3, 4, 5, 9)]   # R-002 rule 6: the spelling is kept
+        summary = engine.render_summary(summary_report(names))
+        line = next(line for line in summary.splitlines() if line.startswith("The switch password"))
+        self.assertTrue(line.startswith(f"The switch password was rejected by SW[03-05].{DOMAIN}, SW09.{DOMAIN}; "
+                                        "prechecks stopped there and nothing was written to the 2 switch(es) "
+                                        "marked PASSWORD_REJECTED_HOLD."), line)
+        listed = line[len("The switch password was rejected by "):].split("; ", 1)[0]
+        self.assertRegex(listed.split(", ")[0], RANGE_LINE)
+        self.assertEqual(selected(listed, names + ["sw06", "sw30", "sw31"]), names)
+        one = engine.render_summary(summary_report([f"SW03.{DOMAIN}"]))
+        self.assertIn(f"The switch password was rejected by SW03.{DOMAIN}; prechecks stopped", one)   # P3b :90
 
 
 if __name__ == "__main__":

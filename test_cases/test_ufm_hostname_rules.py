@@ -196,5 +196,65 @@ class UfmHostnameRulesTests(unittest.TestCase):
                             plan.warnings)
 
 
+MISSING_NOTE = "ibswitches 里缺这些 root（未上线，或主机名还没生效）："
+RANGE_LINE = r"^[^\[\],]*\[[0-9A-Za-z]+-[0-9A-Za-z]+\][^\[\],]*$"   # R-002's example: <prefix>[start-end]<suffix>
+
+
+class UfmRootListRangesTests(unittest.TestCase):
+    """v3.1.7 H10 WP-12 (R-002; 指导 :1679 第 1 条): Session.post_root names the roots missing from ibswitches as
+    hostname_ranges.compress lines joined by ", "; root_grade (copied into the generated root script, standard
+    library only) keeps its plain list."""
+
+    plan = UfmHostnameRulesTests.plan
+
+    def post_root_notes(self, online):
+        csv = [f"ew-leaf{index:03d}.{DOMAIN}" for index in range(1, 5)] + [f"EW-Spine{index:03d}.{DOMAIN}"
+                                                                         for index in range(1, 13)]
+        roots = ufm.root_plan(csv)
+        self.assertEqual(roots.kind, "spine")
+        ibswitches = "".join(f'Switch  : 0x0200000000000{index:03x} ports 149 "MF0;EW-Spine{index:03d}.{DOMAIN}:'
+                             f'Q3400_RA/U1" enhanced port 0 lid {index} lmc 0\n' for index in online)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self.plan([ufm_row("ufm01", "198.51.100.30", "02:00:00:00:01:01"),
+                              ufm_row("ufm02", "198.51.100.32", "02:00:00:00:02:01")], p2p("ufm01", "ufm02"))
+            lines = []
+            session = ufm.Session(plan, ufm.Credentials("root", "", "", "cumulus"), 5, Path(tmp), lines.append,
+                                  lambda: "", spines=[], routes={})
+            node = plan.nodes[0]
+            mine = ufm.NodeResult(node.hostname, "primary")
+            self.assertEqual(session.post_root(node, mine, {}, node, {node.hostname: mine}, {"ibswitches": ibswitches},
+                                               roots, [], "", []), [])
+        return roots, [note for note in mine.facts["notes"] if note.startswith(MISSING_NOTE)]
+
+    def test_missing_root_list_is_compressed(self):
+        # 需求文档 R-002 规则 1、3、6、9 与原例; P3b :84-96; 指导 :1685「合并后的行与 R-002 原例的形状一致」,
+        # 指导 :1678「compress 输出保留原写法」: ib.csv writes the roots EW-Spine…; the note lists their short
+        # names (root_ibswitches_check, unchanged) as written
+        # 「把输出当 --devices 交给 select，选中的集合等于原名单」
+        roots, notes = self.post_root_notes([1, 2, 6])
+        self.assertEqual(notes, [MISSING_NOTE + "EW-Spine[003-005], EW-Spine[007-012]"])
+        items = notes[0][len(MISSING_NOTE):].split(", ")
+        for item in items:
+            self.assertRegex(item, RANGE_LINE)
+        missing = [name for name in roots.roots if name.split(".", 1)[0] not in ("EW-Spine001", "EW-Spine002",
+                                                                                 "EW-Spine006")]
+        selector = ufm.hostname_ranges.parse_selector(", ".join(items))
+        self.assertEqual(ufm.hostname_ranges.select(selector, roots.roots), missing)
+
+    def test_one_missing_root_is_its_plain_name_and_none_missing_has_no_note(self):
+        # P3b :90「一段只有 1 台时输出原主机名」; R-002 规则 3（缺号另起一段）
+        self.assertEqual(self.post_root_notes([1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12])[1], [MISSING_NOTE + "EW-Spine006"])
+        self.assertEqual(self.post_root_notes([1, 3, 4, 5, 6, 7, 8, 9, 10, 11])[1],
+                         [MISSING_NOTE + "EW-Spine002, EW-Spine012"])
+        self.assertEqual(self.post_root_notes(range(1, 13))[1], [])
+
+    def test_root_grade_in_the_generated_script_keeps_its_plain_list(self):
+        # 指导 :1679 第 1 条「root_grade 那一处……接不了 compress……本包不改」
+        check = {"bad": [], "false_roots": [], "online": ["ew-spine001"], "unknown": [], "extra": [],
+                 "missing": ["ew-spine003", "ew-spine004", "ew-spine005"]}
+        _hard, pending, _hints = ufm.root_grade(check, fresh=True, load_seen=True, after_failover=True)
+        self.assertIn("这些 root 未上线，无法核对: ew-spine003, ew-spine004, ew-spine005", pending)
+
+
 if __name__ == "__main__":
     unittest.main()

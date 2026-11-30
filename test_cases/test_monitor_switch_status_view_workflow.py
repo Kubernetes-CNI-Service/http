@@ -274,6 +274,7 @@ class SwitchStatusV5Workflow(unittest.TestCase):
             shutil.copy2(ROOT / "ztp/config" / name, config / name)
         (root / "tools").mkdir(exist_ok=True)   # the converter imports M4 by package name (v3.1.7 H10 WP-6)
         shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
+        shutil.copy2(ROOT / "tools/hostname_ranges.py", root / "tools/hostname_ranges.py")   # WP-12: compress
         day0 = root / "DAY0-Prepare"
         day0.mkdir(exist_ok=True)
         if not (day0 / "activate-project").is_symlink():
