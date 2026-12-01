@@ -128,6 +128,24 @@ python3 -B upgrade2.py --project <项目目录> --devices 'spine*' --upgrade -y
   没有足够接近的就指向随后打印的 usage 行。组合错误同样写出参数和正确写法：`--upgrade needs --yes; correct form: --upgrade --yes`、
   `choose --plan or --upgrade, not both; correct form: --plan (precheck only) or --upgrade --yes (upgrade)`，`--identity`/`--management-public-key`、`--method scp` 的缺项也一样。
   这些都以 2 退出，不加「只读检查未完成」一类前缀，不连任何交换机、不问密码、不建运行目录；`--devices` 选择器的报错不变。
+- **`--refresh-host-key <交换机>`**（v3.1.9，R-023/U1，默认不用）：只刷新一台主机密钥已经变了的交换机，本次不升级。
+  - 名字用 `--devices` 的同一写法，必须恰好匹配本次选中的一台（有 `--devices` 时在它选出的设备里找），否则退出 2；
+    与 `--upgrade`、`--pin-unknown-host-keys`、`--push`、`--plan`、`--password` 同给也退出 2；`--known-hosts` 必须就是本用户
+    `~/.ssh/known_hosts`（不能是链接），别的文件只读不改，同样退出 2；这台的地址在 known_hosts 里没有记录（那是
+    `--pin-unknown-host-keys` 的事）或只有 `@` 标记行，也退出 2；这台的地址和主机名写在同一行（如 `<主机名>,<IP> ...`）
+    时也退出 2：`ssh-keygen -R <IP>` 会删掉整行、连主机名记录一起删，请先手工把这一行拆成主机名、IP 各一行再重跑。
+    以上都在连任何设备之前。刷新前仍和普通运行一样读 P2P 文件、判定 ztp-server 链路（只在本机），P2P 文件无效时同样退出 2。
+  - 只用管理公钥登录（不问密码、不回退到密码），读 `hostname` 和 eth0 MAC，与清单核对（短名比较，同首次登记）；
+    一致后才用 `tools/login_path.py` 的 D3 编辑器删掉这个地址的旧记录（`ssh-keygen -R`，旧文件留在 `known_hosts.old`）、
+    追加设备送来的新密钥，然后从同一个文件重新读入 pins，用它们再登录一次、再核一次身份。其余行原样保留。
+  - 每次打印一行 `[HOSTKEY] refreshed|unchanged|not refreshed|refresh not verified ...`，带旧/新指纹、地址、
+    known_hosts 的确切路径；证据目录写 `plan.json` 和 `host-key-refresh.json`（另含身份的期望值与实际值）。记录写
+    `operator-forced-unverified`：新指纹没有经过独立渠道核实，请通过独立可信渠道核对后，再不带此参数另跑一次计划或升级。
+  - 重新读入的 pins 里这个地址必须只剩新指纹（例如手写的 `[<IP>]:22` 旧行不会被 `ssh-keygen -R <IP>` 删掉），
+    否则不再登录、不报成功。
+  - 刷新成功或密钥本来就一致退出 0；登录失败、身份不符退出 3，known_hosts 不动；文件已经动过（旧行开始删除之后）
+    而后续追加或再核失败时打印 `refresh not verified`，写明旧行已删、新密钥有没有追加，退出 3。
+  - 名字写法与 `--devices` 相同，通配或范围只要恰好命中一台也接受。
 - **退出码**：0 全部完成，3 有未完成的设备，2 输入/运行时错误、HOLD 或密码 3 次都被拒；75 只表示 `ALREADY_RUNNING`，守卫文件不安全等其他守卫错误是 2；130 中止。
 - **root 运行时切到项目属主**（v3.1.2，I-006）：规则与 `upgrade.py` 相同，见下文「root 运行时切换到项目属主」；`upgrade2.py` 直接用 `tools/operator_identity.py`，切换在运行锁之前。
 - **模块分层**（以后 nvl-sw 的配置和升级可以直接复用）：

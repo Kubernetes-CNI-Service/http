@@ -15,6 +15,7 @@ again, three attempts in all (field 2026-10-24).
   upgrade2.py --project <dir> --upgrade -y     upgrade
   ... --push                                   the ztp-server pushes, switches forward (v3.1.6 U10)
   ... --pin-unknown-host-keys                  first registration of never-pinned host keys (v3.1.6 U7)
+  upgrade2.py --project <dir> --refresh-host-key <switch>   refresh only: one changed host key (v3.1.9 R-023)
 """
 from __future__ import annotations
 
@@ -232,6 +233,11 @@ def parser(out=None):
     auth.add_argument("--pin-unknown-host-keys", action="store_true",
                       help="add the host key of a switch that has no known_hosts entry at all, after its hostname and "
                            "eth0 MAC match the inventory (--known-hosts must be your ~/.ssh/known_hosts)")
+    auth.add_argument("--refresh-host-key", metavar="HOST",
+                      help="refresh only, nothing is upgraded: one selected switch whose host key changed; after a "
+                           "key-only login whose hostname and eth0 MAC match the inventory, its address is replaced "
+                           "in your ~/.ssh/known_hosts (not with --upgrade, --pin-unknown-host-keys, --push, --plan "
+                           "or --password)")
     pull = p.add_argument_group("how packages reach the switches")
     pull.add_argument("--push", action="store_true",
                       help="the ztp-server pushes each package over SSH and the switches forward it between "
@@ -273,6 +279,19 @@ def _validate(args):
             args.device_selector = parse_selector(args.devices, option="--devices")
         except SelectorError as error:
             problems.append(str(error))
+    args.refresh_selector = None
+    if args.refresh_host_key is not None:   # R-023 (v3.1.9 A2b): one named switch, refresh only (D9-1 (a))
+        from tools.hostname_ranges import SelectorError, parse_selector
+        try:
+            args.refresh_selector = parse_selector(args.refresh_host_key, option="--refresh-host-key")
+        except SelectorError as error:
+            problems.append(str(error))
+        for option, given in (("--upgrade", args.upgrade), ("--pin-unknown-host-keys", args.pin_unknown_host_keys),
+                              ("--push", args.push), ("--plan", args.plan), ("--password", args.password)):
+            if given:
+                problems.append(f"--refresh-host-key and {option} cannot be used together; correct form: "
+                                "--refresh-host-key HOST alone (refresh only), then a separate run for the plan or "
+                                "the upgrade")
     if args.upgrade and not args.yes:       # I-001: each combination error names its options and the form
         problems.append("--upgrade needs --yes; correct form: --upgrade --yes")
     if args.plan and args.upgrade:
@@ -421,6 +440,115 @@ def _pin_unknown_host_keys(args, devices, credentials, *, editor, run_id, connec
     return rows, review
 
 
+REFRESH_HINT = ("verify the new fingerprint with the switch through an independent trusted channel; this run upgraded "
+                "nothing: run upgrade2.py again without --refresh-host-key for the plan or the upgrade")
+
+
+def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned, run_dir, plan, out):
+    """v3.1.9 A2b (需求 R-023/U1; 指导 WP-2): refresh only, for the one selected switch whose host key changed. A
+    key-only login (no password, no fallback) presents the new key; only after `hostname` and the eth0 MAC read over
+    it match the inventory (M4 short name, as U7; D9-2 (a)) does the D3 editor remove that one address from the
+    operator's own known_hosts and append the presented key; the pins are then read again from that same file and a
+    second key login through them checks the identity again. The record says operator-forced-unverified: the
+    fingerprint itself is not checked through an independent channel. Returns the exit code."""
+    import fleet_engine
+    import fleet_ssh as ssh
+    import ibsw_v2_device as ib
+    import login_path
+    label = f"--refresh-host-key: {device.hostname} {device.address}"
+    try:
+        old = pins.fingerprints(device.address)
+    except ssh.SshError:                    # an @ marker line: refused as before, never edited
+        print(f"ERROR: {label} has an @ marker line in {editor.path}; nothing was changed", file=out)
+        return EXIT_BAD_INPUT
+    if not old:
+        print(f"ERROR: {label} has no known_hosts entry; a never-pinned key is registered with "
+              "--pin-unknown-host-keys; nothing was changed", file=out)
+        return EXIT_BAD_INPUT
+    endpoints = {device.address, f"[{device.address}]:22"}
+    shared = [names for names in (line.split()[0].decode("ascii", "replace") for line in pins.lines
+                                  if len(line.split()) >= 3 and not line.lstrip().startswith((b"#", b"@")))
+              if "," in names and endpoints & set(names.split(","))]
+    if shared:                              # R-023「只删这个IP的记录，不改主机名记录」: ssh-keygen -R drops whole lines
+        print(f"ERROR: {label} shares a known_hosts line with other names ({'; '.join(shared)}); ssh-keygen -R "
+              f"would remove that whole line, the host names included: split it so {device.address} has a line of "
+              f"its own in {editor.path}, then run again; nothing was changed", file=out)
+        return EXIT_BAD_INPUT
+    evidence = fleet_engine.Evidence(run_dir)
+    print(f"[RUN] evidence: {run_dir.resolve()}", file=out, flush=True)
+    evidence.write("plan.json", plan)
+    record = dict(hostname=device.hostname, address=device.address, known_hosts=str(editor.path),
+                  old_fingerprints=sorted(old), key_type=None, new_fingerprint=None,
+                  verification="operator-forced-unverified", basis="hostname+MAC",
+                  identity=dict(expected=dict(hostname=device.hostname, eth0_mac=device.mac), observed=None),
+                  result="NOT_REFRESHED", reason=None, hint=REFRESH_HINT)
+    edits = []                              # "removed" when D3 is about to remove the old lines, then "appended"
+
+    def check(session):
+        identity = session.run("hostname; cat /sys/class/net/eth0/address")
+        lines = identity.stdout.decode("ascii", "replace").splitlines() + ["", ""]
+        record["identity"]["observed"] = dict(hostname=lines[0].strip(), eth0_mac=lines[1].strip().lower())
+        ib.check_identity({"identity": (identity.rc, identity.stdout, identity.stderr)}, device)
+
+    def retry():                            # after D3 removed the old lines: append, read the pins again, log in again
+        editor.append(device.address, record["key_type"], blob)
+        edits.append("appended")
+        fresh = ssh.HostPins.load(editor.path)
+        if fresh.fingerprints(device.address) != {record["new_fingerprint"]}:     # e.g. a hand-written [IP]:22 line
+            raise ValueError("another key is still pinned for this address after the reload")
+        with open_pinned(device, fresh) as again:
+            check(again)
+    try:
+        session, (key_type, blob, fingerprint) = connect(device, credentials)
+        record.update(key_type=key_type, new_fingerprint=fingerprint)
+        with session:
+            check(session)
+        if fingerprint in old:
+            record["result"] = "UNCHANGED"
+        else:
+            change = login_path.HostKeyChange(device.address, key_type, fingerprint, str(editor.path),
+                                              tuple(row[0] for row in editor.fingerprints(device.address)),
+                                              "local", None)
+            done = login_path.refresh_target_host_key(change, editor, read_device_fingerprint=None, retry=retry,
+                                                      operator_forced=True,
+                                                      before_remove=lambda: edits.append("removed"))
+            record.update(result="REFRESHED", old_fingerprints=list(done.old_fingerprints),
+                          verification=done.verification, removed_lines=list(done.lines),
+                          previous_file=str(editor.path) + ".old" if done.removal.old_file else None)
+    except ssh.SshError as error:
+        record["reason"] = "CONNECT_" + error.code
+    except ib.DeviceError as error:
+        record["reason"] = error.code
+    except ValueError as error:             # the D3 editor's own refusals (fixed texts, no device output)
+        record.update(reason="KNOWN_HOSTS_EDIT_FAILED", detail=str(error))
+    except OSError as error:                # a local write or read of known_hosts failed
+        record.update(reason="KNOWN_HOSTS_OS_ERROR", detail=error.strerror or "")
+    record.update(removed="removed" in edits, appended="appended" in edits)
+    if record["result"] == "NOT_REFRESHED" and edits:       # the file changed, the check through it did not pass
+        record["result"] = "NOT_VERIFIED"
+    evidence.write("host-key-refresh.json", record)
+    new, where = record["new_fingerprint"] or "-", f"{device.hostname} {device.address}"
+    if record["result"] == "REFRESHED":
+        print(f"[HOSTKEY] refreshed {where} {','.join(record['old_fingerprints'])} -> {new} "
+              f"known_hosts={editor.path} verification={record['verification']} basis=hostname+MAC", file=out)
+    elif record["result"] == "UNCHANGED":
+        print(f"[HOSTKEY] unchanged {where} {new} is already pinned; nothing was written", file=out)
+    elif record["result"] == "NOT_VERIFIED":
+        state = "the presented key was appended" if record["appended"] else "the presented key was NOT appended"
+        print(f"[HOSTKEY] refresh not verified {where} {new} {record['reason']}: {editor.path} was edited: the removal "
+              f"of the old lines of {device.address} had started and {state} (ssh-keygen kept the previous file as "
+              f"{editor.path}.old); check this switch before any upgrade", file=out)
+    else:
+        observed = record["identity"]["observed"]
+        seen = ("" if observed is None else f" expected={device.hostname}/{device.mac} "
+                f"observed={observed['hostname'] or '-'}/{observed['eth0_mac'] or '-'}")
+        print(f"[HOSTKEY] not refreshed {where} {new} {record['reason']}{seen}; known_hosts unchanged", file=out)
+    if record["result"] in ("REFRESHED", "UNCHANGED"):
+        print("[HOSTKEY] " + REFRESH_HINT, file=out)
+    print(f"evidence: {run_dir}", file=out)
+    return 0 if record["result"] in ("REFRESHED", "UNCHANGED") else 3   # 3: like an incomplete run (exit_code)
+
+
 def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
          link_run=None, timings=None, home=None, presented_connector=None):
     try:
@@ -444,6 +572,17 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         except ValueError:
             print(f"ERROR: --pin-unknown-host-keys needs --known-hosts to be your own ~/.ssh/known_hosts (not a "
                   f"link): {args.known_hosts}", file=out)
+            return EXIT_BAD_INPUT
+    refresh_editor = None
+    if args.refresh_selector is not None:   # R-023 (A2b): the D3 editor's own boundary, before anything connects
+        import pwd
+        import login_path
+        try:
+            refresh_editor = login_path.LocalKnownHostsEditor(Path(args.known_hosts), home=Path(
+                home if home is not None else pwd.getpwuid(os.getuid()).pw_dir))
+        except ValueError:
+            print(f"ERROR: --refresh-host-key needs --known-hosts to be your own ~/.ssh/known_hosts (not a link); "
+                  f"another file is only read, never edited: {args.known_hosts}", file=out)
             return EXIT_BAD_INPUT
     from dataclasses import replace
     from ibsw_upgrade_contract import load_global_text, normalize_upgrade, plan_input_paths, snapshot_inventory
@@ -536,6 +675,19 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         return EXIT_BAD_INPUT
     devices = list(snapshot.devices)
     names = [device.hostname for device in devices]
+    target = None
+    if args.refresh_selector is not None:   # R-023: exactly one switch of this run's selection (usable rows)
+        try:
+            chosen = select(args.refresh_selector, names)
+        except SelectorError as error:
+            print(f"ERROR: {error} among the switches this run selects; correct form: --refresh-host-key HOST, one "
+                  "selected IB switch", file=out)
+            return EXIT_BAD_INPUT
+        if len(chosen) != 1:
+            print(f"ERROR: --refresh-host-key names {len(chosen)} switches ({', '.join(chosen)}); one switch per run; "
+                  "correct form: --refresh-host-key HOST", file=out)
+            return EXIT_BAD_INPUT
+        target = devices[names.index(chosen[0])]
 
     kwargs = {} if link_run is None else {"run": link_run}
     addresses = [device.address for device in devices]
@@ -656,6 +808,15 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
                          **({"http_origins": origins, "http_base": endpoints[0].origin}
                             if endpoints and args.method == "http" else {}))
     make_ops = ops_factory or ib.LiveOps
+    if target is not None:                  # R-023 (A2b): refresh only; no password, no engine, no upgrade
+        return _refresh_host_key(
+            target, credentials, pins=pins, editor=refresh_editor, out=out, run_dir=_run_directory(args, paths, run_id),
+            connect=presented_connector or (lambda device, creds: ssh.connect_presented(device.address, creds,
+                                                                                         method="key")),
+            open_pinned=lambda device, fresh: make_ops(**dict(ops_arguments, pins=fresh))._open(device, "key"),
+            plan=dict(version=VERSION, run_id=run_id, argv=list(argv if argv is not None else sys.argv[1:]),
+                      mode="refresh-host-key", inputs={"csv": paths.csv_path, "global": paths.global_path},
+                      devices=[target.__dict__], key_fingerprint=key_fingerprint))
     ops = make_ops(**ops_arguments)
     password_check = None
     if password is not None:                # one check before the fan-out; v1 parity: three attempts

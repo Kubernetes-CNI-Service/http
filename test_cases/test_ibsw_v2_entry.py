@@ -22,10 +22,19 @@ option and adds the correct form taken from the parser's own usage (an unknown o
 the closest real option); --upgrade without --yes and --plan with --upgrade name both
 options and the form to write. Exit code 2, returned like every other input error, with no
 "read-only inspection" prefix, no connection and no write.
+
+Refresh-only (R-023/U1, v3.1.9 A2b): --refresh-host-key HOST names one switch of this run's
+selection whose host key changed; it cannot be combined with --upgrade, --pin-unknown-host-keys,
+--push or --plan, and an unmatched, out-of-selection or empty name is exit 2 before anything
+connects. The run logs in with the management key only (no password, no fallback), checks the
+hostname and eth0 MAC, then replaces only that address in the operator's own known_hosts (D3
+editor), reloads the pins and logs in again with them; any mismatch writes nothing, and the
+record says operator-forced-unverified. Nothing is upgraded in that run.
 """
 import contextlib
 import importlib.util
 import io
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -654,6 +663,375 @@ switches:
         self.assertEqual(code, 2, text)
         self.assertIn("--pin-unknown-host-keys", text)
         self.assertEqual((self.fleet.presented_to, self.fleet.commands, self.fleet.password_logins), ([], [], []))
+
+    # ------------------------------------------------------------ --refresh-host-key (v3.1.9 A2b; R-023/U1; 指导 WP-2)
+    # 需求文档 R-023 确认合同: 仅 v2 的显式 refresh-only，只处理已选范围且点名匹配的设备；只删这个 IP 的记录；不能与
+    # --upgrade 同用；本次仅公钥登录，无口令询问/认证回退/升级写入，仍核主机名与 MAC，失败即拒绝；后续升级必须另一次
+    # 正常运行；不带参数仍原严格拒绝且不改 known_hosts。实现约束: 复用 D3 (tools/login_path.py)，显式强制记录
+    # operator-forced-unverified，核实提示、旧/新指纹、目标 IP、确切 known_hosts 路径和身份期望/实际写进报告；编辑器只
+    # 操作调用者自己的 HOME/.ssh/known_hosts；HostPins 删除磁盘行后必须重新读入，不能用旧 pins 声称刷新成功。
+    # 指导 WP-2: 与 --upgrade、--pin-unknown-host-keys 互斥（计划已定），与 --push/--plan 互斥（D9-1 (a)）；身份按 M4
+    # 短名比较（D9-2 (a)，同 U7）。
+    def changed_key_home(self, *, sw03_names=None, bracket_old=False):
+        """known_hosts in an owned HOME: sw01, sw02 pinned to the keys they present, sw03 to an older key than the
+        one it presents now (its host key changed), between unrelated lines that must keep their bytes.
+        `sw03_names` replaces the host field of sw03's line; `bracket_old` adds the old key once more as a
+        hand-written `[192.0.2.43]:22` line."""
+        home = Path(self.tmp.name) / "home"
+        (home / ".ssh").mkdir(parents=True, exist_ok=True)
+        path = home / ".ssh" / "known_hosts"
+        old, other = ssh._sdk().ECDSAKey.generate(), ssh._sdk().ECDSAKey.generate()
+        lines = ["# operator note, kept as it is", f"198.51.100.7 {other.get_name()} {other.get_base64()}"]
+        for switch in self.switches:
+            key = old if switch.hostname == "sw03" else self.fleet.host_key(switch.hostname)
+            names = sw03_names if switch.hostname == "sw03" and sw03_names else switch.address
+            lines.append(f"{names} {key.get_name()} {key.get_base64()}")
+        if bracket_old:
+            lines.append(f"[192.0.2.43]:22 {old.get_name()} {old.get_base64()}")
+        lines.append(f"203.0.113.9 {other.get_name()} {other.get_base64()}")
+        path.write_text("\n".join(lines) + "\n")
+        self.common[self.common.index("--known-hosts") + 1] = str(path)
+        self.home = home
+        self.old_fingerprint = ssh.fingerprint(old.asbytes())
+        self.new_fingerprint = ssh.fingerprint(self.fleet.host_key("sw03").asbytes())
+        return path
+
+    def management_key_on(self, *names):
+        for switch in self.switches:
+            if switch.hostname in names:
+                keys = switch.home / ".ssh/authorized_keys"
+                keys.write_text(keys.read_text() + f"{self.key.get_name()} {self.key.get_base64()} mgmt\n")
+
+    def recording_ops(self, **kwargs):
+        """pinned_ops() that records every login: (hostname, method, fingerprints the run's pins hold for it)."""
+        ops = self.pinned_ops(**kwargs)
+        inner = ops.connector
+
+        def connect(device, method):
+            self.logins.append((device.hostname, method, frozenset(kwargs["pins"].fingerprints(device.address))))
+            return inner(device, method)
+        ops.connector = connect
+        return ops
+
+    def run_refresh(self, *extra):
+        """(exit code, output, password prompts) of one run with the U7/A2b seams (owned home, presented key)."""
+        out, asked, self.logins = io.StringIO(), [], []
+        code = self.entry(self.common + list(extra), out=out,
+                          password_reader=lambda prompt: asked.append(prompt) or SENTINEL,
+                          ops_factory=self.recording_ops, timings=FAST, home=getattr(self, "home", None),
+                          presented_connector=self.fleet.presented)
+        return code, out.getvalue(), asked
+
+    def nothing_happened(self, text, before, asked):
+        self.assertNotIn("unrecognized arguments", text, "--refresh-host-key is an option of upgrade2.py")
+        self.assertEqual((self.fleet.presented_to, self.fleet.commands, self.fleet.password_logins, self.logins, asked),
+                         ([], [], [], [], []), "nothing connects or asks before the arguments are right")
+        self.assertEqual(self.known_hosts_path.read_bytes(), before, "known_hosts keeps its bytes")
+        self.assertFalse((self.project / "99-output-ib_nvl").exists(), "no run directory")
+
+    def refresh_record(self):
+        import json
+        return json.loads((self.run_dir() / "host-key-refresh.json").read_text())
+
+    def test_refresh_host_key_names_one_selected_switch_or_exits_2(self):
+        """R-023「只处理已选范围且点名匹配的设备」「由权威清单解析该设备IB IP」(单 IB IP): out of --devices, unmatched,
+        two switches."""
+        self.known_hosts_path = self.changed_key_home()
+        self.management_key_on("sw01", "sw02", "sw03")
+        before = self.known_hosts_path.read_bytes()
+        for extra, message in ((["--devices", "sw01", "--refresh-host-key", "sw03"],
+                                "ERROR: --refresh-host-key: no device matches sw03"),
+                               (["--refresh-host-key", "sw07"], "ERROR: --refresh-host-key: no device matches sw07"),
+                               (["--refresh-host-key", "sw0[1-2]"], "ERROR: --refresh-host-key names 2 switches")):
+            with self.subTest(extra=extra):
+                code, text, asked = self.run_refresh(*extra)
+                self.assertIn(message, text)
+                self.assertIn("correct form: --refresh-host-key HOST", text)
+                self.assertEqual(code, 2, text)
+                self.nothing_happened(text, before, asked)
+
+    def test_refresh_host_key_cannot_be_combined_with_upgrade_pin_push_or_plan(self):
+        """R-023「不能与--upgrade同用」「无口令询问」; 计划 A2b「与upgrade互斥」; 指导 WP-2 4.1 + D9-1 (a)."""
+        self.known_hosts_path = self.changed_key_home()
+        self.management_key_on("sw03")
+        before = self.known_hosts_path.read_bytes()
+        for extra, other in ((["--upgrade", "-y"], "--upgrade"), (["--pin-unknown-host-keys"], "--pin-unknown-host-keys"),
+                             (["--push"], "--push"), (["--plan"], "--plan"), (["--password"], "--password")):
+            with self.subTest(other=other):
+                code, text, asked = self.run_refresh("--refresh-host-key", "sw03", *extra)
+                self.assertIn(f"ERROR: --refresh-host-key and {other} cannot be used together; correct form: "
+                              "--refresh-host-key HOST", text)
+                self.assertEqual(code, 2, text)
+                self.nothing_happened(text, before, asked)
+
+    def test_refresh_host_key_without_a_name_is_refused_and_changes_nothing(self):
+        """R-023「不带参数仍原严格拒绝且不改known_hosts」; 指导 WP-2 4.4「无参数时严格拒绝，exit 2、不改文件」."""
+        self.known_hosts_path = self.changed_key_home()
+        self.management_key_on("sw03")
+        before = self.known_hosts_path.read_bytes()
+        for extra, message in ((["--refresh-host-key"], "ERROR: argument --refresh-host-key: expected one argument"),
+                               (["--refresh-host-key", ""], "ERROR: --refresh-host-key: empty item")):
+            with self.subTest(extra=extra):
+                code, text, asked = self.run_refresh(*extra)
+                self.assertIn(message, text)
+                self.assertEqual(code, 2, text)
+                self.nothing_happened(text, before, asked)
+
+    def test_without_refresh_host_key_a_changed_key_stays_refused(self):
+        """R-023「不带参数仍原严格拒绝且不改known_hosts」: the strict refusal of a changed key is unchanged."""
+        path = self.changed_key_home()
+        self.management_key_on("sw01", "sw02", "sw03")
+        before = path.read_bytes()
+        code, text, asked = self.run_refresh("--devices", "sw03")
+        self.assertRegex(text, r"REVIEW_REQUIRED \(1\)[^\n]*\n  sw03  HOST_KEY_MISMATCH\n")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.fleet.presented_to, [], "no presented-key connection without the option")
+        self.assertNotIn("[HOSTKEY]", text)
+        self.assertEqual(code, 3, text)
+
+    def test_refresh_replaces_only_that_address_and_upgrades_nothing(self):
+        """R-023「只删这个IP的记录」「无…升级写入」「operator-forced-unverified」「核实提示、旧/新指纹、目标IP、确切
+        known_hosts路径和身份期望/实际分别写既有报告」「后续升级必须另一次正常运行」; 计划「单IP其余行保持」."""
+        path = self.changed_key_home()
+        self.management_key_on("sw03")
+        before = path.read_bytes().splitlines()
+        code, text, asked = self.run_refresh("--refresh-host-key", "sw03")
+        self.assertNotIn("unrecognized arguments", text)
+        after = path.read_bytes().splitlines()
+        self.assertEqual([line for line in after if not line.startswith(b"192.0.2.43 ")],
+                         [line for line in before if not line.startswith(b"192.0.2.43 ")],
+                         "every other line keeps its bytes and its order")
+        self.assertEqual(ssh.HostPins.load(path).fingerprints("192.0.2.43"), {self.new_fingerprint},
+                         "only the presented key is pinned for that address now")
+        self.assertIn(f"[HOSTKEY] refreshed sw03 192.0.2.43 {self.old_fingerprint} -> {self.new_fingerprint} "
+                      f"known_hosts={path.resolve()} verification=operator-forced-unverified basis=hostname+MAC", text)
+        self.assertIn("independent trusted channel", text, "the verification hint")
+        self.assertIn("run upgrade2.py again without --refresh-host-key", text, "the upgrade is another, normal run")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(asked, [], "no password is asked")
+        self.assertEqual(self.fleet.password_logins, [])
+        self.assertEqual(self.fleet.presented_to, ["sw03"])
+        self.assertTrue(self.fleet.commands and all(
+            host == "sw03" and command.startswith("hostname; cat ") for host, _method, command in self.fleet.commands),
+            "only identity reads, only on sw03: nothing is upgraded")
+        for switch in self.switches:
+            self.assertEqual([item.name for item in switch.home.iterdir() if item.name.startswith(".ibsw-")], [])
+        record = self.refresh_record()
+        self.assertEqual({key: record[key] for key in ("hostname", "address", "known_hosts", "old_fingerprints",
+                                                       "new_fingerprint", "verification", "result")},
+                         dict(hostname="sw03", address="192.0.2.43", known_hosts=str(path.resolve()),
+                              old_fingerprints=[self.old_fingerprint], new_fingerprint=self.new_fingerprint,
+                              verification="operator-forced-unverified", result="REFRESHED"))
+        self.assertEqual(record["identity"], dict(expected=dict(hostname="sw03", eth0_mac="02:00:00:00:00:2b"),
+                                                  observed=dict(hostname="sw03", eth0_mac="02:00:00:00:00:2b")))
+        self.assertIn("independent trusted channel", record["hint"])
+
+    def test_the_check_after_the_refresh_logs_in_with_the_reloaded_pins(self):
+        """R-023「HostPins在内存持快照，删除磁盘行不是更新会话pins；刷新重试必须绑定新读入的同一确切文件与目标，不能
+        继续用旧pins后声称刷新成功」; 指导 WP-2 4.3「重载 HostPins→再核身份」."""
+        self.changed_key_home()
+        self.management_key_on("sw03")
+        code, text, _asked = self.run_refresh("--refresh-host-key", "sw03")
+        self.assertEqual(self.logins, [("sw03", "key", frozenset({self.new_fingerprint}))],
+                         "one key login after the refresh, through pins read again from the edited file")
+        self.assertEqual(len(self.fleet.commands), 2, "the identity is read on the presented session and again")
+        self.assertEqual(code, 0, text)
+
+    def test_a_failed_check_through_the_reloaded_pins_is_never_reported_as_refreshed(self):
+        """R-023「不能继续用旧pins后声称刷新成功」; 指导 WP-2「operator-forced-unverified 不写成功」: the second login
+        (through the pins read again) fails after the edit, so the run says the refresh is not verified, exit != 0."""
+        path = self.changed_key_home()
+        self.management_key_on("sw03")
+
+        def unreachable(device, method):
+            raise ssh.SshError("CONNECT_FAILED")
+
+        def failing(**kwargs):
+            ops = self.recording_ops(**kwargs)
+            ops.connector = unreachable
+            return ops
+        out, self.logins = io.StringIO(), []
+        code = self.entry(self.common + ["--refresh-host-key", "sw03"], out=out, password_reader=lambda prompt: SENTINEL,
+                          ops_factory=failing, timings=FAST, home=self.home, presented_connector=self.fleet.presented)
+        text = out.getvalue()
+        self.assertIn(f"[HOSTKEY] refresh not verified sw03 192.0.2.43 {self.new_fingerprint} CONNECT_CONNECT_FAILED",
+                      text)
+        self.assertNotIn("[HOSTKEY] refreshed", text)
+        self.assertNotIn(self.REFRESH_DONE, text)
+        self.assertIn("the presented key was appended", text)
+        record = self.refresh_record()
+        self.assertEqual((record["result"], record["removed"], record["appended"]), ("NOT_VERIFIED", True, True))
+        self.assertEqual(ssh.HostPins.load(path).fingerprints("192.0.2.43"), {self.new_fingerprint},
+                         "the file was edited before the check; the report says so instead of claiming success")
+        self.assertNotEqual(code, 0, text)
+
+    REFRESH_DONE = "run upgrade2.py again without --refresh-host-key"
+
+    def test_a_line_shared_with_host_names_is_refused_before_anything_connects(self):
+        """R-023「只删这个IP的记录，不改主机名记录」: `ssh-keygen -R <IP>` removes a whole `name,IP` line (independent
+        review 319-A2b M1), so such a line is exit 2 before any connection, with the way out (split the line)."""
+        for names in ("sw03,192.0.2.43", "192.0.2.43,sw03"):
+            with self.subTest(names=names):
+                self.known_hosts_path = self.changed_key_home(sw03_names=names)
+                self.management_key_on("sw03")
+                before = self.known_hosts_path.read_bytes()
+                code, text, asked = self.run_refresh("--refresh-host-key", "sw03")
+                self.assertIn(f"ERROR: --refresh-host-key: sw03 192.0.2.43 shares a known_hosts line with other names "
+                              f"({names})", text)
+                self.assertIn("split it so 192.0.2.43 has a line of its own", text)
+                self.assertEqual(code, 2, text)
+                self.nothing_happened(text, before, asked)
+
+    def test_an_old_key_left_under_another_spelling_is_never_reported_as_refreshed(self):
+        """R-023「不能继续用旧pins后声称刷新成功」: a hand-written `[IP]:22` line is not removed by `ssh-keygen -R IP`
+        (independent review S2); the pins read again must hold only the presented key, else no login through them
+        and no success claim."""
+        path = self.changed_key_home(bracket_old=True)
+        self.management_key_on("sw03")
+        code, text, _asked = self.run_refresh("--refresh-host-key", "sw03")
+        self.assertIn(f"[HOSTKEY] refresh not verified sw03 192.0.2.43 {self.new_fingerprint} KNOWN_HOSTS_EDIT_FAILED",
+                      text)
+        self.assertNotIn("[HOSTKEY] refreshed", text)
+        record = self.refresh_record()
+        self.assertEqual((record["result"], record["detail"]),
+                         ("NOT_VERIFIED", "another key is still pinned for this address after the reload"))
+        self.assertEqual(self.logins, [], "no login through pins that still hold the old key")
+        self.assertIn(self.old_fingerprint, ssh.HostPins.load(path).fingerprints("192.0.2.43"))
+        self.assertNotEqual(code, 0, text)
+
+    def test_a_failed_append_after_the_removal_reports_the_edited_file(self):
+        """R-023「失败即拒绝」with the real file state (independent review S1): D3 has removed the old lines, the append
+        fails; the run says the file was edited and the presented key was not appended, and keeps its record."""
+        import errno
+        from unittest import mock
+        load_entry()
+        import login_path
+        for error in (OSError(errno.ENOSPC, "No space left on device"), ValueError("invalid host key")):
+            with self.subTest(error=type(error).__name__):
+                path = self.changed_key_home()
+                self.management_key_on("sw03")
+                try:
+                    with mock.patch.object(login_path.LocalKnownHostsEditor, "append", side_effect=error):
+                        code, text, _asked = self.run_refresh("--refresh-host-key", "sw03")
+                    self.assertIn(f"[HOSTKEY] refresh not verified sw03 192.0.2.43 {self.new_fingerprint} ", text)
+                    self.assertIn("the presented key was NOT appended", text)
+                    self.assertNotIn("known_hosts unchanged", text)
+                    record = self.refresh_record()
+                    self.assertEqual((record["result"], record["removed"], record["appended"]),
+                                     ("NOT_VERIFIED", True, False))
+                    self.assertEqual(ssh.HostPins.load(path).fingerprints("192.0.2.43"), set(), "old lines removed")
+                    self.assertNotEqual(code, 0, text)
+                finally:
+                    shutil.rmtree(self.project / "99-output-ib_nvl", ignore_errors=True)
+                    self.fleet.presented_to.clear()
+                    self.fleet.commands.clear()
+
+    def test_a_key_login_failure_never_falls_back_to_a_password(self):
+        """R-023「本次仅公钥登录，无口令询问/认证回退」「失败即拒绝」: sw03 does not accept the management key."""
+        path = self.changed_key_home()
+        before = path.read_bytes()
+        code, text, asked = self.run_refresh("--refresh-host-key", "sw03")
+        self.assertIn("[HOSTKEY] not refreshed sw03 192.0.2.43 - CONNECT_AUTH_REJECTED", text)
+        self.assertEqual((asked, self.fleet.password_logins), ([], []), "no password asked, none tried")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.refresh_record()["result"], "NOT_REFRESHED")
+        self.assertNotEqual(code, 0, text)
+
+    def test_the_real_presented_key_login_is_asked_for_the_key_only(self):
+        """R-023「本次仅公钥登录，无口令询问/认证回退」 through the entry's own connector (no presented_connector seam):
+        fleet_ssh.connect_presented is called with method "key", never "any" (key, then password)."""
+        import types
+        from unittest import mock
+        self.changed_key_home()
+        self.management_key_on("sw03")
+        calls = []
+
+        def presented(address, credentials, *, method="any", sock_factory=None):
+            calls.append((address, method, credentials.password))
+            switch = self.fleet.by_address[address]
+            return self.fleet.presented(types.SimpleNamespace(hostname=switch.hostname, address=address), credentials)
+        out, self.logins = io.StringIO(), []
+        with mock.patch.object(ssh, "connect_presented", presented):
+            code = self.entry(self.common + ["--refresh-host-key", "sw03"], out=out,
+                              password_reader=lambda prompt: self.fail("no password is asked"),
+                              ops_factory=self.recording_ops, timings=FAST, home=self.home)
+        self.assertEqual(calls, [("192.0.2.43", "key", None)], out.getvalue())
+        self.assertEqual(code, 0, out.getvalue())
+
+    def test_a_hostname_or_mac_mismatch_appends_nothing_and_reports_both_sides(self):
+        """R-023「仍核完整主机名与MAC，失败即拒绝」「身份期望/实际…写既有报告」; 指导 WP-2「hostname 不符与 MAC 不符各一条
+        （不追加）」「任一不符不改 known_hosts、operator-forced-unverified 不写成功」."""
+        sw03 = self.switches[2]
+        for side in ("hostname", "mac"):
+            with self.subTest(side=side):
+                path = self.changed_key_home()
+                self.management_key_on("sw03")
+                hostname = (sw03.bin / "hostname").read_text()
+                address = (sw03.sysroot / "sys/class/net/eth0/address").read_text()
+                if side == "hostname":
+                    (sw03.bin / "hostname").write_text("#!" + sys.executable + "\nprint('sw93')\n")
+                else:
+                    (sw03.sysroot / "sys/class/net/eth0/address").write_text("02:00:00:00:00:99\n")
+                before = path.read_bytes()
+                try:
+                    code, text, _asked = self.run_refresh("--refresh-host-key", "sw03")
+                    self.assertEqual(path.read_bytes(), before, "nothing removed, nothing appended")
+                    self.assertIn(f"[HOSTKEY] not refreshed sw03 192.0.2.43 {self.new_fingerprint} "
+                                  "DEVICE_IDENTITY_MISMATCH", text)
+                    self.assertNotIn("[HOSTKEY] refreshed", text)
+                    record = self.refresh_record()
+                    self.assertEqual((record["result"], record["reason"]), ("NOT_REFRESHED", "DEVICE_IDENTITY_MISMATCH"))
+                    observed = dict(hostname="sw93", eth0_mac="02:00:00:00:00:2b") if side == "hostname" else \
+                        dict(hostname="sw03", eth0_mac="02:00:00:00:00:99")
+                    self.assertEqual(record["identity"], dict(expected=dict(hostname="sw03", eth0_mac="02:00:00:00:00:2b"),
+                                                              observed=observed))
+                    self.assertNotEqual(code, 0, text)
+                finally:
+                    (sw03.bin / "hostname").write_text(hostname)
+                    (sw03.sysroot / "sys/class/net/eth0/address").write_text(address)
+                    shutil.rmtree(self.project / "99-output-ib_nvl", ignore_errors=True)
+                    self.fleet.presented_to.clear()
+                    self.fleet.commands.clear()
+
+    def test_refresh_needs_a_plain_entry_for_that_address(self):
+        """R-023 covers a changed key (需求 R-020 首次登记:「密钥变化仍归 v3.1.9 R-023/U1」); a never-pinned address
+        is --pin-unknown-host-keys' case and an @ marker line is refused as before (「不支持的refresh路径按原安全边界
+        拒绝」): both exit 2 before anything connects."""
+        key = self.fleet.host_key("sw03")
+        for case, extra, message in (
+                ("unknown", "", "--refresh-host-key: sw03 192.0.2.43 has no known_hosts entry"),
+                ("marker", f"@revoked 192.0.2.43 {key.get_name()} {key.get_base64()}\n",
+                 "--refresh-host-key: sw03 192.0.2.43 has an @ marker line")):
+            with self.subTest(case=case):
+                self.known_hosts_path = self.own_known_hosts(unpinned=("sw03",), extra=extra)
+                self.management_key_on("sw03")
+                before = self.known_hosts_path.read_bytes()
+                code, text, asked = self.run_refresh("--refresh-host-key", "sw03")
+                self.assertIn(message, text)
+                self.assertEqual(code, 2, text)
+                self.nothing_happened(text, before, asked)
+
+    def test_another_known_hosts_file_is_only_read_never_edited_by_refresh(self):
+        """R-023「LocalKnownHostsEditor只可操作调用者自己的HOME/.ssh/known_hosts；现有自定义--known-hosts读取能力不删，
+        但不因此放宽编辑器对任意路径的写权限」; 计划「原编辑器路径权限」: another file and a link are exit 2."""
+        own = self.changed_key_home()
+        self.management_key_on("sw03")
+        link = Path(self.tmp.name) / "link-home"
+        (link / ".ssh").mkdir(parents=True)
+        (link / ".ssh" / "known_hosts").symlink_to(own)
+        own_bytes = own.read_bytes()
+        for case, value, home in (("another file", self.known_hosts, self.home),
+                                  ("a link", link / ".ssh" / "known_hosts", link)):
+            with self.subTest(case=case):
+                self.known_hosts_path = Path(value)
+                before = self.known_hosts_path.read_bytes()
+                self.common[self.common.index("--known-hosts") + 1] = str(value)
+                self.home = home
+                code, text, asked = self.run_refresh("--refresh-host-key", "sw03")
+                self.assertIn("ERROR: --refresh-host-key needs --known-hosts to be your own ~/.ssh/known_hosts", text)
+                self.assertEqual(code, 2, text)
+                self.nothing_happened(text, before, asked)
+                self.assertEqual(own.read_bytes(), own_bytes, "the operator's own file is not edited either")
 
     # ------------------------------------------------------------ several HTTP addresses (owner 2026-10-24)
     def second_network(self, address, *, device, server_address, configured):

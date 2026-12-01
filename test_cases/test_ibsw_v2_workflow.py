@@ -407,6 +407,65 @@ class A4cWorkflowTest(unittest.TestCase):
                 self.assertEqual(records["sw06"]["fingerprint"],
                                  ssh.fingerprint(world.fleet.host_key("sw06").asbytes()), "listed for review")
 
+    def test_a_changed_host_key_is_refreshed_for_one_switch_then_a_normal_run_checks_it(self):
+        """R-023/U1 (v3.1.9 A2b; 指导 WP-2 第 5 条 workflow): the real upgrade2.py entry -> D3 editor
+        (tools/login_path.py, OpenSSH ssh-keygen) -> a synthetic ~/.ssh/known_hosts -> HostPins read again -> the real
+        hostname + eth0 MAC check -> the report. sw02's host key changed: a normal run refuses it
+        (HOST_KEY_MISMATCH, known_hosts unchanged); --refresh-host-key sw02 replaces only that address and upgrades
+        nothing; the next normal run checks sw02 like the others (需求 R-023「后续升级必须另一次正常运行」). When the
+        eth0 MAC does not match, the refresh writes nothing and the report keeps the expected and observed values
+        (「失败即拒绝」「身份期望/实际…写既有报告」), and the next normal run still refuses the changed key."""
+        names = ("sw01", "sw02", "sw03")
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch):
+                world = EntryWorld(self, [(name, "25.02.8008") for name in names])
+                for switch in world.switches.values():          # key-only: every switch accepts the management key
+                    keys = switch.home / ".ssh/authorized_keys"
+                    keys.write_text(keys.read_text() + f"{world.key.get_name()} {world.key.get_base64()} mgmt\n")
+                sw02, old = world.switches["sw02"], ssh._sdk().ECDSAKey.generate()
+                new = ssh.fingerprint(world.fleet.host_key("sw02").asbytes())
+                text = world.known_hosts.read_text()
+                line = next(item for item in text.splitlines() if item.startswith(sw02.address + " "))
+                world.known_hosts.write_text(text.replace(line, f"{sw02.address} {old.get_name()} {old.get_base64()}"))
+                if mismatch:
+                    (sw02.sysroot / "sys/class/net/eth0/address").write_text("02:00:00:00:00:99\n")
+                before = world.known_hosts.read_bytes()
+                code, text = world.run("--os")
+                self.assertEqual(world.section(text, "REVIEW_REQUIRED"), {"sw02": "HOST_KEY_MISMATCH"}, text)
+                self.assertEqual(world.known_hosts.read_bytes(), before)
+                code, text = world.run("--refresh-host-key", "sw02", home=world.home,
+                                       presented_connector=world.fleet.presented)
+                self.assertNotIn("unrecognized arguments", text)
+                [refresh] = [path for path in world.run_dirs() if (path / "host-key-refresh.json").is_file()]
+                record = json.loads((refresh / "host-key-refresh.json").read_text())
+                self.assertEqual(world.fleet.presented_to, ["sw02"])
+                self.assertEqual({key: record[key] for key in ("hostname", "address", "known_hosts")},
+                                 dict(hostname="sw02", address=sw02.address, known_hosts=str(world.known_hosts)))
+                self.assertEqual(record["identity"]["expected"], dict(hostname="sw02", eth0_mac=sw02.mac))
+                if mismatch:
+                    self.assertEqual((record["result"], record["reason"]), ("NOT_REFRESHED", "DEVICE_IDENTITY_MISMATCH"))
+                    self.assertEqual(record["identity"]["observed"], dict(hostname="sw02", eth0_mac="02:00:00:00:00:99"))
+                    self.assertNotEqual(code, 0, text)
+                    self.assertEqual(world.known_hosts.read_bytes(), before, "nothing removed, nothing appended")
+                    code, text = world.run("--os")
+                    self.assertEqual(world.section(text, "REVIEW_REQUIRED"), {"sw02": "HOST_KEY_MISMATCH"}, text)
+                    continue
+                self.assertEqual(code, 0, text)
+                self.assertEqual((record["result"], record["verification"], record["new_fingerprint"]),
+                                 ("REFRESHED", "operator-forced-unverified", new))
+                self.assertEqual(record["old_fingerprints"], [ssh.fingerprint(old.asbytes())])
+                pins = ssh.HostPins.load(world.known_hosts)
+                self.assertEqual(pins.fingerprints(sw02.address), {new})
+                for name in ("sw01", "sw03"):
+                    self.assertEqual(pins.fingerprints(world.switches[name].address),
+                                     {ssh.fingerprint(world.fleet.host_key(name).asbytes())})
+                self.assertEqual([path.name for path in sw02.home.iterdir() if path.name.startswith(".ibsw-")], [])
+                code, text = world.run("--os")
+                self.assertEqual(set(world.section(text, "AT_TARGET")), set(names), text)
+                self.assertEqual(world.section(text, "REVIEW_REQUIRED"), {}, text)
+                self.assertEqual(code, 0, text)
+                self.assertEqual(len(world.run_dirs()), 3)
+
     def test_a_rerun_verifies_a_switch_the_interrupted_run_left_unknown(self):
         """G9 (R-049; 指导 8.25.9): the first run installs the OS on sw01 but its verification ends UNKNOWN
         (the result was lost); the next --upgrade run finds sw01 at target, sees the earlier run had no final
