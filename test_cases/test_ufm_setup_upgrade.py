@@ -1754,7 +1754,20 @@ def main():
             item["timezone"] = args[1]
             save(state)
             return 0
+        if args == ["timesync-status"]:   # v3.1.9 B4 (I-011): systemd 255 layout (inferred)
+            synced = item.get("ntp_synced", "no") == "yes"
+            print("       Server: " + ("203.0.113.123 (ntp.ubuntu.com)" if synced else "(null) (ntp.ubuntu.com)"))
+            print(" Packet count: " + ("5" if synced else "0"))
+            return 0
         return 1
+    if tool == "dig":
+        # v3.1.9 B4 (I-011): every DNS server answers unless the state silences it; nothing really waits
+        server = next((value[1:] for value in args if value.startswith("@")), "")
+        if item.get("dns_reply", {}).get(server, item.get("dns_default", "answer")) == "timeout":
+            print(";; connection timed out; no servers could be reached")
+            return 9
+        print("203.0.113.123")
+        return 0
     if tool == "ssh-keygen" and args[:2] == ["-q", "-t"] and "-f" in args:
         path = args[args.index("-f") + 1]
         with open(path, "w") as handle:
@@ -1838,7 +1851,7 @@ FAKE_TOOL_NAMES = ("hostname", "hostnamectl", "ip", "netplan", "ipmitool", "sha2
                    "systemctl", "timedatectl", "getent", "ssh-keygen", "ssh", "ping", "wget", "tar",
                    "systemd-run", "ufm-fake-os-upgrade", "ibstat", "arping",
                    "ufm_ha_cluster", "drbdadm", "ufm_enterprise_sanity.sh", "nohup", "timeout", "docker", "pcs",
-                   "networkctl", "sleep")
+                   "networkctl", "sleep", "dig")
 FAKE_TOOL = FAKE_TOOL.replace("# {networkd_units}\n", inspect.getsource(networkd_units))
 TEST_KEY_BLOB = "AAAAC3NzaC1lZDI1NTE5AAAAITESTKEYmgmtserver"
 UBUNTU_RESOLVED = "[Resolve]\n#DNS=\n#FallbackDNS=\n#Domains=\n#DNSSEC=no\n"
@@ -2909,6 +2922,34 @@ class SimulatedUpgradeAndHaTest(ConfiguredPairCase):
             self.assertEqual(again[name].status, "UP_TO_DATE", again[name].detail)
             self.assertEqual(self.outcomes(again[name])[-1], ("upgrade", "UNCHANGED"))
             self.assertEqual((state["ufms"][name]["os_upgrade_runs"], len(state["ufms"][name]["wget"])), (1, 1))
+
+    def test_i011_every_dns_server_silent_check_and_config_upgrade_end_as_with_dns_plus_attention(self):
+        # v3.1.9 B4, 问题文档 I-011 验收 workflow: 在 DNS 全部不可用的模拟设备上，check 和 config-upgrade 都能跑完，
+        # 结果与 DNS 可用时相同，只是多了「注意」行.
+        self.make_upgraded()
+        runs = {}
+        for reply in ("answer", "timeout"):   # the same pair, first with every DNS server answering, then silent
+            state = json.loads(self.state_path.read_text())
+            for name in ("ufm01", "ufm02"):
+                state["ufms"][name]["dns_default"] = reply
+            self.state_path.write_text(json.dumps(state))
+            checked, _state, _calls, logs = self.run_login(action="check", apply=False)
+            applied, _state, _calls, _logs = self.run_login(action="config_upgrade_all")
+            runs[reply] = (checked, applied, logs)
+        dns = self.session.plan.dns
+        for name in ("ufm01", "ufm02"):
+            self.assertEqual(runs["answer"][1][name].status, "UP_TO_DATE", runs["answer"][1][name].detail)
+            for index in (0, 1):   # check, config-upgrade
+                quiet, silent = runs["answer"][index][name], runs["timeout"][index][name]
+                self.assertEqual((silent.status, self.outcomes(silent)), (quiet.status, self.outcomes(quiet)),
+                                 silent.detail)
+                self.assertFalse([item for item in quiet.facts.get("attention", [])
+                                  if "DNS 不可用" in item or "DNS 服务器" in item], quiet.facts)
+                unavailable = [item for item in silent.facts.get("attention", []) if "DNS 不可用" in item]
+                self.assertEqual(len(unavailable), 1, silent.facts)
+                for server in dns:
+                    self.assertIn(server, unavailable[0])
+        self.assertRegex(runs["timeout"][2], r"注意: [^\n]*DNS 不可用")
 
     def test_check_reports_config_version_trust_and_ha_without_changes(self):
         # Owner 2026-10-20: a node that accepts the new password gets every read-only check.
@@ -5731,6 +5772,286 @@ class UpgradeScriptTest(unittest.TestCase):
         facts = self.block(self.vendor("20261126-08_00_00", "UFM_OS_UPGRADE", "STARTED"))
         self.assertEqual((facts.get("block"), facts.get("failed"), facts.get("attention")), ("incomplete", "", ""))
         self.assertEqual((facts.get("started"), facts.get("last_step")), ("20261126-08_00_00", "UFM_OS_UPGRADE"))
+
+
+# v3.1.9 B4 (问题文档 I-011): the device tools of the DNS/NTP diagnosis. dig answers, answers that the name does
+# not exist, or times out (2 s on the injected clock, nothing really waits) per server; date reads that clock.
+# timeout runs its command with its limit in FAKE_TIMEOUT; a hanging dig or timesync-status takes 15 s of the
+# clock, or only the limit, and then ends as coreutils timeout does (exit 124).
+DIAG_TOOL = r'''#!{python}
+import json, os, sys
+STATE = os.environ["FAKE_DIAG_STATE"]
+state = json.load(open(STATE))
+tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+if tool == "timeout":
+    os.environ["FAKE_TIMEOUT"] = args[0]
+    os.execvp(args[1], args[1:])
+
+
+def hang():
+    limit = int(os.environ.get("FAKE_TIMEOUT", "0")) or 15
+    state["clock"] += min(limit, 15)
+    return 124 if limit < 15 else 9
+
+
+code = 1
+if tool == "date" and args == ["+%s"]:
+    print(state["clock"])
+    code = 0
+elif tool == "dig":
+    state["calls"].append(args)
+    server = next(value[1:] for value in args if value.startswith("@"))
+    mode = state["dig"].get(server, "answer")
+    if mode == "answer":
+        print("203.0.113.123" if "+short" in args else
+              ";; ->>HEADER<<- opcode: QUERY, status: NOERROR\n;; ANSWER SECTION:\nx. 60 IN A 203.0.113.123")
+        code = 0
+    elif mode == "nxdomain":
+        print("" if "+short" in args else ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN")
+        code = 0
+    elif mode == "timeout":
+        state["clock"] += 2
+        print(";; connection timed out; no servers could be reached")
+        code = 9
+    elif mode == "hang":   # a dig that does not keep to +time
+        code = hang()
+    else:   # a broken dig: odd output that looks like the facts of the check it rides on
+        print("synced=yes\nwould_timezone=yes")
+        code = 10
+elif tool == "timedatectl":
+    if args == ["show", "-p", "Timezone", "--value"]:
+        print("Etc/UTC")
+        code = 0
+    elif args == ["show", "-p", "NTPSynchronized", "--value"]:
+        print(state["synced"])
+        code = 0
+    elif args == ["timesync-status"] and state["timesync"] == "HANG":
+        code = hang()
+    elif args == ["timesync-status"] and state["timesync"] is not None:
+        print(state["timesync"], end="")
+        code = 0
+json.dump(state, open(STATE, "w"))
+sys.exit(code)
+'''
+# `timedatectl timesync-status` while nothing answers (systemd 255 layout, inferred) and once synchronised
+TIMESYNC_SILENT = "       Server: (null) (ntp.example.test)\nPoll interval: 0 (min: 32s; max 34min 8s)\n Packet count: 0\n"
+TIMESYNC_SYNCED = ("       Server: 203.0.113.123 (ntp.example.test)\nPoll interval: 34min 8s (min: 32s; max 34min 8s)\n"
+                   "         Leap: normal\n      Stratum: 2\n Packet count: 5\n")
+
+
+class DnsNtpDiagnosisTest(unittest.TestCase):
+    """v3.1.9 B4 (指导 WP-7; 问题文档 I-011, I-042): step_timezone's existing remote check also asks every DNS server
+    of global with dig and, while NTP is not synchronised, reads timedatectl timesync-status; step_dns without a
+    global DNS notes that a static address loses the DNS of DHCP. Only attention items: no step outcome changes.
+    The check script really runs in bash with fake device tools (dig, date as the injected clock, timedatectl)."""
+
+    DNS = ["192.0.2.53", "198.51.100.53"]
+    NTP_NAME = "ntp.example.test"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        (base / "inputs").mkdir()
+        self.plan = ufm.build_plan(make_inputs(base / "inputs"))
+        self.plan.dns, self.plan.ntp, self.plan.timezone = list(self.DNS), ["203.0.113.1", self.NTP_NAME], ""
+        (base / "run").mkdir()
+        self.lines = []
+        self.session = ufm.Session(self.plan, ufm.Credentials("root", "New-Pw-2026!", "", "cumulus"), 5, base / "run",
+                                   self.lines.append, lambda: "", spines=[], routes={})
+        self.session.run_script = self.remote
+        self.node = self.plan.nodes[0]
+        self.shim = base / "shim"
+        self.shim.mkdir()
+        tool = self.shim / "_diag_tool.py"
+        tool.write_text(DIAG_TOOL.replace("{python}", sys.executable), encoding="utf-8")
+        tool.chmod(0o755)
+        for name in ("date", "dig", "timedatectl", "timeout"):
+            (self.shim / name).symlink_to("_diag_tool.py")
+        for name in ("sed", "head", "tr", "cat", "grep", "cut", "awk"):
+            for directory in ("/usr/bin", "/bin"):
+                if os.path.exists(f"{directory}/{name}"):
+                    (self.shim / name).symlink_to(f"{directory}/{name}")
+                    break
+        self.state_path = base / "diag.json"
+        self.set_state()
+        self.scripts = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set_state(self, dig=None, synced="yes", timesync=TIMESYNC_SYNCED):
+        self.state_path.write_text(json.dumps({"clock": 1000, "calls": [], "dig": dig or {}, "synced": synced,
+                                               "timesync": timesync}), encoding="utf-8")
+
+    def state(self):
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def remote(self, node, result, step, script, **_kwargs):
+        """Session.run_script on the device: the generated script runs in bash with only the shim on PATH."""
+        self.scripts.append((step, script))
+        path = Path(self.tmp.name) / f"{len(self.scripts):03d}-{step}.sh"
+        path.write_text(script if script.endswith("\n") else script + "\n", encoding="utf-8")
+        done = subprocess.run(["/bin/bash", str(path)], env={"PATH": str(self.shim),
+                                                            "FAKE_DIAG_STATE": str(self.state_path)},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=60, check=False)
+        if done.returncode != 0:   # as run_script: a script that fails fails the step
+            raise ufm.UfmError(f"{step}: 远端脚本退出码 {done.returncode}: {done.stdout.decode()}")
+        return done.stdout.decode()
+
+    def timezone(self, apply=False):
+        result = ufm.NodeResult(self.node.hostname, "primary")
+        self.session.apply = apply
+        outcome = self.session.step_timezone(self.node, result)
+        return outcome, result
+
+    def test_i011_every_dns_server_is_asked_and_a_reply_or_no_such_name_is_quiet(self):
+        # I-011 期望 1: dig @<服务器> <名字> +time=2 +tries=1 for every DNS server of global, the name is the NTP
+        # domain name of global; 「名字不存在」也算有应答. 验收: DNS and NTP fine -> no extra output at all.
+        self.set_state(dig={self.DNS[0]: "answer", self.DNS[1]: "nxdomain"})
+        outcome, result = self.timezone()
+        self.assertEqual([call[:4] for call in self.state()["calls"]],
+                         [[f"@{server}", self.NTP_NAME, "+time=2", "+tries=1"] for server in self.DNS])
+        self.assertEqual(outcome, "SKIPPED")
+        self.assertEqual(result.facts.get("attention", []), [])
+        self.assertEqual(self.lines, [], "DNS 和 NTP 都正常时，没有任何额外输出")
+        self.assertEqual([step for step, _script in self.scripts], ["timezone-check"],
+                         "在已有的远端会话里顺带执行，不额外登录")
+
+    def test_i011_a_silent_server_is_named_and_all_silent_is_dns_unavailable(self):
+        # I-011 期望 1: 没有应答的服务器逐台点名提示；全部没有应答时，提示 DNS 不可用. Only attention (期望 3).
+        self.set_state(dig={self.DNS[1]: "timeout"})
+        outcome, result = self.timezone()
+        attention = result.facts.get("attention", [])
+        self.assertEqual(outcome, "SKIPPED")
+        self.assertEqual(len([item for item in attention if self.DNS[1] in item]), 1, attention)
+        self.assertFalse([item for item in attention if self.DNS[0] in item], attention)
+        self.assertFalse([item for item in attention if "DNS 不可用" in item], attention)
+        self.assertTrue([line for line in self.lines if "注意" in line and self.DNS[1] in line], self.lines)
+
+        self.set_state(dig={server: "timeout" for server in self.DNS})
+        outcome, result = self.timezone()
+        attention = result.facts.get("attention", [])
+        self.assertEqual(outcome, "SKIPPED")
+        unavailable = [item for item in attention if "DNS 不可用" in item]
+        self.assertEqual(len(unavailable), 1, attention)
+        for server in self.DNS:
+            self.assertIn(server, unavailable[0])
+
+    def test_i011_without_dig_the_dns_check_is_skipped_and_noted(self):
+        # I-011 期望 3: 设备上没有 dig ... 跳过排查并注明，不报错
+        (self.shim / "dig").unlink()
+        outcome, result = self.timezone()
+        self.assertEqual(outcome, "SKIPPED")
+        self.assertTrue([item for item in result.facts.get("attention", []) if "dig" in item and "跳过" in item],
+                        result.facts)
+
+    def test_i011_one_node_stops_at_its_10_second_limit_and_says_so(self):
+        # I-011 期望 3 / D9-7 (10 s): 每次查询超时 2 秒、只试一次；每台设备的排查总时长有上限，超过就停止排查，并注明
+        # 「排查超时」. The clock is injected: each silent server takes 2 s of it.
+        self.plan.dns = [f"192.0.2.{51 + index}" for index in range(7)]
+        self.set_state(dig={server: "timeout" for server in self.plan.dns})
+        outcome, result = self.timezone()
+        state = self.state()
+        self.assertEqual(outcome, "SKIPPED")
+        self.assertLessEqual(state["clock"] - 1000, 10, "D9-7: at most 10 s per device")
+        self.assertGreater(len(state["calls"]), 0)
+        self.assertLess(len(state["calls"]), len(self.plan.dns), "the diagnosis stops at the limit")
+        self.assertTrue([item for item in result.facts.get("attention", []) if "排查超时" in item], result.facts)
+
+    def test_i011_ntp_not_synchronised_names_the_server_its_reply_and_the_name_resolution(self):
+        # I-011 期望 2: NTPSynchronized 不是 yes 时，提示里附上 timesync-status 里当前在连哪台服务器、有没有收到应答；
+        # NTP 域名的解析结果. The existing notice stays as it was.
+        self.set_state(dig={self.DNS[0]: "answer", self.DNS[1]: "timeout"}, synced="no", timesync=TIMESYNC_SILENT)
+        _outcome, result = self.timezone()
+        ntp = [item for item in result.facts.get("attention", []) if "NTP 尚未同步" in item]
+        self.assertEqual(len(ntp), 1, result.facts)
+        self.assertIn("NTP 尚未同步（timedatectl NTPSynchronized≠yes），请检查 NTP 服务器可达性", ntp[0])
+        self.assertIn("(null) (ntp.example.test)", ntp[0], "the server timesync-status names")
+        self.assertIn("未收到应答", ntp[0], "Packet count 0")
+        self.assertIn(self.NTP_NAME, ntp[0])
+        self.assertIn("203.0.113.123", ntp[0], "the NTP name as the DNS of global resolves it")
+
+        self.set_state(dig={server: "timeout" for server in self.DNS}, synced="no", timesync=TIMESYNC_SILENT)
+        _outcome, result = self.timezone()
+        ntp = [item for item in result.facts.get("attention", []) if "NTP 尚未同步" in item]
+        self.assertEqual(len(ntp), 1, result.facts)
+        self.assertIn(self.NTP_NAME, ntp[0])
+        self.assertNotIn("203.0.113.123", ntp[0])
+        self.assertIn("没有应答", ntp[0], "no DNS of global answered for the NTP name")
+
+        self.set_state(synced="yes", timesync=TIMESYNC_SYNCED)
+        _outcome, result = self.timezone()
+        self.assertEqual(result.facts.get("attention", []), [], "synchronised: no NTP item")
+
+    def test_i011_a_dig_or_timesync_status_past_its_time_is_cut_at_the_10_second_limit(self):
+        # I-011 期望 3 / D9-7 (review S1): 每台设备的排查总时长有上限，超过就停止排查，并注明「排查超时」. A dig that
+        # does not keep to +time=2 and a timesync-status that hangs are both cut, so the limit really holds.
+        self.plan.dns = [self.DNS[0]]
+        self.set_state(dig={self.DNS[0]: "hang"}, synced="no", timesync="HANG")
+        outcome, result = self.timezone()
+        state = self.state()
+        self.assertEqual(outcome, "SKIPPED")
+        self.assertEqual(len(state["calls"]), 1)
+        self.assertLessEqual(state["clock"] - 1000, 10, "D9-7: at most 10 s per device, dig and NTP together")
+        self.assertTrue([item for item in result.facts.get("attention", []) if "排查超时" in item], result.facts)
+        self.assertEqual(result.facts["ntp_synchronized"], "no")
+
+    def test_i011_a_timesync_status_without_its_packet_count_is_not_read_as_no_reply(self):
+        # I-011 期望 3 (review S3): timedatectl 的输出格式认不出来时，跳过排查并注明 -- a Server: line without the
+        # Packet count: line is not a recognised layout, so it does not claim 未收到应答
+        self.set_state(synced="no", timesync="       Server: 203.0.113.123 (ntp.example.test)\n"
+                                             "Poll interval: 34min 8s (min: 32s; max 34min 8s)\n")
+        _outcome, result = self.timezone()
+        ntp = [item for item in result.facts.get("attention", []) if "NTP 尚未同步" in item]
+        self.assertEqual(len(ntp), 1, result.facts)
+        self.assertNotIn("未收到应答", ntp[0])
+        self.assertIn("跳过", ntp[0])
+
+    def test_i011_an_unreadable_timesync_status_is_skipped_and_noted(self):
+        # I-011 期望 3: timedatectl 的输出格式认不出来时，跳过排查并注明，不报错 (NTP 无数据)
+        self.set_state(synced="no", timesync=None)
+        outcome, result = self.timezone()
+        ntp = [item for item in result.facts.get("attention", []) if "NTP 尚未同步" in item]
+        self.assertEqual(outcome, "SKIPPED")
+        self.assertEqual(len(ntp), 1, result.facts)
+        self.assertIn("timesync-status", ntp[0])
+        self.assertIn("跳过", ntp[0])
+
+    def test_i011_a_failing_diagnosis_changes_no_fact_and_no_outcome(self):
+        # I-011 期望 3: 只读，只输出「注意」：不改变任何步骤的结果. A broken dig and a missing clock tool leave the
+        # timezone facts and the outcome of check and apply as they are; dig output never reads as a fact.
+        self.plan.timezone = "Etc/UTC"
+        self.set_state(dig={server: "broken" for server in self.DNS}, synced="no", timesync=TIMESYNC_SILENT)
+        outcome, result = self.timezone()
+        self.assertEqual((outcome, result.facts["ntp_synchronized"]), ("UNCHANGED", "no"))
+        (self.shim / "date").unlink()
+        self.set_state(synced="no", timesync=TIMESYNC_SILENT)
+        outcome, result = self.timezone(apply=True)
+        self.assertEqual((outcome, result.facts["ntp_synchronized"]), ("UNCHANGED", "no"))
+        self.assertTrue([item for item in result.facts.get("attention", []) if "NTP 尚未同步" in item], result.facts)
+
+    def test_i042_without_dns_in_global_a_static_address_loses_the_dns_of_dhcp(self):
+        # I-042 (owner 2026-11-05「按照默认处理」): global 没配 DNS 时，检查输出里给一条「注意」，写明改成静态地址后
+        # DHCP 给的 DNS 会失效；不改别的. Both cases of the issue's direct test.
+        self.plan.dns = []
+        result = ufm.NodeResult(self.node.hostname, "primary")
+        self.assertEqual(self.session.step_dns(self.node, result), "SKIPPED")
+        notes = [item for item in result.facts.get("attention", []) if "改成静态地址后 DHCP 给的 DNS 会失效" in item]
+        self.assertEqual(len(notes), 1, result.facts)
+        self.assertTrue([line for line in self.lines if "注意" in line and "DHCP 给的 DNS 会失效" in line], self.lines)
+        _outcome, timed = self.timezone()
+        self.assertEqual(self.state()["calls"], [], "no DNS of global, nothing to ask")
+        self.assertEqual(timed.facts.get("attention", []), [])
+
+        self.plan.dns = list(self.DNS)
+        self.lines.clear()
+        result = ufm.NodeResult(self.node.hostname, "primary")
+        with mock.patch.object(self.session, "config_line", return_value="UNCHANGED") as config_line:
+            self.assertEqual(self.session.step_dns(self.node, result), "UNCHANGED")
+        self.assertEqual(config_line.call_count, 1)
+        self.assertEqual(result.facts.get("attention", []), [])
+        self.assertEqual(self.lines, [])
 
 
 if __name__ == "__main__":

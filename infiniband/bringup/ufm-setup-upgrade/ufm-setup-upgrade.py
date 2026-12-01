@@ -1754,6 +1754,38 @@ def upgrade_probe_script(url: str) -> str:
             + f'printf "units=%s\\n" "{UPGRADE_UNITS}"\n')
 
 
+DIAG_LIMIT = 10   # D9-7 (v3.1.9 指导 3.2): seconds of DNS/NTP diagnosis per device (问题文档 I-011「例如 10 秒」)
+DIAG_KEYS = "abcdefghijklmnopqrstuvwxyz"   # dig_<letter> per DNS server of global, in its order
+IP_WORD = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]*:[0-9A-Fa-f:.]*")
+
+
+def dns_ntp_diagnosis_script(servers: list, name: str) -> str:
+    """Read-only DNS/NTP diagnosis appended to the timezone check (问题文档 I-011, owner 2026-11-01: in the remote
+    session that already runs, only 注意, never a failure). While more than 2 of the DIAG_LIMIT s are left, each DNS
+    server of global gets one `dig @<server> <name> +time=2 +tries=1` (dig_<letter>=<exit code> <answer words>; 9 is
+    no reply, 0 any reply including no such name); dig_missing=yes without dig. Then the Server and Packet count
+    lines of `timedatectl timesync-status`. Each runs under coreutils timeout with the seconds left (1 s kept for
+    timesync-status), so the device never spends more than DIAG_LIMIT s (review S1); diag_timeout=yes when the limit
+    stops or cuts (exit 124) a command. The subshell's failure is ignored."""
+    lines = ["(", "set +eu", "start=$(date +%s)", f"left() {{ echo $(( {DIAG_LIMIT} - $(date +%s) + start )); }}"]
+    if servers:
+        lines.append("if command -v dig >/dev/null 2>&1; then")
+        for letter, server in zip(DIAG_KEYS, servers):
+            lines.append(f'  r=$(left); if [ "$r" -gt 2 ]; then out=$(timeout $((r - 1)) '
+                         f"dig @{shlex.quote(server)} {shlex.quote(name)} +time=2 +tries=1 +short 2>&1); "
+                         'rc=$?; if [ "$rc" = 124 ]; then echo diag_timeout=yes; fi; '
+                         f'printf "dig_{letter}=%s %s\\n" "$rc" "$(printf %s "$out" | tr "\\n" " ")"; '
+                         "else echo diag_timeout=yes; fi")
+        lines.append("else echo dig_missing=yes; fi")
+    lines += ['r=$(left); if [ "$r" -gt 0 ]; then status=$(timeout "$r" timedatectl timesync-status 2>/dev/null); '
+              'else status=""; echo diag_timeout=yes; fi',
+              "printf 'ntp_server=%s\\n' \"$(printf '%s\\n' \"$status\" | sed -n 's/^ *Server: *//p' | head -n 1)\"",
+              "printf 'ntp_packets=%s\\n' \"$(printf '%s\\n' \"$status\" | sed -n 's/^ *Packet count: *//p' "
+              "| head -n 1)\"",
+              ") || true"]
+    return "\n".join(lines) + "\n"
+
+
 def address_probe_command(vrf: str, interface: str, address: str) -> list:
     """Run on an OOB Leaf/Spine (read-only): ping out of the SVI that owns the subnet so the switch
     ARPs for the address, then report the neighbour entry. The leading `:` line names the probe."""
@@ -3917,6 +3949,10 @@ class Session:
 
     def step_dns(self, node: UfmNode, result: NodeResult) -> str:
         if not self.plan.dns:
+            # 问题文档 I-042 (owner 2026-11-05「按照默认处理」): netplan is static, so the DNS DHCP gave goes away
+            note = "global 没有配置 DNS：改成静态地址后 DHCP 给的 DNS 会失效"
+            self.say(f"    注意: {note}")
+            result.facts.setdefault("attention", []).append(note)
             return "SKIPPED"
         return self.config_line(node, result, "dns", "/etc/systemd/resolved.conf", "DNS",
                                 " ".join(self.plan.dns), "systemd-resolved")
@@ -3927,14 +3963,58 @@ class Session:
         return self.config_line(node, result, "ntp", "/etc/systemd/timesyncd.conf", "NTP",
                                 " ".join(self.plan.ntp), "systemd-timesyncd")
 
+    def dns_ntp_notes(self, probe: dict, name: str) -> list:
+        """The 注意 items of one device from dns_ntp_diagnosis_script (问题文档 I-011): silent DNS servers by name,
+        all silent as DNS 不可用, and the reason beside the NTP notice; none while DNS answers and NTP is synced."""
+        servers, notes, silent, answered, addresses = self.plan.dns, [], [], False, []
+        if servers and probe.get("dig_missing") == "yes":
+            notes.append("设备上没有 dig，跳过 DNS 排查")
+        for letter, server in zip(DIAG_KEYS, servers):
+            code, _space, answer = probe.get(f"dig_{letter}", "").partition(" ")
+            if code == "0":
+                answered = True
+                addresses += [word for word in answer.split() if IP_WORD.fullmatch(word)]
+            elif code == "9":
+                silent.append(server)
+            elif code and code != "124":   # 124: cut by the limit, listed with 排查超时
+                notes.append(f"DNS 服务器 {server} 查询出错（dig 退出码 {code}）")
+        if silent and len(silent) == len(servers):
+            notes.append(f"DNS 不可用：global 的 DNS 服务器 {'、'.join(silent)} 都没有应答"
+                         f"（dig @<服务器> {name} +time=2 +tries=1）")
+        else:
+            notes += [f"DNS 服务器 {server} 没有应答（dig @{server} {name} +time=2 +tries=1）" for server in silent]
+        if probe.get("diag_timeout") == "yes":
+            skipped = [server for letter, server in zip(DIAG_KEYS, servers)
+                       if probe.get(f"dig_{letter}", "124").partition(" ")[0] == "124"]
+            notes.append(f"DNS/NTP 排查超时（每台上限 {DIAG_LIMIT} 秒）"
+                         + (f"，未查完的 DNS 服务器: {'、'.join(skipped)}" if skipped else ""))
+        if probe.get("synced") == "yes":
+            return notes
+        server, packets = probe.get("ntp_server", ""), probe.get("ntp_packets", "")
+        reply = "未收到应答" if packets == "0" else f"已收到应答（Packet count {packets}）"
+        cut = probe.get("diag_timeout") == "yes" and not server
+        reason = [f"timesync-status 当前服务器 {server}，{reply}" if server and packets   # both lines (review S3)
+                  else "排查超时，没有读完 timedatectl timesync-status" if cut
+                  else "timedatectl timesync-status 的输出认不出，跳过原因排查"]
+        if servers and name != ".":
+            reason.append(f"{name} 经 global 的 DNS 解析为 {', '.join(dict.fromkeys(addresses))}" if addresses
+                          else f"{name} 经 global 的 DNS 没有解析到地址" if answered
+                          else f"{name} 未解析（设备上没有 dig）" if probe.get("dig_missing") == "yes"
+                          else f"{name} 未解析（global 的 DNS 没有应答）")
+        notes.append("NTP 尚未同步（timedatectl NTPSynchronized≠yes），请检查 NTP 服务器可达性；" + "；".join(reason))
+        return notes
+
     def step_timezone(self, node: UfmNode, result: NodeResult) -> str:
+        # I-011: the DNS/NTP diagnosis rides on this read-only check, the last of DNS, NTP and the time zone; its
+        # name is the first NTP name of global ("." when global has only addresses: any reply counts)
+        name = next((server for server in self.plan.ntp if not IP_WORD.fullmatch(server)), ".")
         probe = host.parse_kv(self.run_script(node, result, "timezone-check",
-                                              host.timezone_script(self.plan.timezone, check_only=True)))
+                                              host.timezone_script(self.plan.timezone, check_only=True)
+                                              + dns_ntp_diagnosis_script(self.plan.dns, name)))
         result.facts["ntp_synchronized"] = probe.get("synced", "")
-        if probe.get("synced") != "yes":
-            self.say("    注意: NTP 尚未同步（timedatectl NTPSynchronized≠yes），请检查 NTP 服务器可达性")
-            result.facts.setdefault("attention", []).append(
-                "NTP 尚未同步（timedatectl NTPSynchronized≠yes），请检查 NTP 服务器可达性")
+        for note in self.dns_ntp_notes(probe, name):
+            self.say(f"    注意: {note}")
+            result.facts.setdefault("attention", []).append(note)
         if not self.plan.timezone:
             return "SKIPPED"
         if probe.get("would_timezone") != "yes":

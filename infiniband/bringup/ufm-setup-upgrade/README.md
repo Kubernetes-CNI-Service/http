@@ -569,6 +569,9 @@ master 的 config 会销毁旧集群并格式化 DRBD，代价很大，所以 `h
   - IPMI LAN 或用户还需要改动、或者已经失败时，记为 `NOT_TESTED`；`--apply` 没有提供 IPMI 密码时记为 `SKIPPED`。
   - 测试失败按 IPMI 失败处理：不阻断后续步骤，最后整台标为失败。
 - **DNS/NTP/时区**：取自 global 的 `common.switch.system`，与 infra 相同。DNS 搜索域 `Domains=` 取 CSV 主机名后缀，没有后缀则跳过。
+  - global 没有配置 DNS 时 DNS 步骤为 SKIPPED，并给一条「注意」：改成静态地址后 DHCP 给的 DNS 会失效（I-042）。
+  - DNS/NTP 排查（I-011，只出「注意」，不改变任何步骤的结果和退出码，也不询问）：时区检查的同一个远端脚本里顺带执行，不另外登录。对 global 的每台 DNS 服务器各执行一次 `dig @<服务器> <名字> +time=2 +tries=1`，名字取 global 里第一个 NTP 域名（没有域名时只看有没有应答，「名字不存在」也算有应答）；没有应答的服务器逐台点名，全部没有应答时提示 DNS 不可用。NTP 没有同步时，提示后面附上 `timedatectl timesync-status` 的当前服务器、有没有收到应答，以及 NTP 域名经 global 的 DNS 的解析结果。每台排查最多 10 秒（每条 dig 和 `timesync-status` 都用 `timeout` 限在剩余时间内），超过就停止并注明「排查超时」；设备上没有 `dig`、或 `timesync-status` 的输出认不出时，跳过并注明。
+  - 时区检查在哪里跑，排查就在哪里跑，每一遍各自最多 10 秒：check；config-upgrade 的只读检查、执行和升级后复查（每台最多 3 遍）；ha-setup、ha-post-config 改动之前的只读复核。复核里的排查结果只列在确认前的「注意（不阻止 HA）」里，不阻止 HA。
 - **`/etc/hosts`**（步骤 `hosts`，owner 2026-10-22，照 `ufm-manual.log` 中 ufm02 的做法）：
   - 两台 UFM 都写进 `/etc/hosts`：`<HA 直连口 eno8403 地址>    <FQDN>  <短名>`，primary（ufm01）在前。地址取自 global 的 `interfaces.<primary/secondary>.eno8403`（别名 eth1），去掉掩码。
   - **只追加缺少的条目，文件里其它行一律不动**（owner：「只需要新增后面两条，前面的不用管」）。判断一个条目已存在的标准：有一行未被注释、第一列是这个地址、并且这一行里有这个 FQDN。
