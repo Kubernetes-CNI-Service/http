@@ -16,6 +16,7 @@ again, three attempts in all (field 2026-10-24).
   ... --push                                   the ztp-server pushes, switches forward (v3.1.6 U10)
   ... --pin-unknown-host-keys                  first registration of never-pinned host keys (v3.1.6 U7)
   upgrade2.py --project <dir> --refresh-host-key <switch>   refresh only: one changed host key (v3.1.9 R-023)
+  ... --json                                   the run report as JSON on stdout (v3.1.9 A6P G3)
 """
 from __future__ import annotations
 
@@ -205,6 +206,8 @@ def parser(out=None):
     mode.add_argument("--upgrade", action="store_true", help="upgrade the selected components")
     mode.add_argument("-y", "--yes", action="store_true", help="confirm --upgrade")
     mode.add_argument("--version", action="version", version=VERSION, help="print the version and exit")
+    mode.add_argument("--json", action="store_true",
+                      help="also print the run report (run-report.json) as JSON on stdout; the summary stays on stderr")
     parts = p.add_argument_group("components (default: all three, in the order os -> bios -> cpld)")
     for name in COMPONENTS:
         parts.add_argument("--" + name, action="store_true", help=f"select {name.upper()}")
@@ -292,6 +295,9 @@ def _validate(args):
                 problems.append(f"--refresh-host-key and {option} cannot be used together; correct form: "
                                 "--refresh-host-key HOST alone (refresh only), then a separate run for the plan or "
                                 "the upgrade")
+    if args.refresh_host_key is not None and args.json:     # A6P G3: refresh-only writes no run report
+        problems.append("--refresh-host-key and --json cannot be used together; correct form: --refresh-host-key "
+                        "HOST alone (refresh only), then --json with a separate run for the plan or the upgrade")
     if args.upgrade and not args.yes:       # I-001: each combination error names its options and the form
         problems.append("--upgrade needs --yes; correct form: --upgrade --yes")
     if args.plan and args.upgrade:
@@ -374,14 +380,14 @@ def _run_directory(args, paths, run_id):
 
 
 def run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
-        link_run=None, timings=None, home=None, presented_connector=None):
-    """The CLI; keyword arguments exist for tests (simulated switches, short probe timings, an owned home and a
-    connect_presented stand-in for --pin-unknown-host-keys)."""
+        link_run=None, timings=None, home=None, presented_connector=None, stdout=None):
+    """The CLI; keyword arguments exist for tests (simulated switches, short probe timings, an owned home, a
+    connect_presented stand-in for --pin-unknown-host-keys and the stream --json writes to, sys.stdout when None)."""
     import fleet_ssh as ssh
     try:
         return _run(argv, out=out, password_reader=password_reader, ops_factory=ops_factory,
                     sysfs_root=sysfs_root, link_run=link_run, timings=timings, home=home,
-                    presented_connector=presented_connector)
+                    presented_connector=presented_connector, stdout=stdout)
     except OSError as error:
         print("ERROR: input file unreadable: " + str(error.filename or "input") + " ("
               + str(error.strerror or "read failed") + ")", file=out)
@@ -474,6 +480,21 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
               f"would remove that whole line, the host names included: split it so {device.address} has a line of "
               f"its own in {editor.path}, then run again; nothing was changed", file=out)
         return EXIT_BAD_INPUT
+    spellings = set()                       # 319-A2b review R-S1: which spellings of this address pin it
+    for line in pins.lines:
+        fields = line.split()
+        if len(fields) >= 3 and not line.lstrip().startswith((b"#", b"@")):
+            for spelling in (device.address, f"[{device.address}]:22"):
+                try:
+                    if ssh.endpoint_matches(fields[0], {spelling}):
+                        spellings.add(spelling)
+                except (ValueError, UnicodeError):     # an unrelated malformed host field, as HostPins.keys
+                    pass
+    if spellings == {f"[{device.address}]:22"}:   # ssh-keygen -R <IP> would not remove it (review S2)
+        print(f"ERROR: {label} is pinned only by a [{device.address}]:22 line in {editor.path}; ssh-keygen -R "
+              f"{device.address} would not remove it: write that line with {device.address} alone (port 22 needs "
+              "no brackets), then run again; nothing was changed", file=out)
+        return EXIT_BAD_INPUT
     evidence = fleet_engine.Evidence(run_dir)
     print(f"[RUN] evidence: {run_dir.resolve()}", file=out, flush=True)
     evidence.write("plan.json", plan)
@@ -483,6 +504,7 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
                   identity=dict(expected=dict(hostname=device.hostname, eth0_mac=device.mac), observed=None),
                   result="NOT_REFRESHED", reason=None, hint=REFRESH_HINT)
     edits = []                              # "removed" when D3 is about to remove the old lines, then "appended"
+    phase = ["login"]                       # R-S3: "known_hosts" while the file is read or edited, else "login"
 
     def check(session):
         identity = session.run("hostname; cat /sys/class/net/eth0/address")
@@ -496,6 +518,7 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
         fresh = ssh.HostPins.load(editor.path)
         if fresh.fingerprints(device.address) != {record["new_fingerprint"]}:     # e.g. a hand-written [IP]:22 line
             raise ValueError("another key is still pinned for this address after the reload")
+        phase[0] = "login"
         with open_pinned(device, fresh) as again:
             check(again)
     try:
@@ -506,6 +529,7 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
         if fingerprint in old:
             record["result"] = "UNCHANGED"
         else:
+            phase[0] = "known_hosts"
             change = login_path.HostKeyChange(device.address, key_type, fingerprint, str(editor.path),
                                               tuple(row[0] for row in editor.fingerprints(device.address)),
                                               "local", None)
@@ -521,8 +545,9 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
         record["reason"] = error.code
     except ValueError as error:             # the D3 editor's own refusals (fixed texts, no device output)
         record.update(reason="KNOWN_HOSTS_EDIT_FAILED", detail=str(error))
-    except OSError as error:                # a local write or read of known_hosts failed
-        record.update(reason="KNOWN_HOSTS_OS_ERROR", detail=error.strerror or "")
+    except OSError as error:                # known_hosts read/write, or a login (fleet_ssh passes EMFILE etc. on)
+        record.update(reason="KNOWN_HOSTS_OS_ERROR" if phase[0] == "known_hosts" else "CONNECT_OS_ERROR",
+                      detail=error.strerror or "")
     record.update(removed="removed" in edits, appended="appended" in edits)
     if record["result"] == "NOT_REFRESHED" and edits:       # the file changed, the check through it did not pass
         record["result"] = "NOT_VERIFIED"
@@ -550,7 +575,7 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
 
 
 def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
-         link_run=None, timings=None, home=None, presented_connector=None):
+         link_run=None, timings=None, home=None, presented_connector=None, stdout=None):
     try:
         args = parser(out).parse_args(argv)
     except _BadArguments:                   # I-001: already written to `out`
@@ -895,6 +920,9 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         print(f"{unknown} switch(es) HOST_KEY_UNKNOWN: --pin-unknown-host-keys pins them after the hostname and "
               "eth0 MAC check", file=out)
     print(f"evidence: {run_dir}", file=out)
+    if args.json:                           # A6P G3: the same text as run-report.json, nothing else on stdout
+        print(json.dumps(report, indent=2, sort_keys=True, default=str), file=sys.stdout if stdout is None else stdout,
+              flush=True)
     return fleet_engine.exit_code(report)
 
 

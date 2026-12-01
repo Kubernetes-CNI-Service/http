@@ -66,13 +66,20 @@ class DeviceError(Exception):
 # ---------------------------------------------------------------- check script
 
 def run_check(session, mode, *args, timeout=CHECK_SECONDS):
-    """Send ibsw-v2-check.sh over stdin; {item: (rc, stdout, stderr)}."""
+    """Send ibsw-v2-check.sh over stdin; {item: (rc, stdout, stderr)}. CHECK_INCOMPLETE names in its detail the
+    first item of the mode, in the script's order, that did not come back (v3.1.9 A6P G2), e.g. `precheck: staged`;
+    `IBSW_CHECK_END` when every item came back but the end marker did not."""
     command = "/bin/bash -s -- " + " ".join(shlex.quote(str(value)) for value in (mode, *args))
     result = session.run(command, stdin=CHECK_SCRIPT, timeout=timeout)
     lines = result.stdout.split(b"\n")
     if (not result.complete or result.rc != 0 or not lines or lines[0] != b"IBSW_CHECK_BEGIN " + mode.encode()
             or b"IBSW_CHECK_END ok" not in lines):
-        raise DeviceError("CHECK_INCOMPLETE", mode)
+        section = re.search(rb"^    " + re.escape(mode.encode()) + rb"\)\n(.*?);;", CHECK_SCRIPT, re.M | re.S)
+        expected = re.findall(rb"^\s*item (\S+) ", section[1], re.M) if section else []   # the script's own names
+        returned = {line.split(b" ")[1] for line in lines
+                    if line.startswith(b"IBSW_ITEM ") and len(line.split(b" ")) == 5}
+        missing = next((name for name in expected if name not in returned), b"IBSW_CHECK_END")
+        raise DeviceError("CHECK_INCOMPLETE", f"{mode}: {missing.decode('ascii')}")
     items = {}
     for line in lines[1:]:
         if not line.startswith(b"IBSW_ITEM "):
@@ -102,6 +109,26 @@ def raw_row(command, item):
     return {"command": command, "stdout_base64": base64.b64encode(out).decode("ascii"),
             "stderr_base64": base64.b64encode(err).decode("ascii"), "returncode": None if rc == 124 else rc,
             "stream_complete": rc != 124}
+
+
+OBSERVED_READS = (("identity", "hostname; cat /sys/class/net/eth0/address"),
+                  ("boot_id", "cat /proc/sys/kernel/random/boot_id"), ("version", "nv show system version"),
+                  ("firmware", "nv show platform firmware"), ("health", "nv show system health"))
+DIGEST_READS = (("config_show", "nv config show -o commands"), ("config_diff", "nv config diff -o commands"))
+
+
+def observation(facts):
+    """G2 (v3.1.9 A6P, 问题文件 §40.1; 指导 WP-3 :246「verify 保留脱敏原始观测」): the check items one verification
+    read, as raw_row rows; the configuration export and pending diff only by size and sha256 (脱敏: an export can
+    hold account password hashes; the export before the upgrade is kept as before-<stage>.commands already)."""
+    rows = [raw_row(command, facts.raw[name]) for name, command in OBSERVED_READS if name in facts.raw]
+    for name, command in DIGEST_READS:
+        if name in facts.raw:
+            rc, out, err = facts.raw[name]
+            rows.append(dict(command=command, returncode=None if rc == 124 else rc, stream_complete=rc != 124,
+                             stdout_bytes=len(out), stdout_sha256=hashlib.sha256(out).hexdigest(),
+                             stderr_bytes=len(err), stderr_sha256=hashlib.sha256(err).hexdigest()))
+    return rows
 
 
 # ---------------------------------------------------------------- facts and plan
@@ -970,15 +997,19 @@ class LiveOps:
 
         An SshError leaving here carries `repair_requested`: whether this attempt had already asked for
         repair-requested.json to be written. The engine retries a timed-out verification only when it had
-        not (owner 2026-10-23), so a repair is never resent automatically."""
+        not (owner 2026-10-23), so a repair is never resent automatically. An answer with facts also carries
+        `observed`, the raw reads they came from (G2, `observation`)."""
         attempt = {"repair_requested": False}
         try:
-            return self._verify_once(device, step, boot_after=boot_after, before=before,
-                                     baseline_health=baseline_health, backup=backup, journal=journal,
-                                     attempt=attempt)
+            result = self._verify_once(device, step, boot_after=boot_after, before=before,
+                                       baseline_health=baseline_health, backup=backup, journal=journal,
+                                       attempt=attempt)
         except ssh.SshError as error:
             error.repair_requested = attempt["repair_requested"]
             raise
+        if result.get("facts") is not None:
+            result["observed"] = observation(result["facts"])
+        return result
 
     def _verify_once(self, device, step, *, boot_after, before, baseline_health, backup, journal, attempt):
         record_restore = (lambda current, merged: journal("access-restore-requested.json", dict(

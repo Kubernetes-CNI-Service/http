@@ -146,6 +146,24 @@ python3 -B upgrade2.py --project <项目目录> --devices 'spine*' --upgrade -y
   - 刷新成功或密钥本来就一致退出 0；登录失败、身份不符退出 3，known_hosts 不动；文件已经动过（旧行开始删除之后）
     而后续追加或再核失败时打印 `refresh not verified`，写明旧行已删、新密钥有没有追加，退出 3。
   - 名字写法与 `--devices` 相同，通配或范围只要恰好命中一台也接受。
+  - 这台的地址只由手写的 `[<IP>]:22` 行登记（没有只写 `<IP>` 的行）时也退出 2，在连接之前：`ssh-keygen -R <IP>` 删不掉这种行，
+    请先把它改成只写 `<IP>`（22 端口不需要方括号）再重跑。登录阶段的本机错误（如打开文件数用尽）记 `CONNECT_OS_ERROR`，
+    只有读写 known_hosts 时的错误才记 `KNOWN_HOSTS_OS_ERROR`。
+- **v1 退役前补齐的三处报告**（v3.1.9 A6P，问题文件 §40.1 G2～G4；只报告，不改分类、准入和退出码）：
+  - **预检出错也写 `precheck.json`**（G2）：内容是 `state=PRECHECK_FAILED`、原因码和简短说明 `detail`；检查脚本没跑完
+    （`CHECK_INCOMPLETE`）时 `detail` 写明是哪一项没回来，例如 `precheck: staged`。验证每次写的 `verify-<阶段>.json`
+    多一个 `observed`：本次验证读到的身份、boot_id、`nv show system version`、`nv show platform firmware`、
+    `nv show system health` 原文（base64，同 `dispatch.json` 的 `health`）；`nv config show`/`nv config diff` 只记字节数和
+    sha256，不存原文（可能含账号口令哈希；升级前的配置导出仍在 `before-<阶段>.commands`）。
+  - **逐台逐组件**（G3）：`--plan` 和升级的汇总都多一节 `COMPONENTS (current -> target, result, canary):`，每台一行，
+    每个选中的组件写预检时的当前版本、目标版本、该组件的结果（`UPGRADED`、`AT_TARGET`、`REVIEW_REQUIRED`、
+    `NOT_EXECUTED`，或这台停下时的分类）和它作为该组件 canary 的结果（`canary=PASSED|FAILED|NOT_FINISHED`，不是 canary 不写）；
+    `run-report.json` 每台多 `components`、`health` 两个字段。`--json` 另把 `run-report.json` 的全文打印到标准输出
+    （汇总仍在标准错误），退出码不变；与 `--refresh-host-key` 同给退出 2。
+  - **健康节与 `--force` 警告**（G4）：汇总多一行 `HEALTH (precheck): PASS=… FAIL=… UNAVAILABLE=… NOT_CHECKED=…`
+    （只写出现过的状态），并按状态列出不是 PASS 的设备（`NOT_CHECKED` 是预检没读到健康的设备）。健康不是 PASS、只因 `--force` 才通过健康门的
+    设备，在汇总最前面 `WARNING: HEALTH OVERRIDE USED (--force) ...` 下逐台列出（主机名、观测、原因码）；
+    `run-report.json` 的 `health` 有计数和这份清单。
 - **退出码**：0 全部完成，3 有未完成的设备，2 输入/运行时错误、HOLD 或密码 3 次都被拒；75 只表示 `ALREADY_RUNNING`，守卫文件不安全等其他守卫错误是 2；130 中止。
 - **root 运行时切到项目属主**（v3.1.2，I-006）：规则与 `upgrade.py` 相同，见下文「root 运行时切换到项目属主」；`upgrade2.py` 直接用 `tools/operator_identity.py`，切换在运行锁之前。
 - **模块分层**（以后 nvl-sw 的配置和升级可以直接复用）：

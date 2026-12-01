@@ -37,6 +37,12 @@ A precheck that raises SshError PASSWORD_REJECTED holds the batch (field 2026-10
 precheck starts after it (one already running finishes), the switches not prechecked yet
 are SKIPPED with PASSWORD_REJECTED_HOLD and nothing is written to them; the engine never
 retries the password, and no switch prechecked after the refusal is offered it.
+
+Report only, no admission or exit code changes (v3.1.9 A6P, 问题文件 §40.1 G2-G4): a precheck that raises still
+writes precheck.json with its reason and the error's safe `detail` (G2); verify-<stage>.json keeps the `observed`
+rows the ops answer carries (G2); every report row lists each selected component with current -> target from the
+precheck plan, its own result and the switch's canary state for it (G3); the report and the summary have a health
+section from the precheck health and list, under a warning, the switches whose health gate --force passed (G4).
 """
 from __future__ import annotations
 
@@ -443,6 +449,8 @@ class Dev:
     ssd_preflight: dict | None = None  # the family's informational precheck SSD row (U8)
     ssd_post: dict | None = None       # the last post-upgrade SSD row (G5)
     recheck: str | None = None         # G9: the earlier run whose missing result this run verifies
+    canary_results: dict = field(default_factory=dict)   # G3: component -> PASSED/FAILED/NOT_FINISHED as its canary
+    health_forced: bool = False        # G4: the precheck health was not PASS and only --force admitted it
 
     @property
     def host(self):
@@ -686,6 +694,9 @@ class Engine:
         if event.error is not None:
             error = event.error
             code = getattr(error, "code", None) or type(error).__name__
+            self.evidence.journal(dev.host)("precheck.json", dict(   # G2: what failed, e.g. the check item not done
+                state="PRECHECK_FAILED", reason=code, detail=getattr(error, "detail", None) or None,
+                queued_seconds=round(event.waited, 3)))
             if isinstance(error, SshError) and error.code == "PASSWORD_REJECTED":
                 self.password_rejected_by.append(dev.host)
                 if not self.hold:
@@ -737,6 +748,7 @@ class Engine:
             return self._final(dev, "FAILED", self.service_issues[dev.host])
         if not dev.health["admitted"]:
             return self._final(dev, "HEALTH_BLOCKED", dev.health["reason"])
+        dev.health_forced = dev.health["observed"] != "PASS"     # G4: admitted only because of --force
         if set(dev.facts.capability_missing) & set(self.family.required_programs):
             return self._final(dev, "FAILED", "CAPABILITY_MISSING")
         needed = self.family.space_needed(dev.plan, self.packages)
@@ -916,6 +928,7 @@ class Engine:
         canaries = self._select_canaries(component, members)
         for name in canaries:
             self.devs[name].canary = True
+            self.devs[name].canary_results[component] = "NOT_FINISHED"     # G3: PASSED/FAILED once it is known
         self.canary_queue = list(canaries)
         self.canaries_passed, self.phase_blocked = not canaries, False
         self.say(f"[PHASE {component.upper()}] {len(members)} switch(es); canaries: {', '.join(compress(canaries)) or 'none'}")
@@ -1256,7 +1269,8 @@ class Engine:
         result = event.result
         self.evidence.journal(dev.host)(f"verify-{dev.step.stage}.json", dict(
             state=result["state"], reason=result.get("reason"), os_version=result.get("os_version"),
-            repaired=result.get("repaired"), ssd=result.get("ssd"), queued_seconds=round(event.waited, 3)))
+            repaired=result.get("repaired"), ssd=result.get("ssd"), queued_seconds=round(event.waited, 3),
+            observed=result.get("observed")))           # G2: the family's raw reads of this verification
         if result.get("ssd") is not None:
             dev.ssd_post = result["ssd"]                 # G5: the last post-upgrade row wins in the summary
         if result["state"] == "REBOOTED":
@@ -1311,7 +1325,8 @@ class Engine:
         result = event.result
         self.evidence.journal(dev.host)("verify-recheck.json", dict(
             state=result["state"], reason=result.get("reason"), source_run=dev.recheck, os_version=result.get("os_version"),
-            repaired=result.get("repaired"), ssd=result.get("ssd"), queued_seconds=round(event.waited, 3)))
+            repaired=result.get("repaired"), ssd=result.get("ssd"), queued_seconds=round(event.waited, 3),
+            observed=result.get("observed")))
         if result.get("ssd") is not None:
             dev.ssd_post = result["ssd"]
         if result["state"] == "HEALTH_PENDING":
@@ -1351,6 +1366,7 @@ class Engine:
                 return
             self.canary_queue.pop(0)
             self.completed_canaries.add(dev.host)
+            dev.canary_results[self.phase] = "PASSED"
             if not self.route_mode:
                 self.component_proven = True
             if not self.canary_queue:
@@ -1361,6 +1377,7 @@ class Engine:
     def _canary_failed(self, dev):
         if not dev.canary:
             return
+        dev.canary_results[self.phase] = "FAILED"
         self.canary_failed_any = True
         self.failed_segments.update(self.canary_segments[dev.host] - self.proven_segments)
         self.normal_gate_failed |= dev.host in self.healthy_canaries or not self.route_mode
@@ -1467,11 +1484,18 @@ class Engine:
         for dev in sorted(self.devs.values(), key=lambda item: item.order):
             counts[dev.category] = counts.get(dev.category, 0) + 1
             rows.append(dict(hostname=dev.host, category=dev.category, reason=dev.reason, warnings=dev.warnings,
-                             performed=dev.performed, canary=dev.canary))
+                             performed=dev.performed, canary=dev.canary, components=self._components(dev),
+                             health=dev.health))
         for issue in self.blocked_inputs:
             counts["SKIPPED"] = counts.get("SKIPPED", 0) + 1
             rows.append(dict(hostname=issue.hostname, category="SKIPPED", reason=",".join(issue.reasons),
-                             warnings=[], performed=[], canary=False))
+                             warnings=[], performed=[], canary=False, components=[], health=None))
+        health = dict(PASS=0, FAIL=0, UNAVAILABLE=0, NOT_CHECKED=len(self.blocked_inputs))   # G4
+        for dev in self.devs.values():
+            state = dev.health["observed"] if dev.health else "NOT_CHECKED"
+            health[state] = health.get(state, 0) + 1
+        forced = [dict(hostname=dev.host, observed=dev.health["observed"], reason=dev.health["reason"])
+                  for dev in sorted(self.devs.values(), key=lambda item: item.order) if dev.health_forced]
         key_rows = [dict(hostname=dev.host, address=dev.device.address, category=dev.category, reason=dev.reason,
                          group="PASSWORD_NOT_TRIED" if dev.password_not_tried else
                          "NO_INSTALLATION" if dev.category == "AT_TARGET" else "OTHER")
@@ -1481,11 +1505,39 @@ class Engine:
         report = dict(family=self.family.name, run_id=self.options.run_id, hold=self.hold, stopped=self.stopping,
                       aborted=self.aborted, password_rejected_by=list(self.password_rejected_by),
                       key_rejected=key_rows, link=self.options.link.line(), counts=counts, devices=rows,
-                      seconds=round(self.clock() - self.started, 1), ssd=ssd)
+                      seconds=round(self.clock() - self.started, 1), ssd=ssd,
+                      health=dict(counts=health, forced=forced))
         if self.options.method == "push":
             report["push"] = {name: len(hosts) for name, hosts in self.received.items()}
         self.evidence.write("run-report.json", report)
         return report
+
+    def _components(self, dev):
+        """G3: per selected component, in the family's order: current and target from the precheck plan row, the
+        component's own result and this switch's canary state for it (None when it was not that canary). A
+        component finished in its phase is UPGRADED or AT_TARGET, a held one REVIEW_REQUIRED, one the plan does not
+        need AT_TARGET; the switch's category goes to the component it stopped in (or to every needed one when it
+        never reached a component phase: precheck results, plan only); the needed ones after that NOT_EXECUTED."""
+        rows = {row["component"]: row for row in (dev.plan.rows if dev.plan is not None else ())}
+        stopped = dev.steps[0].component if dev.steps else None    # the last component phase it was part of
+        rechecked = dev.step.component if dev.recheck is not None and dev.step is not None else None
+        found = []
+        for component in (name for name in self.family.components if name in self.options.selected):
+            if component in dev.completed:
+                result = ("UPGRADED" if any(row["component"] == component and "verdict" not in row
+                                            for row in dev.performed) else "AT_TARGET")
+            elif component in dev.held:
+                result = "REVIEW_REQUIRED"
+            elif dev.plan is not None and component not in dev.plan.needed and component != rechecked:
+                result = "AT_TARGET"
+            elif stopped is None or component == stopped:
+                result = dev.category
+            else:
+                result = "NOT_EXECUTED"
+            row = rows.get(component, {})
+            found.append(dict(component=component, current=row.get("current"), target=row.get("target"),
+                              result=result, canary=dev.canary_results.get(component)))
+        return found
 
 
 def exit_code(report):
@@ -1502,6 +1554,11 @@ def render_summary(report, *, management_key=None, user=None):
     if report.get("push"):
         lines.append(f"[PUSH] the server pushed to {report['push']['server']} switch(es); switches forwarded to "
                      f"{report['push']['switches']} switch(es)")
+    health = report.get("health") or {}
+    if health.get("forced"):                   # G4: before the results, like v1's summary
+        lines.append(f"WARNING: HEALTH OVERRIDE USED (--force): the health gate was overridden, not passed, for "
+                     f"{len(health['forced'])} switch(es); completion does not certify their health")
+        lines += [f"  {row['hostname']}  {row['observed']} {row['reason'] or '-'}" for row in health["forced"]]
     for category, label in CATEGORIES:
         names = [row for row in report["devices"] if row["category"] == category]
         if not names:
@@ -1520,6 +1577,21 @@ def render_summary(report, *, management_key=None, user=None):
                 lines.append(f"  {row['hostname']}  {row['status']} observed={row.get('observed_version') or '-'} "
                              f"target={row.get('expected_version')} basis={row.get('verification_basis')}")
         lines.append("  Next: SSD firmware comes with the OS install; a mismatch does not change this run's result")
+    components = [row for row in report["devices"] if row.get("components")]
+    if components:                             # G3: one line per switch, every selected component
+        lines.append("COMPONENTS (current -> target, result, canary):")
+        for row in components:
+            lines.append(f"  {row['hostname']}  " + " · ".join(
+                f"{item['component']} {item['current'] or '-'} -> {item['target'] or '-'} {item['result']}"
+                + (f" canary={item['canary']}" if item["canary"] else "") for item in row["components"]))
+    if any((health.get("counts") or {}).values()):   # G4: the precheck health, informational; states seen only
+        lines.append("HEALTH (precheck): " + " ".join(f"{state}={count}" for state, count in health["counts"].items()
+                                                      if count))
+        for state in [state for state in health["counts"] if state != "PASS"]:
+            names = [row["hostname"] for row in report["devices"]
+                     if ((row.get("health") or {}).get("observed") or "NOT_CHECKED") == state]
+            if names:
+                lines.append(f"  {state}: {', '.join(compress(names))}")
     if report.get("hold"):
         lines.append(f"HOLD: {report['hold']}")
     if report.get("password_rejected_by"):

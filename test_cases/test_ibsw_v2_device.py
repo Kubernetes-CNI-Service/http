@@ -156,6 +156,26 @@ class PureTest(unittest.TestCase):
         foreign = before.replace(sha, "b" * 64)
         self.assertEqual(ib.classify_step(foreign, step, BOOT_A), ("exit_after_install", "EXIT_RECORD_INVALID"))
 
+    def test_an_incomplete_check_names_the_item_that_did_not_complete(self):
+        """G2 (问题文件 §40.1 G2「CHECK_INCOMPLETE 不说哪一项」; 指导 WP-3 :246「记哪一项未完成」): when the check script's
+        output stops early, CHECK_INCOMPLETE names the first item of that mode (ibsw-v2-check.sh order) it lacks."""
+        class Session:
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+            def run(self, command, *, stdin=None, timeout=None):
+                return ssh.Result(None, self.stdout, b"", False, 300.0)     # the session's time ran out
+        for mode, done, missing in (("precheck", ("identity", "boot_id", "uptime", "now", "account", "version",
+                                                  "firmware", "health"), "config_show"),
+                                    ("verify", ("identity", "boot_id", "version"), "firmware")):
+            with self.subTest(mode=mode):
+                stdout = b"".join([b"IBSW_CHECK_BEGIN " + mode.encode() + b"\n"]
+                                  + [b"IBSW_ITEM " + name.encode() + b" 0 - -\n" for name in done])
+                with self.assertRaises(ib.DeviceError) as caught:
+                    ib.run_check(Session(stdout), mode)
+                self.assertEqual((caught.exception.code, caught.exception.detail), ("CHECK_INCOMPLETE",
+                                                                                    f"{mode}: {missing}"))
+
     def test_busy_and_pending_come_from_the_switch(self):
         def facts(*runs, now=10_000, uptime=1_000):
             return ib.Facts(BOOT_A, uptime, now, "25.02.8008", None, None, None, True, b"x", b"", list(runs), {})
@@ -610,6 +630,36 @@ class LiveSwitchTest(unittest.TestCase):
         health.write_text(self.HEALTH_NA)
         self.ops.force_health = True
         self.assertEqual(verify()["state"], "VERIFIED", "--force lets N/A through as FORCED, no recheck")
+
+    # ------------------------------------------------------------ G2 (问题文件 §40.1 G2; v3.1.9 A6P 指导 WP-3 :246)
+    def test_the_verification_answer_carries_its_raw_observation_without_the_configuration_text(self):
+        """问题文件 §40.1 G2「verify 不存原始观测」; 指导 :246「verify 保留脱敏原始观测」: the answer carries the
+        verification's own reads of version, firmware and health as raw rows (raw_row, like dispatch.json's health);
+        the configuration export and pending diff only by size and sha256 (脱敏: the export can hold account
+        password hashes)."""
+        import base64
+        verify = self.ready_to_verify()
+        result = verify()
+        self.assertEqual(result["state"], "VERIFIED", result)
+        observed = {row["command"]: row for row in result.get("observed") or []}
+        self.assertEqual(sorted(observed), sorted(["hostname; cat /sys/class/net/eth0/address",
+                                                   "cat /proc/sys/kernel/random/boot_id", "nv show system version",
+                                                   "nv show platform firmware", "nv show system health",
+                                                   "nv config show -o commands", "nv config diff -o commands"]),
+                         "every read of the verification")
+        self.assertIn(b"25.02.7002", base64.b64decode(observed["nv show system version"]["stdout_base64"]))
+        self.assertIn(b"BIOS", base64.b64decode(observed["nv show platform firmware"]["stdout_base64"]))
+        self.assertIn(b"status      OK", base64.b64decode(observed["nv show system health"]["stdout_base64"]))
+        config = observed.get("nv config show -o commands") or {}
+        self.assertEqual(config.get("stdout_sha256"),
+                         hashlib.sha256((self.switch.state / "config").read_bytes()).hexdigest())
+        self.assertNotIn("stdout_base64", config, "the configuration text itself is not kept")
+        self.assertIn("nv config diff -o commands", observed)
+        self.assertNotIn("stdout_base64", observed["nv config diff -o commands"])
+        self.assertNotIn("ntp server", json.dumps(result["observed"]))
+        self.assertEqual(len(result["observed"]), len(observed), "one row per read")
+        self.assertEqual([row["command"] for row in result["observed"] if "stdout_base64" in row
+                          and row["command"].startswith("nv config ")], [], "no configuration text, in any form")
 
     # ------------------------------------------------------------ G9 (R-049; 指导 8.25.9)
     def test_dispatch_json_keeps_the_raw_health_record_for_a_later_recheck(self):

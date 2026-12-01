@@ -79,6 +79,14 @@ class Step:
     remote_dir: str = ""
 
 
+class CheckError(Exception):
+    """A family's fixed reason code with a safe short `detail` (as ibsw_v2_device.DeviceError carries them)."""
+
+    def __init__(self, code, detail):
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
 class FakeFamily(engine.Family):
     name = "test-sw"
     components = ("os", "fw")
@@ -148,6 +156,8 @@ class FakeOps:
         self.dispatch_journal_error = set()
         self.plans = {}
         self.ssd_rows, self.verify_ssd = {}, {}     # U8/G5: host -> SSD row from precheck / verification
+        self.health_rows = {}                  # G4: host -> the precheck health answer (default PASS)
+        self.verify_observed = {}              # G2: host -> the raw observation a verification answer carries
 
     def note(self, kind, host, detail=None):
         with self.lock:
@@ -181,12 +191,15 @@ class FakeOps:
             raise SshError("PASSWORD_REJECTED")
         if behaviour == "key-refused":                       # key rejected and no password to fall back to
             raise SshError("AUTH_REJECTED")
+        if behaviour == "incomplete":                        # G2: the check stopped before its `staged` item
+            raise CheckError("CHECK_INCOMPLETE", "precheck: staged")
         sim = self.sims[device.hostname]
         plan = self.plans[device.hostname]
         guard = ("PREVIOUS_INSTALL_PENDING", ".ibsw-x") if behaviour == "pending" else (None, None)
         return dict(facts=Facts(sim.version, sim.boot, dict(sim.files), self.free.get(device.hostname, 10 ** 12)),
                     plan=plan,
-                    health=dict(observed="PASS", reason=None, admitted=behaviour != "unhealthy"),
+                    health=self.health_rows.get(device.hostname,
+                                                dict(observed="PASS", reason=None, admitted=behaviour != "unhealthy")),
                     guard=guard, backup=object() if upgrade else None, key_rejected=behaviour == "key-rejected",
                     **({"ssd": self.ssd_rows[device.hostname]} if device.hostname in self.ssd_rows else {}))
 
@@ -256,8 +269,10 @@ class FakeOps:
             raise error
         version = ({"version_at_target": self.verify_version[device.hostname]}    # Q-113: the read-back verdict
                    if device.hostname in self.verify_version else {})
+        observed = ({"observed": self.verify_observed[device.hostname]}      # G2: opaque to the engine
+                    if device.hostname in self.verify_observed else {})
         if self.verify_behaviour.get(device.hostname) == "unknown":
-            return dict(state="UNKNOWN", reason="COMPONENT_VERSION_NOT_VERIFIED", **version)
+            return dict(state="UNKNOWN", reason="COMPONENT_VERSION_NOT_VERIFIED", **version, **observed)
         if self.verify_behaviour.get(device.hostname) == "degraded":
             return dict(state="UNKNOWN", reason="HEALTH_DEGRADED", **version)
         if self.health_pending.get(device.hostname, 0) > 0:      # G7: the health record read status N/A
@@ -267,7 +282,7 @@ class FakeOps:
         sim = self._refresh(self.sims[device.hostname])
         if sim.version != step.target_version:
             return dict(state="UNKNOWN", reason="COMPONENT_VERSION_NOT_VERIFIED")
-        return dict(state="VERIFIED", os_version=sim.version, repaired=False,
+        return dict(state="VERIFIED", os_version=sim.version, repaired=False, **observed,
                     **({"ssd": self.verify_ssd[device.hostname]} if device.hostname in self.verify_ssd else {}))
 
 
@@ -1229,6 +1244,168 @@ class PostReadySettleTest(unittest.TestCase):
         self.assertEqual((self.verifies("s0"), self.verifies("s1")), ([1130.0], []))
         self.tick(1140.0)
         self.assertEqual(self.verifies("s1"), [1140.0])
+
+
+# 问题文件 §40.1 (owner 2026-11-20「3. 按照你的建议来放到相应的版本」), v3.1.9 A6P, 指导 WP-3 :246「只报告，不改原退出码和准入」.
+class PrecheckEvidenceTest(unittest.TestCase):
+    """G2 (问题文件 §40.1 G2「预检出错不写 precheck.json、CHECK_INCOMPLETE 不说哪一项、verify 不存原始观测」; 指导 :246
+    「G2 预检失败也写 precheck.json（记哪一项未完成），verify 保留脱敏原始观测」, :247「预检失败零设备写但 precheck.json
+    存在且点名」): a precheck that raises still leaves precheck.json with its reason and the family's short detail (the
+    check item that did not complete); its category, reason and the exit code stay as before and nothing is written to
+    it. A verification answer's raw observation goes into verify-<stage>.json as the family gave it."""
+
+    def test_a_failed_precheck_still_writes_precheck_json_naming_what_did_not_complete(self):
+        hosts = ["s0", "s1", "s2"]
+        world = World(self, hosts, needs={host: {"os": [["os-2.bin"]]} for host in hosts}, selected=("os",))
+        world.ops.precheck_behaviour.update(s0="incomplete", s1="unreachable")
+        results = world.run()
+        self.assertEqual(results, {"s0": ("FAILED", "CHECK_INCOMPLETE"), "s1": ("SKIPPED", "UNREACHABLE_CONNECT_FAILED"),
+                                   "s2": ("UPGRADED", None)}, "categories and reasons unchanged")
+        self.assertEqual(engine.exit_code(world.report), 3, "exit code unchanged")
+        for host, reason, detail in (("s0", "CHECK_INCOMPLETE", "precheck: staged"), ("s1", "CONNECT_FAILED", None)):
+            path = world.engine.evidence.directory(host) / "precheck.json"
+            self.assertTrue(path.is_file(), f"{host}: a failed precheck still writes precheck.json")
+            record = json.loads(path.read_text())
+            self.assertEqual((record.get("state"), record.get("reason"), record.get("detail")),
+                             ("PRECHECK_FAILED", reason, detail), host)
+        self.assertEqual([host for _t, host, _d in world.events("fetch-start") + world.events("dispatch")
+                          if host in ("s0", "s1")], [], "nothing is written to a switch whose precheck failed")
+
+    def test_the_verification_answer_keeps_its_raw_observation(self):
+        world = World(self, ["s0", "s1"], needs={host: {"os": [["os-2.bin"]]} for host in ("s0", "s1")},
+                      selected=("os",))
+        observed = [dict(command="nv show system version", stdout_base64="aW1hZ2UgMi4wCg==", returncode=0)]
+        world.ops.verify_observed.update(s0=observed, s1=observed)
+        world.ops.verify_behaviour["s1"] = "unknown"
+        results = world.run()
+        self.assertEqual(results, {"s0": ("UPGRADED", None), "s1": ("UNKNOWN", "COMPONENT_VERSION_NOT_VERIFIED")})
+        for host in ("s0", "s1"):
+            record = json.loads((world.engine.evidence.directory(host) / "verify-os-0.json").read_text())
+            self.assertEqual(record.get("observed"), observed, f"{host}: verify-os-0.json keeps the raw observation")
+
+
+class ComponentSummaryTest(unittest.TestCase):
+    """G3 (问题文件 §40.1 G3「`--plan`/汇总缺每台每组件 current→target、组件结果、canary 状态；无 `--json`」; 指导 :246
+    「G3 每台每组件四列与 `--json`」, :247「两台两组件独立预期（字段、数量、失败分类）」): every switch's report row lists
+    each selected component in the family's order with current and target from its precheck plan, the component's own
+    result and its canary state (PASSED/FAILED when the switch was that component's canary, else None); the summary
+    prints them per switch. Categories, reasons and the exit code stay as before."""
+
+    ROWS = (dict(component="os", current="1.0", target="2.0", action="UPGRADE_REQUIRED"),
+            dict(component="fw", current="fw1", target="fw2", action="UPGRADE_REQUIRED"))
+
+    def world(self, **kwargs):
+        world = World(self, ["a", "b"], **kwargs)
+        for host in ("a", "b"):
+            world.ops.plans[host].rows = self.ROWS
+        return world
+
+    @staticmethod
+    def components(world):
+        return {row["hostname"]: row.get("components") for row in world.report["devices"]}
+
+    @staticmethod
+    def line(summary, host):
+        found = [line for line in summary.splitlines() if line.startswith(f"  {host}  os ")]
+        return found[0] if len(found) == 1 else f"<{len(found)} component lines for {host}>"
+
+    def test_two_switches_two_components_each_with_its_own_result_and_canary_state(self):
+        world = self.world()
+        world.ops.verify_behaviour["b"] = "unknown"
+        results = world.run()
+        self.assertEqual(results, {"a": ("UPGRADED", None), "b": ("UNKNOWN", "COMPONENT_VERSION_NOT_VERIFIED")})
+        self.assertEqual(engine.exit_code(world.report), 3, "exit code unchanged")
+        rows = self.components(world)
+        self.assertEqual(rows["a"], [dict(component="os", current="1.0", target="2.0", result="UPGRADED", canary="PASSED"),
+                                     dict(component="fw", current="fw1", target="fw2", result="UPGRADED",
+                                          canary="PASSED")])
+        self.assertEqual(rows["b"], [dict(component="os", current="1.0", target="2.0", result="UNKNOWN", canary=None),
+                                     dict(component="fw", current="fw1", target="fw2", result="NOT_EXECUTED",
+                                          canary=None)])
+        summary = engine.render_summary(world.report)
+        for host, parts in (("a", ("os 1.0 -> 2.0 UPGRADED canary=PASSED", "fw fw1 -> fw2 UPGRADED canary=PASSED")),
+                            ("b", ("os 1.0 -> 2.0 UNKNOWN", "fw fw1 -> fw2 NOT_EXECUTED"))):
+            line = self.line(summary, host)
+            for part in parts:
+                self.assertIn(part, line, summary)
+        self.assertNotIn("canary=", self.line(summary, "b"))
+
+    def test_a_failed_canary_and_the_switch_it_blocked(self):
+        world = self.world(needs={host: {"os": [["os-2.bin"]], "fw": [["fw.bin"]]} for host in ("a", "b")})
+        world.ops.verify_behaviour["a"] = "unknown"
+        results = world.run()
+        self.assertEqual((results["a"][0], results["b"]), ("UNKNOWN", ("BLOCKED", "CANARY_FAILED")))
+        rows = self.components(world)
+        self.assertEqual([(row["result"], row["canary"]) for row in rows["a"] or ()], [("UNKNOWN", "FAILED"),
+                                                                                        ("NOT_EXECUTED", None)])
+        self.assertEqual([(row["result"], row["canary"]) for row in rows["b"] or ()], [("BLOCKED", None),
+                                                                                        ("NOT_EXECUTED", None)])
+        self.assertIn("os 1.0 -> 2.0 UNKNOWN canary=FAILED", self.line(engine.render_summary(world.report), "a"))
+
+    def test_plan_only_and_a_failed_precheck(self):
+        world = self.world(upgrade=False, needs={host: {"os": [["os-2.bin"]], "fw": []} for host in ("a", "b")})
+        world.ops.precheck_behaviour["b"] = "unreachable"
+        results = world.run()
+        self.assertEqual(results, {"a": ("NOT_EXECUTED", "PLAN_ONLY"), "b": ("SKIPPED", "UNREACHABLE_CONNECT_FAILED")})
+        rows = self.components(world)
+        self.assertEqual(rows["a"], [dict(component="os", current="1.0", target="2.0", result="NOT_EXECUTED", canary=None),
+                                     dict(component="fw", current="fw1", target="fw2", result="AT_TARGET", canary=None)])
+        self.assertEqual(rows["b"], [dict(component="os", current=None, target=None, result="SKIPPED", canary=None),
+                                     dict(component="fw", current=None, target=None, result="SKIPPED", canary=None)])
+        summary = engine.render_summary(world.report)
+        self.assertIn("os 1.0 -> 2.0 NOT_EXECUTED", self.line(summary, "a"))
+        self.assertIn("fw fw1 -> fw2 AT_TARGET", self.line(summary, "a"))
+        self.assertIn("os - -> - SKIPPED", self.line(summary, "b"))
+        self.assertEqual(world.events("fetch-start") + world.events("dispatch"), [], "plan only never writes")
+
+
+class HealthSummaryTest(unittest.TestCase):
+    """G4 (问题文件 §40.1 G4「汇总无健康节；`--force` 无警告和清单」; 指导 :246「G4 独立健康节与 `--force` 警告+清单」):
+    the summary has its own health section counting the precheck health (PASS / FAIL / UNAVAILABLE, NOT_CHECKED when
+    the precheck did not read it) and naming the switches that are not PASS; a switch whose health gate was passed
+    only by --force (health not PASS, still admitted) is listed under a warning at the top. Admission, categories
+    and the exit code stay as before."""
+
+    def test_the_health_section_counts_the_precheck_health(self):
+        hosts = ["h0", "h1", "h2", "h3"]
+        world = World(self, hosts, upgrade=False, needs={host: {"os": [["os-2.bin"]], "fw": []} for host in hosts})
+        world.ops.health_rows.update(
+            h1=dict(observed="FAIL", reason="HEALTH_PRECHECK_NOT_OK", admitted=False),
+            h2=dict(observed="UNAVAILABLE", reason="HEALTH_STATUS_UNAVAILABLE", admitted=False))
+        world.ops.precheck_behaviour["h3"] = "unreachable"
+        results = world.run()
+        self.assertEqual(results, {"h0": ("NOT_EXECUTED", "PLAN_ONLY"), "h1": ("HEALTH_BLOCKED", "HEALTH_PRECHECK_NOT_OK"),
+                                   "h2": ("HEALTH_BLOCKED", "HEALTH_STATUS_UNAVAILABLE"),
+                                   "h3": ("SKIPPED", "UNREACHABLE_CONNECT_FAILED")}, "admission unchanged")
+        self.assertEqual(world.report.get("health"),
+                         dict(counts=dict(PASS=1, FAIL=1, UNAVAILABLE=1, NOT_CHECKED=1), forced=[]))
+        summary = engine.render_summary(world.report)
+        self.assertIn("HEALTH (precheck): PASS=1 FAIL=1 UNAVAILABLE=1 NOT_CHECKED=1", summary)
+        for line in ("  FAIL: h1", "  UNAVAILABLE: h2", "  NOT_CHECKED: h3"):
+            self.assertIn(line, summary.splitlines())
+        self.assertNotIn("HEALTH OVERRIDE", summary, "no --force, no warning")
+
+    def test_force_warns_at_the_top_and_lists_the_switches_whose_health_gate_it_passed(self):
+        hosts = ["f0", "f1", "f2"]
+        world = World(self, hosts, needs={host: {"os": [["os-2.bin"]]} for host in hosts}, selected=("os",))
+        world.ops.health_rows.update(                         # health_state(force=True) admits what is not PASS
+            f1=dict(observed="FAIL", reason="HEALTH_PRECHECK_NOT_OK", admitted=True),
+            f2=dict(observed="UNAVAILABLE", reason="HEALTH_STATUS_UNAVAILABLE", admitted=True))
+        results = world.run()
+        self.assertEqual(set(results.values()), {("UPGRADED", None)}, "admission unchanged")
+        self.assertEqual(engine.exit_code(world.report), 0, "exit code unchanged")
+        self.assertEqual((world.report.get("health") or {}).get("forced"),
+                         [dict(hostname="f1", observed="FAIL", reason="HEALTH_PRECHECK_NOT_OK"),
+                          dict(hostname="f2", observed="UNAVAILABLE", reason="HEALTH_STATUS_UNAVAILABLE")])
+        lines = engine.render_summary(world.report).splitlines()
+        warning = [index for index, line in enumerate(lines) if line.startswith("WARNING: HEALTH OVERRIDE USED (--force)")]
+        self.assertEqual(len(warning), 1, lines)
+        self.assertLess(warning[0], lines.index(next(line for line in lines if line.startswith("UPGRADED ("))),
+                        "the warning comes before the results")
+        self.assertEqual(lines[warning[0] + 1:warning[0] + 3], ["  f1  FAIL HEALTH_PRECHECK_NOT_OK",
+                                                                "  f2  UNAVAILABLE HEALTH_STATUS_UNAVAILABLE"])
+        self.assertIn("HEALTH (precheck): PASS=1 FAIL=1 UNAVAILABLE=1", lines, "the states seen (SsdSummaryTest: "
+                      "a summary without an unavailable row never says UNAVAILABLE)")
 
 
 if __name__ == "__main__":

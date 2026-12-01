@@ -456,6 +456,42 @@ switches:
         for name in ("sw01", "sw02", "sw03"):
             self.assertIn(f"  {name}", section)
 
+    # ------------------------------------------------------------ G3/G4 (v3.1.9 A6P; 问题文件 §40.1; 指导 WP-3 :246)
+    def test_plan_json_prints_the_run_report_on_stdout_and_the_summary_stays_on_stderr(self):
+        """问题文件 §40.1 G3「`--plan`/汇总缺每台每组件 current→target、组件结果、canary 状态；无 `--json`」; 指导 :246
+        「G3 每台每组件四列与 `--json`」, :247「`--json` 结构」: --json prints the run report (run-report.json) on stdout and
+        nothing else there; the summary still goes to `out`; the exit code is the same as without it."""
+        import json
+        for switch in self.switches:
+            keys = switch.home / ".ssh/authorized_keys"
+            keys.write_text(keys.read_text() + f"{self.key.get_name()} {self.key.get_base64()} mgmt\n")
+        out, stdout = io.StringIO(), io.StringIO()
+        code = self.entry(self.common + ["--json"], out=out, stdout=stdout, password_reader=lambda prompt: SENTINEL,
+                          ops_factory=self.ops_factory)
+        text = out.getvalue()
+        self.assertNotIn("unrecognized arguments", text, "--json is an option of upgrade2.py")
+        self.assertEqual(code, 3, text)
+        self.assertRegex(text, r"NOT_EXECUTED \(2\)[^\n]*\n  sw01  PLAN_ONLY\n  sw02  PLAN_ONLY", "summary unchanged")
+        self.assertTrue(stdout.getvalue().strip(), "the report goes to stdout")
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report, json.loads((self.run_dir() / "run-report.json").read_text()))
+        rows = {row["hostname"]: row for row in report["devices"]}
+        for name, result in (("sw01", "NOT_EXECUTED"), ("sw02", "NOT_EXECUTED"), ("sw03", "AT_TARGET")):
+            [component] = rows[name]["components"]
+            self.assertEqual((component["component"], component["result"], component["canary"]), ("os", result, None))
+            self.assertIn("25.02.8008", str(component["target"]))
+        self.assertIn("25.02.7002", str(rows["sw01"]["components"][0]["current"]))
+        self.assertEqual(report["health"]["counts"], dict(PASS=3, FAIL=0, UNAVAILABLE=0, NOT_CHECKED=1),
+                         "sw09's inventory row is never checked")
+        self.assertIn("HEALTH (precheck): PASS=3 NOT_CHECKED=1\n", text)
+
+    def test_json_is_refused_with_refresh_host_key(self):
+        """A6P decision (待决点): refresh-only writes no run report, so --json with --refresh-host-key is exit 2 before
+        anything connects, like --plan with it (D9-1 (a))."""
+        out = io.StringIO()
+        self.assertEqual(load_entry().run(["--refresh-host-key", "sw03", "--json"], out=out), 2)
+        self.assertIn("--refresh-host-key and --json cannot be used together", out.getvalue())
+
     # ------------------------------------------------------------ mistyped password (field 2026-10-24)
     def test_a_refused_password_is_asked_again_before_the_fan_out(self):
         read, asked = self.reader(TYPO, SENTINEL)
@@ -870,7 +906,7 @@ switches:
     def test_a_line_shared_with_host_names_is_refused_before_anything_connects(self):
         """R-023「只删这个IP的记录，不改主机名记录」: `ssh-keygen -R <IP>` removes a whole `name,IP` line (independent
         review 319-A2b M1), so such a line is exit 2 before any connection, with the way out (split the line)."""
-        for names in ("sw03,192.0.2.43", "192.0.2.43,sw03"):
+        for names in ("sw03,192.0.2.43", "192.0.2.43,sw03", "sw03,[192.0.2.43]:22"):   # the last: 319-A2b review R-S2
             with self.subTest(names=names):
                 self.known_hosts_path = self.changed_key_home(sw03_names=names)
                 self.management_key_on("sw03")
@@ -925,6 +961,44 @@ switches:
                     shutil.rmtree(self.project / "99-output-ib_nvl", ignore_errors=True)
                     self.fleet.presented_to.clear()
                     self.fleet.commands.clear()
+
+    def test_a_lone_bracketed_line_is_refused_before_anything_connects(self):
+        """319-A2b independent review R-S1 (brief 319-A6P「在途包」): only a hand-written `[IP]:22` line pins the address
+        (no plain line). `ssh-keygen -R <IP>` would not remove it (review S2), so the refresh could never leave only the
+        new key: exit 2 before any connection, known_hosts keeps its bytes (R-023「失败即拒绝」「只删这个IP的记录」)."""
+        self.known_hosts_path = self.changed_key_home(sw03_names="[192.0.2.43]:22")
+        self.management_key_on("sw03")
+        before = self.known_hosts_path.read_bytes()
+        code, text, asked = self.run_refresh("--refresh-host-key", "sw03")
+        self.assertIn("ERROR: --refresh-host-key: sw03 192.0.2.43 ", text)
+        self.assertIn("[192.0.2.43]:22", text)
+        self.assertIn("nothing was changed", text)
+        self.assertEqual(code, 2, text)
+        self.nothing_happened(text, before, asked)
+
+    def test_an_os_error_while_logging_in_is_not_named_a_known_hosts_error(self):
+        """319-A2b independent review R-S3 (brief 319-A6P「在途包」): an OSError raised while logging in (fleet_ssh passes
+        EMFILE/ENFILE/ENOMEM/ENOBUFS through) happens before known_hosts is touched, so its reason must not be
+        KNOWN_HOSTS_OS_ERROR; it is a connection reason (CONNECT_...), nothing is edited and the exit code is 3."""
+        import errno
+        path = self.changed_key_home()
+        self.management_key_on("sw03")
+        before = path.read_bytes()
+
+        def presented(device, credentials):
+            raise OSError(errno.EMFILE, "Too many open files")
+        out, self.logins = io.StringIO(), []
+        code = self.entry(self.common + ["--refresh-host-key", "sw03"], out=out,
+                          password_reader=lambda prompt: SENTINEL, ops_factory=self.recording_ops, timings=FAST,
+                          home=self.home, presented_connector=presented)
+        text = out.getvalue()
+        record = self.refresh_record()
+        self.assertNotEqual(record["reason"], "KNOWN_HOSTS_OS_ERROR", "the login failed, not a known_hosts edit")
+        self.assertTrue(str(record["reason"]).startswith("CONNECT_"), record)
+        self.assertEqual((record["result"], record["removed"], record["appended"]), ("NOT_REFRESHED", False, False))
+        self.assertIn("known_hosts unchanged", text)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(code, 3, text)
 
     def test_a_key_login_failure_never_falls_back_to_a_password(self):
         """R-023「本次仅公钥登录，无口令询问/认证回退」「失败即拒绝」: sw03 does not accept the management key."""
