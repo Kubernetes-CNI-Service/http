@@ -1,5 +1,6 @@
 """Direct and simulated-login tests for infiniband/bringup/ufm-setup-upgrade."""
 
+import argparse
 import inspect
 import json
 import os
@@ -5891,10 +5892,10 @@ class DnsNtpDiagnosisTest(unittest.TestCase):
         self.scripts.append((step, script))
         path = Path(self.tmp.name) / f"{len(self.scripts):03d}-{step}.sh"
         path.write_text(script if script.endswith("\n") else script + "\n", encoding="utf-8")
-        done = subprocess.run(["/bin/bash", str(path)], env={"PATH": str(self.shim),
+        done = subprocess.run(["/bin/bash", str(path)], env={"PATH": str(self.shim), "HOME": self.tmp.name,
                                                             "FAKE_DIAG_STATE": str(self.state_path)},
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=60, check=False)
+                              cwd=self.tmp.name, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=60, check=False)
         if done.returncode != 0:   # as run_script: a script that fails fails the step
             raise ufm.UfmError(f"{step}: 远端脚本退出码 {done.returncode}: {done.stdout.decode()}")
         return done.stdout.decode()
@@ -5996,6 +5997,22 @@ class DnsNtpDiagnosisTest(unittest.TestCase):
         self.assertLessEqual(state["clock"] - 1000, 10, "D9-7: at most 10 s per device, dig and NTP together")
         self.assertTrue([item for item in result.facts.get("attention", []) if "排查超时" in item], result.facts)
         self.assertEqual(result.facts["ntp_synchronized"], "no")
+        # v3.1.9 B5 交界补做 (319-B4 增量审 I-S3): a dig the limit cut (exit 124) is 排查超时, never 查询出错
+        self.assertFalse([item for item in result.facts.get("attention", []) if "查询出错" in item], result.facts)
+
+    def test_i011_a_cut_dig_leaves_timesync_its_second_and_claims_no_silent_dns(self):
+        # v3.1.9 B5 交界补做 (319-B4 增量审 I-S2, I-S5). I-011 期望 2: the NTP notice names the server timesync-status
+        # is on -- a dig that does not keep to +time is cut with 1 s of the limit left, so timesync-status is still
+        # read; 期望 3「排查超时」: a cut dig did not show that the DNS of global is silent (no 「没有应答」 for it).
+        self.plan.dns = [self.DNS[0]]
+        self.set_state(dig={self.DNS[0]: "hang"}, synced="no", timesync=TIMESYNC_SILENT)
+        _outcome, result = self.timezone()
+        self.assertLessEqual(self.state()["clock"] - 1000, 10, "D9-7: at most 10 s per device")
+        ntp = [item for item in result.facts.get("attention", []) if "NTP 尚未同步" in item]
+        self.assertEqual(len(ntp), 1, result.facts)
+        self.assertIn("当前服务器 (null) (ntp.example.test)", ntp[0], "timesync-status read after the cut dig")
+        self.assertIn(f"{self.NTP_NAME} 未解析（排查超时）", ntp[0])
+        self.assertNotIn("global 的 DNS 没有应答", ntp[0])
 
     def test_i011_a_timesync_status_without_its_packet_count_is_not_read_as_no_reply(self):
         # I-011 期望 3 (review S3): timedatectl 的输出格式认不出来时，跳过排查并注明 -- a Server: line without the
@@ -6052,6 +6069,386 @@ class DnsNtpDiagnosisTest(unittest.TestCase):
         self.assertEqual(config_line.call_count, 1)
         self.assertEqual(result.facts.get("attention", []), [])
         self.assertEqual(self.lines, [])
+
+
+class ResultPhaseFieldsTest(unittest.TestCase):
+    """v3.1.9 B5 (指导 WP-8 :335-336; 计划 §1 B5 R-012; R-012 设计 §6.3 第 1 条「按结果里的阶段分别改「配置」「升级」」):
+    result.json gives each UFM a configuration phase and an upgrade phase (status and reason) next to the fields it
+    had; a phase that did not run is never filled in as done. The real Session runs config_upgrade with its step
+    actions replaced, the real write_result writes result.json."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        (base / "inputs").mkdir()
+        self.inputs = make_inputs(base / "inputs")
+        self.plan = ufm.build_plan(self.inputs)
+        self.run_dir = base / "run"
+        self.run_dir.mkdir()
+        self.lines = []
+        self.session = ufm.Session(self.plan, ufm.Credentials("root", "New-Pw-2026!", "", "cumulus"), 5, self.run_dir,
+                                   self.lines.append, lambda: "", spines=[], routes={}, apply=True)
+        self.node = self.plan.nodes[0]
+        self.session.open_node = lambda node, allow_change: ufm.NodeResult(node.hostname, "primary", status="VERIFIED")
+        self.session.run_script = lambda *_args, **_kwargs: f"before={self.plan.version}\n"
+        self.outcomes = {name: "UNCHANGED" for name, _action in self.session.config_steps()}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def config_upgrade(self, upgrade):
+        """config_upgrade on one node with install(upgrade)."""
+        self.install(upgrade)
+        return self.session.config_upgrade(self.node)
+
+    def install(self, upgrade):
+        """Each configuration step gives self.outcomes[step] (an exception is raised), the upgrade step gives or
+        raises `upgrade`."""
+        def action(name):
+            def run(_node, _result):
+                value = self.outcomes[name]
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return run
+        for name in self.outcomes:
+            setattr(self.session, f"step_{name}", action(name))
+        self.session.step_upgrade = lambda _node, _result: self.give(upgrade)
+
+    @staticmethod
+    def give(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def written(self, results, command="config-upgrade"):
+        args = argparse.Namespace(command=command, apply=True, yes=True, input_dir=self.inputs)
+        with mock.patch("builtins.print"):
+            ufm.write_result(args, self.plan, ufm.route_table(self.plan, frozenset()), results, self.run_dir,
+                             self.lines.append)
+        return {item["hostname"]: item for item in json.loads((self.run_dir / "result.json").read_text())["nodes"]}
+
+    def phases(self, node):
+        self.assertIn("phases", node, "指导 WP-8 :335: 结果 JSON 加配置阶段、升级阶段两段")
+        self.assertEqual(sorted(node["phases"]), ["config", "upgrade"])
+        for phase in node["phases"].values():
+            self.assertEqual(sorted(phase), ["reason", "status"], "两段（状态/原因）")
+        return node["phases"]["config"], node["phases"]["upgrade"]
+
+    def test_a_failed_configuration_step_fails_the_configuration_phase_and_the_upgrade_did_not_run(self):
+        # 指导 WP-8 :336 配置失败的路径; :335 未执行阶段不填成功; STEP_FAILED_NETPLAN 状态名只读不改
+        self.outcomes["netplan"] = ufm.UfmError("netplan 被拒")
+        result = self.config_upgrade("UPGRADED")
+        self.assertEqual(result.status, "STEP_FAILED_NETPLAN")
+        node = self.written([result])[self.node.hostname]
+        self.assertEqual(node["status"], "STEP_FAILED_NETPLAN", "原字段保留")
+        self.assertIn({"step": "netplan", "outcome": "FAILED", "detail": "netplan 被拒"}, node["steps"])
+        config, upgrade = self.phases(node)
+        self.assertEqual(config["status"], "FAILED")
+        self.assertIn("netplan 被拒", config["reason"])
+        self.assertEqual(upgrade["status"], "NOT_RUN")
+        self.assertIn("STEP_FAILED_NETPLAN", upgrade["reason"])
+
+    def test_an_upgrade_in_progress_is_its_own_upgrade_phase_after_a_done_configuration(self):
+        # 指导 WP-8 :336 升级在途的路径; 计划 §2.8 提示: 在途、超时是 UPGRADE_IN_PROGRESS（可重试）
+        self.outcomes["dns"] = "CHANGED"
+        result = self.config_upgrade(ufm.UpgradeInProgress("升级单元 ufm-os-upgrade 正在运行"))
+        self.assertEqual(result.status, "UPGRADE_IN_PROGRESS")
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual(config["status"], "DONE")
+        self.assertEqual(upgrade["status"], "IN_PROGRESS")
+        self.assertIn("UPGRADE_IN_PROGRESS", upgrade["reason"])
+        self.assertIn("升级单元 ufm-os-upgrade 正在运行", upgrade["reason"])
+
+    def test_everything_done_gives_two_done_phases_and_a_failed_upgrade_is_not_done(self):
+        # 指导 WP-8 :336 全部成功的路径; STEP_FAILED_UPGRADE（需人工）的升级阶段不是成功
+        self.outcomes["netplan"] = "CHANGED"
+        result = self.config_upgrade("UPGRADED")
+        self.assertEqual(result.status, "UPGRADED", self.lines)
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("DONE", "DONE"))
+
+        self.outcomes["netplan"] = "UNCHANGED"
+        result = self.config_upgrade(ufm.UfmError("升级状态日志出现 FAILED: UFM-OS-UPGRADE"))
+        self.assertEqual(result.status, "STEP_FAILED_UPGRADE")
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("DONE", "FAILED"))
+        self.assertIn("UFM-OS-UPGRADE", upgrade["reason"])
+
+    def test_after_an_upgrade_its_own_checks_decide(self):
+        # Session.after_upgrade (owner 2026-10-20): after the reboot the version is confirmed and the configuration
+        # checked again; 指导 WP-8 :335 未执行阶段不填成功 -- an unconfirmed version is no done upgrade, and a failed
+        # configuration step of that check is a failed configuration phase while the upgrade itself is done
+        self.session.run_script = lambda *_args, **_kwargs: "before=2.3.1-8\n"
+        result = self.config_upgrade("UPGRADED")
+        self.assertEqual(result.status, "STEP_FAILED_UPGRADE")
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("DONE", "FAILED"))
+        self.assertIn("2.3.1-8", upgrade["reason"])
+
+        self.session.run_script = lambda *_args, **_kwargs: f"before={self.plan.version}\n"
+        calls = []
+
+        def netplan(_node, _result):
+            calls.append(1)
+            if len(calls) > 1:
+                raise ufm.UfmError("升级后 netplan 被拒")
+            return "UNCHANGED"
+        self.install("UPGRADED")
+        self.session.step_netplan = netplan
+        result = self.session.config_upgrade(self.node)
+        self.assertEqual(result.status, "POST_UPGRADE_STEP_FAILED_NETPLAN")
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("FAILED", "DONE"))
+        self.assertIn("升级后 netplan 被拒", config["reason"])
+
+    def test_a_configuration_stopped_halfway_or_only_checked_is_not_done(self):
+        # 指导 WP-8 :335 未执行阶段不填成功 (独审 319-B5 M1): stopped at a step by NotAuthorized (no step record)
+        # -> INCOMPLETE and the upgrade did not run; check with a WOULD_* step -> WOULD_CHANGE; no target version
+        # -> NOT_NEEDED
+        self.outcomes["hostname"] = ufm.NotAuthorized("操作员未授权设备改动")
+        result = self.config_upgrade("UPGRADED")
+        self.assertEqual(result.status, "NOT_AUTHORIZED")
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("INCOMPLETE", "NOT_RUN"))
+        self.assertIn("NOT_AUTHORIZED", config["reason"])
+
+        self.outcomes["hostname"], self.outcomes["netplan"] = "UNCHANGED", "WOULD_CHANGE"
+        self.install("SKIPPED")
+        self.session.apply = False
+        result = self.session.check_node(self.node)
+        self.assertEqual(result.status, "NEEDS_CONFIGURATION")
+        config, upgrade = self.phases(self.written([result], "check")[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("WOULD_CHANGE", "NOT_NEEDED"))
+        self.assertIn("netplan", config["reason"])
+
+    def test_a_node_stopped_by_an_address_check_or_without_a_check_after_the_upgrade_says_so(self):
+        # 独审 319-B5 S2: ADDRESS_CONFLICT / NOT_ATTEMPTED after a clean read-only pass is named in both reasons
+        # (R-012 §7.2 逐台结果优先); S3: no login after the upgrade means no check after it, named in the
+        # configuration reason (Session.after_upgrade)
+        for status in ("ADDRESS_CONFLICT", "NOT_ATTEMPTED"):
+            with self.subTest(status=status):
+                result = self.config_upgrade("UNCHANGED")
+                self.session.stop(result, status, "地址被占用")
+                config, upgrade = self.phases(self.written([result])[self.node.hostname])
+                self.assertIn(status, config["reason"])
+                self.assertIn(status, upgrade["reason"])
+        logins = []
+
+        def open_node(node, allow_change):
+            logins.append(allow_change)
+            return ufm.NodeResult(node.hostname, "primary", status="VERIFIED" if len(logins) == 1 else "UNREACHABLE",
+                                  detail="" if len(logins) == 1 else "升级后连不上")
+        self.session.open_node = open_node
+        result = self.config_upgrade("UPGRADED")
+        self.assertEqual(result.status, "POST_UPGRADE_ACCESS_FAILED")
+        config, upgrade = self.phases(self.written([result])[self.node.hostname])
+        self.assertEqual(upgrade["status"], "FAILED")
+        self.assertIn("升级后未复查", config["reason"])
+
+    def test_the_configuration_steps_are_the_sessions(self):
+        # 独审 319-B5 S6: the configuration phase counts exactly the steps Session.config_steps runs
+        self.assertEqual(ufm.CONFIG_STEP_NAMES, tuple(name for name, _action in self.session.config_steps()))
+
+    def test_a_node_that_never_ran_has_no_done_phase(self):
+        # 指导 WP-8 :335 未执行阶段不填成功: INPUT_INCOMPLETE (nothing touched) and the HA commands
+        incomplete = ufm.NodeResult(self.node.hostname, "primary", status="INPUT_INCOMPLETE", detail="输入不齐")
+        config, upgrade = self.phases(self.written([incomplete])[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("NOT_RUN", "NOT_RUN"))
+        ha = ufm.NodeResult(self.node.hostname, "primary", status="HA_CONFIGURED")
+        config, upgrade = self.phases(self.written([ha], "ha-setup")[self.node.hostname])
+        self.assertEqual((config["status"], upgrade["status"]), ("NOT_RUN", "NOT_RUN"))
+
+    def test_the_b7_root_facts_stay_as_they_are(self):
+        # 计划 §2.8 提示: 只承接 .6 B7 已实现 root 规划/写入/核验/转人工 ATTENTION 阶段事实; 指导 WP-8 :336
+        master, other = self.plan.nodes
+        results = {node.hostname: ufm.NodeResult(node.hostname, self.plan.role_of(node), status="HA_POST_CONFIGURED")
+                   for node in self.plan.nodes}
+        mine = results[master.hostname]
+        self.session.ha_step(results, master, "post_ha_root", "CHANGED", "2 台 spine，规则 root")
+        self.session.ha_step(results, master, "post_ha_failover", "DONE", f"{master.hostname} → {other.hostname}")
+        check = {"online": [], "asics": 0}
+        self.session.root_verified(results, other, mine, ([], ["spine02 不在 smdb 里"], ["root 提示"], check))
+        self.session.ha_step(results, other, "post_ha_root_script", "WRITTEN", "ufm-root-switches.py")
+        before = {name: (json.loads(json.dumps(item.steps)), list(item.facts.get("notes", [])))
+                  for name, item in results.items()}
+        nodes = self.written(list(results.values()), "ha-post-config")
+        for name, (steps, notes) in before.items():
+            self.assertEqual(nodes[name]["steps"], steps)
+            self.assertEqual(nodes[name]["facts"].get("notes", []), notes)
+        self.assertIn("root 未核对生效（ATTENTION/NOT_VERIFIED）：spine02 不在 smdb 里", nodes[master.hostname]["facts"]["notes"])
+        self.assertIn({"step": "post_ha_root_verify", "outcome": "NOT_VERIFIED", "detail": "spine02 不在 smdb 里"},
+                      nodes[other.hostname]["steps"])
+        for node in nodes.values():
+            config, upgrade = self.phases(node)
+            self.assertEqual((config["status"], upgrade["status"]), ("NOT_RUN", "NOT_RUN"), "ha-post-config 不执行配置和升级")
+
+
+# v3.1.9 B5: one process that holds (or tries) a UFM's lock file the way another run would, by flock, until its
+# stdin closes; "held" or "busy" on its first line. A real process, fcntl is not mocked (指导 2.2, WP-8 :334).
+LOCK_HOLDER = r'''
+import fcntl, os, sys
+path = sys.argv[1]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+handle = open(path, "a")
+try:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("busy", flush=True)
+    sys.exit(0)
+print("held", flush=True)
+sys.stdin.read()
+'''
+
+
+class UfmDeviceLockTest(unittest.TestCase):
+    """v3.1.9 B5 (指导 WP-8 :335-336, D9-8 (a) :171; R-012 设计 :478 第 3 条「BU0 加按 UFM 设备的锁（N20）；ha-setup、
+    ha-post-config 按主机名排序拿两台的锁，拿不到整体返回 75」): a run that talks to UFMs holds one lock per UFM at
+    <ufm-setup-upgrade-logs>/.locks/<主机名>.lock, the two of HA in host-name order; one it cannot take ends the run
+    with 75 before any password, run directory or login, and nothing it took stays taken. main() runs up to the
+    Session, as test_ufm_node_selection does; the other run is a real process."""
+
+    U1, U2 = "ufm01.site01.example.test", "ufm02.site01.example.test"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.inputs = make_inputs(Path(self.tmp.name))
+        self.holders = []
+
+    def tearDown(self):
+        for process in self.holders:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=30)
+            for stream in (process.stdin, process.stdout):
+                if stream:
+                    stream.close()
+        self.tmp.cleanup()
+
+    def lock_path(self, hostname):
+        return self.inputs / ufm.LOGS_NAME / ".locks" / f"{hostname}.lock"   # D9-8 (a)
+
+    def hold(self, hostname):
+        process = subprocess.Popen([sys.executable, "-I", "-c", LOCK_HOLDER, str(self.lock_path(hostname))],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.holders.append(process)
+        self.assertEqual(process.stdout.readline().strip(), "held")
+        return process
+
+    def probe(self, hostname):
+        """'busy' while some process holds the UFM's lock, else 'held' (taken and given back at once)."""
+        return subprocess.run([sys.executable, "-I", "-c", LOCK_HOLDER, str(self.lock_path(hostname))],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout.strip()
+
+    def run_main(self, argv, during=None, on_error=None):
+        """(exit code, prompts, visited host names or None, printed lines, run directories). on_error(test) runs
+        when an ERROR line is printed, still inside main()."""
+        prompts, captured, printed = [], {}, []
+        test = self
+
+        def show(*args, **_kwargs):
+            printed.append(" ".join(map(str, args)))
+            if on_error and printed[-1].startswith("ERROR: "):
+                on_error(test)
+
+        class RecordingSession:
+            def __init__(self, *_args, **_kwargs):
+                captured["session"] = True
+
+            def visit(self, nodes, status):
+                captured["visited"] = [node.hostname for node in nodes]
+                if during:
+                    during(test)
+                return [ufm.NodeResult(node.hostname, "primary", status=status) for node in nodes]
+
+            def check(self, nodes):
+                return self.visit(nodes, "COMPLIANT")
+
+            def config_upgrade_all(self, nodes):
+                return self.visit(nodes, "UPGRADED")
+
+            def ha_setup(self, nodes):
+                return self.visit(nodes, "HA_CONFIGURED")
+
+            def ha_post_config_command(self, nodes):
+                return self.visit(nodes, "HA_POST_UP_TO_DATE")
+
+        class Terminal:
+            @staticmethod
+            def isatty():
+                return True
+        with mock.patch.object(ufm, "read_secret", side_effect=lambda text: prompts.append(text) or "New-Pw-2026!"), \
+                mock.patch.object(ufm, "Session", RecordingSession), mock.patch.object(sys, "stdin", Terminal()), \
+                mock.patch("builtins.print", side_effect=show):
+            code = ufm.main(["--input-dir", str(self.inputs)] + argv)
+        logs = self.inputs / ufm.LOGS_NAME
+        runs = sorted(path.name for path in logs.iterdir() if path.name != ".locks") if logs.is_dir() else []
+        return code, prompts, captured.get("visited"), printed, runs
+
+    def test_a_ufm_another_run_holds_ends_the_run_with_75_and_nothing_written(self):
+        # R-012 设计 :478 第 3 条; 指导 WP-8 :336 先红预测: 两进程同时写同一 UFM. check talks to the UFM as well.
+        holder = self.hold(self.U1)
+        for argv in (["config-upgrade", "--apply", "--yes", "--node", "ufm01"], ["check", "--node", "ufm01"], ["check"]):
+            with self.subTest(argv=argv):
+                code, prompts, visited, printed, runs = self.run_main(argv)
+                self.assertEqual(code, 75, printed)
+                self.assertEqual((prompts, visited, runs), ([], None, []), "no password, no session, no run directory")
+                errors = [line for line in printed if line.startswith("ERROR: ")]
+                self.assertEqual(len(errors), 1, printed)
+                self.assertIn(self.U1, errors[0])
+        holder.stdin.close()
+        holder.wait(timeout=30)
+        code, _prompts, visited, printed, runs = self.run_main(["config-upgrade", "--apply", "--yes", "--node", "ufm01"])
+        self.assertEqual((code, visited, len(runs)), (0, [self.U1], 1), printed)
+
+    def test_runs_on_two_different_ufms_go_on_together_and_each_holds_its_own(self):
+        # 指导 WP-8 :336 单台/两台不同设备并发; 退出释放
+        self.hold(self.U2)
+        seen = {}
+
+        def during(test):
+            seen.update({name: test.probe(name) for name in (test.U1, test.U2)})
+        code, prompts, visited, printed, runs = self.run_main(["config-upgrade", "--apply", "--yes", "--node", "ufm01"],
+                                                              during)
+        self.assertEqual((code, visited, len(prompts), len(runs)), (0, [self.U1], 1, 1), printed)
+        self.assertEqual(seen, {self.U1: "busy", self.U2: "busy"}, "ufm01 held by this run, ufm02 by the other")
+        self.assertEqual(self.probe(self.U1), "held", "given back when the run ends")
+
+    def test_ha_takes_both_in_host_name_order_and_a_busy_one_leaves_the_other_free(self):
+        # R-012 设计 :478 第 3 条; 指导 WP-8 :335 HA 两台按主机名排序拿锁，第二把失败释放第一把、零写; :336 HA 逆序请求
+        holder = self.hold(self.U1)
+        code, prompts, visited, printed, runs = self.run_main(["ha-post-config", "--apply", "--yes",
+                                                               "--node", "ufm02,ufm01"])
+        self.assertEqual((code, prompts, visited, runs), (75, [], None, []), printed)
+        self.assertFalse(self.lock_path(self.U2).exists(), "ufm01 comes first: ufm02 was not tried")
+        holder.stdin.close()
+        holder.wait(timeout=30)
+
+        self.hold(self.U2)
+        for argv in (["ha-setup", "--apply", "--yes"], ["ha-post-config", "--apply", "--yes", "--node", "ufm02,ufm01"]):
+            with self.subTest(argv=argv):
+                seen = []
+                code, prompts, visited, printed, runs = self.run_main(argv, on_error=lambda test: seen.append(
+                    test.probe(test.U1)))
+                self.assertEqual((code, prompts, visited, runs), (75, [], None, []), printed)
+                self.assertIn(self.U2, " ".join(line for line in printed if line.startswith("ERROR: ")))
+                self.assertEqual(seen, ["held"], "the first lock is given back before the run reports the busy one")
+                self.assertEqual(self.probe(self.U1), "held")
+                # 独审 319-B5 S1, 指导 :335 零写: the holder line is written only once every lock is taken
+                first = self.lock_path(self.U1)
+                self.assertNotIn(f"pid {os.getpid()} ", first.read_text() if first.exists() else "")
+
+    def test_a_lock_goes_with_its_process(self):
+        # 指导 WP-8 :336 退出释放: a run that ended (even killed) holds nothing; --inputs-only talks to no UFM
+        holder = self.hold(self.U1)
+        code, _prompts, _visited, printed, _runs = self.run_main(["check", "--inputs-only"])
+        self.assertEqual(code, 0, printed)
+        holder.kill()
+        holder.wait(timeout=30)
+        for _ in range(2):
+            code, _prompts, visited, printed, _runs = self.run_main(["ha-setup", "--apply", "--yes"])
+            self.assertEqual((code, visited), (0, [self.U1, self.U2]), printed)
+        self.assertEqual((self.probe(self.U1), self.probe(self.U2)), ("held", "held"))
 
 
 if __name__ == "__main__":

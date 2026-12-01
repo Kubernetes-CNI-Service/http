@@ -571,7 +571,8 @@ master 的 config 会销毁旧集群并格式化 DRBD，代价很大，所以 `h
 - **DNS/NTP/时区**：取自 global 的 `common.switch.system`，与 infra 相同。DNS 搜索域 `Domains=` 取 CSV 主机名后缀，没有后缀则跳过。
   - global 没有配置 DNS 时 DNS 步骤为 SKIPPED，并给一条「注意」：改成静态地址后 DHCP 给的 DNS 会失效（I-042）。
   - DNS/NTP 排查（I-011，只出「注意」，不改变任何步骤的结果和退出码，也不询问）：时区检查的同一个远端脚本里顺带执行，不另外登录。对 global 的每台 DNS 服务器各执行一次 `dig @<服务器> <名字> +time=2 +tries=1`，名字取 global 里第一个 NTP 域名（没有域名时只看有没有应答，「名字不存在」也算有应答）；没有应答的服务器逐台点名，全部没有应答时提示 DNS 不可用。NTP 没有同步时，提示后面附上 `timedatectl timesync-status` 的当前服务器、有没有收到应答，以及 NTP 域名经 global 的 DNS 的解析结果。每台排查最多 10 秒（每条 dig 和 `timesync-status` 都用 `timeout` 限在剩余时间内），超过就停止并注明「排查超时」；设备上没有 `dig`、或 `timesync-status` 的输出认不出时，跳过并注明。
-  - 时区检查在哪里跑，排查就在哪里跑，每一遍各自最多 10 秒：check；config-upgrade 的只读检查、执行和升级后复查（每台最多 3 遍）；ha-setup、ha-post-config 改动之前的只读复核。复核里的排查结果只列在确认前的「注意（不阻止 HA）」里，不阻止 HA。
+  - 时区检查在哪里跑，排查就在哪里跑，每一遍各自最多 10 秒：check；config-upgrade 的只读检查、执行和升级后复查（每台最多 3 遍）；ha-setup、ha-post-config 改动之前的只读复核。复核里的排查结果：ha-setup 列在确认前的「注意（不阻止 HA）」里；ha-post-config 在复核时打印「注意」行；两者都不阻止 HA。
+  - DNS 排查被 10 秒上限截断（`timeout` 退出码 124）的服务器算「排查超时」，不算查询出错；这时 NTP 提示里的域名写「未解析（排查超时）」，不写「global 的 DNS 没有应答」（v3.1.9）。
 - **`/etc/hosts`**（步骤 `hosts`，owner 2026-10-22，照 `ufm-manual.log` 中 ufm02 的做法）：
   - 两台 UFM 都写进 `/etc/hosts`：`<HA 直连口 eno8403 地址>    <FQDN>  <短名>`，primary（ufm01）在前。地址取自 global 的 `interfaces.<primary/secondary>.eno8403`（别名 eth1），去掉掩码。
   - **只追加缺少的条目，文件里其它行一律不动**（owner：「只需要新增后面两条，前面的不用管」）。判断一个条目已存在的标准：有一行未被注释、第一列是这个地址、并且这一行里有这个 FQDN。
@@ -601,6 +602,22 @@ master 的 config 会销毁旧集群并格式化 DRBD，代价很大，所以 `h
 - **远端执行方式**：每一步在部署服务器上生成一个小 bash 脚本，经 base64 传到设备，在设备上用 sha256 校验后再用 bash 执行。
   - 口令从不写进脚本。
   - 脚本副本、每次会话输出和 `result.json`（含输入文件摘要）保存在 `ufm-setup-upgrade-logs/<时间>-<命令>/`。
+- **结果按阶段**（v3.1.9，R-012）：`result.json` 每台在原有字段之外加 `phases`，分 `config`（基础配置）和 `upgrade`（升级）
+  两段，每段是 `status` 和 `reason`。只从这台的步骤和状态读出，原有字段和状态名不变：
+  - `DONE`：已是要求的状态（本次改好的，或本来就符合；升级后以升级后复查 `post_upgrade_*` 为准）；
+  - `WOULD_CHANGE`：check 发现要改，未改动；`FAILED`：这一段的步骤失败（`STEP_FAILED_*`；升级后登录不上或版本不对也算升级失败）；
+  - `IN_PROGRESS`：升级在途或等待超时（`UPGRADE_IN_PROGRESS`，可重试）；`NOT_NEEDED`：global 没有声明目标版本，不升级；
+  - `NOT_RUN`、`INCOMPLETE`：这一段没有执行、或没有执行完（原因写这台的状态），从不记成 `DONE`。ha-setup、ha-post-config
+    不执行配置和升级，两段都是 `NOT_RUN`。
+  - 升级后没有复查（登录不上或版本不对）时，配置段的原因注明「升级后未复查」；被地址检查拦下的台
+    （`ADDRESS_CONFLICT`、`NOT_ATTEMPTED`），两段的原因都附上节点状态。
+- **按 UFM 设备加锁**（v3.1.9，R-012 N20）：会登录 UFM 的运行（check、config-upgrade、ha-setup、ha-post-config；
+  `check --inputs-only` 不加）在输入检查之后、问密码之前，给选中的每台 UFM 拿一把锁
+  `ufm-setup-upgrade-logs/.locks/<主机名>.lock`（setup 的链接下即项目的 `99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.locks/`），
+  两台时按主机名排序拿，不等待。有一把被另一次运行占着：已拿到的立即放开，打印被占的 UFM 和锁文件里记的持有者
+  （进程号、命令、时间），以 75 退出；这时没有问密码、没有建运行目录、没有登录任何设备，也没有写持有者行
+  （全部锁都拿到后才写）。锁随本次运行结束（进程退出）放开。
+  不同的 UFM 互不影响，可以同时跑。
 - **出错处理**：选定的登录路径失败不改走另一条（I-037 规则 7），唯一例外是同网段 link-local 连不上时改 IPv4；
   认证拒绝不会切换访问路径；MAC、地址、掩码或网关不符、输出无法识别都会停止，不重试；主机密钥冲突按「主机密钥」一节处理。
 - 与 Ubuntu 24.04 主机相关的配置脚本在公共模块 `infra/ubuntu24_host.py`。check 和 config 计划进一步做成模块，供 `server_mgmt` 复用。

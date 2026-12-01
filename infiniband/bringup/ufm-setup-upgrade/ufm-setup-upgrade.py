@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import fcntl
 import getpass
 import hashlib
 import inspect
@@ -125,6 +126,10 @@ class HaWaitTimeout(UfmError):
 class UpgradeInProgress(UfmError):
     """I-008 (v3.1.6 B2-O3): an upgrade is running, unfinished or outlasted the wait; run_steps reports it as
     UPGRADE_IN_PROGRESS, a retry (config-upgrade detects it and never starts a second one)."""
+
+
+class UfmLocked(UfmError):
+    """v3.1.9 B5: another run holds the lock of a selected UFM; this run ends with EXIT_LOCKED before any change."""
 
 
 # ---------------------------------------------------------------- input model
@@ -3983,9 +3988,10 @@ class Session:
                          f"（dig @<服务器> {name} +time=2 +tries=1）")
         else:
             notes += [f"DNS 服务器 {server} 没有应答（dig @{server} {name} +time=2 +tries=1）" for server in silent]
+        skipped = [server for letter, server in zip(DIAG_KEYS, servers)
+                   if probe.get(f"dig_{letter}", "124").partition(" ")[0] == "124"] \
+            if probe.get("diag_timeout") == "yes" else []   # cut by the limit or never asked
         if probe.get("diag_timeout") == "yes":
-            skipped = [server for letter, server in zip(DIAG_KEYS, servers)
-                       if probe.get(f"dig_{letter}", "124").partition(" ")[0] == "124"]
             notes.append(f"DNS/NTP 排查超时（每台上限 {DIAG_LIMIT} 秒）"
                          + (f"，未查完的 DNS 服务器: {'、'.join(skipped)}" if skipped else ""))
         if probe.get("synced") == "yes":
@@ -4000,6 +4006,8 @@ class Session:
             reason.append(f"{name} 经 global 的 DNS 解析为 {', '.join(dict.fromkeys(addresses))}" if addresses
                           else f"{name} 经 global 的 DNS 没有解析到地址" if answered
                           else f"{name} 未解析（设备上没有 dig）" if probe.get("dig_missing") == "yes"
+                          # v3.1.9 B5 (319-B4 review I-S5): a dig the limit cut did not show the DNS to be silent
+                          else f"{name} 未解析（排查超时）" if skipped
                           else f"{name} 未解析（global 的 DNS 没有应答）")
         notes.append("NTP 尚未同步（timedatectl NTPSynchronized≠yes），请检查 NTP 服务器可达性；" + "；".join(reason))
         return notes
@@ -5486,7 +5494,9 @@ OUTCOME_HELP = {
 
 # ----------------------------------------------------------------- commands
 
-def prepare_run_dir(input_dir: Path, command: str) -> Path:
+def logs_dir(input_dir: Path) -> Path:
+    """<input_dir>/ufm-setup-upgrade-logs, made when missing; setup's link to the project's
+    99-output-ib_nvl/bringup/ufm-setup-upgrade-logs gets only its last level made."""
     logs = input_dir / LOGS_NAME
     if logs.is_symlink() and not logs.exists():
         target = Path(os.readlink(logs))
@@ -5496,6 +5506,41 @@ def prepare_run_dir(input_dir: Path, command: str) -> Path:
         target.mkdir(exist_ok=True)
     else:
         logs.mkdir(exist_ok=True)
+    return logs
+
+
+def lock_ufms(input_dir: Path, hostnames: list, command: str) -> list:
+    """v3.1.9 B5 (R-012 设计 :478 第 3 条, N20; 指导 WP-8, D9-8 (a)): one flock per UFM at
+    <ufm-setup-upgrade-logs>/.locks/<主机名>.lock, taken in host-name order (the HA pair too) without waiting.
+    The open files are the locks: they go with this run (its process). One that is taken already gives the
+    others back and raises UfmLocked; nothing else has been written or contacted by then. The holder lines
+    (read out for the next run that finds a lock taken) are written once every lock is held."""
+    locks = logs_dir(input_dir) / ".locks"
+    locks.mkdir(mode=0o700, exist_ok=True)
+    held = []
+    for hostname in sorted(set(hostnames)):
+        path = locks / f"{hostname}.lock"
+        handle = open(path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.seek(0)
+            holder = handle.read().strip()
+            handle.close()
+            for other in held:
+                other.close()
+            raise UfmLocked(f"UFM {hostname} 正在被另一次 ufm-setup-upgrade 使用（锁 {path}"
+                            f"{'，' + holder if holder else ''}）；本次未登录、未改动任何设备，等它结束后重跑") from None
+        held.append(handle)
+    for handle in held:
+        handle.truncate(0)
+        handle.write(f"pid {os.getpid()} {command} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        handle.flush()
+    return held
+
+
+def prepare_run_dir(input_dir: Path, command: str) -> Path:
+    logs = logs_dir(input_dir)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     for suffix in [""] + [f"-{index}" for index in range(1, 100)]:
         run_dir = logs / f"{stamp}-{command}{suffix}"
@@ -5628,6 +5673,7 @@ SETTLED_BY_DEFERRED = {"COMPLIANT", "NEEDS_CONFIGURATION", "CONFIGURED", "UP_TO_
 QUIET_OUTCOMES = {"UNCHANGED", "OK", "SKIPPED", "SKIPPED_SERVICE_MISSING", "NOT_TESTED", "WARN_NO_DIRECT_KEY_LOGIN"}
 # Inspect mode found work that only --apply may do (a forced password change counts too).
 EXIT_PENDING = 3   # 2 is argparse's usage error, an inventory mismatch (需求文档 :975) or a name list matching nothing
+EXIT_LOCKED = 75   # v3.1.9 B5 (R-012 设计 :478 第 3 条): a selected UFM's lock is held by another run
 PENDING_STATUSES = {"NEEDS_CONFIGURATION", "NEW_DEVICE", "FACTORY_PASSWORD"}
 
 
@@ -5688,6 +5734,8 @@ def cmd_nodes(args: argparse.Namespace) -> int:
     if args.apply and not args.yes and not sys.stdin.isatty():
         raise UfmError("--apply 需要在交互终端确认第一次设备改动；非交互运行请同时加 --yes")
     spines = select_spine_inventory(plan, args.oob_spines)
+    # v3.1.9 B5: after the input checks, before the password and anything written or contacted; held to the end
+    held = lock_ufms(args.input_dir, [node.hostname for node in nodes], args.command)   # noqa: F841
     print(mode_line(args))
     # Passwords first, before any device is contacted (owner 2026-10-19).
     creds = prompt_ufm_credentials(args.ufm_user, args.eth_user, first_login=args.command in FIRST_LOGIN_COMMANDS,
@@ -5743,9 +5791,61 @@ def write_result(args: argparse.Namespace, plan: Plan, routes: dict, results: li
         item.login_route = route_record(plan, routes, item.hostname)
     (run_dir / "result.json").write_text(json.dumps(
         {"command": args.command, "apply": args.apply, "run_id": run_dir.name,
-         "input_sha256": input_digests(args.input_dir), "nodes": [asdict(item) for item in results]},
+         "input_sha256": input_digests(args.input_dir),
+         "nodes": [dict(asdict(item), phases=node_phases(item, args.command)) for item in results]},
         ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
     return summarize(args, results, run_dir, say)
+
+
+CONFIG_STEP_NAMES = ("netplan", "authorized_keys", "key_login", "hostname", "ipmi_lan", "ipmi_user", "ipmi_power",
+                     "dns", "dns_domains", "ntp", "timezone", "hosts")   # Session.config_steps, in its order
+
+
+def node_phases(item: NodeResult, command: str) -> dict:
+    """v3.1.9 B5 (R-012 设计 §6.3 第 1 条: bringup sets its 配置 and 升级 phases from result.json; 指导 WP-8): the
+    configuration and the upgrade phase of one UFM as {"status", "reason"}, read from its steps and status only, the
+    fields themselves unchanged. DONE: as wanted (changed now or already); WOULD_CHANGE: check found work; FAILED;
+    IN_PROGRESS: UPGRADE_IN_PROGRESS; NOT_NEEDED: no target version; NOT_RUN / INCOMPLETE: not (fully) run, never
+    DONE. After an upgrade the configuration check that follows it (post_upgrade_*) counts. A node the address
+    check stopped after a clean read-only pass names that status in both reasons (319-B5 review S2)."""
+    stopped = f"{item.status}: {item.detail}" if item.detail else item.status
+    held_up = f"；节点状态 {stopped}" if item.status in {"ADDRESS_CONFLICT", "NOT_ATTEMPTED"} else ""
+    if command not in {"check", "config-upgrade"}:
+        return {phase: {"status": "NOT_RUN", "reason": f"{command} 不执行配置和升级"} for phase in ("config", "upgrade")}
+    steps = {step["step"]: step for step in item.steps}
+    post = {name[len("post_upgrade_"):]: step for name, step in steps.items() if name.startswith("post_upgrade_")}
+    done = [(post or steps)[name] for name in CONFIG_STEP_NAMES if name in (post or steps)]
+    failed = [f"{step['step']}: {step.get('detail', '')}" for step in done if step["outcome"] == "FAILED"]
+    would = [step["step"] for step in done if step["outcome"].startswith("WOULD")]
+    changed = [step["step"] for step in done if step["outcome"] not in QUIET_OUTCOMES]
+    config = ({"status": "FAILED", "reason": "; ".join(failed)} if failed
+              else {"status": "NOT_RUN", "reason": stopped} if not done
+              else {"status": "INCOMPLETE", "reason": stopped} if len(done) < len(CONFIG_STEP_NAMES)
+              else {"status": "WOULD_CHANGE", "reason": "需要改动: " + ", ".join(would)} if would
+              else {"status": "DONE", "reason": "已改动: " + ", ".join(changed) if changed else "已符合 global"})
+    if steps.get("upgrade", {}).get("outcome") == "UPGRADED" and not post:   # 319-B5 review S3
+        config["reason"] += "；升级后未复查"
+    config["reason"] += held_up
+    upgrade, outcome = steps.get("upgrade", {}), steps.get("upgrade", {}).get("outcome", "")
+    before = item.facts.get("upgrade_before") or "未知"
+    if item.status == "UPGRADE_IN_PROGRESS":
+        phase = {"status": "IN_PROGRESS", "reason": stopped}
+    elif not upgrade:
+        phase = {"status": "NOT_RUN", "reason": stopped}
+    elif outcome == "FAILED":
+        phase = {"status": "FAILED", "reason": upgrade.get("detail", "")}
+    elif outcome.startswith("WOULD"):
+        phase = {"status": "WOULD_CHANGE", "reason": upgrade.get("detail", "")}
+    elif outcome == "SKIPPED":
+        phase = {"status": "NOT_NEEDED", "reason": "global 未声明 servers.ufm.version，不升级"}
+    elif outcome == "UPGRADED" and item.status in {"POST_UPGRADE_ACCESS_FAILED", "STEP_FAILED_UPGRADE"}:
+        phase = {"status": "FAILED", "reason": stopped}   # the version after the reboot is not confirmed
+    elif outcome == "UPGRADED":
+        phase = {"status": "DONE", "reason": f"UFM_APPLIANCE {before} → {item.facts.get('upgrade_after') or '目标版本'}"}
+    else:   # UNCHANGED
+        phase = {"status": "DONE", "reason": f"已是 UFM_APPLIANCE={before}"}
+    phase["reason"] += held_up
+    return {"config": config, "upgrade": phase}
 
 
 def finish_run(args: argparse.Namespace, plan: Plan, routes: dict, results: list) -> int:
@@ -5882,6 +5982,9 @@ def main(argv: Optional[list] = None) -> int:
         if args.command == "check" and args.inputs_only:
             return cmd_inputs(args)
         return cmd_nodes(args)
+    except UfmLocked as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_LOCKED
     except UfmError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
