@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import asdict, fields
 import io
 import json
@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,107 @@ _NATIVE_POPEN = subprocess.Popen
 
 class PrerequisiteHold(RuntimeError):
     """Explicit missing-interface bucket; never called a business assertion."""
+
+
+_DIRECT_POLICY_FILE = "01-global.yaml"
+_DIRECT_POLICY_HOLD = "FIXTURE HOLD: direct policy YAML lacks exact private file custody"
+
+
+def _write_direct_policy_yaml(root, project, values, render):
+    """One fresh test-only hash file; this does not qualify original inputs."""
+    try:
+        if (type(values) is not dict or set(values) != {"PASSWORD", "SHA512", "YESCRYPT"}
+                or any(type(value) is not str or not 0 < len(value) <= 512
+                       or not value.isascii() for value in values.values())
+                or re.fullmatch(r"\$y\$j[789]T\$[./A-Za-z0-9]{1,86}\$[./A-Za-z0-9]{43}",
+                                values["YESCRYPT"]) is None):
+            raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+        setting = values["YESCRYPT"]
+        content = render(setting).encode("ascii")
+        setting_bytes = setting.encode("ascii")
+        body, newline, tail = content.rpartition(b"\n")
+        prefix, _, last_line = body.rpartition(b"\n")
+        left, colon, scalar = last_line.partition(b":")
+        if (not 0 < len(content) <= 4096 or not newline or tail
+                or not colon or left != b" " * 12 + b"password"
+                or scalar != b' "' + setting_bytes + b'"'
+                or content.count(setting_bytes) != 1 or b"password:" in prefix
+                or any(values[key].encode("ascii") in content for key in ("PASSWORD", "SHA512"))):
+            raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+
+        owned = _owned_fixture.owned_test_root()
+        if (root.parent != owned or not root.name.startswith("wp2-")
+                or project != root / "project" or root.resolve(strict=True) != root
+                or project.resolve(strict=True) != project):
+            raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+
+        def directory_identity(info):
+            # APFS includes the new ordinary leaf in its parent's nlink.
+            # Hold stable identity, type, mode and owner instead.
+            return info.st_dev, info.st_ino, info.st_mode, info.st_uid
+
+        def file_identity(info):
+            return (*directory_identity(info), info.st_nlink)
+
+        def named_info(name, parent=None):
+            return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+        def directory_matches(fd, name, expected, parent=None):
+            return (directory_identity(os.fstat(fd)) == expected
+                    and directory_identity(named_info(name, parent)) == expected)
+
+        def hold_directory(stack, name, parent=None):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(name, flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                    or directory_identity(named_info(name, parent)) != directory_identity(info)):
+                raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+            return fd, directory_identity(info)
+
+        with ExitStack() as descriptors:
+            anchor_fd, anchor_id = hold_directory(descriptors, owned)
+            root_fd, root_id = hold_directory(descriptors, root.name, anchor_fd)
+            project_fd, project_id = hold_directory(descriptors, "project", root_fd)
+            file_fd = os.open(_DIRECT_POLICY_FILE,
+                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o600, dir_fd=project_fd)
+            descriptors.callback(os.close, file_fd)
+            born = os.fstat(file_fd)
+            complete = False
+            try:
+                if (not stat.S_ISREG(born.st_mode) or stat.S_IMODE(born.st_mode) != 0o600
+                        or born.st_uid != os.geteuid() or born.st_nlink != 1 or born.st_size != 0
+                        or file_identity(named_info(_DIRECT_POLICY_FILE, project_fd)) != file_identity(born)):
+                    raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+                position = 0
+                while position < len(content):
+                    amount = os.write(file_fd, content[position:])
+                    if type(amount) is not int or not 0 < amount <= len(content) - position:
+                        raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+                    position += amount
+                final = os.fstat(file_fd)
+                if (final.st_size != len(content) or file_identity(final) != file_identity(born)
+                        or file_identity(named_info(_DIRECT_POLICY_FILE, project_fd)) != file_identity(born)
+                        or not directory_matches(project_fd, "project", project_id, root_fd)
+                        or not directory_matches(root_fd, root.name, root_id, anchor_fd)
+                        or not directory_matches(anchor_fd, owned, anchor_id)):
+                    raise PrerequisiteHold(_DIRECT_POLICY_HOLD)
+                complete = True
+            finally:
+                # On partial failure, remove only the still-held new name.
+                if not complete:
+                    try:
+                        named = named_info(_DIRECT_POLICY_FILE, project_fd)
+                        if (named.st_dev, named.st_ino) == (born.st_dev, born.st_ino):
+                            os.unlink(_DIRECT_POLICY_FILE, dir_fd=project_fd)
+                    except OSError:
+                        pass  # The owning WORLD still tears down its whole private fixture.
+        return project / _DIRECT_POLICY_FILE
+    except (OSError, ValueError, UnicodeError, AssertionError):
+        raise PrerequisiteHold(_DIRECT_POLICY_HOLD) from None
 
 
 def require_api(app):
@@ -152,15 +254,21 @@ class DirectWorld(_World):
         # Real same-project qualification's original PUBLIC native worker only.
         native = [sys.executable, "-I", "-S", "-B", str(INITIAL.resolve()), "--_verify-password"]
         if argv == native:
-            self.case.assertEqual({"input", "text", "capture_output", "timeout", "check", "env"}, set(kwargs))
-            self.case.assertIs(kwargs.get("check"), False)
-            self.case.assertEqual(8, kwargs.get("timeout"))
-            self.case.assertIs(kwargs.get("capture_output"), True)
-            self.case.assertIs(kwargs.get("text"), True)
-            self.case.assertEqual({"PATH": os.defpath, "LC_ALL": "C", "LANG": "C",
-                                   "PYTHONDONTWRITEBYTECODE": "1"}, kwargs.get("env"))
-            payload = json.loads(kwargs["input"])
-            self.case.assertEqual({"password", "hash"}, set(payload))
+            self.case.assertTrue({"input", "text", "capture_output", "timeout", "check", "env"} == set(kwargs),
+                                 "PUBLIC worker option names differ")
+            self.case.assertTrue(kwargs.get("check") is False, "PUBLIC worker check flag differs")
+            self.case.assertTrue(8 == kwargs.get("timeout"), "PUBLIC worker timeout differs")
+            self.case.assertTrue(kwargs.get("capture_output") is True, "PUBLIC worker capture flag differs")
+            self.case.assertTrue(kwargs.get("text") is True, "PUBLIC worker text flag differs")
+            self.case.assertTrue({"PATH": os.defpath, "LC_ALL": "C", "LANG": "C",
+                                  "PYTHONDONTWRITEBYTECODE": "1"} == kwargs.get("env"),
+                                 "PUBLIC worker environment differs")
+            try:
+                payload = json.loads(kwargs["input"])
+            except (TypeError, ValueError):
+                raise AssertionError("PUBLIC worker input is not valid JSON") from None
+            self.case.assertTrue(type(payload) is dict and {"password", "hash"} == set(payload),
+                                 "PUBLIC worker JSON keys differ")
             self.case.assertTrue(payload["password"] in (self.kat["PASSWORD"], PUBLIC_REPLY), "PUBLIC worker input binding")
             self.case.assertTrue(self.kat["YESCRYPT"] == payload["hash"], "PUBLIC worker fixed hash binding")
             self.real_native_calls += 1
@@ -168,7 +276,7 @@ class DirectWorld(_World):
             # returning. No other repository command/callback is invoked here.
             with mock.patch.object(subprocess, "Popen", _NATIVE_POPEN):
                 return subprocess.run(argv, **kwargs)
-        raise AssertionError("outside direct PUBLIC command boundary: " + repr(argv))
+        raise AssertionError("outside direct PUBLIC command boundary")
 
     def interactive(self, argv, responder, timeout, **kwargs):
         words, destination = ssh_words(self.case, argv)
@@ -242,11 +350,16 @@ class DirectWorld(_World):
 
     def policy(self):
         require_api(self.app)
-        from test_cases.test_initial_setup_target_password_policy import required_external_kat, project_global
-        self.kat = required_external_kat()  # original fixed SHA/REG/no-follow PUBLIC locator
-        path = self.project / "01-global.yaml"
-        path.write_text(project_global(self.kat["YESCRYPT"]), encoding="utf-8")
-        path.chmod(0o600)
+        from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
+        from test_cases.test_initial_setup_target_password_policy import project_global
+        self.kat = public_workflow_vector()
+        if type(self) is DirectWorld:
+            path = _write_direct_policy_yaml(self.root, self.project, self.kat, project_global)
+        else:
+            # PhaseWorld's separate PTY fixture is not in the six direct cases.
+            path = self.project / "01-global.yaml"
+            path.write_text(project_global(self.kat["YESCRYPT"]), encoding="utf-8")
+            path.chmod(0o600)
         return self.app.ProjectPasswordPolicy(path, "admin", target_password=self.kat["PASSWORD"], interactive=False)
 
     def make_host_key_change(self, address=SCOPED):
@@ -274,6 +387,156 @@ class DirectWorld(_World):
         self.keygen_calls.append(("remove", argv[4]))
         self.keygen_state = "empty"
         return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+class DirectPolicyFileCustodyPublicTests(unittest.TestCase):
+    """First-write and rejection controls only; never invokes the KAT loader."""
+
+    @staticmethod
+    def public_values():
+        return {"PASSWORD": "placeholder",
+                "SHA512": "$6$PublicDirect$" + "A" * 86,
+                "YESCRYPT": "$y$j9T$PublicDirect$" + "B" * 43}
+
+    def test_public_boundary_rejects_unexpected_vectors_without_printing_values(self):
+        from types import SimpleNamespace
+
+        marker = "PUBLIC_UNKNOWN_VECTOR_MUST_NEVER_ECHO"
+        world = SimpleNamespace(case=self, home=Path(__file__).resolve().parent,
+                                real_native_calls=0)
+        native = [sys.executable, "-I", "-S", "-B", str(INITIAL.resolve()), "--_verify-password"]
+        env = {"PATH": os.defpath, "LC_ALL": "C", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1"}
+        fixed = {"input": "{}", "text": True, "capture_output": True,
+                 "timeout": 8, "check": False, "env": env}
+        cases = (
+            ("argv", ["unexpected", marker], {}),
+            ("env", native, {**fixed, "env": {**env, "LC_ALL": marker}}),
+            ("options", native, {**fixed, marker: 1}),
+            ("payload", native, {**fixed, "input": json.dumps({marker: "PUBLIC"})}),
+            ("check", native, {**fixed, "check": marker}),
+            ("capture", native, {**fixed, "capture_output": marker}),
+            ("text", native, {**fixed, "text": marker}),
+            ("bad-json", native, {**fixed, "input": '{' + marker}),
+        )
+        with mock.patch.object(subprocess, "run",
+                               side_effect=AssertionError("unqualified vector reached external worker")) as outside:
+            for label, argv, args in cases:
+                with self.subTest(label=label):
+                    with self.assertRaises(AssertionError) as caught:
+                        DirectWorld.control(world, argv, **args)
+                    self.assertNotIn(marker, str(caught.exception))
+            outside.assert_not_called()
+        self.assertEqual(0, world.real_native_calls)
+
+    def test_public_first_write_is_private_and_only_contains_yescrypt(self):
+        from test_cases.test_initial_setup_target_password_policy import project_global
+
+        owned = _owned_fixture.owned_test_root()
+        with tempfile.TemporaryDirectory(prefix="wp2-direct-yaml-control-", dir=owned) as folder:
+            root = Path(folder)
+            project = root / "project"
+            project.mkdir(mode=0o700)
+            values = self.public_values()
+            real_write, first_write = os.write, []
+
+            def observe(fd, data):
+                info = os.fstat(fd)
+                first_write.append((stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_nlink))
+                return real_write(fd, data)
+
+            with mock.patch.object(os, "write", side_effect=observe):
+                result = _write_direct_policy_yaml(root, project, values, project_global)
+            self.assertTrue(first_write and first_write[0] == (0o600, os.geteuid(), 0, 1))
+            self.assertEqual(project / "01-global.yaml", result)
+            raw = result.read_bytes()
+            self.assertEqual(project_global(values["YESCRYPT"]).encode("ascii"), raw)
+            self.assertNotIn(values["PASSWORD"].encode("ascii"), raw)
+            self.assertNotIn(values["SHA512"].encode("ascii"), raw)
+
+    def test_public_last_hash_field_must_be_a_complete_canonical_line(self):
+        from test_cases.test_initial_setup_target_password_policy import project_global
+
+        with tempfile.TemporaryDirectory(prefix="wp2-direct-yaml-field-",
+                                         dir=_owned_fixture.owned_test_root()) as folder:
+            root = Path(folder)
+            project = root / "project"
+            project.mkdir(mode=0o700)
+            target = project / "01-global.yaml"
+            values = self.public_values()
+            content = project_global(values["YESCRYPT"]).encode("ascii")
+            body, lf, tail = content.rpartition(b"\n")
+            prefix, retained_lf, line = body.rpartition(b"\n")
+            left, colon, scalar = line.partition(b":")
+            self.assertTrue(lf == retained_lf == b"\n" and tail == b"" and colon == b":")
+            malformed = (
+                prefix + retained_lf + b" " + line + lf,             # wrong indentation
+                prefix + retained_lf + b"other: " + line + lf,       # not its own field line
+                prefix + retained_lf + left + colon + b" " + scalar + lf,
+                body,                                                # missing final LF
+            )
+            with mock.patch.object(os, "open",
+                                   side_effect=AssertionError("malformed field reached file open")) as open_file:
+                for payload in malformed:
+                    with self.assertRaisesRegex(PrerequisiteHold, _DIRECT_POLICY_HOLD):
+                        _write_direct_policy_yaml(root, project, values,
+                                                  lambda _, text=payload: text.decode("ascii"))
+                    self.assertFalse(target.exists())
+                open_file.assert_not_called()
+
+    def test_public_preexisting_and_symlink_names_are_never_replaced(self):
+        from test_cases.test_initial_setup_target_password_policy import project_global
+
+        owned = _owned_fixture.owned_test_root()
+        with tempfile.TemporaryDirectory(prefix="wp2-direct-yaml-reject-", dir=owned) as folder:
+            root = Path(folder)
+            project = root / "project"
+            project.mkdir(mode=0o700)
+            leaf = project / "01-global.yaml"
+            leaf.write_bytes(b"existing public leaf")
+            with self.assertRaisesRegex(PrerequisiteHold, _DIRECT_POLICY_HOLD):
+                _write_direct_policy_yaml(root, project, self.public_values(), project_global)
+            self.assertEqual(b"existing public leaf", leaf.read_bytes())
+            leaf.unlink()
+            decoy = root / "public-decoy"
+            decoy.write_bytes(b"unchanged public decoy")
+            leaf.symlink_to(decoy)
+            with self.assertRaisesRegex(PrerequisiteHold, _DIRECT_POLICY_HOLD):
+                _write_direct_policy_yaml(root, project, self.public_values(), project_global)
+            self.assertTrue(leaf.is_symlink())
+            self.assertEqual(b"unchanged public decoy", decoy.read_bytes())
+            leaf.unlink()
+            project.chmod(0o755)
+            with self.assertRaisesRegex(PrerequisiteHold, _DIRECT_POLICY_HOLD):
+                _write_direct_policy_yaml(root, project, self.public_values(), project_global)
+            self.assertFalse(leaf.exists())
+
+    def test_public_unqualified_payload_and_partial_write_leave_no_yaml(self):
+        from test_cases.test_initial_setup_target_password_policy import project_global
+
+        owned = _owned_fixture.owned_test_root()
+        with tempfile.TemporaryDirectory(prefix="wp2-direct-yaml-failure-", dir=owned) as folder:
+            root = Path(folder)
+            project = root / "project"
+            project.mkdir(mode=0o700)
+            leaf = project / "01-global.yaml"
+            values = self.public_values()
+            with self.assertRaisesRegex(PrerequisiteHold, _DIRECT_POLICY_HOLD):
+                _write_direct_policy_yaml(root, project, values,
+                    lambda setting: "extra: " + values["PASSWORD"] + "\n" + project_global(setting))
+            self.assertFalse(leaf.exists())
+            real_write, attempts = os.write, []
+
+            def write_fault(fd, data):
+                attempts.append(None)
+                if len(attempts) == 1:
+                    return real_write(fd, data[:3])
+                raise OSError("PUBLIC forced partial-write failure")
+
+            with mock.patch.object(os, "write", side_effect=write_fault):
+                with self.assertRaisesRegex(PrerequisiteHold, _DIRECT_POLICY_HOLD):
+                    _write_direct_policy_yaml(root, project, values, project_global)
+            self.assertEqual(2, len(attempts))
+            self.assertFalse(leaf.exists())
 
 
 class DirectTransportTests(unittest.TestCase):

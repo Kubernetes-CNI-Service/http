@@ -208,14 +208,9 @@ def _render(policy, device, *, run_id, method, switch_dir, component,
         values.update(IBSW_REFRESH_FILE=refresh.file, IBSW_REFRESH_URL=_package_url(refresh, method),
                       IBSW_REFRESH_LOCAL=str(Path(switch_dir) / refresh.file))
     if method == "scp":
-        import base64
-        from ibsw_upgrade_scp import remote_helper_bytes
-        # Fixed stdin-only target helper, never the old environment launcher.
-        helper = b"import os\nos.environ.pop('IBSW_SCP_AUTH',None)\n" + remote_helper_bytes()
-        values.update(IBSW_SCP_HELPER_B64=base64.b64encode(helper).decode('ascii'),
-                      IBSW_SCP_PACKAGE_PATH=package.path)
-        if refresh is not None:
-            values['IBSW_SCP_REFRESH_PATH'] = refresh.path
+        # v3.1.9 A6 (R-015): the scp step helper lived in the retired v1 tools/ibsw_upgrade_scp.py; the remaining
+        # entry stages every package first and renders the local method only (ibsw_device.render_step).
+        raise ValueError("scp step rendering retired with v1; stage the package and render the local method")
     header = "#!/bin/bash\n# Generated IB NVOS component plan artifact; not execution permission.\n"
     header += "\n".join(key + "=" + shlex.quote(value) for key, value in values.items()) + "\n"
     if _shared_script_layout(__file__) / "upgrade-component.sh" != _TEMPLATE:

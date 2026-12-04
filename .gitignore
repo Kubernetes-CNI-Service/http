@@ -355,11 +355,8 @@ core.*
 !/DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-initial-setup-logs/.gitkeep
 !/DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-logs/
 !/DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-logs/.gitkeep
-# R-013 第 1 条 (owner 2026-11-03): xdr-upgrade-v2-logs goes at A6.
 !/DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/
 !/DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.gitkeep
-!/DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/
-!/DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/.gitkeep
 !/DAY0-Prepare/template/99-output-infra/
 !/DAY0-Prepare/template/99-output-infra/.gitkeep
 !/DAY0-Prepare/template/99-output-monitor/

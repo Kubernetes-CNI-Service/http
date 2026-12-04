@@ -64,7 +64,7 @@ def oob_groups(p2p_path, hostnames, *, module=None):
                                        (link.right_device, link.right_port, link.left_device)):
             if setup.clean(ib_port).casefold() not in setup.IB_PORT_ALIASES:
                 continue
-            # I-007 rule 4: the CSV host with this short name; upgrade2.py refused duplicate short names first
+            # I-007 rule 4: the CSV host with this short name; upgrade.py refused duplicate short names first
             host = resolve(ib_name, hostnames)
             if host is None:   # H10a-O1: the "-" suffix rule stays the fallback (WP-1 census: this class is not 0)
                 key = setup.normalize_name(ib_name)

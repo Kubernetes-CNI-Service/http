@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from test_cases import test_ibsw_v2_device_scripts as scripts
+from test_cases import test_ibsw_device_scripts as scripts
 
 
 class CheckScriptOwnedRootControlTests(unittest.TestCase):

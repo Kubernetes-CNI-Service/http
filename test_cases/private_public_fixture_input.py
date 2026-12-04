@@ -259,7 +259,7 @@ def _open_owned(name, flags, expected, validator, owned, *, directory=None):
 
 def _walk_parent(path, binding, owned):
     parent, leaf = os.path.split(path)
-    flags = (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = (getattr(os, "O_SEARCH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
              | os.O_CLOEXEC | os.O_NONBLOCK)
     root_info = os.lstat("/")
     root9 = _nine(root_info)

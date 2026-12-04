@@ -1,8 +1,12 @@
 """SOURCE ONLY: display2 inverse expectations, not display or native execution."""
+import base64
 import hashlib
 from pathlib import Path
+import struct
 import unittest
+import zlib
 from test_cases import native_os_safe_image as SUBJECT
+from test_cases.ibsw225_fixture_support.historical_project_pointer_data import HistoricalProjectPointerData
 
 SOURCE = Path(__file__).resolve().parent / 'fixtures/ibsw3-source-inverse/display'
 ENTRY = 'infiniband/bringup/xdr-upgrade/upgrade.py'
@@ -153,19 +157,64 @@ READY_DISPLAY_REGIONS = [
 OPERATOR_REEXEC_CANDIDATE_SHA = 'c5d64b3efc16df6cb329594a70b092f034d3b8f08bfcb1fb5a57859c5aadaf88'
 
 
+# ibsw-a6-ready-display.spans.txt reconstructs 263364e:ENTRY (blob 89d6a40d),
+# from the existing display candidate fixture. The diffs are inert data;
+# the whole original needs no retired executable or Git history at test time.
+def _decode_reviewed_ready(donor, encoded):
+    """Read a fixed historical data layer, never a retired executable or Git."""
+    if len(donor) != 132331 or hashlib.sha256(donor).hexdigest() != WORDING_BEFORE_SHA:
+        raise AssertionError('historical READY donor bytes differ')
+    if len(encoded) != 13301:
+        raise AssertionError('historical READY span fixture size differs')
+    decoder = zlib.decompressobj()
+    try:
+        compressed = base64.b64decode(b''.join(encoded.splitlines()), validate=True)
+        spans = decoder.decompress(compressed, 29332)
+    except (ValueError, zlib.error) as exc:
+        raise AssertionError('historical READY span encoding invalid') from exc
+    if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+            or len(spans) != 29331
+            or hashlib.sha256(spans).hexdigest() != 'f9095a553aeb338a3e5ce0d35acc5246a88f357e41d84d9cf7c1245d3f3277c6'):
+        raise AssertionError('historical READY span bytes differ')
+    # Each packed record is (donor start, donor end, replacement size),
+    # followed by exactly that many bytes. No text is interpreted as code.
+    parts, cursor, pos = [], 0, 0
+    for _ in range(19):
+        if pos + 12 > len(spans):
+            raise AssertionError('truncated historical READY span header')
+        start, stop, size = struct.unpack_from('>III', spans, pos)
+        pos += 12
+        if not cursor <= start <= stop <= len(donor) or pos + size > len(spans):
+            raise AssertionError('invalid historical READY span bounds')
+        parts.extend((donor[cursor:start], spans[pos:pos + size]))
+        cursor, pos = stop, pos + size
+    parts.append(donor[cursor:])
+    ready = b''.join(parts)
+    if pos != len(spans) or hashlib.sha256(ready).hexdigest() != READY_DISPLAY_CANDIDATE_SHA:
+        raise AssertionError('historical READY reconstruction differs')
+    return ready
+
+
+def _historical_ready_inputs():
+    donor = SOURCE / 'candidate' / (ENTRY + '.txt')
+    fixture = Path(__file__).resolve().parent / 'fixtures/ibsw-a6-ready-display.spans.txt'
+    with donor.open('rb') as data, fixture.open('rb') as spans:
+        return data.read(132332), spans.read(13302)
+
+
+def _historical_ready_entry():
+    return _decode_reviewed_ready(*_historical_ready_inputs())
+
+
 def _operator_reexec_candidate(case):
-    """The live entry under exactly the reviewed U6 READY display pre-layer (outermost)."""
-    entry = SUBJECT._restore_native_ready_display_layer(_live_entry())
+    """The frozen entry under exactly the reviewed U6 READY display pre-layer."""
+    entry = SUBJECT._restore_native_ready_display_layer(_historical_ready_entry())
     case.assertEqual(OPERATOR_REEXEC_CANDIDATE_SHA, hashlib.sha256(entry).hexdigest())
     return entry
 
 
-def _live_entry():
-    return (Path(__file__).resolve().parents[1] / ENTRY).read_bytes()
-
-
 def _usability_candidate(case):
-    """The live entry under exactly the reviewed WP-10 operator re-exec pre-layer."""
+    """The frozen entry under exactly the reviewed WP-10 operator re-exec pre-layer."""
     entry = SUBJECT._restore_native_operator_reexec_layer(_operator_reexec_candidate(case))
     case.assertEqual(OPERATOR_REEXEC_BEFORE_SHA, hashlib.sha256(entry).hexdigest())
     return entry
@@ -226,7 +275,7 @@ class NativeTransferWordingInverseTests(unittest.TestCase):
 
 
 class NativeUsabilityInverseTests(unittest.TestCase):
-    """The usability candidate (the live entry under the reviewed operator re-exec
+    """The usability candidate (the frozen entry under the reviewed operator re-exec
     pre-layer) is the previous entry plus exactly the reviewed usability hunks."""
 
     def inverse(self):
@@ -297,7 +346,7 @@ class NativeUsabilityInverseTests(unittest.TestCase):
 
 
 class NativeOperatorReexecInverseTests(unittest.TestCase):
-    """The live entry is the previous entry plus exactly the reviewed WP-10 operator re-exec hunks."""
+    """The frozen entry is the previous entry plus exactly the reviewed WP-10 operator re-exec hunks."""
 
     def inverse(self):
         function = getattr(SUBJECT, '_restore_native_operator_reexec_layer', None)
@@ -325,7 +374,7 @@ class NativeOperatorReexecInverseTests(unittest.TestCase):
             rebuilt.extend((old[cursor:oldoff], newpart))
             cursor = oldoff + oldlen
         rebuilt.append(old[cursor:])
-        # Forward: outside the reviewed hunks the live entry is byte-identical.
+        # Forward: outside the reviewed hunks the frozen entry is byte-identical.
         self.assertEqual(new, b''.join(rebuilt))
         # The restored entry is exactly the usability candidate, so the older
         # layers and the unchanged U pin still apply underneath.
@@ -368,7 +417,7 @@ class NativeOperatorReexecInverseTests(unittest.TestCase):
 
 
 class NativeReadyDisplayInverseTests(unittest.TestCase):
-    """The live entry is the frozen previous entry plus exactly the reviewed U6 [READY] display hunks."""
+    """The frozen entry covers the exact U6 [READY] inverse; current vector is separate."""
 
     def inverse(self):
         function = getattr(SUBJECT, '_restore_native_ready_display_layer', None)
@@ -376,10 +425,19 @@ class NativeReadyDisplayInverseTests(unittest.TestCase):
         return function
 
     def inputs(self):
-        new = _live_entry()
+        new = _historical_ready_entry()
         old = self.inverse()(new)
         self.assertEqual(OPERATOR_REEXEC_CANDIDATE_SHA, hashlib.sha256(old).hexdigest())
         return old, new
+
+    def test_historical_ready_input_rejects_bad_donor_and_spans(self):
+        donor, spans = _historical_ready_inputs()
+        with self.assertRaisesRegex(AssertionError, 'donor bytes differ'):
+            _decode_reviewed_ready(bytes([donor[0] ^ 1]) + donor[1:], spans)
+        with self.assertRaisesRegex(AssertionError, 'span encoding invalid'):
+            _decode_reviewed_ready(donor, b'!' + spans[1:])
+        with self.assertRaisesRegex(AssertionError, 'span fixture size differs'):
+            _decode_reviewed_ready(donor, spans + b'\n')
 
     def test_exact_ready_display_hunks_restore_the_frozen_previous_entry(self):
         old, new = self.inputs()
@@ -397,11 +455,11 @@ class NativeReadyDisplayInverseTests(unittest.TestCase):
             rebuilt.extend((old[cursor:oldoff], newpart))
             cursor = oldoff + oldlen
         rebuilt.append(old[cursor:])
-        # Forward: outside the reviewed hunks the live entry is byte-identical.
+        # Forward: outside the reviewed hunks the frozen entry is byte-identical.
         self.assertEqual(new, b''.join(rebuilt))
         # The restored entry is exactly the operator re-exec candidate, so every older layer and the
         # unchanged U pin still apply underneath; the 19 pins are not re-pinned.
-        self.assertEqual(ORIGINAL_SHA, SUBJECT.PRODUCTION_PINS[ENTRY])
+        self.assertEqual(ORIGINAL_SHA, SUBJECT.HISTORICAL_PRODUCTION_PINS[ENTRY])
         self.assertEqual(ORIGINAL_SHA, hashlib.sha256(SUBJECT._restore_native_display_layer(
             SUBJECT._restore_native_transfer_wording_layer(SUBJECT._restore_native_usability_layer(
                 SUBJECT._restore_native_operator_reexec_layer(old))))).hexdigest())
@@ -438,13 +496,11 @@ class NativeReadyDisplayInverseTests(unittest.TestCase):
             with self.subTest(mutation='reordered'), self.assertRaises(AssertionError):
                 inverse(reordered)
 
-    def test_live_u2_and_u6_head_restores_every_unchanged_pin(self):
-        """The actual serial U2+U6 head: each layer is bound separately, the 19 pins stay as they are."""
-        root = Path(__file__).resolve().parents[1]
-        files = {path: (root / path).read_bytes() for path in SUBJECT.PRODUCTION_PINS}
-        files['tools/project_pointer.py'] = (root / 'tools/project_pointer.py').read_bytes()
+    def test_historical_u2_and_u6_vector_restores_every_unchanged_pin(self):
+        """Exact B5 data, not current V2 source: serial U2/U6 keep the original 19 pins."""
+        files = HistoricalProjectPointerData.b5_u2_u6_source_vector()
         restored = SUBJECT._native_os_reviewed_source_bytes(files)
-        for path, pin in SUBJECT.PRODUCTION_PINS.items():
+        for path, pin in SUBJECT.HISTORICAL_PRODUCTION_PINS.items():
             with self.subTest(path=path):
                 self.assertEqual(pin, hashlib.sha256(restored[path]).hexdigest())
         # The display layer never absorbs a non-display change of the entry.

@@ -393,7 +393,7 @@ class BringupResultsWorkflowTests(unittest.TestCase):
 
     def run_five(self, *, apply):
         app = self.app
-        kat = strict_kat(app)  # Original reader/native qualification, never a stub.
+        kat = strict_kat(app)  # File-workflow vector, verified by the real native backend.
         world = _FiveDevices(self, app, kat)
         with tempfile.TemporaryDirectory(prefix="wp6-five-results-") as directory, ExitStack() as stack:
             root = Path(directory)
@@ -830,7 +830,7 @@ class ManagedSelectionWorkflowTests(unittest.TestCase):
                 "__HTTP_INITIAL_METHOD_V1_KEYS_END__=0\n")
         report = f["root"] / "out" / label / "report.log"
         report.parent.mkdir()
-        kat = original.strict_kat(app)  # ORIGINAL qualified reader/8-second worker, future only.
+        kat = original.strict_kat(app)  # The ordinary native worker checks the public workflow vector.
         real_run = subprocess.run
 
         def guarded(callback):

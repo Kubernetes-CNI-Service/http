@@ -80,7 +80,7 @@ class Step:
 
 
 class CheckError(Exception):
-    """A family's fixed reason code with a safe short `detail` (as ibsw_v2_device.DeviceError carries them)."""
+    """A family's fixed reason code with a safe short `detail` (as ibsw_device.DeviceError carries them)."""
 
     def __init__(self, code, detail):
         super().__init__(f"{code}: {detail}")

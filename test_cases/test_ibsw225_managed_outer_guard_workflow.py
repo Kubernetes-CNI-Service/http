@@ -312,8 +312,8 @@ class ManagedInitialOuterGuardWorkflowTests(unittest.TestCase):
         previous_module = sys.modules.get("_http_managed_initial_setup")
         self.assertIsNone(previous_profile)
         events, crypto, transports, cycles, main_globals, reports = [], [], [], [], [], []
-        # I18: a present project global carries the IB target hash (reviewed external KAT,
-        # read before the environment is cleared); the run takes the strict path.
+        # I18: the project file carries the public workflow's IB target hash;
+        # the real verifier still runs before the environment is cleared.
         kat = req10b_fixtures.strict_kat(load_script("ibsw_managed_success_kat", INITIAL))
         worker_argv = [sys.executable, "-I", "-S", "-B", str(INITIAL.resolve()), "--_verify-password"]
         witnesses = []

@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from test_cases import test_initial_setup_management_stage_roles as BASE
+from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 
 APP = BASE.APP
 INITIAL_AUTO = ("nv", "set", "system", "config", "auto-save", "state", "enabled")
@@ -41,15 +42,15 @@ class InitialClosedFactContractTests(unittest.TestCase):
         kat = None
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
             try:
-                kat = BASE.required_external_kat()
+                kat = public_workflow_vector()
             except BaseException as error:
                 fault = error
         if (fault is not None or type(kat) is not dict or
                 not all(type(kat.get(key)) is str and kat[key] for key in
                         ("PASSWORD", "SHA512", "YESCRYPT"))):
-            raise RuntimeError("FIXTURE HOLD: qualified external input unavailable") from None
+            raise RuntimeError("FIXTURE HOLD: public workflow vector unavailable") from None
         if any(kat[key] in captured.getvalue() for key in ("PASSWORD", "SHA512", "YESCRYPT")):
-            raise RuntimeError("FIXTURE HOLD: external-input reader diagnostic is unsafe") from None
+            raise RuntimeError("FIXTURE HOLD: public workflow vector appeared in diagnostics") from None
         cls.kat = kat
 
     def _capture(self, action):

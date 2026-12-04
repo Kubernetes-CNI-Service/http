@@ -230,14 +230,16 @@ class SshTest(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 3.0)
 
     def test_runtime_pins_and_host_matching_equal_ib_v1(self):
-        import ibsw_upgrade_driver
+        # v3.1.9 A6: the v1 driver this compared with retired (R-015); the cases keep their OpenSSH known_hosts
+        # meaning as literal expectations (the hashed |1| host names this address only).
         import ibsw_upgrade_observer
         self.assertEqual(ssh.SSH_RUNTIME_PINS, ibsw_upgrade_observer.SSH_RUNTIME_PINS)
         hashed = self.switch.known_hosts(hashed=True).split(b" ")[0]
-        for field, endpoints in ((hashed, {ADDRESS}), (hashed, {"198.51.100.1"}), (ADDRESS.encode(), {ADDRESS}),
-                                 (b"198.51.100.1,192.0.2.30", {ADDRESS}), (b"[192.0.2.30]:22", {"[192.0.2.30]:22"})):
-            self.assertEqual(ssh.endpoint_matches(field, endpoints),
-                             ibsw_upgrade_driver._known_host_endpoint_matches(field, endpoints))
+        for field, endpoints, expected in ((hashed, {ADDRESS}, True), (hashed, {"198.51.100.1"}, False),
+                                           (ADDRESS.encode(), {ADDRESS}, True),
+                                           (b"198.51.100.1,192.0.2.30", {ADDRESS}, True),
+                                           (b"[192.0.2.30]:22", {"[192.0.2.30]:22"}, True)):
+            self.assertEqual(bool(ssh.endpoint_matches(field, endpoints)), expected, (field, endpoints))
 
     def test_secrets_never_show_in_a_repr(self):
         self.assertNotIn(PASSWORD, repr(self.creds))

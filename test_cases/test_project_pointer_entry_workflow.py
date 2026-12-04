@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY_RELATIVE = 'infiniband/bringup/xdr-upgrade/upgrade2.py'
+ENTRY_RELATIVE = 'infiniband/bringup/xdr-upgrade/upgrade.py'
 
 DRIVER = '''import contextlib,importlib.util,io,json,os,sys,types
 from pathlib import Path

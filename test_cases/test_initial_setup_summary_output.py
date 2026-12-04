@@ -583,6 +583,30 @@ class SummaryOutputTests(unittest.TestCase):
         self.assertEqual(app.redact_data({"reason": "failed with " + value}, [value]),
                          {"reason": "failed with [REDACTED]"})
 
+    def test_bound_project_hash_is_redacted_before_managed_json_serialization(self):
+        # PUBLIC format-only value: parsing establishes binding; no crypt or device is needed.
+        setting = "$" + "6$SummaryFixture$" + "A" * 86
+        safe = {"item": "dns", "value": "203.0.113.54", "relation": "extra"}
+        sensitive = {**safe, "value": setting}
+        evidence = {"existing_configuration": [safe, sensitive]}
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", prefix="summary-public-") as project:
+            project.write(
+                "schema_version: 2\ncommon:\n  switch:\n    system:\n"
+                "      config:\n        auto-save:\n          state: enabled\n"
+                "switches:\n- ib:\n    system:\n      aaa:\n        user:\n          admin:\n"
+                + " " * 12 + ": ".join(("password", json.dumps(setting))) + "\n"
+            )
+            project.flush()
+            with patch.object(app, "verify_password_hash", side_effect=AssertionError("unexpected native verifier")):
+                policy = app.ProjectPasswordPolicy(Path(project.name), "admin", interactive=False)
+                coordinator = app.RuntimeCoordinator(SimpleNamespace(apply=True, yes=True),
+                                                     policy, INITIAL_PASSWORD, (), None)
+                serialized = json.dumps(app.redact_data(evidence, coordinator.secrets))
+        self.assertEqual({"existing_configuration": [safe, {**sensitive, "value": "[REDACTED]"}]},
+                         json.loads(serialized))
+        self.assertNotIn(setting, serialized)
+        self.assertEqual([safe, sensitive], evidence["existing_configuration"])
+
     # ---- v15 PublicKeyStageVisibilityTests ------------------------------------------------------
     def stage(self, keys):
         t = target()

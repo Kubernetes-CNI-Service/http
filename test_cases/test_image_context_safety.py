@@ -405,6 +405,65 @@ class ImageContextSafetyDirectTests(unittest.TestCase):
                     self.assertEqual(runtime_form != "regular", (root / name).is_symlink())
                     self.assertTrue(os.path.lexists(root / name))
 
+    def test_release_manifest_binds_current_project_sources_and_refuses_stage_drift(self):
+        activate = load_script("activate.py")
+        sources = ("tools/project_pointer.py", "tools/project_contract.py")
+        # Read only these two tracked source files, as inert bytes. The held
+        # authority is produced once, separately from the stage we mutate.
+        self.assertFalse((ROOT / "tools").is_symlink())
+        original = {}
+        for name in sources:
+            donor = ROOT / name
+            self.assertFalse(donor.is_symlink(), name)
+            self.assertTrue(donor.is_file(), name)
+            original[name] = donor.read_bytes()
+            self.assertTrue(original[name], name)
+        expected = {
+            name: {"path": name, "type": "file", "target": None,
+                   "sha256": hashlib.sha256(original[name]).hexdigest()}
+            for name in sources
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            authority, stage = base / "authority", base / "stage"
+            for tree in (authority, stage):
+                synthetic_tree(tree)
+                for name, data in original.items():
+                    (tree / name).write_bytes(data)
+            manifest = base / "held" / "source-manifest.json"
+            activate.write_image_source_manifest(authority, manifest)
+            held = manifest.read_bytes()
+            records = json.loads(held)["files"]
+            indexed = {record["path"]: record for record in records}
+            self.assertEqual(set(ALLOWED).union(sources), set(indexed))
+            self.assertEqual(expected, {name: indexed[name] for name in sources})
+
+            def verify():
+                return activate.verify_image_source_manifest(stage, manifest, allow_mutable_drift=False)
+
+            self.assertEqual(records, verify())
+            # This root-level peer is outside the selected namespaces, but
+            # inside the synthetic source root. Its bytes cannot mask type drift.
+            peer = stage / "same-bytes-peer.txt"
+            for name, data in original.items():
+                with self.subTest(source=name):
+                    path = stage / name
+                    path.write_bytes(bytes((data[0] ^ 1,)) + data[1:])
+                    with self.assertRaisesRegex(activate.ActivationError, "sha256 drift for " + re.escape(name)):
+                        verify()
+                    path.unlink()
+                    with self.assertRaisesRegex(activate.ActivationError, "missing=" + re.escape(name)):
+                        verify()
+                    peer.write_bytes(data)
+                    path.symlink_to("../same-bytes-peer.txt")
+                    with self.assertRaisesRegex(activate.ActivationError, "type drift for " + re.escape(name)):
+                        verify()
+                    path.unlink()
+                    path.write_bytes(data)
+                    peer.unlink()
+                    self.assertEqual(records, verify())
+                    self.assertEqual(held, manifest.read_bytes())
+
     def test_runtime_member_symlinks_are_physically_rejected(self):
         activate = load_script("activate.py")
         for name in RUNTIME_MEMBERS:

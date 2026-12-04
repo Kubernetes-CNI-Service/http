@@ -18,11 +18,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "test_cases"))
 import fleet_engine
 import fleet_ssh as ssh
-import ibsw_v2_device as ib
+import ibsw_device as ib
 import test_fleet_ssh as sockets
-import test_ibsw_v2_device as fixtures
+import test_ibsw_device as fixtures
 from ibsw_upgrade_contract import InventoryDevice
-from ibsw_v2_switch_sim import LocalSwitch, SimFleet
+from ibsw_switch_sim import LocalSwitch, SimFleet
 
 
 class FaultSwitch(sockets.FakeSwitch):

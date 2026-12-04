@@ -224,8 +224,8 @@ class NeutralParserTests(unittest.TestCase):
                 (Path(directory) / "infra-neutral.conf").write_bytes(raw)
                 shell = subprocess.run(
                     ["/bin/bash", "-c", 'source_dir="$1"\n' + fragment, "neutral-cross-check", directory],
-                    capture_output=True, stdin=subprocess.DEVNULL, timeout=30,
-                    env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+                    cwd=directory, capture_output=True, stdin=subprocess.DEVNULL, timeout=30,
+                    env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": directory},
                 )
                 if name in expected:
                     self.assertEqual((0, "\n".join(expected[name]) + "\n"), (shell.returncode, shell.stdout.decode()))

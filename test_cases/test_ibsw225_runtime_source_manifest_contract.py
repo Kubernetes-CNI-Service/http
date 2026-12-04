@@ -4,16 +4,36 @@ Read/render is not upgrade execution. The snapshot micro-fixture calls the real
 runner as a hash consumer, not the full test runner and never a ledger writer.
 """
 import fnmatch
+import ast
+import builtins
+from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib
+from importlib.machinery import PathFinder, SourceFileLoader
+import io
 import json
+import os
 from pathlib import Path
+import shutil
+import socket
+import stat
+import subprocess
+import sys
 import tempfile
+from types import MappingProxyType
 import unittest
+from unittest import mock
+from unittest.mock import patch
 
+from test_cases import native_os_safe_image as pin_carrier
+from test_cases import native_v2_source_cohort as source_checker
+from test_cases.ibsw225_fixture_support.historical_project_pointer_data import HistoricalProjectPointerData
 from test_cases.module_loader import load_script
+from test_cases.native_cpld_physical_io import owned_test_root
 from test_cases.native_os_safe_image import _restore_upgrade_layout_layer
 from test_cases.native_os_safe_image import _restore_post_ready_settle_pipeline_layer
+from test_cases.native_v2_source_cohort import admit_owned_source_cohort
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = "infiniband/bringup/xdr-upgrade/upgrade.py"
@@ -22,7 +42,7 @@ SHELLS = (
     "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
     "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
 )
-PYTHON_RUNTIME = (ENTRY,) + tuple("tools/" + name for name in (
+HISTORICAL_PYTHON_RUNTIME = (ENTRY,) + tuple("tools/" + name for name in (
     "ibsw_upgrade_contract.py", "ibsw_upgrade_inputs.py", "ibsw_upgrade_schedule.py",
     "ibsw_upgrade_component.py", "ibsw_upgrade_driver.py", "ibsw_upgrade_executor.py",
     "ibsw_upgrade_observer.py", "ibsw_upgrade_access.py", "ibsw_upgrade_pipeline.py",
@@ -30,6 +50,28 @@ PYTHON_RUNTIME = (ENTRY,) + tuple("tools/" + name for name in (
 ))
 GUARD = "tools/ib_bringup_runtime_guard.py"
 REQUIREMENTS = "infiniband/bringup/xdr-upgrade/requirements.txt"
+# D9-3/WP-4a: the explicitly retired V1 support names, not the reused upgrade.py path.
+V1_RETIRED_SOURCES = (
+    "tools/ibsw_upgrade_inputs.py", "tools/ibsw_upgrade_driver.py",
+    "tools/ibsw_upgrade_pipeline.py", "tools/ibsw_upgrade_scp.py", REQUIREMENTS,
+)
+# Independent literal roster from the actual canonical entry, adapter,
+# renderer/runner and their checked-in collaborators. In particular upgrade.py
+# uses fleet_link (648), inventory_subset (676), operator_identity (969) and
+# the runtime guard (994), not the distinct CPLD data-copy fixture's roster.
+# Conditional login_path selects the real host-key editors (625, 636); the
+# package-common release boundary is not a dependency of this V2 entry cohort.
+V2_RUNTIME_SOURCES = (ENTRY, *SHELLS, GUARD,
+    "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
+    "tools/device_identity.py", "tools/fleet_distribution.py", "tools/fleet_engine.py",
+    "tools/fleet_fetch_helper.py", "tools/fleet_link.py", "tools/fleet_probe.py",
+    "tools/fleet_ssh.py", "tools/hostname_ranges.py", "tools/ibsw_device.py",
+    "tools/ibsw_upgrade_access.py", "tools/ibsw_upgrade_component.py",
+    "tools/ibsw_upgrade_contract.py", "tools/ibsw_upgrade_executor.py",
+    "tools/ibsw_upgrade_observer.py", "tools/ibsw_upgrade_schedule.py",
+    "tools/inventory_subset.py", "tools/login_path.py", "tools/operator_identity.py",
+    "tools/project_contract.py", "tools/project_pointer.py", "tools/ssh_key_preparation.py",
+)
 NORMAL_MODULES = (
     "test_cases.test_ibsw225_runtime_source_manifest_contract",
     "test_cases.test_ibsw225_ib_alias_derivation_workflow",
@@ -6222,6 +6264,122 @@ def _native_os_sources_before_native34(sources):
     return _restore_native_os_layer(sources)
 
 
+
+# Historical SOURCE DATA only. These seven object bytes all agree between the
+# published v3.1.6 aa17bfeb95a9303ad765e0ac42c263d1d2cc2951 and B5
+# cab50797159f178ebf572c1c863ca56d2978ae76.
+# This witness changes no production pin and never grants native admission.
+_HISTORICAL_NATIVE_B5 = {
+    'tools/ibsw_upgrade_driver.py': (377871, '374d552c1c9c0bee6b83977fd1665b3b5102c7f64e85f3695d17d1b708ad595a'),
+    'tools/ibsw_upgrade_executor.py': (118315, 'd8bada7c8b9ceae773a557b1ddf73c50e670b6361b57dcd56e27a15937e0c81d'),
+    'tools/ibsw_upgrade_component.py': (18161, 'f90061991606848fdf3f14f9ffe77f45793d0755cb398bd822772ae0d3c0bea8'),
+    'tools/ibsw_upgrade_pipeline.py': (58085, '6be94a65ddd3369407cb00417b381a6a1fa315e4d9d33d88a5c4146e534ba4b0'),
+    'tools/ibsw_upgrade_scp.py': (43229, '685cae25a02fae9cb447528c7a5e57abd3dc459f3247f9b5c5015662af7536d1'),
+    'infiniband/bringup/xdr-upgrade/upgrade.py': (160162, '6e612e62c9a5d9c2c487677909a31fe3023eb71106c926a256ceff1e80c33ddf'),
+    'infiniband/bringup/xdr-upgrade/upgrade-component.sh': (9702, '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
+}
+_HISTORICAL_OS22_DONORS = {
+    'tools/ibsw_upgrade_driver.py': (377803, '0f3670ad74a46147bd13d29d894aa5bb554ed8574ba4bd51239e0913d99a0dd5'),
+    'tools/ibsw_upgrade_executor.py': (118245, '31bb2577b9817a7cf3e105e64119bc6b1d49f3fbc8531e83ae1664526741036f'),
+    'tools/ibsw_upgrade_component.py': (18122, '95339d60968b36ccf6139e0349d0e0cdfcd8a0d5829c7039b4e41852c817795d'),
+    'infiniband/bringup/xdr-upgrade/upgrade-component.sh': _HISTORICAL_NATIVE_B5['infiniband/bringup/xdr-upgrade/upgrade-component.sh'],
+}
+
+
+def _check_historical_native_bytes(raw, size, sha256):
+    if type(raw) is not bytes or len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
+        raise AssertionError('exact historical native source bytes required')
+    return raw
+
+
+def _read_historical_native_fixture(name, size, sha256):
+    path = ROOT / 'test_cases' / 'fixtures' / name
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise AssertionError('canonical regular historical native fixture required')
+    with path.open('rb') as stream:
+        raw = stream.read(size + 1)
+    return _check_historical_native_bytes(raw, size, sha256)
+
+
+def _compose_historical_native_fixture(raw, regions):
+    """Compose fixed DATA forward for the historical inverse, never execute it."""
+    pieces, cursor, delta = [], 0, 0
+    for old_offset, new_offset, old, new in regions:
+        if (old_offset < cursor or new_offset != old_offset + delta
+                or raw[old_offset:old_offset + len(old)] != old):
+            raise AssertionError('exact historical native donor span required')
+        pieces.extend((raw[cursor:old_offset], new))
+        cursor = old_offset + len(old)
+        delta += len(new) - len(old)
+    return b''.join((*pieces, raw[cursor:]))
+
+
+def _historical_native_os22_composed_sources():
+    from test_cases.native_os_safe_image import _UPGRADE_LAYOUT_LAYERS
+
+    result = {}
+    for relative in _NATIVE_OS_PATHS:
+        raw = _read_historical_native_fixture(
+            'ibsw3-source-inverse/os22/candidate/' + relative + '.txt',
+            *_HISTORICAL_OS22_DONORS[relative],
+        )
+        if relative in _BIOS_REGIONS:
+            raw = _compose_historical_native_fixture(
+                raw, ((a, b, old, new) for _i, a, b, old, new, _n in _BIOS_REGIONS[relative]))
+        if relative in _UPGRADE_LAYOUT_LAYERS:
+            before, _after, a1 = _UPGRADE_LAYOUT_LAYERS[relative]
+            if hashlib.sha256(raw).hexdigest() != before:
+                raise AssertionError('exact pre-A1 historical source required')
+            spans, shift = [], 0
+            for new_offset, new, old in a1:
+                spans.append((new_offset + shift, new_offset, old, new))
+                shift += len(old) - len(new)
+            raw = _compose_historical_native_fixture(raw, spans)
+        result[relative] = _check_historical_native_bytes(raw, *_HISTORICAL_NATIVE_B5[relative])
+    return result
+
+
+def _historical_native_scp_source():
+    """Only the absent prefix is supplied; Native34 already has the full suffix."""
+    from base64 import b64decode
+    import zlib
+
+    name = 'tools/ibsw_upgrade_scp.py'
+    prefix_size = 26702
+    encoded = _read_historical_native_fixture(
+        'ibsw-a6-native34-provider-prefix.v1.txt', 10780,
+        '15f87a278ec23e1487f1b99a3f56dc5addf114bcc320d24f5f313b0f3800a1bb',
+    )
+    decoder = zlib.decompressobj()
+    try:
+        prefix = decoder.decompress(b64decode(b''.join(encoded.splitlines()), validate=True), prefix_size + 1)
+    except (ValueError, zlib.error) as error:
+        raise AssertionError('historical provider prefix encoding invalid') from error
+    if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise AssertionError('historical provider prefix frame differs')
+    _check_historical_native_bytes(
+        prefix, prefix_size, 'd1f5e6d9f35893acc70871ec8dc9d681492374b042c7b0f3dd692cd7014fa5b2')
+    [(_old, integrated, _retained)] = NATIVE_SCP_APPROVED_COMPOSITION[name]
+    return _check_historical_native_bytes(prefix + integrated, *_HISTORICAL_NATIVE_B5[name])
+
+
+def _historical_native34_composed_sources():
+    # These modules only define tests/constants on import. Reuse their pinned
+    # pure fixture readers; do not import any archived production module.
+    from test_cases import test_native_display_source_inverse as display
+    from test_cases import test_native_os_source_inverse as os_history
+
+    sources = _historical_native_os22_composed_sources()
+    raw = {
+        'tools/ibsw_upgrade_pipeline.py': os_history._historical_post_ready_candidate(),
+        'tools/ibsw_upgrade_scp.py': _historical_native_scp_source(),
+        'infiniband/bringup/xdr-upgrade/upgrade.py': display._historical_ready_entry(),
+    }
+    sources.update((p, _check_historical_native_bytes(payload, *_HISTORICAL_NATIVE_B5[p]))
+                   for p, payload in raw.items())
+    return {p: sources[p] for p in NATIVE_SCP_FIXED_PATHS}
+
+
 def _native_upstream_bytes_from_exact_composition(relative, payload):
     """Test-side fixed source inverse, not runtime/dispatch permission.
 
@@ -6325,19 +6483,18 @@ class NativeScpExactSourceCompositionTests(unittest.TestCase):
         self.assertEqual(12, len(DRIVER_SOURCE_DATA_APPROVED_COMPOSITION))
         self.assertEqual(7, len(DRIVER_SCP_REQUEST_APPROVED_COMPOSITION))
         self.assertEqual(2, len(ACCESS_APPROVED_COMPOSITION))
-        # Actual fixed files, not the UNIT table seam below. For five paths
+        # Actual published bytes, not the UNIT table seam below. For five paths
         # the unchanged original FROZEN loop separately checks the whole result.
         # Entry/provider have no FROZEN13 permission hash: their outside bytes
         # remain intact and are not newly approved by these region assertions.
+        historical = _historical_native34_composed_sources()
         native_os_sources = _native_os_sources_before_native34({
-            p: (ROOT / p).read_bytes() for p in _NATIVE_OS_PATHS})
+            p: historical[p] for p in _NATIVE_OS_PATHS})
         for relative in NATIVE_SCP_FIXED_PATHS:
             with self.subTest(source=relative):
-                path = ROOT / relative
-                self.assertTrue(path.is_file() and not path.is_symlink())
                 restored = _native_upstream_bytes_from_exact_composition(
                     relative, native_os_sources[relative]
-                    if relative in native_os_sources else path.read_bytes())
+                    if relative in native_os_sources else historical[relative])
                 for old, new, _retained in NATIVE_SCP_APPROVED_COMPOSITION[relative]:
                     self.assertEqual(1, restored.count(old))
                     self.assertNotIn(new, restored)
@@ -6423,12 +6580,17 @@ switches:
 class CanonicalRuntimeManifestContractTests(unittest.TestCase):
     def test_literal_runtime_inventory_sources_have_direct_and_real_workflow_mapping(self):
         self.assertTrue(all((ROOT / name).is_file() and not (ROOT / name).is_symlink()
-                            for name in PYTHON_RUNTIME + SHELLS + (GUARD,)),
-                        "complete literal canonical runtime capability missing")
+                            for name in V2_RUNTIME_SOURCES),
+                        "complete literal canonical V2 runtime capability missing")
         manifest = json.loads((ROOT / "test_cases/script_test_manifest.json").read_text())
-        self.assertEqual(len(PYTHON_RUNTIME), 13)
+        self.assertEqual(len(V2_RUNTIME_SOURCES), 27)
+        self.assertEqual(len(set(V2_RUNTIME_SOURCES)), 27)
         self.assertEqual(len(SHELLS), 3)
-        for relative in PYTHON_RUNTIME + SHELLS + (GUARD,):
+        for relative in V1_RETIRED_SOURCES:
+            with self.subTest(retired=relative):
+                self.assertFalse((ROOT / relative).exists() or (ROOT / relative).is_symlink())
+                self.assertNotIn(relative, manifest["scripts"])
+        for relative in V2_RUNTIME_SOURCES:
             with self.subTest(relative=relative):
                 path = ROOT / relative
                 self.assertTrue(path.is_file() and not path.is_symlink(), "missing canonical runtime capability")
@@ -6442,12 +6604,21 @@ class CanonicalRuntimeManifestContractTests(unittest.TestCase):
                     targets = {target for name, target in manifest["scripts"].items()
                                if any(fnmatch.fnmatchcase(name, p) for p in flow["members"])}
                     self.assertGreaterEqual(len(targets), 2)
+
+    def test_historical_frozen_v1_composition_preserves_all_original_source_assertions(self):
+        # This fixture authenticates the exact pre-retirement B5 whole bytes,
+        # not just the translated region inputs. It never restores source to
+        # disk or imports/runs any of the checked bytes.
+        historical = HistoricalProjectPointerData.b5_u2_u6_source_vector()
+        self.assertEqual(len(HISTORICAL_PYTHON_RUNTIME), 13)
+        self.assertEqual(len(FROZEN_SHA256), 13)
+        self.assertTrue(set((*HISTORICAL_PYTHON_RUNTIME, *SHELLS, GUARD, REQUIREMENTS)) <= set(historical))
         native_os_sources = _native_os_sources_before_native34({
-            p: (ROOT / p).read_bytes() for p in _NATIVE_OS_PATHS})
+            p: historical[p] for p in _NATIVE_OS_PATHS})
         for relative, expected in FROZEN_SHA256.items():
             with self.subTest(original=relative):
                 payload = (native_os_sources[relative] if relative in native_os_sources
-                           else (ROOT / relative).read_bytes())
+                           else historical[relative])
                 if relative == 'tools/ibsw_upgrade_contract.py' and b'_shared_script_layout' in payload:
                     payload = _restore_upgrade_layout_layer(relative, payload)
                 # v3.1.6 A4b U2 (指导 :2194; http dev 2026-11-25 20:3x): outermost exact pipeline layer
@@ -6468,7 +6639,6 @@ class CanonicalRuntimeManifestContractTests(unittest.TestCase):
                 if relative == "tools/ibsw_upgrade_component.py":
                     payload = _component_upstream_bytes_from_exact_scp_declaration(payload)
                 self.assertEqual(hashlib.sha256(payload).hexdigest(), expected)
-        self.assertIn(REQUIREMENTS, manifest["tracked_support"])
 
     def test_normal_modules_and_complete_real_helper_files_are_explicitly_hash_bound(self):
         manifest = json.loads((ROOT / "test_cases/script_test_manifest.json").read_text())
@@ -6488,7 +6658,9 @@ class CanonicalRuntimeManifestContractTests(unittest.TestCase):
         self.assertTrue(any(r.get("complete_tracked_support") is True
                             and "test_cases/ibsw225_fixture_support/*.py" in r["paths"]
                             for r in manifest["path_rules"]), "unlisted helper additions must invalidate proof")
-        for path in helper_files + [ROOT / REQUIREMENTS]:
+        self.assertNotIn(REQUIREMENTS, manifest["tracked_support"],
+                         "retired V1 requirements cannot bind the live support proof")
+        for path in helper_files:
             relative = str(path.relative_to(ROOT))
             self.assertFalse(path.is_symlink())
             self.assertIn(relative, manifest["tracked_support"])
@@ -6501,30 +6673,57 @@ class CanonicalRuntimeManifestContractTests(unittest.TestCase):
             self.assertEqual(suite_tests.count(name), 1)
 
     def test_real_canonical_entry_driver_renderer_and_owned_template_keep_local_sources(self):
+        # Stable original FQN; the canonical V2 entry uses IbFamily, not a
+        # V1 fixed driver. Do not replace this with a historical carrier.
         self.assertTrue(all((ROOT / name).is_file() and not (ROOT / name).is_symlink()
-                            for name in PYTHON_RUNTIME + SHELLS + (GUARD,)),
+                            for name in V2_RUNTIME_SOURCES),
                         "complete literal canonical renderer bundle capability missing")
         app = load_script("ibsw_new_contract_actual_entry", ROOT / ENTRY)
-        driver = app._fixed_driver()
-        self.assertEqual(Path(driver.__file__).resolve(), ROOT / "tools/ibsw_upgrade_driver.py")
+        self.assertEqual((app.ENTRY, app.REPOSITORY), (ROOT / ENTRY, ROOT))
+        self.assertEqual(app.COMPONENTS, ("os", "bios", "cpld"))
+        self.assertEqual(app.TOOLS, ROOT / "tools")
+        # The exact-source loader restores the caller's sys.path. Give these
+        # real helper imports their own scoped canonical tools search path;
+        # do not depend on another test module leaving that path installed.
+        scoped_tools = mock.patch.object(sys, "path", [str(app.TOOLS), *sys.path])
+        scoped_tools.start()
+        self.addCleanup(scoped_tools.stop)
         contract = importlib.import_module("ibsw_upgrade_contract")
         component = importlib.import_module("ibsw_upgrade_component")
         executor = importlib.import_module("ibsw_upgrade_executor")
-        for module in (contract, component, executor):
-            self.assertEqual(Path(module.__file__).resolve().parent, ROOT / "tools")
+        device = importlib.import_module("ibsw_device")
+        engine = importlib.import_module("fleet_engine")
+        for module in (contract, component, executor, device, engine):
+            self.assertEqual(Path(module.__file__).resolve(), ROOT / "tools" / (module.__name__ + ".py"))
+        self.assertEqual(contract._shared_script_layout(contract.__file__), (ROOT / ENTRY).parent)
         self.assertEqual(component._TEMPLATE, ROOT / SHELLS[1])
+        self.assertEqual(executor._RUNNER, ROOT / SHELLS[2])
         policy = contract.normalize_upgrade(contract.load_global_text(GLOBAL), selected=("os",), method="http")
         node = contract.InventoryDevice("ib-contract", "192.0.2.21", "02:00:00:00:00:21")
         step = component.render_declared_step(policy, node, component="os", package_index=1,
             run_id="contract", method="http", switch_dir="/home/admin")
         self.assertIn("nvos-amd64-25.03.1010.bin", step.script)
         self.assertIn("nv action install system image", step.script)
-        binding = dict(run_id="contract", node=dict(hostname="ib-contract"), stage="os-0001",
-                       component="os", script_sha256="a" * 64)
-        remote = "/home/admin/.ibsw-contract-ib-contract-os-0001-" + "b" * 32 + "/step.sh"
-        payload = executor._owned_runner_bytes(binding, remote)
+        forbidden = AssertionError("canonical source/render proof must not connect or dispatch")
+        with mock.patch("subprocess.Popen", side_effect=forbidden), \
+                mock.patch("socket.create_connection", side_effect=forbidden), \
+                mock.patch.object(device, "upload_step", side_effect=forbidden), \
+                mock.patch.object(device, "launch", side_effect=forbidden):
+            package = policy.os[1]
+            package_data = engine.PackageInfo(package.file, package.path, package.url, 1, "a" * 64, ())
+            request = engine.StepPlan("os", 1, (package_data,), package.version)
+            rendered = device.IbFamily(policy).render(node, request, run_id="contract", switch_dir="/home/admin")
+            self.assertEqual(("os", 1, "os-0001", "25.03.1010"),
+                             (rendered.component, rendered.package_index, rendered.stage, rendered.target_version))
+            self.assertIn(b"nvos-amd64-25.03.1010.bin", rendered.script)
+            self.assertIn(b"nv action install system image", rendered.script)
+            binding = dict(run_id="contract", node=dict(hostname="ib-contract"), stage=rendered.stage,
+                           component=rendered.component, script_sha256=hashlib.sha256(rendered.script).hexdigest())
+            remote = "/home/admin/.ibsw-contract-ib-contract-os-0001-" + "b" * 32 + "/step.sh"
+            payload = executor._owned_runner_bytes(binding, remote)
         self.assertTrue(payload.endswith((ROOT / SHELLS[2]).read_bytes()))
         self.assertIn(b"IBSW_OWNED_EXIT_V1", payload)
+        self.assertIn(("IBSW_SCRIPT_SHA256=" + binding["script_sha256"] + "\n").encode(), payload)
 
     def test_real_runner_snapshots_handwritten_helper_bytes_and_rejects_private_test_ids(self):
         runner = load_script("ibsw_new_contract_actual_runner", ROOT / "test_cases/run_related_tests.py")
@@ -6568,6 +6767,211 @@ class CanonicalRuntimeManifestContractTests(unittest.TestCase):
                 runner.make_snapshot(root, manifest_path, manifest)
 
 
+class GenuineFixtureAndV2DiscoveryContracts(unittest.TestCase):
+    """Proposed R-863/Q-108 replacement scope, not an approved census change."""
+
+    # R-863/Q-108 alias, leaf and API literals from the B5 genuine-discovery
+    # contract; SHA-256 from raw blobs at cab50797159f178ebf572c1c863ca56d2978ae76.
+    # These are historical test-fixture bytes only, not a live source pin. The
+    # old executable bootstrap and its 203 normal methods are not loaded.
+    HISTORICAL_REGISTRY_SHA256 = "56cc79e3a66fbf81319605ce87fe3d8556d51805ae8182f27484692ed307b551"
+    HISTORICAL_REGISTRY = (
+        ("test_upgrade_cli", "_fixture_test_upgrade_cli", "WorkflowTests",
+         "1c51801cad5cb6c96239851b06a9b8ec7ee9e3656fec1320fcfada05e2e61262"),
+        ("test_known_hosts", "_fixture_test_known_hosts", "HostPinTests",
+         "4e202c240121adff393826b8a0d71c6ceba9a8b7ef572e13eb58ed6c0c53a17a"),
+        ("test_manual_execution", "_fixture_test_manual_execution", "MemorySFTP",
+         "9361177af8f01d044730b07179a531ae036d518b49ade02d6b5255888b2baa82"),
+        ("test_nvos_observations", "_fixture_test_nvos_observations", "ObservationParserTests",
+         "bd77c61b0138abdd5e79aca3c31ff6c9b42db8e5a899c62a4e28dc287ef379ea"),
+        ("test_three_component_workflow", "_fixture_test_three_component_workflow", "ThreeComponentWorkflowTests",
+         "5c5aa8dbcc93a3f132916b615fa2aa6e16beb1dfe47ad4b258f9cc3838b35b6f"),
+        ("test_access_recovery", "_fixture_test_access_recovery", "AccessWorkflowTests",
+         "5ce65178fc81c6f046b75c5ebf628cee1c1c95cc34a68d01f82f2fc537d116d9"),
+        ("test_grouped_summary", "_fixture_test_grouped_summary", "GroupedSummaryTests",
+         "654b9dcd94867ab086cfc7bca9771f096a8870d3dc3b1c082688401576b875d5"),
+        ("test_runtime_budgets", "_fixture_test_runtime_budgets", "ReaderDirectTests",
+         "8f5c859cbad87bc55c729751d63f445288a29036a02a82379af2f1bdd7be6831"),
+        ("test_os_alternatives", "_fixture_test_os_alternatives", "AlternativeStageDirectTests",
+         "2a4f05524392c428a7ca24d1d989dddf44a8d1400b34787265d9c3c98c5917a1"),
+        ("test_input_isolation", "_fixture_test_input_isolation", "InventoryIsolationTests",
+         "a3c8c032928bf3b63b89c942509349a6c6508d345bb39f731b96b448a18ec9f9"),
+        ("test_health_upgrade_gate", "_fixture_test_health_upgrade_gate", "HealthGateDirectTests",
+         "4ac91147e3b0e1a5dcb8c970586c9bd072ca1ab199521d43b5deaeb567d77dc4"),
+        ("test_compact_summary", "_fixture_test_compact_summary", "CompactSummaryDirectTests",
+         "c397c7710a9f69d6c3a73c92a38ddef89c743711afeb1331fd6c46c3d64ef168"),
+        ("test_os_download_telemetry", "_fixture_test_os_download_telemetry", "DownloadDirectTests",
+         "5d9a04200a6dd2094a238c7031a29210afae3e8033df6b56eaf32024aaabd055"),
+        ("test_standalone_links", "_fixture_test_standalone_links", "StandaloneLinkTests",
+         "606c335090cae39b647f2e677fc0a5e3881143c61ccfc9398aea0f22acb0c3e1"),
+    )
+    # R-015/WP-4 retirement and retained route contracts. Independent literal
+    # method IDs from the reviewed normal V2 modules in the WP-4 native receipt
+    # (990c546; both module sources are unchanged at 2cfb18c), not from discovery.
+    CURRENT_NORMAL = (
+        ("test_cases.test_ibsw_upgrade_retirement", (
+            "UpgradeV1RetirementTests.test_dependency_table_names_no_retired_file",
+            "UpgradeV1RetirementTests.test_the_upgrade_py_name_no_longer_holds_the_v1_entry",
+            "UpgradeV1RetirementTests.test_upgrade_readme_documents_only_v2",
+            "UpgradeV1RetirementTests.test_v1_only_files_have_left_the_tree",
+        )),
+        ("test_cases.test_ibsw_upgrade_schedule", (
+            "UpgradeScheduleDirectTests.test_at_target_rows_never_choose_a_canary",
+            "UpgradeScheduleDirectTests.test_declared_step_keys_only_name_selected_artifacts",
+            "UpgradeScheduleDirectTests.test_declared_step_keys_reject_undeclared_or_noninteger_candidates",
+            "UpgradeScheduleDirectTests.test_distinct_maximal_routes_cover_only_complete_matching_suffixes",
+            "UpgradeScheduleDirectTests.test_flat_chain_also_prefers_the_longest_actual_path",
+            "UpgradeScheduleDirectTests.test_routes_refuse_missing_duplicate_foreign_or_forged_facts",
+            "UpgradeScheduleDirectTests.test_three_independent_branches_are_not_silently_capped_at_two",
+        )),
+    )
+
+    def historical_source(self, root, leaf):
+        name = "test_cases.ibsw225_fixture_support." + leaf
+        path = root / (leaf + ".py")
+        info = path.lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertTrue(0 < info.st_size <= 1024 * 1024)
+        self.assertEqual(path.resolve(strict=True), path)
+        # Locate the actual canonical spec, but never import the registry or a
+        # retired carrier/fixture to manufacture a surviving execution result.
+        spec = PathFinder.find_spec(name, [str(root)])
+        self.assertIsNotNone(spec)
+        self.assertIs(type(spec.loader), SourceFileLoader)
+        self.assertEqual((spec.name, spec.origin, spec.loader.name, spec.loader.path),
+                         (name, str(path), name, str(path)))
+        with path.open("rb") as source:
+            self.assertTrue(os.path.samestat(info, os.fstat(source.fileno())))
+            data = source.read(info.st_size + 1)
+        self.assertEqual(info.st_size, len(data), "genuine source must remain nonempty and readable")
+        self.assertTrue(os.path.samestat(info, path.lstat()))
+        return data
+
+    def assert_historical_fixture_body(self, raw, api, sha256):
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), sha256, "immutable B5 fixture source differs")
+        classes = [node for node in ast.parse(raw).body if isinstance(node, ast.ClassDef) and node.name == api]
+        self.assertEqual(len(classes), 1, "historical fixture API is not one actual top-level class: " + api)
+
+    def test_r863_historical_registry_has_fourteen_genuine_source_paths_without_bootstrap(self):
+        root = ROOT / "test_cases/ibsw225_fixture_support"
+        self.assertEqual(root.resolve(strict=True), root)
+        registry = self.historical_source(root, "fixed_fixture_registry")
+        self.assertEqual(hashlib.sha256(registry).hexdigest(), self.HISTORICAL_REGISTRY_SHA256)
+        assignments = [
+            node.value for node in ast.parse(registry).body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "REGISTRY"
+        ]
+        self.assertEqual(len(assignments), 1)
+        expected_pairs = tuple((legacy, leaf) for legacy, leaf, _api, _sha256 in self.HISTORICAL_REGISTRY)
+        self.assertEqual(ast.literal_eval(assignments[0]), expected_pairs)
+        self.assertEqual(len({legacy for legacy, _ in expected_pairs}), 14)
+        self.assertEqual(len({leaf for _, leaf in expected_pairs}), 14)
+        for legacy, leaf, api, sha256 in self.HISTORICAL_REGISTRY:
+            with self.subTest(alias=legacy):
+                self.assert_historical_fixture_body(self.historical_source(root, leaf), api, sha256)
+
+        # A nonempty, equal-size inert stub can still declare the same API.
+        # Refuse it by fixed historical byte identity without ever placing it
+        # in a checkout or attempting to execute it.
+        _legacy, leaf, api, sha256 = self.HISTORICAL_REGISTRY[0]
+        fixture_size = len(self.historical_source(root, leaf))
+        prefix = ("class " + api + ":\n    pass\n").encode("ascii")
+        self.assertLess(len(prefix), fixture_size)
+        stub = prefix + b"\n" * (fixture_size - len(prefix))
+        self.assertEqual(len(stub), fixture_size)
+        self.assertEqual(ast.parse(stub).body[0].name, api)
+        with self.assertRaisesRegex(AssertionError, "immutable B5 fixture source differs"):
+            self.assert_historical_fixture_body(stub, api, sha256)
+
+    def test_r863_named_current_v2_cases_are_genuine_unique_and_not_fixture_aliases(self):
+        manifest = json.loads((ROOT / "test_cases/script_test_manifest.json").read_text(encoding="utf-8"))
+        for name, _methods in self.CURRENT_NORMAL:
+            primary = [suite["id"] for suite in manifest["test_suites"] for module in suite["tests"] if module == name]
+            self.assertEqual(primary, ["fleet-upgrade-v2"], name)
+        # Normal unittest discovery (not executed) in a fresh interpreter:
+        # module loading must not require a preceding test's sys.path changes,
+        # cached alias or retired fixture. Only these two named files are loaded.
+        child = r"""
+import importlib
+from importlib.machinery import SourceFileLoader
+import json
+from pathlib import Path
+import stat
+import sys
+from types import FunctionType, ModuleType
+import unittest
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+def cases(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from cases(item)
+        else:
+            yield item
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+report = []
+loaded = []
+for name in sys.argv[2:]:
+    path = root.joinpath(*name.split(".")).with_suffix(".py")
+    require(stat.S_ISREG(path.lstat().st_mode) and path.resolve(strict=True) == path,
+            "normal census module is not a canonical regular source: " + name)
+    require(name not in sys.modules, "unexpected preloaded normal census module: " + name)
+    module = importlib.import_module(name)
+    spec = module.__spec__
+    require(type(module) is ModuleType and type(spec.loader) is SourceFileLoader
+            and module.__file__ == spec.origin == spec.loader.path == str(path)
+            and module.__name__ == spec.name == spec.loader.name == name
+            and module.__loader__ is spec.loader and sys.modules.get(name) is module,
+            "normal census module has non-genuine source identity: " + name)
+    require("load_tests" not in vars(module), "normal census may not execute a load_tests hook")
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromName(name)
+    require(not loader.errors, "normal census loader error: " + name)
+    collected = []
+    for case in cases(suite):
+        cls = type(case)
+        require(cls.__module__ == name and vars(module).get(cls.__name__) is cls,
+                "borrowed or rebound normal case: " + name)
+        method_name = case._testMethodName
+        method = vars(cls).get(method_name)
+        require(type(method) is FunctionType and method.__module__ == name
+                and method.__name__ == method.__code__.co_name == method_name
+                and method.__qualname__ == cls.__qualname__ + "." + method_name
+                and method.__code__.co_filename == str(path),
+                "borrowed or rebound normal method: " + name + "." + method_name)
+        collected.append(unittest.TestCase.id(case))
+    require(suite.countTestCases() == len(collected), "normal census count differs: " + name)
+    report.append([name, collected])
+    loaded.append((name, module))
+for name, module in loaded:
+    require(sys.modules.get(name) is module
+            and [key for key, value in sys.modules.items() if value is module] == [name],
+            "normal census module was replaced or registered under an alias: " + name)
+print(json.dumps(report))
+"""
+        report = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", child, str(ROOT),
+             *(name for name, _ in self.CURRENT_NORMAL)],
+            cwd=ROOT, env={"LANG": "C"}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(report.returncode, 0, report.stderr)
+        expected = [[name, [name + "." + method for method in methods]]
+                    for name, methods in self.CURRENT_NORMAL]
+        actual = json.loads(report.stdout)
+        self.assertEqual(actual, expected)
+        ids = [case_id for _name, cases in actual for case_id in cases]
+        self.assertEqual(len(ids), 11)
+        self.assertEqual(len(set(ids)), 11)
+        self.assertTrue(all("._fixture_" not in case_id for case_id in ids))
+
+
 class NativeOsPreNative34CompositionTests(unittest.TestCase):
     def test_exact_four_source_os22_preinverse_keeps_all_historical_cardinalities(self):
         self.assertTrue(all(name in globals() for name in ('_NATIVE_OS_PATHS', '_NATIVE_OS_EXPECTED_U', '_NATIVE_OS_REGIONS', '_restore_native_os_layer', '_native_os_sources_before_native34')), 'native OS source preinverse API missing')
@@ -6581,7 +6985,7 @@ class NativeOsPreNative34CompositionTests(unittest.TestCase):
         self.assertEqual(expected_u, _NATIVE_OS_EXPECTED_U)
         self.assertEqual((13, 5, 1, 3), tuple(len(_NATIVE_OS_REGIONS[p]) for p in expected_u))
         self.assertEqual(22, sum(map(len, _NATIVE_OS_REGIONS.values())))
-        payloads = {p: (ROOT / p).read_bytes() for p in expected_u}
+        payloads = _historical_native_os22_composed_sources()
         restored = _native_os_sources_before_native34(payloads)
         self.assertEqual(tuple(expected_u), tuple(restored))
         for p, wanted in expected_u.items():
@@ -6647,3 +7051,276 @@ class NativeOsPreNative34CompositionTests(unittest.TestCase):
                 vector = dict(integrated, **{paths[0]: payload})
                 with self.subTest(mutation=label), self.assertRaises(AssertionError):
                     _native_os_sources_before_native34(vector)
+
+
+# D9-3: separately witness synthetic closed-world admission and the exact
+# surviving V2 source-byte audit. Neither is an execution or closure claim.
+ROOT_MEMBER = "label.txt"
+NESTED_MEMBER = "nested/payload.txt"
+CONTROL = MappingProxyType({
+    ROOT_MEMBER: b"synthetic label\n",
+    NESTED_MEMBER: b"synthetic cohort payload\n",
+})
+# Seal fixture constants before the caller opens any file; never hash an
+# observed source or self-description to decide what was expected.
+EXPECTED = MappingProxyType({
+    name: (len(raw), hashlib.sha256(raw).hexdigest()) for name, raw in CONTROL.items()
+})
+
+
+def write_fixture_member(path, data):
+    path.write_bytes(data)
+    path.chmod(0o600)
+
+
+@contextmanager
+def forbid_write_or_transport_calls(*, checked_path=None):
+    real_os_open = os.open
+    real_builtin_open = builtins.open
+    real_io_open = io.open
+
+    def read_only_fd(path, flags, *args, **kwargs):
+        if flags & (os.O_ACCMODE | os.O_CREAT | os.O_TRUNC | os.O_APPEND | os.O_EXCL):
+            raise AssertionError("unexpected source cohort filesystem side effect: os.open")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def read_only_file(real):
+        def open_file(file, mode="r", *args, **kwargs):
+            opener = kwargs.get("opener")
+            # CLT Python 3.9 supplies Path._opener for normal Path.open.
+            # Accept only that bound stdlib method on the one checked leaf.
+            ordinary_path_open = (checked_path is not None and mode == "rb"
+                                  and type(file) is type(checked_path) and file == checked_path
+                                  and getattr(opener, "__self__", None) is file
+                                  and getattr(opener, "__func__", None) is getattr(Path, "_opener", None))
+            if mode not in ("r", "rt", "rb") or (opener is not None and not ordinary_path_open):
+                raise AssertionError("unexpected source cohort filesystem side effect: file open")
+            return real(file, mode, *args, **kwargs)
+        return open_file
+
+    with ExitStack() as spies:
+        spies.enter_context(patch.object(os, "open", side_effect=read_only_fd))
+        spies.enter_context(patch.object(builtins, "open", side_effect=read_only_file(real_builtin_open)))
+        spies.enter_context(patch.object(io, "open", side_effect=read_only_file(real_io_open)))
+        calls = []
+        for module, name in (
+            (os, "mkdir"), (os, "write"), (os, "unlink"), (os, "rmdir"),
+            (os, "rename"), (os, "replace"), (os, "link"), (os, "symlink"),
+            (shutil, "copyfile"), (tempfile, "mkdtemp"), (tempfile, "mkstemp"),
+            (socket, "socket"), (subprocess, "Popen"),
+        ):
+            calls.append(spies.enter_context(patch.object(
+                module, name, side_effect=AssertionError(f"unexpected source cohort side effect: {name}")
+            )))
+        yield
+        for call in calls:
+            call.assert_not_called()
+
+
+class SyntheticOwnedSourceCohortContract(unittest.TestCase):
+    @contextmanager
+    def fixture(self):
+        root = owned_test_root()
+        checkout = Path(__file__).resolve().parents[1]
+        self.assertNotIn(root, (checkout, *checkout.parents))
+        self.assertNotIn(checkout, root.parents)
+        with (
+            tempfile.TemporaryDirectory(prefix="v2-cohort-source-", dir=root) as source,
+            tempfile.TemporaryDirectory(prefix="v2-cohort-peer-", dir=root) as peer,
+        ):
+            source, peer = Path(source), Path(peer)
+            for directory in (source, peer):
+                self.assertEqual(directory.parent, root)
+                self.assertEqual(directory.resolve(strict=True), directory)
+                (directory / "nested").mkdir(mode=0o700)
+                for name, raw in CONTROL.items():
+                    write_fixture_member(directory / name, raw)
+            yield source, peer
+
+    def test_accepts_exact_sealed_owned_cohort_as_checked_bytes(self):
+        with self.fixture() as (source, _peer), forbid_write_or_transport_calls():
+            admitted = admit_owned_source_cohort(source, EXPECTED)
+            self.assertEqual(dict(admitted), dict(CONTROL))
+
+    def test_rejects_each_nonexact_owned_cohort_without_copy_or_output(self):
+        for case, reason in (
+            ("missing", "source cohort membership differs"),
+            ("extra", "source cohort membership differs"),
+            ("directory-leaf", "source cohort member type refused"),
+            ("symlink-leaf", "source cohort member type refused"),
+            ("symlink-parent", "source cohort member type refused"),
+            ("same-length-drift", "source cohort bytes differ"),
+        ):
+            with self.subTest(case=case), self.fixture() as (source, peer):
+                target = source / NESTED_MEMBER
+                if case == "missing":
+                    target.unlink()
+                elif case == "extra":
+                    write_fixture_member(target.with_name(".unexpected.txt"), b"unlisted fixture\n")
+                elif case == "directory-leaf":
+                    target.unlink()
+                    target.mkdir(mode=0o700)
+                elif case == "symlink-leaf":
+                    target.unlink()
+                    target.symlink_to(peer / NESTED_MEMBER)
+                elif case == "symlink-parent":
+                    target.unlink()
+                    target.parent.rmdir()
+                    target.parent.symlink_to(peer / "nested", target_is_directory=True)
+                else:
+                    raw = CONTROL[NESTED_MEMBER]
+                    changed = b"S" + raw[1:]
+                    self.assertEqual(len(changed), EXPECTED[NESTED_MEMBER][0])
+                    self.assertNotEqual(hashlib.sha256(changed).hexdigest(), EXPECTED[NESTED_MEMBER][1])
+                    write_fixture_member(target, changed)
+
+                with (
+                    forbid_write_or_transport_calls(),
+                    self.assertRaisesRegex(AssertionError, reason),
+                ):
+                    admit_owned_source_cohort(source, EXPECTED)
+
+
+CHECKOUT = Path(__file__).resolve().parents[1]
+OWNED_RUNNER = "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh"
+EXECUTOR = "tools/ibsw_upgrade_executor.py"
+# Independent D9-3 scope: nine changed and four unchanged, excluding the
+# five absent former inputs and the shared historical/H7 package path.
+# This is not the separate 27-name canonical registration or CPLD22 roster.
+EXPECTED_REUSED = (
+    "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
+    OWNED_RUNNER,
+    "infiniband/bringup/xdr-upgrade/upgrade.py",
+    "infiniband/bringup/xdr-upgrade/upgrade.sh",
+    "tools/ib_bringup_runtime_guard.py",
+    "tools/ibsw_upgrade_access.py",
+    "tools/ibsw_upgrade_component.py",
+    "tools/ibsw_upgrade_contract.py",
+    EXECUTOR,
+    "tools/ibsw_upgrade_observer.py",
+    "tools/ibsw_upgrade_schedule.py",
+    "tools/project_contract.py",
+    "tools/ssh_key_preparation.py",
+)
+SHARED_HISTORICAL = "tools/_package_common.py"
+
+
+@contextmanager
+def refuse_activation(*, checked_path=None):
+    forbidden = AssertionError("pinned source-data proof must not activate code or devices")
+    with (
+        forbid_write_or_transport_calls(checked_path=checked_path),
+        patch.object(os, "system", side_effect=forbidden),
+        patch.object(os, "execve", side_effect=forbidden),
+    ):
+        yield
+
+
+class PinnedReusedV2SourceContract(unittest.TestCase):
+    def reader(self):
+        read_pinned = getattr(source_checker, "read_pinned_v2_sources", None)
+        self.assertTrue(callable(read_pinned), "D9-3 read_pinned_v2_sources verifier required")
+        return read_pinned
+
+    def assert_exact_capture(self, captured):
+        self.assertIsInstance(captured, Mapping)
+        self.assertEqual(set(captured), set(EXPECTED_REUSED))
+        for name in EXPECTED_REUSED:
+            self.assertIs(type(captured[name]), bytes)
+            self.assertTrue(captured[name], name)
+
+    def assert_private_directory(self, path):
+        self.assertEqual(path.resolve(strict=True), path)
+        info = path.lstat()
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual((0o700, os.geteuid()), (stat.S_IMODE(info.st_mode), info.st_uid))
+
+    def private_mirror(self, source, captured):
+        self.assert_private_directory(source)
+        for name in EXPECTED_REUSED:
+            *parents, leaf = name.split("/")
+            directory = source
+            for part in parents:
+                directory /= part
+                directory.mkdir(mode=0o700, exist_ok=True)
+                self.assert_private_directory(directory)
+            path = directory / leaf
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "wb") as output:
+                output.write(captured[name])
+
+    def replace_fixture_byte(self, path, expected):
+        self.assertEqual(path.resolve(strict=True), path)
+        self.assert_private_directory(path.parent)
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "r+b") as output:
+            held, named = os.fstat(fd), path.lstat()
+            self.assertTrue(stat.S_ISREG(held.st_mode))
+            self.assertEqual((0o600, os.geteuid(), 1),
+                             (stat.S_IMODE(held.st_mode), held.st_uid, held.st_nlink))
+            self.assertEqual((held.st_dev, held.st_ino), (named.st_dev, named.st_ino))
+            self.assertEqual(expected, output.read(len(expected) + 1))
+            changed = bytes([expected[0] ^ 1]) + expected[1:]
+            self.assertNotEqual(changed, expected)
+            output.seek(0)
+            self.assertEqual(output.write(changed), len(expected))
+            output.flush()
+            after = os.fstat(fd)
+            self.assertEqual((held.st_dev, held.st_ino, held.st_size),
+                             (after.st_dev, after.st_ino, after.st_size))
+        return changed
+
+    def test_current_pin_table_has_only_the_thirteen_reused_v2_paths(self):
+        pins = getattr(pin_carrier, "PRODUCTION_PINS", None)
+        self.assertIsInstance(pins, Mapping, "D9-3 current V2 PRODUCTION_PINS required")
+        self.assertEqual(len(EXPECTED_REUSED), 13)
+        self.assertEqual(set(pins), set(EXPECTED_REUSED))
+        historical = pin_carrier.HISTORICAL_PRODUCTION_PINS
+        self.assertIsNot(pins, historical)
+        self.assertEqual(len(historical), 19)
+        self.assertIn(SHARED_HISTORICAL, historical)
+        self.assertNotIn(SHARED_HISTORICAL, pins)
+
+    def test_actual_v2_runner_payload_ends_with_independently_checked_bytes(self):
+        read_pinned = self.reader()
+        # Function under test returns data only. Never dispatch or execute its
+        # generated wrapper, or select a runner out of the private mirror.
+        with refuse_activation(checked_path=CHECKOUT / OWNED_RUNNER):
+            captured = read_pinned(CHECKOUT)
+            self.assert_exact_capture(captured)
+            executor = load_script("_d93_pinned_source_actual_executor", CHECKOUT / EXECUTOR)
+            self.assertEqual(Path(executor.__file__).resolve(), CHECKOUT / EXECUTOR)
+            self.assertEqual(executor._RUNNER, CHECKOUT / OWNED_RUNNER)
+            step_digest = hashlib.sha256(b"synthetic step data, not a script\n").hexdigest()
+            binding = dict(run_id="d93proof", node=dict(hostname="synthetic-switch"),
+                           stage="os-0001", component="os", script_sha256=step_digest)
+            remote = "/synthetic/.ibsw-d93proof-synthetic-switch-os-0001-" + "b" * 32 + "/step.sh"
+            payload = executor._owned_runner_bytes(binding, remote)
+        self.assertGreater(len(payload), len(captured[OWNED_RUNNER]))
+        self.assertTrue(payload.endswith(captured[OWNED_RUNNER]))
+        self.assertIn(f"IBSW_SCRIPT_SHA256={step_digest}\n".encode(), payload)
+
+    def test_pinned_reader_refuses_same_length_runner_drift_in_owned_data_mirror(self):
+        read_pinned = self.reader()
+        root = owned_test_root()
+        self.assertNotIn(root, (CHECKOUT, *CHECKOUT.parents))
+        self.assertNotIn(CHECKOUT, root.parents)
+        with refuse_activation():
+            original = read_pinned(CHECKOUT)
+            self.assert_exact_capture(original)
+        with tempfile.TemporaryDirectory(prefix="d93-pinned-data-", dir=root) as directory:
+            mirror = Path(directory)
+            self.assertEqual(mirror.parent, root)
+            self.private_mirror(mirror, original)
+            with refuse_activation():
+                self.assertEqual(dict(read_pinned(mirror)), dict(original))
+            target = mirror / OWNED_RUNNER
+            changed = self.replace_fixture_byte(target, original[OWNED_RUNNER])
+            self.assertEqual(len(changed), len(original[OWNED_RUNNER]))
+            with (
+                refuse_activation(),
+                self.assertRaisesRegex(AssertionError, "source cohort bytes differ"),
+            ):
+                read_pinned(mirror)
+            self.assertEqual(target.read_bytes(), changed, "failure must not repair the rejected input")

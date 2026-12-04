@@ -156,6 +156,7 @@ class MainProfileCustodyWorkflowTests(unittest.TestCase):
                 [validator, "-l", "-E", "sha256", "-f", "/dev/stdin"],
                 input=cls.replacement["line"] + "\n",
                 capture_output=True, text=True, timeout=10, check=False,
+                env={"PATH": os.defpath, "LC_ALL": "C", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1"},
             )
         except (OSError, subprocess.TimeoutExpired):
             failed = True
@@ -166,7 +167,15 @@ class MainProfileCustodyWorkflowTests(unittest.TestCase):
 
     # Unbound helpers only; no TestCase inheritance or imported class alias.
     fixed_hold = caller.MainCallerPrecommitDraftTests.fixed_hold
-    fixture = caller.MainCallerPrecommitDraftTests.fixture
+
+    def fixture(self, folder, *, case, credential):
+        f = caller.MainCallerPrecommitDraftTests.fixture(
+            self, folder, case=case, credential=credential, _cache_owned_role_witness=True)
+        # Only these two profile checks need default management MAIN; the
+        # accepted cache receiver retains its explicit AUTO invocation.
+        f["owned_profile_witness_scope"] = base._OWNED_PROFILE_WITNESS_SCOPE
+        return f
+
     events = caller.MainCallerPrecommitDraftTests.events
     invoke = caller.MainCallerPrecommitDraftTests.invoke
     assert_success = caller.MainCallerPrecommitDraftTests.assert_success
@@ -586,6 +595,45 @@ def business(command, S):
         for case in ("MATCH", "LEGAL_DNS_SUBSTITUTION", "PUBLIC_KEY_SUBSTITUTION"):
             with self.subTest(case=case):
                 self._one_case("GENUINE_GENERATE", case)
+
+
+class MainProfileWitnessPublicTests(unittest.TestCase):
+    def test_public_profile_fixture_never_writes_transport_role_values(self):
+        """Run the real profile fixture constructor, not the original input reader."""
+        subject = MainProfileCustodyWorkflowTests()
+        values = {
+            "PASSWORD": "secret-value",
+            "SHA512": "$6$PublicProfile97$" + "A" * 86,
+            "YESCRYPT": "$y$j9T$PublicProfile97$" + "B" * 43,
+        }
+        subject.kat = values
+        role_fields = {"initial", "target", "oob"}
+        owned = caller.base.ROOT  # public source is copied by the inherited fixture
+        self.assertTrue(owned.is_dir())
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        with tempfile.TemporaryDirectory(prefix="main-profile-witness-public-", dir=owned_test_root()) as folder:
+            expected_path = Path(folder).resolve(strict=True) / "transport-config.json"
+            real_write_text, observed = Path.write_text, []
+
+            def witness(path, text, *args, **kwargs):
+                if path == expected_path:
+                    actual = json.loads(text)
+                    observed.append(not (role_fields & actual.keys())
+                                    and all(private not in text for private in values.values()))
+                return real_write_text(path, text, *args, **kwargs)
+
+            with mock.patch.object(Path, "write_text", new=witness):
+                fixture = subject.fixture(folder, case="readonly-initial", credential="initial")
+            self.assertTrue(fixture["config"] == expected_path and fixture["config"].is_file())
+            # Covers the original base write *and* the precommit's later rewrite.
+            self.assertEqual([True, True], observed,
+                             "transport metadata persisted a credential role during a real fixture write")
+            config = json.loads(expected_path.read_text(encoding="utf-8"))
+            state = json.loads(fixture["state"].read_text(encoding="ascii"))
+            self.assertTrue(not role_fields.intersection(config) and config["caller_case"] == "readonly-initial")
+            self.assertEqual("initial", state["credential"])  # label only, no role value
+            self.assertFalse(fixture["credentials"].exists())
 
 
 if __name__ == "__main__":

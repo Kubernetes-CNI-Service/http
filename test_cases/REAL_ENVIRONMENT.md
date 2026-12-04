@@ -63,7 +63,8 @@
   `ulimit -Hn`、`~/.venvs/http/ibsw-upgrade` 与 `~/.venv-upgrade` 的 `pyvenv.cfg`、`pip freeze`
   及目录属主/权限。不从本卡推定任何设备写入授权。
 - 步骤：
-  1. 不激活 venv，执行 `python3 upgrade.py --devices '<单台测试交换机>' --inspect-only`：应先出现一行
+  1. 历史 V1 步骤（v3.1.9 A6 已退役，现行 V2 不运行此命令；v3.1.9 指导 WP-4a）：
+     当时不激活 venv，运行 `python3 upgrade.py --devices '<单台测试交换机>' --inspect-only` 的原预期是先出现一行
      `[RUNTIME] … Re-running once with fixed venv …`，随后检查正常；新进程 argv 与原参数一致，
      `/proc/<pid>/environ` 只多 `IBSW_UPGRADE_VENV_REEXEC=1`。
   2. 在临时 `HOME` 下放置不合格候选（其他用户可写、缺 paramiko 元数据、`pyvenv.cfg` 缺失）：应不切换并
@@ -3164,9 +3165,9 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 - 本机 direct／workflow 只用替身工具、替身 docker 和 ssh/scp 验证逻辑；真实 UFM 上的宿主采集仍为 **OPEN / NOT RUN**。
 
-## TC-REAL-IBSW-V2-001 — IB 交换机升级 v2（upgrade2.py）在真实 ib-sw 与 ztp-server 上运行
+## TC-REAL-IBSW-V2-001 — IB 交换机升级 v2（upgrade.py）在真实 ib-sw 与 ztp-server 上运行
 
-- Case ID：`TC-REAL-IBSW-V2-001`；类型：real-environment / destructive / reboot；状态：**OPEN / NOT RUN（v2 未在真机运行）**。
+- Case ID：`TC-REAL-IBSW-V2-001`；类型：real-environment / destructive / reboot；状态：**OPEN / NOT RUN / REAL_ENV REQUIRED（本卡未执行）**。
 - 本机先决：当前 manifest 的完整 `fleet-upgrade-v2`、所有相关 direct/workflow、全仓普查及精确 full proof；原九模块是历史基线，不代表 v3.1.4 全部。模拟交换机 GREEN 不等于现场验收。
 - 依据：owner 2026-10-23 的引擎设计（三类 worker、两个探测队列、按 ztp-server 接口速率分发）；2026-10-22/23 CPLD 批量升级中 v1 的全局锁排队（推断，见设计文档第 0 节）。
 - 前置条件：
@@ -3175,7 +3176,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   - ztp-server 上 `ip -o addr`、`ip route get <交换机IP>`、`/sys/class/net/<出口>/` 的实际内容，用来核对 `[LINK]` 判定；
   - 管理密钥对、`~/.ssh/known_hosts` 里每台交换机的条目、P2P 文件。
 - 步骤与预期：
-  1. `upgrade2.py --project <项目> --plan`：打印 `[LINK]`、`[GROUPS]`、`[PREFLIGHT PROGRESS]` 和汇总，不在任何交换机上留下 `.ibsw-*` 目录，也不改 authorized_keys。
+  1. `python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --project <项目> --plan`：打印 `[LINK]`、`[GROUPS]`、`[PREFLIGHT PROGRESS]` 和汇总，不在任何交换机上留下 `.ibsw-*` 目录，也不改 authorized_keys（v3.1.9 指导 WP-4b；`upgrade.py::parser`）。
   2. 选 2–3 台用 `--devices` 做小批量 `--upgrade -y`：金丝雀先完成全部跳数；其余设备的镜像在金丝雀运行期间分发；探测按 upgrading Q 30 秒 ping、2 分钟 SSH，rebooting Q 15 秒 ping → TCP/22 → SSH boot_id → nvued → `nv show system version` 推进；验证通过后记 UPGRADED。
   3. 扩大到一个 OOB leaf 的全部交换机。
   4. ztp-server 是 1G 时：每个 OOB leaf 只从服务器拉一次，其余由同组持有者用 scp + 密码接力；持有者在服务期间不重启。
@@ -3191,7 +3192,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   - ztp-server 的 sshd `MaxStartups`（`--method scp` 时）。
   - 配置多个 HTTP 地址（列表）时：`[HTTP]` 为每台选的地址与它所在网络上 Apache 的监听地址一致；某个网络没有监听地址时，该网络的设备记 FAILED `HTTP_SERVICE_ADDRESS_NONE`，设备上没有任何写入。
 - 证据：
-  - 运行目录 `xdr-upgrade-v2-logs/<运行编号>/` 下的 `plan.json`、`packages.json`、`events.jsonl`、`run-report.json`；
+  - 新证据在 `<项目>/99-output-ib_nvl/bringup/xdr-upgrade-logs/<运行编号>/` 下：`plan.json`、`packages.json`、`events.jsonl`、`run-report.json`（v3.1.9 指导 WP-4b；`upgrade.py::_run_directory`）。旧 `xdr-upgrade-v2-logs/` 下的运行记录只作历史对照，不搬移、不改写；
   - 每台的 `precheck.json`、`distribution-*.json`、`dispatch.json`、`timeline.jsonl`、`verify-*.json`、`before-*.commands`；
   - stderr 的进度块；每台升级前后的版本、健康和配置导出。
 - 清理与风险：
@@ -3220,7 +3221,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 ### v3.1.6 A4c 扩展（G1、G6、U8/G5、G8、G7、G9，仍 OPEN / NOT RUN）
 
-- 前置：同本卡；同版 `test_fleet_engine`、`test_ibsw_v2_device`、`test_ibsw_v2_entry`、`test_ibsw_v2_workflow` 通过（模拟交换机，不代表现场）。
+- 前置：同本卡；同版 `test_fleet_engine`、`test_ibsw_device`、`test_ibsw_entry`、`test_ibsw_workflow` 通过（模拟交换机，不代表现场；模块名按 v3.1.9 指导 WP-4b）。
   只在 prod（AIR 没有 IB-SW，owner 2026-11-20 第4条）；执行人 owner 或授权现场人员，验证 AI 只读。
 - 观察项（步骤/预期，现场出现才记，不为验证制造故障）：
   1. 配置 `packages.ssd.version` 时汇总有 `SSD (informational): passed=N warnings=M` 一节，每台一行，逐台与
@@ -3233,25 +3234,47 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 证据：汇总全文、`run-report.json` 的 `ssd`、各台 `precheck.json`、`dispatch.json`（含 `health`）、`verify-*.json`、
   `health-wait-*.json`、`verify-recheck.json`、`launch.record`。清理与风险同本卡；未执行前 OPEN / NOT RUN。
 
-## TC-REAL-IBSW-V2-HOSTKEY-PIN-001 — upgrade2.py --pin-unknown-host-keys 首次登记未登记的交换机主机密钥
+### v3.1.9 A6 现场实测补项（**NOT RUN / REAL_ENV REQUIRED**）
+
+- 前置及边界：与本卡相同；只在本就经 owner 书面授权的维护窗口中，由 owner 或授权现场人员执行，验证 AI 只读已留证据。
+  这两项未执行不阻塞 A6，也不新增或重判前提 (i)（04 Q-112；v3.1.9 指导 WP-4 第 10 项）。正常现场出现才记录，
+  不为验证人为造成超时、UNKNOWN、重启或额外的设备写入；本段不授予现场执行或清理权限。
+- 步骤 1（分阶段实测）：在 `--check-workers 32` 的已授权运行里，逐台从 `timeline.jsonl`、`precheck.json`、`verify-*.json`
+  按实际记录的粒度提取预检查询、镜像分发、下发到 REQUESTED、重启后探测及验证的耗时；没有逐查询或逐事件记录的项目标为未取证，
+  不以 `queued_seconds` 或阶段汇总反推单项耗时，不为本项添加记录代码（I-073；v3.1.9 指导 WP-4 第 10 项）。
+  每阶段记中位数和最大值，并核对没有只读查询因共享期限超时；如有，留失败或未定证据，不写 PASS（I-073；`upgrade.py::parser`）。
+  同时记实际 `--in-flight`、`--check-workers`、`--upgrade-workers`、`--probe-workers` 值和该次源码身份：
+  .10 的 V2C 在 A6 后接入，Q-136 的最终默认顺序是 64 / 32 / 48 / 32，不能据此推定 A6 或该现场实际值。
+- 步骤 2（UNKNOWN 名额）：每次自然出现 UNKNOWN，按 `events.jsonl` 辨别探测交回或验证阶段，再对照进度块
+  `in-flight N/M` 记录前后在途数和后续是否继续下发（v3.1.9 指导 WP-4 第 10 项）。预期探测交回的 UNKNOWN 保留名额到本轮结束，
+  验证阶段的 UNKNOWN 释放名额（I-015 的旧 V1 日志仅作对照；v3.1.9 指导 WP-4 第 10 项；
+  `tools/fleet_engine.py::Engine._on_handback` 的 `keep_slot=True`、`Engine._on_verify` 的默认释放及 `Engine._in_flight`）。
+- 证据和清理：保存当前运行编号、执行人／核验人、上述事件及进度片段和参数，不保存凭据原值。未出现或证据缺项保持
+  NOT RUN 或不足以判定；沿用本卡暂停、清理和风险约束，不凭观察结果清理旧目录或重新下发。
+
+## TC-REAL-IBSW-V2-HOSTKEY-PIN-001 — upgrade.py --pin-unknown-host-keys 首次登记未登记的交换机主机密钥
 
 - Case ID：`TC-REAL-IBSW-V2-HOSTKEY-PIN-001`；状态 **OPEN / NOT RUN**；类型：real-environment / known_hosts 写入。
 - 依据：问题文件 §36（U7）、指导 8.25.6、owner 11-20 P-06 (a)（信任依据是登录后的主机名＋eth0 MAC 核对，指纹记进证据）。
-- 前置：同版 `test_login_path`、`test_fleet_ssh`、`test_ibsw_v2_entry`、`test_ibsw_v2_workflow` 通过；现场有若干台按 IP
+- 前置：同版 `test_login_path`、`test_fleet_ssh`、`test_ibsw_entry`、`test_ibsw_workflow` 通过；现场有若干台按 IP
   未登记的 IB 交换机；只在 prod，执行人 owner 或授权现场人员，验证 AI 只读。
-- 步骤：① 只读 `ssh-keygen -F <IP>` 列出未登记清单；② `upgrade2.py --plan --pin-unknown-host-keys` 只列 `would pin` 和指纹，
-  known_hosts 字节不变；③ `--upgrade --yes --pin-unknown-host-keys`（可只选 OS 已在目标的设备，不触发升级）。
+- 步骤：① 只读 `ssh-keygen -F <IP>` 列出未登记清单；② `python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --plan --pin-unknown-host-keys`
+  只列 `would pin` 和指纹，known_hosts 字节不变；③ `python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --upgrade --yes --pin-unknown-host-keys`
+  是本卡要求授权的登记写入，不是只读检查。该命令未指定项目或设备，使用实际推断的活动项目，并默认选其实际输入清单的全部 IB 设备，
+  每台默认选 OS、BIOS、CPLD。③之前必须独立列清并核对该整个项目、每台实际选中的 IB 设备及每个实际选中的组件均在授权范围内，
+  并逐个确认组件已到目标；不能只凭 OS 达标或仅抽查部分设备。无法确认完整范围、授权或目标状态时，停在只读设备的②，
+  不把③当作无写入检查（U7；`upgrade.py::parser`、`upgrade.py::main`、`upgrade.py::_run`）。
 - 预期：身份一致的设备追加一行 `<IP> <类型> <base64>`，原有字节不变，读回一致后照常核对；身份不符记
   `REVIEW_REQUIRED DEVICE_IDENTITY_MISMATCH` 并列指纹，不写；已登记或 `@` 标记行的设备不连接。
 - 证据：登记台数、指纹清单、`host-key-pins.json`、备份文件名 `known_hosts.pin-<运行编号>`、前后 `known_hosts` 行数。
 - 清理：如需撤销按备份还原（owner 决定）。
 - 风险：信任依据是身份核对而不是带外指纹；未执行前保持 OPEN / NOT RUN。
 
-## TC-REAL-IBSW-V2-PUSH-001 — upgrade2.py --push：管理服务器推送、交换机之间转发
+## TC-REAL-IBSW-V2-PUSH-001 — upgrade.py --push：管理服务器推送、交换机之间转发
 
 - Case ID：`TC-REAL-IBSW-V2-PUSH-001`；状态 **OPEN / NOT RUN**；类型：real-environment / destructive / reboot。
 - 依据：问题文件 §41（U10）、owner 11-20 第7条、指导 8.25.5。
-- 前置：同版 `test_fleet_engine`、`test_ibsw_v2_device`、`test_ibsw_v2_entry`、`test_ibsw_v2_workflow` 通过；交换机连不回
+- 前置：同版 `test_fleet_engine`、`test_ibsw_device`、`test_ibsw_entry`、`test_ibsw_workflow` 通过；交换机连不回
   服务器的现场（问题文件 :2496-2498 那一类）；owner 书面授权维护窗口；只在 prod，执行人 owner 或授权现场人员，验证 AI 只读。
 - 步骤：`--push` 做一次 OS 升级，先 canary 一台，再一个 OOB leaf。
 - 预期：每队第一份由服务器推送（临时名、交换机上 sha256 一致才改名），其余由交换机之间 scp 转发；没有交换机连回服务器；
@@ -3909,15 +3932,18 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   或 rule `day0_release_operations`，`test_req19_infra_log_contract` 在 rule `infra_lifecycle` 与 `day0_release_operations`）。
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN）。未执行前不得写 PASS。
 
-## TC-REAL-I006-OPERATOR-REEXEC-001 — 被 root 运行的 upgrade.py、upgrade2.py（以及 cron.sh）降权为项目属主重新执行
+## TC-REAL-I006-OPERATOR-REEXEC-001 — 被 root 运行的 upgrade.py（现行 v2）及 cron.sh 降权为项目属主重新执行
 
-> 版本说明：以下原第1–9步及其风险描述保留v3.1.2/3历史验收合同；v3.1.4的keep值不进argv以本卡新增M6b段为准，不能沿第9.1的旧已知限制判断当前实现。v2输出目录现始终在所选/激活项目，旧平台表“写代码树”是历史行为，不再适用于v3.1.4。
+> 版本说明：保留 v3.1.2/3 的 WP-10、WP-11、WP-9 历史验收出处。旧 V1 的 `upgrade.py --inspect-only`、
+> 旧 V2 的 `upgrade2.py` 和旧 `xdr-upgrade-v2-logs` 平台描述只供读历史证据，不是现行命令或路径。
+> v3.1.9 A6 起第 1～6 步的 IB 升级入口只有现行 V2 的 `upgrade.py`；v3.1.4 M6b 的 keep 值不进 argv
+> 以本卡 M6b 段为准，不把第 9.1 的旧已知限制套到当前实现。
 
 ### 基本信息
 
 - Case ID：`TC-REAL-I006-OPERATOR-REEXEC-001`。
-- 名称：管理服务器上以「普通用户 + sudo」（方式 A）、「root 直接登录」（方式 B）和两者混用运行 `upgrade.py`、
-  `upgrade2.py`，root 的运行以项目属主（操作员）身份重新执行一次；其他用户的运行被拒绝。
+- 名称：管理服务器上以「普通用户 + sudo」（方式 A）、「root 直接登录」（方式 B）和两者混用运行现行 V2 `upgrade.py`；
+  root 的运行以项目属主（操作员）身份重新执行一次；其他用户的运行被拒绝。
 - 类型：real-environment / scenario（真实 uid 切换、PAM、终端）。状态：**OPEN / NOT RUN / REAL_ENV REQUIRED**。
 - 对应需求或缺陷：问题文档 I-006（owner 2026-10-27 同意的方案第 1、7 条，:290-306；身份一致 :351）；设计
   `设计/I-006与R-005实现计划.md` §4.2、§4.3（:97）；v3.1.2 详细工作指导 WP-4、WP-10、WP-11，第 3 节已定 2、O13、O15 (a)。
@@ -3929,7 +3955,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   和 `test_cases/test_initial_setup_offline_main.py` 的 `RefusalExitCodeTests`。本机不能切换 uid：这些测试只替换身份规则的
   输入（euid、passwd），`runuser` 用记录替身。
 - 覆盖范围：
-  - `infiniband/bringup/xdr-upgrade/upgrade.py`、`upgrade2.py`：本卡第 1～6 步（WP-10）。
+  - `infiniband/bringup/xdr-upgrade/upgrade.py`：本卡第 1～6 步（v3.1.2 WP-10；v3.1.9 指导 WP-4b）。
   - `ethernet/monitor/cron.sh`：交互登录的 root 运行（降权）、sudo 运行（降权）、root crontab（不降权）、worker 跑的
     （root，用操作员的 key），以及操作员直接运行，见第 8 步（WP-11，agentW11 报告第 6 节）。
   - `infiniband/bringup/xdr-initial-setup/initial-setup.py`：被 root 运行时以子进程等待方式降为项目属主（v3.1.3 D1），
@@ -3939,7 +3965,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 | 平台 | 怎么跑 |
 |---|---|
 | 22.04（AIR 管理服务器） | 方式 A、方式 B、混用全做（AIR 可写） |
-| 24.04（prod） | 由现场人员执行，验证 AI 只核对输出：`upgrade.py --inspect-only` 会访问设备并写本地报告（`infiniband/bringup/xdr-upgrade/README.md` 的 `--inspect-only` 说明），不带 `--project` 的 `upgrade2.py` 会写代码树里的 `xdr-upgrade-v2-logs`。方式 B 只在 owner 允许 root 登录时做 |
+| 24.04（prod） | 只由 owner 或授权现场人员执行，验证 AI 只核对已留输出：现行入口的 `--plan` 可能访问设备并在所选／激活项目的 `99-output-ib_nvl/bringup/xdr-upgrade-logs/` 留本地证据，不写交换机（`upgrade.py::parser`、`upgrade.py::_run_directory`）。方式 B 只在 owner 允许 root 登录时做 |
 | 26.04 | pending（M7）：原版 sudo 与 sudo-rs 的 `SUDO_USER`、`runuser` 行为留给 M7。prod 正好是 26.04 时，下面的输出只作机会性证据，**不作为通过条件** |
 
 ### 风险与目标
@@ -3947,8 +3973,8 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 要防止的故障：root 运行时读 root 的 `~/.ssh` 和 venv、往项目里写 root 属主的文件；身份切换发生在运行锁、
   venv 切换或密码提示之后（父进程拿着运行锁时子进程会 `ALREADY_RUNNING`）；切换后丢了交互终端或继承的 fd；
   切换循环；其他用户在别人的项目上运行。
-- 涉及的模块和状态边界：`upgrade.py` 的 `_reexec_as_operator` 与 `_resolve_operator`（`tools/operator_identity.py`
-  的内联副本，O15 (a)）；`upgrade2.py` 的 `main` 与 `tools/operator_identity.py`；共用运行锁
+- 涉及的模块和状态边界：现行 `upgrade.py::main` 在 venv 和运行锁之前调用 `tools/operator_identity.py::resolve_operator`／
+  `exec_as_operator`（历史 V1 内联版见 v3.1.2 O15 (a)）；共用运行锁
   `/tmp/http-ib-bringup.runtime.lock`；`runuser`、PAM、sudo 的环境变量。
 - 成功标准：root 的运行只切换一次，切换后进程的 uid、gid、附加组、`HOME`、`USER`、`LOGNAME` 都是操作员的；
   只有白名单变量（`PATH`、`LANG`、`LC_ALL`、`TERM`）被带过去；密码提示出现在原终端；退出码与操作员那次运行一致；
@@ -3965,14 +3991,16 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 ### 步骤
 
-1. 方式 A：`U` 登录，`sudo python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --inspect-only --devices <一台>`。
+1. 方式 A：`U` 登录后核对已激活的仍是获准项目，执行 `sudo python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --plan --devices <一台>`。
    在另一个终端用 `ps -o user,group,supgrp,args -p <pid>` 看切换后的进程；需要密码时看提示出现在哪个终端（v3.1.2 指导 WP-10）。
 2. 方式 B：root 直接登录，在操作员能进的目录里执行同一条命令（v3.1.2 指导 WP-10）。
 3. 混用：`U` 不加 sudo 跑一次，再用方式 A、方式 B 各跑一次，确认三次的身份说明行里操作员都是 `U`（I-006 :352；v3.1.2 指导 WP-10）。
-4. `upgrade2.py --project <项目> --plan` 重复第 1～3 步（v3.1.2 指导 WP-10）。
+4. 显式项目：用现行 `python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --project <同一获准项目> --plan --devices <一台>`
+   重复第 1～3 步，核对与活动项目入口的身份结果一致（v3.1.2 指导 WP-10；`upgrade.py::main`）。
 5. 拒绝：`V` 直接运行、`V` 经 sudo 运行（`U` 的项目），各一次；把指针临时改成普通文件后 root 运行一次（只在隔离副本上做），
    然后恢复指针（I-006 :351；v3.1.2 指导 :510-511、:516，WP-10）。
-6. 带标记：root 执行 `HTTP_ZTP_ROOT_PARENT=1 python3 -B …/upgrade.py --inspect-only …`，确认不切换（以 root 运行；v3.1.2 已定 2，v3.1.2 指导 WP-4）。
+6. 带标记：仅由授权人员在隔离场景沿用框架 root 父进程实际传递的标记，观察使用第 1 步的现行入口与 `--plan` 时不再切换；
+   不在生产手工伪造标记（历史规则：v3.1.2 已定 2、指导 WP-4；`tools/operator_identity.py::resolve_operator`）。
 7. 补充推断（指导第 7 节第 3 条）：`sudo python3 -c 'from pathlib import Path; print(Path.home())'`；
    `runuser -u U -- env -i PATH="$PATH" HOME=/home/U python3 -c 'import os; print(os.listdir("/proc/self/fd"))' 3</dev/null`
    看 fd 3 是否还在；以 root 运行 OpenSSH 时默认身份文件取哪个家目录（v3.1.2 指导 :1455）。
@@ -4046,7 +4074,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 - 前置/权限：只在届时owner明确批准的隔离Linux本机root/U与终端场景，合成环境输入及独立业务凭据管道，不用真实口令制造反例；先绑定当前源码/测试/manifest/解释器/平台与正式证明。不是本卡文字授权AI连接设备、启停服务或部署。
 - 步骤：按原身份矩阵运行initial真实重新执行链，同时传入显式keep环境和独立 `--credentials-fd`；记录子进程原值相等、唯一业务读/关、两通道均到达的布尔结论及UID/GID/附加组/marker。Linux runuser/PAM须真正保留本次环境reader与原业务FD，不能以macOS替身代替。
-- 预期：原值及其编码载荷均不出现在runuser/重新执行链argv；passwd HOME/USER/LOGNAME、框架marker优先级、无关环境排除保持。空keep的setup/upgrade2/cron不创建额外载荷FD；exec同PID替换无新增等待父，wait原信号转发/handler还原及128+信号号不变。
+- 预期：原值及其编码载荷均不出现在runuser/重新执行链argv；passwd HOME/USER/LOGNAME、框架marker优先级、无关环境排除保持。空keep的setup、现行 `upgrade.py`（M6b 历史原名 `upgrade2.py`）和cron不创建额外载荷FD；exec同PID替换无新增等待父，wait原信号转发/handler还原及128+信号号不变。
 - 错误/证据：普通bootstrap错误在业务入口前固定无值消息/2，中断不吞。仅对本轮合成值作“argv无原值/编码值”布尔观察，留命令结构/身份/FD关闭/退出END与终端结论，不保存含值的ps/environ、环境载荷或真实秘密。
 - 清理/风险：只清理本次隔离目录、合成输入和自有子进程，恢复原状态；不删用户key、锁、旧证明或项目资料。PAM可能关闭FD、改变环境或影响终端，必须现场如实留失败/NOT RUN，未达到不得改断言或伪称通过。
 
@@ -4154,7 +4182,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   `fchown`、`runuser`、`crontab` 都用记录替身；真实的 uid 切换、属主改正和 crontab 只能在本卡验证。
 - 覆盖范围：`DAY0-Prepare/11-load.py`、`01-a-setup.py`（load 进程内的模板补齐）、单独运行的 `01-a-setup.py`（v3.1.3 指导第 8 节）、`13-unload.py`、`02-unsetup.py`、
   `12-ztp-monitor.py`（load 起的常驻进程）、`infra/deploy_infra.py`、`infra/infra-setup.py`、`tools/collect-ztp-diagnostics.py`、
-  `monitor/switch-collection-worker.py` 与三个 `cron.lock`；`tools/sync-code.py`（第 0、7 步：项目同步后的属主，I-058）；upgrade、upgrade2、cron.sh 的降权见
+  `monitor/switch-collection-worker.py` 与三个 `cron.lock`；`tools/sync-code.py`（第 0、7 步：项目同步后的属主，I-058）；现行 V2 `upgrade.py`、`cron.sh` 的降权见
   `TC-REAL-I006-OPERATOR-REEXEC-001`，initial-setup 被 root 运行时的降权见该卡第 9 步（v3.1.3 指导 WP-9）。
 - 适用平台：
 
@@ -4672,7 +4700,9 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 2. 同一选择先跑一次只读检查：故障那台报告「NVUE 已配置，Linux 主机名未生效，--apply 时会补设」，`planned_changes` 含 `{"item": "linux hostname", …}`，不发 sudo（指导 :2179，`execute_ib_task` 只读分支）；另一台报告「Linux 主机名与 ib.csv 不同且不是默认名，不自动修改」（指导 :2176）。
 3. 在获准写窗口跑 `--apply`：故障那台在 IPv4 就绪之后、Infra Services 之前依次出现读 `hostname`、写前备份、`sudo -n hostnamectl hostname <CSV 完整名>` 恰一次、再读 `hostname` 等于 CSV 完整名（指导 :2175-2177）；另一台不发 sudo。
 4. 退出登录后重新登录故障那台，再读 `hostname`，确认补设仍在；记录登录时是否出现 `sudo: unable to resolve host`。
-5. 用升级脚本对故障那台做只读检查（`upgrade.py --inspect-only`），身份核对 `hostname; cat /sys/class/net/eth0/address` 通过；另一台仍按原规则 `DEVICE_IDENTITY_MISMATCH`（`tools/ibsw_upgrade_observer.py::_validate_identity`）。
+5. 历史 V1 对照（v3.1.9 A6 已退役，现行 V2 不运行 `upgrade.py --inspect-only`；v3.1.9 指导 WP-4a）：
+   旧只读检查的原预期为故障那台身份核对 `hostname; cat /sys/class/net/eth0/address` 通过，另一台仍按原规则
+   `DEVICE_IDENTITY_MISMATCH`（`tools/ibsw_upgrade_observer.py::_validate_identity`）。
 
 ### 预期结果
 

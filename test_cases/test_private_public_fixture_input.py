@@ -23,8 +23,8 @@ from test_cases import private_public_fixture_input as READER
 
 SOURCE_PIN = None
 ROOT_BINDING = None
-EXPECTED_READER_BYTES = 16478  # frozen reader source, never subject-generated
-EXPECTED_READER_SHA256 = "526cf837ed8b294a2ce8cce113616a91a80207a2b38d209df2abed148fb09d48"
+EXPECTED_READER_BYTES = 16503  # frozen reader source, never subject-generated
+EXPECTED_READER_SHA256 = "3dac4e0990d5145d6dd7a6be98f177ffddad4026b38930aa7d5c90161829a8cf"
 TOY_EXPECTED_BYTES = 246
 TOY_EXPECTED_SHA256 = "e7dc82d27f0987034b05af8de7bfdc00df9622f61c129aaa154b1f27011fcac9"
 KEYS = (
@@ -741,6 +741,20 @@ class PrivatePublicFixtureReaderModelTests(unittest.TestCase):
             if call[0] == "open":
                 self.assertTrue(call[2] & os.O_NOFOLLOW)
                 self.assertTrue(call[2] & os.O_NONBLOCK)
+
+    def test_search_capable_ancestor_requires_search_not_directory_read(self):
+        class SearchOnlyToy(ToyOS):
+            O_SEARCH = 1 << 28  # model-only capability marker, never a platform ABI
+
+            def open(self, name, flags, *, dir_fd=None):
+                if flags & self.O_DIRECTORY:
+                    if not flags & self.O_SEARCH:
+                        raise PermissionError("public model: enumerating ancestor refused")
+                    flags &= ~self.O_SEARCH  # delegate only the verified path/FD model
+                return super().open(name, flags, dir_fd=dir_fd)
+        toy = SearchOnlyToy()
+        with self.install(toy):
+            self.assertEqual("toy-one", READER.require_fixture_value(KEYS[0]))
 
     def test_nested_duplicate_and_nonstandard_json_have_safe_error_surface(self):
         raws = (

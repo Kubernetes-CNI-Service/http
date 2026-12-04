@@ -8,13 +8,14 @@ import ast
 import base64
 import builtins
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ import unittest
 from unittest import mock
 
 from test_cases import test_initial_setup_target_credentials_workflow as base
+from test_cases.native_cpld_physical_io import owned_test_root
 
 OMITTED = object()
 DEVICE_FIELDS = ("hostname", "dev_type", "login_ip", "eth0_prefix",
@@ -42,8 +44,7 @@ def exact_value(actual, expected):
 
 
 class CacheAdmissionOutputDirectTests(unittest.TestCase):
-    # Plain function descriptors: real non-inherited unbound base delegation.
-    invoke = base.InitialTargetCredentialsMainAutoWorkflowDraftTests.invoke
+    # Real non-inherited unbound base delegation, narrower than MAIN/AUTO.
     events = base.InitialTargetCredentialsMainAutoWorkflowDraftTests.events
 
     @staticmethod
@@ -92,14 +93,108 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
         born = None
         f = None
         try:
+            root = Path(folder)
+            if type(self) is not CacheAdmissionOutputDirectTests or root.parent != owned_test_root():
+                self.prerequisite_hold()
             f = base.InitialTargetCredentialsMainAutoWorkflowDraftTests.fixture(
-                self, folder, expiry=False, configured=True)
+                self, folder, expiry=False, configured=True, _cache_owned_role_witness=True)
             base.InitialTargetCredentialsMainAutoWorkflowDraftTests.p1(self, f)
         except BaseException as error:
             born = error
         if born is not None or f is None:
             self.prerequisite_hold()
         return f
+
+    def custody(self, f):
+        root = f["root"]
+        guard = f.get("cache_files")
+        if (type(self) is not CacheAdmissionOutputDirectTests or root.parent != owned_test_root()
+                or "owned_profile_witness_scope" in f
+                or f.get("cache_owned_root_id") != base._owned_cache_root(root)
+                or type(guard) is not base.OwnedCacheFileFixture
+                or guard.root != root or guard.root_id != f["cache_owned_root_id"]
+                or f["cache"] != root / "out/targets.json"):
+            self.prerequisite_hold()
+        return guard
+
+    def invoke(self, f, *options, **kwargs):
+        if options != ("--generate-json",) or kwargs:
+            self.prerequisite_hold()
+        self.custody(f)
+        return base.InitialTargetCredentialsMainAutoWorkflowDraftTests.invoke(self, f, *options)
+
+    @contextmanager
+    def hold_cache_parent(self, f):
+        self.custody(f)
+        path = f["cache"].parent
+        if path.resolve(strict=True) != path:
+            self.prerequisite_hold()
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            original = os.fstat(fd)
+
+            def identity(value):
+                return value.st_dev, value.st_ino, value.st_mode, value.st_uid
+
+            def recheck():
+                self.custody(f)
+                if (identity(os.fstat(fd)) != identity(original)
+                        or identity(path.lstat()) != identity(original)
+                        or not stat.S_ISDIR(original.st_mode) or original.st_uid != os.geteuid()
+                        or stat.S_IMODE(original.st_mode) & 0o022):
+                    self.prerequisite_hold()
+
+            recheck()
+            yield fd, recheck
+        finally:
+            os.close(fd)
+
+    def require_cache_leaf(self, parent, path, before, fd=None):
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                or base.nine(info) != before[0]
+                or fd is not None and base.nine(os.fstat(fd)) != before[0]):
+            self.prerequisite_hold()
+
+    def replace_owned_cache_pair(self, f, edits):
+        guard = self.custody(f)
+        cache = f["cache"]
+        if [path for path, _, _ in edits] != [cache, cache.with_name(cache.name + ".sha256")]:
+            self.prerequisite_hold()
+        # Both transformed data payloads must qualify before either truncates.
+        for _, _, payload in edits:
+            guard.check(payload)
+        with self.hold_cache_parent(f) as (parent, recheck), ExitStack() as opened:
+            descriptors = []
+            for path, before, payload in edits:
+                self.require_cache_leaf(parent, path, before)
+                fd = guard.open_existing_cache(path, payload)  # no truncate on open
+                opened.callback(guard.close_existing_cache, fd)
+                self.require_cache_leaf(parent, path, before, fd)
+                descriptors.append((path, fd, before, payload))
+            recheck()
+            for path, fd, before, payload in descriptors:
+                self.require_cache_leaf(parent, path, before, fd)
+                guard.truncate_existing_cache(fd)
+                written = 0
+                while written < len(payload):
+                    count = guard.write_existing_cache(fd, payload[written:])
+                    if type(count) is not int or not 0 < count <= len(payload) - written:
+                        self.prerequisite_hold()
+                    written += count
+
+    def remove_owned_cache(self, f, before):
+        cache = f["cache"]
+        with self.hold_cache_parent(f) as (parent, recheck):
+            self.require_cache_leaf(parent, cache, before)
+            fd = os.open(cache.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+            try:
+                recheck()
+                self.require_cache_leaf(parent, cache, before, fd)
+                os.unlink(cache.name, dir_fd=parent)
+            finally:
+                os.close(fd)
 
     def expected_profile(self, f):
         keys = []
@@ -135,8 +230,10 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
                         "CHECKSUM prerequisite needs the real original matching data sidecar")
         # Retain the OLD digest. Rewriting its identical DATA bytes after the
         # cache corruption admits the earlier timestamp gate, not the new hash.
-        cache.write_bytes(original_cache[1] + b" ")
-        sidecar.write_bytes(original_sidecar[1])
+        self.replace_owned_cache_pair(f, [
+            (cache, original_cache, original_cache[1] + b" "),
+            (sidecar, original_sidecar, original_sidecar[1]),
+        ])
         current_cache = base.bound_file(cache)
         current_sidecar = base.bound_file(sidecar)
         self.assertTrue(current_cache[1] == original_cache[1] + b" "
@@ -257,7 +354,8 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
 
     def test_default_omitted_and_explicit_none_preserve_legacy_success_and_rejection(self):
         for mode in ("OMITTED", "NONE"):
-            with self.subTest(default=mode), tempfile.TemporaryDirectory(prefix="cache-admission-default-") as folder:
+            with self.subTest(default=mode), tempfile.TemporaryDirectory(
+                    prefix="cache-admission-default-", dir=owned_test_root()) as folder:
                 f = self.prepare(folder)
                 before = self.protected(f)
                 options = {} if mode == "OMITTED" else {"out": None}
@@ -277,7 +375,7 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
                                 "legacy miss may not rewrite the perturbed input")
 
     def test_opt_in_publishes_same_result_and_complete_detached_ordered_profile(self):
-        with tempfile.TemporaryDirectory(prefix="cache-admission-detached-") as folder:
+        with tempfile.TemporaryDirectory(prefix="cache-admission-detached-", dir=owned_test_root()) as folder:
             f = self.prepare(folder)
             before = self.protected(f)
             expected = self.expected_profile(f)
@@ -324,7 +422,8 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
 
     def test_opt_in_real_miss_and_existing_domain_failure_leave_fresh_output_empty(self):
         for case in ("MISSING", "CHECKSUM", "PROFILE-DOMAIN"):
-            with self.subTest(miss=case), tempfile.TemporaryDirectory(prefix="cache-admission-miss-") as folder:
+            with self.subTest(miss=case), tempfile.TemporaryDirectory(
+                    prefix="cache-admission-miss-", dir=owned_test_root()) as folder:
                 f = self.prepare(folder)
                 previous_output = {}
                 previous = self.call_loader(f, out=previous_output)
@@ -342,17 +441,17 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
                     # Only this exact freshly created own cache leaf is removed.
                     if f["cache"].parent != f["root"] / "out" or f["cache"].is_symlink():
                         self.prerequisite_hold()
-                    f["cache"].unlink()
+                    self.remove_owned_cache(f, original_cache)
                 elif case == "CHECKSUM":
                     self.corrupt_owned_checksum_input(f)
                 else:
                     payload = json.loads(original_cache[1].decode("utf-8"))
                     payload["services"]["dns"] = []
                     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                    f["cache"].write_bytes(raw)
-                    f["cache"].with_name(f["cache"].name + ".sha256").write_text(
-                        hashlib.sha256(raw).hexdigest() + "  " + f["cache"].name + "\n",
-                        encoding="ascii")
+                    sidecar = f["cache"].with_name(f["cache"].name + ".sha256")
+                    checksum = (hashlib.sha256(raw).hexdigest() + "  " + f["cache"].name + "\n").encode("ascii")
+                    self.replace_owned_cache_pair(f, [(f["cache"], original_cache, raw),
+                                                     (sidecar, base.bound_file(sidecar), checksum)])
                 sidecar_before = base.bound_file(f["cache"].with_name(f["cache"].name + ".sha256"))
                 cache_before = None if case == "MISSING" else base.bound_file(f["cache"])
                 output = {}
@@ -383,7 +482,8 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
         class DictSubclass(dict):
             pass
         for case in ("FALSE", "LIST", "DICT-SUBCLASS", "NONEMPTY"):
-            with self.subTest(output=case), tempfile.TemporaryDirectory(prefix="cache-admission-invalid-") as folder:
+            with self.subTest(output=case), tempfile.TemporaryDirectory(
+                    prefix="cache-admission-invalid-", dir=owned_test_root()) as folder:
                 f = self.prepare(folder)
                 app = f["app"]
                 before = self.protected(f)
@@ -420,6 +520,64 @@ class CacheAdmissionOutputDirectTests(unittest.TestCase):
                                 else not output, "invalid output was cleared or partially published")
                 self.assertTrue(self.protected(f) == before,
                                 "invalid output changed owned inputs")
+
+
+class CacheAdmissionOutputPublicCustodyTests(unittest.TestCase):
+    def test_public_p1_then_direct_loader_keeps_role_values_off_disk_and_guards_edits(self):
+        """Use original P1 and direct loader; never invoke the KAT reader or a device."""
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        subject = CacheAdmissionOutputDirectTests()
+        dummy = {"PASSWORD": "secret-value",
+                 "SHA512": "$" + "6$PublicCache62$" + "P" * 86,
+                 "YESCRYPT": "$" + "y$j9T$PublicCache62$" + "Q" * 43}
+        subject.kat = dummy
+        with mock.patch.object(sys, "argv", ["90-c2-generate_configs.py"]):
+            subject.c2 = base.load_script("public_cache_output_test_c2", base.C2)
+        with tempfile.TemporaryDirectory(prefix="cache-admission-public-", dir=owned_test_root()) as folder:
+            config = Path(folder) / "transport-config.json"
+            before_write, real_write = [], Path.write_text
+
+            def observe(path, text, *args, **kwargs):
+                if path == config:
+                    parsed = json.loads(text)
+                    before_write.append(not ({"initial", "target", "oob"} & set(parsed))
+                                        and all(value not in text for value in dummy.values()))
+                return real_write(path, text, *args, **kwargs)
+
+            with mock.patch.object(Path, "write_text", new=observe):
+                fixture = subject.prepare(folder)
+            self.assertEqual([True], before_write, "real P1 fixture wrote credential roles before validation")
+            self.assertEqual(0o600, fixture["global_path"].stat().st_mode & 0o777)
+            self.assertFalse(fixture["credentials"].exists())
+            output = {}
+            accepted = subject.call_loader(fixture, out=output)
+            subject.assert_successful_call(fixture, accepted)
+            self.assertTrue(output["accepted"]["result"] is accepted["result"])
+
+            with mock.patch.object(base.InitialTargetCredentialsMainAutoWorkflowDraftTests, "invoke",
+                                   side_effect=AssertionError("unqualified entry reached base MAIN")) as delegated:
+                for arguments in ((), ("--execution-mode", "auto"), ("--apply",), ("--generate-json", "--apply")):
+                    with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                        subject.invoke(fixture, *arguments)
+                delegated.assert_not_called()
+
+            cache = fixture["cache"]
+            sidecar = cache.with_name(cache.name + ".sha256")
+            cache_before, sidecar_before = base.bound_file(cache), base.bound_file(sidecar)
+            with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                subject.replace_owned_cache_pair(fixture, [
+                    (cache, cache_before, b"changed public cache"),
+                    (sidecar, sidecar_before, dummy["PASSWORD"].encode("ascii")),
+                ])
+            self.assertTrue(base.bound_file(cache) == cache_before and base.bound_file(sidecar) == sidecar_before,
+                            "unqualified second payload must not truncate either leaf")
+            subject.corrupt_owned_checksum_input(fixture)
+            rejected = subject.call_loader(fixture, out={})
+            self.assertTrue(rejected["error"] is None and rejected["result"] is None)
+            subject.remove_owned_cache(fixture, base.bound_file(cache))
+            self.assertFalse(cache.exists())
+            self.assertTrue(sidecar.read_bytes() == sidecar_before[1])
 
 
 if __name__ == "__main__":

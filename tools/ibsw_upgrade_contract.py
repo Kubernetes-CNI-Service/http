@@ -31,6 +31,14 @@ from project_contract import (
     _ibsw_validate_upgrade as _validate_upgrade,
 )
 
+# M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)); v3.1.9 A6 (owner 04 Q-024
+# 「等v3.1.9版本再改成一致的行为」): the IB inventory eth0_mac takes every M4 spelling.
+import sys as _sys  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+if str(_Path(__file__).resolve().parents[1]) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+from tools.device_identity import normalize_mac  # noqa: E402
+
 
 @dataclass(frozen=True)
 class _ReadonlyQueryRecord:
@@ -478,11 +486,16 @@ def snapshot_inventory(csv_text: str, global_text: str) -> InventorySnapshot:
                     address = validate_service_endpoint(raw_address, field="IB eth0_ip").host
                 except ValueError:
                     reasons.append("ETH0_IP_INVALID")
-            if raw_mac.casefold() in missing:
+            try:                                    # M4 first (v3.1.9 A6, O2): one MAC rule with setup and load
+                spelled = normalize_mac(raw_mac)
+            except ValueError:
+                spelled = None
+                reasons.append("ETH0_MAC_INVALID")
+            if spelled == "":
                 reasons.append("ETH0_MAC_MISSING")
-            else:
+            elif spelled:
                 try:
-                    mac = normalize_redundancy_mac(raw_mac, label="IB eth0_mac")
+                    mac = normalize_redundancy_mac(spelled, label="IB eth0_mac")
                 except ValueError:
                     reasons.append("ETH0_MAC_INVALID")
             if (hostname.casefold() in seen_names
@@ -531,7 +544,7 @@ def select_inventory_devices(snapshot, pattern=None):
 validate_optional_upgrade = validate_optional_ib_upgrade
 
 
-_SHARED_SCRIPT_ENTRY = 'upgrade2.py'
+_SHARED_SCRIPT_ENTRY = 'upgrade.py'
 
 
 def _shared_script_layout(module_file):

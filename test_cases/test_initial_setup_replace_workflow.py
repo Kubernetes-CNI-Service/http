@@ -524,7 +524,7 @@ def d7_case(test, *, mode="replace", apply=False, plan=False, failure=None, dire
         stack.enter_context(mock.patch.dict(sys.modules))
         app = load_script("d7_main_" + format(id(root), "x"), INITIAL)
         stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home)}))
-        kat = strict_kat(app)  # Original RAM-only reader/backend, never author-executed.
+        kat = strict_kat(app)  # Public file-workflow vector; no external source is opened.
         world = _ReplaceWorld(test, app, kat, failure=failure, direct=direct)
         generator = load_script("d7_generator_" + format(id(root), "x"), ROOT / "ztp/config/cumulus/template/90-c2-generate_configs.py")
         publisher = load_script("d7_publisher_" + format(id(root), "x"), ROOT / "ztp/config/cumulus/d-hostname2mac.py")

@@ -20,12 +20,16 @@ external KAT (FIXTURE HOLD when absent), as TEST d876330 does.
 from __future__ import annotations
 
 import ast
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
+import errno
+import hashlib
+import hmac
 import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,6 +58,261 @@ CONFIGURED_STATE = (
     "nv set system date-time timezone Asia/Taipei\n"
 )
 READ_ONLY = (req10b.STRICT_READ, req10b.STRICT_DIFF)
+_INITIAL_PROMPT = "Initial IB password [admin; Enter or 5 seconds without a complete line uses admin]: "
+_INITIAL_FIXTURE_HOLD = "FIXTURE HOLD: Q2 initial prompt needs one bound owned pipe"
+_Q2_GLOBAL = ("infiniband", "bringup", "xdr-initial-setup", "01-global.yaml")
+_Q2_CUSTODY_HOLD = "FIXTURE HOLD: Q2 material needs exact owned fixture custody"
+
+
+class _Q2Source:
+    """Case-local verified source; release one initial role and two target replies."""
+    __slots__ = ("_answer", "setting", "_other_hash", "initial_taken", "targets_taken")
+
+    def __init__(self, material):
+        if (type(material) is not dict or set(material) != {"PASSWORD", "SHA512", "YESCRYPT"}
+                or any(type(value) is not str or not value.isascii() for value in material.values())
+                or not 8 <= len(material["PASSWORD"]) <= 128
+                or not all(32 <= ord(char) <= 126 for char in material["PASSWORD"])
+                or re.fullmatch(r"\$6\$(?:rounds=[0-9]+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}",
+                                material["SHA512"]) is None
+                or re.fullmatch(r"\$y\$j[789]T\$[./A-Za-z0-9]{1,86}\$[./A-Za-z0-9]{43}",
+                                material["YESCRYPT"]) is None):
+            raise RuntimeError(_Q2_CUSTODY_HOLD)
+        self._answer = bytearray(material["PASSWORD"], "ascii")
+        self.setting, self._other_hash = material["YESCRYPT"], material["SHA512"]
+        self.initial_taken, self.targets_taken = False, 0
+
+    def clear(self):
+        self._answer[:] = bytes(len(self._answer))
+        self.setting = self._other_hash = ""
+
+    def for_initial_pipe(self):
+        if self.initial_taken or not any(self._answer):
+            raise RuntimeError(_Q2_CUSTODY_HOLD)
+        self.initial_taken = True
+        return self._answer.decode("ascii")
+
+    def __getitem__(self, key):
+        # Keep the existing REQ10B prompt witness, but release only its two
+        # target values and never offer a bypass via any other field.
+        if key != "PASSWORD" or not self.initial_taken or self.targets_taken >= 2 or not any(self._answer):
+            raise RuntimeError(_Q2_CUSTODY_HOLD)
+        self.targets_taken += 1
+        value = self._answer.decode("ascii")
+        if self.targets_taken == 2:
+            self._answer[:] = bytes(len(self._answer))
+        return value
+
+    def may_publish(self, raw, *, allow_setting=False):
+        return (type(raw) is bytes and 0 < len(raw) <= 16384 and any(self._answer)
+                and self._answer not in raw and self._other_hash.encode("ascii") not in raw
+                and (allow_setting or self.setting.encode("ascii") not in raw))
+
+
+@contextmanager
+def _required_q2_source(app):
+    from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
+
+    # A fresh public vector for this file-backed case; no module-global cache.
+    material, source = public_workflow_vector(), None
+    qualified = False
+    try:
+        source = _Q2Source(material)
+        try:
+            qualified = app.verify_password_hash(material["PASSWORD"], source.setting) is True
+        except app.SetupError:
+            qualified = False
+        if not qualified:
+            raise RuntimeError("FIXTURE HOLD: native backend rejected the public workflow vector")
+    finally:
+        material.clear()
+        if source is not None and not qualified:
+            source.clear()
+    try:
+        yield source
+    finally:
+        source.clear()
+
+
+@contextmanager
+def _q2_strict_first_global(root, source):
+    from test_cases.native_cpld_physical_io import owned_test_root
+
+    owned = owned_test_root()
+    if (root.parent != owned or not root.name.startswith("managed-q2-")
+            or root.resolve(strict=True) != root):
+        raise RuntimeError(_Q2_CUSTODY_HOLD)
+    expected = root.joinpath(*_Q2_GLOBAL)
+    rendered = req10b.strict_global_text({"YESCRYPT": source.setting})
+    content = rendered.encode("ascii")
+    encoded_setting = source.setting.encode("ascii")
+    value_bytes = b" " + json.dumps(source.setting, ensure_ascii=True).encode("ascii")
+
+    def exact_setting_line(line):
+        if not line.endswith(b"\n"):
+            return False
+        field, separator, value = line[:-1].partition(b":")
+        key = field.lstrip(b" ")
+        return (len(field) - len(key) == 12 and key == b"password"
+                and separator == b":" and value == value_bytes)
+
+    if (not source.may_publish(content, allow_setting=True)
+            or sum(map(exact_setting_line, content.splitlines(keepends=True))) != 1
+            or content.count(encoded_setting) != 1):
+        raise RuntimeError(_Q2_CUSTODY_HOLD)
+    native_write = Path.write_text
+    written = False
+
+    def directory_id(info):
+        # APFS directory link counts can change when a new leaf is born.
+        return info.st_dev, info.st_ino, info.st_mode, info.st_uid
+
+    def file_id(info):
+        return (*directory_id(info), info.st_nlink)
+
+    def parents_still_bound(nodes):
+        return all(directory_id(os.fstat(fd)) == before
+                   and directory_id(os.stat(name, dir_fd=parent, follow_symlinks=False)) == before
+                   for parent, name, fd, before in nodes)
+
+    def scoped_write(path, text, *args, **kwargs):
+        nonlocal written
+        if not path.is_relative_to(root) or ".." in path.parts or type(text) is not str:
+            raise RuntimeError(_Q2_CUSTODY_HOLD)
+        if path != expected:
+            if not source.may_publish(text.encode("utf-8")):
+                raise RuntimeError(_Q2_CUSTODY_HOLD)
+            return native_write(path, text, *args, **kwargs)
+        if written or args or kwargs != {"encoding": "utf-8"} or text != rendered:
+            raise RuntimeError(_Q2_CUSTODY_HOLD)
+        try:
+            with ExitStack() as held:
+                nodes = []
+                parent = None
+                for name in (owned, root.name, *_Q2_GLOBAL[:-1]):
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 dir_fd=parent)
+                    held.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    mode = stat.S_IMODE(info.st_mode)
+                    prior = directory_id(info)
+                    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                            or (mode != 0o700 if len(nodes) < 2 else bool(mode & 0o022))
+                            or directory_id(os.stat(name, dir_fd=parent, follow_symlinks=False)) != prior):
+                        raise RuntimeError(_Q2_CUSTODY_HOLD)
+                    nodes.append((parent, name, fd, prior))
+                    parent = fd
+                folder, leaf = nodes[-1][2], _Q2_GLOBAL[-1]
+                fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o600, dir_fd=folder)
+                held.callback(os.close, fd)
+                info = os.fstat(fd)
+                prior = file_id(info)
+                try:
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size
+                            or file_id(os.stat(leaf, dir_fd=folder, follow_symlinks=False)) != prior
+                            or not parents_still_bound(nodes)):
+                        raise RuntimeError(_Q2_CUSTODY_HOLD)
+                    start = 0
+                    while start < len(content):
+                        size = os.write(fd, content[start:])
+                        if type(size) is not int or not 0 < size <= len(content) - start:
+                            raise RuntimeError(_Q2_CUSTODY_HOLD)
+                        start += size
+                    after = os.fstat(fd)
+                    if (file_id(after) != prior or after.st_size != len(content)
+                            or file_id(os.stat(leaf, dir_fd=folder, follow_symlinks=False)) != prior
+                            or not parents_still_bound(nodes)):
+                        raise RuntimeError(_Q2_CUSTODY_HOLD)
+                    written = True
+                finally:
+                    if not written:
+                        try:
+                            check = os.stat(leaf, dir_fd=folder, follow_symlinks=False)
+                            if (check.st_dev, check.st_ino) == (info.st_dev, info.st_ino):
+                                os.unlink(leaf, dir_fd=folder)
+                        except OSError:
+                            pass  # This entire case is an owned TemporaryDirectory.
+        except OSError:
+            raise RuntimeError(_Q2_CUSTODY_HOLD) from None
+        return len(text)
+
+    with mock.patch.object(Path, "write_text", new=scoped_write):
+        yield rendered
+    if not written:
+        raise RuntimeError(_Q2_CUSTODY_HOLD)
+
+
+@contextmanager
+def _managed_initial_from_owned_pipe(app, initial_source):
+    """Replace only Q2's modeled hidden keystrokes, not its interactive policy."""
+    from test_cases.test_initial_setup_cable_check import _Facade
+    from test_cases.test_initial_setup_target_credentials_workflow import _OwnedTTY
+    from tools import credentials_fd
+
+    if Path(credentials_fd.__file__).resolve(strict=True) != ROOT / "tools/credentials_fd.py":
+        raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+    if type(initial_source) is _Q2Source:
+        initial = initial_source.for_initial_pipe()
+    elif (type(initial_source) is str and initial_source.startswith("PUBLIC-")
+          and 8 <= len(initial_source) <= 128 and all(32 <= ord(char) <= 126 for char in initial_source)):
+        initial = initial_source
+    else:
+        raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+    key = "nvos_initial_password"
+    payload = {key: initial}
+    initial_fingerprint = hashlib.sha256(initial.encode("ascii")).digest()
+    del initial, initial_source
+    result = []
+
+    class InitialEnvironment:
+        def get(self, name, default):
+            if name != "NVOS_INITIAL_PASSWORD" or default != "":
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+            result.append(("get", name))
+            return default  # never read or inject a real ambient value
+
+    with req10b.credentials_fd(payload) as pipe_argv:
+        payload.clear()
+        fd = int(pipe_argv[-1])  # fixture-local only; not appended to the SUT argv
+        before = os.fstat(fd)
+        if (not stat.S_ISFIFO(before.st_mode) or before.st_nlink != 0
+                or fd <= 2 or os.get_inheritable(fd)):
+            raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+        consumed = False
+
+        def hidden_input(prompt, seconds):
+            nonlocal consumed
+            if prompt != _INITIAL_PROMPT or seconds != 5 or consumed:
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+            after = os.fstat(fd)
+            if ((before.st_dev, before.st_ino, before.st_mode, before.st_nlink)
+                    != (after.st_dev, after.st_ino, after.st_mode, after.st_nlink)):
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+            consumed = True
+            try:
+                values = credentials_fd.read_credentials(fd, required=(key,), optional=())
+            except credentials_fd.CredentialsError:
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD) from None
+            try:
+                os.fstat(fd)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise RuntimeError(_INITIAL_FIXTURE_HOLD) from None
+            else:
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+            if (type(values) is not dict or set(values) != {key} or not values[key].isascii()
+                    or not hmac.compare_digest(hashlib.sha256(values[key].encode("ascii")).digest(),
+                                               initial_fingerprint)):
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+            result.append(("consume", "anonymous"))
+            return values[key]
+
+        with mock.patch.object(app, "os", new=_Facade(app.os, environ=InitialEnvironment())), \
+                mock.patch.object(app.sys, "stdin", new=_OwnedTTY()), \
+                mock.patch.object(app, "_hidden_password_timeout", new=hidden_input):
+            yield result
 
 
 class ManagedInitialMergeContractTests(unittest.TestCase):
@@ -67,9 +326,13 @@ class ManagedInitialMergeContractTests(unittest.TestCase):
         helper.initial = self.initial
         return helper
 
-    def managed_project(self, directory: str, *, strict: bool):
+    def managed_project(self, directory: str, *, strict: bool, public_global_text=None):
         helper = self.helper()
-        values = helper.strict_fixture(directory) if strict else helper.fixture(directory)
+        if public_global_text is None:
+            values = helper.strict_fixture(directory) if strict else helper.fixture(directory)
+        else:
+            self.assertIs(strict, True, "public override must preserve strict project authority")
+            values = helper.fixture(directory, global_text=public_global_text)
         root, tool, global_path, ib_csv, p2p, _, cache, _, _ = values
         root = root.resolve()
         ib_csv = ib_csv.resolve()
@@ -101,7 +364,8 @@ class ManagedInitialMergeContractTests(unittest.TestCase):
             "02:00:00:00:00:02 dev swp8 master bridge dynamic\n"
         )
         vlans = "port vlan-id\nswp7 1 PVID Egress Untagged\nswp8 1 PVID Egress Untagged\n"
-        stack.enter_context(mock.patch.dict(os.environ, {"NVOS_INITIAL_PASSWORD": initial}))
+        if initial is not None:
+            stack.enter_context(mock.patch.dict(os.environ, {"NVOS_INITIAL_PASSWORD": initial}))
         for name, value in (("local_ethernet_keys", set()),
                             ("prompt_ethernet_passwords", {"example-jump01": "fixture"}),
                             ("collect_ethernet_interfaces", ("EXAMPLE-JUMP01", "table")),
@@ -191,8 +455,14 @@ class ManagedInitialMergeContractTests(unittest.TestCase):
             self.assertTrue(current is None or current["state"] != "success")
 
     def test_q2_failed_completion_is_not_completed_and_keeps_dev_exit_code(self):
-        with tempfile.TemporaryDirectory(prefix="managed-q2-") as directory:
-            helper, root, tool, global_path, ib_csv, p2p, cache = self.managed_project(directory, strict=True)
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        with tempfile.TemporaryDirectory(prefix="managed-q2-", dir=owned_test_root()) as directory, \
+                _required_q2_source(self.initial) as source:
+            with _q2_strict_first_global(Path(directory), source) as strict_global:
+                helper, root, tool, global_path, ib_csv, p2p, cache = self.managed_project(
+                    directory, strict=True, public_global_text=strict_global)
+            del strict_global
             cycle = self.authority.ManagedInitialMethodCycle(root, self.initial)
             calls, observed = [], []
 
@@ -207,15 +477,17 @@ class ManagedInitialMergeContractTests(unittest.TestCase):
                 # The modeled device already uses the project target, which the initial
                 # credential names (v15: with --apply the current IB password must equal the
                 # project global, P3c map 4.5 P1 :356; owner Q-035 (a)).
-                self.device_io(stack, calls, observe=unverified,
-                               initial=req10b.strict_kat(self.initial)["PASSWORD"])
+                self.device_io(stack, calls, observe=unverified, initial=None)
+                initial = stack.enter_context(_managed_initial_from_owned_pipe(self.initial, source))
                 witness = stack.enter_context(req10b.strict_management_boundary(
-                    self, self.initial, kat=req10b.strict_kat(self.initial)))
+                    self, self.initial, kat=source))
                 try:
                     result = helper.run_initial(tool, ib_csv, p2p, cache, "--apply", "--yes",
                                                 "--execution-mode", "management", method_cycle=cycle)
                 finally:
                     cycle.close()
+            self.assertEqual([("get", "NVOS_INITIAL_PASSWORD"), ("consume", "anonymous")], initial)
+            self.assertEqual(2, source.targets_taken)
             req10b.assert_strict_management_path(self, witness, global_path=global_path,
                                                  devices=("EXAMPLE-IB01",))
             self.assertEqual(["EXAMPLE-IB01"], observed, "completion proof must be requested once")
@@ -232,6 +504,119 @@ class ManagedInitialMergeContractTests(unittest.TestCase):
             summary = json.loads(Path(summary_path.group(1)).read_text(encoding="utf-8"))
             self.assertEqual(0, summary["summary"]["setup_and_direct_ssh_verified"])
             self.assertNotIn("EXAMPLE-IB01 via EXAMPLE-JUMP01: COMPLETED", report)
+            storage = root / "99-output-ztp/configuration-methods"
+            self.assertIsNone(self.authority.read_method_receipt(storage, "EXAMPLE-IB01"))
+            self.assertEqual("failed", self.authority.read_method_current(storage, "EXAMPLE-IB01")["state"])
+
+    def test_q2_public_first_hash_write_and_role_source_are_case_scoped(self):
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        dummy = {"PASSWORD": "sentinel",
+                 "SHA512": "$" + "6$PublicQ2$" + "C" * 86,
+                 "YESCRYPT": "$" + "y$j9T$PublicQ2$" + "D" * 43}
+        source = _Q2Source(dummy)
+        self.addCleanup(source.clear)
+        owned = owned_test_root()
+        with tempfile.TemporaryDirectory(prefix="managed-q2-public-custody-", dir=owned) as directory:
+            first, real_write = [], os.write
+
+            def observe(fd, raw):
+                state = os.fstat(fd)
+                first.append((stat.S_IMODE(state.st_mode), state.st_uid, state.st_nlink, state.st_size))
+                return real_write(fd, raw)
+
+            with _q2_strict_first_global(Path(directory), source) as strict_global, \
+                    mock.patch.object(os, "write", side_effect=observe):
+                _, _, _, global_path, *_ = self.managed_project(directory, strict=True, public_global_text=strict_global)
+            self.assertTrue(first and first[0] == (0o600, os.geteuid(), 1, 0))
+            self.assertTrue(global_path.read_bytes() == req10b.strict_global_text(dummy).encode("ascii"))
+            self.assertTrue(dummy["PASSWORD"].encode("ascii") not in global_path.read_bytes())
+            self.assertTrue(dummy["SHA512"].encode("ascii") not in global_path.read_bytes())
+
+            # Refuse a pre-existing name without changing that name or its target.
+            global_path.unlink()
+            decoy = Path(directory) / "PUBLIC-decoy"
+            decoy.write_bytes(b"PUBLIC unchanged")
+            global_path.symlink_to(decoy)
+            with self.assertRaisesRegex(RuntimeError, _Q2_CUSTODY_HOLD), \
+                    _q2_strict_first_global(Path(directory), source) as strict_global:
+                global_path.write_text(strict_global, encoding="utf-8")
+            self.assertTrue(global_path.is_symlink())
+            self.assertEqual(b"PUBLIC unchanged", decoy.read_bytes())
+
+            with self.assertRaisesRegex(RuntimeError, _Q2_CUSTODY_HOLD):
+                source["PASSWORD"]  # no target replies before the case's initial pipe
+            with _managed_initial_from_owned_pipe(self.initial, source):
+                self.assertTrue(source["PASSWORD"] == dummy["PASSWORD"])
+                self.assertTrue(source["PASSWORD"] == dummy["PASSWORD"])
+                self.assertTrue(self.initial.resolve_initial_ib_password("NVOS_INITIAL_PASSWORD")
+                                == dummy["PASSWORD"])
+                with self.assertRaisesRegex(RuntimeError, _Q2_CUSTODY_HOLD):
+                    source["PASSWORD"]
+                with self.assertRaisesRegex(RuntimeError, _INITIAL_FIXTURE_HOLD):
+                    self.initial.resolve_initial_ib_password("NVOS_INITIAL_PASSWORD")
+
+    def test_q2_public_owned_pipe_keeps_interactive_authority_and_incomplete(self):
+        """The hidden input source changes; not the managed entry or completion contract."""
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        public_initial = "PUBLIC-" + "Q2-Bounded-27!"
+        # Independently generated SHA-512-crypt pair for this one public dummy.
+        public_setting = "$" + "6$PublicQ2$" + (
+            "L/rLCj2L8OTJ45BWmMoJSoSOCYc0uWeln6PzwtlIUlg1mtgc0A0Ip5I2Dz"
+            "9aenrmaJCh4MrBL.B5tZcNaXoXJ0"
+        )
+        public_global = req10b.strict_global_text({"YESCRYPT": public_setting})
+        with tempfile.TemporaryDirectory(prefix="managed-q2-public-", dir=owned_test_root()) as directory:
+            helper, root, tool, global_path, ib_csv, p2p, cache = self.managed_project(
+                directory, strict=True, public_global_text=public_global)
+            cycle = self.authority.ManagedInitialMethodCycle(root, self.initial)
+            calls, observed = [], []
+
+            def unverified(target, user, key, timeout, services, keys):
+                observed.append(target.ib.hostname)
+                return {"schema_version": 1, "hostname": target.ib.hostname, "batch_identity_verified": True,
+                        "config_verified": False, "interface": "eth0", "transport_ip": "", "mac_plain": "",
+                        "live_state_sha256": "", "input_sha256": "", "observation_sha256": "",
+                        "reason": "initial-current-configuration-not-verified"}
+
+            with ExitStack() as stack:
+                stack.callback(cycle.close)
+                self.device_io(stack, calls, observe=unverified, initial=None)
+                stack.enter_context(mock.patch.dict(os.environ, {
+                    "NVOS_INITIAL_PASSWORD": "PUBLIC ambient route decoy 93!",
+                }))
+                proof = stack.enter_context(_managed_initial_from_owned_pipe(self.initial, public_initial))
+                # An inexact prompt cannot consume the pipe or fall back to an
+                # ambient value; the ensuing real resolver still receives it once.
+                with self.assertRaisesRegex(RuntimeError, _INITIAL_FIXTURE_HOLD):
+                    self.initial._hidden_password_timeout("not the initial prompt", 5)
+                witness = stack.enter_context(req10b.strict_management_boundary(
+                    self, self.initial, kat={"PASSWORD": public_initial, "YESCRYPT": public_setting}))
+                result = helper.run_initial(tool, ib_csv, p2p, cache, "--apply", "--yes",
+                                            "--execution-mode", "management", method_cycle=cycle)
+                with self.assertRaisesRegex(RuntimeError, _INITIAL_FIXTURE_HOLD):
+                    self.initial._hidden_password_timeout(_INITIAL_PROMPT, 5)
+                self.assertEqual([("get", "NVOS_INITIAL_PASSWORD"), ("consume", "anonymous")], proof)
+
+            # Same independent interactive authority, device witness and normal
+            # INCOMPLETE verdict as the unchanged original KAT-backed Q2.
+            req10b.assert_strict_management_path(self, witness, global_path=global_path,
+                                                 devices=("EXAMPLE-IB01",), interactive=True)
+            self.assertEqual(["EXAMPLE-IB01"], observed, "completion proof must be requested once")
+            self.assertEqual(2, result, "a failed managed target exits 2 (INCOMPLETE)")
+            report = (cache.parent / "report.log").read_text(encoding="utf-8")
+            self.assertIn("managed current initial-setup configuration was not verified", report)
+            summary_path = re.search(r"(?m)^Structured results: (.+)$", report)
+            self.assertIsNotNone(summary_path, "the run writes its summary.json")
+            summary_file = Path(summary_path.group(1)).resolve(strict=True)
+            self.assertTrue(summary_file.is_relative_to(root), "summary must stay in this owned fixture")
+            summary_text = summary_file.read_text(encoding="utf-8")
+            summary = json.loads(summary_text)
+            self.assertEqual(0, summary["summary"]["setup_and_direct_ssh_verified"])
+            self.assertNotIn("EXAMPLE-IB01 via EXAMPLE-JUMP01: COMPLETED", report)
+            self.assertTrue(public_initial not in report and public_initial not in summary_text,
+                            "initial prompt data must not reach report or summary")
             storage = root / "99-output-ztp/configuration-methods"
             self.assertIsNone(self.authority.read_method_receipt(storage, "EXAMPLE-IB01"))
             self.assertEqual("failed", self.authority.read_method_current(storage, "EXAMPLE-IB01")["state"])

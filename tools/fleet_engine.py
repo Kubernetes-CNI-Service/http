@@ -1,8 +1,8 @@
-"""Main process for switch fleet jobs (owner 2026-10-23; design: ibsw-upgrade-v2 DESIGN.md).
+"""Main process for switch fleet jobs (owner 2026-10-23; design: infiniband/bringup/xdr-upgrade/DESIGN.md).
 
 Family-neutral: a Family adapter supplies the components and their order, the packages,
 the steps, canary choice and step rendering, and an ops object acts on one switch (IB
-today: ibsw_v2_device.IbFamily / LiveOps; nvl-sw can bring its own adapter).
+today: ibsw_device.IbFamily / LiveOps; nvl-sw can bring its own adapter).
 
 One event loop owns every decision; worker pools only run I/O on one switch at a time:
 check workers (precheck, verification first), one upgrade pool per component, probe
@@ -229,7 +229,7 @@ class Hold(Exception):
 
 
 class Family:
-    """What a switch family supplies to the engine (IB: ibsw_v2_device.IbFamily)."""
+    """What a switch family supplies to the engine (IB: ibsw_device.IbFamily)."""
     name = "switch"
     components = ()                    # in upgrade order
     required_programs = ()             # missing on a switch -> FAILED CAPABILITY_MISSING
@@ -429,7 +429,7 @@ class Dev:
     canary: bool = False
     steps: list = field(default_factory=list)
     step_index: int = 0
-    step: object = None                # ibsw_v2_device.Step being installed
+    step: object = None                # ibsw_device.Step being installed
     dispatch: dict | None = None
     boot_after: str | None = None
     performed: list = field(default_factory=list)
@@ -471,8 +471,9 @@ class Session:
 class Engine:
     def __init__(self, devices, family, ops, options, evidence, *, out=sys.stderr, clock=time.monotonic,
                  blocked_inputs=(), service_issues=None, locked_inputs=(), watched_inputs=(), packages_ready=None,
-                 routes_path=None, review_inputs=None):
+                 routes_path=None, review_inputs=None, former_roots=()):
         self.family, self.ops, self.options, self.evidence = family, ops, options, evidence
+        self.former_roots = tuple(Path(root) for root in former_roots)   # G9 only, read only (v3.1.9 A6 rename)
         self.out, self.clock = out, clock
         self.routes = CanaryRoutes(routes_path if routes_path is not None
                                    else evidence.root.parent / 'canary-routes.jsonl', self.say)
@@ -764,10 +765,15 @@ class Engine:
         --upgrade run that dispatched does; --plan runs and runs that stopped in precheck do not) and the
         switch's final category there: run-report.json, else its last DONE event, else None. Read only."""
         found = []
-        for run in self.evidence.root.parent.iterdir():
-            dispatch = run / "devices" / host / "dispatch.json"
-            if run != self.evidence.root and run.is_dir() and dispatch.is_file():
-                found.append((dispatch.stat().st_mtime_ns, run.name, run))
+        for root in (self.evidence.root.parent, *self.former_roots):
+            # v3.1.9 A6: a former evidence root (xdr-upgrade-v2-logs) is read only when the current root has no
+            # earlier run for this switch, so a rename cannot skip a recheck that was still owed
+            for run in (root.iterdir() if root.is_dir() else ()):
+                dispatch = run / "devices" / host / "dispatch.json"
+                if run != self.evidence.root and run.is_dir() and dispatch.is_file():
+                    found.append((dispatch.stat().st_mtime_ns, run.name, run))
+            if found:
+                break
         if not found:
             return None
         run = max(found)[2]

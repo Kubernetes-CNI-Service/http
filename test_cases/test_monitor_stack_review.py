@@ -8293,23 +8293,8 @@ class BringupSafetyTests(unittest.TestCase):
                 self.assertTrue(any(issue.blocking and other in issue.problem
                                     for issue in devices[name].input_issues))
 
-    def test_xdr_upgrade_parses_both_supported_nvos_image_names(self):
-        from test_cases.ibsw225_fixture_support.legacy_shell_workflow import (
-            LegacyShellCompatibilityWorkflowTests,
-        )
-        LegacyShellCompatibilityWorkflowTests().test_both_literal_nvos_names_are_inferred_by_real_shell_cli()
 
-    def test_xdr_upgrade_generates_new_name_script_and_upgrade_path(self):
-        from test_cases.ibsw225_fixture_support.legacy_shell_workflow import (
-            LegacyShellCompatibilityWorkflowTests,
-        )
-        LegacyShellCompatibilityWorkflowTests().test_real_shell_generates_ordered_os_chain_and_final_install_script()
 
-    def test_xdr_upgrade_invalid_option_does_not_create_output_tree(self):
-        from test_cases.ibsw225_fixture_support.legacy_shell_workflow import (
-            LegacyShellCompatibilityWorkflowTests,
-        )
-        LegacyShellCompatibilityWorkflowTests().test_invalid_parallel_keeps_original_exit_and_unsupported_methods_never_fallback()
 
 
 # A device answering environment_probe.py's identity command: FAKE_DEVICES maps an address to

@@ -27,6 +27,29 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 
 
+
+def _standard_library_root(name):
+    """sys.stdlib_module_names where it exists (3.10+); on 3.9, built-in or found under the interpreter's own
+    stdlib directory outside site-packages (same check as the retired test_ibsw225_http_initializer_guard_protocol)."""
+    import importlib.util
+    import sys
+    import sysconfig
+    from pathlib import Path as _Path
+    names = getattr(sys, "stdlib_module_names", None)
+    if names is not None:
+        return name in names
+    if not name:
+        return False
+    if name in sys.builtin_module_names:
+        return True
+    spec = importlib.util.find_spec(name)
+    if spec is None or not spec.origin or spec.origin in {"built-in", "frozen"}:
+        return spec is not None and spec.origin in {"built-in", "frozen"}
+    stdlib = _Path(sysconfig.get_paths()["stdlib"]).resolve()
+    origin = _Path(spec.origin).resolve()
+    return stdlib in origin.parents and "site-packages" not in origin.parts
+
+
 class Req10BServicesKeysContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -285,7 +308,7 @@ class Req10BServicesKeysContractTests(unittest.TestCase):
         # pins the written form only; the runtime layout choice (Leaf imports no yaml,
         # tools.project_contract or tools.operator_identity; an unclear layout is refused) is pinned
         # by WP-9's LeafLayoutImportTests (guide :1254).
-        from test_cases.test_ibsw225_http_initializer_guard_protocol import _is_standard_library
+        _is_standard_library = _standard_library_root   # v3.1.9 A6: was borrowed from a retired v1 module
 
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         # Guide :1251 (= O5 :258, WP-5 :665): the seven package names.

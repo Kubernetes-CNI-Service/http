@@ -17,6 +17,10 @@ from types import ModuleType
 import unittest
 from unittest import mock
 
+from test_cases.ibsw225_fixture_support.historical_project_pointer_data import (
+    D7_ANCHOR, D7_OFFSET, D7_ROW, HistoricalProjectPointerData,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 
@@ -461,11 +465,10 @@ class ProjectPointerSourceCarrierTests(_ProjectPointerFixture):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_native_os_and_bios_inverse_accept_current_project_contract_data(self):
+    def test_native_os_and_bios_inverse_accept_historical_b5_project_contract_data(self):
         from test_cases import native_os_safe_image as os_image
         from test_cases import native_bios_safe_image as bios_image
-        files = {path: (ROOT / path).read_bytes() for path in os_image.PRODUCTION_PINS}
-        files['tools/project_pointer.py'] = (ROOT / 'tools/project_pointer.py').read_bytes()
+        files = HistoricalProjectPointerData.b5_u2_u6_source_vector()
         for name, verify in (('OS', os_image._native_os_reviewed_source_bytes),
                              ('BIOS', bios_image._verified_source_vector)):
             with self.subTest(source=name):
@@ -474,7 +477,7 @@ class ProjectPointerSourceCarrierTests(_ProjectPointerFixture):
                     old = verify(files)
                 except AssertionError as error:
                     problem = str(error)
-                self.assertIsNone(problem, 'current extraction must validate through the unchanged old pin: ' + str(problem))
+                self.assertIsNone(problem, 'historical B5 extraction must validate through the unchanged old pin: ' + str(problem))
                 self.assertEqual(hashlib.sha256(old['tools/project_contract.py']).hexdigest(),
                                  '100c0b0f19b70d46ac89b1be2f82411f894421062c49b7926e7d2efb35b3cefd')
 
@@ -510,27 +513,13 @@ class ProjectPointerSourceCarrierTests(_ProjectPointerFixture):
         self.assertIs(type(caught), AssertionError, 'new dependency must join original fixed-source preflight')
         self.assertEqual(attempts, [])
 
-    def test_real_legacy_bundle_carries_complete_current_pointer_dependency(self):
-        from test_cases.ibsw225_fixture_support import legacy_shell_workflow as legacy
-        own = self.tree / 'legacy-bundle'
-        own.mkdir()
-        case = legacy.LegacyShellCompatibilityWorkflowTests()
-        flat = case.bundle(own)
-        case.require_complete(flat)
-        self.assertTrue((flat / 'project_pointer.py').is_file(), 'real bundle must carry the new current dependency')
-        self.assertFalse((flat / 'project_pointer.py').is_symlink())
-        self.assertEqual((flat / 'project_pointer.py').read_bytes(), (ROOT / 'tools/project_pointer.py').read_bytes())
-
-    def test_flat_members_include_exactly_one_current_pointer_dependency(self):
-        from test_cases import test_ibsw225_flat_tools_layout as flat
-        self.assertIn('tools/project_pointer.py', flat.MEMBERS)
-        self.assertEqual(flat.MEMBERS.count('tools/project_pointer.py'), 1)
-
-    def test_current_pointer_dependency_missing_wrong_or_wrong_type_refuses_data(self):
+    def test_historical_b5_pointer_dependency_missing_wrong_or_wrong_type_refuses_data(self):
         from test_cases import native_os_safe_image as os_image
         from test_cases import native_bios_safe_image as bios
         from test_cases import native_cpld_safe_image as cpld
-        files = {path: (ROOT / path).read_bytes() for path in os_image.PRODUCTION_PINS}
+        files = HistoricalProjectPointerData.b5_u2_u6_source_vector()
+        # The old loop starts from its exact nineteen inputs without a pointer.
+        del files['tools/project_pointer.py']
         for label, payload in (('missing', None), ('wrong-bytes', b'unreviewed pointer source\n'),
                                ('wrong-type', 'not bytes')):
             variant = dict(files)
@@ -543,50 +532,48 @@ class ProjectPointerSourceCarrierTests(_ProjectPointerFixture):
                     verify(variant)
 
 
-class ProjectPointerHistoricalDataTests(_ProjectPointerFixture):
+class ProjectPointerHistoricalDataTests(_ProjectPointerFixture, HistoricalProjectPointerData):
     # These reviewed literal hunk coordinates come from the independently
     # verified 100c -> b841 diff, not from the subject's inverse region table.
     REGIONS = ((4282, 7461, 4282, 1146), (72022, 2562, 65707, 723))
 
+    def old_whole_source_vector(self):
+        fixture = ProjectPointerHistoricalDataTests
+        files = fixture._portable_historical_sources()
+        del files[fixture.EXTRACTION_ROW]
+        return files
+
     def extraction_source(self):
         # Complete accepted .4 bytes: D7 must not repin the old B DATA oracle.
-        environment = {name: os.environ[name] for name in ('TMPDIR', 'HTTP_TEST_OWNED_ROOT')}
-        environment.update(HOME=str(self.tree), PATH='/usr/bin:/bin:/usr/sbin:/sbin', GIT_OPTIONAL_LOCKS='0')
-        raw = subprocess.check_output(
-            ['/usr/bin/git', '--no-optional-locks', '-C', str(ROOT), 'show',
-             '7b1b18a5f87076c032007d1da3273bccc04f3f99:tools/project_contract.py'],
-            cwd=self.tree, env=environment, stdin=subprocess.DEVNULL, timeout=15,
-        )
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         'b8410d455c55c9664bb3cb873dd9ff690e03cbfbc0f771e1dc76cf7c9b3ef89d')
-        return raw
+        fixture = ProjectPointerHistoricalDataTests
+        return fixture._portable_historical_sources()[fixture.EXTRACTION_ROW]
 
     def old_source(self):
-        environment = {name: os.environ[name] for name in ('TMPDIR', 'HTTP_TEST_OWNED_ROOT')}
-        environment.update(HOME=str(self.tree), PATH='/usr/bin:/bin:/usr/sbin:/sbin', GIT_OPTIONAL_LOCKS='0')
-        raw = subprocess.check_output(
-            ['/usr/bin/git', '--no-optional-locks', '-C', str(ROOT), 'show',
-             '50ad1700c5e5675a06c413aa699c7c0e72803289:tools/project_contract.py'],
-            cwd=self.tree, env=environment, stdin=subprocess.DEVNULL, timeout=15,
-        )
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         '100c0b0f19b70d46ac89b1be2f82411f894421062c49b7926e7d2efb35b3cefd')
-        return raw
+        # D7 calls this with another TestCase instance; use the defining class.
+        return ProjectPointerHistoricalDataTests._portable_historical_sources()['tools/project_contract.py']
 
     def test_whole_old_project_data_needs_no_new_execution_dependency(self):
-        old = self.old_source()
+        files = self.old_whole_source_vector()
+        old = files['tools/project_contract.py']
         from test_cases import native_os_safe_image as os_image
         from test_cases import native_bios_safe_image as bios
-        files = {path: (ROOT / path).read_bytes() for path in os_image.PRODUCTION_PINS}
-        files['tools/project_contract.py'] = old
+        self.assertEqual(set(os_image.HISTORICAL_PRODUCTION_PINS), set(files))
+        self.assertEqual('100c0b0f19b70d46ac89b1be2f82411f894421062c49b7926e7d2efb35b3cefd',
+                         hashlib.sha256(old).hexdigest())
         self.assertNotIn('tools/project_pointer.py', files)
         with mock.patch('subprocess.Popen', side_effect=AssertionError('historical DATA must not execute')):
             self.assertTrue(os_image._restore_project_pointer_layer(old) == old, 'old DATA bytes must remain unchanged')
+            changed = dict(files)
+            path = 'infiniband/bringup/xdr-upgrade/requirements.txt'
+            original = changed[path]
+            changed[path] = original[:-1] + bytes([original[-1] ^ 1])
             for name, verify in (('OS', os_image._native_os_reviewed_source_bytes),
                                  ('BIOS', bios._verified_source_vector)):
                 with self.subTest(source=name):
                     self.assertTrue(verify(files)['tools/project_contract.py'] == old,
                                     'old19 validation cannot invent a new execution dependency')
+                    with self.assertRaisesRegex(AssertionError, 'whole reviewed production source inverse differs'):
+                        verify(changed)
 
     def test_exact_inverse_restores_independent_old_bytes_and_refuses_all_unreviewed_layers(self):
         old = self.old_source()
@@ -617,10 +604,9 @@ class ProjectPointerHistoricalDataTests(_ProjectPointerFixture):
 
 class InitialSetupLatestYamlDataLayerTests(_ProjectPointerFixture):
     # Independent D67-O10 B bytes, inserted in fixed complete .4 Git data.
-    OFFSET = 55588
-    ANCHOR = b'    # Publisher-owned pointers to the latest complete release (R-016 \xc2\xa73.4).\n'
-    ROW = (b'    SetupLinkSpec("infiniband/bringup/xdr-initial-setup/latest_yaml", "ztp/config/nvos/latest_yaml", "dir",\n'
-           b'                  "optional", writer="setup", base="repository"),\n')
+    OFFSET = D7_OFFSET
+    ANCHOR = D7_ANCHOR
+    ROW = D7_ROW
 
     def sources(self):
         baseline = ProjectPointerHistoricalDataTests.extraction_source(self)
@@ -670,20 +656,19 @@ class InitialSetupLatestYamlDataLayerTests(_ProjectPointerFixture):
                 with self.subTest(layer=label), self.assertRaises(AssertionError):
                     layer(payload)
 
-    def test_d7_whole_current_vectors_still_require_exact_pointer_dependency(self):
+    def test_d7_historical_b5_whole_vectors_still_require_exact_pointer_dependency(self):
         _baseline, old, expected = self.sources()
         os_image, _layer = self.strict_layer()
         from test_cases import native_bios_safe_image as bios_image
-        files = {path: (ROOT / path).read_bytes() for path in os_image.PRODUCTION_PINS}
-        files['tools/project_contract.py'] = expected
-        pointer = (ROOT / 'tools/project_pointer.py').read_bytes()
+        files = HistoricalProjectPointerData.b5_u2_u6_source_vector()
+        self.assertEqual(expected, files['tools/project_contract.py'])
+        pointer = files['tools/project_pointer.py']
         self.assertEqual('aa2c3ad58d383327d32e61376de1cdb32dc7456fdc339650634c209f87ee9419',
                          hashlib.sha256(pointer).hexdigest())
-        files['tools/project_pointer.py'] = pointer
-        with mock.patch('subprocess.Popen', side_effect=AssertionError('current-vector DATA must not execute')):
+        with mock.patch('subprocess.Popen', side_effect=AssertionError('historical B5 vector DATA must not execute')):
             for name, verify in (('OS', os_image._native_os_reviewed_source_bytes),
                                  ('BIOS', bios_image._verified_source_vector)):
-                with self.subTest(source=name, vector='whole-current'):
+                with self.subTest(source=name, vector='whole-historical-b5'):
                     self.assertEqual(old, verify(files)['tools/project_contract.py'])
                 for label, payload in (('missing', None), ('wrong', b'UNREVIEWED NEW\n'), ('type', 'not bytes')):
                     bad = dict(files)

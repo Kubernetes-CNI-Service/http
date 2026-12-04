@@ -1,10 +1,13 @@
 """SOURCE ONLY: independent finite22-hunk inverse expectations; NOT RUN.
 Inputs are the fixed reviewed SOURCE packet, never imported production.
 """
+import base64
 import hashlib
 from pathlib import Path
 import unittest
+import zlib
 from test_cases import native_os_safe_image as SUBJECT
+from test_cases.ibsw225_fixture_support.historical_project_pointer_data import HistoricalProjectPointerData
 
 SOURCE = Path(__file__).resolve().parent / 'fixtures/ibsw3-source-inverse/os22'
 # Independent literals from root-reviewed diff42b166, not SUBJECT's runtime table.
@@ -354,8 +357,30 @@ SETTLE_PIPELINE = 'tools/ibsw_upgrade_pipeline.py'
 SETTLE_PIPELINE_PIN = '38196135304c47b07e89325b4427549170fbc2d364151fbae7fbab0c2ad0f5cb'
 
 
+def _historical_post_ready_candidate():
+    """Fixed v3.1.6 DATA (blob 0df7905c); never restore a runnable v1 file."""
+    path = SOURCE.parents[1] / 'ibsw-a6-u2-pipeline-history.v1.txt'
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise AssertionError('historical U2 fixture is not a canonical regular file')
+    with path.open('rb') as stream:
+        encoded = stream.read(20244)
+    if (len(encoded) != 20243 or hashlib.sha256(encoded).hexdigest()
+            != 'feb0ab08885cedb53867244df3887fa6e0a6cda11c16df2f1a371b6f055679cd'):
+        raise AssertionError('historical U2 fixture bytes differ')
+    decoder = zlib.decompressobj()
+    try:
+        compressed = base64.b64decode(b''.join(encoded.splitlines()), validate=True)
+        candidate = decoder.decompress(compressed, 58086)
+    except (ValueError, zlib.error) as error:
+        raise AssertionError('historical U2 fixture encoding invalid') from error
+    if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+            or len(candidate) != 58085 or hashlib.sha256(candidate).hexdigest() != SETTLE_PIPELINE_CANDIDATE_SHA):
+        raise AssertionError('historical U2 candidate differs')
+    return candidate
+
+
 class NativePostReadySettlePipelineInverseTests(unittest.TestCase):
-    """SOURCE ONLY: the live pipeline is the pinned bytes plus exactly the reviewed U2 hunks."""
+    """Reviewed historical U2 inverse as DATA; the live whole-vector gate is separate."""
 
     def inverse(self):
         function = getattr(SUBJECT, '_restore_post_ready_settle_pipeline_layer', None)
@@ -363,12 +388,12 @@ class NativePostReadySettlePipelineInverseTests(unittest.TestCase):
         return function
 
     def inputs(self):
-        new = (Path(__file__).resolve().parents[1] / SETTLE_PIPELINE).read_bytes()
+        new = _historical_post_ready_candidate()
         old = self.inverse()(new)
         return old, new
 
     def test_pin_is_unchanged_and_exact_u2_hunks_restore_it(self):
-        self.assertEqual(SETTLE_PIPELINE_PIN, SUBJECT.PRODUCTION_PINS[SETTLE_PIPELINE], 'never re-pinned')
+        self.assertEqual(SETTLE_PIPELINE_PIN, SUBJECT.HISTORICAL_PRODUCTION_PINS[SETTLE_PIPELINE], 'never re-pinned')
         self.assertEqual(SETTLE_PIPELINE_PIN, SETTLE_PIPELINE_BEFORE_SHA)
         old, new = self.inputs()
         self.assertEqual(SETTLE_PIPELINE_PIN, hashlib.sha256(old).hexdigest())
@@ -384,7 +409,7 @@ class NativePostReadySettlePipelineInverseTests(unittest.TestCase):
             rebuilt.extend((old[cursor:oldoff], newpart))
             cursor = oldoff + oldlen
         rebuilt.append(old[cursor:])
-        # Forward: outside the reviewed hunks the live pipeline is byte-identical to the pin.
+        # Forward: outside the reviewed hunks historical bytes match the pin.
         self.assertEqual(new, b''.join(rebuilt))
 
     def test_pinned_partial_duplicate_reordered_and_external_changes_refuse(self):
@@ -419,10 +444,8 @@ class NativePostReadySettlePipelineInverseTests(unittest.TestCase):
             with self.subTest(mutation='reordered'), self.assertRaises(AssertionError):
                 inverse(reordered)
 
-    def test_whole_vector_gate_restores_the_live_pipeline_to_its_pin(self):
-        root = Path(__file__).resolve().parents[1]
-        files = {path: (root / path).read_bytes() for path in SUBJECT.PRODUCTION_PINS}
-        files['tools/project_pointer.py'] = (root / 'tools/project_pointer.py').read_bytes()
+    def test_historical_whole_vector_restores_the_pipeline_to_its_pin(self):
+        files = HistoricalProjectPointerData.b5_u2_u6_source_vector()
         restored = SUBJECT._native_os_reviewed_source_bytes(files)
         self.assertEqual(SETTLE_PIPELINE_PIN, hashlib.sha256(restored[SETTLE_PIPELINE]).hexdigest())
         drifted = dict(files)

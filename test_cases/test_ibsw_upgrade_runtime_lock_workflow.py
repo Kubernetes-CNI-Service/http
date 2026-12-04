@@ -17,7 +17,7 @@ from unittest import mock
 from test_cases.ibsw_upgrade_runtime_fixture import OwnedWorkflow
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = ROOT / "infiniband/bringup/xdr-upgrade/upgrade2.py"
+ENTRY = ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py"
 
 GUARD_LAUNCHER = '''import importlib.util, pathlib, sys
 entry, guard_path, project = sys.argv[1:]

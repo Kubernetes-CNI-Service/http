@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 from test_cases.module_loader import load_script
-from test_cases.test_initial_setup_target_password_policy import required_external_kat
+from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = load_script("management_stage_role_contract", ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py")
@@ -44,7 +44,7 @@ class PresentGlobalManagementStageRoleDraftTests(unittest.TestCase):
         if not all(callable(getattr(APP, name, None)) for name in
                    ("_run_authorized_ib_command", "run_initial_stage")):
             raise RuntimeError("FIXTURE HOLD: proposed management role/Initial ABI not implemented")
-        cls.kat = required_external_kat()
+        cls.kat = public_workflow_vector()
 
     def fixture(self, folder):
         root = Path(folder)

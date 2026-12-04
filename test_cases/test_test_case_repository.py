@@ -821,6 +821,185 @@ class Version314RegistrationTests(unittest.TestCase):
     # Formal public ancestor; its manifest is byte-identical to the private synthesis base.
     BASE = "50ad1700c5e5675a06c413aa699c7c0e72803289"
     INITIAL = "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+    # Private rehearsal ledger; A.2/A.5 approval remains separate. The exact
+    # retired literal names below are independently bound to 8655bec (57),
+    # 007b831, a88b578 and the B5→A6 archive, not read from the manifest.
+    R1_RETIRED_MODULES = {
+        'test_cases.test_ibsw225_access_recovery',
+        'test_cases.test_ibsw225_cooperative_pipeline',
+        'test_cases.test_ibsw225_delayed_owned_exit_witness',
+        'test_cases.test_ibsw225_device_globs',
+        'test_cases.test_ibsw225_input_isolation',
+        'test_cases.test_ibsw225_known_hosts',
+        'test_cases.test_ibsw225_os_alternatives',
+        'test_cases.test_ibsw225_os_canary_coverage',
+        'test_cases.test_ibsw225_three_component_workflow',
+        'test_cases.test_ibsw3_cpld_os22_template_gate',
+        'test_cases.test_ibsw3_main_transfer_choice',
+        'test_cases.test_ibsw3_native_bios_bridge',
+        'test_cases.test_ibsw3_native_borrow_hybrid_provenance',
+        'test_cases.test_ibsw3_native_borrow_phase_boundary',
+        'test_cases.test_ibsw3_native_cpld_bridge',
+        'test_cases.test_ibsw3_native_foreign_probe_regression',
+        'test_cases.test_ibsw3_native_os_manager_workflow',
+        'test_cases.test_ibsw3_native_probe_target_query_stop',
+        'test_cases.test_ibsw3_native_scp_cli_borrow_capability',
+        'test_cases.test_ibsw3_native_scp_launch_context',
+        'test_cases.test_ibsw3_native_scp_no_write_capability',
+        'test_cases.test_ibsw3_native_source_preflight_workflow',
+        'test_cases.test_ibsw3_scp_download_display',
+        'test_cases.test_ibsw3_scp_empty_wire_shell_boundary',
+        'test_cases.test_ibsw3_scp_native_declaration_capability',
+        'test_cases.test_ibsw3_scp_parent_cleanup_boundary',
+        'test_cases.test_ibsw3_scp_parent_content_owner',
+        'test_cases.test_ibsw3_scp_parent_source_binding',
+        'test_cases.test_ibsw3_scp_probe_api_python_model',
+        'test_cases.test_ibsw3_scp_probe_shared_hold',
+        'test_cases.test_ibsw3_scp_provider_absent',
+        'test_cases.test_ibsw3_scp_provider_cache',
+        'test_cases.test_ibsw3_scp_provider_close',
+        'test_cases.test_ibsw3_scp_provider_source',
+        'test_cases.test_ibsw3_scp_request_cpld_sources',
+        'test_cases.test_ibsw3_scp_scope_request_content',
+        'test_cases.test_ibsw3_scp_source_api_close',
+        'test_cases.test_ibsw3_scp_source_api_python_model',
+        'test_cases.test_ibsw3_scp_source_binding',
+        'test_cases.test_ibsw3_scp_source_cli_prompt_binding',
+        'test_cases.test_ibsw3_scp_source_constructor_semantics',
+        'test_cases.test_ibsw3_scp_source_dependency_faults',
+        'test_cases.test_ibsw3_scp_source_factory_provenance',
+        'test_cases.test_ibsw3_scp_source_probe_channel',
+        'test_cases.test_ibsw3_scp_stage_constructor',
+        'test_cases.test_ibsw3_scp_stage_durability',
+        'test_cases.test_ibsw3_scp_stage_scope',
+        'test_cases.test_ibsw3_scp_stdout_packet_direct',
+        'test_cases.test_ibsw3_stdin_owned_cpld_protocol',
+        'test_cases.test_ibsw3_transfer_method_selector',
+        'test_cases.test_ibsw_upgrade_usability',
+        'test_cases.test_ibsw_upgrade_usability_workflow',
+        'test_cases.test_ibsw225_flat_tools_layout',
+        'test_cases.test_ibsw225_genuine_fixture_discovery_contract',
+        'test_cases.test_ibsw225_http_initializer_guard_protocol',
+        'test_cases.test_ibsw225_runtime_bootstrap_identity',
+        'test_cases.test_ibsw3_native_os_canonical_carrier_contract',
+        'test_cases.test_native_os_cancel_boundary',
+        'test_cases.test_ibsw3_native_scp_landing_docs',
+    }
+    R1_REMOVED_PATHS = {
+        "DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/.gitkeep",
+        "infiniband/bringup/xdr-upgrade/HANDOFF-CODEX-TEST.md",
+        "infiniband/bringup/xdr-upgrade/requirements.txt",
+        "tools/ibsw_upgrade_driver.py", "tools/ibsw_upgrade_inputs.py",
+        "tools/ibsw_upgrade_pipeline.py", "tools/ibsw_upgrade_scp.py",
+    }
+    R1_RENAMED_PATHS = {
+        "infiniband/bringup/xdr-upgrade/upgrade2.py": "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
+        "tools/ibsw_v2_device.py": "tools/ibsw_device.py",
+        "test_cases/ibsw_v2_switch_sim.py": "test_cases/ibsw_switch_sim.py",
+    }
+    R1_RENAMED_MODULES = {
+        "test_cases.test_ibsw_v2_device": "test_cases.test_ibsw_device",
+        "test_cases.test_ibsw_v2_device_scripts": "test_cases.test_ibsw_device_scripts",
+        "test_cases.test_ibsw_v2_entry": "test_cases.test_ibsw_entry",
+        "test_cases.test_ibsw_v2_hostname_identity": "test_cases.test_ibsw_hostname_identity",
+        "test_cases.test_ibsw_v2_workflow": "test_cases.test_ibsw_workflow",
+    }
+    R1_REMOVED_REGISTRATIONS = {
+        "ibsw3-scp-declaration-related", "ibsw3-scp-request-content-related", "ibsw3-source-stage-related",
+        "ibsw3_local_stage_source_scope_direct", "ibsw3_scp_declaration_only_direct",
+        "ibsw3_scp_request_content_scope_direct", "ibsw3_scp_source_receiver_direct",
+        "ibsw3_local_scope_package_source_companion_workflow", "ibsw3_scp_declaration_request_shell_hold_workflow",
+        "ibsw3_scp_original_request_content_companion_workflow", "ibsw3_scp_source_key_endpoint_workflow",
+    }
+    R1_RENAMED_RULES = {
+        "ibsw225_schedule_pipeline_direct": "ibsw_upgrade_schedule_direct",
+        "ibsw_v2_device_direct": "ibsw_device_direct",
+    }
+    R1_DORMANT_SUPPORT = {
+        "test_cases/fixtures/native-cpld-template-pre-os22.sh.txt",
+        "test_cases/fixtures/native-cpld-template-with-os22.sh.txt",
+        "test_cases/ibsw3_scp_cpld_test_isolation.py", "test_cases/ibsw3_scp_request_test_isolation.py",
+        "test_cases/ibsw3_scp_test_isolation.py", "test_cases/native_bios_flow.py",
+        "test_cases/native_bios_physical_io.py", "test_cases/scp_foreign_probe_fixture.py",
+        "test_cases/scp_main_selector_fixture.py", "test_cases/scp_native_cli_fixture_v2.py",
+        "test_cases/scp_native_source_preflight_fixture.py", "test_cases/scp_stdin_cpld_protocol_fixture.py",
+    }
+    R1_SIM_CONSUMERS = (
+        "test_ibsw_device", "test_ibsw_entry", "test_ibsw_upgrade_canary_routes_workflow",
+        "test_ibsw_upgrade_connection_drops", "test_ibsw_upgrade_connection_drops_workflow",
+        "test_ibsw_upgrade_layout_independence_workflow", "test_ibsw_workflow",
+        "test_native_cpld_safe_image_fail_closed",
+    )
+    R1_EXACT_SUPPORT = {
+        "test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt":
+            "test_project_pointer_contract test_native_display_source_inverse test_native_os_source_inverse "
+            "test_ibsw225_runtime_source_manifest_contract",
+        "test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt": "test_ibsw225_runtime_source_manifest_contract",
+        "test_cases/fixtures/ibsw-a6-project-pointer-data.v1.txt":
+            "test_project_pointer_contract test_native_display_source_inverse test_native_os_source_inverse "
+            "test_ibsw225_runtime_source_manifest_contract",
+        "test_cases/fixtures/ibsw-a6-ready-display.spans.txt":
+            "test_native_display_source_inverse test_ibsw225_runtime_source_manifest_contract",
+        "test_cases/fixtures/ibsw-a6-source-inverse.spans.txt": "test_ibsw_upgrade_layout_independence",
+        "test_cases/fixtures/ibsw-a6-u2-pipeline-history.v1.txt":
+            "test_native_os_source_inverse test_ibsw225_runtime_source_manifest_contract",
+        "test_cases/ibsw225_fixture_support/historical_project_pointer_data.py":
+            "test_project_pointer_contract test_native_display_source_inverse test_native_os_source_inverse "
+            "test_ibsw225_runtime_source_manifest_contract",
+        "test_cases/ibsw_linux_fixture_tools.py": " ".join(
+            R1_SIM_CONSUMERS + ("test_ibsw_device_scripts", "test_troot_checkscript_env_control")),
+        "test_cases/ibsw_upgrade_runtime_fixture.py":
+            "test_ibsw_hostname_identity test_ibsw_upgrade_entry_runtime test_ibsw_upgrade_project_inventory_workflow "
+            "test_ibsw_upgrade_runtime_lock_workflow test_ibsw_upgrade_unversioned_workflow "
+            "test_initial_setup_linux_hostname_workflow test_project_pointer_entry_workflow",
+        "test_cases/native_v2_source_cohort.py": "test_ibsw225_runtime_source_manifest_contract",
+        # File/PTY vector only: direct importers plus the tests borrowing those worlds.
+        "test_cases/initial_setup_public_workflow_vector.py":
+            "test_eth_jump_transport_contract test_ibsw225_managed_outer_guard_workflow "
+            "test_initial_setup_bare_expiry_readonly test_initial_setup_bringup_results "
+            "test_initial_setup_bringup_results_workflow test_initial_setup_cache_admission_mode_auto_workflow "
+            "test_initial_setup_cache_admission_output test_initial_setup_comma_interfaces_workflow "
+            "test_initial_setup_config_mode test_initial_setup_credentials_fd_workflow "
+            "test_initial_setup_direct_observers test_initial_setup_direct_transport "
+            "test_initial_setup_direct_transport_workflow test_initial_setup_explicit_consumer_context "
+            "test_initial_setup_ib_phase_protocol test_initial_setup_identity_and_backup "
+            "test_initial_setup_initial_closed_facts test_initial_setup_jump_gate test_initial_setup_jump_sessions "
+            "test_initial_setup_jump_unreachable_workflow test_initial_setup_key_receipt_workflow "
+            "test_initial_setup_linux_hostname_workflow test_initial_setup_login_path_workflow "
+            "test_initial_setup_main_caller_precommit test_initial_setup_main_profile_custody "
+            "test_initial_setup_managed_merge_contract test_initial_setup_management_stage_roles "
+            "test_initial_setup_network_diagnostics test_initial_setup_oob_spine_main test_initial_setup_pending_diff "
+            "test_initial_setup_replace_workflow test_initial_setup_strict_stage_skeleton "
+            "test_initial_setup_target_credentials_workflow test_initial_setup_target_outcome_summary "
+            "test_initial_setup_target_password_policy test_initial_setup_worker_queue "
+            "test_req10b_global_link_workflow test_req10b_services_keys_workflow",
+    }
+    R1_V2_PIN_SUPPORT_IMPACT = (
+        "test_cases/module_loader.py", "test_cases/native_cpld_physical_io.py",
+        "test_cases/native_cpld_safe_image.py", "test_cases/native_os_safe_image.py",
+    )
+    R1_V2_PIN_ADDITIONAL_DIRECT = (
+        "tools/ib_bringup_runtime_guard.py", "tools/ibsw_upgrade_access.py",
+        "tools/ibsw_upgrade_observer.py", "tools/ibsw_upgrade_schedule.py",
+        "tools/project_contract.py", "tools/ssh_key_preparation.py",
+    )
+    R1_MODULE_ROLES = (
+        ("ibsw225-canonical-runtime", "w1", "test_ibsw225_runtime_source_manifest_contract"),
+        ("fleet-upgrade-v2", "w1", "test_ibsw_device test_ibsw_device_scripts test_ibsw_entry "
+         "test_ibsw_hostname_identity test_ibsw_upgrade_retirement test_ibsw_upgrade_schedule "
+         "test_ibsw_upgrade_unversioned_workflow test_ibsw_workflow"),
+        ("repository-governance", "w0", "test_device_selector_census"),
+        ("monitoring-collection", "w0", "test_backup_dialog_clear test_config_sync_sort_metadata "
+         "test_cron_device_selection test_cron_device_selection_workflow"),
+        ("configuration-generation", "w1", "test_hostname_rules_ztp_inputs"),
+        ("configuration-generation", "w3", "test_mac_entry_points_workflow"),
+        ("monitoring-collection", "w3", "test_mini_target_producer_workflow test_monitor_hostname_rules"),
+        ("issue-tracker-sync", "w4", "test_switch_status_hostname_workflow"),
+        ("deployment-runtime", "w4", "test_ufm_hostname_rules test_ufm_node_selection"),
+        # v3.1.8 MZTP and MON-HTML specs own these primary memberships.
+        ("monitoring-collection", "w4", "test_worker_status_publication test_ztp_sort_restore_headers"),
+    )
     DIRECT = {
         "initial_setup_jump_sessions_direct": ([INITIAL], ["test_initial_setup_jump_sessions"]),
         "initial_setup_jump_gate_direct": ([INITIAL], ["test_initial_setup_jump_gate"]),
@@ -833,7 +1012,7 @@ class Version314RegistrationTests(unittest.TestCase):
         "ibsw225_entry_render_component_direct": ["test_ibsw_upgrade_layout_independence"],
         "ibsw_v2_entry_direct": ["test_ibsw_upgrade_entry_runtime"],
         "fleet_engine_direct": ["test_ibsw_upgrade_entry_runtime", "test_fleet_canary_routes"],
-        "ibsw_v2_device_direct": ["test_ibsw_upgrade_entry_runtime", "test_ibsw_upgrade_connection_drops",
+        "ibsw_device_direct": ["test_ibsw_upgrade_entry_runtime", "test_ibsw_upgrade_connection_drops",
                                   "test_fleet_canary_routes", "test_troot_checkscript_env_control"],
         "fleet_ssh_direct": ["test_ibsw_upgrade_connection_drops"],
     }
@@ -849,7 +1028,7 @@ class Version314RegistrationTests(unittest.TestCase):
             ["test_initial_setup_host_key_refresh_workflow"]),
         "helper_scripts_with_initial_setup": (["*/helper-*", INITIAL], ["test_all_script_entrypoints"]),
         "ibsw_upgrade_project_inventory": (
-            ["infiniband/bringup/xdr-upgrade/upgrade2.py", "tools/inventory_subset.py",
+            ["infiniband/bringup/xdr-upgrade/upgrade.py", "tools/inventory_subset.py",
              "tools/device_identity.py", "tools/project_contract.py"],
             ["test_ibsw_upgrade_project_inventory_workflow"]),
         "operator_identity_sealed_environment_transport": (
@@ -898,6 +1077,73 @@ class Version314RegistrationTests(unittest.TestCase):
     def names(short_names):
         return ["test_cases." + name for name in short_names]
 
+    def r1_project_paths(self, items):
+        retired_tests = {name.replace(".", "/") + ".py" for name in self.R1_RETIRED_MODULES}
+        dropped = self.R1_REMOVED_PATHS | retired_tests
+        renamed = self.R1_RENAMED_PATHS | {before.replace(".", "/") + ".py": after.replace(".", "/") + ".py"
+                                           for before, after in self.R1_RENAMED_MODULES.items()}
+        return list(dict.fromkeys(renamed.get(item, item) for item in items if item not in dropped))
+
+    def r1_project_tests(self, items):
+        return list(dict.fromkeys(self.R1_RENAMED_MODULES.get(item, item)
+                                  for item in items if item not in self.R1_RETIRED_MODULES))
+
+    def r1_project_path_rules(self, historic_rules):
+        """Independent ordered historic rules + fixed R1 exceptions; no manifest-derived expected rows."""
+        result = []
+        for prior in historic_rules:
+            projected = dict(prior, paths=self.r1_project_paths(prior["paths"]))
+            if "tests" in prior:
+                projected["tests"] = self.r1_project_tests(prior["tests"])
+            locations = projected["paths"]
+            if locations == ["test_cases/ibsw_switch_sim.py"]:
+                projected["tests"] = self.names(self.R1_SIM_CONSUMERS)
+            elif locations == ["test_cases/fixtures/mac_spellings.tsv"]:
+                projected["tests"] += self.names(("test_cron_inventory_identity", "test_cron_mac_rule_workflow",
+                                                   "test_ibsw_upgrade_unversioned_workflow",
+                                                   "test_mac_entry_points_workflow"))
+            elif "infiniband/bringup/xdr-upgrade/README.md" in locations and not projected.get("tests"):
+                projected = {"paths": ["infiniband/bringup/xdr-upgrade/README.md", "infra/dependencies.json"],
+                             "tests": self.names(["test_ibsw_upgrade_retirement"])}
+            elif "test_cases/native_bios_safe_image.py" in locations and not projected.get("tests"):
+                result.append({"paths": ["test_cases/native_bios_isolation.py"],
+                               "tests": self.names(["test_native_cpld_safe_image_fail_closed"])})
+                result.append({"paths": ["test_cases/native_bios_safe_image.py", "test_cases/native_bios_stub_sources.py"],
+                               "tests": self.names(["test_project_pointer_contract", "test_native_cpld_safe_image_fail_closed"])})
+            if projected["paths"] and (projected.get("tests") or projected.get("full_suite")):
+                result.append(projected)
+            else:
+                dormant = [path for path in locations if path in self.R1_DORMANT_SUPPORT]
+                if dormant:
+                    result.append({"paths": dormant, "full_suite": True})
+        for path, use in sorted(self.R1_EXACT_SUPPORT.items()):
+            result.append({"paths": [path], "tests": self.names(use.split())})
+        result.append({"paths": list(self.R1_V2_PIN_SUPPORT_IMPACT),
+                       "tests": self.names(["test_ibsw225_runtime_source_manifest_contract"])})
+        return result
+
+    def test_r1_rehearsal_keeps_exact_primary_lane_and_fixture_consumer_bindings(self):
+        roles = self.table("test_suites")
+        phase_a = self.plan["phase_a"]
+        for suite, lane, modules in self.R1_MODULE_ROLES:
+            for module in self.names(modules.split()):
+                with self.subTest(module=module):
+                    self.assertEqual([suite], [name for name, row in roles.items() if module in row["tests"]])
+                    owners = [row["lane"] for row in phase_a if module in row["units"]]
+                    self.assertEqual([lane], owners)
+                    self.assertNotIn(module, self.plan["phase_b"]["units"])
+        for path, users in self.R1_EXACT_SUPPORT.items():
+            with self.subTest(support=path):
+                self.assertEqual(1, self.manifest["tracked_support"].count(path))
+                self.assertEqual([{"paths": [path], "tests": self.names(users.split())}],
+                                 [r for r in self.manifest["path_rules"] if r["paths"] == [path]])
+        self.assertEqual({"id": "ibsw_upgrade_schedule_direct", "paths": ["tools/ibsw_upgrade_schedule.py"],
+                          "tests": self.names(["test_ibsw_upgrade_schedule"])},
+                         self.table("test_rules")["ibsw_upgrade_schedule_direct"])
+        self.assertEqual({"id": "a6_v2_reused_source_pins_direct", "paths": list(self.R1_V2_PIN_ADDITIONAL_DIRECT),
+                          "tests": self.names(["test_ibsw225_runtime_source_manifest_contract"])},
+                         self.table("test_rules")["a6_v2_reused_source_pins_direct"])
+
     def test_new_production_canonical_paths_and_helper_exception_are_registered(self):
         # Approved r521 :1252; AGENTS helper exception; filesystem is an independent canonical oracle.
         for path in ("tools/login_path.py", "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh"):
@@ -941,15 +1187,20 @@ class Version314RegistrationTests(unittest.TestCase):
                 self.assertTrue(set(self.names(tests)) <= set(rows.get(identity, {}).get("tests", [])))
         self.assertIn("tools/credentials_fd.py", rows["initial_setup_operator_reexec"]["members"])
         dependency_members = rows["deps_table_to_cron_image_and_code_copies"]["members"]
-        self.assertTrue({"infiniband/bringup/xdr-upgrade/upgrade2.py", "tools/fleet_ssh.py"} <= set(dependency_members))
+        self.assertTrue({"infiniband/bringup/xdr-upgrade/upgrade.py", "tools/fleet_ssh.py"} <= set(dependency_members))
 
     def test_original_entries_are_retained_without_canonical_or_support_changes(self):
-        # r521 :1259 and each accepted package spec explicitly retain original entries, including v1 driver.
+        # r521 :1259 retains the ordered base except for the explicit R1 retirement and rename.
         raw = subprocess.check_output(["git", "-C", str(ROOT), "show", self.BASE + ":test_cases/script_test_manifest.json"])
         original = json.loads(raw)
         for path, canonical in original["scripts"].items():
             with self.subTest(original_script=path):
-                self.assertEqual(canonical, self.manifest["scripts"].get(path))
+                revised = self.r1_project_paths([path])
+                if path not in revised:
+                    self.assertNotIn(path, self.manifest["scripts"])
+                if revised:
+                    revised_canonical = self.r1_project_paths([canonical])
+                    self.assertEqual(revised_canonical, [self.manifest["scripts"].get(revised[0])])
         # v3.1.5 P050 (r757 §5.1, WP9-SUPPORT-01): keep the original ordered
         # lists exactly, with only this approved helper and its literal rule,
         # then (v3.1.6 A.5) only the three NS source layers listed below.
@@ -1005,20 +1256,41 @@ class Version314RegistrationTests(unittest.TestCase):
                 ],
             },
         ]
-        self.assertEqual(original["tracked_support"] + [support] + v316_ns_support, self.manifest["tracked_support"])
+        historic_support = original["tracked_support"] + [support] + v316_ns_support
+        self.assertEqual(self.r1_project_paths(historic_support) + sorted(self.R1_EXACT_SUPPORT),
+                         self.manifest["tracked_support"])
         self.assertEqual(
-            original["path_rules"] + [{"paths": [support], "tests": p050_consumers}] + v316_ns_rules,
+            self.r1_project_path_rules(original["path_rules"] + [{"paths": [support], "tests": p050_consumers}]
+                                       + v316_ns_rules),
             self.manifest["path_rules"],
         )
         for name in ("test_rules", "workflows", "test_suites"):
             current = self.table(name)
             for before in original[name]:
                 with self.subTest(table=name, entry=before["id"]):
-                    self.assertIn(before["id"], current)
-                    after = current[before["id"]]
+                    identity = before["id"]
+                    if identity in self.R1_REMOVED_REGISTRATIONS:
+                        self.assertNotIn(identity, current)
+                        self.assertFalse(self.r1_project_tests(before["tests"]))
+                        continue
+                    revised_id = self.R1_RENAMED_RULES.get(identity, identity)
+                    if revised_id != identity:
+                        self.assertNotIn(identity, current)
+                    self.assertIn(revised_id, current)
+                    after = current[revised_id]
                     for field, value in before.items():
-                        if field in {"tests", "members"}:
-                            self.assertEqual(value, after[field][:len(value)], "old ordered entries must remain")
+                        if field == "tests":
+                            expected = self.r1_project_tests(value)
+                            if revised_id == "ibsw_upgrade_schedule_direct":
+                                expected = self.names(["test_ibsw_upgrade_schedule"])
+                            self.assertEqual(expected, after[field][:len(expected)], "old ordered tests must remain")
+                        elif field == "members":
+                            expected = self.r1_project_paths(value)
+                            self.assertEqual(expected, after[field][:len(expected)], "old ordered members must remain")
+                        elif field == "paths":
+                            self.assertEqual(self.r1_project_paths(value), after[field])
+                        elif field == "id":
+                            self.assertEqual(revised_id, after[field])
                         else:
                             self.assertEqual(value, after[field])
 

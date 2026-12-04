@@ -14,8 +14,13 @@ from test_cases.module_loader import load_script
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 app = load_script("initial_handoff_transport_packet1", SCRIPT)
-PASSWORD = _private_fixture_value("handoff_transport_password")
 CONFIG = "nv set system hostname nvos\n"
+
+
+def _handoff_transport_password():
+    # Discovery and read-only cases must not acquire the protected regression input.
+    return _private_fixture_value("handoff_transport_password")
+
 
 def target():
     ib = app.Device("ew-leaf001", "ib", "192.0.2.10", "192.0.2.10/24",
@@ -25,9 +30,10 @@ def target():
 
 
 class ResponderTests(unittest.TestCase):
-    def responder(self, allow=False):
+    def responder(self, allow=False, *, new_password="placeholder"):
+        # The read-only cases still forbid change with a nonempty modeled value present.
         return app.NestedResponder("OobOnly123!", "admin", allow,
-                                   ib_new_password=PASSWORD)
+                                   ib_new_password=new_password)
     def test_outer_and_inner_passwords_are_distinct(self):
         responder = self.responder()
         output = "cumulus@198.51.100.10's password:"
@@ -42,7 +48,8 @@ class ResponderTests(unittest.TestCase):
         self.assertTrue(responder.password_change_blocked)
         self.assertFalse(responder.password_change_attempted)
     def test_current_new_and_retype(self):
-        responder = self.responder(allow=True)
+        PASSWORD = _handoff_transport_password()
+        responder = self.responder(allow=True, new_password=PASSWORD)
         output = "Current password:"
         self.assertEqual(responder(output), "admin")
         output += "\nNew password:"
@@ -55,6 +62,7 @@ class ResponderTests(unittest.TestCase):
         with self.assertRaises(app.SetupError):
             responder("New password:")
     def test_ipv4_verification_uses_ib_password(self):
+        PASSWORD = _handoff_transport_password()
         responder = app.NestedResponder("OobOnly123!", PASSWORD, False,
                                         ib_destination="admin@192.0.2.10")
         self.assertEqual(responder("admin@192.0.2.10's password:"), PASSWORD)
@@ -112,6 +120,7 @@ class TransportTests(unittest.TestCase):
         self.assertFalse(result.password_changed)
         self.assertNotEqual(result.exit_code, 0)
     def test_real_pty_completed_password_change(self):
+        PASSWORD = _handoff_transport_password()
         program = ("import sys; "
                    "print('New password:',flush=True); a=input(); "
                    "print('Retype new password:',flush=True); b=input(); "

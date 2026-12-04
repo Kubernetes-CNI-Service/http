@@ -465,8 +465,7 @@ TEMPLATE = ROOT / "DAY0-Prepare/template"
 # R-013 第 1 条: the directories the template gains, each holding only its .gitkeep (详细工作指导 WP-8).
 R013_TEMPLATE_DIRECTORIES = (
     "99-output-ib_nvl/bringup/ufm-setup-upgrade-logs",
-    # 「A6 时去掉」; a template directory only, never a setup link (详细工作指导 1.3).
-    "99-output-ib_nvl/bringup/xdr-upgrade-v2-logs",
+    # xdr-upgrade-v2-logs: 「A6 时去掉」 (详细工作指导 1.3) - gone with v3.1.9 A6 (O6), checked below.
     "99-output-monitor/ethernet",
     "99-output-monitor/infiniband",
     "99-output-monitor/nvlink",
@@ -527,7 +526,8 @@ class TemplateR013Test(unittest.TestCase):
                                 input="\n".join(names) + "\n", capture_output=True, text=True, check=False)
         self.assertIn(result.returncode, (0, 1), result.stderr)
         self.assertEqual("", result.stdout)
-        # 1.3: the v2 upgrade log directory gets no setup link.
+        # 1.3: the v2 upgrade log directory gets no setup link; v3.1.9 A6 (O6) removed it from the template.
+        self.assertFalse((TEMPLATE / "99-output-ib_nvl/bringup/xdr-upgrade-v2-logs").exists())
         self.assertFalse([row.path for row in CONTRACT.SETUP_LINK_SPECS if "xdr-upgrade-v2-logs" in row.target])
 
     def test_template_global_carries_a_commented_ufm_servers_example(self):

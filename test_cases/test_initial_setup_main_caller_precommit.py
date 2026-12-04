@@ -280,10 +280,11 @@ class MetadataIdentityFactContractTests(unittest.TestCase):
 
 class MainCallerPrecommitDraftTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
-        # No subject calls here beyond the inherited real KAT/C2 qualification.
+    def setUpClass(cls, *, vector_factory=base.public_workflow_vector):
+        # Only the two cache-admission cases pass the external KAT provider.
         # Root must bind the current source/fixture closure before issuance.
-        base.InitialTargetCredentialsMainAutoWorkflowDraftTests.setUpClass.__func__(cls)
+        base.InitialTargetCredentialsMainAutoWorkflowDraftTests.setUpClass.__func__(
+            cls, vector_factory=vector_factory)
         source = base.bound_file(base.INITIAL)[1]
         tree = ast.parse(source, filename=str(base.INITIAL))
         defs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
@@ -308,19 +309,26 @@ class MainCallerPrecommitDraftTests(unittest.TestCase):
             error.__context__ = None
 
     def fixture(self, folder, *, case, facts=("enabled", "enabled"),
-                network=True, services=True, credential="initial", scenario="normal", peer=None):
+                network=True, services=True, credential="initial", scenario="normal", peer=None,
+                _cache_owned_role_witness=False):
         born = None
         f = None
         try:
             f = base.InitialTargetCredentialsMainAutoWorkflowDraftTests.fixture(
-                self, folder, scenario=scenario, expiry=False, configured=True)
+                self, folder, scenario=scenario, expiry=False, configured=True,
+                _cache_owned_role_witness=_cache_owned_role_witness)
         except BaseException as error:
             born = error
         if born is not None:
             self.fixed_hold()
         # U4 (v3.1.6 D1d, guide 8.11): the written stub also answers the Linux-hostname read;
         # the pinned peer_program()/u3_peer_program() strings are unchanged.
-        f["stub"].write_text(base.u4_peer_program((peer or peer_program)()), encoding="utf-8")
+        peer_source = base.u4_peer_program((peer or peer_program)())
+        if _cache_owned_role_witness:
+            if case != "readonly-initial" or credential != "initial" or peer is not None:
+                self.fixed_hold()
+            peer_source = base._cache_owned_peer_program(peer_source)
+        f["stub"].write_text(peer_source, encoding="utf-8")
         f["stub"].chmod(0o600)
         state = json.loads(f["state"].read_text())
         state.update(initial=facts == ("enabled", "enabled"), network=network,

@@ -66,7 +66,7 @@ worker 到 collector 路径；文件复制或 isolated 候选通过不等于该�
 字符串的常量（字面的 `add_argument`、元组加循环、手写解析都算，只在报错文字里提到的不算），bash 找以它开头的
 `case` 分支、看 `tools.hostname_ranges` 字面。白名单三项各带期限条件，由测试自己判，不成立时要求删掉那一项：
 v1 的 `upgrade.py` 与 `tools/ibsw_upgrade_driver.py`（owner 04 Q-023；driver 还在树里时成立，v3.1.9 A6 删 driver、
-把 `upgrade2.py` 改名为 `upgrade.py` 后删这两项，改名后的文件要通过普查）；`p2p-to-validation.py`（它的 `--devices`
+把 `upgrade.py` 改名为 `upgrade.py` 后删这两项，改名后的文件要通过普查）；`p2p-to-validation.py`（它的 `--devices`
 是 02-devices_config.csv 的路径，help 仍写这个文件名时成立，K5 改名后删）。另有一条用临时目录里的合成文件
 钉住识别口径。它扫全仓，manifest 选不到，放在 `baseline_tests` 和全仓普查清单 `census-modules.txt`。
 

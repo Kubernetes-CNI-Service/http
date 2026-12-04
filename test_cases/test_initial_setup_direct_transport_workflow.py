@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import csv
 import errno
+import inspect
 import io
 import json
 import os
@@ -19,6 +20,7 @@ import pty
 import re
 import shlex
 import signal
+import stat
 import sys
 import time
 import unittest
@@ -294,13 +296,103 @@ class _WP3Checkpoint(BaseException):
     """Only a test observation after execute consumed its real read result."""
 
 
+_PHASE_WITNESS_HOLD = "FIXTURE HOLD: private PhaseWorld role witness refused"
+
+
+def _phase_peer_with_role_witnesses(base):
+    marker = "config = Path(sys.argv[1]); c = json.loads(config.read_text()); root = config.parent\n"
+    if PEER.count(marker) != 1:
+        raise RuntimeError(_PHASE_WITNESS_HOLD)
+    layer = (
+        "import fcntl, hmac, stat\n"
+        + f"FIELDS = {base.FIELDS!r}\n"
+        + f"_OWNED_TARGET_WITNESS_WIDTH = {base._OWNED_TARGET_WITNESS_WIDTH!r}\n"
+        + f"_OWNED_TARGET_WITNESS_CAP = {base._OWNED_TARGET_WITNESS_CAP!r}\n"
+        + f"_OWNED_TARGET_WITNESS_HOLD = {_PHASE_WITNESS_HOLD!r}\n"
+        + f"_EXPECTED_POINT = {'admin@' + SCOPED!r}\n"
+        + f"_EXPECTED_BODY = {BODY!r}\n"
+        + inspect.getsource(base.nine)
+        + inspect.getsource(base.bound_file)
+        + inspect.getsource(base._owned_cache_root)
+        + inspect.getsource(base._owned_target_answer_bytes)
+        + inspect.getsource(base._take_owned_target_matcher)
+        + """
+class _PhaseRoleEquality:
+    def __init__(self, matches):
+        self.matches = matches
+
+    def __eq__(self, supplied):
+        return self.matches(supplied)
+
+    def __ne__(self, supplied):
+        return not self.matches(supplied)
+
+
+def _bind_own_phase_config(path, args):
+    owner = _owned_cache_root(path.parent)
+    if (path.name != "peer-config.json" or not path.parent.name.startswith("wp2-")
+            or len(args) != 2 or any(not arg.isascii() or not arg.isdecimal()
+                                    or len(arg) > 10 for arg in args)):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    info, wire = bound_file(path)
+    if (stat.S_IMODE(info[2]) != 0o600 or info[3] != os.getuid() or len(wire) > 4096
+            or _owned_cache_root(path.parent) != owner):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    data = json.loads(wire)
+    if (type(data) is not dict or set(data) != {"nonce", "op", "endpoint", "case", "body"}
+            or type(data["nonce"]) is not str or re.fullmatch(r"[0-9a-f]{32}", data["nonce"]) is None
+            or (data["op"], data["case"]) not in (("post-change-read", "success"), ("password-change", "pam"))
+            or data["endpoint"] != _EXPECTED_POINT or data["body"] != _EXPECTED_BODY):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    descriptors = tuple(map(int, args))
+    if len(set(descriptors)) != 2 or any(fd <= 2 for fd in descriptors):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    del sys.argv[2:4]
+    for role, fd in zip(("current", "target"), descriptors):
+        found = os.fstat(fd)
+        if (not stat.S_ISFIFO(found.st_mode) or found.st_nlink != 0
+                or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY):
+            raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+        os.set_inheritable(fd, False)
+        data[role] = _PhaseRoleEquality(_take_owned_target_matcher(fd))
+    return data
+
+
+try:
+    config = Path(sys.argv[1])
+    c = _bind_own_phase_config(config, sys.argv[2:])
+    root = config.parent
+except (OSError, IndexError, RuntimeError, ValueError):
+    raise SystemExit(86) from None
+"""
+    )
+    return PEER.replace(marker, layer, 1)
+
+
 class PhaseWorld(DirectWorld):
     def drive(self, case="success", operation="auth-probe-readonly", *, policy=None,
               current=PUBLIC_REPLY, allow=False, new=None, write_fault=None,
               budget_short=False, change_project=False):
         require_api(self.app)
+        sealed = policy is not None
+        if sealed:
+            from test_cases import test_initial_setup_target_credentials_workflow as witnesses
+
+            if (type(policy) is not self.app.ProjectPasswordPolicy
+                    or not ((case, operation, allow, new) == ("success", "post-change-read", False, None)
+                            and current == self.kat["PASSWORD"]
+                            or (case, operation, allow) == ("pam", "password-change", True)
+                            and current == PUBLIC_REPLY and new == self.kat["PASSWORD"])):
+                raise RuntimeError(_PHASE_WITNESS_HOLD)
+            root_id = witnesses._owned_cache_root(self.root)
+            peer_source = _phase_peer_with_role_witnesses(witnesses)
+            private = (current, new or current, *self.kat.values())
+        else:
+            if current != PUBLIC_REPLY or new is not None:
+                raise RuntimeError(_PHASE_WITNESS_HOLD)
+            peer_source = PEER
         peer = self.root / "wp3-direct-peer.py"
-        peer.write_text(PEER, encoding="utf-8")
+        peer.write_text(peer_source, encoding="utf-8")
         peer.chmod(0o600)
         config = self.root / "peer-config.json"
         events = self.root / "peer-events.jsonl"
@@ -323,10 +415,32 @@ class PhaseWorld(DirectWorld):
             # executable: exact reviewed vector -> one fixed own PUBLIC peer.
             if name != "sh" or argv != self.expected_argv:
                 os._exit(87)
-            _REAL_EXECVE(sys.executable,
-                [sys.executable, "-I", "-S", "-B", str(peer), str(config)],
-                {"PATH": os.defpath, "HOME": str(self.home), "LC_ALL": "C", "LANG": "C",
-                 "PYTHONDONTWRITEBYTECODE": "1"})
+            executable = [sys.executable, "-I", "-S", "-B", str(peer), str(config)]
+            env = {"PATH": os.defpath, "HOME": str(self.home), "LC_ALL": "C", "LANG": "C",
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+            if not sealed:
+                _REAL_EXECVE(sys.executable, executable, env)
+                return
+            readers = []
+            try:
+                if witnesses._owned_cache_root(self.root) != root_id:
+                    raise RuntimeError(_PHASE_WITNESS_HOLD)
+                peer_info, source = witnesses.bound_file(peer)
+                if (stat.S_IMODE(peer_info[2]) != 0o600 or peer_info[3] != os.getuid()
+                        or source != peer_source.encode("utf-8")):
+                    raise RuntimeError(_PHASE_WITNESS_HOLD)
+                for expected in (current, new or current):
+                    readers.append(witnesses._new_owned_target_witness(expected))
+                for fd in readers:
+                    os.set_inheritable(fd, True)
+                _REAL_EXECVE(sys.executable, [*executable, *map(str, readers)], env)
+            except BaseException:
+                for fd in readers:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                os._exit(87)
         def kill(pid, sig):
             self.case.assertIn(pid, owned)
             return custody.send(pid, sig, group=False)
@@ -365,20 +479,49 @@ class PhaseWorld(DirectWorld):
                         handle.write("\n# PUBLIC same-project mutation at the current/PAM boundary\n")
             return amount
         def interactive(argv, responder, timeout, **kwargs):
-            phase = getattr(responder, "_phase", None)
-            self.case.assertIs(type(responder), self.app.NestedResponder)
-            self.case.assertIs(type(phase), self.app._IBPhase)
-            self.case.assertEqual(operation, phase.operation, "requested operation, not a peer-generated substitute")
-            _words, endpoint = assert_phase_argv_binding(self.case, argv, nonce=phase.nonce,
-                operation=operation, endpoint="admin@" + SCOPED)
-            self.case.assertEqual((endpoint, "", ""),
-                (phase.endpoint, phase.outer_endpoint, responder.ethernet_password))
+            try:
+                phase = getattr(responder, "_phase", None)
+                self.case.assertIs(type(responder), self.app.NestedResponder)
+                self.case.assertIs(type(phase), self.app._IBPhase)
+                self.case.assertEqual(operation, phase.operation, "requested operation, not a peer-generated substitute")
+                _words, endpoint = assert_phase_argv_binding(self.case, argv, nonce=phase.nonce,
+                    operation=operation, endpoint="admin@" + SCOPED)
+                self.case.assertEqual((endpoint, "", ""),
+                    (phase.endpoint, phase.outer_endpoint, responder.ethernet_password))
+            except AssertionError:
+                if sealed:
+                    raise AssertionError("qualified private PhaseWorld carrier binding refused") from None
+                raise
             phases.append(phase)
             self.expected_argv = list(argv)
-            config.write_text(json.dumps({"nonce": phase.nonce, "op": phase.operation,
-                "endpoint": endpoint, "case": case, "current": current,
-                "target": new or current, "body": BODY}), encoding="utf-8")
-            config.chmod(0o600)
+            metadata = {"nonce": phase.nonce, "op": phase.operation, "endpoint": endpoint,
+                        "case": case, "body": BODY}
+            if sealed:
+                wire = json.dumps(metadata)
+                if any(value in item or json.dumps(value)[1:-1] in item for value in private
+                       for item in (wire, *argv)):
+                    raise RuntimeError(_PHASE_WITNESS_HOLD)
+                directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    info = os.fstat(directory)
+                    if ((info.st_dev, info.st_ino) != root_id or info.st_uid != os.getuid()
+                            or stat.S_IMODE(info.st_mode) != 0o700
+                            or witnesses._owned_cache_root(self.root) != root_id):
+                        raise RuntimeError(_PHASE_WITNESS_HOLD)
+                    fd = os.open(config.name,
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=directory)
+                    with os.fdopen(fd, "w", encoding="ascii") as stream:
+                        if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o600:
+                            raise RuntimeError(_PHASE_WITNESS_HOLD)
+                        stream.write(wire)
+                finally:
+                    os.close(directory)
+            else:
+                config.write_text(json.dumps({"nonce": phase.nonce, "op": phase.operation,
+                    "endpoint": endpoint, "case": case, "current": current,
+                    "target": new or current, "body": BODY}), encoding="utf-8")
+                config.chmod(0o600)
             return real_interactive(argv, responder, timeout, **kwargs)
         completed_return = False
         try:
@@ -405,6 +548,58 @@ class PhaseWorld(DirectWorld):
                 self.case.assertEqual(1, len(owned))
                 self.case.assertEqual(1, len(reaps), "real interactive finally must reap its own child exactly once")
                 self.case.assertFalse(any(event["kind"] == "adapter-error" for event in self.phase_facts["events"]))
+
+class PhaseWorldWitnessPublicTests(unittest.TestCase):
+    def test_public_phase_config_never_serializes_current_or_target(self):
+        """Exercise real fixture construction up to, but not through, transport."""
+        from test_cases.test_initial_setup_target_password_policy import project_global
+
+        class ReachedFixtureHandoff(Exception):
+            pass
+
+        public_next = "PUBLIC-phase-new-dummy-27!"
+        operation = "password-change"
+        nonce = "0123456789abcdef0123456789abcdef"
+        point = "admin@" + SCOPED
+        observed = []
+        with PhaseWorld(self) as world:
+            setting = "$y$j9T$PublicPhase27$" + "A" * 43
+            global_path = world.project / "01-global.yaml"
+            global_path.write_text(project_global(setting), encoding="ascii")
+            global_path.chmod(0o600)
+            policy = world.app.ProjectPasswordPolicy(
+                global_path, "admin", target_password=public_next, interactive=False)
+            world.kat = {"PASSWORD": public_next, "SHA512": "$6$PublicPhase27$" + "B" * 86,
+                         "YESCRYPT": setting}
+            vector, _ = _public_phase_vector()
+            vector[2] = vector[2].replace("_auth-probe-readonly__", "_password-change__")
+
+            def enter_typed_fixture(**options):
+                self.assertTrue(options["_password_policy"] is policy
+                                and options["_phase_operation"] == operation
+                                and options["current"] == PUBLIC_REPLY
+                                and options["ib_new_password"] == public_next)
+                phase = world.app._IBPhase(nonce, operation, point, "", policy)
+                responder = world.app.NestedResponder(
+                    "", PUBLIC_REPLY, True, ib_new_password=public_next,
+                    ib_destination=point, _phase=phase)
+                return world.app.interactive_run(vector, responder, 60)
+
+            def stop_before_peer(*args, **kwargs):
+                raw = (world.root / "peer-config.json").read_bytes()
+                data = json.loads(raw)
+                observed.append((set(data), any(value.encode() in raw for value in (PUBLIC_REPLY, public_next))))
+                self.assertTrue(data["op"] == operation and data["endpoint"] == point
+                                and data["case"] == "pam" and data["body"] == BODY)
+                raise ReachedFixtureHandoff()
+
+            with mock.patch.object(world, "call", side_effect=enter_typed_fixture), \
+                 mock.patch.object(world, "_original_interactive", side_effect=stop_before_peer):
+                with self.assertRaises(ReachedFixtureHandoff):
+                    world.drive("pam", operation, policy=policy, allow=True, new=public_next)
+        self.assertEqual([({"nonce", "op", "endpoint", "case", "body"}, False)], observed,
+                         "fixture config reached transport with raw credential role slots")
+
 
 ACTIVE_READ_PEER = r'''import json, os, select, sys, termios, time
 from pathlib import Path

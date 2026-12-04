@@ -1,7 +1,8 @@
 """Pending-diff status/frame/ownership literals through real run_on_ib gates.
 
 Only nonce and final interactive transport are explicit PUBLIC models.
-No external fixture/KAT is imported; PASSWORD is a disposable PUBLIC token.
+Discovery requires no private input. Transport tests read the original bound
+JSON role only on first use per case; the pure profile classifier does not.
 The current old diff allowlist can fail before this boundary: report that
 admission failure/NOTREACHED, never count masked negative pending cases PASS.
 """
@@ -10,13 +11,21 @@ import inspect
 import re
 import shlex
 import unittest
+from functools import cached_property
 from pathlib import Path
 from unittest.mock import patch
 from test_cases.module_loader import load_script
 
 ROOT = Path(__file__).resolve().parents[1]
 app = load_script("initial_pending_diff_literals", ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py")
-PASSWORD = _private_fixture_value("pending_diff_password")
+
+
+class _PendingRoleInput:
+    @cached_property
+    def _pending_password(self):
+        value = _private_fixture_value("pending_diff_password")
+        self.addCleanup(self.__dict__.pop, "_pending_password", None)
+        return value
 
 
 def target():
@@ -26,7 +35,7 @@ def target():
     return app.Target(ib, eth, "swp1", "eth0")
 
 
-class PendingConfigurationRecoveryTests(unittest.TestCase):
+class PendingConfigurationRecoveryTests(_PendingRoleInput, unittest.TestCase):
     pending = ("nv set interface eth0 ipv4 address 192.0.2.10/24\n"
                "nv set interface eth0 ipv4 gateway 192.0.2.1\n"
                "nv set interface eth0-1 type eth\n"
@@ -43,7 +52,7 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
         with patch.object(app.os, "urandom", return_value=bytes.fromhex(marker)), \
              patch.object(app, "interactive_run", return_value=app.SessionResult(output, transport_status)) as transport:
             try:
-                outcome = app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", PASSWORD, 5,
+                outcome = app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", self._pending_password, 5,
                                         command or ["nv", "config", "diff", "-o", "commands"])
             except app.SetupError as exc:
                 observed_error = exc
@@ -138,9 +147,9 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
             self.assertIs(True, identity["ok"])
             task = app.PreparedIBTask(t, n, oob, False)
             state = app._IBConfigWriteState(task, "admin", "cumulus", stamp, True,
-                endpoint=n, current_password=PASSWORD, identity_verified=identity["ok"])
+                endpoint=n, current_password=self._pending_password, identity_verified=identity["ok"])
             self.assertEqual("NEW", state.backup_state)
-            coordinator = app.RuntimeCoordinator(SimpleNamespace(apply=True, yes=True), None, PASSWORD,
+            coordinator = app.RuntimeCoordinator(SimpleNamespace(apply=True, yes=True), None, self._pending_password,
                                                  [task], app.RuntimeInputAuthority([]))
             coordinator.current_target = t
             context.enter_context(patch.object(app, "_TASK_IB_CONFIG", state))
@@ -151,7 +160,7 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
                 bytes.fromhex(apply_marker), bytes.fromhex(backup_marker)]))
             interactive = context.enter_context(patch.object(app, "interactive_run", side_effect=transport))
             with self.assertRaises(app.SetupError) as rejected:
-                app.run_on_ib(t, n, "cumulus", oob, "admin", PASSWORD, 5, apply)
+                app.run_on_ib(t, n, "cumulus", oob, "admin", self._pending_password, 5, apply)
             self.assertTrue(str(rejected.exception).startswith(
                 "nested SSH to ew-leaf001 via oob-leaf001 failed, exit=1:"),
                 "apply status one must reach and fail at the ordinary transport boundary")
@@ -169,7 +178,7 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
         n = app.Neighbor("fe80::10", "vlan1000", t.ib.eth0_mac, "oob")
         with patch.object(app, "interactive_run", return_value=app.SessionResult(self.pending, 1)) as transport:
             with self.assertRaises(app.SetupError):
-                app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", PASSWORD, 5,
+                app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", self._pending_password, 5,
                               ["nv", "config", "diff", "-o", "commands"])
         self.assertEqual(1, transport.call_count, "PUBLIC missing-frame query did not reach transport")
 
@@ -294,7 +303,7 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
         with patch.object(app.os, "urandom", return_value=b"\xab" * 16) as nonce, \
              patch.object(app, "interactive_run", return_value=app.SessionResult("", 0)) as transport:
             try:
-                app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", PASSWORD, 5,
+                app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", self._pending_password, 5,
                               ["nv", "config", "diff", "-o", "commands"],
                               allow_password_change=True,
                               ib_new_password="PUBLIC-new-password-not-a-credential")
@@ -345,7 +354,7 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
                     with patch.object(app.os, "urandom", return_value=bytes.fromhex(marker)), \
                          patch.object(app, "interactive_run", side_effect=transport_boundary) as transport:
                         try:
-                            app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", PASSWORD, 5,
+                            app.run_on_ib(t, n, "cumulus", "OobOnly123!", "admin", self._pending_password, 5,
                                           ["nv", "config", "diff", "-o", "commands"])
                         except app.SetupError as exc:
                             observed_error = exc
@@ -370,7 +379,7 @@ class PendingConfigurationRecoveryTests(unittest.TestCase):
                 with patch.object(app.os, "urandom", return_value=b"\xab" * 16), \
                      patch.object(app, "interactive_run", return_value=supplied) as transport:
                     actual = app.run_on_ib(
-                        t, n, "cumulus", "OobOnly123!", "admin", PASSWORD, 5,
+                        t, n, "cumulus", "OobOnly123!", "admin", self._pending_password, 5,
                         ["nv", "config", "show", "-o", "commands"],
                         allow_password_change=True,
                         ib_new_password="PUBLIC-new-password-not-a-credential",
@@ -552,7 +561,7 @@ class _U3Device:
             f"__HTTP_IB_BEGIN_{marker}__\n{body}__HTTP_IB_END_{marker}__={status}\n", status)
 
 
-class OwnedPendingDetachTests(unittest.TestCase):
+class OwnedPendingDetachTests(_PendingRoleInput, unittest.TestCase):
     """U3 (R-025): owned pending is recorded, detached after consent/backup/permit, then redone."""
 
     def u3_flow(self, device, *, route="jump", apply=True, services=U3_PROFILE, yes=True,
@@ -603,7 +612,7 @@ class OwnedPendingDetachTests(unittest.TestCase):
                 result = app.SessionResult("".join(row + "\n" for row in device.applied), 0)
                 if route != "jump":
                     result._direct_endpoint = point
-                return result, PASSWORD, options["authorized"]
+                return result, self._pending_password, options["authorized"]
 
             def direct_ready(_target, _user, _credential, _timeout, **options):
                 options["details"].update(identity={"ok": True, "via_ipv4": True}, endpoint=point)
@@ -728,7 +737,7 @@ class OwnedPendingDetachTests(unittest.TestCase):
                             app, "interactive_run", return_value=app.SessionResult(output, status)))
                         error = result = None
                         try:
-                            result = app.run_on_ib(t, point, outer_user, outer, "admin", PASSWORD, 5,
+                            result = app.run_on_ib(t, point, outer_user, outer, "admin", self._pending_password, 5,
                                                    list(U3_DIFF), _pending_services=services)
                         except app.SetupError as exc:
                             error = exc
@@ -932,8 +941,8 @@ class OwnedPendingDetachTests(unittest.TestCase):
                 ordinary = lambda *a, **_k: reply("run_on_ib", a[7])
                 jump_helper = lambda *a, **_k: reply("jump-helper", a[7])
                 direct_helper = lambda *a, **_k: reply("direct-helper", a[7])
-                context = ({"_ib_current_password": PASSWORD, "_password_policy": Guard()} if strict
-                           else {"ib_password": PASSWORD})
+                context = ({"_ib_current_password": self._pending_password, "_password_policy": Guard()} if strict
+                           else {"ib_password": self._pending_password})
                 with self.subTest(strict=strict, direct=direct), \
                         patch.object(app, "run_on_ib", side_effect=ordinary), \
                         patch.object(app, "_run_authorized_ib_command", side_effect=jump_helper), \

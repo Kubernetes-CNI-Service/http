@@ -7,7 +7,9 @@ from contextlib import ExitStack
 from contextlib import contextmanager
 from contextlib import redirect_stdout
 import dataclasses
+import errno
 import hashlib
+import hmac
 import inspect
 import io
 import json
@@ -16,10 +18,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -87,6 +91,200 @@ def credentials_fd(payload: dict):
             os.close(reader)
 
 
+_F02_INITIAL_ENV = "NVOS_INITIAL_PASSWORD"
+_F02_INITIAL_PROMPT = "Initial IB password [admin; Enter or 5 seconds without a complete line uses admin]: "
+_F02_INPUT_HOLD = "FIXTURE HOLD: F02 anonymous initial input refused"
+_F02_ROOT_PREFIX = "f02-managed-initial-main-"
+_F02_GLOBAL = ("infiniband", "bringup", "xdr-initial-setup", "01-global.yaml")
+_F02_GLOBAL_HOLD = "FIXTURE HOLD: F02 first global refused"
+
+
+def _f02_write_first_global(root, path, text, roles):
+    """The single canonical F02 hash file is private before its first byte."""
+    from test_cases.native_cpld_physical_io import owned_test_root
+
+    owned = owned_test_root()
+    try:
+        if (root.parent != owned or not root.name.startswith(_F02_ROOT_PREFIX)
+                or root.resolve(strict=True) != root or path != root.joinpath(*_F02_GLOBAL)
+                or type(text) is not str or type(roles) is not dict
+                or set(roles) not in ({"PASSWORD", "YESCRYPT"}, {"PASSWORD", "YESCRYPT", "SHA512"})
+                or any(type(value) is not str or not 8 <= len(value) <= 1024
+                       or not value.isascii() for value in roles.values())):
+            raise RuntimeError(_F02_GLOBAL_HOLD)
+        payload = text.encode("ascii")
+        password = roles["PASSWORD"]
+        setting = roles["YESCRYPT"]
+        scalar = b" " + json.dumps(setting).encode("ascii")
+        key = b"password"
+        matches = []
+        for line in payload.split(b"\n"):
+            field, colon, value = line.partition(b":")
+            if colon and field.strip(b" \t'\"") == key:
+                matches.append((field, value))
+        blocked = (password.encode("ascii"), json.dumps(password).encode("ascii")[1:-1])
+        if ("SHA512" in roles):
+            blocked += (roles["SHA512"].encode("ascii"),)
+        if (not payload.endswith(b"\n") or b"\r" in payload
+                or matches != [(b" " * 12 + key, scalar)]
+                or payload.count(setting.encode("ascii")) != 1
+                or any(value in payload for value in blocked)):
+            raise RuntimeError(_F02_GLOBAL_HOLD)
+
+        def directory_id(info):
+            return info.st_dev, info.st_ino, info.st_mode, info.st_uid
+
+        def file_id(info):
+            return (*directory_id(info), info.st_nlink)
+
+        def named(parent, name):
+            return os.stat(name, dir_fd=parent, follow_symlinks=False)
+
+        with ExitStack() as held:
+            chain, parent = [], None
+            for name in (owned, root.name, *_F02_GLOBAL[:-1]):
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=parent)
+                held.callback(os.close, fd)
+                info = os.fstat(fd)
+                mode = stat.S_IMODE(info.st_mode)
+                identity = directory_id(info)
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                        or (mode != 0o700 if len(chain) < 2 else bool(mode & 0o022))
+                        or directory_id(named(parent, name)) != identity):
+                    raise RuntimeError(_F02_GLOBAL_HOLD)
+                chain.append((parent, name, fd, identity))
+                parent = fd
+
+            def same_parents():
+                return all(directory_id(os.fstat(fd)) == identity
+                           and directory_id(named(p, n)) == identity for p, n, fd, identity in chain)
+
+            if not same_parents():
+                raise RuntimeError(_F02_GLOBAL_HOLD)
+            leaf = _F02_GLOBAL[-1]
+            fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=parent)
+            held.callback(os.close, fd)
+            born = os.fstat(fd)
+            identity = file_id(born)
+            complete = False
+            try:
+                if (not stat.S_ISREG(born.st_mode) or born.st_uid != os.geteuid()
+                        or stat.S_IMODE(born.st_mode) != 0o600 or born.st_nlink != 1
+                        or born.st_size != 0 or file_id(named(parent, leaf)) != identity
+                        or not same_parents()):
+                    raise RuntimeError(_F02_GLOBAL_HOLD)
+                offset = 0
+                while offset < len(payload):
+                    count = os.write(fd, payload[offset:])
+                    if type(count) is not int or not 0 < count <= len(payload) - offset:
+                        raise RuntimeError(_F02_GLOBAL_HOLD)
+                    offset += count
+                current = os.fstat(fd)
+                if (file_id(current) != identity or current.st_size != len(payload)
+                        or file_id(named(parent, leaf)) != identity or not same_parents()):
+                    raise RuntimeError(_F02_GLOBAL_HOLD)
+                complete = True
+            finally:
+                if not complete:
+                    try:
+                        info = named(parent, leaf)
+                        if (info.st_dev, info.st_ino) == (born.st_dev, born.st_ino):
+                            os.unlink(leaf, dir_fd=parent)
+                    except OSError:
+                        pass  # enclosing independently held case directory is always removed
+    except (OSError, UnicodeError):
+        raise RuntimeError(_F02_GLOBAL_HOLD) from None
+
+
+@contextmanager
+def _f02_owned_initial_input(app, initial):
+    """F02 fixture-local anonymous keystroke; the real selector remains interactive."""
+    from tools import credentials_fd as reader
+
+    if (app.__name__ not in ("req10b_services_keys_workflow_initial", "_http_managed_initial_setup")
+            or Path(app.__file__).resolve(strict=True) != INITIAL
+            or Path(reader.__file__).resolve(strict=True) != ROOT / "tools/credentials_fd.py"
+            or type(initial) is not str or not 8 <= len(initial) <= 128
+            or any(not 32 <= ord(char) <= 126 for char in initial)):
+        raise RuntimeError(_F02_INPUT_HOLD)
+    key = "nvos_initial_password"
+    expected = hashlib.sha256(initial.encode("ascii")).digest()
+    record = {key: initial}
+    del initial
+    events = []
+    real_select = app.resolve_initial_ib_password
+
+    def matches(value):
+        return (type(value) is str and value.isascii()
+                and hmac.compare_digest(hashlib.sha256(value.encode("ascii")).digest(), expected))
+
+    class EmptyInitialEnvironment:
+        def get(self, name, default):
+            if name != _F02_INITIAL_ENV or default != "" or events:
+                raise RuntimeError(_F02_INPUT_HOLD)
+            events.append(("lookup", _F02_INITIAL_ENV))
+            return default  # only this named lookup; no live environment access
+
+    class OwnedTTY:
+        def isatty(self):
+            return True
+
+    with credentials_fd(record) as descriptor:
+        record.clear()
+        fd = int(descriptor[-1])  # fixture-local; never supplied as product --credentials-fd
+        before = os.fstat(fd)
+        if (not stat.S_ISFIFO(before.st_mode) or before.st_nlink != 0
+                or fd <= 2 or os.get_inheritable(fd)):
+            raise RuntimeError(_F02_INPUT_HOLD)
+        identity = (before.st_dev, before.st_ino, before.st_mode, before.st_nlink)
+        started = False
+
+        def hidden_initial(prompt, seconds):
+            if (prompt != _F02_INITIAL_PROMPT or seconds != 5
+                    or events != [("lookup", _F02_INITIAL_ENV)]):
+                raise RuntimeError(_F02_INPUT_HOLD)
+            after = os.fstat(fd)
+            if (after.st_dev, after.st_ino, after.st_mode, after.st_nlink) != identity:
+                raise RuntimeError(_F02_INPUT_HOLD)
+            try:
+                values = reader.read_credentials(fd, required=(key,), optional=())
+            except reader.CredentialsError:
+                raise RuntimeError(_F02_INPUT_HOLD) from None
+            try:
+                os.fstat(fd)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise RuntimeError(_F02_INPUT_HOLD) from None
+            else:
+                raise RuntimeError(_F02_INPUT_HOLD)
+            if type(values) is not dict or set(values) != {key} or not matches(values[key]):
+                raise RuntimeError(_F02_INPUT_HOLD)
+            events.append(("consume", "anonymous"))
+            return values.pop(key)
+
+        def select(environment_name, *, factory_default_admin=False, interactive=None):
+            nonlocal started
+            if (started or environment_name != _F02_INITIAL_ENV
+                    or factory_default_admin is not False or interactive is not None):
+                raise RuntimeError(_F02_INPUT_HOLD)
+            started = True
+            # The restricted facades exist only during the original initial
+            # selector, not while loading P1, building policy, or dispatching.
+            with mock.patch.object(app, "os", SimpleNamespace(environ=EmptyInitialEnvironment())), \
+                    mock.patch.object(app, "sys", SimpleNamespace(stdin=OwnedTTY())), \
+                    mock.patch.object(app, "_hidden_password_timeout", hidden_initial):
+                selected = real_select(environment_name, factory_default_admin=factory_default_admin,
+                                       interactive=interactive)
+            if not matches(selected):
+                raise RuntimeError(_F02_INPUT_HOLD)
+            return selected
+
+        with mock.patch.object(app, "resolve_initial_ib_password", select):
+            yield events
+
+
 def strict_fd_payload(kat: dict) -> dict:
     """fd credentials of a present-global run whose device already uses the project target.
 
@@ -140,21 +338,17 @@ def held_failure_note(failure, private_values=()) -> str:
 
 
 def strict_kat(app) -> dict:
-    """The reviewed external KAT through the existing reader, qualified once.
-
-    Values stay in RAM: they are never written to a log, an assertion message
-    or a public file.  A missing input or native backend is a FIXTURE HOLD.
-    """
+    """Independent public file-workflow vector, qualified by the real backend."""
     if "values" not in _STRICT_KAT:
-        from test_cases import test_initial_setup_target_credentials_workflow as kat_basis
+        from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 
-        values = kat_basis.required_external_kat()
+        values = public_workflow_vector()
         try:
             qualified = app.verify_password_hash(values["PASSWORD"], values["YESCRYPT"]) is True
         except app.SetupError:
             qualified = False
         if not qualified:
-            error = RuntimeError("FIXTURE HOLD: native project password backend rejected the reviewed KAT")
+            error = RuntimeError("FIXTURE HOLD: native backend rejected the public workflow vector")
             raise error from None
         _STRICT_KAT["values"] = values
     return _STRICT_KAT["values"]
@@ -707,12 +901,15 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 self.assertEqual(2 if case == "new-writer" else 1, current["generation"])
                 self.assertFalse(monitor.completion_handoff_device_complete(device))
 
-    def fixture(self, directory: str, *, global_text: str = GLOBAL):
+    def fixture(self, directory: str, *, global_text: str = GLOBAL, f02_roles=None):
         root = Path(directory)
         tool = root / "infiniband/bringup/xdr-initial-setup"
         tool.mkdir(parents=True)
         global_path = tool / "01-global.yaml"
-        global_path.write_text(global_text, encoding="utf-8")
+        if f02_roles is None:
+            global_path.write_text(global_text, encoding="utf-8")
+        else:
+            _f02_write_first_global(root, global_path, global_text, f02_roles)
         neutral = root / "infra/infra-neutral.conf"
         neutral.parent.mkdir(parents=True)
         neutral.write_text("DNS=8.8.8.8\nNTP=ntp.ubuntu.com\nTIMEZONE=Etc/UTC\n", encoding="ascii")
@@ -792,13 +989,16 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 self.assertFalse((root / "99-output-ztp/configuration-methods").exists())
 
     def test_f02_managed_main_pending_precedes_writes_and_failed_cycle_revokes(self):
+        from test_cases.native_cpld_physical_io import owned_test_root
+
         authority = load_script("f02_managed_initial_main_authority", ROOT / "ztp/config_sync_authority.py")
         cycle_type = getattr(authority, "ManagedInitialMethodCycle", None)
         self.assertTrue(callable(cycle_type), "managed initial main must produce its own causal receipt")
-        with tempfile.TemporaryDirectory(prefix="f02-managed-initial-main-") as directory:
+        with tempfile.TemporaryDirectory(prefix=_F02_ROOT_PREFIX, dir=owned_test_root()) as directory:
             # I18: a present project global must carry the IB target hash, so the
             # managed run takes the present-global strict path (TEST d876330 model).
-            root, tool, global_path, ib_csv, p2p, _, cache, laptop, management = self.strict_fixture(directory)
+            root, tool, global_path, ib_csv, p2p, _, cache, laptop, management = self.strict_fixture(
+                directory, f02_private_global=True)
             root = root.resolve()
             tool, ib_csv, p2p = tool.resolve(), ib_csv.resolve(), p2p.resolve()
             ib_csv.write_text("hostname,type,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,config_method\n"
@@ -886,8 +1086,13 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                     # The modeled device already uses the project target, which the initial
                     # credential names: with --apply v15 requires the current IB password to
                     # equal the project global (P3c map 4.5 P1 :356; owner Q-035 (a)).
-                    stack.enter_context(mock.patch.dict(
-                        os.environ, {"NVOS_INITIAL_PASSWORD": strict_kat(self.initial)["PASSWORD"]}))
+                    roles = strict_kat(self.initial)
+                    initial_sources = []
+
+                    def bind_initial(app):
+                        initial_sources.append(stack.enter_context(
+                            _f02_owned_initial_input(app, roles["PASSWORD"])))
+
                     for name, value in (("local_ethernet_keys", set()), ("prompt_ethernet_passwords", {"example-jump01": "fixture"}),
                             ("collect_ethernet_interfaces", ("EXAMPLE-JUMP01", "table")),
                             ("collect_ethernet_network_tables", (
@@ -907,13 +1112,15 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(self.initial, "observe_managed_initial_configuration", side_effect=batch_observer))
                     witnesses = []
                     if cycle not in (4, 5):
+                        bind_initial(self.initial)
                         witnesses.append(stack.enter_context(strict_management_boundary(
-                            self, self.initial, kat=strict_kat(self.initial))))
+                            self, self.initial, kat=roles)))
                     result = self.run_initial(current_tool, ib_csv, p2p, cache, "--apply", "--yes", "--execution-mode", "management",
                                               method_cycle=executor,
                                               managed_entry=authority.managed_initial_main if cycle in (4, 5) else None,
                                               managed_tool_inputs=current_tool if cycle == 5 else None,
-                                              managed_strict=witnesses if cycle in (4, 5) else None)
+                                              managed_strict=witnesses if cycle in (4, 5) else None,
+                                              managed_initial_input=bind_initial if cycle in (4, 5) else None)
                     if cycle in (4, 5):
                         self.assertTrue(guard_path.is_file())
                         guard_info = guard_path.stat()
@@ -925,6 +1132,8 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                                              (held.st_dev, held.st_ino))
                 if cycle in (4, 5):
                     self.assertEqual(original_guard_path, runtime_guard._RUNTIME_GUARD_PATH)
+                self.assertEqual([[("lookup", _F02_INITIAL_ENV), ("consume", "anonymous")]],
+                                 initial_sources)
                 self.assertEqual(1, len(witnesses))
                 assert_strict_management_path(self, witnesses[0], global_path=global_path, devices=("EXAMPLE-IB01",))
                 current = authority.read_method_current(storage, "EXAMPLE-IB01")
@@ -1116,7 +1325,9 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
 
     def run_initial(self, tool: Path, ib_csv: Path, p2p: Path,
                     cache: Path, *extra: str, method_cycle=None, managed_entry=None, managed_tool_inputs=None,
-                    managed_strict=None) -> int:
+                    managed_strict=None, managed_initial_input=None) -> int:
+        if managed_initial_input is not None and (managed_entry is None or managed_strict is None):
+            raise AssertionError(_F02_INPUT_HOLD)
         argv = [
             "initial-setup.py", "--ib-csv", str(ib_csv), "--p2p", str(p2p),
             "--target-cache", str(cache), "--report", str(cache.parent / "report.log"),
@@ -1188,6 +1399,8 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                                 result = module.SessionResult(**dataclasses.asdict(result))
                             return result
                         module.run_on_ib = fresh_session_result
+                        if managed_initial_input is not None:
+                            managed_initial_input(module)
                         if managed_strict is not None:
                             # Present-global strict path of the fresh leaf: the same PUBLIC
                             # adapter replaces only its private phase transport (I18).
@@ -1236,9 +1449,11 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             raise failure
         return result
 
-    def strict_fixture(self, directory: str):
+    def strict_fixture(self, directory: str, *, f02_private_global=False):
         """fixture() whose global carries the project's IB target hash (KAT)."""
-        return self.fixture(directory, global_text=strict_global_text(strict_kat(self.initial)))
+        roles = strict_kat(self.initial)
+        return self.fixture(directory, global_text=strict_global_text(roles),
+                            f02_roles=roles if f02_private_global else None)
 
     def drive_one_device(self, first_state: str, verified_state: str,
                          *extra: str, remove_global_before_p1: bool = False,

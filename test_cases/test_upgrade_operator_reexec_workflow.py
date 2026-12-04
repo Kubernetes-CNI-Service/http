@@ -1,14 +1,16 @@
-"""Workflow: root starts upgrade.py / upgrade2.py on an operator's project; the entry re-runs once as the operator.
+"""Workflow: root starts upgrade.py on an operator's project; the entry re-runs once as the operator.
+
+v3.1.9 A6 (R-015, guide WP-4 :271): the v1 upgrade.py and its flat bundle retired; their case left this module.
 
 v3.1.2 guide WP-10 (workflow): a launcher makes the identity rule see euid 0 by patching the rule's inputs in that
 process only (os.geteuid, and passwd whose operator is this test user with a temporary home); a `runuser` stand-in on
 PATH records its argv and environment, then runs the command it was given as this user and reports its exit code.
 Expected (design `设计/I-006与R-005实现计划.md` §4.3 :97; guide WP-10 steps 4-5 and 「venv 切换在身份切换之后」;
-test_ibsw_v2_entry.py :98-117 shared guard): the switch happens exactly once, because the second layer sees it is not
+test_ibsw_entry.py :98-117 shared guard): the switch happens exactly once, because the second layer sees it is not
 root; it precedes the venv switch (upgrade.py) and the runtime guard; the operator run's exit code is the code the
 caller sees; one identity line is printed by the process that does the work.
 
-Every layer runs from a temporary copy (the flat bundle of test_ibsw225_flat_tools_layout for upgrade.py; upgrade2.py
+Every layer runs from a temporary copy (the flat bundle of test_ibsw225_flat_tools_layout for upgrade.py; upgrade.py
 with the two tools modules its entry imports) so a layer started with `env -i` writes no bytecode into this tree,
 and every layer's runtime guard is a recorder, never the host guard.  Real uid switching is
 TC-REAL-I006-OPERATOR-REEXEC-001 (NOT RUN).
@@ -24,7 +26,6 @@ import sys
 import tempfile
 import unittest
 
-from test_cases.test_ibsw225_flat_tools_layout import MEMBERS as FLAT_MEMBERS
 
 ROOT = Path(__file__).resolve().parents[1]
 VENV_MARKER = "IBSW_UPGRADE_VENV_REEXEC"
@@ -59,8 +60,8 @@ sys.argv = [entry, *sys.argv[5:]]
 runpy.run_path(entry, run_name="__main__")
 '''
 
-# Every layer after the switch: the real process identity; the guard is a recorder; this interpreter lacks the
-# SSH runtime, so upgrade.py's venv switch is deterministic.
+# Controller-owned child: real local process identity, a fixed guard recorder, and two
+# independent runtime controls (already matching, or cold until the audited venv re-exec).
 CHILD_LAUNCHER = '''import importlib, importlib.metadata as metadata, os, pathlib, runpy, sys
 record, guard_dir, args = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
 if args[:1] == ["-B"]:
@@ -68,10 +69,15 @@ if args[:1] == ["-B"]:
 def note(event):
     with open(record / "events", "a") as handle:
         handle.write(event + "\\n")
-note("child uid=%d venv=%s" % (os.geteuid(), os.environ.get("IBSW_UPGRADE_VENV_REEXEC", "-")))
-# Test-only carrier input is installed AFTER the real identity-clean environment
-# was recorded by runuser. It is not a production reexec whitelist entry.
-os.environ['TMPDIR'] = TEST_OWNED_ROOT_LITERAL
+venv_marker = os.environ.get("IBSW_UPGRADE_VENV_REEXEC", "-")
+note("child uid=%d venv=%s" % (os.geteuid(), venv_marker))
+# Install test-only TMPDIR only after the identity-clean environment was recorded.
+# A second child must inherit it across the real venv exec, never repair it here.
+if venv_marker == "1":
+    if os.environ.get("TMPDIR") != TEST_OWNED_ROOT_LITERAL:
+        raise AssertionError("owned test TMPDIR was not inherited through venv exec")
+else:
+    os.environ['TMPDIR'] = TEST_OWNED_ROOT_LITERAL
 sys.path.insert(0, guard_dir)
 guard = importlib.import_module("ib_bringup_runtime_guard")
 class Busy:
@@ -83,11 +89,11 @@ class Busy:
 guard._runtime_instance_guard = Busy
 def missing(name):
     raise metadata.PackageNotFoundError(name)
-metadata.version = missing
-# WP-A2 adds the v2 runtime check after identity. This old identity-only path
-# supplies an independently pinned matching interpreter, preserving its guard
-# and 75 assertions; v1 still exercises the original cold venv switch above.
-if pathlib.Path(args[0]).name == "upgrade2.py":
+if TEST_COLD_VENV_LITERAL and venv_marker != "1":
+    metadata.version = missing
+else:
+    # Matching-runtime control; also represents the audited replacement
+    # interpreter after the real production venv exec recorded by VENV_PYTHON.
     versions = {"paramiko": "5.0.0", "bcrypt": "5.0.0", "cryptography": "50.0.1", "invoke": "2.2.1",
                 "PyNaCl": "1.6.2", "cffi": "2.0.0", "pycparser": "2.23", "typing-extensions": "4.16.0",
                 "PyYAML": "6.0.2"}
@@ -130,7 +136,8 @@ os.execv(python, [python, launcher, record, guard_dir, *sys.argv[1:]])
 
 class UpgradeReexecWorkflowTests(unittest.TestCase):
     def setUp(self):
-        holder = tempfile.TemporaryDirectory(prefix="w10-reexec-workflow-")
+        from test_cases.native_cpld_physical_io import owned_test_root
+        holder = tempfile.TemporaryDirectory(prefix="w10-reexec-workflow-", dir=owned_test_root())
         self.addCleanup(holder.cleanup)
         self.root = Path(holder.name).resolve()   # macOS /var -> /private/var
         self.me = pwd.getpwuid(os.getuid())
@@ -146,12 +153,13 @@ class UpgradeReexecWorkflowTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def stage(self, name, guard_dir):
+    def stage(self, name, guard_dir, *, cold_venv=False):
         record = self.root / ("record-" + name)
         record.mkdir()
         from test_cases.native_cpld_physical_io import owned_test_root
-        launcher = self.write_executable(self.root / "child-launcher.py", CHILD_LAUNCHER.replace(
-            'TEST_OWNED_ROOT_LITERAL', repr(str(owned_test_root()))))
+        child = CHILD_LAUNCHER.replace('TEST_OWNED_ROOT_LITERAL', repr(str(owned_test_root())))
+        child = child.replace('TEST_COLD_VENV_LITERAL', repr(cold_venv))
+        launcher = self.write_executable(self.root / "child-launcher.py", child)
         bin_dir = self.root / ("bin-" + name)
         self.write_executable(bin_dir / "runuser", RUNUSER.format(
             python=sys.executable, record=str(record), launcher=str(launcher), guard_dir=str(guard_dir)))
@@ -195,40 +203,12 @@ class UpgradeReexecWorkflowTests(unittest.TestCase):
         self.assertIn("当前：" + self.me.pw_name, identity[0])
         self.assertIn("ALREADY_RUNNING", result.stderr)
 
-    def test_upgrade_py_root_launch_switches_once_then_venv_then_guard(self):
-        bundle = self.root / "bundle"
-        bundle.mkdir()
-        for relative in FLAT_MEMBERS:
-            (bundle / Path(relative).name).write_bytes((ROOT / relative).read_bytes())
-        entry = bundle / "upgrade.py"
-        args = ["--inspect-only", "--project", str(self.project)]
-        for label, sudo in (("root login", False), ("sudo by the owner", True)):
-            with self.subTest(label):
-                record, launcher, bin_dir = self.stage("v1-" + str(int(sudo)), bundle)
-                venv = self.home / ".venvs" / "http" / "ibsw-upgrade"
-                if not venv.exists():
-                    self.make_venv(venv)
-                self.write_executable(venv / "bin" / "python3", VENV_PYTHON.format(
-                    python=sys.executable, record=str(record), launcher=str(launcher), guard_dir=str(bundle)))
-                result = self.launch(record, bundle, bin_dir, entry, args, sudo)
-                uid = self.me.pw_uid
-                self.assertEqual(["root", "runuser", f"child uid={uid} venv=-", "venv", f"child uid={uid} venv=1",
-                                  f"guard uid={uid}"], (record / "events").read_text().splitlines(), result.stderr)
-                self.assert_switched_once(record, result, entry, args)
-                # The venv switch ran in the operator layer: the operator's home, nothing of root's environment.
-                venv_run = json.loads((record / "venv.json").read_text())
-                self.assertEqual([str(entry), *args], venv_run["argv"])
-                self.assertEqual("1", venv_run["env"].get(VENV_MARKER))
-                self.assertEqual(str(self.home), venv_run["env"]["HOME"])
-                self.assertEqual(self.me.pw_name, venv_run["env"]["USER"])
-                for name in ("IBSW_TEST_CANARY", "SSH_AUTH_SOCK", "SUDO_USER", "SUDO_UID", "HTTP_ZTP_ROOT_PARENT"):
-                    self.assertNotIn(name, venv_run["env"])
 
     def test_upgrade2_root_launch_switches_once_then_guard(self):
         tree = self.root / "tree"
-        entry = tree / "infiniband/bringup/xdr-upgrade/upgrade2.py"
+        entry = tree / "infiniband/bringup/xdr-upgrade/upgrade.py"
         entry.parent.mkdir(parents=True)
-        entry.write_bytes((ROOT / "infiniband/bringup/xdr-upgrade/upgrade2.py").read_bytes())
+        entry.write_bytes((ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py").read_bytes())
         (tree / "tools").mkdir()
         for name in ("operator_identity.py", "ib_bringup_runtime_guard.py", "fleet_ssh.py", "ssh_key_preparation.py"):
             (tree / "tools" / name).write_bytes((ROOT / "tools" / name).read_bytes())
@@ -241,6 +221,40 @@ class UpgradeReexecWorkflowTests(unittest.TestCase):
                 self.assertEqual(["root", "runuser", f"child uid={uid} venv=-", f"guard uid={uid}"],
                                  (record / "events").read_text().splitlines(), result.stderr)
                 self.assert_switched_once(record, result, entry, args)
+
+    def test_v2_cold_venv_retains_owned_tmp_before_guard(self):
+        from test_cases.native_cpld_physical_io import owned_test_root
+        owned_tmp = str(owned_test_root())
+        tree = self.root / "cold-v2"
+        guard_dir = tree / "tools"
+        entry = tree / "infiniband/bringup/xdr-upgrade/upgrade.py"
+        entry.parent.mkdir(parents=True)
+        entry.write_bytes((ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py").read_bytes())
+        guard_dir.mkdir()
+        for name in ("operator_identity.py", "ib_bringup_runtime_guard.py", "fleet_ssh.py", "ssh_key_preparation.py"):
+            (guard_dir / name).write_bytes((ROOT / "tools" / name).read_bytes())
+        args = ["--project", str(self.project), "--plan"]
+        record, launcher, bin_dir = self.stage("v2-cold", guard_dir, cold_venv=True)
+        venv = self.home / ".venvs" / "http" / "ibsw-upgrade"
+        self.make_venv(venv)
+        self.write_executable(venv / "bin" / "python3", VENV_PYTHON.format(
+            python=sys.executable, record=str(record), launcher=str(launcher), guard_dir=str(guard_dir)))
+        result = self.launch(record, guard_dir, bin_dir, entry, args, sudo=False)
+        uid = self.me.pw_uid
+        self.assertEqual(["root", "runuser", f"child uid={uid} venv=-", "venv",
+                          f"child uid={uid} venv=1", f"guard uid={uid}"],
+                         (record / "events").read_text().splitlines(), result.stderr)
+        self.assertEqual(GUARD_STOP, result.returncode, result.stderr)
+        self.assertEqual(str(GUARD_STOP), (record / "runuser.exit").read_text())
+        self.assertIn("ALREADY_RUNNING", result.stderr)
+        venv_run = json.loads((record / "venv.json").read_text())
+        self.assertEqual([str(entry), *args], venv_run["argv"])
+        self.assertEqual("1", venv_run["env"].get(VENV_MARKER))
+        self.assertEqual(owned_tmp, venv_run["env"].get("TMPDIR"))
+        self.assertEqual(str(self.home), venv_run["env"].get("HOME"))
+        self.assertEqual(self.me.pw_name, venv_run["env"].get("USER"))
+        for name in ("IBSW_TEST_CANARY", "SSH_AUTH_SOCK", "SUDO_USER", "SUDO_UID", "HTTP_ZTP_ROOT_PARENT"):
+            self.assertNotIn(name, venv_run["env"])
 
     @staticmethod
     def make_venv(venv):

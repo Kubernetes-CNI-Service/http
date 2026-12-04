@@ -38,7 +38,9 @@ IBSW_MACOS = "infra/requirements-ibsw-upgrade-macos-cp39.txt"
 LINUX_CP312 = ["linux-cp312-x86_64", "linux-cp312-aarch64"]
 # Retired in REQ7 retirement step 3b (2026-10-24) with requirements-req7-online.txt; the image installs only
 # the engine list now, which keeps the retired lock's 20 distributions byte for byte.
-RETIRED_LISTS = ("infra/docker/requirements-req7-cable-sync.txt", "infra/docker/requirements-req7-online.txt")
+RETIRED_LISTS = ("infra/docker/requirements-req7-cable-sync.txt", "infra/docker/requirements-req7-online.txt",
+                 # v3.1.9 A6 (R-015; guide WP-4 :258 lists it among the v1 files): only the retired v1 entry read it
+                 "infiniband/bringup/xdr-upgrade/requirements.txt")
 # The 20 distributions of the retired cable lock (read from it at 7d5518d; unchanged until step 3b removed it).
 EXPECTED_ENGINE_BASE = {
     "certifi": "2026.7.22",
@@ -372,7 +374,7 @@ class TableContractTests(unittest.TestCase):
                        if path and pattern.search(path) and path_disposition(path) == "production")
         registered = set(self.table["requirement_files"]) | set(self.table["not_dependency_lists"])
         self.assertEqual([], [path for path in found if path not in registered])
-        self.assertTrue({ENGINE, IBSW, IBSW_MACOS, CONTAINER_LOCK, XDR} <= set(found))
+        self.assertTrue({ENGINE, IBSW, IBSW_MACOS, CONTAINER_LOCK} <= set(found))
         self.assertEqual(set(), set(RETIRED_LISTS) & (set(found) | registered))
 
 
@@ -423,7 +425,14 @@ class HashedListTests(unittest.TestCase):
 
     def test_ibsw_list_is_the_xdr_pins_plus_pyyaml_with_shared_hashes(self):
         ibsw = self.assert_hash_locked(IBSW)
-        xdr = parse_pins(ROOT / XDR)
+        # v3.1.9 A6: the v1 list xdr-upgrade/requirements.txt retired; the pins the remaining entry audits are
+        # tools/fleet_ssh.py SSH_RUNTIME_PINS plus unpinned PyYAML (xdr-upgrade README v2 「固定的八项 SSH 运行时版本和
+        # PyYAML」), read here with ast, never by importing the module.
+        tree = ast.parse((ROOT / "tools/fleet_ssh.py").read_text(encoding="utf-8"))
+        [pins] = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                  and [getattr(target, "id", None) for target in node.targets] == ["SSH_RUNTIME_PINS"]]
+        xdr = {norm(name): version for name, version in pins}
+        xdr["pyyaml"] = None
         container, _wheels, _header = parse_lock(ROOT / CONTAINER_LOCK)
         engine, _engine_wheels, _header = parse_lock(ROOT / ENGINE)
         self.assertEqual(set(xdr), set(ibsw))
@@ -517,7 +526,8 @@ class CheckFilesTests(unittest.TestCase):
             "macos ibsw version": (IBSW_MACOS, "pyyaml==6.0.3", "pyyaml==6.0.4", "pyyaml"),
             "observer pins": ("tools/ibsw_upgrade_observer.py", '("paramiko", "5.0.0")', '("paramiko", "5.0.1")', "SSH_RUNTIME_PINS"),
             "infra-setup apt": ("infra/infra-setup.py", '"arping", "jq")', '"arping")', "COMMON_PACKAGES"),
-            "upgrade venv path": ("infiniband/bringup/xdr-upgrade/upgrade.py", "'~/.venvs/http/ibsw-upgrade'", "'~/.venvs/http/other'", "_RUNTIME_VENV_PATHS"),
+            # v3.1.9 A6: upgrade.py is the former upgrade2.py, which writes the venv paths in double quotes
+            "upgrade venv path": ("infiniband/bringup/xdr-upgrade/upgrade.py", '"~/.venvs/http/ibsw-upgrade"', '"~/.venvs/http/other"', "_RUNTIME_VENV_PATHS"),
             "activate engine imports": ("infra/docker/activate.py", '    "openai",\n)', '    "openai",\n    "socks",\n)', "ISSUE_TRACKER_ENGINE_IMPORTS"),
             "dockerfile apt": ("infra/docker/Dockerfile", "        whois \\\n", "", "Dockerfile"),
             "lower bound": ("tools/ibdiagnet-analyze-tool/requirements.txt", "pandas>=2.0", "pandas>=9.0", "pandas"),

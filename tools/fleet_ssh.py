@@ -347,7 +347,7 @@ def connect(address, pins, credentials, *, method="key", sock_factory=None):
 
 def connect_presented(address, credentials, *, method="any", sock_factory=None):
     """v3.1.6 U7: one session to a switch whose host key is not pinned yet, for the explicit first
-    registration only (`upgrade2.py --pin-unknown-host-keys`). The key the switch presents is returned and
+    registration only (`upgrade.py --pin-unknown-host-keys`). The key the switch presents is returned and
     compared with nothing here: the caller trusts it only after the hostname and eth0 MAC read over this
     session match the inventory. method 'key' / 'password' as connect(); 'any' tries the key first and the
     password only after an explicit rejection (connect_any). Returns (session, (type, base64, fingerprint))."""

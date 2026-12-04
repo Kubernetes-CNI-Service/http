@@ -19,7 +19,7 @@ from test_cases.native_cpld_physical_io import new_owned_test_directory, owned_t
 from test_cases.native_bios_stub_sources import executable_sources
 from test_cases.native_cpld_safe_image import _verify_project_pointer_source
 from test_cases.native_os_safe_image import (
-    _native_os_reviewed_source_bytes as _previous_source_vector, PRODUCTION_PINS,
+    _native_os_reviewed_source_bytes as _previous_source_vector, HISTORICAL_PRODUCTION_PINS,
     _restore_upgrade_layout_layer)
 
 PROVIDER = 'tools/ibsw_upgrade_scp.py'

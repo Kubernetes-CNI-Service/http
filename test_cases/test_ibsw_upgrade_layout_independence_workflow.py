@@ -13,15 +13,15 @@ class UpgradeLayoutIndependenceWorkflowTests(unittest.TestCase):
             layout.trimmed_tree(root)
             tests = root / "test_cases"
             tests.mkdir()
-            # SimFleet's test-only clean environment reuses this existing
-            # stdlib root checker; it is not a v1 production dependency.
-            for name in ("test_ibsw_v2_entry.py", "test_ibsw_v2_device.py", "ibsw_v2_switch_sim.py",
-                         "native_cpld_physical_io.py"):
+            # SimFleet's clean environment needs the test-only root checker
+            # and BSD mktemp adapter; neither is a production dependency.
+            for name in ("test_ibsw_entry.py", "test_ibsw_device.py", "ibsw_switch_sim.py",
+                         "native_cpld_physical_io.py", "ibsw_linux_fixture_tools.py"):
                 shutil.copyfile(layout.ROOT / "test_cases" / name, tests / name)
             done = layout.child(root, '''import sys,os
 from pathlib import Path
 root=Path(sys.argv[1]); sys.path.insert(0,str(root/'test_cases')); sys.path.insert(0,str(root/'tools'))
-forbidden={'upgrade.py','upgrade.sh','requirements.txt',
+forbidden={'upgrade.sh','requirements.txt',  # v3.1.9 A6: upgrade.py is the renamed v2 entry
            'ibsw_upgrade_driver.py','ibsw_upgrade_inputs.py','ibsw_upgrade_pipeline.py',
            'ibsw_upgrade_scp.py','_package_common.py'}
 def audit(event,args):
@@ -30,7 +30,7 @@ def audit(event,args):
   if path.name in forbidden and root in path.resolve().parents:
    raise AssertionError('v1-only source was read: '+path.name)
 sys.addaudithook(audit)
-import test_ibsw_v2_entry as fixtures
+import test_ibsw_entry as fixtures
 case=fixtures.EntryTest('test_plan_reads_only_and_reports_every_switch')
 try:
  case.setUp()

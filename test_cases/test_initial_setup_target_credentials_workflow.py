@@ -12,6 +12,7 @@ import builtins
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import os
@@ -29,6 +30,8 @@ import unittest
 from unittest import mock
 
 from test_cases.module_loader import load_script
+from test_cases.initial_setup_cache_file_fixture import OwnedCacheFileFixture
+from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 from test_cases.initial_setup_jump_fixture import legacy_jump_sessions_factory
 from test_cases.test_initial_setup_target_password_policy import required_external_kat
 
@@ -593,6 +596,609 @@ def u4_peer_program(program):
     return program.replace(marker, U4_PEER_LAYER + "\n" + marker, 1)
 
 
+_OWNED_TARGET_WITNESS_WIDTH = 32
+_OWNED_TARGET_WITNESS_CAP = 2 * _OWNED_TARGET_WITNESS_WIDTH
+_OWNED_TARGET_WITNESS_HOLD = "FIXTURE HOLD: invalid owned target witness"
+_OWNED_PROFILE_WITNESS_SCOPE = object()
+
+
+def _owned_target_answer_bytes(answer):
+    if type(answer) is not str or not answer or len(answer) > 1024 or any(
+            token in answer for token in ("\0", "\r", "\n")):
+        return None
+    try:
+        raw = answer.encode("utf-8")
+    except UnicodeError:
+        return None
+    return raw if len(raw) <= 1024 else None
+
+
+def _new_owned_target_witness(expected):
+    """Give the next fixture owner a sealed pipe read end, not plaintext."""
+    raw = _owned_target_answer_bytes(expected)
+    if raw is None:
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    key = os.urandom(_OWNED_TARGET_WITNESS_WIDTH)
+    frame = key + hmac.digest(key, raw, "sha256")
+    reader, writer = os.pipe()
+    try:
+        try:
+            if os.write(writer, frame) != _OWNED_TARGET_WITNESS_CAP:
+                raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+        finally:
+            os.close(writer)
+    except BaseException:
+        os.close(reader)
+        raise
+    return reader
+
+
+def _take_owned_target_matcher(reader):
+    """Consume a complete prewritten frame and close its descriptor before matching."""
+    if type(reader) is not int or reader <= 2:
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    frame = bytearray()
+    try:
+        if not stat.S_ISFIFO(os.fstat(reader).st_mode):
+            raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+        os.set_blocking(reader, False)
+        while len(frame) <= _OWNED_TARGET_WITNESS_CAP:
+            chunk = os.read(reader, _OWNED_TARGET_WITNESS_CAP + 1 - len(frame))
+            if not chunk:
+                break
+            frame.extend(chunk)
+    except OSError:
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD) from None
+    finally:
+        try:
+            os.close(reader)
+        except OSError:
+            raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD) from None
+    if len(frame) != _OWNED_TARGET_WITNESS_CAP:
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    key = bytes(frame[:_OWNED_TARGET_WITNESS_WIDTH])
+    expected = bytes(frame[_OWNED_TARGET_WITNESS_WIDTH:])
+
+    def matches(answer):
+        raw = _owned_target_answer_bytes(answer)
+        return raw is not None and hmac.compare_digest(hmac.digest(key, raw, "sha256"), expected)
+
+    return matches
+
+
+def _owned_cache_root(path):
+    info = path.lstat()
+    if (not path.is_absolute() or path.resolve(strict=True) != path
+            or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != os.getuid()):
+        raise RuntimeError("FIXTURE HOLD: invalid owned cache fixture root")
+    return info.st_dev, info.st_ino
+
+
+def _cache_owned_peer_program(program):
+    """Derive a readonly cache peer; never change the original frozen program."""
+    load_config = 'C = json.loads(config_path.read_text(encoding="utf-8"))\n'
+    if program.count(load_config) != 1:
+        raise RuntimeError("FIXTURE HOLD: inherited owned SSH configuration seam changed")
+    reader = (
+        "import hmac, socket\n"
+        + f"FIELDS = {FIELDS!r}\n"
+        + f"_OWNED_TARGET_WITNESS_WIDTH = {_OWNED_TARGET_WITNESS_WIDTH!r}\n"
+        + f"_OWNED_TARGET_WITNESS_CAP = {_OWNED_TARGET_WITNESS_CAP!r}\n"
+        + f"_OWNED_TARGET_WITNESS_HOLD = {_OWNED_TARGET_WITNESS_HOLD!r}\n"
+        + inspect.getsource(nine)
+        + inspect.getsource(bound_file)
+        + inspect.getsource(_owned_cache_root)
+        + inspect.getsource(_owned_target_answer_bytes)
+        + inspect.getsource(_take_owned_target_matcher)
+        + """
+class _OwnedCacheRoleEquality:
+    def __init__(self, matches):
+        self.matches = matches
+
+    def __eq__(self, answer):
+        return self.matches(answer)
+
+    def __ne__(self, answer):
+        return not self.matches(answer)
+
+
+def _refuse_cache_peer_dispatch(*args, **kwargs):
+    raise RuntimeError("FIXTURE HOLD: readonly owned peer attempted dispatch")
+
+
+def _owned_cache_config_and_roles(path):
+    if path.name != "transport-config.json":
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    root_id = _owned_cache_root(path.parent)
+    found, payload = bound_file(path)
+    if (stat.S_IMODE(found[2]) != 0o600 or found[3] != os.getuid()
+            or _owned_cache_root(path.parent) != root_id):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    config = json.loads(payload.decode("utf-8"))
+    fields = sys.argv[2:5]
+    if (type(config) is not dict or set(config) != {
+                "scenario", "expiry", "global_path", "key_script_sha256", "key_lines", "caller_case"}
+            or config["scenario"] != "normal" or config["expiry"] is not False
+            or config["global_path"] != str(path.parent / "project" / "01-global.yaml")
+            or config["caller_case"] != "readonly-initial" or len(fields) != 3
+            or any(not value.isascii() or not value.isdecimal() or len(value) > 10 for value in fields)):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    descriptors = tuple(map(int, fields))
+    if len(set(descriptors)) != 3 or any(value <= 2 for value in descriptors):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    del sys.argv[2:5]
+    for role, fd in zip(("initial", "target", "oob"), descriptors):
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+            raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+        os.set_inheritable(fd, False)
+        config[role] = _OwnedCacheRoleEquality(_take_owned_target_matcher(fd))
+    # All network/command results are produced by the qualified readonly MODEL;
+    # its missing-key path is the existing custody receipt, not key_program().
+    subprocess.run = subprocess.Popen = os.system = _refuse_cache_peer_dispatch
+    socket.socket = socket.create_connection = _refuse_cache_peer_dispatch
+    return config
+
+
+try:
+    C = _owned_cache_config_and_roles(config_path)
+except (OSError, RuntimeError, ValueError):
+    raise SystemExit(86) from None
+"""
+    )
+    return program.replace(load_config, reader, 1)
+
+
+class OwnedCacheWriteCustodyPublicTests(unittest.TestCase):
+    """PUBLIC dummy inputs only; no KAT loader or protected workflow receiver."""
+
+    def _fixture(self, folder):
+        root = Path(folder).resolve(strict=True)
+        (root / "out").mkdir()
+        (root / "out/snapshots").mkdir()
+        (root / "out/devices-20261203-123456-abcdefgh").mkdir()
+        (root / "project").mkdir(mode=0o700)
+        protected = ("A/Ω", "PUBLIC-HASH-A-19", "PUBLIC-HASH-B-41")
+        return root, OwnedCacheFileFixture(root, _owned_cache_root(root), protected), protected
+
+    def test_public_path_reads_work_without_allowing_external_openers(self):
+        with tempfile.TemporaryDirectory(prefix="cache-public-path-read-") as folder:
+            root, guard, _ = self._fixture(folder)
+            source = root / "owned-ib.csv"
+            output = root / "out/targets.json"
+            data = b"instrument,route\nPUBLIC,fixture\n"
+            source.write_bytes(data)
+            called = []
+
+            def unqualified_opener(*args):
+                called.append("invoked")
+                raise AssertionError("external opener callback must never run")
+
+            with guard.subject():
+                self.assertEqual(source.read_text(encoding="utf-8"), data.decode("ascii"))
+                self.assertEqual(source.read_bytes(), data)
+                for opener in (io.open, builtins.open):
+                    for path, mode in ((source, "r"), (output, "w")):
+                        with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                            opener(path, mode, opener=unqualified_opener)
+            self.assertEqual(called, [])
+            self.assertEqual(source.read_bytes(), data)
+            self.assertFalse(output.exists())
+
+    def test_public_one_shot_escaped_and_hash_values_fail_before_materialization(self):
+        with tempfile.TemporaryDirectory(prefix="cache-public-write-guard-") as folder:
+            root, guard, values = self._fixture(folder)
+            out = root / "out"
+            data = r'{"fixture": "\u0041\/\u03a9"}'
+            # Unguarded local control exposes the regression without real inputs.
+            control = out / "public-control"
+            control.write_text(data, encoding="utf-8")
+            self.assertTrue(control.read_text(encoding="utf-8") == data)
+            control.unlink()
+            candidates = (
+                (out / "targets.json.tmp", data),
+                (out / "targets.json.sha256.tmp", values[1]),
+                (out / "snapshots/EXAMPLE-JUMP01.snapshot.txt.tmp", values[2]),
+                (out / "snapshots/spine-jump-routes.json", values[0]),
+                (out / "devices-20261203-123456-abcdefgh/EXAMPLE-IB01.json", values[1]),
+            )
+            with guard.subject():
+                for path, payload in candidates:
+                    with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                        path.write_text(payload, encoding="utf-8")
+                    self.assertFalse(path.exists())
+                with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                    candidates[0][0].write_bytes(data.encode("utf-8"))
+                self.assertFalse(candidates[0][0].exists())
+                candidates[0][0].write_bytes(b'{"public": true}')
+                candidates[0][0].replace(out / "targets.json")
+            self.assertTrue((out / "targets.json").read_bytes() == b'{"public": true}')
+            table = {"PASSWORD": values[0], "SHA512": values[1], "YESCRYPT": values[2]}
+            yaml_path = root / "project/01-global.yaml"
+            payload = global_text(table).encode("utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                guard.write_hash_yaml(yaml_path, payload + b"\n" + values[0].encode(), values[1:])
+            self.assertFalse(yaml_path.exists())
+            with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                guard.write_hash_yaml(yaml_path, payload + b"\nother: " + values[2].encode(), values[1:])
+            self.assertFalse(yaml_path.exists())
+            guard.write_hash_yaml(yaml_path, payload, values[1:])
+            self.assertTrue(yaml_path.read_bytes() == payload
+                            and stat.S_IMODE(yaml_path.stat().st_mode) == 0o600)
+
+    def test_public_stream_blocks_cross_write_and_has_no_fd_escape(self):
+        with tempfile.TemporaryDirectory(prefix="cache-public-stream-") as folder:
+            root, guard, _ = self._fixture(folder)
+            path = root / "out/devices-20261203-123456-abcdefgh/summary.json"
+            prefix = r'{"fixture":"A\/'
+            with guard.subject():
+                with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                    with path.open("x", encoding="utf-8") as handle:
+                        os.chmod(path, 0o600)
+                        self.assertEqual(handle.write(prefix), len(prefix))
+                        for member in ("fileno", "buffer", "raw", "writelines", "seek"):
+                            self.assertFalse(hasattr(handle, member))
+                        handle.write(r'\u03a9"}')
+            self.assertTrue(path.read_text(encoding="utf-8") == prefix)
+            report = root / "out/report.log"
+            with guard.subject():
+                with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                    with report.open("wb") as handle:
+                        handle.write("A/Ω".encode("utf-8"))
+            self.assertTrue(report.read_bytes() == b"")
+
+    def test_public_hash_yaml_refuses_noncanonical_duplicate_or_unbound_fields(self):
+        with tempfile.TemporaryDirectory(prefix="cache-public-yaml-fields-") as folder:
+            root, guard, values = self._fixture(folder)
+            path = root / "project/01-global.yaml"
+            table = dict(zip(("PASSWORD", "SHA512", "YESCRYPT"), values))
+            payload = global_text(table).encode("utf-8")
+            fields = [line for line in payload.split(b"\n")
+                      if line.partition(b":")[0].strip() == b"password"]
+            self.assertEqual(2, len(fields))
+            first, original = fields[0], fields[0] + b"\n"
+            left, colon, scalar = first.partition(b":")
+            foreign = "PUBLIC-UNQUALIFIED-HASH-11"
+            foreign_field = left + colon + b" " + json.dumps(foreign).encode("ascii") + b"\n"
+            bad = (
+                (payload + original, values[1:]),
+                (payload.replace(original, b" " + original, 1), values[1:]),
+                (payload.replace(original, left + colon + b" " + scalar + b"\n", 1), values[1:]),
+                (payload + foreign_field, values[1:]),
+                (payload.replace(original, foreign_field, 1), (foreign, values[2])),
+            )
+            with mock.patch.object(guard, "_io_open", side_effect=AssertionError("refused data reached the writer")):
+                for rejected, requested in bad:
+                    with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                        guard.write_hash_yaml(path, rejected, requested)
+                    self.assertFalse(path.exists())
+            guard.write_hash_yaml(path, payload, values[1:])
+            self.assertEqual(payload, path.read_bytes())
+
+    def test_public_unqualified_file_and_raw_fd_bypasses_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="cache-public-raw-") as folder:
+            root, guard, _ = self._fixture(folder)
+            path = root / "out/targets.json"
+            path.write_bytes(b"public in-bounds")
+            escape = root / "public-foreign"
+            escape.write_bytes(b"unchanged public control")
+            link = root / "out/report.log"
+            link.symlink_to(escape)
+            fd = os.open(path, os.O_WRONLY)
+            reader, writer = os.pipe()
+            try:
+                with guard.subject():
+                    refused = (
+                        lambda: link.write_text("not a sensitive value"),
+                        lambda: path.with_name("auto.env").write_text("not a sensitive value"),
+                        lambda: (root / "outside-output").touch(),
+                        lambda: open(path, "w"),
+                        lambda: io.open(fd, "w", closefd=False),
+                        lambda: os.open(path, os.O_WRONLY | os.O_TRUNC),
+                        lambda: os.write(fd, b"other public text"),
+                        lambda: os.dup(fd),
+                        lambda: os.ftruncate(fd, 0),
+                    )
+                    for operation in refused:
+                        with self.assertRaisesRegex(RuntimeError, "FIXTURE HOLD"):
+                            operation()
+                    self.assertEqual(os.write(writer, b"pipe"), 4)
+                    self.assertEqual(os.read(reader, 4), b"pipe")
+            finally:
+                for descriptor in (fd, reader, writer):
+                    os.close(descriptor)
+            self.assertTrue(path.read_bytes() == b"public in-bounds" and link.is_symlink()
+                            and escape.read_bytes() == b"unchanged public control")
+            self.assertFalse(path.with_name("auto.env").exists())
+            self.assertFalse((root / "outside-output").exists())
+
+
+class OwnedTargetWitnessPublicFixtureTests(unittest.TestCase):
+    """Public dummy values only; never invokes a protected workflow or the KAT loader."""
+
+    def test_public_pinned_direct_peer_uses_anonymous_role_witnesses(self):
+        import inspect
+        import select
+        import termios
+
+        # Derive only this disposable PUBLIC peer; the historical peers and pins
+        # still use their unchanged literals and do not see this adapter.
+        layer = (
+            "import hmac, socket\n"
+            + f"_OWNED_TARGET_WITNESS_WIDTH = {_OWNED_TARGET_WITNESS_WIDTH!r}\n"
+            + f"_OWNED_TARGET_WITNESS_CAP = {_OWNED_TARGET_WITNESS_CAP!r}\n"
+            + f"_OWNED_TARGET_WITNESS_HOLD = {_OWNED_TARGET_WITNESS_HOLD!r}\n"
+            + inspect.getsource(_owned_target_answer_bytes)
+            + inspect.getsource(_take_owned_target_matcher)
+            + """
+class _PublicRoleEquality:
+    def __init__(self, matches):
+        self.matches = matches
+    def __eq__(self, supplied):
+        return self.matches(supplied)
+    def __ne__(self, supplied):
+        return not self.matches(supplied)
+
+def _forbid_public_peer_dispatch(*args, **kwargs):
+    raise RuntimeError("PUBLIC peer must not dispatch another process or socket")
+
+def _bind_public_roles():
+    fields = sys.argv[2:5]
+    if (set(C) != {"scenario"} or C["scenario"] != "normal" or len(fields) != 3
+            or any(not field.isascii() or not field.isdecimal() for field in fields)):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    descriptors = tuple(map(int, fields))
+    if len(set(descriptors)) != 3 or any(fd <= 2 for fd in descriptors):
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    del sys.argv[2:5]
+    if sys.argv[2:3] != ["-4"]:
+        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+    subprocess.run = subprocess.Popen = os.system = _forbid_public_peer_dispatch
+    socket.socket = socket.create_connection = _forbid_public_peer_dispatch
+    for role_name, fd in zip(("initial", "target", "oob"), descriptors):
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+            raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+        os.set_inheritable(fd, False)
+        C[role_name] = _PublicRoleEquality(_take_owned_target_matcher(fd))
+
+try:
+    _bind_public_roles()
+except (OSError, RuntimeError, ValueError):
+    raise SystemExit(86) from None
+
+"""
+        )
+        marker = "def run():\n"
+        peer = u4_peer_program(SSH_PROGRAM)
+        self.assertEqual(1, peer.count(marker))
+        adapter = peer.replace(marker, layer + marker, 1)
+        payload = (
+            r'printf "\n__HTTP_IB_BEGIN_public_edge__\n"; nv config show -o commands'
+            r'; task_rc=$?; printf "\n__HTTP_IB_END_public_edge__=%s\n" "$task_rc"; exit "$task_rc"'
+        )
+        # Literal vector is only consumed by the fake reader, never by ssh or a shell.
+        direct = [
+            "-4", "-tt", "-o", "ConnectTimeout=2", "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "LogLevel=ERROR", "-o", "ConnectionAttempts=1", "-o", "ProxyCommand=none",
+            "-o", "ProxyJump=none", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "NumberOfPasswordPrompts=1", "-o", "PubkeyAuthentication=no",
+            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "admin@203.0.113.2", shlex.join(["sh", "-c", payload]),
+        ]
+        env = {"PATH": os.defpath, "LC_ALL": "C", "LANG": "C"}
+        answers = {role: "PUBLIC-" + role + "-" + os.urandom(12).hex()
+                   for role in ("initial", "target", "oob")}
+        raw_answers = [answer.encode("ascii") for answer in answers.values()]
+        prompt = b"admin@203.0.113.2's password: "
+
+        def assert_public(payload_bytes):
+            self.assertTrue(all(value not in payload_bytes for value in raw_answers),
+                            "PUBLIC dummy answer escaped its memory/PTY boundary")
+
+        def stop_owned(child):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+            child.stderr.close()
+
+        for supplied, status in (("target", 0), ("oob", 255)):
+            with self.subTest(role=supplied), tempfile.TemporaryDirectory() as folder, ExitStack() as owned:
+                root = Path(folder).resolve(strict=True)
+                self.assertEqual(os.geteuid(), root.stat().st_uid)
+                self.assertEqual(0o700, root.stat().st_mode & 0o777)
+                config, state, stub = (root / name for name in
+                                       ("transport-config.json", "device-state.json", "public-peer.py"))
+                config.write_bytes(b'{"scenario":"normal"}')
+                state_bytes = b'{"credential":"target","network":false,"initial":false,"services":false}'
+                state.write_bytes(state_bytes)
+                stub.write_text(adapter, encoding="utf-8")
+                for file in (config, state, stub):
+                    file.chmod(0o600)
+                descriptors = []
+                for role in ("initial", "target", "oob"):
+                    fd = _new_owned_target_witness(answers[role])
+                    owned.callback(os.close, fd)
+                    self.assertFalse(os.get_inheritable(fd))
+                    descriptors.append(fd)
+                argv = [sys.executable, "-I", "-S", "-B", str(stub), str(config),
+                        *(str(fd) for fd in descriptors), *direct]
+                for value in (*argv, *env.values()):
+                    assert_public(value.encode("utf-8"))
+                master, slave = os.openpty()
+                owned.callback(os.close, master)
+                owned.callback(os.close, slave)
+                child = subprocess.Popen(
+                    argv, cwd=root, env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                    close_fds=True, pass_fds=tuple(descriptors), start_new_session=True,
+                )
+                owned.callback(stop_owned, child)
+                wire = bytearray()
+                deadline = time.monotonic() + 5
+                while prompt not in wire:
+                    self.assertLess(len(wire), 4096, "PUBLIC peer output exceeded its bound")
+                    ready, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
+                    self.assertTrue(ready and time.monotonic() < deadline, "PUBLIC peer prompt did not arrive")
+                    chunk = os.read(master, 512)
+                    self.assertTrue(bool(chunk), "PUBLIC peer prompt disappeared")
+                    wire.extend(chunk)
+                self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO,
+                                 "PUBLIC dummy input is forbidden until echo is disabled")
+                line = answers[supplied].encode("ascii") + b"\n"
+                self.assertEqual(len(line), os.write(master, line))
+                _, error = child.communicate(timeout=5)
+                while select.select([master], [], [], 0)[0]:
+                    self.assertLess(len(wire), 4096, "PUBLIC peer output exceeded its bound")
+                    chunk = os.read(master, 512)
+                    if not chunk:
+                        break
+                    wire.extend(chunk)
+                assert_public(wire)
+                assert_public(error)
+                self.assertFalse(bool(error), "PUBLIC peer emitted unexpected diagnostics")
+                self.assertEqual(status, child.returncode, "unexpected PUBLIC peer status or fixture HOLD")
+                self.assertEqual(status == 0, b"__HTTP_IB_END_public_edge__=0" in wire)
+                self.assertEqual(status == 255, b"Permission denied (password)." in wire)
+                events = root / "transport-events.jsonl"
+                for file in (config, state, stub, events, root / "observer-state.lock"):
+                    _, data = bound_file(file)
+                    assert_public(data)
+                _, data = bound_file(events)
+                self.assertTrue(json.loads(data) == {
+                    "kind": "direct-answer", "initial": False,
+                    "target": supplied == "target", "oob": supplied == "oob",
+                }, "PUBLIC peer did not record exactly the three role verdicts")
+                self.assertEqual(state_bytes, state.read_bytes(), "read-only PUBLIC peer changed model state")
+
+    def test_public_exec_delivers_only_one_anonymous_witness(self):
+        import inspect
+
+        placeholder = "PUBLIC dummy across exec, not on disk"
+        # Canonical comparator body, not a second expected implementation.
+        # The isolated child executes only this test-fixture comparator, not a
+        # project entrypoint, a generated peer, or any credential loader.
+        child = (
+            "import hmac, os, stat, sys\n"
+            + f"_OWNED_TARGET_WITNESS_WIDTH = {_OWNED_TARGET_WITNESS_WIDTH!r}\n"
+            + f"_OWNED_TARGET_WITNESS_CAP = {_OWNED_TARGET_WITNESS_CAP!r}\n"
+            + f"_OWNED_TARGET_WITNESS_HOLD = {_OWNED_TARGET_WITNESS_HOLD!r}\n"
+            + inspect.getsource(_owned_target_answer_bytes)
+            + inspect.getsource(_take_owned_target_matcher)
+            + """
+def closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False
+
+def main():
+    if len(sys.argv) != 3 or not all(s.isascii() and s.isdecimal() for s in sys.argv[1:]):
+        return 2
+    witness, other = map(int, sys.argv[1:])
+    if witness <= 2 or other <= 2 or witness == other or not closed(other):
+        return 2
+    try:
+        os.set_inheritable(witness, False)
+        matches = _take_owned_target_matcher(witness)
+        if not closed(witness):
+            return 2
+        raw = sys.stdin.buffer.read(1025)
+        if len(raw) > 1024:
+            return 2
+        return 0 if matches(raw.decode("utf-8")) else 1
+    except (OSError, RuntimeError, UnicodeError):
+        return 2
+
+code = main()
+print(("MATCH", "MISMATCH", "REFUSED")[code])
+raise SystemExit(code)
+"""
+        )
+        env = {"PATH": os.defpath, "LC_ALL": "C", "LANG": "C"}
+        for attached, supplied, status, token in (
+            (False, placeholder, 2, b"REFUSED\n"),
+            (True, placeholder, 0, b"MATCH\n"),
+            (True, "PUBLIC different answer", 1, b"MISMATCH\n"),
+        ):
+            with self.subTest(attached=attached, status=status):
+                fd = _new_owned_target_witness(placeholder)
+                # A separately held anonymous fixture FD checks that the
+                # child gets only the requested witness, not an open-FD set.
+                other = _new_owned_target_witness("PUBLIC unrelated witness")
+                try:
+                    self.assertFalse(os.get_inheritable(fd))
+                    self.assertFalse(os.get_inheritable(other))
+                    argv = [sys.executable, "-I", "-S", "-B", "-c", child, str(fd), str(other)]
+                    self.assertTrue(all(placeholder not in arg for arg in argv))
+                    self.assertTrue(all(placeholder not in value for value in env.values()))
+                    observed = subprocess.run(
+                        argv, input=supplied.encode("utf-8"), env=env, capture_output=True,
+                        pass_fds=(fd,) if attached else (), close_fds=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(status, observed.returncode)
+                    self.assertEqual(token, observed.stdout)
+                    self.assertEqual(b"", observed.stderr)
+                    self.assertFalse(os.get_inheritable(fd))
+                    self.assertFalse(os.get_inheritable(other))
+                finally:
+                    os.close(fd)
+                    os.close(other)
+
+    def test_sealed_target_witness_matches_only_independent_public_answer(self):
+        expected = "PUBLIC dummy t\u00e4rget only"
+        reader = _new_owned_target_witness(expected)
+        self.assertFalse(os.get_inheritable(reader), "default exec must not inherit this FD")
+        matches = _take_owned_target_matcher(reader)
+        with self.assertRaises(OSError):
+            os.fstat(reader)
+        for value in (None, "", PUBLIC_INITIAL, PUBLIC_OOB, expected + "\n",
+                      expected.replace("\u00e4", "a\u0308"), b"PUBLIC dummy", "\ud800"):
+            self.assertFalse(matches(value), "non-target role cannot be accepted")
+        self.assertTrue(matches(expected), "positive target role is independently recognized")
+
+    def test_target_witness_pipe_contains_only_ephemeral_equality_frame(self):
+        expected = "PUBLIC independent target only"
+        key = bytes(range(32))
+        with mock.patch.object(os, "urandom", return_value=key) as source:
+            with mock.patch.object(os, "write", wraps=os.write) as write:
+                reader = _new_owned_target_witness(expected)
+        try:
+            source.assert_called_once_with(32)
+            self.assertEqual(1, write.call_count)
+            wire = os.read(reader, 65)
+            self.assertEqual(b"", os.read(reader, 1), "the pipe writer must be closed")
+            self.assertEqual(64, len(wire))
+            self.assertNotIn(expected.encode("utf-8"), wire)
+            self.assertEqual(key + hmac.new(key, expected.encode("utf-8"), "sha256").digest(), wire)
+        finally:
+            os.close(reader)
+
+    def test_target_witness_rejects_incomplete_overlong_and_unsealed_frames(self):
+        closed, writer = os.pipe()
+        os.close(closed)
+        os.close(writer)
+        for invalid in (None, False, 0, -1, closed):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                    RuntimeError, "^FIXTURE HOLD: invalid owned target witness$"):
+                _take_owned_target_matcher(invalid)
+        for size, sealed in ((0, True), (63, True), (65, True), (64, False)):
+            with self.subTest(size=size, sealed=sealed):
+                reader, writer = os.pipe()
+                try:
+                    os.write(writer, b"x" * size)
+                    if sealed:
+                        os.close(writer)
+                        writer = None
+                    with self.assertRaisesRegex(RuntimeError, "^FIXTURE HOLD: invalid owned target witness$"):
+                        _take_owned_target_matcher(reader)
+                    with self.assertRaises(OSError):
+                        os.fstat(reader)
+                finally:
+                    if writer is not None:
+                        os.close(writer)
+
+
 def emit_public_failure_summary(result, secrets):
     """Failure-only fixed-schema diagnostic; never serialize free text/argv."""
     commands = (
@@ -737,8 +1343,8 @@ def _fixture_clock_patch(app, *, sleep, monotonic=None):
 
 class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
-        cls.kat = required_external_kat()
+    def setUpClass(cls, *, vector_factory=public_workflow_vector):
+        cls.kat = vector_factory()
         if not shutil.which("ssh-keygen") or not shutil.which("sh"):
             raise RuntimeError("FIXTURE HOLD: actual public-key validator and local shell required")
         # Missing API/backend is a prerequisite ERROR, not a fabricated behavior
@@ -746,15 +1352,23 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
         probe = load_script("target_workflow_prerequisite", INITIAL)
         for algorithm in ("SHA512", "YESCRYPT"):
             if not probe.verify_password_hash(cls.kat["PASSWORD"], cls.kat[algorithm]):
-                raise RuntimeError("FIXTURE HOLD: original positive KAT unavailable")
+                raise RuntimeError("FIXTURE HOLD: positive workflow vector did not match")
             if probe.verify_password_hash("Incorrect123!", cls.kat[algorithm]):
-                raise RuntimeError("FIXTURE HOLD: original negative KAT unavailable")
+                raise RuntimeError("FIXTURE HOLD: wrong password matched workflow vector")
         with mock.patch.object(sys, "argv", ["90-c2-generate_configs.py"]):
             cls.c2 = load_script("target_workflow_actual_c2", C2)
 
     def fixture(self, folder, *, scenario="normal", expiry=True, configured=False,
-                initial=PUBLIC_INITIAL):
+                initial=PUBLIC_INITIAL, _cache_owned_role_witness=False):
         root = Path(folder)
+        if _cache_owned_role_witness:
+            if (not stat.S_ISDIR(root.lstat().st_mode) or initial != PUBLIC_INITIAL
+                    or scenario != "normal" or expiry is not False):
+                raise RuntimeError("FIXTURE HOLD: invalid cache role fixture scope")
+            root = root.resolve(strict=True)
+            cache_root_id = _owned_cache_root(root)
+            cache_files = OwnedCacheFileFixture(root, cache_root_id,
+                                               (self.kat["PASSWORD"], self.kat["SHA512"], self.kat["YESCRYPT"]))
         tool = root / "infiniband/bringup/xdr-initial-setup"
         tool.mkdir(parents=True)
         neutral = root / "infra/infra-neutral.conf"
@@ -782,9 +1396,14 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                             "fixture Leaf module must match its exact bound current source")
         app = load_script("target_workflow_" + root.name.replace("-", "_"), own_source)
         project = root / "project"
-        project.mkdir()
         global_path = project / "01-global.yaml"
-        global_path.write_text(global_text(self.kat), encoding="utf-8")
+        if _cache_owned_role_witness:
+            project.mkdir(mode=0o700)
+            cache_files.write_hash_yaml(global_path, global_text(self.kat).encode("utf-8"),
+                                        (self.kat["SHA512"], self.kat["YESCRYPT"]))
+        else:
+            project.mkdir()
+            global_path.write_text(global_text(self.kat), encoding="utf-8")
         (tool / "01-global.yaml").symlink_to(global_path)
         csv = root / "ib.csv"
         csv.write_text(
@@ -815,12 +1434,14 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
         stub.write_text(u4_peer_program(SSH_PROGRAM), encoding="utf-8")
         stub.chmod(0o600)
         config = root / "transport-config.json"
-        config.write_text(json.dumps({
-            "initial": initial, "target": self.kat["PASSWORD"], "oob": PUBLIC_OOB,
-            "scenario": scenario, "expiry": expiry, "global_path": str(global_path),
-            "key_script_sha256": hashlib.sha256(app._KEY_INSTALL_SCRIPT.encode()).hexdigest(),
-            "key_lines": laptop + management,
-        }), encoding="utf-8")
+        transport_config = {}
+        if not _cache_owned_role_witness:
+            transport_config.update(initial=initial, target=self.kat["PASSWORD"], oob=PUBLIC_OOB)
+        transport_config.update(
+            scenario=scenario, expiry=expiry, global_path=str(global_path),
+            key_script_sha256=hashlib.sha256(app._KEY_INSTALL_SCRIPT.encode()).hexdigest(),
+            key_lines=laptop + management)
+        config.write_text(json.dumps(transport_config), encoding="utf-8")
         config.chmod(0o600)
         state = root / "device-state.json"
         state.write_text(json.dumps({
@@ -831,13 +1452,17 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
         cron = root / "owned-crontab.txt"
         cron.write_text(FOREIGN_CRON, encoding="ascii")
         cron.chmod(0o600)
-        return dict(root=root, tool=tool, app=app, source=own_source, source_nine=source_nine,
+        fixture = dict(root=root, tool=tool, app=app, source=own_source, source_nine=source_nine,
                     csv=csv, p2p=p2p, global_path=global_path, cache=root / "out/targets.json",
                     credentials=tool / "xdr-initial-setup-logs/auto.env", marker=tool / "xdr-initial-setup-logs/auto-watch.state",
                     terminal=tool / "xdr-initial-setup-logs/auto-terminal.json", cron=cron, config=config,
                     state=state, stub=stub, auth=auth, old_key=old_key, laptop=laptop,
                     management=management, control=control, control_before=bound_file(control),
                     boundary_errors=[], observations=[])
+        if _cache_owned_role_witness:
+            fixture["cache_owned_root_id"] = cache_root_id
+            fixture["cache_files"] = cache_files
+        return fixture
 
     def events(self, f):
         path = f["root"] / "transport-events.jsonl"
@@ -866,6 +1491,8 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
 
     def write_credentials(self, f, target):
         # Independent extended KEY=VALUE input, not a SUT writer oracle.
+        if f.get("cache_owned_root_id") is not None:
+            raise RuntimeError("FIXTURE HOLD: readonly cache fixture cannot write credential state")
         f["credentials"].parent.mkdir(parents=True, exist_ok=True)
         lines = ["NVOS_INITIAL_PASSWORD=" + json.loads(f["config"].read_text())["initial"],
                  "ZTP_ETH_PASSWORD_EXAMPLE_JUMP01=" + PUBLIC_OOB]
@@ -876,6 +1503,16 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
 
     def invoke(self, f, *options, cron_round=False, uncertain=False):
         app, errors = f["app"], f["boundary_errors"]
+        cache_root_id = f.get("cache_owned_root_id")
+        cache_files = f.get("cache_files")
+        profile_scope = f.get("owned_profile_witness_scope")
+        if profile_scope is not None and (
+                profile_scope is not _OWNED_PROFILE_WITNESS_SCOPE or cache_root_id is None):
+            raise RuntimeError("FIXTURE HOLD: invalid readonly profile witness scope")
+        readonly_options = (("--generate-json",), ()) if profile_scope is _OWNED_PROFILE_WITNESS_SCOPE else (
+            ("--generate-json",), ("--execution-mode", "auto"))
+        if cache_root_id is not None and (cron_round or uncertain or options not in readonly_options):
+            raise RuntimeError("FIXTURE HOLD: cache witnesses require the two readonly invocations")
         real_run, real_execve = subprocess.run, os.execve
         real_fork, real_killpg, real_kill = app.pty.fork, os.killpg, os.kill
         real_waitpid, real_clock = os.waitpid, time.monotonic
@@ -891,6 +1528,10 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                 "--execution-mode", "management", *options]
         def fail(stage, exc):
             errors.append({"stage": stage, "exception_type": type(exc).__name__})
+        def reject_secret_text(values):
+            for value in values:
+                if type(value) is str:
+                    cache_files.check(value.encode("utf-8"))
         def run(command, *args, **kwargs):
             try:
                 if command == ["crontab", "-l"]:
@@ -898,6 +1539,8 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                     self.assertTrue(kwargs.get("capture_output") is True and kwargs.get("text") is True)
                     return subprocess.CompletedProcess(command, 0, f["cron"].read_text(), "")
                 if command == ["crontab", "-"]:
+                    if cache_root_id is not None:
+                        raise RuntimeError("FIXTURE HOLD: readonly cache cannot write crontab")
                     self.assertFalse(args)
                     self.assertTrue(type(kwargs.get("input")) is str)
                     f["cron"].write_text(kwargs["input"], encoding="utf-8")
@@ -928,28 +1571,64 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                 if command == [validator, "-l", "-E", "sha256", "-f", "/dev/stdin"]:
                     self.assertFalse(args)
                     self.assertTrue(kwargs.get("timeout") == 10 and kwargs.get("check") is False)
+                    if cache_files is not None:
+                        public_inputs = (public_key(17, "laptop"), public_key(18, "management"))
+                        self.assertTrue(kwargs.get("input") in public_inputs
+                                        and set(kwargs) == {"input", "capture_output", "text", "timeout", "check"}
+                                        and kwargs["capture_output"] is True and kwargs["text"] is True,
+                                        "FIXTURE HOLD: SSH key validator input is not the qualified PUBLIC vector")
+                        reject_secret_text((kwargs["input"],))
+                        kwargs["env"] = {"PATH": os.defpath, "LC_ALL": "C", "LANG": "C",
+                                         "PYTHONDONTWRITEBYTECODE": "1"}
                     return real_run(command, **kwargs)
                 raise AssertionError("unexpected external subprocess boundary")
             except BaseException as exc:
                 fail("subprocess.run", exc)
                 raise
         def execvp(executable, command):
+            readers = []
             try:
                 self.assertEqual("ssh", executable)
                 self.assertTrue(type(command) is list and command and command[0] == "ssh")
+                if cache_root_id is not None:
+                    if (_owned_cache_root(f["root"]) != cache_root_id
+                            or f["stub"] != f["root"] / "owned-ssh.py"
+                            or f["config"] != f["root"] / "transport-config.json"):
+                        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+                    peer_id, peer = bound_file(f["stub"])
+                    if (stat.S_IMODE(peer_id[2]) != 0o600 or peer_id[3] != os.getuid()
+                            or peer.count(b"C = _owned_cache_config_and_roles(config_path)") != 1):
+                        raise RuntimeError(_OWNED_TARGET_WITNESS_HOLD)
+                    reject_secret_text((str(f["stub"]), str(f["config"]), *command))
+                    for value in (PUBLIC_INITIAL, self.kat["PASSWORD"], PUBLIC_OOB):
+                        readers.append(_new_owned_target_witness(value))
+                    for fd in readers:
+                        os.set_inheritable(fd, True)
                 real_execve(sys.executable, [sys.executable, "-I", "-S", "-B",
-                             str(f["stub"]), str(f["config"]), *command[1:]], {
+                             str(f["stub"]), str(f["config"]), *map(str, readers), *command[1:]], {
                     "PATH": os.defpath, "LC_ALL": "C", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1"})
             except BaseException as exc:
+                for fd in readers:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 # This branch is in the owned PTY child. Parent RAM lists are
                 # not shared; use the same PUBLIC receipt, never secret repr.
                 raw = (json.dumps({"kind": "adapter-error", "stage": "execvp",
                                    "exception_type": type(exc).__name__}) + "\n").encode()
-                fd = os.open(f["root"] / "transport-events.jsonl", os.O_WRONLY|os.O_APPEND|os.O_CREAT, 0o600)
-                try:
-                    os.write(fd, raw)
-                finally:
-                    os.close(fd)
+                events_path = f["root"] / "transport-events.jsonl"
+                if cache_files is not None:
+                    try:
+                        cache_files.append_adapter_error(events_path, raw)
+                    finally:
+                        os._exit(86)
+                else:
+                    fd = os.open(events_path, os.O_WRONLY|os.O_APPEND|os.O_CREAT, 0o600)
+                    try:
+                        os.write(fd, raw)
+                    finally:
+                        os.close(fd)
                 os._exit(86)
         def getpass(label):
             try:
@@ -971,6 +1650,8 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
             pair = real_fork()
             if pair[0] > 0:
                 child_slots.append({"pid": pair[0], "master": pair[1]})
+                if cache_files is not None:
+                    cache_files.register_pty(pair[1])
             return pair
         def ready(pid):
             return uncertain and (f["root"] / "uncertain-ready").is_file() and any(
@@ -1012,7 +1693,14 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                 raise
         clean_env = {"PATH": os.defpath, "LC_ALL": "C", "LANG": "C",
                      "PYTHONDONTWRITEBYTECODE": "1",
-                     "NVOS_INITIAL_PASSWORD": json.loads(f["config"].read_text())["initial"]}
+                     "NVOS_INITIAL_PASSWORD": (PUBLIC_INITIAL if cache_root_id is not None else
+                                               json.loads(f["config"].read_text())["initial"])}
+        def guarded_print(*values, sep=" ", end="\n", **kwargs):
+            # Both app.log and app.report_detail write through this actual print
+            # boundary; preserve their normal stdout, report and flush behavior.
+            text = (" " if sep is None else sep).join(map(str, values))
+            reject_secret_text((text + ("\n" if end is None else end),))
+            return builtins.print(text, end=end, **kwargs)
         try:
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.object(sys, "path", list(sys.path)))
@@ -1027,6 +1715,10 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                 for name in saved_tools:
                     del sys.modules[name]
                 stack.enter_context(mock.patch.object(app, "_TOOLS_ROOT", None))
+                if cache_root_id is not None:
+                    reject_secret_text((*argv, *clean_env.values()))
+                    stack.enter_context(mock.patch.object(app, "print", new=guarded_print, create=True))
+                    stack.enter_context(cache_files.subject())
                 stack.enter_context(mock.patch.dict(os.environ, clean_env, clear=True))
                 stack.enter_context(mock.patch.object(sys, "argv", argv))
                 stack.enter_context(mock.patch.object(sys, "stdin", _OwnedTTY()))
@@ -1067,6 +1759,11 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
                     real_waitpid(slot["pid"], 0)
                     actual_cleanup.append("FIXTURE_DRAIN_NOT_SUT")
         events = self.events(f)
+        if cache_root_id is not None:
+            for path in (f["config"], f["state"], f["root"] / "transport-events.jsonl",
+                         f["root"] / "out/report.log"):
+                if path.exists() or path.is_symlink():
+                    reject_secret_text((bound_file(path)[1].decode("utf-8"),))
         self.assertEqual([], errors, "external adapter failures must never become product PASS")
         self.assertEqual([], [e for e in events if e["kind"] == "adapter-error"],
                          "child-side adapter failure is fixture HOLD, not behavior rejection")

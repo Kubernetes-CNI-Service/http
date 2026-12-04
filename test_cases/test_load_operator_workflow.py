@@ -284,8 +284,9 @@ class _OperatorFlow(M3.SystemdLoadMainFixture):
 
     # ---------------------------------------------------------------- upgrade
     def upgrade(self, flow, *, euid: int, sudo=None, owner_uid: int | None = None):
-        """upgrade.py's real __main__ block through agentW10's in-process launcher; its inline rule gets the
-        same inputs (euid, passwd, project owner; the environment is the process's)."""
+        """upgrade.py's real main() through agentW10's in-process launcher (v3.1.9 A6: the v1 entry and its inline
+        rule retired; the remaining entry uses tools/operator_identity.py, which gets the same inputs here: euid,
+        passwd, project owner; the environment is the process's)."""
         owner = flow.u.pw_uid if owner_uid is None else owner_uid
         getpwuid, getpwnam = self.passwd(flow)
 
@@ -293,17 +294,17 @@ class _OperatorFlow(M3.SystemdLoadMainFixture):
             os.stat(path)          # as agentL57's resolution(): a missing project stays a new one (O11 ④)
             return SimpleNamespace(st_uid=owner)
 
-        rule = functools.partial(W10.REAL_INLINE_RULE, euid=euid, getpwuid=getpwuid, getpwnam=getpwnam,
+        rule = functools.partial(W10.REAL_SHARED_RULE, euid=euid, getpwuid=getpwuid, getpwnam=getpwnam,
                                  stat=project_owner)
         environ = {} if sudo is None else {"SUDO_USER": sudo.pw_name, "SUDO_UID": str(sudo.pw_uid),
                                            "SUDO_GID": str(sudo.pw_gid)}
         self.home = getpwuid(euid).pw_dir          # the launcher's HOME: the account that runs it
-        args = ("--inspect-only", "--project", str(flow.project))
+        args = ("--plan", "--project", str(flow.project))
         before = sorted(L57.entries_by_inode(flow.project).values())
         with L57.recorded_fchown() as calls:
-            recorder, stderr = W10._EntryHarness.run_upgrade(
-                self, args, euid=euid, environ=environ, runtime_present=True,
-                extra=(mock.patch.object(W10.app, "_resolve_operator", rule),))
+            recorder, stderr = W10._EntryHarness.run_upgrade2(
+                self, args, euid=euid, environ=environ,
+                extra=(mock.patch.object(W10.OI, "resolve_operator", rule),))
         return SimpleNamespace(recorder=recorder, stderr=stderr, args=args, chowns=calls,
                                project_unchanged=before == sorted(L57.entries_by_inode(flow.project).values()))
 

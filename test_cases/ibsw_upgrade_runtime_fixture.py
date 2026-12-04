@@ -14,7 +14,7 @@ from unittest import mock
 from test_cases import test_fleet_engine as fake
 from test_cases import test_ibsw_upgrade_entry_runtime as entry_contract
 
-import ibsw_v2_device as ib
+import ibsw_device as ib
 from ibsw_upgrade_contract import InventoryDevice
 
 HEADER = ("hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,lo_ip,bgp_asn,"
@@ -109,10 +109,10 @@ switches:
         self.ops.available = None          # matches LiveOps' backwards-compatible unbound default
         return self.ops
 
-    def run(self, extra=()):
+    def run(self, extra=(), *, component="os"):
         import fleet_ssh
         import fleet_engine
-        argv = ["--os", "--identity", str(self.private), "--management-public-key", str(self.public),
+        argv = ["--" + component, "--identity", str(self.private), "--management-public-key", str(self.public),
                 "--known-hosts", str(self.hosts), "--server-link", "1G", "--progress-seconds", "1", *extra]
         with contextlib.ExitStack() as stack:
             original_init = fleet_engine.Engine.__init__
@@ -133,5 +133,5 @@ switches:
         return code
 
     def reports(self):
-        root = self.project / "99-output-ib_nvl/bringup/xdr-upgrade-v2-logs"
+        root = self.project / "99-output-ib_nvl/bringup/xdr-upgrade-logs"
         return [json.loads(path.read_text()) for path in root.glob("*/run-report.json")]

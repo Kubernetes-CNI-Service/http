@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from test_cases.module_loader import load_script
+from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = load_script("initial_target_policy_draft",
@@ -93,17 +94,15 @@ def project_global(setting):
     )
 
 class IndependentTargetCredentialPolicyDraftTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.kat = required_external_kat()
-
     def test_original_external_sha512_and_yescrypt_pairs_use_real_backend(self):
+        self.kat = required_external_kat()
         for algorithm in ("SHA512", "YESCRYPT"):
             with self.subTest(algorithm=algorithm):
                 self.assertTrue(APP.verify_password_hash(self.kat["PASSWORD"], self.kat[algorithm]))
                 self.assertFalse(APP.verify_password_hash("Incorrect123!", self.kat[algorithm]))
 
     def test_worker_uses_stdin_only_and_backend_timeout_is_fail_closed(self):
+        self.kat = required_external_kat()
         reply = subprocess.CompletedProcess([], 0, '{"status":"match"}', "")
         # Sole transport MODEL. This does not replace the real external KAT
         # method above or qualify a native crypt library.
@@ -154,6 +153,7 @@ class IndependentTargetCredentialPolicyDraftTests(unittest.TestCase):
                          "diagnostic must not disclose the KAT setting")
 
     def test_interactive_target_matches_project_and_changed_global_invalidates_cached_secret(self):
+        self.kat = public_workflow_vector()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "01-global.yaml"
             original = project_global(self.kat["YESCRYPT"])
@@ -181,6 +181,7 @@ class IndependentTargetCredentialPolicyDraftTests(unittest.TestCase):
             changed_prompts.assert_not_called()
 
     def test_explicit_auto_target_is_real_verified_and_never_prompts_or_uses_oob(self):
+        self.kat = public_workflow_vector()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "01-global.yaml"
             path.write_text(project_global(self.kat["YESCRYPT"]), encoding="utf-8")
@@ -198,6 +199,7 @@ class IndependentTargetCredentialPolicyDraftTests(unittest.TestCase):
             prompts.assert_not_called()
 
     def test_supplied_target_rejects_non_string_length_and_non_printable_ascii_before_backend(self):
+        self.kat = public_workflow_vector()
         samples = (
             ("missing", None), ("boolean", True), ("integer", 7),
             ("list", []), ("mapping", {}),
@@ -225,6 +227,7 @@ class IndependentTargetCredentialPolicyDraftTests(unittest.TestCase):
                     prompts.assert_not_called()
 
     def test_supplied_target_accepts_inclusive_ascii_shape_before_modeled_match(self):
+        self.kat = public_workflow_vector()
         # This is only syntax admission through a clearly MODELED hash boundary.
         # The original external 12-character SHA512/yescrypt real pairs remain
         # independently required above. No new KAT is generated here.
@@ -254,7 +257,9 @@ class IndependentTargetCredentialPolicyDraftTests(unittest.TestCase):
 class ProjectPasswordGlobalParserDraftTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.kat = required_external_kat()
+        # These four methods exercise actual YAML identity, parsing and source
+        # selection; none attests the pinned external known-answer file.
+        cls.kat = public_workflow_vector()
 
     def test_account_ib_override_and_prior_alias_have_independent_literal_authorities(self):
         # Common admin and IB operator intentionally share one real setting;

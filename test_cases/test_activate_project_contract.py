@@ -1580,56 +1580,6 @@ class WP9bReaderDirectTests(unittest.TestCase):
             with self.assertRaisesRegex(unload.UnloadError, "activate-project -> template"):
                 unload.resolve_project(None)
 
-    def test_ibsw_managed_inputs_bind_the_pointer_project_and_hold_the_pointer(self):
-        # 详细工作指导 WP-9 class 1/5 and O7: the v1 upgrade library takes the project from the pointer and the
-        # link texts from the table; v1 keeps reading the project's 02 (O7 (c)).
-        inputs = load_script("wp9b_readers_ibsw_inputs", ROOT / "tools/ibsw_upgrade_inputs.py")
-        project = self.day0 / "site-p"
-        (project / "01-global.yaml").write_text(
-            "schema_version: 2\ncommon:\n  mgmt:\n    http:\n      status: enabled\n"
-            "      address: 192.0.2.254\n      port: 8088\n      http_root: /var/www/html\n"
-            "switches:\n- ib:\n    version: '25.03.1010'\n", encoding="utf-8")
-        header = ("hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,"
-                  "lo_ip,bgp_asn,bgp_ports,bond_ports,bond_type,bond_mac,peerlink_ports,vrl")
-        rows = [f"ew-spine{n:02d}.example,ib,NA,192.0.2.{n},24,192.0.2.254,02:00:00:00:00:{n:02x}" + "," * 12
-                for n in (1, 2)]
-        (project / "02-devices_config.csv").write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
-        (project / "02-dhcp-subnet_config.csv").write_text("header\n", encoding="utf-8")
-        (project / "ib.csv").symlink_to("02-devices_config.csv")  # the template default (decision E)
-        (project / "99-output-ztp").mkdir()
-        (project / "99-output-ib_nvl/bringup/xdr-upgrade-logs").mkdir(parents=True)
-        for relative, fixed in (
-            ("infiniband/01-global.yaml", "01-global.yaml"), ("infiniband/ib.csv", "ib.csv"),
-            ("ztp/config/cumulus/template/01-global.yaml", "01-global.yaml"),
-            ("ztp/config/cumulus/template/02-devices_config.csv", "02-devices_config.csv"),
-            ("ztp/config/isc-dhcp-server/02-subnet_config.csv", "02-dhcp-subnet_config.csv"),
-            ("ztp/status", "99-output-ztp"),
-            ("infiniband/bringup/xdr-upgrade/xdr-upgrade-logs", "99-output-ib_nvl/bringup/xdr-upgrade-logs"),
-        ):
-            self.link(relative, CONTRACT.pointer_link_target(relative, fixed))
-        entry = self.root / "infiniband/bringup/xdr-upgrade"
-        (entry / "01-global.yaml").symlink_to("../../01-global.yaml")
-        (entry / "ib.csv").symlink_to("../../ib.csv")
-        plan = inputs.InputPaths(project=None, csv_path=str(entry / "ib.csv"),
-                                 global_path=str(entry / "01-global.yaml"),
-                                 output_path=str(entry / "xdr-upgrade-logs/run-1/plan.json"))
-        self.point("site-p")
-        with inputs.open_managed_inputs(plan) as scope:
-            self.assertEqual(["ew-spine01.example", "ew-spine02.example"],
-                             [device.hostname for device in scope.inventory().devices])
-            self.point("site-q")  # R-016 §5.1: one run reads one project; a switch is not adopted
-            with self.assertRaises(ValueError):
-                scope.verify()
-        self.point(None)
-        with self.assertRaisesRegex(ValueError, "no active project"):
-            inputs.open_managed_inputs(plan)
-        self.point("site-p")
-        direct = self.root / "infiniband/01-global.yaml"
-        direct.unlink()
-        direct.symlink_to("../DAY0-Prepare/site-p/01-global.yaml")  # an earlier setup's direct form
-        with self.assertRaisesRegex(ValueError, "managed global is not the exact"):
-            inputs.open_managed_inputs(plan)
-
     def test_load_resolves_the_pointer_and_binds_receipt_links_through_it(self):
         from unittest import mock
         load = load_script("wp9b_readers_load", ROOT / "DAY0-Prepare/11-load.py")

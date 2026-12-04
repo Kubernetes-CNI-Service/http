@@ -20,7 +20,7 @@ import fleet_engine
 import fleet_link
 import fleet_probe
 import fleet_ssh as ssh
-import ibsw_v2_device as ib
+import ibsw_device as ib
 import ibsw_upgrade_access as v1_access
 import test_ibsw_upgrade_connection_drops as direct
 from ibsw_upgrade_contract import load_global_text, normalize_upgrade

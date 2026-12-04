@@ -9,6 +9,7 @@ import re
 import shlex
 import stat
 import tempfile
+from types import MappingProxyType
 
 from test_cases.native_cpld_safe_image import (
     COPY_FILES as BASE_FILES, CORE_COPY_FILES as CORE_BASE_FILES,
@@ -57,7 +58,9 @@ COPY_FILES = BASE_FILES + EXTRA_FILES
 # pointer_link_specs and pointer_link_target to ibsw_upgrade_inputs.py.  Compared whole only; no inverse layer.
 # Q067/r539: retain every old whole pin. Only project_contract gains the exact
 # extraction DATA inverse below; current executable dependency binds separately.
-PRODUCTION_PINS = {
+# D9-3 transition: these exact old source bytes are historical only.
+# Do not alias this map to the distinct, source-only V2 values.
+HISTORICAL_PRODUCTION_PINS = {
     'tools/_package_common.py': '78ac5f337b1cb4c14a99ed7ccdbca69449ac8e8ac81725d222dd46897ad6bc56',
     'tools/project_contract.py': '100c0b0f19b70d46ac89b1be2f82411f894421062c49b7926e7d2efb35b3cefd',
     'tools/ssh_key_preparation.py': '16a383dfff78cfb9410db50d63ae4b25ad885021445ce8567c9a6d95f2a36352',
@@ -78,6 +81,27 @@ PRODUCTION_PINS = {
     RUNNER: 'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2',
     'infiniband/bringup/xdr-upgrade/requirements.txt': 'c423e2d749ccb1ca7e5434c36f465a3906a874e3fe46f5e1abd9649861eb17e7',
 }
+
+# D9-3: fixed (size, sha256) for the 13 original pin paths still consumed
+# by the V2 entry/family, including the reused upgrade.py path. Values are
+# independently recomputed from d5b2f56's exact Git blobs; never adopt
+# present checkout bytes. This audit is neither the 27-path registration
+# scope nor a closure or permission to execute an image.
+PRODUCTION_PINS = MappingProxyType({
+    'infiniband/bringup/xdr-upgrade/upgrade-component.sh': (9702, '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
+    'infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh': (594, 'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2'),
+    'infiniband/bringup/xdr-upgrade/upgrade.py': (59318, 'ef8c98c6decd4c2cc3f16ddf1e04850cfb98bfdde998bb814b80ea160f5eb85e'),
+    'infiniband/bringup/xdr-upgrade/upgrade.sh': (348, '0ddbbf01f920bb3f4d6dcd9406083c8ca407d8edba94aad49669b8bb36899e65'),
+    'tools/ib_bringup_runtime_guard.py': (3480, 'f8f7815ec8438d21749d1a0bda3bf3ae47d485cf40e81e98ddcf594fc447f594'),
+    'tools/ibsw_upgrade_access.py': (17034, 'eebf445a0fc4eec927bac159f88df888e66854fe1955cf9060dba73cc4918795'),
+    'tools/ibsw_upgrade_component.py': (18005, 'f82728f37538512873468f6d7e51a8718a0412c0aa47ec615f8dbad8c0ce8226'),
+    'tools/ibsw_upgrade_contract.py': (42871, 'dee681fa58753b6692841614d21b1a142e5f6a43ea6f7493e76a72c7849ad1d5'),
+    'tools/ibsw_upgrade_executor.py': (24644, 'c89c6c1c267e490ee507941c3a3480e314ef8564dfc054063af721399f9aa500'),
+    'tools/ibsw_upgrade_observer.py': (29684, '90a8cb1a59e39b27c3789b1ed7e66ea9cf17d8d1d6a8bf9c8e45ba076778b5a9'),
+    'tools/ibsw_upgrade_schedule.py': (21605, 'ca386331fa80fcd7aea40549bc31f4671d6492752950465f89c0d0201a1205a7'),
+    'tools/project_contract.py': (156241, 'e3225c8152b38855d59f4e15033ff3f16395565030b6075cab13221ceacf32a7'),
+    'tools/ssh_key_preparation.py': (25525, '16a383dfff78cfb9410db50d63ae4b25ad885021445ce8567c9a6d95f2a36352'),
+})
 
 
 def _sha(raw):
@@ -1168,7 +1192,7 @@ def _restore_native_os_layer(sources):
             cursor = position + len(new)
         pieces.append(payload[cursor:])
         original = b''.join(pieces)
-        if _sha(original) != PRODUCTION_PINS[path]:
+        if _sha(original) != HISTORICAL_PRODUCTION_PINS[path]:
             raise AssertionError('whole original U source SHA differs after finite native OS inverse')
         restored[path] = original
     return restored
@@ -1264,7 +1288,7 @@ def _restore_native_display_layer(payload):
         cursor = offset + len(new)
     pieces.append(payload[cursor:])
     original = b''.join(pieces)
-    if _sha(original) != PRODUCTION_PINS[_NATIVE_DISPLAY_ENTRY]:
+    if _sha(original) != HISTORICAL_PRODUCTION_PINS[_NATIVE_DISPLAY_ENTRY]:
         raise AssertionError('whole original entry SHA differs after display2 inverse')
     return original
 
@@ -2666,7 +2690,7 @@ def _restore_initial_setup_latest_yaml_layer(payload):
 
 
 def _restore_project_pointer_layer(payload):
-    before = PRODUCTION_PINS['tools/project_contract.py']
+    before = HISTORICAL_PRODUCTION_PINS['tools/project_contract.py']
     if type(payload) is not bytes:
         raise AssertionError('whole project pointer source bytes required')
     if _sha(payload) == _INITIAL_SETUP_LATEST_YAML_PC_POSTIMAGE:
@@ -2895,17 +2919,17 @@ def _restore_post_ready_settle_pipeline_layer(payload):
         cursor = offset + len(new)
     pieces.append(payload[cursor:])
     original = b''.join(pieces)
-    if _sha(original) != PRODUCTION_PINS[_POST_READY_SETTLE_PIPELINE]:
+    if _sha(original) != HISTORICAL_PRODUCTION_PINS[_POST_READY_SETTLE_PIPELINE]:
         raise AssertionError('whole pinned pipeline SHA differs after post-ready settle inverse')
     return original
 
 
 def _native_os_reviewed_source_bytes(files):
     """Preserve baseline19 pins; accept only whole baseline OR exact new layer."""
-    if type(files) is not dict or any(path not in files for path in PRODUCTION_PINS):
+    if type(files) is not dict or any(path not in files for path in HISTORICAL_PRODUCTION_PINS):
         raise AssertionError('complete reviewed production source vector required')
     original = dict(files)
-    if _sha(original['tools/project_contract.py']) != PRODUCTION_PINS['tools/project_contract.py']:
+    if _sha(original['tools/project_contract.py']) != HISTORICAL_PRODUCTION_PINS['tools/project_contract.py']:
         _verify_project_pointer_source(original)
         original['tools/project_contract.py'] = _restore_project_pointer_layer(original['tools/project_contract.py'])
     # A1 is outermost: restore .3 offsets before BIOS/native OS source layers.
@@ -2918,7 +2942,7 @@ def _native_os_reviewed_source_bytes(files):
     raw = original[_POST_READY_SETTLE_PIPELINE]
     if type(raw) is bytes and any(new in raw for _, _, _, new in _POST_READY_SETTLE_PIPELINE_REGIONS):
         original[_POST_READY_SETTLE_PIPELINE] = _restore_post_ready_settle_pipeline_layer(raw)
-    if _sha(original[_NATIVE_DISPLAY_ENTRY]) != PRODUCTION_PINS[_NATIVE_DISPLAY_ENTRY]:
+    if _sha(original[_NATIVE_DISPLAY_ENTRY]) != HISTORICAL_PRODUCTION_PINS[_NATIVE_DISPLAY_ENTRY]:
         # U6 (v3.1.6 A4b) is the outermost entry layer.
         if any(new in original[_NATIVE_DISPLAY_ENTRY]
                for _, _, _, new in _NATIVE_READY_DISPLAY_REGIONS):
@@ -2935,10 +2959,10 @@ def _native_os_reviewed_source_bytes(files):
         original[_NATIVE_DISPLAY_ENTRY] = _restore_native_display_layer(original[_NATIVE_DISPLAY_ENTRY])
     # A mixed old/new four-file layer is not supported. The strict inverse
     # rejects unchanged/missing hunks; baseline admission remains the old19 pins.
-    if not all(_sha(original[path]) == PRODUCTION_PINS[path] for path in _NATIVE_OS_PATHS):
+    if not all(_sha(original[path]) == HISTORICAL_PRODUCTION_PINS[path] for path in _NATIVE_OS_PATHS):
         layer = _restore_native_os_layer({path: original[path] for path in _NATIVE_OS_PATHS})
         original.update(layer)
-    if any(_sha(original[name]) != pin for name, pin in PRODUCTION_PINS.items()):
+    if any(_sha(original[name]) != pin for name, pin in HISTORICAL_PRODUCTION_PINS.items()):
         raise AssertionError('whole reviewed production source inverse differs')
     return original
 

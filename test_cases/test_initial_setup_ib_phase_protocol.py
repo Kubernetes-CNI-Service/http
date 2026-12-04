@@ -21,7 +21,7 @@ import time
 import unittest
 from unittest import mock
 from test_cases.module_loader import load_script
-from test_cases.test_initial_setup_target_password_policy import required_external_kat
+from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 
 ROOT=Path(__file__).resolve().parents[1]
 INITIAL=ROOT/"infiniband/bringup/xdr-initial-setup/initial-setup.py"
@@ -44,9 +44,16 @@ def snapshot(path):
         return before,raw
     finally:os.close(fd)
 
+# Pop the inherited read FD so both peers still parse the original SSH argv.
+_READ_PEER_ROLES = r'''
+with os.fdopen(int(sys.argv.pop(2)), "rb") as roles_stream:
+    C.update(json.load(roles_stream))
+'''
+
 PEER_PROGRAM=r'''import json, os, re, select, shlex, signal, sys, termios, time
 from pathlib import Path
 P = Path(sys.argv[1]); C = json.loads(P.read_text()); home = P.parent
+''' + _READ_PEER_ROLES + r'''
 def emit(text):
     os.write(1, text.encode())
 def event(kind, **values):
@@ -197,32 +204,63 @@ except BaseException as exc:
 raise SystemExit(rc)
 '''
 
+class PublicIBPhaseFixtureCustodyTests(unittest.TestCase):
+    def test_workflow_qualifies_real_hash_backend_without_external_kat_locator(self):
+        # IB protocol and bare expiry exercise devices/PTY models, not the identity
+        # of the external KAT. They must run with only the public workflow vector.
+        class Workflow(IndependentIBPhaseProtocolDraftTests):
+            pass
+        with mock.patch.dict(os.environ):
+            os.environ.pop("HTTP_TEST_INITIAL_SETUP_KAT_INPUT", None)
+            Workflow.setUpClass()
+        self.assertTrue(all(APP.verify_password_hash(Workflow.kat["PASSWORD"], Workflow.kat[name])
+                            for name in ("SHA512", "YESCRYPT")))
+
+    def test_fixture_birth_does_not_store_credential_roles(self):
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        # Supply distinct public sentinels so raw serialization cannot pass undetected.
+        model = IndependentIBPhaseProtocolDraftTests()
+        target, initial = "PUBLIC-IB-target-only-824", "PUBLIC-IB-initial-only-349"
+        model.kat = {"PASSWORD": target, "YESCRYPT": "PUBLIC-placeholder-hash"}
+        with tempfile.TemporaryDirectory(dir=owned_test_root()) as directory:
+            f = model.fixture(directory, "candidate-select", initial=initial)
+            for path in Path(directory).iterdir():
+                data = path.read_bytes()
+                self.assertFalse(any(token.encode() in data for token in (initial, target)),
+                                 f"credential role persisted in {path.name}")
+            self.assertEqual(set(json.loads(f["config"].read_text())), {"case", "global"})
+            self.assertTrue(f["env"].stat().st_size)
+            self.assertEqual(stat.S_IMODE(f["global_path"].stat().st_mode), 0o600)
+
+
 class IndependentIBPhaseProtocolDraftTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         required={"_phase_operation","_password_policy"}
         if not required.issubset(inspect.signature(APP.run_on_ib).parameters)or not hasattr(APP,"IBAuthenticationError")or not callable(getattr(APP,"_authenticate_ib_read",None)):
             raise RuntimeError("PREREQUISITE HOLD: reviewed phase/selector ABI not implemented; not a behavior RED")
-        cls.kat=required_external_kat()
+        cls.kat=public_workflow_vector()
         for algorithm in ("SHA512","YESCRYPT"):
             if not APP.verify_password_hash(cls.kat["PASSWORD"],cls.kat[algorithm])or APP.verify_password_hash("Incorrect123!",cls.kat[algorithm]):
-                raise RuntimeError("FIXTURE HOLD: original native KAT unavailable")
+                raise RuntimeError("FIXTURE HOLD: native public workflow vector did not qualify")
 
     def fixture(self,folder,case,*,initial="admin"):
         root=Path(folder)
         global_path=root/"01-global.yaml"
-        global_path.write_text("schema_version: 2\ncommon:\n  switch:\n    system:\n      hostname: PUBLIC-COMMON\nswitches:\n- ib:\n    system:\n      aaa:\n        user:\n          admin:\n            password: "
-            +json.dumps(self.kat["YESCRYPT"])
-            +"\n",encoding="utf-8")
+        fd = os.open(global_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write("schema_version: 2\ncommon:\n  switch:\n    system:\n      hostname: PUBLIC-COMMON\nswitches:\n- ib:\n    system:\n      aaa:\n        user:\n          admin:\n            password: "
+                         + json.dumps(self.kat["YESCRYPT"]) + "\n")
         env=root/"auto.env"
-        env.write_text("NVOS_INITIAL_PASSWORD="+initial+"\nNVOS_TARGET_PASSWORD="+self.kat["PASSWORD"]+"\nZTP_ETH_PASSWORD_EXAMPLE_JUMP01="+OOB+"\n",encoding="utf-8")
+        env.write_text("NVOS_INITIAL_PASSWORD=PUBLIC-unused-initial\nNVOS_TARGET_PASSWORD=PUBLIC-unused-target\nZTP_ETH_PASSWORD_EXAMPLE_JUMP01="+OOB+"\n",encoding="utf-8")
         env.chmod(0o600)
         # v3.1.3 guide table 4-2: the auto.env reader retires with --auto; the target password is
         # given directly to ProjectPasswordPolicy(target_password=...) by each test.  The file
         # stays as a credential leaf whose bytes the protocol must preserve (drive()).
         control=root/"foreign-control";control.write_bytes(b"PUBLIC-CONTROL\n");control.chmod(0o600)
         peer=root/"owned-peer.py";peer.write_text(PEER_PROGRAM,encoding="utf-8");peer.chmod(0o600)
-        config=root/"peer-config.json";config.write_text(json.dumps({"case":case,"initial":initial,"target":self.kat["PASSWORD"],"oob":OOB,"global":str(global_path)}),encoding="utf-8");config.chmod(0o600)
+        config=root/"peer-config.json";config.write_text(json.dumps({"case":case,"global":str(global_path)}),encoding="utf-8");config.chmod(0o600)
         ib=APP.Device("EXAMPLE-IB01","ib","203.0.113.2","203.0.113.2/24","203.0.113.1","02:00:00:00:00:17","","")
         eth=APP.Device("EXAMPLE-JUMP01","eth_jump","192.0.2.10","","","","","")
         target=APP.Target(ib,eth,"swp7","eth0")
@@ -277,8 +315,23 @@ class IndependentIBPhaseProtocolDraftTests(unittest.TestCase):
             try:
                 if name!="ssh"or type(argv)is not list or not argv or argv[0]!="ssh":
                     raise AssertionError("outside owned SSH executable boundary")
-                real_exec(sys.executable,[sys.executable,"-I","-S","-B",str(f["peer"]),str(f["config"]),*argv[1:]],
-                          dict(PATH=os.defpath,LC_ALL="C",LANG="C",PYTHONDONTWRITEBYTECODE="1"))
+                # This is already the owned fork child. Its peer needs the
+                # independent expected roles, not an echo of credentials seen on the PTY.
+                roles = json.dumps({"initial": f["initial"], "target": self.kat["PASSWORD"],
+                                    "oob": OOB}).encode("ascii")
+                reader, writer = os.pipe()
+                try:
+                    try:
+                        if len(roles) > os.fpathconf(writer, "PC_PIPE_BUF") or real_write(writer, roles) != len(roles):
+                            raise RuntimeError("public peer fixture roles exceed the atomic pipe bound")
+                    finally:
+                        real_close(writer)
+                    os.set_inheritable(reader, True)
+                    real_exec(sys.executable,[sys.executable,"-I","-S","-B",str(f["peer"]),str(f["config"]),
+                                              str(reader),*argv[1:]],
+                              dict(PATH=os.defpath,LC_ALL="C",LANG="C",PYTHONDONTWRITEBYTECODE="1"))
+                finally:
+                    real_close(reader)
             except BaseException as exc:
                 raw=(json.dumps(dict(kind="adapter-error",stage="exec",exception_type=type(exc).__name__))+"\n").encode()
                 fd=os.open(f["root"]/"peer-events.jsonl",os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
@@ -1287,6 +1340,7 @@ def _phase_order_drive(test,f,*,operation="auth-probe-readonly",policy=None,allo
 READ_ERRNO_PEER_PROGRAM=r'''import json, os, re, select, shlex, signal, sys, termios, time
 from pathlib import Path
 P = Path(sys.argv[1]); C = json.loads(P.read_text()); home = P.parent
+''' + _READ_PEER_ROLES + r'''
 def emit(text):
     os.write(1, text.encode())
 def event(kind, **values):

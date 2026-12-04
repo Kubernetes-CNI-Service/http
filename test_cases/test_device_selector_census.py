@@ -8,13 +8,12 @@ v3.1.7 guide WP-11 (:1619-1665).  The census reads the production files of the m
 - a bash file defines it when a `case` branch starts with --devices (`--devices)`, `--devices=*)`).
 Such a file must import tools.hostname_ranges (Python: an import statement, found with AST; bash: the
 literal text tools.hostname_ranges, the module its python3 heredoc imports).  tools/hostname_ranges.py itself
-is the shared module.  Three whitelist entries, each with a condition this test checks (guide WP-11 step 2):
-- v1 infiniband/bringup/xdr-upgrade/upgrade.py and tools/ibsw_upgrade_driver.py: owner 04 Q-023 (H10b-O1 (a))
-  「v1 不要写范围，要用范围请用 v2。R-003「所有脚本」是指我们最终要使用的脚本版本，不是要退役的脚本版本」;
-  valid only while tools/ibsw_upgrade_driver.py is in the tree (v3.1.9 A6 removes it and renames upgrade2.py
-  to upgrade.py, which then has to pass the census);
+is the shared module.  One whitelist entry, with a condition this test checks (guide WP-11 step 2):
 - ztp/config/nvos/template/P2P/p2p-to-validation.py: its --devices is the path of 02-devices_config.csv, not
   a selector (renamed by K5); valid only while its help still names 02-devices_config.csv.
+The two v1 entries (upgrade.py and tools/ibsw_upgrade_driver.py, owner 04 Q-023) expired with v3.1.9 A6, which
+retires v1 and renames upgrade2.py to upgrade.py; the renamed upgrade.py passes the census like any script
+(v3.1.9 guide WP-4 :269 「删 v1 upgrade.py、driver 两项到期白名单；新 upgrade.py 必须过普查」).
 """
 from __future__ import annotations
 
@@ -30,11 +29,8 @@ MANIFEST = ROOT / "test_cases/script_test_manifest.json"
 SHARED = "tools/hostname_ranges.py"
 MODULE = "tools.hostname_ranges"
 OPTIONS = ("--devices", "--node")
-V1_DRIVER = "tools/ibsw_upgrade_driver.py"
 P2PV = "ztp/config/nvos/template/P2P/p2p-to-validation.py"
 WHITELIST = {
-    "infiniband/bringup/xdr-upgrade/upgrade.py": "v1 retires in v3.1.9 A6 (owner 04 Q-023)",
-    V1_DRIVER: "v1 retires in v3.1.9 A6 (owner 04 Q-023)",
     P2PV: "--devices is the path of 02-devices_config.csv, renamed by K5",
 }
 # A bash case branch whose first pattern is --devices: "--devices)", "--devices=*)", "--devices|--x)".
@@ -86,7 +82,7 @@ class DeviceSelectorCensusTests(unittest.TestCase):
     def test_every_devices_option_uses_hostname_ranges(self):
         # 需求文档 :117「以后新增的脚本只要带 --devices，也必须使用同一个公共模块」; R-003「涉及脚本」
         files = production_files()
-        self.assertIn("infiniband/bringup/xdr-upgrade/upgrade2.py", files)
+        self.assertIn("infiniband/bringup/xdr-upgrade/upgrade.py", files)
         self.assertIn("ethernet/monitor/cron.sh", files)
         found = census(ROOT, files)
         self.assertEqual({path: options for path, options in found.items() if path not in WHITELIST}, {},
@@ -95,9 +91,6 @@ class DeviceSelectorCensusTests(unittest.TestCase):
     def test_whitelist_entries_still_apply(self):
         # guide WP-11 step 2: an entry whose condition no longer holds must be deleted from WHITELIST
         files = production_files()
-        self.assertTrue((ROOT / V1_DRIVER).is_file(),
-                        "tools/ibsw_upgrade_driver.py is gone (v3.1.9 A6): delete the two v1 whitelist entries; "
-                        "the renamed upgrade.py must pass the census")
         found = census(ROOT, files)
         for path in WHITELIST:
             with self.subTest(path=path):

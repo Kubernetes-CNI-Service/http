@@ -830,7 +830,7 @@ class BringupResultsContractTests(unittest.TestCase):
 
 # WP7 transport/stage tests-first.  The original 440 lines above stay byte-exact.
 # No shell/SSH/device is executed by this slice's PUBLIC reply boundary. Strict
-# methods alone retain the original KAT reader and real fixed 8-second worker.
+# methods qualify a public workflow pair with the real fixed 8-second worker.
 from contextlib import contextmanager, redirect_stdout
 import io
 import json
@@ -955,9 +955,9 @@ class _ReadonlyKeyTransportFixture:
         actual_run = subprocess.run
         actual_open = os.open
         if strict and not hasattr(self, "kat"):
-            # Original bounded FD/two-pass/hash/AST reader, never copied KAT values.
-            from test_cases.test_initial_setup_target_password_policy import required_external_kat, project_global
-            self.kat = required_external_kat()
+            from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
+            from test_cases.test_initial_setup_target_password_policy import project_global
+            self.kat = public_workflow_vector()
             self.policy_path.write_text(project_global(self.kat["YESCRYPT"]), encoding="utf-8")
             self.policy_path.chmod(0o600)
 
@@ -973,7 +973,7 @@ class _ReadonlyKeyTransportFixture:
                             "only the original fixed verifier signature is permitted")
             values = json.loads(options["input"])
             self.assertTrue(values == {"password": self.kat["PASSWORD"], "hash": self.kat["YESCRYPT"]},
-                            "only the original reviewed KAT pair may reach native verification")
+                            "only the selected public workflow pair may reach native verification")
             self.assertTrue(options["text"] is True and options["capture_output"] is True
                             and options["timeout"] == 8 and options["check"] is False)
             self.assertEqual({"PATH": os.defpath, "LC_ALL": "C", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1"},
@@ -1284,7 +1284,7 @@ class ReadonlyKeyTransportTests(_ReadonlyKeyTransportFixture, unittest.TestCase)
 
 
 class ReadonlyKeyStrictTransportTests(_ReadonlyKeyTransportFixture, unittest.TestCase):
-    # Each strict method uses the original external KAT reader and real bound
+    # Each strict method uses the public workflow vector and real bound
     # ProjectPasswordPolicy. Only exact original8s native workers are forwarded;
     # no policy/matches/observer/identity result is replaced with PUBLIC/True.
     def setUp(self):

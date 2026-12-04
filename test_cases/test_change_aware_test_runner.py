@@ -58,14 +58,14 @@ EXPECTED_TEST_SUITES = [
     "issue-tracker-local",
     "ufm-local-source-bridge",
     "ibsw225-canonical-runtime",
-    # Added by codex 6eb4a97 (2026-10-20) .. 7c44779 (2026-10-22) without updating this pin;
-    # brought up to the committed manifest on 2026-10-23 (owner approval).
-    "ibsw3-source-stage-related",
-    "ibsw3-scp-declaration-related",
-    "ibsw3-scp-request-content-related",
     "fleet-upgrade-v2",
     "issue-tracker-sync",
 ]
+RETIRED_R1_TEST_SUITES = (
+    "ibsw3-source-stage-related",
+    "ibsw3-scp-declaration-related",
+    "ibsw3-scp-request-content-related",
+)
 
 
 def load_runner():
@@ -701,6 +701,8 @@ class ImpactManifestTests(unittest.TestCase):
         rendered = output.getvalue()
         for suite_id in EXPECTED_TEST_SUITES:
             self.assertIn(suite_id, rendered)
+        for suite_id in RETIRED_R1_TEST_SUITES:
+            self.assertNotIn(f"  {suite_id} (", rendered)
 
     def test_unittest_output_is_buffered_for_success_but_replayed_for_failure(self):
         real_run = subprocess.run
@@ -1101,7 +1103,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "ztp/config/nvos/template/P2P/02-port-mapping.log",
                 "ztp/config/nvos/template/P2P/03-splitter.log",
                 "ztp/templates/ztp.json",
-                "infiniband/bringup/xdr-upgrade/requirements.txt",
                 "test_cases/ibsw225_fixture_support/runtime_source_support.py",
                 "test_cases/ibsw225_fixture_support/_fixture_test_upgrade_cli.py",
                 "test_cases/fixtures/nvos-system-health.txt",
@@ -1159,7 +1160,7 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/tools/ibsw_upgrade_component.py.txt",
                 "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/infiniband/bringup/xdr-upgrade/upgrade-component.sh.txt",
                 "test_cases/fixtures/ibsw3-source-inverse/display/candidate/infiniband/bringup/xdr-upgrade/upgrade.py.txt",
-                "test_cases/ibsw_v2_switch_sim.py",
+                "test_cases/ibsw_switch_sim.py",
                 "monitor/issue-tracker/cabletracker/mapping_v4.json",
                 "test_cases/issue_tracker_template.py",
                 "monitor/issue-tracker/engine.lock.json",
@@ -1182,7 +1183,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "tools/ibdiagnet-analyze-tool/config/port_profiles.csv",
                 # 2026-11-07 (v3.1.1 WP-8, R-013): the template's new directory sentinels.
                 "DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.gitkeep",
-                "DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/ethernet/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/infiniband/.gitkeep",
                 "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
@@ -1196,6 +1196,18 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases/ns1_monitor_stop_source_layer.py",
                 "test_cases/ns2_load_report_source_layer.py",
                 "test_cases/ns3_load_report_source_layer.py",
+                # R1 private rehearsal: exact reviewed inert fixtures and owned test helpers.
+                "test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt",
+                "test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt",
+                "test_cases/fixtures/ibsw-a6-project-pointer-data.v1.txt",
+                "test_cases/fixtures/ibsw-a6-ready-display.spans.txt",
+                "test_cases/fixtures/ibsw-a6-source-inverse.spans.txt",
+                "test_cases/fixtures/ibsw-a6-u2-pipeline-history.v1.txt",
+                "test_cases/ibsw225_fixture_support/historical_project_pointer_data.py",
+                "test_cases/ibsw_linux_fixture_tools.py",
+                "test_cases/ibsw_upgrade_runtime_fixture.py",
+                "test_cases/initial_setup_public_workflow_vector.py",
+                "test_cases/native_v2_source_cohort.py",
             ],
             manifest["tracked_support"],
         )
@@ -1279,6 +1291,39 @@ class ImpactManifestTests(unittest.TestCase):
         self.assertIn(relative, selected.changed_paths)
         self.assertIn("test_cases.test_req10c_auto_contract", selected.tests)
         self.assertIn("test_cases.test_req14_active_provenance_workflow", selected.tests)
+
+    def test_xdr_v1_retirement_selects_from_dependency_table_and_readme(self):
+        # WP-4a's retirement check reads both files. Select it directly, not
+        # via a manifest-change full suite or by replacing existing consumers.
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        retirement = "test_cases.test_ibsw_upgrade_retirement"
+        for path, preserved in (
+            ("infiniband/bringup/xdr-upgrade/README.md", {
+                "test_cases.test_documentation_catalog",
+                "test_cases.test_req9_manual_preservation_workflow",
+                "test_cases.test_project_contracts",
+                "test_cases.test_upload_package_contract",
+                "test_cases.test_deployment_writer_lock",
+                "test_cases.test_public_publication_contract",
+                "test_cases.test_public_publication_workflow",
+                "test_cases.test_public_publication_v3_overlap",
+            }),
+            ("infra/dependencies.json", {
+                "test_cases.test_deps_table",
+                "test_cases.test_deps_table_workflow",
+                "test_cases.test_issue_tracker_engine_runtime",
+                "test_cases.test_ztp_container_runtime",
+                "test_cases.test_change_aware_test_runner",
+            }),
+        ):
+            with self.subTest(path=path):
+                selection = RUNNER.select_tests(
+                    ROOT, manifest, [path], RUNNER.PendingChanges(),
+                )
+                self.assertEqual({path}, selection.changed_paths)
+                self.assertFalse(selection.full_suite, selection.reasons)
+                self.assertLessEqual(preserved, selection.tests)
+                self.assertIn(retirement, selection.tests)
 
     def test_script_selects_direct_contract_and_multi_script_workflow(self):
         manifest = RUNNER.load_and_validate_manifest(ROOT, MANIFEST_PATH)
@@ -2920,10 +2965,9 @@ FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
     "cron_operator_identity",
     "eth_activity_cycle_handoff_workflow",
     "f01_recovery_project_key_backup_durable_workflow",
-    "f01_recovery_staging_sftp_encrypted_workflow", "ibsw3_native_cpld_bridge",
-    "ibsw3_native_os_event_clock", "ibsw3_scp_parent_content_owner", "ibsw3_scp_source_binding",
-    "ibsw3_transfer_method_selector",
-    "ibsw3_stdin_owned_cpld_protocol", "monitor_authority_semantic_workflow",
+    "f01_recovery_staging_sftp_encrypted_workflow",
+    # R1/WP-4a retires the five legacy whole modules rather than moving live work.
+    "ibsw3_native_os_event_clock", "monitor_authority_semantic_workflow",
     "initial_setup_bare_expiry_readonly", "initial_setup_handoff_transport",
     "initial_setup_ib_phase_protocol", "initial_setup_jump_sessions",
     "initial_setup_main_caller_precommit", "initial_setup_oob_credentials",
@@ -2939,8 +2983,7 @@ FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
 FROZEN_QUIET_CASES = (
     "test_cases.test_bootstrap_config_fetch_workflow::"
     "test_cases.test_bootstrap_config_fetch_workflow.RenderedBootstrapFetchWorkflowTests.test_both_rendered_entrypoints_retry_transient_fetch_then_apply_dedicated",
-    "test_cases.test_ibsw225_three_component_workflow::"
-    "test_cases.test_ibsw225_three_component_workflow.ThreeComponentWorkflowTests.test_nine_devices_five_real_workers_overlap_after_native_canary",
+    # R1/WP-4a retires the legacy three-component module, including its split quiet case.
     # v3.1.5 R611/A.6: only the WP3 methods with actual owned PTY peer startup and reap.
     # The remaining methods in these fixture-free modules stay in their ordinary lane.
     "test_cases.test_initial_setup_direct_observers::"

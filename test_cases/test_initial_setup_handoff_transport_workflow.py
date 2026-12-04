@@ -5,9 +5,11 @@ No full LOAD/SETUP CLI, device, real SSH, hash backend, or automatic manual help
 from __future__ import annotations
 import csv
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_cases import private_public_fixture_input
 from test_cases.module_loader import load_script
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +41,57 @@ def write_public_inventory(path, rows):
         csv.writer(stream).writerows((DEVICE_HEADER, *rows))
 
 class InitialHandoffRealReaderTransportWorkflowTests(unittest.TestCase):
+    def test_handoff_collects_without_original_and_only_bound_cases_request_it(self):
+        class OriginalValueDenied(RuntimeError):
+            pass
+
+        module_path = ROOT / "test_cases/test_initial_setup_handoff_transport.py"
+        key = "handoff_transport_password"
+        public = (
+            ("ResponderTests", "test_outer_and_inner_passwords_are_distinct"),
+            ("ResponderTests", "test_readonly_expiry_notice_blocks_before_new_password"),
+            ("ResponderTests", "test_missing_independent_new_password_fails"),
+            ("TransportTests", "test_frame_status_and_nonce"),
+        )
+        protected = (
+            ("ResponderTests", "test_current_new_and_retype"),
+            ("ResponderTests", "test_ipv4_verification_uses_ib_password"),
+            ("TransportTests", "test_real_pty_completed_password_change"),
+        )
+        with patch.dict(sys.modules), patch.object(private_public_fixture_input, "require_fixture_value",
+                                                   side_effect=OriginalValueDenied) as denied:
+            try:
+                module = load_script("public_handoff_fixture_collection_probe", module_path)
+            except OriginalValueDenied:
+                denied.assert_called_once_with(key)
+                self.fail("protected handoff fixture requested during unprotected collection")
+            self.assertEqual(module_path, Path(module.__file__).resolve())
+            suite = unittest.TestLoader().loadTestsFromModule(module)
+            ids = {case.id() for group in suite for case in group}
+            self.assertEqual(23, suite.countTestCases())
+            self.assertEqual(23, len(ids))
+            for class_name, method in public + protected:
+                self.assertIn(f"{module.__name__}.{class_name}.{method}", ids)
+            denied.assert_not_called()
+
+            def case(method):
+                class_name, name = method
+                return getattr(module, class_name)(name)
+
+            with patch.object(module.app, "interactive_run", side_effect=AssertionError("unexpected transport")):
+                public_result = unittest.TestResult()
+                unittest.TestSuite(case(method) for method in public).run(public_result)
+                self.assertEqual((4, True, []), (public_result.testsRun, public_result.wasSuccessful(),
+                                                 public_result.skipped))
+                denied.assert_not_called()
+                for method in protected:
+                    with self.subTest(method=method):
+                        denied.reset_mock()
+                        one = case(method)
+                        with self.assertRaises(OriginalValueDenied):
+                            getattr(one, one._testMethodName)()
+                        denied.assert_called_once_with(key)
+
     def test_blank_inventory_survives_three_readers_but_remote_connection_refuses(self):
         self.assertEqual(37, len(DEVICE_HEADER))
         with tempfile.TemporaryDirectory() as name:

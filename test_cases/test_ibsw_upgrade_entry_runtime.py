@@ -19,7 +19,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = ROOT / "infiniband/bringup/xdr-upgrade/upgrade2.py"
+ENTRY = ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py"
 sys.path.insert(0, str(ROOT / "tools"))
 
 
@@ -87,7 +87,7 @@ else:
                 with self.subTest(mode=mode, option=option):
                     done = self.without_yaml_child(mode, [option])
                     self.assertEqual(done.returncode, 0, done.stderr)
-                    for literal in ('usage: upgrade2.py', '--project', '--plan', '--upgrade'):
+                    for literal in ('usage: upgrade.py', '--project', '--plan', '--upgrade'):
                         self.assertTrue(literal in done.stdout, 'missing literal help field: ' + literal)
                     self.assertNotIn('Traceback', done.stderr)
 
@@ -96,7 +96,7 @@ else:
             with self.subTest(mode=mode):
                 done = self.without_yaml_child(mode, ['--version'])
                 self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertEqual(done.stdout, 'ibsw-upgrade-v2 2026-10-23\n')
+                self.assertEqual(done.stdout, 'ibsw-upgrade 2026-10-23\n')   # v3.1.9 A6 (O6): no version in the name
                 self.assertEqual(done.stderr, '')
 
     def test_direct_argument_validation_needs_no_yaml_or_project(self):
@@ -506,7 +506,7 @@ class EngineRuntimeTests(unittest.TestCase):
         self.assertFalse(any(host == "other" and step == "fw-0" for _t, host, step in world.events("dispatch")))
 
     def test_os_available_routes_distinguish_missing_stage_and_unapproved_current(self):
-        import ibsw_v2_device as ib
+        import ibsw_device as ib
         from ibsw_upgrade_contract import Package, UpgradePolicy
         packages = tuple(Package(name, version, "/synthetic/" + name) for name, version in
                          (("old.bin", "25.02.6077"), ("first.bin", "25.02.7002"),
@@ -527,7 +527,7 @@ class EngineRuntimeTests(unittest.TestCase):
         self.assertEqual((plan.issues, plan.os_path), ((), ()))
 
     def test_liveops_precheck_and_dispatch_share_actual_available_set(self):
-        import ibsw_v2_device as ib
+        import ibsw_device as ib
         from ibsw_upgrade_contract import Package, UpgradePolicy
         packages = tuple(Package(name, version, "/synthetic/" + name) for name, version in
                          (("old.bin", "25.02.6077"), ("first.bin", "25.02.8007"), ("alternative.bin", "25.02.8008")))
@@ -556,7 +556,7 @@ class EngineRuntimeTests(unittest.TestCase):
     def test_ib_optional_classification_keeps_selected_firmware_mandatory(self):
         from dataclasses import replace
         import fleet_engine as engine
-        import ibsw_v2_device as ib
+        import ibsw_device as ib
         from ibsw_upgrade_contract import Package, UpgradePolicy
         world = self.world()
         base = world.engine.evidence.root.parent
@@ -678,7 +678,7 @@ class DevicesSelectorEntryTests(unittest.TestCase):
     def selection(fixture):
         """(selected devices, selected input-blocked rows) as plan.json of the run records them."""
         import json
-        [plan] = (fixture.project / "99-output-ib_nvl/bringup/xdr-upgrade-v2-logs").glob("*/plan.json")
+        [plan] = (fixture.project / "99-output-ib_nvl/bringup/xdr-upgrade-logs").glob("*/plan.json")
         document = json.loads(plan.read_text())
         return ([row["hostname"] for row in document["devices"]],
                 [row["hostname"] for row in document["blocked_inputs"]])

@@ -10,7 +10,7 @@
 本脚本以现场使用的 v15 为底，并入了仓库版的项目口令核对、管理网核验等功能。`--version` 打印仓库版本串
 （例如 `http-v3.1.3`），不读输入、不加锁、不写报告，以 0 退出。
 
-与固件升级脚本的关系：本脚本和 `infiniband/bringup/xdr-upgrade/upgrade.py`、`upgrade2.py` 共用同一个运行锁
+与固件升级脚本的关系：本脚本和 `infiniband/bringup/xdr-upgrade/upgrade.py` 共用同一个运行锁
 `/tmp/http-ib-bringup.runtime.lock`。同一台机器上同一时间只能有其中一个在跑；锁被占时本脚本不做任何事、以 75 退出。
 锁文件是常驻的空文件，不要删除它来「解锁」。
 
@@ -429,7 +429,7 @@ Leaf 上不需要整棵代码树，也不需要 PyYAML；目标缓存要先在�
   值或其编码载荷不放进 runuser/重新执行链的 argv。共享机制通过本轮封存的非阻塞管道和固定标准库 bootstrap 恢复环境，
   不创建载荷文件。原 `credentials_fd` 仍由业务入口唯一读取并关闭，环境 bootstrap 不预读、不关闭它。
   passwd 的 HOME/USER/LOGNAME、框架 `HTTP_ZTP_ROOT_PARENT` 优先级不变，无关环境仍排除；普通 bootstrap 错误固定无值消息/2，
-  wait 退出码、INT/TERM 转发及 128+信号号不变。空 keep 的 setup/upgrade2/cron 不额外创建载荷管道。
+  wait 退出码、INT/TERM 转发及 128+信号号不变。空 keep 的 setup/upgrade/cron 不额外创建载荷管道。
   Linux runuser/PAM、真实 UID 与终端行为仍为现场 OPEN/NOT RUN；macOS 合成替身通过不等于现场验证或设备操作授权。
 - 切到 U 以后没有 root 的 ssh-agent（`SSH_AUTH_SOCK` 不在子进程环境里）。
 

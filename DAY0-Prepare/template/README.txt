@@ -242,9 +242,9 @@ ib.csv
   作用：InfiniBand（含 UFM）的设备清单。infiniband/ib.csv 及其别名指向它：IB/UFM 采集
         （cron.sh、采集 worker）、监控页的 IB/UFM 清单、采集门禁里 ib 类型的设备，以及
         bringup 工具目录下的 ib.csv（xdr-initial-setup、xdr-upgrade、ufm-setup-upgrade）。
-        load 和配置生成不读它，只读 02-devices_config.csv。xdr-upgrade 的 v1 升级库选中
-        ib.csv 后仍读 02-devices_config.csv，ufm-discover 和 UFM 部署工具也仍读
-        02-devices_config.csv（这几处将退役，不改）。
+        load 和配置生成不读它，只读 02-devices_config.csv。ufm-discover 和 UFM 部署工具
+        仍读 02-devices_config.csv（这两处将退役，不改）；读它的 xdr-upgrade v1 升级库已于
+        v3.1.9 退役。
   默认：模板里的 ib.csv 是指向同目录 02-devices_config.csv 的链接。项目里没有 ib.csv 时，
         setup 和 load 补齐模板会复制这个默认链接，不拆清单的项目照旧使用总清单。
   换成自己的：IB 需要单独清单时（例如 ETH 走 ZTP、IB 走 bringup），把 ib.csv 换成自己的
@@ -408,9 +408,9 @@ README.txt
   作用：NVOS 的 <时间戳>-ib、<时间戳>-nvl、校验完成后的 -combine 发布目录，
         以及 InfiniBand bringup 工具按项目归档的日志与生成文件。
   模板自带 bringup/ 下的日志目录：ndr-upgrade-logs/、xdr-initial-setup-logs/、
-  xdr-upgrade-logs/、ufm-setup-upgrade-logs/，以及 xdr-upgrade-v2-logs/。
-  xdr-upgrade-v2-logs/ 是 upgrade2.py 按项目运行时的证据目录，setup 不为它建链接；
-  日志统一改用 xdr-upgrade-logs/ 以后（A6）去掉。
+  xdr-upgrade-logs/、ufm-setup-upgrade-logs/。upgrade.py 按项目运行时把证据直接写在
+  xdr-upgrade-logs/ 下（v3.1.9 A6 起；以前的 xdr-upgrade-v2-logs/ 不再随模板提供，
+  已有项目里的旧运行目录保留，其中的 canary-routes.jsonl 由 upgrade.py 移到 xdr-upgrade-logs/）。
   只有用到相应 bringup 工具的项目才会往这些日志目录写东西，链接悬空不算错误。
   可能创建的连接：
     ztp/config/nvos/template/99-output-ib_nvl -----> DAY0-Prepare/<项目>/99-output-ib_nvl

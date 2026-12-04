@@ -5,10 +5,12 @@ Ordinary canonical isolation must prepare this fixed cohort before cold import.
 """
 import ast
 import base64
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import stat
 import tempfile
@@ -102,6 +104,281 @@ def _read(path, *, mode=None):
         return b''.join(pieces)
     finally:
         os.close(fd)
+
+
+
+# Keep this proposed source-data gate entirely separate from legacy SCP/native
+# image preparation. Fixed public blobs are reviewed out of band, not inferred
+# from the current tree or from self-describing image metadata:
+# Source commit d884b6e6c12fba0d37dbb240f3b99da8c7126ccf.
+# Its checked blobs are unchanged in commit e8d42170b7b9f9b15335ae059db63f80ea3585bc.
+# C-sorted path-tab-SHA rows: 271b5b82eeae977e436f71f56eaaeabd1ee266da83182af486853b6b84aaecd0.
+_CURRENT_CPLD_SOURCES = (
+    ('infiniband/bringup/xdr-upgrade/ibsw-check.sh', 6443,
+     'f8103d05bca27cff66f9d73e17917eb70610fc4fbb19557a3bbe40a192de29ab'),
+    ('infiniband/bringup/xdr-upgrade/upgrade-component.sh', 9702,
+     '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
+    ('infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh', 594,
+     'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2'),
+    ('infiniband/bringup/xdr-upgrade/upgrade.py', 59318,
+     'ef8c98c6decd4c2cc3f16ddf1e04850cfb98bfdde998bb814b80ea160f5eb85e'),
+    ('infiniband/bringup/xdr-upgrade/upgrade.sh', 348,
+     '0ddbbf01f920bb3f4d6dcd9406083c8ca407d8edba94aad49669b8bb36899e65'),
+    ('tools/device_identity.py', 4096,
+     '86f6d8e16806e05f436f3ac32806ead7dcc59ea6d61152720fe87bff81fbc19a'),
+    ('tools/fleet_distribution.py', 14872,
+     '56ccd08174ac10580f96c3ea826e408adc531afdd1cb175cfa6dc9f219ebb36e'),
+    ('tools/fleet_engine.py', 88005,
+     '8f6cfe6d1aabf05d5a605808ffffd8673d186d5e74f907a77837b0ea3786c50d'),
+    ('tools/fleet_fetch_helper.py', 12942,
+     '212ad960d4d3a61d24c45231ca0e34a51cc58c189b8ec534cf9d98e08027ea5b'),
+    ('tools/fleet_probe.py', 10809,
+     '78afe6f996f2b891b1288d645778325e96435b2289ba6a993637e4701a4329ae'),
+    ('tools/fleet_ssh.py', 18723,
+     '6ae66eb7619dea737eee15f80d6bc72cf825be750e46f039c000cc825bf8ec7b'),
+    ('tools/hostname_ranges.py', 8873,
+     'b10b578087871600f6da0af5731a7365172446604712236e90d9d0f0c73e021b'),
+    ('tools/ibsw_device.py', 60592,
+     '2d0107b74df9d3db484406457f3a6908880272209b842e8a4fd5f356c633f182'),
+    ('tools/ibsw_upgrade_access.py', 17034,
+     'eebf445a0fc4eec927bac159f88df888e66854fe1955cf9060dba73cc4918795'),
+    ('tools/ibsw_upgrade_component.py', 18005,
+     'f82728f37538512873468f6d7e51a8718a0412c0aa47ec615f8dbad8c0ce8226'),
+    ('tools/ibsw_upgrade_contract.py', 42871,
+     'dee681fa58753b6692841614d21b1a142e5f6a43ea6f7493e76a72c7849ad1d5'),
+    ('tools/ibsw_upgrade_executor.py', 24644,
+     'c89c6c1c267e490ee507941c3a3480e314ef8564dfc054063af721399f9aa500'),
+    ('tools/ibsw_upgrade_observer.py', 29684,
+     '90a8cb1a59e39b27c3789b1ed7e66ea9cf17d8d1d6a8bf9c8e45ba076778b5a9'),
+    ('tools/ibsw_upgrade_schedule.py', 21605,
+     'ca386331fa80fcd7aea40549bc31f4671d6492752950465f89c0d0201a1205a7'),
+    ('tools/project_contract.py', 156241,
+     'e3225c8152b38855d59f4e15033ff3f16395565030b6075cab13221ceacf32a7'),
+    ('tools/project_pointer.py', 10614,
+     'aa2c3ad58d383327d32e61376de1cdb32dc7456fdc339650634c209f87ee9419'),
+    ('tools/ssh_key_preparation.py', 25525,
+     '16a383dfff78cfb9410db50d63ae4b25ad885021445ce8567c9a6d95f2a36352'),
+)
+_CURRENT_CPLD_METADATA = 'native-cpld-v2-source.json'
+_CURRENT_CPLD_PREFIX = 'native-cpld-v2-source-'
+_CURRENT_CPLD_DIR_ERROR = 'CPLD source directory identity refused'
+_CURRENT_CPLD_FILE_ERROR = 'reviewed current CPLD source differs'
+_CURRENT_CPLD_MEMBERS_ERROR = 'unexpected CPLD source image member'
+
+
+def _current_cpld_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+
+
+def _current_cpld_file_identity(info):
+    return (_current_cpld_identity(info), info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def _current_cpld_directory_at(name, parent, *, mode=None, system_ancestor=False):
+    """Keep a named, non-symlink directory open for all descent beneath it."""
+    uid = os.geteuid()
+    try:
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        allowed_owners = (0, uid) if system_ancestor else (uid,)
+        if (not stat.S_ISDIR(named.st_mode) or named.st_uid not in allowed_owners
+                or named.st_mode & 0o022 or (mode is not None and stat.S_IMODE(named.st_mode) != mode)):
+            raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    except OSError as error:
+        raise AssertionError(_CURRENT_CPLD_DIR_ERROR) from error
+    try:
+        identity = _current_cpld_identity(named)
+        if _current_cpld_identity(os.fstat(fd)) != identity:
+            raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
+        yield fd
+        try:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            raise AssertionError(_CURRENT_CPLD_DIR_ERROR) from error
+        if _current_cpld_identity(current) != identity or _current_cpld_identity(os.fstat(fd)) != identity:
+            raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _current_cpld_absolute_dir(path, *, mode=None):
+    if path.anchor != '/' or len(path.parts) < 2 or '..' in path.parts:
+        raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
+    with ExitStack() as chain:
+        fd = chain.enter_context(_current_cpld_directory_at('/', None, system_ancestor=True))
+        for index, name in enumerate(path.parts[1:], start=1):
+            final = index == len(path.parts) - 1
+            fd = chain.enter_context(_current_cpld_directory_at(
+                name, fd, mode=mode if final else None, system_ancestor=not final))
+        yield fd
+
+
+def _current_cpld_member_names():
+    expected = {(): {_CURRENT_CPLD_METADATA}}
+    for relative, _size, _pin in _CURRENT_CPLD_SOURCES:
+        parts = tuple(relative.split('/'))
+        for index, name in enumerate(parts):
+            expected.setdefault(parts[:index], set()).add(name)
+    return expected
+
+
+@contextmanager
+def _current_cpld_parents(root_fd, *, private=False, create=False):
+    directories = {(): root_fd}
+    with ExitStack() as chain:
+        for path in sorted(_current_cpld_member_names(), key=lambda item: (len(item), item)):
+            if not path:
+                continue
+            parent, name = directories[path[:-1]], path[-1]
+            if create:
+                os.mkdir(name, 0o700, dir_fd=parent)
+            directories[path] = chain.enter_context(
+                _current_cpld_directory_at(name, parent, mode=0o700 if private else None))
+        yield directories
+
+
+def _current_cpld_check_members(dirs):
+    for path, names in _current_cpld_member_names().items():
+        if set(os.listdir(dirs[path])) != names:
+            raise AssertionError(_CURRENT_CPLD_MEMBERS_ERROR)
+
+
+def _current_cpld_read_at(parent, name, *, limit, size=None, private=False,
+                          failure=_CURRENT_CPLD_FILE_ERROR):
+    def admissible(info):
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022 and info.st_size <= limit
+                and (size is None or info.st_size == size)
+                and (not private or stat.S_IMODE(info.st_mode) == 0o600))
+    try:
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not admissible(named):
+            raise AssertionError(f'{failure}: {name}')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=parent)
+        try:
+            identity = _current_cpld_file_identity(named)
+            if _current_cpld_file_identity(os.fstat(fd)) != identity:
+                raise AssertionError(f'{failure}: {name}')
+            pieces, remaining = [], limit + 1
+            while remaining:
+                piece = os.read(fd, min(remaining, 65536))
+                if not piece:
+                    break
+                pieces.append(piece)
+                remaining -= len(piece)
+            raw = b''.join(pieces)
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if (len(raw) != named.st_size or len(raw) > limit
+                    or _current_cpld_file_identity(os.fstat(fd)) != identity
+                    or _current_cpld_file_identity(named) != identity):
+                raise AssertionError(f'{failure}: {name}')
+            return raw
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise AssertionError(f'{failure}: {name}') from error
+
+
+def _current_cpld_read_sources(dirs, *, private=False):
+    files = {}
+    for relative, size, pin in _CURRENT_CPLD_SOURCES:
+        parts = tuple(relative.split('/'))
+        raw = _current_cpld_read_at(dirs[parts[:-1]], parts[-1], limit=size, size=size, private=private)
+        if _sha(raw) != pin:
+            raise AssertionError(f'{_CURRENT_CPLD_FILE_ERROR}: {relative}')
+        files[relative] = raw
+    return files
+
+
+def _current_cpld_write_at(parent, name, raw):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or _current_cpld_file_identity(named) != _current_cpld_file_identity(info)):
+            raise AssertionError('exclusive private CPLD source image file required')
+        with os.fdopen(fd, 'wb', closefd=False) as stream:
+            stream.write(raw)
+    finally:
+        os.close(fd)
+
+
+def _current_cpld_unique_keys(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise AssertionError('duplicate CPLD source image metadata key')
+        result[name] = value
+    return result
+
+
+def prepare_current_local_source_image(source):
+    """Copy reviewed V2 data only from this checkout or a direct owned child."""
+    source = Path(source)
+    root = owned_test_root()
+    checkout = Path(__file__).resolve().parents[1]
+    from_checkout = source == checkout
+    if (source.anchor != '/' or '..' in source.parts
+            or (not from_checkout and source.parent != root)):
+        raise AssertionError('CPLD source location refused')
+    if any(root == path or path in root.parents for path in (source, checkout)):
+        raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
+    with _current_cpld_absolute_dir(root, mode=0o700) as root_fd:
+        # All data must pass before *any* image allocation; writing consumes
+        # these exact checked bytes, never reopening by caller-supplied paths.
+        source_scope = (_current_cpld_absolute_dir(checkout) if from_checkout
+                        else _current_cpld_directory_at(source.name, root_fd))
+        with source_scope as source_fd, _current_cpld_parents(source_fd) as dirs:
+            files = _current_cpld_read_sources(dirs)
+        name = _CURRENT_CPLD_PREFIX + secrets.token_hex(16)
+        os.mkdir(name, 0o700, dir_fd=root_fd)
+        image = root / name
+        with _current_cpld_directory_at(name, root_fd, mode=0o700) as image_fd, \
+                _current_cpld_parents(image_fd, private=True, create=True) as dirs:
+            for relative, raw in files.items():
+                parts = tuple(relative.split('/'))
+                _current_cpld_write_at(dirs[parts[:-1]], parts[-1], raw)
+            hashes = {relative: _sha(raw) for relative, raw in files.items()}
+            metadata = dict(schema=1, image=str(image), hashes=hashes)
+            record = json.dumps(metadata, sort_keys=True).encode('ascii') + b'\n'
+            _current_cpld_write_at(image_fd, _CURRENT_CPLD_METADATA, record)
+        validate_current_local_source_image(image)
+        return image
+
+
+def validate_current_local_source_image(image):
+    """Read only; immutable source bytes are mandatory even if metadata agrees."""
+    image = Path(image)
+    root = owned_test_root()
+    checkout = Path(__file__).resolve().parents[1]
+    suffix = image.name[len(_CURRENT_CPLD_PREFIX):]
+    if (image.parent != root or image == checkout or checkout in image.parents or image in checkout.parents
+            or not image.name.startswith(_CURRENT_CPLD_PREFIX)
+            or len(suffix) != 32 or any(c not in '0123456789abcdef' for c in suffix)):
+        raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
+    with _current_cpld_absolute_dir(root, mode=0o700) as root_fd, \
+            _current_cpld_directory_at(image.name, root_fd, mode=0o700) as image_fd, \
+            _current_cpld_parents(image_fd, private=True) as dirs:
+        _current_cpld_check_members(dirs)
+        files = _current_cpld_read_sources(dirs, private=True)
+        record = _current_cpld_read_at(image_fd, _CURRENT_CPLD_METADATA, limit=16384, private=True,
+                                       failure='CPLD source image metadata identity refused')
+        try:
+            metadata = json.loads(record, object_pairs_hook=_current_cpld_unique_keys)
+        except (ValueError, RecursionError) as error:
+            raise AssertionError('CPLD source image metadata invalid') from error
+        if (type(metadata) is not dict or set(metadata) != {'schema', 'image', 'hashes'}
+                or type(metadata['schema']) is not int or metadata['schema'] != 1
+                or metadata['image'] != str(image)
+                or metadata['hashes'] != {relative: _sha(raw) for relative, raw in files.items()}):
+            raise AssertionError('CPLD source image metadata differs')
+        _current_cpld_check_members(dirs)
 
 
 _OS22_TEMPLATE_REGIONS = (

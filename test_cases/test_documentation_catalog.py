@@ -1387,8 +1387,9 @@ class Version314DocumentationTests(unittest.TestCase):
     def test_upgrade_v2_documents_its_distinct_input_runtime_and_route_contract(self):
         text = (ROOT / "infiniband/bringup/xdr-upgrade/README.md").read_text(encoding="utf-8")
         current = text.split("## 当前入口：", 1)[0]
+        # v3.1.9 A6 (guide WP-4 :266 「README 只留 v2」): "v1 仍是默认" left the expectations when v1 retired.
         for expected in (
-            "v1 仍是默认", "~/.venvs/http/ibsw-upgrade", "~/.venv-upgrade",
+            "~/.venvs/http/ibsw-upgrade", "~/.venv-upgrade",
             "--inventory-checked", "[RUN] evidence:", "OS_PACKAGE_ROUTE_UNAVAILABLE",
             "[LOCK] WARN", "INPUT_CHANGED", "ALREADY_RUNNING", "canary-routes.jsonl",
             "VERIFIED", "AT_TARGET", "CSV", "O_APPEND", "fsync",
@@ -1412,7 +1413,7 @@ class Version314DocumentationTests(unittest.TestCase):
         self.assertIn("NVOS_INITIAL_PASSWORD", readme)
 
     def test_design_does_not_claim_the_canceled_icmp_measurement_or_code_tree_output(self):
-        text = (ROOT / "infiniband/bringup/xdr-upgrade/V2-DESIGN.md").read_text(encoding="utf-8")
+        text = (ROOT / "infiniband/bringup/xdr-upgrade/DESIGN.md").read_text(encoding="utf-8")
         self.assertFalse("ICMP 已确认全部放通" in text, "ICMP owner assumption is not a measurement")
         for expected in ("默认现场可 ping", "额外最小实测已取消", "当前激活项目", "[RUN] evidence:",
                          "ALREADY_RUNNING", "canary-routes.jsonl", "Family.segments", "VERIFIED"):

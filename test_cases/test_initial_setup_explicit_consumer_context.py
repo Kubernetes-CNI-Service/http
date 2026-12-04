@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 
 from test_cases import test_initial_setup_management_stage_roles as roles
+from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
 from test_cases.test_initial_setup_bringup_results import EXPECTED_READONLY_KEY_SCRIPT
 
 APP = roles.APP
@@ -97,7 +98,7 @@ class ExplicitConsumerContextDraftTests(unittest.TestCase):
                        and defaults[key].value is None
                        for key in ("_ib_current_password", "_password_policy")):
                 raise RuntimeError("FIXTURE HOLD: explicit consumer kwargs not ready")
-        cls.kat = roles.required_external_kat()
+        cls.kat = public_workflow_vector()
         ready = False
         try:
             ready = all(APP.verify_password_hash(cls.kat["PASSWORD"], cls.kat[name]) is True

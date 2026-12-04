@@ -11,10 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'test_cases'))
 import fleet_engine as engine
-import ibsw_v2_device as ib
+import ibsw_device as ib
 import test_fleet_engine as fixture
 from ibsw_upgrade_contract import load_global_text, normalize_upgrade
-from test_ibsw_v2_device import policy_for
+from test_ibsw_device import policy_for
 
 
 def segment(component, start, target, files, digests):

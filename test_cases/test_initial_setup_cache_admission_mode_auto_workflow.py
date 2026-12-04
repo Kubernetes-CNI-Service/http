@@ -26,14 +26,18 @@ base = caller.base
 DIFF = ["nv", "config", "diff", "-o", "commands"]
 PUBLIC_HOST = "PUBLIC-MANAGEMENT"
 PUBLIC_FQDN = "PUBLIC-MANAGEMENT.invalid"
-KEY_LITERALS = (
-    ("laptop.pub",
-     _private_fixture_value("cache_admission_key_0"),
-     "SHA256:SQfC+vTbLURn9cTkVxIS8fGQ3FKNAJWeB0o139+gV4M"),
-    ("mgmt-server.pub",
-     _private_fixture_value("cache_admission_key_1"),
-     "SHA256:d1XG1idLGWKZW03ZMN9Xy/UxG8gtz+7myOGwwkmitNo"),
-)
+
+
+def _cache_key_literals():
+    # Resolved once by this two-case class in its managed worker, never at discovery.
+    return (
+        ("laptop.pub", _private_fixture_value("cache_admission_key_0"),
+         "SHA256:SQfC+vTbLURn9cTkVxIS8fGQ3FKNAJWeB0o139+gV4M"),
+        ("mgmt-server.pub", _private_fixture_value("cache_admission_key_1"),
+         "SHA256:d1XG1idLGWKZW03ZMN9Xy/UxG8gtz+7myOGwwkmitNo"),
+    )
+
+
 # Table 6-1 row 6 (guide :749): a v15 cache-version-5 target record carries login_interface
 # (v15 CURRENT-CONTRACT.md:20); both rows log in through their CSV eth0 address (RUNBOOK.md:22).
 TARGET_LITERAL = [{
@@ -53,7 +57,7 @@ TARGET_LITERAL = [{
 }]
 
 
-def _profile(dns):
+def _profile(dns, key_literals):
     # Independent complete PUBLIC input literals; never product profile output.
     return {
         "services": {
@@ -63,7 +67,7 @@ def _profile(dns):
         },
         "public_keys": [
             {"name": name, "line": line, "fingerprint": fingerprint}
-            for name, line, fingerprint in KEY_LITERALS
+            for name, line, fingerprint in key_literals
         ],
     }
 
@@ -83,11 +87,16 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
         value = defaults.get("_admission_out")
         if not isinstance(value, ast.Constant) or value.value is not None:
             raise RuntimeError("FIXTURE HOLD: private cache admission ABI NOT_READY") from None
-        caller.MainCallerPrecommitDraftTests.setUpClass.__func__(cls)
+        cls.key_literals = _cache_key_literals()
+        caller.MainCallerPrecommitDraftTests.setUpClass.__func__(
+            cls, vector_factory=base.required_external_kat)
 
     # Explicit unbound helper receiver closure, never TestCase inheritance.
     fixed_hold = caller.MainCallerPrecommitDraftTests.fixed_hold
-    fixture = caller.MainCallerPrecommitDraftTests.fixture
+    def fixture(self, folder, *, case, credential):
+        return caller.MainCallerPrecommitDraftTests.fixture(
+            self, folder, case=case, credential=credential, _cache_owned_role_witness=True)
+
     events = caller.MainCallerPrecommitDraftTests.events
     invoke = caller.MainCallerPrecommitDraftTests.invoke
     assert_success = caller.MainCallerPrecommitDraftTests.assert_success
@@ -117,7 +126,7 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
                     and all(type(part) is str for part in entry.values())
                     for entry in value["public_keys"]),
             "actual complete profile has an unqualified type/shape")
-        self.assertTrue(value == _profile(dns),
+        self.assertTrue(value == _profile(dns, self.key_literals),
                         "actual complete profile differs from independent PUBLIC literals")
 
     def _cache_pair(self, f):
@@ -129,16 +138,16 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
                         "cache leaves are not the exact owned data pair")
         return cache, checksum
 
-    def _write_existing(self, path, before, raw):
+    def _write_existing(self, path, before, raw, cache_files):
         # Only an already-qualified own data leaf: no truncate before FD match.
-        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = cache_files.open_existing_cache(path, raw)
         try:
             self.assertTrue(custody._nine(os.fstat(fd)) == before[0],
                             "owned publication FD differs from qualified leaf")
-            os.ftruncate(fd, 0)
+            cache_files.truncate_existing_cache(fd)
             position = 0
             while position < len(raw):
-                count = os.write(fd, raw[position:])
+                count = cache_files.write_existing_cache(fd, raw[position:])
                 self.assertTrue(count > 0, "owned publication write made no progress")
                 position += count
             os.fsync(fd)
@@ -147,7 +156,7 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
                             and int(finished[6]) == len(raw),
                             "owned publication changed leaf identity or size")
         finally:
-            os.close(fd)
+            cache_files.close_existing_cache(fd)
         result = custody._held_regular(path)
         self.assertTrue(result[0] == finished and result[1] == raw,
                         "owned publication readback differs from real FD write")
@@ -173,8 +182,8 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
                         "controlled publication changed unrelated fields")
         raw = (json.dumps(replacement, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         side = (hashlib.sha256(raw).hexdigest() + "  " + cache.name + "\n").encode("ascii")
-        written = (self._write_existing(cache, pair[0], raw),
-                   self._write_existing(checksum, pair[1], side))
+        written = (self._write_existing(cache, pair[0], raw, f["cache_files"]),
+                   self._write_existing(checksum, pair[1], side, f["cache_files"]))
         self.assertTrue(custody._nine(cache.parent.lstat())[:5] == parent
                         and int(written[0][0][7]) <= int(written[1][0][7])
                         and written[1][1].decode("ascii").split()
@@ -431,7 +440,7 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
                 require(second_miss and observed["produced"] is not None
                         and observed["producer_services"] is None)
                 result = real_services(*args, **kwargs)
-                require(result == _profile("203.0.113.53")["services"])
+                require(result == _profile("203.0.113.53", self.key_literals)["services"])
                 observed["producer_services"] = result
                 observed["timeline"].append("producer-services-return-B")
                 return result
@@ -441,7 +450,7 @@ class CacheAdmissionModeAutoWorkflowTests(unittest.TestCase):
                 if observed["second_none"]:
                     require(second_miss and observed["producer_services"] is not None
                             and observed["producer_keys"] is None)
-                    require(result == _profile("203.0.113.53")["public_keys"])
+                    require(result == _profile("203.0.113.53", self.key_literals)["public_keys"])
                     observed["producer_keys"] = result
                     observed["timeline"].append("producer-keys-return")
                 return result

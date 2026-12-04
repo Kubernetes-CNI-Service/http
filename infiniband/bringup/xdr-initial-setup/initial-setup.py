@@ -9401,6 +9401,9 @@ class RuntimeCoordinator:
         self.secrets = [initial_password, *(task.ethernet_password for task in tasks)]
         if policy is not None and policy._password:
             self.secrets.append(policy._password)
+        if isinstance(policy, ProjectPasswordPolicy):
+            # Device readback can echo the bound verifier as untrusted evidence.
+            self.secrets.append(policy.target_hash)
         self.paused_seconds = 0.0
         self.current_target = None
         self.host_key_tasks = {normalize_name(task.target.ib.hostname): task for task in tasks}

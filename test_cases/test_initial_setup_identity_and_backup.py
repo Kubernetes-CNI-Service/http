@@ -1508,6 +1508,33 @@ class IdentityAndBackupTests(unittest.TestCase):
         self.assertIn("/home/PUBLIC-example-ib02/current_" + stamp + ".yaml", rendered)
         self.assertNotIn("PUBLIC-DUMP-CONTENT-MUST-NOT-LEAVE-DEVICE", rendered + report)
 
+    @staticmethod
+    def _wp4_create_private_global(world, render_text):
+        """Create only the fresh WP4 project YAML, private before the first byte."""
+        global_file = world.project / "01-global.yaml"
+        project_fd = os.open(world.project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            project_info = os.fstat(project_fd)
+            if (world.project.parent != world.root or not stat.S_ISDIR(project_info.st_mode)
+                    or project_info.st_uid != os.geteuid()
+                    or stat.S_IMODE(project_info.st_mode) != 0o700):
+                raise RuntimeError("FIXTURE HOLD: WP4 project is not an owned private directory")
+            payload = render_text()
+            global_fd = os.open(global_file.name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=project_fd)
+            try:
+                global_info = os.fstat(global_fd)
+                if (not stat.S_ISREG(global_info.st_mode) or global_info.st_uid != os.geteuid()
+                        or global_info.st_nlink != 1 or stat.S_IMODE(global_info.st_mode) != 0o600):
+                    raise RuntimeError("FIXTURE HOLD: WP4 global file is not private before writing")
+                with os.fdopen(global_fd, "w", encoding="utf-8", closefd=False) as stream:
+                    stream.write(payload)
+            finally:
+                os.close(global_fd)
+        finally:
+            os.close(project_fd)
+        return global_file
+
     def _wp4_direct_credentials(self, *, model, apply=False, public_exact_pair=False):
         """Actual execute/inspect/selector plus original real project verifier.
 
@@ -1524,21 +1551,24 @@ class IdentityAndBackupTests(unittest.TestCase):
             app = world.app
             if not callable(getattr(app, "DirectEndpoint", None)):
                 raise PrerequisiteHold("fixed producer lacks WP3 DirectEndpoint; direct credential case NOT REACHED")
-            global_file = world.project / "01-global.yaml"
             if public_exact_pair:
-                # Deliberately choose this branch before importing or calling
-                # the original provider. This is NOT native hash coverage.
+                # The model branch does not exercise the native hash worker.
                 project_value = PROJECT
                 public_setting = "$" + "6$PUBLICsalt$" + "A" * 86
-                global_file.write_text('schema_version: 2\nswitches:\n- ib:\n    system:\n'
+                global_file = self._wp4_create_private_global(world, lambda:
+                    'schema_version: 2\nswitches:\n- ib:\n    system:\n'
                     '      aaa:\n        user:\n          admin:\n            password: "'
-                    + public_setting + '"\n', encoding="utf-8")
+                    + public_setting + '"\n')
             else:
-                from test_cases.test_initial_setup_target_password_policy import required_external_kat, project_global
-                world.kat = required_external_kat()  # original independent fixed PUBLIC provider/pins
+                from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
+                from test_cases.test_initial_setup_target_password_policy import project_global
+
+                def render_global():
+                    world.kat = public_workflow_vector()
+                    return project_global(world.kat["YESCRYPT"])
+
+                global_file = self._wp4_create_private_global(world, render_global)
                 project_value = world.kat["PASSWORD"]
-                global_file.write_text(project_global(world.kat["YESCRYPT"]), encoding="utf-8")
-            global_file.chmod(0o600)
             policy = app.ProjectPasswordPolicy(global_file, "admin",
                 target_password=project_value, interactive=False)
             keys = world.home / ".ssh"
@@ -2074,11 +2104,11 @@ class IdentityAndBackupTests(unittest.TestCase):
                 self._wp4_exact_remote_frame(shlex.join(["sh", "-c", changed]), command, marker)
 
     def _assert_wp4_strict_carrier(self, source):
-        # Exact carrier originally reviewed at 7149281, with the
-        # independently checked test-only PTY custody fence at 1bfb9843.
+        # The 4ca3d330 carrier includes the reviewed PhaseWorld role-pipe change;
+        # its six WP4 dependencies are unchanged. Keep one independently pinned blob.
         # Keep one fixed admitted blob and the single-byte mutation rejection.
         self.assertTrue(hashlib.sha256(source).hexdigest()
-            == "87b7d194cd5ffad594dc9d0bebc70e7cad2324384a22d1bb9f32f7709dd0fb55",
+            == "2d275e3ed531d91d78af3a90d56b0b09998c511c6dcc417b6fa1ff58bbcfcae0",
             "positive carrier must match the admitted exact workflow source")
 
     def test_wp4_strict_positive_carrier_rejects_a_same_size_change(self):
@@ -2090,6 +2120,132 @@ class IdentityAndBackupTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "admitted exact workflow source"):
             self._assert_wp4_strict_carrier(changed)
 
+    def test_wp4_public_owned_peer_accepts_only_pipe_bound_current(self):
+        import errno
+        import select
+        import termios
+        import time
+        from test_cases import test_initial_setup_direct_transport_workflow as carrier
+
+        self._assert_wp4_strict_carrier(Path(carrier.__file__).read_bytes())
+        source = self._wp4_owned_current_peer(carrier.ACTIVE_READ_PEER)
+        witness = self._wp4_owned_current_witness()
+        expected = "PUBLIC independent WP4 current 71!"
+        other = "PUBLIC independent WP4 current 72!"
+        self.assertEqual(len(expected), len(other))
+        endpoint = "admin@192.0.2.10"
+        nonce = "5" * 32
+        for correct, answer in ((True, expected), (False, other)):
+            with self.subTest(correct=correct), tempfile.TemporaryDirectory(
+                    prefix="wp4-public-fd-peer-", dir=owned_test_root()) as folder, ExitStack() as owned:
+                root = Path(folder).resolve(strict=True)
+                peer, config = root / "peer.py", root / "config.json"
+                peer.write_text(source, encoding="utf-8")
+                config.write_text(json.dumps({"nonce": nonce, "endpoint": endpoint,
+                    "diagnostic": "", "parts": None, "truncated_tail": False,
+                    "body": "PUBLIC readonly response\n"}), encoding="utf-8")
+                for path in (peer, config):
+                    path.chmod(0o600)
+                reader = witness._new_owned_target_witness(expected)
+                owned.callback(os.close, reader)
+                self.assertFalse(os.get_inheritable(reader))
+                master, slave = os.openpty()
+                owned.callback(os.close, master)
+                argv = [sys.executable, "-I", "-S", "-B", str(peer), str(config), str(reader)]
+                environment = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C",
+                               "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1"}
+                with ExitStack() as parent_slave:
+                    parent_slave.callback(os.close, slave)
+                    child = subprocess.Popen(argv, cwd=root, env=environment, stdin=slave,
+                        stdout=slave, stderr=subprocess.PIPE, close_fds=True, pass_fds=(reader,),
+                        start_new_session=True)
+
+                    def stop_owned():
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=5)
+                        child.stderr.close()
+
+                    owned.callback(stop_owned)
+                    prompt = (endpoint + "'s password: ").encode()
+                    terminal, deadline = bytearray(), time.monotonic() + 5
+                    while prompt not in terminal:
+                        left = deadline - time.monotonic()
+                        self.assertTrue(left > 0 and len(terminal) < 4096
+                                        and select.select([master], [], [], left)[0],
+                                        "owned public peer must reach the real PTY prompt")
+                        chunk = os.read(master, 1024)
+                        self.assertTrue(chunk, "owned public peer closed before its PTY prompt")
+                        terminal.extend(chunk)
+                    local_flags = termios.tcgetattr(slave)[3]
+                    self.assertEqual(0, local_flags & (termios.ECHO | termios.ECHONL),
+                                     "the live PTY slave must disable both echo modes before input")
+                # The parent released its extra slave descriptor, so the child
+                # closing its own descriptors terminates the master stream.
+                wire = (answer + "\n").encode()
+                self.assertEqual(len(wire), os.write(master, wire))
+                deadline, cap = time.monotonic() + 5, 8192
+                while True:
+                    left = deadline - time.monotonic()
+                    self.assertTrue(left > 0 and select.select([master], [], [], left)[0],
+                                    "owned public peer must close the complete PTY stream")
+                    try:
+                        chunk = os.read(master, min(1024, cap - len(terminal) + 1))
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        break  # PTY EOF can be reported as EIO.
+                    if not chunk:
+                        break
+                    terminal.extend(chunk)
+                    self.assertLessEqual(len(terminal), cap, "owned public PTY transcript exceeded cap")
+                _, diagnostics = child.communicate(timeout=5)
+                self.assertEqual(0 if correct else 83, child.returncode)
+                self.assertFalse(diagnostics, "public peer should not emit exception details")
+                self.assertFalse(os.get_inheritable(reader))
+                events_path = root / "events.jsonl"
+                events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([{"kind": "current-input", "complete": True, "correct": correct}]
+                                 + ([{"kind": "finish"}] if correct else []), events)
+                self.assertNotIn("current", json.loads(config.read_text(encoding="utf-8")))
+                for output in (peer.read_bytes(), config.read_bytes(), events_path.read_bytes(),
+                               bytes(terminal), "\n".join([*argv, *environment.values()]).encode()):
+                    self.assertTrue(all(item.encode() not in output for item in (expected, other)),
+                                    "dummy current answer must stay off files and diagnostic metadata")
+
+    @staticmethod
+    def _wp4_owned_current_witness():
+        from test_cases import test_initial_setup_target_credentials_workflow as witness
+        if (Path(witness.__file__).resolve(strict=True) != Path(__file__).with_name(
+                "test_initial_setup_target_credentials_workflow.py").resolve(strict=True)
+                or not all(callable(getattr(witness, name, None)) for name in (
+                    "_owned_target_answer_bytes", "_new_owned_target_witness", "_take_owned_target_matcher"))):
+            raise RuntimeError("FIXTURE HOLD: reviewed owned current witness is not composed")
+        return witness
+
+    def _wp4_owned_current_peer(self, program):
+        """Opt in this one phase to the shared FD witness without editing the pinned peer."""
+        import inspect
+
+        witness = self._wp4_owned_current_witness()
+        load = 'config = Path(sys.argv[1]); c = json.loads(config.read_text()); root = config.parent\n'
+        compare = r'raw[:-1].rstrip(b"\r").decode() == c["current"]'
+        if program.count(load) != 1 or program.count(compare) != 1:
+            raise RuntimeError("FIXTURE HOLD: frozen WP4 owned peer seam changed")
+        reader = (
+            "import hmac, stat\n"
+            + f"_OWNED_TARGET_WITNESS_WIDTH = {witness._OWNED_TARGET_WITNESS_WIDTH!r}\n"
+            + f"_OWNED_TARGET_WITNESS_CAP = {witness._OWNED_TARGET_WITNESS_CAP!r}\n"
+            + f"_OWNED_TARGET_WITNESS_HOLD = {witness._OWNED_TARGET_WITNESS_HOLD!r}\n"
+            + inspect.getsource(witness._owned_target_answer_bytes)
+            + inspect.getsource(witness._take_owned_target_matcher)
+            + 'if len(sys.argv) != 3 or "current" in c:\n'
+              '    raise RuntimeError("FIXTURE HOLD: invalid WP4 public peer input")\n'
+              '_wp4_current_matches = _take_owned_target_matcher(int(sys.argv[2]))\n'
+        )
+        return program.replace(load, load + reader, 1).replace(
+            compare, r'_wp4_current_matches(raw[:-1].rstrip(b"\r").decode())', 1)
+
     @contextmanager
     def _wp4_strict_positive_world(self):
         # Imports happen only in an independently admitted future test method,
@@ -2097,15 +2253,20 @@ class IdentityAndBackupTests(unittest.TestCase):
         import pty as native_pty
         from test_cases import test_initial_setup_direct_transport_workflow as carrier
         from test_cases.test_initial_setup_direct_transport import _Facade, _NATIVE_POPEN, IP, SCOPED
-        from test_cases.test_initial_setup_target_password_policy import required_external_kat, project_global
+        from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
+        from test_cases.test_initial_setup_target_password_policy import project_global
         native_read, native_close = os.read, os.close
         self._assert_wp4_strict_carrier(Path(carrier.__file__).read_bytes())
+        peer_source = self._wp4_owned_current_peer(carrier.ACTIVE_READ_PEER)
+        witness = self._wp4_owned_current_witness()
         with carrier.ActiveReadWorld(self) as world:
             app = world.app
-            world.kat = required_external_kat()
-            global_file = world.project / "01-global.yaml"
-            global_file.write_text(project_global(world.kat["YESCRYPT"]), encoding="utf-8")
-            global_file.chmod(0o600)
+
+            def render_global():
+                world.kat = public_workflow_vector()
+                return project_global(world.kat["YESCRYPT"])
+
+            global_file = self._wp4_create_private_global(world, render_global)
             neutral_dir = world.project / "infiniband" / "bringup" / "xdr-initial-setup"
             for directory in (neutral_dir.parent.parent, neutral_dir.parent, neutral_dir):
                 directory.mkdir(mode=0o700)
@@ -2159,10 +2320,17 @@ class IdentityAndBackupTests(unittest.TestCase):
             def execute(name, argv):
                 if active is None or name != "sh" or argv != active["argv"]:
                     os._exit(87)  # only the just-created child reaches this boundary
-                carrier._REAL_EXECVE(sys.executable,
-                    [sys.executable, "-I", "-S", "-B", str(active["peer"]), str(active["config"])],
-                    {"PATH": os.defpath, "HOME": str(world.home), "LC_ALL": "C", "LANG": "C",
-                     "PYTHONDONTWRITEBYTECODE": "1"})
+                reader = witness._new_owned_target_witness(world.kat["PASSWORD"])
+                try:
+                    # Only the forked child grants exec inheritance to this one FD.
+                    os.set_inheritable(reader, True)
+                    carrier._REAL_EXECVE(sys.executable,
+                        [sys.executable, "-I", "-S", "-B", str(active["peer"]),
+                         str(active["config"]), str(reader)],
+                        {"PATH": os.defpath, "HOME": str(world.home), "LC_ALL": "C", "LANG": "C",
+                         "PYTHONDONTWRITEBYTECODE": "1"})
+                finally:
+                    native_close(reader)
 
             def read(fd, size):
                 return native_read(fd, size)  # real reads, including real bound policy FD reads
@@ -2215,10 +2383,10 @@ class IdentityAndBackupTests(unittest.TestCase):
                     directory = world.root / ("wp4-strict-phase-" + str(len(world.wp4_attempts)))
                     directory.mkdir(mode=0o700)
                     peer, config = directory / "peer.py", directory / "config.json"
-                    peer.write_text(carrier.ACTIVE_READ_PEER, encoding="utf-8"); peer.chmod(0o600)
+                    peer.write_text(peer_source, encoding="utf-8"); peer.chmod(0o600)
                     config.write_text(json.dumps({"nonce": phase.nonce, "endpoint": "admin@" + SCOPED,
                         "diagnostic": "", "parts": None, "truncated_tail": False,
-                        "current": world.kat["PASSWORD"], "body": world.wp4_body}), encoding="utf-8")
+                        "body": world.wp4_body}), encoding="utf-8")
                     config.chmod(0o600)
                     active = {"argv": list(argv), "peer": peer, "config": config, "directory": directory,
                               "children": set(), "fds": set(), "reaps": [], "writes": [],

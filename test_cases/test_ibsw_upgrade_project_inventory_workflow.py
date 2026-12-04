@@ -26,6 +26,66 @@ class UpgradeProjectInventoryWorkflowTests(unittest.TestCase):
         self.assertEqual(fixture.reports(), [])
         self.assertFalse((fixture.project / '99-output-ib_nvl').exists())
 
+    def test_single_component_plan_admits_owned_pointer_and_rejects_outside_day0(self):
+        import ibsw_upgrade_contract as upgrade_contract
+
+        class PlanPolicyAccepted(Exception):
+            pass
+
+        real_normalize = upgrade_contract.normalize_upgrade
+        for component in ("os", "bios"):
+            with self.subTest(component=component):
+                fixture = OwnedWorkflow(self)
+                firmware = fixture.http / "firmware"
+                firmware.mkdir()
+                (firmware / "0ACQF.cab").write_bytes(b"synthetic test data only\n")
+                fixture.global_path.write_text(fixture.global_path.read_text() +
+                    "        bios:\n          sub_dir: firmware\n          file: 0ACQF.cab\n"
+                    "          version: '0ACQF_06.01.008'\n")
+
+                def stop_after_real_policy(document, **kwargs):
+                    policy = real_normalize(document, **kwargs)
+                    self.assertEqual(kwargs["selected"], (component,))
+                    if component == "os":
+                        self.assertEqual(policy.os[-1].version, "25.02.8008")
+                        self.assertIsNone(policy.bios)
+                    else:
+                        self.assertEqual(policy.bios.version, "0ACQF_06.01.008")
+                        self.assertEqual(policy.os, ())
+                    # The correct pointer and inputs reached the real policy
+                    # parser. Do not run a transport or simulate BIOS firmware.
+                    raise PlanPolicyAccepted
+
+                with mock.patch.object(fixture, "ip", side_effect=AssertionError("link not allowed")) as link, \
+                     mock.patch.object(fixture, "factory", side_effect=AssertionError("adapter not allowed")) as factory, \
+                     mock.patch.object(upgrade_contract, "normalize_upgrade", side_effect=stop_after_real_policy) as check:
+                    with self.assertRaises(PlanPolicyAccepted):
+                        fixture.run(["--plan"], component=component)
+                    check.assert_called_once()
+                    check.reset_mock()
+                    fixture.out.seek(0)
+                    fixture.out.truncate()
+
+                    # Change only the pointer. The target exists, has the same
+                    # eligible inputs, and stays inside our temporary directory.
+                    outside = fixture.repository / "outside-pointer-target"
+                    outside.mkdir()
+                    for name in ("01-global.yaml", "02-devices_config.csv"):
+                        (outside / name).write_bytes((fixture.project / name).read_bytes())
+                    pointer = fixture.project.parent / "activate-project"
+                    pointer.unlink()
+                    pointer.symlink_to("../outside-pointer-target")
+                    self.assertEqual(fixture.run(["--plan"], component=component), 2)
+                    self.assertIn("ERROR: DAY0-Prepare/activate-project -> ../outside-pointer-target is not a project name",
+                                  fixture.out.getvalue())
+                    check.assert_not_called()
+                    link.assert_not_called()
+                    factory.assert_not_called()
+                self.assertIsNone(fixture.ops)
+                self.assertEqual(fixture.reports(), [])
+                self.assertFalse((fixture.project / "99-output-ib_nvl").exists())
+                self.assertFalse((outside / "99-output-ib_nvl").exists())
+
     def test_active_project_subset_and_early_evidence_are_real(self):
         fixture = OwnedWorkflow(self)
         (fixture.project / "ib.csv").write_text("\n".join([
@@ -42,8 +102,8 @@ class UpgradeProjectInventoryWorkflowTests(unittest.TestCase):
         self.assertEqual(early.removeprefix("[RUN] "), final)
         self.assertLess(output.index(early), output.index("[PREFLIGHT PROGRESS]"))
         self.assertIn(str(fixture.project / "p2p.xlsx"), output)
-        self.assertFalse((fixture.repository / "infiniband/bringup/xdr-upgrade/xdr-upgrade-v2-logs").exists())
-        [plan] = list((fixture.project / "99-output-ib_nvl/bringup/xdr-upgrade-v2-logs").glob("*/plan.json"))
+        self.assertFalse((fixture.repository / "infiniband/bringup/xdr-upgrade/xdr-upgrade-logs").exists())
+        [plan] = list((fixture.project / "99-output-ib_nvl/bringup/xdr-upgrade-logs").glob("*/plan.json"))
         self.assertEqual(json.loads(plan.read_text())["inputs"]["csv"], str(fixture.project / "ib.csv"))
         self.assertIs(type(fixture.captured.get("available")), frozenset)
         self.assertIn(str(fixture.http / "image/nvos-amd64-25.02.8008.bin"), fixture.captured["available"])

@@ -1,6 +1,6 @@
 """Package fetch helper for switch fleet jobs; runs ON the switch (owner 2026-10-23).
 
-Not a standalone entry: a family adapter (tools/ibsw_v2_device.py for IB) starts it with
+Not a standalone entry: a family adapter (tools/ibsw_device.py for IB) starts it with
 /usr/bin/python3 -c and
 writes one JSON context line to its stdin (the password travels only that way, never
 in argv, environment, files or output). It pulls one package into the switch's

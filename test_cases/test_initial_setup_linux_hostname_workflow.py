@@ -20,8 +20,8 @@ sudo hostnamectl hostname一次没有关系，admin用户默认可以sudo") and 
 - the record carries linux_hostname {"observed", "action", "warning"} (guide 8.11 step 5).
 
 The workflow class drives the real initial-setup MAIN (five PUBLIC devices of the D6 results
-workflow), then the real upgrade identity check (tools/ibsw_upgrade_observer.py through the real
-upgrade entry infiniband/bringup/xdr-upgrade/upgrade.py).  Only the remote devices, the consent
+workflow), then the real upgrade identity check (tools/ibsw_device.py check_identity, the rule of the upgrade
+entry infiniband/bringup/xdr-upgrade/upgrade.py; v3.1.9 A6 retired the v1 observer rule and v1 entry run).  Only the remote devices, the consent
 terminal and the upgrade's SSH replies are PUBLIC models; no real sudo, SSH or device is used.
 """
 from __future__ import annotations
@@ -676,31 +676,18 @@ class LinuxHostnameToUpgradeWorkflowTests(unittest.TestCase):
         return evidence, report, world, per_device, results_workflow.NAMES
 
     def upgrade_identity(self, name, linux, mac):
-        """The original upgrade read-only identity rule on the real inventory snapshot and observer."""
-        from test_cases import test_ibsw225_three_component_workflow as upgrade_workflow
+        """The upgrade identity rule upgrade.py applies before any write (tools/ibsw_device.py check_identity) on
+        the real inventory snapshot. v3.1.9 A6: the v1 observer rule and the v1 --inspect-only run retired (R-015)."""
+        from test_cases.ibsw_upgrade_runtime_fixture import HEADER, OwnedWorkflow, ib
         contract = importlib.import_module("ibsw_upgrade_contract")
-        fixtures = upgrade_workflow.fixtures
-        rows = [",".join(fixtures.HEADER),
-                ",".join([name, "ib", "NA", "203.0.113.12", "24", "203.0.113.1", "02:00:00:00:00:12"] + [""] * 12)]
-        snapshot = contract.snapshot_inventory("\n".join(rows) + "\n", fixtures.GLOBAL)
-        leaf = SimpleNamespace(node=snapshot.devices[0])
+        rows = [HEADER, ",".join([name, "ib", "NA", "203.0.113.12", "24", "203.0.113.1", "02:00:00:00:00:12"]
+                                 + [""] * 12)]
+        snapshot = contract.snapshot_inventory("\n".join(rows) + "\n", OwnedWorkflow(self).global_path.read_text())
         try:
-            upgrade_workflow.observer._validate_identity(leaf, ((linux + "\n" + mac + "\n").encode(), b"", 0, True))
-        except upgrade_workflow.observer._NativeObservationHold as hold:
-            return hold.reason_code
+            ib.check_identity({"identity": (0, (linux + "\n" + mac + "\n").encode(), b"")}, snapshot.devices[0])
+        except ib.DeviceError as error:
+            return error.code
         return "OK"
-
-    def upgrade_entry(self, linux_ok):
-        """The real upgrade entry's read-only inspection with this device's identity answer."""
-        from test_cases import test_ibsw225_three_component_workflow as upgrade_workflow
-        with tempfile.TemporaryDirectory() as folder:
-            fixture = upgrade_workflow.ThreeComponentWorkflowTests("test_inspection_is_strictly_read_only_for_all_components")
-            code, report, err, calls, installs = fixture.invoke(
-                Path(folder).resolve(), inspect=True, initial_identity_mismatch=not linux_ok)
-        identity = upgrade_workflow.observer._IDENTITY_COMMAND
-        self.assertIn(identity, [command for _, command in calls])
-        self.assertEqual([], installs)
-        return code, report, err
 
     def test_apply_sets_the_default_linux_name_and_the_upgrade_identity_check_passes(self):
         evidence, report, world, per_device, names = self.run_initial(apply=True)
@@ -742,9 +729,6 @@ class LinuxHostnameToUpgradeWorkflowTests(unittest.TestCase):
                          self.upgrade_identity(names[1], world.linux[names[3]], "02:00:00:00:00:12"))
         self.assertEqual("DEVICE_IDENTITY_MISMATCH",
                          self.upgrade_identity(names[1], world.linux[names[1]], "02:00:00:00:00:99"))
-        code, report_json, err = self.upgrade_entry(app_normal(world.linux[names[1]]) == app_normal(names[1]))
-        self.assertEqual(0, code, err)
-        self.assertEqual("NOT_EXECUTED", report_json["execution_state"])
 
     def test_check_only_reports_needs_set_and_the_upgrade_identity_check_still_refuses(self):
         evidence, report, world, per_device, names = self.run_initial(apply=False)
@@ -764,9 +748,6 @@ class LinuxHostnameToUpgradeWorkflowTests(unittest.TestCase):
         self.assertEqual("nvos", world.linux[names[1]])
         self.assertEqual("DEVICE_IDENTITY_MISMATCH",
                          self.upgrade_identity(names[1], world.linux[names[1]], "02:00:00:00:00:12"))
-        code, report_json, err = self.upgrade_entry(app_normal(world.linux[names[1]]) == app_normal(names[1]))
-        self.assertEqual(3, code, err)
-        self.assertEqual(["DEVICE_IDENTITY_MISMATCH"], report_json["skipped_devices"][0]["reasons"])
 
 
 def app_normal(value):

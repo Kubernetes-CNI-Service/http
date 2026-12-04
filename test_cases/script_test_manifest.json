@@ -35,7 +35,8 @@
         "test_cases.test_issue_tracker_engine_runtime",
         "test_cases.test_private_public_fixture_input",
         "test_cases.test_subprocess_timeout_evidence",
-        "test_cases.test_source_tools_fixture_contract"
+        "test_cases.test_source_tools_fixture_contract",
+        "test_cases.test_device_selector_census"
       ]
     },
     {
@@ -254,7 +255,9 @@
         "test_cases.test_ufm_login_routes",
         "test_cases.test_ufm_host_key_refresh",
         "test_cases.test_ufm_login_routes_workflow",
-        "test_cases.test_initial_setup_linux_hostname_workflow"
+        "test_cases.test_initial_setup_linux_hostname_workflow",
+        "test_cases.test_ufm_hostname_rules",
+        "test_cases.test_ufm_node_selection"
       ]
     },
     {
@@ -303,7 +306,9 @@
         "test_cases.test_device_identity",
         "test_cases.test_hostname_ranges",
         "test_cases.test_inventory_subset",
-        "test_cases.test_device_identity_workflow"
+        "test_cases.test_device_identity_workflow",
+        "test_cases.test_hostname_rules_ztp_inputs",
+        "test_cases.test_mac_entry_points_workflow"
       ]
     },
     {
@@ -361,7 +366,15 @@
         "test_cases.test_ufm_partial_notice_workflow",
         "test_cases.test_cron_single_environment_workflow",
         "test_cases.test_monitor_switch_status_view",
-        "test_cases.test_monitor_switch_status_view_workflow"
+        "test_cases.test_monitor_switch_status_view_workflow",
+        "test_cases.test_backup_dialog_clear",
+        "test_cases.test_config_sync_sort_metadata",
+        "test_cases.test_cron_device_selection",
+        "test_cases.test_cron_device_selection_workflow",
+        "test_cases.test_mini_target_producer_workflow",
+        "test_cases.test_monitor_hostname_rules",
+        "test_cases.test_worker_status_publication",
+        "test_cases.test_ztp_sort_restore_headers"
       ]
     },
     {
@@ -438,100 +451,23 @@
       "id": "ibsw225-canonical-runtime",
       "description": "IBSW2.25 canonical runtime, independent source contracts and original normal workflows; local targeted evidence is not full638/device proof.",
       "tests": [
-        "test_cases.test_ibsw3_scp_source_binding",
-        "test_cases.test_ibsw3_scp_parent_content_owner",
-        "test_cases.test_ibsw3_scp_parent_cleanup_boundary",
         "test_cases.test_ibsw225_runtime_source_manifest_contract",
-        "test_cases.test_ibsw225_flat_tools_layout",
         "test_cases.test_ibsw225_ib_alias_derivation_workflow",
-        "test_cases.test_ibsw225_device_globs",
-        "test_cases.test_ibsw225_input_isolation",
-        "test_cases.test_ibsw225_os_alternatives",
-        "test_cases.test_ibsw225_three_component_workflow",
-        "test_cases.test_ibsw_upgrade_usability",
-        "test_cases.test_ibsw_upgrade_usability_workflow",
-        "test_cases.test_ibsw225_delayed_owned_exit_witness",
-        "test_cases.test_ibsw225_known_hosts",
-        "test_cases.test_ibsw225_access_recovery",
-        "test_cases.test_ibsw225_os_canary_coverage",
-        "test_cases.test_ibsw225_cooperative_pipeline",
-        "test_cases.test_ibsw225_runtime_bootstrap_identity",
-        "test_cases.test_ibsw225_genuine_fixture_discovery_contract",
-        "test_cases.test_ibsw225_http_initializer_guard_protocol",
         "test_cases.test_ibsw225_runtime_guard_exception_priority",
         "test_cases.test_ibsw225_initializer_report_finally_direct",
         "test_cases.test_ibsw225_initializer_help_guard",
         "test_cases.test_ibsw225_managed_outer_guard_workflow",
-        "test_cases.test_ibsw3_cpld_os22_template_gate",
-        "test_cases.test_ibsw3_main_transfer_choice",
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_borrow_hybrid_provenance",
-        "test_cases.test_ibsw3_native_borrow_phase_boundary",
-        "test_cases.test_ibsw3_native_cpld_bridge",
-        "test_cases.test_ibsw3_native_foreign_probe_regression",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
         "test_cases.test_ibsw3_native_os_event_clock",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
-        "test_cases.test_ibsw3_native_scp_cli_borrow_capability",
-        "test_cases.test_ibsw3_native_scp_launch_context",
-        "test_cases.test_ibsw3_native_scp_no_write_capability",
-        "test_cases.test_ibsw3_native_source_preflight_workflow",
         "test_cases.test_ibsw3_scp_component_data_protocol",
-        "test_cases.test_ibsw3_scp_download_display",
-        "test_cases.test_ibsw3_scp_parent_source_binding",
-        "test_cases.test_ibsw3_scp_probe_api_python_model",
-        "test_cases.test_ibsw3_scp_probe_shared_hold",
-        "test_cases.test_ibsw3_scp_source_api_close",
-        "test_cases.test_ibsw3_scp_source_api_python_model",
-        "test_cases.test_ibsw3_scp_source_cli_prompt_binding",
-        "test_cases.test_ibsw3_scp_source_constructor_semantics",
-        "test_cases.test_ibsw3_scp_source_dependency_faults",
-        "test_cases.test_ibsw3_scp_source_factory_provenance",
-        "test_cases.test_ibsw3_scp_source_probe_channel",
-        "test_cases.test_ibsw3_scp_stdout_packet_direct",
-        "test_cases.test_ibsw3_stdin_owned_cpld_protocol",
-        "test_cases.test_ibsw3_transfer_method_selector",
         "test_cases.test_native_cpld_safe_image_fail_closed",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
         "test_cases.test_native_os_source_inverse",
         "test_cases.test_native_bios_shared_source_inverse",
         "test_cases.test_ibsw3_source_inverse_fixture_portability",
         "test_cases.test_native_bios_os22_consumer_compatibility",
-        "test_cases.test_ibsw3_native_probe_target_query_stop",
-        "test_cases.test_ibsw3_native_scp_landing_docs",
         "test_cases.test_upgrade_operator_reexec",
         "test_cases.test_upgrade_operator_reexec_workflow"
-      ]
-    },
-    {
-      "id": "ibsw3-source-stage-related",
-      "description": "LOCAL package original/fork/source DATA lifecycle only; no SCP execution or ACK",
-      "tests": [
-        "test_cases.test_ibsw3_scp_stage_scope",
-        "test_cases.test_ibsw3_scp_stage_durability",
-        "test_cases.test_ibsw3_scp_stage_constructor",
-        "test_cases.test_ibsw3_scp_provider_source",
-        "test_cases.test_ibsw3_scp_provider_cache",
-        "test_cases.test_ibsw3_scp_provider_absent",
-        "test_cases.test_ibsw3_scp_provider_close"
-      ]
-    },
-    {
-      "id": "ibsw3-scp-declaration-related",
-      "description": "SCP declaration/request DATA and no-wire shell HOLD; not native dispatch or ACK",
-      "tests": [
-        "test_cases.test_ibsw3_scp_native_declaration_capability",
-        "test_cases.test_ibsw3_scp_empty_wire_shell_boundary"
-      ]
-    },
-    {
-      "id": "ibsw3-scp-request-content-related",
-      "description": "SCP parent/child original request durable DATA including CPLD two sources; no native dispatch/ACK",
-      "tests": [
-        "test_cases.test_ibsw3_scp_scope_request_content",
-        "test_cases.test_ibsw3_scp_request_cpld_sources"
       ]
     },
     {
@@ -543,10 +479,10 @@
         "test_cases.test_fleet_probe",
         "test_cases.test_fleet_ssh",
         "test_cases.test_fleet_engine",
-        "test_cases.test_ibsw_v2_device_scripts",
-        "test_cases.test_ibsw_v2_device",
-        "test_cases.test_ibsw_v2_workflow",
-        "test_cases.test_ibsw_v2_entry",
+        "test_cases.test_ibsw_device_scripts",
+        "test_cases.test_ibsw_device",
+        "test_cases.test_ibsw_workflow",
+        "test_cases.test_ibsw_entry",
         "test_cases.test_ibsw_upgrade_layout_independence",
         "test_cases.test_ibsw_upgrade_layout_independence_workflow",
         "test_cases.test_ibsw_upgrade_entry_runtime",
@@ -557,7 +493,11 @@
         "test_cases.test_fleet_canary_routes",
         "test_cases.test_ibsw_upgrade_canary_routes_workflow",
         "test_cases.test_troot_checkscript_env_control",
-        "test_cases.test_project_pointer_entry_workflow"
+        "test_cases.test_project_pointer_entry_workflow",
+        "test_cases.test_ibsw_hostname_identity",
+        "test_cases.test_ibsw_upgrade_retirement",
+        "test_cases.test_ibsw_upgrade_schedule",
+        "test_cases.test_ibsw_upgrade_unversioned_workflow"
       ]
     },
     {
@@ -567,7 +507,8 @@
         "test_cases.test_issue_tracker_sync",
         "test_cases.test_issue_tracker_sync_workflow",
         "test_cases.test_switch_status",
-        "test_cases.test_switch_status_workflow"
+        "test_cases.test_switch_status_workflow",
+        "test_cases.test_switch_status_hostname_workflow"
       ]
     }
   ],
@@ -686,7 +627,6 @@
     "ztp/config/nvos/template/P2P/02-port-mapping.log",
     "ztp/config/nvos/template/P2P/03-splitter.log",
     "ztp/templates/ztp.json",
-    "infiniband/bringup/xdr-upgrade/requirements.txt",
     "test_cases/ibsw225_fixture_support/runtime_source_support.py",
     "test_cases/ibsw225_fixture_support/_fixture_test_upgrade_cli.py",
     "test_cases/fixtures/nvos-system-health.txt",
@@ -744,7 +684,7 @@
     "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/tools/ibsw_upgrade_component.py.txt",
     "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/infiniband/bringup/xdr-upgrade/upgrade-component.sh.txt",
     "test_cases/fixtures/ibsw3-source-inverse/display/candidate/infiniband/bringup/xdr-upgrade/upgrade.py.txt",
-    "test_cases/ibsw_v2_switch_sim.py",
+    "test_cases/ibsw_switch_sim.py",
     "monitor/issue-tracker/cabletracker/mapping_v4.json",
     "test_cases/issue_tracker_template.py",
     "monitor/issue-tracker/engine.lock.json",
@@ -760,7 +700,6 @@
     "test_cases/fixtures/mac_spellings.tsv",
     "tools/ibdiagnet-analyze-tool/config/port_profiles.csv",
     "DAY0-Prepare/template/99-output-ib_nvl/bringup/ufm-setup-upgrade-logs/.gitkeep",
-    "DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/ethernet/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/infiniband/.gitkeep",
     "DAY0-Prepare/template/99-output-monitor/infiniband/ufm-ibdiagnet/.gitkeep",
@@ -770,7 +709,18 @@
     "test_cases/initial_setup_jump_fixture.py",
     "test_cases/ns1_monitor_stop_source_layer.py",
     "test_cases/ns2_load_report_source_layer.py",
-    "test_cases/ns3_load_report_source_layer.py"
+    "test_cases/ns3_load_report_source_layer.py",
+    "test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt",
+    "test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt",
+    "test_cases/fixtures/ibsw-a6-project-pointer-data.v1.txt",
+    "test_cases/fixtures/ibsw-a6-ready-display.spans.txt",
+    "test_cases/fixtures/ibsw-a6-source-inverse.spans.txt",
+    "test_cases/fixtures/ibsw-a6-u2-pipeline-history.v1.txt",
+    "test_cases/ibsw225_fixture_support/historical_project_pointer_data.py",
+    "test_cases/ibsw_linux_fixture_tools.py",
+    "test_cases/ibsw_upgrade_runtime_fixture.py",
+    "test_cases/initial_setup_public_workflow_vector.py",
+    "test_cases/native_v2_source_cohort.py"
   ],
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": "DAY0-Prepare/01-a-setup.py",
@@ -779,19 +729,27 @@
     "DAY0-Prepare/12-ztp-monitor.py": "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py": "DAY0-Prepare/13-unload.py",
     "ethernet/monitor/cron.sh": "ethernet/monitor/cron.sh",
+    "ethernet/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
     "ethernet/monitor/post-collect.py": "ethernet/monitor/post-collect.py",
     "ethernet/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "ethernet/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
     "infiniband/bringup/ndr/OS-CPLD-upgrade.sh": "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
     "infiniband/bringup/ndr/data-collect-IB.sh": "infiniband/bringup/ndr/data-collect-IB.sh",
-    "infiniband/bringup/xdr-initial-setup/initial-setup.py": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
     "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py": "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
-    "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh": "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh",
+    "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh": "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh",
+    "infiniband/bringup/xdr-initial-setup/initial-setup.py": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+    "infiniband/bringup/xdr-upgrade/ibsw-check.sh": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
+    "infiniband/bringup/xdr-upgrade/upgrade-component.sh": "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
+    "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh": "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
+    "infiniband/bringup/xdr-upgrade/upgrade.py": "infiniband/bringup/xdr-upgrade/upgrade.py",
     "infiniband/bringup/xdr-upgrade/upgrade.sh": "infiniband/bringup/xdr-upgrade/upgrade.sh",
-    "infiniband/bringup/xdr-upgrade/upgrade2.py": "infiniband/bringup/xdr-upgrade/upgrade2.py",
     "infiniband/monitor/cron.sh": "ethernet/monitor/cron.sh",
+    "infiniband/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
+    "infiniband/monitor/post-collect.py": "infiniband/monitor/post-collect.py",
     "infiniband/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "infiniband/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
+    "infiniband/monitor/ufm-ibdiagnet.sh": "infiniband/monitor/ufm-ibdiagnet.sh",
+    "infiniband/monitor/ufm-info.sh": "infiniband/monitor/ufm-info.sh",
     "infra/check_infra.py": "infra/check_infra.py",
     "infra/deploy_infra.py": "infra/deploy_infra.py",
     "infra/deps.py": "infra/deps.py",
@@ -799,16 +757,18 @@
     "infra/docker/deploy.sh": "infra/docker/deploy.sh",
     "infra/docker/entrypoint.py": "infra/docker/entrypoint.py",
     "infra/docker/healthcheck.py": "infra/docker/healthcheck.py",
-    "infra/docker/hostlock.py": "infra/docker/hostlock.py",
     "infra/docker/hostctl.py": "infra/docker/hostctl.py",
+    "infra/docker/hostlock.py": "infra/docker/hostlock.py",
     "infra/docker/management_ssh_key.py": "infra/docker/management_ssh_key.py",
+    "infra/infra-setup.py": "infra/infra-setup.py",
     "infra/infra-setup.sh": "infra/infra-setup.sh",
     "infra/infra-teardown.sh": "infra/infra-teardown.sh",
-    "infra/ufm_jump_transport.py": "infra/ufm_jump_transport.py",
     "infra/ubuntu24_host.py": "infra/ubuntu24_host.py",
-    "infra/infra-setup.py": "infra/infra-setup.py",
-    "monitor/dot_to_html.py": "monitor/dot_to_html.py",
+    "infra/ufm_jump_transport.py": "infra/ufm_jump_transport.py",
+    "monitor/collection_ufm_run_binding.py": "monitor/collection_ufm_run_binding.py",
     "monitor/collection_v2_emitter.py": "monitor/collection_v2_emitter.py",
+    "monitor/dot_to_html.py": "monitor/dot_to_html.py",
+    "monitor/generate-monitor-html.py": "monitor/generate-monitor-html.py",
     "monitor/issue-tracker/cabletracker/cabletracker_runner.py": "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
     "monitor/issue-tracker/cabletracker/ibdiagnet/__init__.py": "monitor/issue-tracker/cabletracker/ibdiagnet/__init__.py",
     "monitor/issue-tracker/cabletracker/ibdiagnet/generate_report.py": "monitor/issue-tracker/cabletracker/ibdiagnet/generate_report.py",
@@ -816,41 +776,42 @@
     "monitor/issue-tracker/issue-tracker-sync.py": "monitor/issue-tracker/issue-tracker-sync.py",
     "monitor/issue-tracker/switch-status.py": "monitor/issue-tracker/switch-status.py",
     "monitor/issue-tracker/update-engine.py": "monitor/issue-tracker/update-engine.py",
-    "monitor/issue_tracker_cycle_source.py": "monitor/issue_tracker_cycle_source.py",
     "monitor/issue_tracker_activity_source.py": "monitor/issue_tracker_activity_source.py",
-    "monitor/collection_ufm_run_binding.py": "monitor/collection_ufm_run_binding.py",
-    "monitor/generate-monitor-html.py": "monitor/generate-monitor-html.py",
+    "monitor/issue_tracker_cycle_source.py": "monitor/issue_tracker_cycle_source.py",
     "monitor/manual-ztp-control.cgi": "monitor/manual-ztp-control.cgi",
     "monitor/manual-ztp-worker.py": "monitor/manual-ztp-worker.py",
-    "tools/fleet_distribution.py": "tools/fleet_distribution.py",
-    "tools/fleet_engine.py": "tools/fleet_engine.py",
-    "tools/fleet_fetch_helper.py": "tools/fleet_fetch_helper.py",
-    "tools/fleet_link.py": "tools/fleet_link.py",
-    "tools/fleet_probe.py": "tools/fleet_probe.py",
-    "tools/fleet_ssh.py": "tools/fleet_ssh.py",
-    "tools/ibsw_v2_device.py": "tools/ibsw_v2_device.py",
-    "ztp/config_sync_authority.py": "ztp/config_sync_authority.py",
     "monitor/switch-collection-control.cgi": "monitor/switch-collection-control.cgi",
     "monitor/switch-collection-worker.py": "monitor/switch-collection-worker.py",
     "monitor/switch_collection_gate.py": "monitor/switch_collection_gate.py",
     "monitor/ztp-monitor-control.cgi": "monitor/ztp-monitor-control.cgi",
     "nvlink/monitor/cron.sh": "ethernet/monitor/cron.sh",
+    "nvlink/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
     "nvlink/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "nvlink/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
     "tools/_package_common.py": "tools/_package_common.py",
     "tools/collect-ztp-diagnostics.py": "tools/collect-ztp-diagnostics.py",
     "tools/collection_archive.py": "tools/collection_archive.py",
     "tools/control-auth.py": "tools/control-auth.py",
-    "tools/deployment_prewrite_guard.py": "tools/deployment_prewrite_guard.py",
+    "tools/credentials_fd.py": "tools/credentials_fd.py",
     "tools/deploy-shared-artifacts.py": "tools/deploy-shared-artifacts.py",
     "tools/deploy-upload-archive.py": "tools/deploy-upload-archive.py",
     "tools/deployment_lock.py": "tools/deployment_lock.py",
-    "tools/finished_bundle.py": "tools/finished_bundle.py",
+    "tools/deployment_prewrite_guard.py": "tools/deployment_prewrite_guard.py",
+    "tools/device_identity.py": "tools/device_identity.py",
+    "tools/f01_ssh_dependency_identity.py": "tools/f01_ssh_dependency_identity.py",
     "tools/finish-project.py": "tools/finish-project.py",
+    "tools/finished_bundle.py": "tools/finished_bundle.py",
     "tools/finished_project_state.py": "tools/finished_project_state.py",
+    "tools/fleet_distribution.py": "tools/fleet_distribution.py",
+    "tools/fleet_engine.py": "tools/fleet_engine.py",
+    "tools/fleet_fetch_helper.py": "tools/fleet_fetch_helper.py",
+    "tools/fleet_link.py": "tools/fleet_link.py",
+    "tools/fleet_probe.py": "tools/fleet_probe.py",
+    "tools/fleet_ssh.py": "tools/fleet_ssh.py",
     "tools/generation_report.py": "tools/generation_report.py",
-    "tools/log_rotation.py": "tools/log_rotation.py",
-    "tools/rehydrate-finished.py": "tools/rehydrate-finished.py",
+    "tools/helper-info-collect.py": "tools/helper-info-collect.py",
+    "tools/helper-info-collect.sh": "tools/helper-info-collect.sh",
+    "tools/hostname_ranges.py": "tools/hostname_ranges.py",
     "tools/ib-tool-Jie/ib_tool_box/lib/__init__.py": "tools/ib-tool-Jie/ib_tool_box/lib/__init__.py",
     "tools/ib-tool-Jie/ib_tool_box/lib/connection.py": "tools/ib-tool-Jie/ib_tool_box/lib/connection.py",
     "tools/ib-tool-Jie/ib_tool_box/lib/excel.py": "tools/ib-tool-Jie/ib_tool_box/lib/excel.py",
@@ -871,6 +832,7 @@
     "tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py": "tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py",
     "tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py": "tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py",
     "tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py": "tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py",
+    "tools/ib_bringup_runtime_guard.py": "tools/ib_bringup_runtime_guard.py",
     "tools/ibdiagnet-analyze-tool/analyze.py": "tools/ibdiagnet-analyze-tool/analyze.py",
     "tools/ibdiagnet-analyze-tool/lib/__init__.py": "tools/ibdiagnet-analyze-tool/lib/__init__.py",
     "tools/ibdiagnet-analyze-tool/lib/connection.py": "tools/ibdiagnet-analyze-tool/lib/connection.py",
@@ -895,29 +857,43 @@
     "tools/ibdiagnet-analyze-tool/scripts/show_ib_inventory.py": "tools/ibdiagnet-analyze-tool/scripts/show_ib_inventory.py",
     "tools/ibdiagnet-analyze-tool/scripts/trace_ib_path.py": "tools/ibdiagnet-analyze-tool/scripts/trace_ib_path.py",
     "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py": "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+    "tools/ibsw_device.py": "tools/ibsw_device.py",
+    "tools/ibsw_upgrade_access.py": "tools/ibsw_upgrade_access.py",
+    "tools/ibsw_upgrade_component.py": "tools/ibsw_upgrade_component.py",
+    "tools/ibsw_upgrade_contract.py": "tools/ibsw_upgrade_contract.py",
+    "tools/ibsw_upgrade_executor.py": "tools/ibsw_upgrade_executor.py",
+    "tools/ibsw_upgrade_observer.py": "tools/ibsw_upgrade_observer.py",
+    "tools/ibsw_upgrade_schedule.py": "tools/ibsw_upgrade_schedule.py",
     "tools/import-from-download.py": "tools/import-from-download.py",
+    "tools/infra_components.py": "tools/infra_components.py",
+    "tools/inventory_subset.py": "tools/inventory_subset.py",
     "tools/lldp-analyze-tool/analyze_lldp.py": "tools/lldp-analyze-tool/analyze_lldp.py",
     "tools/lldp-analyze-tool/build_report.py": "tools/lldp-analyze-tool/build_report.py",
-    "tools/password-update.py": "tools/password-update.py",
+    "tools/log_rotation.py": "tools/log_rotation.py",
+    "tools/login_path.py": "tools/login_path.py",
+    "tools/mini_inventory_scope.py": "tools/mini_inventory_scope.py",
+    "tools/operator_identity.py": "tools/operator_identity.py",
     "tools/package-project-image.py": "tools/package-project-image.py",
     "tools/package-shared-artifacts.py": "tools/package-shared-artifacts.py",
+    "tools/password-update.py": "tools/password-update.py",
     "tools/project_contract.py": "tools/project_contract.py",
-    "tools/ufm_bootstrap_auth_adapter.py": "tools/ufm_bootstrap_auth_adapter.py",
-    "tools/ufm_project_key_install.py": "tools/ufm_project_key_install.py",
-    "tools/f01_ssh_dependency_identity.py": "tools/f01_ssh_dependency_identity.py",
-    "tools/ufm_deployment_script_syntax.py": "tools/ufm_deployment_script_syntax.py",
-    "tools/ufm_deployment_staging_owner.py": "tools/ufm_deployment_staging_owner.py",
-    "tools/ufm_deployment_staging_sftp.py": "tools/ufm_deployment_staging_sftp.py",
-    "tools/ufm_initial_setup.py": "tools/ufm_initial_setup.py",
-    "tools/ufm_deployment_script_builder.py": "tools/ufm_deployment_script_builder.py",
-    "tools/ufm_input_contract.py": "tools/ufm_input_contract.py",
-    "tools/ufm-discover.py": "tools/ufm-discover.py",
-    "tools/ufm_collection_contract.py": "tools/ufm_collection_contract.py",
-    "tools/ufm_identity_binding.py": "tools/ufm_identity_binding.py",
+    "tools/project_pointer.py": "tools/project_pointer.py",
+    "tools/rehydrate-finished.py": "tools/rehydrate-finished.py",
     "tools/ssh_key_preparation.py": "tools/ssh_key_preparation.py",
     "tools/sync-code.py": "tools/sync-code.py",
     "tools/tar-for-download.py": "tools/tar-for-download.py",
     "tools/tar-for-upload.py": "tools/tar-for-upload.py",
+    "tools/ufm-discover.py": "tools/ufm-discover.py",
+    "tools/ufm_bootstrap_auth_adapter.py": "tools/ufm_bootstrap_auth_adapter.py",
+    "tools/ufm_collection_contract.py": "tools/ufm_collection_contract.py",
+    "tools/ufm_deployment_script_builder.py": "tools/ufm_deployment_script_builder.py",
+    "tools/ufm_deployment_script_syntax.py": "tools/ufm_deployment_script_syntax.py",
+    "tools/ufm_deployment_staging_owner.py": "tools/ufm_deployment_staging_owner.py",
+    "tools/ufm_deployment_staging_sftp.py": "tools/ufm_deployment_staging_sftp.py",
+    "tools/ufm_identity_binding.py": "tools/ufm_identity_binding.py",
+    "tools/ufm_initial_setup.py": "tools/ufm_initial_setup.py",
+    "tools/ufm_input_contract.py": "tools/ufm_input_contract.py",
+    "tools/ufm_project_key_install.py": "tools/ufm_project_key_install.py",
     "tools/update-root-readme.py": "tools/update-root-readme.py",
     "tools/update-user-manual.py": "tools/update-user-manual.py",
     "tools/ztp_service_runtime.py": "tools/ztp_service_runtime.py",
@@ -928,12 +904,13 @@
     "ztp/config/cumulus/d-hostname2mac.py": "ztp/config/cumulus/d-hostname2mac.py",
     "ztp/config/cumulus/template/90-c2-generate_configs.py": "ztp/config/cumulus/template/90-c2-generate_configs.py",
     "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py": "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+    "ztp/config/ib_topology_provenance.py": "ztp/config/ib_topology_provenance.py",
     "ztp/config/isc-dhcp-server/c1-generate_dhcp.py": "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
     "ztp/config/nvos/d-hostname2mac.py": "ztp/config/cumulus/d-hostname2mac.py",
     "ztp/config/nvos/template/90-c2-generate_configs.py": "ztp/config/cumulus/template/90-c2-generate_configs.py",
     "ztp/config/nvos/template/P2P/p2p-to-validation.py": "ztp/config/nvos/template/P2P/p2p-to-validation.py",
-    "ztp/config/ib_topology_provenance.py": "ztp/config/ib_topology_provenance.py",
     "ztp/config/topology_rules.py": "ztp/config/topology_rules.py",
+    "ztp/config_sync_authority.py": "ztp/config_sync_authority.py",
     "ztp/dhcp_runtime_inventory.py": "ztp/dhcp_runtime_inventory.py",
     "ztp/dynamic_air_inventory.py": "ztp/dynamic_air_inventory.py",
     "ztp/environment_probe.py": "ztp/environment_probe.py",
@@ -942,38 +919,7 @@
     "ztp/nvue_normalizer.py": "ztp/nvue_normalizer.py",
     "ztp/optimize/feedback.py": "ztp/optimize/feedback.py",
     "ztp/optimize/sample_links.py": "ztp/optimize/sample_links.py",
-    "ztp/templates/ztp-bootstrap.sh": "ztp/templates/ztp-bootstrap.sh",
-    "infiniband/monitor/ufm-info.sh": "infiniband/monitor/ufm-info.sh",
-    "infiniband/monitor/ufm-ibdiagnet.sh": "infiniband/monitor/ufm-ibdiagnet.sh",
-    "infiniband/monitor/post-collect.py": "infiniband/monitor/post-collect.py",
-    "infiniband/bringup/xdr-upgrade/upgrade.py": "infiniband/bringup/xdr-upgrade/upgrade.py",
-    "infiniband/bringup/xdr-upgrade/upgrade-component.sh": "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
-    "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh": "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
-    "tools/ib_bringup_runtime_guard.py": "tools/ib_bringup_runtime_guard.py",
-    "tools/ibsw_upgrade_contract.py": "tools/ibsw_upgrade_contract.py",
-    "tools/ibsw_upgrade_inputs.py": "tools/ibsw_upgrade_inputs.py",
-    "tools/ibsw_upgrade_schedule.py": "tools/ibsw_upgrade_schedule.py",
-    "tools/ibsw_upgrade_component.py": "tools/ibsw_upgrade_component.py",
-    "tools/ibsw_upgrade_scp.py": "tools/ibsw_upgrade_scp.py",
-    "tools/ibsw_upgrade_driver.py": "tools/ibsw_upgrade_driver.py",
-    "tools/ibsw_upgrade_executor.py": "tools/ibsw_upgrade_executor.py",
-    "tools/ibsw_upgrade_observer.py": "tools/ibsw_upgrade_observer.py",
-    "tools/ibsw_upgrade_access.py": "tools/ibsw_upgrade_access.py",
-    "tools/ibsw_upgrade_pipeline.py": "tools/ibsw_upgrade_pipeline.py",
-    "tools/infra_components.py": "tools/infra_components.py",
-    "tools/device_identity.py": "tools/device_identity.py",
-    "tools/hostname_ranges.py": "tools/hostname_ranges.py",
-    "tools/inventory_subset.py": "tools/inventory_subset.py",
-    "tools/operator_identity.py": "tools/operator_identity.py",
-    "tools/credentials_fd.py": "tools/credentials_fd.py",
-    "tools/login_path.py": "tools/login_path.py",
-    "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh": "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh",
-    "tools/project_pointer.py": "tools/project_pointer.py",
-    "ethernet/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
-    "infiniband/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
-    "nvlink/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
-    "tools/helper-info-collect.py": "tools/helper-info-collect.py",
-    "tools/helper-info-collect.sh": "tools/helper-info-collect.sh"
+    "ztp/templates/ztp-bootstrap.sh": "ztp/templates/ztp-bootstrap.sh"
   },
   "test_rules": [
     {
@@ -1049,8 +995,12 @@
     },
     {
       "id": "deps_table_direct",
-      "paths": ["infra/deps.py"],
-      "tests": ["test_cases.test_deps_table"]
+      "paths": [
+        "infra/deps.py"
+      ],
+      "tests": [
+        "test_cases.test_deps_table"
+      ]
     },
     {
       "id": "issue_tracker_engine_runtime_direct",
@@ -1060,7 +1010,9 @@
         "infiniband/monitor/cron.sh",
         "nvlink/monitor/cron.sh"
       ],
-      "tests": ["test_cases.test_issue_tracker_engine_runtime"]
+      "tests": [
+        "test_cases.test_issue_tracker_engine_runtime"
+      ]
     },
     {
       "id": "req14_splitter_hostname_binding_direct",
@@ -1586,8 +1538,12 @@
     },
     {
       "id": "backup_bounded_process_direct",
-      "paths": ["ztp/backup/yaml-collect.py"],
-      "tests": ["test_cases.test_backup_bounded_process"]
+      "paths": [
+        "ztp/backup/yaml-collect.py"
+      ],
+      "tests": [
+        "test_cases.test_backup_bounded_process"
+      ]
     },
     {
       "id": "backup_bounded_protocol_direct",
@@ -1595,7 +1551,9 @@
         "ztp/backup/_bounded_process.py",
         "ztp/backup/_bounded_process_launcher.py"
       ],
-      "tests": ["test_cases.test_backup_bounded_protocol"]
+      "tests": [
+        "test_cases.test_backup_bounded_protocol"
+      ]
     },
     {
       "id": "topology_consistency",
@@ -1999,20 +1957,6 @@
       ]
     },
     {
-      "id": "ibsw3_scp_source_receiver_direct",
-      "paths": ["tools/ibsw_upgrade_scp.py"],
-      "tests": ["test_cases.test_ibsw3_scp_source_binding", "test_cases.test_ibsw3_scp_parent_content_owner", "test_cases.test_ibsw3_scp_parent_cleanup_boundary",
-        "test_cases.test_ibsw3_scp_source_constructor_semantics",
-        "test_cases.test_ibsw3_scp_source_factory_provenance",
-        "test_cases.test_ibsw3_scp_source_dependency_faults",
-        "test_cases.test_ibsw3_scp_source_api_python_model",
-        "test_cases.test_ibsw3_scp_probe_api_python_model",
-        "test_cases.test_ibsw3_scp_source_api_close",
-        "test_cases.test_ibsw3_scp_source_probe_channel",
-        "test_cases.test_ibsw3_scp_probe_shared_hold"
-      ]
-    },
-    {
       "id": "ibsw225_entry_render_component_direct",
       "paths": [
         "infiniband/bringup/xdr-upgrade/upgrade.py",
@@ -2021,72 +1965,40 @@
         "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
         "tools/ibsw_upgrade_contract.py",
         "tools/ibsw_upgrade_component.py",
-        "tools/ibsw_upgrade_driver.py",
         "tools/ibsw_upgrade_executor.py"
       ],
       "tests": [
         "test_cases.test_ibsw225_runtime_source_manifest_contract",
-        "test_cases.test_ibsw225_os_alternatives",
-        "test_cases.test_ibsw225_three_component_workflow",
-        "test_cases.test_ibsw_upgrade_usability",
-        "test_cases.test_ibsw225_delayed_owned_exit_witness",
-        "test_cases.test_ibsw225_input_isolation",
-        "test_cases.test_ibsw225_flat_tools_layout",
-        "test_cases.test_ibsw3_main_transfer_choice",
-        "test_cases.test_ibsw3_transfer_method_selector",
-        "test_cases.test_ibsw3_scp_source_cli_prompt_binding",
-        "test_cases.test_ibsw3_scp_download_display",
         "test_cases.test_ibsw3_scp_component_data_protocol",
-        "test_cases.test_ibsw3_scp_stdout_packet_direct",
-        "test_cases.test_ibsw3_stdin_owned_cpld_protocol",
-        "test_cases.test_ibsw3_cpld_os22_template_gate",
         "test_cases.test_native_cpld_safe_image_fail_closed",
         "test_cases.test_native_os_source_inverse",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_ibsw3_native_cpld_bridge",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
         "test_cases.test_ibsw3_native_os_event_clock",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
         "test_cases.test_native_bios_shared_source_inverse",
         "test_cases.test_ibsw3_source_inverse_fixture_portability",
         "test_cases.test_native_bios_os22_consumer_compatibility",
-        "test_cases.test_ibsw3_native_probe_target_query_stop",
-        "test_cases.test_ibsw3_native_scp_landing_docs",
-        "test_cases.test_ibsw_upgrade_layout_independence"
+        "test_cases.test_ibsw_upgrade_layout_independence",
+        "test_cases.test_ibsw_upgrade_unversioned_workflow"
       ]
     },
     {
       "id": "ibsw225_inputs_hostpin_direct",
       "paths": [
-        "tools/ibsw_upgrade_inputs.py",
         "tools/ibsw_upgrade_observer.py",
         "tools/ibsw_upgrade_access.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_input_isolation",
-        "test_cases.test_ibsw225_known_hosts",
-        "test_cases.test_ibsw225_access_recovery",
-        "test_cases.test_ibsw3_native_probe_target_query_stop",
         "test_cases.test_activate_project_contract"
       ]
     },
     {
-      "id": "ibsw225_schedule_pipeline_direct",
+      "id": "ibsw_upgrade_schedule_direct",
       "paths": [
-        "tools/ibsw_upgrade_schedule.py",
-        "tools/ibsw_upgrade_pipeline.py"
+        "tools/ibsw_upgrade_schedule.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_os_canary_coverage",
-        "test_cases.test_ibsw225_cooperative_pipeline",
-        "test_cases.test_ibsw3_native_scp_cli_borrow_capability",
-        "test_cases.test_ibsw3_native_scp_no_write_capability",
-        "test_cases.test_ibsw3_native_borrow_phase_boundary",
-        "test_cases.test_ibsw3_native_borrow_hybrid_provenance",
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
+        "test_cases.test_ibsw_upgrade_schedule"
       ]
     },
     {
@@ -2097,7 +2009,6 @@
         "ztp/config_sync_authority.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_http_initializer_guard_protocol",
         "test_cases.test_ibsw225_runtime_guard_exception_priority",
         "test_cases.test_ibsw225_initializer_report_finally_direct",
         "test_cases.test_ibsw225_initializer_help_guard",
@@ -2111,51 +2022,7 @@
         "tools/project_contract.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_ib_alias_derivation_workflow",
-        "test_cases.test_ibsw225_os_alternatives"
-      ]
-    },
-    {
-      "id": "ibsw3_local_stage_source_scope_direct",
-      "paths": [
-        "tools/ibsw_upgrade_driver.py",
-        "tools/ibsw_upgrade_scp.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_stage_scope",
-        "test_cases.test_ibsw3_scp_stage_durability",
-        "test_cases.test_ibsw3_scp_stage_constructor",
-        "test_cases.test_ibsw3_scp_provider_source",
-        "test_cases.test_ibsw3_scp_provider_cache",
-        "test_cases.test_ibsw3_scp_provider_absent",
-        "test_cases.test_ibsw3_scp_provider_close"
-      ]
-    },
-    {
-      "id": "ibsw3_scp_declaration_only_direct",
-      "paths": [
-        "tools/ibsw_upgrade_component.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_native_declaration_capability",
-        "test_cases.test_ibsw3_scp_empty_wire_shell_boundary"
-      ]
-    },
-    {
-      "id": "ibsw3_scp_request_content_scope_direct",
-      "paths": [
-        "tools/ibsw_upgrade_driver.py",
-        "tools/ibsw_upgrade_scp.py",
-        "tools/ibsw_upgrade_executor.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_scope_request_content",
-        "test_cases.test_ibsw3_scp_request_cpld_sources",
-        "test_cases.test_ibsw3_scp_parent_source_binding",
-        "test_cases.test_ibsw3_native_scp_launch_context",
-        "test_cases.test_ibsw3_native_source_preflight_workflow",
-        "test_cases.test_ibsw3_native_foreign_probe_regression",
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
+        "test_cases.test_ibsw225_ib_alias_derivation_workflow"
       ]
     },
     {
@@ -2212,32 +2079,35 @@
         "tools/fleet_fetch_helper.py"
       ],
       "tests": [
-        "test_cases.test_ibsw_v2_device_scripts"
+        "test_cases.test_ibsw_device_scripts"
       ]
     },
     {
-      "id": "ibsw_v2_device_direct",
+      "id": "ibsw_device_direct",
       "paths": [
-        "tools/ibsw_v2_device.py",
-        "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh"
+        "tools/ibsw_device.py",
+        "infiniband/bringup/xdr-upgrade/ibsw-check.sh"
       ],
       "tests": [
-        "test_cases.test_ibsw_v2_device",
-        "test_cases.test_ibsw_v2_device_scripts",
+        "test_cases.test_ibsw_device",
+        "test_cases.test_ibsw_device_scripts",
         "test_cases.test_ibsw_upgrade_entry_runtime",
         "test_cases.test_ibsw_upgrade_connection_drops",
         "test_cases.test_fleet_canary_routes",
-        "test_cases.test_troot_checkscript_env_control"
+        "test_cases.test_troot_checkscript_env_control",
+        "test_cases.test_ibsw_hostname_identity"
       ]
     },
     {
       "id": "ibsw_v2_entry_direct",
       "paths": [
-        "infiniband/bringup/xdr-upgrade/upgrade2.py"
+        "infiniband/bringup/xdr-upgrade/upgrade.py"
       ],
       "tests": [
-        "test_cases.test_ibsw_v2_entry",
-        "test_cases.test_ibsw_upgrade_entry_runtime"
+        "test_cases.test_ibsw_entry",
+        "test_cases.test_ibsw_upgrade_entry_runtime",
+        "test_cases.test_ibsw_hostname_identity",
+        "test_cases.test_ibsw_upgrade_retirement"
       ]
     },
     {
@@ -2437,8 +2307,7 @@
     {
       "id": "upgrade_operator_reexec_direct",
       "paths": [
-        "infiniband/bringup/xdr-upgrade/upgrade.py",
-        "infiniband/bringup/xdr-upgrade/upgrade2.py"
+        "infiniband/bringup/xdr-upgrade/upgrade.py"
       ],
       "tests": [
         "test_cases.test_upgrade_operator_reexec"
@@ -2685,6 +2554,29 @@
       "tests": [
         "test_cases.test_initial_setup_linux_hostname_workflow"
       ]
+    },
+    {
+      "id": "mini_inventory_scope_direct",
+      "paths": [
+        "tools/mini_inventory_scope.py"
+      ],
+      "tests": [
+        "test_cases.test_mini_target_producer_workflow"
+      ]
+    },
+    {
+      "id": "a6_v2_reused_source_pins_direct",
+      "paths": [
+        "tools/ib_bringup_runtime_guard.py",
+        "tools/ibsw_upgrade_access.py",
+        "tools/ibsw_upgrade_observer.py",
+        "tools/ibsw_upgrade_schedule.py",
+        "tools/project_contract.py",
+        "tools/ssh_key_preparation.py"
+      ],
+      "tests": [
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
     }
   ],
   "workflows": [
@@ -2785,7 +2677,6 @@
         "tools/f01_ssh_dependency_identity.py",
         "tools/ibsw_upgrade_observer.py",
         "DAY0-Prepare/11-load.py",
-        "infiniband/bringup/xdr-upgrade/upgrade2.py",
         "tools/fleet_ssh.py"
       ],
       "tests": [
@@ -2803,7 +2694,9 @@
         "infiniband/monitor/cron.sh",
         "nvlink/monitor/cron.sh"
       ],
-      "tests": ["test_cases.test_issue_tracker_engine_runtime"]
+      "tests": [
+        "test_cases.test_issue_tracker_engine_runtime"
+      ]
     },
     {
       "id": "backup_permission_historical_to_new_collection",
@@ -3674,22 +3567,6 @@
       ]
     },
     {
-      "id": "ibsw3_scp_source_key_endpoint_workflow",
-      "members": ["tools/ibsw_upgrade_scp.py", "tools/ibsw_upgrade_driver.py", "tools/ssh_key_preparation.py", "tools/ibsw_upgrade_contract.py", "tools/project_contract.py",
-        "tools/ibsw_upgrade_observer.py"
-      ],
-      "tests": ["test_cases.test_ibsw3_scp_source_binding", "test_cases.test_ibsw3_scp_parent_content_owner", "test_cases.test_ibsw3_scp_parent_cleanup_boundary",
-        "test_cases.test_ibsw3_scp_source_constructor_semantics",
-        "test_cases.test_ibsw3_scp_source_factory_provenance",
-        "test_cases.test_ibsw3_scp_source_dependency_faults",
-        "test_cases.test_ibsw3_scp_source_api_python_model",
-        "test_cases.test_ibsw3_scp_probe_api_python_model",
-        "test_cases.test_ibsw3_scp_source_api_close",
-        "test_cases.test_ibsw3_scp_source_probe_channel",
-        "test_cases.test_ibsw3_scp_probe_shared_hold"
-      ]
-    },
-    {
       "id": "req7_ib_expected_topology_byte_authority",
       "members": [
         "ztp/config/ib_topology_provenance.py",
@@ -3926,47 +3803,20 @@
         "tools/project_contract.py",
         "tools/ssh_key_preparation.py",
         "tools/ibsw_upgrade_contract.py",
-        "tools/ibsw_upgrade_inputs.py",
         "tools/ibsw_upgrade_schedule.py",
         "tools/ibsw_upgrade_component.py",
-        "tools/ibsw_upgrade_driver.py",
         "tools/ibsw_upgrade_executor.py",
         "tools/ibsw_upgrade_observer.py",
         "tools/ibsw_upgrade_access.py",
-        "tools/ibsw_upgrade_pipeline.py",
-        "tools/ibsw_upgrade_scp.py",
         "tools/project_pointer.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_three_component_workflow",
-        "test_cases.test_ibsw_upgrade_usability_workflow",
-        "test_cases.test_ibsw225_delayed_owned_exit_witness",
-        "test_cases.test_ibsw225_access_recovery",
-        "test_cases.test_ibsw225_os_alternatives",
-        "test_cases.test_ibsw225_input_isolation",
-        "test_cases.test_ibsw225_flat_tools_layout",
-        "test_cases.test_ibsw3_main_transfer_choice",
-        "test_cases.test_ibsw3_transfer_method_selector",
-        "test_cases.test_ibsw3_scp_source_cli_prompt_binding",
-        "test_cases.test_ibsw3_scp_download_display",
         "test_cases.test_ibsw3_scp_component_data_protocol",
-        "test_cases.test_ibsw3_scp_stdout_packet_direct",
-        "test_cases.test_ibsw3_stdin_owned_cpld_protocol",
-        "test_cases.test_ibsw3_cpld_os22_template_gate",
         "test_cases.test_native_cpld_safe_image_fail_closed",
         "test_cases.test_native_os_source_inverse",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_ibsw3_native_cpld_bridge",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
         "test_cases.test_ibsw3_native_os_event_clock",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
-        "test_cases.test_ibsw3_native_scp_cli_borrow_capability",
-        "test_cases.test_ibsw3_native_scp_no_write_capability",
-        "test_cases.test_ibsw3_native_borrow_phase_boundary",
-        "test_cases.test_ibsw3_native_borrow_hybrid_provenance",
         "test_cases.test_native_bios_shared_source_inverse",
         "test_cases.test_ibsw3_source_inverse_fixture_portability",
         "test_cases.test_native_bios_os22_consumer_compatibility"
@@ -3993,81 +3843,7 @@
         "ztp/config_sync_authority.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_http_initializer_guard_protocol",
         "test_cases.test_ibsw225_managed_outer_guard_workflow"
-      ]
-    },
-    {
-      "id": "ibsw3_local_scope_package_source_companion_workflow",
-      "members": [
-        "infiniband/bringup/xdr-upgrade/upgrade.py",
-        "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
-        "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
-        "tools/ibsw_upgrade_driver.py",
-        "tools/ibsw_upgrade_scp.py",
-        "tools/ibsw_upgrade_inputs.py",
-        "tools/ibsw_upgrade_contract.py",
-        "tools/ibsw_upgrade_component.py",
-        "tools/ibsw_upgrade_executor.py",
-        "tools/project_contract.py",
-        "tools/ibsw_upgrade_observer.py",
-        "tools/ibsw_upgrade_pipeline.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_stage_scope",
-        "test_cases.test_ibsw3_scp_stage_durability",
-        "test_cases.test_ibsw3_scp_stage_constructor",
-        "test_cases.test_ibsw3_scp_provider_source",
-        "test_cases.test_ibsw3_scp_provider_cache",
-        "test_cases.test_ibsw3_scp_provider_absent",
-        "test_cases.test_ibsw3_scp_provider_close",
-        "test_cases.test_ibsw3_scp_source_cli_prompt_binding",
-        "test_cases.test_ibsw3_scp_parent_source_binding",
-        "test_cases.test_ibsw3_native_scp_launch_context",
-        "test_cases.test_ibsw3_scp_source_factory_provenance",
-        "test_cases.test_ibsw3_scp_source_dependency_faults",
-        "test_cases.test_ibsw3_scp_source_api_close"
-      ]
-    },
-    {
-      "id": "ibsw3_scp_declaration_request_shell_hold_workflow",
-      "members": [
-        "infiniband/bringup/xdr-upgrade/upgrade.py",
-        "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
-        "tools/ibsw_upgrade_contract.py",
-        "tools/ibsw_upgrade_component.py",
-        "tools/ibsw_upgrade_driver.py",
-        "tools/ibsw_upgrade_inputs.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_native_declaration_capability",
-        "test_cases.test_ibsw3_scp_empty_wire_shell_boundary"
-      ]
-    },
-    {
-      "id": "ibsw3_scp_original_request_content_companion_workflow",
-      "members": [
-        "infiniband/bringup/xdr-upgrade/upgrade.py",
-        "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
-        "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
-        "tools/ibsw_upgrade_driver.py",
-        "tools/ibsw_upgrade_scp.py",
-        "tools/ibsw_upgrade_component.py",
-        "tools/ibsw_upgrade_inputs.py",
-        "tools/ibsw_upgrade_contract.py",
-        "tools/ibsw_upgrade_executor.py",
-        "tools/project_contract.py",
-        "tools/ibsw_upgrade_observer.py",
-        "tools/ibsw_upgrade_pipeline.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_scope_request_content",
-        "test_cases.test_ibsw3_scp_request_cpld_sources",
-        "test_cases.test_ibsw3_scp_parent_source_binding",
-        "test_cases.test_ibsw3_native_scp_launch_context",
-        "test_cases.test_ibsw3_native_source_preflight_workflow",
-        "test_cases.test_ibsw3_native_foreign_probe_regression",
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
       ]
     },
     {
@@ -4092,9 +3868,9 @@
         "tools/fleet_ssh.py",
         "tools/fleet_engine.py",
         "tools/fleet_fetch_helper.py",
-        "tools/ibsw_v2_device.py",
-        "infiniband/bringup/xdr-upgrade/upgrade2.py",
-        "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh",
+        "tools/ibsw_device.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
         "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
         "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
         "tools/ibsw_upgrade_component.py",
@@ -4103,35 +3879,37 @@
         "tools/ibsw_upgrade_observer.py",
         "tools/ibsw_upgrade_access.py",
         "tools/ibsw_upgrade_schedule.py",
-        "tools/ibsw_upgrade_driver.py",
         "tools/project_contract.py",
         "tools/ssh_key_preparation.py",
         "infiniband/bringup/xdr-initial-setup/initial-setup.py",
         "tools/project_pointer.py",
         "tools/login_path.py",
         "tools/device_identity.py",
-        "tools/hostname_ranges.py"
+        "tools/hostname_ranges.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.sh"
       ],
       "tests": [
-        "test_cases.test_ibsw_v2_device",
-        "test_cases.test_ibsw_v2_workflow",
-        "test_cases.test_ibsw_v2_entry",
-        "test_cases.test_ibsw_v2_device_scripts",
+        "test_cases.test_ibsw_device",
+        "test_cases.test_ibsw_workflow",
+        "test_cases.test_ibsw_entry",
+        "test_cases.test_ibsw_device_scripts",
         "test_cases.test_ibsw_upgrade_layout_independence_workflow",
         "test_cases.test_ibsw_upgrade_connection_drops_workflow",
         "test_cases.test_ibsw_upgrade_canary_routes_workflow",
         "test_cases.test_ibsw_upgrade_runtime_lock_workflow",
-        "test_cases.test_troot_checkscript_env_control"
+        "test_cases.test_troot_checkscript_env_control",
+        "test_cases.test_ibsw_hostname_identity",
+        "test_cases.test_ibsw_upgrade_unversioned_workflow"
       ]
     },
     {
       "id": "ibsw_v2_same_kernel_guard",
       "members": [
-        "infiniband/bringup/xdr-upgrade/upgrade2.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
         "tools/ib_bringup_runtime_guard.py"
       ],
       "tests": [
-        "test_cases.test_ibsw_v2_entry",
+        "test_cases.test_ibsw_entry",
         "test_cases.test_ibsw_upgrade_runtime_lock_workflow"
       ]
     },
@@ -4318,7 +4096,6 @@
         "tools/project_contract.py",
         "tools/_package_common.py",
         "tools/generation_report.py",
-        "tools/ibsw_upgrade_inputs.py",
         "tools/sync-code.py",
         "tools/tar-for-upload.py",
         "tools/tar-for-download.py",
@@ -4408,8 +4185,7 @@
       "id": "operator_reexec_upgrade_entries",
       "members": [
         "tools/operator_identity.py",
-        "infiniband/bringup/xdr-upgrade/upgrade.py",
-        "infiniband/bringup/xdr-upgrade/upgrade2.py"
+        "infiniband/bringup/xdr-upgrade/upgrade.py"
       ],
       "tests": [
         "test_cases.test_upgrade_operator_reexec_workflow",
@@ -4611,7 +4387,7 @@
     {
       "id": "ibsw_upgrade_project_inventory",
       "members": [
-        "infiniband/bringup/xdr-upgrade/upgrade2.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
         "tools/inventory_subset.py",
         "tools/device_identity.py",
         "tools/project_contract.py",
@@ -4637,7 +4413,7 @@
         "tools/project_pointer.py",
         "tools/project_contract.py",
         "tools/operator_identity.py",
-        "infiniband/bringup/xdr-upgrade/upgrade2.py"
+        "infiniband/bringup/xdr-upgrade/upgrade.py"
       ],
       "tests": [
         "test_cases.test_project_pointer_entry_workflow"
@@ -4799,31 +4575,86 @@
       "tests": [
         "test_cases.test_initial_setup_linux_hostname_workflow"
       ]
+    },
+    {
+      "id": "mini_inventory_committed_to_monitor",
+      "members": [
+        "tools/mini_inventory_scope.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "monitor/generate-monitor-html.py"
+      ],
+      "tests": [
+        "test_cases.test_mini_target_producer_workflow"
+      ]
     }
   ],
   "path_rules": [
     {
-      "paths": ["infra/dependencies.json", "infra/docker/requirements-issue-tracker-engine.txt", "infra/requirements-ibsw-upgrade.txt"],
-      "tests": ["test_cases.test_deps_table", "test_cases.test_deps_table_workflow", "test_cases.test_issue_tracker_engine_runtime", "test_cases.test_ztp_container_runtime", "test_cases.test_change_aware_test_runner"]
+      "paths": [
+        "infra/dependencies.json",
+        "infra/docker/requirements-issue-tracker-engine.txt",
+        "infra/requirements-ibsw-upgrade.txt"
+      ],
+      "tests": [
+        "test_cases.test_deps_table",
+        "test_cases.test_deps_table_workflow",
+        "test_cases.test_issue_tracker_engine_runtime",
+        "test_cases.test_ztp_container_runtime",
+        "test_cases.test_change_aware_test_runner"
+      ]
     },
     {
-      "paths": ["infra/requirements-ibsw-upgrade-macos-cp39.txt", "test_cases/f01_sdk_venv.py"],
-      "tests": ["test_cases.test_deps_table", "test_cases.test_deps_table_workflow", "test_cases.test_f01_recovery_project_key_backup_durable_workflow", "test_cases.test_f01_recovery_staging_owner", "test_cases.test_f01_recovery_staging_sftp_encrypted_workflow"]
+      "paths": [
+        "infra/requirements-ibsw-upgrade-macos-cp39.txt",
+        "test_cases/f01_sdk_venv.py"
+      ],
+      "tests": [
+        "test_cases.test_deps_table",
+        "test_cases.test_deps_table_workflow",
+        "test_cases.test_f01_recovery_project_key_backup_durable_workflow",
+        "test_cases.test_f01_recovery_staging_owner",
+        "test_cases.test_f01_recovery_staging_sftp_encrypted_workflow"
+      ]
     },
     {
-      "paths": ["user-manual.html", "infra/docker/README.md", "monitor/issue-tracker/README.md", "test_cases/REAL_ENVIRONMENT.md", "test_cases/README.md"],
-      "tests": ["test_cases.test_deps_table_workflow"]
+      "paths": [
+        "user-manual.html",
+        "infra/docker/README.md",
+        "monitor/issue-tracker/README.md",
+        "test_cases/REAL_ENVIRONMENT.md",
+        "test_cases/README.md"
+      ],
+      "tests": [
+        "test_cases.test_deps_table_workflow"
+      ]
     },
     {
-      "paths": ["infra/docker/Dockerfile", "test_cases/run_related_tests.py", "requirements-container-top-level.lock", "requirements-dev.txt", "requirements-f01-ssh.lock", "infiniband/bringup/xdr-upgrade/requirements.txt", "tools/ibdiagnet-analyze-tool/requirements.txt"],
-      "tests": ["test_cases.test_deps_table", "test_cases.test_deps_table_workflow"]
+      "paths": [
+        "infra/docker/Dockerfile",
+        "test_cases/run_related_tests.py",
+        "requirements-container-top-level.lock",
+        "requirements-dev.txt",
+        "requirements-f01-ssh.lock",
+        "tools/ibdiagnet-analyze-tool/requirements.txt"
+      ],
+      "tests": [
+        "test_cases.test_deps_table",
+        "test_cases.test_deps_table_workflow"
+      ]
     },
     {
-      "paths": ["test_cases/run_related_tests.py"],
-      "tests": ["test_cases.test_change_aware_test_runner"]
+      "paths": [
+        "test_cases/run_related_tests.py"
+      ],
+      "tests": [
+        "test_cases.test_change_aware_test_runner"
+      ]
     },
     {
-      "paths": ["requirements-f01-ssh.lock"],
+      "paths": [
+        "requirements-f01-ssh.lock"
+      ],
       "tests": [
         "test_cases.test_f01_ssh_dependency_identity",
         "test_cases.test_f01_recovery_project_key_install",
@@ -4831,8 +4662,12 @@
       ]
     },
     {
-      "paths": ["test_cases/fixtures/bounded_inner_fd_fixture.py"],
-      "tests": ["test_cases.test_backup_bounded_process_workflow"]
+      "paths": [
+        "test_cases/fixtures/bounded_inner_fd_fixture.py"
+      ],
+      "tests": [
+        "test_cases.test_backup_bounded_process_workflow"
+      ]
     },
     {
       "paths": [
@@ -5149,8 +4984,12 @@
       ]
     },
     {
-      "paths": ["test_cases/ibsw225_fixture_support/legacy_shell_workflow.py"],
-      "tests": ["test_cases.test_monitor_stack_review"]
+      "paths": [
+        "test_cases/ibsw225_fixture_support/legacy_shell_workflow.py"
+      ],
+      "tests": [
+        "test_cases.test_monitor_stack_review"
+      ]
     },
     {
       "paths": [
@@ -5159,17 +4998,6 @@
       "tests": [
         "test_cases.test_ibsw225_runtime_source_manifest_contract",
         "test_cases.test_ibsw225_ib_alias_derivation_workflow",
-        "test_cases.test_ibsw225_device_globs",
-        "test_cases.test_ibsw225_input_isolation",
-        "test_cases.test_ibsw225_os_alternatives",
-        "test_cases.test_ibsw225_three_component_workflow",
-        "test_cases.test_ibsw225_known_hosts",
-        "test_cases.test_ibsw225_access_recovery",
-        "test_cases.test_ibsw225_os_canary_coverage",
-        "test_cases.test_ibsw225_cooperative_pipeline",
-        "test_cases.test_ibsw225_runtime_bootstrap_identity",
-        "test_cases.test_ibsw225_genuine_fixture_discovery_contract",
-        "test_cases.test_ibsw225_http_initializer_guard_protocol",
         "test_cases.test_ibsw225_runtime_guard_exception_priority",
         "test_cases.test_ibsw225_initializer_report_finally_direct"
       ],
@@ -5179,23 +5007,11 @@
       "paths": [
         "test_cases/fixtures/nvos-25.02.8008-system-version.txt",
         "test_cases/fixtures/nvos-system-health.txt",
-        "test_cases/fixtures/nvos-six-cpld-firmware.txt",
-        "infiniband/bringup/xdr-upgrade/requirements.txt"
+        "test_cases/fixtures/nvos-six-cpld-firmware.txt"
       ],
       "tests": [
         "test_cases.test_ibsw225_runtime_source_manifest_contract",
         "test_cases.test_ibsw225_ib_alias_derivation_workflow",
-        "test_cases.test_ibsw225_device_globs",
-        "test_cases.test_ibsw225_input_isolation",
-        "test_cases.test_ibsw225_os_alternatives",
-        "test_cases.test_ibsw225_three_component_workflow",
-        "test_cases.test_ibsw225_known_hosts",
-        "test_cases.test_ibsw225_access_recovery",
-        "test_cases.test_ibsw225_os_canary_coverage",
-        "test_cases.test_ibsw225_cooperative_pipeline",
-        "test_cases.test_ibsw225_runtime_bootstrap_identity",
-        "test_cases.test_ibsw225_genuine_fixture_discovery_contract",
-        "test_cases.test_ibsw225_http_initializer_guard_protocol",
         "test_cases.test_ibsw225_runtime_guard_exception_priority",
         "test_cases.test_ibsw225_initializer_report_finally_direct"
       ]
@@ -5204,48 +5020,51 @@
       "paths": [
         "test_cases/ibsw3_scp_test_isolation.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_stage_scope",
-        "test_cases.test_ibsw3_scp_stage_durability",
-        "test_cases.test_ibsw3_scp_stage_constructor"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/ibsw3_scp_request_test_isolation.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_scope_request_content"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/ibsw3_scp_cpld_test_isolation.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_scp_request_cpld_sources"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/fixtures/native-cpld-template-pre-os22.sh.txt",
         "test_cases/fixtures/native-cpld-template-with-os22.sh.txt"
       ],
+      "full_suite": true
+    },
+    {
+      "paths": [
+        "test_cases/native_bios_isolation.py"
+      ],
       "tests": [
-        "test_cases.test_ibsw3_cpld_os22_template_gate"
+        "test_cases.test_native_cpld_safe_image_fail_closed"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/native_bios_safe_image.py",
+        "test_cases/native_bios_stub_sources.py"
+      ],
+      "tests": [
+        "test_cases.test_project_pointer_contract",
+        "test_cases.test_native_cpld_safe_image_fail_closed"
       ]
     },
     {
       "paths": [
         "test_cases/native_bios_flow.py",
-        "test_cases/native_bios_isolation.py",
-        "test_cases/native_bios_physical_io.py",
-        "test_cases/native_bios_safe_image.py",
-        "test_cases/native_bios_stub_sources.py"
+        "test_cases/native_bios_physical_io.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_native_bios_bridge"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
@@ -5256,14 +5075,8 @@
         "test_cases/scp_native_cpld_bridge_isolation.py"
       ],
       "tests": [
-        "test_cases.test_ibsw3_cpld_os22_template_gate",
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_cpld_bridge",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
         "test_cases.test_native_cpld_safe_image_fail_closed",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
         "test_cases.test_native_os_source_inverse"
       ]
@@ -5277,11 +5090,7 @@
         "test_cases/scp_native_os_manager_fixture.py"
       ],
       "tests": [
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
         "test_cases.test_native_os_source_inverse"
       ]
@@ -5291,12 +5100,8 @@
         "test_cases/native_os_stub_sources.py"
       ],
       "tests": [
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
         "test_cases.test_ibsw3_native_os_event_clock",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
         "test_cases.test_native_os_source_inverse"
       ]
@@ -5305,73 +5110,42 @@
       "paths": [
         "test_cases/scp_foreign_probe_fixture.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_native_foreign_probe_regression"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/scp_main_selector_fixture.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_main_transfer_choice"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/scp_native_cli_fixture_v2.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_native_scp_no_write_capability"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/scp_native_source_preflight_fixture.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_native_foreign_probe_regression",
-        "test_cases.test_ibsw3_native_scp_launch_context",
-        "test_cases.test_ibsw3_native_source_preflight_workflow",
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
         "test_cases/scp_source_cli_fixture.py"
       ],
       "tests": [
-        "test_cases.test_ibsw3_cpld_os22_template_gate",
-        "test_cases.test_ibsw3_native_bios_bridge",
-        "test_cases.test_ibsw3_native_borrow_hybrid_provenance",
-        "test_cases.test_ibsw3_native_cpld_bridge",
-        "test_cases.test_ibsw3_native_foreign_probe_regression",
-        "test_cases.test_ibsw3_native_os_canonical_carrier_contract",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
-        "test_cases.test_ibsw3_native_scp_cli_borrow_capability",
-        "test_cases.test_ibsw3_native_scp_launch_context",
-        "test_cases.test_ibsw3_native_source_preflight_workflow",
-        "test_cases.test_ibsw3_scp_parent_source_binding",
-        "test_cases.test_ibsw3_scp_source_cli_prompt_binding",
-        "test_cases.test_ibsw3_scp_source_constructor_semantics",
-        "test_cases.test_ibsw3_scp_source_dependency_faults",
-        "test_cases.test_ibsw3_scp_source_factory_provenance",
-        "test_cases.test_ibsw3_transfer_method_selector",
         "test_cases.test_native_cpld_safe_image_fail_closed",
         "test_cases.test_native_display_source_inverse",
-        "test_cases.test_native_os_cancel_boundary",
         "test_cases.test_native_os_fixture_timeout",
-        "test_cases.test_native_os_source_inverse",
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
+        "test_cases.test_native_os_source_inverse"
       ]
     },
     {
       "paths": [
         "test_cases/scp_stdin_cpld_protocol_fixture.py"
       ],
-      "tests": [
-        "test_cases.test_ibsw3_stdin_owned_cpld_protocol"
-      ]
+      "full_suite": true
     },
     {
       "paths": [
@@ -5380,9 +5154,6 @@
       "tests": [
         "test_cases.test_ibsw225_runtime_source_manifest_contract",
         "test_cases.test_native_bios_shared_source_inverse",
-        "test_cases.test_ibsw3_native_cpld_bridge",
-        "test_cases.test_ibsw3_native_os_manager_workflow",
-        "test_cases.test_ibsw3_native_bios_bridge",
         "test_cases.test_native_bios_os22_consumer_compatibility"
       ]
     },
@@ -5426,48 +5197,26 @@
     },
     {
       "paths": [
-        "test_cases/test_ibsw3_native_source_preflight_workflow.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_native_source_preflight_workflow",
-        "test_cases.test_ibsw3_native_foreign_probe_regression",
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
-      ]
-    },
-    {
-      "paths": [
-        "test_cases/test_ibsw3_native_probe_target_query_stop.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw3_native_probe_target_query_stop"
-      ]
-    },
-    {
-      "paths": [
         "infiniband/bringup/xdr-upgrade/README.md",
-        "infiniband/bringup/xdr-upgrade/HANDOFF-CODEX-TEST.md",
-        "test_cases/REAL_ENVIRONMENT.md"
+        "infra/dependencies.json"
       ],
       "tests": [
-        "test_cases.test_ibsw3_native_scp_landing_docs"
+        "test_cases.test_ibsw_upgrade_retirement"
       ]
     },
     {
       "paths": [
-        "test_cases/test_ibsw3_native_scp_landing_docs.py"
+        "test_cases/ibsw_switch_sim.py"
       ],
       "tests": [
-        "test_cases.test_ibsw3_native_scp_landing_docs"
-      ]
-    },
-    {
-      "paths": [
-        "test_cases/ibsw_v2_switch_sim.py"
-      ],
-      "tests": [
-        "test_cases.test_ibsw_v2_device",
-        "test_cases.test_ibsw_v2_workflow",
-        "test_cases.test_ibsw_v2_entry"
+        "test_cases.test_ibsw_device",
+        "test_cases.test_ibsw_entry",
+        "test_cases.test_ibsw_upgrade_canary_routes_workflow",
+        "test_cases.test_ibsw_upgrade_connection_drops",
+        "test_cases.test_ibsw_upgrade_connection_drops_workflow",
+        "test_cases.test_ibsw_upgrade_layout_independence_workflow",
+        "test_cases.test_ibsw_workflow",
+        "test_cases.test_native_cpld_safe_image_fail_closed"
       ]
     },
     {
@@ -5551,7 +5300,11 @@
       ],
       "tests": [
         "test_cases.test_device_identity",
-        "test_cases.test_device_identity_workflow"
+        "test_cases.test_device_identity_workflow",
+        "test_cases.test_cron_inventory_identity",
+        "test_cases.test_cron_mac_rule_workflow",
+        "test_cases.test_ibsw_upgrade_unversioned_workflow",
+        "test_cases.test_mac_entry_points_workflow"
       ]
     },
     {
@@ -5613,6 +5366,168 @@
       "tests": [
         "test_cases.test_monitor_writer_quiesce_workflow",
         "test_cases.test_h_graph_local_scope_memo"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt"
+      ],
+      "tests": [
+        "test_cases.test_project_pointer_contract",
+        "test_cases.test_native_display_source_inverse",
+        "test_cases.test_native_os_source_inverse",
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt"
+      ],
+      "tests": [
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/ibsw-a6-project-pointer-data.v1.txt"
+      ],
+      "tests": [
+        "test_cases.test_project_pointer_contract",
+        "test_cases.test_native_display_source_inverse",
+        "test_cases.test_native_os_source_inverse",
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/ibsw-a6-ready-display.spans.txt"
+      ],
+      "tests": [
+        "test_cases.test_native_display_source_inverse",
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/ibsw-a6-source-inverse.spans.txt"
+      ],
+      "tests": [
+        "test_cases.test_ibsw_upgrade_layout_independence"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/fixtures/ibsw-a6-u2-pipeline-history.v1.txt"
+      ],
+      "tests": [
+        "test_cases.test_native_os_source_inverse",
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/ibsw225_fixture_support/historical_project_pointer_data.py"
+      ],
+      "tests": [
+        "test_cases.test_project_pointer_contract",
+        "test_cases.test_native_display_source_inverse",
+        "test_cases.test_native_os_source_inverse",
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/ibsw_linux_fixture_tools.py"
+      ],
+      "tests": [
+        "test_cases.test_ibsw_device",
+        "test_cases.test_ibsw_entry",
+        "test_cases.test_ibsw_upgrade_canary_routes_workflow",
+        "test_cases.test_ibsw_upgrade_connection_drops",
+        "test_cases.test_ibsw_upgrade_connection_drops_workflow",
+        "test_cases.test_ibsw_upgrade_layout_independence_workflow",
+        "test_cases.test_ibsw_workflow",
+        "test_cases.test_native_cpld_safe_image_fail_closed",
+        "test_cases.test_ibsw_device_scripts",
+        "test_cases.test_troot_checkscript_env_control"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/ibsw_upgrade_runtime_fixture.py"
+      ],
+      "tests": [
+        "test_cases.test_ibsw_hostname_identity",
+        "test_cases.test_ibsw_upgrade_entry_runtime",
+        "test_cases.test_ibsw_upgrade_project_inventory_workflow",
+        "test_cases.test_ibsw_upgrade_runtime_lock_workflow",
+        "test_cases.test_ibsw_upgrade_unversioned_workflow",
+        "test_cases.test_initial_setup_linux_hostname_workflow",
+        "test_cases.test_project_pointer_entry_workflow"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/initial_setup_public_workflow_vector.py"
+      ],
+      "tests": [
+        "test_cases.test_eth_jump_transport_contract",
+        "test_cases.test_ibsw225_managed_outer_guard_workflow",
+        "test_cases.test_initial_setup_bare_expiry_readonly",
+        "test_cases.test_initial_setup_bringup_results",
+        "test_cases.test_initial_setup_bringup_results_workflow",
+        "test_cases.test_initial_setup_cache_admission_mode_auto_workflow",
+        "test_cases.test_initial_setup_cache_admission_output",
+        "test_cases.test_initial_setup_comma_interfaces_workflow",
+        "test_cases.test_initial_setup_config_mode",
+        "test_cases.test_initial_setup_credentials_fd_workflow",
+        "test_cases.test_initial_setup_direct_observers",
+        "test_cases.test_initial_setup_direct_transport",
+        "test_cases.test_initial_setup_direct_transport_workflow",
+        "test_cases.test_initial_setup_explicit_consumer_context",
+        "test_cases.test_initial_setup_ib_phase_protocol",
+        "test_cases.test_initial_setup_identity_and_backup",
+        "test_cases.test_initial_setup_initial_closed_facts",
+        "test_cases.test_initial_setup_jump_gate",
+        "test_cases.test_initial_setup_jump_sessions",
+        "test_cases.test_initial_setup_jump_unreachable_workflow",
+        "test_cases.test_initial_setup_key_receipt_workflow",
+        "test_cases.test_initial_setup_linux_hostname_workflow",
+        "test_cases.test_initial_setup_login_path_workflow",
+        "test_cases.test_initial_setup_main_caller_precommit",
+        "test_cases.test_initial_setup_main_profile_custody",
+        "test_cases.test_initial_setup_managed_merge_contract",
+        "test_cases.test_initial_setup_management_stage_roles",
+        "test_cases.test_initial_setup_network_diagnostics",
+        "test_cases.test_initial_setup_oob_spine_main",
+        "test_cases.test_initial_setup_pending_diff",
+        "test_cases.test_initial_setup_replace_workflow",
+        "test_cases.test_initial_setup_strict_stage_skeleton",
+        "test_cases.test_initial_setup_target_credentials_workflow",
+        "test_cases.test_initial_setup_target_outcome_summary",
+        "test_cases.test_initial_setup_target_password_policy",
+        "test_cases.test_initial_setup_worker_queue",
+        "test_cases.test_req10b_global_link_workflow",
+        "test_cases.test_req10b_services_keys_workflow"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/native_v2_source_cohort.py"
+      ],
+      "tests": [
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
+      ]
+    },
+    {
+      "paths": [
+        "test_cases/module_loader.py",
+        "test_cases/native_cpld_physical_io.py",
+        "test_cases/native_cpld_safe_image.py",
+        "test_cases/native_os_safe_image.py"
+      ],
+      "tests": [
+        "test_cases.test_ibsw225_runtime_source_manifest_contract"
       ]
     }
   ]
