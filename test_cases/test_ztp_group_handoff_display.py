@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import datetime as dt
 import copy
 import hashlib
@@ -827,6 +828,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
                 HTML, "load_dynamic_air_inventory", return_value=[],
             ), mock.patch.multiple(
                 HTML,
+                generation_lock=partial(HTML.generation_lock, root / ".generate-monitor-html.lock"),
                 ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
                 IB_INFO_DIR=empty, IBL_LINK_DIR=empty,
                 NV_INFO_DIR=empty, NVL_LINK_DIR=empty,
@@ -888,6 +890,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
                 HTML, "DISPLAY_TZ", dt.timezone(dt.timedelta(hours=8)),
             ), mock.patch.multiple(
                 HTML,
+                generation_lock=partial(HTML.generation_lock, root / ".generate-monitor-html.lock"),
                 ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
                 IB_INFO_DIR=empty, IBL_LINK_DIR=empty,
                 NV_INFO_DIR=empty, NVL_LINK_DIR=empty,
@@ -951,6 +954,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
                 HTML, "datetime", FrozenDateTime,
             ), mock.patch.multiple(
                 HTML,
+                generation_lock=partial(HTML.generation_lock, root / ".generate-monitor-html.lock"),
                 ETH_INFO_DIR=empty, SPX_LINK_DIR=spx,
                 IB_INFO_DIR=empty, IBL_LINK_DIR=empty,
                 NV_INFO_DIR=empty, NVL_LINK_DIR=empty,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import argparse
 import ast
 import csv
@@ -6917,6 +6918,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
                 self.monitor, "load_dynamic_air_inventory", return_value=[],
             ), mock.patch.multiple(
                 self.monitor,
+                generation_lock=partial(self.monitor.generation_lock, root / ".generate-monitor-html.lock"),
                 ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
                 IB_INFO_DIR=empty, IBL_LINK_DIR=empty,
                 NV_INFO_DIR=empty, NVL_LINK_DIR=empty,
@@ -6992,6 +6994,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
                 self.monitor, "load_dynamic_air_inventory", return_value=[],
             ), mock.patch.multiple(
                 self.monitor,
+                generation_lock=partial(self.monitor.generation_lock, root / ".generate-monitor-html.lock"),
                 ETH_INFO_DIR=data, SPX_LINK_DIR=data,
                 IB_INFO_DIR=data, IBL_LINK_DIR=data,
                 NV_INFO_DIR=data, NVL_LINK_DIR=data,
