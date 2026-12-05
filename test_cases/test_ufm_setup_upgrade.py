@@ -459,6 +459,13 @@ def standalone_tool(root):
     tool = Path(root) / "infiniband/bringup/ufm-setup-upgrade"
     tool.mkdir(parents=True)
     shutil.copy2(SCRIPT, tool / SCRIPT.name)
+    # The standalone contract includes installed PyYAML, not the parent's project or site-packages.
+    import yaml
+    installed = Path(yaml.__file__).resolve(strict=True)
+    if (installed.name != "__init__.py" or installed.parent.name != "yaml"
+            or not installed.is_file() or installed.is_relative_to(ROOT)):
+        raise AssertionError("standalone fixture requires the installed PyYAML package")
+    (tool / "yaml").symlink_to(installed.parent, target_is_directory=True)
     (Path(root) / "infra").mkdir()
     shutil.copy2(ROOT / "infra/ubuntu24_host.py", Path(root) / "infra/ubuntu24_host.py")
     (Path(root) / "tools").mkdir()

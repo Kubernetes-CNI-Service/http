@@ -184,7 +184,9 @@ def _current_cpld_directory_at(name, parent, *, mode=None, system_ancestor=False
         if (not stat.S_ISDIR(named.st_mode) or named.st_uid not in allowed_owners
                 or named.st_mode & 0o022 or (mode is not None and stat.S_IMODE(named.st_mode) != mode)):
             raise AssertionError(_CURRENT_CPLD_DIR_ERROR)
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        # Intermediate directories are only traversed, never enumerated.
+        access = getattr(os, 'O_SEARCH', os.O_RDONLY) if system_ancestor else os.O_RDONLY
+        fd = os.open(name, access | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
     except OSError as error:
         raise AssertionError(_CURRENT_CPLD_DIR_ERROR) from error
     try:

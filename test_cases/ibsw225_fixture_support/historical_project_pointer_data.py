@@ -71,7 +71,8 @@ class HistoricalProjectPointerData:
 
         name, size, digest = (cls.B5_POINTER_FIXTURE if pointer
                               else (cls.FIXTURE_NAME, cls.FIXTURE_BYTES, cls.FIXTURE_SHA256))
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        # Directory FDs anchor openat and inode checks; directory listing is not needed.
+        flags = getattr(os, 'O_SEARCH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as held:
             parent = os.open(ROOT.anchor, flags)
             held.callback(os.close, parent)
