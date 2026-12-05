@@ -43,6 +43,25 @@ PROJECT_IDENTITY = "/project-fixture"
 PROJECT_KEY = hashlib.sha256(PROJECT_IDENTITY.encode("utf-8")).hexdigest()
 
 
+def bind_fixture_package(directory: Path, package) -> None:
+    """Expose one known parent-runtime dependency, never its site directory."""
+    name = package.__name__
+    init = Path(package.__file__).resolve(strict=True)
+    if name == "six" and init.name == "six.py" and init.is_file():
+        (directory / "six.py").symlink_to(init)
+        return
+    if (name not in {"yaml", "xlsxwriter", "pandas", "numpy", "pytz", "dateutil",
+                     "openpyxl", "et_xmlfile"} or init.name != "__init__.py"
+            or init.parent.name != name or not init.is_file()):
+        raise ValueError("unexpected fixture package")
+    (directory / name).symlink_to(init.parent, target_is_directory=True)
+
+
+def bind_fixture_yaml(directory: Path) -> None:
+    import yaml
+    bind_fixture_package(directory, yaml)
+
+
 def run_workflow_process(argv, **kwargs):
     """Retain private child phase output without swallowing/relaxing a timeout."""
     try:
@@ -416,6 +435,13 @@ raise SystemExit(returncode)
 
 
 SHELL_SHIMS = r'''# Hermetic process-boundary shims; the copied cron.sh still runs in full.
+mktemp() {
+    if [[ "$OSTYPE" == darwin* && $# -eq 0 && -n "${FIXTURE_PRIVATE_TMP:-}" ]]; then
+        command mktemp "$FIXTURE_PRIVATE_TMP/collector-item.XXXXXXXXXX"
+    else
+        command mktemp "$@"
+    fi
+}
 flock() { return 0; }
 ssh-keygen() { return 0; }
 sleep() { return 0; }
@@ -895,7 +921,7 @@ class CollectionCycleHandoffWorkflowTests(unittest.TestCase):
                      "--worker-context-fd", str(context.fileno())],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     pass_fds=(context.fileno(),), start_new_session=True,
-                    env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
+                    env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(root)})
                 try:
                     stdout, stderr = process.communicate(timeout=5)
                 finally:
@@ -1009,9 +1035,10 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
             root = Path(directory)
             (root / 'fixture-bin').mkdir()
             (root / 'fixture-bin/python3').symlink_to(sys.executable)
+            bind_fixture_yaml(root / 'fixture-bin')
             observed = subprocess.run(
                 ['/usr/bin/env', 'python3', '-B', '-c', first, leaf],
-                env=self._fixture_environment(root), text=True,
+                cwd=root / 'fixture-bin', env=self._fixture_environment(root), text=True,
                 capture_output=True, timeout=15, check=False,
             )
             self.assertEqual(0, observed.returncode, observed.stderr)
@@ -1073,7 +1100,7 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
                     cwd=root / "infiniband/monitor", text=True,
                     capture_output=True, timeout=20,
                     pass_fds=(plan_file.fileno(),),
-                    env=self._fixture_environment(root),
+                    env=self._collector_environment(root),
                 )
                 plan_file.seek(0)
                 plan = json.load(plan_file)
@@ -1171,6 +1198,12 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
         nvlink = root / "nvlink/monitor"
         for path in (tools, monitor, ethernet, infiniband, nvlink):
             path.mkdir(parents=True)
+        # The copied worker imports project_contract from this fixture's tools.
+        bind_fixture_yaml(tools)
+        # Post-collect imports tools.project_contract from the project root.
+        bind_fixture_yaml(root)
+        # The IB cron's stdin Python parses the UFM VIP from the slot's cwd.
+        bind_fixture_yaml(infiniband)
         shutil.copy2(ROOT / "tools/project_contract.py", tools / "project_contract.py")
         shutil.copy2(ROOT / "tools/project_pointer.py", tools / "project_pointer.py")
         # v3.1.2 WP-11: the worker imports the root-parent marker from the operator rule module
@@ -1957,13 +1990,14 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
         (root / "fixture-control.json").write_text(
             json.dumps({"mode": "success"}), encoding="utf-8",
         )
+        environment = self._collector_environment(root)
         return subprocess.run(
             [
                 str(root / "fixture-bin/bash"),
                 str(root / "infiniband/monitor/cron.sh"),
             ],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=30, check=False, env=self._fixture_environment(root),
+            timeout=30, check=False, env=environment, cwd=environment["FIXTURE_PRIVATE_TMP"],
         )
 
     def _direct_post_collect_result(
@@ -1985,29 +2019,33 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
         self, root: Path, password: str,
     ) -> tuple[int, bytes]:
         """Drive the copied cron's real password fallback through a private PTY."""
-        environment = self._fixture_environment(root)
+        environment = self._collector_environment(root)
         environment["FIXTURE_SSH_MODE"] = "auth_failure"
         master, slave = pty.openpty()
         process = subprocess.Popen(
             ["/bin/bash", str(root / "ethernet/monitor/cron.sh"), "--prod"],
             stdin=slave, stdout=slave, stderr=slave, env=environment,
+            cwd=environment["FIXTURE_PRIVATE_TMP"],
             close_fds=True,
         )
         os.close(slave)
         transcript = bytearray()
 
         def read_until(needle: bytes) -> None:
-            deadline = 20.0
+            deadline = time.monotonic() + 20.0
             while needle not in transcript:
-                ready, _, _ = select.select([master], [], [], deadline)
-                if not ready:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
                     self.fail(f"password prompt did not appear: {needle!r}")
                 try:
-                    transcript.extend(os.read(master, 65536))
+                    chunk = os.read(master, 65536)
                 except OSError as exc:
                     if exc.errno == errno.EIO:
                         self.fail(f"collector exited before password prompt: {needle!r}")
                     raise
+                if not chunk:
+                    self.fail(f"collector exited before password prompt: {needle!r}")
+                transcript.extend(chunk)
 
         def wait_until_password_echo_is_disabled() -> None:
             deadline = time.monotonic() + 5.0
@@ -2053,6 +2091,10 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
                 process.kill()
                 process.wait(timeout=5)
         return process.returncode, bytes(transcript)
+
+    def _collector_environment(self, root: Path) -> dict[str, str]:
+        """Bind direct collectors to the same validated temporary root as managed ones."""
+        return {**self._fixture_environment(root), **self._temporary_environment(root)}
 
     def test_direct_cron_and_legacy_markers_are_operational_but_nonqualifying(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -109,6 +109,9 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
             bash_env.write_text(bash_env.read_text(encoding="utf-8") + ROOT_WORKER_EUID_SHIM,
                                 encoding="utf-8")
             analyzer = root / "tools/lldp-analyze-tool"
+            # The real report builder imports this runtime dependency from its script path.
+            import xlsxwriter
+            handoff_workflow.bind_fixture_package(analyzer, xlsxwriter)
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/analyze_lldp.py",
                          analyzer / "analyze_lldp.py")
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/build_report.py",

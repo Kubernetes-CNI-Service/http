@@ -314,7 +314,17 @@ class UfmReq7RealCronCycleTest(unittest.TestCase):
             make_real_cvt(root, project, reports, self)
             analyzer = root / "tools/ibdiagnet-analyze-tool/analyze.py"
             analyzer.unlink()
-            analyzer.symlink_to(ROOT / "tools/ibdiagnet-analyze-tool/analyze.py")
+            # Run the real entrypoint bytes from the private layout. A symlink to
+            # the checkout sets sys.path[0] outside the fixture in the clean child.
+            from importlib import import_module
+            source = ROOT / "tools/ibdiagnet-analyze-tool"
+            shutil.copy2(source / "analyze.py", analyzer)
+            for project_dir in ("lib", "scripts", "config"):
+                (analyzer.parent / project_dir).symlink_to(source / project_dir, target_is_directory=True)
+            # The analyzer's three declared packages plus the dependency closure
+            # actually used to read the CVT/write the report; no host site directory.
+            for package in ("pandas", "openpyxl", "xlsxwriter", "numpy", "pytz", "dateutil", "six", "et_xmlfile"):
+                handoff.bind_fixture_package(analyzer.parent, import_module(package))
             snapshot = root / "fixture-ibdiagnet2"
             snapshot.mkdir()
             write_ibdiagnet_fixture(snapshot)
