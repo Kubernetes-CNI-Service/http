@@ -154,6 +154,12 @@ def stage_tree(root: Path, *, pointer: bool) -> None:
     if source.count(PINNED_PATH) != 1:
         raise AssertionError("cron.sh must pin PATH exactly once")
     bin_dir = root / "bin"
+    if sys.platform == "darwin":
+        # BSD's no-operand default can point outside the child's private TMPDIR.
+        template = shlex.quote(str(root / "tmp" / "cron.XXXXXXXXXX"))
+        write_exec(bin_dir / "mktemp", "#!/bin/sh\n"
+                   f'if [ "$#" -eq 0 ]; then set -- {template}; fi\n'
+                   'exec /usr/bin/mktemp "$@"\n')
     write_exec(root / "ethernet/monitor/cron.sh",
                source.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={bin_dir}:")))
     for name in ("sw-info.sh", "sw-link.sh"):
@@ -166,6 +172,14 @@ def stage_tree(root: Path, *, pointer: bool) -> None:
     for name in ("collection_archive.py", "log_rotation.py", "operator_identity.py", "project_contract.py", "project_pointer.py"):
         (root / "tools").mkdir(exist_ok=True)
         shutil.copy2(TOOLS / name, root / "tools" / name)
+    # The identity here-doc runs Python from the fixture cwd, after placing
+    # tools/ first. Bind only the parent's PyYAML; a test's tools/yaml.py still
+    # wins when it deliberately exercises the broken-dependency warning.
+    import yaml
+    yaml_init = Path(yaml.__file__).resolve(strict=True)
+    if yaml_init.name != "__init__.py" or yaml_init.parent.name != "yaml" or not yaml_init.is_file():
+        raise AssertionError("expected the parent runtime's PyYAML package")
+    (root / "yaml").symlink_to(yaml_init.parent, target_is_directory=True)
     project = root / "DAY0-Prepare" / PROJECT
     project.mkdir(parents=True)
     (project / "02-devices_config.csv").write_text(INVENTORY, encoding="utf-8")

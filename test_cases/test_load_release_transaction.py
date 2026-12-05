@@ -12549,6 +12549,10 @@ class InterruptedLoadReceiptRecoveryTests(unittest.TestCase):
             (self.project / name).write_bytes(payload)
             (self.project / name).chmod(0o644)
         self._publish_nvos_a()
+        # This simulated committed load already serves the pointer-backed public keys.
+        # Create their directory before the existing helper prepares the public namespace.
+        keys = self.ztp / "config/publickey"
+        keys.mkdir(parents=True, exist_ok=True)
         self._http_main_public_source_fixture()
         # A as a committed load leaves it: parent, pinned generation and current (the real producers), the flat
         # runtime files, setup's public-key and DHCP publication links through the pointer, installed DHCP.
@@ -12569,8 +12573,6 @@ class InterruptedLoadReceiptRecoveryTests(unittest.TestCase):
         self.selector = "generations/" + self.release_id
         for name, payload in self.A_RUNTIME.items():
             (self.ztp / name).write_bytes(payload)
-        keys = self.ztp / "config/publickey"
-        keys.mkdir(parents=True, exist_ok=True)
         for name in ("laptop.pub", "mgmt-server.pub"):
             (keys / name).symlink_to(self._pointer_publication(keys, name))
         published = self.ztp / "config/isc-dhcp-server"
