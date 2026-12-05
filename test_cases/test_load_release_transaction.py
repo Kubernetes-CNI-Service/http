@@ -5098,8 +5098,6 @@ print("actual-copied-validator-selected-B")
         self.root = self.root.resolve(strict=True)
         self.project = self.project.resolve(strict=True)
         self.ztp = self.ztp.resolve(strict=True)
-        for path in (self.root, self.project.parent, self.project):
-            path.chmod(0o755)
         # Independently specified synthetic wire format; never an operator key.
         key_type = b"ssh-ed25519"
         wire = len(key_type).to_bytes(4, "big") + key_type + (32).to_bytes(4, "big") + bytes([31]) * 32
@@ -5108,6 +5106,9 @@ print("actual-copied-validator-selected-B")
             path = self.project / name
             path.write_bytes(payload)
             path.chmod(0o644)
+        # Match main's public directory prerequisites, including ztp/config
+        # when present. Negative cases change the intended leaf afterwards.
+        self._http_main_public_source_fixture()
         return payload
 
     @contextmanager

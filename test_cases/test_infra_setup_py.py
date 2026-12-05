@@ -510,6 +510,11 @@ class Sandbox:
         for name in FAKE_TOOL_NAMES:
             (self.bin / name).symlink_to("_infra_tool.py")
         self.launcher = base / "launcher.py"
+        # The launcher uses the parent's real PyYAML, not the ambient site directory.
+        yaml_init = Path(yaml.__file__).resolve(strict=True)
+        if yaml_init.name != "__init__.py" or yaml_init.parent.name != "yaml" or not yaml_init.is_file():
+            raise ValueError("unexpected PyYAML package in infra fixture")
+        (base / "yaml").symlink_to(yaml_init.parent, target_is_directory=True)
         self.launcher.write_text(LAUNCHER, encoding="utf-8")
         self.state_path = base / "state.json"
         self.state = default_state()
@@ -539,8 +544,8 @@ class Sandbox:
             if path.exists():
                 path.unlink()
         env = {"PATH": f"{self.bin}{os.pathsep}/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
-               "HOME": os.environ.get("HOME", str(self.base)), "FAKE_INFRA_STATE": str(self.state_path),
-               "FAKE_INFRA_ROOT": str(self.root), "PYTHONPYCACHEPREFIX": "/tmp/http-test-pyc",
+               "HOME": str(self.base), "FAKE_INFRA_STATE": str(self.state_path),
+               "FAKE_INFRA_ROOT": str(self.root), "TMPDIR": str(self.root / "tmp"),
                "PYTHONDONTWRITEBYTECODE": "1",
                "FAKE_INFRA_LAUNCH": json.dumps({
                    "script": str(self.infra / "infra-setup.py"), "root": str(self.root),
@@ -548,7 +553,7 @@ class Sandbox:
                    "chown_log": str(chown_path), "decision_timeout": decision_timeout, "tty": tty,
                    **self.launch_extra})}
         env.update(self.extra_env)
-        result = subprocess.run([sys.executable, "-B", str(self.launcher), *args], cwd=self.http, env=env,
+        result = subprocess.run([sys.executable, "-S", "-B", str(self.launcher), *args], cwd=self.http, env=env,
                                 input=answer, stdin=None if answer is not None else subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=300)
         self.state = json.loads(self.state_path.read_text(encoding="utf-8"))

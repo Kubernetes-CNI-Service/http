@@ -429,6 +429,12 @@ class UfmCronCase(unittest.TestCase):
         # the published tree: the shared collector and its infiniband entry point. cron.sh pins PATH, so
         # the staged copy puts the fake ssh/scp/flock in front of it; the pinned line must exist exactly once.
         self.bin = self.mkdir("bin")
+        if sys.platform == "darwin":
+            # BSD mktemp with no operands may choose a per-user directory outside the fixture.
+            template = shlex.quote(str(self.root / "ufm-cron.XXXXXXXXXX"))
+            self.write_exec(self.bin / "mktemp", "#!/bin/sh\n"
+                            f'if [ "$#" -eq 0 ]; then set -- {template}; fi\n'
+                            'exec /usr/bin/mktemp "$@"\n')
         source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
         self.assertEqual(source.count(PINNED_PATH), 1)
         staged = self.mkdir("ethernet/monitor") / "cron.sh"
