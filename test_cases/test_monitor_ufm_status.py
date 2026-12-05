@@ -6,6 +6,7 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -417,10 +418,11 @@ class UfmStatusTest(unittest.TestCase):
                                "ufm02.example.test,server_ufm,NA,198.51.101.132,23,198.51.101.254,02:00:00:00:02:01\n",
                                encoding="utf-8")
             pages = {}
+            page_lock = partial(self.monitor.generation_lock, root / ".generate-monitor-html.lock")
             for scope in ("prod", "air"):
                 output = root / f"monitor-{scope}.html"
                 with mock.patch.object(self.monitor, "load_dynamic_air_inventory", return_value=[]), \
-                        mock.patch.multiple(self.monitor, ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
+                        mock.patch.multiple(self.monitor, generation_lock=page_lock, ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
                                             IB_INFO_DIR=empty, IBL_LINK_DIR=empty, NV_INFO_DIR=empty,
                                             NVL_LINK_DIR=empty, P2P_OUTPUT_DIR=empty, UFM_INFO_DIR=ufm_dir,
                                             IB_LOG=devices, OUTPUT=output, LOG_FILE=root / "generate.log"):
@@ -488,8 +490,9 @@ class IbInventoryAlignmentTest(unittest.TestCase):
                                "rack1-nvsw02,nvl,NA,198.51.101.22,23,198.51.101.254,02:00:00:00:05:02\n",
                                encoding="utf-8")
             output = root / "monitor.html"
+            page_lock = partial(self.monitor.generation_lock, root / ".generate-monitor-html.lock")
             with mock.patch.object(self.monitor, "load_dynamic_air_inventory", return_value=[]), \
-                    mock.patch.multiple(self.monitor, ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
+                    mock.patch.multiple(self.monitor, generation_lock=page_lock, ETH_INFO_DIR=empty, SPX_LINK_DIR=empty,
                                         IB_INFO_DIR=dirs["ib-info"], IBL_LINK_DIR=empty,
                                         NV_INFO_DIR=dirs["nvsw-info"], NVL_LINK_DIR=empty,
                                         P2P_OUTPUT_DIR=empty, UFM_INFO_DIR=dirs["ufm-info"],

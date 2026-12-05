@@ -166,6 +166,9 @@ def assert_private_dhcp_transaction_retention(
         if outcome == "preimage-before-write":
             # This receipt must capture a modeled 0644 preimage, regardless of the runner's umask.
             destination.chmod(0o644)
+        elif outcome in {"backup-mode", "restore-mode"} and destination.name == "dhcpd_eth.hosts":
+            # The two injected 0600 copy faults must differ from this synthetic A preimage.
+            destination.chmod(0o644)
     if outcome == "precommit-shapes":
         original_link_source = root / "independent-original-A-source"
         original_link_source.write_bytes(expected_a["dhcpd_eth.hosts"])
