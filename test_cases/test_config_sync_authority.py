@@ -19,12 +19,15 @@ class ConfigSyncAuthorityTests(unittest.TestCase):
     def _managed_entry_with_leaf_boundary(self, project, callback):
         import io
         from importlib.machinery import SourceFileLoader
+        from tools import ib_bringup_runtime_guard
         real_exec = SourceFileLoader.exec_module
         def isolate_leaf(loader, module):
             real_exec(loader, module)
             if module.__name__ == "_http_managed_initial_setup":
                 module.main = callback
         with mock.patch.object(SourceFileLoader, "exec_module", isolate_leaf), \
+                mock.patch.object(ib_bringup_runtime_guard, "_RUNTIME_GUARD_PATH",
+                                  project.parent / "managed-initial.runtime.lock"), \
                 mock.patch.object(self.authority, "_HTTP_ROOT", project.parent, create=True), \
                 mock.patch("sys.stderr", io.StringIO()):
             return self.authority.managed_initial_main(["--project", str(project), "--", "--apply", "--yes"])
@@ -36,7 +39,12 @@ class ConfigSyncAuthorityTests(unittest.TestCase):
         entered = []
         descriptor = acquire_lock_descriptor(self.root)
         try:
-            result = self._managed_entry_with_leaf_boundary(project, lambda **kw: entered.append("leaf") or 0)
+            # An earlier runtime-guard refusal also returns 2 without entering the leaf.
+            # Observe the real shared deployment lock attempt; don't simulate its outcome.
+            with mock.patch("tools.deployment_lock.acquire_lock_descriptor",
+                            wraps=acquire_lock_descriptor) as shared_attempt:
+                result = self._managed_entry_with_leaf_boundary(project, lambda **kw: entered.append("leaf") or 0)
+            shared_attempt.assert_called_once_with(self.root, exclusive=False, create=True)
         finally:
             release_lock_descriptor(descriptor)
         self.assertEqual([], entered, "teardown exclusion must precede leaf cache/report/device operations")

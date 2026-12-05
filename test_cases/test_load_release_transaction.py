@@ -163,6 +163,9 @@ def assert_private_dhcp_transaction_retention(
     for source, destination in mappings.items():
         source.write_bytes(expected_b[source.name])
         destination.write_bytes(expected_a[destination.name])
+        if outcome == "preimage-before-write":
+            # This receipt must capture a modeled 0644 preimage, regardless of the runner's umask.
+            destination.chmod(0o644)
     if outcome == "precommit-shapes":
         original_link_source = root / "independent-original-A-source"
         original_link_source.write_bytes(expected_a["dhcpd_eth.hosts"])
