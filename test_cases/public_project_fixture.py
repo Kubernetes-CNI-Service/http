@@ -31,11 +31,11 @@ def _write_sanitized_p2p(path: Path) -> None:
 
 
 @contextmanager
-def materialized_public_project(repository_root: Path):
-    """Yield an ignored temporary DAY0 project made only from public inputs."""
+def materialized_public_project(repository_root: Path, *, project_parent=None):
+    """Copy only the public examples; callers may own a separate work directory."""
     root = repository_root.resolve()
     source = root / "examples/public-project"
-    day0 = root / "DAY0-Prepare"
+    day0 = root / "DAY0-Prepare" if project_parent is None else Path(project_parent)
     with tempfile.TemporaryDirectory(
         prefix="public-project-fixture-", dir=day0,
     ) as temporary:

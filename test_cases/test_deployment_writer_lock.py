@@ -214,7 +214,9 @@ class SyncDeploymentLockTests(unittest.TestCase):
         # no longer carries the workstation's owner into the server's project.  rsync(1): -a is -rlptgoD, so a
         # project job keeps r l p t D and sends neither -a nor -o/-g, whether or not the receiver is sudo's root.
         # Guard (TC-REAL-DEPLOYMENT-MATRIX-001, the code-job half of the current contract): code jobs stay -az.
-        with tempfile.TemporaryDirectory() as outside, materialized_public_project(ROOT) as project:
+        with tempfile.TemporaryDirectory() as outside, materialized_public_project(
+            ROOT, project_parent=Path(outside),
+        ) as project:
             # The public fixture copies regular files only; one user input link gives the project-links job
             # (R-014 第 3 条: 02-devices_config.csv, *.pub and ib.csv may be links).
             target = Path(outside) / "ib.csv"
@@ -259,7 +261,9 @@ class SyncDeploymentLockTests(unittest.TestCase):
         real_run = subprocess.run
         me = pwd.getpwuid(os.getuid())
         root = pwd.getpwnam("root")
-        with tempfile.TemporaryDirectory() as temporary, materialized_public_project(ROOT) as project:
+        with tempfile.TemporaryDirectory() as temporary, materialized_public_project(
+            ROOT, project_parent=Path(temporary),
+        ) as project:
             base = Path(temporary).resolve()
 
             def run_case(name: str, *, invoker=me, existing: bool = False, **overrides):
@@ -382,10 +386,9 @@ class SyncDeploymentLockTests(unittest.TestCase):
 
     def test_sync_payload_covers_every_local_source_manifest_member(self):
         self.assertIsNotNone(shutil.which("rsync"), "rsync is required by sync-code")
-        fixture = materialized_public_project(ROOT)
-        project = fixture.__enter__()
-        self.addCleanup(fixture.__exit__, None, None, None)
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, materialized_public_project(
+            ROOT, project_parent=Path(temporary),
+        ) as project:
             manifest = Path(temporary) / "deployment-source-manifest.json"
             SYNC.project_contract.write_deployment_source_manifest(manifest)
             jobs = SYNC.build_jobs(project, "/var/www/html")
@@ -1065,14 +1068,14 @@ class SyncDeploymentLockTests(unittest.TestCase):
                     common.deployment_prewrite_guard_source(manifest)
 
     def test_project_rsync_excludes_global_for_dedicated_merge(self):
-        fixture = materialized_public_project(ROOT)
-        project = fixture.__enter__()
-        self.addCleanup(fixture.__exit__, None, None, None)
-        project_job = next(
-            job for job in SYNC.build_jobs(project, "/var/www/html")
-            if job.label == f"project:{project.name}"
-        )
-        self.assertIn("/01-global.yaml", project_job.excludes)
+        with tempfile.TemporaryDirectory() as temporary, materialized_public_project(
+            ROOT, project_parent=Path(temporary),
+        ) as project:
+            project_job = next(
+                job for job in SYNC.build_jobs(project, "/var/www/html")
+                if job.label == f"project:{project.name}"
+            )
+            self.assertIn("/01-global.yaml", project_job.excludes)
 
     def test_global_plan_preserves_only_remote_password_hashes(self):
         local = global_yaml(timezone="Asia/Taipei").encode()

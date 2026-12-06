@@ -133,7 +133,7 @@ class BootstrapPublicationDurabilityWorkflowTests(unittest.TestCase):
                         args = SimpleNamespace(command_timeout=10)
 
                         def run(self, device, host, command, **kwargs):
-                            return subprocess.run(["sh", str(helper)], capture_output=True, text=True, check=False)
+                            return subprocess.run(["sh", str(helper)], cwd=root, capture_output=True, text=True, check=False)
 
                     evidence = MANUAL.collect_applied_config(LocalEvidenceClient(), DEVICE, "192.0.2.10")
                     self.assertIs(False, evidence["trusted"], "upgrade must not borrow a prior configuration success")
@@ -196,7 +196,7 @@ class BootstrapPublicationDurabilityWorkflowTests(unittest.TestCase):
                     args = SimpleNamespace(command_timeout=10)
 
                     def run(self, device, host, command, **kwargs):
-                        return subprocess.run(["sh", str(helper)], capture_output=True, text=True, check=False)
+                        return subprocess.run(["sh", str(helper)], cwd=root, capture_output=True, text=True, check=False)
 
                 evidence = MANUAL.collect_applied_config(LocalEvidenceClient(), DEVICE, "192.0.2.10")
                 self.assertIs(False, evidence["trusted"], "historical matching bytes cannot mask a later failed attempt")
@@ -229,7 +229,7 @@ class BootstrapPublicationDurabilityWorkflowTests(unittest.TestCase):
                 }
                 persist_applied_receipt "$1" success dedicated replace 020000000001.yaml 02:00:00:00:00:01
             ''')
-            written = run_bash(harness, source)
+            written = run_bash(harness, source, cwd=root)
             self.assertEqual(0, written.returncode, "receipt diagnostics remain nonfatal to bootstrap")
             self.assertIn("TEST_FAULT", (root / "test.log").read_text())
             self.assertNotEqual(original, receipt.read_bytes(), "fault must occur after actual receipt rename")
@@ -241,7 +241,7 @@ class BootstrapPublicationDurabilityWorkflowTests(unittest.TestCase):
 
                 def run(self, device, host, command, **kwargs):
                     observed.append(command)
-                    self_result = subprocess.run(["sh", str(helper)], capture_output=True, text=True, check=False)
+                    self_result = subprocess.run(["sh", str(helper)], cwd=root, capture_output=True, text=True, check=False)
                     return self_result
 
             evidence = MANUAL.collect_applied_config(LocalEvidenceClient(), DEVICE, "192.0.2.10")
@@ -1694,7 +1694,7 @@ class MonitorAppliedConfigObservationTests(unittest.TestCase):
             live, trace = root / "live", root / "trace"
             live.write_text(self.RAW)
             bodies = {
-                "ssh": 'printf "SSH\\n" >> "$TRACE"\nfor argument do remote=$argument; done\nexec /bin/sh -c "$remote"\n',
+                "ssh": 'printf "SSH\\n" >> "$TRACE"\nfor argument do remote=$argument; done\ncd "${HELPER%/*}" || exit 1\nexec /bin/sh -c "$remote"\n',
                 "hostname": 'printf "leaf01\\n"\n',
                 "cat": 'case "$1" in /sys/class/net/eth0/address) printf "02:00:00:00:00:01\\n";; /proc/sys/kernel/random/boot_id) printf "private-boot\\n";; "$STATE/"*|/dev/fd/*) exec /bin/cat "$@";; *) exit 1;; esac\n',
                 "nv": 'test "$*" = "config show" || exit 92\n/bin/cat "$LIVE"\n',

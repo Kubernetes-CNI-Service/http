@@ -23,10 +23,10 @@ MAIN_MARKER = "if ! initialize_runtime_workspace; then"
 MAC = "02:00:00:00:00:01"
 
 
-def run_bash(path, *args, env=None):
+def run_bash(path, *args, env=None, cwd=None):
     return subprocess.run(
         ["bash", str(path), *map(str, args)], text=True,
-        capture_output=True, check=False, env=env,
+        capture_output=True, check=False, env=env, cwd=cwd,
     )
 
 
@@ -235,7 +235,7 @@ def run_cumulus_mode_bootstrap(
         "TEST_STATE_DIR": str(state),
         "OBSERVE_RECEIPT_GUARD": "1" if prior_applied is not None else "0",
     }
-    result = run_bash(script, env=env)
+    result = run_bash(script, env=env, cwd=root)
     event_lines = (
         events.read_text(encoding="utf-8").splitlines()
         if events.exists() else []
