@@ -7,6 +7,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 import zipfile
 
@@ -61,7 +62,10 @@ class PublicProjectFixtureDirectTests(unittest.TestCase):
         source_root = ROOT / "examples/public-project"
         self.assertEqual(EXPECTED_PUBLIC_INPUTS, PUBLIC_INPUTS)
         self.assertEqual(EXPECTED_PRIVATE_SITE_PROJECT, PRIVATE_SITE_PROJECT)
-        with materialized_public_project(ROOT) as project:
+        with tempfile.TemporaryDirectory() as parent, materialized_public_project(
+            ROOT, project_parent=Path(parent),
+        ) as project:
+            self.assertEqual(Path(parent).resolve(), project.parent)
             self.assertNotIn(EXPECTED_PRIVATE_SITE_PROJECT, project.as_posix())
             for source_name, destination_name in EXPECTED_PUBLIC_INPUTS.items():
                 with self.subTest(source=source_name):

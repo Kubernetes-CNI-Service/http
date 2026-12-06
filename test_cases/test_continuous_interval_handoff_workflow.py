@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,6 +25,8 @@ root = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root / "monitor"))
 worker = runpy.run_path(str(root / "monitor/switch-collection-worker.py"))
 import project_contract
+if Path(project_contract.yaml.__file__).resolve() != (root / "yaml/__init__.py").resolve(strict=True):
+    raise RuntimeError("worker did not import the projected PyYAML")
 test_value = "-".join(("fixed", "secret"))
 collection_min = project_contract.MIN_CONTINUOUS_INTERVAL_MINUTES
 collection_max = project_contract.MAX_CONTINUOUS_INTERVAL_MINUTES
@@ -76,20 +80,26 @@ print(json.dumps({
         root = Path(directory)
         (root / "tools").mkdir()
         (root / "monitor").mkdir()
+        # Mirror the parent's actual PyYAML package, not its entire site directory.
+        yaml_init = Path(yaml.__file__).resolve(strict=True)
+        if yaml_init.name != "__init__.py" or yaml_init.parent.name != "yaml" or not yaml_init.is_file():
+            raise ValueError("unexpected PyYAML package in interval fixture")
+        (root / "yaml").symlink_to(yaml_init.parent, target_is_directory=True)
         shutil.copy2(
             ROOT / "tools/project_contract.py", root / "tools/project_contract.py",
         )
         shutil.copy2(ROOT / "tools/project_pointer.py", root / "tools/project_pointer.py")
         # v3.1.2 WP-11: the worker imports the root-parent marker from the operator rule module
         shutil.copy2(ROOT / "tools/operator_identity.py", root / "tools/operator_identity.py")
+        shutil.copy2(ROOT / "tools/log_rotation.py", root / "tools/log_rotation.py")
         for name in ("switch-collection-worker.py", "switch_collection_gate.py"):
             shutil.copy2(ROOT / "monitor" / name, root / "monitor" / name)
         return root
 
     def run_layout(self, root: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-B", "-c", self.SCRIPT, str(root)],
-            text=True, capture_output=True, timeout=30, check=False,
+            [sys.executable, "-I", "-S", "-B", "-c", self.SCRIPT, str(root)],
+            cwd=root, text=True, capture_output=True, timeout=30, check=False,
             env={"PYTHONDONTWRITEBYTECODE": "1"},
         )
 

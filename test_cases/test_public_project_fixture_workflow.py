@@ -728,8 +728,8 @@ def _copy_public_candidate_held(
         raise
 
 
-def _load_package_tool():
-    path = ROOT / "tools/_package_common.py"
+def _load_package_tool(repository=ROOT):
+    path = repository / "tools/_package_common.py"
     tools = str(path.parent)
     if tools not in sys.path:
         sys.path.insert(0, tools)
@@ -739,6 +739,38 @@ def _load_package_tool():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@contextmanager
+def _public_upload_project():
+    # create_package binds DAY0 to the real path of its own module and invokes
+    # a manifest builder from that tree. Stage its real, public inputs there;
+    # do not point it at the checkout or copy any existing project directory.
+    with tempfile.TemporaryDirectory(prefix="public-upload-source-") as name:
+        root = Path(name).resolve()
+        for directory in ("DAY0-Prepare", "monitor", "ethernet", "infiniband", "nvlink"):
+            (root / directory).mkdir(mode=0o700)
+        files = [
+            item for item in P0_PUBLIC_OVERLAY
+            if item.startswith(("infra/docker/", "tools/", "DAY0-Prepare/", "ztp/"))
+        ]
+        for item in (*files, ".dockerignore", "requirements-container-top-level.lock",
+                     "tools/project_contract.py", "tools/project_pointer.py"):
+            source = ROOT / item
+            if source.resolve(strict=True) != source or not source.is_file():
+                raise AssertionError(f"not a regular public source: {item}")
+            destination = root / item
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        # Keep the sibling exclusion a meaningful negative control without
+        # reading or copying a real site project.
+        decoy = root / "DAY0-Prepare" / EXPECTED_PRIVATE_SITE_PROJECT
+        decoy.mkdir()
+        (decoy / "01-global.yaml").write_text("synthetic: true\n", encoding="utf-8")
+        with mock.patch.object(sys, "path", list(sys.path)), mock.patch.dict(sys.modules):
+            package = _load_package_tool(root)
+            with materialized_public_project(ROOT, project_parent=root / "DAY0-Prepare") as project:
+                yield package, project
 
 
 class PublicProjectFixtureWorkflowTests(unittest.TestCase):
@@ -2184,8 +2216,7 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
                 ):
                     offenders.append(f"{relative}::{method}")
 
-        package = _load_package_tool()
-        with materialized_public_project(ROOT) as project:
+        with _public_upload_project() as (package, project):
             selected_p2p = project / "p2p.xlsx"
             selected_p2p.symlink_to("public-p2p.xlsx")
             self.assertEqual("public-p2p.xlsx", os.readlink(selected_p2p))
