@@ -942,12 +942,16 @@ class TerminalL2StpWorkflowTests(unittest.TestCase):
             )
             output = root / "feedback.csv"
 
-            FEEDBACK.convert_one(
-                source, output,
-                devices_config_path=inventory,
-                global_config_path=global_file,
-                environment_scope="prod",
-            )
+            with FEEDBACK.GlobalWritebackTransaction(
+                global_file, workspace_root=root,
+            ) as transaction:
+                FEEDBACK.convert_one(
+                    source, output,
+                    devices_config_path=inventory,
+                    global_config_path=global_file,
+                    environment_scope="prod",
+                    global_writeback=transaction,
+                )
 
             with output.open(newline="", encoding="utf-8") as stream:
                 rows = list(csv.reader(stream))

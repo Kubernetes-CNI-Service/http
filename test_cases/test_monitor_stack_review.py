@@ -7052,6 +7052,10 @@ class PublicationAndCollectorTests(unittest.TestCase):
                 "#!/bin/bash\nMAX_PARALLEL=2\n"
                 f"DEVICE_FAILURES={shlex.quote(str(failures))}\n"
                 f"PLANNED_DEVICES={shlex.quote(str(planned))}\n"
+                # BSD mktemp with no arguments selects the per-user temporary root.
+                + ('mktemp() { if (( $# )); then command mktemp "$@"; '
+                   'else command mktemp ./collector.XXXXXXXX; fi; }\n'
+                   if sys.platform == "darwin" else "")
                 + valid_host + result_helpers
                 + f"run_parallel {shlex.quote(str(hosts))} "
                 + "'[[ \"__NAME__\" == leaf01 ]]' collection\n"
@@ -7432,7 +7436,7 @@ class PublicationAndCollectorTests(unittest.TestCase):
                 "TMPDIR": str(unusable_tmp),
             })
             completed = subprocess.run(
-                ["bash", "-c", harness], env=environment,
+                ["bash", "-c", harness], env=environment, cwd=root,
                 text=True, capture_output=True, check=False,
             )
             self.assertEqual(0, completed.returncode, completed.stderr)
@@ -7450,7 +7454,7 @@ class PublicationAndCollectorTests(unittest.TestCase):
             unsafe.chmod(0o755)
             environment["HTTP_ZTP_ASKPASS_TMPDIR"] = str(unsafe)
             rejected = subprocess.run(
-                ["bash", "-c", harness], env=environment,
+                ["bash", "-c", harness], env=environment, cwd=root,
                 text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(0, rejected.returncode)
@@ -7460,7 +7464,7 @@ class PublicationAndCollectorTests(unittest.TestCase):
             alias.symlink_to(private, target_is_directory=True)
             environment["HTTP_ZTP_ASKPASS_TMPDIR"] = str(alias)
             rejected = subprocess.run(
-                ["bash", "-c", harness], env=environment,
+                ["bash", "-c", harness], env=environment, cwd=root,
                 text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(0, rejected.returncode)
@@ -8217,16 +8221,28 @@ class BringupSafetyTests(unittest.TestCase):
         script = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            # Use the real guard against this fixture's persistent inode only.
+            launch = (
+                "import runpy,sys;from pathlib import Path;"
+                "sys.argv=sys.argv[1:];sys.path[0]=str(Path(sys.argv[0]).parent);"
+                "entry=runpy.run_path(sys.argv[0])['_guarded_main'];"
+                "entry.__globals__['_RUNTIME_GUARD_PATH']=Path.cwd()/'bringup.lock';"
+                "sys.exit(entry())"
+            )
             completed = subprocess.run([
-                sys.executable, str(script), "--eth-user=-oProxyCommand=bad",
+                sys.executable, "-c", launch, str(script), "--eth-user=-oProxyCommand=bad",
             ], cwd=root, text=True, capture_output=True, timeout=10, check=False)
             self.assertEqual(2, completed.returncode)
             self.assertIn("invalid --eth-user", completed.stderr)
             self.assertFalse((root / "xdr-initial-setup-logs").exists())
+            guard = (root / "bringup.lock").lstat()
+            self.assertTrue(stat.S_ISREG(guard.st_mode))
             conflict = subprocess.run([
-                sys.executable, str(script), "--plan", "--apply",
+                sys.executable, "-c", launch, str(script), "--plan", "--apply",
             ], cwd=root, text=True, capture_output=True, timeout=10, check=False)
             self.assertEqual(2, conflict.returncode)
+            self.assertIn("--plan cannot be combined with --apply", conflict.stderr)
+            self.assertTrue(os.path.samestat(guard, (root / "bringup.lock").lstat()))
             self.assertFalse((root / "xdr-initial-setup-logs").exists())
 
     def test_initial_setup_password_comes_only_from_env_or_hidden_prompt(self):

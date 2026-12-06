@@ -1603,7 +1603,7 @@ def private_python_fixture_command(path: Path) -> str:
 
 
 def run_shell(
-    body: str, *, timeout_seconds: float = 15.0,
+    body: str, *, timeout_seconds: float = 15.0, cwd: Path = ROOT,
 ) -> subprocess.CompletedProcess[str]:
     if (
         isinstance(timeout_seconds, bool)
@@ -1614,7 +1614,7 @@ def run_shell(
         raise ValueError("shell harness timeout is outside the fixed local bound")
     process = subprocess.Popen(
         ["/bin/bash"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, cwd=ROOT, text=True, start_new_session=True,
+        stderr=subprocess.PIPE, cwd=cwd, text=True, start_new_session=True,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     try:
@@ -5849,7 +5849,8 @@ else
 fi
 printf 'timeout rc=%s\n' "$timeout_rc"
 '''
-        result = run_shell(harness, timeout_seconds=3)
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_shell(harness, timeout_seconds=3, cwd=Path(directory))
         self.assertEqual(0, result.returncode)
         self.assertEqual(
             "function=argument input=pipe input\ntimeout rc=7\n", result.stdout,
