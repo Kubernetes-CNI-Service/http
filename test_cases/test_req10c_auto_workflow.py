@@ -272,10 +272,19 @@ class Req10CAutoUnsetupWorkflowTests(unittest.TestCase):
                     encoding="ascii",
                 )
                 fake.chmod(0o700)
+                # The two fresh interpreters need the same PyYAML package as the
+                # parent. Keep their existing repository path, not the host site.
+                import yaml
+                installed = Path(yaml.__file__).resolve(strict=True)
+                self.assertEqual(("yaml", "__init__.py"), (installed.parent.name, installed.name))
+                self.assertFalse(installed.is_relative_to(ROOT))
+                deps = base / "python-deps"
+                deps.mkdir(mode=0o700)
+                (deps / "yaml").symlink_to(installed.parent, target_is_directory=True)
                 environment = dict(os.environ)
                 environment.update({
                     "PATH": str(bin_dir) + os.pathsep + environment.get("PATH", ""),
-                    "PYTHONPATH": str(ROOT),
+                    "PYTHONPATH": os.pathsep.join((str(deps), str(ROOT))),
                     "REQ10C_FAKE_BASE": str(base),
                     "REQ10C_OWN_LINE": own,
                 })

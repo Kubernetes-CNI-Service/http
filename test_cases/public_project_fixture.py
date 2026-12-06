@@ -21,7 +21,7 @@ PRIVATE_SITE_PROJECT = "2026-12-vb-gb300"
 
 
 @contextmanager
-def public_archive_workspace(repository_root, package):
+def public_committed_workspace(repository_root):
     """Check out the full committed public tree under a private temporary root."""
     from test_cases.audit_public_tree import field_path_finding, sensitive_path_finding
     from test_cases.test_public_clean_clone_contract import EXPECTED_PRIVATE_DOCUMENT_PATHS
@@ -67,6 +67,12 @@ def public_archive_workspace(repository_root, package):
                 link = root / os.fsdecode(row.split(b"\t", 1)[1])
                 if root not in link.resolve(strict=False).parents:
                     raise AssertionError("public source link escapes archive workspace")
+        yield root
+
+
+@contextmanager
+def public_archive_workspace(repository_root, package):
+    with public_committed_workspace(repository_root) as root:
         with mock.patch.multiple(
             package, ROOT=root, DAY0=root / "DAY0-Prepare", TOOLS_DIR=root / "tools",
             MANIFEST=root / "ztp/.setup_manifest",

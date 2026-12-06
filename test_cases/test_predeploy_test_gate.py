@@ -202,10 +202,15 @@ class GateCommandTests(unittest.TestCase):
         self.assertEqual(1, len(calls))
 
     def test_day0_project_inputs_do_not_change_governed_full_snapshot(self):
+        from test_cases.public_project_fixture import public_committed_workspace
+
         manifest = RUNNER.load_and_validate_manifest(ROOT, RUNNER.DEFAULT_MANIFEST)
         before = RUNNER.make_snapshot(ROOT, RUNNER.DEFAULT_MANIFEST, manifest)
-        project = ROOT / "DAY0-Prepare" / f"proof-project-{uuid.uuid4().hex}"
-        try:
+        with public_committed_workspace(ROOT) as root:
+            local_manifest_path = root / RUNNER.DEFAULT_MANIFEST.relative_to(ROOT)
+            local_manifest = RUNNER.load_and_validate_manifest(root, local_manifest_path)
+            self.assertEqual(before, RUNNER.make_snapshot(root, local_manifest_path, local_manifest))
+            project = root / "DAY0-Prepare" / f"proof-project-{uuid.uuid4().hex}"
             project.mkdir()
             (project / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
             (project / "02-devices_config.csv").write_text(
@@ -214,12 +219,7 @@ class GateCommandTests(unittest.TestCase):
             (project / "02-dhcp-subnet_config.csv").write_text(
                 "shared_network,subnet\noob,192.0.2.0\n", encoding="utf-8",
             )
-            after = RUNNER.make_snapshot(ROOT, RUNNER.DEFAULT_MANIFEST, manifest)
-        finally:
-            for child in project.iterdir() if project.exists() else ():
-                child.unlink()
-            if project.exists():
-                project.rmdir()
+            after = RUNNER.make_snapshot(root, local_manifest_path, local_manifest)
         self.assertEqual(before, after)
 
     def test_air_validation_load_passes_explicit_intent_to_both_full_gates(self):
