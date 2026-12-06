@@ -411,11 +411,14 @@ class ContainerArtifactContractTests(QuietContractTest):
     def _run_deploy_function_harness(body: str) -> subprocess.CompletedProcess[str]:
         source = (DOCKER_ROOT / "deploy.sh").read_text(encoding="utf-8")
         definitions = source.split("\naction=${1:-}", 1)[0]
-        return subprocess.run(
-            ["/bin/bash"], input=definitions + "\n" + body,
-            cwd=ROOT, text=True, capture_output=True, check=False,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-        )
+        # These are sourced definitions; bodies use absolute synthetic paths.
+        # Darwin's system Bash needs a writable cwd for its here-documents.
+        with tempfile.TemporaryDirectory() as shell_work:
+            return subprocess.run(
+                ["/bin/bash"], input=definitions + "\n" + body,
+                cwd=shell_work, text=True, capture_output=True, check=False,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
 
     def test_legacy_and_buildkit_use_one_strict_repository_context_contract(self) -> None:
         legacy = ROOT / ".dockerignore"

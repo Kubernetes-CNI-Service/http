@@ -1847,6 +1847,8 @@ def main():
         descriptor, temporary = tempfile.mkstemp(suffix=".sh")
         os.write(descriptor, rewrite(open(args[0]).read(), base).encode())
         os.close(descriptor)
+        # A script on the simulated UFM starts in that node's home, not the read-only checkout.
+        os.chdir(os.path.join(base, "root"))
         os.execv("/bin/bash", ["/bin/bash", temporary] + args[1:])
     print(f"fake tool: unsupported {tool} {args}", file=sys.stderr)
     return 2
