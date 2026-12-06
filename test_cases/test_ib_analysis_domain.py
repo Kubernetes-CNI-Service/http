@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stdout
 import importlib
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -580,6 +581,30 @@ class IbCliModuleDomainTests(unittest.TestCase):
         for tool_root in TOOL_ROOTS:
             with self.subTest(tool=tool_root.name), tempfile.TemporaryDirectory() as name:
                 root = Path(name)
+                # The real scripts import pandas and xlsxwriter. Project only
+                # these packages and pandas' installed import dependencies.
+                packages = root / "python-packages"
+                packages.mkdir()
+                for module in ("pandas", "xlsxwriter", "numpy", "dateutil", "pytz", "tzdata", "six"):
+                    spec = importlib.util.find_spec(module)
+                    if spec is None:
+                        # Transitive requirements vary with pandas/platform. Let
+                        # the real child imports decide what is actually needed.
+                        self.assertNotIn(module, ("pandas", "xlsxwriter"))
+                        continue
+                    init = Path(spec.origin).resolve(strict=True)
+                    # six installs a meta path finder for six.moves. Once imported,
+                    # its spec may have an empty search list even for a single six.py.
+                    if init.name == module + ".py":
+                        source = init
+                    else:
+                        self.assertEqual((module, "__init__.py"), (init.parent.name, init.name))
+                        source = init.parent
+                    self.assertIn(source.parent.name, {"site-packages", "dist-packages"}, module)
+                    self.assertEqual(source.name, module if source.is_dir() else module + ".py")
+                    self.assertFalse(source.is_relative_to(ROOT), module)
+                    (packages / source.name).symlink_to(source, target_is_directory=source.is_dir())
+                environment.update(PYTHONPATH=str(packages), PYTHONNOUSERSITE="1", TMPDIR=str(root))
                 ibdir = root / "ibdiagnet"
                 ibdir.mkdir()
                 write_ibdiagnet_fixture(ibdir)

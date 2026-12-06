@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import importlib.util
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -19,6 +20,20 @@ ROOT = Path(__file__).resolve().parents[1]
 INITIAL_SETUP = (
     ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 )
+
+
+@contextmanager
+def _management_public_project():
+    """Only the disposable policy input. Original KAT material never reaches the writer."""
+    from test_cases.initial_setup_public_workflow_vector import public_workflow_vector
+    from test_cases.test_initial_setup_target_password_policy import project_global
+
+    role = public_workflow_vector()
+    with tempfile.TemporaryDirectory(prefix="closed-management-") as folder:
+        path = Path(folder) / "01-global.yaml"
+        path.write_text(project_global(role["YESCRYPT"]), encoding="utf-8")
+        path.chmod(0o600)
+        yield role, path
 
 
 def load_module(name: str, path: Path):
@@ -1123,11 +1138,13 @@ class EthJumpTransportContractTests(unittest.TestCase):
             return "setter" if argv == setter else "backup"
 
         for case in ("admitted-setter", "invalid-replace"):
-            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="closed-management-") as folder:
-                global_path = Path(folder) / "01-global.yaml"
-                global_path.write_text(project_global(kat["YESCRYPT"]), encoding="utf-8")
-                global_path.chmod(0o600)
+            with self.subTest(case=case), _management_public_project() as (public_role, global_path):
                 original_global = global_path.read_bytes()
+                public_values = tuple(public_role[key] for key in ("PASSWORD", "SHA512", "YESCRYPT"))
+                self.assertTrue(not set(public_values).intersection(private),
+                                "public project unexpectedly shares an original qualification value")
+                self.assertTrue(original_global == project_global(public_role["YESCRYPT"]).encode("utf-8"),
+                                "public project does not match the independently supplied credential")
                 ib = app.Device(
                     "EXAMPLE-IB01", "ib", "203.0.113.2", "203.0.113.2/24",
                     "203.0.113.1", mac, "", "",
@@ -1154,8 +1171,8 @@ class EthJumpTransportContractTests(unittest.TestCase):
                 def native(password, setting):
                     answer = real_native(password, setting)
                     seen["native"].append(
-                        hmac.compare_digest(password, kat["PASSWORD"])
-                        and hmac.compare_digest(setting, kat["YESCRYPT"])
+                        hmac.compare_digest(password, public_role["PASSWORD"])
+                        and hmac.compare_digest(setting, public_role["YESCRYPT"])
                         and answer is True
                     )
                     seen["events"].append("native-return")
@@ -1284,7 +1301,7 @@ class EthJumpTransportContractTests(unittest.TestCase):
                         mock.patch.object(app.getpass, "getpass",
                                           side_effect=AssertionError("PUBLIC no prompt")) as prompt:
                     born = capture(lambda: app.ProjectPasswordPolicy(
-                        global_path, "admin", target_password=kat["PASSWORD"], interactive=False,
+                        global_path, "admin", target_password=public_role["PASSWORD"], interactive=False,
                     ))
                     self.assertTrue(
                         born[1] is None and type(born[0]) is app.ProjectPasswordPolicy,
@@ -1319,7 +1336,7 @@ class EthJumpTransportContractTests(unittest.TestCase):
                     ))
 
                 self.assertTrue(
-                    all(value not in born[2] + result[2] for value in private),
+                    all(value not in born[2] + result[2] for value in (*private, *public_values)),
                     "management diagnostics exposed credential data; details suppressed",
                 )
                 self.assertTrue(prompt.call_count == 0,

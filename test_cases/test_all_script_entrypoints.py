@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import ipaddress
 import os
 from pathlib import Path
@@ -59,6 +60,17 @@ MANUAL_HELP_ENTRYPOINTS = (
     "ztp/manual-reset.py",
 )
 
+# This byte-pinned upstream engine needs its separate service-dependency
+# interpreter even for argparse. No other discovered CLI uses that role.
+TRACKER_HELP_ENTRYPOINT = "monitor/issue-tracker/cabletracker/cabletracker_runner.py"
+
+# Public imports used by the enumerated Python CLIs, plus their import-time
+# dependencies. Project individual packages, never the parent's site or sys.path.
+HELP_PACKAGES = (
+    "yaml", "pandas", "numpy", "dateutil", "six", "pytz", "tzdata",
+    "xlsxwriter", "openpyxl", "et_xmlfile", "jinja2", "markupsafe",
+)
+
 
 def source_scripts() -> list[Path]:
     """Use the same pruned, canonical source frame as the test runner."""
@@ -77,6 +89,27 @@ def helper_scripts() -> list[Path]:
 
 
 class AllScriptEntrypointTests(unittest.TestCase):
+    def python_help_environment(self):
+        scratch = tempfile.TemporaryDirectory(prefix="python-help-packages-")
+        self.addCleanup(scratch.cleanup)
+        packages = Path(scratch.name).resolve()
+        for name in HELP_PACKAGES:
+            spec = importlib.util.find_spec(name)
+            self.assertIsNotNone(spec, f"missing installed CLI dependency: {name}")
+            init = Path(spec.origin).resolve(strict=True)
+            source = init.parent if spec.submodule_search_locations is not None else init
+            self.assertIn(source.parent.name, {"site-packages", "dist-packages"}, name)
+            self.assertFalse(source.is_relative_to(ROOT), name)
+            self.assertEqual(source.name, name if source.is_dir() else name + ".py")
+            (packages / source.name).symlink_to(source, target_is_directory=source.is_dir())
+        return {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LC_ALL": "C", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1",
+            "HTTP_TEST_OWNED_ROOT": os.environ["HTTP_TEST_OWNED_ROOT"],
+            "TMPDIR": os.environ["TMPDIR"], "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": str(packages),
+        }
+
     def test_python_help_children_receive_independent_runner_roots(self):
         trusted = os.environ["HTTP_TEST_OWNED_ROOT"]
         temporary = os.environ["TMPDIR"]
@@ -90,15 +123,31 @@ class AllScriptEntrypointTests(unittest.TestCase):
             self.assertEqual(trusted, environment.get("HTTP_TEST_OWNED_ROOT"))
             self.assertEqual(temporary, environment.get("TMPDIR"))
             self.assertEqual(15, kwargs["timeout"])
+            if command[-2] == str(ROOT / TRACKER_HELP_ENTRYPOINT):
+                self.assertEqual([sys.executable, "-I", "-B"], command[:-2])
+                self.assertNotIn("PYTHONPATH", environment)
+                seen.append(command)
+                return subprocess.CompletedProcess(command, 0, "usage: PUBLIC fixture\n")
+            projection = Path(environment["PYTHONPATH"])
+            self.assertTrue(projection.is_relative_to(Path(temporary).resolve()))
+            self.assertEqual(
+                {"yaml", "pandas", "numpy", "dateutil", "six.py", "pytz", "tzdata",
+                 "xlsxwriter", "openpyxl", "et_xmlfile", "jinja2", "markupsafe"},
+                {p.name for p in projection.iterdir()},
+            )
             seen.append(command)
             return subprocess.CompletedProcess(command, 0, "usage: PUBLIC fixture\n")
 
         with mock.patch.object(subprocess, "run", side_effect=boundary):
             self.test_every_argparse_entrypoint_has_safe_help()
             argparse_count = len(seen)
+            self.test_pinned_cabletracker_argparse_entrypoint_has_safe_help()
             self.test_manual_python_entrypoints_have_safe_help()
-        self.assertGreaterEqual(argparse_count, 35)
-        self.assertEqual(argparse_count + len(MANUAL_HELP_ENTRYPOINTS), len(seen))
+        ordinary, dedicated = self.argparse_help_partition()
+        self.assertEqual(ordinary, [Path(cmd[1]) for cmd in seen[:argparse_count]])
+        self.assertEqual(dedicated, [Path(seen[argparse_count][-2])])
+        self.assertGreaterEqual(argparse_count + len(dedicated), 35)
+        self.assertEqual(argparse_count + len(dedicated) + len(MANUAL_HELP_ENTRYPOINTS), len(seen))
 
     def test_helper_scripts_have_safe_help(self):
         helpers = helper_scripts()
@@ -220,7 +269,7 @@ class AllScriptEntrypointTests(unittest.TestCase):
         self.assertEqual([], unclassified)
         self.assertEqual([], failures)
 
-    def test_every_argparse_entrypoint_has_safe_help(self):
+    def argparse_help_partition(self):
         candidates = []
         for path in source_scripts():
             if path.suffix not in {".py", ".cgi"}:
@@ -234,14 +283,28 @@ class AllScriptEntrypointTests(unittest.TestCase):
             ):
                 candidates.append(path)
         self.assertGreaterEqual(len(candidates), 35)
-        environment = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "HTTP_TEST_OWNED_ROOT": os.environ["HTTP_TEST_OWNED_ROOT"],
-            "TMPDIR": os.environ["TMPDIR"],
-        }
+        dedicated = [ROOT / TRACKER_HELP_ENTRYPOINT]
+        ordinary = [p for p in candidates if p not in dedicated]
+        self.assertFalse(set(ordinary).intersection(dedicated))
+        self.assertCountEqual(candidates, ordinary + dedicated)
+        return ordinary, dedicated
+
+    def test_pinned_cabletracker_argparse_entrypoint_has_safe_help(self):
+        script = ROOT / TRACKER_HELP_ENTRYPOINT
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "--help"], cwd=ROOT,
+            env={"PATH": os.defpath, "LC_ALL": "C", "LANG": "C",
+                 "TMPDIR": os.environ["TMPDIR"],
+                 "HTTP_TEST_OWNED_ROOT": os.environ["HTTP_TEST_OWNED_ROOT"]},
+            stdin=subprocess.DEVNULL, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=15, check=False,
+        )
+        self.assertEqual(0, result.returncode)
+        self.assertIn("usage:", result.stdout.casefold())
+
+    def test_every_argparse_entrypoint_has_safe_help(self):
+        candidates, _ = self.argparse_help_partition()
+        environment = self.python_help_environment()
         failures = []
         for path in candidates:
             relative = path.relative_to(ROOT).as_posix()
@@ -291,14 +354,7 @@ class AllScriptEntrypointTests(unittest.TestCase):
         self.assertEqual([], failures)
 
     def test_manual_python_entrypoints_have_safe_help(self):
-        environment = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "LC_ALL": "C",
-            "LANG": "C",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "HTTP_TEST_OWNED_ROOT": os.environ["HTTP_TEST_OWNED_ROOT"],
-            "TMPDIR": os.environ["TMPDIR"],
-        }
+        environment = self.python_help_environment()
         failures = []
         for relative in MANUAL_HELP_ENTRYPOINTS:
             path = ROOT / relative
