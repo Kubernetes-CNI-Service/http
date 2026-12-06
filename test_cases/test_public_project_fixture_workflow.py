@@ -145,6 +145,55 @@ EXACT_PACKAGING_TESTS = (
 )
 
 
+@contextmanager
+def _current_lifecycle_index_source(repository):
+    """Give this clean, fully tracked public scenario its own canonical Git lock."""
+    from test_cases.audit_public_tree import field_path_finding, sensitive_path_finding
+    from test_cases.public_project_fixture import public_committed_workspace
+
+    snapshot, records = _index_snapshot(repository)
+    lock = _canonical_index_path(repository).with_name("index.lock")
+
+    def clean():
+        state = _run_canonical_git(repository, [
+            "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "status", "--porcelain=v1", "-z", "--untracked-files=normal",
+        ])
+        return not os.path.lexists(lock) and state.returncode == 0 and not state.stdout
+
+    # Dirty/staged inputs and untracked overlays require the original live-index
+    # path. Never turn them into a HEAD-only checkout or copy private inputs.
+    if (not set(P0_PUBLIC_OVERLAY) <= records.keys() or not clean()
+            or any(p in EXPECTED_PRIVATE_DOCUMENT_PATHS or field_path_finding(p)
+                   or sensitive_path_finding(p) for p in records)):
+        yield repository
+        return
+
+    with public_committed_workspace(repository) as owned:
+        if _index_snapshot(owned)[0] != snapshot:
+            yield repository
+            return
+        # public_committed_workspace uses a private index and transiently reads
+        # source objects. Populate its own object database without altering that
+        # index, then compare the full path, stage, mode and OID inventory.
+        env = _canonical_git_environment()
+        env["GIT_INDEX_FILE"] = str(owned / ".git" / "h27-input-index")
+        git = [GIT_BINARY, "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}"]
+        subprocess.run([*git, "add", "--force", "--all", "--", "."], cwd=owned,
+                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, check=True)
+        local = subprocess.run([*git, "ls-files", "--stage", "-z"], cwd=owned,
+                               env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, check=True)
+        if local.stdout != snapshot:
+            raise AssertionError("owned full index differs from current public input")
+        if not clean() or _index_snapshot(repository)[0] != snapshot:
+            raise AssertionError("public source changed before the lifecycle test")
+        yield owned
+        if not clean() or _index_snapshot(repository)[0] != snapshot:
+            raise AssertionError("public source changed during the lifecycle test")
+
+
 def _public_candidate_paths():
     _raw, records = _index_snapshot(ROOT)
     private = set(EXPECTED_PRIVATE_DOCUMENT_PATHS)
@@ -2365,7 +2414,8 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
             base = Path(directory)
             candidate = base / "candidate"
             checkout = base / "checkout"
-            with mock.patch.object(sys.modules[__name__], "ROOT", ROOT):
+            with _current_lifecycle_index_source(ROOT) as source, \
+                    mock.patch.object(sys.modules[__name__], "ROOT", source):
                 candidate_paths = set(_public_candidate_paths())
                 self.assertEqual(lifecycle, lifecycle.intersection(candidate_paths))
                 self.assertEqual(set(), private.intersection(candidate_paths))
