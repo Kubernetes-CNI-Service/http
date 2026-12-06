@@ -265,12 +265,15 @@ class AllScriptEntrypointTests(unittest.TestCase):
 
     def test_operator_shell_entrypoints_have_safe_help(self):
         failures = []
+        scratch = tempfile.TemporaryDirectory(prefix="operator-shell-help-")
+        self.addCleanup(scratch.cleanup)
+        caller = Path(scratch.name).resolve()
         for relative in SHELL_HELP_ENTRYPOINTS:
             path = ROOT / relative
             self.assertTrue(path.is_file(), relative)
             try:
                 result = subprocess.run(
-                    ["bash", str(path), "--help"], cwd=ROOT,
+                    ["bash", str(path), "--help"], cwd=caller,
                     stdin=subprocess.DEVNULL, text=True,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     timeout=10, check=False,
@@ -284,6 +287,7 @@ class AllScriptEntrypointTests(unittest.TestCase):
                 )
             elif "usage:" not in result.stdout.casefold():
                 failures.append(f"{relative}: --help omitted usage text")
+            self.assertFalse(any(caller.iterdir()), f"{relative}: --help left files in caller directory")
         self.assertEqual([], failures)
 
     def test_manual_python_entrypoints_have_safe_help(self):

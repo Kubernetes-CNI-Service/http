@@ -26,7 +26,8 @@ MAC = "02:00:00:00:00:01"
 def run_bash(path, *args, env=None, cwd=None):
     return subprocess.run(
         ["bash", str(path), *map(str, args)], text=True,
-        capture_output=True, check=False, env=env, cwd=cwd,
+        capture_output=True, check=False, env=env,
+        cwd=Path(path).parent if cwd is None else cwd,
     )
 
 

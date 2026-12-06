@@ -295,7 +295,7 @@ def run_bootstrap_fetch(
         with capture_timeout_before_cleanup(expected_command=["bash", str(script)]):
             result = subprocess.run(
                 ["bash", str(script)], text=True, capture_output=True,
-                check=False, env=env, timeout=15,
+                check=False, cwd=root, env=env, timeout=15,
             )
     except subprocess.TimeoutExpired as error:
         process_evidence = getattr(error, "prekill_process_evidence", None)
