@@ -97,7 +97,13 @@ class AllScriptEntrypointTests(unittest.TestCase):
             spec = importlib.util.find_spec(name)
             self.assertIsNotNone(spec, f"missing installed CLI dependency: {name}")
             init = Path(spec.origin).resolve(strict=True)
-            source = init.parent if spec.submodule_search_locations is not None else init
+            # Imported six.py exposes six.moves as a namespace. Its origin
+            # still names the single installed file, not a package directory.
+            if init.name == name + ".py":
+                source = init
+            else:
+                self.assertEqual((name, "__init__.py"), (init.parent.name, init.name))
+                source = init.parent
             self.assertIn(source.parent.name, {"site-packages", "dist-packages"}, name)
             self.assertFalse(source.is_relative_to(ROOT), name)
             self.assertEqual(source.name, name if source.is_dir() else name + ".py")
