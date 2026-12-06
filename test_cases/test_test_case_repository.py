@@ -692,6 +692,24 @@ class HistoricalSFixtureLifecycleContracts(unittest.TestCase):
             self.assertTrue(Path(callback.__self__.name).name.startswith(prefix))
             self.assertEqual([mock.call(callback)], exit_hooks.unregister.call_args_list)
 
+    @staticmethod
+    def _history_diagnostic_parent():
+        area = ROOT / "outputs/test-diagnostics"
+        token = os.environ.get("HTTP_TEST_S_HISTORY_LEAF")
+        if token is None:
+            area.mkdir(parents=True, exist_ok=True)
+            return area
+        # The managed runner precreates only this run's private directory, not
+        # a different source checkout; the original replay still runs in ROOT.
+        if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+            raise ValueError("invalid S history diagnostic token")
+        leaf = area / ("s-history-" + token)
+        st = leaf.lstat()
+        if (leaf != leaf.resolve(strict=True) or not leaf.is_dir()
+                or st.st_uid != os.geteuid() or st.st_mode & 0o7777 != 0o700):
+            raise ValueError("not an owned S history diagnostic directory")
+        return leaf
+
     def test_real_history_replays_then_canonical_scan_in_one_process_with_tree_local_tmpdir(self):
         ledger = ROOT / "test_cases/script_test_approved_hashes.json"
         before = ledger.read_bytes()
@@ -712,8 +730,7 @@ cleared = all(module._S_HISTORY_TEMP is None and module._S_HISTORY_CHECKOUT is N
 print("MODULE_HISTORY_CACHE_CLEARED=" + str(cleared))
 raise SystemExit(0 if result.wasSuccessful() and cleared else 1)
 '''
-        area = ROOT / "outputs/test-diagnostics"
-        area.mkdir(parents=True, exist_ok=True)
+        area = self._history_diagnostic_parent()
         with tempfile.TemporaryDirectory(prefix="history-canonical-workflow-", dir=area) as directory:
             env = dict(os.environ, TMPDIR=directory, PYTHONPYCACHEPREFIX=str(Path(directory) / "pyc"))
             result = subprocess.run([sys.executable, "-B", "-c", child], cwd=ROOT,
@@ -784,8 +801,7 @@ print("HISTORY_LIFECYCLE=" + json.dumps({
                 for module in (contract, workflow)],
 }, sort_keys=True))
 '''
-        area = ROOT / "outputs/test-diagnostics"
-        area.mkdir(parents=True, exist_ok=True)
+        area = self._history_diagnostic_parent()
         with tempfile.TemporaryDirectory(prefix="history-reentry-workflow-", dir=area) as directory:
             env = dict(os.environ, TMPDIR=directory, PYTHONPYCACHEPREFIX=str(Path(directory) / "pyc"))
             result = subprocess.run([sys.executable, "-B", "-c", child], cwd=ROOT,
