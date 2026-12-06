@@ -726,7 +726,7 @@ class SyncThenLoadOperatorWorkflowTests(_OperatorFlow, unittest.TestCase):
                                   identity=None)
         root_receiver = argparse.Namespace(**{**vars(args), "sudo": True})
         flags, itemized = set(), []
-        with materialized_public_project(ROOT) as source:
+        with materialized_public_project(ROOT, project_parent=flow.root) as source:
             with redirect_stdout(io.StringIO()):
                 jobs = SYNC.build_jobs(source, SYNC_REMOTE_ROOT)
             jobs = [job for job in jobs if job.remote_dir == f"{SYNC_REMOTE_ROOT}/DAY0-Prepare/{source.name}"]

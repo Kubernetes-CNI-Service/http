@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from test_cases.public_project_fixture import materialized_public_project
+from test_cases.public_project_fixture import materialized_public_project, public_archive_workspace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1450,7 +1450,10 @@ class RelayArchiveInstallerTests(unittest.TestCase):
             )
 
     def test_real_packager_relay_copy_installer_and_embedded_guard_workflow(self):
-        fixture = materialized_public_project(ROOT)
+        workspace = public_archive_workspace(ROOT, package)
+        root = workspace.__enter__()
+        self.addCleanup(workspace.__exit__, None, None, None)
+        fixture = materialized_public_project(ROOT, project_parent=root / "DAY0-Prepare")
         project = fixture.__enter__()
         self.addCleanup(fixture.__exit__, None, None, None)
         selected_p2p = project / "p2p.xlsx"
@@ -1491,7 +1494,7 @@ class RelayArchiveInstallerTests(unittest.TestCase):
                 relayed, root=live, runtime="native", verify_only=False,
                 installer_path=installer_copy, required_uid=os.getuid(),
                 python_executable=sys.executable, staging_parent=base,
-                guard_environment={"PATH": "/nonexistent"},
+                guard_environment={"PATH": "/nonexistent", "TMPDIR": str(base)},
             )
             self.assertEqual(project.name, result.project)
             manifest_path = live / "infra/docker/deployment-source-manifest.json"

@@ -4541,7 +4541,7 @@ exit 0
                     "HOME": str(root / "home"),
                 })
                 return subprocess.run(
-                    ["bash", str(harness)], env=environment,
+                    ["bash", str(harness)], env=environment, cwd=root,
                     capture_output=True, text=True, check=False,
                 )
 
