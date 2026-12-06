@@ -41,6 +41,7 @@ class SetupLinksFeedUfmToolTest(unittest.TestCase):
         tool = infiniband / "bringup/ufm-setup-upgrade"
         tool.mkdir(parents=True)
         shutil.copy2(TOOL / "ufm-setup-upgrade.py", tool)
+        tufm.link_installed_pyyaml(tool)
         (root / "infra").mkdir()
         shutil.copy2(ROOT / "infra/ubuntu24_host.py", root / "infra/ubuntu24_host.py")
         (root / "tools").mkdir()   # v3.1.6 B0: the tool imports four shared tools modules

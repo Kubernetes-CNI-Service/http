@@ -23,7 +23,7 @@ from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 
-from test_cases.public_project_fixture import materialized_public_project
+from test_cases.public_project_fixture import materialized_public_project, public_archive_workspace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1423,7 +1423,10 @@ class UploadPackageContractTests(unittest.TestCase):
         )
 
     def test_real_upload_archive_exactly_satisfies_packaged_source_manifest(self):
-        fixture = materialized_public_project(ROOT)
+        workspace = public_archive_workspace(ROOT, package)
+        root = workspace.__enter__()
+        self.addCleanup(workspace.__exit__, None, None, None)
+        fixture = materialized_public_project(ROOT, project_parent=root / "DAY0-Prepare")
         project = fixture.__enter__()
         self.addCleanup(fixture.__exit__, None, None, None)
         (project / "p2p.xlsx").symlink_to("public-p2p.xlsx")
@@ -1438,7 +1441,7 @@ class UploadPackageContractTests(unittest.TestCase):
         manual_spec.loader.exec_module(manual_module)
         self.assertEqual(
             (ROOT / "user-manual.html").read_text(encoding="utf-8"),
-            manual_module.render_manual(ROOT),
+            manual_module.render_manual(root),
         )
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -1578,7 +1581,15 @@ class UploadPackageContractTests(unittest.TestCase):
         self.assertIn("共享 deployment lock", help_text)
 
     def test_relay_release_externalizes_project_switch_images(self):
-        fixture = materialized_public_project(ROOT)
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        root = Path(workspace.name).resolve()
+        day0 = root / "DAY0-Prepare"
+        day0.mkdir()
+        context = mock.patch.multiple(package, ROOT=root, DAY0=day0)
+        context.start()
+        self.addCleanup(context.stop)
+        fixture = materialized_public_project(ROOT, project_parent=day0)
         project = fixture.__enter__()
         self.addCleanup(fixture.__exit__, None, None, None)
         package_filter = package.PackageFilter(

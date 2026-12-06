@@ -714,10 +714,12 @@ class RecordedShellContractMatchesKeptScript(unittest.TestCase):
 
     def test_recorded_cli_table_matches_the_kept_shell_script(self):
         # Every case ends while parsing arguments, so nothing on this machine is touched.
+        workspace = tempfile.TemporaryDirectory(prefix="infra-cli-")
+        self.addCleanup(workspace.cleanup)
         for argv, returncode, stdout, stderr in SH_CLI_TABLE:
             with self.subTest(argv=argv):
                 shell = subprocess.run(["/bin/bash", str(self.SHELL), *argv], capture_output=True, text=True,
-                                       stdin=subprocess.DEVNULL, timeout=30)
+                                       stdin=subprocess.DEVNULL, timeout=30, cwd=workspace.name)
                 rename = lambda text: text.replace("infra-setup.sh", "infra-setup.py")  # noqa: E731
                 self.assertEqual((returncode, stdout, stderr),
                                  (shell.returncode, rename(shell.stdout), rename(shell.stderr)))

@@ -30,6 +30,7 @@ class UfmLoginRoutesWorkflowTests(tufm.FakeSshCase):
         self.tool = repository / "infiniband/bringup/ufm-setup-upgrade"
         self.tool.mkdir(parents=True)
         shutil.copy2(tufm.SCRIPT, self.tool / tufm.SCRIPT.name)
+        tufm.link_installed_pyyaml(self.tool)
         (repository / "infra").mkdir()
         shutil.copy2(ROOT / "infra/ubuntu24_host.py", repository / "infra/ubuntu24_host.py")
         (repository / "tools").mkdir()

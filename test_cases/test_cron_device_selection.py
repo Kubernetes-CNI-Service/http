@@ -106,8 +106,9 @@ class CronDeviceSelectionTests(CronSelectionCase):
     def test_usage_names_devices(self):
         # guide WP-10 step 1 (usage: the three forms, the list, together with --type) and step 4 (--devices does not
         # narrow the environment probe; give --type as well); 需求文档 :137「帮助文本和用户手册同步更新」
-        result = subprocess.run(["bash", str(ROOT / "ethernet/monitor/cron.sh"), "--help"], capture_output=True,
-                                text=True, timeout=60, stdin=subprocess.DEVNULL)
+        with tempfile.TemporaryDirectory(prefix="cron-help-") as workspace:
+            result = subprocess.run(["bash", str(ROOT / "ethernet/monitor/cron.sh"), "--help"], capture_output=True,
+                                    text=True, timeout=60, stdin=subprocess.DEVNULL, cwd=workspace)
         self.assertEqual(result.returncode, 0, result.stderr)
         text = " ".join(result.stdout.split())
         for literal in ("--devices LIST", "ew-leaf*", "ew-leaf[001-039]", "ib-pod[a-d]", "comma",

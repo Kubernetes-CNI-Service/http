@@ -453,19 +453,23 @@ class P2PPortNamingTest(unittest.TestCase):
 STANDALONE_TOOLS = ("login_path.py", "inventory_subset.py", "device_identity.py", "hostname_ranges.py")
 
 
-def standalone_tool(root):
-    """Only the entry script, the shared host module, the four shared tools modules and the master 02 (v3.1.6
-    B0-O6 (b); 需求文档 :976), then the inputs; no git, setup, load or lock files."""
-    tool = Path(root) / "infiniband/bringup/ufm-setup-upgrade"
-    tool.mkdir(parents=True)
-    shutil.copy2(SCRIPT, tool / SCRIPT.name)
-    # The standalone contract includes installed PyYAML, not the parent's project or site-packages.
+def link_installed_pyyaml(tool):
+    """Expose only the parent's installed PyYAML package to the copied entry script."""
     import yaml
     installed = Path(yaml.__file__).resolve(strict=True)
     if (installed.name != "__init__.py" or installed.parent.name != "yaml"
             or not installed.is_file() or installed.is_relative_to(ROOT)):
         raise AssertionError("standalone fixture requires the installed PyYAML package")
     (tool / "yaml").symlink_to(installed.parent, target_is_directory=True)
+
+
+def standalone_tool(root):
+    """Only the entry script, the shared host module, the four shared tools modules and the master 02 (v3.1.6
+    B0-O6 (b); 需求文档 :976), then the inputs; no git, setup, load or lock files."""
+    tool = Path(root) / "infiniband/bringup/ufm-setup-upgrade"
+    tool.mkdir(parents=True)
+    shutil.copy2(SCRIPT, tool / SCRIPT.name)
+    link_installed_pyyaml(tool)
     (Path(root) / "infra").mkdir()
     shutil.copy2(ROOT / "infra/ubuntu24_host.py", Path(root) / "infra/ubuntu24_host.py")
     (Path(root) / "tools").mkdir()

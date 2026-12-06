@@ -281,6 +281,8 @@ class ScopedSourceAndEntryPointTests(unittest.TestCase):
         )
 
     def test_infra_entries_parse_and_show_help_without_root(self):
+        workspace = tempfile.TemporaryDirectory(prefix="infra-help-")
+        self.addCleanup(workspace.cleanup)
         for command, syntax_command in (
             ([sys.executable, "-B", str(ROOT / "infra/infra-setup.py"), "--help"],
              [sys.executable, "-B", "-c", "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read())",
@@ -291,9 +293,9 @@ class ScopedSourceAndEntryPointTests(unittest.TestCase):
              ["bash", "-n", str(ROOT / "infra/infra-teardown.sh")]),
         ):
             with self.subTest(entry=Path(command[-2]).name):
-                syntax = subprocess.run(syntax_command, text=True, capture_output=True)
+                syntax = subprocess.run(syntax_command, text=True, capture_output=True, cwd=workspace.name)
                 self.assertEqual(0, syntax.returncode, syntax.stderr)
-                help_result = subprocess.run(command, text=True, capture_output=True)
+                help_result = subprocess.run(command, text=True, capture_output=True, cwd=workspace.name)
                 self.assertEqual(0, help_result.returncode, help_result.stderr)
                 self.assertIn("usage", (help_result.stdout + help_result.stderr).casefold())
 

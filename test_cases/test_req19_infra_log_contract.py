@@ -1705,7 +1705,7 @@ class UNLTeardownLogDirTests(unittest.TestCase):
         self.assertNotIn("Unknown option", missing.stderr)
         self.assertEqual([], self.written())
         shown = subprocess.run(["bash", os.fspath(TEARDOWN), "--help"], capture_output=True, text=True,
-                               timeout=30, check=False)
+                               timeout=30, check=False, cwd=self.base)
         self.assertEqual(0, shown.returncode, shown.stderr)
         self.assertIn("--log-dir DIR", shown.stdout)
 
