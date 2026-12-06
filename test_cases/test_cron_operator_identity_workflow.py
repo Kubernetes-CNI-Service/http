@@ -131,6 +131,9 @@ class CronRootParentMarkerWorkflowTests(unittest.TestCase):
 
     def test_ztp_monitor_completion_collection_carries_marker(self):
         root = self.stage()
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(root)  # The real cron subprocess inherits this fixture's writable directory.
         scripts = {area: root / area / "monitor/cron.sh" for area in ("ethernet", "infiniband", "nvlink")}
         with self.root_parent_environment(root), \
                 mock.patch.object(MONITOR, "COLLECTOR_SCRIPTS", scripts), \

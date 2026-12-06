@@ -1048,7 +1048,7 @@ class BootstrapPublicationContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             result = subprocess.run(
-                ["bash", str(harness)], text=True, capture_output=True, check=False,
+                ["bash", str(harness)], cwd=root, text=True, capture_output=True, check=False,
             )
             self.assertEqual(0, result.returncode, result.stderr + result.stdout)
             lines = auth.read_text(encoding="utf-8").splitlines()
