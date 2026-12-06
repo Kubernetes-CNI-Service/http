@@ -8,7 +8,7 @@ collect by itself; the CGI/control auth only with HTTP; ``--scope`` from the dep
 worker ``--scope`` choices (air, prod, all; load never passes all), and unload's PID stop contract.
 
 Only privilege-bound edges are substituted: ``sudo install -o root -g www-data`` becomes a plain
-copy with the same mode, and macOS has no ``/proc`` so unload reads argv through ``ps``.  The test
+copy with the same mode, and macOS has no ``/proc`` so unload reads its own child's kernel argv.  The test
 reaps the worker as init would after load exits.  Collection results and slot counts are not
 asserted (they belong to C2).
 """
@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -57,6 +58,52 @@ def _ps_cmdline(pid: int) -> str | None:
     return result.stdout.strip() or None
 
 
+def _darwin_worker_argv(process, requested_pid):
+    """Read only argc arguments of this test's live, not-yet-reaped child."""
+    import ctypes
+    if process.pid != requested_pid or process.poll() is not None:
+        raise AssertionError("not the live worker launched by this test")
+    libc = ctypes.CDLL(None, use_errno=True)
+    sysctl = libc.sysctl
+    size_t = ctypes.c_size_t
+    sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                       ctypes.POINTER(size_t), ctypes.c_void_p, size_t)
+    sysctl.restype = ctypes.c_int
+    # Darwin CTL_KERN / KERN_PROCARGS2. This worker has a fixture-only environment.
+    # Stop at argc; never decode or return the trailing environment vector.
+    mib = (ctypes.c_int * 3)(1, 49, requested_pid)
+    buf = ctypes.create_string_buffer(256 * 1024)
+    size = size_t(ctypes.sizeof(buf))
+    try:
+        if sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, "owned worker argv query refused")
+        if not 4 < size.value <= ctypes.sizeof(buf):
+            raise AssertionError("invalid kernel reply size")
+        argc = ctypes.c_int.from_buffer(buf).value
+        if not 0 < argc <= 64:
+            raise AssertionError("invalid worker argument count")
+        pos = ctypes.sizeof(ctypes.c_int)
+        def field():
+            nonlocal pos
+            start = pos
+            while pos < size.value and buf[pos] != b"\0":
+                pos += 1
+            if pos == size.value:
+                raise AssertionError("unterminated kernel argument")
+            pos += 1
+            return buf[start:pos - 1]
+        field()  # executable path, followed by alignment padding
+        while pos < size.value and buf[pos] == b"\0":
+            pos += 1
+        args = [os.fsdecode(field()) for _ in range(argc)]
+        if process.poll() is not None:
+            raise AssertionError("worker exited during query")
+        return " ".join(args)
+    finally:
+        ctypes.memset(buf, 0, ctypes.sizeof(buf))
+
+
 class LoadCollectionWorkerWorkflowTests(unittest.TestCase):
     """Real load start -> real worker idle -> real unload stop."""
 
@@ -89,6 +136,21 @@ class LoadCollectionWorkerWorkflowTests(unittest.TestCase):
                 os.chmod(command[8], 0o664)
 
             def spy_popen(command, **kwargs):
+                if sys.platform == "darwin":
+                    import yaml
+                    self.assertNotIn("env", kwargs)
+                    # The queried argument block belongs to this synthetic child;
+                    # its only package path points inside the fixture, not into an account.
+                    deps = root / "worker-dependencies"
+                    deps.mkdir(mode=0o700)
+                    package = Path(yaml.__file__).resolve(strict=True).parent
+                    self.assertEqual(package.name, "yaml")
+                    (deps / "yaml").symlink_to(package, target_is_directory=True)
+                    kwargs["env"] = {
+                        "PATH": os.defpath, "HOME": str(root), "TMPDIR": str(root),
+                        "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONNOUSERSITE": "1", "PYTHONPATH": str(deps),
+                    }
                 process = real_popen(command, **kwargs)
                 launched.append((list(command), process))
                 return process
@@ -116,10 +178,15 @@ class LoadCollectionWorkerWorkflowTests(unittest.TestCase):
 
             self.assertEqual(1, len(launched))
             argv, process = launched[0]
-            self.addCleanup(lambda: process.poll() is None and process.kill())
+            def cleanup_process():
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=10)
+            self.addCleanup(cleanup_process)
             # Load exits after starting it; init reaps the worker.  Here the test does.
             reaper = threading.Thread(target=process.wait, daemon=True)
-            reaper.start()
+            if sys.platform != "darwin":
+                reaper.start()
             forbidden.assert_not_called()
             self.assertEqual(str(worker), argv[2])
             self.assertEqual(1, argv.count("--scope"))
@@ -141,10 +208,20 @@ class LoadCollectionWorkerWorkflowTests(unittest.TestCase):
             self.assertEqual("prod", payload["scope"])
             self.assertEqual("idle\n", (status / "switch-collection.request").read_text())
 
+            def query_live_child(pid):
+                if sys.platform != "darwin":
+                    return _ps_cmdline(pid)
+                try:
+                    return _darwin_worker_argv(process, pid)
+                finally:
+                    # Until now even a child exiting unexpectedly could not have
+                    # had its pid reused. Unload still signals and waits normally.
+                    reaper.start()
+
             with mock.patch.object(UNLOAD, "MONITOR_WORKERS", (
                 (pid_file, "switch-collection-worker.py"),
                 (status / "manual-ztp.pid", "manual-ztp-worker.py"),
-            )), mock.patch.object(UNLOAD, "process_cmdline", _ps_cmdline), \
+            )), mock.patch.object(UNLOAD, "process_cmdline", query_live_child), \
                     redirect_stdout(io.StringIO()):
                 UNLOAD.stop_monitor_workers(dry_run=False, runtime_backend=backend)
 

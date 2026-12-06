@@ -290,8 +290,8 @@ class GenerationReportWorkflow(unittest.TestCase):
 
     def test_main_report_directory_fsync_failure_preserves_primary_and_stops_services(self):
         """Run real parent/report commits in a private project, never host services."""
-        self.fixture._http_main_public_source_fixture()
         self.real_setup_publish()
+        self.fixture._http_main_public_source_fixture()
         with redirect_stdout(io.StringIO()):
             parent = LOAD.validate_and_publish_release(
                 self.project, self.fixture.inputs, publish=False,
@@ -437,8 +437,8 @@ class GenerationReportWorkflow(unittest.TestCase):
 
     def test_main_success_path_report_cleanup_failure_cannot_claim_success(self):
         """A final cleanup fault is not a completed load or a parent rollback."""
-        self.fixture._http_main_public_source_fixture()
         self.real_setup_publish()
+        self.fixture._http_main_public_source_fixture()
         with redirect_stdout(io.StringIO()):
             parent = LOAD.validate_and_publish_release(
                 self.project, self.fixture.inputs, publish=False,

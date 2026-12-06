@@ -922,7 +922,7 @@ class RelayArchiveInstallerTests(unittest.TestCase):
                 archive, root=live, runtime="native", verify_only=False,
                 installer_path=INSTALLER_PATH, required_uid=os.getuid(),
                 python_executable=sys.executable, staging_parent=base,
-                guard_environment={"PATH": "/nonexistent"},
+                guard_environment={"PATH": "/nonexistent", "TMPDIR": str(base)},
             )
             self.assertEqual("customer", result.project)
             self.assertTrue((live / "DAY0-Prepare/customer/01-global.yaml").is_file())
