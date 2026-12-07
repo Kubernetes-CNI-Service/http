@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import NamedTuple
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -67,6 +68,15 @@ DEPLOYMENT_PREWRITE_GUARD = TOOLS_DIR / "deployment_prewrite_guard.py"
 DEPLOYMENT_SOURCE_MANIFEST_RELATIVE = PurePosixPath(
     "infra/docker/deployment-source-manifest.json"
 )
+NATIVE_UPLOAD_PROVENANCE_NAME = "deployment-source-provenance.json"
+
+
+def _excluded_workspace_slot(relative: PurePosixPath) -> bool:
+    # Provenance is generated from the current approved context, never harvested.
+    return (relative.parts[:1] == (NATIVE_UPLOAD_PROVENANCE_NAME,)
+            or is_private_b_primary_escrow_path(relative))
+
+
 DEPLOYMENT_AUTHORITY_RELATIVES = frozenset({
     DEPLOYMENT_SOURCE_MANIFEST_RELATIVE,
     PurePosixPath("tools/deployment_prewrite_guard.py"),
@@ -516,7 +526,7 @@ def _add_reproducible_source(
     entry_name: str | None = None,
 ) -> None:
     """Add one entry while retaining its parent/entry filesystem authority."""
-    if is_private_b_primary_escrow_path(PurePosixPath(arcname)):
+    if _excluded_workspace_slot(PurePosixPath(arcname)):
         return
     try:
         initial = _entry_lstat(
@@ -761,13 +771,13 @@ def _reject_selected_special_sources(package_filter: "PackageFilter") -> None:
         parent = Path(directory)
         dirnames[:] = sorted(
             name for name in dirnames
-            if not is_private_b_primary_escrow_path(
+            if not _excluded_workspace_slot(
                 (parent / name).relative_to(root),
             )
         )
         filenames[:] = sorted(
             name for name in filenames
-            if not is_private_b_primary_escrow_path(
+            if not _excluded_workspace_slot(
                 (parent / name).relative_to(root),
             )
         )
@@ -1370,7 +1380,7 @@ def directory_size(root: Path) -> int:
             relative = path.relative_to(ROOT)
         except ValueError:
             return False
-        return is_private_b_primary_escrow_path(relative)
+        return _excluded_workspace_slot(relative)
 
     if private_workspace_path(root):
         return 0
@@ -1470,6 +1480,9 @@ class PackageFilter:
         name = info.name.removeprefix("./")
         path = PurePosixPath(name)
         parts = path.parts
+        if parts[:1] == (NATIVE_UPLOAD_PROVENANCE_NAME,):
+            self.reject(info, "release-generated native source provenance slot")
+            return None
         if is_private_b_primary_escrow_path(path):
             self.reject(info, PRIVATE_B_PRIMARY_ESCROW_EXCLUDE_REASON)
             return None
@@ -1940,7 +1953,7 @@ def remote_locked_shell_argv(
 def remote_lock_holder_argv(
     lock_path: str, *, http_root: str, use_sudo: bool,
     runtime: str = "native", guard_source: str | None = None,
-    source_manifest_sha256: str = "",
+    source_manifest_sha256: str = "", native_carrier_sha256: str = "",
 ) -> list[str]:
     """Start the embedded two-phase holder used by multi-SSH rsync."""
     if runtime not in {"native", "docker"}:
@@ -1948,11 +1961,13 @@ def remote_lock_holder_argv(
     source = remote_guard_source_bytes(guard_source)
     if not __import__("re").fullmatch(r"[0-9a-f]{64}", source_manifest_sha256):
         raise ValueError("verified source manifest SHA-256 is required")
+    if native_carrier_sha256 and (runtime != "native" or not re.fullmatch(r"[0-9a-f]{64}", native_carrier_sha256)):
+        raise ValueError("only selected Native sync accepts a verified carrier digest")
     return ([] if not use_sudo else ["sudo", "-n"]) + _remote_guard_bootstrap_argv(source) + [
         "--lock", lock_path, "--root", http_root, "--holder",
         "--runtime", runtime,
         "--source-manifest-sha256", source_manifest_sha256,
-    ]
+    ] + (["--native-carrier-sha256", native_carrier_sha256] if native_carrier_sha256 else [])
 
 
 def remote_locked_archive_argv(
@@ -2245,12 +2260,202 @@ def _recheck_package_project_inputs(
             raise ValueError(f"package input drifted before publication: {project / 'ib.csv'}")
 
 
+def add_native_a11_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--native-a11", action="append", nargs=6,
+        metavar=("RELEASE", "TAG_OBJECT", "TESTED_COMMIT", "TESTED_TREE", "PUSH_REPORT", "RETAINED_SHA256"),
+        help=("publish Native source provenance: use the reviewed release note's identities and the local "
+              "A.11 --stage push report with the SHA-256 retained from the gate output, not from the upload. "
+              "Supply once; omit for ordinary legacy-compatible delivery. Not a live-install flag."),
+    )
+
+
+def publisher_native_resolver(args, project, existing, verify_normal_full):
+    """Bind only an explicit local publisher selection; never discover a tag, report or digest."""
+    choices = getattr(args, "native_a11", None)
+    if choices is None:
+        return existing
+    if (len(choices) != 1 or existing is not None or args.runtime != "native"
+            or getattr(args, "dry_run", False) or getattr(args, "validation_only", False)
+            or getattr(args, "deploy_uploaded", None) is not None or getattr(args, "deploy", False)):
+        raise ValueError("--native-a11 requires one explicit normal native send or sync, not preview, Docker or live archive install")
+    release, tag_oid, tested, tree, locator, digest = choices[0]
+    if (not re.fullmatch(r"v3\.1\.[0-9]+", release)
+            or not all(re.fullmatch(r"[0-9a-f]{40}", v) and v.strip("0") for v in (tag_oid, tested, tree))
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("--native-a11 requires the reviewed release identities and separately retained push-report SHA-256")
+    report = Path(locator)
+    if not report.is_absolute() or report.is_relative_to(ROOT):
+        raise ValueError("--native-a11 requires an absolute publisher-side push report outside the packaged checkout")
+
+    def read_receipt():
+        # Read only after the normal full gate. Do not interpret paths from a
+        # report, upload or environment, or take the expected digest from these bytes.
+        if report.resolve(strict=True) != report or not stat.S_ISREG(report.lstat().st_mode):
+            raise ValueError("--native-a11 push report must be a canonical regular file")
+        return _read_frozen_regular_bytes(report, "local A.11 push report", maximum_size=4 * 1024 * 1024)
+
+    def resolve():
+        return _select_a11_native_release(release_id=release, project=project, tag_object=tag_oid,
+                                          tested_commit=tested, tested_tree=tree, push_receipt_sha256=digest,
+                                          read_push_receipt=read_receipt, verify_normal_full=verify_normal_full)
+    return resolve
+
+
+class _ApprovedNativeUploadSnapshot(NamedTuple):
+    """Selected by a trusted in-process release caller after full proof; never read from the archive."""
+    release_id: str
+    tag_object: str
+    source_commit: str  # Public identity: peeled release tag, not tested parent.
+    tested_commit: str
+    tested_tree: str
+    project: str
+    source_manifest_sha256: str
+
+
+def _select_a11_native_release(*, release_id, project, tag_object, tested_commit, tested_tree,
+                               push_receipt_sha256, read_push_receipt, verify_normal_full):
+    """Publisher-only: resolve one release chosen by the A.11 caller, never by an archive or local tag list.
+
+    The caller supplies the independently retained push-receipt digest and the reviewed
+    release note's tag object/tested pair. Neither a path nor a digest supplied by a
+    transfer is an issuer. read_push_receipt supplies bytes only; never follow paths in
+    the text. verify_normal_full is the publisher's existing verify_predeploy_test_approval.
+    """
+    if (not isinstance(release_id, str) or not re.fullmatch(r"v3\.1\.[0-9]+", release_id)
+            or not isinstance(push_receipt_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", push_receipt_sha256)):
+        raise ValueError("invalid A.11 release selection")
+    raw = read_push_receipt()
+    if (type(raw) is not bytes or not 0 < len(raw) <= 4 * 1024 * 1024
+            or hashlib.sha256(raw).hexdigest() != push_receipt_sha256):
+        raise ValueError("A.11 push receipt does not match the publisher's retained digest")
+    lines = raw.decode("utf-8").splitlines()
+    if (not lines or not lines[0].startswith(f"[INFO] prepush_check {release_id} --stage push; ")
+            or lines[-1] != "RESULT: PASS" or "--- sub-tool outputs ---" not in lines):
+        raise ValueError("not the completed push gate for the selected A.11 release")
+    # Use P1's two named results from the gate itself, not from child-tool
+    # appendices that may repeat reports, paths or other versions' object IDs.
+    top = lines[:lines.index("--- sub-tool outputs ---")]
+    commits = []
+    for label in ("work clone", "main tree"):
+        prefix = "[OK] P1 " + label + " "
+        rows = [line for line in top if line.startswith(prefix)]
+        match = re.fullmatch(
+            re.escape(prefix) + r".+: tag " + re.escape(release_id) +
+            r" is annotated and names the ledger commit ([0-9a-f]{40}), the claude/http-v3\.1 tip and the main tree HEAD",
+            rows[0]) if len(rows) == 1 else None
+        if not match:
+            raise ValueError("missing or ambiguous A.11 ledger identity")
+        commits.append(match.group(1))
+    if commits[0] != commits[1]:
+        raise ValueError("A.11 ledger identities disagree")
+    if verify_normal_full(validation_only=False) is not None:
+        raise ValueError("normal full-proof verification did not complete")
+    # A.11 approves the release, not a per-upload archive manifest. Freeze a
+    # canonical expectation after the gate; create_package checks its separately
+    # generated member against that expectation and reselects before publication.
+    with tempfile.TemporaryDirectory(prefix="http-native-release-manifest-") as stage:
+        path = write_deployment_source_manifest(Path(stage) / DEPLOYMENT_SOURCE_MANIFEST_RELATIVE.name)
+        manifest = _read_frozen_regular_bytes(path, "approved source manifest", maximum_size=16 * 1024 * 1024)
+    selected = _ApprovedNativeUploadSnapshot(release_id, tag_object, commits[0], tested_commit, tested_tree,
+                                             project, hashlib.sha256(manifest).hexdigest())
+    _check_native_upload_snapshot(selected, project)
+    return selected
+
+
+def _check_native_upload_snapshot(context, project: str) -> None:
+    def oid(value, length):
+        return type(value) is str and re.fullmatch(r"[0-9a-f]{%d}" % length, value) and value.strip("0")
+    if (type(context) is not _ApprovedNativeUploadSnapshot or context.project != project
+            or type(context.release_id) is not str or not re.fullmatch(r"v3\.1\.\d+", context.release_id)
+            or not oid(context.source_manifest_sha256, 64)
+            or not all(oid(v, 40) for v in (context.tag_object, context.source_commit,
+                                            context.tested_commit, context.tested_tree))):
+        raise ValueError("invalid approved native upload context")
+
+    def git(*args):
+        try:
+            return subprocess.run(
+                ["/usr/bin/git", "--no-replace-objects", "--literal-pathspecs", "-C", os.fspath(ROOT), *args],
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+                stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("cannot verify the selected native release locally") from exc
+
+    ref = "refs/tags/" + context.release_id
+    observed = git("for-each-ref", "--format=%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)", ref)
+    if (observed != f"tag\0{context.tag_object}\0commit\0{context.source_commit}\n".encode()
+            or git("rev-parse", "HEAD^{commit}") != (context.source_commit + "\n").encode()
+            or git("show", "-s", "--format=%P", context.source_commit) != (context.tested_commit + "\n").encode()
+            or git("rev-parse", context.tested_commit + "^{tree}") != (context.tested_tree + "\n").encode()):
+        raise ValueError("selected native release does not match annotated tag, tested parent, tree or checkout")
+    delta = git("diff-tree", "--no-commit-id", "--no-renames", "--raw", "--no-abbrev", "-r", "-z",
+                context.tested_commit, context.source_commit, "--")
+    if not re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\x00test_cases/script_test_approved_hashes\.json\x00", delta):
+        raise ValueError("selected release is not a ledger-only successor of the tested commit")
+
+
+def _verify_native_upload_members(archive, manifest: bytes) -> None:
+    # Check actual bytes in archive order so a compressed archive is not rescanned per record.
+    members = {m.name.removeprefix("./"): m for m in archive.getmembers()}
+    payload = json.loads(manifest)
+    if (type(payload) is not dict or set(payload) != {"schema_version", "files"}
+            or type(payload["schema_version"]) is not int or payload["schema_version"] != 1
+            or type(payload["files"]) is not list or not payload["files"]):
+        raise ValueError("invalid approved source manifest")
+    expected, seen = {}, set()
+    for record in payload["files"]:
+        if type(record) is not dict or set(record) != {"path", "type", "target", "sha256"}:
+            raise ValueError("invalid managed archive record")
+        name, digest = record["path"], record["sha256"]
+        if (type(name) is not str or name in seen or name not in members or type(digest) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("missing or invalid managed archive member")
+        seen.add(name)
+        member = members[name]
+        if record["type"] == "symlink" and member.issym() and record["target"] == member.linkname:
+            chain = set()
+            while member.issym():
+                if name in chain:
+                    raise ValueError("cyclic managed archive symlink")
+                chain.add(name)
+                parts = _normalized_archive_parts(PurePosixPath(name).parent / member.linkname)
+                name = "/".join(parts or ())
+                if name not in members:
+                    raise ValueError("missing managed archive symlink target")
+                member = members[name]
+        elif record["type"] != "file" or record["target"] is not None or not member.isfile():
+            raise ValueError("managed archive type or link target changed")
+        if not member.isfile() or expected.setdefault(name, digest) != digest:
+            raise ValueError("conflicting managed archive target")
+    for name, member in members.items():
+        if name in expected:
+            with archive.extractfile(member) as stream:
+                actual = hashlib.sha256()
+                while chunk := stream.read(1024 * 1024):
+                    actual.update(chunk)
+            if actual.hexdigest() != expected[name]:
+                raise ValueError("managed archive bytes do not match the approved snapshot: " + name)
+
+
 def create_package(
-    args: argparse.Namespace, *, day0_all: bool = True, artifact_kind: str,
-) -> Path:
+    args: argparse.Namespace, *, day0_all: bool = True, artifact_kind: str, approved_native_release=None,
+    return_approved_publication: bool = False,
+) -> Path | tuple[Path, str, _ApprovedNativeUploadSnapshot]:
     if artifact_kind not in ARTIFACT_KINDS:
         raise ValueError(f"unsupported artifact kind: {artifact_kind!r}")
     project = resolve_project(args.project)
+    release = None
+    if return_approved_publication and approved_native_release is None:
+        raise ValueError("an approved archive digest requires explicit native release selection")
+    if approved_native_release is not None:
+        if (not callable(approved_native_release) or day0_all or artifact_kind != "upload"
+                or getattr(args, "runtime", None) != "native"):
+            raise ValueError("approved native release requires a single-project native upload")
+        release = approved_native_release()
+        _check_native_upload_snapshot(release, project.name)
     packaged_projects = (
         sorted({project, *project_directories()}) if day0_all else [project]
     ) if artifact_kind != "download" else []
@@ -2370,6 +2575,11 @@ def create_package(
                 deployment_manifest = write_deployment_source_manifest(
                     Path(p2p_stage_name) / DEPLOYMENT_SOURCE_MANIFEST_RELATIVE.name,
                 )
+                if release is not None:
+                    frozen_manifest = _read_frozen_regular_bytes(deployment_manifest, "approved source manifest",
+                                                                 maximum_size=16 * 1024 * 1024)
+                    if hashlib.sha256(frozen_manifest).hexdigest() != release.source_manifest_sha256:
+                        raise ValueError("source manifest differs from the approved native release")
             for index, (project_rel, selected) in enumerate(selected_p2p_by_project.items()):
                 p2p_staged = Path(p2p_stage_name) / f"p2p-image-free-{index}.xlsx"
                 selected_project = ROOT / project_rel
@@ -2419,8 +2629,22 @@ def create_package(
                     )
                     manifest_info.mode = 0o644
                     _reproducible_tarinfo(manifest_info)
-                    with deployment_manifest.open("rb") as stream:
-                        archive.addfile(manifest_info, stream)
+                    if release is None:
+                        with deployment_manifest.open("rb") as stream:
+                            archive.addfile(manifest_info, stream)
+                    else:
+                        if any(PurePosixPath(m.name).parts[:1] == (NATIVE_UPLOAD_PROVENANCE_NAME,)
+                               for m in archive.getmembers()):
+                            raise ValueError("native source provenance slot was already present")
+                        manifest_info.size = len(frozen_manifest)
+                        archive.addfile(manifest_info, io.BytesIO(frozen_manifest))
+                        carrier = {"schema_version": 1, "source_commit": release.source_commit,
+                                   "source_manifest_sha256": release.source_manifest_sha256,
+                                   "release_id": release.release_id, "project": release.project}
+                        raw = (json.dumps(carrier, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+                        entry = tarfile.TarInfo("./" + NATIVE_UPLOAD_PROVENANCE_NAME)
+                        entry.mode, entry.size = 0o644, len(raw)
+                        archive.addfile(_reproducible_tarinfo(entry), io.BytesIO(raw))
                 for project_rel, selected in selected_p2p_by_project.items():
                     staged = staged_p2p_by_project[project_rel]
                     archive_name = f"./{project_rel}/{selected.name}"
@@ -2477,6 +2701,8 @@ def create_package(
         ) as archive:
             members = archive.getmembers()
             validate_deployment_archive_members(members)
+            if release is not None:
+                _verify_native_upload_members(archive, frozen_manifest)
             names = {member.name for member in members}
             for project_rel, selected in selected_p2p_by_project.items():
                 member_name = f"./{project_rel}/{selected.name}"
@@ -2631,6 +2857,11 @@ def create_package(
         if (after_hash.st_nlink != 1 or identity(before_hash) != identity(after_hash)
                 or identity(after_hash) != identity(named_stage)):
             raise ValueError("temporary archive identity changed")
+        if release is not None:
+            current = approved_native_release()
+            if type(current) is not _ApprovedNativeUploadSnapshot or current != release:
+                raise ValueError("approved native upload context changed before archive publication")
+            _check_native_upload_snapshot(current, project.name)
         if args.force:
             try:
                 existing = os.stat(output.name, dir_fd=parent_fd,
@@ -2700,4 +2931,5 @@ def create_package(
     for reason, count in sorted(package_filter.reasons.items()):
         print(f"     {reason:<32} {count}")
     print(f"[OK] SHA-256          : {archive_sha256}")
-    return output
+    # This digest came from the held staging FD, not the replaceable public name.
+    return (output, archive_sha256, release) if return_approved_publication else output

@@ -1258,5 +1258,137 @@ class UploadGateTests(unittest.TestCase):
         self.assertTrue(args.deploy)
 
 
+class NativeSyncReceiverCommitTests(unittest.TestCase):
+    """Real local holder/manifest/readers; only machine observation and transport are replaced."""
+
+    def exercise(self, scenario):
+        import base64
+        import hashlib
+        guard = load_module("sync_receiver_provenance", TOOLS / "deployment_prewrite_guard.py")
+        with mock.patch.object(sys, "path", list(sys.path)):
+            initial = load_module("sync_receiver_initial_version",
+                                  ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py")
+            upgrade = load_module("sync_receiver_upgrade_version",
+                                  ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py")
+        digest = lambda value: hashlib.sha256(value).hexdigest()
+        canonical = lambda value: (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        with tempfile.TemporaryDirectory() as t, ExitStack() as stack:
+            root = Path(t).resolve() / "installation"
+            state = root.parent / "state"
+            root.mkdir(0o700); state.mkdir(0o700)
+            (root / "DAY0-Prepare/sample").mkdir(parents=True)
+            member = root / "tools/fixture.py"; member.parent.mkdir()
+            manifest = root / "infra/docker/deployment-source-manifest.json"
+            manifest.parent.mkdir(parents=True)
+            pending = root / guard.SYNC_MARKER_NAME; stamp = root / guard.NATIVE_INSTALL_TYPE_NAME
+            carrier = root / "deployment-source-provenance.json"
+            def manifest_for(data):
+                return canonical({"files":[{"path":"tools/fixture.py","type":"file","target":None,
+                                            "sha256":digest(data)}],"schema_version":1})
+            old_bytes, new_bytes = b"public old source\n", b"public new source\n"
+            old_manifest, new_manifest = map(manifest_for, (old_bytes, new_bytes))
+            old_commit, new_commit = (hashlib.sha1(x).hexdigest() for x in (old_bytes, new_bytes))
+            def receipt(commit, man):
+                return canonical({"schema_version":1, "project":"sample","release_id":"v3.1.4",
+                                  "source_commit":commit,"source_manifest_sha256":digest(man)})
+            old, new = receipt(old_commit, old_manifest), receipt(new_commit, new_manifest)
+            member.write_bytes(old_bytes); manifest.write_bytes(old_manifest);manifest.chmod(0o644)
+            stamp.touch(); carrier.write_bytes(old); carrier.chmod(0o600)
+            stack.enter_context(mock.patch.object(initial,"_SELF_SOURCE_PATH",root/"infiniband/bringup/xdr-initial-setup/initial-setup.py"))
+            stack.enter_context(mock.patch.object(upgrade,"REPOSITORY",root))
+            readers = lambda: [m._trusted_native_version_source_commit() for m in (initial, upgrade)]
+            self.assertEqual([old_commit]*2, readers())
+            # No SSH, host process enumeration, daemon control, or deployment. Use a real
+            # flock, real held-manifest validation, real marker, and both installed readers.
+            stack.enter_context(mock.patch.object(guard,"quiesce_for_source_update",return_value=False))
+            for owner, attr in ((subprocess,"run"),(subprocess,"Popen"),(os,"kill")):
+                stack.enter_context(mock.patch.object(owner,attr,side_effect=AssertionError("not a local receiver operation")))
+            output=io.StringIO(); stage=[]
+            bare=scenario in {"legacy","pinned-bare"}
+            wire = guard.COMMIT_REQUEST + ("" if bare else " "+base64.b64encode(new).decode("ascii"))+"\n"
+            prepared, transferred = False, False
+            def read(limit=-1):
+                nonlocal prepared, transferred
+                if not prepared:
+                    prepared=True
+                    return guard.PREWRITE_REQUEST+"\n"
+                if not transferred:
+                    transferred=True
+                    self.assertIn(guard.PREWRITE_READY,output.getvalue())
+                    self.assertFalse(stamp.exists());self.assertFalse(carrier.exists())
+                    guard._write_sync_marker(pending)
+                    manifest.write_bytes(old_manifest if scenario=="wrong-manifest" else new_manifest)
+                    if scenario=="writable-manifest":manifest.chmod(0o666)
+                    member.write_bytes(old_bytes if scenario=="wrong-member" else new_bytes)
+                    self.assertEqual([None,None],readers())
+                    stage.append("transferred")
+                    return wire
+                return ""
+            class Pipe:
+                def readline(self, size=-1):return read(size)
+                def __iter__(self):return self
+                def __next__(self):
+                    line=self.readline()
+                    if not line:raise StopIteration
+                    return line
+            stack.enter_context(mock.patch.object(sys,"stdin",Pipe()))
+            stack.enter_context(redirect_stdout(output));stack.enter_context(redirect_stderr(io.StringIO()))
+            if scenario=="commit-rename-fails":
+                replace=os.replace
+                def inject(src,dst,*args,**kwargs):
+                    if Path(src).name==pending.name and Path(dst).name==stamp.name:
+                        self.assertEqual(new,carrier.read_bytes())
+                        self.assertEqual([None,None],readers());stage.append("rename-refused")
+                        raise OSError("public simulated commit failure")
+                    return replace(src,dst,*args,**kwargs)
+                stack.enter_context(mock.patch.object(os,"replace",side_effect=inject))
+            # The bootstrap digest comes from independent local selection. Only the
+            # transported bytes ride the held pipe; the receiver cannot adopt their own digest.
+            opts={} if scenario in {"legacy","unpinned"} else {
+                "expected_native_carrier_sha256":digest(old if scenario=="wrong-pin" else new)}
+            def invoke():
+                return guard.run_lock_holder(root/guard.DEFAULT_DEPLOYMENT_LOCK_NAME,root,state_root=state,
+                       runtime="native",expected_source_manifest_sha256=digest(new_manifest),**opts)
+            if scenario in {"selected","legacy"}:
+                self.assertEqual(0,invoke());self.assertIn(guard.COMMIT_READY,output.getvalue())
+                self.assertFalse(pending.exists());self.assertTrue(stamp.is_file())
+                self.assertEqual(new_manifest,manifest.read_bytes())
+                if scenario=="selected":
+                    self.assertEqual(new,carrier.read_bytes());self.assertEqual(0o600,stat.S_IMODE(carrier.stat().st_mode))
+                    self.assertEqual([new_commit]*2,readers())
+                else:
+                    self.assertFalse(carrier.exists());self.assertEqual([None,None],readers())
+            else:
+                with self.assertRaises((guard.GuardError,OSError)):invoke()
+                self.assertNotIn(guard.COMMIT_READY,output.getvalue());self.assertTrue(pending.is_file())
+                self.assertFalse(stamp.exists());self.assertFalse(carrier.exists());self.assertEqual([None,None],readers())
+            self.assertEqual(["transferred"]+(["rename-refused"] if scenario=="commit-rename-fails" else []),stage)
+
+    def test_both_readers_see_selected_native_commit_only_after_manifest_commit(self):
+        self.exercise("selected")
+
+    def test_plain_native_commit_withdraws_stale_source_and_keeps_legacy_unknown(self):
+        self.exercise("legacy")
+
+    def test_unselected_downgraded_or_mismatched_commit_never_retains_source(self):
+        for case in ("unpinned","pinned-bare","wrong-pin","wrong-manifest","wrong-member","commit-rename-fails"):
+            with self.subTest(case=case):self.exercise(case)
+
+    def test_source_manifest_must_be_readable_as_committed_install_authority(self):
+        self.exercise("writable-manifest")
+
+    def test_selected_native_rejects_real_docker_observation_before_quiescing(self):
+        guard=load_module("predeploy_native_runtime_guard", TOOLS / "deployment_prewrite_guard.py")
+        with tempfile.TemporaryDirectory() as t, ExitStack() as callbacks:
+            root=Path(t).resolve()
+            stop=callbacks.enter_context(mock.patch.object(guard,"stop_native_ztp_monitors"))
+            inspect=callbacks.enter_context(mock.patch.object(guard,"_inspect_container",return_value={"Id":"public"}))
+            runner=mock.Mock(side_effect=AssertionError("must not stop a container"))
+            with self.assertRaises(guard.GuardError):
+                guard.quiesce_for_source_update(root,state_root=root,runner=runner,
+                        which=lambda _:"docker",native_requested=True,selected_native_only=True)
+            inspect.assert_called_once_with(runner);stop.assert_not_called();runner.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -22,6 +23,7 @@ import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
+from typing import NamedTuple
 import unittest
 from unittest import mock
 
@@ -1578,6 +1580,575 @@ class SyncDeploymentLockTests(unittest.TestCase):
         self.assertTrue(lock.prewrite_ready)
         self.assertTrue(lock.docker_managed)
 
+    def _exercise_native_source_provenance_s1(
+        self, *, mismatched_body, fail_marker_clear=False, fail_state_dir_fsync=False,
+        use_private_sync_producer=False, observe_public_versions=False,
+    ):
+        guard = guard_module()
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as held_fixtures:
+            base = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), base.stat().st_uid)
+            self.assertEqual(0o700, stat.S_IMODE(base.stat().st_mode))
+            root = base / "html"
+            state = base / "state"
+            empty_proc = base / "empty-process-observation"
+            project = "public-customer"
+            (root / "DAY0-Prepare" / project).mkdir(parents=True, mode=0o700)
+            state.mkdir(mode=0o700)
+            empty_proc.mkdir(mode=0o700)
+            lock_path = root / ".deployment.lock"
+            lock_path.touch(mode=0o600, exist_ok=False)
+            marker = root / ".sync-code-in-progress"
+            source = root / "tools/source.py"
+            source.parent.mkdir()
+            source_bytes = b"# local S1 source fixture\n"
+            source.write_bytes(source_bytes)
+            manifest = root / "infra/docker/deployment-source-manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest_bytes = (json.dumps({
+                "schema_version": 1,
+                "files": [{
+                    "path": "tools/source.py", "type": "file", "target": None,
+                    "sha256": hashlib.sha256(source_bytes).hexdigest(),
+                }],
+            }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            manifest.write_bytes(manifest_bytes)
+            manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+            expected_fields = {
+                "source_commit": "ab" * 20,
+                "source_manifest_sha256": manifest_sha256,
+                "release_id": "v3.1.9",
+                "project": project,
+            }
+            expected_body = (json.dumps({
+                "schema_version": 1, **expected_fields,
+            }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            authority = guard._NativeSyncReleaseAuthority(
+                carrier_sha256=hashlib.sha256(expected_body).hexdigest(),
+                **expected_fields,
+            )
+            receive_path = base / "received-local-carrier"
+            receive_path.touch(mode=0o600, exist_ok=False)
+            committed = state / "local-committed-receipt"
+            prior = None
+            if mismatched_body:
+                prior = (json.dumps({
+                    "schema_version": 1, **expected_fields, "release_id": "v3.1.8",
+                    "source_commit": "cd" * 20,
+                }) + "\n").encode("ascii")
+                committed.write_bytes(prior)
+            received_body = (
+                expected_body.replace(b"v3.1.9", b"v3.1.7", 1)
+                if mismatched_body else expected_body
+            )
+            output = io.StringIO()
+            prewrite_frames = [
+                guard.LOCK_READY,
+                f"{guard.NO_MANAGED_DOCKER} {guard.PREWRITE_READY}",
+            ]
+            marker_events = []
+            holder_fd = None
+            finalized = False
+            published_receipt = None
+            clear_failure_injected = False
+            clear_failure_message = "injected local S1 marker clear failure"
+            state_fsync_failure_injected = False
+            state_fsync_failure_message = "injected local S1 post-promotion state directory fsync failure"
+            original_safe_lock = guard.safe_lock
+            original_finalize = guard.finalize_source_update
+            original_publish = guard._publish_local_native_sync_receipt
+            original_unlink = guard._safe_unlink
+            original_quiesce = guard.quiesce_for_source_update
+            original_native_stop = guard.stop_native_ztp_monitors
+            original_fsync = guard.os.fsync
+
+            def receipt_bytes():
+                return committed.read_bytes() if committed.is_file() else None
+
+            def forbid_process(*_args, **_kwargs):
+                self.fail("local S1 must not launch or signal any process")
+
+            if use_private_sync_producer:
+                installer = load_module(
+                    "private_installed_snapshot_roundtrip", TOOLS / "deploy-upload-archive.py",
+                )
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                root_fd = os.open(root, flags)
+                held_fixtures.callback(os.close, root_fd)
+                state_fd = os.open(state, flags)
+                held_fixtures.callback(os.close, state_fd)
+                held_root, held_state = os.fstat(root_fd), os.fstat(state_fd)
+                self.assertTrue(os.path.samestat(held_root, root.lstat()))
+                self.assertTrue(os.path.samestat(held_state, state.lstat()))
+                with (
+                    mock.patch.object(SYNC.subprocess, "Popen", side_effect=forbid_process),
+                    mock.patch.object(SYNC, "run_predeploy_test_gate", side_effect=forbid_process),
+                    mock.patch.object(SYNC, "verify_predeploy_test_approval", side_effect=forbid_process),
+                ):
+                    received_body = SYNC._encode_local_native_sync_carrier(
+                        SYNC._NativeSyncCarrierInputs(**expected_fields),
+                        frozen_manifest=manifest_bytes,
+                    )
+                    self.assertIsNone(SYNC._encode_local_native_sync_carrier(
+                        SYNC._NativeSyncCarrierInputs(**expected_fields),
+                        frozen_manifest=manifest_bytes + b" ",
+                    ))
+                    self.assertIsNone(SYNC._encode_local_native_sync_carrier(
+                        SYNC._NativeSyncCarrierInputs(**{**expected_fields, "source_commit": "ab"}),
+                        frozen_manifest=manifest_bytes,
+                    ))
+                self.assertEqual(
+                    expected_body, received_body,
+                    "private sync producer must emit the independently expected carrier",
+                )
+
+            def observe_real_publish(*args, **kwargs):
+                nonlocal published_receipt
+                self.assertIsNotNone(holder_fd)
+                self.assertTrue(finalized)
+                self.assertTrue(marker.is_file())
+                promotion = original_publish(*args, **kwargs)
+                self.assertEqual(committed.name, promotion.name)
+                observed = os.fstat(promotion.descriptor)
+                self.assertEqual((observed.st_dev, observed.st_ino), promotion.identity[:2])
+                published_receipt = (promotion.name, promotion.identity[:2])
+                return promotion
+
+            def read_committed_snapshot():
+                self.assertIsNotNone(published_receipt)
+                published_name, published_identity = published_receipt
+                witness = installer._NativeInstalledProvenanceWitness(
+                    root_identity=(held_root.st_dev, held_root.st_ino),
+                    state_identity=(held_state.st_dev, held_state.st_ino),
+                    receipt_name=published_name, receipt_identity=published_identity,
+                    receipt_sha256=authority.carrier_sha256, **expected_fields,
+                )
+                with mock.patch.object(guard.fcntl, "flock", side_effect=forbid_process):
+                    return installer._read_native_installed_source_commit(
+                        root_path=root, root_fd=root_fd, state_path=state, state_fd=state_fd,
+                        receipt_name=published_name, witness=witness,
+                    )
+
+            @contextmanager
+            def observe_real_lock(path, **kwargs):
+                nonlocal holder_fd
+                self.assertEqual(lock_path, path)
+                with original_safe_lock(path, **kwargs) as descriptor:
+                    holder_fd = descriptor
+                    try:
+                        yield descriptor
+                    finally:
+                        holder_fd = None
+
+            def observe_real_finalize(*args, **kwargs):
+                nonlocal finalized
+                self.assertTrue(marker.is_file())
+                self.assertEqual(prior, receipt_bytes())
+                self.assertFalse(kwargs["docker_managed"])
+                result = original_finalize(*args, **kwargs)
+                finalized = True
+                return result
+
+            def observe_real_unlink(path, label):
+                nonlocal clear_failure_injected
+                if path == marker:
+                    self.assertIsNotNone(holder_fd)
+                    self.assertEqual(lock_path.stat().st_ino, os.fstat(holder_fd).st_ino)
+                    if marker.is_file():
+                        visible_receipt = receipt_bytes()
+                        marker_events.append((finalized, visible_receipt, output.getvalue()))
+                        if use_private_sync_producer:
+                            self.assertEqual(expected_body, visible_receipt)
+                            self.assertIsNone(read_committed_snapshot(), "pending carrier is not committed")
+                        if fail_marker_clear and not clear_failure_injected:
+                            self.assertTrue(finalized)
+                            self.assertIsNotNone(visible_receipt)
+                            observed = json.loads(visible_receipt)
+                            self.assertEqual(
+                                expected_fields, {key: observed[key] for key in expected_fields},
+                            )
+                            self.assertEqual(prewrite_frames, output.getvalue().splitlines())
+                            clear_failure_injected = True
+                            raise guard.GuardError(clear_failure_message)
+                return original_unlink(path, label)
+
+            def observe_state_dir_fsync(fd):
+                nonlocal state_fsync_failure_injected
+                held = os.fstat(fd)
+                if not state_fsync_failure_injected and stat.S_ISDIR(held.st_mode):
+                    named = state.lstat()
+                    if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
+                        try:
+                            published = os.stat(committed.name, dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            return original_fsync(fd)
+                        self.assertTrue(finalized)
+                        self.assertIsNotNone(holder_fd)
+                        self.assertEqual(lock_path.stat().st_ino, os.fstat(holder_fd).st_ino)
+                        self.assertTrue(marker.is_file())
+                        self.assertTrue(stat.S_ISREG(published.st_mode))
+                        self.assertEqual((os.geteuid(), 1), (published.st_uid, published.st_nlink))
+                        self.assertTrue(os.path.samestat(published, committed.lstat()))
+                        observed = json.loads(committed.read_bytes())
+                        self.assertEqual(
+                            expected_fields, {key: observed[key] for key in expected_fields},
+                        )
+                        self.assertEqual(prewrite_frames, output.getvalue().splitlines())
+                        state_fsync_failure_injected = True
+                        raise OSError(errno.EIO, state_fsync_failure_message)
+                return original_fsync(fd)
+
+            def local_native_stop(path):
+                self.assertEqual(root, path)
+                return original_native_stop(path, proc_root=empty_proc, kill=forbid_process)
+
+            def local_runtime_observation(path, **kwargs):
+                self.assertEqual(root, path)
+                self.assertEqual(state, kwargs["state_root"])
+                return original_quiesce(
+                    path, runner=forbid_process, which=lambda _name: None, **kwargs,
+                )
+
+            test = self
+
+            class LocalFrames(io.StringIO):
+                def __iter__(self):
+                    test.assertEqual(prewrite_frames, output.getvalue().splitlines())
+                    test.assertEqual(prior, receipt_bytes())
+                    test.assertFalse(marker.exists())
+                    receive_path.write_bytes(received_body)
+                    guard._write_sync_marker(marker)
+                    return iter((guard.COMMIT_REQUEST + "\n",))
+
+            docker_observation = (
+                guard._LocalNativeSyncDockerObservation(False, forbid_process)
+                if use_private_sync_producer else None
+            )
+            status, error = None, None
+            with (
+                receive_path.open("rb") as held_body,
+                mock.patch.object(
+                    guard.sys, "stdin", LocalFrames(guard.PREWRITE_REQUEST + "\n"),
+                ),
+                mock.patch.object(guard, "safe_lock", side_effect=observe_real_lock),
+                mock.patch.object(
+                    guard, "finalize_source_update", side_effect=observe_real_finalize,
+                ),
+                mock.patch.object(guard, "_safe_unlink", side_effect=observe_real_unlink),
+                (
+                    mock.patch.object(
+                        guard, "_publish_local_native_sync_receipt", side_effect=observe_real_publish,
+                    ) if use_private_sync_producer else nullcontext()
+                ),
+                mock.patch.object(
+                    guard, "quiesce_for_source_update", side_effect=local_runtime_observation,
+                ),
+                mock.patch.object(
+                    guard, "stop_native_ztp_monitors", side_effect=local_native_stop,
+                ),
+                mock.patch.object(guard.subprocess, "Popen", side_effect=forbid_process),
+                mock.patch.object(guard.os, "kill", side_effect=forbid_process),
+                (
+                    mock.patch.object(guard.os, "fsync", side_effect=observe_state_dir_fsync)
+                    if fail_state_dir_fsync else nullcontext()
+                ),
+                redirect_stdout(output),
+            ):
+                try:
+                    status = guard.run_lock_holder(
+                        lock_path, root, runtime="native", state_root=state,
+                        expected_source_manifest_sha256=manifest_sha256,
+                        _native_release=authority,
+                        _native_provenance=guard._NativeSyncProvenanceIO(
+                            held_body, committed, docker_observation,
+                        ),
+                    )
+                except guard.GuardError as exc:
+                    error = exc
+                except OSError as exc:
+                    if not fail_state_dir_fsync:
+                        raise
+                    error = exc
+
+            self.assertEqual(source_bytes, source.read_bytes())
+            self.assertEqual(manifest_bytes, manifest.read_bytes())
+            if mismatched_body:
+                self.assertEqual(
+                    ("GuardError", None, prewrite_frames, True, prior),
+                    (type(error).__name__, status, output.getvalue().splitlines(),
+                     marker.is_file(), receipt_bytes()),
+                )
+            elif fail_marker_clear:
+                self.assertTrue(clear_failure_injected)
+                self.assertIsInstance(error, guard.GuardError)
+                self.assertIn(clear_failure_message, str(error))
+                self.assertIsNone(status)
+                self.assertEqual(prewrite_frames, output.getvalue().splitlines())
+                marker_status = marker.lstat()
+                self.assertTrue(stat.S_ISREG(marker_status.st_mode))
+                self.assertEqual((os.geteuid(), 1), (marker_status.st_uid, marker_status.st_nlink))
+                self.assertFalse(
+                    os.path.lexists(committed), "new receipt remained visible after failed clear",
+                )
+            elif fail_state_dir_fsync:
+                self.assertTrue(state_fsync_failure_injected)
+                self.assertIsInstance(error, (OSError, guard.GuardError))
+                self.assertIn(state_fsync_failure_message, str(error))
+                self.assertIsNone(status)
+                self.assertEqual(prewrite_frames, output.getvalue().splitlines())
+                marker_status = marker.lstat()
+                self.assertTrue(stat.S_ISREG(marker_status.st_mode))
+                self.assertEqual((os.geteuid(), 1), (marker_status.st_uid, marker_status.st_nlink))
+                self.assertFalse(
+                    os.path.lexists(committed), "new receipt remained visible after failed state fsync",
+                )
+            else:
+                self.assertIsNone(error)
+                self.assertEqual(0, status)
+                self.assertEqual(
+                    [*prewrite_frames, guard.COMMIT_READY], output.getvalue().splitlines(),
+                )
+                self.assertFalse(marker.exists())
+                self.assertEqual(1, len(marker_events))
+                did_finalize, committed_before_clear, prior_output = marker_events[0]
+                self.assertTrue(did_finalize)
+                self.assertEqual(prewrite_frames, prior_output.splitlines())
+                self.assertIsNotNone(committed_before_clear, "receipt absent at real marker clear")
+                receipt_fields = json.loads(committed_before_clear)
+                self.assertEqual(
+                    expected_fields, {key: receipt_fields[key] for key in expected_fields},
+                )
+                self.assertEqual(committed_before_clear, receipt_bytes())
+                if use_private_sync_producer:
+                    self.assertEqual(expected_fields["source_commit"], read_committed_snapshot())
+                    if observe_public_versions:
+                        self._assert_public_versions_from_private_sync(
+                            read_committed_snapshot, marker, expected_fields["source_commit"],
+                        )
+
+    def _assert_public_versions_from_private_sync(self, read_witnessed_commit, marker, expected_commit):
+        """Exercise real flags while the synthetic committed receipt's FDs are held."""
+        initial_path = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+        upgrade_path = ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py"
+
+        def forbidden(*args, **kwargs):
+            self.fail("version query entered operation, network or writer scope")
+
+        with mock.patch.object(sys, "path", list(sys.path)):
+            initial = load_module("h7_owned_initial_version_flag", initial_path)
+            upgrade = load_module("h7_owned_upgrade_version_flag", upgrade_path)
+            for pathname, module, entry, legacy in (
+                (initial_path, initial, initial._guarded_main, "http-v3.1.6"),
+                (upgrade_path, upgrade, upgrade.main, "ibsw-upgrade 2026-10-23"),
+            ):
+                with self.subTest(entry=pathname.name), ExitStack() as isolated:
+                    isolated.enter_context(mock.patch.multiple(subprocess, run=forbidden, Popen=forbidden))
+                    isolated.enter_context(mock.patch.object(Path, "open", side_effect=forbidden))
+                    if module is initial:
+                        isolated.enter_context(mock.patch.multiple(
+                            initial, _run_as_operator_if_root=forbidden,
+                            _runtime_instance_guard=forbidden, _import_tools=forbidden,
+                        ))
+                    else:
+                        isolated.enter_context(mock.patch.object(upgrade, "_runtime_problems", side_effect=forbidden))
+
+                    def run_flag(flag):
+                        output, diagnostic = io.StringIO(), io.StringIO()
+                        with (mock.patch.object(sys, "argv", [str(pathname), flag]),
+                              redirect_stdout(output), redirect_stderr(diagnostic),
+                              self.assertRaises(SystemExit) as finished):
+                            entry()
+                        self.assertEqual(0, finished.exception.code)
+                        self.assertEqual("", diagnostic.getvalue())
+                        return output.getvalue()
+
+                    self.assertEqual(legacy + "\n", run_flag("--version"))
+                    with mock.patch.object(module, "_trusted_native_version_source_commit", create=True,
+                                           side_effect=forbidden):
+                        self.assertIn("--version", run_flag("--help"))
+                    with mock.patch.object(module, "_trusted_native_version_source_commit", create=True,
+                                           side_effect=read_witnessed_commit) as witness:
+                        marker.touch(mode=0o600, exist_ok=False)
+                        try:
+                            self.assertEqual(legacy + "\n", run_flag("--version"))
+                        finally:
+                            marker.unlink()
+                        output = run_flag("--version")
+                        self.assertTrue(output.startswith(legacy), "the established version prefix changed")
+                        claims = re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", output)
+                        self.assertEqual([expected_commit], claims,
+                                         "version must report the independently witnessed full source commit")
+                        self.assertEqual(2, witness.call_count)
+
+    def test_native_source_provenance_commits_before_real_marker_clear(self):
+        self._exercise_native_source_provenance_s1(mismatched_body=False)
+
+    def test_native_source_provenance_mismatch_retains_marker_and_prior_receipt(self):
+        self._exercise_native_source_provenance_s1(mismatched_body=True)
+
+    def test_native_source_provenance_marker_clear_failure_leaves_no_new_receipt(self):
+        self._exercise_native_source_provenance_s1(mismatched_body=False, fail_marker_clear=True)
+
+    def test_native_source_provenance_state_dir_fsync_failure_leaves_no_new_receipt(self):
+        self._exercise_native_source_provenance_s1(
+            mismatched_body=False, fail_state_dir_fsync=True,
+        )
+
+    def test_private_sync_producer_reaches_held_install_reader_only_after_commit(self):
+        self._exercise_native_source_provenance_s1(
+            mismatched_body=False, use_private_sync_producer=True,
+        )
+
+    def test_private_sync_committed_receipt_reaches_both_public_version_flags(self):
+        self._exercise_native_source_provenance_s1(
+            mismatched_body=False, use_private_sync_producer=True, observe_public_versions=True,
+        )
+
+    def test_native_source_provenance_refuses_effective_docker_before_quiesce(self):
+        guard = guard_module()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), base.stat().st_uid)
+            root = base / "html"
+            state = base / "state"
+            project = "public-customer"
+            (root / "DAY0-Prepare" / project).mkdir(parents=True, mode=0o700)
+            state.mkdir(mode=0o700)
+            lock_path = root / ".deployment.lock"
+            lock_body = b"owned synthetic existing lock\n"
+            lock_path.write_bytes(lock_body)
+            lock_identity = lock_path.lstat()
+
+            source = root / "tools/source.py"
+            source.parent.mkdir()
+            source_bytes = b"# synthetic native source only\n"
+            source.write_bytes(source_bytes)
+            manifest = root / "infra/docker/deployment-source-manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest_bytes = (json.dumps({
+                "schema_version": 1,
+                "files": [{
+                    "path": "tools/source.py", "type": "file", "target": None,
+                    "sha256": hashlib.sha256(source_bytes).hexdigest(),
+                }],
+            }) + "\n").encode("ascii")
+            manifest.write_bytes(manifest_bytes)
+            manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+            fields = {
+                "source_commit": "ab" * 20, "source_manifest_sha256": manifest_sha256,
+                "release_id": "v3.1.9", "project": project,
+            }
+            received = (json.dumps({"schema_version": 1, **fields}) + "\n").encode("ascii")
+            body_path = base / "received-carrier"
+            body_path.write_bytes(received)
+            authority = guard._NativeSyncReleaseAuthority(
+                carrier_sha256=hashlib.sha256(received).hexdigest(), **fields,
+            )
+            committed = state / "local-committed-receipt"
+            marker = root / ".sync-code-in-progress"
+            observed = []
+            root_name = os.fspath(root)
+            container = {
+                "Id": "a" * 64,
+                "Name": "/http-ztp",
+                "Config": {"Labels": {
+                    "com.nvidia.http-ztp.managed": "true",
+                    "com.nvidia.http-ztp.http-root": root_name,
+                }},
+                "Mounts": [{
+                    "Type": "bind", "Source": root_name, "Destination": root_name, "RW": True,
+                }],
+                "State": {
+                    "Running": True, "Restarting": False, "Paused": False,
+                    "Status": "running", "Pid": 321, "Dead": False,
+                },
+            }
+            inspect_argv = ["docker", "container", "inspect", "http-ztp"]
+
+            def observe_container(command, **_options):
+                self.assertEqual(inspect_argv, command)
+                self.assertEqual([], observed, "classification must be one read-only observation")
+                observed.append(command)
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=json.dumps([container]), stderr="",
+                )
+
+            def forbid(operation):
+                def unexpected(*_args, **_kwargs):
+                    self.fail(f"{operation} attempted before refusing effective Docker")
+
+                return unexpected
+
+            original_fd_open = os.open
+            original_stream_open = io.open
+
+            def read_only_fd_open(path, flags, *args, **kwargs):
+                if flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                    # The holder's existing lock is the only writable open,
+                    # and must still name the precreated single owned inode.
+                    self.assertEqual(os.fspath(lock_path), os.fspath(path))
+                    self.assertIsNone(kwargs.get("dir_fd"))
+                    self.assertFalse(flags & (os.O_WRONLY | os.O_TRUNC | os.O_APPEND))
+                    self.assertTrue(os.path.samestat(lock_identity, lock_path.lstat()))
+                return original_fd_open(path, flags, *args, **kwargs)
+
+            def read_only_stream_open(file, mode="r", *args, **kwargs):
+                self.assertFalse(set(mode) & set("wax+"), "state stream write attempted")
+                return original_stream_open(file, mode, *args, **kwargs)
+
+            guard_mutations = {
+                operation: forbid(operation)
+                for operation in (
+                    "quiesce_for_source_update", "stop_native_ztp_monitors",
+                    "clear_activation_marker", "write_deployment_owner", "write_rebuild_required",
+                    "begin_source_update", "finalize_source_update", "_safe_unlink",
+                    "_write_sync_marker", "_publish_local_native_sync_receipt",
+                )
+            }
+            os_mutations = {
+                operation: forbid(f"os.{operation}")
+                for operation in (
+                    "write", "unlink", "remove", "rename", "replace", "mkdir", "rmdir",
+                    "link", "symlink", "chmod", "fchmod", "chown", "fchown",
+                    "utime", "truncate", "ftruncate", "fsync", "kill", "system",
+                )
+            }
+            with (
+                body_path.open("rb") as held_body,
+                mock.patch.object(guard.sys, "stdin", io.StringIO(guard.PREWRITE_REQUEST + "\n")),
+                mock.patch.object(
+                    guard, "_validate_container_identity", wraps=guard._validate_container_identity,
+                ) as check_identity,
+                mock.patch.multiple(guard, **guard_mutations),
+                mock.patch.multiple(guard.os, **os_mutations),
+                mock.patch.object(guard.os, "open", side_effect=read_only_fd_open),
+                mock.patch.object(io, "open", side_effect=read_only_stream_open),
+                mock.patch("builtins.open", side_effect=read_only_stream_open),
+                mock.patch.object(guard.subprocess, "Popen", side_effect=forbid("subprocess spawn")),
+                mock.patch.object(guard.shutil, "which", side_effect=forbid("host CLI lookup")),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                io_authority = guard._NativeSyncProvenanceIO(
+                    held_body, committed,
+                    guard._LocalNativeSyncDockerObservation(True, observe_container),
+                )
+                with self.assertRaisesRegex(guard.GuardError, r"(?i)managed Docker|effective Docker"):
+                    guard.run_lock_holder(
+                        lock_path, root, runtime="native", state_root=state,
+                        expected_source_manifest_sha256=manifest_sha256,
+                        _native_release=authority, _native_provenance=io_authority,
+                    )
+
+            self.assertEqual([inspect_argv], observed)
+            check_identity.assert_called_once_with(container, root)
+            self.assertEqual([guard.LOCK_READY], output.getvalue().splitlines())
+            self.assertEqual([], list(state.iterdir()))
+            self.assertFalse(os.path.lexists(marker))
+            self.assertEqual(lock_body, lock_path.read_bytes())
+            self.assertTrue(os.path.samestat(lock_identity, lock_path.lstat()))
+            self.assertEqual(source_bytes, source.read_bytes())
+            self.assertEqual(manifest_bytes, manifest.read_bytes())
+
     def test_noop_sync_never_requests_prewrite_or_mutates_remote_tree(self):
         args = sync_args()
         project = Path("/tmp/customer")
@@ -1793,7 +2364,1388 @@ class SyncDeploymentLockTests(unittest.TestCase):
         commit.assert_not_called()
 
 
+class _PrototypeReleaseIntent(NamedTuple):
+    release_id: str
+    project: str
+    tagged_commit: str
+    tested_commit: str
+    tested_tree: str
+
+
+class _PrototypePublisherProof(NamedTuple):
+    """In-memory synthetic input supplied independently, never a public record format."""
+
+    intent: _PrototypeReleaseIntent
+    archive_sha256: str
+    source_manifest_sha256: str
+
+
+def _select_private_release_proof_prototype(
+    guard, *, intended, publisher_proofs, observed_archive_sha256, observed_manifest_sha256,
+):
+    """Pre-Q155 prototype over fixtures supplied independently; not an issuer verifier."""
+    def valid_intent(value):
+        return (
+            type(value) is _PrototypeReleaseIntent
+            and all(type(key) is str and key.strip() for key in value[:2])
+            and all(type(oid) is str and re.fullmatch("[0-9a-f]{40}", oid) for oid in value[2:])
+        )
+
+    def valid_digest(value):
+        return type(value) is str and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+    if not valid_intent(intended) or type(publisher_proofs) is not tuple:
+        return None
+    if any(
+        type(proof) is not _PrototypePublisherProof or not valid_intent(proof.intent)
+        for proof in publisher_proofs
+    ):
+        return None
+    # Intended release/project selects; received digests never break a tie.
+    matches = [proof for proof in publisher_proofs if proof.intent[:2] == intended[:2]]
+    if len(matches) != 1:
+        return None
+    (proof,) = matches
+    if (
+        proof.intent != intended
+        or not all(valid_digest(value) for value in (
+            proof.archive_sha256, proof.source_manifest_sha256,
+            observed_archive_sha256, observed_manifest_sha256,
+        ))
+        or proof.archive_sha256 != observed_archive_sha256
+        or proof.source_manifest_sha256 != observed_manifest_sha256
+    ):
+        return None
+    # Tested commit/tree are separate proof checks, not release identity.
+    return guard._NativeArchiveReleaseAuthority(
+        archive_sha256=proof.archive_sha256,
+        source_commit=proof.intent.tagged_commit,
+        source_manifest_sha256=proof.source_manifest_sha256,
+        release_id=proof.intent.release_id,
+        project=proof.intent.project,
+    )
+
+
+class PrivateReleaseProofSelectionPrototypeTests(unittest.TestCase):
+    def setUp(self):
+        self.guard = guard_module()
+        self.intended = _PrototypeReleaseIntent(
+            "fixture-release-10", "fixture-project", "12" * 20, "34" * 20, "56" * 20,
+        )
+        independently_issued = _PrototypeReleaseIntent(
+            "fixture-release-10", "fixture-project", "12" * 20, "34" * 20, "56" * 20,
+        )
+        self.assertIsNot(self.intended, independently_issued)
+        self.proof = _PrototypePublisherProof(independently_issued, "ab" * 32, "cd" * 32)
+
+    def select(self, publisher_proofs, *, archive_sha="ab" * 32, manifest_sha="cd" * 32):
+        return _select_private_release_proof_prototype(
+            self.guard, intended=self.intended, publisher_proofs=publisher_proofs,
+            observed_archive_sha256=archive_sha, observed_manifest_sha256=manifest_sha,
+        )
+
+    def test_publisher_proof_yields_native_authority_for_distinct_tagged_and_tested_objects(self):
+        unrelated = self.proof._replace(intent=self.intended._replace(project="other-project"))
+        self.assertNotEqual(self.intended.tagged_commit, self.intended.tested_commit)
+        expected = self.guard._NativeArchiveReleaseAuthority(
+            archive_sha256="ab" * 32, source_commit="12" * 20,
+            source_manifest_sha256="cd" * 32,
+            release_id="fixture-release-10", project="fixture-project",
+        )
+        actual = self.select((unrelated, self.proof))
+        self.assertIs(type(actual), type(expected))
+        self.assertEqual(actual, expected)
+
+    def test_missing_duplicate_stale_and_cross_project_proof_do_not_fall_back_to_package(self):
+        old_release = self.proof._replace(intent=self.intended._replace(release_id="fixture-release-9"))
+        other_project = self.proof._replace(intent=self.intended._replace(project="other-project"))
+        same_key_different_archive = self.proof._replace(archive_sha256="ef" * 32)
+        same_source_untrusted_receipt = SimpleNamespace(
+            intent=self.intended, archive_sha256="ab" * 32, source_manifest_sha256="cd" * 32,
+        )
+        for supplied in (
+            (), (self.proof, self.proof), (self.proof, same_key_different_archive),
+            (old_release,), (other_project,), (same_source_untrusted_receipt,),
+        ):
+            with self.subTest(supplied=supplied):
+                self.assertIsNone(self.select(supplied))
+
+    def test_publisher_proof_refuses_tag_tested_commit_tree_archive_or_manifest_drift(self):
+        for field in ("tagged_commit", "tested_commit", "tested_tree"):
+            with self.subTest(object_id=field):
+                changed = self.intended._replace(**{field: "78" * 20})
+                self.assertIsNone(self.select((self.proof._replace(intent=changed),)))
+        self.assertIsNone(self.select((self.proof,), archive_sha="ef" * 32))
+        self.assertIsNone(self.select((self.proof,), manifest_sha="ef" * 32))
+
+
+class _PrivatePublisherDirectoryBinding(NamedTuple):
+    """Borrowed synthetic directory FD pinned outside the upload path."""
+
+    directory_fd: int
+    device: int
+    inode: int
+    publisher_uid: int
+
+
+_PRIVATE_PUBLISHER_FIXTURE_LEAF = "synthetic-release-proof.record"
+_PRIVATE_PUBLISHER_FIXTURE_LIMIT = 4096
+
+
+def _private_publisher_proof_from_directory(
+    guard, *, directory, decode_fixture, intended, observed_archive_sha256, observed_manifest_sha256,
+):
+    """Unwired fixture only: no real role, file format, publisher or runtime locator."""
+    if (type(directory) is not _PrivatePublisherDirectoryBinding
+            or not all(type(value) is int and value >= 0 for value in directory)
+            or directory.directory_fd <= 2):
+        return None
+    root = directory.directory_fd
+    leaf = _PRIVATE_PUBLISHER_FIXTURE_LEAF
+    cap = _PRIVATE_PUBLISHER_FIXTURE_LIMIT
+
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def named_record():
+        return os.stat(leaf, dir_fd=root, follow_symlinks=False)
+
+    try:
+        original_dir = os.fstat(root)
+        if (not stat.S_ISDIR(original_dir.st_mode)
+                or (original_dir.st_dev, original_dir.st_ino) != (directory.device, directory.inode)
+                or original_dir.st_uid != directory.publisher_uid
+                or original_dir.st_mode & 0o022
+                or fcntl.fcntl(root, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY):
+            return None
+        original_record = named_record()
+        if (not stat.S_ISREG(original_record.st_mode)
+                or original_record.st_dev != original_dir.st_dev
+                or original_record.st_uid != directory.publisher_uid
+                or original_record.st_mode & 0o022 or original_record.st_nlink != 1
+                or not 0 < original_record.st_size <= cap):
+            return None
+        directory_stamp = stamp(original_dir)
+        record_stamp = stamp(original_record)
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root)
+        try:
+            def still_bound():
+                return (stamp(os.fstat(fd)) == record_stamp
+                        and stamp(named_record()) == record_stamp
+                        and stamp(os.fstat(root)) == directory_stamp)
+
+            if not still_bound():
+                return None
+            body = bytearray()
+            while len(body) <= cap:
+                part = os.read(fd, cap + 1 - len(body))
+                if not part:
+                    break
+                body.extend(part)
+            if len(body) != original_record.st_size or not still_bound():
+                return None
+            proof = decode_fixture(bytes(body))
+            if not still_bound():
+                return None
+            return _select_private_release_proof_prototype(
+                guard, intended=intended, publisher_proofs=(proof,),
+                observed_archive_sha256=observed_archive_sha256,
+                observed_manifest_sha256=observed_manifest_sha256,
+            )
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError, OverflowError):
+        return None
+
+
+class PrivatePublisherDirectoryCapabilityTests(unittest.TestCase):
+    """One owned synthetic tree; POSIX mode tests do not prove OS role isolation."""
+
+    RECORD = b"opaque test-only publisher proof bytes\n"
+    STALE = b"another test-only publisher proof\n"
+    CAP = 4096
+
+    def setUp(self):
+        self.guard = guard_module()
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        temporary = tempfile.TemporaryDirectory(dir=owned, prefix="h7-publisher-fixture-")
+        self.addCleanup(temporary.cleanup)
+        fixture_root = Path(temporary.name).resolve(strict=True)
+        self.assertEqual(owned, fixture_root.parent)
+        self.publisher = fixture_root / "publisher"
+        self.publisher.mkdir(mode=0o700)
+        self.upload = fixture_root / "upload"
+        self.upload.mkdir(mode=0o700)
+        self.record = self.publisher / "synthetic-release-proof.record"
+        descriptor = os.open(self.publisher, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, descriptor)
+        held = os.fstat(descriptor)
+        self.directory = _PrivatePublisherDirectoryBinding(
+            descriptor, held.st_dev, held.st_ino, os.getuid(),
+        )
+        self.intended = _PrototypeReleaseIntent(
+            "offline-release-10", "offline-project", "01" * 20, "02" * 20, "03" * 20,
+        )
+        self.issued = _PrototypePublisherProof(_PrototypeReleaseIntent(
+            "offline-release-10", "offline-project", "01" * 20, "02" * 20, "03" * 20,
+        ), "12" * 32, "34" * 32)
+        self.assertIsNot(self.intended, self.issued.intent)
+        self.decode = mock.Mock(side_effect=self.decode_opaque_fixture)
+
+    def decode_opaque_fixture(self, raw):
+        if raw == self.RECORD:
+            return self.issued
+        if raw == self.STALE:
+            return self.issued._replace(intent=self.issued.intent._replace(release_id="offline-release-9"))
+        raise ValueError("unrecognized synthetic record")
+
+    def put(self, body, path=None):
+        record = self.record if path is None else path
+        with record.open("xb") as stream:
+            stream.write(body)
+        record.chmod(0o600)
+
+    def select(self, *, directory=None, intended=None, archive="12" * 32, manifest="34" * 32):
+        return _private_publisher_proof_from_directory(
+            self.guard, directory=self.directory if directory is None else directory,
+            decode_fixture=self.decode, intended=self.intended if intended is None else intended,
+            observed_archive_sha256=archive, observed_manifest_sha256=manifest,
+        )
+
+    def test_configured_directory_returns_only_exact_independent_authority(self):
+        self.put(self.RECORD)
+        self.put(self.STALE, self.upload / self.record.name)
+        expected = self.guard._NativeArchiveReleaseAuthority(
+            archive_sha256="12" * 32, source_commit="01" * 20,
+            source_manifest_sha256="34" * 32, release_id="offline-release-10",
+            project="offline-project",
+        )
+        self.assertNotEqual(self.intended.tagged_commit, self.intended.tested_commit)
+        self.assertEqual(expected, self.select(), "held publisher record should produce exact authority")
+        self.decode.assert_called_once_with(self.RECORD)
+        self.assertEqual(self.directory.inode, os.fstat(self.directory.directory_fd).st_ino)
+
+    def test_no_missing_stale_malformed_or_upload_derived_fallback(self):
+        self.put(self.RECORD, self.upload / self.record.name)
+        self.assertIsNone(self.select())
+        self.decode.assert_not_called()
+        for raw in (self.STALE, b"not a fixture record"):
+            self.put(raw)
+            self.assertIsNone(self.select())
+            self.record.unlink()
+        self.put(self.RECORD)
+        self.assertIsNone(self.select(archive="56" * 32))
+        self.assertIsNone(self.select(manifest="78" * 32))
+        for key, other in (("project", "other-offline-project"), ("tagged_commit", "04" * 20),
+                           ("tested_commit", "05" * 20), ("tested_tree", "06" * 20)):
+            with self.subTest(key=key):
+                self.assertIsNone(self.select(intended=self.intended._replace(**{key: other})))
+
+    def test_untrusted_writer_mode_wrong_directory_identity_and_symlink_refuse_before_decode(self):
+        alternate = self.upload / "alternate"
+        self.put(self.RECORD, alternate)
+        self.record.symlink_to(alternate)
+        self.assertIsNone(self.select())
+        self.record.unlink()
+        self.put(self.RECORD)
+        self.assertIsNone(self.select(directory=self.directory._replace(inode=self.directory.inode + 1)))
+        self.assertIsNone(self.select(directory=self.directory._replace(publisher_uid=os.getuid() + 1)))
+        self.record.chmod(0o620)
+        self.assertIsNone(self.select())
+        self.record.chmod(0o600)
+        self.publisher.chmod(0o720)
+        self.assertIsNone(self.select())
+        self.publisher.chmod(0o700)
+        self.decode.assert_not_called()
+
+    def test_nonregular_multilink_oversize_and_early_eof_refuse_before_decode(self):
+        self.record.mkdir()
+        self.assertIsNone(self.select())
+        self.record.rmdir()
+        self.put(b"x" * (self.CAP + 1))
+        self.assertIsNone(self.select())
+        self.record.unlink()
+        self.put(self.RECORD)
+        other_name = self.publisher / "second-name"
+        os.link(self.record, other_name)
+        self.assertIsNone(self.select())
+        other_name.unlink()
+        with mock.patch.object(os, "read", return_value=b""):
+            self.assertIsNone(self.select())
+        self.decode.assert_not_called()
+
+    def test_rebind_even_with_identical_bytes_does_not_mint_authority(self):
+        self.put(self.RECORD)
+        replacement = self.publisher / "replacement"
+        self.put(self.RECORD, replacement)
+        initial = self.record.stat().st_ino
+
+        def sibling_publisher_replaces(raw):
+            os.replace(replacement, self.record)
+            return self.decode_opaque_fixture(raw)
+
+        self.decode.side_effect = sibling_publisher_replaces
+        self.assertIsNone(self.select())
+        self.assertNotEqual(initial, self.record.stat().st_ino,
+                            "the fixture must reach the real named-rebind control")
+        self.decode.assert_called_once_with(self.RECORD)
+
+
+def _diagnose_private_expected_publisher_archive(
+    guard, *, directory, decode_fixture, intended, lock_path, http_root, state_root,
+    descriptor, archive_sha256, manifest_sha256,
+):
+    """Private receiver ordering seam; cannot perform any deployment."""
+    release = _private_publisher_proof_from_directory(
+        guard, directory=directory, decode_fixture=decode_fixture, intended=intended,
+        observed_archive_sha256=archive_sha256, observed_manifest_sha256=manifest_sha256,
+    )
+    if type(release) is not guard._NativeArchiveReleaseAuthority:
+        raise guard.GuardError("independent publisher record is absent or disagrees with modern intent")
+    return guard.run_locked_archive(
+        lock_path, http_root, None, archive_sha256, manifest_sha256,
+        runtime="native", state_root=state_root, _archive_fd=descriptor, _native_release=release,
+    )
+
+
+def _private_ledger_commit_pair_matches(intent, capture_git):
+    """Pre-Q155 toy check for the A.10/A.11 relation, not release or full-run authority."""
+    if type(intent) is not _PrototypeReleaseIntent or not all(
+        type(oid) is str and re.fullmatch("[0-9a-f]{40}", oid)
+        for oid in (intent.tested_commit, intent.tested_tree, intent.tagged_commit)
+    ):
+        return False
+    try:
+        tested = capture_git("show", "-s", "--format=%H%x00%T", intent.tested_commit)
+        if tested != (intent.tested_commit + "\0" + intent.tested_tree + "\n").encode("ascii"):
+            return False
+        release = capture_git("show", "-s", "--format=%H%x00%P", intent.tagged_commit)
+        if release != (intent.tagged_commit + "\0" + intent.tested_commit + "\n").encode("ascii"):
+            return False
+        # Use the same diff-tree path boundary as preflight_full.py::is_ledger;
+        # check the pair's exact parent and raw modes/blob identities as well.
+        delta = capture_git(
+            "diff-tree", "--no-commit-id", "--no-renames", "--raw", "--no-abbrev", "-r", "-z",
+            intent.tested_commit, intent.tagged_commit, "--",
+        ).split(b"\0")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if len(delta) != 3 or delta[1:] != [b"test_cases/script_test_approved_hashes.json", b""]:
+        return False
+    metadata = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M", delta[0])
+    return metadata is not None and metadata[1] != metadata[2]
+
+
+class PrivateReleaseLedgerRelationPrototypeTests(unittest.TestCase):
+    LEDGER = "test_cases/script_test_approved_hashes.json"
+    SOURCE = "tools/h7_synthetic_source.py"
+
+    def setUp(self):
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        self.repo = Path(self.enter_fixture(owned)).resolve(strict=True)
+        self.assertEqual(self.repo.parent, owned)
+        self.git("init", "--quiet", "--template=")
+        for relative, content in (
+            (self.LEDGER, b'{"fixture": "previous"}\n'),
+            (self.SOURCE, b"# not executed; synthetic tested source\n"),
+        ):
+            path = self.repo / relative
+            path.parent.mkdir()
+            path.write_bytes(content)
+            path.chmod(0o644)
+        self.tested_commit = self.commit("synthetic tested source")
+        # Capture the tested source object's tree independently, before the
+        # synthetic ledger commit is created.
+        self.tested_tree = self.git("rev-parse", self.tested_commit + "^{tree}").strip().decode("ascii")
+        (self.repo / self.LEDGER).write_bytes(b'{"fixture": "runner result"}\n')
+        self.ledger_commit = self.commit("synthetic runner ledger", self.tested_commit)
+
+    def enter_fixture(self, owned):
+        temporary = tempfile.TemporaryDirectory(dir=owned, prefix="h7-release-pair-")
+        self.addCleanup(temporary.cleanup)
+        return temporary.name
+
+    def git(self, *arguments):
+        # All Git reads/writes are limited to this synthetic repository, with
+        # no working checkout, actual ref, host credentials or remote.
+        fixed_author = {
+            "NAME": "H7 synthetic fixture", "EMAIL": "h7-fixture@example.invalid",
+            "DATE": "2000-01-01T00:00:00+00:00",
+        }
+        environment = {
+            "PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(self.repo),
+            "TMPDIR": str(self.repo), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "",
+        }
+        environment.update(
+            {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+             for key, value in fixed_author.items()},
+        )
+        return subprocess.run(
+            ["/usr/bin/git", "--no-replace-objects", "--literal-pathspecs",
+             "-c", "core.hooksPath=/dev/null", "-C", str(self.repo), *arguments],
+            cwd=self.repo, env=environment, stdin=subprocess.DEVNULL,
+            capture_output=True, check=True, timeout=10,
+        ).stdout
+
+    def commit(self, label, *parents, chmod=None):
+        self.git("add", "--", self.LEDGER, self.SOURCE)
+        if chmod is not None:
+            self.git("add", "--chmod=" + chmod, "--", self.LEDGER)
+        tree = self.git("write-tree").strip().decode("ascii")
+        return self.git(
+            "commit-tree", tree, *(part for parent in parents for part in ("-p", parent)),
+            "-m", label,
+        ).strip().decode("ascii")
+
+    def intent(self, tagged_commit):
+        return _PrototypeReleaseIntent(
+            "synthetic-release", "synthetic-project", tagged_commit,
+            self.tested_commit, self.tested_tree,
+        )
+
+    def _reviewed_a11_public_send(self, base, project, version, tested, tested_tree, tagged, *, selected, cli=False, replace_output=False, install=False):
+        core = UPLOAD.package_core
+        # The synthetic publisher retains the digest and tag object separately
+        # before delivery. The fetched text cannot provide its own approval.
+        report = "\n".join((
+            f"[INFO] prepush_check {version} --stage push; doc /public",
+            *(f"[OK] P1 {r} /public/{n}: tag {version} is annotated and names the ledger commit "
+              f"{tagged}, the claude/http-v3.1 tip and the main tree HEAD"
+              for r, n in (("work clone", "work"), ("main tree", "main"))),
+            "--- sub-tool outputs ---", "RESULT: PASS", "", "RESULT: PASS", "",
+        )).encode()
+        pin = hashlib.sha256(report).hexdigest()
+        annotated = self.git("rev-parse", "refs/tags/" + version).decode().strip()
+        expected_manifest = core.write_deployment_source_manifest(base / "public-witness-manifest").read_bytes()
+        selected_ids = []
+        observed = []
+
+        def evidence(frozen, digest, has_claim):
+            self.assertEqual(hashlib.sha256(frozen.read_bytes()).hexdigest(), digest)
+            with tarfile.open(frozen, "r:gz") as bundle:
+                def named(name):
+                    return [x for x in bundle.getmembers() if x.name.removeprefix("./") == name]
+                manifests = named("infra/docker/deployment-source-manifest.json")
+                self.assertEqual(len(manifests), 1)
+                self.assertEqual(bundle.extractfile(manifests[0]).read(), expected_manifest)
+                provenance = named("deployment-source-provenance.json")
+                self.assertEqual(len(provenance), int(has_claim))
+                if has_claim:
+                    self.assertTrue(provenance[0].isfile())
+                    self.assertEqual(json.loads(bundle.extractfile(provenance[0]).read()), {
+                        "schema_version": 1, "source_commit": tagged, "release_id": version,
+                        "project": project.name, "source_manifest_sha256": hashlib.sha256(expected_manifest).hexdigest(),
+                    })
+                    self.assertNotEqual(tagged, tested)
+            observed.append((route, state, digest))
+
+        if replace_output:
+            # Two legitimate local publications share a user-selected output name.
+            # Schedule the competing --force strictly after the first builder returns.
+            dest = base / "same-name-upload.tar.gz"
+            receipt = base / "public-push-receipt.txt"
+            receipt.write_bytes(report)
+            argv = [str(project), "fixture.invalid", "--runtime", "native", "--exclude-apps", "--output", str(dest)]
+            real_freeze = UPLOAD.frozen_archive_for_upload
+            route, state = "direct", "selected"
+            def replace_then_freeze(named):
+                self.assertEqual(named, dest)
+                evidence(dest, hashlib.sha256(dest.read_bytes()).hexdigest(), True)
+                contender = UPLOAD.parse_args([*argv, "--force"])
+                UPLOAD.resolve_apps_policy(contender)
+                self.assertEqual(core.create_package(contender, day0_all=False, artifact_kind="upload"), dest)
+                evidence(dest, hashlib.sha256(dest.read_bytes()).hexdigest(), False)
+                self.assertNotEqual(observed[0][2], observed[1][2])
+                return real_freeze(named)
+            with (mock.patch.object(UPLOAD, "frozen_archive_for_upload", side_effect=replace_then_freeze),
+                  mock.patch.object(UPLOAD, "upload") as transport,
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error):
+                rc = UPLOAD.main([*argv, "--native-a11", version, annotated, tested, tested_tree, str(receipt), pin])
+            self.assertEqual(len(observed), 2)
+            transport.assert_not_called()
+            self.assertEqual(rc, 1)
+            self.assertIn("approved native archive changed before upload", error.getvalue())
+            return
+        states = ("selected",) if install else ("selected", "bad-receipt", "absent") if cli else (("selected",) if selected else ("bad-receipt", "absent"))
+        for state in states:
+            def choose():
+                selected_ids.append(state)
+                return core._select_a11_native_release(
+                    project=project.name, release_id=version, tag_object=annotated,
+                    tested_commit=tested, tested_tree=tested_tree, push_receipt_sha256=pin,
+                    read_push_receipt=lambda: report if state == "selected" else report + b"changed\n",
+                    verify_normal_full=UPLOAD.verify_predeploy_test_approval)
+            for route in ("direct", "relay"):
+                with self.subTest(route=route, selection=state):
+                    selected_ids.clear()
+                    observed.clear()
+                    dest = base / (f"{state}-{route}" + (".tar.gz" if route == "direct" else ""))
+                    def no_network(args, frozen, *, expected_sha256):
+                        self.assertEqual(route, "direct")
+                        evidence(frozen, expected_sha256, state == "selected")
+                    publish = UPLOAD.publish_relay_bundle
+                    def local_bundle(destination, frozen, *, project_name, runtime, expected_archive_sha256):
+                        self.assertEqual(route, "relay")
+                        evidence(frozen, expected_archive_sha256, state == "selected")
+                        return publish(destination, frozen, project_name=project_name, runtime=runtime,
+                                       expected_archive_sha256=expected_archive_sha256)
+                    args = ([str(project), "fixture.invalid", "--runtime", "native", "--exclude-apps", "--output", str(dest)]
+                            if route == "direct" else
+                            [str(project), "--runtime", "native", "--relay-bundle", str(dest)])
+                    kw = {"approved_native_release": choose} if state != "absent" else {}
+                    if install and route == "direct":
+                        remote_root = str(base/"installed-direct"/"existing-live-root")
+                        self.assertRegex(remote_root, UPLOAD.SAFE_REMOTE_DIR)
+                        args += ["--remote-root", remote_root]
+                    receipt = base / "public-push-receipt.txt"
+                    if cli and state != "absent":
+                        receipt.write_bytes(report if state == "selected" else report + b"changed\n")
+                        args += ["--native-a11", version, annotated, tested, tested_tree, str(receipt), pin]
+                    with mock.patch.object(UPLOAD, "upload", side_effect=no_network), \
+                            mock.patch.object(UPLOAD, "publish_relay_bundle", side_effect=local_bundle), \
+                            mock.patch.object(sys, "argv", ["tar-for-upload.py", *args]), \
+                            mock.patch.object(core, "_read_frozen_regular_bytes", wraps=core._read_frozen_regular_bytes) as reads, \
+                            redirect_stdout(io.StringIO()) as public_out, redirect_stderr(io.StringIO()):
+                        result = UPLOAD.main() if cli else UPLOAD.main(args, **kw)
+                    if cli:
+                        self.assertEqual(sum(c.args[0] == receipt for c in reads.call_args_list),
+                                         {"absent": 0, "bad-receipt": 1, "selected": 2}[state])
+                    if state == "bad-receipt":
+                        self.assertNotEqual(result, 0)
+                        self.assertEqual(selected_ids, [] if cli else [state])
+                        self.assertEqual(observed, [])
+                        self.assertFalse(dest.exists())
+                    else:
+                        self.assertEqual(result, 0)
+                        self.assertEqual(selected_ids, [state, state] if state == "selected" and not cli else [])
+                        self.assertEqual([(r, s) for r, s, _ in observed], [(route, state)])
+                        artifact = dest if route == "direct" else dest / (project.name + "-upload.tar.gz")
+                        self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), observed[0][2])
+                        if install:
+                            lines = [shlex.split(line.strip()) for line in public_out.getvalue().splitlines()
+                                     if line.strip().startswith("sudo python3 ") and "--native-release " in line]
+                            commands = [line for line in lines if "--verify-only" not in line]
+                            self.assertEqual(len(commands), 1, "publisher must supply one copyable selected-native install command")
+                            self.assertEqual(len(lines), 2)
+                            verify,command = lines
+                            self.assertEqual(verify[:2],["sudo","python3"])
+                            self.assertIn("--verify-only",verify)
+                            self.assertEqual([word for word in verify if word!="--verify-only"],command)
+                            if route=="direct":
+                                self.assertIn("--root",command,"selected direct install must retain its non-default remote root")
+                                self.assertEqual(command[command.index("--root")+1],args[args.index("--remote-root")+1])
+                            fields = command[command.index("--native-release")+1:]
+                            self.assertEqual(fields, [observed[0][2], tagged, hashlib.sha256(expected_manifest).hexdigest(), version, project.name])
+                            self._ordinary_archive_cli_on_existing_tree(base/("installed-"+route), artifact, verify, command)
+
+    def _ordinary_archive_cli_on_existing_tree(self, base, archive, verify, command):
+        # Only adapt host identity, global service paths and process boundary to public fixture custody.
+        # The source parser, verifier, held FD, ordinary update/lock/overlay/commit and both readers are real.
+        from test_cases.test_deploy_upload_archive import load_installer
+        installer = load_installer()
+        guard = load_module("h7_ordinary_public_guard", TOOLS/"deployment_prewrite_guard.py")
+        uid, gid = os.getuid(), os.getgid()
+        self.assertNotEqual(uid, 0)
+        base.mkdir(mode=0o700)
+        root, state = base/"existing-live-root", base/"state"
+        root.mkdir(mode=0o700); state.mkdir(mode=0o700)
+        keep = root/"local-preserved.txt"; keep.write_text("keep\n")
+        archive.chmod(0o600)
+        apply = installer.deploy_archive; app_events = []
+        locked = guard.run_locked_archive
+        def ordinary(*args, **kwargs):
+            self.assertNotIn("owned_native_state", kwargs)
+            self.assertEqual(args,(Path(command[3]),))
+            # Bind the printed archive to this copy; a relay's unchanged default live root
+            # is mapped only at this fixture boundary. Never call sudo or a real system path.
+            if "--root" in command:
+                self.assertEqual(kwargs["root"],root)
+            else:
+                self.assertEqual(kwargs["root"],Path("/var/www/html"))
+                kwargs["root"] = root
+            return apply(archive, **kwargs, required_uid=uid, staging_parent=base)
+        def held(*args, **kwargs):
+            self.assertEqual(args[1],root)
+            app_events.append("ordinary-archive")
+            return locked(*args, **kwargs, state_root=state, _ownership_target=(uid,gid))
+        def embedded(command, *, archive_fd, guard_source, env):
+            self.assertEqual(guard_source, (TOOLS/"deployment_prewrite_guard.py").read_text())
+            self.assertEqual(command[command.index("--archive-fd")+1],str(archive_fd))
+            self.assertNotIn("--owned-native-install",command)
+            out,err=io.StringIO(),io.StringIO()
+            quiesce=guard.quiesce_for_source_update
+            with (mock.patch.object(guard,"run_locked_archive",side_effect=held),
+                  mock.patch.object(guard,"quiesce_for_source_update",side_effect=lambda *a,**kw:quiesce(*a,**kw,which=lambda tool:None)),
+                  mock.patch.object(guard,"stop_native_ztp_monitors",return_value=()),
+                  redirect_stdout(out),redirect_stderr(err)):
+                rc=guard.main(command[2:])
+            return subprocess.CompletedProcess(command,rc,out.getvalue().encode(),err.getvalue().encode())
+        cli_os = SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})
+        with (mock.patch.object(installer,"os",cli_os),
+              mock.patch.object(installer,"deploy_archive",side_effect=ordinary),
+              mock.patch.object(installer,"run_guard",side_effect=embedded)):
+            # Only the front CLI sees the administrator identity; actual UID, FD owners and guard stay non-root.
+            def invoke(opts):
+                with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):
+                    return installer.main(opts)
+            argv = command[3:]
+            start = argv.index("--native-release")
+            fields = argv[start+1:]
+            for invalid in (argv[:start], ["docker" if value=="native" else value for value in argv],
+                            [*argv[:start+1], "0"*64, *fields[1:]]):
+                self.assertNotEqual(invoke(invalid),0)
+            self.assertEqual(invoke(verify[3:]),0)
+            self.assertEqual(app_events,[])
+            self.assertEqual(tuple(root.iterdir()),(keep,))
+            self.assertEqual(invoke(argv),0)
+        self.assertEqual(app_events,["ordinary-archive"])
+        self.assertEqual(keep.read_text(),"keep\n")
+        self.assertFalse((root/".sync-code-in-progress").exists())
+        for rel in ("infiniband/bringup/xdr-upgrade/upgrade.py","infiniband/bringup/xdr-initial-setup/initial-setup.py"):
+            shown = subprocess.check_output([sys.executable,"-I","-S","-B",str(root/rel),"--version"],
+                    cwd=base,env={"HOME":str(base),"PATH":"/usr/bin:/bin"},stdin=subprocess.DEVNULL,text=True,timeout=20)
+            self.assertTrue(shown.strip().endswith("(source commit "+fields[1]+")"), shown)
+
+    def test_a11_publisher_selector_binds_reviewed_push_record_normal_gate_and_manifest(self):
+        core = UPLOAD.package_core
+        version = "v3.1.4"  # only a disposable, historical synthetic release
+        # The shared fixture builds raw commit-tree objects without checking
+        # any out. Point this disposable repository's HEAD at the ledger too.
+        self.git("update-ref", "HEAD", self.ledger_commit)
+        self.git("tag", "-a", version, self.ledger_commit, "-m", "public old release")
+        oid = self.git("rev-parse", "refs/tags/" + version).decode().strip()
+        header = f"[INFO] prepush_check {version} --stage push; doc /public/docs"
+        def row(label, sha):
+            return (f"[OK] P1 {label} /public/project: tag {version} is annotated and names "
+                    f"the ledger commit {sha}, the claude/http-v3.1 tip and the main tree HEAD")
+        proof = "\n".join((header, row("work clone", self.ledger_commit), row("main tree", self.ledger_commit),
+                           "--- sub-tool outputs ---", "RESULT: PASS", "", "RESULT: PASS", "")).encode()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        manifest = b'{"files":[],"schema_version":1}\n'
+        events = []
+        def normal_gate(*, validation_only):
+            self.assertIs(validation_only, False)
+            events.append("normal-check")
+        def generate(path):
+            events.append("generate")
+            path.write_bytes(manifest)
+            return path
+        def choose(payload, pin, tag=oid, gate=normal_gate):
+            return core._select_a11_native_release(
+                release_id=version, project="sample", tag_object=tag, tested_commit=self.tested_commit,
+                tested_tree=self.tested_tree, push_receipt_sha256=pin, read_push_receipt=lambda:payload,
+                verify_normal_full=gate)
+        with mock.patch.object(core, "ROOT", self.repo), \
+                mock.patch.object(core, "write_deployment_source_manifest", side_effect=generate):
+            selected = choose(proof, digest(proof))
+            self.assertEqual(["normal-check", "generate"], events)
+            self.assertEqual((version, oid, self.ledger_commit, self.tested_commit, self.tested_tree,
+                              "sample", digest(manifest)), tuple(selected))
+            edited = proof.replace(self.ledger_commit.encode(), b"1" * 40, 1)
+            # Even within the same git checkout a local report cannot nominate a new digest.
+            for bad, pin in ((edited, digest(proof)), (edited, digest(edited)),
+                             ((x := proof.replace(b"--stage push", b"--stage tag")), digest(x)),
+                             ((x := proof.removesuffix(b"RESULT: PASS\n") + b"RESULT: FAIL 1\n"), digest(x)),
+                             ((x := proof.replace(row("main tree", self.ledger_commit).encode(),
+                                                  b"", 1)), digest(x)),
+                             ((x := proof.replace(b"--- sub-tool outputs ---", row(
+                                 "work clone", self.ledger_commit).encode() + b"\n--- sub-tool outputs ---")),
+                              digest(x))):
+                with self.subTest(pin=pin), self.assertRaises(ValueError):
+                    choose(bad, pin)
+            with self.assertRaises(ValueError):
+                choose(proof, digest(proof), tag="3" * 40)
+            events.clear()
+            def failed_gate(*, validation_only):
+                self.assertIs(validation_only, False)
+                raise RuntimeError("no current normal proof")
+            with self.assertRaisesRegex(RuntimeError, "no current normal proof"):
+                choose(proof, digest(proof), gate=failed_gate)
+            self.assertEqual([], events, "no manifest generation after proof refusal")
+
+    def test_direct_ledger_child_binds_distinct_git_objects_with_unchanged_source(self):
+        reference = self.intent(self.ledger_commit)
+        self.assertNotEqual(reference.tagged_commit, reference.tested_commit)
+        self.assertNotEqual(reference.tested_tree,
+                            self.git("rev-parse", reference.tagged_commit + "^{tree}").strip().decode("ascii"))
+        self.assertEqual(
+            self.git("show", reference.tested_commit + ":" + self.SOURCE),
+            self.git("show", reference.tagged_commit + ":" + self.SOURCE),
+        )
+        self.assertTrue(_private_ledger_commit_pair_matches(reference, self.git))
+
+    def test_native_upload_requires_explicit_approved_release_context(self):
+        self._exercise_approved_native_package(receive=False)
+
+    def test_approved_native_package_same_fd_install_yields_tag_target(self):
+        self._exercise_approved_native_package(receive=True)
+
+    def test_native_a11_direct_refuses_valid_force_replacement_before_transport(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="cli-replaced-output")
+
+    def test_publisher_command_binds_regular_installer_cli_and_both_installed_versions(self):
+        self._exercise_approved_native_package(receive=True, ordinary_versions=True, reviewed_a11="cli-install")
+
+    def test_completed_native_archive_reports_tag_target_from_both_installed_version_commands(self):
+        self._exercise_approved_native_package(receive=True, ordinary_versions=True)
+
+    def test_public_direct_sender_passes_selected_native_release_to_real_packager(self):
+        self._exercise_approved_native_package(receive=False, public_route="direct")
+
+    def test_public_relay_sender_passes_same_native_release_to_real_packager(self):
+        self._exercise_approved_native_package(receive=False, public_route="relay")
+
+    def test_reviewed_a11_selected_native_main_writes_provenance_in_both_frozen_archives(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="selected")
+
+    def test_changed_or_absent_a11_selection_cannot_claim_either_public_send(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="refuse-or-unselected")
+
+    def test_selected_native_sync_requires_guarded_commit_before_first_remote_operation(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="sync-holder")
+
+    def test_selected_sync_uses_original_held_pipe_and_only_publishes_after_live_manifest_validation(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="sync-held-pipe")
+
+    def test_publisher_cli_selects_direct_and_relay_and_refuses_altered_proof(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="cli-senders")
+
+    def test_publisher_cli_selects_sync_and_rechecks_receipt_before_commit(self):
+        self._exercise_approved_native_package(receive=True, reviewed_a11="cli-sync")
+
+    def test_publisher_cli_never_downgrades_incomplete_or_incompatible_explicit_release(self):
+        core = UPLOAD.package_core
+        facts = ["--native-a11", "v3.1.4", "1"*40, "2"*40, "3"*40,
+                 "/public-fixture/must-not-be-opened.txt", "4"*64]
+        for tool in (UPLOAD, SYNC):
+            base = ["public-project", "fixture.invalid"]
+            with self.subTest(tool=tool.__name__), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as missing:
+                    tool.parse_args(base + facts[:-1])
+                self.assertEqual(missing.exception.code, 2)
+                with mock.patch.object(core, "_read_frozen_regular_bytes", side_effect=AssertionError("read")):
+                    for extra in (["--dry-run"], ["--validation-only"], ["--runtime", "docker"], facts):
+                        args = tool.parse_args(base + facts + extra)
+                        with self.assertRaises(ValueError):
+                            core.publisher_native_resolver(args, "public-project", None, None)
+                    selected = tool.parse_args(base + facts)
+                    with self.assertRaises(ValueError):
+                        core.publisher_native_resolver(selected, "public-project", lambda: None, None)
+                    self.assertIsNone(core.publisher_native_resolver(tool.parse_args(base), "public-project", None, None))
+
+    def _reviewed_sync_holder_boundary(self, project, version, tested, tested_tree, tagged, approved, *, pipe=False, cli=False):
+        core = SYNC.project_contract
+        tag = self.git("rev-parse", "refs/tags/" + version).decode().strip()
+        body = ("\n".join((
+            f"[INFO] prepush_check {version} --stage push; doc /public",
+            *(f"[OK] P1 {label} /public/example: tag {version} is annotated and names the ledger commit "
+              f"{tagged}, the claude/http-v3.1 tip and the main tree HEAD"
+              for label in ("work clone", "main tree")),
+            "--- sub-tool outputs ---", "RESULT: PASS", "",
+        ))).encode()
+        pin = hashlib.sha256(body).hexdigest()
+        expected_manifest = core.write_deployment_source_manifest(
+            self.repo.parent / "sync-expected-manifest").read_bytes()
+        expected = {"schema_version": 1, "source_commit": tagged, "release_id": version,
+                    "project": project.name, "source_manifest_sha256": hashlib.sha256(expected_manifest).hexdigest()}
+        encode = SYNC._encode_local_native_sync_carrier
+        cases = (("pipe-ok", "pipe-drift", "pipe-lost-proof", "pipe-lost-release") if pipe else (
+            "selected", "changed-receipt", "changed-manifest", "first-gate-red", "postfreeze-red",
+            "absent", "dry-run", "validation", "docker"))
+        for case in cases:
+            if cli and case not in ("pipe-ok", "pipe-lost-release"):
+                continue
+            with self.subTest(case=case):
+                events, encoded = [], []
+                receipt = self.repo.parent / "public-sync-push-report.txt"
+                if cli:
+                    receipt.write_bytes(body)
+                def gate(label, **kwargs):
+                    events.append(label)
+                    if cli and case == "pipe-lost-release" and label == "verify" and events.count("verify") == 3:
+                        receipt.write_bytes(body + b"changed before commit\n")
+                    if (case, label) in (("first-gate-red", "gate"), ("postfreeze-red", "verify")):
+                        raise RuntimeError(case)
+                    if case == "pipe-lost-proof" and label == "verify" and events.count("verify") == 2:
+                        raise RuntimeError("synthetic normal proof expired")
+                    if case != "validation":
+                        approved(**kwargs)
+                def select():
+                    events.append("select")
+                    if case == "pipe-lost-release" and events.count("select") == 2:
+                        raise ValueError("synthetic release withdrawn before commit")
+                    # The publisher's independently generated manifest can differ from the
+                    # already frozen sender bytes. Even semantically identical JSON is not exact.
+                    def changed_manifest(path):
+                        path.write_bytes(expected_manifest + b"\n")
+                        return path
+                    with (mock.patch.object(core, "write_deployment_source_manifest", side_effect=changed_manifest)
+                          if case == "changed-manifest" else nullcontext()):
+                        return core._select_a11_native_release(
+                            release_id=version, project=project.name, tag_object=tag,
+                            tested_commit=tested, tested_tree=tested_tree, push_receipt_sha256=pin,
+                            read_push_receipt=lambda: body + b"changed" if case == "changed-receipt" else body,
+                            verify_normal_full=approved)
+                def capture(*a, **kw):
+                    raw = encode(*a, **kw)
+                    self.assertEqual(kw["frozen_manifest"], expected_manifest)
+                    if raw is not None:
+                        encoded.append(json.loads(raw))
+                    return raw
+                def first_remote(args):
+                    events.append("remote")
+                    raise RuntimeError("offline transport sentinel")
+                args = sync_args(runtime="docker" if case == "docker" else "native",
+                                 dry_run=case == "dry-run", validation_only=case == "validation")
+                with (ExitStack() as additional, (nullcontext() if cli else mock.patch.object(SYNC, "parse_args", return_value=args)),
+                      mock.patch.object(SYNC, "validate_args"), mock.patch.object(SYNC, "resolve_project", return_value=project),
+                      mock.patch.object(SYNC, "build_jobs", return_value=[]),
+                      mock.patch.object(SYNC, "load_frozen_password_contract", return_value=object()),
+                      mock.patch.object(SYNC, "run_predeploy_test_gate", side_effect=lambda **kw: gate("gate", **kw)),
+                      mock.patch.object(SYNC, "verify_predeploy_test_approval", side_effect=lambda **kw: gate("verify", **kw)),
+                      mock.patch.object(SYNC, "_encode_local_native_sync_carrier", side_effect=capture),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as diag):
+                    if pipe:
+                        installed = self._local_sync_transport(
+                            additional, args, case, expected_manifest, expected, events)
+                    else:
+                        additional.enter_context(mock.patch.object(SYNC, "acquire_remote_deployment_lock",
+                                                                   side_effect=first_remote))
+                    if cli:
+                        argv = ["sync-code.py", str(project), "fixture.invalid", "--runtime", "native",
+                                "--remote-root", str(installed), "--no-sudo", "--native-a11",
+                                version, tag, tested, tested_tree, str(receipt), pin]
+                        with mock.patch.object(sys, "argv", argv):
+                            rc = SYNC.main()
+                    else:
+                        rc = SYNC.main([], **({} if case == "absent" else {"approved_native_release": select}))
+                self.assertEqual(int(case != "pipe-ok"), rc, diag.getvalue())
+                if pipe:
+                    self.assertEqual(encoded, [expected])
+                    if cli:
+                        self.assertEqual(events, ["gate", "verify", "verify", "local-holder", "marker", "verify"] +
+                                         (["verify"] if case == "pipe-ok" else []))
+                    else:
+                        self.assertEqual(events, ["gate", "verify", "select", "local-holder", "marker", "verify"] +
+                                         ([] if case == "pipe-lost-proof" else ["select"]))
+                    slot = installed / "deployment-source-provenance.json"
+                    if case == "pipe-ok":
+                        self.assertEqual(json.loads(slot.read_bytes()), expected)
+                        self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o600)
+                        self.assertTrue((installed / ".native-source-installed.lock").is_file())
+                        self.assertFalse((installed / ".sync-code-in-progress").exists())
+                    else:
+                        self.assertFalse(slot.exists())
+                        self.assertFalse((installed / ".native-source-installed.lock").exists())
+                        self.assertTrue((installed / ".sync-code-in-progress").is_file())
+                    continue
+                if case in ("selected", "changed-receipt", "changed-manifest"):
+                    self.assertEqual(events, ["gate", "verify", "select"] + (["remote"] if case == "selected" else []))
+                    self.assertEqual(encoded, [expected] if case == "selected" else [])
+                    self.assertIn({"selected": "offline transport sentinel", "changed-receipt": "retained digest",
+                                   "changed-manifest": "frozen source manifest"}[case], diag.getvalue())
+                elif case in ("first-gate-red", "postfreeze-red"):
+                    self.assertEqual(events, ["gate"] if case == "first-gate-red" else ["gate", "verify"])
+                    self.assertEqual(encoded, [])
+                else:
+                    self.assertEqual(events, (["remote"] if case == "dry-run" else ["gate", "verify", "remote"]))
+                    self.assertIn("offline transport sentinel", diag.getvalue())
+                    self.assertEqual(encoded, [])
+
+    def _local_sync_transport(self, stack, args, case, manifest, expected, events):
+        """Replace SSH/rsync and host observation, retaining the actual locked receiver/commit."""
+        root = self.repo.parent / (case + "-installed")
+        state = self.repo.parent / (case + "-state")
+        shutil.copytree(self.repo, root, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        root.chmod(0o700)
+        state.mkdir(0o700)
+        destination = root / SYNC.project_contract.DEPLOYMENT_SOURCE_MANIFEST_RELATIVE
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(manifest)
+        destination.chmod(0o644)
+        args.remote_root, args.sudo = str(root), False
+        canonical = (json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        original = SYNC.remote_deployment_lock_command
+        def local_ssh(args, *, guard_source):
+            remote = shlex.split(original(args, guard_source=guard_source)[-1])
+            self.assertEqual(remote[:3], ["python3", "-c", SYNC.project_contract.REMOTE_GUARD_STDIN_BOOTSTRAP])
+            self.assertEqual(remote[remote.index("--native-carrier-sha256") + 1], hashlib.sha256(canonical).hexdigest())
+            self.assertEqual(remote[remote.index("--source-manifest-sha256") + 1], hashlib.sha256(manifest).hexdigest())
+            # Retain the real length/digest-checking bootstrap and receiver parser. Only
+            # substitute the owned state directory and prohibit host observation/commands.
+            body, final = remote[2].rsplit("exec(code,", 1)
+            self.assertEqual(final, "{'__name__':'__main__','__package__':None})\n")
+            fixture = """
+import functools, pathlib, subprocess, types
+g = types.ModuleType('offline_sync_guard')
+sys.modules[g.__name__] = g
+exec(code, g.__dict__)
+args = g.parser().parse_args()
+state = args.root.parent / (args.root.name.removesuffix('-installed') + '-state')
+assert state.is_dir() and args.holder and not args.payload and args.runtime == 'native'
+def forbidden(*args, **kw):
+    raise AssertionError('no host operations in local receiver')
+g.quiesce_for_source_update = lambda *a, **kw: False
+subprocess.run = subprocess.Popen = os.kill = forbidden
+g.run_lock_holder = functools.partial(g.run_lock_holder, state_root=state)
+sys.exit(g.main())
+"""
+            events.append("local-holder")
+            return [sys.executable, "-I", "-S", "-B", "-c", body + fixture, *remote[3:]]
+        def marker(args, *, present):
+            self.assertIs(present, True)
+            self.assertFalse((root / "deployment-source-provenance.json").exists())
+            (root / ".sync-code-in-progress").touch(mode=0o600)
+            if case == "pipe-drift":
+                self.assertIn("tools/deploy-upload-archive.py", [member["path"] for member in json.loads(manifest)["files"]])
+                with (root / "tools/deploy-upload-archive.py").open("ab") as member:
+                    member.write(b"\n# simulated transfer drift\n")
+            events.append("marker")
+        def zero_data_changes(jobs, args):
+            # Carrier-only release: unchanged payload bytes require no rsync, but the
+            # holder still verifies the actual installed tree before committing provenance.
+            (authority,) = jobs
+            self.assertEqual(authority.label, "code:deployment-source-manifest")
+            self.assertEqual(SYNC.rsync_command(authority, args)[1], "-rlptDz")
+            return ()
+        for name, implementation in (
+                ("remote_deployment_lock_command", local_ssh),
+                ("prepare_global_sync", lambda *_: SimpleNamespace(changed=False)),
+                ("sync_jobs_have_changes", zero_data_changes),
+                ("remote_management_placeholder_needed", lambda *_: False),
+                ("ensure_remote_directories", lambda *_: None), ("set_remote_sync_marker", marker),
+                ("ensure_remote_management_placeholder", lambda *_: None), ("commit_remote_global", lambda *_: None)):
+            stack.enter_context(mock.patch.object(SYNC, name, side_effect=implementation))
+        stack.enter_context(mock.patch.object(SYNC, "run_job", side_effect=AssertionError("no transfers expected")))
+        return root
+
+    def test_local_deploy_archive_applies_same_selected_native_bytes_without_transport_hint(self):
+        self._exercise_approved_native_package(receive=True, ordinary_versions=True, local_install=True)
+
+    def _exercise_approved_native_package(self, *, receive, ordinary_versions=False, public_route=None, reviewed_a11=None, local_install=False):
+        """Producer boundary only: no remote, actual release proof, installation or version claim."""
+        from test_cases import run_related_tests as gate
+        from test_cases.test_upload_package_contract import UploadPackageContractTests
+
+        base = self.repo
+        self.repo, day0, project = UploadPackageContractTests._minimal_package_workspace(base)
+        version_paths = (
+            "infiniband/bringup/xdr-upgrade/upgrade.py",
+            "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+            "tools/fleet_ssh.py", "tools/operator_identity.py", "tools/ssh_key_preparation.py",
+        ) if ordinary_versions else ()
+        if receive:
+            # Only publicly known source code/fixture inputs; the receiver never executes tar content.
+            for name in ("monitor", "ethernet", "infiniband", "nvlink"):
+                (self.repo / name).mkdir(exist_ok=True)
+            for leaf in ("deploy-upload-archive.py", "deployment_prewrite_guard.py"):
+                shutil.copyfile(TOOLS / leaf, self.repo / "tools" / leaf)
+            for rel in version_paths:
+                (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(TOOLS.parent / rel, self.repo / rel)
+        self.git("init", "--quiet", "--template=")
+        ledger = self.repo / self.LEDGER
+        ledger.parent.mkdir()
+        ledger.write_text("{}\n", encoding="ascii")
+        lock = self.repo / gate.CONTAINER_TOPLEVEL_LOCK_RELATIVE
+        lock.write_text("# Public mock package dependency lock\n", encoding="ascii")
+        impact = ledger.parent / "public-impact.json"
+        impact.write_text('{"fixture":"inert source-only exercise"}\n', encoding="ascii")
+        self.git("add", "--", ".")
+        self.git("commit", "--quiet", "-m", "synthetic source before full-proof ledger")
+        tested = self.git("rev-parse", "HEAD").strip().decode()
+        tested_tree = self.git("rev-parse", "HEAD^{tree}").strip().decode()
+        paths = self.git("ls-files", "-z").decode().rstrip("\0").split("\0")
+
+        def snapshot():
+            # Every fixture source byte is bound; the changing ledger is not a source input.
+            def digest(path):
+                data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
+                return hashlib.sha256(data).hexdigest()
+            return gate.Snapshot(digest(impact), {}, {}, {
+                p: digest(self.repo / p) for p in paths if p != self.LEDGER
+            })
+
+        snap = snapshot()
+        env = {"container_toplevel_lock_sha256": snap.support[lock.name], "fixture": "public simulation"}
+        result = gate.snapshot_as_json(snap)
+        result["full_suite_attestation"] = gate.full_suite_attestation(snap, environment=env)
+        ledger.write_text(json.dumps(result, sort_keys=True) + "\n", encoding="ascii")
+        self.git("add", "--", self.LEDGER)
+        self.git("commit", "--quiet", "-m", "synthetic ledger only")
+        tagged = self.git("rev-parse", "HEAD").strip().decode()
+        label = "v3.1.4" if reviewed_a11 else "v3.1.10"  # Isolated synthetic repository only.
+        self.git("tag", "-a", "synthetic-release", tagged, "-m", "Not a version tag")
+        self.assertTrue(_private_ledger_commit_pair_matches(
+            _PrototypeReleaseIntent(label, project.name, tagged, tested, tested_tree), self.git))
+
+        calls = []
+        def approved(*, validation_only=False):
+            self.assertIs(validation_only, False)
+            current = snapshot()
+            record = gate.load_approvals(ledger)
+            self.assertFalse(gate.detect_pending(current, record).any())
+            with mock.patch.object(gate, "full_suite_environment", return_value=env):
+                self.assertTrue(gate.full_suite_attestation_is_current(current, record["full_suite_attestation"]))
+            calls.append("proof")
+            # The normal sender receives only success, not an invented release argument.
+
+        def fixture_manifest(dst):
+            files = [{"path": p, "type": "file", "target": None, "sha256": snap.support[p]}
+                     for p in ("tools/deployment_prewrite_guard.py", "tools/deploy-upload-archive.py", *version_paths)]
+            dst.write_text(json.dumps({"schema_version": 1, "files": files}) + "\n", encoding="ascii")
+            return dst
+
+        def inspect_instead_of_network(args, frozen, *, expected_sha256):
+            self.assertEqual(args.runtime, "native")
+            self.assertEqual(hashlib.sha256(frozen.read_bytes()).hexdigest(), expected_sha256)
+            self.assertEqual(calls, ["proof", "proof"])
+            with tarfile.open(frozen, "r:gz") as tar:
+                self.assertNotIn("deployment-source-provenance.json",
+                                 {item.name.removeprefix("./") for item in tar.getmembers()},
+                                 "local tag + gate rc alone cannot authorize reported provenance")
+            calls.append("no claim")
+
+        with (mock.patch.multiple(UPLOAD.package_core, ROOT=self.repo, DAY0=day0,
+                TOOLS_DIR=self.repo / "tools", MANIFEST=self.repo / "ztp/.setup_manifest",
+                DEPLOYMENT_PREWRITE_GUARD=self.repo / "tools/deployment_prewrite_guard.py"),
+              mock.patch.object(UPLOAD, "ROOT", self.repo),
+              (nullcontext() if receive else mock.patch.object(
+                  UPLOAD.package_core, "write_deployment_source_manifest", side_effect=fixture_manifest)),
+              mock.patch.object(UPLOAD, "run_predeploy_test_gate", side_effect=approved),
+              mock.patch.object(UPLOAD, "verify_predeploy_test_approval", side_effect=approved),
+              mock.patch.object(UPLOAD, "upload", side_effect=inspect_instead_of_network),
+              mock.patch.object(tempfile, "tempdir", str(base))):
+            def send(output, **trusted_call):
+                return UPLOAD.main([str(project), "fixture.invalid", "--runtime", "native",
+                                    "--exclude-apps", "--output", str(base / output)], **trusted_call)
+            if not reviewed_a11:
+                self.assertEqual(send("not-a-release.tar.gz"), 0)
+                self.assertEqual(calls, ["proof", "proof", "no claim"])
+                calls.clear()
+            self.git("tag", "-a", label, tagged, "-m", "Synthetic annotated version tag; no product release")
+            self.assertEqual(self.git("cat-file", "-t", "refs/tags/" + label), b"tag\n")
+            self.assertEqual(self.git("rev-parse", "refs/tags/" + label + "^{commit}").strip().decode(), tagged)
+            if reviewed_a11:
+                if reviewed_a11 in ("sync-holder", "sync-held-pipe", "cli-sync"):
+                    self._reviewed_sync_holder_boundary(project, label, tested, tested_tree, tagged, approved,
+                                                       pipe=reviewed_a11 != "sync-holder", cli=reviewed_a11 == "cli-sync")
+                    return
+                self._reviewed_a11_public_send(base, project, label, tested, tested_tree, tagged,
+                                              selected=reviewed_a11 == "selected", cli=reviewed_a11 in ("cli-senders","cli-install"),
+                                              replace_output=reviewed_a11 == "cli-replaced-output", install=reviewed_a11=="cli-install")
+                return
+            self.assertEqual(send("snapshot.tar.gz"), 0)
+            self.assertEqual(calls, ["proof", "proof", "no claim"])
+            # The caller below simulates the explicit, approved release selection;
+            # it is neither an archive member nor something discovered from the local tag.
+            staged_manifest = UPLOAD.package_core.write_deployment_source_manifest(base / "expected-manifest")
+            manifest_sha = hashlib.sha256(staged_manifest.read_bytes()).hexdigest()
+            context = UPLOAD.package_core._ApprovedNativeUploadSnapshot(
+                release_id=label, tag_object=self.git("rev-parse", "refs/tags/" + label).strip().decode(),
+                source_commit=tagged, tested_commit=tested, tested_tree=tested_tree,
+                project=project.name, source_manifest_sha256=manifest_sha)
+
+            if public_route is not None:
+                # The status gate is only success/exception. Even a valid-looking
+                # resolver returned there is not release selection. Only an explicit
+                # trusted in-process caller may supply the positive value.
+                # The code under test is main -> actual packager -> actual frozen tar.
+                # Stop at first external direct-send / local bundle publication boundary.
+                self.assertIn(public_route, ("direct", "relay"))
+                observed = []
+                def examine(frozen, digest, has_authority):
+                    self.assertEqual(hashlib.sha256(frozen.read_bytes()).hexdigest(), digest)
+                    with tarfile.open(frozen, "r:gz") as incoming:
+                        members = incoming.getmembers()
+                        carrier = [m for m in members if m.name.removeprefix("./") ==
+                                   "deployment-source-provenance.json"]
+                        self.assertEqual(len(carrier), int(has_authority),
+                            "ordinary sender must forward only independently selected release context")
+                        if has_authority:
+                            self.assertTrue(carrier[0].isfile())
+                            facts = json.loads(incoming.extractfile(carrier[0]).read())
+                            self.assertEqual(facts, {"schema_version": 1, "source_commit": tagged,
+                                "source_manifest_sha256": manifest_sha, "project": project.name,
+                                "release_id": label})
+                            self.assertNotEqual(facts["source_commit"], tested)
+                        manifests = [m for m in members if m.name.removeprefix("./") ==
+                                     "infra/docker/deployment-source-manifest.json"]
+                        self.assertEqual(len(manifests), 1)
+                        self.assertEqual(incoming.extractfile(manifests[0]).read(),
+                                         staged_manifest.read_bytes())
+                    observed.append((public_route, has_authority))
+
+                def invoke(selected, *, gate_value):
+                    calls.clear()
+                    def select_current():
+                        approved()  # The same pinned synthetic proof; check it on each resolve.
+                        return context
+                    def admit():
+                        approved()
+                        # DEFAULT preserves Mock's ordinary implicit return value.
+                        return select_current if gate_value == "unselected-callable" else mock.DEFAULT
+                    def direct(args, frozen, *, expected_sha256):
+                        self.assertEqual(public_route, "direct")
+                        self.assertEqual(args.runtime, "native")
+                        examine(frozen, expected_sha256, selected)
+                    def relay(destination, frozen, *, project_name, runtime, expected_archive_sha256):
+                        self.assertEqual(public_route, "relay")
+                        self.assertEqual((project_name, runtime), (project.name, "native"))
+                        examine(frozen, expected_archive_sha256, selected)
+                        return destination
+                    with (mock.patch.object(UPLOAD, "run_predeploy_test_gate", side_effect=admit) as proof_gate,
+                          mock.patch.object(UPLOAD, "upload", side_effect=direct),
+                          mock.patch.object(UPLOAD, "publish_relay_bundle", side_effect=relay)):
+                        trusted_call = {"approved_native_release": select_current} if selected else {}
+                        suffix = str(selected) + "-" + gate_value
+                        if public_route == "direct":
+                            rc = send("cli-" + suffix + ".tar.gz", **trusted_call)
+                        else:
+                            rc = UPLOAD.main([str(project), "--runtime", "native",
+                                "--relay-bundle", str(base / ("bundle-" + suffix))], **trusted_call)
+                    self.assertEqual(rc, 0)
+                    proof_gate.assert_called_once_with()
+                    proof_gate.return_value.assert_not_called()
+                    self.assertGreaterEqual(calls.count("proof"), 2)
+                invoke(False, gate_value="unselected-callable")
+                invoke(False, gate_value="default-mock")
+                invoke(True, gate_value="default-mock")
+                self.assertEqual(observed, [(public_route, False), (public_route, False), (public_route, True)])
+                return
+
+            def build(name, resolve, runtime="native", kind="upload"):
+                args = UPLOAD.parse_args([str(project), "fixture.invalid", "--runtime", runtime,
+                                          "--exclude-apps", "--output", str(base / name)])
+                UPLOAD.resolve_apps_policy(args)
+                return UPLOAD.package_core.create_package(
+                    args, day0_all=False, artifact_kind=kind, approved_native_release=resolve)
+
+            def approved_context():
+                approved()
+                return context
+
+            # Even on the authorized path a stale checkout leaf is not a source of carrier bytes.
+            (self.repo / "deployment-source-provenance.json").write_bytes(b'{"stale":true}\n')
+            output = build("approved.tar.gz", approved_context)
+            if local_install:
+                self._exercise_local_native_deploy(base, output, context, version_paths[:2])
+                return
+            if receive:
+                self._receive_approved_native_package(base, output, context, version_paths=version_paths)
+                return
+            with tarfile.open(output, "r:gz") as tar:
+                self.assertEqual(sum(m.name.removeprefix("./") == "deployment-source-provenance.json"
+                                     for m in tar.getmembers()), 1)
+                names = {item.name.removeprefix("./"): item for item in tar.getmembers()}
+                self.assertEqual(tar.extractfile(names["infra/docker/deployment-source-manifest.json"]).read(),
+                                 staged_manifest.read_bytes())
+                self.assertEqual(json.load(tar.extractfile(names["deployment-source-provenance.json"])), {
+                    "schema_version": 1, "source_commit": tagged, "release_id": label,
+                    "project": project.name, "source_manifest_sha256": manifest_sha})
+            for field, bad in (("tag_object", tested), ("source_commit", tested), ("tested_tree", tagged),
+                               ("project", "other-project"), ("source_manifest_sha256", "a" * 64)):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    build("refused.tar.gz", lambda: context._replace(**{field: bad}))
+                self.assertFalse((base / "refused.tar.gz").exists())
+            revoked = mock.Mock(side_effect=[context, None])
+            with self.assertRaises(ValueError):
+                build("revoked.tar.gz", revoked)
+            self.assertFalse((base / "revoked.tar.gz").exists())
+            for rt, kind in (("docker", "upload"), ("native", "preview")):
+                with self.subTest(runtime=rt, kind=kind), self.assertRaises(ValueError):
+                    build("wrong-mode.tar.gz", lambda: context, rt, kind)
+                self.assertFalse((base / "wrong-mode.tar.gz").exists())
+            (self.repo / "tools/deployment_prewrite_guard.py").write_bytes(b"# synthetic drift\n")
+            with self.assertRaisesRegex(ValueError, "managed archive"):
+                build("drift.tar.gz", lambda: context)
+            self.assertFalse((base / "drift.tar.gz").exists())
+
+    def _exercise_local_native_deploy(self, base, output, context, version_paths):
+        from test_cases.test_deploy_upload_archive import load_installer
+        from dataclasses import replace
+        installer = load_installer()
+        expected_fields = dict(source_commit=context.source_commit, source_manifest_sha256=context.source_manifest_sha256,
+                               release_id=context.release_id, project=context.project)
+        self.assertNotEqual(os.geteuid(), 0)
+        with UPLOAD.frozen_archive_for_upload(output) as (frozen, publisher_sha):
+            # Publisher freezes the expectation before either receiver obtains the file.
+            expected = installer._NativeReleaseAuthority(archive_sha256=publisher_sha, **expected_fields)
+            copies = [base/"source-a.tar.gz", base/"opaque-copy.bin"]
+            for path in copies:
+                shutil.copyfile(frozen, path)
+                path.chmod(0o600)
+        for i, incoming in enumerate(copies):
+            scope = base / ("owned-install-" + str(i))
+            root, state = scope/"live", scope/"state"
+            for directory in (scope, root, state):
+                directory.mkdir(mode=0o700)
+            options = dict(root=root, owned_native_state=state, required_uid=os.geteuid(),
+                           installer_path=Path(installer.__file__), verify_only=False,
+                           python_executable=sys.executable,
+                           guard_environment={"PATH":"/usr/bin:/bin", "TMPDIR":str(scope),
+                                              "HOME":str(scope), "PYTHONDONTWRITEBYTECODE":"1"})
+            for runtime, bad in (("native", None), ("docker", expected),
+                                 ("native", replace(expected, archive_sha256="0"*64))):
+                with self.subTest(transport=i, rejected=runtime, has_release=bad is not None):
+                    with self.assertRaises(installer.InstallError):
+                        installer.deploy_archive(incoming, runtime=runtime, expected_native_release=bad, **options)
+                    self.assertEqual(list(root.iterdir()), [])
+                    self.assertEqual(list(state.iterdir()), [])
+            result = installer.deploy_archive(incoming, runtime="native", expected_native_release=expected, **options)
+            self.assertEqual((result.project, result.archive_sha256, result.next_runtime),
+                             (context.project, publisher_sha, "native"))
+            committed = root / "deployment-source-provenance.json"
+            self.assertEqual(json.loads(committed.read_bytes()), {"schema_version":1, **expected_fields})
+            self.assertEqual(committed.read_bytes(), (state/"committed-native-source.json").read_bytes())
+            self.assertFalse((root/".sync-code-in-progress").exists())
+            self.assertNotEqual(context.source_commit, context.tested_commit)
+            self.assertEqual(len(version_paths), 2)
+            for rel in version_paths:
+                shown = subprocess.check_output(
+                    [sys.executable, "-I", "-S", "-B", str(root / rel), "--version"],
+                    cwd=scope, env={"PATH": "/usr/bin:/bin", "HOME": str(scope)},
+                    stdin=subprocess.DEVNULL, timeout=20, text=True).strip()
+                self.assertTrue(shown.endswith("(source commit " + context.source_commit + ")"), shown)
+                self.assertNotIn(context.tested_commit, shown)
+
+    def _receive_approved_native_package(self, base, output, context, *, version_paths=()):
+        from test_cases.test_deploy_upload_archive import load_installer
+        installer, guard = load_installer(), guard_module()
+        receiver = base / "receiving"
+        root, state = receiver / "installed", receiver / "state"
+        for p in (receiver, root, state):
+            p.mkdir(mode=0o700)
+        arrived = receiver / "opaque-payload.tar.gz"
+        fields = dict(project=context.project, source_commit=context.source_commit, release_id=context.release_id,
+                      source_manifest_sha256=context.source_manifest_sha256)
+        with UPLOAD.frozen_archive_for_upload(output) as (frozen, publisher_sha):
+            # The sending side fixes the expected digest BEFORE delivering the bytes.
+            expected = installer._NativeReleaseAuthority(archive_sha256=publisher_sha, **fields)
+            wanted = guard._NativeArchiveReleaseAuthority(archive_sha256=publisher_sha, **fields)
+            shutil.copyfile(frozen, arrived)
+        arrived.chmod(0o600)
+        with installer._verified_open_inputs(
+                arrived, Path(installer.__file__), required_uid=os.geteuid(),
+                verify_native_provenance=True, expected_native_release=expected) as (verified, fd, opened):
+            self.assertEqual(verified.guard_source.encode("utf-8"), Path(guard.__file__).read_bytes())
+            self.assertEqual((verified.archive_sha256, verified.source_manifest_sha256, verified.project),
+                             (publisher_sha, context.source_manifest_sha256, context.project))
+            custody = guard._commit_owned_native_archive(http_root=root, state_root=state, archive_fd=fd,
+                                                        release=wanted, runtime="native")
+            self.assertTrue(os.path.samestat(os.fstat(fd), opened))
+        name = "committed-native-source.json"
+        installed_receipt = root / "deployment-source-provenance.json"
+        self.assertEqual(installed_receipt.read_bytes(), (state / name).read_bytes())
+        self.assertFalse(installed_receipt.samefile(state / name))
+        self.assertEqual(stat.S_IMODE(installed_receipt.stat().st_mode), 0o600)
+        witness = installer._NativeInstalledProvenanceWitness(
+            root_identity=custody[0], state_identity=custody[1], receipt_name=name,
+            receipt_identity=custody[2], receipt_sha256=custody[3], **fields)
+        with ExitStack() as files:
+            rfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            files.callback(os.close, rfd)
+            sfd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+            files.callback(os.close, sfd)
+            reported = installer._read_native_installed_source_commit(
+                root_path=root, root_fd=rfd, state_path=state, state_fd=sfd,
+                receipt_name=name, witness=witness)
+        self.assertEqual(reported, context.source_commit)
+        self.assertNotEqual(reported, context.tested_commit)
+        if version_paths:
+            def query(rel):
+                # Isolated process, ordinary installed entry, no receipt locator or release context supplied.
+                return subprocess.check_output(
+                    [sys.executable, "-I", "-S", "-B", str(root / rel), "--version"], cwd=receiver,
+                    env={"PATH": "/usr/bin:/bin", "HOME": str(receiver)}, stdin=subprocess.DEVNULL,
+                    timeout=20, text=True).strip()
+            for rel in version_paths[:2]:
+                with self.subTest(entry=rel):
+                    self.assertIn("(source commit "+context.source_commit+")", query(rel))
+                    self.assertNotIn(context.tested_commit, query(rel))
+            marker = root / guard.SYNC_MARKER_NAME
+            marker.touch(mode=0o600)
+            for rel in version_paths[:2]:
+                with self.subTest(pending=rel):
+                    self.assertNotIn(context.source_commit, query(rel))
+            marker.unlink()
+            original = installed_receipt.read_bytes()
+            good = json.loads(original)
+            for label, bad in (
+                ("noncanonical", original + b" "),
+                ("additional-field", dict(good, comment="not authority")),
+                ("other-manifest", dict(good, source_manifest_sha256="0" * 64)),
+                ("other-project", dict(good, project="another-public-project")),
+            ):
+                installed_receipt.write_bytes(bad if isinstance(bad, bytes) else
+                    (json.dumps(bad, sort_keys=True, separators=(",", ":"))+"\n").encode("ascii"))
+                for rel in version_paths[:2]:
+                    with self.subTest(damaged_receipt=label,entry=rel):
+                        self.assertTrue(query(rel).endswith("(source commit unknown)"))
+            # A stale/misplaced stamp and carrier must never execute checkout
+            # or external helper code just to display a read-only version.
+            installed_receipt.write_bytes(original)
+            (root / ".git").mkdir()
+            sentinel = receiver / "public-helper-ran"
+            decoy = receiver / "public-decoy-guard.py"
+            decoy.write_text("from pathlib import Path\nPath("+repr(str(sentinel))+").touch()\n"
+                             "def installed_native_source_commit(_): return 'f'*40\n",encoding="ascii")
+            helper = root / "tools/deployment_prewrite_guard.py"
+            helper.unlink(); helper.symlink_to(decoy)
+            for rel in version_paths[:2]:
+                with self.subTest(untrusted_helper=rel):
+                    sentinel.unlink(missing_ok=True)
+                    displayed = query(rel)
+                    self.assertFalse(sentinel.exists(), "--version executed the external decoy")
+                    self.assertNotIn("f"*40, displayed)
+                    self.assertNotIn("source commit", displayed)
+            (root / ".git").rmdir()
+            for rel in version_paths[:2]:
+                with self.subTest(installed_tree_never_executes_helper=rel):
+                    self.assertIn(context.source_commit, query(rel))
+                    self.assertFalse(sentinel.exists())
+
+    def test_wrong_tree_parent_source_or_ledger_mode_never_binds_release_identity(self):
+        accepted_pair = self.intent(self.ledger_commit)
+        tagged_tree = self.git("rev-parse", self.ledger_commit + "^{tree}").strip().decode("ascii")
+        (self.repo / self.LEDGER).write_bytes(b'{"fixture": "other result"}\n')
+        indirect_child = self.commit("not a direct child of tested", self.ledger_commit)
+        dual_parents = self.commit("not a single parent", self.tested_commit, self.ledger_commit)
+        mode_drift = self.commit("wrong ledger mode", self.tested_commit, chmod="+x")
+        (self.repo / self.SOURCE).write_bytes(b"# not executed; synthetic changed source\n")
+        source_drift = self.commit("also changes source", self.tested_commit, chmod="-x")
+        for distinct in (
+            accepted_pair._replace(tested_tree=tagged_tree),
+            accepted_pair._replace(tested_commit="ff" * 20),
+            accepted_pair._replace(tagged_commit="ff" * 20),
+            self.intent(indirect_child), self.intent(dual_parents),
+            self.intent(mode_drift), self.intent(source_drift),
+        ):
+            with self.subTest(pair=distinct):
+                self.assertFalse(_private_ledger_commit_pair_matches(distinct, self.git))
+
+
 class ArchiveDeploymentLockTests(unittest.TestCase):
+    def test_guard_refuses_mixed_owned_install_and_sync_pin_before_either_operation(self):
+        guard = guard_module()
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Path(directory).resolve()
+            root, state = scope / "live", scope / "state"
+            for holder, pin in (([], "5" * 64), (["--holder"], "5" * 64), ([], "")):
+                args = ["--lock", str(root / guard.DEFAULT_DEPLOYMENT_LOCK_NAME), "--root", str(root),
+                        "--runtime", "native", "--archive-fd", "3", "--archive-sha256", "3" * 64,
+                        "--source-manifest-sha256", "4" * 64, "--native-carrier-sha256", pin,
+                        "--owned-native-install", str(state), "a" * 40, "customer", '"public"', *holder]
+                err = io.StringIO()
+                with self.subTest(holder=bool(holder)), redirect_stderr(err), ExitStack() as stack:
+                    for entry in ("_commit_owned_native_archive", "run_locked_archive", "run_lock_holder"):
+                        stack.enter_context(mock.patch.object(guard, entry, side_effect=AssertionError(entry)))
+                    self.assertEqual(guard.main(args), 74)
+                    self.assertIn("native sync pin cannot be combined with owned archive installation", err.getvalue())
+                    self.assertEqual(list(scope.iterdir()), [])
+
     def test_guard_public_options_have_individual_help(self):
         missing = [
             ", ".join(action.option_strings)
@@ -2345,6 +4297,669 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
                 os.close(descriptor)
             self.assertTrue(mutated)
             self.assertEqual([], list(staging_parent.iterdir()))
+
+    def test_unbound_native_carrier_in_direct_receiver_refuses_before_any_staging(self):
+        guard = guard_module()
+
+        class ReachedStaging(AssertionError):
+            pass
+
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=owned, prefix="h7-direct-receiver-order-") as directory:
+            base = Path(directory).resolve(strict=True)
+            self.assertEqual(owned, base.parent)
+            root, state = base / "absent-live", base / "absent-state"
+            literal_leaf = "deployment-source-provenance.json"
+            cases = (
+                ("legacy", ()),
+                ("carrier", ((literal_leaf, b"{}\n"),)),
+                ("implicit-carrier-tree", ((literal_leaf + "/child", b"synthetic child\n"),)),
+            )
+            fixtures = [(label, self._minimal_overlay_archive(base, name=label + ".tgz", extra_members=members))
+                        for label, members in cases]
+            with ExitStack() as isolated:
+                stage = isolated.enter_context(mock.patch.object(guard.tempfile, "gettempdir", side_effect=
+                    ReachedStaging("attempted extraction staging before independent authority refusal")))
+                stops = [isolated.enter_context(mock.patch.object(
+                    guard, name, side_effect=AssertionError("unexpected prewrite: " + name),
+                )) for name in ("_live_capacity_authority", "ensure_deployment_root", "safe_lock",
+                                "quiesce_for_source_update", "_write_sync_marker", "finalize_source_update")]
+                for label, (source, archive_sha, manifest) in fixtures:
+                    for authority in ("path", "held-fd"):
+                        with self.subTest(archive=label, transport=authority), source.open("rb") as opened:
+                            stage.reset_mock()
+                            expected = (self.assertRaises(ReachedStaging) if label == "legacy" else
+                                        self.assertRaisesRegex(guard.GuardError, "requires independent release authority"))
+                            with expected:
+                                guard.run_locked_archive(
+                                    root / ".deployment.lock", root, source if authority == "path" else None,
+                                    archive_sha, hashlib.sha256(manifest).hexdigest(), runtime="native", state_root=state,
+                                    _archive_fd=opened.fileno() if authority == "held-fd" else None,
+                                )
+                            if label == "legacy":
+                                stage.assert_called_once_with()
+                            else:
+                                stage.assert_not_called()
+                for stop in stops:
+                    stop.assert_not_called()
+            self.assertFalse(root.exists())
+            self.assertFalse(state.exists())
+
+    def test_modern_receiver_never_falls_back_and_keeps_matching_proof_diagnostic_only(self):
+        guard = guard_module()
+
+        class ReachedReadOnlyCapacity(AssertionError):
+            pass
+
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=owned, prefix="h7-modern-receiver-order-") as directory:
+            base = Path(directory).resolve(strict=True)
+            self.assertEqual(owned, base.parent)
+            publisher, relay = base / "publisher", base / "relay"
+            publisher.mkdir(mode=0o700)
+            relay.mkdir(mode=0o700)
+            root, state = relay / "absent-live", relay / "absent-state"
+            lock = root / ".deployment.lock"
+            project = "offline-project"
+            inputs = (
+                (f"DAY0-Prepare/{project}/01-global.yaml", b"schema_version: 2\n"),
+                (f"DAY0-Prepare/{project}/02-devices_config.csv", b"hostname\nexample\n"),
+                (f"DAY0-Prepare/{project}/02-dhcp-subnet_config.csv", b"subnet\n192.0.2.0/24\n"),
+            )
+            legacy, _sha, manifest = self._minimal_overlay_archive(publisher, extra_members=inputs)
+            manifest_sha = hashlib.sha256(manifest).hexdigest()
+            intended = _PrototypeReleaseIntent("offline-release", project, "a" * 40, "b" * 40, "c" * 40)
+            independent_intent = _PrototypeReleaseIntent("offline-release", "offline-project", "a" * 40,
+                                                         "b" * 40, "c" * 40)
+            self.assertIsNot(intended, independent_intent)
+            issued = {}
+            arranged = []
+            for label, release_id, accept in (
+                ("no-publisher-record", None, False), ("expected-carrier-missing", None, False),
+                ("carrier-release-mismatch", "not-the-approved-release", False),
+                ("exact-modern", "offline-release", True),
+            ):
+                entries = inputs
+                if release_id is not None:
+                    entries += (("deployment-source-provenance.json", json.dumps(dict(
+                        schema_version=1, source_commit="a" * 40, project="offline-project",
+                        release_id=release_id, source_manifest_sha256=manifest_sha,
+                    )).encode("ascii")),)
+                published, archive_sha, recorded_manifest = self._minimal_overlay_archive(
+                    publisher, extra_members=entries, name=label + ".tgz",
+                )
+                self.assertEqual(manifest, recorded_manifest)
+                # Freeze independent issuer records before the receiver copy is created.
+                token = ("synthetic publisher fixture " + label).encode("ascii")
+                issued[token] = _PrototypePublisherProof(independent_intent, archive_sha, manifest_sha)
+                incoming = relay / published.name
+                incoming.write_bytes(published.read_bytes())
+                relay_sha = hashlib.sha256(incoming.read_bytes()).hexdigest()
+                self.assertEqual(archive_sha, relay_sha)
+                arranged.append((label, token, incoming, relay_sha, accept))
+            self.assertTrue(legacy.is_file())
+            record = publisher / "synthetic-release-proof.record"
+            with ExitStack() as isolated:
+                directory_fd = os.open(publisher, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                isolated.callback(os.close, directory_fd)
+                identity = os.fstat(directory_fd)
+                configured = _PrivatePublisherDirectoryBinding(
+                    directory_fd, identity.st_dev, identity.st_ino, os.getuid(),
+                )
+                capacity = isolated.enter_context(mock.patch.object(guard, "_live_capacity_authority", side_effect=
+                    ReachedReadOnlyCapacity("matching proof reached a diagnostic read-only boundary")))
+                stage = isolated.enter_context(mock.patch.object(guard.tempfile, "gettempdir", side_effect=
+                    AssertionError("modern release attempted a staging or legacy fallback")))
+                stops = [isolated.enter_context(mock.patch.object(
+                    guard, name, side_effect=AssertionError("unexpected prewrite: " + name),
+                )) for name in ("ensure_deployment_root", "safe_lock", "quiesce_for_source_update",
+                                "_write_sync_marker", "_apply_prepared_archive_overlay", "finalize_source_update")]
+                expected_errors = {
+                    "no-publisher-record": "independent publisher record is absent or disagrees",
+                    "expected-carrier-missing": "provenance carrier must be a bounded regular member",
+                    "carrier-release-mismatch": "provenance release_id does not match independent authority",
+                }
+                for label, token, incoming, relay_sha, accept in arranged:
+                    with self.subTest(case=label), incoming.open("rb") as opened:
+                        capacity.reset_mock()
+                        if label != "no-publisher-record":
+                            with record.open("xb") as stream:
+                                stream.write(token)
+                            record.chmod(0o600)
+                        try:
+                            os.lseek(opened.fileno(), 11, os.SEEK_SET)
+                            expected = (self.assertRaises(ReachedReadOnlyCapacity) if accept else
+                                        self.assertRaisesRegex(guard.GuardError, expected_errors[label]))
+                            with expected:
+                                _diagnose_private_expected_publisher_archive(
+                                    guard, directory=configured, decode_fixture=issued.__getitem__, intended=intended,
+                                    lock_path=lock, http_root=root, state_root=state, descriptor=opened.fileno(),
+                                    archive_sha256=relay_sha, manifest_sha256=manifest_sha,
+                                )
+                            self.assertEqual(11, os.lseek(opened.fileno(), 0, os.SEEK_CUR))
+                            if accept:
+                                capacity.assert_called_once()
+                            else:
+                                capacity.assert_not_called()
+                        finally:
+                            if record.exists():
+                                record.unlink()
+                stage.assert_not_called()
+                for stop in stops:
+                    stop.assert_not_called()
+            self.assertFalse(root.exists())
+            self.assertFalse(state.exists())
+
+    def test_held_native_archive_requires_independent_provenance_before_live_boundary(self):
+        guard = guard_module()
+
+        class LiveCapacityReached(AssertionError):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, state = base / "absent-live", base / "absent-state"
+            staging_parent = base / "staging"
+            staging_parent.mkdir(mode=0o700)
+            project = "owned-example"
+            inputs = (
+                (f"DAY0-Prepare/{project}/01-global.yaml", b"schema_version: 2\n"),
+                (f"DAY0-Prepare/{project}/02-devices_config.csv", b"hostname\nexample\n"),
+                (f"DAY0-Prepare/{project}/02-dhcp-subnet_config.csv", b"subnet\n192.0.2.0/24\n"),
+            )
+            legacy, legacy_sha, manifest = self._minimal_overlay_archive(base, extra_members=inputs)
+            manifest_sha = hashlib.sha256(manifest).hexdigest()
+            carrier = json.dumps({
+                "schema_version": 1,
+                "source_commit": "1" * 40,
+                "source_manifest_sha256": manifest_sha,
+                "release_id": "synthetic-release",
+                "project": project,
+            }).encode("ascii")
+            cases = (
+                ("valid-unbound", carrier, r"native source provenance.*(independent|authority|required)"),
+                ("malformed", b"{not JSON\n", r"native source provenance.*(authority|invalid|malformed|schema|JSON)"),
+            )
+
+            def run(archive, digest):
+                with archive.open("rb") as received:
+                    return guard.run_locked_archive(
+                        root / ".deployment.lock", root, None, digest, manifest_sha,
+                        runtime="native", state_root=state,
+                        _ownership_target=(os.getuid(), os.getgid()), _archive_fd=received.fileno(),
+                    )
+
+            with ExitStack() as isolated:
+                isolated.enter_context(mock.patch.object(guard.tempfile, "gettempdir", return_value=str(staging_parent)))
+                capacity = isolated.enter_context(mock.patch.object(
+                    guard, "_live_capacity_authority",
+                    side_effect=LiveCapacityReached("held archive reached live capacity without provenance refusal"),
+                ))
+                later = (
+                    "_extract_archive_staging", "ensure_deployment_root", "safe_lock", "quiesce_for_source_update",
+                    "begin_source_update", "_write_sync_marker", "_apply_prepared_archive_overlay", "finalize_source_update",
+                )
+                stops = [isolated.enter_context(mock.patch.object(
+                    guard, name, side_effect=AssertionError(f"unexpected live boundary: {name}"),
+                )) for name in later]
+                with self.assertRaises(LiveCapacityReached):
+                    run(legacy, legacy_sha)
+                capacity.assert_called_once()
+                self.assertEqual([], list(staging_parent.iterdir()))
+                for label, body, error in cases:
+                    with self.subTest(case=label):
+                        capacity.reset_mock()
+                        archive, digest, same_manifest = self._minimal_overlay_archive(
+                            base, name=f"{label}.tar.gz",
+                            extra_members=(*inputs, ("deployment-source-provenance.json", body)),
+                        )
+                        self.assertEqual(manifest, same_manifest)
+                        with self.assertRaisesRegex(guard.GuardError, error):
+                            run(archive, digest)
+                        capacity.assert_not_called()
+                        self.assertEqual([], list(staging_parent.iterdir()))
+                for stop in stops:
+                    stop.assert_not_called()
+            self.assertFalse(root.exists())
+            self.assertFalse(state.exists())
+
+    def test_held_native_archive_binds_all_independent_expectations_before_live_boundary(self):
+        guard = guard_module()
+
+        class LiveCapacityReached(AssertionError):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            producer, receiver = base / "producer", base / "receiver"
+            producer.mkdir(mode=0o700)
+            receiver.mkdir(mode=0o700)
+            root, state = receiver / "absent-live", receiver / "absent-state"
+            staging = receiver / "staging"
+            staging.mkdir(mode=0o700)
+            project = "owned-example"
+            inputs = (
+                (f"DAY0-Prepare/{project}/01-global.yaml", b"schema_version: 2\n"),
+                (f"DAY0-Prepare/{project}/02-devices_config.csv", b"hostname\nexample\n"),
+                (f"DAY0-Prepare/{project}/02-dhcp-subnet_config.csv", b"subnet\n192.0.2.0/24\n"),
+            )
+            legacy, legacy_sha, manifest = self._minimal_overlay_archive(producer, extra_members=inputs)
+            manifest_sha = hashlib.sha256(manifest).hexdigest()
+            identity = dict(
+                source_commit="1" * 40, source_manifest_sha256=manifest_sha,
+                release_id="synthetic-release", project=project,
+            )
+            carrier = json.dumps(dict(schema_version=1, **identity)).encode("ascii")
+            emitted, archive_sha, emitted_manifest = self._minimal_overlay_archive(
+                producer, name="published.tar.gz",
+                extra_members=(*inputs, ("deployment-source-provenance.json", carrier)),
+            )
+            self.assertEqual(manifest, emitted_manifest)
+            # The expected release record is produced and retained outside
+            # the tar receiver; the guard must not infer it from the carrier.
+            release_record = producer / "independent-release.json"
+            release_record.write_text(json.dumps(dict(archive_sha256=archive_sha, **identity)), encoding="ascii")
+            held_record_bytes = release_record.read_bytes()
+            release = guard._NativeArchiveReleaseAuthority(**json.loads(held_record_bytes))
+            incoming = receiver / "received.tar.gz"
+            incoming.write_bytes(emitted.read_bytes())
+            self.assertNotEqual(emitted.stat().st_ino, incoming.stat().st_ino)
+            mutations = (
+                ("archive_sha256", "2" * 64), ("source_manifest_sha256", "3" * 64),
+                ("project", "other-owned-example"), ("source_commit", "4" * 40),
+                ("release_id", "other-synthetic-release"),
+            )
+
+            def run(archive_fd, checksum, authority=None):
+                kwargs = {} if authority is None else {"_native_release": authority}
+                return guard.run_locked_archive(
+                    root / ".deployment.lock", root, None, checksum, manifest_sha,
+                    runtime="native", state_root=state,
+                    _ownership_target=(os.getuid(), os.getgid()), _archive_fd=archive_fd, **kwargs,
+                )
+
+            with ExitStack() as isolated:
+                isolated.enter_context(mock.patch.object(guard.tempfile, "gettempdir", return_value=str(staging)))
+                capacity = isolated.enter_context(mock.patch.object(
+                    guard, "_live_capacity_authority",
+                    side_effect=LiveCapacityReached("approved fixture reached the safe pre-bootstrap boundary"),
+                ))
+                stops = [isolated.enter_context(mock.patch.object(
+                    guard, name, side_effect=AssertionError(f"unexpected live boundary: {name}"),
+                )) for name in (
+                    "_extract_archive_staging", "ensure_deployment_root", "safe_lock", "quiesce_for_source_update",
+                    "begin_source_update", "_write_sync_marker", "_apply_prepared_archive_overlay", "finalize_source_update",
+                )]
+                with legacy.open("rb") as old:
+                    with self.assertRaises(LiveCapacityReached):
+                        run(old.fileno(), legacy_sha)
+                capacity.assert_called_once()
+                self.assertEqual([], list(staging.iterdir()))
+
+                # All authority variations use the exact same opened archive,
+                # ordinary transport SHA, and independently held manifest SHA.
+                with incoming.open("rb") as received:
+                    fd = received.fileno()
+                    with self.subTest(case="exact-independent-authority"):
+                        capacity.reset_mock()
+                        with self.assertRaises(LiveCapacityReached):
+                            run(fd, archive_sha, release)
+                        capacity.assert_called_once()
+                        self.assertEqual([], list(staging.iterdir()))
+                    for field, wrong in mutations:
+                        with self.subTest(case=field):
+                            capacity.reset_mock()
+                            self.assertNotEqual(getattr(release, field), wrong)
+                            with self.assertRaisesRegex(guard.GuardError, "native source provenance.*" + field):
+                                run(fd, archive_sha, release._replace(**{field: wrong}))
+                            capacity.assert_not_called()
+                            self.assertEqual([], list(staging.iterdir()))
+                for stop in stops:
+                    stop.assert_not_called()
+            self.assertEqual(held_record_bytes, release_record.read_bytes())
+            self.assertFalse(root.exists())
+            self.assertFalse(state.exists())
+
+    def test_explicit_owned_held_native_archive_commits_receipt_only_after_success(self):
+        guard = guard_module()
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=owned, prefix="h7-native-fd-install-") as folder:
+            base = Path(folder)
+            project = "public-owned"
+            inputs = tuple((f"DAY0-Prepare/{project}/{leaf}", body) for leaf, body in (
+                ("01-global.yaml", b"schema_version: 2\n"),
+                ("02-devices_config.csv", b"hostname\nleaf01\n"),
+                ("02-dhcp-subnet_config.csv", b"subnet\n192.0.2.0/24\n")))
+            _, _, manifest = self._minimal_overlay_archive(base, extra_members=inputs)
+            fields = dict(source_commit="ab" * 20, source_manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                          release_id="v3.1.10", project=project)
+            carrier = dict(schema_version=1, **fields)
+            archive, digest, _ = self._minimal_overlay_archive(base, name="modern.tar.gz",
+                extra_members=(*inputs, ("deployment-source-provenance.json", json.dumps(carrier).encode("ascii"))))
+            release = guard._NativeArchiveReleaseAuthority(archive_sha256=digest, **fields)
+            for mode in ("wrong-authority", "no-authority", "docker", "final-step-failure",
+                         "post-link-failure", "post-link-replacement", "success"):
+                with self.subTest(mode=mode), ExitStack() as fence:
+                    receiver = base / mode
+                    root, state = receiver / "live", receiver / "state"
+                    for path in (receiver, root, state):
+                        path.mkdir(mode=0o700)
+                    receipt = state / "committed-native-source.json"
+                    for name in ("quiesce_for_source_update", "stop_native_ztp_monitors"):
+                        fence.enter_context(mock.patch.object(guard, name, side_effect=AssertionError("host operation")))
+                    fence.enter_context(mock.patch.object(guard.subprocess, "Popen", side_effect=AssertionError("host subprocess")))
+                    held = fence.enter_context(archive.open("rb", buffering=0))
+                    held.seek(13)
+                    if mode == "final-step-failure":
+                        def fail(*args, **kwargs):
+                            self.assertTrue((root / guard.SYNC_MARKER_NAME).is_file())
+                            raise guard.GuardError("synthetic final step refused")
+                        fence.enter_context(mock.patch.object(guard, "_finish_install_marker", side_effect=fail))
+                    injected = []
+                    if mode.startswith("post-link-"):
+                        unlink = os.unlink
+                        def fail_once_after_link(path, *, dir_fd=None):
+                            if (not injected and dir_fd is not None and receipt.exists()
+                                    and os.path.samestat(receipt.lstat(), os.stat(path, dir_fd=dir_fd,
+                                                                                follow_symlinks=False))):
+                                self.assertEqual(receipt.lstat().st_nlink, 2)
+                                injected.append(True)
+                                if mode == "post-link-replacement":
+                                    replacement = state / "public-replacement"
+                                    replacement.write_bytes(b"public unrelated inode\n")
+                                    os.replace(replacement, receipt)
+                                raise guard.GuardError("synthetic post-link failure")
+                            return unlink(path, dir_fd=dir_fd)
+                        fence.enter_context(mock.patch.object(guard.os, "unlink", side_effect=fail_once_after_link))
+                    selected = (release._replace(source_commit="cd" * 20) if mode == "wrong-authority"
+                                else None if mode == "no-authority" else release)
+                    def install():
+                        return guard._commit_owned_native_archive(
+                            http_root=root, state_root=state, archive_fd=held.fileno(), release=selected,
+                            runtime="docker" if mode == "docker" else "native")
+                    if mode == "success":
+                        custody = install()
+                        from test_cases.test_deploy_upload_archive import load_installer
+                        reader = load_installer()
+                        witness = reader._NativeInstalledProvenanceWitness(
+                            root_identity=custody[0], state_identity=custody[1], receipt_name=receipt.name,
+                            receipt_identity=custody[2], receipt_sha256=custody[3], **fields)
+                        rfd, sfd = (os.open(p, os.O_RDONLY | os.O_DIRECTORY) for p in (root, state))
+                        fence.callback(os.close, rfd)
+                        fence.callback(os.close, sfd)
+                        self.assertEqual(reader._read_native_installed_source_commit(
+                            root_path=root, root_fd=rfd, state_path=state, state_fd=sfd,
+                            receipt_name=receipt.name, witness=witness), release.source_commit)
+                        self.assertEqual(json.loads(receipt.read_bytes()), carrier)
+                        self.assertEqual(stat.S_IMODE(receipt.lstat().st_mode), 0o600)
+                        self.assertEqual((root / "tools/example.py").read_bytes(), b"verified-source\n")
+                        self.assertEqual((root / guard.SOURCE_MANIFEST_NAME).read_bytes(), manifest)
+                        self.assertFalse((root / guard.SYNC_MARKER_NAME).exists())
+                    else:
+                        with self.assertRaises(guard.GuardError):
+                            install()
+                        if mode.startswith("post-link-"):
+                            self.assertEqual(injected, [True])
+                        if mode == "post-link-replacement":
+                            self.assertEqual(receipt.read_bytes(), b"public unrelated inode\n")
+                        else:
+                            self.assertFalse(receipt.exists())
+                        if mode == "final-step-failure" or mode.startswith("post-link-"):
+                            self.assertTrue((root / guard.SYNC_MARKER_NAME).exists())
+                        else:
+                            self.assertEqual(list(root.iterdir()), [])
+                    installed = root / "deployment-source-provenance.json"
+                    if mode == "success":
+                        self.assertEqual(installed.read_bytes(),receipt.read_bytes())
+                        # The held archive used unsorted, spaced JSON without LF.
+                        # The guard created exact canonical bytes, not an overlay copy.
+                        self.assertEqual(installed.read_bytes(), (json.dumps(carrier,sort_keys=True,separators=(",",":"))+"\n").encode("ascii"))
+                        self.assertNotEqual(installed.read_bytes(), json.dumps(carrier).encode("ascii"))
+                        self.assertFalse(installed.samefile(receipt))
+                        self.assertEqual(stat.S_IMODE(installed.stat().st_mode),0o600)
+                    else:
+                        self.assertFalse(installed.exists())
+                    self.assertEqual(held.tell(), 13)
+
+    def test_held_native_archive_diagnostic_stops_after_real_capacity_and_preserves_fd(self):
+        import fcntl
+
+        guard = guard_module()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            producer, receiver = base / "producer", base / "receiver"
+            producer.mkdir(mode=0o700)
+            receiver.mkdir(mode=0o700)
+            root, state = receiver / "live", receiver / "state"
+            lock = root / ".deployment.lock"
+            project = "owned-project"
+            inputs = (
+                (f"DAY0-Prepare/{project}/01-global.yaml", b"schema_version: 2\n"),
+                (f"DAY0-Prepare/{project}/02-devices_config.csv", b"hostname\nexample\n"),
+                (f"DAY0-Prepare/{project}/02-dhcp-subnet_config.csv", b"subnet\n192.0.2.0/24\n"),
+            )
+            _legacy, _legacy_sha, manifest = self._minimal_overlay_archive(producer, extra_members=inputs)
+            manifest_sha = hashlib.sha256(manifest).hexdigest()
+            identity = dict(
+                source_commit="a" * 40, source_manifest_sha256=manifest_sha,
+                release_id="owned-release", project=project,
+            )
+            carrier = json.dumps(dict(schema_version=1, **identity)).encode("ascii")
+            published, archive_sha, emitted_manifest = self._minimal_overlay_archive(
+                producer, name="published.tar.gz",
+                extra_members=(*inputs, ("deployment-source-provenance.json", carrier)),
+            )
+            self.assertEqual(manifest, emitted_manifest)
+            release_record = producer / "independent-release.json"
+            release_record.write_text(json.dumps(dict(archive_sha256=archive_sha, **identity)), encoding="ascii")
+            release = guard._NativeArchiveReleaseAuthority(**json.loads(release_record.read_bytes()))
+            incoming = receiver / "received.tar.gz"
+            incoming.write_bytes(published.read_bytes())
+            before = self._tree_snapshot(base)
+
+            def run(fd, expected):
+                return guard.run_locked_archive(
+                    lock, root, None, archive_sha, manifest_sha,
+                    runtime="native", state_root=state, _archive_fd=fd, _native_release=expected,
+                )
+
+            def stable_fd_identity(fd):
+                metadata = os.fstat(fd)
+                # Ordinary read-only verification may advance access time.
+                return (metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_nlink,
+                        metadata.st_uid, metadata.st_gid, metadata.st_size,
+                        metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+            with ExitStack() as isolated:
+                real_capacity = guard._live_capacity_authority
+                capacity = isolated.enter_context(mock.patch.object(guard, "_live_capacity_authority",
+                                                                    wraps=real_capacity))
+                isolated.enter_context(mock.patch.object(
+                    guard.tempfile, "mkdtemp", side_effect=AssertionError("diagnostic attempted to stage"),
+                ))
+                stopped = [isolated.enter_context(mock.patch.object(
+                    guard, name, side_effect=AssertionError(f"unexpected live boundary: {name}"),
+                )) for name in (
+                    "_extract_archive_staging", "_extract_archive_staging_descriptor", "ensure_deployment_root",
+                    "safe_lock", "quiesce_for_source_update", "begin_source_update", "_write_sync_marker",
+                    "_apply_prepared_archive_overlay", "finalize_source_update",
+                )]
+                with incoming.open("rb", buffering=0) as held:
+                    fd = held.fileno()
+                    initial = stable_fd_identity(fd)
+                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)
+                    os.lseek(fd, 17, os.SEEK_SET)
+                    with self.assertRaisesRegex(
+                        guard.GuardError, "^native source provenance diagnostic verified; deployment is disabled$",
+                    ):
+                        run(fd, release)
+                    capacity.assert_called_once_with(root, mock.ANY)
+                    self.assertEqual(17, os.lseek(fd, 0, os.SEEK_CUR))
+                    self.assertEqual(initial, stable_fd_identity(fd))
+                    capacity.reset_mock()
+
+                    # Each mismatch is checked after reading or hashing
+                    # the exact same opened archive, not an alternate path.
+                    for offset, field, bad in (
+                        (31, "source_manifest_sha256", "b" * 64),
+                        (43, "source_commit", "c" * 40),
+                        (59, "release_id", "other-release"),
+                    ):
+                        with self.subTest(field=field):
+                            os.lseek(fd, offset, os.SEEK_SET)
+                            with self.assertRaisesRegex(guard.GuardError, "native source provenance.*" + field):
+                                run(fd, release._replace(**{field: bad}))
+                            capacity.assert_not_called()
+                            self.assertEqual(offset, os.lseek(fd, 0, os.SEEK_CUR))
+                            self.assertEqual(initial, stable_fd_identity(fd))
+                for stop in stopped:
+                    stop.assert_not_called()
+            self.assertEqual(before, self._tree_snapshot(base))
+            self.assertFalse(os.path.lexists(root))
+            self.assertFalse(os.path.lexists(state))
+            self.assertFalse(os.path.lexists(lock))
+
+    def test_private_native_archive_emitter_reaches_held_direct_diagnostic_only(self):
+        self._prove_private_native_archive_emitter_held_direct(use_proof_selector=False)
+
+    def test_private_publisher_selection_reaches_held_direct_diagnostic_only(self):
+        self._prove_private_native_archive_emitter_held_direct(use_proof_selector=True)
+
+    def _prove_private_native_archive_emitter_held_direct(self, *, use_proof_selector):
+        import fcntl
+        import socket
+
+        guard = guard_module()
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as isolated:
+            base = Path(directory).resolve(strict=True)
+            sender, receiver = base / "publisher", base / "receiver"
+            sender.mkdir(mode=0o700)
+            receiver.mkdir(mode=0o700)
+            root, state = receiver / "uncreated-live", receiver / "uncreated-state"
+            lock = root / ".deployment.lock"
+            source = b"# public synthetic fixture; never executed\n"
+            project = "owned-project"
+            manifest = (json.dumps({
+                "schema_version": 1,
+                "files": [{
+                    "path": "tools/example.py", "type": "file", "target": None,
+                    "sha256": hashlib.sha256(source).hexdigest(),
+                }],
+            }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            fields = dict(
+                source_commit="34" * 20, source_manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                project=project, release_id="independent-owned-archive-fixture",
+            )
+            no_process = AssertionError("private emitter/direct verification must not launch or dispatch")
+            for target, name in (
+                (UPLOAD.package_core, "create_package"),
+                (UPLOAD, "run_predeploy_test_gate"),
+                (subprocess, "run"), (subprocess, "Popen"),
+                (os, "kill"), (os, "system"),
+                (socket, "socket"), (socket, "create_connection"),
+            ):
+                isolated.enter_context(mock.patch.object(target, name, side_effect=no_process))
+
+            published = sender / "synthetic.tar.gz"
+            with tarfile.open(published, "w:gz") as archive:
+                for name, payload in (
+                    ("tools/example.py", source),
+                    ("infra/docker/deployment-source-manifest.json", manifest),
+                    (f"DAY0-Prepare/{project}/01-global.yaml", b"schema_version: 2\n"),
+                    (f"DAY0-Prepare/{project}/02-devices_config.csv", b"hostname\nexample\n"),
+                    (f"DAY0-Prepare/{project}/02-dhcp-subnet_config.csv", b"subnet\n192.0.2.0/24\n"),
+                ):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(payload)
+                    archive.addfile(member, io.BytesIO(payload))
+                UPLOAD._stage_private_native_upload_carrier(
+                    archive, runtime="native", artifact_kind="upload",
+                    release=UPLOAD._PrivateNativeUploadCarrierFacts(**fields),
+                    frozen_manifest=manifest,
+                )
+
+            # The test publisher fixes the digest and independently selected
+            # identities before the receiver copy exists; it never adopts a
+            # receiver checksum or re-reads facts from the emitted carrier.
+            with os.fdopen(os.open(published, os.O_RDONLY | os.O_NOFOLLOW), "rb") as frozen:
+                published_bytes = frozen.read()
+            release = guard._NativeArchiveReleaseAuthority(
+                archive_sha256=hashlib.sha256(published_bytes).hexdigest(), **fields,
+            )
+            # Fixture-only context and publisher proof, fixed before the receiver
+            # copy exists. Source and final tagged commits are intentionally distinct.
+            if use_proof_selector:
+                intended = _PrototypeReleaseIntent(
+                    "independent-owned-archive-fixture", "owned-project", "34" * 20, "56" * 20, "78" * 20,
+                )
+                proof = _PrototypePublisherProof(
+                    _PrototypeReleaseIntent(
+                        fields["release_id"], project, fields["source_commit"], "56" * 20, "78" * 20,
+                    ),
+                    release.archive_sha256, fields["source_manifest_sha256"],
+                )
+                self.assertIsNot(proof.intent, intended)
+            incoming = receiver / "direct.tar.gz"
+            incoming.write_bytes(published_bytes)
+            initial_tree = self._tree_snapshot(base)
+
+            capacity = isolated.enter_context(mock.patch.object(
+                guard, "_live_capacity_authority", wraps=guard._live_capacity_authority,
+            ))
+            stopped = [isolated.enter_context(mock.patch.object(
+                target, name, side_effect=AssertionError(f"private direct check entered {name}"),
+            )) for target, name in (
+                (guard.tempfile, "mkdtemp"),
+                (guard, "_extract_archive_staging"), (guard, "_extract_archive_staging_descriptor"),
+                (guard, "ensure_deployment_root"), (guard, "safe_lock"),
+                (guard, "quiesce_for_source_update"), (guard, "stop_native_ztp_monitors"),
+                (guard, "begin_source_update"), (guard, "_write_sync_marker"),
+                (guard, "_apply_prepared_archive_overlay"), (guard, "finalize_source_update"),
+            )]
+
+            def descriptor_fingerprint(fd):
+                st = os.fstat(fd)
+                return (
+                    st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                    st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                )
+
+            with os.fdopen(os.open(incoming, os.O_RDONLY | os.O_NOFOLLOW), "rb", buffering=0) as held:
+                fd = held.fileno()
+                before = descriptor_fingerprint(fd)
+                self.assertEqual(os.O_RDONLY, fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+                if use_proof_selector:
+                    release = _select_private_release_proof_prototype(
+                        guard, intended=intended, publisher_proofs=(proof,),
+                        observed_archive_sha256=hashlib.sha256(os.pread(fd, len(published_bytes), 0)).hexdigest(),
+                        observed_manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                    )
+                    self.assertIsNotNone(release, "independent publisher proof must select native authority")
+                wrong_sha = ("0" if release.archive_sha256[0] != "0" else "1") + release.archive_sha256[1:]
+                for offset, witness, result in (
+                    (17, release, r"\Anative source provenance diagnostic verified; deployment is disabled\Z"),
+                    (31, release._replace(archive_sha256=wrong_sha),
+                     r"\Adeployment archive SHA-256 does not match\Z"),
+                ):
+                    with self.subTest(offset=offset, outside_digest=witness.archive_sha256):
+                        os.lseek(fd, offset, os.SEEK_SET)
+                        with self.assertRaisesRegex(guard.GuardError, result):
+                            guard.run_locked_archive(
+                                lock, root, None, witness.archive_sha256,
+                                release.source_manifest_sha256, runtime="native", state_root=state,
+                                _archive_fd=fd, _native_release=witness,
+                            )
+                        if witness is release:
+                            capacity.assert_called_once_with(root, mock.ANY)
+                        else:
+                            capacity.assert_not_called()
+                        self.assertEqual(offset, os.lseek(fd, 0, os.SEEK_CUR))
+                        self.assertEqual(before, descriptor_fingerprint(fd))
+                        capacity.reset_mock()
+            for probe in stopped:
+                probe.assert_not_called()
+            self.assertEqual(initial_tree, self._tree_snapshot(base))
+            self.assertFalse(any(os.path.lexists(path) for path in (root, state, lock)))
 
     def test_archive_cli_path_and_inherited_fd_are_mutually_exclusive(self):
         guard = guard_module()

@@ -9,13 +9,16 @@ possibly stale helper from the destination tree before overwriting it.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+import base64
+import binascii
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import signal
 import shutil
 import stat
@@ -24,7 +27,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Iterator, Optional, Sequence
+from typing import BinaryIO, Callable, Iterator, NamedTuple, Optional, Sequence
 
 
 CONTAINER_NAME = "http-ztp"
@@ -36,11 +39,18 @@ REBUILD_REQUIRED_NAME = "rebuild-required.json"
 DEPLOYMENT_OWNER_NAME = "deployment-owner.json"
 PENDING_SOURCE_UPDATE_NAME = "pending-source-update.json"
 SYNC_MARKER_NAME = ".sync-code-in-progress"
+NATIVE_INSTALL_TYPE_NAME = ".native-source-installed.lock"
 SOURCE_MANIFEST_NAME = "infra/docker/deployment-source-manifest.json"
+_NATIVE_ARCHIVE_PROVENANCE_PARTS = ("deployment-source-provenance.json",)
+_NATIVE_ARCHIVE_PROVENANCE_LIMIT = 4096
+_NATIVE_ARCHIVE_PROJECT_INPUTS = (
+    "01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv",
+)
 DEFAULT_DEPLOYMENT_LOCK_NAME = ".deployment.lock"
 GUARD_CONTROL_ROOT_PATHS = frozenset({
     (DEFAULT_DEPLOYMENT_LOCK_NAME,),
     (SYNC_MARKER_NAME,),
+    (NATIVE_INSTALL_TYPE_NAME,),
 })
 # R-016 §7, O8 (owner 2026-11-07): the host's own setup owns its active project pointer and the
 # temporary link it renames over the pointer (DAY0-Prepare/.activate-project.<pid>.tmp).
@@ -56,6 +66,7 @@ COMMIT_READY = "HTTP_ZTP_COMMIT_READY"
 DOCKER_REBUILD_REQUIRED = "HTTP_ZTP_DOCKER_REBUILD_REQUIRED"
 NO_MANAGED_DOCKER = "HTTP_ZTP_NO_MANAGED_DOCKER"
 MAX_DEPLOYMENT_EXPANDED_BYTES = 64 * 1024 * 1024 * 1024
+_MAX_LOCAL_NATIVE_SYNC_RECEIPT_BYTES = 4096
 DEPLOYMENT_STAGING_RESERVE_BYTES = 64 * 1024 * 1024
 MAX_TRANSACTION_PARENT_DIRECTORIES = 4096
 DEPLOYMENT_NAMESPACE_MINIMUM_BYTES = 16 * 1024
@@ -79,6 +90,47 @@ class GuardError(RuntimeError):
 
 class GuardBusy(GuardError):
     """Another cooperating deployment transaction currently owns the lock."""
+
+
+class _NativeArchiveReleaseAuthority(NamedTuple):
+    """Private test expectations independent of the received archive."""
+
+    archive_sha256: str
+    source_commit: str
+    source_manifest_sha256: str
+    release_id: str
+    project: str
+
+
+class _NativeSyncReleaseAuthority(NamedTuple):
+    """Proposed local sync expectations, separate from the received carrier."""
+
+    carrier_sha256: str
+    source_commit: str
+    source_manifest_sha256: str
+    release_id: str
+    project: str
+
+
+class _LocalNativeSyncDockerObservation(NamedTuple):
+    """Proposed private input for an injected read-only Docker observation."""
+
+    docker_available: bool
+    inspect_runner: Callable[..., subprocess.CompletedProcess]
+
+
+class _NativeSyncProvenanceIO(NamedTuple):
+    """Local test seam: caller-held body and a caller-scoped receipt path."""
+
+    received: BinaryIO
+    committed_receipt: Path
+    docker_observation: Optional[_LocalNativeSyncDockerObservation] = None
+
+
+class _LocalNativeSyncPromotion(NamedTuple):
+    name: str
+    descriptor: int
+    identity: tuple[int, ...]
 
 
 class _RootBootstrapJournal:
@@ -1092,8 +1144,18 @@ def quiesce_for_source_update(
     which=shutil.which,
     docker_requested: bool = False,
     native_requested: bool = False,
+    selected_native_only: bool = False,
 ) -> bool:
     """Stop one owned container before source bytes can be replaced."""
+    if selected_native_only:
+        # An explicitly selected native source must never trigger Docker quiesce,
+        # nor stop a native monitor before the actual runtime is established.
+        if (not native_requested or docker_requested
+                or _read_deployment_owner(state_root / DEPLOYMENT_OWNER_NAME, http_root)
+                or (which("docker") is not None and _inspect_container(runner) is not None)):
+            raise GuardError("selected native sync cannot target managed Docker")
+        stop_native_ztp_monitors(http_root)
+        return False
     if native_requested:
         stop_native_ztp_monitors(http_root)
     owner_path = state_root / DEPLOYMENT_OWNER_NAME
@@ -1443,7 +1505,16 @@ def _extract_archive_staging_descriptor(
     expected_sha256: str,
     *,
     lock_parts: Optional[tuple[str, ...]] = None,
+    _approved_native: Optional[_NativeArchiveReleaseAuthority] = None,
+    _staging_parent: Optional[Path] = None,
 ) -> tuple[Path, list]:
+    if _approved_native is not None:
+        if type(_approved_native) is not _NativeArchiveReleaseAuthority:
+            raise GuardError("approved native staging requires independent archive authority")
+        _verify_held_native_archive_provenance(
+            descriptor, expected_sha256, _approved_native.source_manifest_sha256,
+            _approved_native, lock_parts,
+        )
     opened = _validated_archive_descriptor(descriptor, expected_sha256)
     staging = None
     staging_parent_fd = -1
@@ -1455,6 +1526,15 @@ def _extract_archive_staging_descriptor(
                     members = _validated_archive_members(
                         archive, lock_parts=lock_parts,
                     )
+                    filtered = []
+                    for item in members:
+                        parts = item[1]
+                        if parts[:1] == _NATIVE_ARCHIVE_PROVENANCE_PARTS:
+                            if _approved_native is None or parts != _NATIVE_ARCHIVE_PROVENANCE_PARTS:
+                                raise GuardError("native source provenance requires independent release authority")
+                            continue  # Verified control input, never an installed source-tree member.
+                        filtered.append(item)
+                    members = filtered
                     explicit_directories = sum(
                         1 for _member, _parts, kind in members if kind == "dir"
                     )
@@ -1465,7 +1545,7 @@ def _extract_archive_staging_descriptor(
                     _validate_transaction_parent_budget(
                         parts for _member, parts, _kind in members
                     )
-                    staging_parent = Path(tempfile.gettempdir()).resolve(strict=True)
+                    staging_parent = (_staging_parent or Path(tempfile.gettempdir())).resolve(strict=True)
                     staging_parent_fd, staging_parent_identity = _open_held_directory(
                         staging_parent, "deployment extraction staging parent",
                     )
@@ -3980,6 +4060,286 @@ def _write_sync_marker(path: Path) -> None:
         raise GuardError(f"cannot publish source deployment marker: {exc}") from exc
 
 
+def _withdraw_native_install_type(http_root: Path) -> None:
+    stamp = http_root / NATIVE_INSTALL_TYPE_NAME
+    carrier = http_root / _NATIVE_ARCHIVE_PROVENANCE_PARTS[0]
+    try:
+        info = stamp.lstat()
+    except FileNotFoundError:
+        if os.path.lexists(carrier):
+            raise GuardError("unowned native provenance occupies the reserved install slot")
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0:
+        raise GuardError("existing native install type is not an empty guard marker")
+    if os.path.lexists(carrier):
+        old = carrier.lstat()
+        if (not stat.S_ISREG(old.st_mode) or old.st_nlink != 1 or old.st_uid != info.st_uid
+                or stat.S_IMODE(old.st_mode) != 0o600):
+            raise GuardError("untrusted prior native install provenance")
+        _safe_unlink(carrier, "previous native install provenance")
+    _safe_unlink(stamp, "previous native install type")
+
+
+def _finish_install_marker(http_root: Path, *, native: bool) -> None:
+    pending = http_root / SYNC_MARKER_NAME
+    if not native:
+        _safe_unlink(pending, "source deployment marker")
+        return
+    try:
+        info = pending.lstat()
+    except FileNotFoundError:
+        # A sync caller without a pending marker supplies no native type witness.
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0:
+        raise GuardError("native completion requires an empty regular pending marker")
+    # The rename is the commit: before it the install is pending, afterwards
+    # only its runtime type is known. The empty file never authenticates a SHA.
+    os.replace(pending, http_root / NATIVE_INSTALL_TYPE_NAME)
+
+
+def _verify_held_native_archive_provenance(
+    descriptor: int, expected_sha256: str, expected_manifest_sha256: str,
+    release: _NativeArchiveReleaseAuthority, lock_parts: tuple[str, ...],
+) -> list:
+    def refuse(field):
+        raise GuardError(f"native source provenance {field} does not match independent authority")
+
+    for field, value in release._asdict().items():
+        if type(value) is not str:
+            refuse(field)
+    if release.archive_sha256 != expected_sha256:
+        refuse("archive_sha256")
+    if not __import__("re").fullmatch(r"[0-9a-f]{40}", release.source_commit):
+        refuse("source_commit")
+    if (not 0 < len(release.release_id) <= 128 or release.release_id.strip() != release.release_id
+            or any(ord(character) < 32 for character in release.release_id)):
+        refuse("release_id")
+    if not __import__("re").fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", release.project):
+        refuse("project")
+
+    try:
+        mode = fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE
+        original_offset = os.lseek(descriptor, 0, os.SEEK_CUR)
+    except OSError as exc:
+        raise GuardError(f"cannot inspect held native source provenance archive descriptor: {exc}") from exc
+    if mode != os.O_RDONLY:
+        raise GuardError("native source provenance diagnostic requires an owned read-only archive descriptor")
+    try:
+        # The existing digest check seeks the shared file description too.
+        # Capture the caller's offset before either digest pass or parsing.
+        opened = _validated_archive_descriptor(descriptor, expected_sha256)
+        if opened.st_uid != os.geteuid() or opened.st_mode & 0o022:
+            raise GuardError("native source provenance diagnostic requires an owned read-only archive descriptor")
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            if _archive_stable_fields(os.fstat(stream.fileno())) != _archive_stable_fields(opened):
+                raise GuardError("native source provenance archive descriptor identity changed")
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+                members = _validated_archive_members(archive, lock_parts=lock_parts)
+                records = {parts: (member, kind) for member, parts, kind in members}
+
+                def read_regular(parts, maximum_size, label):
+                    member, kind = records.get(parts, (None, None))
+                    if kind != "file" or not 0 < member.size <= maximum_size:
+                        raise GuardError(f"native source provenance {label} must be a bounded regular member")
+                    entry = archive.extractfile(member)
+                    if entry is None:
+                        raise GuardError(f"native source provenance {label} is unreadable")
+                    with entry:
+                        data = entry.read(maximum_size + 1)
+                    if len(data) != member.size:
+                        raise GuardError(f"native source provenance {label} changed while reading")
+                    return data
+
+                manifest = read_regular(tuple(PurePosixPath(SOURCE_MANIFEST_NAME).parts),
+                                        16 * 1024 * 1024, "source_manifest_sha256")
+                manifest_sha = hashlib.sha256(manifest).hexdigest()
+                if manifest_sha != release.source_manifest_sha256 or manifest_sha != expected_manifest_sha256:
+                    refuse("source_manifest_sha256")
+                _manifest_records_from_bytes(manifest, "native source provenance source manifest")
+                project_inputs = {}
+                for member, parts, kind in members:
+                    if (len(parts) == 3 and parts[0] == "DAY0-Prepare" and kind == "file" and member.size > 0
+                            and parts[1] not in {"template", "tests", "test_cases"}
+                            and parts[2] in _NATIVE_ARCHIVE_PROJECT_INPUTS):
+                        project_inputs.setdefault(parts[1], set()).add(parts[2])
+                projects = {name for name, inputs in project_inputs.items()
+                            if inputs == set(_NATIVE_ARCHIVE_PROJECT_INPUTS)}
+                if projects != {release.project}:
+                    refuse("project")
+                payload = read_regular(_NATIVE_ARCHIVE_PROVENANCE_PARTS,
+                                       _NATIVE_ARCHIVE_PROVENANCE_LIMIT, "carrier")
+        _assert_archive_descriptor(descriptor, opened, expected_sha256)
+    except (OSError, tarfile.TarError) as exc:
+        raise GuardError(f"cannot read held native source provenance archive: {exc}") from exc
+    finally:
+        os.lseek(descriptor, original_offset, os.SEEK_SET)
+
+    def unique_object(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise GuardError("native source provenance carrier contains duplicate keys")
+            record[key] = value
+        return record
+
+    try:
+        record = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise GuardError("native source provenance carrier is invalid UTF-8 JSON") from exc
+    fields = ("source_commit", "source_manifest_sha256", "release_id", "project")
+    if (type(record) is not dict or set(record) != {"schema_version", *fields}
+            or type(record["schema_version"]) is not int or record["schema_version"] != 1):
+        raise GuardError("native source provenance carrier schema is invalid")
+    for field in fields:
+        if type(record[field]) is not str or record[field] != getattr(release, field):
+            refuse(field)
+    return members
+
+
+def _diagnose_held_native_archive(
+    lock_path: Path, http_root: Path, state_root: Path, archive_path: Optional[Path],
+    descriptor: Optional[int], runtime: str, release: _NativeArchiveReleaseAuthority,
+    expected_sha256: str, expected_manifest_sha256: str,
+) -> int:
+    # Deliberately disjoint from the deploy branch: no staging, lock, or
+    # bootstrap even when every independent expectation matches.
+    parent = http_root.parent
+    uid = os.geteuid()
+    if (uid == 0 or runtime != "native" or type(release) is not _NativeArchiveReleaseAuthority
+            or archive_path is not None or type(descriptor) is not int or descriptor < 0
+            or not parent.is_absolute()
+            or state_root.parent != parent or http_root == state_root
+            or lock_path != http_root / DEFAULT_DEPLOYMENT_LOCK_NAME):
+        raise GuardError("native source provenance requires a private non-root diagnostic scope")
+    label = "native source provenance diagnostic receiver"
+    try:
+        canonical_parent = parent.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise GuardError(f"cannot resolve {label}: {exc}") from exc
+    if canonical_parent != parent:
+        raise GuardError(f"{label} must be canonical")
+    parent_fd, identity = _open_held_directory(parent, label)
+    try:
+        def assert_private_receiver():
+            _assert_held_directory_path(parent, parent_fd, identity, label)
+            status = os.fstat(parent_fd)
+            if status.st_uid != uid or stat.S_IMODE(status.st_mode) != 0o700:
+                raise GuardError(f"{label} must be owned and private")
+            for path in (http_root, state_root):
+                try:
+                    os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise GuardError(f"{label} requires absent live and state paths")
+
+        assert_private_receiver()
+        members = _verify_held_native_archive_provenance(
+            descriptor, expected_sha256, expected_manifest_sha256, release,
+            (DEFAULT_DEPLOYMENT_LOCK_NAME,),
+        )
+        assert_private_receiver()
+        capacity = _live_capacity_authority(http_root, members)
+        try:
+            if capacity[0] != parent or capacity[2:] != (identity, 1):
+                raise GuardError(f"{label} capacity identity changed")
+            assert_private_receiver()
+        finally:
+            _close_live_capacity_authority(capacity)
+        raise GuardError("native source provenance diagnostic verified; deployment is disabled")
+    finally:
+        os.close(parent_fd)
+
+
+def _commit_owned_native_archive(*, http_root: Path, state_root: Path, archive_fd: int,
+                                 release: _NativeArchiveReleaseAuthority, runtime: str):
+    """Install from an authorized FD into a fresh non-root receiver, returning receipt custody.
+
+    No CLI/environment selector. Existing/live service roots, updates and Docker use
+    their existing lifecycle; this fresh-target transaction does not quiesce processes.
+    """
+    uid = os.geteuid()
+    parent = http_root.parent
+    if (uid == 0 or runtime != "native" or type(release) is not _NativeArchiveReleaseAuthority
+            or type(archive_fd) is not int or archive_fd < 0 or not parent.is_absolute()
+            or state_root.parent != parent or state_root == http_root):
+        raise GuardError("native archive install requires an explicit owned non-root native receiver")
+    name = "committed-native-source.json"
+    lock = http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
+    with ExitStack() as held:
+        scope = []
+        for path in (parent, http_root, state_root):
+            if path.resolve(strict=True) != path:
+                raise GuardError("owned native archive paths must be canonical")
+            fd, identity = _open_held_directory(path, "owned native archive directory")
+            held.callback(os.close, fd)
+            scope.append((path, fd, identity, "owned native archive directory"))
+        def check_scope():
+            for item in scope:
+                _assert_held_directory_path(*item)
+                status = os.fstat(item[1])
+                if status.st_uid != uid or stat.S_IMODE(status.st_mode) != 0o700:
+                    raise GuardError("owned native archive directories must be private")
+        check_scope()
+        root_fd, state_fd = scope[1][1], scope[2][1]
+        if os.listdir(root_fd) or os.listdir(state_fd):
+            raise GuardError("owned native archive install requires an empty root and state")
+        offset = os.lseek(archive_fd, 0, os.SEEK_CUR)
+        held.callback(os.lseek, archive_fd, offset, os.SEEK_SET)
+        # Before acquiring a lock or publishing any target file, validate the
+        # exact held descriptor against the independently supplied release.
+        staging, members = _extract_archive_staging_descriptor(
+            archive_fd, release.archive_sha256, lock_parts=(DEFAULT_DEPLOYMENT_LOCK_NAME,),
+            _approved_native=release, _staging_parent=state_root)
+        staging_cleanup = held.enter_context(ExitStack())
+        staging_cleanup.callback(_remove_archive_staging, staging)
+        check_scope()
+        capacity = _live_capacity_authority(http_root, members)
+        held.callback(_close_live_capacity_authority, capacity)
+        _recheck_live_capacity_after_root_creation(http_root, capacity, members)
+        lock_fd = held.enter_context(safe_lock(lock))
+        check_scope()
+        if (os.listdir(root_fd) != [lock.name] or os.listdir(state_fd) != [staging.name]
+                or not os.path.samestat(os.fstat(lock_fd), os.stat(lock.name, dir_fd=root_fd, follow_symlinks=False))):
+            raise GuardError("owned native archive receiver changed before install")
+        marker = http_root / SYNC_MARKER_NAME
+        _write_sync_marker(marker)
+        _apply_prepared_archive_overlay(http_root, staging, members,
+                                        expected_new_manifest_sha256=release.source_manifest_sha256)
+        finalize_source_update(http_root, state_root, {}, docker_managed=False,
+                               expected_new_manifest_sha256=release.source_manifest_sha256)
+        check_scope()
+        staging_cleanup.close()
+        # A fresh, canonical receipt represents our verification, not a file
+        # supplied by the uploader. Readers ignore it as long as pending exists.
+        raw = (json.dumps({"schema_version": 1, "release_id": release.release_id,
+                          "project": release.project, "source_commit": release.source_commit,
+                          "source_manifest_sha256": release.source_manifest_sha256},
+                         sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        promotion = _publish_local_native_sync_receipt(scope[2], name, raw)
+        held.callback(os.close, promotion.descriptor)
+        installed = None
+        try:
+            os.fsync(state_fd)
+            check_scope()
+            if _local_native_sync_receipt_identity(state_fd, name) != promotion.identity:
+                raise GuardError("owned native archive receipt identity changed")
+            if _local_native_sync_marker_identity(root_fd) is None:
+                raise GuardError("owned native archive requires a pending marker through commit")
+            installed = _publish_local_native_sync_receipt(scope[1], _NATIVE_ARCHIVE_PROVENANCE_PARTS[0], raw)
+            held.callback(os.close, installed.descriptor)
+            os.fsync(root_fd)
+            _finish_install_marker(http_root, native=True)
+        except BaseException:
+            try:
+                if installed is not None:
+                    _withdraw_local_native_sync_receipt(scope[1], installed)
+            finally:
+                _withdraw_local_native_sync_receipt(scope[2], promotion)
+            raise
+        return (scope[1][2], scope[2][2], promotion.identity[:2], hashlib.sha256(raw).hexdigest())
+
+
 def run_locked_archive(
     lock_path: Path,
     http_root: Path,
@@ -3992,7 +4352,20 @@ def run_locked_archive(
     state_root: Path = DEFAULT_STATE_ROOT,
     _ownership_target: tuple[int, int] = (0, 0),
     _archive_fd: Optional[int] = None,
+    _native_release: Optional[_NativeArchiveReleaseAuthority] = None,
+    _selected_release: Optional[_NativeArchiveReleaseAuthority] = None,
 ) -> int:
+    if _selected_release is not None and (
+        type(_selected_release) is not _NativeArchiveReleaseAuthority or _native_release is not None
+        or runtime != "native" or _archive_fd is None or archive_path is not None
+        or lock_path != http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
+    ):
+        raise GuardError("selected native installation requires the ordinary locked native archive FD")
+    if _native_release is not None:
+        return _diagnose_held_native_archive(
+            lock_path, http_root, state_root, archive_path, _archive_fd, runtime,
+            _native_release, expected_sha256, expected_source_manifest_sha256,
+        )
     # Parse, authenticate, capacity-check, and stage before creating the live
     # root or disrupting its runtime.  The staged tree is the immutable input
     # used after lock acquisition.
@@ -4008,6 +4381,7 @@ def run_locked_archive(
             raise GuardError("archive path and descriptor authority are mutually exclusive")
         staging, members = _extract_archive_staging_descriptor(
             _archive_fd, expected_sha256, lock_parts=lock_parts,
+            **({"_approved_native": _selected_release} if _selected_release is not None else {}),
         )
     live_capacity = None
     root_bootstrap = None
@@ -4019,11 +4393,12 @@ def run_locked_archive(
         )
         root_bootstrap.commit()
         root_bootstrap = None
-        with safe_lock(lock_path, wait_seconds=wait_seconds):
+        with safe_lock(lock_path, wait_seconds=wait_seconds) as lock_fd:
             changed = quiesce_for_source_update(
                 http_root, state_root=state_root,
                 docker_requested=runtime == "docker",
                 native_requested=runtime == "native",
+                **({"selected_native_only": True} if _selected_release is not None else {}),
             )
             old_records = (
                 begin_source_update(
@@ -4034,17 +4409,27 @@ def run_locked_archive(
             print(DOCKER_REBUILD_REQUIRED if changed else NO_MANAGED_DOCKER, flush=True)
             marker = http_root / SYNC_MARKER_NAME
             _write_sync_marker(marker)
+            _withdraw_native_install_type(http_root)
             _apply_prepared_archive_overlay(
                 http_root, staging, members,
                 expected_new_manifest_sha256=expected_source_manifest_sha256,
             )
+            if _selected_release is not None:
+                # The archive carrier was independently verified, then excluded from the overlay.
+                # Finish the same locked transaction from the verified live bytes, not from a copied receipt.
+                release = _selected_release
+                payload = (json.dumps({"schema_version":1, "release_id":release.release_id, "project":release.project,
+                          "source_commit":release.source_commit, "source_manifest_sha256":release.source_manifest_sha256},
+                          sort_keys=True, separators=(",",":"))+"\n").encode("ascii")
+                _commit_selected_native_sync(http_root, state_root, lock_fd, payload, release.project, expected_source_manifest_sha256)
+                return 0
             finalize_source_update(
                 http_root, state_root, old_records,
                 expected_new_manifest_sha256=expected_source_manifest_sha256,
                 docker_managed=changed,
                 _ownership_target=_ownership_target,
             )
-            _safe_unlink(marker, "source deployment marker")
+            _finish_install_marker(http_root, native=runtime == "native" and not changed)
     finally:
         try:
             if root_bootstrap is not None:
@@ -4087,6 +4472,429 @@ def run_locked_payload(
         return 0
 
 
+@contextmanager
+def _local_native_sync_scope(
+    lock_path: Path, http_root: Path, state_root: Path, runtime: str,
+    release: Optional[_NativeSyncReleaseAuthority],
+    provenance: Optional[_NativeSyncProvenanceIO],
+):
+    if release is None and provenance is None:
+        yield None
+        return
+    uid = os.geteuid()
+    if (
+        uid == 0 or runtime != "native"
+        or type(release) is not _NativeSyncReleaseAuthority
+        or type(provenance) is not _NativeSyncProvenanceIO
+    ):
+        raise GuardError("private native sync receipt requires a complete non-root native scope")
+    parent = http_root.parent
+    receipt = provenance.committed_receipt
+    if (
+        not isinstance(receipt, Path)
+        or not parent.is_absolute()
+        or http_root == state_root or state_root.parent != parent
+        or lock_path != http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
+        or receipt.parent != state_root
+        or not __import__("re").fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", receipt.name)
+        or receipt.name in {
+            ACTIVATION_NAME, REBUILD_REQUIRED_NAME, DEPLOYMENT_OWNER_NAME,
+            PENDING_SOURCE_UPDATE_NAME,
+        }
+    ):
+        raise GuardError("private native sync receipt paths are outside the local scope")
+    with ExitStack() as open_files:
+        opened = []
+        for path in (parent, http_root, state_root):
+            label = "private native sync directory"
+            try:
+                if path.resolve(strict=True) != path:
+                    raise GuardError(f"{label} must be canonical")
+            except (OSError, RuntimeError) as exc:
+                raise GuardError(f"cannot resolve {label}: {exc}") from exc
+            descriptor, identity = _open_held_directory(path, label)
+            open_files.callback(os.close, descriptor)
+            status = os.fstat(descriptor)
+            mode = stat.S_IMODE(status.st_mode)
+            if status.st_uid != uid or (mode & 0o022) or (
+                path != http_root and mode != 0o700
+            ):
+                raise GuardError(f"{label} must be owned and private")
+            opened.append((path, descriptor, identity, label))
+        root_fd = opened[1][1]
+        try:
+            lock = os.stat(lock_path.name, dir_fd=root_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise GuardError(f"cannot verify private native sync lock: {exc}") from exc
+        if (
+            not stat.S_ISREG(lock.st_mode) or lock.st_nlink != 1
+            or lock.st_uid != uid or lock.st_mode & 0o022
+        ):
+            raise GuardError("private native sync lock must be one owned regular file")
+        yield opened
+
+
+def _read_local_native_sync_provenance(
+    release: _NativeSyncReleaseAuthority, received: BinaryIO,
+    expected_manifest_digest: str,
+) -> bytes:
+    re = __import__("re")
+    fields = {
+        "source_commit": release.source_commit,
+        "source_manifest_sha256": release.source_manifest_sha256,
+        "release_id": release.release_id,
+        "project": release.project,
+    }
+    if (
+        any(type(value) is not str for value in (*fields.values(), release.carrier_sha256))
+        or not re.fullmatch(r"[0-9a-f]{40}", release.source_commit)
+        or not re.fullmatch(r"[0-9a-f]{64}", release.carrier_sha256)
+        or release.source_manifest_sha256 != expected_manifest_digest
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", release.project)
+        or not 0 < len(release.release_id) <= 128
+        or release.release_id.strip() != release.release_id
+        or any(ord(character) < 32 for character in release.release_id)
+    ):
+        raise GuardError("private native sync release expectations are invalid")
+    try:
+        descriptor = received.fileno()
+        before = os.fstat(descriptor)
+        if (
+            (fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_RDONLY
+            or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_uid != os.geteuid() or before.st_mode & 0o022
+            or not 0 < before.st_size <= _MAX_LOCAL_NATIVE_SYNC_RECEIPT_BYTES
+        ):
+            raise GuardError("expected one bounded held read-only native sync carrier")
+        payload = os.pread(descriptor, _MAX_LOCAL_NATIVE_SYNC_RECEIPT_BYTES + 1, 0)
+        after = os.fstat(descriptor)
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        raise GuardError(f"cannot read held native sync carrier: {exc}") from exc
+    if (
+        len(payload) != before.st_size
+        or after.st_nlink != 1
+        or _archive_stable_fields(after) != _archive_stable_fields(before)
+        or hashlib.sha256(payload).hexdigest() != release.carrier_sha256
+    ):
+        raise GuardError("native sync carrier bytes do not match independent release expectations")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise GuardError("native sync carrier has duplicate keys")
+            result[key] = value
+        return result
+
+    try:
+        record = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise GuardError("native sync carrier is invalid UTF-8 JSON") from exc
+    if (
+        not isinstance(record, dict) or set(record) != {"schema_version", *fields}
+        or type(record["schema_version"]) is not int or record["schema_version"] != 1
+        or any(type(record[key]) is not str or record[key] != value for key, value in fields.items())
+    ):
+        raise GuardError("native sync carrier fields do not match independent release expectations")
+    return payload
+
+
+def _local_native_sync_receipt_identity(state_fd: int, name: str):
+    try:
+        current = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+        or current.st_uid != os.geteuid() or current.st_mode & 0o022
+        or not 0 < current.st_size <= _MAX_LOCAL_NATIVE_SYNC_RECEIPT_BYTES
+    ):
+        raise GuardError("private native sync receipt must be one bounded owned regular file")
+    return _archive_stable_fields(current)
+
+
+def _publish_local_native_sync_receipt(
+    state, name: str, payload: bytes,
+) -> _LocalNativeSyncPromotion:
+    _state_path, state_fd, _identity, _label = state
+    temporary = _unused_leaf_name(state_fd, "local-native-sync-receipt", "stage")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600, dir_fd=state_fd,
+    )
+    retained = False
+    published = False
+    try:
+        os.fchmod(descriptor, 0o600)
+        _write_all(descriptor, payload, "private native sync receipt")
+        os.fsync(descriptor)
+        staged = _archive_stable_fields(os.fstat(descriptor))
+        _assert_held_directory_path(*state)
+        if (
+            staged != _local_native_sync_receipt_identity(state_fd, temporary)
+            or _local_native_sync_receipt_identity(state_fd, name) is not None
+        ):
+            raise GuardError("private native sync receipt namespace changed before promotion")
+        # This diagnostic does not implement rollback of an older receipt. A
+        # no-clobber hard link publishes the completed inode only if absent.
+        os.link(
+            temporary, name, src_dir_fd=state_fd, dst_dir_fd=state_fd,
+            follow_symlinks=False,
+        )
+        published = True
+        linked = os.stat(temporary, dir_fd=state_fd, follow_symlinks=False)
+        if (linked.st_dev, linked.st_ino) != staged[:2]:
+            raise GuardError("private native sync staged receipt identity changed")
+        os.unlink(temporary, dir_fd=state_fd)
+        temporary = None
+        _assert_held_directory_path(*state)
+        identity = _archive_stable_fields(os.fstat(descriptor))
+        if _local_native_sync_receipt_identity(state_fd, name) != identity:
+            raise GuardError("private native sync promoted receipt identity changed")
+        retained = True
+        return _LocalNativeSyncPromotion(name, descriptor, identity)
+    finally:
+        try:
+            if temporary is not None:
+                try:
+                    entry = os.stat(temporary, dir_fd=state_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    entry = None
+                identity = os.fstat(descriptor)
+                if entry is not None and (entry.st_dev, entry.st_ino) == (
+                    identity.st_dev, identity.st_ino,
+                ):
+                    os.unlink(temporary, dir_fd=state_fd)
+        finally:
+            if not retained:
+                try:
+                    if published:
+                        try:
+                            public = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            public = None
+                        held = os.fstat(descriptor)
+                        if public is not None and os.path.samestat(held, public):
+                            # link() succeeded, but no promotion was returned to the caller.
+                            _withdraw_local_native_sync_receipt(state, _LocalNativeSyncPromotion(
+                                name, descriptor, _archive_stable_fields(held)), linked_stage=True)
+                finally:
+                    os.close(descriptor)
+
+
+def _withdraw_local_native_sync_receipt(state, promotion: _LocalNativeSyncPromotion, *, linked_stage=False) -> None:
+    """Withdraw a failed diagnostic promotion without unlinking the public leaf."""
+    _state_path, state_fd, _identity, _label = state
+
+    def receipt_identity(directory, leaf):
+        if not linked_stage:
+            return _local_native_sync_receipt_identity(directory, leaf)
+        # An unlink failure can leave BOTH names on the just-linked, held inode.
+        # Never trust link count or the public name to establish identity.
+        return _archive_stable_fields(os.stat(leaf, dir_fd=directory, follow_symlinks=False))
+
+    def assert_own_promotion() -> None:
+        _assert_held_directory_path(*state)
+        if (
+            _archive_stable_fields(os.fstat(promotion.descriptor)) != promotion.identity
+            or receipt_identity(state_fd, promotion.name) != promotion.identity
+        ):
+            raise GuardError("private native sync rollback will not touch a replaced receipt")
+
+    assert_own_promotion()
+    aborted_name = _unused_leaf_name(state_fd, "local-native-sync-receipt", "aborted")
+    os.mkdir(aborted_name, 0o700, dir_fd=state_fd)
+    aborted_fd = os.open(aborted_name, _DIRECTORY_OPEN_FLAGS, dir_fd=state_fd)
+    try:
+        aborted_dir = os.fstat(aborted_fd)
+        if aborted_dir.st_uid != os.geteuid() or stat.S_IMODE(aborted_dir.st_mode) != 0o700:
+            raise GuardError("private native sync rollback directory is not owned and private")
+        assert_own_promotion()
+        os.rename(promotion.name, "receipt", src_dir_fd=state_fd, dst_dir_fd=aborted_fd)
+        # Confirm the captured entry against the still-held inode. Never
+        # delete a captured replacement if a non-cooperating writer raced.
+        captured = receipt_identity(aborted_fd, "receipt")
+        if (
+            captured is None or captured[:2] != promotion.identity[:2]
+            or captured != _archive_stable_fields(os.fstat(promotion.descriptor))
+        ):
+            raise GuardError("private native sync rollback captured an unexpected entry; retained")
+        os.fsync(aborted_fd)
+        os.fsync(state_fd)
+    finally:
+        os.close(aborted_fd)
+
+
+def _local_native_sync_marker_identity(root_fd: int):
+    try:
+        marker = os.stat(SYNC_MARKER_NAME, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise GuardError(f"cannot inspect private native sync marker: {exc}") from exc
+    if (
+        not stat.S_ISREG(marker.st_mode) or marker.st_nlink != 1
+        or marker.st_uid != os.geteuid() or marker.st_mode & 0o022
+    ):
+        raise GuardError("private native sync marker must be one owned regular file")
+    return _archive_stable_fields(marker)
+
+
+def _finalize_local_native_sync(
+    http_root: Path, state_root: Path, old_records: dict, scope,
+    release: _NativeSyncReleaseAuthority, provenance: _NativeSyncProvenanceIO,
+    expected_manifest_digest: str, marker_identity: tuple[int, ...],
+) -> _LocalNativeSyncPromotion:
+    for directory in scope:
+        _assert_held_directory_path(*directory)
+    root_fd, state_fd = scope[1][1], scope[2][1]
+    name = provenance.committed_receipt.name
+    prior = _local_native_sync_receipt_identity(state_fd, name)
+    payload = _read_local_native_sync_provenance(
+        release, provenance.received, expected_manifest_digest,
+    )
+    if prior is not None:
+        raise GuardError("private native sync diagnostic cannot replace an existing receipt")
+    project = http_root / "DAY0-Prepare" / release.project
+    label = "private native sync project"
+    project_fd, project_id = _open_held_directory(project, label)
+    try:
+        def assert_local_binding() -> None:
+            for directory in scope:
+                _assert_held_directory_path(*directory)
+            _assert_held_directory_path(project, project_fd, project_id, label)
+            project_status = os.fstat(project_fd)
+            if project_status.st_uid != os.geteuid() or project_status.st_mode & 0o022:
+                raise GuardError("private native sync project must be owned")
+            if _local_native_sync_marker_identity(root_fd) != marker_identity:
+                raise GuardError("private native sync marker changed during finalize")
+            actual_manifest_digest = hashlib.sha256(_held_manifest_bytes(root_fd)).hexdigest()
+            if actual_manifest_digest != release.source_manifest_sha256:
+                raise GuardError("live source manifest does not match native sync release expectations")
+
+        assert_local_binding()
+        finalize_source_update(
+            http_root, state_root, old_records,
+            expected_new_manifest_sha256=expected_manifest_digest,
+            docker_managed=False,
+        )
+        assert_local_binding()
+        return _publish_local_native_sync_receipt(scope[2], name, payload)
+    finally:
+        os.close(project_fd)
+
+
+def _refuse_local_native_sync_docker(
+    http_root: Path, state_root: Path,
+    observation: Optional[_LocalNativeSyncDockerObservation],
+) -> None:
+    """Refuse known Docker scope without altering state or discovering a host CLI."""
+    if _read_deployment_owner(state_root / DEPLOYMENT_OWNER_NAME, http_root):
+        raise GuardError("managed Docker is outside the private native sync diagnostic")
+    if observation is None:
+        # The earlier local fixture can omit an observation; this does not
+        # establish the absence of a live managed Docker deployment.
+        return
+    if (
+        type(observation) is not _LocalNativeSyncDockerObservation
+        or type(observation.docker_available) is not bool
+        or not callable(observation.inspect_runner)
+    ):
+        raise GuardError("invalid private Docker observation")
+    if observation.docker_available:
+        record = _inspect_container(observation.inspect_runner)
+        if record is not None:
+            _validate_container_identity(record, http_root)
+            raise GuardError("effective Docker is outside the private native sync diagnostic")
+
+
+def _selected_native_sync_carrier(frame: str, pin: str, manifest_sha: str):
+    """Decode the held pipe's bytes, never accept authority from that pipe."""
+    prefix = COMMIT_REQUEST + " "
+    if not frame.startswith(prefix) or not frame.endswith("\n"):
+        raise GuardError("missing selected native sync commit frame")
+    token = frame[len(prefix):-1]
+    try:
+        raw = base64.b64decode(token, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise GuardError("invalid selected native sync commit frame") from exc
+    if (not 0 < len(raw) <= _MAX_LOCAL_NATIVE_SYNC_RECEIPT_BYTES
+            or base64.b64encode(raw).decode("ascii") != token
+            or hashlib.sha256(raw).hexdigest() != pin):
+        raise GuardError("selected native sync carrier does not match original sender")
+    try:
+        rec = json.loads(raw.decode("ascii"))
+    except (ValueError, RecursionError) as exc:
+        raise GuardError("invalid native source record") from exc
+    if (type(rec) is not dict or set(rec) != {
+            "schema_version", "source_commit", "source_manifest_sha256", "project", "release_id"}
+            or type(rec["schema_version"]) is not int or rec["schema_version"] != 1
+            or rec["source_manifest_sha256"] != manifest_sha
+            or type(rec["source_commit"]) is not str or not re.fullmatch(r"[0-9a-f]{40}", rec["source_commit"])
+            or type(rec["project"]) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", rec["project"])
+            or rec["project"].casefold() in {"template", "tests", "test_cases"}
+            or type(rec["release_id"]) is not str or not re.fullmatch(r"v3\.1\.[0-9]+", rec["release_id"])
+            or len(rec["release_id"]) > 128
+            or raw != (json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")):
+        raise GuardError("native source record does not match the selected release format")
+    return raw, rec["project"]
+
+
+def _commit_selected_native_sync(root, state, lock_fd, payload, project, manifest_sha):
+    """The held COMMIT publishes a receipt only after validating the installed tree."""
+    label = "selected native sync root"
+    with ExitStack() as held:
+        fd, identity = _open_held_directory(root, label)
+        held.callback(os.close, fd)
+        scope = (root, fd, identity, label)
+        marker = _local_native_sync_marker_identity(fd)
+        if (marker is None or os.stat(SYNC_MARKER_NAME, dir_fd=fd, follow_symlinks=False).st_size != 0
+                or os.fstat(fd).st_uid != os.geteuid() or os.fstat(fd).st_mode & 0o022
+                or not os.path.samestat(os.fstat(lock_fd), os.stat(DEFAULT_DEPLOYMENT_LOCK_NAME,
+                                       dir_fd=fd, follow_symlinks=False))):
+            raise GuardError("selected native sync requires the owned locked root and pending marker")
+        project_path = root / "DAY0-Prepare" / project
+        project_fd, project_identity = _open_held_directory(project_path, "native sync project")
+        held.callback(os.close, project_fd)
+        finalize_source_update(root, state, {}, expected_new_manifest_sha256=manifest_sha, docker_managed=False)
+        _assert_held_directory_path(*scope)
+        _assert_held_directory_path(project_path, project_fd, project_identity, "native sync project")
+        # The ordinary installed readers require a non-checkout tree and a manifest
+        # owned by the same receiver as the root, not an rsync-preserved sender UID.
+        parent_fd, manifest_fd, manifest_id, manifest = _open_held_manifest_authority(fd)
+        held.callback(os.close, parent_fd)
+        held.callback(os.close, manifest_fd)
+        observed = os.fstat(manifest_fd)
+        if (os.path.lexists(root / ".git") or observed.st_uid != os.geteuid()
+                or observed.st_mode & 0o022 or hashlib.sha256(manifest).hexdigest() != manifest_sha):
+            raise GuardError("installed manifest cannot represent the selected native sync")
+        promotion = _publish_local_native_sync_receipt(scope, _NATIVE_ARCHIVE_PROVENANCE_PARTS[0], payload)
+        held.callback(os.close, promotion.descriptor)
+        renamed = False
+        try:
+            os.fsync(fd)
+            _assert_held_directory_path(*scope)
+            _assert_held_manifest_authority(fd, parent_fd, manifest_fd, manifest_id, manifest)
+            if (_local_native_sync_receipt_identity(fd, promotion.name) != promotion.identity
+                    or _local_native_sync_marker_identity(fd) != marker):
+                raise GuardError("native sync receipt or pending marker changed before commit")
+            os.replace(SYNC_MARKER_NAME, NATIVE_INSTALL_TYPE_NAME, src_dir_fd=fd, dst_dir_fd=fd)
+            renamed = True
+            os.fsync(fd)
+        except BaseException:
+            try:
+                if renamed:
+                    stamp = os.stat(NATIVE_INSTALL_TYPE_NAME, dir_fd=fd, follow_symlinks=False)
+                    if (stamp.st_dev, stamp.st_ino) != marker[:2]:
+                        raise GuardError("native install marker was replaced during rollback")
+                    os.replace(NATIVE_INSTALL_TYPE_NAME, SYNC_MARKER_NAME, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                _withdraw_local_native_sync_receipt(scope, promotion)
+            raise
+
+
 def run_lock_holder(
     lock_path: Path,
     http_root: Path,
@@ -4095,20 +4903,57 @@ def run_lock_holder(
     wait_seconds: float = 0,
     state_root: Path = DEFAULT_STATE_ROOT,
     expected_source_manifest_sha256: str = "",
+    expected_native_carrier_sha256: str = "",
+    _native_release: Optional[_NativeSyncReleaseAuthority] = None,
+    _native_provenance: Optional[_NativeSyncProvenanceIO] = None,
 ) -> int:
-    """Hold a lock, defer disruption until the writer confirms a real write."""
-    with safe_lock(lock_path, wait_seconds=wait_seconds):
+    """Hold a lock, defer disruption until the writer confirms a real write.
+
+    The optional carrier pin comes from the original trusted guard bootstrap;
+    the selected record itself travels only on this holder's COMMIT pipe. The
+    older private S1 diagnostic has a separate scope and cannot supply this pin.
+    """
+    selected = bool(expected_native_carrier_sha256)
+    if selected and (
+            runtime != "native" or _native_provenance is not None or _native_release is not None
+            or lock_path != http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_native_carrier_sha256)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_source_manifest_sha256)):
+        raise GuardError("invalid selected native sync bootstrap")
+    with _local_native_sync_scope(
+        lock_path, http_root, state_root, runtime, _native_release, _native_provenance,
+    ) as native_scope, safe_lock(lock_path, wait_seconds=wait_seconds) as lock_fd:
+        if native_scope is not None:
+            for directory in native_scope:
+                _assert_held_directory_path(*directory)
+            current_lock = os.stat(lock_path.name, dir_fd=native_scope[1][1], follow_symlinks=False)
+            held_lock = os.fstat(lock_fd)
+            if (current_lock.st_dev, current_lock.st_ino) != (held_lock.st_dev, held_lock.st_ino):
+                raise GuardError("private native sync lock escaped its held root")
         print(LOCK_READY, flush=True)
         request = sys.stdin.readline().strip()
         if not request:
             return 0
         if request != PREWRITE_REQUEST:
             raise GuardError("invalid prewrite holder request")
+        if native_scope is not None:
+            for directory in native_scope:
+                _assert_held_directory_path(*directory)
+            _refuse_local_native_sync_docker(
+                http_root, state_root, _native_provenance.docker_observation,
+            )
         changed = quiesce_for_source_update(
             http_root, state_root=state_root,
             docker_requested=runtime == "docker",
             native_requested=runtime == "native",
+            **({"selected_native_only": True} if selected else {}),
         )
+        if selected and changed:
+            raise GuardError("selected native sync cannot commit Docker")
+        if native_scope is not None and changed:
+            # Local observations are not a production admission capability.
+            raise GuardError("managed Docker is outside the private native sync diagnostic")
+        _withdraw_native_install_type(http_root)
         old_records = (
             begin_source_update(
                 http_root, state_root, expected_source_manifest_sha256,
@@ -4128,34 +4973,84 @@ def run_lock_holder(
         # remains.  Only an explicit commit validates/prunes/binds the new
         # receipt and clears that marker while this same lock is held.
         committed = False
-        for incoming in sys.stdin:
+        # Only the explicitly selected path uses a new data frame. Leave the
+        # original line protocol (and the S1 diagnostic's iterator) untouched.
+        max_frame = len(COMMIT_REQUEST) + 2 + 4 * ((_MAX_LOCAL_NATIVE_SYNC_RECEIPT_BYTES + 2) // 3)
+        incoming_frames = iter(lambda: sys.stdin.readline(max_frame + 1), "") if selected else sys.stdin
+        for incoming in incoming_frames:
+            if selected and len(incoming) > max_frame:
+                raise GuardError("oversized native sync commit frame")
             request = incoming.strip()
             if not request:
                 continue
-            if request != COMMIT_REQUEST or committed:
+            if committed or (not selected and request != COMMIT_REQUEST):
                 raise GuardError("unexpected prewrite holder input")
+            native_marker = None
+            native_promotion = None
             try:
                 if not __import__("re").fullmatch(
                     r"[0-9a-f]{64}", expected_source_manifest_sha256,
                 ):
                     raise GuardError("expected source manifest digest is invalid")
-                finalize_source_update(
-                    http_root, state_root, old_records,
-                    expected_new_manifest_sha256=expected_source_manifest_sha256,
-                    docker_managed=changed,
-                )
-                _safe_unlink(
-                    http_root / SYNC_MARKER_NAME, "source deployment marker",
-                )
+                if selected:
+                    payload, project = _selected_native_sync_carrier(
+                        incoming, expected_native_carrier_sha256, expected_source_manifest_sha256)
+                    _commit_selected_native_sync(http_root, state_root, lock_fd, payload, project,
+                                                 expected_source_manifest_sha256)
+                elif native_scope is None:
+                    finalize_source_update(
+                        http_root, state_root, old_records,
+                        expected_new_manifest_sha256=expected_source_manifest_sha256,
+                        docker_managed=changed,
+                    )
+                else:
+                    native_marker = _local_native_sync_marker_identity(native_scope[1][1])
+                    if native_marker is None:
+                        raise GuardError("private native sync commit requires a pending marker")
+                    native_promotion = _finalize_local_native_sync(
+                        http_root, state_root, old_records, native_scope,
+                        _native_release, _native_provenance, expected_source_manifest_sha256,
+                        native_marker,
+                    )
+                    # Bind rollback before the directory durability step:
+                    # a failed fsync can leave the new name visible already.
+                    native_state = native_scope[2]
+                    os.fsync(native_state[1])
+                    _assert_held_directory_path(*native_state)
+                    if _local_native_sync_receipt_identity(
+                        native_state[1], native_promotion.name,
+                    ) != native_promotion.identity:
+                        raise GuardError("private native sync promoted receipt identity changed")
+                if not selected and native_scope is None:
+                    _finish_install_marker(http_root, native=runtime == "native" and not changed)
+                elif native_scope is not None:
+                    _safe_unlink(http_root / SYNC_MARKER_NAME, "source deployment marker")
             except BaseException:
                 try:
-                    _write_sync_marker(http_root / SYNC_MARKER_NAME)
-                except GuardError as marker_error:
-                    print(
-                        f"[ERROR] cannot preserve failed source marker: {marker_error}",
-                        file=sys.stderr, flush=True,
-                    )
+                    try:
+                        if (
+                            native_scope is None or native_marker is None
+                            or _local_native_sync_marker_identity(native_scope[1][1]) != native_marker
+                        ):
+                            _write_sync_marker(http_root / SYNC_MARKER_NAME)
+                    except GuardError as marker_error:
+                        print(
+                            f"[ERROR] cannot preserve failed source marker: {marker_error}",
+                            file=sys.stderr, flush=True,
+                        )
+                finally:
+                    if native_promotion is not None:
+                        try:
+                            _withdraw_local_native_sync_receipt(native_scope[2], native_promotion)
+                        except (OSError, GuardError) as rollback_error:
+                            print(
+                                "[ERROR] cannot withdraw failed private native sync receipt: "
+                                f"{rollback_error}", file=sys.stderr, flush=True,
+                            )
                 raise
+            finally:
+                if native_promotion is not None:
+                    os.close(native_promotion.descriptor)
             committed = True
             print(COMMIT_READY, flush=True)
     return 0
@@ -4179,10 +5074,13 @@ def parser() -> argparse.ArgumentParser:
     archive_authority.add_argument("--archive", type=Path,
                                    help="local verified archive to stage under the lock")
     archive_authority.add_argument("--archive-fd", type=int, help=argparse.SUPPRESS)
+    result.add_argument("--owned-native-install", nargs=4, help=argparse.SUPPRESS)
+    result.add_argument("--selected-native-archive", nargs=3, help=argparse.SUPPRESS)
     result.add_argument("--archive-sha256", default="",
                         help="required SHA-256 digest of the staged archive")
     result.add_argument("--source-manifest-sha256", default="",
                         help="required SHA-256 digest of the source manifest")
+    result.add_argument("--native-carrier-sha256", help=argparse.SUPPRESS)
     result.add_argument("payload", nargs="?", default="")
     return result
 
@@ -4190,6 +5088,33 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser().parse_args(argv)
     try:
+        selected = {}
+        if args.selected_native_archive is not None:
+            if (args.runtime != "native" or args.archive_fd is None or args.archive is not None
+                    or args.owned_native_install is not None or args.native_carrier_sha256 is not None
+                    or args.holder or args.protect_docker or args.payload):
+                raise GuardError("selected native release is only for the ordinary archive descriptor")
+            commit, project, release = args.selected_native_archive
+            selected["_selected_release"] = _NativeArchiveReleaseAuthority(
+                args.archive_sha256, commit, args.source_manifest_sha256, release, project)
+        if args.owned_native_install is not None and args.native_carrier_sha256 is not None:
+            raise GuardError("native sync pin cannot be combined with owned archive installation")
+        if args.native_carrier_sha256 == "":
+            raise GuardError("an explicit native carrier pin must not be empty")
+        if args.native_carrier_sha256 and (not args.holder or args.runtime != "native"
+                                          or args.protect_docker or args.payload):
+            raise GuardError("native carrier pin is only for the native sync holder")
+        if args.owned_native_install is not None:
+            if (args.archive_fd is None or args.archive is not None or args.runtime != "native"
+                    or args.lock != args.root / DEFAULT_DEPLOYMENT_LOCK_NAME or args.wait != 0
+                    or args.holder or args.payload or args.protect_docker):
+                raise GuardError("owned native installation requires only the verified archive fd and its native lock")
+            state, commit, project, encoded_release = args.owned_native_install
+            release = _NativeArchiveReleaseAuthority(args.archive_sha256, commit, args.source_manifest_sha256,
+                                                    json.loads(encoded_release), project)
+            _commit_owned_native_archive(http_root=args.root, state_root=Path(state),
+                                         archive_fd=args.archive_fd, release=release, runtime=args.runtime)
+            return 0
         if args.archive is not None or args.archive_fd is not None:
             if args.holder or args.payload or args.protect_docker:
                 raise GuardError("archive mode cannot be combined with holder/payload mode")
@@ -4201,7 +5126,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.lock, args.root, args.archive, args.archive_sha256,
                 args.source_manifest_sha256,
                 runtime=args.runtime, wait_seconds=args.wait,
-                _archive_fd=args.archive_fd,
+                _archive_fd=args.archive_fd, **selected,
             )
         if args.holder:
             if args.payload:
@@ -4210,6 +5135,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.lock, args.root, runtime=args.runtime,
                 wait_seconds=args.wait,
                 expected_source_manifest_sha256=args.source_manifest_sha256,
+                **({"expected_native_carrier_sha256": args.native_carrier_sha256}
+                   if args.native_carrier_sha256 else {}),
             )
         return run_locked_payload(
             args.lock, args.root, args.payload,

@@ -24,6 +24,7 @@ from typing import Iterator, Optional, Sequence
 INSTALLER_MEMBER = "tools/deploy-upload-archive.py"
 GUARD_MEMBER = "tools/deployment_prewrite_guard.py"
 MANIFEST_MEMBER = "infra/docker/deployment-source-manifest.json"
+NATIVE_PROVENANCE_MEMBER = ("deployment-source-provenance.json",)
 CORE_INPUTS = (
     "01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv",
 )
@@ -36,6 +37,7 @@ NAMESPACE_MINIMUM_BYTES = 16 * 1024
 INODE_RESERVE = 4096
 MAX_MEMBER_COUNT = 200_000
 MAX_AUTHORITY_BYTES = 16 * 1024 * 1024
+MAX_NATIVE_PROVENANCE_BYTES = 4096
 MAX_GUARD_OUTPUT = 1024 * 1024
 GUARD_TIMEOUT = 900
 DOCKER_REBUILD_REQUIRED = b"HTTP_ZTP_DOCKER_REBUILD_REQUIRED"
@@ -43,6 +45,190 @@ DOCKER_REBUILD_REQUIRED = b"HTTP_ZTP_DOCKER_REBUILD_REQUIRED"
 
 class InstallError(RuntimeError):
     """The relayed archive cannot be authenticated or safely applied."""
+
+
+@dataclass(frozen=True)
+class _NativeReleaseAuthority:
+    """Local expected identities; constructing this value confers no authority."""
+
+    archive_sha256: str
+    source_commit: str
+    source_manifest_sha256: str
+    release_id: str
+    project: str
+
+
+@dataclass(frozen=True)
+class _NativeInstalledProvenanceWitness:
+    """Proposed private installed snapshot expectations, separate from the receipt."""
+
+    root_identity: tuple[int, int]
+    state_identity: tuple[int, int]
+    receipt_name: str
+    receipt_identity: tuple[int, int]
+    receipt_sha256: str
+    source_commit: str
+    source_manifest_sha256: str
+    release_id: str
+    project: str
+
+
+def _read_native_installed_source_commit(
+    *, root_path: Path, root_fd: int, state_path: Path, state_fd: int,
+    receipt_name: str, witness: Optional[_NativeInstalledProvenanceWitness],
+) -> Optional[str]:
+    """Read an explicitly witnessed snapshot without publishing a version or choosing a locator."""
+    if type(witness) is not _NativeInstalledProvenanceWitness:
+        return None
+
+    def leaf(name):
+        return (type(name) is str and 0 < len(name) <= 128
+                and name not in {".", ".."}
+                and all(c.isascii() and (c.isalnum() or c in "._-") for c in name))
+
+    def hex_id(value, count):
+        return (type(value) is str and len(value) == count
+                and all(c in "0123456789abcdef" for c in value))
+
+    marker = ".sync-code-in-progress"
+    uid = os.geteuid()
+    if (uid == 0 or root_path == state_path or not root_path.is_absolute()
+            or root_path.parent != state_path.parent or not leaf(root_path.name)
+            or not leaf(state_path.name) or not leaf(receipt_name)
+            or receipt_name != witness.receipt_name
+            or receipt_name in {marker, NATIVE_PROVENANCE_MEMBER[0]}
+            or not leaf(witness.project) or not witness.project[0].isalnum()
+            or witness.project.casefold() in RESERVED_PROJECTS
+            or not hex_id(witness.receipt_sha256, 64)
+            or not hex_id(witness.source_manifest_sha256, 64)
+            or not hex_id(witness.source_commit, 40)
+            or type(witness.release_id) is not str
+            or not 0 < len(witness.release_id) <= 128
+            or witness.release_id.strip() != witness.release_id
+            or any(ord(c) < 32 for c in witness.release_id)):
+        return None
+
+    def identity(status):
+        return (status.st_dev, status.st_ino)
+
+    def signature(status):
+        return (identity(status), status.st_uid, status.st_gid, status.st_mode,
+                status.st_nlink, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    def open_dir(stack, name, parent=None):
+        child = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+        stack.append(child)
+        return child
+
+    def unchanged_entry(parent, name, fd, before):
+        return (signature(os.fstat(fd)) == before
+                and signature(os.stat(name, dir_fd=parent, follow_symlinks=False)) == before)
+
+    def held_bytes(name, parent, maximum, exact_mode=None, expected_identity=None):
+        status = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(status.st_mode) or status.st_nlink != 1
+                or status.st_uid != uid or status.st_mode & 0o022
+                or (exact_mode is not None and stat.S_IMODE(status.st_mode) != exact_mode)
+                or (expected_identity is not None and identity(status) != expected_identity)
+                or not 0 < status.st_size <= maximum):
+            raise InstallError("untrusted installed snapshot member")
+        before = signature(status)
+        fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=parent)
+        owned_fds.append(fd)
+        if signature(os.fstat(fd)) != before:
+            raise InstallError("installed snapshot member changed before read")
+        payload = bytearray()
+        while len(payload) <= status.st_size:
+            chunk = os.read(fd, min(65536, status.st_size + 1 - len(payload)))
+            if not chunk:
+                break
+            payload.extend(chunk)
+        if len(payload) != status.st_size or not unchanged_entry(parent, name, fd, before):
+            raise InstallError("installed snapshot member changed while reading")
+        members.append((parent, name, fd, before))
+        return bytes(payload)
+
+    def pending():
+        try:
+            os.stat(marker, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def unique_members(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise InstallError("duplicate installed provenance key")
+            result[key] = value
+        return result
+
+    owned_fds = []
+    members = []
+    try:
+        parent = root_path.parent
+        if parent.resolve(strict=True) != parent:
+            return None
+        parent_fd = open_dir(owned_fds, parent)
+        top = os.fstat(parent_fd)
+        root, state = os.fstat(root_fd), os.fstat(state_fd)
+        if (top.st_uid != uid or stat.S_IMODE(top.st_mode) != 0o700
+                or not os.path.samestat(parent.lstat(), top)
+                or not stat.S_ISDIR(root.st_mode) or not stat.S_ISDIR(state.st_mode)
+                or root.st_uid != uid or root.st_mode & 0o022 or state.st_uid != uid
+                or stat.S_IMODE(state.st_mode) != 0o700
+                or identity(root) == identity(state)
+                or identity(root) != witness.root_identity or identity(state) != witness.state_identity
+                or type(witness.receipt_identity) is not tuple
+                or len(witness.receipt_identity) != 2
+                or any(type(value) is not int or value < 0 for value in witness.receipt_identity)):
+            return None
+        root_before, state_before = signature(root), signature(state)
+        if (not unchanged_entry(parent_fd, root_path.name, root_fd, root_before)
+                or not unchanged_entry(parent_fd, state_path.name, state_fd, state_before)
+                or pending()):
+            return None
+        day0 = open_dir(owned_fds, "DAY0-Prepare", root_fd)
+        project = open_dir(owned_fds, witness.project, day0)
+        infra = open_dir(owned_fds, "infra", root_fd)
+        docker = open_dir(owned_fds, "docker", infra)
+        directories = (
+            (root_fd, "DAY0-Prepare", day0), (day0, witness.project, project),
+            (root_fd, "infra", infra), (infra, "docker", docker),
+        )
+        snapshots = [(up, name, fd, signature(os.fstat(fd))) for up, name, fd in directories]
+        payload = held_bytes(receipt_name, state_fd, MAX_NATIVE_PROVENANCE_BYTES,
+                             exact_mode=0o600, expected_identity=witness.receipt_identity)
+        manifest = held_bytes(Path(MANIFEST_MEMBER).name, docker, MAX_AUTHORITY_BYTES)
+        if (hashlib.sha256(payload).hexdigest() != witness.receipt_sha256
+                or hashlib.sha256(manifest).hexdigest() != witness.source_manifest_sha256):
+            return None
+        _manifest_records(manifest)
+        actual = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_members)
+        expected = {
+            "schema_version": 1,
+            "source_commit": witness.source_commit,
+            "source_manifest_sha256": witness.source_manifest_sha256,
+            "release_id": witness.release_id,
+            "project": witness.project,
+        }
+        # Recheck pending after all held identities, not only before them.
+        # This private observation is not a transaction guarantee; a production
+        # reader also needs the producer's committed locator and stability rule.
+        if (type(actual) is not dict or type(actual.get("schema_version")) is not int
+                or actual != expected or pending()
+                or not all(unchanged_entry(*item) for item in (*snapshots, *members))
+                or not unchanged_entry(parent_fd, root_path.name, root_fd, root_before)
+                or not unchanged_entry(parent_fd, state_path.name, state_fd, state_before)
+                or not os.path.samestat(parent.lstat(), top) or pending()):
+            return None
+        return witness.source_commit
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError, InstallError):
+        return None
+    finally:
+        for fd in reversed(owned_fds):
+            os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -99,6 +285,9 @@ def parser() -> argparse.ArgumentParser:
         "--verify-only", action="store_true",
         help="Verify the archive without installing any files",
     )
+    result.add_argument("--native-release", action="append", nargs=5,
+                        metavar=("ARCHIVE_SHA256","TAG_COMMIT","MANIFEST_SHA256","RELEASE","PROJECT"),
+                        help="Exact five values from the verified publisher command; never from the bundle itself")
     return result
 
 
@@ -395,6 +584,8 @@ def _validated_members(archive: tarfile.TarFile) -> tuple[MemberRecord, ...]:
     expanded = 0
     for member in raw:
         parts = _member_parts(member.name)
+        if parts[:1] == (".native-source-installed.lock",):
+            raise InstallError("archive contains the reserved native install type marker")
         if parts in seen:
             raise InstallError(f"duplicate archive member: {member.name!r}")
         if member.mode < 0 or member.mode & ~0o777:
@@ -570,9 +761,58 @@ def _project_name(members: dict[tuple[str, ...], MemberRecord]) -> str:
     return projects[0]
 
 
+def _validate_native_source_provenance(
+    payload: bytes, *,
+    expected_source_commit: Optional[str],
+    expected_source_manifest_sha256: Optional[str],
+    expected_release_id: Optional[str],
+    expected_project: Optional[str],
+) -> None:
+    """Check the proposed H7 carrier against authority supplied outside it."""
+    if not 0 < len(payload) <= MAX_NATIVE_PROVENANCE_BYTES:
+        raise InstallError("native source provenance size is invalid")
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise InstallError("native source provenance has duplicate keys")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise InstallError("native source provenance is invalid UTF-8 JSON") from exc
+    expected = {
+        "source_commit": expected_source_commit,
+        "source_manifest_sha256": expected_source_manifest_sha256,
+        "release_id": expected_release_id,
+        "project": expected_project,
+    }
+    if (
+        not isinstance(value, dict) or set(value) != {"schema_version", *expected}
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or any(not isinstance(value[key], str) or not value[key].strip() for key in expected)
+    ):
+        raise InstallError("native source provenance schema is invalid")
+    for field, length in (("source_commit", 40), ("source_manifest_sha256", 64)):
+        if len(value[field]) != length or any(
+            character not in "0123456789abcdef" for character in value[field]
+        ):
+            raise InstallError(f"native source provenance {field} must be a full lowercase hash")
+
+    if any(not isinstance(identity, str) or not identity.strip() for identity in expected.values()):
+        raise InstallError("independent release authority is required for native source provenance")
+    for field, identity in expected.items():
+        if value[field] != identity:
+            raise InstallError(f"native source provenance {field} does not match independent authority")
+
+
 def _inspect_open_archive(
     descriptor: int, archive_path: Path, archive_size: int,
-    archive_sha256: str, installer_bytes: bytes,
+    archive_sha256: str, installer_bytes: bytes, *, verify_native_provenance: bool = False,
+    expected_native_release: Optional[_NativeReleaseAuthority] = None,
 ) -> Verification:
     os.lseek(descriptor, 0, os.SEEK_SET)
     try:
@@ -580,6 +820,13 @@ def _inspect_open_archive(
                 tarfile.open(fileobj=stream, mode="r:gz") as archive:
             members = _validated_members(archive)
             by_parts = {record.parts: record for record in members}
+            # The native carrier owns one root slot, never an implicit subtree.
+            # Reject it in both runtime modes while the input is still held,
+            # before a legacy classification, live-root check or snapshot.
+            slot_length = len(NATIVE_PROVENANCE_MEMBER)
+            if any(len(parts) > slot_length and parts[:slot_length] == NATIVE_PROVENANCE_MEMBER
+                   for parts in by_parts):
+                raise InstallError("native source provenance reserved root slot cannot contain descendants")
             required = {
                 INSTALLER_MEMBER: "installer", GUARD_MEMBER: "guard",
                 MANIFEST_MEMBER: "source manifest",
@@ -620,6 +867,30 @@ def _inspect_open_archive(
             except UnicodeError as exc:
                 raise InstallError(f"embedded guard is not UTF-8: {exc}") from exc
             project = _project_name(by_parts)
+            manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+            carrier = by_parts.get(NATIVE_PROVENANCE_MEMBER) if verify_native_provenance else None
+            if expected_native_release is not None:
+                if carrier is None:
+                    raise InstallError("native source provenance is missing from the expected archive")
+                if manifest_sha256 != expected_native_release.source_manifest_sha256:
+                    raise InstallError("source manifest SHA-256 does not match independent release authority")
+                if project != expected_native_release.project:
+                    raise InstallError("archive project does not match independent release authority")
+            if carrier is not None:
+                # Match the carrier to the independently checked archive facts
+                # and the separately supplied commit and release identity.
+                _validate_native_source_provenance(
+                    _extract_bytes(
+                        archive, carrier, "native source provenance",
+                        maximum_size=MAX_NATIVE_PROVENANCE_BYTES,
+                    ),
+                    expected_source_commit=(expected_native_release.source_commit
+                                            if expected_native_release is not None else None),
+                    expected_source_manifest_sha256=manifest_sha256,
+                    expected_release_id=(expected_native_release.release_id
+                                         if expected_native_release is not None else None),
+                    expected_project=project,
+                )
     except InstallError:
         raise
     except (OSError, tarfile.TarError) as exc:
@@ -630,7 +901,7 @@ def _inspect_open_archive(
             record.member.size for record in members if record.kind == "file"
         ),
         archive_sha256=archive_sha256,
-        source_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        source_manifest_sha256=manifest_sha256,
         project=project, guard_source=guard_source, members=members,
     )
 
@@ -638,6 +909,8 @@ def _inspect_open_archive(
 @contextmanager
 def _verified_open_inputs(
     archive_path: Path, installer_path: Path, *, required_uid: int,
+    verify_native_provenance: bool = False,
+    expected_native_release: Optional[_NativeReleaseAuthority] = None,
 ) -> Iterator[tuple[Verification, int, os.stat_result]]:
     with _open_stable_regular(
         installer_path, "installer", required_uid=required_uid,
@@ -653,9 +926,14 @@ def _verified_open_inputs(
             archive_digest = _hash_descriptor(
                 archive_fd, archive_stat.st_size, "upload archive",
             )
+            if (expected_native_release is not None
+                    and archive_digest != expected_native_release.archive_sha256):
+                raise InstallError("archive SHA-256 does not match independent release authority")
             verified = _inspect_open_archive(
                 archive_fd, _absolute_unresolved(archive_path),
                 archive_stat.st_size, archive_digest, installer_bytes,
+                verify_native_provenance=verify_native_provenance,
+                expected_native_release=expected_native_release,
             )
             yield verified, archive_fd, archive_stat
 
@@ -853,6 +1131,7 @@ def run_guard(
 def _private_archive_snapshot(
     descriptor: int, verified: Verification, *, staging_parent: Optional[Path],
     live_root: Path, live_root_status: os.stat_result, required_uid: int,
+    readonly_handoff: bool = False,
 ) -> Iterator[int]:
     parent = _absolute_unresolved(staging_parent or live_root)
     parent_descriptor, parent_status = _open_directory_nofollow(
@@ -993,7 +1272,19 @@ def _private_archive_snapshot(
         # wrapper-only concern; expansion and live-copy admission belong to the
         # embedded guard.
         os.lseek(output, 0, os.SEEK_SET)
-        yield output
+        if readonly_handoff:
+            # Supply a new read-only description of the same private inode,
+            # not a dup of the writer and never a second open of the upload.
+            reader = os.open("upload.tar.gz", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                             dir_fd=staging_descriptor)
+            try:
+                if _stable_fields(os.fstat(reader)) != _stable_fields(opened):
+                    raise InstallError("read-only private archive snapshot identity changed")
+                yield reader
+            finally:
+                os.close(reader)
+        else:
+            yield output
         after_guard = os.fstat(output)
         named_after_guard = os.stat(
             "upload.tar.gz", dir_fd=staging_descriptor,
@@ -1055,15 +1346,44 @@ def deploy_archive(
     python_executable: str = "/usr/bin/python3",
     staging_parent: Optional[Path] = None,
     guard_environment: Optional[dict[str, str]] = None,
+    expected_native_release: Optional[_NativeReleaseAuthority] = None,
+    owned_native_state: Optional[Path] = None,
 ) -> DeployResult:
     if runtime not in {"native", "docker"}:
         raise InstallError(f"unsupported runtime: {runtime}")
+    if owned_native_state is not None and (
+        verify_only is not False or runtime != "native" or expected_native_release is None
+        or os.geteuid() == 0 or required_uid != os.geteuid()
+        or not root.is_absolute() or not owned_native_state.is_absolute()
+        or owned_native_state == root or owned_native_state.parent != root.parent
+        or staging_parent is not None
+    ):
+        raise InstallError("owned native install requires a non-root receiver, sibling state and independent release authority")
+    if expected_native_release is not None:
+        if runtime != "native":
+            raise InstallError("independent native release authority requires native runtime")
+        if type(expected_native_release) is not _NativeReleaseAuthority or any(
+            type(identity) is not str or not identity.strip() for identity in (
+                expected_native_release.archive_sha256,
+                expected_native_release.source_commit,
+                expected_native_release.source_manifest_sha256,
+                expected_native_release.release_id,
+                expected_native_release.project,
+            )
+        ):
+            raise InstallError("independent native release authority must supply exact text identities")
     if installer_path is None:
         installer_path = Path(os.path.abspath(__file__))
     root = _absolute_unresolved(root)
     with _verified_open_inputs(
         archive, installer_path, required_uid=required_uid,
+        verify_native_provenance=runtime == "native",
+        expected_native_release=expected_native_release,
     ) as (verified, archive_fd, _archive_status):
+        if runtime == "docker" and any(
+            record.parts == NATIVE_PROVENANCE_MEMBER for record in verified.members
+        ):
+            raise InstallError("native source provenance is not allowed in Docker archives")
         live_root_status = _preflight_live_root(root, verified.members)
         if verify_only:
             return DeployResult(
@@ -1072,15 +1392,23 @@ def deploy_archive(
                 verified.archive_sha256, verified.source_manifest_sha256,
             )
         with _private_archive_snapshot(
-            archive_fd, verified, staging_parent=staging_parent,
+            archive_fd, verified, staging_parent=root.parent if owned_native_state is not None else staging_parent,
             live_root=root, live_root_status=live_root_status,
             required_uid=required_uid,
+            **({"readonly_handoff": True} if expected_native_release is not None else {}),
         ) as snapshot_fd:
+            argv = guard_argv(verified, snapshot_fd, root, runtime, python_executable=python_executable)
+            if owned_native_state is not None:
+                # These facts came from the calling publisher, never a tar
+                # member or transport label. The child independently rechecks the FD.
+                argv.extend(["--owned-native-install", os.fspath(owned_native_state),
+                             expected_native_release.source_commit, expected_native_release.project,
+                             json.dumps(expected_native_release.release_id, ensure_ascii=True)])
+            elif expected_native_release is not None:
+                argv.extend(["--selected-native-archive", expected_native_release.source_commit,
+                             expected_native_release.project, expected_native_release.release_id])
             completed = run_guard(
-                guard_argv(
-                    verified, snapshot_fd, root, runtime,
-                    python_executable=python_executable,
-                ),
+                argv,
                 env=guard_environment,
                 archive_fd=snapshot_fd,
                 guard_source=verified.guard_source,
@@ -1131,9 +1459,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("[ERROR] run deploy-upload-archive.py as root", file=sys.stderr)
         return 1
     try:
+        selection = {}
+        if args.native_release is not None:
+            if len(args.native_release) != 1:
+                raise InstallError("supply exactly one publisher release identity")
+            selection["expected_native_release"] = _NativeReleaseAuthority(*args.native_release[0])
         result = deploy_archive(
             args.archive, root=args.root, runtime=args.runtime,
-            verify_only=args.verify_only,
+            verify_only=args.verify_only, **selection,
         )
         print(f"[OK] archive: {_absolute_unresolved(args.archive)}")
         print(f"[OK] archive bytes: {result.archive_size}")

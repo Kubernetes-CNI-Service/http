@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -72,7 +75,7 @@ def add_bytes(archive: tarfile.TarFile, name: str, payload: bytes, mode: int = 0
 
 def make_archive(
     path: Path, installer_bytes: bytes, *, guard_bytes: bytes | None = None,
-    project: str = "customer", mutate_manifest=None, extra_members=(),
+    project: str = "customer", mutate_manifest=None, extra_members=(), stage_carrier=None,
 ) -> bytes:
     guard = GUARD_PATH.read_bytes() if guard_bytes is None else guard_bytes
     records = [
@@ -108,7 +111,573 @@ def make_archive(
             else:
                 name, payload = item
                 add_bytes(archive, name, payload)
+        if stage_carrier is not None:
+            stage_carrier(archive, manifest)
     return manifest
+
+
+class PrivateNativeUploadCarrierTests(unittest.TestCase):
+    # This is a diagnostic using only inert synthetic script text in a tiny
+    # owned tar, not an archive of the checkout or an accepted release proof.
+    installer_bytes = b"#!/usr/bin/env python3\n# public synthetic installer fixture; never executed\n"
+    guard_bytes = b"#!/usr/bin/env python3\n# public synthetic guard fixture; never executed\n"
+    carrier_member = "deployment-source-provenance.json"
+    manifest_member = "infra/docker/deployment-source-manifest.json"
+
+    def released_fixture_facts(self):
+        records = [{
+            "path": name, "type": "file", "target": None,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        } for name, raw in (
+            ("tools/deploy-upload-archive.py", self.installer_bytes),
+            ("tools/deployment_prewrite_guard.py", self.guard_bytes),
+        )]
+        original_manifest = (
+            json.dumps({"schema_version": 1, "files": records}, sort_keys=True).encode("ascii")
+            + b"\n"
+        )
+        fields = {
+            "release_id": "synthetic-h7-upload-release",
+            "source_commit": "35" * 20,
+            "source_manifest_sha256": hashlib.sha256(original_manifest).hexdigest(),
+            "project": "public-customer",
+        }
+        expected_body = (
+            json.dumps({"schema_version": 1, **fields}, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        ).encode("ascii")
+        return fields, original_manifest, expected_body
+
+    def make_synthetic_upload(
+        self, output, *, facts, runtime="native", artifact_kind="upload", extra_members=(),
+    ):
+        fields, frozen_manifest, _expected_body = self.released_fixture_facts()
+        no_live = AssertionError("private staging must not invoke gates, packaging or child processes")
+
+        def stage_carrier(archive, actual_manifest):
+            self.assertEqual(frozen_manifest, actual_manifest)
+            with (
+                mock.patch.object(UPLOAD.package_core, "create_package", side_effect=no_live),
+                mock.patch.object(UPLOAD, "run_predeploy_test_gate", side_effect=no_live),
+                mock.patch.object(UPLOAD.subprocess, "Popen", side_effect=no_live),
+            ):
+                UPLOAD._stage_private_native_upload_carrier(
+                    archive, runtime=runtime, artifact_kind=artifact_kind,
+                    release=facts, frozen_manifest=actual_manifest,
+                )
+
+        make_archive(
+            output, self.installer_bytes, guard_bytes=self.guard_bytes, project=fields["project"],
+            extra_members=extra_members, stage_carrier=stage_carrier,
+        )
+        with tarfile.open(output, "r:gz") as archive:
+            shared = archive.extractfile(f"./{self.manifest_member}")
+            self.assertIsNotNone(shared)
+            with shared:
+                self.assertEqual(frozen_manifest, shared.read())
+
+    def installer_options(self, base):
+        installer_file = base / "synthetic-installer-source"
+        installer_file.write_bytes(self.installer_bytes)
+        installer_file.chmod(0o500)
+        live = base / "synthetic-untouched-root"
+        live.mkdir(mode=0o700)
+        sentinel = live / "preserve.txt"
+        sentinel.write_bytes(b"untouched owned fixture\n")
+        return (
+            dict(root=live, installer_path=installer_file, required_uid=os.geteuid()),
+            sentinel,
+        )
+
+    def test_private_native_upload_carrier_reaches_independent_relay_verify_only(self):
+        installer = load_installer()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve(strict=True)
+            sender, receiver = base / "publisher", base / "receiver"
+            sender.mkdir(mode=0o700)
+            receiver.mkdir(mode=0o700)
+            fields, _manifest, expected_body = self.released_fixture_facts()
+            facts = UPLOAD._PrivateNativeUploadCarrierFacts(**fields)
+            created = sender / "tiny-native-upload.tar.gz"
+            self.make_synthetic_upload(created, facts=facts)
+            with tarfile.open(created, "r:gz") as archive:
+                carriers = [
+                    item for item in archive.getmembers()
+                    if item.name.removeprefix("./") == self.carrier_member
+                ]
+                self.assertEqual(1, len(carriers), "private native upload must stage one root carrier")
+                member = carriers[0]
+                self.assertTrue(member.isfile(), "native provenance must be one regular member")
+                self.assertEqual(len(expected_body), member.size)
+                payload = archive.extractfile(member)
+                self.assertIsNotNone(payload)
+                with payload:
+                    self.assertEqual(expected_body, payload.read())
+
+            # Freeze publisher bytes and expectation independently before the
+            # received artifact even exists. No bundle checksum is trusted.
+            fd = os.open(created, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as publisher_copy:
+                released_bytes = publisher_copy.read()
+            witness = installer._NativeReleaseAuthority(
+                archive_sha256=hashlib.sha256(released_bytes).hexdigest(), **fields,
+            )
+            incoming = receiver / "relay-selected-by-independent-facts.tar.gz"
+            incoming.write_bytes(released_bytes)
+            options, sentinel = self.installer_options(base)
+            forbidden = AssertionError("relay verification must not stage or invoke an installation")
+            held = []
+            real_hash = installer._hash_descriptor
+            real_inspect = installer._inspect_open_archive
+            received = incoming.stat()
+
+            def observe(label, descriptor):
+                info = os.fstat(descriptor)
+                self.assertEqual(os.O_RDONLY, fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE)
+                self.assertEqual((received.st_dev, received.st_ino), (info.st_dev, info.st_ino))
+                held.append((label, descriptor))
+
+            def hash_archive(descriptor, size, label):
+                if label == "upload archive":
+                    observe("digest", descriptor)
+                return real_hash(descriptor, size, label)
+
+            def inspect_archive(descriptor, *args, **kwargs):
+                observe("parse", descriptor)
+                return real_inspect(descriptor, *args, **kwargs)
+
+            with (
+                mock.patch.object(installer, "run_guard", side_effect=forbidden),
+                mock.patch.object(installer, "_private_archive_snapshot", side_effect=forbidden),
+                mock.patch.object(installer.subprocess, "Popen", side_effect=forbidden),
+            ):
+                with (mock.patch.object(installer, "_hash_descriptor", side_effect=hash_archive),
+                      mock.patch.object(installer, "_inspect_open_archive", side_effect=inspect_archive)):
+                    result = installer.deploy_archive(
+                        incoming, runtime="native", verify_only=True, expected_native_release=witness,
+                        **options,
+                    )
+                self.assertEqual(["digest", "parse"], [event for event, _fd in held])
+                self.assertEqual(held[0][1], held[1][1], "hash and parser must hold the same archive FD")
+                self.assertEqual(witness.archive_sha256, result.archive_sha256)
+                self.assertEqual(fields["source_manifest_sha256"], result.source_manifest_sha256)
+                self.assertEqual(fields["project"], result.project)
+                self.assertIsNone(result.next_runtime)
+                with mock.patch.object(installer, "_preflight_live_root", side_effect=forbidden):
+                    with self.assertRaisesRegex(installer.InstallError, "independent release authority"):
+                        installer.deploy_archive(incoming, runtime="native", verify_only=True, **options)
+                    changed = receiver / "different-tiny-archive.tar.gz"
+                    self.make_synthetic_upload(
+                        changed, facts=facts,
+                        extra_members=(("./public-synthetic-variant.txt", b"changed public fixture\n"),),
+                    )
+                    with self.assertRaisesRegex(installer.InstallError, "archive SHA-256"):
+                        installer.deploy_archive(
+                            changed, runtime="native", verify_only=True,
+                            expected_native_release=witness, **options,
+                        )
+                    for verify_only in (True, False):
+                        with self.subTest(docker_verify_only=verify_only), self.assertRaisesRegex(
+                            installer.InstallError, "native source provenance is not allowed in Docker",
+                        ):
+                            installer.deploy_archive(
+                                incoming, runtime="docker", verify_only=verify_only, **options,
+                            )
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+            self.assertEqual(b"untouched owned fixture\n", sentinel.read_bytes())
+
+    def test_relay_refuses_implicit_native_provenance_subtree_before_live_preflight(self):
+        installer = load_installer()
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        fields, frozen_manifest, _body = self.released_fixture_facts()
+        with tempfile.TemporaryDirectory(dir=owned, prefix="h7-relay-implicit-root-") as folder:
+            base = Path(folder).resolve(strict=True)
+            self.assertEqual(owned, base.parent)
+            sender, receiver = base / "publisher", base / "receiver"
+            sender.mkdir(mode=0o700)
+            receiver.mkdir(mode=0o700)
+            publish = sender / "tiny-public-fixture.tar.gz"
+            self.assertEqual(frozen_manifest, make_archive(
+                publish, self.installer_bytes, guard_bytes=self.guard_bytes, project=fields["project"],
+                extra_members=((f"./{self.carrier_member}/public-child", b"public inert data\n"),),
+            ))
+            authorized = publish.read_bytes()
+            witness = installer._NativeReleaseAuthority(archive_sha256=hashlib.sha256(authorized).hexdigest(), **fields)
+            incoming = receiver / "opaque-fixture.tar.gz"
+            incoming.write_bytes(authorized)
+            options, sentinel = self.installer_options(base)
+            fail = AssertionError("reserved carrier subtree reached live preflight or staging")
+            with (mock.patch.object(installer, "_preflight_live_root", side_effect=fail),
+                  mock.patch.object(installer, "_private_archive_snapshot", side_effect=fail),
+                  mock.patch.object(installer, "run_guard", side_effect=fail),
+                  mock.patch.object(installer.subprocess, "Popen", side_effect=fail)):
+                cases = [(runtime, verify_only, None) for runtime in ("native", "docker")
+                         for verify_only in (True, False)]
+                cases.append(("native", True, witness))
+                for runtime, verify_only, expected in cases:
+                    with self.subTest(runtime=runtime, verify_only=verify_only, independent=expected is not None):
+                        with self.assertRaisesRegex(installer.InstallError, "native source provenance reserved root slot"):
+                            installer.deploy_archive(incoming, runtime=runtime, verify_only=verify_only,
+                                                     expected_native_release=expected, **options)
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+            self.assertEqual(b"untouched owned fixture\n", sentinel.read_bytes())
+            self.assertEqual([incoming], list(receiver.iterdir()))
+
+    def test_archive_cannot_supply_native_install_type_in_either_runtime(self):
+        installer = load_installer()
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=owned, prefix="h7-forged-install-type-") as folder:
+            base = Path(folder)
+            archive = base / "public-fixture.tar.gz"
+            make_archive(archive, self.installer_bytes, guard_bytes=self.guard_bytes,
+                         extra_members=(("./.native-source-installed.lock", b""),))
+            options, sentinel = self.installer_options(base)
+            fail = AssertionError("archive-supplied native install type reached the deployment root")
+            with (mock.patch.object(installer, "_preflight_live_root", side_effect=fail),
+                  mock.patch.object(installer, "_private_archive_snapshot", side_effect=fail),
+                  mock.patch.object(installer, "run_guard", side_effect=fail)):
+                for runtime in ("native", "docker"):
+                    for verify in (True, False):
+                        with self.subTest(runtime=runtime, verify_only=verify):
+                            with self.assertRaisesRegex(installer.InstallError, "reserved native install type"):
+                                installer.deploy_archive(archive, runtime=runtime, verify_only=verify, **options)
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+            self.assertEqual(b"untouched owned fixture\n", sentinel.read_bytes())
+
+    def test_private_upload_carrier_leaves_legacy_and_non_native_modes_unchanged(self):
+        installer = load_installer()
+        fields, _manifest, _body = self.released_fixture_facts()
+        facts = UPLOAD._PrivateNativeUploadCarrierFacts(**fields)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve(strict=True)
+            for role, runtime, artifact_kind, release in (
+                ("legacy", "native", "upload", None),
+                ("docker", "docker", "upload", facts),
+                ("preview", "native", "preview", facts),
+                ("download", "native", "download", facts),
+            ):
+                with self.subTest(role=role):
+                    path = base / f"{role}.tar.gz"
+                    self.make_synthetic_upload(
+                        path, facts=release, artifact_kind=artifact_kind, runtime=runtime,
+                    )
+                    with tarfile.open(path, "r:gz") as archive:
+                        self.assertNotIn(
+                            self.carrier_member, [item.removeprefix("./") for item in archive.getnames()],
+                        )
+            options, sentinel = self.installer_options(base)
+            forbidden = AssertionError("legacy verify-only must not invoke an installation")
+            with (
+                mock.patch.object(installer, "run_guard", side_effect=forbidden),
+                mock.patch.object(installer, "_private_archive_snapshot", side_effect=forbidden),
+                mock.patch.object(installer.subprocess, "Popen", side_effect=forbidden),
+            ):
+                for runtime in ("native", "docker"):
+                    with self.subTest(runtime=runtime):
+                        result = installer.deploy_archive(
+                            base / "legacy.tar.gz", runtime=runtime, verify_only=True, **options,
+                        )
+                        self.assertEqual(fields["project"], result.project)
+                        self.assertIsNone(result.next_runtime)
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+
+    def test_private_native_upload_carrier_refuses_duplicate_or_inconsistent_facts(self):
+        fields, _manifest, _body = self.released_fixture_facts()
+        facts = UPLOAD._PrivateNativeUploadCarrierFacts(**fields)
+        wrong = facts._replace(source_manifest_sha256="0" * 64)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True)
+            with self.assertRaisesRegex(ValueError, "inconsistent.*release facts"):
+                self.make_synthetic_upload(root / "wrong.tar.gz", facts=wrong)
+            with self.assertRaisesRegex(ValueError, "provenance member already present"):
+                self.make_synthetic_upload(
+                    root / "duplicate.tar.gz", facts=facts,
+                    extra_members=((f"./{self.carrier_member}", b"prior synthetic member\n"),),
+                )
+
+    def test_private_upload_carrier_refuses_prepopulated_root_slot_in_non_emitting_modes(self):
+        fields, _manifest, _body = self.released_fixture_facts()
+        facts = UPLOAD._PrivateNativeUploadCarrierFacts(**fields)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve(strict=True)
+            for role, runtime, artifact_kind, release in (
+                ("legacy", "native", "upload", None),
+                ("docker", "docker", "upload", facts),
+                ("preview", "native", "preview", facts),
+                ("download", "native", "download", facts),
+            ):
+                for shape, slot in (
+                    ("exact-root", f"./{self.carrier_member}"),
+                    ("implicit-subtree", f"./{self.carrier_member}/public-fixture.txt"),
+                ):
+                    with self.subTest(role=role, shape=shape), self.assertRaisesRegex(
+                        ValueError, "provenance member already present",
+                    ):
+                        self.make_synthetic_upload(
+                            base / f"{role}-{shape}.tar.gz", facts=release,
+                            artifact_kind=artifact_kind, runtime=runtime,
+                            extra_members=((slot, b"prepopulated synthetic archive slot\n"),),
+                        )
+
+
+class NativeInstalledSnapshotTests(unittest.TestCase):
+    @contextmanager
+    def owned_snapshot(self):
+        installer = load_installer()
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as held:
+            base = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), base.stat().st_uid)
+            self.assertEqual(0o700, stat.S_IMODE(base.stat().st_mode))
+            root = base / "html"
+            state = base / "state"
+            project = "public-customer"
+            project_path = root / "DAY0-Prepare" / project
+            project_path.mkdir(parents=True, mode=0o700)
+            state.mkdir(mode=0o700)
+            source = root / "tools/source.py"
+            source.parent.mkdir()
+            source_bytes = b"# public synthetic installed source\n"
+            source.write_bytes(source_bytes)
+            manifest = root / "infra/docker/deployment-source-manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest_bytes = (json.dumps({
+                "schema_version": 1,
+                "files": [{
+                    "path": "tools/source.py", "type": "file", "target": None,
+                    "sha256": hashlib.sha256(source_bytes).hexdigest(),
+                }],
+            }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            manifest.write_bytes(manifest_bytes)
+            fields = {
+                "source_commit": "35" * 20,
+                "source_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+                "release_id": "v3.1.9", "project": project,
+            }
+            expected_body = (json.dumps({
+                "schema_version": 1, **fields,
+            }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+            # This synthetic leaf stands for a verified committed location, not
+            # an approved public path or the transport carrier's archive name.
+            receipt = state / "owned-snapshot-receipt"
+            receipt.write_bytes(expected_body)
+            receipt.chmod(0o600)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            root_fd = os.open(root, flags)
+            held.callback(os.close, root_fd)
+            state_fd = os.open(state, flags)
+            held.callback(os.close, state_fd)
+            root_stat, state_stat = os.fstat(root_fd), os.fstat(state_fd)
+            self.assertTrue(os.path.samestat(root.lstat(), root_stat))
+            self.assertTrue(os.path.samestat(state.lstat(), state_stat))
+            # Expected bytes are fixed by the independent fixture publisher,
+            # never taken from the installed file after test mutations.
+            receipt_stat = receipt.lstat()
+            witness = installer._NativeInstalledProvenanceWitness(
+                root_identity=(root_stat.st_dev, root_stat.st_ino),
+                state_identity=(state_stat.st_dev, state_stat.st_ino),
+                receipt_name=receipt.name,
+                receipt_identity=(receipt_stat.st_dev, receipt_stat.st_ino),
+                receipt_sha256=hashlib.sha256(expected_body).hexdigest(),
+                **fields,
+            )
+            yield SimpleNamespace(
+                installer=installer, base=base, root=root, root_fd=root_fd,
+                state=state, state_fd=state_fd, receipt=receipt,
+                marker=root / ".sync-code-in-progress", project_path=project_path,
+                manifest=manifest, manifest_bytes=manifest_bytes,
+                expected_body=expected_body, witness=witness,
+            )
+
+    def read_snapshot(self, snapshot, witness):
+        original_open = os.open
+        original_stream_open = io.open
+
+        def read_only_open(path, flags, *args, **kwargs):
+            self.assertFalse(
+                flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND),
+                "private installed snapshot reader attempted a writable fd",
+            )
+            self.assertTrue(flags & os.O_NOFOLLOW, "snapshot reader must not follow a leaf")
+            if os.path.isabs(path):
+                self.assertTrue(Path(path).is_relative_to(snapshot.base))
+            else:
+                self.assertIsNotNone(kwargs.get("dir_fd"), "ambient relative read attempted")
+            return original_open(path, flags, *args, **kwargs)
+
+        def read_only_stream(file, mode="r", *args, **kwargs):
+            self.assertIsInstance(file, int, "reader must use an already-held fd")
+            self.assertFalse(set(mode) & set("wax+"), "private reader attempted a write")
+            return original_stream_open(file, mode, *args, **kwargs)
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("private read-only snapshot attempted an operational side effect")
+
+        mutations = dict.fromkeys((
+            "write", "unlink", "remove", "rename", "replace", "mkdir", "rmdir", "link",
+            "symlink", "chmod", "fchmod", "utime", "ftruncate", "fsync", "system", "kill",
+        ), forbidden)
+        with (
+            mock.patch.multiple(os, **mutations),
+            mock.patch.object(os, "open", side_effect=read_only_open),
+            mock.patch.object(io, "open", side_effect=read_only_stream),
+            mock.patch("builtins.open", side_effect=read_only_stream),
+            mock.patch.object(Path, "home", side_effect=forbidden),
+            mock.patch.object(subprocess, "Popen", side_effect=forbidden),
+            mock.patch.object(fcntl, "flock", side_effect=forbidden),
+            mock.patch.object(snapshot.installer, "run_guard", side_effect=forbidden),
+        ):
+            return snapshot.installer._read_native_installed_source_commit(
+                root_path=snapshot.root, root_fd=snapshot.root_fd,
+                state_path=snapshot.state, state_fd=snapshot.state_fd,
+                receipt_name=snapshot.receipt.name, witness=witness,
+            )
+
+    def test_private_installed_snapshot_returns_only_trusted_committed_source(self):
+        with self.owned_snapshot() as snapshot:
+            self.assertEqual(
+                snapshot.witness.source_commit,
+                self.read_snapshot(snapshot, snapshot.witness),
+                "trusted committed fixture must yield its bound commit",
+            )
+            self.assertEqual(snapshot.expected_body, snapshot.receipt.read_bytes())
+            self.assertEqual(snapshot.manifest_bytes, snapshot.manifest.read_bytes())
+
+    def test_private_installed_snapshot_refuses_untrusted_or_drifted_claim(self):
+        for condition in (
+            "legacy without receipt", "loose staged carrier", "pending commit", "no witness",
+            "manifest bytes drift", "receipt bytes drift", "project missing",
+            "receipt symlink", "receipt hardlink", "detached state directory", "wrong release",
+        ):
+            with self.subTest(condition=condition), self.owned_snapshot() as snapshot:
+                witness = snapshot.witness
+                if condition == "legacy without receipt":
+                    snapshot.receipt.unlink()
+                elif condition == "loose staged carrier":
+                    snapshot.receipt.unlink()
+                    (snapshot.root / "deployment-source-provenance.json").write_bytes(
+                        snapshot.expected_body,
+                    )
+                elif condition == "pending commit":
+                    snapshot.marker.touch()
+                elif condition == "no witness":
+                    witness = None
+                elif condition == "manifest bytes drift":
+                    snapshot.manifest.write_bytes(snapshot.manifest_bytes + b"\n")
+                elif condition == "receipt bytes drift":
+                    snapshot.receipt.write_bytes(snapshot.expected_body + b"\n")
+                elif condition == "project missing":
+                    snapshot.project_path.rmdir()
+                elif condition == "receipt symlink":
+                    saved = snapshot.state / "received-not-committed"
+                    snapshot.receipt.rename(saved)
+                    snapshot.receipt.symlink_to(saved)
+                elif condition == "receipt hardlink":
+                    os.link(snapshot.receipt, snapshot.state / "extra-link")
+                elif condition == "detached state directory":
+                    snapshot.state.rename(snapshot.base / "detached-state")
+                    snapshot.state.mkdir(mode=0o700)
+                elif condition == "wrong release":
+                    witness = replace(witness, release_id="different-local-release")
+                self.assertIsNone(self.read_snapshot(snapshot, witness))
+
+    def test_private_installed_snapshot_rejects_same_bytes_at_uncommitted_state_leaf(self):
+        with self.owned_snapshot() as snapshot:
+            witness = snapshot.witness
+            self.assertEqual(witness.source_commit, self.read_snapshot(snapshot, witness))
+            staged = snapshot.state / "owned-uncommitted-copy"
+            staged.write_bytes(snapshot.expected_body)
+            staged.chmod(0o600)
+            self.assertEqual(witness.receipt_sha256, hashlib.sha256(staged.read_bytes()).hexdigest())
+            self.assertFalse(os.path.samestat(snapshot.receipt.lstat(), staged.lstat()))
+            selected_copy = SimpleNamespace(**{**vars(snapshot), "receipt": staged})
+            self.assertIsNone(self.read_snapshot(selected_copy, witness),
+                              "a witness for the committed leaf cannot authorize an unstamped copy")
+            snapshot.receipt.replace(snapshot.state / "previous-committed-leaf")
+            staged.replace(snapshot.receipt)
+            self.assertEqual(witness.receipt_sha256, hashlib.sha256(snapshot.receipt.read_bytes()).hexdigest())
+            self.assertIsNone(self.read_snapshot(snapshot, witness),
+                              "copying identical bytes back to the committed name cannot replace its identity")
+
+    def test_private_installed_snapshot_rejects_same_inode_drift_after_member_read(self):
+        for kind in ("receipt", "manifest"):
+            with self.subTest(member=kind), self.owned_snapshot() as snapshot:
+                member = getattr(snapshot, kind)
+                old_times = member.lstat()
+                # Give the synthetic file a known earlier mtime before the
+                # observation; the in-place update will have a distinct time
+                # even on filesystems with coarse timestamp resolution.
+                os.utime(member, ns=(old_times.st_atime_ns, 1_000_000_000))
+                self.assertEqual(snapshot.witness.source_commit, self.read_snapshot(snapshot, snapshot.witness))
+                parent_before = member.parent.lstat()
+                parse = snapshot.installer._manifest_records
+                with member.open("r+b", buffering=0) as synthetic_writer:
+                    fd = synthetic_writer.fileno()
+                    before = os.fstat(fd)
+
+                    def read_then_replace_one_byte(manifest):
+                        result = parse(manifest)
+                        # Called after both held members have been read and
+                        # matched by digest. Do not rename or touch a parent.
+                        self.assertEqual(b"{", os.pread(fd, 1, 0))
+                        self.assertEqual(1, os.pwrite(fd, b"!", 0))
+                        return result
+
+                    with mock.patch.object(snapshot.installer, "_manifest_records",
+                                           side_effect=read_then_replace_one_byte) as changed:
+                        result = self.read_snapshot(snapshot, snapshot.witness)
+                    changed.assert_called_once_with(snapshot.manifest_bytes)
+                    after = os.fstat(fd)
+                    self.assertEqual((before.st_dev, before.st_ino, before.st_size),
+                                     (after.st_dev, after.st_ino, after.st_size))
+                    self.assertNotEqual(before.st_mtime_ns, after.st_mtime_ns)
+                    self.assertEqual(b"!", os.pread(fd, 1, 0))
+                parent_after = member.parent.lstat()
+                self.assertEqual((parent_before.st_ino, parent_before.st_mtime_ns, parent_before.st_ctime_ns),
+                                 (parent_after.st_ino, parent_after.st_mtime_ns, parent_after.st_ctime_ns))
+                self.assertIsNone(result, "a stable directory does not make changed leaf bytes current")
+
+    def test_private_installed_snapshot_refuses_pending_at_final_custody_check(self):
+        with self.owned_snapshot() as snapshot:
+            self.assertEqual(snapshot.witness.source_commit, self.read_snapshot(snapshot, snapshot.witness))
+            saved_lstat, saved_stat = Path.lstat, os.stat
+            fixture_pending_status = snapshot.receipt.lstat()
+            parent_checks = []
+            marker_observations = []
+            pending = False
+
+            def revalidate_parent(path, *args, **kwargs):
+                nonlocal pending
+                real_status = saved_lstat(path, *args, **kwargs)
+                if path == snapshot.base:
+                    parent_checks.append(real_status)
+                    # The first parent check opens the observation; the final
+                    # one follows the receipt/manifest and root/state checks.
+                    if len(parent_checks) == 2:
+                        pending = True
+                return real_status
+
+            def observe_pending(path, *args, **kwargs):
+                if (path == snapshot.marker.name and kwargs.get("dir_fd") == snapshot.root_fd
+                        and kwargs.get("follow_symlinks") is False):
+                    marker_observations.append(pending)
+                    if pending:
+                        # This models only the receiver's existence result;
+                        # there is no concurrent process, marker write or lock.
+                        return fixture_pending_status
+                return saved_stat(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(Path, "lstat", autospec=True, side_effect=revalidate_parent),
+                mock.patch.object(os, "stat", side_effect=observe_pending),
+            ):
+                observed = self.read_snapshot(snapshot, snapshot.witness)
+
+            self.assertEqual(2, len(parent_checks), "fixture must reach final parent custody")
+            self.assertTrue(pending)
+            self.assertIn(False, marker_observations, "fixture must begin with no pending transaction")
+            self.assertIsNone(observed, "a pending transaction at final custody must not claim a commit")
+            self.assertTrue(marker_observations[-1], "reader must observe the simulated pending result")
+            self.assertFalse(snapshot.marker.exists(), "fixture must never create a real marker")
 
 
 class RelayArchiveInstallerTests(unittest.TestCase):
@@ -932,6 +1501,332 @@ class RelayArchiveInstallerTests(unittest.TestCase):
                 self.assertEqual(record["sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
             self.assertFalse((live / ".sync-code-in-progress").exists())
 
+    def test_native_verify_only_rejects_provenance_without_required_bindings(self):
+        # H7 WP-5: absence in a legacy archive is not the same as an
+        # explicitly present object missing the commit/manifest/release/project.
+        # The latter must fail archive verification without invoking the guard.
+        installer = INSTALLER_PATH.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            old_archive = base / "old.tar.gz"
+            incomplete_archive = base / "incomplete-provenance.tar.gz"
+            live = base / "live"
+            live.mkdir()
+            manifest = make_archive(old_archive, installer)
+            self.assertEqual(manifest, make_archive(
+                incomplete_archive, installer,
+                extra_members=(("./deployment-source-provenance.json", b"{}\n"),),
+            ))
+            options = dict(
+                root=live, runtime="native", verify_only=True,
+                installer_path=INSTALLER_PATH, required_uid=os.getuid(),
+            )
+            with mock.patch.object(
+                self.installer, "run_guard",
+                side_effect=AssertionError("verify-only must not start the embedded guard"),
+            ) as guard:
+                verified = self.installer.deploy_archive(old_archive, **options)
+                self.assertEqual("customer", verified.project)
+                self.assertEqual(hashlib.sha256(manifest).hexdigest(),
+                                 verified.source_manifest_sha256)
+                with self.assertRaisesRegex(
+                    self.installer.InstallError, "native source provenance schema is invalid",
+                ):
+                    self.installer.deploy_archive(incomplete_archive, **options)
+                guard.assert_not_called()
+            self.assertEqual([], list(live.iterdir()))
+
+    def test_native_verify_only_rejects_provenance_without_release_authority(self):
+        installer = INSTALLER_PATH.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            archive = base / "without-release-authority.tar.gz"
+            live = base / "live"
+            live.mkdir()
+            sentinel = live / "preserve.txt"
+            sentinel.write_bytes(b"unchanged\n")
+            manifest = make_archive(base / "legacy.tar.gz", installer)
+            payload = json.dumps({
+                "schema_version": 1,
+                "source_commit": "0123456789abcdef0123456789abcdef01234567",
+                "source_manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                "release_id": "release-fixture-001",
+                "project": "customer",
+            }).encode("utf-8")
+            self.assertEqual(manifest, make_archive(
+                archive, installer,
+                extra_members=(("./deployment-source-provenance.json", payload),),
+            ))
+            with mock.patch.object(
+                self.installer, "run_guard",
+                side_effect=AssertionError("untrusted provenance must not start the guard"),
+            ) as guard:
+                with self.assertRaisesRegex(
+                    self.installer.InstallError, "independent release authority is required",
+                ):
+                    self.installer.deploy_archive(
+                        archive, root=live, runtime="native", verify_only=True,
+                        installer_path=INSTALLER_PATH, required_uid=os.getuid(),
+                    )
+                guard.assert_not_called()
+            self.assertEqual([sentinel], list(live.iterdir()))
+            self.assertEqual(b"unchanged\n", sentinel.read_bytes())
+
+    def _external_authority_archive_case(self, base):
+        # A trusted synthetic producer pins its own output before it is copied
+        # to the receiver. This is not a release receipt, a signer, or proof
+        # that the real producer ran its full-test approval gate.
+        publisher, received = base / "publisher", base / "received"
+        publisher.mkdir()
+        received.mkdir()
+        installer = INSTALLER_PATH.read_bytes()
+        legacy, current = publisher / "legacy.tar.gz", publisher / "current.tar.gz"
+        manifest = make_archive(legacy, installer)
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        payload = json.dumps({
+            "schema_version": 1,
+            "source_commit": "0123456789abcdef0123456789abcdef01234567",
+            "source_manifest_sha256": manifest_sha,
+            "release_id": "release-fixture-001",
+            "project": "customer",
+        }).encode("utf-8")
+        self.assertEqual(manifest, make_archive(
+            current, installer,
+            extra_members=(("./deployment-source-provenance.json", payload),),
+        ))
+        authority = self.installer._NativeReleaseAuthority(
+            archive_sha256=hashlib.sha256(current.read_bytes()).hexdigest(),
+            source_commit="0123456789abcdef0123456789abcdef01234567",
+            source_manifest_sha256=manifest_sha,
+            release_id="release-fixture-001",
+            project="customer",
+        )
+        missing_carrier = replace(authority, archive_sha256=hashlib.sha256(legacy.read_bytes()).hexdigest())
+        received_current = received / "opaque-current.tar.gz"
+        received_legacy = received / "opaque-legacy.tar.gz"
+        shutil.copyfile(current, received_current)
+        shutil.copyfile(legacy, received_legacy)
+        live = base / "live"
+        live.mkdir()
+        sentinel = live / "preserve.txt"
+        sentinel.write_bytes(b"unchanged\n")
+        options = dict(root=live, installer_path=INSTALLER_PATH, required_uid=os.getuid())
+        return received_current, received_legacy, authority, missing_carrier, options, sentinel
+
+    def test_native_verify_only_accepts_exact_independent_archive_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, _, authority, _, options, sentinel = self._external_authority_archive_case(
+                Path(directory).resolve(),
+            )
+            fail = AssertionError("verify-only must not stage or launch a guard")
+            with mock.patch.object(self.installer, "run_guard", side_effect=fail), \
+                    mock.patch.object(self.installer, "_private_archive_snapshot", side_effect=fail):
+                verified = self.installer.deploy_archive(
+                    archive, runtime="native", verify_only=True,
+                    expected_native_release=authority, **options,
+                )
+            self.assertIsNone(verified.next_runtime)
+            self.assertEqual("native", verified.runtime)
+            self.assertEqual(authority.project, verified.project)
+            self.assertEqual(authority.archive_sha256, verified.archive_sha256)
+            self.assertEqual(authority.source_manifest_sha256, verified.source_manifest_sha256)
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+            self.assertEqual(b"unchanged\n", sentinel.read_bytes())
+
+    def test_native_verify_only_rejects_each_external_identity_mismatch_before_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, _, authority, _, options, sentinel = self._external_authority_archive_case(
+                Path(directory).resolve(),
+            )
+            different = (
+                ("archive_sha256", "f" * 64, r"archive.*(?:SHA-256|sha256|digest)"),
+                ("source_commit", "1123456789abcdef0123456789abcdef01234567", r"source_commit|commit identity"),
+                ("source_manifest_sha256", "e" * 64, r"source_manifest_sha256|manifest.*(?:SHA-256|sha256|digest)"),
+                ("release_id", "release-fixture-002", r"release_id|release identity"),
+                ("project", "other-customer", r"project.*(?:does not match|mismatch)"),
+            )
+            fail = AssertionError("an authority mismatch must not reach the target root")
+            with mock.patch.object(self.installer, "_preflight_live_root", side_effect=fail), \
+                    mock.patch.object(self.installer, "_private_archive_snapshot", side_effect=fail), \
+                    mock.patch.object(self.installer, "run_guard", side_effect=fail):
+                for field, value, reason in different:
+                    with self.subTest(field=field), self.assertRaisesRegex(self.installer.InstallError, reason):
+                        self.installer.deploy_archive(
+                            archive, runtime="native", verify_only=True,
+                            expected_native_release=replace(authority, **{field: value}), **options,
+                        )
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+
+    def test_native_authority_requires_carrier_without_changing_unbound_legacy_verify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, legacy, _, missing_carrier, options, sentinel = self._external_authority_archive_case(
+                Path(directory).resolve(),
+            )
+            fail = AssertionError("verify-only must not stage or launch a guard")
+            with mock.patch.object(self.installer, "_private_archive_snapshot", side_effect=fail), \
+                    mock.patch.object(self.installer, "run_guard", side_effect=fail):
+                for runtime in ("native", "docker"):
+                    with self.subTest(runtime=runtime):
+                        self.assertEqual("customer", self.installer.deploy_archive(
+                            legacy, runtime=runtime, verify_only=True, **options,
+                        ).project)
+                # The outside expected archive digest matches even in this
+                # case. Only the missing carrier differentiates it.
+                with mock.patch.object(
+                    self.installer, "_preflight_live_root",
+                    wraps=self.installer._preflight_live_root,
+                ) as preflight:
+                    with self.assertRaisesRegex(
+                        self.installer.InstallError, r"provenance.*(?:missing|required)",
+                    ):
+                        self.installer.deploy_archive(
+                            legacy, runtime="native", verify_only=True,
+                            expected_native_release=missing_carrier, **options,
+                        )
+                    preflight.assert_not_called()
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+
+    def test_native_install_rejects_missing_or_wrong_authority_and_docker_rejects_matching_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, _, authority, _, options, sentinel = self._external_authority_archive_case(
+                Path(directory).resolve(),
+            )
+            fail = AssertionError("rejected authority must not reach preflight, stage or launch")
+            with mock.patch.object(self.installer, "_preflight_live_root", side_effect=fail), \
+                    mock.patch.object(self.installer, "_private_archive_snapshot", side_effect=fail), \
+                    mock.patch.object(self.installer, "run_guard", side_effect=fail):
+                for runtime, verify_only, expected, reason in (
+                    ("native", False, None, "independent release authority is required"),
+                    ("native", False, replace(authority, archive_sha256="f" * 64),
+                     "archive SHA-256 does not match independent release authority"),
+                    ("docker", False, authority, "requires native runtime"),
+                    ("docker", True, authority, "requires native runtime"),
+                ):
+                    with self.subTest(runtime=runtime, verify_only=verify_only, reason=reason), \
+                            self.assertRaisesRegex(self.installer.InstallError, reason):
+                        self.installer.deploy_archive(
+                            archive, runtime=runtime, verify_only=verify_only,
+                            expected_native_release=expected, **options,
+                        )
+            self.assertEqual([sentinel], list(sentinel.parent.iterdir()))
+            self.assertEqual(b"unchanged\n", sentinel.read_bytes())
+
+    def _proposed_native_provenance_fixture(self):
+        # H7 WP-5 approves the four identity roles, not these wire keys or the
+        # private parser API. This proposal pins neither the published schema
+        # nor a production attestation. The wire and expected inputs are separate.
+        payload = (
+            b'{"schema_version":1,'
+            b'"source_commit":"0123456789abcdef0123456789abcdef01234567",'
+            b'"source_manifest_sha256":'
+            b'"519cbf8b62e13ddf4242a456054c3719c5e6a3aa602406413223446549222bfc",'
+            b'"release_id":"release-fixture-001","project":"project-fixture"}'
+        )
+        expected = {
+            "expected_source_commit": "0123456789abcdef0123456789abcdef01234567",
+            "expected_source_manifest_sha256": hashlib.sha256(
+                b'{"files":[],"schema_version":1}\n',
+            ).hexdigest(),
+            "expected_release_id": "release-fixture-001",
+            "expected_project": "project-fixture",
+        }
+        return payload, expected
+
+    def test_proposed_native_provenance_rejects_wrong_or_absent_external_bindings(self):
+        payload, expected = self._proposed_native_provenance_fixture()
+        validate = self.installer._validate_native_source_provenance
+        validate(payload, **expected)
+        differences = {
+            "expected_source_commit": "1123456789abcdef0123456789abcdef01234567",
+            # Same JSON structure, different exact shared manifest bytes.
+            "expected_source_manifest_sha256": hashlib.sha256(
+                b'{"files": [],"schema_version":1}\n',
+            ).hexdigest(),
+            "expected_release_id": "release-fixture-002",
+            "expected_project": "other-project-fixture",
+        }
+        for field, other in differences.items():
+            for replacement in (other, None):
+                with self.subTest(field=field, absent=replacement is None), \
+                        self.assertRaises(self.installer.InstallError):
+                    validate(payload, **(expected | {field: replacement}))
+
+    def test_proposed_native_provenance_rejects_invalid_wire_schema(self):
+        payload, expected = self._proposed_native_provenance_fixture()
+        validate = self.installer._validate_native_source_provenance
+        fields = json.loads(payload)
+        invalid_utf8 = payload.replace(
+            b"release-fixture-001", b"release-fixture-00\xff", 1,
+        )
+        # Decoding with errors="replace" would otherwise make both identities agree.
+        lossy_expected = expected | {"expected_release_id": "release-fixture-00\ufffd"}
+        with self.assertRaisesRegex(self.installer.InstallError, "invalid UTF-8 JSON"):
+            validate(invalid_utf8, **lossy_expected)
+        cases = {
+            "utf16": payload.decode("ascii").encode("utf-16"),
+            "malformed-json": payload[:-1],
+            "non-object": b"[]",
+            "duplicate-same-value": payload[:-1] + b',"project":"project-fixture"}',
+            "extra-field": json.dumps(fields | {"unexpected": True}).encode("utf-8"),
+            "boolean-version": json.dumps(fields | {"schema_version": True}).encode("utf-8"),
+            "unsupported-version": json.dumps(fields | {"schema_version": 2}).encode("utf-8"),
+        }
+        for field in fields:
+            missing = {key: value for key, value in fields.items() if key != field}
+            cases[f"missing-{field}"] = json.dumps(missing).encode("utf-8")
+        for description, invalid in cases.items():
+            with self.subTest(description=description), \
+                    self.assertRaises(self.installer.InstallError):
+                validate(invalid, **expected)
+        for field, shortened in (
+            ("source_commit", "0123456"),
+            ("source_manifest_sha256", "519cbf8"),
+        ):
+            invalid = json.dumps(fields | {field: shortened}).encode("utf-8")
+            # Agreement alone cannot turn a truncated commit or hash into authority.
+            with self.subTest(truncated=field), self.assertRaises(self.installer.InstallError):
+                validate(invalid, **(expected | {f"expected_{field}": shortened}))
+
+    def test_docker_verify_only_rejects_native_provenance_member_without_live_write(self):
+        # H7 WP-5: the Docker path must reject the native-only member by
+        # presence, including verify-only. No assumptions about its JSON schema.
+        installer = INSTALLER_PATH.read_bytes()
+        carrier = "deployment-source-provenance.json"
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            old_archive = base / "old.tar.gz"
+            native_archive = base / "with-native-member.tar.gz"
+            live = base / "live"
+            live.mkdir()
+            sentinel = live / "preserve.txt"
+            sentinel.write_bytes(b"unchanged\n")
+            expected_manifest = make_archive(old_archive, installer)
+            self.assertEqual(expected_manifest, make_archive(
+                native_archive, installer,
+                extra_members=((f"./{carrier}", b"{}\n"),),
+            ))
+            manifest = json.loads(expected_manifest)
+            self.assertEqual({"schema_version", "files"}, set(manifest))
+            self.assertEqual(1, manifest["schema_version"])
+
+            options = dict(
+                root=live, runtime="docker", verify_only=True,
+                installer_path=INSTALLER_PATH, required_uid=os.getuid(),
+            )
+            with mock.patch.object(
+                self.installer, "run_guard",
+                side_effect=AssertionError("verify-only must not start the embedded guard"),
+            ) as guard:
+                verified = self.installer.deploy_archive(old_archive, **options)
+                self.assertEqual("customer", verified.project)
+                self.assertEqual(hashlib.sha256(expected_manifest).hexdigest(),
+                                 verified.source_manifest_sha256)
+                with self.assertRaises(self.installer.InstallError):
+                    self.installer.deploy_archive(native_archive, **options)
+                guard.assert_not_called()
+            self.assertEqual([sentinel], list(live.iterdir()))
+            self.assertEqual(b"unchanged\n", sentinel.read_bytes())
+
     def test_authenticated_upload_workflow_rejects_archive_lock_member_without_live_write(self):
         installer_bytes = INSTALLER_PATH.read_bytes()
         with tempfile.TemporaryDirectory() as directory:
@@ -1509,6 +2404,103 @@ class RelayArchiveInstallerTests(unittest.TestCase):
                     payload = target.resolve(strict=True).read_bytes()
                 self.assertEqual(record["sha256"], hashlib.sha256(payload).hexdigest())
             self.assertFalse((live / ".sync-code-in-progress").exists())
+
+    def test_legacy_native_install_reports_unknown_source_in_both_version_entries(self):
+        """WP-5: a genuine installed legacy tree reports unknown, not checkout output."""
+        from contextlib import redirect_stdout
+        import socket
+
+        from test_cases.module_loader import load_script
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        entries = (
+            ("infiniband/bringup/xdr-upgrade/upgrade.py", "main", "VERSION"),
+            ("infiniband/bringup/xdr-initial-setup/initial-setup.py", "_guarded_main", "_REPOSITORY_REVISION"),
+        )
+        paths = tuple(relative for relative, _, _ in entries) + (
+            "tools/fleet_ssh.py", "tools/operator_identity.py", "tools/ssh_key_preparation.py",
+        )
+        sources = {relative: (ROOT / relative).read_bytes() for relative in paths}
+
+        def bind_scripts(records):
+            records.extend({
+                "path": relative, "type": "file", "target": None,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            } for relative, payload in sources.items())
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("the owned legacy install/--version attempted host process, service, or network access")
+
+        owned = owned_test_root()
+        with tempfile.TemporaryDirectory(prefix="h7-legacy-installed-version-", dir=owned) as directory, \
+                ExitStack() as fence:
+            base = Path(directory)
+            self.assertEqual((base.parent, base.resolve(strict=True)), (owned, base))
+            self.assertEqual((base.lstat().st_uid, stat.S_IMODE(base.lstat().st_mode)),
+                             (os.geteuid(), 0o700))
+            root = base / "installed"
+            local_tmp = base / "tmp"
+            root.mkdir(mode=0o700)
+            local_tmp.mkdir(mode=0o700)
+            archive = base / "legacy.tar.gz"
+            manifest = make_archive(
+                archive, INSTALLER_PATH.read_bytes(), mutate_manifest=bind_scripts,
+                extra_members=tuple(("./" + path, payload) for path, payload in sources.items()),
+            )
+            archive.chmod(0o600)
+            fence.enter_context(mock.patch.dict(os.environ, {"TMPDIR": os.fspath(local_tmp)}))
+            fence.enter_context(mock.patch.object(tempfile, "tempdir", os.fspath(local_tmp)))
+            fence.enter_context(mock.patch.object(sys, "dont_write_bytecode", True))
+            for namespace, names in (
+                (subprocess, ("Popen", "run", "check_output")),
+                (os, ("system", "popen", "execv", "execve", "execvp", "fork", "posix_spawn", "posix_spawnp")),
+                (socket, ("create_connection", "getaddrinfo")),
+                (socket.socket, ("connect", "connect_ex", "bind", "sendto")),
+            ):
+                for name in names:
+                    if hasattr(namespace, name):
+                        fence.enter_context(mock.patch.object(namespace, name, side_effect=forbidden))
+
+            verified = self.installer.verify_inputs(archive, INSTALLER_PATH, required_uid=os.geteuid())
+            guard = load_script("h7_owned_legacy_archive_guard", GUARD_PATH)
+            self.assertEqual(hashlib.sha256(GUARD_PATH.read_bytes()).digest(),
+                             hashlib.sha256(verified.guard_source.encode("utf-8")).digest())
+            # Keep process/service discovery fenced; exercise the real runtime
+            # selection, locked finalization, and the same tree switching to Docker.
+            quiesce = guard.quiesce_for_source_update
+            fence.enter_context(mock.patch.object(guard, "stop_native_ztp_monitors", return_value=()))
+            fence.enter_context(mock.patch.object(guard, "quiesce_for_source_update",
+                side_effect=lambda *args, **kw: quiesce(*args, **kw, which=lambda _: None, runner=forbidden)))
+            for runtime in ("native", "docker"):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(guard.run_locked_archive(
+                        root / ".deployment.lock", root, archive, verified.archive_sha256,
+                        verified.source_manifest_sha256, runtime=runtime, state_root=base / "state",
+                        _ownership_target=(os.geteuid(), os.getegid()),
+                    ), 0)
+                self.assertEqual((root / guard.SOURCE_MANIFEST_NAME).read_bytes(), manifest)
+                self.assertFalse((root / "deployment-source-provenance.json").exists())
+                self.assertFalse((root / guard.SYNC_MARKER_NAME).exists())
+                for index, (relative, entry, version) in enumerate(entries):
+                    with self.subTest(runtime=runtime, entry=relative):
+                        target = root / relative
+                        self.assertTrue(target.read_bytes() == sources[relative])
+                        with mock.patch.object(sys, "path", list(sys.path)):
+                            installed = load_script(f"h7_owned_legacy_version_{index}", target)
+                            self.addCleanup(sys.modules.pop, installed.__name__, None)
+                            output = io.StringIO()
+                            with mock.patch.object(sys, "argv", [os.fspath(target), "--version"]), \
+                                    redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:
+                                getattr(installed, entry)()
+                        self.assertEqual(exit_status.exception.code, 0)
+                        displayed = output.getvalue().strip()
+                        expected = getattr(installed, version)
+                        if runtime == "native":
+                            self.assertTrue(displayed.startswith(expected))
+                            self.assertRegex(displayed, r"(?i)(?:\bunknown\b|未知)")
+                            self.assertNotRegex(displayed, r"(?i)\b[0-9a-f]{40}\b")
+                        else:
+                            self.assertEqual(displayed, expected)
 
     def test_guard_failure_or_docker_marker_controls_next_step(self):
         installer_bytes = INSTALLER_PATH.read_bytes()

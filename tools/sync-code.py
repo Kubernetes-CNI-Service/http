@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import types
+from typing import Callable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -221,6 +222,7 @@ class RemoteDeploymentLock:
     docker_managed: bool | None = None
     prewrite_ready: bool = False
     source_committed: bool = False
+    native_carrier: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +246,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=__doc__, epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    project_contract.add_native_a11_option(parser)
     parser.add_argument(
         "-p", "--project", dest="project_option", metavar="PROJECT",
         help="DAY0-Prepare 下的基础项目名或绝对路径",
@@ -401,6 +404,62 @@ def verify_predeploy_test_approval(*, validation_only: bool = False) -> None:
             f"冻结部署源码后的批准状态复核失败（exit={completed.returncode}）；"
             "远端未连接、未修改"
         )
+
+
+@dataclass(frozen=True)
+class _NativeSyncCarrierInputs:
+    """Private producer inputs resolved separately from any carried record."""
+
+    source_commit: str
+    source_manifest_sha256: str
+    release_id: str
+    project: str
+
+
+def _encode_local_native_sync_carrier(
+    release: _NativeSyncCarrierInputs, *, frozen_manifest: bytes,
+) -> bytes | None:
+    """Encode independently supplied release facts; this is not a release trust provider."""
+    if type(release) is not _NativeSyncCarrierInputs or type(frozen_manifest) is not bytes:
+        return None
+    if not 0 < len(frozen_manifest) <= 16 * 1024 * 1024:
+        return None
+
+    def matches(value, pattern):
+        return type(value) is str and re.fullmatch(pattern, value) is not None
+
+    if (not matches(release.source_commit, r"[0-9a-f]{40}")
+            or not matches(release.source_manifest_sha256, r"[0-9a-f]{64}")
+            or not matches(release.project, r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+            or release.project.casefold() in {"template", "tests", "test_cases"}
+            or not matches(release.release_id, r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
+            or hashlib.sha256(frozen_manifest).hexdigest() != release.source_manifest_sha256):
+        return None
+
+    def unique_record(pairs):
+        record = {}
+        for name, value in pairs:
+            if name in record:
+                raise ValueError("duplicate manifest key")
+            record[name] = value
+        return record
+
+    try:
+        manifest = json.loads(frozen_manifest.decode("utf-8"), object_pairs_hook=unique_record)
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+    if (type(manifest) is not dict or set(manifest) != {"schema_version", "files"}
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
+            or type(manifest["files"]) is not list or not manifest["files"]):
+        return None
+    record = {
+        "schema_version": 1,
+        "source_commit": release.source_commit,
+        "source_manifest_sha256": release.source_manifest_sha256,
+        "release_id": release.release_id,
+        "project": release.project,
+    }
+    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
 def matching_files(root: Path, patterns: tuple[str, ...]) -> tuple[Path, ...]:
@@ -1157,6 +1216,7 @@ def remote_deployment_lock_command(
         source_manifest_sha256=getattr(
             args, "deployment_source_manifest_sha256", "",
         ),
+        **({"native_carrier_sha256": args.native_carrier_sha256} if getattr(args, "native_carrier_sha256", "") else {}),
     )
     return ssh_command_base(args) + [args.host, shlex.join(remote)]
 
@@ -1268,7 +1328,7 @@ def acquire_remote_deployment_lock(
         raise RuntimeError(
             "无法取得远端 deployment lock：" + (detail or lock_path)
         )
-    return RemoteDeploymentLock(process=process, path=lock_path)
+    return RemoteDeploymentLock(process=process, path=lock_path, native_carrier=getattr(args, "native_carrier", None))
 
 
 def prepare_remote_source_write(lock: RemoteDeploymentLock | None) -> bool:
@@ -1318,7 +1378,12 @@ def commit_remote_source_write(lock: RemoteDeploymentLock | None) -> None:
     process = lock.process
     if process.poll() is not None or process.stdin is None or process.stdout is None:
         raise RuntimeError("远端 deployment lock 在 source commit 前已经丢失")
-    process.stdin.write("HTTP_ZTP_COMMIT\n")
+    frame = "HTTP_ZTP_COMMIT"
+    if lock.native_carrier is not None:
+        if lock.docker_managed is not False:
+            raise RuntimeError("selected Native sync requires an unmanaged-by-Docker prewrite")
+        frame += " " + base64.b64encode(lock.native_carrier).decode("ascii")
+    process.stdin.write(frame + "\n")
     process.stdin.flush()
     ready, _, _ = select.select(
         [process.stdout], [], [], DEPLOYMENT_PREWRITE_TIMEOUT,
@@ -1388,9 +1453,10 @@ def rsync_command(job: SyncJob, args: argparse.Namespace) -> list[str]:
     # Native project jobs use the same flags (I-058, owner Q-021 (b)): the
     # receiver owns what it writes, an existing project directory keeps its
     # owner, and load's permission repair hands entries to the operator.
-    transfer_flags = (
-        "-rlptDz" if args.runtime == "docker" or not job.transfer_owner else "-az"
-    )
+    # The selected manifest is receiver-owned like its committed provenance; do
+    # not add it to the separate first-project-directory ownership/chown policy.
+    selected_manifest = (job.label == "code:deployment-source-manifest" and getattr(args, "native_carrier_sha256", ""))
+    transfer_flags = "-rlptDz" if args.runtime == "docker" or not job.transfer_owner or selected_manifest else "-az"
     command = [
         "rsync", transfer_flags,
         "--itemize-changes", "--human-readable", "--stats",
@@ -1615,12 +1681,14 @@ def sync_jobs_have_changes(
     return tuple(changed)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, approved_native_release: Callable | None = None) -> int:
     manifest_stage = None
     try:
         args = parse_args(argv)
         validate_args(args)
         project = resolve_project(args.project)
+        approved_native_release = project_contract.publisher_native_resolver(
+            args, project.name, approved_native_release, verify_predeploy_test_approval)
         jobs = build_jobs(
             project, args.remote_root.rstrip("/"),
             include_ztp_runtime=args.include_ztp_runtime,
@@ -1659,15 +1727,29 @@ def main(argv: list[str] | None = None) -> int:
             project_contract.DEPLOYMENT_SOURCE_MANIFEST_RELATIVE.name
         )
         project_contract.write_deployment_source_manifest(manifest_path)
-        args.deployment_source_manifest_sha256 = hashlib.sha256(
-            manifest_path.read_bytes()
-        ).hexdigest()
+        frozen_manifest = manifest_path.read_bytes()
+        args.deployment_source_manifest_sha256 = hashlib.sha256(frozen_manifest).hexdigest()
         args.deployment_guard_source = (
             project_contract.deployment_prewrite_guard_source(manifest_path)
         )
         args.password_contract = load_frozen_password_contract(manifest_path)
         if not args.dry_run:
             verify_predeploy_test_approval(**({"validation_only": True} if getattr(args, "validation_only", False) else {}))
+            if (args.runtime == "native" and not getattr(args, "validation_only", False)
+                    and approved_native_release is not None):
+                if not callable(approved_native_release):
+                    raise ValueError("native release selection must be callable")
+                release = approved_native_release()
+                project_contract._check_native_upload_snapshot(release, project.name)
+                carrier = _encode_local_native_sync_carrier(_NativeSyncCarrierInputs(
+                    release.source_commit, release.source_manifest_sha256, release.release_id, release.project,
+                ), frozen_manifest=frozen_manifest)
+                if carrier is None:
+                    raise ValueError("selected native sync does not match the frozen source manifest")
+                # Pin the canonical payload in the source-verified holder's bootstrap;
+                # the payload itself is sent only to that same holder at COMMIT.
+                args.native_carrier = carrier
+                args.native_carrier_sha256 = hashlib.sha256(carrier).hexdigest()
         # Publish the authority receipt last.  A partial rsync therefore
         # cannot authorize a mixed old/new source tree at image build time.
         jobs.append(deployment_source_manifest_job(
@@ -1682,11 +1764,13 @@ def main(argv: list[str] | None = None) -> int:
             assert_remote_deployment_lock(remote_lock)
             changed_jobs = sync_jobs_have_changes(jobs, args)
             placeholder_needed = remote_management_placeholder_needed(project, args)
-            if not (changed_jobs or placeholder_needed or global_plan.changed):
+            if not (changed_jobs or placeholder_needed or global_plan.changed or getattr(args, "native_carrier", None)):
                 print("[OK] 远端代码/输入已一致，密码哈希已保留；本次同步零写入")
                 return 0
             assert_remote_deployment_lock(remote_lock)
             docker_rebuild_required = prepare_remote_source_write(remote_lock)
+            if getattr(args, "native_carrier", None) and docker_rebuild_required:
+                raise RuntimeError("selected Native sync refused a managed Docker prewrite")
             if (
                 not args.dry_run
                 and args.runtime == "docker"
@@ -1710,6 +1794,12 @@ def main(argv: list[str] | None = None) -> int:
             # The holder authenticates the previous receipt, validates the
             # new tree, prunes only receipt-owned stale source, binds the new
             # receipt to persistent Docker ownership, and clears the marker.
+            if getattr(args, "native_carrier", None):
+                verify_predeploy_test_approval()
+                current = approved_native_release()
+                project_contract._check_native_upload_snapshot(current, project.name)
+                if current != release:
+                    raise ValueError("selected native release changed before sync commit")
             commit_remote_source_write(remote_lock)
         except BaseException as exc:
             sync_error = exc

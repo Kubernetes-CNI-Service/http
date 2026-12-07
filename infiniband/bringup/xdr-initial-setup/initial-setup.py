@@ -8211,12 +8211,98 @@ def _import_tools(name: str):
     return module
 
 
+def _trusted_native_version_source_commit() -> Optional[str]:
+    """Read guard-owned data only; never load a helper from the looked-up tree."""
+    import re
+    root = _SELF_SOURCE_PATH.parents[3]
+    stamp = root / ".native-source-installed.lock"
+    carrier = root / "deployment-source-provenance.json"
+    manifest = root / "infra/docker/deployment-source-manifest.json"
+    pending = root / ".sync-code-in-progress"
+
+    def identity(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_nlink,
+                st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def read(path, limit, mode=None):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as source:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022
+                    or st.st_nlink != 1 or not 0 < st.st_size <= limit
+                    or (mode is not None and stat.S_IMODE(st.st_mode) != mode)):
+                raise ValueError("not a committed install file")
+            raw = source.read(st.st_size + 1)
+            if len(raw) != st.st_size or identity(st) != identity(path.lstat()):
+                raise ValueError("install file changed")
+            return raw
+
+    try:
+        if not _legacy_native_version_installed() or root != root.resolve(strict=True):
+            return None
+        uid = root.stat().st_uid
+        if uid not in (0, os.geteuid()) or root.stat().st_mode & 0o022 or stamp.lstat().st_uid != uid:
+            return None
+        paths = (root, stamp, carrier, manifest)
+        before = tuple(identity(p.lstat()) for p in paths)
+        if manifest.resolve(strict=True) != manifest:
+            return None
+        raw = read(carrier, 4096, 0o600)
+        rec = json.loads(raw.decode("ascii"))
+        if (not isinstance(rec, dict) or set(rec) != {"schema_version", "source_commit", "release_id", "source_manifest_sha256", "project"}
+                or type(rec["schema_version"]) is not int or rec["schema_version"] != 1
+                or not isinstance(rec["release_id"], str) or not 0 < len(rec["release_id"]) <= 128
+                or rec["release_id"].strip() != rec["release_id"] or any(ord(c) < 32 for c in rec["release_id"])
+                or not re.fullmatch(r"[0-9a-f]{40}", rec["source_commit"])
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", rec["project"])
+                or raw != (json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")):
+            return None
+        project = root / "DAY0-Prepare" / rec["project"]
+        if (project.resolve(strict=True) != project or not project.is_dir()
+                or hashlib.sha256(read(manifest, 16 * 1024 * 1024)).hexdigest() != rec["source_manifest_sha256"]
+                or before != tuple(identity(p.lstat()) for p in paths) or os.path.lexists(pending)):
+            return None
+        return rec["source_commit"]
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _legacy_native_version_installed():
+    # A successful native install can explain "unknown", never a source SHA.
+    root = _SELF_SOURCE_PATH.parents[3]
+    try:
+        if os.path.lexists(root / ".git") or os.path.lexists(root / ".sync-code-in-progress"):
+            return False
+        stamp = (root / ".native-source-installed.lock").lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(stamp.st_mode) and stamp.st_nlink == 1 and stamp.st_size == 0
+
+
+class _InstalledVersionAction(argparse.Action):
+    def __init__(self, option_strings, dest, *, version, help=None):
+        self.version = version
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        commit = _trusted_native_version_source_commit()
+        valid = (type(commit) is str and len(commit) == 40
+                 and all(character in "0123456789abcdef" for character in commit))
+        if valid:
+            print(f"{self.version} (source commit {commit})")
+        elif _legacy_native_version_installed():
+            print(f"{self.version} (source commit unknown)")
+        else:
+            print(self.version)
+        parser.exit()
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Initialize unconfigured NVOS switches through their Ethernet OOB peers.",
         epilog="Never installs cron or stores new passwords."
     )
-    parser.add_argument("--version", action="version", version=_REPOSITORY_REVISION,
+    parser.add_argument("--version", action=_InstalledVersionAction, version=_REPOSITORY_REVISION,
                         help="print the repository revision of this script without reading project inputs")
     parser.add_argument("--project-dir", type=Path,
                         help=("read this project by its own names: ib.csv, p2p.xlsx (or its one *.xlsx), "

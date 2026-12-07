@@ -19,9 +19,10 @@ import errno
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import select
 import secrets
@@ -30,8 +31,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+from typing import Callable, NamedTuple
 
 # Resolve the shared implementation relative to this command, not the caller's
 # current directory or import path.  This also keeps file-based imports used by
@@ -166,6 +169,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=__doc__, epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    package_core.add_native_a11_option(parser)
     parser.add_argument("-p", "--project", dest="project_option", metavar="PROJECT",
                         help="single DAY0 project name/path to deploy")
     parser.add_argument("project_path", nargs="?", metavar="PROJECT",
@@ -611,6 +615,82 @@ def verify_predeploy_test_approval(*, validation_only: bool = False) -> None:
 
 def _validation_gate_kwargs(args: argparse.Namespace) -> dict[str, bool]:
     return {"validation_only": True} if getattr(args, "validation_only", False) else {}
+
+
+def _admit_upload_package(args: argparse.Namespace, resolver: Callable | None) -> dict:
+    """Use the same in-process release selection for a direct or relay Native build.
+
+    No implicit CLI/environment/archive lookup. create_package validates the selected objects,
+    actual manifest/members and a second resolution before publishing the archive.
+    """
+    check = _validation_gate_kwargs(args)
+    run_predeploy_test_gate(**check)  # Success/exception only; ignore any return value.
+    if args.runtime != "native" or check or resolver is None:
+        return {}
+    if not callable(resolver):
+        raise ValueError("native release selection must be callable")
+    return {"approved_native_release": resolver}
+
+
+class _PrivateNativeUploadCarrierFacts(NamedTuple):
+    """Release identities supplied independently to an isolated producer diagnostic."""
+
+    source_commit: str
+    source_manifest_sha256: str
+    release_id: str
+    project: str
+
+
+def _stage_private_native_upload_carrier(
+    archive: tarfile.TarFile, *, runtime: str, artifact_kind: str,
+    release: _PrivateNativeUploadCarrierFacts | None, frozen_manifest: bytes,
+) -> None:
+    """Stage a private diagnostic member, never a publisher or authority record."""
+    # A clean non-emitting mode remains unchanged, but it must not pass through
+    # the reserved leaf (or its implicit directory) from an earlier writer.
+    root_name = "deployment-source-provenance.json"
+    for existing in archive.getmembers():
+        if PurePosixPath(existing.name).parts[:1] == (root_name,):
+            raise ValueError("private native upload provenance member already present")
+    if runtime != "native" or artifact_kind != "upload" or release is None:
+        return
+
+    def matches(value, pattern):
+        return type(value) is str and re.fullmatch(pattern, value) is not None
+
+    if (type(release) is not _PrivateNativeUploadCarrierFacts
+            or type(frozen_manifest) is not bytes or not 0 < len(frozen_manifest) <= 16 * 1024 * 1024
+            or not matches(release.source_commit, r"[0-9a-f]{40}")
+            or not matches(release.source_manifest_sha256, r"[0-9a-f]{64}")
+            or not matches(release.project, r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+            or release.project.casefold() in {"template", "tests", "test_cases"}
+            or not matches(release.release_id, r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
+            or hashlib.sha256(frozen_manifest).hexdigest() != release.source_manifest_sha256):
+        raise ValueError("inconsistent private native upload release facts")
+
+    def unique_record(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError("duplicate private native upload manifest key")
+            record[key] = value
+        return record
+
+    try:
+        manifest = json.loads(frozen_manifest.decode("utf-8"), object_pairs_hook=unique_record)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError("invalid private native upload source manifest") from exc
+    if (type(manifest) is not dict or set(manifest) != {"schema_version", "files"}
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
+            or type(manifest["files"]) is not list or not manifest["files"]):
+        raise ValueError("invalid private native upload source manifest")
+
+    carrier = {"schema_version": 1, **release._asdict()}
+    raw = (json.dumps(carrier, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    entry = tarfile.TarInfo(root_name)
+    entry.size = len(raw)
+    entry.mode = 0o644
+    archive.addfile(entry, io.BytesIO(raw))
 
 
 def _copy_stable_regular(
@@ -1080,7 +1160,19 @@ def publish_relay_bundle(
             os.close(parent_descriptor)
 
 
-def build_relay_bundle(args: argparse.Namespace, project: Path) -> Path:
+def _show_native_install_command(installer, archive, archive_sha256, release, *, root=None):
+    # Publisher output, not a transferable sidecar, public path lookup, or archive member.
+    identity = [archive_sha256, release.source_commit, release.source_manifest_sha256,
+                release.release_id, release.project]
+    command = ["sudo", "python3", str(installer), str(archive), "--runtime", "native"]
+    if root is not None:
+        command += ["--root", root]
+    for mode in (["--verify-only"], []):
+        print("       " + shlex.join(command + mode + ["--native-release", *identity]))
+
+
+def build_relay_bundle(args: argparse.Namespace, project: Path, *,
+                       approved_native_release: Callable | None = None) -> Path:
     """Build, freeze, recheck, and publish one local relay upload release."""
     with tempfile.TemporaryDirectory(prefix="http-upload-relay-build-") as directory:
         package_args = argparse.Namespace(**vars(args))
@@ -1092,19 +1184,29 @@ def build_relay_bundle(args: argparse.Namespace, project: Path) -> Path:
         package_args.apps_platforms = set()
         package_args.include_firmware = False
         package_args.exclude_project_images = True
-        archive = package_core.create_package(
-            package_args, day0_all=False, artifact_kind="upload",
-        )
+        release = None
+        if approved_native_release is None:
+            archive = package_core.create_package(package_args, day0_all=False, artifact_kind="upload")
+        else:
+            archive, built_sha, release = package_core.create_package(
+                package_args, day0_all=False, artifact_kind="upload", approved_native_release=approved_native_release,
+                return_approved_publication=True)
         with frozen_archive_for_upload(archive) as frozen:
             frozen_archive, frozen_sha256 = frozen
             verify_predeploy_test_approval(**_validation_gate_kwargs(args))
-            return publish_relay_bundle(
+            if release is not None and built_sha != frozen_sha256:
+                raise ValueError("approved native archive changed before relay publication")
+            destination = publish_relay_bundle(
                 args.relay_bundle,
                 frozen_archive,
                 project_name=project.name,
                 runtime=args.runtime,
                 expected_archive_sha256=frozen_sha256,
             )
+            if release is not None:
+                print("[NEXT] In the transferred bundle directory run the publisher's commands:")
+                _show_native_install_command("deploy-upload-archive.py", project.name+"-upload.tar.gz", frozen_sha256, release)
+            return destination
 
 
 def remote_rsync_available(args: argparse.Namespace, ssh: list[str]) -> bool:
@@ -1571,6 +1673,11 @@ def upload(
         print(f"[OK] Remote deployed : {args.remote_root}")
     else:
         print(f"[STATE] 已上传并校验，但尚未部署到 {args.remote_root}")
+        if getattr(args, "_selected_native_install", False):
+            print("[NEXT] 将本次 installer 和归档按原要求放入 root 管理的安装目录，再执行发布方给出的核验/安装命令：")
+            for command in recommended_server_archive_commands(args, remote_path)[:3]:
+                print("       " + command)
+            return remote_path
         print("[NEXT A] 本机可直连该服务器时，受控部署刚上传的同一归档：")
         print("       " + shlex.join(recommended_deploy_rerun_command(args)))
         print(
@@ -1606,14 +1713,18 @@ def print_archive_manifest(archive: Path) -> None:
         print(f"  [{kind}] {member.name}{suffix}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, approved_native_release: Callable | None = None) -> int:
     preview_dir = None
     try:
         args = parse_args(argv)
         project = package_core.resolve_project(args.project)
+        approved_native_release = package_core.publisher_native_resolver(
+            args, project.name, approved_native_release, verify_predeploy_test_approval)
         if getattr(args, "relay_bundle", None) is not None:
-            run_predeploy_test_gate(**_validation_gate_kwargs(args))
-            build_relay_bundle(args, project)
+            selection = _admit_upload_package(args, approved_native_release)
+            build_relay_bundle(args, project, **selection)
+            if selection:
+                return 0  # The selected publisher printed the two archive-bound commands.
             print("[NEXT] Copy the complete directory to the target server, then run:")
             print("       sha256sum --check SHA256SUMS")
             print(
@@ -1652,18 +1763,22 @@ def main(argv: list[str] | None = None) -> int:
                 ))
             return 0
         resolve_apps_policy(args)
-        if not args.dry_run:
-            run_predeploy_test_gate(**_validation_gate_kwargs(args))
+        selection = {} if args.dry_run else _admit_upload_package(args, approved_native_release)
         if args.output is None:
             if args.dry_run:
                 preview_dir = tempfile.TemporaryDirectory(prefix="http-upload-preview-")
                 args.output = Path(preview_dir.name) / f"{project.name}-preview-upload.tar.gz"
             else:
                 args.output = default_output(project)
-        archive = package_core.create_package(
-            args, day0_all=False,
-            artifact_kind="preview" if args.dry_run else "upload",
-        )
+        approved_digest = None
+        if selection:
+            archive, approved_digest, release = package_core.create_package(
+                args, day0_all=False, artifact_kind="upload", return_approved_publication=True, **selection,
+            )
+        else:
+            archive = package_core.create_package(
+                args, day0_all=False, artifact_kind="preview" if args.dry_run else "upload",
+            )
         if args.dry_run:
             print_archive_manifest(archive)
             print("[DRY-RUN] SSH/upload skipped")
@@ -1671,6 +1786,10 @@ def main(argv: list[str] | None = None) -> int:
         with frozen_archive_for_upload(archive) as frozen:
             frozen_archive, frozen_sha256 = frozen
             verify_predeploy_test_approval(**_validation_gate_kwargs(args))
+            if approved_digest is not None and frozen_sha256 != approved_digest:
+                raise ValueError("approved native archive changed before upload")
+            if selection:
+                args._selected_native_install = True
             args.deployment_guard_source = deployment_guard_source_from_archive(
                 frozen_archive,
             )
@@ -1678,6 +1797,10 @@ def main(argv: list[str] | None = None) -> int:
                 deployment_source_manifest_sha256_from_archive(frozen_archive)
             )
             upload(args, frozen_archive, expected_sha256=frozen_sha256)
+            if selection:
+                target = Path("/root/http-ztp-import")
+                _show_native_install_command(target/"deploy-upload-archive.py", target/archive.name, frozen_sha256,
+                                            release, root=args.remote_root)
         if args.deploy:
             if getattr(args, "docker_rebuild_required", False):
                 print(

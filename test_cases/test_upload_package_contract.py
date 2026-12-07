@@ -1072,6 +1072,32 @@ class UploadPackageContractTests(unittest.TestCase):
         self.assertEqual(inspect.Parameter.KEYWORD_ONLY, parameter.kind)
         self.assertIs(inspect.Parameter.empty, parameter.default)
 
+    def test_public_packager_never_copies_the_worktree_native_provenance_slot(self):
+        with tempfile.TemporaryDirectory(dir=Path(os.environ["HTTP_TEST_OWNED_ROOT"]).resolve(strict=True),
+                                         prefix="h7-stale-native-carrier-") as directory:
+            base = Path(directory)
+            for shape in ("file", "tree"):
+                workspace, day0, project = self._minimal_package_workspace(base / shape)
+                slot = workspace / "deployment-source-provenance.json"
+                if shape == "tree":
+                    slot.mkdir()
+                (slot if shape == "file" else slot / "public.json").write_bytes(b'{"stale":true}\n')
+                for runtime, kind in (("native", "upload"), ("docker", "upload"), ("native", "preview")):
+                    with self.subTest(shape=shape, runtime=runtime, kind=kind), mock.patch.multiple(
+                        package, ROOT=workspace, DAY0=day0, TOOLS_DIR=workspace / "tools",
+                        MANIFEST=workspace / "ztp/.setup_manifest",
+                    ), mock.patch.object(tempfile, "tempdir", str(base)):
+                        output = base / f"{shape}-{runtime}-{kind}.tar.gz"
+                        args = argparse.Namespace(project=str(project), output=output, force=False,
+                            runtime=runtime, max_file_size_mib=50, include_images=False, include_apps=False,
+                            apps_platform=None, apps_platforms=set(), include_firmware=False)
+                        package.create_package(args, day0_all=False, artifact_kind=kind)
+                        with tarfile.open(output, "r:gz") as tar:
+                            names = {m.name.removeprefix("./") for m in tar.getmembers()}
+                            self.assertIn("ztp/templates/ztp.json", names)
+                            self.assertFalse(any(n == slot.name or n.startswith(slot.name + "/") for n in names),
+                                             "worktree's stale provenance slot was copied to the archive")
+
     def test_shared_builder_rebound_output_parent_cannot_publish_foreign_archive(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
