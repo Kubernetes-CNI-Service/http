@@ -377,7 +377,7 @@ class LocalScriptCase(unittest.TestCase):
 
     def run_script(self, script, **env):
         result = subprocess.run(["/bin/bash", "-c", script], env={**self.env, **env},
-                                capture_output=True, text=True, timeout=30)
+                                cwd=self.base, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return host.parse_kv(result.stdout)
 

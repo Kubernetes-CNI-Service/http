@@ -171,6 +171,32 @@ def manual_hand_written() -> str:
     return html.unescape(text)
 
 
+def outside_optional_upgrade_commands(manual):
+    """Exclude only the two operator commands under the Native venv heading, not the proof instructions."""
+    heading = '<h3 id="v2-native-python-venvs"'
+    if manual.count(heading) != 1:
+        return None
+    start = manual.index(heading)
+    end = manual.find("</div>", start)
+    if end < 0:
+        return None
+    commands = ("<pre><code>/usr/bin/python3 infra/deps.py install --target venv-ibsw-upgrade\n"
+                "/usr/bin/python3 infra/deps.py check --target venv-ibsw-upgrade</code></pre>")
+    section = manual[start:end]
+    if section.count(commands) != 1:
+        return None
+    pos = section.index(commands)
+    intro = re.search(r"<p>((?:(?!</?p\b).)*)</p>\s*\Z", section[:pos], re.S)
+    if not intro:
+        return None
+    clauses = re.split(r"[。；;！？!?]", re.sub(r"<[^>]+>", "", intro.group(1)))
+    proof = r"证明.*?(?:不再.*?要求|无需|不需要|不必).*?(?:venv|虚拟环境)"
+    operator = r"(?=.*(?:升级|upgrade\.py))(?=.*(?:操作员|运维人员).*?(?:如需|按需|需要时|可选))"
+    if not any(re.search(proof, c) for c in clauses) or not any(re.match(operator, c) for c in clauses):
+        return None
+    return manual[:start + pos] + manual[start + pos + len(commands):]
+
+
 class DependencyDocumentationTests(unittest.TestCase):
     """The operator-facing statements that cron.sh, deps.py and the image actually implement."""
 
@@ -213,7 +239,9 @@ class DependencyDocumentationTests(unittest.TestCase):
         # macOS venv existed only for the F01 SDK identity tests): the formal proof on /usr/bin/python3 no longer
         # asks for ~/.venvs/http/ibsw-upgrade.  upgrade.py keeps the venv (the native venv steps below).
         readme = (ROOT / "test_cases/README.md").read_text(encoding="utf-8")
-        for label, text in (("test_cases README", readme), ("user manual", manual_hand_written())):
+        proof_manual = outside_optional_upgrade_commands(manual_hand_written())
+        self.assertIsNotNone(proof_manual, "keep the separately labelled optional Native operator commands")
+        for label, text in (("test_cases README", readme), ("user manual outside operator example", proof_manual)):
             for phrase in ("/usr/bin/python3 infra/deps.py install --target venv-ibsw-upgrade",
                            "/usr/bin/python3 infra/deps.py check --target venv-ibsw-upgrade",
                            "全量证明机器的前置条件", "@sdk_identity_test", "F01"):
