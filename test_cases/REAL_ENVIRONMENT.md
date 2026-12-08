@@ -2735,52 +2735,6 @@ Ubuntu、Docker、adapter、网络隔离或真实设备上取得的证据。
 - 步骤与预期：真实转换器产生 CVT 和六源 provenance，真实 IB validator 产生报告和侧车。每次仅改变 P2P、CVT、iblinkinfo 或 profile 中一项的字节并恢复原 mtime，本地见证必须 fail closed；恢复前像后通过。
 - 证据、清理与风险：保存脱敏精确 argv/exit、输入/输出及侧车 SHA、负例拒绝、权限、前后目录清单和独立回滚核验；只清理该私有 stage 或恢复 VM 快照。若缺真实授权输入、writer 静默、前像/回滚证据、或有任何 live/生产副作用，保持 OPEN。此卡只证明本地报告边界，绝不证明受保护 collection cycle。
 
-## TC-REAL-UFM-PRE-SOURCE-BRIDGE-001 — UFM 输入身份和本地归档的真实来源边界
-
-- Case ID：`TC-REAL-UFM-PRE-SOURCE-BRIDGE-001`；类型：real-environment / input-provenance / local-archive；状态：**OPEN / NOT RUN / REAL_ENV REQUIRED**。本机自动化先决为 `test_cases.test_ufm_input_contract` 与 `test_cases.test_ufm_collection_contract` 全部 GREEN；这些测试不证明远端 UFM、安装态身份或受保护周期。
-- 前置条件：只在 owner 许可的隔离私有 0700 stage 或可丢弃 Ubuntu 24.04 VM 内，使用经授权的 UFM 输入副本；真实 UFM、live 项目、客户设备、管理服务器和生产 crontab 不在本卡授权范围内。登记候选 HEAD/tree、测试/manifest 身份、全量证明状态、操作者、隔离根及 CSV/global/lease/归档输入的 dev/ino/mode/size/SHA、工具版本、同 UID 写者静默与快照。任何真实远端连接需另行书面授权及主机密钥钉扎，不能由本卡推定。
-- 步骤与预期：先让只读发现入口以一台及两台合成当前 DHCP lease 绑定 UFM CSV 与 `servers.ufm`，仅输出 `discovery_only`，明确 `ssh_identity_verified=false`、`license_mac_verified=false`、`vip_configured=false`；重分配、过期、重复、截断租约与无效 YAML/CSV 均非零拒绝且无 JSON 产品。随后在隔离节点副本运行本地 contract（`tools/ufm_collection_contract.py` 的 `publish_local_archive`），核对唯一单文件归档、成员/路径/mode/摘要与不变输入；篡改暂存、符号链接/祖先改绑、重复 run-id 和中断必须无外部写入、不出现最终归档名。
-- 证据、清理与风险：保留脱敏精确命令/退出码、拒绝类别、归档前后 SHA 与 inode、外部哨兵身份、权限、目录前后清单、writer 静默和快照回滚比对；只删除本卡隔离产物或恢复 VM 快照。若权限/静默/来源/恢复证据缺失，保持 OPEN。此卡不替代独立 SSH host pin/current lease/安装态 attestation。
-
-## TC-REAL-UFM-REMOTE-SOURCE-001 — UFM 管理身份、钉扎传输与归档取回（2026-10-24 删减）
-
-- Case ID：`TC-REAL-UFM-REMOTE-SOURCE-001`；类型：real-environment / remote-identity / pinned-transport；状态：**BLOCKED / NOT RUN / REAL_ENV REQUIRED**。2026-10-24 REQ7/D-70 退役后删减：远端 producer 及其测试已在 `51dec8b` 删除，本卡只保留仍在仓库中的钉扎跳板、身份观测和归档取回核对。取回链的生产入口 `tools/ufm_identity_binding.py::retrieve_project_collection_archive` 目前没有链外的生产调用者（链内的 `::retrieve_bound_collection_archive` 和 `infra/ufm_jump_transport.py::retrieve_collection_archive` 只由本链自身调用），因此保持 BLOCKED；这个入口一旦出现链外的生产调用者，必须重新登记本卡。跳板和身份的现场部分另见 `TC-F01-UFM-INITIAL-SETUP-DEVICE-20261019`。本地先决为 `test_cases.test_ufm_jump_transport`、`test_cases.test_ufm_jump_transport_workflow`、`test_cases.test_ufm_identity_binding`、`test_cases.test_ufm_identity_binding_workflow`、`test_cases.test_ufm_collection_archive_retrieval` 全部 GREEN；合成 runner 的 GREEN 不是远端实证。
-- 前置条件：另获 owner 对可丢弃 UFM VM、跳板与管理网的逐节点、逐命令授权；目前无此授权，不得执行真实 SSH/SCP。先由独立渠道批准准确 known_hosts SHA 和真实主机密钥、当期 DHCP lease/CSV/global、远端写者静默、备份/快照及回滚负责人；记录候选 HEAD/tree、全量证明、所有输入和输出 dev/ino/mode/size/SHA，不向公开日志写凭据或客户地址。
-- 步骤与预期：只在授权范围以 key-only、`StrictHostKeyChecking=yes` 经固定跳板观测准确 hostname/management MAC/IP；重分配、过期/截断 lease、变更钉扎密钥或项目输入必须在任何取回之前拒绝。对一份已存在的远端归档取回一次，验证远端文件在拉取前、后 SHA 一致，本地归档及身份重新验证一致。远端源变化、中断、半成品、路径改绑、目标并发占用必须无成功 receipt、无外部写入；不重试未知结果。
-- 证据、清理与风险：保存脱敏 argv/exit、独立 host-pin 来源、lease/SSH 前后摘要、远端前后及本地归档 SHA、负例拒绝、写者静默、节点和目录身份、快照恢复核验。只在批准的可丢弃节点清理本卡产物并核对前像；不写生产 UFM、live 项目或真实 crontab。授权或任一物理证据缺失仍为 BLOCKED/NOT RUN；本卡即使完成，也只证明归档取回链路本身。
-
-## TC-F01-UFM-INITIAL-SETUP-DEVICE-20261019
-
-- 类型：real-environment；状态：NOT RUN / NOT DEPLOYED。
-- 需求：REQ-F01 四阶段七步、IPv4优先/OOB fallback、备份先于修改。
-- 自动化边界：test_f01_initial_setup_entry 只验证本地输入、计划、固定只读脚本生成和拒绝门；
-  不验证网络认证、上传、设备执行或硬件状态。execute 当前必须 HOLD。
-- 前置：另会话在隔离仓库检查当前脚本/测试/manifest/依赖；受控设备和维护窗口；
-  经独立渠道确认的 SSH known_hosts pin、CSV 管理 MAC/P2P/OOB/VRF；
-  可用且已确认的 UFM vendor 命令 grammar、shell/sudo 权限、镜像/许可证来源。
-  默认/新口令仅私有终端输入且确认，不进 argv/env/脚本/日志。
-- 步骤：先本地 validate/plan/generate；核对原输入和产物摘要、私有权限与 NOT_EXECUTED；
-  后续单独授权真实认证/备份/暂存上传/执行；实际状态查询和来源验证不可用 exit code 替代；
-  对升级与 HA 才使用规定长等待；单节点不进行 HA 切换。
-- 预期：未知身份/语义/备份/日志回收状态都停止，不自动重写配置或重试；
-  未确认命令不得执行，七步不得冒 DONE；OOB 不因密码拒绝而触发。
-- 证据：当前 source/test/manifest/runtime 身份、真实 endpoint/pin/MAC、
-  唯一 run-id、完整备份校验与 fsync、只脱敏的步骤结果和待回收日志状态。
-  不能使用历史候选 PASS 代替当前设备证明。
-- 清理：仅关闭本轮强持有会话/原子进程；保留本轮私有失败备份/日志；
-  未知对象/路径/PID 不扫描、不按数值救援、不盲删，不覆盖之前失败证据。
-- 风险：网络改址、重启、HA/SM/许可证修改可能失联或影响业务；当前未授权执行。
-
-### TC-F01-UFM-AUTH-KEY-LIVE-20261019 — NOT RUN
-
-- 对应模块：ufm_initial_setup authenticate/establish-keys → 原auth/key/E5/identity闭包。
-- 前置：完整固定8依赖ENV、实际CSV/global/P2P、外部known_hosts SHA与管理MAC；当前项目mgmt-server.pub/laptop.pub及相配私钥；独立0700私有日志根；维护许可。口令仅私有终端输入并确认。
-- 本地覆盖：CLI拒绝门、原public/Bash测试、原真实local协议workflow来源保留；本轮简单PASS不等于实际设备安装，正常native whole仍由root另行选择。
-- 真机步骤：独立确认pin/MAC后仅显式选择该节点；新密码先试，只有实际明确拒绝才可默认回退；default成功只能CHANGE_REQUIRED。可靠备份及原件fsync/readback完成前不得apply。成功后新key-only会话再验同节点；保留私有receipt与日志待回收状态。
-- 失败/清理：备份失败零apply；未知认证、cleanup、截止或日志回收状态一律HOLD，不盲重试；仅本轮已强持有连接/原child可关闭，未知FD/PID/根不救援、不扫描、不清理。
-- 风险：这会真实修改受控节点HOME authorized_keys，可能影响访问。它不是七步vendor配置、改密、HA、升级或设备验收。自动OOB及stage-readonly在本CLI仍未支持。
-- 源测试风险：原durable/SFTP peer的pre-try acquisition和敌对diagnostic setter窗口尚未额外故障闭合；不能把普通路径成功扩称所有异常资源安全。
-
 ## TC-IBSW3-SCP-SOURCE-CONTENT-20261020 — NOT RUN
 
 - 类型/需求/平台：SCP 来源/接收端内容边界，management-server/Linux/NVOS；真实环境 NOT RUN，未授予真实 SSH、包源或设备操作权限。
@@ -4635,7 +4589,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 - 基本信息：real-environment / collection；I-065（v3.1.6 C1，指导 8.2、8.5 第 4 条）；状态 **OPEN / NOT RUN**，不能用本机替身关闭。本卡只是验收条件，不授权连接设备、制造故障或写线上 Tracker。
 - 风险与目标：ibdiagnet 在 900 秒上限内没跑完（rc 124/137）但本轮 `ibdiagnet2.net_dump` 已写出时，采集仍算成功并带固定提醒；`--routing` 去掉后参数其余不变。要防止的是：把可用的部分结果当失败计数、把失败或旧产物说成部分成功、提醒串到别的轮次或节点。
-- 本机先决：同版本的 `test_cases.test_ufm_monitor_scripts`、`test_cases.test_ufm_collection_contract`、`test_cases.test_ib_post_collect`、`test_cases.test_ufm_monitor_cron_workflow`、`test_cases.test_issue_tracker_sync` 和 `test_cases.test_ufm_partial_notice_workflow` 通过，且是精确的发布版本。
+- 本机先决：同版本的 `test_cases.test_ufm_monitor_scripts`、`test_cases.test_ib_post_collect`、`test_cases.test_ufm_monitor_cron_workflow`、`test_cases.test_issue_tracker_sync` 和 `test_cases.test_ufm_partial_notice_workflow` 通过，且是精确的发布版本。
 - 前置条件：执行人是 owner 或明确授权的现场人员；核验人只读证据。记录 `sha256sum infiniband/monitor/ufm-ibdiagnet.sh ethernet/monitor/cron.sh`。不在普通 prod 上主动制造超时；只在现场自然出现超时、或在授权的隔离环境里观察。
 
 ### 步骤
@@ -4664,7 +4618,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 - 基本信息：real-environment / scenario，R-025／U3（v3.1.6 D1c，指导 :2124-2159）；状态 **NOT RUN / REAL_ENV REQUIRED**。卡名按指导 :2159「默认新立拟名卡」，由 http dev 最终定是新立还是并入 `TC-REAL-D1-INITIAL-SETUP-MERGED-001`。本卡只写验收条件，不授权连接设备、写入或 prod 操作。
 - 风险与目标：`nv config detach` 是配置写，会丢掉设备上全部待提交改动。验证只有全部属于本台 CSV 与本次 services profile 的待提交才会在记录、确认、写前备份和写许可之后被 detach，复读为空后照常做本阶段；含外来改动的设备照旧拒绝、零 detach；D7 replace 的三个空 pending 门（`TC-REAL-D7-REPLACE-001`）不变。
-- 前置条件与输入：另行批准的 AIR 隔离项目和写窗口；执行人为 owner 或其明确授权的现场人员；获准的两台测试 IB 与可恢复控制台、项目 `01-global.yaml`（含 DNS/NTP/时区）；一台只含本台自有待提交（例如 Infra Services 写了一条 profile 里的 DNS 后中断，未 apply），另一台含一条 profile 以外的待提交；绑定本轮源码、测试、manifest、平台与正式全量证明。缺任一条件的分项保持 NOT RUN。
+- 前置条件与输入：prod 或有 IB-SW 的现场，由 owner 或授权人员执行、验证 AI 只读（v3.1.10 指导 :819；owner 11-20：AIR 默认没有 IB-SW）；获准的两台测试 IB 与可恢复控制台、项目 `01-global.yaml`（含 DNS/NTP/时区）；一台只含本台自有待提交（例如 Infra Services 写了一条 profile 里的 DNS 后中断，未 apply），另一台含一条 profile 以外的待提交；绑定本轮源码、测试、manifest、平台与正式全量证明。缺任一条件的分项保持 NOT RUN。
 
 ### 步骤
 
@@ -4682,7 +4636,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 ### 故障注入与清理
 
-- 只在获准的 AIR 测试设备上预置待提交；不在 prod 制造待提交。外来那台的待提交由现场人员按记录手工 detach；自有那台按项目恢复方案恢复，再核身份、配置和管理连通。设备侧备份由 owner 决定保留或移除。
+- 只在获准的测试 IB 上预置待提交；不在 prod 制造待提交。外来那台的待提交由现场人员按记录手工 detach；自有那台按项目恢复方案恢复，再核身份、配置和管理连通。设备侧备份由 owner 决定保留或移除。
 
 ### 自动化状态
 
@@ -4692,7 +4646,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 - 基本信息：real-environment / scenario，R-026／U4（v3.1.6 D1d，指导 :2161-2181）；状态 **NOT RUN / REAL_ENV REQUIRED**。卡名按指导 :2181「默认新立拟名卡」，由 http dev 最终定是新立还是并入 `TC-REAL-D1-INITIAL-SETUP-MERGED-001`。本卡只写验收条件，不授权连接设备、写入或 prod 操作。
 - 风险与目标：故障态 NVOS（提示符带 `[System_Fatal_State]`）上 NVUE 主机名已正确，Linux `hostname` 仍是 `nvos`，升级身份核对因此跳过它（问题文件 12.2）。验证 initial-setup `--apply` 只在 Linux 名为默认名（`nvos` 或读回为空）时执行一次 `sudo -n hostnamectl hostname <CSV 完整名>` 并读回、主机名重登录后仍在；其它不同名只报告；`sudo: unable to resolve host` 只进报告（指导 :2176-2179；`initial-setup.py::_settle_linux_hostname`）。本机替身不能关闭本卡（指导 :2181）。
-- 前置条件与输入：另行批准的 AIR 隔离项目和写窗口；执行人为 owner 或其明确授权的现场人员（指导 :2181）；获准的一台故障态测试 IB（NVUE 主机名等于 CSV 完整名、Linux `hostname` 为 `nvos`）与可恢复控制台，另一台 Linux 名是其它非默认名的测试 IB；admin 默认可免口令 sudo（owner 2026-11-15，问题文件 :877）；绑定本轮源码、测试、manifest、平台与正式全量证明。缺任一条件的分项保持 NOT RUN。
+- 前置条件与输入：prod 或有 IB-SW 的现场，由 owner 或授权人员执行、验证 AI 只读（指导 :2181；v3.1.10 指导 :819；owner 11-20：AIR 默认没有 IB-SW）；获准的一台故障态测试 IB（NVUE 主机名等于 CSV 完整名、Linux `hostname` 为 `nvos`）与可恢复控制台，另一台 Linux 名是其它非默认名的测试 IB；admin 默认可免口令 sudo（owner 2026-11-15，问题文件 :877）；绑定本轮源码、测试、manifest、平台与正式全量证明。缺任一条件的分项保持 NOT RUN。
 
 ### 步骤
 
@@ -4713,7 +4667,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 ### 故障注入与清理
 
-- 只在获准的 AIR 测试设备上验证；不在 prod 制造故障态。sudo 要口令（`-n` 直接失败）一项只在现场人员明确同意时临时调整 sudoers 验证，结束后按记录恢复。补设后的 Linux 主机名即目标名，不回退；另一台由现场人员按第 1 步记录恢复原名。设备侧配置备份由 owner 决定保留或移除。
+- 只在获准的测试 IB 上验证；不在 prod 制造故障态。sudo 要口令（`-n` 直接失败）一项只在现场人员明确同意时临时调整 sudoers 验证，结束后按记录恢复。补设后的 Linux 主机名即目标名，不回退；另一台由现场人员按第 1 步记录恢复原名。设备侧配置备份由 owner 决定保留或移除。
 
 ### 自动化状态
 

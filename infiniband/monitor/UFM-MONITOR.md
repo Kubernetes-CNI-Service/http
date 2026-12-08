@@ -48,7 +48,7 @@
   - `monitor/switch-collection-worker.py` 按固定槽位调用（`tools/project_contract.py` 的 `COLLECTION_CYCLE_SOURCE_SLOTS`）。v3.1.6 C2（I-052）起，Production 的槽位在冻结清单里没有本通道的设备类型时不调用 `cron.sh`，记 `no_devices`（IB 通道的 `server_ufm` 也算设备；ETH 通道另看冻结的运行期 Cumulus 行，运行期解析器不可用时照常调用）；槽位集合和证据合同不变，有槽位被跳过的周期不 qualifying。
   - worker 传给 `cron.sh` 的目标计划形状是封闭的 `{eth, spx, ib, nv, dynamic_identities}`（`cron.sh:1852`、worker :3006）。
 - **现有的 UFM 相关实现**：
-  - D-70 采集合同 `tools/ufm_collection_contract.py:22-83`（2026-10-24 补注：模块保留，现在只有 F01 的 `infra/ufm_jump_transport.py::retrieve_collection_archive` 导入它；用它生产归档的 `tools/ufm_collection_agent.py`、`tools/ufm_remote_producer.py` 已在退役第 2 批删除，见第 16 节）：
+  - D-70 采集合同 `tools/ufm_collection_contract.py:22-83`（2026-10-24 补注：模块保留，现在只有 F01 的 `infra/ufm_jump_transport.py::retrieve_collection_archive` 导入它；v3.1.10 补注：这两个模块已随 OD-2 = A 退役；用它生产归档的 `tools/ufm_collection_agent.py`、`tools/ufm_remote_producer.py` 已在退役第 2 批删除，见第 16 节）：
     - ibdiagnet 的固定参数和在 UFM 上的路径：`/var/tmp/ibdiagnet2`、`/opt/ufm/files`、`/root/monitor/ibdiagnet`；
     - 归档名 `ibdiagnet2_<run-id>.tar.gz`；
     - run-id 格式为 `YYYYMMDD-HHMM-(prod|air)-<16 位 hex>`。
@@ -797,7 +797,7 @@ REQ7（在线 Issue Tracker）现在由 `monitor/issue-tracker/issue-tracker-syn
 
 - R1 不变（第 15 节）：`monitor/collection_ufm_run_binding.py`，emitter 的 `ufm_run_binding`（3 个基础角色加 7 个 UFM 角色），worker 从文件重放核验。测试是 `test_collection_ufm_run_binding` 和 `test_ufm_req7_ib_cycle_workflow`；后者在第 1 批改为核对绑定重放和完成记录，不再调用已删除的 REQ7 读取端。
 - `monitor/issue_tracker_activity_source.py`：ETH 活动证据，`post-collect.py`、`analyze_lldp.py`、emitter 和 worker 仍在用。`monitor/issue_tracker_cycle_source.py`：几个保留测试用它读取已完成周期。
-- `tools/ufm_collection_contract.py`：F01 的 `infra/ufm_jump_transport.py::retrieve_collection_archive` 仍导入它；`tools/ufm_remote_producer.py` 删除后，这条取回链在生产中已没有调用者。
+- `tools/ufm_collection_contract.py`：F01 的 `infra/ufm_jump_transport.py::retrieve_collection_archive` 仍导入它；`tools/ufm_remote_producer.py` 删除后，这条取回链在生产中已没有调用者。v3.1.10 补注：两者已随 OD-2 = A 退役（H2）。
 - `ztp/config/ib_topology_provenance.py` 的独立读取路径。借用旧 REQ7 和 D-70 读取范围的分支已在第 1、2 批删除。
 - `monitor/99-output-ufm` 链接和 `<项目>/99-output-ufm` 目录：v3.1.1 起已删除（需求文档 R-013 第 3 条，owner 2026-11-03 确认）。setup 不再建立它们，链接规格表、`DAY0-Prepare/01-a-setup.py` 的 `OUTPUT_DIRS` 和三个 dockerignore 都已去掉这一项；旧版留下的 `monitor/99-output-ufm` 链接由 setup 和 unsetup 删除（`project_contract.RETIRED_SETUP_LINKS`；那个位置是真实文件或目录时不删）；已有项目里的旧目录不动。
 - worker 不再写 `issue-tracker-online.status.json`、`issue-tracker-stage-l.status.json`；已部署主机上留下的旧文件没有读者。控制 CGI 对 `view=issue_tracker_online`、`view=issue_tracker_stage_l` 返回 400。

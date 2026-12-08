@@ -80,7 +80,7 @@ setup 的输入校验只需按上表核对这些行的格式（地址、掩码�
 需要改的地方（2026-10-19 只读排查，共 33 个文件、40 条路径；其余 27 条路径是白名单过滤，已经安全）。
 2026-10-22 合入 http 时第 1、2、3、5 条已全部完成，另外修了排查时漏掉的 `90-c2-generate_configs.py`（CSV 带
 `config_method` 列时先跳过 `server_ufm`）和 `tools/project_contract.py` 的配置方法表（`server_mgmt` 绑定
-`deploy_infra`）；第 4 条（`tools/ufm_input_contract.py` 的旧 type `ufm`）属于 codex 早先的 F01 准备代码，保持原样：
+`deploy_infra`）；当时未改第 4 条的旧输入桥，现已随 v3.1.10 H2 退役（见文末「为什么没有复用 f01 的 UFM 工具」）：
 
 1. 遇到新 type 会报错，整次运行失败。把两个 type 加入跳过集合或允许集合：
    - `DAY0-Prepare/01-a-setup.py` 的 `_SUPPORTED_TYPES` / `_SERVER_TYPES`。
@@ -94,7 +94,7 @@ setup 的输入校验只需按上表核对这些行的格式（地址、掩码�
    建议 `monitor/generate-monitor-html.py` 的 ZTP 报告和 `tools/collect-ztp-diagnostics.py::select_devices` 也排除服务器类型。
 3. `infra/deploy_infra.py::load_servers`（`check_infra.py` 共用）只选 `type == "server"`。
    `server_mgmt` 要按 `server` 部署；`server_ufm` 不能进入 infra 部署。
-4. `tools/ufm_input_contract.py` 认的是旧 type `ufm`（f01 遗留）。需要改为认 `server_ufm`，或者下线。
+4. 原 `tools/ufm_input_contract.py` 只认旧 type `ufm`（f01 遗留）；v3.1.10 按 OD-2 = A 下线，不迁到 `server_ufm`（owner 2026-11-28，04 Q-124）。
 5. `DAY0-Prepare/template/README.txt` 仍写着「infra 只选择 type=server 行」。
 
 ## 输入格式
@@ -654,6 +654,14 @@ f01 分支（`http-f01-ufm-validation`）有一套 UFM 工具：
 
 f01 改过的 6 个已跟踪文件（`tools/ufm_input_contract.py`、`tools/ufm_identity_binding.py`、`tools/ufm-discover.py`、
 `infra/ufm_jump_transport.py` 及其两个测试）保留未动。
+
+v3.1.10 H2：D-6 的 8 个工具与 12 个专属测试、`test_cases/f01_sdk_venv.py`、`requirements-f01-ssh.lock`、
+`UFM-AUTH-KEY-EXTENSION.md`、`UFM-INITIAL-SETUP-README.md`（owner 2026-11-02「退役，不补齐」），
+以及 OD-2 = A 批准的五个本地源码桥 `tools/ufm-discover.py`、`tools/ufm_identity_binding.py`、
+`tools/ufm_input_contract.py`、`infra/ufm_jump_transport.py`、`tools/ufm_collection_contract.py` 和相应退役测试
+从源码树移除。`test_ufm_jump_transport_workflow` 保留现役 initial-setup 的 typed argv 测试。
+本目录的 `ufm-setup-upgrade.py` 不依赖上述退役文件，现行流程不变；原生部署不会自动删除已部署目录的旧文件，
+后续按正式发布说明「要手工清理的旧文件」核对。
 
 ## 主机密钥（v3.1.6，I-037 设计 :116；B0-O2、O8）
 

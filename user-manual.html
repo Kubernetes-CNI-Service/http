@@ -458,8 +458,8 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>877</strong> 个受维护文件</span>
-          <span><strong>27</strong> 个根级分组</span>
+          <span><strong>840</strong> 个受维护文件</span>
+          <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
         <h4 id="v2-runtime-data" data-nav-title="运行与大型数据目录">被忽略的大型数据与运行目录</h4>
@@ -610,7 +610,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-infra" data-nav-title="infra/ 文件" class="catalog-group">
-          <summary><code>infra/</code> — 33 个文件</summary>
+          <summary><code>infra/</code> — 32 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="infra/apache-publication-boundary/README.md"><td><code>infra/apache-publication-boundary/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：Apache 静态发布边界与信任模型。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="infra/check_infra.py"><td><code>infra/check_infra.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collect infra execution logs and health status from CSV server devices。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -644,7 +644,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="infra/requirements-ibsw-upgrade-macos-cp39.txt"><td><code>infra/requirements-ibsw-upgrade-macos-cp39.txt</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>文档：ibsw-upgrade venv v1, macOS: CPython 3.9 macOS arm64 (CLT /usr/bin/python3); wheels only; pip --only-binary=:all: --no-deps --require-hashes. Table: infra/dependencies.json。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infra/requirements-ibsw-upgrade.txt"><td><code>infra/requirements-ibsw-upgrade.txt</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>文档：ibsw-upgrade venv v1: CPython 3.12 Linux aarch64/x86_64; wheels only; pip --only-binary=:all: --no-deps --require-hashes. Table: infra/dependencies.json。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infra/ubuntu24_host.py"><td><code>infra/ubuntu24_host.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Ubuntu 24.04 host configuration shared by server types (server_ufm now, server_mgmt later)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="infra/ufm_jump_transport.py"><td><code>infra/ufm_jump_transport.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Closed, key-only jump transport primitives for UFM orchestration。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-monitor" data-nav-title="monitor/ 文件" class="catalog-group">
@@ -702,12 +701,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="requirements-dev.txt"><td><code>requirements-dev.txt</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>开发和测试依赖清单，不是管理服务器运行时安装清单。 <strong>维护/生成责任：</strong>仓库维护者按公开边界和测试治理修改；不得绕过 Git/manifest/发布检查。</td></tr>
           </tbody></table></div>
         </details>
-        <details id="v2-file-group-requirements-f01-ssh-lock" class="catalog-group">
-          <summary><code>requirements-f01-ssh.lock/</code> — 1 个文件</summary>
-          <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
-            <tr data-file-path="requirements-f01-ssh.lock"><td><code>requirements-f01-ssh.lock</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>属于“HTTP ZTP 仓库根级支持”的 requirements-f01-ssh.lock；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>仓库维护者按公开边界和测试治理修改；不得绕过 Git/manifest/发布检查。</td></tr>
-          </tbody></table></div>
-        </details>
         <details id="v2-file-group-security-md" class="catalog-group">
           <summary><code>SECURITY.md/</code> — 1 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
@@ -715,7 +708,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 527 个文件</summary>
+          <summary><code>test_cases/</code> — 506 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -723,7 +716,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/REAL_ENVIRONMENT.md"><td><code>test_cases/REAL_ENVIRONMENT.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>无法在本机安全自动化的 VM、AIR、Docker、服务和物理设备验收案例。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/__init__.py"><td><code>test_cases/__init__.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Canonical executable regression and integration test case package。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/audit_public_tree.py"><td><code>test_cases/audit_public_tree.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fail closed when a Git publication candidate crosses the public boundary。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/f01_sdk_venv.py"><td><code>test_cases/f01_sdk_venv.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>F01 SDK identity tests run on the venv-ibsw-upgrade interpreter when the runner is not that venv。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/fixtures/bounded_inner_fd_fixture.py"><td><code>test_cases/fixtures/bounded_inner_fd_fixture.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>NOT RUN. Fixed local command fixture, never an SSH/device executable。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt"><td><code>test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>文档：eNq9Gsty28jxzq+YYFNlIkXCsmOrytrVVikSnfVaFlWUvFmV46CGwFCcFYjhzgCSuY4vOeSQH8lH。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt"><td><code>test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>文档：eNrFPWl348aR3/krMM7GACwIOjxHQg1mQ2uoGT1rSK1E2ckqfHgg0ZQQgQANgDpie3/7VlUfaFwU。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -895,20 +887,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_eth_jump_transport_workflow.py"><td><code>test_cases/test_eth_jump_transport_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow contracts for the safe Phase-B ``eth_jump`` stopping point。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_eth_jump_zero_config_contract.py"><td><code>test_cases/test_eth_jump_zero_config_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct Phase-C contracts for configuration-inert ``eth_jump`` rows。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_eth_jump_zero_config_workflow.py"><td><code>test_cases/test_eth_jump_zero_config_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Cross-script Phase-C proof that ``eth_jump`` produces zero configuration。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_identity_read_cleanup_priority.py"><td><code>test_cases/test_f01_identity_read_cleanup_priority.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Current-main tests-first identity read interruption contract。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_initial_setup_entry.py"><td><code>test_cases/test_f01_initial_setup_entry.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent local UFM entry and Bash syntax-only checks; no SDK or SSH。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_initial_setup_live_gate.py"><td><code>test_cases/test_f01_initial_setup_live_gate.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>CLI recognition/consent controls; no SDK import or live connection。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_project_key_backup_durable_workflow.py"><td><code>test_cases/test_f01_recovery_project_key_backup_durable_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>PREPARED ONLY: real new-password SSH/SFTP -&gt; durable local backup -&gt; apply。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_project_key_install.py"><td><code>test_cases/test_f01_recovery_project_key_install.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Stage1 project-key template and refusal controls, not native installation。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_project_key_install_bash_workflow.py"><td><code>test_cases/test_f01_recovery_project_key_install_bash_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Prepared actual local Bash file composition, not a live SSH key installer。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_project_key_original_save.py"><td><code>test_cases/test_f01_recovery_project_key_original_save.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Single actual local original save control; no SDK/native permission proof。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_stage_script_builder.py"><td><code>test_cases/test_f01_recovery_stage_script_builder.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent local generation expectations; no bash/SSH/SDK/children。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_stage_script_syntax.py"><td><code>test_cases/test_f01_recovery_stage_script_syntax.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent fixed local syntax expectations; never execute stage commands。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_staging_owner.py"><td><code>test_cases/test_f01_recovery_staging_owner.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent held-stage/deployment-owner boundaries; pure files, zero transport。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_staging_sftp.py"><td><code>test_cases/test_f01_recovery_staging_sftp.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent SFTP staging contract controls; not remote/kernel inode proof。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_recovery_staging_sftp_encrypted_workflow.py"><td><code>test_cases/test_f01_recovery_staging_sftp_encrypted_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Genuine local SDK/SFTP file protocol, not UFM server conformance。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_restored_direct_ipv4_identity.py"><td><code>test_cases/test_f01_restored_direct_ipv4_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Real direct identity parser/transport workflow; only 3 command replies synthetic。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_f01_ssh_dependency_identity.py"><td><code>test_cases/test_f01_ssh_dependency_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent F01 environment contract; synthetic imports, real local files。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_feedback_global_writeback.py"><td><code>test_cases/test_feedback_global_writeback.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contract tests for Feedback&#x27;s project-global writeback transaction。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_feedback_global_writeback_workflow.py"><td><code>test_cases/test_feedback_global_writeback_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Hermetic workflow for sample links, Feedback and the deployment lock。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_finish_deployment_interlock.py"><td><code>test_cases/test_finish_deployment_interlock.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow contract for the durable finished-project writer interlock。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1199,16 +1177,10 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_topology_consistency.py"><td><code>test_cases/test_topology_consistency.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Cross-consumer inventory and LLDP identity contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_troot_checkscript_env_control.py"><td><code>test_cases/test_troot_checkscript_env_control.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>RV31-92 carrier control: observe the real helper, never start its child。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ubuntu24_host.py"><td><code>test_cases/test_ubuntu24_host.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct tests for infra/ubuntu24_host.py; device output fixtures are verbatim from ufm-manual.log。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_collection_archive_retrieval.py"><td><code>test_cases/test_ufm_collection_archive_retrieval.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>D-70 exact-name retrieval rejects weak identity and incomplete archives。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_collection_contract.py"><td><code>test_cases/test_ufm_collection_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>D-70 UFM collection artifact contract on synthetic local inputs only。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ufm_ha_status_parity.py"><td><code>test_cases/test_ufm_ha_status_parity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct test: ufm-setup-upgrade (ha-setup/check) and the monitor page read `ufm_ha_cluster status` the same way。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ufm_host_key_refresh.py"><td><code>test_cases/test_ufm_host_key_refresh.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>ufm-setup-upgrade, management-server side of a changed UFM host key (v3.1.6 B0, WP-6)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ufm_hostname_rules.py"><td><code>test_cases/test_ufm_hostname_rules.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>UFM setup tool host-name rules (v3.1.7 H10 WP-3, 问题文档 I-007)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_identity_binding.py"><td><code>test_cases/test_ufm_identity_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Synthetic, independently expected UFM management-identity contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_identity_binding_workflow.py"><td><code>test_cases/test_ufm_identity_binding_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Discovery→pinned management identity→exact archive retrieval handoff。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_input_contract.py"><td><code>test_cases/test_ufm_input_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent D-75 UFM family schema tests; no real UFM operations。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_jump_transport.py"><td><code>test_cases/test_ufm_jump_transport.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for the standalone UFM jump transport。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ufm_jump_transport_workflow.py"><td><code>test_cases/test_ufm_jump_transport_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow binding between Day-0 transit and UFM file transport contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_ufm_jump_transport_workflow.py"><td><code>test_cases/test_ufm_jump_transport_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Day-0 typed argv boundary of xdr-initial-setup, pinned by the fixed vectors it used to share。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ufm_login_routes.py"><td><code>test_cases/test_ufm_login_routes.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>ufm-setup-upgrade under I-037 (v3.1.6 B0, WP-3 to WP-5): the inventory check against 02, inputs judged per。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ufm_login_routes_workflow.py"><td><code>test_cases/test_ufm_login_routes_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow: ufm-setup-upgrade with the four shared tools modules, end to end (v3.1.6 B0, WP-7)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ufm_monitor_cron_workflow.py"><td><code>test_cases/test_ufm_monitor_cron_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow: the real cron.sh runs the real ufm-info.sh on each server_ufm and archives the snapshots。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1247,7 +1219,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-tools" data-nav-title="tools/ 文件" class="catalog-group">
-          <summary><code>tools/</code> — 118 个文件</summary>
+          <summary><code>tools/</code> — 106 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="tools/_package_common.py"><td><code>tools/_package_common.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Internal shared archive implementation for tar-for-upload/download。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/collect-ztp-diagnostics.py"><td><code>tools/collect-ztp-diagnostics.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a bounded, redacted support bundle for the ZTP management stack。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1259,7 +1231,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/deployment_lock.py"><td><code>tools/deployment_lock.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared fail-fast deployment lock with safe parent-to-child inheritance。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/deployment_prewrite_guard.py"><td><code>tools/deployment_prewrite_guard.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Safely serialize a remote source-tree writer with the ZTP container。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/device_identity.py"><td><code>tools/device_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device identity shared by every script: short host names and MAC addresses (P3b; I-007, I-018, I-041)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/f01_ssh_dependency_identity.py"><td><code>tools/f01_ssh_dependency_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Exact local F01 SSH execution-environment identity; never install or permit。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finish-project.py"><td><code>tools/finish-project.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a resumable, fail-closed finished-project bundle。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finished_bundle.py"><td><code>tools/finished_bundle.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Deterministic, fail-closed finished-project bundle construction。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finished_project_state.py"><td><code>tools/finished_project_state.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Strict shared authority for finished-project deployment interlocks。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1353,32 +1324,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/sync-code.py"><td><code>tools/sync-code.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Incrementally sync local HTTP/ZTP code and one DAY0 project to a host。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/tar-for-download.py"><td><code>tools/tar-for-download.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Package management-server project data for downloading and safekeeping。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/tar-for-upload.py"><td><code>tools/tar-for-upload.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build a compact local deployment package and upload it to a management server。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm-discover.py"><td><code>tools/ufm-discover.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read-only UFM DHCP discovery; never an SSH or licence identity proof。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_bootstrap_auth_adapter.py"><td><code>tools/ufm_bootstrap_auth_adapter.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>D67 project-bound bootstrap authentication observation, never stage-one GO。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_collection_contract.py"><td><code>tools/ufm_collection_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>D-70 UFM collection planning and local artifact boundary。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_deployment_script_builder.py"><td><code>tools/ufm_deployment_script_builder.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Generate one protected local read-only UFM stage probe, never execute it。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_deployment_script_syntax.py"><td><code>tools/ufm_deployment_script_syntax.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed local syntax diagnostic; never script execution or device permission。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_deployment_staging_owner.py"><td><code>tools/ufm_deployment_staging_owner.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Private held-source and fresh deployment staging owner, not a write permit。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_deployment_staging_sftp.py"><td><code>tools/ufm_deployment_staging_sftp.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed generated readonly stage -&gt; one fresh deployment SFTP owner。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_identity_binding.py"><td><code>tools/ufm_identity_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read-only D-64/D-68 management identity verification for a UFM node。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_initial_setup.py"><td><code>tools/ufm_initial_setup.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>UFM local preparation and fail-closed four-phase deployment plan。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_input_contract.py"><td><code>tools/ufm_input_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fail-closed UFM input contract; execution is not enabled by this module。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ufm_project_key_install.py"><td><code>tools/ufm_project_key_install.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed project public-key HOME template; generation is not an install permit。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/update-root-readme.py"><td><code>tools/update-root-readme.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Atomically rebuild the root README&#x27;s generated module-document catalog。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/update-user-manual.py"><td><code>tools/update-user-manual.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Generate the exhaustive file and script reference in user-manual.html。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ztp_service_runtime.py"><td><code>tools/ztp_service_runtime.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Plan scoped ZTP service listeners and select an explicit service backend。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-          </tbody></table></div>
-        </details>
-        <details id="v2-file-group-ufm-auth-key-extension-md" class="catalog-group">
-          <summary><code>UFM-AUTH-KEY-EXTENSION.md/</code> — 1 个文件</summary>
-          <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
-            <tr data-file-path="UFM-AUTH-KEY-EXTENSION.md"><td><code>UFM-AUTH-KEY-EXTENSION.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：UFM auth/key extension — explicit live gates, not seven-step deployment。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-          </tbody></table></div>
-        </details>
-        <details id="v2-file-group-ufm-initial-setup-readme-md" class="catalog-group">
-          <summary><code>UFM-INITIAL-SETUP-README.md/</code> — 1 个文件</summary>
-          <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
-            <tr data-file-path="UFM-INITIAL-SETUP-README.md"><td><code>UFM-INITIAL-SETUP-README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：UFM initial-setup: local preparation, not seven-step completion。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-user-manual-html" class="catalog-group">
@@ -1527,7 +1475,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>694</strong> 个脚本型文件</span>
+          <span><strong>660</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -2021,7 +1969,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>sed -n &#x27;1,120p&#x27; infiniband/monitor/ufm-info.sh  # 先读文件头 Usage/安全边界，再由所属流程调用</code></pre></div>
         </details>
-        <h4 id="v2-script-group-infra" data-nav-title="infra/ 脚本">infra/ — 15 个脚本</h4>
+        <h4 id="v2-script-group-infra" data-nav-title="infra/ 脚本">infra/ — 14 个脚本</h4>
         <details data-script-reference="infra/check_infra.py" class="script-reference">
           <summary><code>infra/check_infra.py</code> — Collect infra execution logs and health status from CSV server devices。</summary>
           <div class="script-body"><dl>
@@ -2273,24 +2221,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m py_compile infra/ubuntu24_host.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="infra/ufm_jump_transport.py" class="script-reference">
-          <summary><code>infra/ufm_jump_transport.py</code> — Closed, key-only jump transport primitives for UFM orchestration。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Closed, key-only jump transport primitives for UFM orchestration。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>项目电脑或 Linux 管理服务器；Native 与 Docker 后端不得混用。</dd>
-            <dt>使用场景：</dt><dd>执行“Native 基础设施与 Docker/Supervisor 运行时”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B infra/ufm_jump_transport.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile infra/ufm_jump_transport.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
         <h4 id="v2-script-group-monitor" data-nav-title="monitor/ 脚本">monitor/ — 19 个脚本</h4>
         <details data-script-reference="monitor/collection_ufm_run_binding.py" class="script-reference">
@@ -2708,7 +2638,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 497 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 476 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -2744,24 +2674,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.audit_public_tree</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/f01_sdk_venv.py" class="script-reference">
-          <summary><code>test_cases/f01_sdk_venv.py</code> — F01 SDK identity tests run on the venv-ibsw-upgrade interpreter when the runner is not that venv。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>F01 SDK identity tests run on the venv-ibsw-upgrade interpreter when the runner is not that venv。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是 F01 SDK 身份测试的路由助手，由测试模块导入，本身不含测试，不要当作 unittest 模块运行。</dd>
-            <dt>运行环境：</dt><dd>全量证明解释器（macOS 为 /usr/bin/python3）加载；需要当前用户的 ~/.venvs/http/ibsw-upgrade。</dd>
-            <dt>使用场景：</dt><dd>非该 venv 的解释器运行带 @sdk_identity_test 的 F01 测试时，用该 venv 的解释器在子进程中运行同一测试 ID。</dd>
-            <dt>前置条件：</dt><dd>venv 由证明解释器建立（基解释器、版本、cache tag、机器架构一致），并能证明 F01 生产 SSH SDK 身份。</dd>
-            <dt>语法/调用方式：</dt><dd>由测试模块导入：from test_cases.f01_sdk_venv import sdk_identity_test，并以 @sdk_identity_test 标记测试方法</dd>
-            <dt>主要参数：</dt><dd>无 CLI；装饰器作用于测试方法。</dd>
-            <dt>输入：</dt><dd>infra/dependencies.json 的 venv 路径、测试 ID、子进程的身份探针与结果行。</dd>
-            <dt>输出/状态：</dt><dd>子进程恰好通过该测试时正常返回；否则令所在测试 FAIL 并给出安装命令，绝不 skip。</dd>
-            <dt>成功判据：</dt><dd>所在测试在 venv 子进程中恰好通过 1 个，且子进程解释器身份与证明解释器一致。</dd>
-            <dt>失败恢复：</dt><dd>按失败信息重建 venv：rm -rf ~/.venvs/http/ibsw-upgrade，再用证明解释器执行 python3 infra/deps.py install --target venv-ibsw-upgrade。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_deps_table_workflow.F01SdkVenvRoutingWorkflowTests  # 验证路由助手</code></pre></div>
         </details>
         <details data-script-reference="test_cases/fixtures/bounded_inner_fd_fixture.py" class="script-reference">
           <summary><code>test_cases/fixtures/bounded_inner_fd_fixture.py</code> — NOT RUN. Fixed local command fixture, never an SSH/device executable。</summary>
@@ -5390,258 +5302,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_eth_jump_zero_config_workflow</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_identity_read_cleanup_priority.py" class="script-reference">
-          <summary><code>test_cases/test_f01_identity_read_cleanup_priority.py</code> — Current-main tests-first identity read interruption contract。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Current-main tests-first identity read interruption contract。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_identity_read_cleanup_priority</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_identity_read_cleanup_priority</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_initial_setup_entry.py" class="script-reference">
-          <summary><code>test_cases/test_f01_initial_setup_entry.py</code> — Independent local UFM entry and Bash syntax-only checks; no SDK or SSH。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent local UFM entry and Bash syntax-only checks; no SDK or SSH。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_initial_setup_entry</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_initial_setup_entry</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_initial_setup_live_gate.py" class="script-reference">
-          <summary><code>test_cases/test_f01_initial_setup_live_gate.py</code> — CLI recognition/consent controls; no SDK import or live connection。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>CLI recognition/consent controls; no SDK import or live connection。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_initial_setup_live_gate</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_initial_setup_live_gate</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_project_key_backup_durable_workflow.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_project_key_backup_durable_workflow.py</code> — PREPARED ONLY: real new-password SSH/SFTP -&gt; durable local backup -&gt; apply。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>PREPARED ONLY: real new-password SSH/SFTP -&gt; durable local backup -&gt; apply。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_backup_durable_workflow</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_backup_durable_workflow</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_project_key_install.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_project_key_install.py</code> — Stage1 project-key template and refusal controls, not native installation。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Stage1 project-key template and refusal controls, not native installation。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_install</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_install</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_project_key_install_bash_workflow.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_project_key_install_bash_workflow.py</code> — Prepared actual local Bash file composition, not a live SSH key installer。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Prepared actual local Bash file composition, not a live SSH key installer。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_install_bash_workflow</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_install_bash_workflow</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_project_key_original_save.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_project_key_original_save.py</code> — Single actual local original save control; no SDK/native permission proof。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Single actual local original save control; no SDK/native permission proof。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_original_save</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_project_key_original_save</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_stage_script_builder.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_stage_script_builder.py</code> — Independent local generation expectations; no bash/SSH/SDK/children。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent local generation expectations; no bash/SSH/SDK/children。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_stage_script_builder</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_stage_script_builder</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_stage_script_syntax.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_stage_script_syntax.py</code> — Independent fixed local syntax expectations; never execute stage commands。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent fixed local syntax expectations; never execute stage commands。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_stage_script_syntax</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_stage_script_syntax</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_staging_owner.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_staging_owner.py</code> — Independent held-stage/deployment-owner boundaries; pure files, zero transport。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent held-stage/deployment-owner boundaries; pure files, zero transport。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_staging_owner</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_staging_owner</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_staging_sftp.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_staging_sftp.py</code> — Independent SFTP staging contract controls; not remote/kernel inode proof。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent SFTP staging contract controls; not remote/kernel inode proof。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_staging_sftp</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_staging_sftp</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_recovery_staging_sftp_encrypted_workflow.py" class="script-reference">
-          <summary><code>test_cases/test_f01_recovery_staging_sftp_encrypted_workflow.py</code> — Genuine local SDK/SFTP file protocol, not UFM server conformance。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Genuine local SDK/SFTP file protocol, not UFM server conformance。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_recovery_staging_sftp_encrypted_workflow</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_recovery_staging_sftp_encrypted_workflow</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_restored_direct_ipv4_identity.py" class="script-reference">
-          <summary><code>test_cases/test_f01_restored_direct_ipv4_identity.py</code> — Real direct identity parser/transport workflow; only 3 command replies synthetic。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Real direct identity parser/transport workflow; only 3 command replies synthetic。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_restored_direct_ipv4_identity</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_restored_direct_ipv4_identity</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_f01_ssh_dependency_identity.py" class="script-reference">
-          <summary><code>test_cases/test_f01_ssh_dependency_identity.py</code> — Independent F01 environment contract; synthetic imports, real local files。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent F01 environment contract; synthetic imports, real local files。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_f01_ssh_dependency_identity</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_f01_ssh_dependency_identity</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_feedback_global_writeback.py" class="script-reference">
           <summary><code>test_cases/test_feedback_global_writeback.py</code> — Direct contract tests for Feedback&#x27;s project-global writeback transaction。</summary>
@@ -10863,42 +10523,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ubuntu24_host</code></pre></div>
         </details>
-        <details data-script-reference="test_cases/test_ufm_collection_archive_retrieval.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_collection_archive_retrieval.py</code> — D-70 exact-name retrieval rejects weak identity and incomplete archives。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>D-70 exact-name retrieval rejects weak identity and incomplete archives。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ufm_collection_archive_retrieval</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_collection_archive_retrieval</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_ufm_collection_contract.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_collection_contract.py</code> — D-70 UFM collection artifact contract on synthetic local inputs only。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>D-70 UFM collection artifact contract on synthetic local inputs only。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ufm_collection_contract</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_collection_contract</code></pre></div>
-        </details>
         <details data-script-reference="test_cases/test_ufm_ha_status_parity.py" class="script-reference">
           <summary><code>test_cases/test_ufm_ha_status_parity.py</code> — Direct test: ufm-setup-upgrade (ha-setup/check) and the monitor page read `ufm_ha_cluster status` the same way。</summary>
           <div class="script-body"><dl>
@@ -10953,82 +10577,10 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_hostname_rules</code></pre></div>
         </details>
-        <details data-script-reference="test_cases/test_ufm_identity_binding.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_identity_binding.py</code> — Synthetic, independently expected UFM management-identity contracts。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Synthetic, independently expected UFM management-identity contracts。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ufm_identity_binding</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_identity_binding</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_ufm_identity_binding_workflow.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_identity_binding_workflow.py</code> — Discovery→pinned management identity→exact archive retrieval handoff。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Discovery→pinned management identity→exact archive retrieval handoff。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ufm_identity_binding_workflow</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_identity_binding_workflow</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_ufm_input_contract.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_input_contract.py</code> — Independent D-75 UFM family schema tests; no real UFM operations。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Independent D-75 UFM family schema tests; no real UFM operations。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ufm_input_contract</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_input_contract</code></pre></div>
-        </details>
-        <details data-script-reference="test_cases/test_ufm_jump_transport.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_jump_transport.py</code> — Direct contracts for the standalone UFM jump transport。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Direct contracts for the standalone UFM jump transport。</dd>
-            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
-            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
-            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
-            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ufm_jump_transport</dd>
-            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
-            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
-            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
-            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ufm_jump_transport</code></pre></div>
-        </details>
         <details data-script-reference="test_cases/test_ufm_jump_transport_workflow.py" class="script-reference">
-          <summary><code>test_cases/test_ufm_jump_transport_workflow.py</code> — Workflow binding between Day-0 transit and UFM file transport contracts。</summary>
+          <summary><code>test_cases/test_ufm_jump_transport_workflow.py</code> — Day-0 typed argv boundary of xdr-initial-setup, pinned by the fixed vectors it used to share。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Workflow binding between Day-0 transit and UFM file transport contracts。</dd>
+            <dt>作用：</dt><dd>Day-0 typed argv boundary of xdr-initial-setup, pinned by the fixed vectors it used to share。</dd>
             <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
             <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
             <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
@@ -11655,7 +11207,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m test_cases.validation_unittest REPORT_PATH</code></pre></div>
         </details>
-        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 109 个脚本</h4>
+        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 97 个脚本</h4>
         <details data-script-reference="tools/_package_common.py" class="script-reference">
           <summary><code>tools/_package_common.py</code> — Internal shared archive implementation for tar-for-upload/download。</summary>
           <div class="script-body"><dl>
@@ -11835,24 +11387,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m py_compile tools/device_identity.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/f01_ssh_dependency_identity.py" class="script-reference">
-          <summary><code>tools/f01_ssh_dependency_identity.py</code> — Exact local F01 SSH execution-environment identity; never install or permit。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Exact local F01 SSH execution-environment identity; never install or permit。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/f01_ssh_dependency_identity.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/f01_ssh_dependency_identity.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
         <details data-script-reference="tools/finish-project.py" class="script-reference">
           <summary><code>tools/finish-project.py</code> — Create a resumable, fail-closed finished-project bundle。</summary>
@@ -13366,204 +12900,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B tools/tar-for-upload.py DAY0-Prepare/&lt;project&gt; user@server --runtime native --deploy --exclude-apps</code></pre></div>
         </details>
-        <details data-script-reference="tools/ufm-discover.py" class="script-reference">
-          <summary><code>tools/ufm-discover.py</code> — Read-only UFM DHCP discovery; never an SSH or licence identity proof。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Read-only UFM DHCP discovery; never an SSH or licence identity proof。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm-discover.py [options]</dd>
-            <dt>主要参数：</dt><dd>--project, --leases</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ufm-discover.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_bootstrap_auth_adapter.py" class="script-reference">
-          <summary><code>tools/ufm_bootstrap_auth_adapter.py</code> — D67 project-bound bootstrap authentication observation, never stage-one GO。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>D67 project-bound bootstrap authentication observation, never stage-one GO。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_bootstrap_auth_adapter.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_bootstrap_auth_adapter.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_collection_contract.py" class="script-reference">
-          <summary><code>tools/ufm_collection_contract.py</code> — D-70 UFM collection planning and local artifact boundary。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>D-70 UFM collection planning and local artifact boundary。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_collection_contract.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_collection_contract.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_deployment_script_builder.py" class="script-reference">
-          <summary><code>tools/ufm_deployment_script_builder.py</code> — Generate one protected local read-only UFM stage probe, never execute it。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Generate one protected local read-only UFM stage probe, never execute it。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_deployment_script_builder.py [options]</dd>
-            <dt>主要参数：</dt><dd>--address, --private-logs-root, --stage</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_deployment_script_builder.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_deployment_script_syntax.py" class="script-reference">
-          <summary><code>tools/ufm_deployment_script_syntax.py</code> — Fixed local syntax diagnostic; never script execution or device permission。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fixed local syntax diagnostic; never script execution or device permission。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_deployment_script_syntax.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_deployment_script_syntax.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_deployment_staging_owner.py" class="script-reference">
-          <summary><code>tools/ufm_deployment_staging_owner.py</code> — Private held-source and fresh deployment staging owner, not a write permit。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Private held-source and fresh deployment staging owner, not a write permit。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_deployment_staging_owner.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_deployment_staging_owner.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_deployment_staging_sftp.py" class="script-reference">
-          <summary><code>tools/ufm_deployment_staging_sftp.py</code> — Fixed generated readonly stage -&gt; one fresh deployment SFTP owner。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fixed generated readonly stage -&gt; one fresh deployment SFTP owner。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_deployment_staging_sftp.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_deployment_staging_sftp.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_identity_binding.py" class="script-reference">
-          <summary><code>tools/ufm_identity_binding.py</code> — Read-only D-64/D-68 management identity verification for a UFM node。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Read-only D-64/D-68 management identity verification for a UFM node。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_identity_binding.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_identity_binding.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_initial_setup.py" class="script-reference">
-          <summary><code>tools/ufm_initial_setup.py</code> — UFM local preparation and fail-closed four-phase deployment plan。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>UFM local preparation and fail-closed four-phase deployment plan。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_initial_setup.py [options]</dd>
-            <dt>主要参数：</dt><dd>--project, --address, --private-logs-root, --known-hosts, --known-hosts-sha256, --management-identity, --allow-device-access, --allow-key-change</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ufm_initial_setup.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_input_contract.py" class="script-reference">
-          <summary><code>tools/ufm_input_contract.py</code> — Fail-closed UFM input contract; execution is not enabled by this module。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fail-closed UFM input contract; execution is not enabled by this module。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_input_contract.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_input_contract.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ufm_project_key_install.py" class="script-reference">
-          <summary><code>tools/ufm_project_key_install.py</code> — Fixed project public-key HOME template; generation is not an install permit。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fixed project public-key HOME template; generation is not an install permit。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ufm_project_key_install.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/ufm_project_key_install.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
         <details data-script-reference="tools/update-root-readme.py" class="script-reference">
           <summary><code>tools/update-root-readme.py</code> — Atomically rebuild the root README&#x27;s generated module-document catalog。</summary>
           <div class="script-body"><dl>
@@ -14518,7 +13854,7 @@ find &lt;状态目录&gt; -maxdepth 1 \( -name auto.env -o -name 'auto-*' -o -na
         <p>全部依赖登记在 <code>infra/dependencies.json</code>。系统通用模块（PyYAML、Jinja2、openpyxl、pandas、XlsxWriter）由 <code>infra-setup.py</code> 用 apt 安装；需要精确版本的两套依赖装在用户家目录下的 venv 里，用带哈希的清单安装。</p>
         <ul>
           <li><code>venv-cabletracker</code>：CableTracker 引擎（REQ7 在线同步），位置 <code>~/.venvs/http/cabletracker</code>。由执行 11-load.py 的用户安装：<code>cron.sh</code> 由 load 启动的 switch-collection worker 运行，setup 和 load 都不安装 crontab。</li>
-          <li><code>venv-ibsw-upgrade</code>：<code>upgrade.py</code> 的 SSH 依赖，F01 工具复用，位置 <code>~/.venvs/http/ibsw-upgrade</code>。由运行 <code>upgrade.py</code> 的用户安装。</li>
+          <li><code>venv-ibsw-upgrade</code>：<code>upgrade.py</code> 的 SSH 依赖，位置 <code>~/.venvs/http/ibsw-upgrade</code>。由运行 <code>upgrade.py</code> 的用户安装。</li>
         </ul>
         <p>root（直接登录或经 <code>sudo</code>）运行 <code>upgrade.py</code> 处理别人的项目时，入口在运行锁、venv 切换和任何密码提示之前，先用 <code>runuser</code> 以项目目录属主（操作员）身份重新执行一次，<code>HOME</code> 取自 passwd；所以用的是操作员家目录下的这个 venv 和 <code>~/.ssh</code>。其他普通用户运行别人的项目会被拒绝。规则见 <code>infiniband/bringup/xdr-upgrade/README.md</code>「root 运行时切换到项目属主」。</p>
         <p><strong>upgrade.py（v3.1.9 起唯一的升级入口，原 upgrade2.py）的运行边界</strong>v1 已于 v3.1.9 退役；入口先按操作员身份，再审核 <code>~/.venvs/http/ibsw-upgrade</code> 或兼容的 <code>~/.venv-upgrade</code> 并至多 exec 一次，不自动安装。
@@ -14535,7 +13871,7 @@ python3 infra/deps.py install --target venv-cabletracker   # 执行 11-load.py �
 python3 infra/deps.py install --target venv-ibsw-upgrade   # 运行 upgrade.py 的用户
 python3 infra/deps.py check --target venv-cabletracker --target venv-ibsw-upgrade</code></pre>
         <p>需要 Ubuntu 24.04（CPython 3.12）、<code>python3-venv</code> 和 PyPI 访问；22.04 属于第二阶段，install 会拒绝。load 用 <code>sudo</code> 执行时这个用户是 root：用普通 <code>sudo</code> 执行 install，venv 建在 <code>/root/.venvs/http/</code>；<code>sudo -E</code> 会保留别人的 HOME，install 拒绝执行。venv 只建了一半时，install 报出要删除的目录和重跑命令，不会自动删除。<code>cron.sh</code> 只在 venv 的每一级目录和解释器都属于当前用户或 root、且不可被组或其他人写时才用它，否则改用 <code>python3</code> 并在 cronjob.log 记一次原因。Docker 后端不用这两个 venv：镜像自带引擎依赖，改动后每台 Docker 主机都要先执行 <code>deploy.sh build</code> 重建镜像再 load，详见 <code>infra/docker/README.md</code>。</p>
-        <p>本机 macOS 的正式全量证明（<code>/usr/bin/python3</code>，CLT 3.9）同样需要 <code>venv-ibsw-upgrade</code>：F01 的 SSH SDK 身份只在隔离 venv 中成立，需要它的 F01 测试改用这个 venv 的解释器在子进程中运行原测试；venv 缺失或不能证明身份时这些测试失败并提示安装命令，不会跳过。由执行正式 load／全量测试的 macOS 用户在仓库根目录执行一次：</p>
+        <p>本机 macOS 的正式全量证明（<code>/usr/bin/python3</code>，CLT 3.9）不再因已退役的 UFM SDK 身份测试而要求建此 venv。运行现用升级工具的操作员如需在受支持的 Mac 上安装或核查其运维 venv，可在仓库根目录执行：</p>
         <pre><code>/usr/bin/python3 infra/deps.py install --target venv-ibsw-upgrade
 /usr/bin/python3 infra/deps.py check --target venv-ibsw-upgrade</code></pre>
         <p>macOS 用哈希清单 <code>infra/requirements-ibsw-upgrade-macos-cp39.txt</code>（CPython 3.9、Apple Silicon arm64，版本与 Linux 清单相同），需要 PyPI 访问；Intel Mac 不受支持。</p>

@@ -18,13 +18,10 @@ install  Create ~/.venvs/http/<name> for venv-ibsw-upgrade or venv-cabletracker 
          --no-deps --require-hashes), then check it. Run it as the user who runs the consumer:
          11-load.py (its worker runs cron.sh) for venv-cabletracker, upgrade.py for venv-ibsw-upgrade.
          The base interpreter's platform selects the hashed list: a target's variant for that platform
-         (venv-ibsw-upgrade on macOS cp39 arm64, the CLT /usr/bin/python3 of the formal full proof,
-         whose F01 SDK identity tests run in this venv), otherwise the target's own list. An existing
+         (venv-ibsw-upgrade on macOS cp39 arm64), otherwise the target's own list. An existing
          venv is reused only when its interpreter is that same platform; check likewise requires the
          venv's interpreter platform to be the target's and pyvenv.cfg to carry that variant's python.
-         Neither binds the venv to one base interpreter (a pyenv or Homebrew 3.9 arm64 venv passes):
-         the F01 SDK identity tests enforce that binding at test time (test_cases/f01_sdk_venv.py
-         requires the child's base_prefix, version, cache tag and machine to be the proof interpreter's).
+         Neither binds the venv to one base interpreter (a pyenv or Homebrew 3.9 arm64 venv passes).
          Root installs only into its own home (HOME must be root's home: plain sudo, not sudo -E).
          A half-built venv is reported with the directory to remove; nothing is deleted.
 bundle   Phase 2 (offline apt + wheel bundle); not implemented yet.

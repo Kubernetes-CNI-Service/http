@@ -751,23 +751,34 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         self.assertIn("JSON", helper["outputs"])
         self.assertNotIn("-m unittest -v test_cases.validation_unittest", helper["example"])
 
-    def test_f01_sdk_venv_helper_is_not_advertised_as_a_test_module(self):
-        # 2026-10-24: the helper holds no test; `python3 -m unittest test_cases.f01_sdk_venv` would run 0 tests.
-        updater = load_path("manual_f01_sdk_venv_helper", USER_MANUAL_SCRIPT)
-        profile = updater.script_profile(ROOT, "test_cases/f01_sdk_venv.py")
-        self.assertTrue(profile["direct"].startswith("否"))
-        self.assertIn("@sdk_identity_test", profile["syntax"])
-        self.assertIn("python3 infra/deps.py install --target venv-ibsw-upgrade", profile["recovery"])
-        self.assertIn("test_deps_table_workflow", profile["example"])
-        for field in ("syntax", "example"):
-            self.assertNotIn("-m unittest -v test_cases.f01_sdk_venv", profile[field])
+    def test_retired_f01_helper_and_ufm_local_source_files_leave_the_manual(self):
+        # v3.1.10 H2 (guide :421 "钉 f01 的断言先改成新预期（不再出现这些路径）", :412 update-user-manual.py::
+        # script_profile; D-6, OD-2 = A): the SDK venv helper, the f01 tools and the UFM local source bridges
+        # leave the file catalog and the script reference, and the generator no longer special-cases the helper.
+        from test_cases import test_change_aware_test_runner as RUNNER_TESTS
+        updater = load_path("manual_retired_ufm_local_source", USER_MANUAL_SCRIPT)
         rendered = updater.render_manual(ROOT)
-        match = re.search(r'<details[^>]*data-script-reference="test_cases/f01_sdk_venv\.py"[^>]*>(.*?)</details>',
-                          rendered, flags=re.DOTALL)
-        self.assertIsNotNone(match)
-        self.assertNotIn("-m unittest -v test_cases.f01_sdk_venv<", match.group(1))
+        for relative in RUNNER_TESTS.RETIRED_UFM_LOCAL_SOURCE_PATHS:
+            with self.subTest(path=relative):
+                self.assertFalse(f'data-script-reference="{relative}"' in rendered, "script reference left")
+                self.assertFalse(f'data-file-path="{relative}"' in rendered, "file catalog row left")
+        self.assertIsNone(RUNNER_TESTS.retired_ufm_local_source_pattern().search(
+            USER_MANUAL_SCRIPT.read_text(encoding="utf-8")))
         self.assertEqual((ROOT / "user-manual.html").read_text(encoding="utf-8"), rendered,
                          "generated manual must be current")
+
+    def test_d15_cards_run_at_prod_or_an_ib_sw_site_and_verification_is_read_only(self):
+        # v3.1.10 guide :819 (WP-15 step 3, D15; owner 11-20: AIR has no IB-SW by default), carried by H2 (:429).
+        text = (ROOT / "test_cases/REAL_ENVIRONMENT.md").read_text(encoding="utf-8")
+        for card in ("TC-REAL-D1C-PENDING-DETACH-001", "TC-REAL-D1D-LINUX-HOSTNAME-001"):
+            with self.subTest(card=card):
+                start = text.index(f"\n## {card} ")
+                body = text[start:text.index("\n## ", start + 1)]
+                prerequisite = [line for line in body.splitlines() if line.startswith("- 前置条件与输入：")]
+                self.assertEqual(1, len(prerequisite))
+                self.assertIn("prod 或有 IB-SW 的现场，由 owner 或授权人员执行、验证 AI 只读", prerequisite[0])
+                self.assertNotIn("另行批准的 AIR 隔离项目和写窗口", body)
+                self.assertNotIn("获准的 AIR 测试设备", body)  # fault injection follows the new site
 
     def test_backup_bounded_peers_are_not_advertised_as_operator_clis(self):
         updater = load_path("manual_backup_fixed_peers", USER_MANUAL_SCRIPT)

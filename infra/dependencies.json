@@ -126,12 +126,6 @@
     },
     {
       "kind": "pins",
-      "path": "tools/f01_ssh_dependency_identity.py",
-      "set": "ssh-runtime",
-      "symbol": "_PINS"
-    },
-    {
-      "kind": "pins",
       "path": "tools/ibsw_upgrade_observer.py",
       "set": "ssh-runtime",
       "symbol": "SSH_RUNTIME_PINS"
@@ -301,7 +295,7 @@
       "status": "supported"
     },
     "macos-cp39-arm64": {
-      "note": "local-test: CLT /usr/bin/python3 user site; venv-ibsw-upgrade: the formal full proof's F01 SDK identity tests run in that venv (owner 2026-10-24)",
+      "note": "local-test: CLT /usr/bin/python3 user site; venv-ibsw-upgrade: its macOS cp39 arm64 variant",
       "status": "supported"
     }
   },
@@ -508,7 +502,7 @@
       "import_names": [
         "paramiko"
       ],
-      "used_by": "fleet/ibsw upgrade SSH, F01 UFM tools",
+      "used_by": "fleet/ibsw upgrade SSH",
       "version": "5.0.0"
     },
     "proto-plus": {
@@ -699,7 +693,7 @@
         "paramiko",
         "yaml"
       ],
-      "reason": "upgrade.py SSH runtime plus PyYAML; F01 reuses this venv (F01 imports project_contract.py, which imports yaml)"
+      "reason": "upgrade.py SSH runtime plus PyYAML (upgrade.py loads project_contract.py, which imports yaml)"
     },
     "issue-tracker-engine": {
       "distributions": [
@@ -769,7 +763,7 @@
         "pycparser",
         "typing-extensions"
       ],
-      "reason": "exact SSH pins of upgrade.py and F01"
+      "reason": "exact SSH pins of upgrade.py"
     },
     "toplevel-5": {
       "distributions": [
@@ -828,10 +822,6 @@
     "requirements-dev.txt": {
       "format": "pins",
       "set": "toplevel-5"
-    },
-    "requirements-f01-ssh.lock": {
-      "format": "pins",
-      "set": "ssh-runtime"
     },
     "tools/ibdiagnet-analyze-tool/requirements.txt": {
       "format": "lower-bounds",
@@ -996,10 +986,9 @@
     },
     "venv-ibsw-upgrade": {
       "consumers": [
-        "infiniband/bringup/xdr-upgrade/upgrade.py",
-        "tools/ufm_bootstrap_auth_adapter.py"
+        "infiniband/bringup/xdr-upgrade/upgrade.py"
       ],
-      "installed_by": "python3 infra/deps.py install --target venv-ibsw-upgrade (each account installs into its own home: upgrade.py run by the operator uses the operator's own venv, installed by the operator without sudo; root only with HOME = root's home, never sudo -E; on the macOS full-proof machine: /usr/bin/python3, as the user who runs the formal load / full proof)",
+      "installed_by": "python3 infra/deps.py install --target venv-ibsw-upgrade (each account installs into its own home: upgrade.py run by the operator uses the operator's own venv, installed by the operator without sudo; root only with HOME = root's home, never sudo -E)",
       "kind": "venv",
       "path": "~/.venvs/http/ibsw-upgrade",
       "platforms": [

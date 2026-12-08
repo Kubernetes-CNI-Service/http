@@ -928,6 +928,22 @@ class Version314RegistrationTests(unittest.TestCase):
         "ibsw3_local_scope_package_source_companion_workflow", "ibsw3_scp_declaration_request_shell_hold_workflow",
         "ibsw3_scp_original_request_content_companion_workflow", "ibsw3_scp_source_key_endpoint_workflow",
     }
+    # WP-3 (H2), OD-2=A: the original 11 direct and 9 workflow registrations
+    # retire at the release-wide A.5. Preserve the independent A6 exceptions.
+    H2_RETIRED_IDS = frozenset({
+        # test_rules
+        "f01_project_public_keys_and_auth_refusal_direct", "f01_dependency_identity_direct",
+        "f01_stage_syntax_direct", "f01_staging_source_owner_direct", "f01_original_sftp_staging_direct",
+        "f01_restored_direct_ipv4_identity_direct", "f01_initial_setup_and_generation_direct",
+        "ufm_input_discovery_direct", "ufm_collection_contract_direct", "ufm_jump_transport_direct",
+        "ufm_identity_binding_direct",
+        # workflows (the typed-argv one keeps one real script, so its rewritten test moves to a direct rule)
+        "f01_real_password_durable_backup_apply_fresh_key", "f01_real_input_builder_syntax_original_child",
+        "f01_original_held_source_owner_input", "f01_real_local_sftp_staging_protocol",
+        "f01_restored_direct_ipv4_input_identity_three_reads", "f01_initial_setup_real_input_to_private_generation",
+        "ufm_readonly_discovery_from_inventory_and_leases", "ufm_jump_transport_day0_typed_argv_boundary",
+        "ufm_identity_binding_from_inventory_and_transport",
+    })
     R1_RENAMED_RULES = {
         "ibsw225_schedule_pipeline_direct": "ibsw_upgrade_schedule_direct",
         "ibsw_v2_device_direct": "ibsw_device_direct",
@@ -1095,14 +1111,14 @@ class Version314RegistrationTests(unittest.TestCase):
 
     def r1_project_paths(self, items):
         retired_tests = {name.replace(".", "/") + ".py" for name in self.R1_RETIRED_MODULES}
-        dropped = self.R1_REMOVED_PATHS | retired_tests
+        dropped = self.R1_REMOVED_PATHS | retired_tests | self.h2_paths
         renamed = self.R1_RENAMED_PATHS | {before.replace(".", "/") + ".py": after.replace(".", "/") + ".py"
                                            for before, after in self.R1_RENAMED_MODULES.items()}
         return list(dict.fromkeys(renamed.get(item, item) for item in items if item not in dropped))
 
     def r1_project_tests(self, items):
         return list(dict.fromkeys(self.R1_RENAMED_MODULES.get(item, item)
-                                  for item in items if item not in self.R1_RETIRED_MODULES))
+                                  for item in items if item not in self.R1_RETIRED_MODULES and item not in self.h2_tests))
 
     def r1_project_path_rules(self, historic_rules):
         """Independent ordered historic rules + fixed R1 exceptions; no manifest-derived expected rows."""
@@ -1207,6 +1223,15 @@ class Version314RegistrationTests(unittest.TestCase):
 
     def test_original_entries_are_retained_without_canonical_or_support_changes(self):
         # r521 :1259 retains the ordered base except for the explicit R1 retirement and rename.
+        # Read the shared H2 test-oracle literal, not the manifest under test.
+        # Do not import unrelated product modules just to get a list of paths.
+        source = ast.parse((CASES / "test_change_aware_test_runner.py").read_text(encoding="utf-8"))
+        (retired,) = [item.value for item in source.body if isinstance(item, ast.Assign)
+                      and any(isinstance(key, ast.Name) and key.id == "RETIRED_UFM_LOCAL_SOURCE_PATHS"
+                              for key in item.targets)]
+        self.h2_paths = set(ast.literal_eval(retired))
+        self.h2_tests = {"test_cases." + Path(path).stem for path in self.h2_paths
+                         if path.startswith("test_cases/test_") and path.endswith(".py")}
         raw = subprocess.check_output(["git", "-C", str(ROOT), "show", self.BASE + ":test_cases/script_test_manifest.json"])
         original = json.loads(raw)
         for path, canonical in original["scripts"].items():
@@ -1282,9 +1307,14 @@ class Version314RegistrationTests(unittest.TestCase):
         )
         for name in ("test_rules", "workflows", "test_suites"):
             current = self.table(name)
+            self.assertFalse(self.H2_RETIRED_IDS.intersection(current), "retired H2 registration still present")
             for before in original[name]:
                 with self.subTest(table=name, entry=before["id"]):
                     identity = before["id"]
+                    if identity in self.H2_RETIRED_IDS:
+                        # The mixed typed-argv workflow retains a real INIT test
+                        # registered separately; do not retire its surviving FQN.
+                        continue
                     if identity in self.R1_REMOVED_REGISTRATIONS:
                         self.assertNotIn(identity, current)
                         self.assertFalse(self.r1_project_tests(before["tests"]))

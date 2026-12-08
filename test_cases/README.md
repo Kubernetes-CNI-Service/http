@@ -187,26 +187,10 @@ TMPDIR、运行期间无人写入的专用父目录下；主 checkout 开跑前�
 `sync-code`、`tar-for-upload --deploy` 和正式部署。runner 只负责选测、执行及成功后的批准哈希
 更新，绝不会根据实现自动重写断言；禁止通过弱化、跳过或删除测试来接受失败。
 
-全量证明机器的前置条件：本机 macOS 的正式全量证明用 `/usr/bin/python3`（CLT 3.9，owner
-2026-10-24 决定）运行，它不是 venv；而 F01 的生产 SSH SDK 身份检查
-（`tools/f01_ssh_dependency_identity.py`，保持不变）只在隔离 venv 中成立。因此运行正式 load／全量
-测试的用户必须先有自己的 `~/.venvs/http/ibsw-upgrade`，在仓库根目录执行一次：
-
-```bash
-/usr/bin/python3 infra/deps.py install --target venv-ibsw-upgrade
-/usr/bin/python3 infra/deps.py check --target venv-ibsw-upgrade
-```
-
-macOS 使用哈希清单 `infra/requirements-ibsw-upgrade-macos-cp39.txt`（CPython 3.9、Apple Silicon
-arm64，版本与 Linux 清单相同），安装需要 PyPI 访问；Intel Mac 不受支持。`deps.py check` 和 install
-复用已有 venv 时只核对平台与 python 版本，不把 venv 绑定到某一个基解释器（pyenv 或 Homebrew 的 3.9 arm64
-venv 也会通过）；这一绑定只由 `test_cases/f01_sdk_venv.py` 在测试时强制。需要该身份的 F01 测试由
-`test_cases/f01_sdk_venv.py` 的 `@sdk_identity_test` 标记：只有 runner 本身就是这个 venv 时才在进程内
-运行；否则用该 venv 的解释器在子进程中运行同一个测试 ID，断言不变。子进程必须先证明生产身份，并且
-必须就是证明解释器的 venv：base_prefix（realpath）、`sys.version_info[:3]`、
-`sys.implementation.cache_tag` 和 `platform.machine()` 都与父进程一致，然后恰好通过这一个测试。venv
-缺失、断链、不能证明身份、由其他基解释器创建，或子进程有任何失败、错误、跳过、超时时，测试失败并给出
-上述安装命令，绝不 skip；子进程在独立会话中运行，超时会杀掉整个进程组。
+本机 macOS 的正式全量证明仍用 `/usr/bin/python3`（CLT 3.9）。v3.1.10 H2 退役了原先依赖
+`~/.venvs/http/ibsw-upgrade` 的 UFM SDK 身份用例（D-6，owner 2026-11-28 04 Q-124），
+因此运行正式 load／全量的用户不再需要为这些用例先建该 venv。现用 `upgrade.py` 的运维 venv
+及其 macOS 平台变体不变；安装见用户手册。
 
 manifest 校验还会直接加载并合并三份真实部署选择器：`sync-code.py` 的根目录同步选择、
 `infra/docker/activate.py` 的镜像源码选择，以及 `_package_common.py` 的归档源码选择。任一选择器

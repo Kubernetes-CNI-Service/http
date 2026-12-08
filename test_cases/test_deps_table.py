@@ -32,8 +32,8 @@ DEPS_PATH = ROOT / "infra/deps.py"
 TABLE_PATH = ROOT / "infra/dependencies.json"
 ENGINE = "infra/docker/requirements-issue-tracker-engine.txt"
 IBSW = "infra/requirements-ibsw-upgrade.txt"
-# Owner 2026-10-24: the formal full proof runs on the CLT /usr/bin/python3 (CPython 3.9, macOS arm64); its F01 SDK
-# identity tests need venv-ibsw-upgrade there, so the ibsw set also has a macOS cp39 arm64 hashed list.
+# Owner 2026-10-24: formal proof uses CLT /usr/bin/python3 (CPython 3.9, macOS arm64).
+# The SDK identity tests that originally required this venv retired in H2; its operator variant stays.
 IBSW_MACOS = "infra/requirements-ibsw-upgrade-macos-cp39.txt"
 LINUX_CP312 = ["linux-cp312-x86_64", "linux-cp312-aarch64"]
 # Retired in REQ7 retirement step 3b (2026-10-24) with requirements-req7-online.txt; the image installs only
@@ -257,9 +257,8 @@ class TableContractTests(unittest.TestCase):
             self.assertEqual("3.12", targets[name]["python"])
         self.assertEqual(LINUX_CP312, targets["venv-cabletracker"]["platforms"])
         self.assertNotIn("variants", targets["venv-cabletracker"])
-        # Owner 2026-10-24: the formal proof interpreter is the CLT /usr/bin/python3 (3.9, macOS arm64); the F01
-        # SDK identity tests run in venv-ibsw-upgrade there, built from its own macOS cp39 hashed list. Only
-        # arm64: no Intel Mac can verify an x86_64 list.
+        # H2 retires the SDK identity tests, not the existing cp39 arm64 operator variant or its hashed list.
+        # Only arm64: no Intel Mac can verify an x86_64 list.
         ibsw = targets["venv-ibsw-upgrade"]
         self.assertEqual(LINUX_CP312 + ["macos-cp39-arm64"], ibsw["platforms"])
         self.assertEqual(IBSW, ibsw["requirements"])
@@ -272,8 +271,8 @@ class TableContractTests(unittest.TestCase):
             self.assertEqual(LINUX_CP312, files[relative]["platforms"], relative)
         self.assertEqual({ENGINE, IBSW, IBSW_MACOS, CONTAINER_LOCK},
                          {path for path, row in files.items() if row["format"] == "hashed"})
-        # F01 reuses the ibsw-upgrade venv, which therefore carries PyYAML.
-        self.assertIn("tools/ufm_bootstrap_auth_adapter.py", targets["venv-ibsw-upgrade"]["consumers"])
+        # H2 retires the UFM local source adapter; A6 leaves only the renamed V2 entry.
+        self.assertEqual(["infiniband/bringup/xdr-upgrade/upgrade.py"], ibsw["consumers"])
         self.assertIn("pyyaml", self.table["python_sets"]["ibsw-upgrade"]["distributions"])
         self.assertEqual("1.7.1", self.table["python_distributions"]["pysocks"]["version"])
         self.assertIn("pysocks", self.table["python_sets"]["issue-tracker-engine"]["distributions"])
@@ -522,7 +521,6 @@ class CheckFilesTests(unittest.TestCase):
             "engine record removed": (ENGINE, re.compile(r"# wheel: PySocks-1\.7\.1-[^\n]*\npysocks==1\.7\.1 \\\n"
                                                          r"    --hash=sha256:[0-9a-f]{64}\n"), "", "pysocks"),
             "dev unexpected": ("requirements-dev.txt", "XlsxWriter==3.2.9\n", "XlsxWriter==3.2.9\nrequests==2.32.5\n", "requests"),
-            "f01 version": ("requirements-f01-ssh.lock", "paramiko==5.0.0", "paramiko==5.0.1", "paramiko"),
             "macos ibsw version": (IBSW_MACOS, "pyyaml==6.0.3", "pyyaml==6.0.4", "pyyaml"),
             "observer pins": ("tools/ibsw_upgrade_observer.py", '("paramiko", "5.0.0")', '("paramiko", "5.0.1")', "SSH_RUNTIME_PINS"),
             "infra-setup apt": ("infra/infra-setup.py", '"arping", "jq")', '"arping")', "COMMON_PACKAGES"),

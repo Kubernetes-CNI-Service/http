@@ -989,7 +989,6 @@ class ImpactManifestTests(unittest.TestCase):
         self.assertNotIn("test_cases/run_related_tests.py", actual)
         self.assertEqual(
             [
-                "requirements-f01-ssh.lock",
                 "test_cases/fixtures/bounded_inner_fd_fixture.py",
                 ".dockerignore",
                 ".gitattributes",
@@ -1168,9 +1167,8 @@ class ImpactManifestTests(unittest.TestCase):
                 "infra/dependencies.json",
                 "infra/docker/requirements-issue-tracker-engine.txt",
                 "infra/requirements-ibsw-upgrade.txt",
-                # 2026-10-24: macOS cp39 arm64 list of venv-ibsw-upgrade and the F01 SDK venv routing helper.
+                # H2 removes the retired SDK routing helper; retain the supported macOS upgrade venv.
                 "infra/requirements-ibsw-upgrade-macos-cp39.txt",
-                "test_cases/f01_sdk_venv.py",
                 "infiniband/bringup/xdr-initial-setup/infra-neutral.conf",
                 # 2026-11-07 (v3.1.0 M1a): support modules of the tests the 11-load batch brought in.
                 "test_cases/linux_runtime_lock_model.py",
@@ -2964,8 +2962,7 @@ FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
     "config_sync_authority_workflow", "docker_management_ssh_key",
     "cron_operator_identity",
     "eth_activity_cycle_handoff_workflow",
-    "f01_recovery_project_key_backup_durable_workflow",
-    "f01_recovery_staging_sftp_encrypted_workflow",
+    # H2 retires its two whole quiet modules; it does not replace A6's retirement below.
     # R1/WP-4a retires the five legacy whole modules rather than moving live work.
     "ibsw3_native_os_event_clock", "monitor_authority_semantic_workflow",
     "initial_setup_bare_expiry_readonly", "initial_setup_handoff_transport",
@@ -4341,6 +4338,124 @@ class FullShardS0FixTests(unittest.TestCase):
             self.assertEqual(base / "evidence", run.call_args.args[3])
             self.assertEqual(MANIFEST_PATH, run.call_args.kwargs["manifest_path"])
             self.assertFalse((base / "approvals.json").exists())
+
+
+# v3.1.10 H2 (guide WP-3 :401-438; D-6 owner 2026-11-02 "退役，不补齐"; OD-2 = A, owner 2026-11-28 04 Q-124
+# "Q-124 全部按建议", guide :282): the eight f01 tools, their twelve tests, the SDK venv helper, the f01 lock and
+# the two UFM notes (the 24 files of guide :411), then the five UFM local source bridges and their eight tests
+# (guide :282, :418).  test_ufm_jump_transport_workflow is rewritten, not removed (guide :418).  Literal and
+# independent of the manifest, the plan and the tree.
+RETIRED_UFM_LOCAL_SOURCE_PATHS = (
+    "tools/ufm_initial_setup.py",
+    "tools/ufm_bootstrap_auth_adapter.py",
+    "tools/ufm_project_key_install.py",
+    "tools/ufm_deployment_script_builder.py",
+    "tools/ufm_deployment_script_syntax.py",
+    "tools/ufm_deployment_staging_owner.py",
+    "tools/ufm_deployment_staging_sftp.py",
+    "tools/f01_ssh_dependency_identity.py",
+    "test_cases/test_f01_initial_setup_entry.py",
+    "test_cases/test_f01_initial_setup_live_gate.py",
+    "test_cases/test_f01_recovery_project_key_backup_durable_workflow.py",
+    "test_cases/test_f01_recovery_project_key_install.py",
+    "test_cases/test_f01_recovery_project_key_original_save.py",
+    "test_cases/test_f01_recovery_stage_script_builder.py",
+    "test_cases/test_f01_recovery_stage_script_syntax.py",
+    "test_cases/test_f01_recovery_staging_owner.py",
+    "test_cases/test_f01_recovery_staging_sftp.py",
+    "test_cases/test_f01_recovery_staging_sftp_encrypted_workflow.py",
+    "test_cases/test_f01_ssh_dependency_identity.py",
+    "test_cases/test_f01_recovery_project_key_install_bash_workflow.py",
+    "test_cases/f01_sdk_venv.py",
+    "requirements-f01-ssh.lock",
+    "UFM-AUTH-KEY-EXTENSION.md",
+    "UFM-INITIAL-SETUP-README.md",
+    "tools/ufm-discover.py",
+    "tools/ufm_identity_binding.py",
+    "tools/ufm_input_contract.py",
+    "infra/ufm_jump_transport.py",
+    "tools/ufm_collection_contract.py",
+    "test_cases/test_f01_restored_direct_ipv4_identity.py",
+    "test_cases/test_f01_identity_read_cleanup_priority.py",
+    "test_cases/test_ufm_collection_contract.py",
+    "test_cases/test_ufm_identity_binding.py",
+    "test_cases/test_ufm_identity_binding_workflow.py",
+    "test_cases/test_ufm_input_contract.py",
+    "test_cases/test_ufm_jump_transport.py",
+    "test_cases/test_ufm_collection_archive_retrieval.py",
+)
+# The two f01 cards (guide :429) and the two bridge cards (guide :282, :429).
+RETIRED_UFM_LOCAL_SOURCE_CARDS = (
+    "TC-F01-UFM-INITIAL-SETUP-DEVICE-20261019",
+    "TC-F01-UFM-AUTH-KEY-LIVE-20261019",
+    "TC-REAL-UFM-PRE-SOURCE-BRIDGE-001",
+    "TC-REAL-UFM-REMOTE-SOURCE-001",
+)
+# The only tracked files that may still name them: the runner-owned approval ledger (问题文档 D-6: approval
+# hashes are refreshed by the runner after a passing run, never by hand), this literal list, and the two
+# README histories that record the retirement.
+RETIRED_UFM_LOCAL_SOURCE_HISTORY = (
+    "test_cases/script_test_approved_hashes.json",
+    "test_cases/test_change_aware_test_runner.py",
+    "infiniband/bringup/ufm-setup-upgrade/README.md",
+    "infiniband/monitor/UFM-MONITOR.md",
+)
+
+
+def retired_ufm_local_source_pattern():
+    """Whole-token pattern of every retired file stem (path, module or lock name) and card ID."""
+    names = {relative.rsplit("/", 1)[-1].rsplit(".", 1)[0] for relative in RETIRED_UFM_LOCAL_SOURCE_PATHS}
+    names.update(RETIRED_UFM_LOCAL_SOURCE_CARDS)
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return re.compile(r"(?<![\w-])(" + alternatives + r")(?![\w-])")
+
+
+class RetiredUfmLocalSourceTests(unittest.TestCase):
+    """v3.1.10 H2: the retired f01 tools and UFM local source bridges leave the tree and every reference."""
+
+    maxDiff = None
+
+    def test_the_retired_files_are_gone_and_the_rewritten_workflow_stays(self):
+        self.assertEqual(37, len(set(RETIRED_UFM_LOCAL_SOURCE_PATHS)))  # 24 (guide :411) + 5 bridges + 8 tests
+        tracked = set(subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).decode().split("\0"))
+        for relative in RETIRED_UFM_LOCAL_SOURCE_PATHS:
+            with self.subTest(path=relative):
+                self.assertFalse(relative in tracked, f"{relative} is still tracked")
+                self.assertFalse(os.path.lexists(ROOT / relative), f"{relative} still exists")
+        self.assertIn("test_cases/test_ufm_jump_transport_workflow.py", tracked)
+
+    def test_no_tracked_file_names_a_retired_file_module_or_card(self):
+        # guide :421 "全仓普查 ... 确认无悬空引用"; A.5 :1073 "删除的脚本或测试模块 | 从所有引用处删掉":
+        # the manifest, the shard plan, .gitignore, the dependency table, docs, cards and the manual included.
+        pattern = retired_ufm_local_source_pattern()
+        tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).decode().split("\0")
+        hits = {}
+        for relative in tracked:
+            if not relative or relative in RETIRED_UFM_LOCAL_SOURCE_HISTORY:
+                continue
+            path = ROOT / relative
+            if not os.path.lexists(path) or not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            found = sorted(set(pattern.findall(text)))
+            if found:
+                hits[relative] = found
+        self.assertEqual([], [f"{relative}: {' '.join(names)}" for relative, names in sorted(hits.items())])
+
+    def test_the_census_pattern_matches_whole_tokens_only(self):
+        pattern = retired_ufm_local_source_pattern()
+        for text in ("tools/ufm_input_contract.py", "test_cases.test_ufm_input_contract", "tools/ufm-discover.py",
+                     "requirements-f01-ssh.lock", "`TC-REAL-UFM-REMOTE-SOURCE-001`", "ufm_jump_transport",
+                     "from test_cases import f01_sdk_venv"):
+            with self.subTest(text=text):
+                self.assertTrue(pattern.search(text))
+        for text in ("test_cases.test_ufm_jump_transport_workflow", "ufm_initial_setup_contract",
+                     "ufm-discovery", "tools/ufm_collection_agent.py", "TC-REAL-UFM-REMOTE-SOURCE-0012"):
+            with self.subTest(text=text):
+                self.assertIsNone(pattern.search(text))
 
 
 if __name__ == "__main__":
