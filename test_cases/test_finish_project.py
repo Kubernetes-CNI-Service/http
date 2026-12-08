@@ -442,7 +442,10 @@ class FinishProjectTests(unittest.TestCase):
                     transaction_id=transaction_id,
                     state_root=finish_root,
                 )
-            self.assertTrue((snapshot / "99-output-ztp/result.txt").is_file())
+            # 指导 :475「拒绝（逐路径）= … `99-output-*`（已选组除外）」、:476「临时＋包＋必要副本」：
+            # pre-stop 快照只复制 finish 白名单（原断言钉快照含 `99-output-ztp/result.txt`，整树成员）。
+            self.assertTrue((snapshot / "01-global.yaml").is_file())
+            self.assertFalse(os.path.lexists(snapshot / "99-output-ztp"))
             self.assertTrue(result.bundle_path.is_file())
 
     def test_pre_stop_snapshot_rejects_symlinked_components_parent(self):

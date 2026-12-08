@@ -4864,3 +4864,19 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 只在第 2 步做一次：在 `manual-trigger` 里放一个指向项目外临时目录的链接，再做一次预检；预期链接和链接目标都不变，报告把它列为 `link`（指导 :451）。结束后删去这个链接与临时目录。
 - 清理删掉的历史不能恢复；需要回到开始前状态时，停采集、用开始前的 tar 备份恢复两个目录，再开采集。
 - 自动化映射：`test_writer_retention_workflow.ManualRunRetentionTests`、`test_writer_retention_workflow.ManualZtpRetentionWorkflowTests`、`test_writer_retention_workflow.CollectionCycleRetentionTests`；本机通过不代表真机通过。本卡 **NOT RUN / REAL_ENV REQUIRED**。
+
+## TC-REAL-N30-FINISH-001 — finish 只打锁定项目白名单与部署源码清单，容量与大包
+
+- Case ID：`TC-REAL-N30-FINISH-001`；类型：real-environment / 容量 / 大包；状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 本机先决：`test_cases.test_finished_bundle`（`FinishedBundleWhitelistTests`）、`test_cases.test_finish_whitelist_workflow`、`test_cases.test_finish_project` 全绿。本机用例的容量不足是替换 `os.statvfs` 得来的，大包是 48 MiB 稀疏文件，GREEN 不等于现场验收。
+- 依据：指导 :475「逐路径白名单」、:476「分块读写与验包；计划阶段和真正写之前按受控目标算剩余空间（临时＋包＋必要副本），ENOSPC 与源变化 fail closed，清自己的临时文件，保旧 bundle」、:477「正式证明通过前手册保留「不要在现场用」」。
+- 前置条件：一次性 Ubuntu 管理 VM（Native），独立文件系统承载 `/var/lib/http-ztp-finish` 与 `TMPDIR`；代表性项目副本，不含真实秘密，含：几 GiB 的 `99-output-*`、一个 ≥1 GiB 的受管输入替身（如 `02-*.csv` 名字的大文件）、项目根 `.bin` 镜像、`cre.json` 替身、`.management-pubkeys` 及其列出的 `*.pub`、一个指向项目外的链接；仓库根有 `image/`、`apps/`、`firmware/` 与另一个 `DAY0-Prepare/<其它>` 项目。执行人 owner 或授权现场人员，验证 AI 只读核验。
+- 步骤与预期：
+  1. `plan`：输出 `rejected_project_paths` 逐条列出上面每一类（输出组、镜像、凭据、管理服务器公钥及其标记、链接）；`source_members` 与同一树上 `infra/docker/activate.py build-source-manifest` 的行数相同；`capacity.targets` 给出每个文件系统的需求与可用字节；仓库与项目字节不变。（出处：指导 WP-5 :475–476；tools/finish-project.py::build_plan 取锁定项目拒绝清单、同源部署清单及容量估算；test_cases/test_finish_whitelist_workflow.py::test_plan_lists_rejections_and_bounds_capacity_of_the_real_finish 校对计划不落状态。）
+  2. 用填充文件把 `TMPDIR` 所在文件系统压到 `capacity` 需求以下 1 MiB：`finish` 在建事务前拒绝（「insufficient free space」），`/var/lib/http-ztp-finish` 下没有新事务，服务未停。（出处：指导 WP-5 :476；tools/finish-project.py::execute_finish 在创建事务前调用 _require_capacity；test_cases/test_finish_whitelist_workflow.py::test_capacity_boundary_is_checked_before_any_state_write 核拒绝、无状态写入及未停服务。）
+  3. 释放空间后 `finish`：完成；`verify` 通过；bundle 的 `pre-stop/project.tar.gz` 只含白名单成员（受管输入链接为普通文件），`pre-stop/deployment-source.tar.gz` 只含清单成员加 `infra/docker/deployment-source-manifest.json`，不含 `image/`、`apps/`、`firmware/`、其它项目、`99-output-*`；finish 期间进程 RSS 峰值不随大文件大小线性增长（记录 `/proc/<pid>/status` 的 VmHWM）。（出处：指导 WP-5 :475–479；tools/finished_bundle.py::_write_tar、_write_source_tar 按受管清单分块写入，tools/finished_bundle.py::verify_finished_bundle 验包；test_cases/test_finished_bundle.py::test_bundle_memory_does_not_grow_with_member_size 核分块内存边界。）
+  4. 另起一次：在 bundle 发布（`components/` 下出现 `.<名>.partial-*`）时把事务目录所在文件系统写满：finish 失败，`components/` 下无 partial、无半个 bundle，`TMPDIR` 下无 `http-finish*` 残留；释放空间后 `resume` 完成且不再停服务。（出处：指导 WP-5 :476、479；tools/finished_bundle.py::create_finished_bundle 负责失败清理，tools/finish-project.py::execute_resume 接续既有事务；test_cases/test_finished_bundle.py::test_late_enospc_cleans_temporary_files_and_leaves_no_output 覆盖晚期空间不足。）
+  5. 在 import 端 `import-from-download.py <bundle> --finish`，再 `rehydrate-finished.py`：新项目只含白名单输入，`01-global.yaml` 为停后内容。（出处：指导 WP-5 :476、479；tools/import-from-download.py::main 与 tools/rehydrate-finished.py::rehydrate_record 由 test_cases/test_finish_whitelist_workflow.py::test_real_finish_verify_import_rehydrate_carries_only_whitelist 串起，核恢复后的停后内容与白名单。）
+- 不允许的副作用：项目、仓库、其它项目、`image/`/`apps/`/`firmware/` 的任何字节变化；第 2 步之前服务被停。
+- 证据：脱敏的 plan JSON、df/statvfs、各阶段时长、bundle 与组件 size/SHA-256、两层 tar 成员清单、VmHWM、`components/` 与 `TMPDIR` 的列目录。
+- 清理与风险：只删本卡生成的事务与填充文件并恢复 VM 快照；写满文件系统可能影响宿主其他服务，必须用独立文件系统/VM，禁止在共享管理服务器执行。

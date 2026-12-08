@@ -27,9 +27,16 @@ if str(REPOSITORY) not in sys.path:
 from tools.deployment_lock import deployment_lock
 from tools.finished_bundle import (
     BUNDLE_ROOT,
+    BundleError,
     BundleResult,
+    bundle_capacity,
     create_finished_bundle,
-    inventory_tree,
+    free_space_targets,
+    project_inventory,
+    project_inventory_fd,
+    read_deployment_source_manifest,
+    require_free_space,
+    tree_copy_bytes,
     verify_finished_bundle,
 )
 from tools import finished_project_state as state
@@ -37,6 +44,9 @@ from tools.project_contract import require_project_eligible
 
 
 FOOTPRINT_NAME = "deployment-footprint.json"
+# N30-O1 (a): the necessary code is exactly the deployment source manifest that
+# tar-for-upload and sync-code generate with this builder for the running code tree.
+DEPLOYMENT_SOURCE_MANIFEST_BUILDER = REPOSITORY / "infra/docker/activate.py"
 
 
 class FinishProjectError(RuntimeError):
@@ -112,6 +122,61 @@ def _read_footprint(state_root: Path, project_name: str) -> tuple[dict[str, Any]
     return value, False
 
 
+def build_deployment_source_manifest(destination: Path) -> Path:
+    """Generate the deployment source manifest of the running code tree (REPOSITORY)."""
+    completed = subprocess.run(
+        [
+            sys.executable, "-B", str(DEPLOYMENT_SOURCE_MANIFEST_BUILDER),
+            "build-source-manifest", "--source-root", str(REPOSITORY),
+            "--manifest", str(destination),
+        ],
+        cwd=DEPLOYMENT_SOURCE_MANIFEST_BUILDER.parents[2], capture_output=True, text=True,
+        check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    if completed.returncode != 0:
+        detail = str(completed.stderr or completed.stdout or "").strip()
+        raise FinishProjectError(
+            "cannot generate deployment source manifest"
+            + (f": {detail}" if detail else f" (exit={completed.returncode})")
+        )
+    return destination
+
+
+def _deployment_source_rows() -> tuple[list[dict[str, Any]], int]:
+    with tempfile.TemporaryDirectory(prefix="http-finish-source-") as temporary:
+        manifest = build_deployment_source_manifest(Path(temporary) / "source-manifest.json")
+        rows, payload = read_deployment_source_manifest(REPOSITORY, manifest)
+    return rows, len(payload)
+
+
+def _capacity_targets(
+    *, pre: dict[str, Any], post: dict[str, Any], source_rows: list[dict[str, Any]],
+    manifest_size: int, state_target: Path, snapshot_pending: bool,
+) -> list[dict[str, Any]]:
+    """Free space each controlled target needs: temporary mirror, components and
+    output in the temporary directory; the pre-stop snapshot (until written) and
+    the published bundle beside the transaction components."""
+    need = bundle_capacity(
+        pre=pre, post=post, source_rows=source_rows, manifest_size=manifest_size,
+    )
+    copy = tree_copy_bytes(pre)
+    requirements: dict[Path, int] = {
+        Path(tempfile.gettempdir()): copy + need["temporary"] + need["output"],
+    }
+    state_target = Path(state_target)
+    requirements[state_target] = requirements.get(state_target, 0) + need["output"] + (
+        copy if snapshot_pending else 0
+    )
+    return free_space_targets(requirements)
+
+
+def _require_capacity(targets: list[dict[str, Any]]) -> None:
+    try:
+        require_free_space(targets)
+    except BundleError as exc:
+        raise FinishProjectError(str(exc)) from exc
+
+
 def build_plan(
     *, repository: Path, project_name: str, runtime: str,
     state_root: Path = state.FINISH_STATE_ROOT,
@@ -119,19 +184,33 @@ def build_plan(
     if runtime not in {"native", "docker"}:
         raise FinishProjectError("runtime must be native or docker")
     project = resolve_project(repository, project_name)
-    project_inventory = inventory_tree(project)
+    selected, rejected = project_inventory(project)
     footprint, legacy = _read_footprint(Path(state_root), project_name)
     total_bytes = sum(
-        int(row.get("size", 0)) for row in project_inventory.values()
+        int(row.get("size", 0)) for row in selected.values()
         if row["type"] == "file"
+    )
+    source_rows, manifest_size = _deployment_source_rows()
+    targets = _capacity_targets(
+        pre=selected, post=selected, source_rows=source_rows, manifest_size=manifest_size,
+        state_target=Path(state_root) / state.TRANSACTIONS_NAME, snapshot_pending=True,
     )
     return {
         "schema_version": 1,
         "project": project_name,
         "project_path": str(project),
         "runtime": runtime,
-        "project_objects": len(project_inventory),
+        "project_objects": len(selected),
         "project_bytes": total_bytes,
+        "rejected_project_paths": [[path, reason] for path, reason in rejected.items()],
+        "source_members": len(source_rows),
+        "source_bytes": sum(int(row["size"]) for row in source_rows),
+        "capacity": {
+            "targets": targets,
+            "sufficient": all(
+                row["available_bytes"] >= row["required_bytes"] for row in targets
+            ),
+        },
         "legacy_without_footprint": legacy,
         "requires_runtime_only_stop": legacy,
         "deletion_class": "CONDITIONAL" if legacy else "SAFE_TO_REVIEW",
@@ -217,10 +296,28 @@ def _assert_snapshot_parent_binding(root: Path, descriptors: list[int], transact
 
 
 def _copy_snapshot_entries(source_fd: int, output_fd: int) -> None:
-    """Copy source entries by descriptor; never interpret a public output path."""
+    """Copy the project's finish whitelist by descriptor; never interpret a public output path.
+
+    Only members project_inventory_fd selects are copied (N30): rejected paths,
+    including unqualified hard links and links, never reach the snapshot.
+    """
+    selected, _rejected = project_inventory_fd(source_fd)
+    _copy_selected_entries(source_fd, output_fd, selected, "")
+
+
+def _copy_selected_entries(
+    source_fd: int, output_fd: int, selected: dict[str, Any], prefix: str,
+) -> None:
     flags = _snapshot_directory_flags()
     for name in sorted(os.listdir(source_fd)):
+        relative = f"{prefix}/{name}" if prefix else name
+        if relative not in selected:
+            continue
         metadata = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        # A selected link is a qualified one carried as its target's bytes.
+        follow = stat.S_ISLNK(metadata.st_mode) and selected[relative]["type"] == "file"
+        if follow:
+            metadata = os.stat(name, dir_fd=source_fd)
         mode = stat.S_IMODE(metadata.st_mode)
         if stat.S_ISDIR(metadata.st_mode):
             source_child = os.open(name, flags, dir_fd=source_fd)
@@ -230,7 +327,7 @@ def _copy_snapshot_entries(source_fd: int, output_fd: int) -> None:
                 os.mkdir(name, 0o700, dir_fd=output_fd)
                 output_child = os.open(name, flags, dir_fd=output_fd)
                 try:
-                    _copy_snapshot_entries(source_child, output_child)
+                    _copy_selected_entries(source_child, output_child, selected, relative)
                     os.fchmod(output_child, mode)
                     os.fsync(output_child)
                 finally:
@@ -241,7 +338,8 @@ def _copy_snapshot_entries(source_fd: int, output_fd: int) -> None:
             if metadata.st_nlink != 1:
                 raise FinishProjectError("snapshot source hard link is unsafe")
             source_file = os.open(
-                name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                name,
+                os.O_RDONLY | (0 if follow else os.O_NOFOLLOW) | getattr(os, "O_CLOEXEC", 0),
                 dir_fd=source_fd,
             )
             try:
@@ -362,7 +460,7 @@ def _remove_snapshot_tree(parent_fd: int, name: str, expected: os.stat_result) -
 
 
 def _copy_snapshot(source: Path, destination: Path) -> None:
-    expected = inventory_tree(source)
+    expected, _rejected = project_inventory(source)
     root, parents = _snapshot_parent_descriptors(destination)
     stage_name: str | None = None
     stage_identity: os.stat_result | None = None
@@ -491,18 +589,31 @@ def _private_bundle_copy(components_fd: int, name: str, destination: Path) -> No
 
 
 def _publish_private_bundle(source: Path, components_fd: int, name: str) -> None:
+    """Copy under a private partial name, then link it in without replacing.
+
+    A failed copy (ENOSPC included) removes its own partial file, so the
+    durable name only ever holds a complete bundle and an older one is kept.
+    """
+    partial = f".{name}.partial-{secrets.token_hex(12)}"
     source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         output_fd = os.open(
-            name,
+            partial,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             | getattr(os, "O_CLOEXEC", 0),
             0o600, dir_fd=components_fd,
         )
         try:
-            _copy_file_descriptors(source_fd, output_fd)
+            try:
+                _copy_file_descriptors(source_fd, output_fd)
+            finally:
+                os.close(output_fd)
+            os.link(
+                partial, name, src_dir_fd=components_fd, dst_dir_fd=components_fd,
+                follow_symlinks=False,
+            )
         finally:
-            os.close(output_fd)
+            os.unlink(partial, dir_fd=components_fd)
         os.fsync(components_fd)
     finally:
         os.close(source_fd)
@@ -578,13 +689,31 @@ def _build_or_verify_anchored_bundle(
         )
         if not _same_directory_name(parents[-1], pre_stop.name, snapshot_fd):
             raise FinishProjectError("pre-stop snapshot identity changed")
+        try:
+            named = os.stat(
+                bundle_path.name, dir_fd=parents[-1], follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            named = None
+        before = _snapshot_inventory_fd(snapshot_fd)
+        if named is None:
+            source_rows, manifest_size = _deployment_source_rows()
+            post, _rejected = project_inventory(project)
+            _require_capacity(_capacity_targets(
+                pre=before, post=post, source_rows=source_rows,
+                manifest_size=manifest_size, state_target=bundle_path.parent,
+                snapshot_pending=False,
+            ))
+        else:
+            _require_capacity(free_space_targets({
+                Path(tempfile.gettempdir()): tree_copy_bytes(before) + named.st_size,
+            }))
         with tempfile.TemporaryDirectory(prefix="http-finish-held-") as temporary_name:
             temporary = Path(temporary_name)
             mirror = temporary / "pre-stop-project"
             mirror.mkdir(mode=0o700)
             mirror_fd = os.open(mirror, _snapshot_directory_flags())
             try:
-                before = _snapshot_inventory_fd(snapshot_fd)
                 _copy_snapshot_entries(snapshot_fd, mirror_fd)
                 os.fsync(mirror_fd)
                 if _snapshot_inventory_fd(mirror_fd) != before:
@@ -600,15 +729,12 @@ def _build_or_verify_anchored_bundle(
             finally:
                 os.close(mirror_fd)
             temporary_bundle = temporary / bundle_path.name
-            try:
-                named = os.stat(
-                    bundle_path.name, dir_fd=parents[-1], follow_symlinks=False,
-                )
-            except FileNotFoundError:
-                named = None
             if named is None:
                 if resumable_stage != "final_delta_building":
                     raise FinishProjectError("durable finished bundle is missing")
+                source_manifest = build_deployment_source_manifest(
+                    temporary / "deployment-source-manifest.json",
+                )
                 create_finished_bundle(
                     project=project_name,
                     transaction_id=transaction_id,
@@ -616,7 +742,8 @@ def _build_or_verify_anchored_bundle(
                     created_at=created_at,
                     pre_stop_project=mirror,
                     post_stop_project=project,
-                    deployment_source=repository,
+                    deployment_source=REPOSITORY,
+                    deployment_source_manifest=source_manifest,
                     host_state={
                         "schema_version": 1,
                         "project": project_name,
@@ -827,6 +954,12 @@ def execute_finish(
             "no trustworthy deployment footprint; inspect plan and explicitly "
             "select --runtime-only-stop to archive and stop without cleanup claims"
         )
+    selected, _rejected = project_inventory(project)
+    source_rows, manifest_size = _deployment_source_rows()
+    _require_capacity(_capacity_targets(
+        pre=selected, post=selected, source_rows=source_rows, manifest_size=manifest_size,
+        state_target=state_root / state.TRANSACTIONS_NAME, snapshot_pending=True,
+    ))
     receipt = state.create_transaction(
         transaction_id=transaction_id,
         project=project_name,
