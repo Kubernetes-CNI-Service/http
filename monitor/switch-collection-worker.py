@@ -30,6 +30,7 @@ import uuid
 import re
 import select
 import shlex
+import shutil
 
 from switch_collection_gate import (
     CollectionGate,
@@ -164,6 +165,10 @@ _COOLDOWN_STATUS_FIELDS = (
 _COLLECTION_CYCLE_RECORD_NAME = re.compile(
     r"^(?P<sequence>[0-9]{20})\.(?P<kind>start|launch|completion)\.json$"
 )
+# N11/N23 retention (v3.1.10 WP-4; OD-1 executed by default under 04 Q-122): each
+# project/scope ledger keeps its newest 48 completed rounds plus the current one; the
+# last successful and the last qualifying rounds are kept however old.
+COLLECTION_CYCLE_RETENTION_ROUNDS = 48
 
 
 class CollectionCycleHoldError(RuntimeError):
@@ -445,6 +450,9 @@ class CollectionCycleStore:
         )
         self.records_dir = self.status_dir / "records"
         self.witness_path = self.status_dir / "high-water.json"
+        self.artifacts_dir = self.status_dir / "artifacts"
+        self.retention_path = self.status_dir / "retention.json"
+        self.retention_report_path = self.status_dir / "retention-report.json"
 
     def _require_gate(self) -> None:
         if (
@@ -632,6 +640,13 @@ class CollectionCycleStore:
     def _scan_and_reconcile(self, process_inspector) -> tuple[int, frozenset[str]]:
         groups = self._record_groups()
         witness = self._read_witness()
+        floor, kept = self._read_retention()
+        # N11: a round at or below the retention floor that is not kept is a removal
+        # in progress; prune_retained finishes it.  Every other round must be present.
+        groups = {
+            sequence: records for sequence, records in groups.items()
+            if sequence > floor or sequence in kept
+        }
         if not groups:
             if witness is None:
                 return 0, frozenset()
@@ -643,7 +658,7 @@ class CollectionCycleStore:
             raise CollectionCycleHoldError("witness below record maximum")
         if witness > maximum:
             raise CollectionCycleHoldError("record maximum below witness")
-        expected = list(range(1, maximum + 1))
+        expected = [*sorted(kept), *range(floor + 1, maximum + 1)]
         if sorted(groups) != expected:
             raise CollectionCycleHoldError("record gap")
         seen_tokens: set[str] = set()
@@ -733,7 +748,17 @@ class CollectionCycleStore:
             sequence,
             run_token,
         )
-        return self._publish_start(identity)
+        start = self._publish_start(identity)
+        # N11-O1 (a): the writer prunes once after it created this round, under the same gate.
+        # Retention never decides a round; a failed prune is retried by the next round.
+        try:
+            self.prune_retained()
+        except (OSError, ValueError, CollectionCycleHoldError) as exc:
+            print(
+                f"[{timestamp()}] [WARN] collection cycle retention skipped: {exc}",
+                file=sys.stderr, flush=True,
+            )
+        return start
 
     def publish_launch(
         self,
@@ -808,6 +833,173 @@ class CollectionCycleStore:
             self.completion_path(identity["sequence"]), record
         )
         return record
+
+    def _require_real_ledger_path(self) -> None:
+        current = self.root_status_dir
+        for part in (
+            "collection-cycles", self.project_key, self.scope, self.source,
+        ):
+            current = current / part
+            if current.is_symlink() or not current.is_dir():
+                raise CollectionCycleHoldError("cycle ledger path is not a real directory")
+        for child in (self.records_dir, self.artifacts_dir):
+            if child.is_symlink() or (child.exists() and not child.is_dir()):
+                raise CollectionCycleHoldError("cycle ledger path is not a real directory")
+
+    def _read_retention(self) -> tuple[int, frozenset[int]]:
+        try:
+            payload = _read_private_json(self.retention_path)
+        except FileNotFoundError:
+            return 0, frozenset()
+        except (OSError, ValueError) as exc:
+            raise CollectionCycleHoldError("retention record corrupt") from exc
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"schema_version", "pruned_through", "kept"}
+            or payload["schema_version"] != 1
+            or not isinstance(payload["kept"], list)
+        ):
+            raise CollectionCycleHoldError("retention record corrupt")
+        try:
+            floor = validate_collection_cycle_sequence(payload["pruned_through"])
+            kept = [validate_collection_cycle_sequence(item) for item in payload["kept"]]
+        except ValueError as exc:
+            raise CollectionCycleHoldError("retention record corrupt") from exc
+        if kept != sorted(set(kept)) or any(item > floor for item in kept):
+            raise CollectionCycleHoldError("retention record corrupt")
+        return floor, frozenset(kept)
+
+    def _replace_private_json(self, path: Path, payload: object) -> None:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", dir=self.status_dir
+        )
+        temporary = Path(temporary_name)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                descriptor = -1
+                stream.write(_canonical_json_line(payload))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            _fsync_directory(self.status_dir)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            temporary.unlink(missing_ok=True)
+
+    def prune_retained(
+        self, keep: int = COLLECTION_CYCLE_RETENTION_ROUNDS,
+    ) -> dict[str, object] | None:
+        """Remove whole old rounds of this ledger under the held gate (N11/N23, guide WP-4).
+
+        Rounds are chosen by their ledger sequence, never by a name or an mtime, and only
+        complete terminal rounds of this project/scope/source are candidates.  The current
+        round, the newest ``keep`` completed rounds, the last successful round and the last
+        qualifying round stay (OD-1).  A round whose artifact entry is a link or not a
+        directory is kept and never followed.  The new floor is made durable before
+        anything is removed, so a removal that fails stays below the floor and the next
+        round finishes it.  At most ``keep`` rounds go per pass.  The floor record is what
+        _scan_and_reconcile accepts (owner 04 Q-147: (a)); the report is only a record.
+        """
+        self._require_gate()
+        self._require_real_ledger_path()
+        witness = self._read_witness()
+        floor, kept = self._read_retention()
+        groups = self._record_groups()
+        if witness is None:
+            return None
+        new_floor = max(floor, witness - keep - 1)
+        retained = sorted(item for item in groups if item > floor or item in kept)
+        leftovers = sorted(item for item in groups if item <= floor and item not in kept)
+        if new_floor == floor and not kept and not leftovers:
+            return None
+        success = qualifying = None
+        for sequence in reversed(retained):
+            records = groups[sequence]
+            if success is not None and qualifying is not None:
+                break
+            if "completion" not in records:
+                continue
+            identity = self._validate_start_record(
+                _read_private_json(records["start"]), sequence
+            )
+            completion = self._validate_completion_record(
+                _read_private_json(records["completion"]), identity
+            )
+            if completion["outcome"] != "cycle_completed":
+                continue
+            run_result = completion["run_result"]
+            outcomes = [item["outcome"] for item in run_result["outcomes"]]
+            if success is None and set(outcomes) <= {"accepted", "no_devices"} and any(
+                item["outcome"] == "accepted" and item["child_result"]["succeeded"] > 0
+                for item in run_result["outcomes"]
+            ):
+                success = sequence
+            if (
+                qualifying is None and run_result["summary"] is not None
+                and run_result["summary"]["qualifying"]
+            ):
+                qualifying = sequence
+        new_kept = {
+            item for item in (success, qualifying)
+            if item is not None and item <= new_floor
+        }
+        for sequence in retained:
+            artifact = self.artifacts_dir / f"{sequence:020d}"
+            if sequence <= new_floor and (
+                set(groups[sequence]) != {"start", "launch", "completion"}
+                or artifact.is_symlink()
+                or (artifact.exists() and not artifact.is_dir())
+            ):
+                new_kept.add(sequence)
+        remove = sorted(
+            item for item in leftovers + retained
+            if item <= new_floor and item not in new_kept
+        )
+        if len(remove) > keep:
+            # Review S5: at most ``keep`` rounds per pass, so a first pass over a long
+            # history does not hold this round up; later rounds take the rest.
+            remove = remove[:keep]
+            new_floor = max(floor, remove[-1])
+            new_kept = {item for item in new_kept if item <= new_floor}
+        if new_floor == floor and new_kept == set(kept) and not remove:
+            return None
+        self._require_gate()
+        if (
+            self._read_witness() != witness
+            or self._read_retention() != (floor, kept)
+            or self._record_groups() != groups
+        ):
+            raise CollectionCycleHoldError("cycle ledger changed during retention")
+        if (new_floor, new_kept) != (floor, set(kept)):
+            self._replace_private_json(self.retention_path, {
+                "schema_version": 1, "pruned_through": new_floor, "kept": sorted(new_kept),
+            })
+        removed, errors = [], []
+        for sequence in sorted(remove):
+            self._require_gate()
+            artifact = self.artifacts_dir / f"{sequence:020d}"
+            try:
+                if artifact.is_symlink() or (artifact.exists() and not artifact.is_dir()):
+                    raise OSError("artifact entry is not a real directory")
+                if artifact.exists():
+                    shutil.rmtree(artifact)
+                for kind in ("completion", "launch", "start"):
+                    if kind in groups[sequence]:
+                        groups[sequence][kind].unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append({"sequence": sequence, "error": str(exc)[-300:]})
+                continue
+            removed.append(sequence)
+        _fsync_directory(self.records_dir)
+        report = {
+            "schema_version": 1, "at": timestamp(), "keep": keep,
+            "pruned_through": new_floor, "kept": sorted(new_kept),
+            "removed": removed, "errors": errors,
+        }
+        self._replace_private_json(self.retention_report_path, report)
+        return report
 
     def qualifying_completions(self) -> list[dict]:
         groups = self._record_groups()

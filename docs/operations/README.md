@@ -149,6 +149,36 @@ sudo python3 ztp/manual-ztp.py <完整主机名> --replace-config --type prod
 在有 console/OOB 和可回滚快照的实验设备进行，见 `TC-REAL-CONFIG-SYNC-001`。不得用 patch、伪造
 prior full config、跳过 receipt，或在设备 ZTP/其他人工操作正在运行时强行同步。
 
+### 运行目录与采集周期台账的保留期
+
+v3.1.10 起（N11/N23）两个写者各自清理自己的历史，保留值按 04 Q-122 OD-1 的默认执行（非 owner 原话）。
+
+- 人工 ZTP 运行目录：`<项目>/99-output-ztp/` 下 `manual-trigger`、`manual-reset`、`manual-config-sync` 里每次运行一个目录。
+  `ztp/manual-ztp.py` 每新建一个运行目录（预检、预览、执行都算；`--dry-run` 不建目录也不清理），在仍持有本设备锁和部署锁时
+  清一次这个操作目录：按各运行 `summary.json` 的终态时间 `generated_at`（不看目录名和 mtime）保留最近 48 个终态运行，
+  同刻并列的全部保留。本次运行、每台设备最近一次运行、每台设备最近一次被接受（`triggered`）的运行、配置同步当前 authority
+  指向的运行永远保留；运行中或状态未知的、读不了的、属于别的项目的、链接、属主不是 root 或项目属主的目录不动；
+  另一台设备正持有操作锁时，它的旧运行这次跳过。每次最多挪走 48 个，积压分几次清完。
+  CLI 在确认处被 Ctrl-C 或输入结束打断的运行会停在 `preflight`，按「运行中」保留，不会被清理。
+  `manual-time-sync` 不在本次范围内。
+  清掉的运行先整个挪进该操作目录的 `.retention-trash/`，并在旁边写一份同名的 `.retention.json` 标记；
+  挪走满 24 小时后才真正删除。网页配置同步在执行前记下已有回执的文件身份、执行后再比对（命令超时 1200 秒），
+  挪走而不立即删除，保证这段时间里旧回执的 inode 不会被释放、被新回执复用。`.retention-trash/` 里没有
+  对应标记、或标记与目录对不上的条目一律不动。
+- 采集周期台账：`monitor/status/collection-cycles/<project_key>/<scope>/switch_collection/` 下的 `records/` 与
+  `artifacts/<轮序号>/`。`monitor/switch-collection-worker.py` 每分配新一轮后、仍持有采集 gate 时清一次：按轮序号保留
+  最近 48 个已完成的轮次和当前轮；最近一次成功的轮次和最近一次合格（qualifying）的轮次永远保留；别的项目、别的 scope 的
+  台账不动；`artifacts/<轮序号>` 是链接或不是目录的轮次保留，不跟随。删到的轮序号下界和保留下来的旧轮次写在同目录的
+  `retention.json`，worker 的连续性检查从这个下界之后接着核对。
+- 清理报告：操作目录的 `.retention-report.json`、台账目录的 `retention-report.json`，只记录删了、跳过了、出错了哪些；
+  任何程序都不拿它作下一次运行的依据。
+- 失败与恢复：清理出错只打一行 `[WARN]` 并记进报告，本次预检、执行或采集照常进行；下一次运行把没删完的接着删完
+  （人工 ZTP 挪走的运行在 24 小时内仍在 `.retention-trash/` 里，可以自行拷出；读者看不到半个运行目录）。
+  采集台账每轮最多删 48 轮。删掉的历史不能恢复，
+  需要长期留存的运行证据请在它超出最近 48 次之前自行复制保存。不要手工删改 `retention.json`、`high-water.json` 或
+  `records/` 里的文件：worker 会拒绝分配新一轮（record gap），只能从备份恢复这几个文件。
+- 现场验收见 `test_cases/REAL_ENVIRONMENT.md` 中的 `TC-REAL-N11-RETENTION-001`。
+
 ### 同一 Service IP 换接口
 
 这里的“换接口”只表示地址值、项目输入和源码均未变化，宿主网络工具已把同一个地址从接口 A

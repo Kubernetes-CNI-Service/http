@@ -4835,3 +4835,32 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 
 - 只操作浏览器；不改项目文件、设备、服务或 cron，不触发 ZTP。
 - 自动化映射：`test_project_contracts.MonitorContractTests` 的 `test_v6_ztp_heads_three_lines_count_overall_not_ztp_completed`、`test_v6_only_five_sub_status_counts_are_buttons_and_zero_is_disabled`、`test_v6_row_overall_and_head_counts_share_one_source`、`test_v6_ztp_filter_page_structure_follows_v2`、`test_ztp_status_renders_ib_and_nvl_as_separate_groups`；本机结构断言通过不代表浏览器交互通过。本卡 **NOT RUN / REAL_ENV REQUIRED**。
+
+## TC-REAL-N11-RETENTION-001 — 人工 ZTP 运行目录与采集周期台账超过保留阈值后的目录数与读者结果
+
+- 基本信息：real-environment / scenario；v3.1.10 WP-4（N11/N23，指导 :439-467），保留值按 OD-1（04 Q-122 默认执行，非 owner 原话，指导 :281）。状态 **NOT RUN / REAL_ENV REQUIRED**，未经 owner 授权不执行。执行人为 owner 或其授权的现场人员，验证 AI 只读核验。
+- 风险与目标：本机测试只用合成数据（指导 :454）。要防的是：真实 root/操作员属主、真实持续采集节奏下清理删了当前、最近一次成功或被引用的组；清理后 Monitor 交换机状态页或 ZTP 监控取到错的「最近」结果；清理失败让预检、执行或采集失败。
+- 前置条件与输入：AIR 管理服务器，已部署本版；一个 AIR 项目，持续采集已开（周期最短 10 分钟，`tools/project_contract.py::MIN_CONTINUOUS_INTERVAL_MINUTES`）；一台可反复预检的 AIR 交换机。开始前把该项目的 `99-output-ztp` 与 `monitor/status/collection-cycles` 各打一个只读 tar 备份，记录 SHA256、源码提交、`ztp/manual-ztp.py` 与 `monitor/switch-collection-worker.py` 的 SHA256。
+
+### 步骤
+
+1. 只读记录：`99-output-ztp/manual-trigger` 下的运行目录清单与各 `summary.json` 的 `state`、`generated_at`；该项目 air 台账 `records/` 的轮次范围、`high-water.json`；Monitor 交换机状态页每台设备的最近操作；ZTP 监控页的手工触发边界（指导 :460「AIR 上连续运行超过保留阈值后核目录数与读者结果」）。
+2. 在 Monitor 页面对同一台设备反复做手工 ZTP 预检（预览后取消），直到 `manual-trigger` 下的终态运行超过 48 个；之后每多做一次，再按第 1 步记录一次（每新建一个运行目录清一次，`ztp/manual-ztp.py::main` 调 `ztp/manual-ztp.py::prune_operation_runs`，指导 :451「写者在新建本轮目录后、持原锁时清一次」）。
+3. 让持续采集连续运行超过 49 轮（10 分钟周期约 8 小时 20 分钟），之后按第 1 步记录台账（每分配新一轮清一次，`monitor/switch-collection-worker.py::CollectionCycleStore.allocate_start` 调 `monitor/switch-collection-worker.py::CollectionCycleStore.prune_retained`，指导 :451「写者在新建本轮目录后、持原锁时清一次」）。
+4. 在第 2、3 步之后各核对一次 Monitor 交换机状态页与 ZTP 监控页（只读；指导 :454「manual-ztp→worker 读者在清理后仍取到正确的最新结果」）。
+5. 在 Linux 管理服务器上，先让同一项目 `manual-config-sync` 下的终态运行超过 48 个（反复预检配置同步后取消），再从 Monitor 页面对一台实验设备做一次完整的网页配置同步（预览、确认、执行），记录页面结果和该次 `result.json`、`summary.json` 的 inode；24 小时内再做一次，之后核对 `.retention-trash/` 里挪走的运行和标记（独审 F1：`monitor/manual-ztp-worker.py::execute` 在子进程前记下回执 (dev, ino)，`ztp/manual-ztp.py::remove_operation_runs` 只挪不删，满 `MANUAL_RUN_TRASH_GRACE_SECONDS` 才释放）。
+
+### 预期结果
+
+- 运行目录：`manual-trigger` 下终态运行不超过 48 个，另加本次运行、每台设备最近一次与最近一次 `triggered` 的运行；被删的都是 `generated_at` 最早的终态运行（OD-1，指导 :281；`ztp/manual-ztp.py::select_operation_runs`）。
+- 读者：交换机状态页每台设备的最近操作、ZTP 监控的手工触发边界与清理前一致（指导 :454「manual-ztp→worker 读者在清理后仍取到正确的最新结果」；`monitor/manual-ztp-worker.py::latest_cli_operations`、`DAY0-Prepare/12-ztp-monitor.py::latest_manual_trigger_markers`）。
+- 台账：`records/` 只剩 `retention.json` 的 `pruned_through` 之后的轮次与 `kept` 列出的旧轮次，`pruned_through` 等于 `high-water.json` 减 49；`artifacts/` 同步；新一轮照常分配，采集结果照常出（OD-1，指导 :281；`monitor/switch-collection-worker.py::CollectionCycleStore.prune_retained`、`monitor/switch-collection-worker.py::CollectionCycleStore._scan_and_reconcile`）。
+- 网页配置同步：第 5 步两次都显示成功（`config_sync_success`），不出现「远程命令返回成功，但未找到本次 trigger_id 的持久化接受报告」；挪走的运行在 24 小时内仍占着原 inode，满 24 小时后才被删除（独审 F1；`monitor/manual-ztp-worker.py::accepted_result`、`ztp/manual-ztp.py::remove_operation_runs`）。
+- 不允许：删除当前、运行中、别的项目或 scope 的目录；跟随链接；清理出错导致预检、执行或采集失败（指导 :451「活动/未知/错误/外项目/新旧合格组保护」「越根或未认证链接拒绝」）。
+- 证据：每次记录的清单与 SHA256、两个报告文件（`.retention-report.json`、`retention-report.json`）原文、页面截图（脱敏主机名）；不外带真实项目输入（指导 :460；`test_cases/CASE_TEMPLATE.md` 「需要保存的证据」）。
+
+### 故障注入与清理
+
+- 只在第 2 步做一次：在 `manual-trigger` 里放一个指向项目外临时目录的链接，再做一次预检；预期链接和链接目标都不变，报告把它列为 `link`（指导 :451）。结束后删去这个链接与临时目录。
+- 清理删掉的历史不能恢复；需要回到开始前状态时，停采集、用开始前的 tar 备份恢复两个目录，再开采集。
+- 自动化映射：`test_writer_retention_workflow.ManualRunRetentionTests`、`test_writer_retention_workflow.ManualZtpRetentionWorkflowTests`、`test_writer_retention_workflow.CollectionCycleRetentionTests`；本机通过不代表真机通过。本卡 **NOT RUN / REAL_ENV REQUIRED**。

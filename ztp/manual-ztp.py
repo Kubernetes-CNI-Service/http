@@ -22,6 +22,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -2274,6 +2275,299 @@ def acquire_operation_lock(output_root: Path, hostname: str) -> int:
     return descriptor
 
 
+# N11/N23 retention (v3.1.10 WP-4; OD-1 executed by default under 04 Q-122, its 48
+# rounds extended to run directories): each operation directory keeps its newest 48
+# terminal runs.  The current run, each device's newest run and newest accepted run, and a
+# configuration-sync run its device's current authority names are kept however old.
+MANUAL_RUN_RETENTION = 48
+MANUAL_RUN_OWNERS = {
+    "manual-trigger": ("ztp", frozenset({"manual_cli", "manual_web"})),
+    "manual-reset": ("reset", frozenset({"manual_reset_cli", "manual_reset_web"})),
+    "manual-config-sync": (
+        "replace-config",
+        frozenset({"manual_config_sync_cli", "manual_config_sync_web"}),
+    ),
+}
+MANUAL_RUN_TERMINAL_STATES = frozenset({"triggered", "failed", "cancelled", "preview_ready"})
+# A moved run keeps its inodes this long before it is freed: far above the 1200 s web execute
+# command timeout (monitor/manual-ztp-worker.py --timeout default; both launchers pass none).
+MANUAL_RUN_TRASH_GRACE_SECONDS = 24 * 3600
+
+
+def select_operation_runs(project: Path, operation_dir: str, current: Path) -> dict:
+    """Choose the old runs of one operation directory that may go (guide WP-4 step 2).
+
+    A run qualifies only when it is a real directory owned by this user or by the project
+    owner (load hands non-private project output to the operator) whose own summary.json
+    names this project, this operation and one of its trigger sources, is
+    in a terminal state and carries an aware ``generated_at``; that terminal time orders
+    the runs, never the directory name or an mtime.  Links, other files, unreadable,
+    foreign, active and unknown runs are kept and never followed.  Ties at the boundary
+    are all kept.
+    """
+    operation, sources = MANUAL_RUN_OWNERS[operation_dir]
+    base = project / "99-output-ztp" / operation_dir
+    for parent in (project / "99-output-ztp", base):
+        if parent.is_symlink() or not parent.is_dir():
+            raise ManualZtpError(f"{parent} 不是真实目录，跳过运行目录保留期清理")
+    owners = {os.geteuid(), project.stat().st_uid}
+    protected: dict[str, str] = {}
+    candidates = []
+    with os.scandir(base) as listing:
+        entries = sorted(listing, key=lambda item: item.name)
+    for entry in entries:
+        run = base / entry.name
+        if entry.name.startswith(".") or not (entry.is_dir() or entry.is_symlink()):
+            continue
+        if run == current:
+            protected[entry.name] = "current"
+            continue
+        if entry.is_symlink():
+            protected[entry.name] = "link"
+            continue
+        summary_path = run / "summary.json"
+        try:
+            info = os.lstat(run)
+            summary_info = os.lstat(summary_path)
+            if (info.st_uid not in owners or not stat.S_ISREG(summary_info.st_mode)
+                    or summary_info.st_uid not in owners
+                    or summary_info.st_size > 16 * 1024 * 1024):
+                protected[entry.name] = "unowned"
+                continue
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            protected[entry.name] = "unreadable"
+            continue
+        targets = summary.get("targets") if isinstance(summary, dict) else None
+        hosts = [
+            item.get("hostname") for item in targets if isinstance(item, dict)
+        ] if isinstance(targets, list) else []
+        if (not isinstance(summary, dict) or summary.get("project") != project.name
+                or summary.get("operation") != operation
+                or not isinstance(summary.get("trigger_source"), str)
+                or summary.get("trigger_source") not in sources
+                or not hosts or len(hosts) != len(targets)
+                or not all(isinstance(host, str)
+                           and config_sync_authority.HOST.fullmatch(host) for host in hosts)):
+            protected[entry.name] = "foreign"
+            continue
+        if (not isinstance(summary.get("state"), str)
+                or summary.get("state") not in MANUAL_RUN_TERMINAL_STATES):
+            protected[entry.name] = "active"
+            continue
+        try:
+            finished = datetime.fromisoformat(str(summary.get("generated_at") or ""))
+        except ValueError:
+            finished = None
+        if finished is None or finished.tzinfo is None or finished.utcoffset() is None:
+            protected[entry.name] = "untrusted_time"
+            continue
+        candidates.append({
+            "path": run, "time": finished, "hosts": hosts,
+            "state": summary.get("state"), "operation_id": summary.get("operation_id"),
+            "identity": (info.st_dev, info.st_ino, summary_info.st_dev,
+                         summary_info.st_ino, summary_info.st_size,
+                         summary_info.st_mtime_ns),
+        })
+    for accepted_only in (False, True):
+        newest: dict[str, datetime] = {}
+        for item in candidates:
+            if accepted_only and item["state"] != "triggered":
+                continue
+            for host in item["hosts"]:
+                key = host.casefold()
+                newest[key] = max(newest.get(key, item["time"]), item["time"])
+        for item in candidates:
+            if (not accepted_only or item["state"] == "triggered") and any(
+                    newest[host.casefold()] == item["time"] for host in item["hosts"]):
+                protected.setdefault(
+                    item["path"].name,
+                    "last_success" if accepted_only else "device_latest",
+                )
+    if operation_dir == "manual-config-sync":
+        authorities: dict[str, object] = {}
+        for item in candidates:
+            for host in item["hosts"]:
+                key = host.casefold()
+                if key not in authorities:
+                    try:
+                        authorities[key] = config_sync_authority.read_current(base, host)
+                    except (OSError, config_sync_authority.AuthorityError):
+                        authorities[key] = "unknown"
+                authority = authorities[key]
+                if authority == "unknown" or (
+                        isinstance(authority, dict)
+                        and authority.get("operation_id") == item["operation_id"]):
+                    protected.setdefault(item["path"].name, "referenced")
+    times = sorted((item["time"] for item in candidates), reverse=True)
+    remove = []
+    if len(times) > MANUAL_RUN_RETENTION:
+        boundary = times[MANUAL_RUN_RETENTION - 1]
+        remove = [
+            item for item in sorted(candidates, key=lambda item: item["time"])
+            if item["time"] < boundary and item["path"].name not in protected
+        ][:MANUAL_RUN_RETENTION]  # at most 48 per pass; a backlog goes over later runs
+    return {
+        "remove": [item["path"] for item in remove],
+        "identity": {item["path"]: item["identity"] for item in remove},
+        "hosts": {item["path"]: item["hosts"] for item in remove},
+        "protected": protected,
+    }
+
+
+def remove_operation_runs(
+    project: Path, operation_dir: str, selection: dict, held_lock: tuple,
+    *, now: float | None = None,
+) -> dict:
+    """Move selected runs aside while the caller's device lock is still held; free old ones.
+
+    Each run is rechecked first (same directory and summary.json, no other device lock
+    held for its devices), recorded in a marker, then renamed into ``.retention-trash``,
+    so readers never see half a run.  A rename keeps every inode allocated.  Only a run
+    whose own marker says it was moved at least MANUAL_RUN_TRASH_GRACE_SECONDS ago is
+    removed for good: a web execute snapshots receipt (dev, ino) identities before its
+    child starts and compares them after the child ends (monitor/manual-ztp-worker.py
+    ::execute), within its 1200 s command timeout, so no inode it saw can be freed and
+    reused during that window (review F1).  Entries without a matching marker are never
+    touched.  Failures are recorded and retried.  The report is only a record.
+    """
+    descriptor, lock_path = held_lock
+    now = datetime.now().timestamp() if now is None else now
+    base = project / "99-output-ztp" / operation_dir
+    trash = base / ".retention-trash"
+    lock_dir = project / "99-output-ztp" / ".manual-operation-locks"
+    own_host = lock_path.name[:-len(".lock")]
+    owners = {os.geteuid(), project.stat().st_uid}
+
+    def lock_held() -> bool:
+        try:
+            held, named = os.fstat(descriptor), os.lstat(lock_path)
+        except OSError:
+            return False
+        return (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)
+
+    def occupied(host: str) -> bool:
+        if host == own_host:
+            return False
+        try:
+            probe = os.open(
+                lock_dir / f"{host}.lock",
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(probe)
+        return False
+
+    def write_json(directory: Path, name: str, value: dict) -> None:
+        handle, temporary = tempfile.mkstemp(prefix=f".{name}.", dir=directory)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        os.replace(temporary, directory / name)
+
+    def trash_private(create: bool) -> bool | None:
+        if create and not os.path.lexists(trash):
+            trash.mkdir(mode=0o700)
+            os.chmod(trash, 0o700)
+        if not os.path.lexists(trash):
+            return None
+        info = os.lstat(trash)
+        return (stat.S_ISDIR(info.st_mode) and info.st_uid in owners
+                and stat.S_IMODE(info.st_mode) == 0o700)
+
+    removed, moved, waiting, skipped, errors = [], [], [], [], []
+    if trash_private(create=bool(selection["remove"])) is False:
+        errors.append({"run": trash.name, "error": "trash is not a private real directory"})
+    elif os.path.lexists(trash):
+        for marker in sorted(trash.glob("*.retention.json")):
+            if len(removed) >= MANUAL_RUN_RETENTION:
+                break
+            if not lock_held():
+                errors.append({"run": marker.name, "error": "device lock lost"})
+                break
+            name = marker.name[:-len(".retention.json")]
+            moved_run = trash / name
+            try:
+                marker_info = os.lstat(marker)
+                record = json.loads(marker.read_text(encoding="utf-8"))
+                if (not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid not in owners
+                        or not isinstance(record, dict) or record.get("run") != name
+                        or type(record.get("moved_at")) not in {int, float}):
+                    skipped.append({"run": name, "reason": "unknown"})
+                    continue
+                if not os.path.lexists(moved_run):
+                    marker.unlink()
+                    continue
+                run_info = os.lstat(moved_run)
+                if (not stat.S_ISDIR(run_info.st_mode) or run_info.st_uid not in owners
+                        or [run_info.st_dev, run_info.st_ino] != [record.get("dev"), record.get("ino")]):
+                    skipped.append({"run": name, "reason": "unknown"})
+                    continue
+                if now - record["moved_at"] < MANUAL_RUN_TRASH_GRACE_SECONDS:
+                    waiting.append(name)
+                    continue
+                shutil.rmtree(moved_run)
+                marker.unlink()
+            except (OSError, UnicodeError, ValueError) as exc:
+                errors.append({"run": name, "error": str(exc)[-300:]})
+                continue
+            removed.append(name)
+        for run in selection["remove"]:
+            if not lock_held():
+                errors.append({"run": run.name, "error": "device lock lost"})
+                break
+            try:
+                info = os.lstat(run)
+                summary_info = os.lstat(run / "summary.json")
+            except OSError as exc:
+                errors.append({"run": run.name, "error": str(exc)[-300:]})
+                continue
+            if (stat.S_ISLNK(info.st_mode) or (
+                    info.st_dev, info.st_ino, summary_info.st_dev, summary_info.st_ino,
+                    summary_info.st_size, summary_info.st_mtime_ns,
+            ) != selection["identity"][run]):
+                skipped.append({"run": run.name, "reason": "changed"})
+                continue
+            if any(occupied(host) for host in selection["hosts"][run]):
+                skipped.append({"run": run.name, "reason": "occupied"})
+                continue
+            try:
+                write_json(trash, f"{run.name}.retention.json", {
+                    "schema_version": 1, "run": run.name, "dev": info.st_dev,
+                    "ino": info.st_ino, "moved_at": now,
+                })
+                os.rename(run, trash / run.name)
+            except OSError as exc:
+                errors.append({"run": run.name, "error": str(exc)[-300:]})
+                continue
+            moved.append(run.name)
+    report = {
+        "schema_version": 1, "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "keep": MANUAL_RUN_RETENTION, "grace_seconds": MANUAL_RUN_TRASH_GRACE_SECONDS,
+        "moved": moved, "removed": removed, "waiting": waiting, "skipped": skipped,
+        "errors": errors, "protected": selection["protected"],
+    }
+    if moved or removed or skipped or errors:
+        write_json(base, ".retention-report.json", report)
+    return report
+
+
+def prune_operation_runs(
+    project: Path, operation_dir: str, current: Path, held_lock: tuple,
+    *, now: float | None = None,
+) -> dict:
+    """N11-O1 (a): one retention pass right after the writer created ``current``."""
+    selection = select_operation_runs(project, operation_dir, current)
+    return remove_operation_runs(project, operation_dir, selection, held_lock, now=now)
+
+
 def _manual_command_timestamp() -> str:
     """Retain an aware command clock's offset; localize only a naive clock."""
     now = datetime.now()
@@ -2907,6 +3201,16 @@ def main(argv: list[str] | None = None) -> int:
             for target in summary["targets"]:
                 target["generation"] = authority_tickets[target["hostname"]]["generation"]
         atomic_json(run_dir / "summary.json", summary)
+        # N11-O1 (a): prune this operation directory once, right after this run exists and
+        # while this device's lock and the deployment lock are still held.
+        try:
+            prune_operation_runs(project, operation_dir, run_dir, (
+                operation_lock_descriptor,
+                project / "99-output-ztp/.manual-operation-locks"
+                / f"{plans[0][0]['hostname']}.lock",
+            ))
+        except (ManualZtpError, OSError) as exc:
+            print(f"[WARN] 运行目录保留期清理已跳过：{exc}", file=sys.stderr)
         prepared = {}
         try:
             for device, _url, _actual in plans:
