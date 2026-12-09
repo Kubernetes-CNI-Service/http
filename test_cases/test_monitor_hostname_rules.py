@@ -140,7 +140,9 @@ class MonitorHostnameRulesTests(unittest.TestCase):
         self.assertEqual([page.switch_status_subclass(device, "nvl") for device in devices], [group, group])
         # switch-status: the sheet's Fabric of an uncollected row comes from the template and the short name
         status = load("switch_status_hostname_rules", SWITCH_STATUS)
-        parser = status.monitor_parser()
+        # The CLI keeps monitor/ on its process path; do not give it to the next test.
+        with mock.patch.object(sys, "path", sys.path[:]):
+            parser = status.monitor_parser()
         inventory = [{"hostname": f"eth-sw01.oob.{DOMAIN}", "type": "eth", "template": "misc", "eth0_ip": "192.0.2.11"},
                      {"hostname": f"oob-sw02.{DOMAIN}", "type": "eth", "template": "misc", "eth0_ip": "192.0.2.12"}]
         document = status.build(parser, "eth", inventory=inventory, planned=None, archive=None, zone=timezone.utc)

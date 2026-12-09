@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "monitor/issue-tracker/switch-status.py"
@@ -447,7 +448,9 @@ class UfmTest(SwitchStatusCase):
 
 class IsolationTest(SwitchStatusCase):
     def test_the_page_generator_log_is_never_written(self):
-        parser = self.module.monitor_parser()
+        # Run the real CLI parser without leaking its monitor/ entry to later tests.
+        with mock.patch.object(sys, "path", sys.path[:]):
+            parser = self.module.monitor_parser()
         page_log = Path(parser.LOG_FILE)
 
         def stamp():
