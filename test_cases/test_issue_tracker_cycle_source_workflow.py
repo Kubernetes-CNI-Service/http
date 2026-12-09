@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from monitor.issue_tracker_cycle_source import read_completed_cycle_evidence
+from monitor.tools.issue_tracker_cycle_source import read_completed_cycle_evidence
 from test_cases.test_collection_cycle_persistence import WORKER, TOKEN_1
 from test_cases.test_collection_v2_emitter_contract import EMITTER
 from tools.project_contract import summarize_collection_cycle_results

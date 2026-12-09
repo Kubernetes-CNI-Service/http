@@ -1790,7 +1790,7 @@ def collect_server_commands(
         ("dhcp_configtest", ["dhcpd", "-t", "-cf", "/etc/dhcp/dhcpd.conf"]),
     ]
     inventory_command = [
-        "python3", str(ROOT / "ztp/dhcp_runtime_inventory.py"),
+        "python3", str(ROOT / "ztp/tools/dhcp_runtime_inventory.py"),
     ]
     if runtime_backend.name == "systemd":
         inventory_command.extend([

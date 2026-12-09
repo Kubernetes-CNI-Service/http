@@ -53,7 +53,7 @@ DHCP = load_module(
 )
 RUNTIME = load_module(
     "flow_release_dhcp_runtime",
-    ROOT / "ztp/dhcp_runtime_inventory.py",
+    ROOT / "ztp/tools/dhcp_runtime_inventory.py",
 )
 LOAD = load_module(
     "flow_release_parent_consumer",

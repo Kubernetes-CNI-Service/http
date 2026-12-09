@@ -55,8 +55,9 @@ _RUNTIME_ORIGINAL = _RUNTIME_MATCHES[0]
 RUNTIME = Path(_RUNTIME_ORIGINAL["executable"])
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ztp/backup/yaml-collect.py"
-PARENT_SOURCE = SOURCE.parent / "_bounded_process.py"
-LAUNCHER_SOURCE = SOURCE.parent / "_bounded_process_launcher.py"
+# R-039 (v3.1.10 guide WP-6 :519): the two fixed originals moved from ztp/backup/ to ztp/tools/.
+PARENT_SOURCE = ROOT / "ztp/tools/_bounded_process.py"
+LAUNCHER_SOURCE = ROOT / "ztp/tools/_bounded_process_launcher.py"
 FIXTURE = HERE / "fixtures/bounded_inner_fd_fixture.py"
 PINS = {
     # 2026-10-23: re-pinned after the owner-approved server_mgmt/server_ufm device types (2026-10-19..22)
@@ -66,7 +67,7 @@ PINS = {
     # project's p2p-air.json through DAY0-Prepare/activate-project (R-016 5.1, I-031); project_contract is
     # imported only on that AIR path.  Was
     # 2f8185ae5f7fdfdbce299b554caab57a39d2b77330924c78975bb5c1fcebb86e.  The bounded process helpers below are unchanged.
-    SOURCE: "908eb5fa0907a155c5f2a7c7b79b13bba5e0a63bc8740a4ec2abf6f8c752560d",
+    SOURCE: "6291d0b6777b9845a7621c7be74095b24af7d1ac3cddcb2b7ebed32662a193c2",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",
@@ -213,10 +214,14 @@ class BoundedCanonicalPrivateFDWorkflowTests(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="http-h-canonical-private-fd-")).resolve()
         root_identity = (root.lstat().st_dev, root.lstat().st_ino, os.getuid())
         stage = root / "backup"
+        originals = root / "tools"
         try:
             stage.mkdir(mode=0o700)
+            originals.mkdir(mode=0o700)
             for path in (SOURCE, PARENT_SOURCE, LAUNCHER_SOURCE, FIXTURE):
-                target = stage / ("bounded_inner_fd_fixture.py" if path == FIXTURE else path.name)
+                target = (stage / "bounded_inner_fd_fixture.py" if path == FIXTURE
+                          else originals / path.name if path in (PARENT_SOURCE, LAUNCHER_SOURCE)
+                          else stage / path.name)
                 target.write_bytes(path.read_bytes())
                 target.chmod(0o600)
                 self.assertEqual(target.read_bytes(), path.read_bytes())
@@ -242,10 +247,10 @@ class BoundedCanonicalPrivateFDWorkflowTests(unittest.TestCase):
             with mock.patch.object(subprocess.Popen, "__init__", no_start_during_load):
                 exec(compile(ast.fix_missing_locations(unit), str(SOURCE), "exec"), ns)
                 parent = ns["_load_bounded_process"]()
-            self.assertEqual(Path(parent.__file__), stage / "_bounded_process.py")
-            self.assertEqual(parent.LAUNCHER, stage / "_bounded_process_launcher.py")
+            self.assertEqual(Path(parent.__file__), originals / "_bounded_process.py")
+            self.assertEqual(parent.LAUNCHER, originals / "_bounded_process_launcher.py")
             ns["_BOUNDED_PROCESS"] = parent
-            stage_before = {str(path): original(path) for path in stage.iterdir()}
+            stage_before = {str(path): original(path) for path in (*stage.iterdir(), *originals.iterdir())}
         except BaseException as initial_error:
             # No process constructor was allowed during this original loading.
             # This is owned source-only cleanup, never PID cleanup authority.
@@ -323,7 +328,7 @@ class BoundedCanonicalPrivateFDWorkflowTests(unittest.TestCase):
         def init(process, argv, **kwargs):
             self.assertIs(sys._getframe(1).f_code, real_backend.__code__)
             self.assertEqual(len(process_objects), 0)
-            self.assertEqual(argv[:4], [sys.executable, "-I", "-B", str(stage / "_bounded_process_launcher.py")])
+            self.assertEqual(argv[:4], [sys.executable, "-I", "-B", str(originals / "_bounded_process_launcher.py")])
             self.assertEqual(len(argv), 8)
             self.assertEqual(tuple(map(int, argv[4:6])), (pipe_originals[0]["fd"], pipe_originals[3]["fd"]))
             self.assertEqual(kwargs, {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
@@ -476,7 +481,8 @@ class BoundedCanonicalPrivateFDWorkflowTests(unittest.TestCase):
                 retained["errors"].append(("rescue_unfinished", error))
             cleanup.extend(error for _phase, error in retained["errors"])
             try:
-                self.assertEqual({str(path): original(path) for path in stage.iterdir()}, stage_before)
+                self.assertEqual({str(path): original(path) for path in (*stage.iterdir(), *originals.iterdir())},
+                                 stage_before)
             except BaseException as error:
                 cleanup.append(error)
             safe = retained["anchor_clean"] and not retained["errors"]

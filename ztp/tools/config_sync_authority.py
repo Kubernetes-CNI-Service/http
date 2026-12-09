@@ -22,7 +22,7 @@ from types import MappingProxyType
 import uuid
 
 
-_HTTP_ROOT = Path(__file__).resolve().parent.parent
+_HTTP_ROOT = Path(__file__).resolve().parents[2]
 
 
 # v1 has ten fixed members, ASCII hostname <=253, operation ID <=512,
@@ -388,7 +388,7 @@ def load_initial_method_executor():
     """Load repository code, never executable code from a mutable project."""
     import importlib.util
     import sys
-    source = Path(__file__).resolve().parent.parent / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+    source = Path(__file__).resolve().parents[2] / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
     name = "_http_initial_monitor_executor"
     spec = importlib.util.spec_from_file_location(name, source)
     if spec is None or spec.loader is None:
@@ -1620,7 +1620,7 @@ def managed_initial_main(argv=None):
     from tools.ib_bringup_runtime_guard import _runtime_instance_guard, _InstanceGuardError
     try:
         with _runtime_instance_guard():
-            source = Path(__file__).resolve().parent.parent / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+            source = Path(__file__).resolve().parents[2] / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
             spec = importlib.util.spec_from_file_location("_http_managed_initial_setup", source)
             if spec is None or spec.loader is None:
                 raise AuthorityError("managed initial executor is unavailable")

@@ -32,7 +32,11 @@ import select
 import shlex
 import shutil
 
-from switch_collection_gate import (
+HTTP_ROOT = Path(__file__).resolve().parent.parent
+if str(HTTP_ROOT) not in sys.path:
+    sys.path.insert(0, str(HTTP_ROOT))
+
+from monitor.tools.switch_collection_gate import (
     CollectionGate,
     CollectionGateCancelled,
     CollectionGateError,
@@ -42,9 +46,6 @@ from switch_collection_gate import (
     project_inventory_targets,
 )
 
-HTTP_ROOT = Path(__file__).resolve().parent.parent
-if str(HTTP_ROOT) not in sys.path:
-    sys.path.insert(0, str(HTTP_ROOT))
 TOOLS_ROOT = HTTP_ROOT / "tools"
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
@@ -2224,7 +2225,7 @@ def _collection_validate_artifact_roles(
     if activity:
         expected_roles.append("activity_observation")
     if ufm_run_binding is not None:
-        from monitor.collection_ufm_run_binding import UFM_RUN_ROLE_NAMES
+        from monitor.tools.collection_ufm_run_binding import UFM_RUN_ROLE_NAMES
         expected_roles.extend(UFM_RUN_ROLE_NAMES)
     if len(roles) != len(expected_roles) or [
         item.get("role") if isinstance(item, dict) else None for item in roles
@@ -2280,7 +2281,7 @@ def _collection_validate_artifact_roles(
         if link_name != csv_name:
             return False
     if activity:
-        from monitor.issue_tracker_activity_source import (
+        from monitor.tools.issue_tracker_activity_source import (
             load_eth_activity_evidence, validate_worker_eth_activity_context,
         )
         binding = validate_worker_eth_activity_context(context)
@@ -2332,7 +2333,7 @@ def _collection_validate_artifact_roles(
         )
     if ufm_run_binding is not None:
         # REQ7 R1: the emitter bound this cycle's UFM run; replay it from the files, never trust it.
-        from monitor.collection_ufm_run_binding import (
+        from monitor.tools.collection_ufm_run_binding import (
             UfmRunBindingHold, validate_ufm_run_binding,
         )
         if slot != "infiniband/prod":
@@ -2784,7 +2785,7 @@ def _collection_snapshot_runtime(slot: str, bindings: dict) -> dict:
             air_source = (HTTP_ROOT / "ztp/config/isc-dhcp-server/p2p-air.json").resolve(strict=True)
         except FileNotFoundError:
             return unavailable()
-        helper = HTTP_ROOT / "ztp/dynamic_air_inventory.py"
+        helper = HTTP_ROOT / "ztp/tools/dynamic_air_inventory.py"
         if helper.is_symlink():
             raise ValueError("AIR resolver input or helper is unsafe")
         if not air_source.is_file() or not helper.is_file():
@@ -2805,7 +2806,7 @@ def _collection_snapshot_runtime(slot: str, bindings: dict) -> dict:
                 "runtime_input_hashes": hashes}
 
     log_source = os.environ.get("DHCP_RUNTIME_LOG_FILE", "")
-    helper = HTTP_ROOT / "ztp/dhcp_runtime_inventory.py"
+    helper = HTTP_ROOT / "ztp/tools/dhcp_runtime_inventory.py"
     if helper.is_symlink():
         raise ValueError("Production runtime resolver helper is unsafe")
     if not helper.is_file():

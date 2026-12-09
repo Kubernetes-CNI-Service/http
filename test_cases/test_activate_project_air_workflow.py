@@ -164,7 +164,7 @@ class AirJsonWorkflowTests(unittest.TestCase):
                                  P2P_INPUT_DIR=str(output.parent)):
             self.assertEqual([], GENERATOR._topology_air_json_files())
         helper = subprocess.run(
-            [sys.executable, "-B", os.fspath(sandbox.http / "ztp/dynamic_air_inventory.py"),
+            [sys.executable, "-B", os.fspath(sandbox.http / "ztp/tools/dynamic_air_inventory.py"),
              "--inventory", os.fspath(project / "02-devices_config.csv"), "--leases", os.devnull,
              "--format", "pipe"],
             cwd=sandbox.http, env=sandbox.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

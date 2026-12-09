@@ -26,8 +26,9 @@ from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 CONFIG_ROOT = Path(__file__).resolve().parents[3]
-if str(CONFIG_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONFIG_ROOT))
+ZTP_TOOLS_DIR = CONFIG_ROOT.parent / "tools"
+if str(ZTP_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(ZTP_TOOLS_DIR))
 REPOSITORY_ROOT = Path(__file__).resolve().parents[5]   # M4 by package name (v3.1.7 H10a-O9 (a))
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
@@ -996,7 +997,7 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
         "port_map": Path(args.port_map),
         "splitter": Path(args.splitter),
         "converter": Path(__file__),
-        "topology_rules": CONFIG_ROOT / "topology_rules.py",
+        "topology_rules": ZTP_TOOLS_DIR / "topology_rules.py",
     }
     # Owner 2026-10-22: 02-devices_config.csv (a setup link beside the converter) tells which P2P column
     # holds the device names. Without it the column next to the port is used, as before.

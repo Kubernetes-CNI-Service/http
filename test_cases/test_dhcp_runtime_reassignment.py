@@ -12,7 +12,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "ztp/dhcp_runtime_inventory.py"
+MODULE_PATH = ROOT / "ztp/tools/dhcp_runtime_inventory.py"
 SPEC = importlib.util.spec_from_file_location("dhcp_runtime_reassignment", MODULE_PATH)
 if SPEC is None or SPEC.loader is None:
     raise RuntimeError(f"cannot load {MODULE_PATH}")

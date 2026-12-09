@@ -2,8 +2,8 @@
 to end, even with a stale D-70 producer module importable.
 
 Codex REQ7 retirement, batch 2 (2026-10-24). Real scripts: monitor/switch-collection-worker.py (its
-CollectionGate, which is monitor/switch_collection_gate.py, its CollectionCycleStore and its slot replay
-_collection_slot_artifacts_match) and monitor/collection_v2_emitter.py (build_result and publish), driven
+CollectionGate, which is monitor/tools/switch_collection_gate.py, its CollectionCycleStore and its slot replay
+_collection_slot_artifacts_match) and monitor/tools/collection_v2_emitter.py (build_result and publish), driven
 for one completed prod cycle by test_setup_collection_link_evidence_workflow.ProdCycleFixture.
 
 Before the retirement a worker context with ``ib_analysis`` made the emitter mint six D-70 roles (nine in

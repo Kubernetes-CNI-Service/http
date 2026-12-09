@@ -33,7 +33,7 @@ CGI_PATH = ROOT / "monitor/switch-collection-control.cgi"
 PAGE_PATH = ROOT / "monitor/generate-monitor-html.py"
 RETIRED_VIEWS = ("issue_tracker_online", "issue_tracker_stage_l")
 RETIRED_STATUS_FILES = ("issue-tracker-online.status.json", "issue-tracker-stage-l.status.json")
-KEPT_TRACKER_MODULE = "monitor.issue_tracker_activity_source"
+KEPT_TRACKER_MODULE = "monitor.tools.issue_tracker_activity_source"
 CGI_PATH_NAMES = (
     "STATUS_DIR", "REQUEST_FILE", "STATUS_FILE", "PID_FILE", "YAML_BACKUP_STATUS_FILE",
     "CONTINUOUS_STATUS_FILE", "CONTINUOUS_BACKUP_STATUS_FILE", "YAML_BACKUP_SOCKET",
@@ -112,7 +112,7 @@ class WorkerHasNoTrackerLaneTest(unittest.TestCase):
             "from monitor import issue_tracker_b as remote\n"
             "def lane():\n"
             "    from monitor.issue_tracker_c import thing, other\n"
-            "from monitor.issue_tracker_activity_source import load_eth_activity_evidence\n")
+            "from monitor.tools.issue_tracker_activity_source import load_eth_activity_evidence\n")
         self.assertEqual(
             {"monitor.issue_tracker_a", "monitor.issue_tracker_b", "monitor.issue_tracker_c",
              KEPT_TRACKER_MODULE},

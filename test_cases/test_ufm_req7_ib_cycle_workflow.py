@@ -1,6 +1,6 @@
 """Workflow (REQ7 R1, 2026-10-23): one worker cycle's UFM IB analysis is bound into that cycle's evidence.
 
-The R1 run binding (monitor/collection_ufm_run_binding.py) stays as collection evidence: the emitter binds
+The R1 run binding (monitor/tools/collection_ufm_run_binding.py) stays as collection evidence: the emitter binds
 the UFM run that names this worker cycle, the worker replays it from the files before accepting the IB
 slot, and the completion record keeps exactly that slot. No REQ7 reader consumes it any more: the old
 completed-cycle reader (collection_ib_cycle_binding.py, issue_tracker_ib_runtime.py) was retired with the
@@ -9,7 +9,7 @@ ufm-ibdiagnet output directly.
 
 Real scripts: the P2P->CVT converter, infiniband/monitor/post-collect.py with the real analyzer, the v2
 emitter (build_result + publish), the worker's slot check and completion store, and
-monitor/collection_ufm_run_binding.py. The run record is written in the format of cron.sh's UFM lane
+monitor/tools/collection_ufm_run_binding.py. The run record is written in the format of cron.sh's UFM lane
 (ufm_run_record_write, exercised end to end by test_ufm_worker_collection), naming the cycle the worker
 allocated. The worker/emitter cycle scaffold follows
 test_setup_collection_link_evidence_workflow.ProdCycleFixture."""
@@ -32,10 +32,10 @@ from unittest import mock
 
 import xlsxwriter
 
-from monitor.collection_ufm_run_binding import (
+from monitor.tools.collection_ufm_run_binding import (
     UFM_RUN_ROLE_NAMES, UfmRunBindingHold, validate_ufm_run_binding,
 )
-from monitor.issue_tracker_cycle_source import read_completed_cycle_evidence
+from monitor.tools.issue_tracker_cycle_source import read_completed_cycle_evidence
 from test_cases.test_collection_cycle_persistence import WORKER, TOKEN_1
 from test_cases.test_collection_v2_emitter_contract import EMITTER
 from test_cases.test_ib_post_collect import ibdiagnet_archive

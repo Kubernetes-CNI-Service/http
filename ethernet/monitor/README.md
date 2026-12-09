@@ -21,10 +21,10 @@
    两边都空、两边都有行但没有同 IP 设备时仍拒绝，提示用 `--prod` / `--air`。worker 总带
    `--prod` / `--air`，显式参数和 YAML 备份（`ztp/backup/yaml-collect.py`）都不走这条规则。Ethernet 清单中
    `eth` 只采集 info；`eth_spx`（inband/OOB）和 `spx`（独立 SPX 网络）同时采集
-   info 与 SPX link。AIR 批次还调用 `ztp/dynamic_air_inventory.py`，从当前 AIR JSON 与
+   info 与 SPX link。AIR 批次还调用 `ztp/tools/dynamic_air_inventory.py`，从当前 AIR JSON 与
    `/var/lib/dhcp/dhcpd.leases` 追加已取得 active lease 的 AIR-only Cumulus 节点；没有租约的
    节点逐台告警、跳过 SSH，但不令整轮静态设备采集失败。Production 批次还调用
-   `ztp/dhcp_runtime_inventory.py`（`--prod`、`--type ethernet` 或自动识别为 Production
+   `ztp/tools/dhcp_runtime_inventory.py`（`--prod`、`--type ethernet` 或自动识别为 Production
    的整环境采集），只把 DHCP 事件已识别为 `platform=cumulus`、具有
    `active/observed` lease 和有效 IP、且 MAC 尚未绑定到项目清单的设备加入 ETH info 采集。
    临时稳定名为 `DISCOVERED-CUMULUS-<完整12位MAC大写>`；它们不会加入 SPX。平台为 `nvos`

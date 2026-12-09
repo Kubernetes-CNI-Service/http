@@ -147,7 +147,7 @@ class PublicCliHelpContractTests(unittest.TestCase):
 
     def test_collection_v2_emitter_artifact_options_are_described(self):
         self.assert_described_options(
-            "monitor/collection_v2_emitter.py", [],
+            "monitor/tools/collection_v2_emitter.py", [],
             ("--context-file", "--legacy-result-file", "--planned-file",
              "--info", "--link", "--csv"),
         )

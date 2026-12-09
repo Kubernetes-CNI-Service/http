@@ -99,7 +99,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.worker_context_fd is None:
             expected_dot = select_expected_dot(OUTPUT_DIR, args.environment)
         else:
-            from monitor.issue_tracker_activity_source import (
+            from monitor.tools.issue_tracker_activity_source import (
                 read_worker_eth_activity_context_fd,
             )
             context, _binding = read_worker_eth_activity_context_fd(

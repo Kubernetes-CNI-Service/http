@@ -1043,7 +1043,7 @@ class InputsAndRoutesTests(unittest.TestCase):
     def managed_inventory_observation(self, *, different_decoy=False):
         """Real bound project/M4, stopped immediately after inventory admission."""
         authority = load_script("wp1_managed_inventory_" + self.root.name.replace("-", "_"),
-                                ROOT / "ztp/config_sync_authority.py")
+                                ROOT / "ztp/tools/config_sync_authority.py")
         cycle = authority.ManagedInitialMethodCycle(self.project, self.app)
         decoy = self.root / "forwarded-project"
         decoy.mkdir()

@@ -392,13 +392,13 @@ class ZtpHttpIdentityBindingTests(unittest.TestCase):
 
 
 class EnvironmentProbeMacSpellingTests(unittest.TestCase):
-    """v3.1.7 H10 WP-7 第 5 条 (问题文档 I-018 期望 3 :1106; P3b :53): ztp/environment_probe.py reads the
+    """v3.1.7 H10 WP-7 第 5 条 (问题文档 I-018 期望 3 :1106; P3b :53): ztp/tools/environment_probe.py reads the
     inventory eth0_mac and the device's MAC with one rule, so a dash or dot inventory MAC matches the colon MAC
     read from the device."""
 
     @staticmethod
     def load_probe():
-        path = ROOT / "ztp/environment_probe.py"
+        path = ROOT / "ztp/tools/environment_probe.py"
         spec = importlib.util.spec_from_file_location("ztp_http_identity_probe", path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"cannot load {path}")

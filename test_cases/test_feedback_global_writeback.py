@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import hashlib
 import importlib.util
 import io
@@ -921,7 +922,11 @@ class FeedbackGlobalWritebackTests(unittest.TestCase):
                 "common: &shared {}\nother: *shared\n", encoding="utf-8",
             )
             output = root / "must-not-exist.csv"
-            with self.assertRaisesRegex(ValueError, "alias/anchor"):
+            # convert_one must enter the real transaction before it can reject
+            # this YAML. Bind its deployment lock to the workspace we own.
+            transaction = partial(FEEDBACK.GlobalWritebackTransaction, workspace_root=root)
+            with mock.patch.object(FEEDBACK, "GlobalWritebackTransaction", transaction), \
+                    self.assertRaisesRegex(ValueError, "alias/anchor"):
                 FEEDBACK.convert_one(
                     source, output, global_config_path=authority,
                     environment_scope="prod",

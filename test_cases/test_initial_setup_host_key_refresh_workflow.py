@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class HostKeyReadinessWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        authority = load_script("wp3_real_authority", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("wp3_real_authority", ROOT / "ztp/tools/config_sync_authority.py")
         cls.app = authority.load_initial_method_executor()
 
     def verify(self, output, *, strict=False, local=False):

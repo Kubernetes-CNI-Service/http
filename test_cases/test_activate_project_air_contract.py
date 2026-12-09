@@ -37,7 +37,7 @@ SETUP = load_script("activate_air_contract_setup", ROOT / "DAY0-Prepare/01-a-set
 GENERATOR = load_script(
     "activate_air_contract_generator", ROOT / "ztp/config/cumulus/template/90-c2-generate_configs.py",
 )
-DYNAMIC = load_script("activate_air_contract_dynamic", ROOT / "ztp/dynamic_air_inventory.py")
+DYNAMIC = load_script("activate_air_contract_dynamic", ROOT / "ztp/tools/dynamic_air_inventory.py")
 DHCP = load_script("activate_air_contract_dhcp", ROOT / "ztp/config/isc-dhcp-server/c1-generate_dhcp.py")
 BACKUP = load_script("activate_air_contract_backup", ROOT / "ztp/backup/yaml-collect.py")
 FEEDBACK = load_script("activate_air_contract_feedback", ROOT / "ztp/optimize/feedback.py")

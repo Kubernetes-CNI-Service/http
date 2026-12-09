@@ -36,9 +36,9 @@ GENERATOR = load_script(
 )
 DHCP = load_script("mac_entry_dhcp", ROOT / "ztp/config/isc-dhcp-server/c1-generate_dhcp.py")
 PUBLISHER = load_script("mac_entry_publisher", ROOT / "ztp/config/cumulus/d-hostname2mac.py")
-PROBE = load_script("mac_entry_probe", ROOT / "ztp/environment_probe.py")
-DYNAMIC = load_script("mac_entry_dynamic", ROOT / "ztp/dynamic_air_inventory.py")
-RUNTIME = load_script("mac_entry_runtime", ROOT / "ztp/dhcp_runtime_inventory.py")
+PROBE = load_script("mac_entry_probe", ROOT / "ztp/tools/environment_probe.py")
+DYNAMIC = load_script("mac_entry_dynamic", ROOT / "ztp/tools/dynamic_air_inventory.py")
+RUNTIME = load_script("mac_entry_runtime", ROOT / "ztp/tools/dhcp_runtime_inventory.py")
 HTML = load_script("mac_entry_html", ROOT / "monitor/generate-monitor-html.py")
 
 # Schema v1 layout used by the setup gate tests (same columns as DAY0-Prepare/template/02-devices_config.csv v1).

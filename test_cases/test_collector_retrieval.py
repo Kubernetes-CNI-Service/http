@@ -67,11 +67,14 @@ class RetrieveWhenReadyTest(unittest.TestCase):
         failures.write_text("")
         (self.base / "plan.json").write_text(json.dumps(plan))
         harness = self.base / "harness.sh"
+        # Bind bare BSD mktemp to this harness's owned cwd; keep the system utility.
+        owned_tmp = ('mktemp() { if [ "$#" -eq 0 ]; then set -- "${PWD:?}/collector.XXXXXXXXXX"; fi; '
+                     '/usr/bin/mktemp "$@"; }\n') if sys.platform == "darwin" else ""
         harness.write_text(
             "#!/bin/bash\n"
             f"DEVICE_FAILURES={failures}\nSSH_OPTS=''\nMAX_PARALLEL=8\n"
             f"RETRIEVE_FIRST_WAIT={first}\nRETRIEVE_POLL={poll}\n"
-            + ("sleep() { return 0; }\n" if stub_sleep else "")
+            + owned_tmp + ("sleep() { return 0; }\n" if stub_sleep else "")
             + functions("log", "valid_host_entry", "hosts_file_has_entries", "record_device_failure",
                         "retrieve_when_ready")
             + f'\nretrieve_when_ready {hosts} admin /home/admin/monitor {ext} {self.dest} {limit} "[TEST]"\n',
@@ -80,7 +83,7 @@ class RetrieveWhenReadyTest(unittest.TestCase):
                    FAKE_SCP_PLAN=str(self.base / "plan.json"), FAKE_SCP_COUNTS=str(self.counts),
                    FAKE_SCP_TIMES=str(self.base / "times.log"))
         started = time.time()
-        result = subprocess.run(["bash", str(harness)], env=env, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(["bash", str(harness)], cwd=self.base, env=env, capture_output=True, text=True, timeout=60)
         self.elapsed = time.time() - started
         self.started = started
         return result, hosts.read_text().splitlines(), failures.read_text().splitlines()

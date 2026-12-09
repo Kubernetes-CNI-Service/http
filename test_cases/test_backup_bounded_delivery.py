@@ -23,10 +23,10 @@ class BoundedStagedSiblingDeliveryTests(unittest.TestCase):
         # Literal expected set and bytes, never generated from the staging loop.
         expected = {
             'ztp/backup/yaml-collect.py': b'# literal collector marker\n',
-            'ztp/backup/_bounded_process.py': b'# literal parent marker\n',
-            'ztp/backup/_bounded_process_launcher.py': b'# literal launcher marker\n',
-            'ztp/environment_probe.py': b'# literal environment marker\n',
-            'ztp/dynamic_air_inventory.py': b'# literal inventory marker\n',
+            'ztp/tools/_bounded_process.py': b'# literal parent marker\n',
+            'ztp/tools/_bounded_process_launcher.py': b'# literal launcher marker\n',
+            'ztp/tools/environment_probe.py': b'# literal environment marker\n',
+            'ztp/tools/dynamic_air_inventory.py': b'# literal inventory marker\n',
         }
         tree = ast.parse(SOURCE.read_bytes(), filename=str(SOURCE))
         cls = [n for n in tree.body if isinstance(n, ast.ClassDef)

@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-import monitor.issue_tracker_activity_source as activity_source
+import monitor.tools.issue_tracker_activity_source as activity_source
 
-from monitor.issue_tracker_activity_source import (
+from monitor.tools.issue_tracker_activity_source import (
     ActivitySourceHoldError,
     load_eth_activity_evidence,
 )

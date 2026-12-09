@@ -1,7 +1,7 @@
 """Workflow: after a real worker cycle no old Issue Tracker status exists, is served or is polled.
 
 Codex REQ7 retirement, batch 1 (2026-10-23). Real scripts: monitor/switch-collection-worker.py (its
-dedicated cycle coordinator), monitor/switch_collection_gate.py, monitor/collection_v2_emitter.py and the
+dedicated cycle coordinator), monitor/tools/switch_collection_gate.py, monitor/tools/collection_v2_emitter.py and the
 managed cron.sh collectors, run by the test_collection_cycle_handoff_workflow harness for one completed
 prod cycle; then monitor/switch-collection-control.cgi answering from that cycle's status directory, and
 monitor/generate-monitor-html.py, whose control script must poll only views the CGI serves.

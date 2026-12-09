@@ -244,12 +244,12 @@ def _private_real_chain(
     ztp = root / "ztp"
     copy_source_tools(root / "tools")
     resources = (
-        "ztp/nvue_normalizer.py",
-        "ztp/config/topology_rules.py",
+        "ztp/tools/nvue_normalizer.py",
+        "ztp/tools/topology_rules.py",
         "ztp/config/cumulus/template/P2P/lldpq-template.dot",
         "ztp/config/cumulus/template/P2P/air-template-no-oob.json",
         "ztp/config/cumulus/default.yaml",
-        "ztp/optimize/sample_links.py",
+        "ztp/tools/sample_links.py",
         *REAL_CHILD_SCRIPTS,
     )
     for resource in resources:

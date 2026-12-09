@@ -23,7 +23,7 @@ import uuid
 HTTP_ROOT = Path(__file__).resolve().parent.parent
 if str(HTTP_ROOT) not in sys.path:
     sys.path.insert(0, str(HTTP_ROOT))
-from ztp import config_sync_authority
+from ztp.tools import config_sync_authority
 from tools.project_contract import active_project_dir
 
 STATUS_DIR = HTTP_ROOT / "monitor/status"

@@ -32,7 +32,7 @@ PARTIAL_NOTICE = "ibdiagnet timed out after 900s; partial output"
 PAGE_SUFFIX = "（超时，部分结果）"
 
 # Records its argv and writes the --output workbook with the provenance beside it, like the real
-# analyzer on success (ztp/config/ib_topology_provenance.py::write_report_provenance).
+# analyzer on success (ztp/tools/ib_topology_provenance.py::write_report_provenance).
 FAKE_ANALYZER = r"""import hashlib, json, os, sys
 args = sys.argv[1:]
 def identity(path):

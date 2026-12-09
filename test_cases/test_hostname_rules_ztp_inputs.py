@@ -35,7 +35,7 @@ NAMES = ["leaf01", "LEAF01", f"leaf01.{DOMAIN}", f"Leaf01.{DOMAIN}.", "leaf01.",
 class HostnameRulesZtpInputsTests(unittest.TestCase):
     def test_device_type_glob_sees_only_the_short_name(self):
         # 问题文档 :433「按名字推断角色时只看短名」; 待确认问题 :253「在完整名字上做 glob」
-        rules = load_script("topology_rules_hostname_rules", ROOT / "ztp/config/topology_rules.py")
+        rules = load_script("topology_rules_hostname_rules", ROOT / "ztp/tools/topology_rules.py")
         sections = (rules.InventorySection("ufm", ("*ufm*",)), rules.InventorySection("IB-SW", ("ib-leaf??",)))
         for name in (f"ib-leaf01.ufm-pod.{DOMAIN}", "ib-leaf01", f"IB-LEAF01.{DOMAIN}", " IB-LEAF01. ", "ib-leaf01."):
             with self.subTest(name=name):
@@ -45,7 +45,7 @@ class HostnameRulesZtpInputsTests(unittest.TestCase):
 
     def test_firewall_word_in_the_domain_is_not_a_firewall(self):
         # 问题文档 :433「按名字推断角色时只看短名」; 待确认问题 :253「在完整名字上做 glob」
-        air = load_script("dynamic_air_inventory_hostname_rules", ROOT / "ztp/dynamic_air_inventory.py")
+        air = load_script("dynamic_air_inventory_hostname_rules", ROOT / "ztp/tools/dynamic_air_inventory.py")
         for name, template in ((f"air-leaf01.fw.{DOMAIN}", ""), (f"air-leaf01.lab-fw2.{DOMAIN}", ""),
                                (f"air-site-fw01.{DOMAIN}", "fw"), ("air-site-fw", "fw"), ("air-leaf01", "")):
             with self.subTest(name=name):
@@ -74,7 +74,7 @@ class HostnameRulesZtpInputsTests(unittest.TestCase):
 
     def test_hand_written_short_names_match_device_identity(self):
         # 问题文档 :429「统一的取短名方法」
-        probe = load_script("environment_probe_hostname_rules", ROOT / "ztp/environment_probe.py")
+        probe = load_script("environment_probe_hostname_rules", ROOT / "ztp/tools/environment_probe.py")
         converter = load_script("p2p_to_validation_hostname_rules", CONVERTER)
         for name in NAMES:
             with self.subTest(name=name):
@@ -90,8 +90,9 @@ class HostnameRulesZtpInputsTests(unittest.TestCase):
             p2p_dir = config / "nvos/template/P2P"
             p2p_dir.mkdir(parents=True)
             shutil.copy2(CONVERTER, p2p_dir / "p2p-to-validation.py")
+            (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the converter's shared modules
             for name in ("topology_rules.py", "ib_topology_provenance.py"):
-                shutil.copy2(ROOT / "ztp/config" / name, config / name)
+                shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
             (root / "tools").mkdir()
             for name in ("device_identity.py", "hostname_ranges.py"):   # M4 by package name (guide 2.2 #10)
                 shutil.copy2(ROOT / "tools" / name, root / "tools" / name)
@@ -162,8 +163,9 @@ class ConverterNameListRangesTests(unittest.TestCase):
             p2p_dir = config / "nvos/template/P2P"
             p2p_dir.mkdir(parents=True)
             shutil.copy2(CONVERTER, p2p_dir / "p2p-to-validation.py")
+            (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the converter's shared modules
             for name in ("topology_rules.py", "ib_topology_provenance.py"):
-                shutil.copy2(ROOT / "ztp/config" / name, config / name)
+                shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
             (root / "tools").mkdir()
             for name in ("device_identity.py", "hostname_ranges.py"):
                 shutil.copy2(ROOT / "tools" / name, root / "tools" / name)

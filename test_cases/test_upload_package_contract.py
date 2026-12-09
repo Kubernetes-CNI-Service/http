@@ -100,10 +100,10 @@ REQUIRED_UPLOAD_SOURCES = (
     "DAY0-Prepare/11-load.py",
     "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py",
-    "ztp/nvue_normalizer.py",
-    "ztp/config/topology_rules.py",
+    "ztp/tools/nvue_normalizer.py",
+    "ztp/tools/topology_rules.py",
     "ztp/optimize/feedback.py",
-    "ztp/optimize/sample_links.py",
+    "ztp/tools/sample_links.py",
     "ztp/templates/ztp-bootstrap.sh",
     "ztp/templates/ztp.json",
 )
@@ -1950,7 +1950,7 @@ class UploadPackageContractTests(unittest.TestCase):
                 self.assertIn("./tools/lldp-analyze-tool/analyze_lldp.py", names)
                 self.assertIn("./tools/lldp-analyze-tool/build_report.py", names)
                 self.assertIn("./tools/lldp-analyze-tool/04-lldp-device-aliases.json", names)
-                self.assertIn("./ztp/config/topology_rules.py", names)
+                self.assertIn("./ztp/tools/topology_rules.py", names)
                 self.assertNotIn("./tools/lldp-analyze-tool/secrets.json", names)
                 self.assertNotIn("./tools/lldp-analyze-tool/README.md", names)
                 self.assertFalse(any(

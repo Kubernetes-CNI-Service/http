@@ -42,7 +42,7 @@ from test_cases import test_req10b_services_keys_workflow as req10b
 
 ROOT = Path(__file__).resolve().parents[1]
 INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
-AUTHORITY = ROOT / "ztp/config_sync_authority.py"
+AUTHORITY = ROOT / "ztp/tools/config_sync_authority.py"
 MANAGED_CSV = (
     "hostname,type,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,config_method\n"
     "EXAMPLE-IB01,ib,203.0.113.2,24,203.0.113.1,02:00:00:00:00:01,,,,initial-setup\n"

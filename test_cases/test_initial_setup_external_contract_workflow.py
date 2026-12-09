@@ -2,7 +2,7 @@
 """v3.1.3 WP-3 workflow: the merged initial-setup keeps its external library contract.
 
 Two real repository callers load infiniband/bringup/xdr-initial-setup/initial-setup.py as a library:
-ztp/config_sync_authority.py (the 12-ztp-monitor and managed entry) and tools/fleet_distribution.py
+ztp/tools/config_sync_authority.py (the 12-ztp-monitor and managed entry) and tools/fleet_distribution.py
 (the IB upgrade v2 P2P reader).  The test goes through each caller's own loader and its own objects.
 
 Expected values come from the sources, never from the implementation under test:
@@ -31,7 +31,7 @@ from test_cases.module_loader import load_script
 
 ROOT = Path(__file__).resolve().parents[1]
 INITIAL_SOURCE = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
-AUTHORITY = load_script("initial_external_contract_authority", ROOT / "ztp/config_sync_authority.py")
+AUTHORITY = load_script("initial_external_contract_authority", ROOT / "ztp/tools/config_sync_authority.py")
 FLEET = load_script("initial_external_contract_fleet", ROOT / "tools/fleet_distribution.py")
 
 # 表 3-3: names each caller reads from the loaded module.

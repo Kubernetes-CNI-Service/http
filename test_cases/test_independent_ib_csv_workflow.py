@@ -5,7 +5,7 @@ ETH 走 ZTP、IB 用独立 ib.csv 的项目，每个用例在一份按 git 索�
 setup（DAY0-Prepare/01-a-setup.py 子进程）→ load --dry-run（DAY0-Prepare/11-load.py 子进程）→ 打包
 （tools/_package_common.py::create_package，tar-for-upload 用的同一个函数）→ 服务器侧安装校验
 （tools/deploy-upload-archive.py::verify_inputs）→ 同步（tools/sync-code.py 的 rsync job，改为在本机目录之间
-执行）。读者（monitor/generate-monitor-html.py、monitor/switch_collection_gate.py）从复制出的工作区加载。
+执行）。读者（monitor/generate-monitor-html.py、monitor/tools/switch_collection_gate.py）从复制出的工作区加载。
 输入全部是合成数据；链接目标放在工作区外的 Work/ 目录，HOME 指向临时目录。
 
 预期的出处（不从实现反推）：
@@ -211,7 +211,7 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             aligned = page.align_with_inventory([], page.IB_LOG, {"ib"}, "IB", "IB", "fixture-batch")
         self.assertEqual(["EXAMPLE-IB-Leaf01"], [device["hostname"] for device in aligned])
-        gate = sandbox.reader("monitor/switch_collection_gate.py", "gate")
+        gate = sandbox.reader("monitor/tools/switch_collection_gate.py", "gate")
         for scope in ("prod", "all"):
             with self.subTest(gate_scope=scope):
                 self.assertEqual({"EXAMPLE-OOB-Leaf01", "EXAMPLE-IB-Leaf01"},
@@ -379,7 +379,7 @@ class IndependentIbInventoryDirectTests(unittest.TestCase):
         self.assertNotIn("ib.csv", installer.CORE_INPUTS)
 
     def test_collection_gate_takes_ib_rows_from_ib_csv(self):
-        gate = load_script("independent_ib_gate_direct", ROOT / "monitor/switch_collection_gate.py")
+        gate = load_script("independent_ib_gate_direct", ROOT / "monitor/tools/switch_collection_gate.py")
         with tempfile.TemporaryDirectory(prefix="independent-ib-gate-") as directory:
             project = Path(directory)
             (project / "02-devices_config.csv").write_text(

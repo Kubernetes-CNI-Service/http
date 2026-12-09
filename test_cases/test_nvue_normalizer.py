@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ztp.nvue_normalizer import (
+from ztp.tools.nvue_normalizer import (
     expand_nvue_selector,
     normalize_nvue_selectors,
 )

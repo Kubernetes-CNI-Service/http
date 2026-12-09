@@ -13,12 +13,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from monitor.issue_tracker_activity_source import write_eth_activity_evidence
+from monitor.tools.issue_tracker_activity_source import write_eth_activity_evidence
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
-    "collection_v2_emitter_contract", ROOT / "monitor/collection_v2_emitter.py"
+    "collection_v2_emitter_contract", ROOT / "monitor/tools/collection_v2_emitter.py"
 )
 assert SPEC is not None and SPEC.loader is not None
 EMITTER = importlib.util.module_from_spec(SPEC)

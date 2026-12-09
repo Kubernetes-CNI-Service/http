@@ -63,9 +63,9 @@ import sys
 import tempfile
 import time
 
-OPTIMIZE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "ztp", "optimize"))
-if OPTIMIZE_DIR not in sys.path:
-    sys.path.insert(0, OPTIMIZE_DIR)
+ZTP_TOOLS_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "ztp", "tools"))
+if ZTP_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, ZTP_TOOLS_DIR)
 from sample_links import (
     LINK_NAMES,
     comparison_output_directory,
@@ -4055,7 +4055,7 @@ def _setup_impl(proj_dir, *, server_delegated=False):
                 open(target, "a").close()
                 print(f"  [TOUCH] {row.target}")
     # D-3 (v3.1.2 WP-1, O1 ①): the default managed initial-setup tool root's only neutral-service source
-    # (ztp/config_sync_authority.py::ManagedInitialMethodCycle._neutral_image) is the tree's infra/infra-neutral.conf:
+    # (ztp/tools/config_sync_authority.py::ManagedInitialMethodCycle._neutral_image) is the tree's infra/infra-neutral.conf:
     # equal bytes are left alone, other bytes are replaced atomically by a 0644 file.  Never through a link out of the
     # project; a directory or other non-file there is an error, kept.  --tool-inputs roots stay the operator's.
     tool_root = os.path.join(proj_dir, "infiniband", "bringup", "xdr-initial-setup")

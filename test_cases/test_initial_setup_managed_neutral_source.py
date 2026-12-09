@@ -21,7 +21,7 @@ import unittest
 from test_cases.module_loader import load_script
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTHORITY = ROOT / "ztp/config_sync_authority.py"
+AUTHORITY = ROOT / "ztp/tools/config_sync_authority.py"
 INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 NEUTRAL = b"DNS=8.8.8.8\nNTP=ntp.ubuntu.com\nTIMEZONE=Etc/UTC\n"
 

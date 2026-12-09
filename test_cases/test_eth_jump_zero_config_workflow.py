@@ -229,8 +229,8 @@ class EthJumpZeroConfigWorkflowTests(unittest.TestCase):
                     Path(name)
                 )
                 shutil.copy2(
-                    ROOT / "ztp/dynamic_air_inventory.py",
-                    Path(name) / "ztp/dynamic_air_inventory.py",
+                    ROOT / "ztp/tools/dynamic_air_inventory.py",
+                    Path(name) / "ztp/tools/dynamic_air_inventory.py",
                 )
                 write_devices(template_dir / "02-devices_config.csv", [jump_row()])
 
@@ -333,7 +333,8 @@ class EthJumpZeroConfigWorkflowTests(unittest.TestCase):
             with self.subTest(populated=populated), tempfile.TemporaryDirectory() as name:
                 root = Path(name)
                 eth_script, _devices, eth_template = prepare_schema_v1_collision_generator(root)
-                shutil.copy2(ROOT / "ztp/dynamic_air_inventory.py", root / "ztp/dynamic_air_inventory.py")
+                (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the helper lives in ztp/tools/
+                shutil.copy2(ROOT / "ztp/tools/dynamic_air_inventory.py", root / "ztp/tools/dynamic_air_inventory.py")
                 nvos_service = root / "ztp/config/nvos"
                 ib_template = nvos_service / "template"
                 ib_template.mkdir(parents=True)

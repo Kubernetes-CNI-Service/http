@@ -891,7 +891,7 @@ class ConfigSyncAuthorityTests(unittest.TestCase):
 
     def setUp(self):
         spec = importlib.util.spec_from_file_location(
-            "config_sync_authority_under_test", ROOT / "ztp/config_sync_authority.py",
+            "config_sync_authority_under_test", ROOT / "ztp/tools/config_sync_authority.py",
         )
         self.authority = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.authority)

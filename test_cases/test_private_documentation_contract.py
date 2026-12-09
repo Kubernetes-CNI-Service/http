@@ -14,7 +14,7 @@ from test_cases import test_documentation_catalog as DOCUMENTATION_CATALOG
 from test_cases.test_documentation_catalog import (  # public catalog helpers
     USER_MANUAL_SCRIPT, bash_commands, load_path,
 )
-from monitor.switch_collection_gate import COOLDOWN_SECONDS
+from monitor.tools.switch_collection_gate import COOLDOWN_SECONDS
 from tools.project_contract import MIN_CONTINUOUS_INTERVAL_MINUTES
 
 

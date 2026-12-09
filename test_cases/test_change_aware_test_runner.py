@@ -428,9 +428,9 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/11-load.py",
                 "DAY0-Prepare/12-ztp-monitor.py",
                 "DAY0-Prepare/13-unload.py",
-                "ztp/nvue_normalizer.py",
+                "ztp/tools/nvue_normalizer.py",
                 "ztp/optimize/feedback.py",
-                "ztp/optimize/sample_links.py",
+                "ztp/tools/sample_links.py",
                 "ztp/templates/ztp-bootstrap.sh",
                 "ztp/templates/ztp.json",
             )
@@ -1341,7 +1341,7 @@ class ImpactManifestTests(unittest.TestCase):
         selection = RUNNER.select_tests(
             ROOT,
             manifest,
-            ["monitor/collection_v2_emitter.py"],
+            ["monitor/tools/collection_v2_emitter.py"],
             RUNNER.PendingChanges(),
         )
         self.assertFalse(selection.full_suite)

@@ -15,7 +15,7 @@ import pandas as pd
 import xlsxwriter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "ztp/config"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "ztp/tools"))
 
 from ib_topology_provenance import (
     ProvenanceError,

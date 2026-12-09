@@ -518,7 +518,7 @@ mode = sys.argv[3]
 target = sys.argv[4] or None
 action = sys.argv[5] if len(sys.argv) > 5 else "direct"
 if mode == "helper_failure":
-    (root / "monitor/collection_v2_emitter.py").write_text(
+    (root / "monitor/tools/collection_v2_emitter.py").write_text(
         "import sys\nraise SystemExit(77)\n", encoding="utf-8"
     )
 sys.path.insert(0, str(root / "monitor"))
@@ -1217,29 +1217,30 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
             ROOT / "monitor/switch-collection-worker.py",
             monitor / "switch-collection-worker.py",
         )
+        (monitor / "tools").mkdir()   # R-039: the shared monitor modules live in monitor/tools/
         shutil.copy2(
-            ROOT / "monitor/switch_collection_gate.py",
-            monitor / "switch_collection_gate.py",
+            ROOT / "monitor/tools/switch_collection_gate.py",
+            monitor / "tools/switch_collection_gate.py",
         )
         shutil.copy2(
-            ROOT / "monitor/collection_v2_emitter.py",
-            monitor / "collection_v2_emitter.py",
+            ROOT / "monitor/tools/collection_v2_emitter.py",
+            monitor / "tools/collection_v2_emitter.py",
         )
         # the emitter binds a successful UFM run of the cycle through this module (REQ7 R1); it replays
         # the report provenance with the shared reader
-        shutil.copy2(ROOT / "monitor/collection_ufm_run_binding.py",
-                     monitor / "collection_ufm_run_binding.py")
+        shutil.copy2(ROOT / "monitor/tools/collection_ufm_run_binding.py",
+                     monitor / "tools/collection_ufm_run_binding.py")
         for name in ("cron.sh", "post-collect.py", "sw-info.sh", "sw-link.sh"):
             shutil.copy2(ROOT / "ethernet/monitor" / name, ethernet / name)
         ztp = root / "ztp"
-        ztp.mkdir()
-        shutil.copy2(ROOT / "ztp/dynamic_air_inventory.py",
-                     ztp / "dynamic_air_inventory.py")
-        shutil.copy2(ROOT / "ztp/dhcp_runtime_inventory.py",
-                     ztp / "dhcp_runtime_inventory.py")
-        (ztp / "config").mkdir()   # the shared report-provenance reader of the UFM binding
-        shutil.copy2(ROOT / "ztp/config/ib_topology_provenance.py",
-                     ztp / "config/ib_topology_provenance.py")
+        (ztp / "tools").mkdir(parents=True)   # R-039: the shared ZTP modules live in ztp/tools/
+        shutil.copy2(ROOT / "ztp/tools/dynamic_air_inventory.py",
+                     ztp / "tools/dynamic_air_inventory.py")
+        shutil.copy2(ROOT / "ztp/tools/dhcp_runtime_inventory.py",
+                     ztp / "tools/dhcp_runtime_inventory.py")
+        # the shared report-provenance reader of the UFM binding
+        shutil.copy2(ROOT / "ztp/tools/ib_topology_provenance.py",
+                     ztp / "tools/ib_topology_provenance.py")
         (root / "dhcpd.leases").write_text("", encoding="utf-8")
         (root / "dhcp-runtime.log").write_text("", encoding="utf-8")
         air_json = ztp / "config/isc-dhcp-server/p2p-air.json"
@@ -1683,7 +1684,7 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
         """A before-cron derived DHCP row is sealed into the plan and evidence."""
         with tempfile.TemporaryDirectory() as directory:
             root = self.make_layout(directory)
-            helper = root / "ztp/dhcp_runtime_inventory.py"
+            helper = root / "ztp/tools/dhcp_runtime_inventory.py"
             helper.parent.mkdir(parents=True, exist_ok=True)
             helper.write_text(
                 '#!/usr/bin/env python3\n'
@@ -1716,7 +1717,7 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
     def test_missing_dynamic_resolver_keeps_real_collection_v1_nonqualifying(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.make_layout(directory)
-            (root / "ztp/dhcp_runtime_inventory.py").unlink()
+            (root / "ztp/tools/dhcp_runtime_inventory.py").unlink()
             completed, payload, traces = self.run_workflow(root, "prod")
             evidence = list((root / "monitor/status").rglob(
                 "ethernet-prod/evidence-manifest.json"

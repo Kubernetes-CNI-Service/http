@@ -37,7 +37,7 @@ def load_module(name: str, path: Path):
 
 
 DHCP_RUNTIME = load_module(
-    "full_flow_dhcp_runtime", ROOT / "ztp/dhcp_runtime_inventory.py",
+    "full_flow_dhcp_runtime", ROOT / "ztp/tools/dhcp_runtime_inventory.py",
 )
 MONITOR = load_module(
     "full_flow_ztp_monitor", ROOT / "DAY0-Prepare/12-ztp-monitor.py",

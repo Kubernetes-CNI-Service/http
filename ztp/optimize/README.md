@@ -12,7 +12,7 @@ AIR/Production 的期望状态与实际状态。upload/sync 会部署两个顶�
   `--type air|prod`、`--air`/`--prod` 只运行指定环境。`generated-latest` 同时保存 `X.yaml` 与
   `AIR-X.yaml`，每个环境严格按自己的 inventory 与真实 YAML 文件名筛选。CSV 的
   `hostname` 始终取 YAML 的 `set.system.hostname`，不会从文件名或另一个环境派生。
-- `sample_links.py`：共享库，不是命令行入口。setup 调用其中的选择函数，为当前项目建立
+- `ztp/tools/sample_links.py`（v3.1.10 R-039 起从本目录移到 `ztp/tools/`）：共享库，不是命令行入口。setup 调用其中的选择函数，为当前项目建立
   `monitor-{air,prod}-latest`、`config-backup-{air,prod}-latest`、`generated-latest` 和三份
   global/devices 输入链接；只选择时间戳有效且内容完整的最新来源，`latest` 目标必须仍在
   当前项目输出根内，候选批次中的 symlink 不会被当成可发布源。

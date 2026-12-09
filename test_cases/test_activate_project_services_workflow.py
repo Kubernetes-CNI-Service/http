@@ -407,8 +407,9 @@ class ActivateProjectServicesWorkflowTests(unittest.TestCase):
         tree = self.tree()
         air = b'{"nodes":{}}\n'
         (tree.projects[PROJECT_P] / "99-output-p2p/p2p-air.json").write_bytes(air)
-        helper = tree.root / "ztp/dynamic_air_inventory.py"
-        shutil.copy2(ROOT / "ztp/dynamic_air_inventory.py", helper)
+        helper = tree.root / "ztp/tools/dynamic_air_inventory.py"
+        helper.parent.mkdir(parents=True, exist_ok=True)   # R-039: the helper lives in ztp/tools/
+        shutil.copy2(ROOT / "ztp/tools/dynamic_air_inventory.py", helper)
         # v3.1.7 H10 WP-7: the helper imports M4 by package name (guide 2.2 #10).
         (tree.root / "tools").mkdir(exist_ok=True)
         shutil.copy2(ROOT / "tools/device_identity.py", tree.root / "tools/device_identity.py")

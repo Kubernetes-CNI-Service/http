@@ -55,16 +55,16 @@ from deployment_lock import (
     acquire_lock_descriptor,
     release_lock_descriptor,
 )
-from ztp.dynamic_air_inventory import (
+from ztp.tools.dynamic_air_inventory import (
     active_leases,
     dynamic_air_devices,
 )
-from ztp.nvue_normalizer import (
+from ztp.tools.nvue_normalizer import (
     deep_merge_nvue as _deep_merge_nvue,
     expand_nvue_selector as _expand_nvue_selector,
     normalize_nvue_selectors as _normalize_nvue_selectors,
 )
-from ztp import config_sync_authority
+from ztp.tools import config_sync_authority
 
 DAY0_ROOT = HTTP_ROOT / "DAY0-Prepare"
 DEPLOYMENT_LOCK = HTTP_ROOT / ".deployment.lock"

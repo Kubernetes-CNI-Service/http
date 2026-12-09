@@ -1,7 +1,7 @@
-"""Direct: monitor/collection_ufm_run_binding.py binds one worker cycle's UFM IB analysis (REQ7 R1,
+"""Direct: monitor/tools/collection_ufm_run_binding.py binds one worker cycle's UFM IB analysis (REQ7 R1,
 2026-10-23). The run record of cron.sh's UFM lane and post-collect.py's receipt are written here as the
 real scripts write them (UFM-MONITOR.md 13, 14.6); the report provenance reader is replaced by a stand-in
-returning what ztp/config/ib_topology_provenance.py would record, since its CVT replay is covered by
+returning what ztp/tools/ib_topology_provenance.py would record, since its CVT replay is covered by
 test_req7_ib_provenance and the workflow test runs the real converter and analyzer."""
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from monitor import collection_ufm_run_binding as binding_module
+from monitor.tools import collection_ufm_run_binding as binding_module
 from tools.project_contract import canonical_collection_cycle_json, collection_cycle_project_key
 
 RUN_ID = "20261023-0110-prod-0123456789abcdef"
@@ -108,7 +108,7 @@ class UfmRunBindingTest(unittest.TestCase):
 
     def tree(self, **kwargs) -> Tree:
         tree = Tree(self.root, **kwargs)
-        patcher = mock.patch("ztp.config.ib_topology_provenance.read_report_provenance",
+        patcher = mock.patch("ztp.tools.ib_topology_provenance.read_report_provenance",
                              side_effect=tree.provenance_reader)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -215,7 +215,7 @@ class UfmRunBindingTest(unittest.TestCase):
             record = real(report)
             record["actual"] = {**record["actual"], "resolved_path": str(other)}
             return record
-        with mock.patch("ztp.config.ib_topology_provenance.read_report_provenance", side_effect=moved):
+        with mock.patch("ztp.tools.ib_topology_provenance.read_report_provenance", side_effect=moved):
             self.assert_hold(tree, "names other inputs")
 
     def test_a_replay_holds_on_tampered_evidence_or_a_path_through_a_link(self):

@@ -133,8 +133,9 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
         p2p_dir = config / "nvos/template/P2P"
         p2p_dir.mkdir(parents=True)
         shutil.copy2(CONVERTER, p2p_dir / "p2p-to-validation.py")
+        (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the converter's shared modules
         for name in ("topology_rules.py", "ib_topology_provenance.py"):
-            shutil.copy2(ROOT / "ztp/config" / name, config / name)
+            shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
         (root / "tools").mkdir()   # the converter imports M4 by package name (v3.1.7 H10 WP-6)
         shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
         shutil.copy2(ROOT / "tools/hostname_ranges.py", root / "tools/hostname_ranges.py")   # WP-12: compress
@@ -192,7 +193,7 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
         # http dev 2026-11-27 (Q-115 (c) detail): the list's sha256 and the chosen name column stay beside
         # the six roles as advisory fields for the closed loop's note; they are never verified.
         self.assertEqual(self.advisory(cvt, "hostname"), provenance.get("advisory"))
-        sys.path.insert(0, str(ROOT / "ztp/config"))
+        sys.path.insert(0, str(ROOT / "ztp/tools"))
         try:
             from ib_topology_provenance import ProvenanceError, read_cvt_provenance
             self.assertEqual(read_cvt_provenance(cvt)["sources"], provenance["sources"])
@@ -203,7 +204,7 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
             with self.assertRaises(ProvenanceError):
                 read_cvt_provenance(cvt)
         finally:
-            sys.path.remove(str(ROOT / "ztp/config"))
+            sys.path.remove(str(ROOT / "ztp/tools"))
 
     def test_editing_devices_config_later_keeps_the_cvt_valid_and_the_name_warning_stays(self):
         # Owner 2026-11-27 (04 Q-115 (c)): ib.csv is 02-devices_config.csv; editing it must not make the
@@ -217,7 +218,7 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
         before = devices.stat()
         devices.write_text(DEVICES_CONFIG + "ew-leaf002.site.example.test,ib,192.0.2.13\n", encoding="utf-8")
         os.utime(devices, ns=(before.st_atime_ns, before.st_mtime_ns))
-        sys.path.insert(0, str(ROOT / "ztp/config"))
+        sys.path.insert(0, str(ROOT / "ztp/tools"))
         try:
             from ib_topology_provenance import ProvenanceError, read_cvt_provenance
             try:
@@ -226,7 +227,7 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
                 self.fail(f"Q-115: editing 02-devices_config.csv must not make the CVT stale: {exc}")
             self.assertEqual(SIX_CVT_ROLES, set(record["sources"]))
         finally:
-            sys.path.remove(str(ROOT / "ztp/config"))
+            sys.path.remove(str(ROOT / "ztp/tools"))
 
     def test_the_matching_column_wins_even_when_it_is_not_next_to_the_port(self):
         # here `name` holds the switch names and sits before `Hostname`, which holds rack labels
@@ -274,8 +275,9 @@ class CvtProjectOutputWorkflowTest(unittest.TestCase):
             p2p_dir = config / "nvos/template/P2P"
             p2p_dir.mkdir(parents=True)
             shutil.copy2(CONVERTER, p2p_dir / "p2p-to-validation.py")
+            (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the converter's shared modules
             for name in ("topology_rules.py", "ib_topology_provenance.py"):
-                shutil.copy2(ROOT / "ztp/config" / name, config / name)
+                shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
             (root / "tools").mkdir()   # the converter imports M4 by package name (v3.1.7 H10 WP-6)
             shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
             shutil.copy2(ROOT / "tools/hostname_ranges.py", root / "tools/hostname_ranges.py")   # WP-12: compress

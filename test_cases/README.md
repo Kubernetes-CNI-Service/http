@@ -258,7 +258,7 @@ stdout/stderr 共享 8 MiB 上限并受单一 deadline 约束，不在捕获结�
 direct 覆盖漂移、冲突、期望中途修改、密钥替换和不安全文件；真实脚本 workflow
 执行 cache → batch shell → V2 generation/veto，下一轮缺失密钥必须撤销旧成功。
 现有 key-possession 的 `ssh true` 保持原合同，不作为配置证明。
-管理入口 `python3 ztp/config_sync_authority.py --project <project> -- <initial-setup arguments>`
+管理入口 `python3 ztp/tools/config_sync_authority.py --project <project> -- <initial-setup arguments>`
 通过可选周期对象接入原 initial-setup main；显式 `--apply` 和逐 IB 的 `config_method=initial-setup`
 在 report/cache/authority 写入前验证，eth_jump 仅为 transport。项目输入必须位于显式项目内，
 代码从仓库加载，global/publickey 从该项目的 `infiniband/bringup/xdr-initial-setup` 读取，

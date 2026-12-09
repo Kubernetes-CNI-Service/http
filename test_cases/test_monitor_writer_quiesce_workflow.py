@@ -28,6 +28,7 @@ if os.fspath(TOOLS) not in sys.path:
     sys.path.insert(0, os.fspath(TOOLS))
 from deployment_lock import DeploymentLockError
 from test_cases.ns1_monitor_stop_source_layer import restore_ns1_runtime_tree
+from test_cases.ns2_load_report_source_layer import _restore as _restore_reviewed_source_regions
 from test_cases.ns3_load_report_source_layer import restore_ns3_load_report_trees
 
 
@@ -811,6 +812,66 @@ def _reviewed_source_ast_sha256(tree: ast.AST) -> str | None:
     ).hexdigest()
 
 
+# R-039 / WP-6: exact DATA for top-level statement 397 of 468, extracted
+# from 85de2861:11-load.py (same blob as H15 and B5) -> 8a740544:11-load.py.
+# Spell the live reader literally. Derive the historical fixture by changing
+# only its directory; both complete statements remain independently pinned.
+_R039_LOAD_READER_MOVED = '''def _ib_topology_provenance():
+    """The CVT provenance reader shipped with the converter (ztp/tools)."""
+    path = ZTP_DIR / "tools/ib_topology_provenance.py"
+    name = f"_http_ib_topology_provenance_{abs(hash(os.fspath(path)))}"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise LoadError(f"cannot load IB CVT provenance reader: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module'''
+_R039_LOAD_READER_PREVIOUS = _R039_LOAD_READER_MOVED.replace(
+    "(ztp/tools)", "(ztp/config)", 1,
+).replace('ZTP_DIR / "tools/', 'ZTP_DIR / "config/', 1)
+_R039_LOAD_READER_REGIONS = ((
+    "replace", "_ib_topology_provenance", 397, 397,
+    "bf9a601b4750991aaece7c7c282b1850cf6f87e4cf6d4c20ab350bca8283550a",
+    "f0bf876bb7020cf3e3d5807e17051ef32203b8ad1148a20d9bc0eae02e82e8f6",
+    _R039_LOAD_READER_PREVIOUS, _R039_LOAD_READER_MOVED,
+),)
+
+
+_R039_FEEDBACK_IMPORT = '''from ztp.tools.nvue_normalizer import (
+    deep_merge_nvue as _deep_merge,
+    expand_nvue_selector as _expand_nvue_selector,
+    normalize_nvue_selectors,
+)'''
+_R039_FEEDBACK_REGIONS = (
+    ("replace", "SCRIPT_IMPORT_DIR", 23, 23,
+     "8fb85fb7ee6d75e96fb5176014f4e370d5be11c8f223d59bb58c7a7e9ce6e65b",
+     "59de2c53861f19424b3d13442d5ccffcec9b17cb31a9a2fb2313b42e2cac3a4e",
+     'SCRIPT_IMPORT_DIR = str(Path(__file__).resolve().parent)',
+     'SCRIPT_IMPORT_DIR = str(Path(__file__).resolve().parents[1] / "tools")'),
+    ("replace", "normalizer import", 28, 28,
+     "1550e69c227d1efcb57666137bb4fe69e5de238732eb3f63327a21043e5996f5",
+     "e3515fcf73157591660be41fce63a8e532626f6cc0d7f69c270a4cff0b81817d",
+     _R039_FEEDBACK_IMPORT.replace("ztp.tools.", "ztp.", 1), _R039_FEEDBACK_IMPORT),
+)
+
+
+def _restore_r039_load_report_trees(load_tree, report_tree):
+    load = _restore_reviewed_source_regions(
+        load_tree, _R039_LOAD_READER_REGIONS, 468, 468, _reviewed_source_ast_sha256,
+    )
+    if load is None:
+        return None
+    return restore_ns3_load_report_trees(load, report_tree, _reviewed_source_ast_sha256)
+
+
 def _source_bound_native_rename_calls(
     tree: ast.AST, relative: str,
 ) -> dict[ast.Call, str]:
@@ -962,8 +1023,9 @@ def _source_bound_load_report_path(
     """
     # v3.1.6 NS2 (http dev 2026-11-26 03:4x, NS2 pending point 3): the two pins below are not re-pinned.
     # The exact generated NS2 DATA layer is restored on private copies first; a refused layer withdraws.
-    # v3.1.6 NS3 (R-036/P054): the exact generated NS3 DATA layer of 11-load.py goes first, same rule.
-    restored = restore_ns3_load_report_trees(load_tree, report_tree, _reviewed_source_ast_sha256)
+    # v3.1.6 NS3 (R-036/P054): its exact generated 11-load.py DATA layer precedes NS2.
+    # R-039's exact read-path inverse precedes both; the reviewed pins remain unchanged.
+    restored = _restore_r039_load_report_trees(load_tree, report_tree)
     if restored is None:
         return {}
     load_reviewed, report_reviewed = restored
@@ -1005,7 +1067,7 @@ def _load_report_structural_path(
     module's same function (main, or the report commit), so a proof never references a private copy.
     v3.1.6 NS3: the NS3 inverse of 11-load.py runs before the NS2 one (ns3_load_report_source_layer).
     """
-    restored = restore_ns3_load_report_trees(load_tree, report_tree, _reviewed_source_ast_sha256)
+    restored = _restore_r039_load_report_trees(load_tree, report_tree)
     if restored is None:
         return {}
     proven = _reviewed_load_report_structural_path(*restored)
@@ -1263,9 +1325,16 @@ def _source_bound_feedback_recovery_path(
     runtime_reviewed = restore_ns1_runtime_tree(runtime_tree, _reviewed_source_ast_sha256)
     if runtime_reviewed is None:
         return {}
+    # R-039 moved only these two statements. Check the old whole-source pin
+    # on a private copy; structural evidence below still uses original nodes.
+    feedback_reviewed = _restore_reviewed_source_regions(
+        feedback_tree, _R039_FEEDBACK_REGIONS, 170, 170, _reviewed_source_ast_sha256,
+    )
+    if feedback_reviewed is None:
+        return {}
     reviewed = (
         # 2026-11-08 v3.1.1 WP-17: ztp/optimize/feedback.py changed with WP-9c (9a33094: discover_sample_inputs without inputs takes active_project_dir, R-016 5.1; WP-9c P1) (was 7e472596fc86a656465a8ba1361a553486decf71e996d9d71e891744e6f47216); the structural path was checked on the current files before re-pinning.
-        (feedback_tree, "9e0159e57b6beead3009ed39a08fcdae5dd87d0d47fe64b93e742ddf29359df2"),
+        (feedback_reviewed, "9e0159e57b6beead3009ed39a08fcdae5dd87d0d47fe64b93e742ddf29359df2"),
         # 2026-10-23 owner load->collection handoff: ztp_service_runtime.py changed (was 0d11ab1cf740…); its structural path still holds.
         # 2026-11-07 M1a: tools/ztp_service_runtime.py became TEST f384f73 base + DEV replay (batch P1 9968948) (was f40fa82b425085c5859e9dc8d3b47230d958a3781744d048f79fabda6db8a3eb); the structural path was checked on the current files before re-pinning.
         (runtime_reviewed, "6daae46cd55ac6fb6f85705be2d4b1bf455ef068ef7631365514af1d1959cde5"),
@@ -2553,7 +2622,7 @@ def _source_bound_unsetup_pointer_sinks(
         )
     if sample_tree is None:
         sample_tree = ast.parse(
-            (ROOT / "ztp/optimize/sample_links.py").read_text(encoding="utf-8")
+            (ROOT / "ztp/tools/sample_links.py").read_text(encoding="utf-8")
         )
     contract_functions = {
         node.name: node for node in getattr(contract_tree, "body", ())
@@ -7419,7 +7488,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         sources = {
             "unsetup": (ROOT / "DAY0-Prepare/02-unsetup.py").read_text(encoding="utf-8"),
             "contract": (ROOT / "tools/project_contract.py").read_text(encoding="utf-8"),
-            "sample": (ROOT / "ztp/optimize/sample_links.py").read_text(encoding="utf-8"),
+            "sample": (ROOT / "ztp/tools/sample_links.py").read_text(encoding="utf-8"),
             "pointer": (ROOT / "tools/project_pointer.py").read_text(encoding="utf-8"),
         }
 
@@ -8867,6 +8936,21 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             }
 
         self.assertEqual(expected, proof(runtime))
+        # R-039 moves these two module-level statements together. Neither
+        # a partial move nor a different search directory is reviewed.
+        old_dir = 'SCRIPT_IMPORT_DIR = str(Path(__file__).resolve().parent)'
+        new_dir = 'SCRIPT_IMPORT_DIR = str(Path(__file__).resolve().parents[1] / "tools")'
+        old_import = 'from ztp.' + 'nvue_normalizer import ('
+        new_import = 'from ztp.tools.nvue_normalizer import ('
+        self.assertEqual((1, 1), (feedback.count(new_dir), feedback.count(new_import)))
+        old = feedback.replace(new_dir, old_dir).replace(new_import, old_import)
+        self.assertEqual(set(expected), set(_source_bound_feedback_recovery_path(
+            ast.parse(old), ast.parse(runtime))))
+        for label, text in (("only_import_moved", feedback.replace(new_dir, old_dir)),
+                            ("only_directory_moved", feedback.replace(new_import, old_import)),
+                            ("wrong_directory", feedback.replace(new_dir, new_dir.replace('"tools"', '"other"')))):
+            with self.subTest(r039_feedback_header=label):
+                self.assertEqual({}, _source_bound_feedback_recovery_path(ast.parse(text), ast.parse(runtime)))
         helper_start = runtime.index("def _native_monitor_argv_prefix_excludes(")
         helper_end = runtime.index("def _native_monitor_project_from_argv(")
         helper = runtime[helper_start:helper_end]
@@ -8924,6 +9008,12 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             return {role: ast.unparse(node) for role, node in proven.items()}
 
         self.assertEqual(expected, proof(load, report))
+        matching_r039 = [text for text in (_R039_LOAD_READER_PREVIOUS, _R039_LOAD_READER_MOVED)
+                         if load.count(text) == 1]
+        self.assertEqual(1, len(matching_r039))
+        (actual_reader,) = matching_r039
+        with self.subTest(variant="reviewed_pre_move_reader"):
+            self.assertEqual(expected, proof(load.replace(actual_reader, _R039_LOAD_READER_PREVIOUS, 1), report))
         start = report.index("def inspect_published_report_links(")
         end = report.index("def inspect_generation_report(")
         helper = report[start:end]
@@ -8938,6 +9028,11 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             "reordered_layer_statement": (load, report.replace(helper, "", 1) + "\n\n" + helper),
             "changed_layer_hunk": (load.replace(hunk, hunk.replace("True", "False"), 1), report),
             "change_outside_layer": (load.replace(outside, 'LAPTOP_PUBKEY_NAME = "other.pub"\n', 1), report),
+            "r039_wrong_path": (load.replace(actual_reader, actual_reader.replace(
+                "ib_topology_provenance.py", "unreviewed_cvt_provenance.py", 1), 1), report),
+            "r039_changed_reader_body": (load.replace(actual_reader, actual_reader.replace(
+                "return existing", "return None", 1), 1), report),
+            "r039_duplicate_reader": (load.replace(actual_reader, actual_reader + "\n\n\n" + actual_reader, 1), report),
         }
         for label, (load_text, report_text) in variants.items():
             with self.subTest(variant=label):

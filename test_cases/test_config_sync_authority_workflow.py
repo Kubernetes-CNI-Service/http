@@ -98,7 +98,7 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
         from test_cases.module_loader import load_script
         from test_cases.test_config_sync_authority import ConfigSyncAuthorityTests
         unsetup = load_script("f02_local_method_unsetup", ROOT / "DAY0-Prepare/02-unsetup.py")
-        authority = load_script("f02_local_method_unsetup_authority", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_local_method_unsetup_authority", ROOT / "ztp/tools/config_sync_authority.py")
         for case in ("success", "unsafe", "dry-run"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 workspace = Path(directory).resolve() / "http"
@@ -295,7 +295,7 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
     def test_method_v2_backend_does_not_launder_nine_stage_or_manual_application_authority(self):
         from test_cases.module_loader import load_script
         from test_cases.test_config_sync_authority import ConfigSyncAuthorityTests
-        authority = load_script("f02_method_v2_writer_reader", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_method_v2_writer_reader", ROOT / "ztp/tools/config_sync_authority.py")
         monitor = load_script("f02_method_v2_report_consumer", ROOT / "DAY0-Prepare/12-ztp-monitor.py")
         html = load_script("f02_method_v2_html_consumer", ROOT / "monitor/generate-monitor-html.py")
         text = "- set:\n    system:\n      hostname: leaf1\n"
@@ -497,7 +497,7 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
     def test_current_disabled_release_does_not_read_dhcp_sources_and_static_collection_continues(self):
         from test_cases.module_loader import load_script
         from test_cases import test_load_release_transaction as release_fixture
-        from ztp import dynamic_air_inventory
+        from ztp.tools import dynamic_air_inventory
         monitor = load_script("f02_disabled_monitor_workflow", ROOT / "DAY0-Prepare/12-ztp-monitor.py")
         for enabled, absent in ((False, False), (False, True), (True, False)):
             with self.subTest(enabled=enabled, absent=absent):

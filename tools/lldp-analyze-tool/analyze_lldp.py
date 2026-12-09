@@ -23,9 +23,9 @@ from typing import Iterable
 TOOL_DIR = Path(__file__).resolve().parent
 WORKSPACE = TOOL_DIR.parent.parent
 CUMULUS_P2P_DIR = WORKSPACE / "ztp" / "config" / "cumulus" / "template" / "P2P"
-CONFIG_ROOT = WORKSPACE / "ztp" / "config"
-if str(CONFIG_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONFIG_ROOT))
+ZTP_TOOLS_DIR = WORKSPACE / "ztp" / "tools"
+if str(ZTP_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(ZTP_TOOLS_DIR))
 
 from topology_rules import (  # noqa: E402
     load_inventory as _shared_load_inventory,
@@ -818,7 +818,7 @@ def write_report(
             raise ValueError("activity evidence source snapshots are missing")
         if str(WORKSPACE) not in sys.path:
             sys.path.insert(0, str(WORKSPACE))
-        from monitor.issue_tracker_activity_source import (  # noqa: E402
+        from monitor.tools.issue_tracker_activity_source import (  # noqa: E402
             write_eth_activity_evidence,
         )
         write_eth_activity_evidence(
@@ -922,7 +922,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 raise ValueError("worker activity requires exact archive and FD-owned output")
             if str(WORKSPACE) not in sys.path:
                 sys.path.insert(0, str(WORKSPACE))
-            from monitor.issue_tracker_activity_source import (  # noqa: E402
+            from monitor.tools.issue_tracker_activity_source import (  # noqa: E402
                 read_worker_eth_activity_context_fd,
             )
             activity_context, cycle_binding = read_worker_eth_activity_context_fd(

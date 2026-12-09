@@ -25,13 +25,13 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 # M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
-_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, _REPOSITORY_ROOT)
 import tools.device_identity as device_identity
 
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_INVENTORY = SCRIPT_DIR / "config/isc-dhcp-server/02-devices_config.csv"
 DEFAULT_LEASES = Path("/var/lib/dhcp/dhcpd.leases")
 _EVENT_MARKER = "ZTP_DHCP_EVENT_V1 "

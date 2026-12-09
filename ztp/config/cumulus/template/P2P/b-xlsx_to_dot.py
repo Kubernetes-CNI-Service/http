@@ -42,9 +42,9 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 
-CONFIG_ROOT = Path(__file__).resolve().parents[3]
-if str(CONFIG_ROOT) not in sys.path:
-    sys.path.insert(0, str(CONFIG_ROOT))
+ZTP_TOOLS_DIR = Path(__file__).resolve().parents[4] / "tools"
+if str(ZTP_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(ZTP_TOOLS_DIR))
 HTTP_ROOT = Path(__file__).resolve().parents[5]
 TOOLS_DIR = HTTP_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:

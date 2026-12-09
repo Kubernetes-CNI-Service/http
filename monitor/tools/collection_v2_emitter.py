@@ -22,7 +22,7 @@ import secrets
 import stat
 import sys
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from project_contract import (  # noqa: E402
@@ -215,7 +215,7 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
     if "activity" in context:
         if area != "ethernet" or activity_path is None or str(activity_path) != context["activity"].get("sidecar_path"):
             raise ValueError("Ethernet activity sidecar does not match worker context")
-        from monitor.issue_tracker_activity_source import (  # noqa: E402
+        from monitor.tools.issue_tracker_activity_source import (  # noqa: E402
             load_eth_activity_evidence, validate_worker_eth_activity_context,
         )
         activity_binding = validate_worker_eth_activity_context(context)
@@ -265,7 +265,7 @@ def build_result(args: argparse.Namespace) -> tuple[dict, bytes, bytes, Path]:
             print("UFM IB analysis not bound: only a prod IB slot binds it", file=sys.stderr)
         else:
             try:
-                from monitor.collection_ufm_run_binding import UfmRunBindingHold, derive_ufm_run_roles
+                from monitor.tools.collection_ufm_run_binding import UfmRunBindingHold, derive_ufm_run_roles
             except ImportError as exc:   # a broken install must not fail the switch slot
                 print(f"UFM IB analysis not bound: binding module unavailable: {exc}", file=sys.stderr)
             else:
@@ -409,7 +409,7 @@ def publish(sidecar_dir: Path, evidence: bytes, envelope: bytes) -> None:
                 raise ValueError("Ethernet activity sidecar changed before publication")
             members.append(("activity-observation.json", raw))
         elif len(roles) == 10:
-            from monitor.collection_ufm_run_binding import validate_ufm_run_binding
+            from monitor.tools.collection_ufm_run_binding import validate_ufm_run_binding
             bound_envelope = json.loads(envelope)
             # Replayed once more just before publication: the files may not change in between.
             validate_ufm_run_binding(

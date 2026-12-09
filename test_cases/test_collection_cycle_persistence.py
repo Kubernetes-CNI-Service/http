@@ -56,7 +56,7 @@ def load_worker():
     try:
         spec.loader.exec_module(module)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(str(WORKER_PATH.parent))   # by value (R-039): the loaded script inserts its own entries at index 0
         if old is None:
             sys.modules.pop(spec.name, None)
         else:

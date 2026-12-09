@@ -726,7 +726,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
 
     def test_f02_generated_profile_real_batch_shell_and_local_method_veto(self):
         """Real cache -> stdlib executor/shell -> V2 writer, no SSH/device I/O."""
-        authority = load_script("f02_initial_shell_authority", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_initial_shell_authority", ROOT / "ztp/tools/config_sync_authority.py")
         with tempfile.TemporaryDirectory(prefix="f02-initial-batch-") as directory:
             root, tool, _, ib_csv, p2p, _, cache, laptop, management = self.fixture(directory)
             root = root.resolve()
@@ -944,7 +944,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
 
     def test_f02_initial_profile_parser_never_reopens_rebound_foreign_inputs(self):
         """A safe snapshot cannot authorize a later unguarded pathname read."""
-        authority = load_script("f02_initial_parser_snapshot_boundary", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_initial_parser_snapshot_boundary", ROOT / "ztp/tools/config_sync_authority.py")
         for case in ("cache", "csv", "p2p", "global", "key", "fifo"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 base = Path(directory).resolve()
@@ -991,7 +991,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
     def test_f02_managed_main_pending_precedes_writes_and_failed_cycle_revokes(self):
         from test_cases.native_cpld_physical_io import owned_test_root
 
-        authority = load_script("f02_managed_initial_main_authority", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_managed_initial_main_authority", ROOT / "ztp/tools/config_sync_authority.py")
         cycle_type = getattr(authority, "ManagedInitialMethodCycle", None)
         self.assertTrue(callable(cycle_type), "managed initial main must produce its own causal receipt")
         with tempfile.TemporaryDirectory(prefix=_F02_ROOT_PREFIX, dir=owned_test_root()) as directory:
@@ -1151,7 +1151,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                     self.assertNotIn("complete", receipt)
 
     def test_f02_managed_input_and_output_scope_is_checked_before_leaf_outputs(self):
-        authority = load_script("f02_managed_input_output_scope", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_managed_input_output_scope", ROOT / "ztp/tools/config_sync_authority.py")
         for case in ("csv", "p2p", "cache", "snapshot"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 base = Path(directory).resolve()
@@ -1195,7 +1195,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 self.assertEqual(before, {str(path.relative_to(foreign)): path.read_bytes() for path in foreign.rglob("*") if path.is_file()})
 
     def test_f02_managed_method_admission_rejects_before_outputs(self):
-        authority = load_script("f02_managed_initial_admission", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("f02_managed_initial_admission", ROOT / "ztp/tools/config_sync_authority.py")
         for method in ("ztp", "", "initial-setup"):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
                 root, tool, _, csv_path, p2p, _, cache, _, _ = self.fixture(directory)
@@ -1239,7 +1239,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         public-key input still come from the managed tool root, and no file under D is opened.  The run stops
         at the OOB password prompt (a device boundary), after the cache and the report header exist.
         """
-        authority = load_script("wp8_managed_project_dir_authority", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("wp8_managed_project_dir_authority", ROOT / "ztp/tools/config_sync_authority.py")
         stop = "fixture: stop at the OOB password prompt"
         with tempfile.TemporaryDirectory(prefix="wp8-managed-project-dir-") as directory:
             base = Path(directory).resolve()

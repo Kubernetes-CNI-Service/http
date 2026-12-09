@@ -458,7 +458,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>842</strong> 个受维护文件</span>
+          <span><strong>843</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -649,9 +649,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <details id="v2-file-group-monitor" data-nav-title="monitor/ 文件" class="catalog-group">
           <summary><code>monitor/</code> — 22 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
-            <tr data-file-path="monitor/collection_ufm_run_binding.py"><td><code>monitor/collection_ufm_run_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/collection_v2_emitter.py"><td><code>monitor/collection_v2_emitter.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Publish one worker-bound Switch collection child from exact run artifacts。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/dot_to_html.py"><td><code>monitor/dot_to_html.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Convert LLDP-style Graphviz DOT links into an interactive HTML topology。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/generate-monitor-html.py"><td><code>monitor/generate-monitor-html.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>generate-monitor-html.py — 以太网监控仪表板。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/README.md"><td><code>monitor/issue-tracker/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：在线 Issue Tracker 同步（REQ7）。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="monitor/issue-tracker/cabletracker/cabletracker_runner.py"><td><code>monitor/issue-tracker/cabletracker/cabletracker_runner.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Standalone CableTracker runner for Google Sheets。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
@@ -663,13 +660,16 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="monitor/issue-tracker/issue-tracker-sync.py"><td><code>monitor/issue-tracker/issue-tracker-sync.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Sync the newest collected IB and ETH link results into the project&#x27;s online Issue Tracker。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/switch-status.py"><td><code>monitor/issue-tracker/switch-status.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/update-engine.py"><td><code>monitor/issue-tracker/update-engine.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Take a new CableTracker version&#x27;s sync engine into monitor/issue-tracker/cabletracker/, byte for byte。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/issue_tracker_activity_source.py"><td><code>monitor/issue_tracker_activity_source.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fail-closed, local Ethernet report observation; not a collection cycle。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/issue_tracker_cycle_source.py"><td><code>monitor/issue_tracker_cycle_source.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read-only C-23 cycle ledger projection for later REQ7 qualification。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/manual-ztp-control.cgi"><td><code>monitor/manual-ztp-control.cgi</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Restricted CGI endpoint for independent exact-hostname ZTP requests。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/manual-ztp-worker.py"><td><code>monitor/manual-ztp-worker.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Root worker executing independent per-device manual ZTP GUI requests。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/switch-collection-control.cgi"><td><code>monitor/switch-collection-control.cgi</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Restricted CGI endpoint for the independent Switch Status collector。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/switch-collection-worker.py"><td><code>monitor/switch-collection-worker.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent root worker for fixed Switch Status collection requests。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/switch_collection_gate.py"><td><code>monitor/switch_collection_gate.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared cooldown gate for managed automatic and page Switch collection。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/collection_ufm_run_binding.py"><td><code>monitor/tools/collection_ufm_run_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/collection_v2_emitter.py"><td><code>monitor/tools/collection_v2_emitter.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Publish one worker-bound Switch collection child from exact run artifacts。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/dot_to_html.py"><td><code>monitor/tools/dot_to_html.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Convert LLDP-style Graphviz DOT links into an interactive HTML topology。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/issue_tracker_activity_source.py"><td><code>monitor/tools/issue_tracker_activity_source.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fail-closed, local Ethernet report observation; not a collection cycle。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/issue_tracker_cycle_source.py"><td><code>monitor/tools/issue_tracker_cycle_source.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read-only C-23 cycle ledger projection for later REQ7 qualification。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/switch_collection_gate.py"><td><code>monitor/tools/switch_collection_gate.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared cooldown gate for managed automatic and page Switch collection。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/ztp-monitor-control.cgi"><td><code>monitor/ztp-monitor-control.cgi</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Restricted CGI endpoint for pausing/resuming the persistent ZTP monitor。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
           </tbody></table></div>
         </details>
@@ -708,7 +708,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 508 个文件</summary>
+          <summary><code>test_cases/</code> — 509 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -840,7 +840,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_collection_d70_retirement.py"><td><code>test_cases/test_collection_d70_retirement.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>The D-70 UFM collection pipeline is retired (codex REQ7 retirement, batch 2, 2026-10-24)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_collection_d70_retirement_workflow.py"><td><code>test_cases/test_collection_d70_retirement_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow: a completed IB prod cycle carries only its base roles, and a D-70-shaped IB child is refused end。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_collection_lock_owner.py"><td><code>test_cases/test_collection_lock_owner.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>I-029 (v3.1.2 WP-9, M6): the collection lock ``cron.lock`` belongs to the operator。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_collection_ufm_run_binding.py"><td><code>test_cases/test_collection_ufm_run_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct: monitor/collection_ufm_run_binding.py binds one worker cycle&#x27;s UFM IB analysis (REQ7 R1,。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_collection_ufm_run_binding.py"><td><code>test_cases/test_collection_ufm_run_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct: monitor/tools/collection_ufm_run_binding.py binds one worker cycle&#x27;s UFM IB analysis (REQ7 R1,。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_collection_v2_emitter_contract.py"><td><code>test_cases/test_collection_v2_emitter_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent direct contract for the private A4 collection-v2 publisher。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_collector_inventory_pubkey.py"><td><code>test_cases/test_collector_inventory_pubkey.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for the collectors&#x27; management-key binding。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_collector_inventory_pubkey_workflow.py"><td><code>test_cases/test_collector_inventory_pubkey_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Scenario contract across all three published collector entrypoints。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1210,6 +1210,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_ztp_group_handoff.py"><td><code>test_cases/test_ztp_group_handoff.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Contracts for type-scoped ZTP-to-Switch collection handoff。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ztp_group_handoff_display.py"><td><code>test_cases/test_ztp_group_handoff_display.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Display and audit contracts for environment-scoped ZTP handoff。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ztp_http_identity_binding.py"><td><code>test_cases/test_ztp_http_identity_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Regression tests for dual-path OOB-leaf ZTP identity correlation。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_ztp_monitor_shared_module_move.py"><td><code>test_cases/test_ztp_monitor_shared_module_move.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>R-039 ZTP-MOVE: the shared ZTP/monitor modules move to ztp/tools/ and monitor/tools/ as one pure path move。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ztp_monitor_watch_resilience.py"><td><code>test_cases/test_ztp_monitor_watch_resilience.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for resilient ZTP monitor watch cycles。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ztp_monitor_watch_runtime_workflow.py"><td><code>test_cases/test_ztp_monitor_watch_runtime_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Real-script workflow contracts for ZTP monitor watch resilience。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ztp_prefix_runtime_boundary.py"><td><code>test_cases/test_ztp_prefix_runtime_boundary.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Targeted tests for custom ZTP prefix runtime ownership boundaries。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1341,8 +1342,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <summary><code>ztp/</code> — 71 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="ztp/backup/README.md"><td><code>ztp/backup/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：交换机配置备份。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="ztp/backup/_bounded_process.py"><td><code>ztp/backup/_bounded_process.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed bounded command boundary for the backup collector。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="ztp/backup/_bounded_process_launcher.py"><td><code>ztp/backup/_bounded_process_launcher.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed sibling launcher for the backup bounded command boundary。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/backup/permission-sweep.py"><td><code>ztp/backup/permission-sweep.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Inventory and narrowly tighten an existing managed backup tree。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/backup/yaml-collect.py"><td><code>ztp/backup/yaml-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>读取当前目录下 *devices_config*.csv 文件，SSH 进每台设备备份 startup.yaml、收集 MAC 和序列号。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/config/cumulus/README.md"><td><code>ztp/config/cumulus/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：Cumulus 配置发布。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
@@ -1382,7 +1381,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"><td><code>ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Usage: python3 b-xlsx_to_dot.py [-y] [--deployment-scope all|prod|air]。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/cumulus/template/P2P/lldp-analyze-tool"><td><code>ztp/config/cumulus/template/P2P/lldp-analyze-tool</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../tools/lldp-analyze-tool。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/cumulus/template/P2P/lldpq-template.dot"><td><code>ztp/config/cumulus/template/P2P/lldpq-template.dot</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>属于“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”的 lldpq-template.dot；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="ztp/config/ib_topology_provenance.py"><td><code>ztp/config/ib_topology_provenance.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Byte-bound IB CVT and validation-report provenance。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/config/isc-dhcp-server/c1-generate_dhcp.py"><td><code>ztp/config/isc-dhcp-server/c1-generate_dhcp.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>读取当前目录下的 CSV 文件，生成 dhcpd.conf、dhcpd_eth.hosts、。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/config/nvos/README.md"><td><code>ztp/config/nvos/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：NVOS 配置发布。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="ztp/config/nvos/d-hostname2mac.py"><td><code>ztp/config/nvos/d-hostname2mac.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../cumulus/d-hostname2mac.py。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
@@ -1396,21 +1394,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="ztp/config/nvos/template/P2P/ibdiagnet-analyze-tool"><td><code>ztp/config/nvos/template/P2P/ibdiagnet-analyze-tool</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../tools/ibdiagnet-analyze-tool。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/nvos/template/P2P/p2p-to-validation.py"><td><code>ztp/config/nvos/template/P2P/p2p-to-validation.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Convert CL/CS link sheets in an XLSX workbook to a CVT workbook。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/nvos/template/README.md"><td><code>ztp/config/nvos/template/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：NVOS 配置生成工作目录。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="ztp/config/topology_rules.py"><td><code>ztp/config/topology_rules.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared, dependency-free inventory classification rules。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="ztp/config_sync_authority.py"><td><code>ztp/config_sync_authority.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Local single-writer F02 generations; not an independent rollback backend。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="ztp/dhcp_runtime_inventory.py"><td><code>ztp/dhcp_runtime_inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build a read-only inventory of DHCP clients not yet bound to project MACs。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="ztp/dynamic_air_inventory.py"><td><code>ztp/dynamic_air_inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Resolve AIR-only Cumulus nodes that receive dynamic DHCP addresses。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="ztp/environment_probe.py"><td><code>ztp/environment_probe.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Determine whether this collector currently reaches Production or AIR。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/manual-reset.py"><td><code>ztp/manual-reset.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Recover selected switches with a fixed family-specific NVUE action。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/manual-ztp.py"><td><code>ztp/manual-ztp.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Safely trigger ZTP on explicitly selected project switches。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="ztp/nvue_normalizer.py"><td><code>ztp/nvue_normalizer.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared normalization for compact selectors emitted by ``nv config show``。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/optimize/README.md"><td><code>ztp/optimize/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：配置反馈与多来源比较。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="ztp/optimize/feedback.py"><td><code>ztp/optimize/feedback.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>从 yaml-collect.py 采集结果反向解析，按 02-devices_config-eth.csv 格式填写。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/optimize/issue-tracker/BUNDLE_TEMPLATE.md"><td><code>ztp/optimize/issue-tracker/BUNDLE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：OPT-NNN：问题标题。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="ztp/optimize/sample_links.py"><td><code>ztp/optimize/sample_links.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create the per-project inputs consumed by feedback.py comparisons。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/templates/README.md"><td><code>ztp/templates/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：ZTP Bootstrap 不可变模板。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="ztp/templates/ztp-bootstrap.sh"><td><code>ztp/templates/ztp-bootstrap.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Cumulus Linux ZTP FLAG。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/templates/ztp.json"><td><code>ztp/templates/ztp.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/_bounded_process.py"><td><code>ztp/tools/_bounded_process.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed bounded command boundary for the backup collector。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/_bounded_process_launcher.py"><td><code>ztp/tools/_bounded_process_launcher.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fixed sibling launcher for the backup bounded command boundary。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/config_sync_authority.py"><td><code>ztp/tools/config_sync_authority.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Local single-writer F02 generations; not an independent rollback backend。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/dhcp_runtime_inventory.py"><td><code>ztp/tools/dhcp_runtime_inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build a read-only inventory of DHCP clients not yet bound to project MACs。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/dynamic_air_inventory.py"><td><code>ztp/tools/dynamic_air_inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Resolve AIR-only Cumulus nodes that receive dynamic DHCP addresses。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/environment_probe.py"><td><code>ztp/tools/environment_probe.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Determine whether this collector currently reaches Production or AIR。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/ib_topology_provenance.py"><td><code>ztp/tools/ib_topology_provenance.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Byte-bound IB CVT and validation-report provenance。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/nvue_normalizer.py"><td><code>ztp/tools/nvue_normalizer.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared normalization for compact selectors emitted by ``nv config show``。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/sample_links.py"><td><code>ztp/tools/sample_links.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create the per-project inputs consumed by feedback.py comparisons。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/topology_rules.py"><td><code>ztp/tools/topology_rules.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared, dependency-free inventory classification rules。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-dockerignore" class="catalog-group">
@@ -1477,7 +1478,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>662</strong> 个脚本型文件</span>
+          <span><strong>663</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -2225,60 +2226,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>python3 -B -m py_compile infra/ubuntu24_host.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
         <h4 id="v2-script-group-monitor" data-nav-title="monitor/ 脚本">monitor/ — 19 个脚本</h4>
-        <details data-script-reference="monitor/collection_ufm_run_binding.py" class="script-reference">
-          <summary><code>monitor/collection_ufm_run_binding.py</code> — Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
-            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B monitor/collection_ufm_run_binding.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile monitor/collection_ufm_run_binding.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="monitor/collection_v2_emitter.py" class="script-reference">
-          <summary><code>monitor/collection_v2_emitter.py</code> — Publish one worker-bound Switch collection child from exact run artifacts。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Publish one worker-bound Switch collection child from exact run artifacts。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
-            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B monitor/collection_v2_emitter.py [options]</dd>
-            <dt>主要参数：</dt><dd>--context-file, --legacy-result-file, --planned-file, --info, --link, --csv, --activity, --ufm-run-record</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B monitor/collection_v2_emitter.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="monitor/dot_to_html.py" class="script-reference">
-          <summary><code>monitor/dot_to_html.py</code> — Convert LLDP-style Graphviz DOT links into an interactive HTML topology。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Convert LLDP-style Graphviz DOT links into an interactive HTML topology。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
-            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B monitor/dot_to_html.py [options]</dd>
-            <dt>主要参数：</dt><dd>-f, --dot-file, -d, --directory, --network-list, --network-exclude, -o, --output</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B monitor/dot_to_html.py --help</code></pre></div>
-        </details>
         <details data-script-reference="monitor/generate-monitor-html.py" class="script-reference">
           <summary><code>monitor/generate-monitor-html.py</code> — generate-monitor-html.py — 以太网监控仪表板。</summary>
           <div class="script-body"><dl>
@@ -2423,42 +2370,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B monitor/issue-tracker/update-engine.py --help</code></pre></div>
         </details>
-        <details data-script-reference="monitor/issue_tracker_activity_source.py" class="script-reference">
-          <summary><code>monitor/issue_tracker_activity_source.py</code> — Fail-closed, local Ethernet report observation; not a collection cycle。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fail-closed, local Ethernet report observation; not a collection cycle。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
-            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B monitor/issue_tracker_activity_source.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile monitor/issue_tracker_activity_source.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="monitor/issue_tracker_cycle_source.py" class="script-reference">
-          <summary><code>monitor/issue_tracker_cycle_source.py</code> — Read-only C-23 cycle ledger projection for later REQ7 qualification。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Read-only C-23 cycle ledger projection for later REQ7 qualification。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
-            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B monitor/issue_tracker_cycle_source.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile monitor/issue_tracker_cycle_source.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
         <details data-script-reference="monitor/manual-ztp-control.cgi" class="script-reference">
           <summary><code>monitor/manual-ztp-control.cgi</code> — Restricted CGI endpoint for independent exact-hostname ZTP requests。</summary>
           <div class="script-body"><dl>
@@ -2531,15 +2442,105 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; --host-role=management-server --prod</code></pre></div>
         </details>
-        <details data-script-reference="monitor/switch_collection_gate.py" class="script-reference">
-          <summary><code>monitor/switch_collection_gate.py</code> — Shared cooldown gate for managed automatic and page Switch collection。</summary>
+        <details data-script-reference="monitor/tools/collection_ufm_run_binding.py" class="script-reference">
+          <summary><code>monitor/tools/collection_ufm_run_binding.py</code> — Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
+            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B monitor/tools/collection_ufm_run_binding.py [options]</dd>
+            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m py_compile monitor/tools/collection_ufm_run_binding.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="monitor/tools/collection_v2_emitter.py" class="script-reference">
+          <summary><code>monitor/tools/collection_v2_emitter.py</code> — Publish one worker-bound Switch collection child from exact run artifacts。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Publish one worker-bound Switch collection child from exact run artifacts。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
+            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B monitor/tools/collection_v2_emitter.py [options]</dd>
+            <dt>主要参数：</dt><dd>--context-file, --legacy-result-file, --planned-file, --info, --link, --csv, --activity, --ufm-run-record</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B monitor/tools/collection_v2_emitter.py --help</code></pre></div>
+        </details>
+        <details data-script-reference="monitor/tools/dot_to_html.py" class="script-reference">
+          <summary><code>monitor/tools/dot_to_html.py</code> — Convert LLDP-style Graphviz DOT links into an interactive HTML topology。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Convert LLDP-style Graphviz DOT links into an interactive HTML topology。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
+            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B monitor/tools/dot_to_html.py [options]</dd>
+            <dt>主要参数：</dt><dd>-f, --dot-file, -d, --directory, --network-list, --network-exclude, -o, --output</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B monitor/tools/dot_to_html.py --help</code></pre></div>
+        </details>
+        <details data-script-reference="monitor/tools/issue_tracker_activity_source.py" class="script-reference">
+          <summary><code>monitor/tools/issue_tracker_activity_source.py</code> — Fail-closed, local Ethernet report observation; not a collection cycle。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Fail-closed, local Ethernet report observation; not a collection cycle。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
+            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B monitor/tools/issue_tracker_activity_source.py [options]</dd>
+            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m py_compile monitor/tools/issue_tracker_activity_source.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="monitor/tools/issue_tracker_cycle_source.py" class="script-reference">
+          <summary><code>monitor/tools/issue_tracker_cycle_source.py</code> — Read-only C-23 cycle ledger projection for later REQ7 qualification。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Read-only C-23 cycle ledger projection for later REQ7 qualification。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
+            <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B monitor/tools/issue_tracker_cycle_source.py [options]</dd>
+            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m py_compile monitor/tools/issue_tracker_cycle_source.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="monitor/tools/switch_collection_gate.py" class="script-reference">
+          <summary><code>monitor/tools/switch_collection_gate.py</code> — Shared cooldown gate for managed automatic and page Switch collection。</summary>
           <div class="script-body"><dl>
             <dt>作用：</dt><dd>Shared cooldown gate for managed automatic and page Switch collection。</dd>
             <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
             <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
             <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
             <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 monitor/switch_collection_gate.py 中的公开函数/类</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 monitor/tools/switch_collection_gate.py 中的公开函数/类</dd>
             <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
             <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
             <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
@@ -2640,7 +2641,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 478 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 479 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -4460,9 +4461,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_collection_lock_owner</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_collection_ufm_run_binding.py" class="script-reference">
-          <summary><code>test_cases/test_collection_ufm_run_binding.py</code> — Direct: monitor/collection_ufm_run_binding.py binds one worker cycle&#x27;s UFM IB analysis (REQ7 R1,。</summary>
+          <summary><code>test_cases/test_collection_ufm_run_binding.py</code> — Direct: monitor/tools/collection_ufm_run_binding.py binds one worker cycle&#x27;s UFM IB analysis (REQ7 R1,。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Direct: monitor/collection_ufm_run_binding.py binds one worker cycle&#x27;s UFM IB analysis (REQ7 R1,。</dd>
+            <dt>作用：</dt><dd>Direct: monitor/tools/collection_ufm_run_binding.py binds one worker cycle&#x27;s UFM IB analysis (REQ7 R1,。</dd>
             <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
             <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
             <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
@@ -11119,6 +11120,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ztp_http_identity_binding</code></pre></div>
         </details>
+        <details data-script-reference="test_cases/test_ztp_monitor_shared_module_move.py" class="script-reference">
+          <summary><code>test_cases/test_ztp_monitor_shared_module_move.py</code> — R-039 ZTP-MOVE: the shared ZTP/monitor modules move to ztp/tools/ and monitor/tools/ as one pure path move。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>R-039 ZTP-MOVE: the shared ZTP/monitor modules move to ztp/tools/ and monitor/tools/ as one pure path move。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_ztp_monitor_shared_module_move</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ztp_monitor_shared_module_move</code></pre></div>
+        </details>
         <details data-script-reference="test_cases/test_ztp_monitor_watch_resilience.py" class="script-reference">
           <summary><code>test_cases/test_ztp_monitor_watch_resilience.py</code> — Direct contracts for resilient ZTP monitor watch cycles。</summary>
           <div class="script-body"><dl>
@@ -12993,42 +13012,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>rg -n &quot;ztp_service_runtime&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <h4 id="v2-script-group-ztp" data-nav-title="ztp/ 脚本">ztp/ — 23 个脚本</h4>
-        <details data-script-reference="ztp/backup/_bounded_process.py" class="script-reference">
-          <summary><code>ztp/backup/_bounded_process.py</code> — Fixed bounded command boundary for the backup collector。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fixed bounded command boundary for the backup collector。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是备份命令的固定内部进程边界，不是操作员入口。</dd>
-            <dt>运行环境：</dt><dd>随 yaml-collect.py 的受管备份流程运行，不单独取得设备访问或发布权限。</dd>
-            <dt>使用场景：</dt><dd>collector 通过同目录原件加载边界；固定 launcher 监督单次命令并分别报告原命令与锚点状态。</dd>
-            <dt>前置条件：</dt><dd>同目录辅助原件、摘要、调用者和私有管道身份有效；内部 launcher 固定使用 -I -B，禁止独立拼装调用。</dd>
-            <dt>语法/调用方式：</dt><dd>仅由 ztp/backup/yaml-collect.py 加载并通过固定同目录 launcher 编排。</dd>
-            <dt>主要参数：</dt><dd>无独立 CLI；内部 FD、nonce 和期限参数不是操作员输入。</dd>
-            <dt>输入：</dt><dd>collector 已核验的命令、环境、期限和私有 FD；不接收操作员替换的辅助脚本。</dd>
-            <dt>输出/状态：</dt><dd>有界输出、真实命令状态与独立锚点收尾事实；未知或收尾失败不得报告成功。</dd>
-            <dt>成功判据：</dt><dd>上层备份流程完成原件与收尾检查；单个内部返回码不是备份完成或发布证明。</dd>
-            <dt>失败恢复：</dt><dd>保留原始失败和日志，由 collector 失败关闭；不单独执行 launcher 或按裸 PID 清理。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m unittest -v test_cases.test_backup_bounded_process_workflow  # 仅本地开发验证</code></pre></div>
-        </details>
-        <details data-script-reference="ztp/backup/_bounded_process_launcher.py" class="script-reference">
-          <summary><code>ztp/backup/_bounded_process_launcher.py</code> — Fixed sibling launcher for the backup bounded command boundary。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Fixed sibling launcher for the backup bounded command boundary。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是备份命令的固定内部进程边界，不是操作员入口。</dd>
-            <dt>运行环境：</dt><dd>随 yaml-collect.py 的受管备份流程运行，不单独取得设备访问或发布权限。</dd>
-            <dt>使用场景：</dt><dd>collector 通过同目录原件加载边界；固定 launcher 监督单次命令并分别报告原命令与锚点状态。</dd>
-            <dt>前置条件：</dt><dd>同目录辅助原件、摘要、调用者和私有管道身份有效；内部 launcher 固定使用 -I -B，禁止独立拼装调用。</dd>
-            <dt>语法/调用方式：</dt><dd>仅由 ztp/backup/yaml-collect.py 加载并通过固定同目录 launcher 编排。</dd>
-            <dt>主要参数：</dt><dd>无独立 CLI；内部 FD、nonce 和期限参数不是操作员输入。</dd>
-            <dt>输入：</dt><dd>collector 已核验的命令、环境、期限和私有 FD；不接收操作员替换的辅助脚本。</dd>
-            <dt>输出/状态：</dt><dd>有界输出、真实命令状态与独立锚点收尾事实；未知或收尾失败不得报告成功。</dd>
-            <dt>成功判据：</dt><dd>上层备份流程完成原件与收尾检查；单个内部返回码不是备份完成或发布证明。</dd>
-            <dt>失败恢复：</dt><dd>保留原始失败和日志，由 collector 失败关闭；不单独执行 launcher 或按裸 PID 清理。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m unittest -v test_cases.test_backup_bounded_process_workflow  # 仅本地开发验证</code></pre></div>
-        </details>
         <details data-script-reference="ztp/backup/permission-sweep.py" class="script-reference">
           <summary><code>ztp/backup/permission-sweep.py</code> — Inventory and narrowly tighten an existing managed backup tree。</summary>
           <div class="script-body"><dl>
@@ -13119,24 +13102,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py --help</code></pre></div>
         </details>
-        <details data-script-reference="ztp/config/ib_topology_provenance.py" class="script-reference">
-          <summary><code>ztp/config/ib_topology_provenance.py</code> — Byte-bound IB CVT and validation-report provenance。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Byte-bound IB CVT and validation-report provenance。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器、容器或设备 bootstrap 环境，取决于脚本职责。</dd>
-            <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B ztp/config/ib_topology_provenance.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile ztp/config/ib_topology_provenance.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
         <details data-script-reference="ztp/config/isc-dhcp-server/c1-generate_dhcp.py" class="script-reference">
           <summary><code>ztp/config/isc-dhcp-server/c1-generate_dhcp.py</code> — 读取当前目录下的 CSV 文件，生成 dhcpd.conf、dhcpd_eth.hosts、。</summary>
           <div class="script-body"><dl>
@@ -13209,96 +13174,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B ztp/config/nvos/template/P2P/p2p-to-validation.py --help</code></pre></div>
         </details>
-        <details data-script-reference="ztp/config/topology_rules.py" class="script-reference">
-          <summary><code>ztp/config/topology_rules.py</code> — Shared, dependency-free inventory classification rules。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Shared, dependency-free inventory classification rules。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器、容器或设备 bootstrap 环境，取决于脚本职责。</dd>
-            <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B ztp/config/topology_rules.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile ztp/config/topology_rules.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="ztp/config_sync_authority.py" class="script-reference">
-          <summary><code>ztp/config_sync_authority.py</code> — Local single-writer F02 generations; not an independent rollback backend。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Local single-writer F02 generations; not an independent rollback backend。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/config_sync_authority.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --project, --tool-inputs</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;config_sync_authority&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="ztp/dhcp_runtime_inventory.py" class="script-reference">
-          <summary><code>ztp/dhcp_runtime_inventory.py</code> — Build a read-only inventory of DHCP clients not yet bound to project MACs。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Build a read-only inventory of DHCP clients not yet bound to project MACs。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/dhcp_runtime_inventory.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --dhcp-log, --journal, --journal-since, --leases, --inventory, --output, --include-known, --format, --stdout</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;dhcp_runtime_inventory&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="ztp/dynamic_air_inventory.py" class="script-reference">
-          <summary><code>ztp/dynamic_air_inventory.py</code> — Resolve AIR-only Cumulus nodes that receive dynamic DHCP addresses。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Resolve AIR-only Cumulus nodes that receive dynamic DHCP addresses。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/dynamic_air_inventory.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --inventory, --air-json, --leases, --format, --resolved-only, --include-static-transitions</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;dynamic_air_inventory&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="ztp/environment_probe.py" class="script-reference">
-          <summary><code>ztp/environment_probe.py</code> — Determine whether this collector currently reaches Production or AIR。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Determine whether this collector currently reaches Production or AIR。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/environment_probe.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --inventory, --user, --timeout, --max-probes, --json, --allow-single-environment, --type, --air, --prod</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;environment_probe&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
         <details data-script-reference="ztp/manual-reset.py" class="script-reference">
           <summary><code>ztp/manual-reset.py</code> — Recover selected switches with a fixed family-specific NVUE action。</summary>
           <div class="script-body"><dl>
@@ -13335,24 +13210,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>sudo python3 -B ztp/manual-ztp.py &lt;device&gt; -p &lt;project&gt; --prod</code></pre></div>
         </details>
-        <details data-script-reference="ztp/nvue_normalizer.py" class="script-reference">
-          <summary><code>ztp/nvue_normalizer.py</code> — Shared normalization for compact selectors emitted by ``nv config show``。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Shared normalization for compact selectors emitted by ``nv config show``。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/nvue_normalizer.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;nvue_normalizer&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
         <details data-script-reference="ztp/optimize/feedback.py" class="script-reference">
           <summary><code>ztp/optimize/feedback.py</code> — 从 yaml-collect.py 采集结果反向解析，按 02-devices_config-eth.csv 格式填写。</summary>
           <div class="script-body"><dl>
@@ -13371,24 +13228,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B ztp/optimize/feedback.py --help</code></pre></div>
         </details>
-        <details data-script-reference="ztp/optimize/sample_links.py" class="script-reference">
-          <summary><code>ztp/optimize/sample_links.py</code> — Create the per-project inputs consumed by feedback.py comparisons。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Create the per-project inputs consumed by feedback.py comparisons。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>管理服务器、容器或设备 bootstrap 环境，取决于脚本职责。</dd>
-            <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B ztp/optimize/sample_links.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile ztp/optimize/sample_links.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
         <details data-script-reference="ztp/templates/ztp-bootstrap.sh" class="script-reference">
           <summary><code>ztp/templates/ztp-bootstrap.sh</code> — Cumulus Linux ZTP FLAG。</summary>
           <div class="script-body"><dl>
@@ -13406,6 +13245,186 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; --host-role=management-server --prod</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/_bounded_process.py" class="script-reference">
+          <summary><code>ztp/tools/_bounded_process.py</code> — Fixed bounded command boundary for the backup collector。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Fixed bounded command boundary for the backup collector。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是备份命令的固定内部进程边界，不是操作员入口。</dd>
+            <dt>运行环境：</dt><dd>随 yaml-collect.py 的受管备份流程运行，不单独取得设备访问或发布权限。</dd>
+            <dt>使用场景：</dt><dd>collector 通过 ztp/tools/ 下的固定原件加载边界；固定 launcher 监督单次命令并分别报告原命令与锚点状态。</dd>
+            <dt>前置条件：</dt><dd>ztp/tools/ 下的辅助原件、摘要、调用者和私有管道身份有效；内部 launcher 固定使用 -I -B，禁止独立拼装调用。</dd>
+            <dt>语法/调用方式：</dt><dd>仅由 ztp/backup/yaml-collect.py 从 ztp/tools/ 加载并通过固定同目录 launcher 编排。</dd>
+            <dt>主要参数：</dt><dd>无独立 CLI；内部 FD、nonce 和期限参数不是操作员输入。</dd>
+            <dt>输入：</dt><dd>collector 已核验的命令、环境、期限和私有 FD；不接收操作员替换的辅助脚本。</dd>
+            <dt>输出/状态：</dt><dd>有界输出、真实命令状态与独立锚点收尾事实；未知或收尾失败不得报告成功。</dd>
+            <dt>成功判据：</dt><dd>上层备份流程完成原件与收尾检查；单个内部返回码不是备份完成或发布证明。</dd>
+            <dt>失败恢复：</dt><dd>保留原始失败和日志，由 collector 失败关闭；不单独执行 launcher 或按裸 PID 清理。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m unittest -v test_cases.test_backup_bounded_process_workflow  # 仅本地开发验证</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/_bounded_process_launcher.py" class="script-reference">
+          <summary><code>ztp/tools/_bounded_process_launcher.py</code> — Fixed sibling launcher for the backup bounded command boundary。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Fixed sibling launcher for the backup bounded command boundary。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是备份命令的固定内部进程边界，不是操作员入口。</dd>
+            <dt>运行环境：</dt><dd>随 yaml-collect.py 的受管备份流程运行，不单独取得设备访问或发布权限。</dd>
+            <dt>使用场景：</dt><dd>collector 通过 ztp/tools/ 下的固定原件加载边界；固定 launcher 监督单次命令并分别报告原命令与锚点状态。</dd>
+            <dt>前置条件：</dt><dd>ztp/tools/ 下的辅助原件、摘要、调用者和私有管道身份有效；内部 launcher 固定使用 -I -B，禁止独立拼装调用。</dd>
+            <dt>语法/调用方式：</dt><dd>仅由 ztp/backup/yaml-collect.py 从 ztp/tools/ 加载并通过固定同目录 launcher 编排。</dd>
+            <dt>主要参数：</dt><dd>无独立 CLI；内部 FD、nonce 和期限参数不是操作员输入。</dd>
+            <dt>输入：</dt><dd>collector 已核验的命令、环境、期限和私有 FD；不接收操作员替换的辅助脚本。</dd>
+            <dt>输出/状态：</dt><dd>有界输出、真实命令状态与独立锚点收尾事实；未知或收尾失败不得报告成功。</dd>
+            <dt>成功判据：</dt><dd>上层备份流程完成原件与收尾检查；单个内部返回码不是备份完成或发布证明。</dd>
+            <dt>失败恢复：</dt><dd>保留原始失败和日志，由 collector 失败关闭；不单独执行 launcher 或按裸 PID 清理。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m unittest -v test_cases.test_backup_bounded_process_workflow  # 仅本地开发验证</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/config_sync_authority.py" class="script-reference">
+          <summary><code>ztp/tools/config_sync_authority.py</code> — Local single-writer F02 generations; not an independent rollback backend。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Local single-writer F02 generations; not an independent rollback backend。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/tools/config_sync_authority.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --project, --tool-inputs</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;config_sync_authority&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/dhcp_runtime_inventory.py" class="script-reference">
+          <summary><code>ztp/tools/dhcp_runtime_inventory.py</code> — Build a read-only inventory of DHCP clients not yet bound to project MACs。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Build a read-only inventory of DHCP clients not yet bound to project MACs。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/tools/dhcp_runtime_inventory.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --dhcp-log, --journal, --journal-since, --leases, --inventory, --output, --include-known, --format, --stdout</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;dhcp_runtime_inventory&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/dynamic_air_inventory.py" class="script-reference">
+          <summary><code>ztp/tools/dynamic_air_inventory.py</code> — Resolve AIR-only Cumulus nodes that receive dynamic DHCP addresses。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Resolve AIR-only Cumulus nodes that receive dynamic DHCP addresses。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/tools/dynamic_air_inventory.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --inventory, --air-json, --leases, --format, --resolved-only, --include-static-transitions</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;dynamic_air_inventory&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/environment_probe.py" class="script-reference">
+          <summary><code>ztp/tools/environment_probe.py</code> — Determine whether this collector currently reaches Production or AIR。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Determine whether this collector currently reaches Production or AIR。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/tools/environment_probe.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI；源码中出现的内部选项包括 --inventory, --user, --timeout, --max-probes, --json, --allow-single-environment, --type, --air, --prod</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;environment_probe&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/ib_topology_provenance.py" class="script-reference">
+          <summary><code>ztp/tools/ib_topology_provenance.py</code> — Byte-bound IB CVT and validation-report provenance。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Byte-bound IB CVT and validation-report provenance。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器、容器或设备 bootstrap 环境，取决于脚本职责。</dd>
+            <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B ztp/tools/ib_topology_provenance.py [options]</dd>
+            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m py_compile ztp/tools/ib_topology_provenance.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/nvue_normalizer.py" class="script-reference">
+          <summary><code>ztp/tools/nvue_normalizer.py</code> — Shared normalization for compact selectors emitted by ``nv config show``。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Shared normalization for compact selectors emitted by ``nv config show``。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/tools/nvue_normalizer.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;nvue_normalizer&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/sample_links.py" class="script-reference">
+          <summary><code>ztp/tools/sample_links.py</code> — Create the per-project inputs consumed by feedback.py comparisons。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Create the per-project inputs consumed by feedback.py comparisons。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器、容器或设备 bootstrap 环境，取决于脚本职责。</dd>
+            <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B ztp/tools/sample_links.py [options]</dd>
+            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m py_compile ztp/tools/sample_links.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/topology_rules.py" class="script-reference">
+          <summary><code>ztp/tools/topology_rules.py</code> — Shared, dependency-free inventory classification rules。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Shared, dependency-free inventory classification rules。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>管理服务器、容器或设备 bootstrap 环境，取决于脚本职责。</dd>
+            <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B ztp/tools/topology_rules.py [options]</dd>
+            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B -m py_compile ztp/tools/topology_rules.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
         <!-- END GENERATED USER MANUAL SCRIPT REFERENCE -->
       </section>

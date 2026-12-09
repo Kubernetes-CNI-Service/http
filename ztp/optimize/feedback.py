@@ -39,7 +39,7 @@ import tempfile
 import zipfile
 import yaml
 
-SCRIPT_IMPORT_DIR = str(Path(__file__).resolve().parent)
+SCRIPT_IMPORT_DIR = str(Path(__file__).resolve().parents[1] / "tools")
 if SCRIPT_IMPORT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_IMPORT_DIR)
 HTTP_ROOT_IMPORT_DIR = str(Path(__file__).resolve().parents[2])
@@ -52,7 +52,7 @@ from sample_links import (
     project_from_sample_path,
     update_sample_links,
 )
-from ztp.nvue_normalizer import (
+from ztp.tools.nvue_normalizer import (
     deep_merge_nvue as _deep_merge,
     expand_nvue_selector as _expand_nvue_selector,
     normalize_nvue_selectors,

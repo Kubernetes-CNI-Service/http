@@ -605,7 +605,7 @@ def _refresh_optimize_sample_links(target_dir):
     if project is None:
         return True  # NVOS or a standalone/test output outside DAY0-Prepare.
 
-    module_path = _OPTIMIZE_DIR / "sample_links.py"
+    module_path = _HTTP_ROOT / "ztp" / "tools" / "sample_links.py"
     if not module_path.is_file():
         print(f"[ERROR] 已发布配置，但找不到 optimize 链接模块：{module_path}")
         return False

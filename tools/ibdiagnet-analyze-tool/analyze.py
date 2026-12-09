@@ -12,7 +12,7 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT))
-sys.path.insert(0, str(PROJECT.parents[1] / "ztp/config"))
+sys.path.insert(0, str(PROJECT.parents[1] / "ztp/tools"))
 
 from lib.snapshot import default_report_path, is_supported_archive
 from scripts.validate_ib_topology import (

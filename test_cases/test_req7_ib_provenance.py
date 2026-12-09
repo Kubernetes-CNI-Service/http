@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class IbCvtProvenanceDirectTests(unittest.TestCase):
     def test_standalone_digest_refuses_nonregular_leaf_before_attempting_open(self):
-        from ztp.config import ib_topology_provenance as provenance
+        from ztp.tools import ib_topology_provenance as provenance
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve(); source = root / 'owned-pipe'
             os.mkfifo(source, mode=0o600)
@@ -36,7 +36,7 @@ class IbCvtProvenanceDirectTests(unittest.TestCase):
     def test_regular_digest_does_not_reuse_old_content_after_inplace_write(self):
         # Kept from the D-70 pipeline-scope variant (REQ7 retirement batch 2, 2026-10-24): the borrowing
         # scope is gone, the retained standalone digest must still hash the current bytes every time.
-        from ztp.config import ib_topology_provenance as provenance
+        from ztp.tools import ib_topology_provenance as provenance
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve(); source = root / 'independent-input'
             source.write_bytes(b'original'); before = source.stat()
@@ -82,7 +82,7 @@ class IbCvtProvenanceDirectTests(unittest.TestCase):
             self.assertFalse((private / "report.xlsx").exists())
 
     def test_cvt_sidecar_binds_exact_source_and_output_bytes(self):
-        from ztp.config.ib_topology_provenance import (
+        from ztp.tools.ib_topology_provenance import (
             ProvenanceError, read_cvt_provenance, sidecar_path,
             write_cvt_provenance,
         )
@@ -146,7 +146,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
 
     def write_legacy_seven_role_sidecar(self):
         """The sidecar a pre-v3.1.6 converter wrote when 02-devices_config.csv was beside it."""
-        from ztp.config.ib_topology_provenance import sidecar_path, write_cvt_provenance
+        from ztp.tools.ib_topology_provenance import sidecar_path, write_cvt_provenance
 
         write_cvt_provenance(self.cvt, self.sources)
         sidecar = sidecar_path(self.cvt)
@@ -158,7 +158,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         return record
 
     def test_a_legacy_devices_entry_is_accepted_and_its_bytes_are_never_reread(self):
-        from ztp.config import ib_topology_provenance as provenance
+        from ztp.tools import ib_topology_provenance as provenance
 
         legacy = self.write_legacy_seven_role_sidecar()
         self.assertEqual(legacy, provenance.read_cvt_provenance(self.cvt))
@@ -180,7 +180,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         self.assertTrue(changed(record), "an unreadable device list also differs from the one recorded")
 
     def test_a_cvt_without_a_devices_entry_never_reports_a_device_list_change(self):
-        from ztp.config import ib_topology_provenance as provenance
+        from ztp.tools import ib_topology_provenance as provenance
 
         changed = getattr(provenance, "devices_changed_since_cvt", None)
         self.assertTrue(callable(changed), "the closed loop asks whether the device list moved on")
@@ -189,7 +189,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         self.assertFalse(changed(provenance.read_cvt_provenance(self.cvt)))
 
     def test_every_required_role_and_the_cvt_stay_byte_checked_beside_a_legacy_devices_entry(self):
-        from ztp.config.ib_topology_provenance import ProvenanceError, read_cvt_provenance
+        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
 
         self.write_legacy_seven_role_sidecar()
         rewrite_in_place(self.devices, b"hostname,type\nleaf09,ib\n")
@@ -205,7 +205,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
             read_cvt_provenance(self.cvt)
 
     def test_a_malformed_legacy_devices_entry_is_still_refused(self):
-        from ztp.config.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
+        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
 
         good = self.write_legacy_seven_role_sidecar()
         for field, value in (("sha256", "not-a-digest"), ("path", "relative/02-devices_config.csv"),
@@ -223,7 +223,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
             read_cvt_provenance(self.cvt)
 
     def advisory_api(self):
-        from ztp.config import ib_topology_provenance as provenance
+        from ztp.tools import ib_topology_provenance as provenance
 
         api = {name: getattr(provenance, name, None)
                for name in ("devices_advisory", "devices_changed_since_cvt", "recorded_name_column")}
@@ -318,7 +318,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         self.assertIsNone(api["recorded_name_column"](provenance.write_cvt_provenance(self.cvt, self.sources)))
 
     def test_writers_record_exactly_the_six_roles(self):
-        from ztp.config.ib_topology_provenance import (
+        from ztp.tools.ib_topology_provenance import (
             ProvenanceError, capture_sources, sidecar_path, write_cvt_provenance,
         )
 

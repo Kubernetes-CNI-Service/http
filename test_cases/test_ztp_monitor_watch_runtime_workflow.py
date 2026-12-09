@@ -20,7 +20,9 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-for import_root in (ROOT, ROOT / "tools", ROOT / "monitor"):
+# monitor/tools is a package below the repository root, not a top-level import root.
+# Adding monitor would merge its tools into the VM validator's deployment tools namespace.
+for import_root in (ROOT, ROOT / "tools"):
     if str(import_root) not in sys.path:
         sys.path.insert(0, str(import_root))
 

@@ -60,7 +60,7 @@ class IbAnalyzerShippingWorkflowTest(unittest.TestCase):
             upload_contract.UploadPackageContractTests._minimal_package_workspace(self.base))
         workspace = self.workspace
         sources = tracked("tools/ibdiagnet-analyze-tool", "tools/lldp-analyze-tool")
-        sources += ["infiniband/monitor/post-collect.py", "ztp/config/ib_topology_provenance.py"]
+        sources += ["infiniband/monitor/post-collect.py", "ztp/tools/ib_topology_provenance.py"]
         for relative in sources:
             target = workspace / relative
             target.parent.mkdir(parents=True, exist_ok=True)

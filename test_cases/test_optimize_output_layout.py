@@ -40,7 +40,7 @@ def load_module(name: str, path: Path):
 
 
 SAMPLE_LINKS = load_module(
-    "optimize_output_sample_links", OPTIMIZE / "sample_links.py"
+    "optimize_output_sample_links", ROOT / "ztp/tools/sample_links.py"   # R-039: moved from ztp/optimize/
 )
 FEEDBACK = load_module("optimize_output_feedback", OPTIMIZE / "feedback.py")
 

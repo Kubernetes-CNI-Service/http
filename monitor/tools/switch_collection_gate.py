@@ -17,7 +17,7 @@ import time
 from typing import Callable, Optional
 
 
-HTTP_ROOT = Path(__file__).resolve().parent.parent
+HTTP_ROOT = Path(__file__).resolve().parents[2]
 # active_project_identity imports project_contract when it runs: the worker imports this gate before it
 # puts tools/ first and then imports its own interval authorities from project_contract (its import order
 # and its fail-closed import errors are pinned).  Appended, never prepended, so nothing in tools/ may

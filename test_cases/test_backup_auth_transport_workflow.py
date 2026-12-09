@@ -415,10 +415,10 @@ print(TARGET + " ssh-ed25519 " + blob)
         backup.mkdir(parents=True)
         for relative in (
             "ztp/backup/yaml-collect.py",
-            "ztp/backup/_bounded_process.py",
-            "ztp/backup/_bounded_process_launcher.py",
-            "ztp/environment_probe.py",
-            "ztp/dynamic_air_inventory.py",
+            "ztp/tools/_bounded_process.py",
+            "ztp/tools/_bounded_process_launcher.py",
+            "ztp/tools/environment_probe.py",
+            "ztp/tools/dynamic_air_inventory.py",
         ):
             source = ROOT / relative
             target = root / relative
@@ -467,8 +467,9 @@ print(TARGET + " ssh-ed25519 " + blob)
         # The existing class setUp imports the real worker FIRST. This source-
         # contract assertion is only before staging/children, not worker import,
         # not as FileNotFoundError or an accidentally contacted stock SSH.
+        # R-039 (v3.1.10 guide WP-6 :519): the two fixed originals moved from ztp/backup/ to ztp/tools/.
         for name in ("_bounded_process.py", "_bounded_process_launcher.py"):
-            self.assertTrue((ROOT / "ztp/backup" / name).is_file(),
+            self.assertTrue((ROOT / "ztp/tools" / name).is_file(),
                             "FEATURE_CONTRACT_API_ABSENT: fixed backup sibling " + name)
         self.assertFalse(os.path.lexists(ROOT / "project-a"),
                          "synthetic worker project must not resolve a real inventory")
@@ -476,11 +477,12 @@ print(TARGET + " ssh-ed25519 " + blob)
             root = Path(directory).resolve()
             collector, project_output = self._stage_collector_with_m4(root)
             for name in ("_bounded_process.py", "_bounded_process_launcher.py"):
-                self.assertTrue((collector.parent / name).is_file(),
+                staged = collector.parent.parent / "tools" / name
+                self.assertTrue(staged.is_file(),
                                 'staged helper original missing: ' + name)
-                self.assertEqual((collector.parent / name).read_bytes(),
-                                 (ROOT / "ztp/backup" / name).read_bytes())
-                self.assertFalse((collector.parent / name).is_symlink())
+                self.assertEqual(staged.read_bytes(),
+                                 (ROOT / "ztp/tools" / name).read_bytes())
+                self.assertFalse(staged.is_symlink())
             fake_bin = root / "fake-bin"
             fake_bin.mkdir()
             # Test-only exec shim, not a production provider/callback. The

@@ -2,7 +2,7 @@
 
 Expectations come from 问题文档 I-067 合同 (owner Q-058: v3.1.6, manual cron only, YAML backup unchanged) and the
 v3.1.6 guide 8.3 (:2052-2057) and 8.4 C5 workflow (:2071), never from cron.sh or environment_probe.py:
-- run by hand without an environment, cron.sh asks the real ztp/environment_probe.py; when only the Production or
+- run by hand without an environment, cron.sh asks the real ztp/tools/environment_probe.py; when only the Production or
   only the AIR side of eth.csv has valid rows that environment is chosen and the choice is logged
   (「单一有效清单选择」); choosing it is not an identity check: the normal key login still compares each device's
   hostname / eth0 MAC with the inventory and a device that does not match is rejected (8.3 第 1 条);
@@ -30,7 +30,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-for path in (str(ROOT / "monitor"), str(ROOT / "tools")):   # the worker's own imports
+for path in (str(ROOT / "monitor/tools"), str(ROOT / "tools")):   # the worker's own imports (R-039)
     if path not in sys.path:
         sys.path.insert(0, path)
 
@@ -111,9 +111,9 @@ class CronSingleEnvironmentWorkflowTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name).resolve()   # macOS /var alias: the path cron.sh sees is the resolved one
         direct.stage_tree(root, pointer=False)
-        (root / "ztp").mkdir()
+        (root / "ztp/tools").mkdir(parents=True)   # R-039: the cron helpers live in ztp/tools/
         for name in ("environment_probe.py", "dhcp_runtime_inventory.py", "dynamic_air_inventory.py"):
-            shutil.copy2(ROOT / "ztp" / name, root / "ztp" / name)
+            shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
         # v3.1.7 H10 WP-7: the three ztp helpers import M4 by package name (guide 2.2 #10).
         shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
         (root / "DAY0-Prepare" / direct.PROJECT / "02-devices_config.csv").write_text(inventory, encoding="utf-8")
@@ -195,14 +195,16 @@ class CronSingleEnvironmentWorkflowTests(unittest.TestCase):
             with self.subTest(inventory=label), tempfile.TemporaryDirectory(prefix="yaml-single-env-") as directory:
                 root = Path(directory).resolve()
                 (root / "ztp/backup").mkdir(parents=True)
+                (root / "ztp/tools").mkdir()   # R-039: the shared helpers and bounded-process originals
                 for name in ("environment_probe.py", "dynamic_air_inventory.py"):
-                    shutil.copy2(ROOT / "ztp" / name, root / "ztp" / name)
+                    shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
                 # v3.1.7 H10 WP-7: both ztp helpers import M4 by package name (guide 2.2 #10).
                 (root / "tools").mkdir()
                 shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
-                # yaml-collect.py loads its two fixed bounded-process siblings at import
-                for name in ("yaml-collect.py", "_bounded_process.py", "_bounded_process_launcher.py"):
-                    shutil.copy2(ROOT / "ztp/backup" / name, root / "ztp/backup" / name)
+                # yaml-collect.py loads its two fixed bounded-process originals from ztp/tools/ at import
+                shutil.copy2(ROOT / "ztp/backup/yaml-collect.py", root / "ztp/backup/yaml-collect.py")
+                for name in ("_bounded_process.py", "_bounded_process_launcher.py"):
+                    shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
                 (root / "ztp/backup/02-devices_config.csv").write_text(inventory, encoding="utf-8")
                 (root / "logs").mkdir()
                 direct.write_exec(root / "bin/ssh", FAKE_SSH.format(python=sys.executable))

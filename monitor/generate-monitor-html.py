@@ -39,6 +39,9 @@ from urllib.parse import quote
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
+MONITOR_TOOLS_DIR = Path(__file__).resolve().parent / "tools"
+if str(MONITOR_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(MONITOR_TOOLS_DIR))
 from dot_to_html import convert as convert_dot_to_html
 
 # ``generate-monitor-html.py`` is executed from both /var/www/html and the
@@ -59,9 +62,9 @@ from project_contract import (
     recheck_release_inventory,
     topology_qualified_runtime_air_device,
 )
-from ztp.dynamic_air_inventory import dynamic_air_devices
+from ztp.tools.dynamic_air_inventory import dynamic_air_devices
 from device_identity import normalize_mac, same_device, short_key, short_name
-from ztp.config_sync_authority import monitor_observation_allows_completion
+from ztp.tools.config_sync_authority import monitor_observation_allows_completion
 from tools.log_rotation import rotate as rotate_log_file
 
 # ── 路径配置 ──────────────────────────────────────────────────────────────────
@@ -4699,7 +4702,7 @@ def load_planned_ports(directory: Path = P2P_OUTPUT_DIR,
     elif cvt is None or not cvt.is_file():
         result["ib"] = {"counts": None, "reason": "未找到当前 P2P 的 CVT（*-cvt.xlsx）"}
     else:
-        from ztp.config.ib_topology_provenance import ProvenanceError, read_cvt_provenance
+        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
 
         try:
             record = read_cvt_provenance(cvt)

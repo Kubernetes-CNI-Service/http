@@ -20,7 +20,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HERE = ROOT / "ztp/backup"
+HERE = ROOT / "ztp/tools"   # R-039 (v3.1.10 guide WP-6 :519): the originals moved from ztp/backup/
 SOURCE = HERE / "_bounded_process.py"
 
 

@@ -4,6 +4,8 @@
 
 代码位置以沙箱 `~/Desktop/ufm-setup`（基于 http-test 2644884）为准。开发分支上的行号可能不同，实施时请按符号重新定位。
 
+路径说明：v3.1.10（R-039）起，monitor 共享模块在 `monitor/tools/`，ZTP 共享模块在 `ztp/tools/`；下文（含历史批次的表格）都按迁移后的路径写，模块内容与迁移前相同。
+
 ## 1. 目标与边界
 
 - UFM 用 `infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py` 完成配置和升级后，需要周期性地查看其运行状态，并采集信息。
@@ -308,7 +310,7 @@ run-id 是部署服务器为**每一次** ibdiagnet 采集生成的唯一编号�
 1. **html 页面触发的自动路径采 UFM**（详见 4.1）。改动跨了 codex 的 collection-cycle 和 REQ7 代码：
    - `cron.sh`：输出和读入冻结计划时都带 `ufm` 键，删除 worker 路径跳过 UFM 的分支；
    - `monitor/switch-collection-worker.py`：两处形状检查改为 6 键，`_collection_target_plan_matches_sources` 按冻结清单核对 `ufm`；
-   - `monitor/collection_v2_emitter.py`：形状改为 6 键，`ufm` 只允许出现在 infiniband 槽位；
+   - `monitor/tools/collection_v2_emitter.py`：形状改为 6 键，`ufm` 只允许出现在 infiniband 槽位；
    - `monitor/collection_ib_cycle_binding.py`：新增 `rebuild_ib_target_plan`，按冻结清单重建含 `ufm` 的计划；
    - `monitor/issue_tracker_switch_runtime.py`：两处计划构造补 `"ufm": []`；
    - 测试：新增 `test_ufm_worker_collection.py`（真实 worker 加真实 `cron.sh` 的 workflow，以及计划来源的 direct 测试）。另有 4 个已有测试文件中手写计划的 fixture 补了 `"ufm": []`（共 5 处），断言未改：`test_issue_tracker_switch_runtime.py`、`test_issue_tracker_switch_runtime_workflow.py`、`test_collection_ib_producer_workflow.py`（2 处）、`test_collection_ib_cycle_binding_workflow.py`。
@@ -478,7 +480,7 @@ run-id 是部署服务器为**每一次** ibdiagnet 采集生成的唯一编号�
 - **codex dev 最新 REQ7**（`~/Desktop/http`，`codex/v3.2-development` HEAD `16055ec`，2026-10-21 17:10）：
   - 转换器与沙箱的字节完全相同，拦截仍在；`collection_ib_producer.py:391-393` 的固定目录检查也仍在。
   - 近期 REQ7 提交集中在 issue tracker（Cable 同步、采集源适配器、completed-source read leases）。
-  - 其中 `16055ec` 改了 `monitor/switch-collection-worker.py` 和 `monitor/switch_collection_gate.py`，与第 4.1 节「worker 计划 6 键」的改动区域重叠，集成时要三方合并（见第 14 节）。
+  - 其中 `16055ec` 改了 `monitor/switch-collection-worker.py` 和 `monitor/tools/switch_collection_gate.py`，与第 4.1 节「worker 计划 6 键」的改动区域重叠，集成时要三方合并（见第 14 节）。
 - **测试覆盖说明**：转换器只保护它自己所在仓库的 `DAY0-Prepare`。
   - `test_ib_post_collect.py` 的端到端测试从真实仓库路径运行转换器，所以没有覆盖这道拦截。
   - `test_ib_cvt_project_output.py` 和 `test_load_ib_cvt.py` 把转换器复制到临时仓库里运行，拦截会真实生效。它们覆盖了「生产布局下，经 setup 链接写入项目 `99-output-p2p`」这条路径。
@@ -522,7 +524,7 @@ docker exec ufm ls /var/tmp/ibdiagnet2/
 | `ethernet/monitor/README.md` | 修改 | 工作流、文件、自动分析边界、清单对齐、6 键计划等说明同步更新 | `test_documentation_catalog` | 否（2026-10-21 核对与基线相同） |
 | `monitor/generate-monitor-html.py` | 修改 | ① UFM Servers 放在 IB 组最上面，列表仍是 21 列（第 12 节）② `.ha` 解析与主备健康度 ③ `align_with_inventory`：IB、NVL、UFM 按 ETH 规则对齐清单 ④ `extract_info_files` 增加 `suffix` 参数 | `test_monitor_ufm_status` | **是**，需三方合并 |
 | `monitor/switch-collection-worker.py` | 修改 | 计划形状改为 6 键；`_collection_target_plan_matches_sources` 按冻结清单核对 `ufm` | `test_ufm_worker_collection` 和已有的 handoff 测试 | **是**：http `16055ec` 在同一文件新增 completed-source read leases |
-| `monitor/collection_v2_emitter.py` | 修改 | 6 键；`ufm` 只能出现在 infiniband 槽位 | 同上 | 否 |
+| `monitor/tools/collection_v2_emitter.py` | 修改 | 6 键；`ufm` 只能出现在 infiniband 槽位 | 同上 | 否 |
 | `monitor/collection_ib_cycle_binding.py` | 修改 | 新增 `rebuild_ib_target_plan`，计划含 `ufm` 行 | `test_ufm_worker_collection` | 否 |
 | `monitor/issue_tracker_switch_runtime.py` | 修改 | 两处计划构造补上 `"ufm": []` | `test_issue_tracker_switch_runtime(_workflow)` | **是** |
 | `.dockerignore`、`infra/docker/.dockerignore`、`infra/docker/Dockerfile.dockerignore` | 修改 | 按 `tools/project_contract.py::image_host_state_docker_patterns` 重新生成 host-state 块（修正批次 A 手工追加的顺序） | `test_image_context_safety` | **是** |
@@ -587,7 +589,7 @@ docker exec ufm ls /var/tmp/ibdiagnet2/
 
 | `ztp/config/cumulus/template/P2P/01-inventory.log` | 修改 | owner 2026-10-22：`[IB-SW]` 下加 `*ew-spine*`、`*ew-leaf*`。真实 P2P（B300 项目）的 IB 交换机叫 `ew-spineNNN` / `ew-leafNNN`，原有模式匹配不到，CVT 里会缺少全部交换机链路。同一理由，`[SMC-B300]` 下加 `*gpu-b300*`：GPU 改用 Hostname 列后叫 `suNN-gpu-b300l-NNN…`，原来会被 `*GPU*` 判成 GB300，8208 条 GPU 链路全部映射失败（实测）。其他项目的命名不在已有模式里时，也要照此加模式（写进了 `ztp/config/cumulus/README.md`） | 新增 `test_ib_cvt_project_output.py::ShippedInventoryRulesTest`，并登记到该文件的 path_rule；`test_topology_consistency` 与 path_rule 中原有的测试 | 否（http HEAD 与沙箱基线相同） |
 | `ztp/config/nvos/template/P2P/p2p-to-validation.py`（第二轮） | 修改 | owner 2026-10-22：① 用 `02-devices_config.csv`（转换器目录下的 setup 链接，或 `--devices`）的设备名在 P2P 里找出名字列。每一侧允许 `name`、`Hostname` / `Host name` 连在一起，后面紧跟端口列；按第一段主机名、不分大小写匹配，命中最多的那一类列全表通用，GPU 也用它。没有该文件时用紧挨端口的那一列（原规则）② 提取到 0 条链路时报错，不发布 CVT（实测：原来会发布一个空 CVT，分析器把所有实际链路判为 Undefined 并照常出报告）③ 交换机或 UFM 的名字不在 `02-devices_config.csv` 里时给出警告（真实 P2P：`ufm-01`、`ufm-02`）④ 用到 `02-devices_config.csv` 时把它记进 CVT provenance（v3.1.6 DEVHASH 起不再作为受校验来源，只在 `advisory` 里记清单 sha256 和选中的名称列、不参与校验，见第 13 节「设备清单不绑定 CVT」，owner 2026-11-27 Q-115 (c)）。真实的 B300 P2P 不用改，已能生成 16852 条链路的 CVT（实测） | `test_ib_cvt_project_output.py::CvtDeviceNameColumnTest`（5 项，改前全部失败） | 是（同批次 B） |
-| `ztp/config/ib_topology_provenance.py` | 修改 | CVT provenance 的来源角色除原来的 6 个外，可以多一个 `devices`（只允许这一个）；写入和读取两边都按此检查，旧的 6 角色 CVT 照样能读。v3.1.6 DEVHASH（owner 2026-11-27 Q-115 (c)）起：写入只收 6 个角色，`devices` 拒写；读取仍接受旧 provenance 里的 `devices` 项，只核格式、不再核字节；新增可选的 `advisory`（清单路径、sha256、选中的名称列，`verified` 恒为 false，只核格式）；`devices_changed_since_cvt`、`recorded_name_column` 供分析器打一行提示。**REQ7 读 CVT provenance 时要用这一版** | `CvtDeviceNameColumnTest`（含：多出未知角色时拒绝） | 是（REQ7 代码） |
+| `ztp/tools/ib_topology_provenance.py` | 修改 | CVT provenance 的来源角色除原来的 6 个外，可以多一个 `devices`（只允许这一个）；写入和读取两边都按此检查，旧的 6 角色 CVT 照样能读。v3.1.6 DEVHASH（owner 2026-11-27 Q-115 (c)）起：写入只收 6 个角色，`devices` 拒写；读取仍接受旧 provenance 里的 `devices` 项，只核格式、不再核字节；新增可选的 `advisory`（清单路径、sha256、选中的名称列，`verified` 恒为 false，只核格式）；`devices_changed_since_cvt`、`recorded_name_column` 供分析器打一行提示。**REQ7 读 CVT provenance 时要用这一版** | `CvtDeviceNameColumnTest`（含：多出未知角色时拒绝） | 是（REQ7 代码） |
 | `tools/ibdiagnet-analyze-tool/lib/topology.py` | 修改 | `_actual_device_key_resolver`：实际名字与计划名字的第一段主机名相同、且只对应一个计划设备时，视为同一设备。原因：P2P 写 `ew-leaf001`，交换机报 `ew-leaf001.<域名>`，原来全部判为 Missing 加 Undefined。第一段主机名对应多台时不猜 | `test_ib_analysis_domain.py::FqdnDeviceNameTests`（2 项） | 否 |
 | `ethernet/monitor/cron.sh`（第五轮，codex 第二轮评审） | 修改 | ① 共用的 `99-output-p2p` 加报告锁 `.report-writer.lock`（放在真实目录里）：两个 lane 的 post-collect 写报告时持共享锁（`with_report_writer`），清理持排它锁、不等待（`cleanup_shared_reports`）② 每日包已存在后才到的同日文件留在包旁边，日志写明，到期一起删除 ③ 修复：只剩每日包的旧日期永远不删（日期通配符要求横杠后是数字；基线与 http 都有） | `test_ufm_monitor_cron_workflow.py::UfmSharedReportCleanupTest`（4 项，改前全部失败） | 否 |
 | `tools/log_rotation.py` | 新增 | owner 2026-10-22：谁写的日志谁负责轮转，轮转写成公共模块。规则：10 MB 时压缩成 `.1.gz` 后原地清空，最多 7 个；经链接时在真实文件旁轮转；先写好压缩副本再移位和清空，写副本失败时原文件不动。可以 import 使用，也有命令行入口 | 新增 `test_log_rotation.py`（6 项，改前全部失败）；登记为 `log_rotation_direct`，并加入 `ufm_monitor_collection` workflow | 新文件 |
@@ -762,8 +764,8 @@ owner 2026-10-22：「把落地代码合入 http，然后开始和 REQ7 对接�
 | 环节 | 文件::符号 | 行为 |
 |---|---|---|
 | 采集 | `ethernet/monitor/cron.sh`（`ufm_run_record_write`、v2 emitter 参数） | 本轮写了运行记录时，调用 emitter 带 `--ufm-run-record <记录>` |
-| 绑定 | `monitor/collection_ufm_run_binding.py::derive_ufm_run_roles`（新增） | 只在「运行记录的 `cycle` 就是本周期、`outcome=ok`、`analysis=ok`」时绑定；逐个重读记录、`.done`、输入、报告、报告 provenance、收据、CVT 七个文件，名字与 SHA 层层对上，并用 `ib_topology_provenance.read_report_provenance` 重放报告与 CVT。路径一律是解析后的真实路径（`DAY0-Prepare/<项目>/…`），不穿过 setup 链接；项目由 `project_key` 核对 |
-| emitter | `monitor/collection_v2_emitter.py::build_result`、`publish` | 能绑定时，IB slot 的证据为 3 个基础角色 + 7 个 UFM 角色，信封多一个 `ufm_run_binding`（run_id、node、kind、degraded、运行记录与收据的 SHA、CVT SHA）。**不能绑定时只写一行 stderr，IB slot 照常只有 3 个基础角色**——UFM 的问题（失败、跳过、不是本周期、模块缺失）都不改变交换机结果。与 D-70 的 `ib_analysis_binding` 互斥。2026-10-24 补注：`ib_analysis_binding` 已随 D-70 在退役第 2 批删除 |
+| 绑定 | `monitor/tools/collection_ufm_run_binding.py::derive_ufm_run_roles`（新增） | 只在「运行记录的 `cycle` 就是本周期、`outcome=ok`、`analysis=ok`」时绑定；逐个重读记录、`.done`、输入、报告、报告 provenance、收据、CVT 七个文件，名字与 SHA 层层对上，并用 `ib_topology_provenance.read_report_provenance` 重放报告与 CVT。路径一律是解析后的真实路径（`DAY0-Prepare/<项目>/…`），不穿过 setup 链接；项目由 `project_key` 核对 |
+| emitter | `monitor/tools/collection_v2_emitter.py::build_result`、`publish` | 能绑定时，IB slot 的证据为 3 个基础角色 + 7 个 UFM 角色，信封多一个 `ufm_run_binding`（run_id、node、kind、degraded、运行记录与收据的 SHA、CVT SHA）。**不能绑定时只写一行 stderr，IB slot 照常只有 3 个基础角色**——UFM 的问题（失败、跳过、不是本周期、模块缺失）都不改变交换机结果。与 D-70 的 `ib_analysis_binding` 互斥。2026-10-24 补注：`ib_analysis_binding` 已随 D-70 在退役第 2 批删除 |
 | worker | `monitor/switch-collection-worker.py::_collection_slot_artifacts_match`、`_collection_validate_artifact_roles` | 信封带 `ufm_run_binding` 时，用同一个模块从文件重放，一致才接受，不信任信封 |
 | REQ7 周期读取 | `monitor/collection_ib_cycle_binding.py::inspect_completed_ib_cycle_roles` | 新分支：重放后返回 `IbCycleRoleSource`（报告路径与 SHA、CVT SHA；`attestation_sha256` 位置放运行记录的 SHA），读前读后各重放一次。2026-10-24 补注：该模块已在退役第 1 批删除 |
 | REQ7 报告读取 | `monitor/issue_tracker_ib_runtime.py::read_completed_ib_cycle_report` | 报告在项目 `99-output-p2p/` 时，`recorded_at_utc` 取自 run-id 的 UTC 分钟。2026-10-24 补注：该模块已在退役第 1 批删除 |
@@ -795,9 +797,9 @@ REQ7（在线 Issue Tracker）现在由 `monitor/issue-tracker/issue-tracker-syn
 
 保留的部分：
 
-- R1 不变（第 15 节）：`monitor/collection_ufm_run_binding.py`，emitter 的 `ufm_run_binding`（3 个基础角色加 7 个 UFM 角色），worker 从文件重放核验。测试是 `test_collection_ufm_run_binding` 和 `test_ufm_req7_ib_cycle_workflow`；后者在第 1 批改为核对绑定重放和完成记录，不再调用已删除的 REQ7 读取端。
-- `monitor/issue_tracker_activity_source.py`：ETH 活动证据，`post-collect.py`、`analyze_lldp.py`、emitter 和 worker 仍在用。`monitor/issue_tracker_cycle_source.py`：几个保留测试用它读取已完成周期。
+- R1 不变（第 15 节）：`monitor/tools/collection_ufm_run_binding.py`，emitter 的 `ufm_run_binding`（3 个基础角色加 7 个 UFM 角色），worker 从文件重放核验。测试是 `test_collection_ufm_run_binding` 和 `test_ufm_req7_ib_cycle_workflow`；后者在第 1 批改为核对绑定重放和完成记录，不再调用已删除的 REQ7 读取端。
+- `monitor/tools/issue_tracker_activity_source.py`：ETH 活动证据，`post-collect.py`、`analyze_lldp.py`、emitter 和 worker 仍在用。`monitor/tools/issue_tracker_cycle_source.py`：几个保留测试用它读取已完成周期。
 - `tools/ufm_collection_contract.py`：F01 的 `infra/ufm_jump_transport.py::retrieve_collection_archive` 仍导入它；`tools/ufm_remote_producer.py` 删除后，这条取回链在生产中已没有调用者。v3.1.10 补注：两者已随 OD-2 = A 退役（H2）。
-- `ztp/config/ib_topology_provenance.py` 的独立读取路径。借用旧 REQ7 和 D-70 读取范围的分支已在第 1、2 批删除。
+- `ztp/tools/ib_topology_provenance.py` 的独立读取路径。借用旧 REQ7 和 D-70 读取范围的分支已在第 1、2 批删除。
 - `monitor/99-output-ufm` 链接和 `<项目>/99-output-ufm` 目录：v3.1.1 起已删除（需求文档 R-013 第 3 条，owner 2026-11-03 确认）。setup 不再建立它们，链接规格表、`DAY0-Prepare/01-a-setup.py` 的 `OUTPUT_DIRS` 和三个 dockerignore 都已去掉这一项；旧版留下的 `monitor/99-output-ufm` 链接由 setup 和 unsetup 删除（`project_contract.RETIRED_SETUP_LINKS`；那个位置是真实文件或目录时不删）；已有项目里的旧目录不动。
 - worker 不再写 `issue-tracker-online.status.json`、`issue-tracker-stage-l.status.json`；已部署主机上留下的旧文件没有读者。控制 CGI 对 `view=issue_tracker_online`、`view=issue_tracker_stage_l` 返回 400。

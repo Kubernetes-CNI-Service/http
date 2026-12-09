@@ -31,7 +31,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from monitor.issue_tracker_cycle_source import read_completed_cycle_evidence
+from monitor.tools.issue_tracker_cycle_source import read_completed_cycle_evidence
 from test_cases.test_collection_cycle_persistence import WORKER, TOKEN_1, TOKEN_2
 from test_cases.test_collection_v2_emitter_contract import EMITTER
 from tools.project_contract import (pointer_link_target, setup_collection_link_hop,

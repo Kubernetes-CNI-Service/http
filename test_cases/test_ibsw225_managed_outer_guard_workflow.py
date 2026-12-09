@@ -160,7 +160,7 @@ class ManagedInitialOuterGuardWorkflowTests(unittest.TestCase):
         self.assertEqual(os.environ.get("TMPDIR"), previous_tmpdir)
 
     def test_real_pending_failure_report_and_deployment_cleanup_remain_guarded(self):
-        authority = load_script("ibsw_true_managed_outer_guard", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("ibsw_true_managed_outer_guard", ROOT / "ztp/tools/config_sync_authority.py")
         guard = importlib.import_module("tools.ib_bringup_runtime_guard")
         deployment = importlib.import_module("tools.deployment_lock")
         real_begin = authority.begin_method
@@ -301,7 +301,7 @@ class ManagedInitialOuterGuardWorkflowTests(unittest.TestCase):
         self._managed_success_case()
 
     def _managed_success_case(self, after_success=None):
-        authority = load_script("ibsw_managed_success", ROOT / "ztp/config_sync_authority.py")
+        authority = load_script("ibsw_managed_success", ROOT / "ztp/tools/config_sync_authority.py")
         guard = importlib.import_module("tools.ib_bringup_runtime_guard")
         deployment = importlib.import_module("tools.deployment_lock")
         real_run, real_popen, real_init = subprocess.run, subprocess.Popen, authority.ManagedInitialMethodCycle.__init__

@@ -46,7 +46,7 @@ def load_module(name: str, path: Path):
     try:
         spec.loader.exec_module(module)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(str(path.parent))   # by value (R-039): the loaded script inserts its own entries at index 0
         if previous is None:
             sys.modules.pop(name, None)
         else:
@@ -319,7 +319,7 @@ class TemplateContractTests(unittest.TestCase):
     def test_dynamic_air_firewall_classifier_uses_separator_boundaries(self):
         resolver = load_module(
             "dynamic_air_firewall_boundary_contract",
-            ROOT / "ztp/dynamic_air_inventory.py",
+            ROOT / "ztp/tools/dynamic_air_inventory.py",
         )
         required = (
             "core-fw-01", "edge_fw_2", "fw1", "fw-01", "fw_01",
@@ -1868,7 +1868,7 @@ class TemplateContractTests(unittest.TestCase):
 
     def test_air_only_topology_nodes_join_active_dhcp_lease_and_ack(self):
         resolver = load_module(
-            "dynamic_air_inventory_contract", ROOT / "ztp/dynamic_air_inventory.py",
+            "dynamic_air_inventory_contract", ROOT / "ztp/tools/dynamic_air_inventory.py",
         )
         monitor = load_module(
             "day0_dynamic_air_monitor", ROOT / "DAY0-Prepare/12-ztp-monitor.py",
@@ -2011,7 +2011,7 @@ class TemplateContractTests(unittest.TestCase):
 
     def test_unbound_dhcp_platforms_are_split_into_managed_and_manual_flows(self):
         runtime = load_module(
-            "dhcp_runtime_inventory_contract", ROOT / "ztp/dhcp_runtime_inventory.py",
+            "dhcp_runtime_inventory_contract", ROOT / "ztp/tools/dhcp_runtime_inventory.py",
         )
         monitor = load_module(
             "day0_unbound_dhcp_monitor", ROOT / "DAY0-Prepare/12-ztp-monitor.py",
@@ -2160,7 +2160,7 @@ class TemplateContractTests(unittest.TestCase):
 
     def test_dynamic_air_device_promotes_by_mac_and_keeps_old_lease_as_transition(self):
         resolver = load_module(
-            "dynamic_air_promotion_contract", ROOT / "ztp/dynamic_air_inventory.py",
+            "dynamic_air_promotion_contract", ROOT / "ztp/tools/dynamic_air_inventory.py",
         )
         monitor = load_module(
             "day0_dynamic_air_promotion", ROOT / "DAY0-Prepare/12-ztp-monitor.py",
@@ -4759,7 +4759,7 @@ class ZtpDhcpLifecycleContractTests(unittest.TestCase):
 
     def test_release_clears_live_ip_and_old_ack_cannot_restore_it(self):
         runtime = load_module(
-            "dhcp_runtime_release_contract", ROOT / "ztp/dhcp_runtime_inventory.py",
+            "dhcp_runtime_release_contract", ROOT / "ztp/tools/dhcp_runtime_inventory.py",
         )
         monitor = load_module(
             "day0_dhcp_release_contract", ROOT / "DAY0-Prepare/12-ztp-monitor.py",
@@ -4825,7 +4825,7 @@ class ZtpDhcpLifecycleContractTests(unittest.TestCase):
 
     def test_older_lease_file_and_ack_do_not_override_new_journal_commit(self):
         runtime = load_module(
-            "dhcp_runtime_recency_contract", ROOT / "ztp/dhcp_runtime_inventory.py",
+            "dhcp_runtime_recency_contract", ROOT / "ztp/tools/dhcp_runtime_inventory.py",
         )
         monitor = load_module(
             "day0_dhcp_recency_contract", ROOT / "DAY0-Prepare/12-ztp-monitor.py",
@@ -5619,7 +5619,7 @@ class MonitorContractTests(unittest.TestCase):
     def test_switch_collection_cooldown_is_shared_across_managed_sources(self):
         gate_module = load_module(
             "switch_collection_cooldown_contract",
-            ROOT / "monitor/switch_collection_gate.py",
+            ROOT / "monitor/tools/switch_collection_gate.py",
         )
         clock = [1_000_000.0]
         with tempfile.TemporaryDirectory() as directory:
@@ -5667,7 +5667,7 @@ class MonitorContractTests(unittest.TestCase):
         )
         gate_module = load_module(
             "switch_collection_cooldown_fixture",
-            ROOT / "monitor/switch_collection_gate.py",
+            ROOT / "monitor/tools/switch_collection_gate.py",
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -8549,7 +8549,7 @@ class EnvironmentProbeContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.probe = load_module(
-            "environment_probe_contract", ROOT / "ztp/environment_probe.py"
+            "environment_probe_contract", ROOT / "ztp/tools/environment_probe.py"
         )
 
     def test_same_ip_is_classified_by_actual_air_identity(self):

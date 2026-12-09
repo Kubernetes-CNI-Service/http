@@ -175,7 +175,7 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
             "_package_common": "tools/_package_common.py", "deployment_lock": "tools/deployment_lock.py",
             "finished_project_state": "tools/finished_project_state.py", "ztp_service_runtime": "tools/ztp_service_runtime.py",
             "ssh_key_preparation": "tools/ssh_key_preparation.py", "operator_identity": "tools/operator_identity.py",
-            "sample_links": "ztp/optimize/sample_links.py", "ztp.config_sync_authority": "ztp/config_sync_authority.py"}
+            "sample_links": "ztp/tools/sample_links.py", "ztp.tools.config_sync_authority": "ztp/tools/config_sync_authority.py"}
         for name, relative in origins.items():
             self.assertEqual((root / relative).resolve(strict=True),
                              Path(sys.modules[name].__file__).resolve(strict=True), name)
@@ -189,7 +189,7 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
         self.assertIs(contract.active_project_dir, unsetup.active_project_dir)
         self.assertIs(package.newest_project_p2p, setup.newest_project_p2p)
         self.assertIs(package.select_project_p2p_source, setup.select_project_p2p_source)
-        self.assertIs(sys.modules["ztp.config_sync_authority"], unsetup.config_sync_authority)
+        self.assertIs(sys.modules["ztp.tools.config_sync_authority"], unsetup.config_sync_authority)
         for name in ("tools", "ztp"):
             if name in sys.modules:
                 self.assertEqual([(root / name).resolve(strict=True)],

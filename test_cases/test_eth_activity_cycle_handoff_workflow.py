@@ -20,8 +20,8 @@ from unittest import mock
 from test_cases import test_collection_cycle_handoff_workflow as handoff_workflow
 from tools.project_contract import pointer_link_target
 from test_cases.test_collection_cycle_worker_contract import WORKER
-from monitor.issue_tracker_cycle_source import read_completed_cycle_evidence
-from monitor.issue_tracker_activity_source import validate_eth_cycle_binding
+from monitor.tools.issue_tracker_cycle_source import read_completed_cycle_evidence
+from monitor.tools.issue_tracker_activity_source import validate_eth_cycle_binding
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,8 +116,9 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                          analyzer / "analyze_lldp.py")
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/build_report.py",
                          analyzer / "build_report.py")
-            shutil.copy2(ROOT / "monitor/issue_tracker_activity_source.py",
-                         root / "monitor/issue_tracker_activity_source.py")
+            (root / "monitor/tools").mkdir(parents=True, exist_ok=True)   # R-039: monitor/tools/
+            shutil.copy2(ROOT / "monitor/tools/issue_tracker_activity_source.py",
+                         root / "monitor/tools/issue_tracker_activity_source.py")
             p2p = root / "ztp/config/cumulus/template/P2P"
             p2p.mkdir(parents=True)
             project = root / "DAY0-Prepare/fixture-project"
@@ -131,8 +132,9 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                 pointer_link_target("ztp/config/cumulus/template/P2P/p2p.xlsx", "p2p.xlsx"),
             )
             (p2p / "01-inventory.log").write_bytes(b"[Eth-SW]\nleaf-*\n")
-            topology_rules = root / "ztp/config/topology_rules.py"
-            shutil.copy2(ROOT / "ztp/config/topology_rules.py", topology_rules)
+            topology_rules = root / "ztp/tools/topology_rules.py"
+            topology_rules.parent.mkdir(parents=True, exist_ok=True)   # R-039: ztp/tools/
+            shutil.copy2(ROOT / "ztp/tools/topology_rules.py", topology_rules)
             output = p2p / "output-p2p"
             output.mkdir()
             dot = b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n'

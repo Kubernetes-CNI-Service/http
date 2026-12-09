@@ -18,7 +18,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = ROOT / "ztp/config/cumulus/template/P2P/01-inventory.log"
-TOPOLOGY_RULES = ROOT / "ztp/config/topology_rules.py"
+TOPOLOGY_RULES = ROOT / "ztp/tools/topology_rules.py"
 ALIASES = ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json"
 
 
@@ -126,7 +126,7 @@ class InventoryResolutionDirectTests(unittest.TestCase):
         )
 
     def test_shared_parser_accepts_bom_and_preserves_metadata_sections(self):
-        topology = load_module("topology_contract_shared_bom", "ztp/config/topology_rules.py")
+        topology = load_module("topology_contract_shared_bom", "ztp/tools/topology_rules.py")
         with tempfile.TemporaryDirectory() as directory:
             inventory = Path(directory) / "inventory.log"
             inventory.write_text(
@@ -142,7 +142,7 @@ class InventoryResolutionDirectTests(unittest.TestCase):
         )
 
     def test_shared_parser_rejects_ambiguous_or_malformed_inventory(self):
-        topology = load_module("topology_contract_shared_invalid", "ztp/config/topology_rules.py")
+        topology = load_module("topology_contract_shared_invalid", "ztp/tools/topology_rules.py")
         invalid_texts = (
             "*orphan*\n",
             "[broken\n*GPU*\n",
@@ -412,7 +412,7 @@ class TopologyWorkflowTests(unittest.TestCase):
         manifest = json.loads(
             (ROOT / "test_cases/script_test_manifest.json").read_text(encoding="utf-8")
         )
-        shared = "ztp/config/topology_rules.py"
+        shared = "ztp/tools/topology_rules.py"
         consumers = {
             "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
             "ztp/config/nvos/template/P2P/p2p-to-validation.py",

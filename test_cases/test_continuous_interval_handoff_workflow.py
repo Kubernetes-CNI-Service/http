@@ -92,7 +92,8 @@ print(json.dumps({
         # v3.1.2 WP-11: the worker imports the root-parent marker from the operator rule module
         shutil.copy2(ROOT / "tools/operator_identity.py", root / "tools/operator_identity.py")
         shutil.copy2(ROOT / "tools/log_rotation.py", root / "tools/log_rotation.py")
-        for name in ("switch-collection-worker.py", "switch_collection_gate.py"):
+        (root / "monitor/tools").mkdir()   # R-039: the gate lives in monitor/tools/
+        for name in ("switch-collection-worker.py", "tools/switch_collection_gate.py"):
             shutil.copy2(ROOT / "monitor" / name, root / "monitor" / name)
         return root
 

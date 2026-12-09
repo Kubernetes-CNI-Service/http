@@ -56,8 +56,9 @@ from threading import Lock
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ZTP_DIR = os.path.dirname(SCRIPT_DIR)
 HTTP_ROOT = os.path.dirname(ZTP_DIR)
-if ZTP_DIR not in sys.path:
-    sys.path.insert(0, ZTP_DIR)
+ZTP_TOOLS_DIR = os.path.join(ZTP_DIR, "tools")
+if ZTP_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, ZTP_TOOLS_DIR)
 from environment_probe import detect_environment
 from dynamic_air_inventory import dynamic_air_devices, static_air_lease_fallbacks
 
@@ -1813,7 +1814,7 @@ _BOUNDED_SOURCE_SHA256 = {
 def _read_bounded_source(name):
     if name not in {"_bounded_process.py", "_bounded_process_launcher.py"}:
         raise ValueError("unrecognized fixed bounded-process source")
-    path = Path(__file__).resolve(strict=True).parent / name
+    path = Path(__file__).resolve(strict=True).parent.parent / "tools" / name
     fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid",
               "st_size", "st_mtime_ns", "st_ctime_ns")
     first = path.lstat()
@@ -1881,7 +1882,7 @@ def _verify_bounded_sources():
 
 def _load_bounded_process():
     sources = _verify_bounded_sources()
-    path = Path(__file__).resolve(strict=True).parent / "_bounded_process.py"
+    path = Path(__file__).resolve(strict=True).parent.parent / "tools" / "_bounded_process.py"
     module = types.ModuleType("_http_backup_bounded_pending")
     # Temporary dataclass-definition registration only. Distinct live objects
     # have distinct ids, so concurrent collector imports never replace one

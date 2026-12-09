@@ -5,7 +5,7 @@ D-70 was a second IB analysis lane: with a root-installed authority record
 ``ib_analysis`` binding into the slot context, the v2 emitter minted six more evidence roles (nine in all)
 and an ``ib_analysis_binding`` envelope, and monitor/collection_ib_producer.py vouched for them at
 publication and at replay; the monitor page showed the pipeline's receipts in a UFM tab. The IB analysis
-now comes only from the cron.sh UFM lane's run record (REQ7 R1, monitor/collection_ufm_run_binding.py,
+now comes only from the cron.sh UFM lane's run record (REQ7 R1, monitor/tools/collection_ufm_run_binding.py,
 ten roles). So:
 
 * the emitter refuses a worker context that carries ``ib_analysis`` and refuses to publish a nine-role
@@ -16,7 +16,7 @@ ten roles). So:
   D-70 preparation step left, and its replay refuses the D-70 roles;
 * the monitor page has no UFM evidence panel, no UFM tab and no ``ufm_panel`` input, and imports no
   tools.ufm_collection_* module;
-* ztp/config/ib_topology_provenance.py never borrows a tools.ufm_collection_pipeline read scope, even from
+* ztp/tools/ib_topology_provenance.py never borrows a tools.ufm_collection_pipeline read scope, even from
   a loaded stale module with an active scope.
 
 The workflow counterpart (a real completed IB prod cycle through the worker store and the emitter) is
@@ -46,9 +46,9 @@ EMITTER = emitter_contract.EMITTER
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER_PATH = ROOT / "monitor/switch-collection-worker.py"
-EMITTER_PATH = ROOT / "monitor/collection_v2_emitter.py"
+EMITTER_PATH = ROOT / "monitor/tools/collection_v2_emitter.py"
 PAGE_PATH = ROOT / "monitor/generate-monitor-html.py"
-PROVENANCE_PATH = ROOT / "ztp/config/ib_topology_provenance.py"
+PROVENANCE_PATH = ROOT / "ztp/tools/ib_topology_provenance.py"
 PRODUCER = "monitor.collection_ib_producer"
 PIPELINE = "tools.ufm_collection_pipeline"
 RETIRED_MODULES = (PRODUCER, PIPELINE, "tools.ufm_collection_agent", "tools.ufm_remote_producer")
@@ -175,7 +175,7 @@ class WorkerHasNoD70LaneTest(unittest.TestCase):
 
     def test_the_worker_imports_no_retired_module(self):
         modules = imported_modules(self.tree)
-        self.assertIn("monitor.collection_ufm_run_binding", modules, "control: the census sees the R1 import")
+        self.assertIn("monitor.tools.collection_ufm_run_binding", modules, "control: the census sees the R1 import")
         self.assertEqual(set(), modules & set(RETIRED_MODULES))
 
     def test_the_worker_names_no_d70_authority_attestation_or_context_key(self):
@@ -234,7 +234,7 @@ class PageHasNoUfmEvidencePanelTest(unittest.TestCase):
 
 class ProvenanceBorrowsNoPipelineScopeTest(unittest.TestCase):
     def test_a_loaded_pipeline_module_with_an_active_scope_is_never_borrowed(self):
-        from ztp.config import ib_topology_provenance as provenance
+        from ztp.tools import ib_topology_provenance as provenance
 
         class ActiveScope:
             def get(self):

@@ -28,7 +28,7 @@ import re
 import stat
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
@@ -181,7 +181,7 @@ def derive_ufm_run_roles(identity: object, record_path: Path | str, *,
             if receipt_named[field] != {"name": named[field]["name"], "sha256": named[field]["sha256"]}:
                 raise UfmRunBindingHold(f"UFM report receipt names another {field}")
 
-        from ztp.config.ib_topology_provenance import (
+        from ztp.tools.ib_topology_provenance import (
             ProvenanceError, read_report_provenance, sidecar_path,
         )
         report_path = _safe_child(root, f"{reports}/{expected_names['report']}")

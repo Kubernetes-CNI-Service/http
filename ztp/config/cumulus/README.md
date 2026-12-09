@@ -111,7 +111,7 @@ MTU/FEC、Bridge/STP 与 EVPN 语义。
 `.published-complete`、`latest` 目标和 HTTP 响应；不要直接修改 `latest_yaml` 内部文件。
 
 P2P 设备类型由 `template/P2P/01-inventory.log` 的 section 顺序决定：第一个匹配 section
-胜出，不按 glob 长度猜测优先级。共享解析器位于 `ztp/config/topology_rules.py`，Cumulus、
+胜出，不按 glob 长度猜测优先级。共享解析器位于 `ztp/tools/topology_rules.py`，Cumulus、
 NVOS 和 LLDP 分析使用同一规则；PDU 必须保持早于 `Eth-SW`，`SMC-B300` 必须保持早于
 `GB300-GPU`，因此同时含 `gpusrv` 与 `GPU` 的名称仍归类为 `SMC-B300`。
 

@@ -2103,7 +2103,8 @@ class ReleaseTransactionTests(unittest.TestCase):
         shutil.copy2(ROOT / "tools/project_pointer.py", tools_dir)
         # v3.1.7 H10 WP-7: the generator and the publisher import M4 by package name (guide 2.2 #10).
         shutil.copy2(ROOT / "tools/device_identity.py", tools_dir)
-        shutil.copy2(ROOT / "ztp/nvue_normalizer.py", self.ztp)
+        (self.ztp / "tools").mkdir(exist_ok=True)   # R-039: the generator imports it from ztp/tools/
+        shutil.copy2(ROOT / "ztp/tools/nvue_normalizer.py", self.ztp / "tools")
         shutil.copy2(
             ROOT / "ztp/config/cumulus/d-hostname2mac.py",
             template_dir.parent / "d-hostname2mac.py",

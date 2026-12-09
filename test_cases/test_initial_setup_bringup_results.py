@@ -462,7 +462,7 @@ class ManagedSelectionTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = load_script("wp6_managed_selection_direct_initial", INITIAL)
         cls.authority = load_script("wp6_managed_selection_direct_authority",
-                                    INITIAL.parents[3] / "ztp/config_sync_authority.py")
+                                    INITIAL.parents[3] / "ztp/tools/config_sync_authority.py")
 
     @contextmanager
     def fixture(self, *, strict=False):

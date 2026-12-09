@@ -22,7 +22,7 @@ import sys
 from typing import Iterable
 
 # M4 is imported by package name from the repository root (P3b :162; v3.1.7 H10a-O9 (a)).
-_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, _REPOSITORY_ROOT)
 import tools.device_identity as device_identity

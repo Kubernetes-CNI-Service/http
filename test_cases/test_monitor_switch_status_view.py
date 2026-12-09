@@ -1130,11 +1130,11 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
                 sheet.write(number, column, value)
         book.close()
         if provenance:
-            sys.path.insert(0, str(ROOT / "ztp/config"))
+            sys.path.insert(0, str(ROOT / "ztp/tools"))
             try:
                 import ib_topology_provenance as provenance_api
             finally:
-                sys.path.remove(str(ROOT / "ztp/config"))
+                sys.path.remove(str(ROOT / "ztp/tools"))
             sources = {}
             for role in ("inventory", "port_map", "splitter", "converter", "topology_rules"):
                 path = self.project / ("source-" + role + ".txt")

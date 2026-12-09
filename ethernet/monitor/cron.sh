@@ -257,9 +257,9 @@ IB_INFO_ARCHIVE=""      # this run's exact IB / NV info archives (INFO_ARCHIVE k
 NV_INFO_ARCHIVE=""
 LINK_ARCHIVE=""
 LINK_CSV=""
-V2_EMITTER=${BASE}/../../monitor/collection_v2_emitter.py
-DYNAMIC_AIR_HELPER=${BASE}/../../ztp/dynamic_air_inventory.py
-DHCP_RUNTIME_HELPER=${BASE}/../../ztp/dhcp_runtime_inventory.py
+V2_EMITTER=${BASE}/../../monitor/tools/collection_v2_emitter.py
+DYNAMIC_AIR_HELPER=${BASE}/../../ztp/tools/dynamic_air_inventory.py
+DHCP_RUNTIME_HELPER=${BASE}/../../ztp/tools/dhcp_runtime_inventory.py
 AIR_JSON_FILE=${BASE}/../../ztp/config/isc-dhcp-server/p2p-air.json
 DHCP_LEASES_FILE=${DHCP_LEASES_FILE:-/var/lib/dhcp/dhcpd.leases}
 # Optional test/non-standard deployment override.  When unset the runtime
@@ -510,7 +510,7 @@ detect_eth_environment() {
     esac
     # I-067 (owner Q-058): only this manual automatic entry turns the single-environment policy on; the
     # helper then answers "<environment> <basis>". Explicit choices and the worker's --prod/--air return above.
-    result=$(python3 "${BASE}/../../ztp/environment_probe.py" \
+    result=$(python3 "${BASE}/../../ztp/tools/environment_probe.py" \
         --inventory "$prod_csv" --user "$ETH_SSH_USER" --allow-single-environment) || {
         log "[ENV] ERROR: cannot auto-detect reachable environment; verify key SSH or use --type prod/air"
         return 1

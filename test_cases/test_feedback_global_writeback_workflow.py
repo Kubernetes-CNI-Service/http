@@ -33,7 +33,7 @@ def load_module(name: str, path: Path):
 
 
 SAMPLE_LINKS = load_module(
-    "feedback_writeback_sample_links", ROOT / "ztp/optimize/sample_links.py",
+    "feedback_writeback_sample_links", ROOT / "ztp/tools/sample_links.py",
 )
 FEEDBACK = load_module(
     "feedback_writeback_workflow", ROOT / "ztp/optimize/feedback.py",

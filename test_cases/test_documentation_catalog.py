@@ -782,8 +782,8 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
 
     def test_backup_bounded_peers_are_not_advertised_as_operator_clis(self):
         updater = load_path("manual_backup_fixed_peers", USER_MANUAL_SCRIPT)
-        for relative in ("ztp/backup/_bounded_process.py",
-                         "ztp/backup/_bounded_process_launcher.py"):
+        for relative in ("ztp/tools/_bounded_process.py",
+                         "ztp/tools/_bounded_process_launcher.py"):
             with self.subTest(module=relative):
                 profile = updater.script_profile(ROOT, relative)
                 self.assertTrue(profile["direct"].startswith("否"))
@@ -798,8 +798,8 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
     def test_generated_backup_peer_entries_preserve_internal_boundary(self):
         updater = load_path("manual_backup_fixed_peer_render", USER_MANUAL_SCRIPT)
         rendered = updater.render_manual(ROOT)
-        for relative in ("ztp/backup/_bounded_process.py",
-                         "ztp/backup/_bounded_process_launcher.py"):
+        for relative in ("ztp/tools/_bounded_process.py",
+                         "ztp/tools/_bounded_process_launcher.py"):
             with self.subTest(module=relative):
                 match = re.search(
                     rf'<details[^>]*data-script-reference="{re.escape(relative)}"[^>]*>'
@@ -816,12 +816,12 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
 
     def test_f02_generation_authority_is_a_library_not_an_operator_cli(self):
         updater = load_path("manual_f02_generation_library", USER_MANUAL_SCRIPT)
-        profile = updater.script_profile(ROOT, "ztp/config_sync_authority.py")
+        profile = updater.script_profile(ROOT, "ztp/tools/config_sync_authority.py")
         self.assertTrue(profile["direct"].startswith("否"))
         self.assertIn("共享库", profile["direct"])
         self.assertIn("无受支持的独立 CLI", profile["parameters"])
         self.assertIn("由上层 Python 模块导入", profile["syntax"])
-        self.assertNotIn("python3 -B ztp/config_sync_authority.py", profile["syntax"])
+        self.assertNotIn("python3 -B ztp/tools/config_sync_authority.py", profile["syntax"])
 
     def test_login_path_and_project_pointer_are_imported_libraries_not_clis(self):
         updater = load_path("manual_v314_shared_libraries", USER_MANUAL_SCRIPT)

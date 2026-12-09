@@ -99,8 +99,8 @@
   修复及 REQ7 当前完整验证的安全前置。现场状态 **NOT RUN / REAL_ENV REQUIRED**。
   本卡不授权真实 SSH、设备、服务、root、cron 或生产项目操作，不替代已有 host-key/
   BACKUP-AUTH 现场案例；普通发布门禁与 validation-only 判定均不变。
-- 模块：`ztp/backup/yaml-collect.py`、同目录 `_bounded_process.py` 与
-  `_bounded_process_launcher.py`，以及真实 worker 到 collector 的交付与执行路径。
+- 模块：`ztp/backup/yaml-collect.py`、`ztp/tools/_bounded_process.py` 与
+  `ztp/tools/_bounded_process_launcher.py`，以及真实 worker 到 collector 的交付与执行路径。
   本地 direct/protocol/FD-alias、原六个 core 场景和 staged-worker workflow 是开发替代证据，
   不能冒称当前 full/check、设备升级、真实备份成功或断电验收。
 - 前置：另行取得精确目标、维护窗口、凭据与现场操作授权及必要研发确认；先具备当前精确
@@ -110,8 +110,8 @@
   native 线程/信号下的普遍证明。当前 macOS UID501 开发见证不等于 Linux/容器或其他 UID 验收。
 - 正常步骤：验证 standalone 与实际 worker 的逐文件交付；依次验证正确退出码（包括非零17）
   与完整 stdout/stderr、原 argv/env/stdin、仅外层两个私有 FD/内层零继承，以及完整原件 alias
-  census（逐文件交付与原件 alias census 的核对：`ztp/backup/yaml-collect.py::_run_bounded_process` 每条命令前调 `ztp/backup/yaml-collect.py::_verify_bounded_sources`，由它对两个原件各调一次 `ztp/backup/yaml-collect.py::_read_bounded_source`，核 single-link regular 与固定 sha256；控制路径：`ztp/backup/_bounded_process.py::run_bounded_anchored` 以 `ztp/backup/_bounded_process.py::outer_kwargs` 起固定 launcher，只经 `pass_fds` 交请求读端和状态写端；launcher 以 `ztp/backup/_bounded_process_launcher.py::command_kwargs` 起真实命令（原 env、原 stdin/stdout/stderr、`close_fds=True`、`pass_fds=()`）；退出码取 `ztp/backup/_bounded_process.py::effective_returncode`）。真实命令退出状态和持有组号的 anchor 状态分别记录，先信号原有未回收组，再回收原
-  anchor；不得通过 PID 文件、getpgid 或已回收组号重新取得清理权限（控制路径：`ztp/backup/_bounded_process.py::finish` 先调 `ztp/backup/_bounded_process.py::signal_original_group`（发信号前先置标记，不 poll、不 getpgid、不按数字重新认领），再调 `ztp/backup/_bounded_process.py::wait_original_anchor`（未发信号不等待）；两种状态由 `ztp/backup/_bounded_process.py::run_bounded_anchored` 分开返回）。
+  census（逐文件交付与原件 alias census 的核对：`ztp/backup/yaml-collect.py::_run_bounded_process` 每条命令前调 `ztp/backup/yaml-collect.py::_verify_bounded_sources`，由它对两个原件各调一次 `ztp/backup/yaml-collect.py::_read_bounded_source`，核 single-link regular 与固定 sha256；控制路径：`ztp/tools/_bounded_process.py::run_bounded_anchored` 以 `ztp/tools/_bounded_process.py::outer_kwargs` 起固定 launcher，只经 `pass_fds` 交请求读端和状态写端；launcher 以 `ztp/tools/_bounded_process_launcher.py::command_kwargs` 起真实命令（原 env、原 stdin/stdout/stderr、`close_fds=True`、`pass_fds=()`）；退出码取 `ztp/tools/_bounded_process.py::effective_returncode`）。真实命令退出状态和持有组号的 anchor 状态分别记录，先信号原有未回收组，再回收原
+  anchor；不得通过 PID 文件、getpgid 或已回收组号重新取得清理权限（控制路径：`ztp/tools/_bounded_process.py::finish` 先调 `ztp/tools/_bounded_process.py::signal_original_group`（发信号前先置标记，不 poll、不 getpgid、不按数字重新认领），再调 `ztp/tools/_bounded_process.py::wait_original_anchor`（未发信号不等待）；两种状态由 `ztp/tools/_bounded_process.py::run_bounded_anchored` 分开返回）。
 - 保留故障：原始短期限与64KiB输出界、洪泛、成功 leader 后仍持管道或分离 stdio 的后代；
   原始构造前失败、读取普通异常/操作者中断和 cause 身份；部分初始化/丢失 anchor/收尾失败；
   请求错序/截断/尾随、缺真实状态帧、单独 EOF、父进程丢失、源码或 inode 换件。失败、UNKNOWN
@@ -2706,7 +2706,7 @@ Ubuntu、Docker、adapter、网络隔离或真实设备上取得的证据。
 
 - Case ID：`TC-REAL-DHCP-INVENTORY-REBOUND-001`；类型：real-environment / transaction / same-UID race；状态：**OPEN / NOT RUN / REAL_ENV REQUIRED**。自动先决为 `test_cases.test_dhcp_runtime_reassignment` direct、`test_cases.test_full_flow_integration` workflow 与 manifest 绑定；本机 GREEN 不构成真机通过。
 - 前置条件：只在 owner 批准的可丢弃 Ubuntu 24.04 管理 VM、私有 0700 项目副本及隔离输出目录执行；冻结 HEAD/tree、父目录与盘点 JSON 的 dev/ino/mode/SHA、服务/进程前像和快照，确认其他同 UID 写者全程静默。不得写 `/var/lib/dhcp`、真实项目或服务目录，不得把测试输出放到 Web 发布路径。
-- 步骤与预期：在写盘点暂存文件后、原子替换前改绑可见输出父目录；外部目录预置同名暂存和目标哨兵。真实 `ztp/dhcp_runtime_inventory.py --output` 应非零拒绝，外部哨兵字节/inode 不变，已移走目录的旧盘点可恢复，失败暂存与备份不得遗留或逃逸至改绑目录；无竞态正例须发布合法 JSON、0644 mode 并清除暂存。记录 argv/exit、注入时序、目录和文件身份、前后 SHA 与独立写者静默见证。结束后用快照恢复并逐项核对；无静默见证、外部写入、旧目标不可恢复或未实测均保持 OPEN。
+- 步骤与预期：在写盘点暂存文件后、原子替换前改绑可见输出父目录；外部目录预置同名暂存和目标哨兵。真实 `ztp/tools/dhcp_runtime_inventory.py --output` 应非零拒绝，外部哨兵字节/inode 不变，已移走目录的旧盘点可恢复，失败暂存与备份不得遗留或逃逸至改绑目录；无竞态正例须发布合法 JSON、0644 mode 并清除暂存。记录 argv/exit、注入时序、目录和文件身份、前后 SHA 与独立写者静默见证。结束后用快照恢复并逐项核对；无静默见证、外部写入、旧目标不可恢复或未实测均保持 OPEN。
 
 ## TC-REAL-NVOS-CVT-REBOUND-001 — P2P CVT 验证工作簿发布目录改绑
 
@@ -3551,7 +3551,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   打包失败。
 - 涉及的模块和状态边界：`DAY0-Prepare/01-a-setup.py`（模板补齐、`infiniband/ib.csv` 链接）、`DAY0-Prepare/11-load.py`、
   `tools/_package_common.py`（物化、R22 字节绑定）、`tools/tar-for-upload.py`、`tools/sync-code.py`、
-  `tools/deploy-upload-archive.py`、`monitor/generate-monitor-html.py`、`monitor/switch_collection_gate.py`、
+  `tools/deploy-upload-archive.py`、`monitor/generate-monitor-html.py`、`monitor/tools/switch_collection_gate.py`、
   `infiniband/monitor/cron.sh` 与采集 worker（读 `infiniband/monitor/ib.csv`）。
 - 成功标准：`infiniband/ib.csv` 及其 4 个别名都到达项目的 `ib.csv`；服务器项目里的 `ib.csv` 是普通文件，字节与本机
   一致；监控页 IB/UFM 区和采集只出现 `ib.csv` 里的设备；ETH 的 ZTP、DHCP 输出与不拆清单时相同。
@@ -3731,7 +3731,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   （崩溃、`failed` 并关掉持续采集、Native 上 monitor 被反复拉起）；monitor 或 worker 往原项目写状态；经悬空链接在
   `DAY0-Prepare/activate-project` 位置建出东西；再 load 不能恢复。
 - 涉及的模块和状态边界：`DAY0-Prepare/02-unsetup.py`；`DAY0-Prepare/01-a-setup.py`（`--status`、再激活）；
-  `DAY0-Prepare/12-ztp-monitor.py`；`monitor/switch-collection-worker.py` 与 `monitor/switch_collection_gate.py`；
+  `DAY0-Prepare/12-ztp-monitor.py`；`monitor/switch-collection-worker.py` 与 `monitor/tools/switch_collection_gate.py`；
   `monitor/manual-ztp-worker.py`、`ztp/manual-ztp.py`；`monitor/issue-tracker/issue-tracker-sync.py`、
   `monitor/issue-tracker/switch-status.py`；`ethernet/monitor/cron.sh`；`infra/deploy_infra.py`、`infra/check_infra.py`、
   `infra/infra-teardown.sh`；`DAY0-Prepare/13-unload.py`；`monitor/generate-monitor-html.py`（页面）；
@@ -4572,7 +4572,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 第 1 步：大写短横线那台按 MAC 通过；认不出的那台打 `[KEY][ETH0-MAC-INVALID]` 并且没有任何 ssh（问题文档 I-018 期望 2；`ethernet/monitor/cron.sh::prepare_ssh_host_resilient` 先判 `invalid` 再 ssh）。终端没有 scp 进度条，scp 失败时有错误行（C1-O6 (b)；下发模板 `2>&1 >/dev/null` 只丢 stdout）。两种警告都有时最后一行是 `cron finish with device warnings and UFM warnings`，退出码与改前相同（C1-O7；主流程结尾）。
 - 第 2 步：`failed_devices[].reason` 是具体原因（如 `eth0_mac not recognised`），不是 `SSH authentication or transport unavailable`（C1-O5 (a)，问题文档 I-018 期望 4；`ethernet/monitor/cron.sh::deploy_ssh_keys` 按行取原因）。
 - 第 3 步：UFM 同样按 MAC 通过或以具体原因被拒；全部被拒时 `ufm-ibdiagnet/` 下有 `skipped` 运行记录，`reason` 写各台原因（C1-O8 (a)；`ufm_run_record_write`）。
-- 第 4 步：日志有 `[ENV] single valid inventory selected: air (单一有效清单选择; …)`，本轮归档名以 `-air` 结尾；之后每台仍按原登录核对 hostname／eth0 MAC，不符的那台打 `[KEY][IDENTITY-MISMATCH]` 被拒（问题文档 I-067 合同；指导 8.3 第 1 条；`ethernet/monitor/cron.sh::detect_eth_environment` 只在无环境参数时带 `--allow-single-environment` 调 `ztp/environment_probe.py`，再由 `prepare_ssh_host_resilient` 核身份）。
+- 第 4 步：日志有 `[ENV] single valid inventory selected: air (单一有效清单选择; …)`，本轮归档名以 `-air` 结尾；之后每台仍按原登录核对 hostname／eth0 MAC，不符的那台打 `[KEY][IDENTITY-MISMATCH]` 被拒（问题文档 I-067 合同；指导 8.3 第 1 条；`ethernet/monitor/cron.sh::detect_eth_environment` 只在无环境参数时带 `--allow-single-environment` 调 `ztp/tools/environment_probe.py`，再由 `prepare_ssh_host_resilient` 核身份）。
 - 不允许的副作用：认不出 MAC 的那台被登录（问题文档 I-018 期望 2）；第 4 步因选了环境而跳过身份核对，或清单两边都有行时被当成单环境（指导 8.3 第 2 条）。
 - 证据：终端输出、`cronjob.log` 片段、结果 JSON、运行记录（指导 :1638）。
 
@@ -4880,3 +4880,21 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 不允许的副作用：项目、仓库、其它项目、`image/`/`apps/`/`firmware/` 的任何字节变化；第 2 步之前服务被停。
 - 证据：脱敏的 plan JSON、df/statvfs、各阶段时长、bundle 与组件 size/SHA-256、两层 tar 成员清单、VmHWM、`components/` 与 `TMPDIR` 的列目录。
 - 清理与风险：只删本卡生成的事务与填充文件并恢复 VM 快照；写满文件系统可能影响宿主其他服务，必须用独立文件系统/VM，禁止在共享管理服务器执行。
+
+## TC-REAL-ZTPMOVE-001 — 共用模块迁到 ztp/tools/、monitor/tools/ 后的受管重启与发布/HTTP/包边界
+
+- Case ID：`TC-REAL-ZTPMOVE-001`；类型：real-environment / 升级 / 发布边界；状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 本机先决：`test_cases.test_ztp_monitor_shared_module_move` 全绿；`test_collection_cycle_handoff_workflow`、`test_cron_single_environment_workflow`、`test_load_ib_cvt`、`test_backup_bounded_process_workflow`、`test_upload_package_contract`、`test_apache_publication_boundary` 在本包头上与基准同结果。本机不能证明真实服务的重启、真实 Apache 与真实升级顺序。
+- 依据：批准指导 `guide-v3.1.10-approved-r1156` 的 WP-6 实现步骤 1～11、先写的测试与 REAL_ENV 卡（:530–549），以及 §5.5 旧路径兼容提示（:893）。以下源码符号按本卡所在版本核对。
+- 前置：AIR 管理 VM（Native），已装上一发布版本、一个 ETH 项目（含 AIR）在跑 cron 采集，`ztp-monitor`、`switch-collection`、`manual-ztp` 三个受管服务在运行；可另备一个 IB 项目（有 `*-cvt.xlsx`，需 IB-SW 的部分只在 prod 或有 IB-SW 的现场）。执行人 owner 或授权现场人员；验证 AI 只读核验。
+- 步骤与预期：
+  1. 按正常路径升级（`tar-for-upload` → 部署 → `11-load`）。包和源码清单应含迁到 `ztp/tools/`、`monitor/tools/` 的 16 个模块，不含这 16 个模块的旧路径；在包中点核 `./ztp/tools/nvue_normalizer.py` 和 `./ztp/tools/sample_links.py` 两个必需成员。（出处：指导 WP-6 实现步骤 1、2、11；`tools/_package_common.py` 的包成员校验。）
+  2. 用启用了监控和交换机采集、且 HTTP/DHCP 均可用的 Native 管理端成功执行 load；逐项核 `ztp-monitor`、`switch-collection` 和 `manual-ztp` 的实际新进程启动时间都晚于本次 load 开始，并核相关服务和 cron 日志没有 `ModuleNotFoundError` 或 `No such file`。出现上述错误须保留原错误和归因，不能按通过记。不满足启动条件的项记未覆盖，不能以容器 Supervisor 的结果替代。（出处：指导 WP-6 REAL_ENV 卡；`DAY0-Prepare/11-load.py::main` 及其 `start_ztp_monitor`、`start_switch_collection_worker`、`start_manual_ztp_worker` 的 Native 分支。）
+  3. 等一轮 cron 采集：ETH 周期完成、证据与页面照常生成，`monitor.html` 的拓扑页可打开。（出处：指导 WP-6 实现步骤 6、7 及「先写的测试」中 cron→emitter→worker、post→页面/证据的真实工作流。）
+  4. HTTP：用 `curl -s -o /dev/null -w '%{http_code}'` 分别读 `/ztp/tools/dynamic_air_inventory.py`、`/ztp/tools/_bounded_process.py`、`/monitor/tools/dot_to_html.py` 和 `/monitor/tools/`；必须取得真实 HTTP 响应，均不是 200，目录不列出；连接失败或 curl 状态 000 不是拒绝访问的证据。（出处：指导 WP-6 实现步骤 3、先写的测试及 REAL_ENV 卡；`infra/infra-setup.sh::render_apache_publication_boundary` 生成脚本拒绝与 `Options -Indexes`；`test_cases/test_apache_publication_boundary.py` 对照规则。）
+  5. 等一轮 YAML 备份：worker 成功，collector 从 `ztp/tools/` 读取并校验 `_bounded_process.py`、`_bounded_process_launcher.py` 两个固定原件。（出处：指导 WP-6 实现步骤 2、先写的测试；`ztp/backup/yaml-collect.py::_verify_bounded_sources` 及 `_read_bounded_source`。）
+  6. IB（有条件时）：先保留前一版本的 CVT、出处和相关日志。在重新生成之前，从保留的旧出处中取 `sources.topology_rules.path` 的原值，记录该路径在升级后是否仍可验证，以及闭环/页面的实际结果和原因，不把拒绝或通过预填为结果（ZM-P2）。按正常 `11-load` 重新生成后，核新出处的 `sources.topology_rules.path` 对应 `ztp/tools/topology_rules.py`，确认下一轮 IB 闭环正常。没有合格 IB 环境就保留 NOT RUN。（出处：指导 WP-6 实现步骤 2、11；WP-8 的旧 provenance 真实前序产物验证；`ztp/tools/ib_topology_provenance.py::read_cvt_provenance` 通过 `_same_file_identity` 核旧记录；`capture_sources` 绑定重生成时的来源。）
+  7. 故障注入（ZM-P3，仅已授权的 AIR VM）：只 `sync-code`、暂不 load，记录磁盘上旧路径是否留存，以及仍驻留的旧 worker 在下一次惰性 import 时的实际表现；不预设一定会报错。按正常 Native load 重启后，确认下一轮采集恢复正常。无此现场授权则该步保持 NOT RUN；不能用本机结果代签。（出处：指导 WP-6 REAL_ENV 卡及 §5.5 旧路径兼容提示；`tools/sync-code.py` 明示默认不删远端多余文件、不热加载 resident worker。）
+- 不允许的副作用：项目输入字节变化；Apache 配置变化；任何 `.py` 经 HTTP 可读。
+- 证据：脱敏的包成员清单、三服务进程启动时间、cron/worker 日志相关行、HTTP 状态码、CVT provenance 的 `sources.topology_rules.path` 前后值。
+- 清理与风险：第 7 步可能让一轮采集失败，只在 AIR VM 做；结束后跑一次 load 恢复。

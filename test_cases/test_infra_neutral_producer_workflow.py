@@ -3,7 +3,7 @@
 
 setup (DAY0-Prepare/01-a-setup.py) runs as a subprocess in a copy of the git-indexed workspace on a synthetic
 project from examples/public-project (test_activate_project_workflow.Workspace); the fixture never writes the conf
-itself.  The consumer is ztp/config_sync_authority.py::ManagedInitialMethodCycle with the real
+itself.  The consumer is ztp/tools/config_sync_authority.py::ManagedInitialMethodCycle with the real
 infiniband/bringup/xdr-initial-setup/initial-setup.py as its leaf reader (_neutral_services).
 
 Expected values, written from the sources, never from the implementation:
@@ -29,7 +29,7 @@ from test_cases.module_loader import load_script
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTHORITY = load_script("infra_neutral_producer_workflow_authority", ROOT / "ztp/config_sync_authority.py")
+AUTHORITY = load_script("infra_neutral_producer_workflow_authority", ROOT / "ztp/tools/config_sync_authority.py")
 INITIAL = load_script("infra_neutral_producer_workflow_initial",
                       ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py")
 CONF = Path("infiniband/bringup/xdr-initial-setup/infra-neutral.conf")

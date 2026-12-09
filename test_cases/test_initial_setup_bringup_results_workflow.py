@@ -774,7 +774,7 @@ from test_cases.module_loader import load_script
 
 
 INITIAL = direct.INITIAL
-AUTHORITY = INITIAL.parents[3] / "ztp/config_sync_authority.py"
+AUTHORITY = INITIAL.parents[3] / "ztp/tools/config_sync_authority.py"
 HOST = "EXAMPLE-IB01"
 STATE = (
     "nv set interface eth0 ipv4 address 203.0.113.2/24\n"

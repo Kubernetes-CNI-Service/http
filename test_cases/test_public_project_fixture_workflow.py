@@ -124,10 +124,10 @@ P0_PUBLIC_OVERLAY = (
     "DAY0-Prepare/11-load.py",
     "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py",
-    "ztp/nvue_normalizer.py",
-    "ztp/config/topology_rules.py",
+    "ztp/tools/nvue_normalizer.py",
+    "ztp/tools/topology_rules.py",
     "ztp/optimize/feedback.py",
-    "ztp/optimize/sample_links.py",
+    "ztp/tools/sample_links.py",
     "ztp/templates/ztp-bootstrap.sh",
     "ztp/templates/ztp.json",
 )

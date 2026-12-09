@@ -1055,7 +1055,7 @@ class Version314RegistrationTests(unittest.TestCase):
             [INITIAL, "ztp/config/cumulus/template/90-c2-generate_configs.py"],
             ["test_initial_setup_jump_unreachable_workflow"]),
         "initial_setup_host_key_refresh": (
-            ["ztp/config_sync_authority.py", INITIAL, "tools/login_path.py",
+            ["ztp/tools/config_sync_authority.py", INITIAL, "tools/login_path.py",
              "tools/hostname_ranges.py", "tools/device_identity.py"],
             ["test_initial_setup_host_key_refresh_workflow"]),
         "helper_scripts_with_initial_setup": (["*/helper-*", INITIAL], ["test_all_script_entrypoints"]),

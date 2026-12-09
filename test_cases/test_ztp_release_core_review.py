@@ -74,7 +74,8 @@ def _legacy_inner_fd_contract(backup):
     The separate real canonical alias-census workflow is also mandatory.
     """
     backup._verify_bounded_sources()
-    source = Path(backup.__file__).with_name("_bounded_process_launcher.py")
+    # R-039 (v3.1.10 guide WP-6 :519): the originals sit in ztp/tools/ beside ztp/backup/.
+    source = Path(backup.__file__).parent.parent / "tools" / "_bounded_process_launcher.py"
     tree = ast.parse(source.read_bytes(), filename=str(source))
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
              and node.name == "command_kwargs"]
@@ -159,7 +160,7 @@ class _LegacyBoundedFixture:
         case = self.case
         parent = getattr(self.backup, "_BOUNDED_PROCESS", None)
         case.assertIsNotNone(parent, "FEATURE_CONTRACT_API_ABSENT: canonical backend")
-        expected = Path(self.backup.__file__).with_name("_bounded_process.py")
+        expected = Path(self.backup.__file__).parent.parent / "tools" / "_bounded_process.py"   # R-039
         case.assertEqual(Path(parent.__file__), expected)
         self.backup._verify_bounded_sources()
         case.assertIs(parent._Popen, subprocess.Popen)
@@ -940,7 +941,7 @@ def load_module(name: str, relative: str):
     try:
         spec.loader.exec_module(module)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(str(path.parent))   # by value (R-039): the loaded script inserts its own entries at index 0
         if previous is None:
             sys.modules.pop(name, None)
         else:
@@ -1063,7 +1064,7 @@ class BootstrapPublicationContractTests(unittest.TestCase):
 class DhcpAndInventoryBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.dynamic = load_module("review_dynamic_air", "ztp/dynamic_air_inventory.py")
+        cls.dynamic = load_module("review_dynamic_air", "ztp/tools/dynamic_air_inventory.py")
         cls.load = load_module("review_day0_load", "DAY0-Prepare/11-load.py")
         cls.dhcp = load_module(
             "review_dhcp_generator", "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
@@ -1699,7 +1700,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             "review_yaml_collect_permissions", "ztp/backup/yaml-collect.py",
         )
         cls.feedback = load_module("review_feedback", "ztp/optimize/feedback.py")
-        cls.links = load_module("review_sample_links", "ztp/optimize/sample_links.py")
+        cls.links = load_module("review_sample_links", "ztp/tools/sample_links.py")
         cls.topology = load_module(
             "review_cumulus_p2p", "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
         )

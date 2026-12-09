@@ -9995,8 +9995,8 @@ IB_CVT_CONVERTER = "p2p-to-validation.py"
 
 
 def _ib_topology_provenance():
-    """The CVT provenance reader shipped with the converter (ztp/config)."""
-    path = ZTP_DIR / "config/ib_topology_provenance.py"
+    """The CVT provenance reader shipped with the converter (ztp/tools)."""
+    path = ZTP_DIR / "tools/ib_topology_provenance.py"
     name = f"_http_ib_topology_provenance_{abs(hash(os.fspath(path)))}"
     existing = sys.modules.get(name)
     if existing is not None:

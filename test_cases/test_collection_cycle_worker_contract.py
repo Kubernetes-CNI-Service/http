@@ -25,7 +25,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 MONITOR = ROOT / "monitor"
 TOOLS = ROOT / "tools"
-for path in (str(MONITOR), str(TOOLS)):
+# R-039: the worker's bare-name gate import now resolves in monitor/tools/; ROOT/monitor itself is not
+# kept on sys.path (it would merge monitor/tools into the repository tools namespace).
+for path in (str(MONITOR / "tools"), str(TOOLS)):
     if path not in sys.path:
         sys.path.insert(0, path)
 

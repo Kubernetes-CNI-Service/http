@@ -43,7 +43,7 @@ HTML = load_script(
     "eth_jump_zero_html", ROOT / "monitor/generate-monitor-html.py",
 )
 GATE = load_script(
-    "switch_collection_gate", ROOT / "monitor/switch_collection_gate.py",
+    "switch_collection_gate", ROOT / "monitor/tools/switch_collection_gate.py",
 )
 WORKER = load_script(
     "eth_jump_zero_worker", ROOT / "monitor/switch-collection-worker.py",

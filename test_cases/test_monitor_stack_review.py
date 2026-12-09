@@ -984,7 +984,7 @@ def load_module(name: str, path: Path):
     try:
         spec.loader.exec_module(module)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(str(path.parent))   # by value (R-039): the loaded script inserts its own entries at index 0
         if old is None:
             sys.modules.pop(name, None)
         else:
@@ -999,13 +999,13 @@ CONTROL_AUTH_SEMANTIC_API = load_module(
 
 REVIEWED_ENTRYPOINTS = {
     "DAY0-Prepare/12-ztp-monitor.py": "ZTP evidence correlation and rounds",
-    "monitor/dot_to_html.py": "DOT topology conversion",
+    "monitor/tools/dot_to_html.py": "DOT topology conversion",
     "monitor/generate-monitor-html.py": "unified static monitor publication",
     "monitor/manual-ztp-control.cgi": "per-device control endpoint",
     "monitor/manual-ztp-worker.py": "preview/confirm/time-sync worker",
     "monitor/switch-collection-control.cgi": "switch collection endpoint",
     "monitor/switch-collection-worker.py": "switch collector worker",
-    "monitor/switch_collection_gate.py": "cross-collector lock/cooldown",
+    "monitor/tools/switch_collection_gate.py": "cross-collector lock/cooldown",
     "monitor/ztp-monitor-control.cgi": "monitor pause/resume endpoint",
     "ethernet/monitor/cron.sh": "shared collection orchestrator",
     "ethernet/monitor/post-collect.py": "Ethernet closed-loop publisher",
@@ -4625,7 +4625,7 @@ print('{{"factory_records_active":true,"valid":true}}')
             ROOT / "monitor/switch-collection-worker.py"
         ).read_text(encoding="utf-8")
         gate_source = (
-            ROOT / "monitor/switch_collection_gate.py"
+            ROOT / "monitor/tools/switch_collection_gate.py"
         ).read_text(encoding="utf-8")
         authority_names = (
             "MIN_CONTINUOUS_INTERVAL_MINUTES",
@@ -4668,12 +4668,13 @@ print('{{"factory_records_active":true,"valid":true}}')
                 errors.append("canonical import is hidden behind a fallback")
             if 'HTTP_ROOT / "tools"' not in source:
                 errors.append("worker lacks deterministic tools provenance")
-            gate_position = source.find("from switch_collection_gate import")
+            root_position = source.find("sys.path.insert(0, str(HTTP_ROOT))")
+            gate_position = source.find("from monitor.tools.switch_collection_gate import")
             tools_position = source.find('TOOLS_ROOT = HTTP_ROOT / "tools"')
             contract_position = source.find(
                 "from project_contract import ("
             )
-            if not 0 <= gate_position < tools_position < contract_position:
+            if not 0 <= root_position < gate_position < tools_position < contract_position:
                 errors.append("tools path can shadow the local collection gate")
             return errors
 
@@ -6770,13 +6771,13 @@ class PublicationAndCollectorTests(unittest.TestCase):
             "review_generate_html", ROOT / "monitor/generate-monitor-html.py"
         )
         cls.dot = load_module(
-            "review_dot_html", ROOT / "monitor/dot_to_html.py"
+            "review_dot_html", ROOT / "monitor/tools/dot_to_html.py"
         )
         cls.post = load_module(
             "review_post_collect", ROOT / "ethernet/monitor/post-collect.py"
         )
         cls.gate = load_module(
-            "review_collection_gate", ROOT / "monitor/switch_collection_gate.py"
+            "review_collection_gate", ROOT / "monitor/tools/switch_collection_gate.py"
         )
 
     def test_shared_collector_rejects_every_empty_lane_and_keeps_dynamic_air_exemption(self):
@@ -8044,9 +8045,10 @@ class SwitchWorkerProcessLifecycleTests(unittest.TestCase):
                 ROOT / "monitor/switch-collection-worker.py",
                 monitor / "switch-collection-worker.py",
             )
+            (monitor / "tools").mkdir()   # R-039: the gate lives in monitor/tools/
             shutil.copy2(
-                ROOT / "monitor/switch_collection_gate.py",
-                monitor / "switch_collection_gate.py",
+                ROOT / "monitor/tools/switch_collection_gate.py",
+                monitor / "tools/switch_collection_gate.py",
             )
             shutil.copy2(
                 ROOT / "tools/project_contract.py",
@@ -8359,8 +8361,8 @@ class CronSingleEnvironmentSelectionTests(unittest.TestCase):
         root = Path(directory.name)
         base = root / "ethernet/monitor"
         base.mkdir(parents=True)
-        (root / "ztp").mkdir()
-        shutil.copy2(ROOT / "ztp/environment_probe.py", root / "ztp/environment_probe.py")
+        (root / "ztp/tools").mkdir(parents=True)   # R-039: the probe lives in ztp/tools/
+        shutil.copy2(ROOT / "ztp/tools/environment_probe.py", root / "ztp/tools/environment_probe.py")
         # v3.1.7 H10 WP-7: the probe imports M4 by package name (guide 2.2 #10).
         (root / "tools").mkdir(exist_ok=True)
         shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")

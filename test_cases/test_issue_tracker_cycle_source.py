@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from monitor.issue_tracker_cycle_source import CycleSourceHoldError, read_completed_cycle_evidence
+from monitor.tools.issue_tracker_cycle_source import CycleSourceHoldError, read_completed_cycle_evidence
 from test_cases.test_collection_cycle_persistence import (
     WORKER, PROJECT_IDENTITY, TOKEN_1, TOKEN_2, successful_cycle_result,
 )
@@ -27,7 +27,7 @@ def completed(store, token):
 
 class IssueTrackerCycleSourceTests(unittest.TestCase):
     def test_scoped_cycle_verifier_checks_originals_without_replaying_semantics(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         completed(self.store, TOKEN_1)
         path = self.store.completion_path(1)
         real = self.store._validate_completion_record
@@ -48,7 +48,7 @@ class IssueTrackerCycleSourceTests(unittest.TestCase):
         self.assertEqual([True], rejected, 'the actual verifier must be reached before rejection')
 
     def test_scoped_cycle_replay_rejects_store_binding_changes(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         completed(self.store, TOKEN_1)
         rejected = []
         with self.assertRaises(CycleSourceHoldError):
@@ -60,7 +60,7 @@ class IssueTrackerCycleSourceTests(unittest.TestCase):
         self.assertEqual([True], rejected)
 
     def test_scoped_cycle_replay_missing_original_is_a_typed_hold_without_repair(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         completed(self.store,TOKEN_1); path=self.store.completion_path(1); rejected=[]
         with self.assertRaises(CycleSourceHoldError):
             with source._hold_completed_cycle_replay(self.store):
@@ -71,7 +71,7 @@ class IssueTrackerCycleSourceTests(unittest.TestCase):
         self.assertFalse(path.exists(),'missing originals must never be reconstructed')
 
     def test_scoped_cycle_replay_reuses_only_the_validated_held_original_chain(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         self.assertTrue(hasattr(source, '_hold_completed_cycle_replay'))
         start = completed(self.store, TOKEN_1)
         real = self.store._validate_completion_record
@@ -87,7 +87,7 @@ class IssueTrackerCycleSourceTests(unittest.TestCase):
             self.assertEqual(2,replay.call_count,'scope exit must revoke all reuse')
 
     def test_scoped_cycle_replay_refuses_same_byte_completion_rebinding(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         self.assertTrue(hasattr(source, '_hold_completed_cycle_replay'))
         completed(self.store,TOKEN_1); path=self.store.completion_path(1)
         original=path.read_bytes(); inode=path.stat().st_ino; rejected=[]
@@ -101,7 +101,7 @@ class IssueTrackerCycleSourceTests(unittest.TestCase):
         self.assertEqual([True],rejected); self.assertEqual(original,path.read_bytes())
 
     def test_scoped_cycle_replay_refuses_record_namespace_aba(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         self.assertTrue(hasattr(source, '_hold_completed_cycle_replay'))
         completed(self.store,TOKEN_1); path=self.store.completion_path(1)
         original=path.read_bytes(); inode=path.stat().st_ino; rejected=[]
@@ -115,7 +115,7 @@ class IssueTrackerCycleSourceTests(unittest.TestCase):
         self.assertEqual([True],rejected); self.assertEqual(original,path.read_bytes())
 
     def test_scoped_cycle_replay_refuses_same_inode_witness_rewrite_with_restored_mtime(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         self.assertTrue(hasattr(source, '_hold_completed_cycle_replay'))
         completed(self.store,TOKEN_1); path=self.store.witness_path
         original=path.read_bytes(); info=path.stat(); rejected=[]
@@ -232,7 +232,7 @@ class CycleReaderScopeGuardTests(unittest.TestCase):
         completed(self.store, TOKEN_1)
 
     def test_public_reader_refuses_caller_verifier_before_invoking_it(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         callbacks = []
         token = source._HELD_CYCLE_REPLAY.set(
             (self.store, lambda: callbacks.append(True), ('caller evidence',)))
@@ -244,7 +244,7 @@ class CycleReaderScopeGuardTests(unittest.TestCase):
         self.assertEqual([], callbacks, 'a caller callback is not an original verifier')
 
     def test_public_reader_refuses_malformed_scope_as_typed_hold(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         for active in ((), (self.store,), [self.store, lambda: None, ()]):
             with self.subTest(scope_type=type(active).__name__, fields=len(active)):
                 token = source._HELD_CYCLE_REPLAY.set(active)
@@ -255,7 +255,7 @@ class CycleReaderScopeGuardTests(unittest.TestCase):
                     source._HELD_CYCLE_REPLAY.reset(token)
 
     def test_live_scope_for_other_actual_store_does_not_supply_its_result(self):
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         other = IssueTrackerCycleSourceTests()
         other.setUp()
         self.addCleanup(other.doCleanups)
@@ -266,7 +266,7 @@ class CycleReaderScopeGuardTests(unittest.TestCase):
 
     def test_exited_worker_scope_in_copied_context_cannot_hide_next_real_cycle(self):
         from contextvars import copy_context
-        from monitor import issue_tracker_cycle_source as source
+        from monitor.tools import issue_tracker_cycle_source as source
         fixture = IssueTrackerCycleSourceTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)

@@ -40,7 +40,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 if HTTP_BASE not in sys.path:
     sys.path.insert(0, HTTP_BASE)
-from ztp import config_sync_authority
+from ztp.tools import config_sync_authority
 from deployment_lock import DeploymentLockError, deployment_lock
 from project_contract import (
     ACTIVE_PROJECT_POINTER, RETIRED_SETUP_LINKS, ActiveProjectPointerError, active_project_dir,

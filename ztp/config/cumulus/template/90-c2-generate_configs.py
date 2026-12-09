@@ -80,9 +80,9 @@ DEFAULT_SYNC_HELPER = str(Path(__file__).resolve().parents[1] / "d-hostname2mac.
 TOOLS_DIR = str(Path(SCRIPT_DIR).parents[3] / "tools")
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
-ZTP_DIR = str(Path(SCRIPT_DIR).parents[2])
-if ZTP_DIR not in sys.path:
-    sys.path.insert(0, ZTP_DIR)
+ZTP_TOOLS_DIR = str(Path(SCRIPT_DIR).parents[2] / "tools")
+if ZTP_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, ZTP_TOOLS_DIR)
 # M4 needs the repository root and the package name (P3b :162); tools/ stays for the flat imports below.
 REPOSITORY_ROOT = str(Path(SCRIPT_DIR).parents[3])
 if REPOSITORY_ROOT not in sys.path:

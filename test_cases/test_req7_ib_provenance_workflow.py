@@ -13,7 +13,7 @@ import unittest
 
 import xlsxwriter
 
-from ztp.config.ib_topology_provenance import (
+from ztp.tools.ib_topology_provenance import (
     ProvenanceError, read_cvt_provenance, read_report_provenance,
 )
 
@@ -32,8 +32,9 @@ class IbCvtProvenanceWorkflowTests(unittest.TestCase):
             fake_converter = config / "nvos/template/P2P/p2p-to-validation.py"
             fake_converter.parent.mkdir(parents=True)
             shutil.copy2(CONVERTER, fake_converter)
+            (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the converter's shared modules
             for name in ("topology_rules.py", "ib_topology_provenance.py"):
-                shutil.copy2(ROOT / "ztp/config" / name, config / name)
+                shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
             stage = root / "private-stage"
             stage.mkdir()
             workbook = xlsxwriter.Workbook(str(stage / "p2p.xlsx"))

@@ -19,8 +19,8 @@ from test_cases.test_ufm_monitor_scripts import FAKE_DOCKER, FAKES
 
 ROOT = Path(__file__).resolve().parents[1]
 MONITOR = ROOT / "monitor"
-if str(MONITOR) not in sys.path:   # the worker imports switch_collection_gate by its bare name
-    sys.path.insert(0, str(MONITOR))
+if str(MONITOR / "tools") not in sys.path:   # the worker imports switch_collection_gate by its bare name
+    sys.path.insert(0, str(MONITOR / "tools"))   # R-039: from monitor/tools/
 
 UFM_ROW = "ufm01,server_ufm,198.51.100.30\n"
 INVENTORY = b"hostname,type,eth0_ip\nleaf-ib,ib,192.0.2.11\nufm01,server_ufm,198.51.100.30\n"
@@ -75,7 +75,7 @@ class UfmTargetPlanProvenanceTest(unittest.TestCase):
     def test_new_plans_and_new_evidence_still_need_the_ufm_key(self):
         source = (MONITOR / "switch-collection-worker.py").read_text(encoding="utf-8")
         self.assertIn('raise ValueError("collector target plan shape is invalid")', source)
-        emitter = (MONITOR / "collection_v2_emitter.py").read_text(encoding="utf-8")
+        emitter = (MONITOR / "tools/collection_v2_emitter.py").read_text(encoding="utf-8")   # R-039
         self.assertIn('"eth", "spx", "ib", "nv", "dynamic_identities", "ufm"', emitter)
 
 

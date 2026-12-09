@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -127,13 +128,16 @@ class CronInventoryIdentityTests(unittest.TestCase):
 
     def run_shell(self, body, *names, **env):
         harness = self.root / "harness.sh"
-        harness.write_text("#!/bin/bash\n" + functions(*names) + FAKE_SSH + body, encoding="utf-8")
+        # The real function bodies run in this shell. Scope bare BSD mktemp to the fixture.
+        owned_tmp = ('mktemp() { if [ "$#" -eq 0 ]; then set -- "${TEST_ROOT:?}/cron.XXXXXXXXXX"; fi; '
+                     '/usr/bin/mktemp "$@"; }\n') if sys.platform == "darwin" else ""
+        harness.write_text("#!/bin/bash\n" + owned_tmp + functions(*names) + FAKE_SSH + body, encoding="utf-8")
         environment = dict(os.environ, TEST_ROOT=str(self.root), TEST_CSV=str(self.csv), HOME=str(self.root / "home"),
                            FAKE_HOSTS=str(self.hosts), SSH_CALLS=str(self.calls),
                            DYNAMIC_AIR_IDENTITIES=str(self.identities), DEVICE_FAILURES=str(self.failures),
                            INVENTORY_MACS=str(self.inventory_macs), **env)
         # No terminal on any stream: the password prompt is never offered (as under cron).
-        return subprocess.run(["bash", str(harness)], env=environment, stdin=subprocess.DEVNULL,
+        return subprocess.run(["bash", str(harness)], cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=60, check=False)
 
     def load_macs(self, csv_text):

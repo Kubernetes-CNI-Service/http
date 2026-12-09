@@ -39,12 +39,12 @@ TOOLS_DIR = HTTP_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from ztp.dynamic_air_inventory import (
+from ztp.tools.dynamic_air_inventory import (
     dynamic_air_devices,
     static_air_lease_fallbacks,
 )
-from ztp.dhcp_runtime_inventory import unknown_dhcp_devices
-from monitor.switch_collection_gate import (
+from ztp.tools.dhcp_runtime_inventory import unknown_dhcp_devices
+from monitor.tools.switch_collection_gate import (
     CollectionGate,
     CollectionGateError,
     DEFAULT_STATUS_DIR as SWITCH_COLLECTION_STATUS_DIR,
@@ -64,8 +64,8 @@ from project_contract import (resolve_device_config_method, safe_load_global_yam
                               topology_qualified_runtime_air_device)
 from mini_inventory_scope import committed_mini_inventory
 from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
-from ztp.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
-from ztp import config_sync_authority
+from ztp.tools.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
+from ztp.tools import config_sync_authority
 import operator_identity  # noqa: E402
 
 

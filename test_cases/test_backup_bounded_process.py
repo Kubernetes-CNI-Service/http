@@ -92,7 +92,11 @@ class BoundedCanonicalDirectTests(unittest.TestCase):
         code = self.definitions()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            entry = root / "yaml-collect.py"
+            # R-039 (v3.1.10 guide WP-6 :519): the fixed originals sit in ztp/tools/ beside ztp/backup/.
+            entry = root / "backup/yaml-collect.py"
+            entry.parent.mkdir()
+            originals = root / "tools"
+            originals.mkdir()
             entry.write_bytes(b"# owned fixture origin only\n")
             parent = b"LITERAL_TAG = 'fixed-parent-source'\n"
             launcher = b"# fixed launcher source only, never executed\n"
@@ -101,17 +105,17 @@ class BoundedCanonicalDirectTests(unittest.TestCase):
             ns = self.namespace(code, entry, pins)
             with self.assertRaises((OSError, ValueError)):
                 ns["_verify_bounded_sources"]()
-            (root / "_bounded_process.py").write_bytes(parent)
-            (root / "_bounded_process_launcher.py").write_bytes(launcher)
+            (originals / "_bounded_process.py").write_bytes(parent)
+            (originals / "_bounded_process_launcher.py").write_bytes(launcher)
             before_names = set(sys.modules)
             loaded = ns["_load_bounded_process"]()
             self.assertEqual(loaded.LITERAL_TAG, "fixed-parent-source")
-            self.assertEqual(Path(loaded.__file__), root / "_bounded_process.py")
+            self.assertEqual(Path(loaded.__file__), originals / "_bounded_process.py")
             self.assertEqual(set(sys.modules), before_names)
-            (root / "_bounded_process_launcher.py").write_bytes(b"# changed, not admitted\n")
+            (originals / "_bounded_process_launcher.py").write_bytes(b"# changed, not admitted\n")
             with self.assertRaises(ValueError):
                 ns["_verify_bounded_sources"]()
-            (root / "_bounded_process_launcher.py").unlink()
+            (originals / "_bounded_process_launcher.py").unlink()
             with self.assertRaises((OSError, ValueError)):
                 ns["_verify_bounded_sources"]()
             with self.assertRaises(ValueError):
@@ -167,9 +171,12 @@ class BoundedSourceCleanupTests(unittest.TestCase):
             root = Path(directory).resolve()
             self.assertEqual(stat.S_IMODE(root.lstat().st_mode), 0o700)
             self.assertEqual(root.lstat().st_uid, os.getuid())
-            entry = root / 'yaml-collect.py'
+            # R-039 (v3.1.10 guide WP-6 :519): the original sits in ztp/tools/ beside ztp/backup/.
+            entry = root / 'backup' / 'yaml-collect.py'
+            entry.parent.mkdir()
             entry.write_bytes(b'# origin only\n')
-            source = root / '_bounded_process.py'
+            (root / 'tools').mkdir()
+            source = root / 'tools' / '_bounded_process.py'
             source.write_bytes(payload)
             source.chmod(0o600)
             before = source.lstat()

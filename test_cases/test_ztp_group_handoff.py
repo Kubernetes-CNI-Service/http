@@ -26,7 +26,7 @@ def load_module(name: str, path: Path):
     try:
         spec.loader.exec_module(module)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(str(path.parent))   # by value (R-039): the loaded script inserts its own entries at index 0
         if previous is None:
             sys.modules.pop(name, None)
         else:
@@ -38,7 +38,7 @@ MONITOR = load_module(
     "ztp_group_handoff_monitor", ROOT / "DAY0-Prepare/12-ztp-monitor.py",
 )
 GATE = load_module(
-    "ztp_group_handoff_gate", ROOT / "monitor/switch_collection_gate.py",
+    "ztp_group_handoff_gate", ROOT / "monitor/tools/switch_collection_gate.py",
 )
 WORKER = load_module(
     "ztp_group_handoff_worker", ROOT / "monitor/switch-collection-worker.py",

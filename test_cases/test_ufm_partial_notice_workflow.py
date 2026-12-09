@@ -60,7 +60,7 @@ def load(name: str, path: Path):
     try:
         spec.loader.exec_module(module)
     finally:
-        sys.path.pop(0)
+        sys.path.remove(str(path.parent))   # by value (R-039): the loaded script inserts its own entries at index 0
     return module
 
 
