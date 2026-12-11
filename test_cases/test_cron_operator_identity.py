@@ -527,6 +527,101 @@ class CronOperatorIdentityTests(CronIdentityCase):
                             if isinstance(node, ast.Constant) and isinstance(node.value, str)}
                 self.assertNotIn(ROOT_PARENT_MARKER, literals)
 
+    def test_type_parser_never_exposes_original_pipe_to_tr(self):
+        root = self.stage(pointer=False)
+        shutil.copy2(TOOLS / "credentials_fd.py", root / "tools/credentials_fd.py")
+        # No credential data. See whether this unnecessary child got the original
+        # anonymous pipe, not merely an open fd with the same descriptor number.
+        write_exec(root / "bin/tr", f"""#!{sys.executable}
+import os, sys
+fd, dev, ino, mode = map(int, os.environ["TEST_TYPE_PIPE"].split(","))
+try:
+    st = os.fstat(fd)
+except OSError:
+    same = False
+else:
+    same = (st.st_dev, st.st_ino, st.st_mode) == (dev, ino, mode)
+print("tr-original-pipe=" + str(same), file=sys.stderr, flush=True)
+os.execv("/usr/bin/tr", ["/usr/bin/tr", *sys.argv[1:]])
+""")
+        for form in (["--type", "Ib"], ["--type=iB"]):
+            with self.subTest(form=form):
+                reader, writer = os.pipe()
+                os.close(writer)
+                try:
+                    st = os.fstat(reader)
+                    env = fixture_environment(root, TEST_TYPE_PIPE=f"{reader},{st.st_dev},{st.st_ino},{st.st_mode}")
+                    proc = subprocess.run(["/bin/bash", str(root / "infiniband/monitor/cron.sh"), *form,
+                                           "--credentials-fd", str(reader)], cwd=root, env=env,
+                                          pass_fds=(reader,), stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                finally:
+                    os.close(reader)
+                self.assertEqual(2, proc.returncode)
+                self.assertIn(b"unsupported or invalid direct switch credential input", proc.stderr)
+                self.assertNotIn(b"tr-original-pipe=True", proc.stderr)
+
+    def test_l1_cron_fd_has_one_dedicated_parser_to_isolated_reader_boundary(self):
+        # WP-1 :330–340 / R-012 §8.3. Source only: this test does not run Bash,
+        # start an interpreter or claim FD custody through a real re-exec.
+        cron = COLLECTOR.read_text(encoding="utf-8")
+        deploy = re.search(r"^deploy_ssh_keys\(\) \{\n(.*?)^\}", cron, re.S | re.M)
+        self.assertIsNotNone(deploy, "the active key preparation path must remain identifiable")
+        early, retry, late = deploy.group(1).partition("for attempt in 1 2 3; do")
+        self.assertTrue(retry, "retain the bounded legacy retry path")
+        conversion = r'awk[^\n]+authentication rejected[^\n]+"\$auth_failed"\s*>>\s*"\$unavailable"'
+        self.assertRegex(early, conversion, "retain C1 noninteractive authentication reason")
+        self.assertRegex(late, conversion, "retain C1 final authentication reason")
+
+        parser = re.search(r"^while \(\( \$# \)\); do\n(.*?)^done$", cron, re.S | re.M)
+        self.assertIsNotNone(parser)
+        self.assertLess(parser.end(), cron.index("CRON_EUID="), "parse before identity re-execution")
+        arm = re.search(r"^[ \t]*--credentials-fd\)[ \t]*\n(.*?)^[ \t]*;;[ \t]*$",
+                        parser.group(1), re.S | re.M)
+        self.assertIsNotNone(arm, "the top-level parser must own an explicit --credentials-fd N arm")
+        self.assertRegex(arm.group(1), r"\bexit\s+2\b", "an invalid descriptor must not reach auth setup")
+        self.assertRegex(arm.group(1), r"(?m)^[ \t]*shift\s+2[ \t]*$", "consume one option and its descriptor")
+        holder = re.search(r'(?m)^[ \t]*([A-Z][A-Z0-9_]*)="?\$2"?[ \t]*$', arm.group(1))
+        self.assertIsNotNone(holder, "hold the descriptor number, not data, in the parser")
+        descriptor = holder.group(1)
+        self.assertNotIn(descriptor, {"WORKER_CONTEXT_FD", "EMIT_TARGET_PLAN_FD", "PREHELD_LOCK_FD"},
+                         "credential ownership is separate from context, plan and lock descriptors")
+
+        inline = re.compile(r"^(?P<command>[^\n]*\bpython3[^\n]*?)<<[ \t]*['\"](?P<tag>[A-Za-z0-9_]+)['\"]"
+                            r"[^\n]*\n(?P<body>.*?)^(?P=tag)[ \t]*$", re.S | re.M)
+        readers = []
+        for block in inline.finditer(cron):
+            if "read_credentials" not in block.group("body"):
+                continue
+            tree = ast.parse(block.group("body"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and (
+                    getattr(node.func, "attr", None) == "read_credentials"
+                    or getattr(node.func, "id", None) == "read_credentials"
+                ):
+                    readers.append((block, tree, node))
+        self.assertEqual(len(readers), 1, "use one actual shared-reader call site per cron entry")
+        block, tree, call = readers[0]
+        for flag in ("-I", "-B"):
+            self.assertRegex(block.group("command"), rf"(?:^|\s){flag}(?:\s|$)")
+        self.assertRegex(block.group("command"), rf"\$\{{?{descriptor}(?:\}}|\b)")
+        self.assertLess(parser.end(), block.start(), "the reader consumes the parsed descriptor")
+        imports_shared = any(
+            (isinstance(node, ast.Import) and any(alias.name in {"credentials_fd", "tools.credentials_fd"}
+                                                 for alias in node.names))
+            or (isinstance(node, ast.ImportFrom) and (
+                (node.module == "tools" and any(alias.name == "credentials_fd" for alias in node.names))
+                or (node.module in {"credentials_fd", "tools.credentials_fd"}
+                    and any(alias.name == "read_credentials" for alias in node.names))
+            )) for node in ast.walk(tree)
+        )
+        self.assertTrue(imports_shared, "the isolated boundary uses the repository credential reader")
+        roles = {item.arg: ast.literal_eval(item.value) for item in call.keywords
+                 if item.arg in {"required", "optional"}}
+        self.assertEqual(set(roles), {"required", "optional"})
+        requested = tuple(roles["required"]) + tuple(roles["optional"])
+        self.assertCountEqual(requested, ("switch_password", "jump_passwords"),
+                              "only cron roles belong in the isolated reader request")
+
 
 LANES = ("ethernet", "infiniband")
 

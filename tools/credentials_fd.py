@@ -18,6 +18,11 @@ Keys (a caller may only request keys listed here; L1 adds keys and never changes
     String: NVOS initial password.  When absent initial-setup uses ``admin`` (I14).
 ``ib_target_password``
     String: IB target password; the caller still checks it against the project global's hash.
+``ufm_root_password``, ``ufm_factory_password``
+    Strings for UFM; the factory value is only requested when applicable.
+``switch_password``, ``scp_password``
+    Strings for the selected switch and optional SCP flow. Callers choose which
+    of these L1 keys to request; registering a key does not require its use.
 
 Values are non-empty strings.  Standard library only, and no other ``tools`` module is imported, so
 the module works both from the repository root and from a Leaf directory that carries
@@ -38,6 +43,10 @@ KEY_TYPES = {
     "jump_passwords": _HOST_TABLE,
     "nvos_initial_password": _STRING,
     "ib_target_password": _STRING,
+    "ufm_root_password": _STRING,
+    "ufm_factory_password": _STRING,
+    "switch_password": _STRING,
+    "scp_password": _STRING,
 }
 
 

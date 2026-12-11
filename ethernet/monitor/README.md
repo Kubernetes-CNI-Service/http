@@ -188,6 +188,10 @@ setup 和 load 都**不安装 crontab**。周期采集由页面上的「持续�
 | ZTP 状态（只读） | `python3 DAY0-Prepare/12-ztp-monitor.py <项目> --offline --no-ssh` | 不连设备 |
 | 页面按钮等价操作 | 向 `monitor/status/switch-collection.request` 写入 `collect` | worker 认领后跑一轮 |
 
+受管父进程直接采集交换机时，可传 `--credentials-fd N`。N 是父进程传给子进程的匿名管道读端编号（至少 3），不是口令或文件名。cron 读一次含 `switch_password` 的 JSON 后关闭管道；仍先试公钥，仅在认证被明确拒绝时使用传入的口令，不再提示。手工运行不必加这个选项：有终端时仍走原有共享提示，无终端时被拒设备仍记为不可用。不要把口令放进命令行、环境变量或 crontab。
+
+此选项仅用于 Native 直连采集。请由已选定的项目操作员或既有受管 root 父进程启动；若还需切换到项目属主，脚本会以状态码 2 拒绝。Docker/supervisor worker 也不接受此选项，请沿用上表的采集请求方式。
+
 首次在管理服务器启用 Ethernet 验证前，安装报表生成器依赖（infra 通常已完成）：
 
 ```bash

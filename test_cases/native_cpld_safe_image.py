@@ -112,7 +112,9 @@ def _read(path, *, mode=None):
 # from the current tree or from self-describing image metadata:
 # Source commit d884b6e6c12fba0d37dbb240f3b99da8c7126ccf.
 # Its checked blobs are unchanged in commit e8d42170b7b9f9b15335ae059db63f80ea3585bc.
-# C-sorted path-tab-SHA rows: 271b5b82eeae977e436f71f56eaaeabd1ee266da83182af486853b6b84aaecd0.
+# Baseline path-tab-SHA record: 271b5b82eeae977e436f71f56eaaeabd1ee266da83182af486853b6b84aaecd0.
+# L1 146c3af1 updates only upgrade.py and fleet_fetch_helper.py from their Git blobs.
+# L1 037b73d7 subsequently updates upgrade.py and ibsw_device.py; historical pins are unchanged.
 _CURRENT_CPLD_SOURCES = (
     ('infiniband/bringup/xdr-upgrade/ibsw-check.sh', 6443,
      'f8103d05bca27cff66f9d73e17917eb70610fc4fbb19557a3bbe40a192de29ab'),
@@ -120,8 +122,8 @@ _CURRENT_CPLD_SOURCES = (
      '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
     ('infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh', 594,
      'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2'),
-    ('infiniband/bringup/xdr-upgrade/upgrade.py', 63601,
-     '17eabae236e51c816e5f6d01cb66667eb40f6b8b5c47b6b0c5bd8653fafebd22'),
+    ('infiniband/bringup/xdr-upgrade/upgrade.py', 76600,
+     'eb4ff1d4c4b8a5fdc2c39e2e6511bee8ec092045026da07b659660575e8004f6'),
     ('infiniband/bringup/xdr-upgrade/upgrade.sh', 348,
      '0ddbbf01f920bb3f4d6dcd9406083c8ca407d8edba94aad49669b8bb36899e65'),
     ('tools/device_identity.py', 4096,
@@ -130,16 +132,16 @@ _CURRENT_CPLD_SOURCES = (
      '56ccd08174ac10580f96c3ea826e408adc531afdd1cb175cfa6dc9f219ebb36e'),
     ('tools/fleet_engine.py', 88005,
      '8f6cfe6d1aabf05d5a605808ffffd8673d186d5e74f907a77837b0ea3786c50d'),
-    ('tools/fleet_fetch_helper.py', 12942,
-     '212ad960d4d3a61d24c45231ca0e34a51cc58c189b8ec534cf9d98e08027ea5b'),
+    ('tools/fleet_fetch_helper.py', 13321,
+     '2c96863d2c3a718c9e95483a0d72b56676fa665165b031f96eddae856cfd4e71'),
     ('tools/fleet_probe.py', 10809,
      '78afe6f996f2b891b1288d645778325e96435b2289ba6a993637e4701a4329ae'),
     ('tools/fleet_ssh.py', 18723,
      '6ae66eb7619dea737eee15f80d6bc72cf825be750e46f039c000cc825bf8ec7b'),
     ('tools/hostname_ranges.py', 8873,
      'b10b578087871600f6da0af5731a7365172446604712236e90d9d0f0c73e021b'),
-    ('tools/ibsw_device.py', 60592,
-     '2d0107b74df9d3db484406457f3a6908880272209b842e8a4fd5f356c633f182'),
+    ('tools/ibsw_device.py', 61327,
+     'b478826d9307aa4873275385b0acecce6cca236cd63365fa74406f55391cee9d'),
     ('tools/ibsw_upgrade_access.py', 17034,
      'eebf445a0fc4eec927bac159f88df888e66854fe1955cf9060dba73cc4918795'),
     ('tools/ibsw_upgrade_component.py', 18005,

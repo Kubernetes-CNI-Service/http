@@ -5,6 +5,7 @@ No switch transport, runtime guard file, real operator exec or private input is 
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import os
@@ -153,6 +154,246 @@ else:
             code, text = self.invoke(["--upgrade"])
         self.assertEqual(code, 2)
         self.assertIn("--upgrade needs --yes", text)
+
+    def _l1_own_reader(self, fd):
+        opened = os.fstat(fd)
+
+        def identity(info):
+            return info.st_dev, info.st_ino, info.st_mode
+
+        def close_owned():
+            try:
+                current = os.fstat(fd)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+                return
+            if identity(current) == identity(opened):
+                os.close(fd)
+
+        self.addCleanup(close_owned)
+
+    def test_l1_credentials_fd_parser_accepts_owned_descriptor(self):
+        # v3.1.10 WP-1 and R-012 §8.3: the flag carries a descriptor, never the input.
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        self.addCleanup(os.close, writer)
+        text = io.StringIO()
+        with mock.patch.object(Path, "home", return_value=self.project):
+            try:
+                parser = self.entry.parser(text)
+                args = parser.parse_args(["--plan", "--credentials-fd", str(reader)])
+            except SystemExit:
+                self.fail("the real upgrade parser must accept --credentials-fd N")
+        self.assertIs(type(args.credentials_fd), int)
+        self.assertEqual(args.credentials_fd, reader)
+        self.assertTrue(args.plan)
+        self.assertEqual(text.getvalue(), "")
+        action = next(option for option in parser._actions if "--credentials-fd" in option.option_strings)
+        self.assertIn("--upgrade --yes --push", action.help, "FD help must list the explicitly confirmed push mode")
+
+    def test_l1_malformed_credentials_fd_is_read_once_closed_and_refused(self):
+        # A real caller-owned pipe and the real reader: argument refusal alone also
+        # exits 2, but must not count as validation of a supplied document.
+        marker = "public-" + "invalid-fd-json"
+        raw = ('{"jump_passwords":["' + marker + '"]').encode("ascii")  # missing object terminator
+        self._l1_assert_held_pipe(raw, marker, "credential input is not one JSON value")
+
+    def test_l1_valid_credentials_fd_is_read_once_closed_and_held(self):
+        marker = "public-" + "held-fd-value"
+        raw = ('{"jump_passwords":{"example-jump-a":"' + marker + '"}}').encode("ascii")
+        self._l1_assert_held_pipe(raw, marker,
+                                  "--credentials-fd is held until key-first routing and descriptor custody are verified",
+                                  mode=("--plan","--password"))
+
+    def _l1_assert_held_pipe(self, raw, marker, diagnostic, *, mode=("--plan",)):
+        import fleet_ssh
+        from tools import credentials_fd
+
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        try:
+            self.assertEqual(os.write(writer, raw), len(raw))
+        finally:
+            os.close(writer)
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("held L1 credentials reached a file, prompt or external effect")
+
+        out = io.StringIO()
+        with contextlib.ExitStack() as scope:
+            scope.enter_context(mock.patch.object(Path, "home", return_value=self.project))
+            read = scope.enter_context(mock.patch.object(
+                credentials_fd, "read_credentials", wraps=credentials_fd.read_credentials))
+            for target, names in (
+                (self.entry, ("_ask", "_key_pair", "_pin_unknown_host_keys", "_refresh_host_key",
+                              "_move_canary_routes", "_run_directory")),
+                (fleet_ssh, ("connect", "connect_presented", "load_private_key")),
+                (fleet_ssh.HostPins, ("load",)),
+                (Path, ("open", "read_bytes", "read_text", "write_bytes", "write_text", "mkdir")),
+                (os, ("execve", "execvp", "system")),
+                (subprocess, ("Popen",)),
+            ):
+                for name in names:
+                    scope.enter_context(mock.patch.object(target, name, side_effect=forbidden))
+            scope.enter_context(mock.patch("socket.socket", side_effect=forbidden))
+            code = self.entry.run(
+                [*mode, "--push", "--project", str(self.project),
+                 "--known-hosts", str(self.project / "synthetic_known_hosts"), "--credentials-fd", str(reader)],
+                out=out, password_reader=forbidden, ops_factory=forbidden, link_run=forbidden,
+                presented_connector=forbidden, home=self.project,
+            )
+            self.assertEqual(read.call_count, 1, "must invoke the real reader, not only refuse an unknown flag")
+            args, kwargs = read.call_args
+            self.assertEqual(args[0] if args else kwargs.get("fd"), reader)
+            with self.assertRaises(OSError) as closed:
+                os.fstat(reader)
+            self.assertEqual(closed.exception.errno, errno.EBADF)
+
+        self.assertEqual(code, 2)
+        self.assertIn(diagnostic, out.getvalue())
+        self.assertFalse(marker in out.getvalue(), "credential input must not enter diagnostics")
+        self.assertEqual(list(self.project.iterdir()), [])
+
+    def test_l1_cli_holds_fd_untouched_before_operator_or_runtime_reexec(self):
+        import operator_identity
+        from tools import credentials_fd
+
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        os.close(writer)
+        opened = os.fstat(reader)
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("FD CLI hold must precede identity, runtime and direct FD reading")
+
+        for mode, arguments in ((["--upgrade","--push"], ["--credentials-fd", str(reader)]),
+                                (["--upgrade","--yes","--plan","--push"], ["--credentials-fd", str(reader)]),
+                                (["--plan","--push","--pin-unknown-host-keys"], [f"--credentials-fd={reader}"]),
+                                (["--refresh-host-key","sw01"], ["--credentials-fd",str(reader)])):
+            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()) as out, \
+                    mock.patch.object(sys, "argv", [str(ENTRY), *mode, *arguments]), \
+                    mock.patch.object(operator_identity, "skips_identity", side_effect=forbidden), \
+                    mock.patch.object(self.entry, "_reexec_in_runtime_venv", side_effect=forbidden), \
+                    mock.patch.object(self.entry, "run", side_effect=forbidden), \
+                    mock.patch.object(credentials_fd, "read_credentials", side_effect=forbidden):
+                self.assertEqual(self.entry.main(), 2)
+            self.assertIn("CLI is held until inherited descriptor custody is verified", out.getvalue())
+            self.assertEqual(os.fstat(reader), opened)
+
+    def test_admitted_batch_refuses_actual_operator_or_runtime_reexec_before_pipe_read(self):
+        from tools import credentials_fd
+        import operator_identity
+        r, w = os.pipe()
+        self._l1_own_reader(r)
+        os.close(w)
+        opened = os.fstat(r)
+        argv = [str(ENTRY), "--project", str(self.project), "--devices", "sw01,sw02", "--credentials-fd", str(r)]
+        for reexec, diagnostic in [(True, "as the project operator"), (False, "in the pinned runtime")]:
+            with self.subTest(reexec=reexec), contextlib.ExitStack() as scope:
+                scope.enter_context(mock.patch.object(sys, "argv", argv))
+                out = scope.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                resolved = scope.enter_context(mock.patch.object(operator_identity, "resolve_operator",
+                                               return_value=SimpleNamespace(action="represent" if reexec else "self", operator=None,
+                                                                            refusal=None, banner="fixture")))
+                scope.enter_context(mock.patch.object(operator_identity, "needs_reexec", return_value=reexec))
+                scope.enter_context(mock.patch.object(self.entry, "_runtime_problems", return_value=["fixture"]))
+                scope.enter_context(mock.patch.object(self.entry, "_runtime_venv_candidates",
+                                                      return_value=(self.project / "no-qualified-venv",)))
+                for module, name in ((operator_identity, "exec_as_operator"), (self.entry, "_reexec_in_runtime_venv"),
+                                     (credentials_fd, "read_credentials"), (self.entry, "run")):
+                    scope.enter_context(mock.patch.object(module, name, side_effect=AssertionError("must not dispatch")))
+                self.assertEqual(self.entry.main(), 2)
+                self.assertIn(diagnostic, out.getvalue())
+                resolved.assert_called_once_with(str(self.project))
+                self.assertTrue(os.path.samestat(os.fstat(r), opened))
+
+    def test_root_parent_marker_is_not_project_operator_identity_for_an_fd(self):
+        import operator_identity as oi
+        import ib_bringup_runtime_guard as guard
+        from tools import credentials_fd
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        os.close(writer)
+        opened = os.fstat(reader)
+        owner = oi.Operator("fixture-op", os.getuid(), os.getgid(), str(self.project))
+        identity = oi.Resolution("represent", owner, "fixture", None)
+        with mock.patch.object(sys, "argv", [str(ENTRY), "--project", str(self.project), "--plan",
+                                           "--credentials-fd", str(reader)]), \
+                mock.patch.dict(os.environ, {oi.ROOT_PARENT_MARKER: oi.ROOT_PARENT_MARKER_VALUE}), \
+                mock.patch.object(oi, "resolve_operator", return_value=identity), \
+                mock.patch.object(guard, "_RUNTIME_GUARD_PATH", self.project / "guard"), \
+                mock.patch.object(self.entry, "_runtime_problems", return_value=[]), \
+                mock.patch.object(self.entry, "run", side_effect=AssertionError("wrong identity dispatched")), \
+                mock.patch.object(credentials_fd, "read_credentials", side_effect=AssertionError("wrong reader")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.entry.main(), 2)
+        self.assertTrue(os.path.samestat(opened, os.fstat(reader)))
+
+    def test_fd_operator_handoff_without_trusted_system_python_does_not_spawn_or_consume(self):
+        import operator_identity as oi
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        with os.fdopen(writer, "wb") as stream:
+            stream.write(b"public-pipe-control")
+        owner = oi.Operator("fixture-op", os.getuid(), os.getgid(), str(self.project))
+        with mock.patch.object(sys, "argv", [str(ENTRY), "--project", str(self.project),
+                                           "--plan", "--credentials-fd", str(reader)]), \
+                mock.patch.object(oi, "resolve_operator", return_value=oi.Resolution("represent", owner, "", None)), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(self.entry, "_fd_operator_bootstrap", return_value=None, create=True), \
+                mock.patch.object(oi, "run_as_operator", side_effect=AssertionError("untrusted bootstrap")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.entry.main(), 2)
+        self.assertEqual(os.read(reader, 64), b"public-pipe-control")
+
+    def test_operator_runtime_handoff_pins_the_resolved_active_project(self):
+        import operator_identity as oi, project_pointer
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        os.close(writer)
+        raw = ["--plan", "--credentials-fd", str(reader)]
+        owner = oi.Operator("fixture-op", os.getuid(), os.getgid(), str(self.project))
+        with mock.patch.object(sys, "argv", [str(ENTRY), *raw]), \
+                mock.patch.object(project_pointer, "active_project_dir", return_value=self.project), \
+                mock.patch.object(oi, "resolve_operator", return_value=oi.Resolution("self", owner, "", None)), \
+                mock.patch.object(self.entry, "_runtime_problems", return_value=["paramiko"]), \
+                mock.patch.object(self.entry, "_run_fd_in_operator_venv", return_value=23) as launch, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.entry.main(), 23)
+        launch.assert_called_once_with(["--project", str(self.project), *raw], reader)
+
+    def test_single_fd_target_without_active_or_explicit_project_refuses_before_dispatch(self):
+        from tools import credentials_fd
+        reader, writer = os.pipe()
+        self._l1_own_reader(reader)
+        os.close(writer)
+        opened = os.fstat(reader)
+        argv = [str(ENTRY), "--devices", "sw01", "--credentials-fd", str(reader)]
+        with mock.patch.object(self.entry, "REPOSITORY", self.project), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()) as out, \
+                mock.patch.object(self.entry, "run", side_effect=AssertionError("no project may be dispatched")), \
+                mock.patch.object(credentials_fd, "read_credentials", side_effect=AssertionError("FD consumed")):
+            self.assertEqual(self.entry.main(), 2)
+        self.assertIn("no active project; run setup or use --project", out.getvalue())
+        self.assertTrue(os.path.samestat(opened, os.fstat(reader)))
+
+    def test_confirmed_fd_scp_upgrade_requires_both_accounts_before_inputs_or_login(self):
+        import json
+        for present, missing in (("switch_password", "scp_password"), ("scp_password", "switch_password")):
+            with self.subTest(missing=missing):
+                r, w = os.pipe()
+                self._l1_own_reader(r)
+                with os.fdopen(w, "wb") as stream:
+                    stream.write(json.dumps({present: "fixture-answer-not-for-output"}).encode())
+                args = ["--upgrade", "--yes", "--devices", "sw01", "--project", str(self.project),
+                        "--method", "scp", "--mgmt-server", "192.0.2.10", "--mgmt-user", "package-user",
+                        "--scp-known-hosts", str(self.project / "unused"), "--credentials-fd", str(r)]
+                code, text = self.invoke(args)
+                self.assertEqual(code, 2)
+                self.assertIn("credential key " + missing + " is required", text)
+                self.assertNotIn("fixture-answer-not-for-output", text)
+                self.assertEqual(list(self.project.iterdir()), [])
 
     def test_guard_failure_is_not_busy(self):
         # O-A2-8(a)/l: preserve original text and distinguish the two codes.

@@ -1584,7 +1584,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“Ethernet 拓扑数据、交换机信息与链路采集”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>bash ethernet/monitor/cron.sh [options]</dd>
-            <dt>主要参数：</dt><dd>--air, --prod, --type, --devices, --wait-lock, --help, --worker-context-fd, --emit-target-plan-fd, --preheld-lock-fd, --inventory, --user, --allow-single-environment, --air-json, --leases, --include-static-transitions, --format, --stdout, --dhcp-log, --journal, --ha, --iblinkinfo, --max-bytes, --keep, --retain-days, --archive, --environment, --no-archive, --planned, --target, --only, --engine-python, --context-file, --legacy-result-file, --planned-file, --info, --link, --csv, --ufm-run-record, --activity</dd>
+            <dt>主要参数：</dt><dd>--air, --prod, --type, --devices, --wait-lock, --credentials-fd, --help, --worker-context-fd, --emit-target-plan-fd, --preheld-lock-fd, --inventory, --user, --allow-single-environment, --air-json, --leases, --include-static-transitions, --format, --stdout, --dhcp-log, --journal, --ha, --iblinkinfo, --max-bytes, --keep, --retain-days, --archive, --environment, --no-archive, --planned, --target, --only, --engine-python, --context-file, --legacy-result-file, --planned-file, --info, --link, --csv, --ufm-run-record, --activity</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -1711,7 +1711,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“InfiniBand 采集、分析、初始化与升级”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py [options]</dd>
-            <dt>主要参数：</dt><dd>--input-dir, --inputs-only, --ipmi-user, --ipmi-channel, --wait-initial, --wait-interval, --wait-max, --node, --ufm-user, --eth-user, --connect-timeout, --oob-spines, --direct-access, --ignore-cable-check, --refresh-host-key, --inventory-checked, --ask-factory-password, --apply, --yes</dd>
+            <dt>主要参数：</dt><dd>--input-dir, --inputs-only, --ipmi-user, --ipmi-channel, --wait-initial, --wait-interval, --wait-max, --node, --ufm-user, --eth-user, --connect-timeout, --oob-spines, --direct-access, --ignore-cable-check, --refresh-host-key, --inventory-checked, --credentials-fd, --apply, --yes, --ask-factory-password</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -1819,7 +1819,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“InfiniBand 采集、分析、初始化与升级”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B infiniband/bringup/xdr-upgrade/upgrade.py [options]</dd>
-            <dt>主要参数：</dt><dd>--plan, --upgrade, -y, --yes, --version, --json, --all, -A, --skip-canary, --force, --project, --ib-csv, --global, --devices, --p2p, --package-dir, --inventory-checked, --local-dir, --known-hosts, --user, --identity, --management-public-key, --password, --pin-unknown-host-keys, --refresh-host-key, --push, --method, --mgmt-server, --mgmt-user, --mgmt-port, --scp-known-hosts, --server-link, --in-flight, --check-workers, --upgrade-workers, --probe-workers, --relay-fanout, --relay-transfers, --progress-seconds</dd>
+            <dt>主要参数：</dt><dd>--plan, --upgrade, -y, --yes, --version, --json, --all, -A, --skip-canary, --force, --project, --ib-csv, --global, --devices, --p2p, --package-dir, --inventory-checked, --local-dir, --known-hosts, --user, --identity, --management-public-key, --password, --credentials-fd, --pin-unknown-host-keys, --refresh-host-key, --push, --method, --mgmt-server, --mgmt-user, --mgmt-port, --scp-known-hosts, --server-link, --in-flight, --check-workers, --upgrade-workers, --probe-workers, --relay-fanout, --relay-transfers, --progress-seconds</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -13917,6 +13917,8 @@ find &lt;状态目录&gt; -maxdepth 1 \( -name auto.env -o -name 'auto-*' -o -na
         <p><strong>upgrade.py（v3.1.9 起唯一的升级入口，原 upgrade2.py）的运行边界</strong>v1 已于 v3.1.9 退役；入口先按操作员身份，再审核 <code>~/.venvs/http/ibsw-upgrade</code> 或兼容的 <code>~/.venv-upgrade</code> 并至多 exec 一次，不自动安装。
           显式项目优先，否则用活动项目；有独立 ib.csv 时先与项目 02 清单比较，差异以 2 退出。内部 <code>--inventory-checked</code> 只跳过比较，不跳过输入校验。
           证据始终在项目下，创建即打印 <code>[RUN] evidence:</code>；没有项目不往代码树输出。缺必经 OS 候选仅阻相应设备，已选固件缺失整批 HOLD。</p>
+        <p><strong>非交互凭据（UFM、IB 升级与采集 cron）：</strong>调用方可用 <code>--credentials-fd N</code> 指定已继承的匿名管道。不要把密码放在命令行或环境变量里。IB 升级默认是只读计划，可选一台或多台交换机；<code>switch_password</code> 用于交换机，只有确认升级且通过 SCP 拉包时才需要包服务器的 <code>scp_password</code>。明确拒绝口令时不重问，以 2 退出；源文件无读取权限不是口令错误。需要切换身份或 Python 时，管道只交给受管的项目操作员入口及其已核验的解释器。</p>
+        <p>UFM 登录先试公钥；所有目标都能登录且没有另需密码的操作时，不提示输入。需要口令回退才问一次并在本次运行中复用；配置 IPMI 需要的目标密码不能因此省略。UFM 按跳板主机区分密码，不能把跳板密码用作交换机或 SCP 口令。各入口的参数和示例见 <code>infiniband/bringup/ufm-setup-upgrade/README.md</code>、<code>infiniband/bringup/xdr-upgrade/README.md</code> 和 <code>ethernet/monitor/README.md</code>。</p>
         <p>v2 运行中锁私钥、管理公钥和可读 RECORD 的文件元数据，变化后不再启新工作、跟完在途并以 2 结束；缺 RECORD 提示 <code>[LOCK] WARN</code>，不豁免必需密钥。
           known_hosts 只取启动快照、每个变化路径提示一次，不 HOLD 或重载。75 只表示 <code>ALREADY_RUNNING</code>，其他守卫错误为 2。精确 SDK 断开回探测，认证/主机密钥错误不放宽，确认不明的请求和失败修复上传不重发。</p>
         <p>路线 canary 健康优先、未覆盖最长路线及 CSV 同长顺序；强制设备只负责健康组未覆盖的独有段。无记录/无强制时全部健康 canary 通过才放行组件，BIOS/CPLD 单代表。

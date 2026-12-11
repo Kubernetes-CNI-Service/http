@@ -8,8 +8,8 @@ through two queues (ping, TCP/22, SSH boot_id, nvued, `nv show system version`),
 images distributed according to the ztp-server link (relay per OOB leaf below 10G,
 staggered direct pulls at 10G and above). Every package is staged in /home/admin and
 verified on the switch before installation. The read-only precheck is --plan (the v1
---inspect-only retired with v1). A typed switch password is checked once,
-with a password-only login that writes nothing, before any precheck; a refusal asks
+--inspect-only retired with v1). An interactive upgrade tries the management key first.
+A needed switch password is checked by a password-only login that writes nothing before the upgrade fan-out; a refusal asks
 again, three attempts in all (field 2026-10-24).
 
   upgrade.py --project <dir>                  plan only: precheck, link, groups (no writes)
@@ -36,6 +36,7 @@ from pathlib import Path
 import secrets
 import signal
 import sys
+import threading
 import warnings
 
 VERSION = "ibsw-upgrade 2026-10-23"
@@ -147,6 +148,53 @@ def _reexec_in_runtime_venv(argv=None):
     print("ERROR: pinned SSH runtime and PyYAML unavailable; use a matching fixed venv: "
           + ", ".join(_RUNTIME_VENV_PATHS) + "; nothing was installed automatically", file=sys.stderr)
     return "NO_CANDIDATE"
+
+
+def _fd_operator_bootstrap():
+    """Fixed system Python only; never select an operator venv as root."""
+    python = Path("/usr/bin/python3")
+    try:
+        target = python.resolve(strict=True)
+        if target.parent != python.parent:
+            return None
+        for path in (python.parent.parent, python.parent, target):
+            info = path.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return None
+            if not (stat.S_ISREG(info.st_mode) if path == target else stat.S_ISDIR(info.st_mode)):
+                return None
+        return str(python) if os.access(python, os.X_OK) else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def _run_fd_in_operator_venv(argv, fd):
+    """Hand off only the named pipe, once, to an audited runtime of the current operator."""
+    import subprocess
+    if os.geteuid() != 0 and _RUNTIME_VENV_MARKER not in os.environ:
+        for venv in _runtime_venv_candidates():
+            python, _ = _audited_runtime_venv(venv)
+            if python is None:
+                continue
+            try:
+                child = subprocess.Popen([python, "-I", "-B", str(ENTRY), *argv],
+                                         stdin=subprocess.DEVNULL, close_fds=True, pass_fds=(fd,),
+                                         env=dict(os.environ, **{_RUNTIME_VENV_MARKER: "1"}),
+                                         start_new_session=True)
+            except OSError:
+                continue
+            os.close(fd)  # only the final entry owns the read end after a successful spawn
+            previous = {}
+            try:
+                for number in (signal.SIGINT, signal.SIGTERM):
+                    previous[number] = signal.signal(number, lambda sig, _frame: child.send_signal(sig))
+                code = child.wait()
+            finally:
+                for number, handler in previous.items():
+                    signal.signal(number, handler)
+            return code if code >= 0 else 128 - code
+    print("ERROR: start the FD operation in the pinned runtime; no descriptor sent across exec", file=sys.stderr)
+    return EXIT_BAD_INPUT
 
 
 def _runtime_locked_files(locked_type, out):
@@ -285,6 +333,16 @@ class _InstalledVersionAction(argparse.Action):
         parser.exit()
 
 
+def _parse_credentials_fd(value):
+    try:
+        fd = int(value)
+    except ValueError:
+        fd = -1
+    if not 3 <= fd <= 0x7fffffff:
+        raise argparse.ArgumentTypeError("expected an inherited pipe descriptor (integer >= 3)")
+    return fd
+
+
 def parser(out=None):
     p = _Parser(prog="upgrade.py", allow_abbrev=False,
                 description="IB switch upgrade v2 (plan by default; --upgrade -y to change switches)")
@@ -321,6 +379,11 @@ def parser(out=None):
     auth.add_argument("--identity", help="management private key (with --management-public-key)")
     auth.add_argument("--management-public-key", help="management public key")
     auth.add_argument("--password", action="store_true", help="--plan: also ask for the switch password")
+    auth.add_argument("--credentials-fd", metavar="N", type=_parse_credentials_fd,
+                      help="HTTP/SCP or --push plan (read-only); HTTP/SCP --upgrade --yes or --upgrade --yes --push: inherited JSON pipe with switch_password "
+                           "(also scp_password for an SCP upgrade); "
+                           "normal project and device selection. Key first, no prompts; pipe handoff is limited to "
+                           "the verified project operator and approved Python interpreters")
     auth.add_argument("--pin-unknown-host-keys", action="store_true",
                       help="add the host key of a switch that has no known_hosts entry at all, after its hostname and "
                            "eth0 MAC match the inventory (--known-hosts must be your ~/.ssh/known_hosts)")
@@ -445,6 +508,15 @@ def _http_endpoints(document):
     return endpoints, isinstance(raw, list)
 
 
+class _InteractiveCredentials:
+    """One command's shared SSH identity; only the switch answer changes, under the prompt lock."""
+    __slots__ = ("user", "key", "key_fingerprint", "password")
+
+    def __init__(self, identity):
+        self.user, self.key, self.key_fingerprint = identity.user, identity.key, identity.key_fingerprint
+        self.password = None
+
+
 def _check_password(ops, devices, ssh):
     """One password-only login running `true` on the first selected switch that answers TCP/22 (field
     2026-10-24). Switches where the password could not be offered (no TCP/22, no SSH, host key not pinned
@@ -497,14 +569,14 @@ def _run_directory(args, paths, run_id):
 
 
 def run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
-        link_run=None, timings=None, home=None, presented_connector=None, stdout=None):
+        link_run=None, timings=None, home=None, presented_connector=None, stdout=None, _identity_project=None):
     """The CLI; keyword arguments exist for tests (simulated switches, short probe timings, an owned home, a
     connect_presented stand-in for --pin-unknown-host-keys and the stream --json writes to, sys.stdout when None)."""
     import fleet_ssh as ssh
     try:
         return _run(argv, out=out, password_reader=password_reader, ops_factory=ops_factory,
                     sysfs_root=sysfs_root, link_run=link_run, timings=timings, home=home,
-                    presented_connector=presented_connector, stdout=stdout)
+                    presented_connector=presented_connector, stdout=stdout, _identity_project=_identity_project)
     except OSError as error:
         print("ERROR: input file unreadable: " + str(error.filename or "input") + " ("
               + str(error.strerror or "read failed") + ")", file=out)
@@ -692,8 +764,41 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
     return 0 if record["result"] in ("REFRESHED", "UNCHANGED") else 3   # 3: like an incomplete run (exit_code)
 
 
+def _direct_fd_mode(args):
+    """FD supplies credentials, not consent: upgrades still require --yes."""
+    if args.password or args.refresh_host_key or args.pin_unknown_host_keys:
+        return False
+    return (args.push or args.method in (None, "http", "scp")) and (not args.upgrade or (args.yes and not args.plan))
+
+
+def _read_credentials_pipe(fd, out, *, direct, scp_pull):
+    try:
+        is_pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
+    except OSError:
+        is_pipe = False
+    if not is_pipe:
+        print("ERROR: credential fd is not an open pipe descriptor", file=out)
+        return None
+
+    from tools import credentials_fd
+    try:
+        required = ("switch_password",) if direct else ()
+        optional = ("jump_passwords", "scp_password") if direct else ("jump_passwords",)
+        if direct and scp_pull:
+            required = ("switch_password", "scp_password")
+            optional = ("jump_passwords",)
+        values = credentials_fd.read_credentials(fd, required=required, optional=optional)
+    except credentials_fd.CredentialsError as error:
+        print("ERROR: " + str(error), file=out)
+        return None
+    if direct:
+        return values["switch_password"], values["scp_password"] if scp_pull else None
+    print("ERROR: --credentials-fd is held until key-first routing and descriptor custody are verified", file=out)
+    return None
+
+
 def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
-         link_run=None, timings=None, home=None, presented_connector=None, stdout=None):
+         link_run=None, timings=None, home=None, presented_connector=None, stdout=None, _identity_project=None):
     try:
         args = parser(out).parse_args(argv)
     except _BadArguments:                   # I-001: already written to `out`
@@ -705,6 +810,13 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         for problem in problems:
             print("ERROR: " + problem, file=out)
         return EXIT_BAD_INPUT
+    fd_password = fd_scp_password = None
+    if args.credentials_fd is not None:
+        replies = _read_credentials_pipe(args.credentials_fd, out, direct=_direct_fd_mode(args),
+                                         scp_pull=args.method == "scp" and args.upgrade)
+        if replies is None:
+            return EXIT_BAD_INPUT
+        fd_password, fd_scp_password = replies
     editor = None
     if args.pin_unknown_host_keys:          # U7: only the operator's own file, checked before anything connects
         import pwd
@@ -740,7 +852,8 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     selected = _selected(args)
     from project_contract import ActiveProjectPointerError, active_project_dir, yaml
     try:
-        project = Path(args.project).resolve() if args.project else active_project_dir(REPOSITORY)
+        project = (Path(args.project).resolve() if args.project else
+                   _identity_project if _identity_project is not None else active_project_dir(REPOSITORY))
     except ActiveProjectPointerError as error:
         print(f"ERROR: {error}", file=out)
         return EXIT_BAD_INPUT
@@ -907,12 +1020,12 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     except (ValueError, UnicodeError):
         print(f"ERROR: KEY_INVALID; invalid management key pair: {private}; {public}", file=out)
         return EXIT_BAD_INPUT
-    password = None
-    if args.upgrade or args.password:
+    password = fd_password
+    if fd_password is None and args.password:
         password = _ask("Switch password: ", password_reader)
     scp_server = None
     if args.method == "scp":
-        scp_password = _ask("Password for the ztp-server scp account: ", password_reader) if args.upgrade else None
+        scp_password = fd_scp_password
         server_watch = fleet_engine.LockedFile.read("scp known hosts", args.scp_known_hosts)
         try:
             server_pins = ssh.HostPins.load(args.scp_known_hosts)
@@ -928,14 +1041,28 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     credentials = ssh.Credentials(args.user, key, key_fingerprint, password)
     pin_rows, pin_review = None, {}
     if editor is not None:                  # U7: before the snapshot below, so the run uses the new entries
+        pin_credentials = credentials
+        if args.upgrade and args.credentials_fd is None and password is None:
+            class PresentedLogin:
+                user, key, key_fingerprint = credentials.user, credentials.key, credentials.key_fingerprint
+
+                @property
+                def password(self):
+                    # connect_presented reads this only after explicit key rejection, on the same transport.
+                    nonlocal password
+                    if password is None:
+                        password = _ask("Switch password: ", password_reader)
+                    return password
+
+            pin_credentials = PresentedLogin()
         try:
             pin_rows, pin_review = _pin_unknown_host_keys(
-                args, devices, credentials, editor=editor, run_id=run_id, out=out,
-                connect=presented_connector or (lambda device, creds: ssh.connect_presented(device.address, creds,
-                                                                                             method="any")))
+                args, devices, pin_credentials, editor=editor, run_id=run_id, out=out,
+                connect=presented_connector or (lambda dev, creds: ssh.connect_presented(dev.address, creds, method="any")))
         except ValueError:
             print(f"ERROR: invalid known_hosts: {args.known_hosts}", file=out)
             return EXIT_BAD_INPUT
+        credentials = ssh.Credentials(args.user, key, key_fingerprint, password)
     watched_inputs = [fleet_engine.LockedFile.read("known hosts", args.known_hosts)]
     if args.method == "scp":
         watched_inputs.append(server_watch)
@@ -944,6 +1071,9 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     except ValueError:
         print(f"ERROR: invalid known_hosts: {args.known_hosts}", file=out)
         return EXIT_BAD_INPUT
+    lazy_upgrade = args.upgrade and fd_password is None and password is None
+    if lazy_upgrade:
+        credentials = _InteractiveCredentials(credentials)
     ops_arguments = dict(pins=pins, credentials=credentials, policy=policy, selected=selected,
                          run_id=run_id, switch_dir=args.local_dir, force_health=args.force,
                          management_line=Path(public).read_bytes().splitlines()[0] + b"\n",
@@ -962,7 +1092,58 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
                       devices=[target.__dict__], key_fingerprint=key_fingerprint))
     ops = make_ops(**ops_arguments)
     password_check = None
-    if password is not None:                # one check before the fan-out; v1 parity: three attempts
+    prompt_error = None
+    if lazy_upgrade:
+        prompt_turn = threading.Condition()
+        # The key/facts probes remain concurrent. Only the first password challenge observes
+        # selection order: earlier completed (including keyed/at-target) devices need no trial.
+        outstanding = dict.fromkeys(d.hostname for d in devices if d.hostname not in pin_review)
+        def check_done(device):
+            with prompt_turn:
+                outstanding.pop(device.hostname, None)
+                prompt_turn.notify_all()
+
+        def require_password(device):
+            nonlocal password_check, prompt_error
+            with prompt_turn:
+                prompt_turn.wait_for(lambda: password_check is not None or device.hostname not in outstanding
+                                     or next(iter(outstanding)) == device.hostname)
+                if password_check is not None:
+                    if password_check["result"] == "PASSWORD_REJECTED":
+                        raise ssh.SshError("PASSWORD_REJECTED")
+                    return
+                try:
+                    for attempt in range(1, PASSWORD_ATTEMPTS + 1):
+                        credentials.password = _ask("Switch password: ", password_reader)
+                        host, verdict = _check_password(ops, [device], ssh)
+                        if verdict != "PASSWORD_REJECTED":
+                            if args.method == "scp":
+                                ops.scp_server = ib.ScpServer(args.mgmt_server, args.mgmt_user, args.mgmt_port, keys,
+                                                        _ask("Password for the ztp-server scp account: ", password_reader))
+                            password_check = dict(host=host, result=verdict, attempts=attempt)
+                            prompt_turn.notify_all()
+                            print(f"[AUTH] {host}: switch password check {verdict} (read-only)", file=out)
+                            return
+                        print(f"[AUTH] {host} rejected the switch password; nothing was changed." +
+                              (f" Attempt {attempt + 1}/{PASSWORD_ATTEMPTS}" if attempt < PASSWORD_ATTEMPTS else ""), file=out)
+                except SystemExit as exc:  # worker cannot propagate an absent terminal to the calling CLI
+                    prompt_error = exc
+                credentials.password = None
+                password_check = dict(host=device.hostname, result="PASSWORD_REJECTED", attempts=attempt)
+                prompt_turn.notify_all()
+                raise ssh.SshError("PASSWORD_REJECTED")
+        ops.require_interactive_password = require_password
+        ops.interactive_precheck_done = check_done
+    if args.upgrade and fd_password is None and password is not None:
+        if args.method == "scp":
+            ops_arguments["scp_server"] = ib.ScpServer(args.mgmt_server, args.mgmt_user, args.mgmt_port, keys,
+                                                       _ask("Password for the ztp-server scp account: ", password_reader))
+        ops = make_ops(**ops_arguments)
+    # The explicit FD path goes through LiveOps._connect in the real precheck:
+    # public key first; a single password attempt only on AUTH_REJECTED. The
+    # engine already holds on PASSWORD_REJECTED, closes with 2, and writes the
+    # normal report. Keep the interactive path's existing preflight untouched.
+    if password is not None and fd_password is None:
         for attempt in range(1, PASSWORD_ATTEMPTS + 1):
             host, verdict = _check_password(ops, devices, ssh)
             password_check = dict(host=host, result=verdict, attempts=attempt)
@@ -988,7 +1169,7 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     run_dir = _run_directory(args, paths, run_id)
     evidence = fleet_engine.Evidence(run_dir)
     print(f"[RUN] evidence: {run_dir.resolve()}", file=out, flush=True)
-    evidence.write("plan.json", dict(
+    plan_record = dict(
         version=VERSION, run_id=run_id, argv=list(argv if argv is not None else sys.argv[1:]),
         mode="upgrade" if args.upgrade else "plan", selected=list(selected), method=args.method,
         inputs={"csv": paths.csv_path, "global": paths.global_path,
@@ -1004,7 +1185,8 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
                                                   egress=services[device.address].device,
                                                   src=services[device.address].src,
                                                   reason=services[device.address].reason)
-                            for device in devices} if services else {})))
+                            for device in devices} if services else {}))
+    evidence.write("plan.json", plan_record)
     if pin_rows is not None:
         evidence.write("host-key-pins.json", pin_rows)
     options = fleet_engine.Options(
@@ -1034,6 +1216,11 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     finally:
         if previous is not None:
             signal.signal(signal.SIGINT, previous)
+    if lazy_upgrade and password_check is not None:
+        plan_record["password_check"] = password_check
+        evidence.write("plan.json", plan_record)
+    if prompt_error is not None:
+        raise prompt_error
     print(fleet_engine.render_summary(report, management_key=str(public), user=args.user), file=out)
     unknown = sum(1 for row in report["devices"] if row["reason"] == "HOST_KEY_UNKNOWN")
     if unknown:                             # U7 (问题文件 :2366): the one line added to the summary
@@ -1043,7 +1230,11 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     if args.json:                           # A6P G3: the same text as run-report.json, nothing else on stdout
         print(json.dumps(report, indent=2, sort_keys=True, default=str), file=sys.stdout if stdout is None else stdout,
               flush=True)
-    return fleet_engine.exit_code(report)
+    code = fleet_engine.exit_code(report)
+    if code == 3 and fd_scp_password is not None and any(
+            row["reason"] == "DISTRIBUTION_SOURCE_AUTH_FAILED" for row in report["devices"]):
+        return EXIT_BAD_INPUT  # supplied package-server password refused; keep the normal report
+    return code
 
 
 def threading_main():
@@ -1052,8 +1243,29 @@ def threading_main():
 
 
 def main():
-    import operator_identity
     argv = sys.argv[1:]
+    fd_direct = False
+    fd_active_project = None
+    for argument in argv:
+        if argument == "--":
+            break
+        if argument == "--credentials-fd" or argument.startswith("--credentials-fd="):
+            args = parser().parse_args(argv)
+            if not _direct_fd_mode(args):
+                print("ERROR: --credentials-fd CLI is held until inherited descriptor custody is verified",
+                      file=sys.stderr)
+                return EXIT_BAD_INPUT
+            # Close-on-exec by default. A qualified handoff explicitly names this pipe alone.
+            try:
+                if not stat.S_ISFIFO(os.fstat(args.credentials_fd).st_mode):
+                    raise ValueError
+                os.set_inheritable(args.credentials_fd, False)
+            except (OSError, ValueError):
+                print("ERROR: credential fd is not an open pipe descriptor", file=sys.stderr)
+                return EXIT_BAD_INPUT
+            fd_direct = True
+            break
+    import operator_identity
     # I-006 (v3.1.2 WP-10): before the runtime guard or any prompt, root re-runs as the operator (the owner of
     # the project directory); another account's run is refused.  No project (no --project, no pointer): unchanged.
     if not operator_identity.skips_identity(argv):
@@ -1065,21 +1277,52 @@ def main():
             except ActiveProjectPointerError as error:
                 print(f"ERROR: {error}", file=sys.stderr)
                 return EXIT_BAD_INPUT
+            if fd_direct:
+                if project is None:
+                    print("ERROR: no active project; run setup or use --project", file=sys.stderr)
+                    return EXIT_BAD_INPUT
+                fd_active_project = project  # Run against the project whose operator is checked below.
         if project is not None:
             identity = operator_identity.resolve_operator(project)
             if identity.refusal is not None:
                 print("ERROR: " + identity.refusal, file=sys.stderr)
                 return EXIT_BAD_INPUT
             if operator_identity.needs_reexec(identity):
+                if fd_direct:
+                    bootstrap = _fd_operator_bootstrap() if identity.operator is not None else None
+                    if bootstrap is None or identity.action != "represent" or identity.operator.uid == 0:
+                        print("ERROR: start the FD operation as the project operator; no descriptor sent across identity",
+                              file=sys.stderr)
+                        return EXIT_BAD_INPUT
+                    bound = ["--project", str(fd_active_project), *argv] if fd_active_project is not None else argv
+                    try:
+                        return operator_identity.run_as_operator(identity.operator, ENTRY, bound,
+                                                                 interpreter=(bootstrap, "-I", "-B"),
+                                                                 pass_fds=(args.credentials_fd,))
+                    except OSError:
+                        print("ERROR: unable to start the project operator's credential entry", file=sys.stderr)
+                        return EXIT_BAD_INPUT
+                    finally:
+                        os.close(args.credentials_fd)
                 operator_identity.exec_as_operator(identity.operator, ENTRY, argv)
+            if fd_direct and identity.action != "self":
+                # A root-parent marker suppresses a second switch; it is not proof we are the operator.
+                print("ERROR: start the FD operation as the project operator", file=sys.stderr)
+                return EXIT_BAD_INPUT
             print(identity.banner, file=sys.stderr)
-    if _reexec_in_runtime_venv(argv) == "NO_CANDIDATE":
+    if fd_direct:
+        if _runtime_problems(metadata.version):
+            bound = ["--project", str(fd_active_project), *argv] if fd_active_project is not None else argv
+            return _run_fd_in_operator_venv(bound, args.credentials_fd)
+    elif _reexec_in_runtime_venv(argv) == "NO_CANDIDATE":
         return EXIT_BAD_INPUT
     if tuple(sys.argv[1:]) in (("--version",), ("--help",), ("-h",)):
         return run()
     guard = importlib.import_module("ib_bringup_runtime_guard")
     try:
         with guard._runtime_instance_guard():
+            if fd_active_project is not None:
+                return run(_identity_project=fd_active_project)
             return run()
     except guard._InstanceGuardError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr)

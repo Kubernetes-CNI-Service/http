@@ -1,7 +1,9 @@
 """Direct and simulated-login tests for infiniband/bringup/ufm-setup-upgrade."""
 
 import argparse
+from contextlib import ExitStack, redirect_stderr
 import inspect
+import io
 import json
 import os
 import pty
@@ -625,6 +627,37 @@ class ResponderTest(unittest.TestCase):
         responder = ufm.Responder(ufm_destination="root@198.51.101.130", login_password="pw",
                                   new_password="new", allow_change=False)
         self.assertEqual(responder("(root@198.51.101.130) Password: "), "pw")
+
+    def test_l1_fd_outer_reply_follows_only_exact_selected_peer(self):
+        # R-012 §8.3: a typed per-host answer must not cross to any other
+        # peer. Public synthetic text only; no child or transport is started.
+        target = "fixture@192.0.2.42"
+        payload = "-".join(("PUBLIC", "outer-marker", "fixture"))
+
+        def make():
+            result = ufm.Responder(ufm_destination="root@198.51.100.7", login_password="",
+                                   new_password="", allow_change=False, outer_password=payload)
+            # Attach the future opt-in selector on the old object to get a
+            # behavioral RED, rather than relying on a missing constructor arg.
+            result.fd_outer_destination = target
+            return result
+
+        ordinary = f"{target}'s password: "
+        keyboard = f"({target}) Password: "
+        for prompt in (ordinary, keyboard):
+            with self.subTest(variant="selected peer", prompt=prompt):
+                responder = make()
+                self.assertTrue(responder(prompt) == payload, "selected peer receives its synthetic reply")
+                self.assertTrue(responder(prompt + "\n" + prompt) is ufm.ABORT,
+                                "selected peer can receive at most one reply")
+
+        for prompt in ("fixture@192.0.2.43's password: ",
+                       "other-fixture@192.0.2.42's password: ",
+                       f"untrusted prefix {target}'s password: "):
+            with self.subTest(variant="other peer or malformed", prompt=prompt):
+                responder = make()
+                self.assertTrue(responder(prompt) is ufm.ABORT,
+                                "an unbound prompt must never obtain the synthetic reply")
 
 
 class ClassifyTest(unittest.TestCase):
@@ -4307,6 +4340,383 @@ class HaPostConfigPureTest(unittest.TestCase):
         self.assertEqual(ufm.evaluation_expiry(rows), "2026-11-21")
 
 
+class L1PublicJumpCredentialRoutingTest(unittest.TestCase):
+    """WP-1/R-012 §8.3: the real switch path, with no actual transport or input."""
+
+    def test_l1_fd_jump_passwords_are_selected_only_for_the_rejected_host(self):
+        # Keep these invented markers within the test's memory (and one
+        # anonymous descriptor), never in an OS environment, argv or output.
+        a = ufm.Transit("oob-a.example.test", "eth_jump", "192.0.2.41")
+        b = ufm.Transit("oob-b.example.test", "eth_jump", "192.0.2.42")
+        c = ufm.Transit("oob-c.example.test", "eth_jump", "192.0.2.43")
+        markers = {a.hostname: "PUBLIC:" + "l1-fd-jump-a",
+                   b.hostname: "PUBLIC:" + "l1-fd-jump-b"}
+        targets = {f"switch-reader@{switch.login_ip}": (label, switch)
+                   for label, switch in (("a", a), ("b", b), ("c", c))}
+        remote = ["ip", "-j", "address", "show"]
+        payload = json.dumps({"jump_passwords": markers}, ensure_ascii=True).encode("ascii")
+        read_fd, write_fd = os.pipe()
+        identity = os.fstat(read_fd)
+        try:
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(payload)
+            values = ufm.credentials_fd.read_credentials(
+                read_fd, required=("jump_passwords",), optional=(),
+            )
+        finally:
+            try:
+                opened = os.fstat(read_fd)
+            except OSError:
+                pass
+            else:
+                if (opened.st_dev, opened.st_ino) == (identity.st_dev, identity.st_ino):
+                    os.close(read_fd)
+        table = ufm.credentials_fd.host_passwords(values["jump_passwords"], key=ufm.first_label)
+        self.assertTrue(len(table) == 2 and len(set(table.values())) == 2)
+
+        def no_secret(text):
+            self.assertTrue(type(text) is str and not any(secret in text for secret in markers.values()),
+                            "L1 public credential marker entered an output boundary")
+
+        def fail_io(*args, **kwargs):
+            self.fail("L1 FD switch path accessed outside I/O")
+
+        class NoAmbientOS:
+            def __getattr__(self, name):
+                if (name in {"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv",
+                             "fork", "forkpty", "popen", "system"}
+                        or name.startswith(("exec", "spawn", "posix_spawn"))):
+                    fail_io()
+                return getattr(os, name)
+
+        class NoTerminalSys:
+            def __getattr__(self, name):
+                if name in {"stdin", "__stdin__"}:
+                    fail_io()
+                return getattr(sys, name)
+
+        def exercise(switches, *, key_result, expected, refusals=()):
+            attempts = []
+
+            def legacy(*args, **kwargs):
+                self.assertTrue(bool(attempts) and attempts[-1][1] == "key",
+                                "FD path must try the exact host key before fallback")
+                self.fail("FD jump path invoked the legacy password callback after key rejection")
+
+            creds = ufm.Credentials("root", "", "", "switch-reader", eth_password="")
+            # Isolate the consumer from the current locked entry hold. A field,
+            # not a constructor or API guess, exposes the future typed map to
+            # exactly the existing real Session.run_switch/switch_session calls.
+            creds.jump_passwords = dict(table)
+            roster = {ufm.first_label(peer.hostname): [peer] for peer in (a, b, c)}
+            session = ufm.Session(ufm.Plan(Path("unused-l1-public-jump-root"), transits=roster), creds, 1,
+                                  Path("unused-l1-public-jump-root"), no_secret, legacy,
+                                  spines=[], routes={})
+
+            def save(name, text):
+                no_secret(name)
+                no_secret(text)
+
+            def reactor(argv, respond, timeout, secrets):
+                self.assertTrue(type(argv) is list and len(argv) > 3 and argv[0] == "ssh"
+                                and argv[-2] in targets, "unexpected synthetic SSH endpoint")
+                self.assertTrue("-tt" not in argv and "ip -j address show" in argv[-1],
+                                "only the read-only non-TTY probe is modeled")
+                self.assertIsInstance(respond, ufm.Responder)
+                for item in argv:
+                    no_secret(item)
+                label, switch = targets[argv[-2]]
+                if "BatchMode=yes" in argv:
+                    self.assertTrue("NumberOfPasswordPrompts=1" not in argv and not respond.outer_password,
+                                    "key leg cannot carry a password responder")
+                    attempts.append((label, "key"))
+                    if key_result == "success":
+                        return ufm.SessionResult("public-read-ok\n", 0)
+                    if key_result == "network":
+                        return ufm.SessionResult("No route to host\n", 255)
+                    return ufm.SessionResult("Permission denied (publickey)\n", 255)
+
+                wanted = markers.get(switch.hostname)
+                self.assertTrue(wanted is not None and "NumberOfPasswordPrompts=1" in argv
+                                and attempts and attempts[-1] == (label, "key"),
+                                "unbound password retry or no key-first attempt")
+                # Exercise the actual responder, not just its assembly. Do not
+                # hand its answer or any expected marker to unittest diagnostics.
+                answer = respond(f"{argv[-2]}'s password:")
+                self.assertTrue(answer == wanted and wanted in secrets,
+                                "retry sent the wrong host role or omitted its redaction")
+                attempts.append((label, "fd"))
+                return ufm.SessionResult("public-read-ok\n", 0)
+
+            # Module-local facades prevent an accidental new process, actual
+            # environment lookup, terminal prompt, or stale production log.
+            with mock.patch.object(ufm, "os", NoAmbientOS()), \
+                    mock.patch.object(ufm, "sys", NoTerminalSys()), \
+                    mock.patch.object(ufm, "subprocess", mock.Mock(
+                        Popen=mock.Mock(side_effect=fail_io), run=mock.Mock(side_effect=fail_io),
+                        check_call=mock.Mock(side_effect=fail_io), check_output=mock.Mock(side_effect=fail_io))), \
+                    mock.patch.object(ufm, "read_secret", side_effect=fail_io), \
+                    mock.patch.object(ufm, "interactive_run", side_effect=reactor), \
+                    mock.patch.object(session, "save", side_effect=save):
+                for switch in switches:
+                    if switch in refusals:
+                        with self.assertRaises(ufm.UfmError) as caught:
+                            session.run_switch(switch, remote)
+                        no_secret(str(caught.exception))
+                    else:
+                        result = session.run_switch(switch, remote)
+                        no_secret(result)
+                        self.assertEqual("public-read-ok\n", result)
+            self.assertEqual(expected, attempts)
+            self.assertFalse(creds.eth_password, "no run-wide password cache in FD mode")
+
+        with self.subTest(case="distinct-rejections-and-unlisted-after-both"):
+            exercise((a, b, c), key_result="auth",
+                     expected=[("a", "key"), ("a", "fd"), ("b", "key"), ("b", "fd"), ("c", "key")],
+                     refusals=(c,))
+        with self.subTest(case="unlisted-independent"):
+            exercise((c,), key_result="auth", expected=[("c", "key")], refusals=(c,))
+        with self.subTest(case="configured-key-success"):
+            exercise((a, b), key_result="success", expected=[("a", "key"), ("b", "key")])
+        with self.subTest(case="non-auth-network-failure-no-fallback"):
+            exercise((a,), key_result="network", expected=[("a", "key")], refusals=(a,))
+
+    def test_l1_fd_switch_retry_requires_the_exact_authoritative_transit(self):
+        from dataclasses import replace
+        from types import MappingProxyType
+
+        # R-012 / v3.1.10 WP-1: key-first still applies, but a short label
+        # and effective address alone do not authorize a mapped FD role.
+        # The real responder is reached only through the fake local transport.
+        ip, alternate_ip = "192.0.2.41", "192.0.2.42"
+        declared = ufm.Transit(
+            "edge-a.example.test", "eth_jump", ip,
+            (ufm.login_rules.JumpCandidate(ip, "JUMP_ETH0"),
+             ufm.login_rules.JumpCandidate(alternate_ip, "JUMP_VLAN41")),
+            "02:00:00:00:00:41",
+        )
+        key = ufm.first_label(declared.hostname)
+        marker = "-".join(("public", "l1", "mapped-switch-role"))
+        fixture = Path("unused-l1-exact-transit")
+        probe = ["ip", "-j", "address", "show"]
+        cached_candidate = replace(declared, login_ip=alternate_ip)
+        cases = (
+            ("declared", declared, None, True),
+            ("declared-alternate-address", cached_candidate, None, True),
+            ("other-fqdn", replace(declared, hostname="edge-a.other.test"), None, False),
+            ("other-type", replace(declared, dev_type="ib_jump"), None, False),
+            ("other-mac", replace(declared, eth0_mac="02:00:00:00:00:42"), None, False),
+            ("other-candidates", replace(declared, candidates=declared.candidates[:1]), None, False),
+            ("cached-declared-alternate", declared, cached_candidate, True),
+            ("cached-same-fqdn-other-mac", replace(declared, eth0_mac="02:00:00:00:00:42"),
+             cached_candidate, False),
+        )
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("synthetic L1 case reached a process, terminal, or device-write boundary")
+
+        class NoAccess:
+            def __getattr__(self, _name):
+                forbidden()
+
+        def no_marker(text):
+            self.assertTrue(type(text) is str and marker not in text,
+                            "synthetic mapped role reached a public output")
+
+        for case, requested, cached, authorized in cases:
+            with self.subTest(case=case):
+                self.assertEqual(key, ufm.first_label(requested.hostname))
+                if not authorized:
+                    self.assertEqual(requested.login_ip, declared.login_ip)
+                    self.assertNotEqual(requested, declared)
+                plan = ufm.Plan(fixture, transits={key: [declared]})
+                creds = ufm.Credentials("ufm-fixture", "", "", "switch-reader", eth_password="",
+                                        jump_passwords=MappingProxyType({key: marker}))
+                session = ufm.Session(plan, creds, 1, fixture, no_marker, forbidden, spines=[], routes={})
+                if cached is not None:
+                    # Model the already-selected effective address, without
+                    # claiming a live snapshot or resetting Plan authority.
+                    self.assertEqual(requested.hostname, cached.hostname)
+                    self.assertNotEqual(requested.login_ip, cached.login_ip)
+                    session.jump_switches[cached.hostname] = cached
+                    self.assertIs(session.jump_at(requested), cached)
+                peer = f"switch-reader@{(cached if cached is not None else requested).login_ip}"
+                phases = []
+
+                def reactor(argv, respond, timeout, secrets):
+                    self.assertTrue(argv[0] == "ssh" and argv[-2] == peer and "-tt" not in argv)
+                    self.assertIn("ip -j address show", argv[-1])
+                    self.assertIsInstance(respond, ufm.Responder)
+                    for argument in argv:
+                        no_marker(argument)
+                    if "BatchMode=yes" in argv:
+                        self.assertEqual(phases, [])
+                        self.assertTrue(not respond.outer_password and marker not in secrets)
+                        phases.append("key-rejected")
+                        return ufm.SessionResult(f"{peer}: Permission denied (publickey).\n", 255)
+                    self.assertEqual(phases, ["key-rejected"])
+                    self.assertTrue(authorized, "unmatched authoritative transit reached the password retry")
+                    self.assertTrue("NumberOfPasswordPrompts=1" in argv and marker in secrets,
+                                    "the authorized retry must retain redaction")
+                    answer = respond(f"{peer}'s password:")
+                    self.assertTrue(answer == marker, "authorized retry did not bind the exact peer")
+                    phases.append("fd")
+                    return ufm.SessionResult("public-read-ok\n", 0)
+
+                def save(name, text):
+                    no_marker(name)
+                    no_marker(text)
+
+                with mock.patch.object(ufm, "interactive_run", new=reactor), \
+                        mock.patch.object(ufm, "read_secret", new=forbidden), \
+                        mock.patch.object(ufm, "subprocess", NoAccess()), \
+                        mock.patch.object(ufm, "pty", NoAccess()), \
+                        mock.patch.object(session, "save", new=save), \
+                        mock.patch.object(session, "authorize", new=forbidden):
+                    if authorized:
+                        self.assertEqual(session.run_switch(requested, probe), "public-read-ok\n")
+                    else:
+                        with self.assertRaises(ufm.UfmError) as denied:
+                            session.run_switch(requested, probe)
+                        no_marker(str(denied.exception))
+                self.assertEqual(phases, ["key-rejected", "fd"] if authorized else ["key-rejected"])
+                self.assertFalse(creds.eth_password, "a port-bound role must not enter the legacy cache")
+                self.assertFalse(session.fd_authenticated_jumps,
+                                 "one direct read does not publish the nested snapshot authority")
+
+    def test_l1_fd_jump_admission_requires_answered_fallback_and_current_identity(self):
+        from dataclasses import replace
+        from types import MappingProxyType
+
+        # R-012 §8.3/WP-1 and existing I-037 identity checks. Keep the real
+        # snapshot, switch routing, responder and nested binding; only model
+        # responses at the transport boundary, with synthetic roles/addresses.
+        ip, other_ip = "192.0.2.41", "192.0.2.42"
+        mac, wrong_mac = "02:00:00:00:00:41", "02:00:00:00:00:42"
+        peer = f"switch-reader@{ip}"
+        marker = "-".join(("public", "l1", "owned-route"))
+        switch = ufm.Transit("EDGE-A.example.test", "eth_jump", ip,
+                             (ufm.login_rules.JumpCandidate(ip, "JUMP_ETH0"),), mac)
+        nested = {"path": "OOB-IPv6", "jump": switch}
+        alternate = {"path": "OOB-IPv6", "jump": ufm.Transit(switch.hostname, switch.dev_type, other_ip)}
+        probe = ["ip", "-j", "address", "show"]
+        fixture = Path("unused-l1-public-route-lifecycle")
+        readonly_commands = {"ip -j address show", "nv show interface", "ip -d link show",
+                             "bridge fdb show", "bridge vlan show", "ifquery eth0"}
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("synthetic route test reached a real process, prompt, persistence or device write")
+
+        class NoProcess:
+            def __getattr__(self, _name):
+                forbidden()
+
+        def no_marker(text):
+            self.assertTrue(marker not in text, "synthetic jump role entered an observable output")
+
+        def save(name, text):
+            no_marker(name)
+            no_marker(text)
+
+        for case in ("answered", "unanswered-rc-zero", "wrong-mac", "stale-key-success",
+                     "stale-network-error", "stale-ifquery-miss"):
+            with self.subTest(case=case):
+                creds = ufm.Credentials("ufm-fixture", "", "", "switch-reader", eth_password="",
+                                        jump_passwords=MappingProxyType({"edge-a": marker}))
+                plan = ufm.Plan(fixture, transits={"edge-a": [switch]})
+                session = ufm.Session(plan, creds, 1, fixture, no_marker, forbidden, spines=[], routes={})
+                stale = case.startswith("stale-")
+                mode = "answered" if stale else case
+                phases = []
+                early_bindings = []
+
+                def reactor(argv, respond, timeout, secrets):
+                    self.assertEqual(argv[-2], peer)
+                    for item in argv:
+                        no_marker(item)
+                    commands = [command for command in readonly_commands if command in argv[-1]]
+                    self.assertEqual(len(commands), 1, "unexpected synthetic read-only command")
+                    command = commands[0]
+                    is_key = "BatchMode=yes" in argv
+                    if is_key:
+                        self.assertFalse(respond.outer_password)
+                        phases.append((command, "key"))
+                        if mode == "network":
+                            return ufm.SessionResult("No route to host\n", 255)
+                        if mode == "ifquery-miss":
+                            return ufm.SessionResult("", 1)
+                        if mode in {"answered", "unanswered-rc-zero", "wrong-mac"}:
+                            return ufm.SessionResult(f"{peer}: Permission denied (publickey).\n", 255)
+                    else:
+                        self.assertEqual(phases[-1], (command, "key"))
+                        self.assertTrue(marker in secrets, "redaction is missing the selected jump role")
+                        phases.append((command, "fd"))
+                        if mode != "unanswered-rc-zero":
+                            answer = respond(f"{peer}'s password:")
+                            self.assertTrue(answer == marker, "actual responder did not answer the exact peer")
+                        if command == "ip -j address show":
+                            early_bindings.append(bool(session._selected_outer_binding(nested)[0]))
+                    if command == "ip -j address show":
+                        rows = address_rows(("eth0", f"{ip}/24", "", "UP"))
+                        rows[0]["address"] = wrong_mac if mode == "wrong-mac" else mac
+                        return ufm.SessionResult(json.dumps(rows), 0)
+                    return ufm.SessionResult("", 0)
+
+                with mock.patch.object(ufm, "interactive_run", side_effect=reactor), \
+                        mock.patch.object(ufm, "read_secret", side_effect=forbidden), \
+                        mock.patch.object(ufm, "subprocess", NoProcess()), \
+                        mock.patch.object(ufm, "pty", NoProcess()), \
+                        mock.patch.object(session, "authorize", side_effect=forbidden), \
+                        mock.patch.object(session, "save", side_effect=save):
+                    if case == "wrong-mac":
+                        with self.assertRaisesRegex(ufm.UfmError, "eth0 MAC"):
+                            session.snapshot(switch)
+                    else:
+                        self.assertEqual(session.snapshot(switch)["login"], (ip, "JUMP_ETH0"))
+                    if stale:
+                        # The same real snapshot admission must be acquired
+                        # before testing revocation; no tuple is preseeded.
+                        self.assertEqual(early_bindings, [False])
+                        self.assertTrue(session._selected_outer_binding(nested)[0] == marker,
+                                        "real initial snapshot must establish admission")
+                        phases.clear()
+                        mode = {"stale-key-success": "key-only", "stale-network-error": "network",
+                                "stale-ifquery-miss": "ifquery-miss"}[case]
+                        if mode == "network":
+                            with self.assertRaises(ufm.SwitchUnreachable):
+                                session.run_switch(switch, probe)
+                        elif mode == "ifquery-miss":
+                            self.assertEqual(session.run_switch(switch, ["ifquery", "eth0"]), "")
+                        else:
+                            session.run_switch(switch, probe)
+
+                    outer_password, destination = session._selected_outer_binding(nested)
+                    if case == "answered":
+                        self.assertTrue(outer_password == marker, "answered fallback was not admitted after identity")
+                        self.assertEqual(destination, peer)
+                        # Use the actual witnessed route above, not a seeded set.
+                        # Every change preserves the short-name/password selector
+                        # and login IP while changing the declared selected hop.
+                        for identity, other in (
+                            ("fqdn", replace(switch, hostname="EDGE-A.other.test")),
+                            ("role", replace(switch, dev_type="ib_jump")),
+                            ("mac", replace(switch, eth0_mac=wrong_mac)),
+                            ("candidates", replace(switch, candidates=(*switch.candidates,
+                                ufm.login_rules.JumpCandidate(other_ip, "JUMP_VLAN41")))),
+                        ):
+                            with self.subTest(identity=identity):
+                                value, _ = session._selected_outer_binding({**nested, "jump": other})
+                                self.assertTrue(not value, "changed declared jump identity consumed admission")
+                    else:
+                        self.assertFalse(outer_password, "unanswered, mismatched, failed or superseded route retained admission")
+                    self.assertFalse(session._selected_outer_binding(alternate)[0], "admission crossed the effective IP")
+                self.assertEqual(phases[0], ("ifquery eth0" if case == "stale-ifquery-miss"
+                                             else "ip -j address show", "key"))
+                if not stale:
+                    self.assertEqual(phases[1], ("ip -j address show", "fd"))
+                    self.assertEqual(early_bindings, [False], "password admitted before real identity check")
+
+
 class AddressOccupancyCase(ConfiguredPairCase):
     """Switch fixtures of the address and cabling probes. It has no test methods, so the two test classes
     below share it without running each other's cases a second time (G1 single collection)."""
@@ -4824,7 +5234,276 @@ class HaStatusTest(unittest.TestCase):
             ufm.ha_logged_script(argv, "/tmp/x.log", "config")
 
 
+class L1FactoryPromptDeadlineTest(unittest.TestCase):
+    """WP-1 L1-O4: only the explicitly requested first-login prompt waits for input."""
+
+    def exercise(self, mode):
+        import os
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        target, explicit = ("public-" + kind + "-test" for kind in ("target", "alternate"))
+        notices, echo, read_calls, deadlines = [], [], [], []
+        enter = mode in ("enter", "typed")
+        select_real = ufm.select.select
+
+        def watch(reads, writes, errors, timeout):
+            deadlines.append(timeout)
+            if mode=="typed":
+                # A partially typed line must count as input before Return.
+                ready=select_real(reads,writes,errors,0.5)
+                if ready[0]:os.write(master,(explicit[1:]+"\n").encode("ascii"))
+                return ready
+            return select_real(reads,writes,errors,timeout)
+
+        class Notice(io.StringIO):
+            def write(out, text):
+                if "出厂" in text:
+                    notices.append(text)
+                    echo.append(termios.tcgetattr(slave)[3] & (termios.ECHO | termios.ECHONL))
+                    if enter:
+                        os.write(master,explicit[:1].encode("ascii") if mode=="typed" else b"\n")
+                return super().write(text)
+
+        def ordinary(prompt):
+            read_calls.append("new" if "新密码" in prompt else "factory")
+            # The legacy unbounded getpass is never allowed to touch an actual terminal.
+            return target if read_calls[-1]=="new" else explicit if mode=="typed" else ""
+
+        try:
+            before=termios.tcgetattr(slave)
+            with os.fdopen(os.dup(slave), "r", encoding="utf-8") as tty_input, \
+                    mock.patch.object(ufm.sys, "stdin", tty_input), \
+                    mock.patch.object(ufm, "read_secret", side_effect=ordinary), \
+                    mock.patch.object(ufm.select,"select",side_effect=watch), \
+                    redirect_stderr(Notice()) as notice:
+                began=time.monotonic()
+                try:
+                    c=ufm.prompt_ufm_credentials("public-user","public-jump",
+                            first_login=mode!="later", ask_factory=mode!="default")
+                except ufm.UfmError:
+                    c=None
+                elapsed=time.monotonic()-began
+            if mode == "idle" and sys.platform == "darwin":
+                # Darwin marks PENDIN on return to ICANON. Observing the empty
+                # input queue clears this kernel state without reading or flushing.
+                self.assertEqual(select_real([slave], [], [], 0)[0], [])
+            self.assertEqual(termios.tcgetattr(slave),before)
+            self.assertNotIn(explicit,notice.getvalue())
+            self.assertNotIn(target,notice.getvalue())
+            self.assertIsNotNone(c, "interactive factory branch must produce credentials")
+            self.assertTrue(c.new_password==target)
+            want=explicit if mode=="typed" else "" if mode=="later" else ufm.DEFAULT_FACTORY_PASSWORD
+            self.assertTrue(c.factory_password==want, "wrong factory choice")
+            self.assertEqual(read_calls, ["new"])
+            if mode in ("default","later"):
+                self.assertEqual(notices,[])
+                self.assertEqual(deadlines,[])
+            else:
+                self.assertEqual(echo,[0])
+                self.assertEqual(deadlines,[5])
+                self.assertIn("5",notices[0]);self.assertIn("回车",notices[0])
+            if mode=="idle":
+                self.assertGreaterEqual(elapsed,4.5)
+        finally:
+            os.close(master);os.close(slave)
+
+    def test_return_at_explicit_factory_question_selects_default(self):
+        self.exercise("enter")
+
+    def test_five_seconds_without_input_selects_factory_default(self):
+        self.exercise("idle")
+
+    def test_explicit_hidden_answer_is_kept_and_tty_is_restored(self):
+        self.exercise("typed")
+
+    def test_unrequested_and_later_logins_do_not_start_factory_prompt(self):
+        for mode in ("default","later"):
+            with self.subTest(mode=mode): self.exercise(mode)
+
+    def test_noninteractive_without_descriptor_still_refuses_before_prompt(self):
+        with mock.patch.object(ufm.sys,"stdin",io.StringIO("")), \
+                mock.patch.object(ufm,"read_secret",side_effect=AssertionError("unexpected prompt")):
+            with self.assertRaisesRegex(ufm.UfmError,"交互终端"):
+                ufm.prompt_ufm_credentials("public-user","public-jump",first_login=True,ask_factory=True)
+
+
 class CommandLineTest(unittest.TestCase):
+    def test_ufm_fd_jump_table_is_sealed_normalized_and_refuses_ambiguous_aliases(self):
+        from collections.abc import Mapping
+        import errno
+
+        # R-012 §8.3: one anonymous read/close, keys comparison-bound to the
+        # same UFM short-name authority, and no useful input in diagnostics.
+        # This tests ingestion only, not dispatch, sessions, or CLI recovery.
+        role_root, role_a, role_b = ("-".join(("public", "map", role)) for role in ("root", "a", "b"))
+
+        def read_once(table=None):
+            document = dict(ufm_root_password=role_root)
+            if table is not None:
+                document["jump_passwords"] = table
+            read_fd, write_fd = os.pipe()
+            held = os.fstat(read_fd)
+            supplied, diagnostic = None, ""
+            try:
+                with os.fdopen(write_fd, "w", encoding="utf-8") as stream:
+                    json.dump(document, stream)
+                try:
+                    supplied = ufm.read_ufm_credentials_fd(read_fd, "ufm-fixture", "jump-fixture", first_login=False)
+                except ufm.credentials_fd.CredentialsError as error:
+                    diagnostic = str(error)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(read_fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertTrue(all(role not in diagnostic for role in (role_root, role_a, role_b)),
+                                "diagnostic must not expose a synthetic credential value")
+                return supplied, diagnostic
+            finally:
+                try:
+                    current = os.fstat(read_fd)
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
+                else:
+                    if (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino):
+                        os.close(read_fd)
+
+        for case, table, expected in (
+            ("omitted", None, {}),
+            ("two distinct hosts", {"EDGE-A.lab.example.test": role_a, "edge-b": role_b},
+             {"edge-a": role_a, "edge-b": role_b}),
+        ):
+            with self.subTest(case=case):
+                credentials, diagnostic = read_once(table)
+                self.assertTrue(credentials is not None and not diagnostic, "valid synthetic FD payload was refused")
+                self.assertTrue(credentials.new_password == role_root, "existing root-role value must survive")
+                index = getattr(credentials, "jump_passwords", None)
+                self.assertTrue(isinstance(index, Mapping), "FD mode must expose a sealed map, including when omitted")
+                self.assertTrue(dict(index) == expected, "normalized per-host roles must be exact")
+                with self.assertRaises(TypeError):
+                    index["unapproved-host"] = role_root
+
+        with self.subTest(case="duplicate short alias"):
+            credentials, diagnostic = read_once({"edge-a.lab.example.test": role_a, "EDGE-A": role_b})
+            self.assertTrue(credentials is None, "an ambiguous hostname table must not be accepted")
+            self.assertTrue("names one host twice" in diagnostic,
+                            "refusal must recognize duplicate normalized hosts, not reject all maps")
+
+    def test_ufm_live_entry_refuses_supplied_jump_table_before_sessions(self):
+        from contextlib import redirect_stdout
+        import errno
+
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        root = owned_test_root()
+        marker = "-".join(("public", "jump", "value"))
+        blocked = AssertionError("unadmitted jump table reached a session or run directory")
+        for table, refused in (({"edge-a.example.test": []}, "jump_passwords"),
+                               ({"edge-a.example.test": marker, "EDGE-A": marker}, "names one host twice")):
+            with self.subTest(reason=refused), tempfile.TemporaryDirectory(dir=root) as tmp:
+                fixture = Path(tmp)
+                self.assertEqual(fixture.resolve(strict=True).parent, root)
+                inputs = make_inputs(fixture)
+                fd, writer = os.pipe()
+                identity = os.fstat(fd)
+                try:
+                    with os.fdopen(writer, "w", encoding="utf-8") as stream:
+                        json.dump({"ufm_root_password": marker, "jump_passwords": table}, stream)
+                    error = io.StringIO()
+                    with redirect_stdout(io.StringIO()), redirect_stderr(error), mock.patch.multiple(
+                        ufm, **{name: mock.Mock(side_effect=blocked)
+                                for name in ("prepare_run_dir", "Session", "read_secret", "interactive_run")}
+                    ), mock.patch.object(ufm.subprocess, "Popen", side_effect=blocked):
+                        rc = ufm.main(["--input-dir", str(inputs), "check", "--credentials-fd", str(fd)])
+                    self.assertEqual(rc, 2)
+                    self.assertIn(refused, error.getvalue())
+                    self.assertFalse(marker in error.getvalue(), "a diagnostic may not contain the synthetic input")
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                finally:
+                    try:
+                        current = os.fstat(fd)
+                    except OSError as error:
+                        if error.errno != errno.EBADF:
+                            raise
+                    else:
+                        if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                            os.close(fd)
+
+    def test_live_fd_credentials_reach_only_the_selected_jump_after_key_refusal(self):
+        import errno
+        from contextlib import redirect_stdout
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        marker = "-".join(("public", "fixture", "root"))
+        a, b = (marker + suffix for suffix in ("-a", "-b"))
+        names = ("oob-leaf115", "oob-leaf117")
+        for case, extra, mapped in (
+            ("mapped", {"jump_passwords": {"OOB-LEAF115.lab.example.test": a, names[1]: b}}, (a, b)),
+            ("one host", {"jump_passwords": {names[0]: a}}, (a, None)),
+            ("empty", {"jump_passwords": {}}, (None, None)),
+            ("omitted", {}, (None, None)),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=owned_test_root()) as tmp:
+                inputs = make_inputs(Path(tmp))
+                observed = []
+                def check(session, nodes):
+                    self.assertTrue(session.creds.jump_passwords is not None, "FD mode fell back to interactive")
+                    for name, expected in zip(names, mapped):
+                        switch, = session.plan.transits[name]
+                        peer = f"{session.creds.eth_user}@{switch.login_ip}"
+                        def transport(argv, respond, timeout, secrets):
+                            self.assertEqual(argv[-2], peer)
+                            self.assertFalse(any(x in arg for x in (marker, a, b) for arg in argv))
+                            if "BatchMode=yes" in argv:
+                                self.assertIn("PreferredAuthentications=publickey", argv)
+                                observed.append((name, "key"))
+                                return ufm.SessionResult(f"{peer}: Permission denied (publickey).", 255)
+                            self.assertTrue(expected is not None and observed[-1:] == [(name, "key")])
+                            self.assertTrue(respond(f"{peer}'s password:") == expected and expected in secrets,
+                                            "retry used a different host role or omitted redaction")
+                            observed.append((name, "fd"))
+                            return ufm.SessionResult("public-ok", 0)
+                        with mock.patch.object(ufm, "interactive_run", side_effect=transport):
+                            if expected is None:
+                                with self.assertRaises(ufm.UfmError):
+                                    session.run_switch(switch, ["ip", "-j", "address", "show"])
+                            else:
+                                self.assertEqual(session.run_switch(switch, ["ip", "-j", "address", "show"]), "public-ok")
+                    return []
+
+                fd, writer = os.pipe()
+                identity = os.fstat(fd)
+                try:
+                    with os.fdopen(writer, "w", encoding="utf-8") as stream:
+                        json.dump({"ufm_root_password": marker, **extra}, stream)
+                    output = io.StringIO()
+                    blocked = AssertionError("unexpected process or terminal")
+                    with redirect_stdout(output), redirect_stderr(output), mock.patch.object(
+                        ufm, "read_secret", side_effect=blocked
+                    ), mock.patch.object(ufm.subprocess, "Popen", side_effect=blocked), mock.patch.object(
+                        ufm.Session, "check", new=check
+                    ), mock.patch.object(ufm, "write_result", return_value=0) as result:
+                        rc = ufm.main(["--input-dir", str(inputs), "check", "--credentials-fd", str(fd)])
+                    self.assertEqual(rc, 0, "valid descriptor must reach the normal workflow")
+                    result.assert_called_once()
+                    self.assertEqual(observed, [(name, mode) for name, role in zip(names, mapped)
+                                                for mode in (("key", "fd") if role else ("key",))])
+                    self.assertFalse(marker in output.getvalue())
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                finally:
+                    try:
+                        current = os.fstat(fd)
+                    except OSError as error:
+                        if error.errno != errno.EBADF:
+                            raise
+                    else:
+                        if os.path.samestat(identity, current):
+                            os.close(fd)
+
     def parse_fails(self, argv):
         with self.assertRaises(SystemExit, msg=argv) as caught, open(os.devnull, "w") as null:
             stderr, sys.stderr = sys.stderr, null
@@ -4862,6 +5541,125 @@ class CommandLineTest(unittest.TestCase):
                     ["check", "--yes"], ["ha-setup", "--apply", "--inputs-only"]):
             self.parse_fails(bad)
 
+    def test_credentials_fd_is_typed_without_changing_existing_command_modes(self):
+        # v3.1.10 WP-1/L1: accept the FD selector without doing credential
+        # I/O at parse time. Writer authority remains --apply/--yes.
+        commands = ("check", "config-upgrade", "ha-setup", "ha-post-config")
+        for command in commands:
+            writes = command != "check"
+            mode = ["--apply", "--yes"] if writes else []
+            with self.subTest(command=command), redirect_stderr(io.StringIO()):
+                try:
+                    parsed = ufm.parse_args([command, *mode, "--credentials-fd", "17"])
+                except SystemExit as exc:
+                    self.fail(f"{command} must parse the explicit FD selector; got exit {exc.code}")
+                self.assertIs(type(parsed.credentials_fd), int)
+                self.assertEqual(parsed.credentials_fd, 17)
+                self.assertEqual((parsed.command, parsed.apply, parsed.yes), (command, writes, writes))
+
+        bare = ufm.parse_args([])
+        self.assertEqual((bare.command, bare.apply, bare.yes), ("check", False, False))
+        self.assertIsNone(getattr(bare, "credentials_fd", None))
+        self.parse_fails(["config-upgrade", "--credentials-fd", "17"])
+
+    def test_credentials_fd_conflicts_with_factory_prompt_before_inputs_or_transport(self):
+        # The old unknown-option error could also exit 2. Require the final
+        # diagnostic itself (not usage text) to name the two opposing flags.
+        for argv in (["check"], ["config-upgrade", "--apply"]):
+            never = AssertionError("conflicting CLI options reached input, prompt or session work")
+            output = io.StringIO()
+            with self.subTest(command=argv[0]), redirect_stderr(output), \
+                    mock.patch.multiple(ufm, **{
+                        name: mock.Mock(side_effect=never) for name in
+                        ("check_inventory", "cmd_inputs", "cmd_nodes", "read_secret", "Session")
+                    }):
+                with self.assertRaises(SystemExit) as caught:
+                    ufm.main([*argv, "--ask-factory-password", "--credentials-fd", "17"])
+                self.assertEqual(caught.exception.code, 2)
+                diagnostics = output.getvalue().strip().splitlines()
+                self.assertTrue(diagnostics, "must report the conflicting options")
+                self.assertIn("--credentials-fd", diagnostics[-1])
+                self.assertIn("--ask-factory-password", diagnostics[-1])
+
+    def test_credentials_fd_missing_root_refuses_after_locks_without_prompt_or_launch(self):
+        from contextlib import redirect_stdout
+        import errno
+        import stat
+        import weakref
+
+        from test_cases.native_cpld_physical_io import owned_test_root
+        from tools import credentials_fd
+
+        root = owned_test_root()
+        stderr = io.StringIO()
+        milestones, lock_refs = [], []
+        never = AssertionError("missing FD field reached a prompt, command, session or run-directory boundary")
+        actual_lock = ufm.lock_ufms
+        actual_reader = credentials_fd.read_credentials
+
+        with tempfile.TemporaryDirectory(prefix="ufm-l1-fd-", dir=root) as directory:
+            fixture = Path(directory)
+            self.assertEqual(fixture.parent, root)
+            self.assertEqual(fixture.resolve(strict=True), fixture)
+            fixture_info = fixture.lstat()
+            self.assertTrue(stat.S_ISDIR(fixture_info.st_mode))
+            self.assertEqual((fixture_info.st_uid, stat.S_IMODE(fixture_info.st_mode)), (os.geteuid(), 0o700))
+            inputs = make_inputs(fixture)
+
+            def observe_lock(input_dir, hostnames, command):
+                self.assertEqual((input_dir, command), (inputs, "check"))
+                self.assertTrue(hostnames)
+                held = actual_lock(input_dir, hostnames, command)
+                self.assertEqual(len(held), len(set(hostnames)))
+                self.assertTrue(all(not handle.closed for handle in held))
+                lock_refs.extend(weakref.ref(handle) for handle in held)
+                milestones.append("device-locks-held")
+                return held
+
+            read_fd, write_fd = os.pipe()
+            read_info = os.fstat(read_fd)
+
+            def observe_reader(fd, *, required, optional):
+                self.assertEqual(fd, read_fd)
+                self.assertEqual(milestones, ["device-locks-held"])
+                self.assertTrue(lock_refs and all(ref() is not None and not ref().closed for ref in lock_refs))
+                milestones.append("shared-fd-reader")
+                return actual_reader(fd, required=required, optional=optional)
+
+            try:
+                with os.fdopen(write_fd, "wb") as stream:
+                    stream.write(b"{}")
+                with redirect_stderr(stderr), redirect_stdout(io.StringIO()), \
+                        mock.patch.object(credentials_fd, "read_credentials", side_effect=observe_reader), \
+                        mock.patch.object(ufm, "lock_ufms", side_effect=observe_lock), \
+                        mock.patch.multiple(ufm, **{
+                            name: mock.Mock(side_effect=never) for name in
+                            ("read_secret", "Session", "prepare_run_dir", "interactive_run")
+                        }), mock.patch("builtins.input", side_effect=never), \
+                        mock.patch.object(ufm.subprocess, "Popen", side_effect=never):
+                    try:
+                        result = ufm.main(["--input-dir", str(inputs), "check", "--credentials-fd", str(read_fd)])
+                    except SystemExit as error:
+                        result = error.code
+                self.assertEqual(result, 2)
+                self.assertEqual(milestones, ["device-locks-held", "shared-fd-reader"],
+                                 "CLI refusal must come from exactly one shared FD read after the device locks")
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(read_fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                diagnostic = stderr.getvalue()
+                self.assertIn("ufm_root_password", diagnostic)
+                self.assertNotIn("{}", diagnostic)
+            finally:
+                try:
+                    current = os.fstat(read_fd)
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
+                else:
+                    if (current.st_dev, current.st_ino) == (read_info.st_dev, read_info.st_ino):
+                        os.close(read_fd)
+
     def test_check_inputs_only_never_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:
             inputs = make_inputs(Path(tmp))
@@ -4869,7 +5667,135 @@ class CommandLineTest(unittest.TestCase):
                     mock.patch("builtins.print"):
                 self.assertEqual(ufm.main(["--input-dir", str(inputs), "check", "--inputs-only"]), 0)
 
-    def run_main(self, argv, typed="New-Pw-2026!"):
+    def test_credentials_fd_supplies_owned_session_without_retyping_or_waiving_apply_confirmation(self):
+        from contextlib import redirect_stdout
+        import errno
+        import stat
+        import weakref
+
+        from test_cases.native_cpld_physical_io import owned_test_root
+        from tools import credentials_fd
+
+        root = owned_test_root()
+        milestones, lock_refs = [], []
+        stdout, stderr = io.StringIO(), io.StringIO()
+        never = AssertionError("FD path attempted a credential prompt, process, or transport")
+        actual_lock, actual_reader = ufm.lock_ufms, credentials_fd.read_credentials
+        with tempfile.TemporaryDirectory(prefix="ufm-l1-fd-positive-", dir=root) as directory:
+            fixture = Path(directory)
+            self.assertEqual(fixture.parent, root)
+            self.assertEqual(fixture.resolve(strict=True), fixture)
+            info = fixture.lstat()
+            self.assertTrue(stat.S_ISDIR(info.st_mode))
+            self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.geteuid(), 0o700))
+            inputs = make_inputs(fixture)
+            suffix = f"{info.st_ino % 1000000:06d}"
+            root_value, factory_value = "demo-A-" + suffix, "demo-B-" + suffix
+            read_fd, write_fd = os.pipe()
+            pipe_info = os.fstat(read_fd)
+            result_scope = fixture / "never-written-result"
+
+            def observe_lock(input_dir, hostnames, command):
+                self.assertEqual(milestones, [])
+                self.assertEqual((input_dir, command), (inputs, "config-upgrade"))
+                self.assertTrue(hostnames)
+                held = actual_lock(input_dir, hostnames, command)
+                self.assertEqual(len(held), len(set(hostnames)))
+                lock_refs.extend(weakref.ref(handle) for handle in held)
+                milestones.append("device-locks-held")
+                return held
+
+            def observe_reader(fd, *, required, optional):
+                self.assertEqual(fd, read_fd)
+                self.assertEqual(milestones, ["device-locks-held"])
+                self.assertTrue(lock_refs and all(ref() is not None and not ref().closed for ref in lock_refs))
+                milestones.append("shared-fd-reader")
+                return actual_reader(fd, required=required, optional=optional)
+
+            def check_public(text):
+                self.assertTrue(root_value not in text and factory_value not in text,
+                                "synthetic credential markers must not reach output")
+
+            def result_dir(input_dir, command):
+                self.assertEqual((input_dir, command), (inputs, "config-upgrade"))
+                self.assertEqual(milestones, ["device-locks-held", "shared-fd-reader"])
+                milestones.append("fenced-result-scope")
+                return result_scope
+
+            case = self
+
+            class FencedReporter:
+                def __init__(self, path):
+                    case.assertEqual(path, result_scope / "report.log")
+
+                __call__ = note = staticmethod(check_public)
+
+                def close(self):
+                    pass
+
+            def deny_mutation(_text):
+                self.assertEqual(milestones[-1], "fenced-session")
+                milestones.append("mutation-confirmation-denied")
+                return "n"
+
+            class FencedSession:
+                def __init__(self, _plan, supplied, *args, apply, confirm, confirm_new_password, **kwargs):
+                    case.assertEqual(milestones[-1], "fenced-result-scope")
+                    case.assertTrue(supplied.new_password == root_value, "the synthetic root marker was not forwarded")
+                    case.assertTrue(supplied.factory_password == factory_value,
+                                    "the synthetic factory marker was not forwarded")
+                    case.assertTrue(confirm_new_password is None, "FD use must not retype the credential")
+                    case.assertTrue(apply and callable(confirm), "FD use must not authorize the first device write")
+                    milestones.append("fenced-session")
+                    case.assertFalse(confirm("ufm-fixture.example.test", "public synthetic write candidate"))
+
+                def config_upgrade_all(self, nodes):
+                    return [ufm.NodeResult(node.hostname, "primary", status="NOT_AUTHORIZED") for node in nodes]
+
+            def observe_result(args, _plan, _routes, results, run_dir, _say):
+                self.assertEqual(milestones[-1], "mutation-confirmation-denied")
+                self.assertEqual((args.command, run_dir), ("config-upgrade", result_scope))
+                self.assertTrue(results and all(row.status == "NOT_AUTHORIZED" for row in results))
+                milestones.append("result-only")
+                return 41  # Distinct test-only handoff, not an upgrade result.
+
+            try:
+                with os.fdopen(write_fd, "w", encoding="utf-8") as stream:
+                    json.dump(dict(ufm_root_password=root_value, ufm_factory_password=factory_value), stream)
+                with redirect_stdout(stdout), redirect_stderr(stderr), \
+                        mock.patch.object(credentials_fd, "read_credentials", new=observe_reader), \
+                        mock.patch.multiple(ufm, lock_ufms=observe_lock, prepare_run_dir=result_dir,
+                                            Session=FencedSession, Reporter=FencedReporter, write_result=observe_result,
+                                            read_secret=mock.Mock(side_effect=never),
+                                            interactive_run=mock.Mock(side_effect=never)), \
+                        mock.patch.object(ufm.sys, "stdin", new=mock.Mock(isatty=lambda: True)), \
+                        mock.patch("builtins.input", new=deny_mutation), \
+                        mock.patch.object(ufm.subprocess, "Popen", side_effect=never):
+                    try:
+                        result = ufm.main(["--input-dir", str(inputs), "config-upgrade", "--apply",
+                                           "--credentials-fd", str(read_fd)])
+                    except SystemExit as error:
+                        result = error.code
+                self.assertEqual(milestones, ["device-locks-held", "shared-fd-reader", "fenced-result-scope",
+                                              "fenced-session", "mutation-confirmation-denied", "result-only"])
+                self.assertEqual(result, 41)
+                self.assertFalse(result_scope.exists())
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(read_fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                check_public(stdout.getvalue())
+                check_public(stderr.getvalue())
+            finally:
+                try:
+                    current = os.fstat(read_fd)
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
+                else:
+                    if (current.st_dev, current.st_ino) == (pipe_info.st_dev, pipe_info.st_ino):
+                        os.close(read_fd)
+
+    def run_main(self, argv, typed="New-Pw-2026!", *, factory_reply=None):
         """cmd_nodes up to the Session: which prompts appear, in which order, and what the Session receives."""
         prompts, captured = [], {}
 
@@ -4905,13 +5831,146 @@ class CommandLineTest(unittest.TestCase):
             @staticmethod
             def isatty():
                 return True
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             inputs = make_inputs(Path(tmp))
+            tty = Terminal()
+            def capture_prompt(*parts, **kwargs):
+                if factory_reply is not None and kwargs.get("file") is sys.stderr and kwargs.get("end") == "":
+                    text = " ".join(map(str, parts))
+                    self.assertIn("出厂密码", text)
+                    prompts.append(text)
+                    os.write(master, (factory_reply + "\n").encode("ascii"))
+            if factory_reply is not None:
+                self.assertIn("--ask-factory-password", argv)
+                master, slave = pty.openpty()
+                stack.callback(os.close, master)
+                tty = stack.enter_context(os.fdopen(slave, "r", encoding="utf-8"))
             with mock.patch.object(ufm, "read_secret", side_effect=lambda text: prompts.append(text) or typed), \
-                    mock.patch.object(ufm, "Session", FakeSession), mock.patch.object(sys, "stdin", Terminal()), \
-                    mock.patch("builtins.print"):
+                    mock.patch.object(ufm, "Session", FakeSession), mock.patch.object(sys, "stdin", tty), \
+                    mock.patch("builtins.print", side_effect=capture_prompt):
                 code = ufm.main(["--input-dir", str(inputs)] + argv)
         return code, prompts, captured
+
+    def _run_public_ufm_key_routes(self, outcomes, *, terminal=True, command="check", argv=None, observed=None):
+        # L1 plan §2.1 / WP-1: two real entry dispatches and B0 key decisions;
+        # no SSH, real password, or device. The fallback transport is a leaf.
+        from test_cases.native_cpld_physical_io import owned_test_root
+        from contextlib import redirect_stdout
+        events = []
+        outer = self
+        expected = ("ufm01.site01.example.test", "ufm02.site01.example.test")
+        public_answer = "fixture-" + "root-answer"
+        class Probe(ufm.Session):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                if observed is not None:
+                    observed.update(creds=self.creds, apply=self.apply, ask_eth=self.ask_eth_password)
+
+            def key_access(self, node, result, step):
+                index = expected.index(node.hostname)
+                events.append(("key", index))
+                if outcomes[index] == "rejected":
+                    raise ufm.KeyLoginRejected("public fixture: key rejected")
+                if outcomes[index] == "wrong-peer":
+                    raise ufm.IdentityMismatch("public fixture: wrong peer")
+            def login_paths(self, node, result, allow_change):
+                index = expected.index(node.hostname)
+                outer.assertEqual(public_answer, self.creds.new_password)
+                events.append(("password-route", index))
+                result.status = "VERIFIED"
+                return result
+            def check(self, nodes):
+                outer.assertEqual(expected, tuple(node.hostname for node in nodes))
+                if observed is not None:
+                    observed["visited"] = [node.hostname for node in nodes]
+                results = []
+                for node in nodes:
+                    result = self.open_node(node, False)
+                    if result.status == "VERIFIED":
+                        result.status = "COMPLIANT"
+                    results.append(result)
+                return results
+            def ha_setup(self, nodes):
+                results = []
+                for node in nodes:
+                    result = ufm.NodeResult(node.hostname, self.plan.role_of(node))
+                    self.connect(node, result)
+                    result.status = "HA_CONFIGURED"
+                    results.append(result)
+                return results
+        def reply(label):
+            events.append(("prompt", None))
+            if observed is not None:
+                observed["prompts"].append(label)
+            return public_answer
+        with tempfile.TemporaryDirectory(dir=owned_test_root()) as tmp:
+            inputs = make_inputs(Path(tmp))
+            if argv is None:
+                argv = [command, "--apply", "--yes"] if command == "ha-setup" else [command]
+            args = ["--input-dir", str(inputs), *argv]
+            with mock.patch.object(ufm, "Session", Probe), \
+                    mock.patch.object(ufm.sys, "stdin", mock.Mock(isatty=lambda: terminal)), \
+                    mock.patch.object(ufm, "read_secret", side_effect=reply), \
+                    mock.patch.object(ufm, "local_interfaces", return_value=()), \
+                    mock.patch.object(ufm, "interactive_run", side_effect=AssertionError("live transport")), \
+                    mock.patch.object(ufm.subprocess, "Popen", side_effect=AssertionError("live subprocess")), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = ufm.main(args)
+        return rc, events
+
+    def _run_rejected_ufm_login(self, argv):
+        # Exercise the original CLI spelling and real UFM authentication decision.
+        # Only the transport leaves are synthetic. ETH/OOB is a separate callback.
+        observed = {"prompts": []}
+        rc, events = self._run_public_ufm_key_routes(("accepted", "rejected"), argv=argv, observed=observed)
+        self.assertEqual([("key", 0), ("key", 1), ("prompt", None), ("password-route", 1)], events)
+        return rc, observed["prompts"], observed
+
+    def test_l1_session_stub_without_a_login_request_never_needs_a_login_password(self):
+        for argv in ([], ["ha-setup", "--apply"], ["check"]):
+            with self.subTest(argv=argv):
+                code, prompts, _ = self.run_main(argv)
+                self.assertEqual((0, []), (code, prompts))
+
+    def test_l1_otherwise_passwordless_check_and_ha_do_not_ask_on_two_verified_keys(self):
+        for command in ("check", "ha-setup"):
+            with self.subTest(command=command):
+                self.assertEqual((0, [("key", 0), ("key", 1)]),
+                                 self._run_public_ufm_key_routes(("accepted", "accepted"), command=command))
+
+    def test_l1_login_password_first_needed_then_shared_without_another_key_probe(self):
+        for command in ("check", "ha-setup"):
+            with self.subTest(command=command):
+                self.assertEqual((0, [("key", 0), ("key", 1), ("prompt", None), ("password-route", 1)]),
+                                 self._run_public_ufm_key_routes(("accepted", "rejected"), command=command))
+                self.assertEqual((0, [("key", 0), ("prompt", None), ("password-route", 0),
+                                      ("key", 1), ("password-route", 1)]),
+                                 self._run_public_ufm_key_routes(("rejected", "rejected"), command=command))
+
+    def test_l1_nonterminal_without_fd_stops_before_key_or_credential_actions(self):
+        self.assertEqual((1, []), self._run_public_ufm_key_routes(("accepted", "accepted"), terminal=False))
+
+    def test_l1_readonly_ipmi_password_check_does_not_send_empty_credential(self):
+        plan = mock.Mock()
+        plan.role_of.return_value = "primary"
+        plan.addresses = {"primary": {"ipmi": "192.0.2.21/24"}}
+        session = object.__new__(ufm.Session)
+        session.plan, session.apply = plan, False
+        session.creds = ufm.Credentials("root", "", "", "jump-user")
+        session.ask_ufm_password = mock.Mock(return_value="public-bmc-check")
+        session.ipmi_user, session.ipmi_channel = "admin", 1
+        session.run_script = mock.Mock(return_value="Chassis Power is on")
+        result = ufm.NodeResult("ufm01.site01.example.test", "primary")
+        node = mock.Mock()
+        session.step_ipmi_power(node, result)
+        extra = session.run_script.call_args.kwargs["extra"]
+        self.assertEqual("public-bmc-check", extra[0][2])
+        session.ask_ufm_password.assert_called_once_with()
+
+    def test_l1_wrong_key_peer_never_opens_password_route(self):
+        rc, events = self._run_public_ufm_key_routes(("wrong-peer", "accepted"))
+        self.assertNotEqual(0, rc)
+        self.assertEqual([("key", 0), ("key", 1)], events)
 
     def test_new_password_is_asked_first_and_reused_for_the_ipmi_user(self):
         # Owner 2026-10-21: the operator types one password per run.
@@ -4923,16 +5982,19 @@ class CommandLineTest(unittest.TestCase):
                          ("New-Pw-2026!", "New-Pw-2026!", ufm.DEFAULT_FACTORY_PASSWORD))
         self.assertIs(captured["confirm"], None)
         self.assertEqual(ufm.DEFAULT_FACTORY_PASSWORD, "UFMappliance")
-        code, prompts, captured = self.run_main([])
+        code, prompts, captured = self._run_rejected_ufm_login([])
         self.assertEqual((code, len(prompts), captured["apply"]), (0, 1, False), "bare invocation runs check")
         self.assertEqual(captured["creds"].factory_password, ufm.DEFAULT_FACTORY_PASSWORD)
         self.assertEqual(len(captured["visited"]), 2, "every server_ufm by default")
-        code, prompts, captured = self.run_main(["ha-setup", "--apply"])
+        code, prompts, captured = self._run_rejected_ufm_login(["ha-setup", "--apply"])
         self.assertEqual((code, len(prompts), captured["creds"].factory_password), (0, 1, ""),
                          "only the first login uses the factory default")
-        code, prompts, _captured = self.run_main(["config-upgrade", "--apply", "--ask-factory-password"],
-                                                 typed="Other-Pw-1")
-        self.assertEqual(len(prompts), 2)
+        target, factory = ("public-" + k for k in ("target", "factory"))
+        code, prompts, captured = self.run_main(["config-upgrade", "--apply", "--ask-factory-password"],
+                                                 typed=target, factory_reply=factory)
+        self.assertEqual((code, len(prompts)), (0, 2))
+        self.assertIn("新密码", prompts[0]); self.assertIn("出厂密码", prompts[1])
+        self.assertTrue(captured["creds"].new_password == target and captured["creds"].factory_password == factory)
         code, prompts, captured = self.run_main(["config-upgrade", "--apply", "--yes"], typed="A-Very-Long-Pw-17")
         self.assertEqual((code, captured), (1, {}), "a password ipmitool cannot take stops before any login")
         code, _prompts, captured = self.run_main(["check", "--node", "ufm01"])
@@ -4945,7 +6007,7 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual((code, captured), (1, {}))
 
     def test_the_switch_password_is_asked_only_when_the_key_is_rejected(self):
-        code, prompts, captured = self.run_main(["check"])
+        code, prompts, captured = self._run_rejected_ufm_login(["check"])
         self.assertEqual((code, len(prompts), captured["creds"].eth_password), (0, 1, ""))
         with mock.patch.object(ufm, "read_secret", return_value="Leaf-Pw-9") as typed:
             self.assertEqual(captured["ask_eth"](), "Leaf-Pw-9")
@@ -5006,6 +6068,124 @@ class CommandLineTest(unittest.TestCase):
 class ScriptLoaderTest(unittest.TestCase):
     """Owner 2026-10-20: only scripts that really ran stay on the UFM, under /root/.setup/<run>/, numbered by
     the UFM in execution order. The loader itself, run by a POSIX sh (Ubuntu's is dash)."""
+
+    def test_l1_fd_nested_login_and_script_use_only_exact_prevalidated_jump_peer(self):
+        from types import MappingProxyType
+
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        # R-012 §8.3: shared hop credentials are scoped to the selected
+        # hostname AND its effective address. The companion switch tests
+        # prove first trying the key and committing actual fallback outcome.
+        # Here explicit fixture evidence models only a successful prior leg.
+        root = owned_test_root()
+        fixture = root / "l1-nested-route-never-created"
+        self.assertFalse(os.path.lexists(fixture))
+        marker_a, marker_b, unrelated = ("-".join(("demo", "route", part)) for part in ("a", "b", "ambient"))
+        credentials = ufm.Credentials("ufm-fixture", "", "", "jump-fixture")
+        credentials.jump_passwords = MappingProxyType({"jump-a": marker_a, "jump-b": marker_b})
+        credentials.eth_password = unrelated  # An obsolete shared value is a synthetic negative control.
+
+        def no_io(*_args, **_kwargs):
+            self.fail("nested route proof attempted process, persistence, environment or terminal I/O")
+
+        def no_marker(text):
+            self.assertTrue(all(value not in text for value in (marker_a, marker_b, unrelated)),
+                            "a synthetic credential marker reached argv or output")
+
+        class NoAmbientOS:
+            def __getattr__(self, name):
+                if (name in {"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv", "isatty",
+                             "system", "popen", "fork", "forkpty", "openpty"}
+                        or name.startswith(("exec", "spawn", "posix_spawn"))):
+                    no_io()
+                return getattr(os, name)
+
+        class NoTerminalSys:
+            def __getattr__(self, name):
+                if name in {"stdin", "__stdin__"}:
+                    no_io()
+                return getattr(sys, name)
+
+        class NoProcessModule:
+            def __getattr__(self, _name):
+                no_io()
+
+        session = ufm.Session(ufm.Plan(fixture, mgmt_device="eth0"), credentials, 1, fixture,
+                              no_marker, no_io, spines=[], routes={})
+        session.fd_authenticated_jumps = frozenset({("jump-a", "192.0.2.41"), ("jump-b", "192.0.2.42")})
+        node = ufm.UfmNode("ufm.lab.example.test", 2, "198.51.100.8", "eth0", "", "02:00:00:00:00:08")
+        neighbor = ufm.Neighbor("fe80::8", "vlan41", "default", "synthetic-route")
+
+        def nested(name, address):
+            selected = ufm.Transit(name, "eth_jump", address, candidates=("192.0.2.250", address))
+            return {"path": "OOB-IPv6", "jump": selected, "neighbor": neighbor}
+
+        cases = (
+            ("selected-a", nested("Jump-A.lab.example.test", "192.0.2.41"), "jump-fixture@192.0.2.41", marker_a),
+            ("direct", {"path": "IPv4"}, "ufm-fixture@198.51.100.8", ""),
+            ("selected-b", nested("jump-b.lab.example.test", "192.0.2.42"), "jump-fixture@192.0.2.42", marker_b),
+            ("changed-selected-address", nested("jump-b.lab.example.test", "192.0.2.43"), "jump-fixture@192.0.2.43", ""),
+            ("no-table-entry", nested("jump-c.lab.example.test", "192.0.2.44"), "jump-fixture@192.0.2.44", ""),
+            ("local-link", {"path": "LINK-LOCAL", "address": "fe80::8%eth0"}, "ufm-fixture@fe80::8%eth0", ""),
+            ("key-only", {"path": "IPv4-KEY"}, "ufm-fixture@198.51.100.8", ""),
+            ("VIP", {"path": "VIP-KEY", "address": "198.51.100.9", "known_hosts": fixture / "never-read"},
+             "ufm-fixture@198.51.100.9", ""),
+        )
+        # This transport-only fixture models only the two verified transits,
+        # not approval of the altered-address negative case or every alias.
+        session._fd_verified_jump_routes = {
+            (ufm.first_label(access["jump"].hostname), access["jump"].login_ip): access["jump"]
+            for label, access, _endpoint, _expected in cases if label in {"selected-a", "selected-b"}
+        }
+
+        class AtTransport(Exception):
+            pass
+
+        for label, access, endpoint, expected_outer in cases:
+            is_nested = access["path"] == "OOB-IPv6"
+            operations = ("script",) if label in {"key-only", "VIP"} else ("login", "script")
+            for operation in operations:
+                with self.subTest(route=label, operation=operation):
+                    seen = []
+
+                    def inspect_transport(argv, responder, _timeout, redactions):
+                        seen.append(True)
+                        self.assertTrue(type(argv) is list and argv[0] == "ssh" and argv[-2] == endpoint,
+                                        "argv must target the exact already selected endpoint")
+                        for argument in argv:
+                            no_marker(argument)
+                        self.assertTrue(responder.outer_password == expected_outer,
+                                        "outer reply must not reuse ambient or other-host credential state")
+                        if expected_outer:
+                            self.assertTrue(getattr(responder, "fd_outer_destination", None) == endpoint,
+                                            "FD outer prompt must bind to the selected effective endpoint")
+                            self.assertTrue(expected_outer in redactions, "selected value must be redacted")
+                        else:
+                            self.assertTrue(not getattr(responder, "fd_outer_destination", None),
+                                            "no unqualified or direct route may carry an FD outer prompt")
+                        if is_nested:
+                            self.assertEqual("BatchMode=yes" in argv, not bool(expected_outer),
+                                             "a map entry alone must not authorize a password-capable hop")
+                        raise AtTransport
+
+                    def syntax(text):
+                        self.assertTrue(text == ":\n", "only inert synthetic script text is permitted")
+                        return ""
+
+                    result = ufm.NodeResult(node.hostname, "primary")
+                    with mock.patch.multiple(ufm, os=NoAmbientOS(), sys=NoTerminalSys(),
+                                             subprocess=NoProcessModule(), pty=NoProcessModule(),
+                                             read_secret=no_io, interactive_run=inspect_transport,
+                                             bash_syntax_problem=syntax), \
+                            mock.patch.multiple(session, save=no_io, save_script=no_io), \
+                            mock.patch("builtins.input", new=no_io), self.assertRaises(AtTransport):
+                        if operation == "login":
+                            session.login_path(node, result, access, allow_change=False)
+                        else:
+                            session.run_script(node, result, "public-fixture", ":", access=access)
+                    self.assertEqual(len(seen), 1, "one fenced transport boundary must be reached")
+        self.assertFalse(os.path.lexists(fixture))
 
     def loaders(self, run_name, steps):
         captured = []

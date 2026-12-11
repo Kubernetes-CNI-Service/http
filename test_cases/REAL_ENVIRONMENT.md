@@ -4898,3 +4898,16 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 不允许的副作用：项目输入字节变化；Apache 配置变化；任何 `.py` 经 HTTP 可读。
 - 证据：脱敏的包成员清单、三服务进程启动时间、cron/worker 日志相关行、HTTP 状态码、CVT provenance 的 `sources.topology_rules.path` 前后值。
 - 清理与风险：第 7 步可能让一轮采集失败，只在 AIR VM 做；结束后跑一次 load 恢复。
+
+## TC-REAL-L1-CREDENTIALS-FD-001 — AIR 上 UFM、交换机升级与 cron 的登录提示
+
+状态：**NOT RUN / REAL_ENV REQUIRED**。出处：v3.1.10 详细工作指导 WP-1（L1，计划 §2.1）。执行人：owner 或其指定的现场人员；AI 仅核对脱敏回执。本卡不授予访问设备、读取凭据或执行升级的权限。
+
+前置：记录本次安装的版本和提交。该提交的 UFM 与升级入口须已支持 `--credentials-fd`，cron 须已具备本版公钥优先路径。使用经现场批准的 AIR 测试目标和既有受管会话，使用现场惯用方式将凭据经匿名管道交给两次独立调用，每次使用新的只读描述符；不要把值放入命令行、环境变量、磁盘文件、日志或回执。先确认 cron 对本次选定目标已有可用公钥。任何一个前提未满足，对应项保留 NOT RUN，不以替身或本机测试代替。
+
+- 步骤与预期（各一次）：
+  1. 运行安装版本的 UFM `ufm-setup-upgrade.py check --credentials-fd <FD>`，使用批准的项目及目标。不要用 `--inputs-only` 代替设备检查，不要传设备写入确认或配置、升级选项。 通过条件：实际走到选定目标的只读检查；终端未出现凭据提示或二次确认，原生检查摘要及退出状态均符合该目标预期。（出处：指导 WP-1 :361（guide-v3.1.10-approved-r1164），TC-REAL-L1-CREDENTIALS-FD-001。）
+  2. 运行安装版本的 `upgrade.py --plan --credentials-fd <FD>`，使用批准的目标和组件；不运行 `--upgrade`。 通过条件：实际完成 plan 预检并得到该目标的计划；凭据提示次数为 0，未进入写交换机阶段。（出处：指导 WP-1 :361（guide-v3.1.10-approved-r1164），TC-REAL-L1-CREDENTIALS-FD-001。）
+  3. 在现场批准的采集窗口内，对已确认能公钥登录的目标手工运行一次原有 `ethernet/monitor/cron.sh` 入口；不更改定时配置，不临时添加/替换公钥来使测试通过。 通过条件：本次实际采集走公钥成功路径，登录口令提示次数为 0；核对同一次运行的采集摘要，不拿旧 cron 记录作证。（出处：指导 WP-1 :361（guide-v3.1.10-approved-r1164），TC-REAL-L1-CREDENTIALS-FD-001。）
+
+- 记录与清理：每项只记录时间（含时区）、版本提交、入口和模式、脱敏目标代号、退出状态、提示次数及摘要结论；关闭本次专用 FD，不收集原始凭据或真实设备清单。若出现口令提示、意外写入请求或授权范围外的目标，停止该步，不输入口令、不放宽保护，记下发生阶段交 owner 核实。三项分别记 PASS / FAIL / NOT RUN；只有三项都有本次现场回执才可给整卡结论。

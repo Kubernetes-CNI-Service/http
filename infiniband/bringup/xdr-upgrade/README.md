@@ -22,10 +22,10 @@ native 部署不删除已从源码删除的文件：现场升级后，旧文件�
 
 - 顺序是 root 操作员身份切换 → 固定 venv 审核及至多一次重新执行 → 共用运行守卫。依次检查
   `~/.venvs/http/ibsw-upgrade`、`~/.venv-upgrade`，使用固定的八项 SSH 运行时版本和 PyYAML；不自动安装，
-  不读取任何 requirements 文件。保留原解释器参数、脚本参数和继承的业务 FD。
+  不读取任何 requirements 文件。普通入口保留原解释器和脚本参数；显式凭据管道只交给下一层同一升级入口，不能仅凭 root 父进程标记跳过属主核对。
 - `--project` 优先，否则使用当前激活项目；没有项目或指针错误以 2 退出，不把输出写回代码树。
   有项目 `ib.csv` 就用它，否则用 `02-devices_config.csv`。默认 P2P 是项目 `p2p.xlsx`。
-  先比对独立 `ib.csv` 与项目 02 清单，再解析凭据、联系设备或创建证据；没有独立 ib.csv 不做此比较。
+  先比对独立 `ib.csv` 与项目 02 清单，再交互询问密码、联系设备或创建证据；显式凭据管道在入口先读取。没有独立 ib.csv 不做此比较。
   差异逐条写 `INVENTORY MISMATCH: <hostname>; <column>; ib.csv=<value>; 02=<value>; <kind>`。
   内部调用的 `--inventory-checked` 只跳过这次比较，不跳过输入校验或设备选择。
 - 缺失或不可读的可选 OS 候选被排除，但每个必经阶段仍须有可读镜像，不能跨过缺失阶段；仅受影响设备记
@@ -57,9 +57,15 @@ python3 -B upgrade.py --project <项目目录>                       # 只出计
 python3 -B upgrade.py --project <项目目录> --os --upgrade -y      # 升级 OS
 python3 -B upgrade.py --project <项目目录> --devices 'spine*' --upgrade -y
 python3 -B upgrade.py --project <项目目录> --method scp --mgmt-server 192.0.2.10 --mgmt-user <账户> \
-    --scp-known-hosts ~/.ssh/known_hosts                         # 交换机经 scp 从 ztp-server 拉包
+    --scp-known-hosts ~/.ssh/known_hosts                         # SCP 只读计划，不拉包；实际升级另加 --upgrade --yes
+# 父进程已将凭据管道的读端作为 FD 3 传入；当前 python3 已满足固定运行时要求
+python3 -B upgrade.py --project <项目目录> --devices 'sw01,sw02' --plan --credentials-fd 3
 ```
 
+- **非交互凭据（直连 HTTP、SCP 拉取或 push）**：可直接以项目操作员身份在满足固定依赖的解释器中启动。`--credentials-fd N`（N ≥ 3）只接受继承的管道；最终入口读一个 UTF-8 JSON 对象后关闭，请勿把密码写进命令行。
+  root 代非 root 项目属主启动时，通过 `runuser` 降权，用经检查的系统 `/usr/bin/python3` 启动同一入口；只有成为非 root 操作员后，当前依赖不符才查固定 venv。每次只显式传这一条业务 FD；所需身份、系统解释器或运行时不符合要求即拒绝。交接已用公开用例模拟核对，未在现场验证真实身份切换或已安装的操作员 venv。
+  项目与设备选择不变：可用激活项目或 `--project`，可选一台、多台或省略 `--devices` 用默认清单。省略模式就是只读计划；`--plan --push` 不上传包或修改交换机。`--upgrade --yes --push` 才按原推送流程升级，照常检查已有主机密钥、目标空间和包摘要；FD 不代替升级确认，也不接受 `--password`、登记或刷新主机密钥，不提供跳板登录。
+  计划和升级都要提供 `switch_password`。每台预检先用管理公钥，明确拒绝才用这份交换机密码试一次；密码再被拒即 HOLD（退出 2），不会提示重输。`--method scp` 的计划不需要也不使用服务器密码；SCP 升级另需 `scp_password`，只给 `--mgmt-user` 指定的 ztp-server 拉包账户，不与交换机登录混用。服务器拒绝这份 FD 密码退出 2；认证已过、源文件拒读则为设备未完成（退出 3）。
 - **先判定 ztp-server 接口速率**（问密码、连设备之前），打印一行 `[LINK]`：
   - 低于 10G：OS 镜像按 OOB leaf 接力。每组只从 ztp-server 拉一份，其余由已拿到的交换机用 scp + 密码传给同组，每台同时最多供 4 台；
   - 10G 到 100G 以下：每台直接从 ztp-server 拉，错峰窗口 `60 × ceil(N/16)` 秒，同时下载不超过接口 Gbps × 0.8；
@@ -91,7 +97,7 @@ python3 -B upgrade.py --project <项目目录> --method scp --mgmt-server 192.0.
     不重置；R-024），再安排验证。不重启的作业和同一次开机内的验证重试不再等。
 - **超时只算设备时间**：下发到就绪 60 分钟、upgrading Q 停留 30 分钟、就绪检查 15 分钟，都从下发起累计；
   在本机排队的时间只记录，不计入。就绪检查按 2026-10-24 的 v1 日志放宽（最慢 718 秒，见 V2-DESIGN 第 11 节）。
-- **密码输错保护**：问到密码时（`--upgrade` 或 `--password`），先在第一台 TCP/22 有响应的设备上只用密码登录一次、
+- **交互密码输错保护（无凭据 FD）**：普通升级先用管理公钥只读检查。所选设备都能用公钥读取且已达标时不问密码。有设备明确拒绝公钥，或确实需要升级并核验恢复口令时，才询问共享的交换机密码。按所选顺序在第一台需要口令的设备上核验；其他设备先应答也不会收到试错的口令。显式 `--plan --password` 仍在第一台可校验口令的设备上核验。登录后
   只执行 `true`，不写任何东西；被拒就重输，最多 3 次，第 3 次仍被拒退出（退出码 2），什么都没改。预检中若仍有设备
   拒绝密码，整批 HOLD：不再启动新的预检，尚未预检的设备记 SKIPPED（`PASSWORD_REJECTED_HOLD`），汇总写明这些设备没有写入。
 - **进度**每 30 秒一块：`main` 显示未处理的事件数，`check`、`upgrade`、`probe`、`distrib` 各显示忙碌数、排队数和最长等待；
@@ -100,7 +106,7 @@ python3 -B upgrade.py --project <项目目录> --method scp --mgmt-server 192.0.
   `PREVIOUS_INSTALL_PENDING`。两者都不下发，记 REVIEW_REQUIRED。发出启动命令前先写 `dispatch.json`（REQUESTED）。
 - **并发默认值**：检查 worker 16（只读），升级 worker 8，在途 32。
 - **汇总里的「MANAGEMENT KEY REJECTED」**：预检时管理公钥被拒的设备单独列出，只报告。不需要安装的设备公钥不会被改，
-  带 `--upgrade` 重跑也补不上，汇总给出 `ssh-copy-id -i <管理公钥> admin@<地址>`；`--plan` 没带 `--password` 时说明没有尝试密码。
+  带 `--upgrade` 重跑也补不上，汇总给出 `ssh-copy-id -i <管理公钥> admin@<地址>`；只读计划既没带 `--password` 也没带 `--credentials-fd` 时说明没有尝试密码。
 - **Ctrl-C**：第一次停止新的分发和下发，继续跟踪在途设备直到有结果；第二次立即退出，在途设备记 UNKNOWN。
 - **v3.1.6 增量**（指导 8.25）：
   - **组件判定出错只挡该组件**（G1）：BIOS/CPLD 的固件查询或版本判定出错，只挡这一个组件，OS 和其他组件照升；

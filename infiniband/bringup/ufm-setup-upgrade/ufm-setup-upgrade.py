@@ -29,7 +29,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Optional
+from types import MappingProxyType
+from typing import Callable, Mapping, Optional
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_DIR = TOOL_DIR.parents[2]
@@ -39,6 +40,13 @@ if str(INFRA_DIR) not in sys.path:
 if str(REPO_DIR) not in sys.path:   # v3.1.6 B0: the shared tools/ modules, imported by package name
     sys.path.insert(0, str(REPO_DIR))
 import ubuntu24_host as host  # noqa: E402  (shared Ubuntu 24.04 host configuration)
+try:
+    import tools.credentials_fd as credentials_fd  # noqa: E402 (L1 inherited credential object)
+except ModuleNotFoundError as exc:
+    # The documented four-library standalone layout still supports ordinary commands.
+    if exc.name != "tools.credentials_fd":
+        raise
+    credentials_fd = None
 import tools.device_identity as device_identity  # noqa: E402  (MAC spellings, P3b)
 import tools.hostname_ranges as hostname_ranges  # noqa: E402  (--refresh-host-key names)
 import tools.inventory_subset as inventory_subset  # noqa: E402  (ib.csv against 02, R-016)
@@ -1018,6 +1026,7 @@ def print_routes(plan: Plan, routes: dict, say: Callable[[str], None]) -> None:
 class SessionResult:
     output: str
     exit_code: int
+    fd_outer_answered: bool = field(default=False, repr=False, compare=False)
 
 
 def strip_ansi(value: str) -> str:
@@ -1143,13 +1152,17 @@ def nested_ufm_argv(leaf: Transit, eth_user: str, neighbor: "Neighbor", user: st
 class Responder:
     """Answers leaf and UFM password prompts and an enforced password change."""
 
+    _ssh_password_prompt = re.compile(r"(?im)^([^\n]*@[^\n]*password):\s*$")
+
     def __init__(self, *, ufm_destination: str, login_password: str, new_password: str,
-                 allow_change: bool, outer_password: str = "", extra: tuple = ()):
+                 allow_change: bool, outer_password: str = "", extra: tuple = (),
+                 fd_outer_destination: Optional[str] = None):
         self.ufm_destination = ufm_destination
         self.login_password = login_password
         self.new_password = new_password
         self.allow_change = allow_change
         self.outer_password = outer_password
+        self.fd_outer_destination = fd_outer_destination
         self.extra = extra
         self.counts = {}
         self.change_required = False
@@ -1160,6 +1173,7 @@ class Responder:
         # retries password auth through keyboard-interactive ("(root@host) Password:").
         self.rejected = False
         self.outer_rejected = False
+        self.fd_outer_answered = False
 
     def _new(self, key: str, pattern: str, text: str) -> bool:
         count = len(re.findall(pattern, text, re.I | re.M))
@@ -1168,7 +1182,30 @@ class Responder:
             return True
         return False
 
+    @staticmethod
+    def _fd_peer_matches(prompt: str, destination: str) -> bool:
+        # The two SSH prompt shapes already covered by the native contract.
+        peer = re.escape(destination)
+        return re.fullmatch(
+            rf"(?:{peer}'s|\({peer}\))[ \t]+(?i:password)", prompt.strip(" \t"),
+        ) is not None
+
     def __call__(self, text: str) -> object:
+        prompts = self._ssh_password_prompt.findall(text)
+        if self.fd_outer_destination is None:
+            ufm = [line for line in prompts if self.ufm_destination in line]
+            outer = [line for line in prompts if line not in ufm]
+        else:
+            ufm, outer = [], []
+            for line in prompts:
+                is_inner = self._fd_peer_matches(line, self.ufm_destination)
+                is_outer = self._fd_peer_matches(line, self.fd_outer_destination)
+                if is_inner == is_outer:  # neither expected peer, or ambiguous
+                    self.outer_rejected = True
+                    return ABORT
+                (ufm if is_inner else outer).append(line)
+            # The SSH host/user string isn't a local change-password prompt.
+            text = self._ssh_password_prompt.sub("", text)
         bad = _BAD_NEW_PASSWORD.search(text)
         if bad and self.change_attempted:
             self.bad_password = bad.group(0).strip()
@@ -1196,9 +1233,6 @@ class Responder:
                 return self.new_password
         if self._new("hostkey", r"are you sure you want to continue connecting", text):
             return "yes"
-        prompts = re.findall(r"(?im)^([^\n]*@[^\n]*password):\s*$", text)
-        ufm = [line for line in prompts if self.ufm_destination in line]
-        outer = [line for line in prompts if line not in ufm]
         if len(ufm) > self.counts.get("ufm", 0):
             self.counts["ufm"] = len(ufm)
             if len(ufm) == 1:
@@ -1208,6 +1242,7 @@ class Responder:
         if len(outer) > self.counts.get("outer", 0):
             self.counts["outer"] = len(outer)
             if len(outer) == 1 and self.outer_password:
+                self.fd_outer_answered = self.fd_outer_destination is not None
                 return self.outer_password
             self.outer_rejected = len(outer) > 1
             return ABORT
@@ -1512,6 +1547,7 @@ class Credentials:
     eth_user: str
     eth_password: Optional[str] = None
     ipmi_password: str = ""
+    jump_passwords: Optional[Mapping[str, str]] = field(default=None, repr=False)
 
 
 @dataclass
@@ -2946,6 +2982,8 @@ class Session:
         self.ignore_cable_check, self.refresh_host_key = ignore_cable_check, refresh_host_key
         self.cable_checks = {}      # hostname -> CableCheck, once per run
         self.jump_switches = {}     # jump hostname -> the Transit at the login address chosen for it (I20)
+        self._fd_verified_jump_routes: dict[tuple[str, str], Transit] = {}
+        self.fd_authenticated_jumps: set[tuple[str, str]] = set()
         self.mac_noted = set()
 
     def authorize(self, node: UfmNode, action: str) -> None:
@@ -2985,22 +3023,62 @@ class Session:
         """The jump at the login address this run chose for it (I20: chosen once by snapshot, then kept)."""
         return self.jump_switches.get(switch.hostname, switch)
 
+    def _fd_switch_key_rejected(self, switch: Transit, result: SessionResult) -> bool:
+        """Recognize only the SSH key probe's definitive auth refusal."""
+        if result.exit_code != 255:
+            return False
+        peer = re.escape(f"{self.creds.eth_user}@{switch.login_ip}")
+        method = r"(?:publickey|password|keyboard-interactive|hostbased|gssapi-with-mic|gssapi-keyex)"
+        return re.fullmatch(
+            rf"(?:{peer}:[ \t]+)?(?i:Permission denied) \({method}(?:,{method})*\)\.?",
+            result.output.strip(),
+        ) is not None
+
     def run_switch(self, switch: Transit, remote: list, label: str = "") -> str:
+        output, answered = self._read_switch(switch, remote, label)
+        if answered is not None and self._fd_verified_jump_routes.get(answered) == self.jump_at(switch):
+            self.fd_authenticated_jumps.add(answered)
+        return output
+
+    def _read_switch(self, switch: Transit, remote: list, label: str = "") -> tuple[str, Optional[tuple[str, str]]]:
+        requested = switch
         switch = self.jump_at(switch)
-        if self.creds.eth_password is None:
-            self.creds.eth_password = self.ask_eth_password()
-        result = self.switch_session(switch, remote, label)
-        if (not self.creds.eth_password and not self.eth_password_asked
-                and re.search(r"(?i)permission denied", result.output)):
-            # Owner 2026-10-21: the deployment server's key first; only when a switch rejects it, ask once.
-            self.say(f"    {switch.hostname}: 部署服务器公钥登录被拒，改用密码")
-            self.eth_password_asked = True
-            self.creds.eth_password = self.ask_eth_password()
-            if self.creds.eth_password:
-                result = self.switch_session(switch, remote, label)
-        leaf_pw = self.creds.eth_password
+        answered = None
+        if self.creds.jump_passwords is not None:
+            # None selects legacy; an empty table still selects the no-prompt FD route.
+            key, address = binding = (first_label(switch.hostname), switch.login_ip)
+            self.fd_authenticated_jumps = {
+                prior for prior in self.fd_authenticated_jumps if prior[0] != key and prior[1] != address
+            }
+            for prior, verified in tuple(self._fd_verified_jump_routes.items()):
+                if (prior[0] == key or prior[1] == address) and (prior != binding or verified != switch):
+                    del self._fd_verified_jump_routes[prior]
+            leaf_pw = ""
+            result = self.switch_session(switch, remote, label, fd_password="")
+            if (self._fd_switch_key_rejected(switch, result)
+                    and replace(requested, login_ip=switch.login_ip) == switch
+                    and self._unique_fd_jump(switch, binding)):
+                selected = self.creds.jump_passwords.get(key)
+                if type(selected) is str and selected:
+                    leaf_pw = selected
+                    result = self.switch_session(switch, remote, label, fd_password=leaf_pw)
+                    if result.exit_code == 0 and result.fd_outer_answered:
+                        answered = binding
+        else:
+            if self.creds.eth_password is None:
+                self.creds.eth_password = self.ask_eth_password()
+            result = self.switch_session(switch, remote, label)
+            if (not self.creds.eth_password and not self.eth_password_asked
+                    and re.search(r"(?i)permission denied", result.output)):
+                # Owner 2026-10-21: the deployment server's key first; only when a switch rejects it, ask once.
+                self.say(f"    {switch.hostname}: 部署服务器公钥登录被拒，改用密码")
+                self.eth_password_asked = True
+                self.creds.eth_password = self.ask_eth_password()
+                if self.creds.eth_password:
+                    result = self.switch_session(switch, remote, label)
+            leaf_pw = self.creds.eth_password
         if remote[0] == "ifquery" and result.exit_code == 1 and not result.output.strip():
-            return ""
+            return "", None
         if result.exit_code != 0:
             hint = ("；部署服务器公钥登录被拒，且没有提供交换机密码"
                     if not leaf_pw and re.search(r"(?i)permission denied", result.output) else "")
@@ -3009,17 +3087,45 @@ class Session:
             raise (SwitchUnreachable if network else UfmError)(
                 f"{switch.hostname} ({switch.login_ip}) 执行 {shlex.join(remote)} 失败，"
                 f"exit={result.exit_code}: {result.output.strip()[-400:]}{hint}")
-        return re.sub(r"(?im)^[^\n]*@[^\n]*password:\s*$", "", result.output)
+        return re.sub(r"(?im)^[^\n]*@[^\n]*password:\s*$", "", result.output), answered
 
-    def switch_session(self, switch: Transit, remote: list, label: str) -> "SessionResult":
-        leaf_pw = self.creds.eth_password or ""
+    def switch_session(self, switch: Transit, remote: list, label: str, *,
+                       fd_password: Optional[str] = None) -> "SessionResult":
+        leaf_pw = (self.creds.eth_password or "") if fd_password is None else fd_password
+        argv = leaf_argv(switch, self.creds.eth_user, remote, self.timeout, tty=False, batch=not leaf_pw)
+        fd_peer = None
+        secrets = self.secrets()
+        if fd_password is not None:
+            fd_peer = argv[-2]  # the same peer as this command, not a different mapped host
+            auth = (["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]
+                    if leaf_pw else ["-o", "PreferredAuthentications=publickey"])
+            argv[-2:-2] = auth
+            if leaf_pw:
+                secrets += (leaf_pw,)
         responder = Responder(ufm_destination="\0", login_password="", new_password="",
-                              allow_change=False, outer_password=leaf_pw)
-        result = interactive_run(leaf_argv(switch, self.creds.eth_user, remote, self.timeout,
-                                           tty=False, batch=not leaf_pw),
-                                 responder, self.timeout * 6, self.secrets())
+                              allow_change=False, outer_password=leaf_pw, fd_outer_destination=fd_peer)
+        result = interactive_run(argv, responder, self.timeout * 6, secrets)
+        if fd_password is not None:
+            answered = responder.fd_outer_answered and not responder.outer_rejected and not responder.change_blocked
+            result = SessionResult(redact(result.output, secrets), result.exit_code, fd_outer_answered=answered)
         self.save(self.numbered(f"switch-{switch.hostname}-{label or '_'.join(remote)}.txt"), result.output)
         return result
+
+    def _unique_fd_jump(self, switch: Transit, binding: tuple[str, str]) -> bool:
+        key, address = binding
+        matches = self.plan.transits.get(key, ())
+        if not key or len(matches) != 1 or address != switch.login_ip:
+            return False
+        declared = matches[0]
+        if (replace(switch, login_ip=declared.login_ip) != declared
+                or (declared.login_ip != address and not any(item.address == address for item in declared.candidates))):
+            return False
+        for rows in self.plan.transits.values():
+            for candidate in rows:
+                if candidate is not declared and (candidate.login_ip == address or any(
+                        item.address == address for item in candidate.candidates)):
+                    return False
+        return True
 
     def snapshot(self, switch: Transit) -> dict:
         """Read-only tables, collected once per switch per run (`bridge vlan show` added and `ip neighbor` dropped by
@@ -3027,6 +3133,11 @@ class Session:
         only a network failure moves to the next candidate; the address must be on the switch's own interfaces
         (owner 2026-10-19: identity by address), and on eth0 a valid CSV eth0_mac must match its eth0."""
         if switch.hostname not in self.snapshots:
+            def read(at: Transit, argv: list) -> tuple[str, Optional[tuple[str, str]]]:
+                if self.creds.jump_passwords is None:
+                    return self.run_switch(at, argv), None
+                return self._read_switch(at, argv)
+
             candidates = switch.candidates or (
                 (login_rules.JumpCandidate(switch.login_ip, ""),) if switch.login_ip else ())
             if not candidates:
@@ -3036,7 +3147,7 @@ class Session:
             for candidate in candidates:
                 at = replace(switch, login_ip=candidate.address)
                 try:
-                    text = self.run_switch(at, ["ip", "-j", "address", "show"])
+                    text, identity_answered = read(at, ["ip", "-j", "address", "show"])
                     break
                 except SwitchUnreachable as exc:
                     failures.append(f"{candidate.address}: {str(exc)[-160:]}")
@@ -3049,12 +3160,20 @@ class Session:
             if candidate.entry == "JUMP_ETH0":
                 self.check_jump_eth0_mac(switch, addresses)
             self.jump_switches[switch.hostname] = at
-            tables = {key: self.run_switch(at, argv) for key, argv in (
+            tables = {}
+            answered = None
+            for key, argv in (
                 ("interfaces", ["nv", "show", "interface"]), ("links", ["ip", "-d", "link", "show"]),
-                ("fdb", ["bridge", "fdb", "show"]), ("vlans", ["bridge", "vlan", "show"]))}
+                ("fdb", ["bridge", "fdb", "show"]), ("vlans", ["bridge", "vlan", "show"])):
+                tables[key], answered = read(at, argv)
             tables["addresses"] = addresses
             tables["login"] = (at.login_ip, candidate.entry)
             self.snapshots[switch.hostname] = tables
+            if identity_answered is not None and self._unique_fd_jump(at, identity_answered):
+                # Publish only after the actual address/MAC checks and full snapshot complete.
+                self._fd_verified_jump_routes[identity_answered] = at
+                if answered == identity_answered:
+                    self.fd_authenticated_jumps.add(identity_answered)
         return self.snapshots[switch.hostname]
 
     def check_jump_eth0_mac(self, switch: Transit, addresses: list) -> None:
@@ -3212,15 +3331,37 @@ class Session:
                      jump_entry=self.snapshots[spine.hostname]["login"][1])
         return spine, neighbor
 
+    def _selected_outer_binding(self, access: dict) -> tuple[str, Optional[str]]:
+        table = getattr(self.creds, "jump_passwords", None)
+        if table is None:
+            return self.creds.eth_password or "", None
+        if access["path"] != "OOB-IPv6":
+            return "", None
+        selected = access["jump"]
+        label = first_label(selected.hostname)
+        binding = (label, selected.login_ip)
+        # The short name only selects the table entry; admission belongs to
+        # the exact verified transit at the effective address.
+        if (binding not in getattr(self, "fd_authenticated_jumps", ())
+                or self._fd_verified_jump_routes.get(binding) != selected):
+            return "", None
+        value = table.get(label, "")
+        return (value, f"{self.creds.eth_user}@{selected.login_ip}") if value else ("", None)
+
     def attempt(self, result: NodeResult, path: str, build: Callable[[str], list],
-                destination: str, password_label: str, allow_change: bool) -> tuple:
+                destination: str, password_label: str, allow_change: bool, *,
+                outer_binding: Optional[tuple[str, Optional[str]]] = None) -> tuple:
         login_pw = self.creds.new_password if password_label == "new" else self.creds.factory_password
         marker = os.urandom(12).hex()
+        outer_password, outer_destination = (
+            (self.creds.eth_password or "", None) if outer_binding is None else outer_binding
+        )
         responder = Responder(ufm_destination=destination, login_password=login_pw,
                               new_password=self.creds.new_password, allow_change=allow_change,
-                              outer_password=self.creds.eth_password or "")
+                              outer_password=outer_password, fd_outer_destination=outer_destination)
+        redactions = (*self.secrets(), outer_password) if outer_destination else self.secrets()
         try:
-            session = interactive_run(build(marker), responder, max(self.timeout * 4, 60), self.secrets())
+            session = interactive_run(build(marker), responder, max(self.timeout * 4, 60), redactions)
             outcome = classify(session, responder, marker)
         except UfmError as exc:
             # A timeout after any UFM prompt is an unknown session state, never "unreachable".
@@ -3252,8 +3393,9 @@ class Session:
         if access["path"] == "LINK-LOCAL":   # v3.1.6 B0: same subnet, this server's own link-local route
             return ["ssh", "-6", "-tt", *ufm_ssh_options(self.timeout), f"{self.creds.ufm_user}@{access['address']}",
                     shlex.join(["sh", "-c", framed(remote, marker)])]
+        outer_password, _ = self._selected_outer_binding(access)
         return nested_ufm_argv(access["jump"], self.creds.eth_user, access["neighbor"], self.creds.ufm_user,
-                               remote, marker, self.timeout, batch=not self.creds.eth_password)
+                               remote, marker, self.timeout, batch=not outer_password)
 
     def ufm_destination(self, node: UfmNode, access: dict) -> str:
         if access["path"] == "VIP-KEY":
@@ -3268,19 +3410,27 @@ class Session:
 
         def build(marker: str) -> list:
             return self.ufm_argv(node, access, remote, marker)
-        outcome, session, marker = self.attempt(result, path, build, destination, "new", False)
+        attempt_options = (
+            {} if getattr(self.creds, "jump_passwords", None) is None
+            else {"outer_binding": self._selected_outer_binding(access)}
+        )
+        outcome, session, marker = self.attempt(result, path, build, destination, "new", False, **attempt_options)
         label = "new"
         if outcome == "AUTH_REJECTED" and self.creds.factory_password:
-            outcome, session, marker = self.attempt(result, path, build, destination, "factory", False)
+            outcome, session, marker = self.attempt(
+                result, path, build, destination, "factory", False, **attempt_options,
+            )
             label = "factory"
             if outcome == "PASSWORD_CHANGE_REQUIRED" and allow_change:
                 # The forced change is a device write: confirm first, then log in again and submit it.
                 self.authorize(node, "设备强制改密：把 root 出厂密码改为新密码")
                 self.confirm_password_once()
-                outcome, session, marker = self.attempt(result, path, build, destination, "factory", True)
+                outcome, session, marker = self.attempt(
+                    result, path, build, destination, "factory", True, **attempt_options,
+                )
         if outcome in {"PASSWORD_CHANGED", "PASSWORD_CHANGE_UNKNOWN"}:
             self.say(f"    {node.hostname} 已按强制要求提交新密码，用新密码重新登录确认")
-            outcome, session, marker = self.attempt(result, path, build, destination, "new", False)
+            outcome, session, marker = self.attempt(result, path, build, destination, "new", False, **attempt_options)
             label = "changed"
             if outcome != "OK":
                 result.detail = f"改密后用新密码重新登录未成功（{outcome}），改密结果未知"
@@ -3347,16 +3497,21 @@ class Session:
             return
         except UfmError as exc:
             self.say(f"    部署服务器公钥直连未成功，按登录前归类的路径改用 root 口令: {str(exc)[:160]}")
-        if not self.creds.new_password:
-            if self.ask_ufm_password is None:
-                raise UfmError(f"{node.hostname}（{node.address}）公钥直连未成功，且没有提供 root 口令")
-            self.creds.new_password = self.ask_ufm_password()
+        if not self.creds.new_password and self.ask_ufm_password is None:
+            raise UfmError(f"{node.hostname}（{node.address}）公钥直连未成功，且没有提供 root 口令")
         self.login_into(node, result, allow_change=False)
         if result.status != "VERIFIED":
             detail, result.detail = result.detail, ""   # the caller's stop() reports it once
             raise UfmError(f"{node.hostname}（{node.address}）无法登录（{result.status}）: {detail}")
 
+    def _root_password_when_needed(self) -> str:
+        if not self.creds.new_password and self.ask_ufm_password is not None:
+            self.creds.new_password = self.ask_ufm_password()
+        return self.creds.new_password
+
     def login_into(self, node: UfmNode, result: NodeResult, allow_change: bool) -> NodeResult:
+        # B0 has already rejected the key or admitted this explicit alternate route.
+        self._root_password_when_needed()
         try:
             return self.login_paths(node, result, allow_change)
         except NotAuthorized as exc:
@@ -3570,12 +3725,14 @@ class Session:
                   " else rm -f \"$f\"; echo 'script transfer failed the sha256 check' >&2; exit 1; fi")
         marker = os.urandom(12).hex()
         login_pw = self.creds.factory_password if result.password == "factory" else self.creds.new_password
+        outer_password, outer_destination = self._selected_outer_binding(access)
         responder = Responder(ufm_destination=self.ufm_destination(node, access), login_password=login_pw,
                               new_password=self.creds.new_password, allow_change=False,
-                              outer_password=self.creds.eth_password or "", extra=extra)
+                              outer_password=outer_password, extra=extra, fd_outer_destination=outer_destination)
+        redactions = (*self.secrets(), outer_password) if outer_destination else self.secrets()
         try:
             session = interactive_run(self.ufm_argv(node, access, ["sh", "-c", loader], marker), responder,
-                                      session_timeout or max(self.timeout * 12, 180), self.secrets())
+                                      session_timeout or max(self.timeout * 12, 180), redactions)
         except UfmError as exc:
             self.save_script(node, step, text, str(exc), None)
             raise
@@ -3679,7 +3836,7 @@ class Session:
                                                      host.ipmi_user_list_script(self.ipmi_channel)))
         uid, create = host.pick_ipmi_user_id(users, self.ipmi_user)
         # Owner 2026-10-19: the IPMI user's password is the root new password.
-        ipmi_pw = self.creds.ipmi_password or self.creds.new_password
+        ipmi_pw = self.creds.ipmi_password or (self._root_password_when_needed() if not create or self.apply else "")
         prompt = (("ipmi-password", host.IPMI_PASSWORD_PROMPT, ipmi_pw),)
         problems = ["用户不存在"] if create else []
         if not create:
@@ -3724,7 +3881,7 @@ class Session:
                for step in ("ipmi_lan", "ipmi_user")):
             return "NOT_TESTED"   # the IPMI configuration is not in place yet
         address = str(ipaddress.IPv4Interface(cidr).ip)
-        ipmi_pw = self.creds.ipmi_password or self.creds.new_password
+        ipmi_pw = self.creds.ipmi_password or self._root_password_when_needed()
         body = self.run_script(node, result, "ipmi-power-status",
                                host.ipmi_lan_power_status_script(address, self.ipmi_user),
                                extra=(("ipmi-lan-password", host.IPMI_LAN_PASSWORD_PROMPT, ipmi_pw),))
@@ -5566,8 +5723,39 @@ def read_secret(prompt: str) -> str:
 DEFAULT_FACTORY_PASSWORD = "UFMappliance"   # UFM appliance shipping default for root (owner, 2026-10-19)
 
 
+def _prompt_factory_password(user: str) -> str:
+    """Default after five idle seconds, never in the middle of a hidden answer."""
+    import termios
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    hidden = original.copy()
+    hidden[3] &= ~(termios.ECHO | termios.ECHONL)
+    # Observe the first key without consuming it. A canonical terminal alone
+    # is not readable until Return, even if the operator has started typing.
+    first = hidden.copy()
+    first[3] &= ~termios.ICANON
+    first[6] = hidden[6].copy()
+    first[6][termios.VMIN], first[6][termios.VTIME] = 1, 0
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, first)
+        print(f"UFM {user} 出厂密码（回车或 5 秒无输入使用出厂默认）: ",
+              file=sys.stderr, end="", flush=True)
+        if not select.select([fd], [], [], 5)[0]:
+            return DEFAULT_FACTORY_PASSWORD
+        termios.tcsetattr(fd, termios.TCSANOW, hidden)
+        line = sys.stdin.readline()
+        if not line:
+            raise UfmError("已取消输入")
+        return line.rstrip("\r\n") or DEFAULT_FACTORY_PASSWORD
+    except (EOFError, KeyboardInterrupt):
+        raise UfmError("已取消输入") from None
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, original)
+        print(file=sys.stderr, flush=True)
+
+
 def prompt_ufm_credentials(user: str, eth_user: str, *, first_login: bool, ask_factory: bool) -> Credentials:
-    """Asked once at the start, before any device is contacted: the new (target) root password.
+    """One interactive acquisition when the login or BMC operation needs the target password.
 
     The factory password is only for the first login (check/config-upgrade): the appliance default unless
     --ask-factory-password; later steps log in with the deployment key or the new password only."""
@@ -5579,10 +5767,26 @@ def prompt_ufm_credentials(user: str, eth_user: str, *, first_login: bool, ask_f
         raise UfmError("新密码为空")
     factory = ""
     if first_login:
-        factory = read_secret(f"UFM {user} 出厂密码: ") if ask_factory else DEFAULT_FACTORY_PASSWORD
+        factory = _prompt_factory_password(user) if ask_factory else DEFAULT_FACTORY_PASSWORD
         if not factory or factory == new:
             raise UfmError("出厂密码不能为空，新密码不能与出厂密码相同")
     return Credentials(user, new, factory, eth_user)
+
+
+def read_ufm_credentials_fd(fd: int, user: str, eth_user: str, *, first_login: bool) -> Credentials:
+    """Read one inherited object; a parsed jump table grants no route authority."""
+    values = credentials_fd.read_credentials(
+        fd, required=("ufm_root_password",),
+        optional=("ufm_factory_password", "jump_passwords"),
+    )
+    if not first_login and "ufm_factory_password" in values:
+        raise credentials_fd.CredentialsError("ufm_factory_password 仅适用于首次登录命令")
+    new = values["ufm_root_password"]
+    factory = values.get("ufm_factory_password", DEFAULT_FACTORY_PASSWORD) if first_login else ""
+    if first_login and factory == new:
+        raise credentials_fd.CredentialsError("ufm_root_password 与 ufm_factory_password 不能相同")
+    table = credentials_fd.host_passwords(values.get("jump_passwords", {}), key=first_label)
+    return Credentials(user, new, factory, eth_user, jump_passwords=MappingProxyType(table))
 
 
 def master_inventory(args: argparse.Namespace) -> Path:
@@ -5729,7 +5933,11 @@ def cmd_nodes(args: argparse.Namespace) -> int:
         raise UfmError(f"--node {args.node} 不在 ib.csv 的 {UFM_TYPE} 中")
     if args.command in PAIR_COMMANDS and len(nodes) + len(skipped) != len(plan.ufm_hostnames):
         raise UfmError(f"{args.command} 总是处理两台 UFM，不能用 --node 只选一台")
+    fd = getattr(args, "credentials_fd", None)
     if not nodes:   # only skipped UFMs: no password, no session; the run directory still records them
+        if fd is not None:
+            print("ERROR: 没有可处理设备，未读取 --credentials-fd", file=sys.stderr)
+            return 2
         return finish_run(args, plan, routes, [incomplete_result(plan, name) for name in skipped])
     if args.apply and not args.yes and not sys.stdin.isatty():
         raise UfmError("--apply 需要在交互终端确认第一次设备改动；非交互运行请同时加 --yes")
@@ -5737,11 +5945,40 @@ def cmd_nodes(args: argparse.Namespace) -> int:
     # v3.1.9 B5: after the input checks, before the password and anything written or contacted; held to the end
     held = lock_ufms(args.input_dir, [node.hostname for node in nodes], args.command)   # noqa: F841
     print(mode_line(args))
-    # Passwords first, before any device is contacted (owner 2026-10-19).
-    creds = prompt_ufm_credentials(args.ufm_user, args.eth_user, first_login=args.command in FIRST_LOGIN_COMMANDS,
-                                   ask_factory=getattr(args, "ask_factory_password", False))
-    if args.command == "config-upgrade" and any(plan.addresses.get(plan.role_of(node), {}).get("ipmi")
-                                                      for node in nodes):
+    first_login = args.command in FIRST_LOGIN_COMMANDS
+    # config-upgrade needs the target BMC password independently of SSH; keep
+    # its length/confirmation policy before any connection. Other logins use
+    # the existing per-target B0 key attempt, never an extra preflight probe.
+    ipmi_apply = args.command == "config-upgrade" and any(
+        plan.addresses.get(plan.role_of(node), {}).get("ipmi") for node in nodes)
+    ask_root = None
+    if fd is None:
+        if not sys.stdin.isatty():
+            raise UfmError("需要在交互终端中输入 UFM 密码；密码不接受命令行参数或环境变量")
+        factory = DEFAULT_FACTORY_PASSWORD if first_login and not getattr(args, "ask_factory_password", False) else ""
+        creds = Credentials(args.ufm_user, "", factory, args.eth_user)
+        asked = False
+        def ask_root():
+            nonlocal asked
+            if asked:
+                raise UfmError("本次 UFM 凭据输入未成功，不再重复询问")
+            asked = True
+            answer = prompt_ufm_credentials(args.ufm_user, args.eth_user, first_login=first_login,
+                                            ask_factory=getattr(args, "ask_factory_password", False))
+            creds.factory_password = answer.factory_password
+            return answer.new_password
+        if ipmi_apply:
+            creds.new_password = ask_root()
+    else:
+        if credentials_fd is None:
+            print("ERROR: --credentials-fd 需要 tools/credentials_fd.py", file=sys.stderr)
+            return 2
+        try:
+            creds = read_ufm_credentials_fd(fd, args.ufm_user, args.eth_user, first_login=first_login)
+        except credentials_fd.CredentialsError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    if ipmi_apply:
         # The IPMI admin user gets the same new root password (owner 2026-10-19).
         if len(creds.new_password.encode("utf-8")) > 16:
             raise UfmError(f"新密码超过 16 字节：ipmitool 交互设置只支持 16 字节，IPMI 用户 {args.ipmi_user} "
@@ -5757,18 +5994,23 @@ def cmd_nodes(args: argparse.Namespace) -> int:
         say("Spine 库存（仅在 Leaf 的 SVI 缺失或无 IPv4 时经 LLDP 选用）: "
             + (", ".join(spine.hostname for spine in spines) or "无"))
         print_routes(plan, routes, say.note)
+        def ask_interactive_eth_password():
+            return read_secret(f"OOB Leaf/Spine ({args.eth_user}) 公钥登录被拒，请输入密码"
+                               "（直接回车则不登录交换机，相关检查记为 UNCHECKED）: ")
+
+        def confirm_interactive_root_password():
+            return read_secret("设备要求把出厂密码改为新密码：请再次输入 UFM root 新密码确认: ")
+
         session = Session(plan, creds, args.connect_timeout, run_dir, say,
-                          lambda: read_secret(f"OOB Leaf/Spine ({args.eth_user}) 公钥登录被拒，请输入密码"
-                                              "（直接回车则不登录交换机，相关检查记为 UNCHECKED）: "),
+                          ask_interactive_eth_password if fd is None else (lambda: ""),
                           direct_access=direct, routes=routes, ignore_cable_check=args.ignore_cable_check,
-                          refresh_host_key=refresh,
+                          refresh_host_key=refresh, ask_ufm_password=ask_root,
                           spines=spines, ipmi_user=getattr(args, "ipmi_user", "admin"),
                           ipmi_channel=getattr(args, "ipmi_channel", 1),
                           upgrade_wait=(args.wait_initial, args.wait_interval, args.wait_max)
                           if args.command == "config-upgrade" else (600, 30, 2400),
                           apply=args.apply, confirm=None if args.yes else confirmer(say),
-                          confirm_new_password=lambda: read_secret(
-                              "设备要求把出厂密码改为新密码：请再次输入 UFM root 新密码确认: "))
+                          confirm_new_password=confirm_interactive_root_password if fd is None else None)
         if args.command == "check":
             results = session.check(nodes)
         elif args.command == "ha-setup":
@@ -5941,9 +6183,13 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                                   "并重试（只在 --apply 时删）")
         command.add_argument("--inventory-checked", action="store_true", help=argparse.SUPPRESS)
     check.add_argument("--inputs-only", action="store_true", help="只检查本地输入，不登录设备")
-    for command in (check, config_upgrade):
-        command.add_argument("--ask-factory-password", action="store_true",
-                             help=f"首次登录不用出厂默认密码 {DEFAULT_FACTORY_PASSWORD}，改为交互输入")
+    for command in (check, config_upgrade, ha_setup, ha_post):
+        credentials_source = command.add_mutually_exclusive_group()
+        credentials_source.add_argument("--credentials-fd", metavar="FD", type=int,
+                                        help="从继承的 FD 读取 UFM 凭据，不替代设备改动确认")
+        if command in (check, config_upgrade):
+            credentials_source.add_argument("--ask-factory-password", action="store_true",
+                                            help="首次登录时交互输入出厂密码；回车或 5 秒无输入使用出厂默认值")
     for command in (config_upgrade, ha_setup, ha_post):
         command.add_argument("--apply", action="store_true", help="必需：执行改动（第一次改动设备前确认一次）")
         command.add_argument("--yes", action="store_true", help="与 --apply 一起使用：第一次改动前不再确认")
@@ -5958,6 +6204,11 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
         args = parser.parse_args(argv + ["check"])
     args.explicit_input_dir = args.input_dir is not None
     args.input_dir = (args.input_dir or TOOL_DIR).expanduser().absolute()
+    if args.credentials_fd is not None:
+        if args.credentials_fd < 0:
+            parser.error("--credentials-fd 必须是非负文件描述符")
+        if getattr(args, "inputs_only", False):
+            parser.error("--credentials-fd 不可与 --inputs-only 同用")
     if args.command in WRITE_COMMANDS and not args.apply:
         parser.error(f"{args.command} 必须带 --apply 才执行；只查看状态请运行 check（不带子命令即可）")
     if args.yes and not args.apply:

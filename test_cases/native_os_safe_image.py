@@ -84,13 +84,13 @@ HISTORICAL_PRODUCTION_PINS = {
 
 # D9-3: fixed (size, sha256) for the 13 original pin paths still consumed
 # by the V2 entry/family, including the reused upgrade.py path. Values are
-# independently recomputed from d5b2f56's exact Git blobs; never adopt
+# from d5b2f56's exact Git blobs, except upgrade.py from L1 037b73d7; never adopt
 # present checkout bytes. This audit is neither the 27-path registration
 # scope nor a closure or permission to execute an image.
 PRODUCTION_PINS = MappingProxyType({
     'infiniband/bringup/xdr-upgrade/upgrade-component.sh': (9702, '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
     'infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh': (594, 'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2'),
-    'infiniband/bringup/xdr-upgrade/upgrade.py': (63601, '17eabae236e51c816e5f6d01cb66667eb40f6b8b5c47b6b0c5bd8653fafebd22'),
+    'infiniband/bringup/xdr-upgrade/upgrade.py': (76600, 'eb4ff1d4c4b8a5fdc2c39e2e6511bee8ec092045026da07b659660575e8004f6'),
     'infiniband/bringup/xdr-upgrade/upgrade.sh': (348, '0ddbbf01f920bb3f4d6dcd9406083c8ca407d8edba94aad49669b8bb36899e65'),
     'tools/ib_bringup_runtime_guard.py': (3480, 'f8f7815ec8438d21749d1a0bda3bf3ae47d485cf40e81e98ddcf594fc447f594'),
     'tools/ibsw_upgrade_access.py': (17034, 'eebf445a0fc4eec927bac159f88df888e66854fe1955cf9060dba73cc4918795'),

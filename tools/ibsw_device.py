@@ -745,6 +745,8 @@ class LiveOps:
         self.management_line, self.method, self.scp_server = management_line, method, scp_server
         self.sock_factory, self.ping_run, self.tcp_probe, self.relay_timeout = sock_factory, ping_run, tcp_probe, relay_timeout
         self.connector = connector          # tests: connector(device, method) -> session
+        self.require_interactive_password = None  # entry enables only for an interactive upgrade
+        self.interactive_precheck_done = None
         self._dir_for = dir_for             # tests: one directory per simulated switch
         # Several HTTP addresses (owner 2026-10-24): hostname -> origin on the switch's own network; the package
         # URLs were built with http_base. A switch without an origin is never sent to another network's address.
@@ -781,7 +783,11 @@ class LiveOps:
         try:
             return self._open(device, "key"), False
         except ssh.SshError as error:
-            if error.code != "AUTH_REJECTED" or not password_fallback or not self.creds.password:
+            if error.code != "AUTH_REJECTED" or not password_fallback:
+                raise
+            if self.require_interactive_password is not None:
+                self.require_interactive_password(device)
+            if not self.creds.password:
                 raise
         return self._open(device, "password"), True
 
@@ -789,6 +795,13 @@ class LiveOps:
         return self._open(device, "password")
 
     def precheck(self, device, *, upgrade, staged_names=(), journal):
+        try:
+            return self._precheck(device, upgrade=upgrade, staged_names=staged_names, journal=journal)
+        finally:
+            if self.interactive_precheck_done is not None:
+                self.interactive_precheck_done(device)
+
+    def _precheck(self, device, *, upgrade, staged_names, journal):
         """Read-only check, then (upgrade) the access bootstrap. A refused password raises SshError
         PASSWORD_REJECTED before anything is written; the engine then holds the other prechecks. `ssd` is the
         informational SSD row of a final OS from the same firmware output (v3.1.6 U8; None otherwise)."""
@@ -807,6 +820,8 @@ class LiveOps:
                 journal("access-bootstrap.json", dict(state="MANAGEMENT_KEY_IMPORT_REQUESTED",
                                                       original_base64=base64.b64encode(current).decode(),
                                                       desired_sha256=hashlib.sha256(desired).hexdigest()))
+            if self.require_interactive_password is not None:
+                self.require_interactive_password(device)
             with self._password(device) as password_session:   # the recovery password works before any write
                 backup = prepare_access(password_session, lambda: self._connect(device, password_fallback=False)[0],
                                         user=self.creds.user, management_line=self.management_line,

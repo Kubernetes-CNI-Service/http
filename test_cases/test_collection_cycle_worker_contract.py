@@ -123,6 +123,150 @@ def v2(slot: str) -> dict:
 
 
 class CollectionCycleWorkerContractTests(unittest.TestCase):
+    def test_run_interruptible_scopes_public_reader_and_preserves_parent_fd_custody(self):
+        import errno
+        import signal
+        import stat
+        from types import SimpleNamespace
+
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        # Standalone worker-boundary diagnostic. No cron, privilege transition,
+        # auth transport, or deployment is involved. The existing common
+        # reader's public jump map works on this exact pre-schema parent.
+        observer = """
+import errno, hashlib, json, os, stat, sys
+
+def stamp(info):
+    return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+tools, number, other, expected, excluded, digest, marker, value = sys.argv[1:]
+fd, sentinel = int(number), int(other)
+if min(fd, sentinel) < 3 or fd == sentinel or os.environ.get(marker) != value:
+    raise SystemExit(31)
+if stamp(os.fstat(fd)) != tuple(json.loads(expected)):
+    raise SystemExit(32)
+try:
+    if stamp(os.fstat(sentinel)) == tuple(json.loads(excluded)):
+        raise SystemExit(33)
+except OSError as error:
+    if error.errno != errno.EBADF:
+        raise
+sys.path.insert(0, tools)
+import credentials_fd
+packet = credentials_fd.read_credentials(fd, required=('jump_passwords',), optional=())
+if hashlib.sha256(json.dumps(packet, sort_keys=True).encode()).hexdigest() != digest:
+    raise SystemExit(34)
+try:
+    os.fstat(fd)
+except OSError as error:
+    if error.errno != errno.EBADF:
+        raise
+else:
+    raise SystemExit(35)
+# A reused slot is not the old pipe. Reuse only this closed child-local slot.
+replacement = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    if replacement != fd:
+        os.dup2(replacement, fd, inheritable=False)
+    if stamp(os.fstat(fd)) == tuple(json.loads(expected)) or not stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise SystemExit(36)
+    if replacement != fd:
+        os.close(fd)
+finally:
+    os.close(replacement)
+print('owned-fd-custody-ok')
+"""
+
+        def stamp(info):
+            return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+        root = owned_test_root()
+        with tempfile.TemporaryDirectory(prefix="l1-worker-fd-", dir=root) as directory:
+            fixture = Path(directory)
+            self.assertEqual(fixture.parent, root)
+            self.assertEqual(fixture.resolve(strict=True), fixture)
+            excluded_dir = fixture / "excluded-sentinel"
+            excluded_dir.mkdir(mode=0o700)
+            marker = "-".join(("public", "worker", "fd", "fixture"))
+            payload = json.dumps({"jump_passwords": {"public-fixture": marker}}, sort_keys=True).encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            read_fd, write_fd = os.pipe()
+            source = stamp(os.fstat(read_fd))
+            excluded_fd = os.open(excluded_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            excluded = stamp(os.fstat(excluded_fd))
+
+            def close_owned(fd, identity):
+                try:
+                    current = stamp(os.fstat(fd))
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
+                else:
+                    if current == identity:
+                        os.close(fd)
+
+            try:
+                with os.fdopen(write_fd, "wb") as stream:
+                    stream.write(payload)
+                os.set_inheritable(excluded_fd, True)  # Deliberate, harmless owned negative control.
+                self.assertNotEqual(source, excluded)
+                self.assertFalse(os.get_inheritable(read_fd))
+                marker_name, marker_value = WORKER.ROOT_PARENT_MARKER, WORKER.ROOT_PARENT_MARKER_VALUE
+                env = {marker_name: marker_value, "LC_ALL": "C", "TMPDIR": str(fixture)}
+                command = [sys.executable, "-I", "-B", "-S", "-c", observer, str(TOOLS),
+                           str(read_fd), str(excluded_fd), json.dumps(source), json.dumps(excluded), digest,
+                           marker_name, marker_value]
+                self.assertTrue(all(marker not in value for value in (*command, *env.values())),
+                                "raw synthetic payload must not enter argv or environment")
+                actual = WORKER.subprocess
+                started = []
+
+                def only_observer(argv, **options):
+                    self.assertTrue(argv == command and not started, "only the fixed finite observer may start")
+                    self.assertTrue(options.get("cwd") == fixture and options.get("env") == env)
+                    self.assertEqual(options.get("pass_fds"), (read_fd,))
+                    self.assertTrue(options.get("start_new_session") is True and not options.get("shell"))
+                    process = actual.Popen(argv, **options)
+                    started.append(process)
+                    return process
+
+                def no_scan(*_args, **_kwargs):
+                    self.fail("worker FD proof must not scan other processes")
+
+                def owned_group(group, number):
+                    self.assertTrue(len(started) == 1 and group == started[0].pid)
+                    self.assertIn(number, (0, signal.SIGTERM, signal.SIGKILL))
+                    if number:
+                        self.assertIsNone(started[0].returncode, "never signal a reaped observer")
+                    return os.killpg(group, number)
+
+                class OwnedProcessOS:
+                    def __getattr__(self, name):
+                        return owned_group if name == "killpg" else getattr(os, name)
+
+                process_api = SimpleNamespace(Popen=only_observer, DEVNULL=actual.DEVNULL,
+                                              TimeoutExpired=actual.TimeoutExpired)
+                temporary_api = SimpleNamespace(TemporaryFile=lambda **kw: tempfile.TemporaryFile(dir=fixture, **kw))
+                with mock.patch.multiple(WORKER, subprocess=process_api, os=OwnedProcessOS(),
+                                         tempfile=temporary_api, collection_process_ids=no_scan):
+                    result, cancelled = WORKER.run_interruptible(command, fixture, 5, pass_fds=(read_fd,), env=env)
+                self.assertFalse(cancelled)
+                self.assertTrue(result == {"returncode": 0, "stdout": "owned-fd-custody-ok\n", "stderr": ""},
+                                "observer must verify original/excluded/closed/reused FD identities")
+                self.assertEqual(len(started), 1)
+                self.assertEqual(stamp(os.fstat(read_fd)), source, "child closure must not close its parent's copy")
+                self.assertFalse(os.get_inheritable(read_fd))
+                self.assertEqual(os.read(read_fd, 1), b"", "the one owned reader must consume the whole packet")
+                close_owned(read_fd, source)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(read_fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual(stamp(os.fstat(excluded_fd)), excluded, "leave the unrelated parent descriptor alone")
+            finally:
+                close_owned(read_fd, source)
+                close_owned(excluded_fd, excluded)
+
     def test_run_interruptible_wakes_when_child_exits_without_fixed_poll_sleep(self):
         """An already-finished collector must not pay the 200 ms poll interval."""
         process = mock.Mock()

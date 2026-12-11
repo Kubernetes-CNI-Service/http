@@ -18,6 +18,7 @@ reboot), `ssd` (an SSD firmware row) and `free_kib` (what `df` reports); `fail_s
 one SFTP write; each switch has a host key generated at run time (`host_key`), `pinned_connector` checks
 it against known_hosts pins like fleet_ssh.connect, and `presented` stands in for connect_presented.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -192,12 +193,17 @@ class LocalSwitch:
             sys.stdout.write("200|%d|0.1|1000" % os.path.getsize(out))
         """)
         _stub(self.bin, "scp", """
-            import os, shlex, shutil, sys
+            import hashlib, os, shlex, shutil, sys
             argv = sys.argv[1:]
             sys.stdout.write("admin@peer's password: "); sys.stdout.flush()
-            if sys.stdin.readline().rstrip("\\n") != os.environ["FAKE_SWITCH_PASSWORD"]:
+            answer = sys.stdin.readline().rstrip("\\n")
+            if answer and any(answer in value for value in [*argv, *os.environ.values()]):
+                sys.exit(2)
+            if hashlib.sha256(answer.encode()).hexdigest() != os.environ["FAKE_SCP_REPLY_SHA256"]:
                 sys.stdout.write("Permission denied (password).\\n"); sys.exit(1)
             remote = shlex.split(argv[-2].split(":", 1)[1])[0]
+            if os.path.isfile(os.path.join(os.environ["FAKE_STATE"], "deny-source-read")):
+                sys.stderr.write("scp: " + remote + ": Permission denied\\n"); sys.exit(1)
             shutil.copyfile(remote, argv[-1])
             with open(os.path.join(os.environ["FAKE_STATE"], "scp-log"), "a") as log:
                 log.write(argv[-2].split(":", 1)[0] + " " + remote + "\\n")
@@ -402,7 +408,10 @@ class LocalSession:
             self.fleet.contexts.append(context)
         env = {"PATH": f"{switch.bin}:/usr/bin:/bin", "IBSW_SYSROOT": str(switch.sysroot), "LC_ALL": "C",
                "FAKE_STATE": str(switch.state), "FAKE_HTTP_ROOT": str(self.fleet.http_root),
-               "FAKE_SWITCH_PASSWORD": switch.login_password, "HOME": str(switch.home)}
+               "FAKE_SCP_REPLY_SHA256": getattr(switch, "scp_reply_sha256", None) or
+                                        hashlib.sha256(switch.login_password.encode()).hexdigest(),
+               # The host Python running simulation stubs must not cache bytecode in the simulated device home.
+               "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(switch.home)}
         from test_cases.native_cpld_physical_io import owned_test_root
         env['TMPDIR'] = str(owned_test_root())
         started = time.monotonic()
@@ -467,7 +476,7 @@ class SimFleet:
         the switch's host key (type, base64, fingerprint), compared with nothing."""
         self.presented_to.append(device.hostname)
         try:
-            session = self.connector(device, "key", password=credentials.password)
+            session = self.connector(device, "key")  # key authentication does not consume a password
         except ssh.SshError as error:
             if error.code != "AUTH_REJECTED" or not credentials.password:
                 raise

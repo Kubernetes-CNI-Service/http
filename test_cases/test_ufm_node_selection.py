@@ -42,6 +42,7 @@ class UfmNodeSelectionTests(unittest.TestCase):
                 return [ufm.NodeResult(node.hostname, "primary", status=status) for node in nodes]
 
             def check(self, nodes):
+                # Model a completed key-only check; no node requests the password fallback.
                 return self.visit(nodes, "COMPLIANT")
 
             def config_upgrade_all(self, nodes):
@@ -73,7 +74,7 @@ class UfmNodeSelectionTests(unittest.TestCase):
                 code, prompts, captured, printed, _nodes = self.run_main(["check", "--node", value])
                 self.assertEqual(code, 0, printed)
                 self.assertEqual(captured["visited"], expected)
-                self.assertEqual(len(prompts), 1, "the password is asked once")
+                self.assertEqual(len(prompts), 0, "a key-only check must not prompt")
 
     def test_bad_or_unmatched_node_exits_2_before_login(self):
         # P3b :112, :123; tools/hostname_ranges.py :29 (a caller turns SelectorError into exit 2); H10b-O2 (a)

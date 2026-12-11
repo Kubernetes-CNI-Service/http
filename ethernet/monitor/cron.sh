@@ -14,7 +14,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 usage() {
     cat <<'EOF'
-Usage: bash cron.sh [--air | --prod | --type TYPE] [--devices LIST] [--wait-lock SECONDS] [-h|--help]
+Usage: bash cron.sh [--air | --prod | --type TYPE] [--devices LIST] [--wait-lock SECONDS] [--credentials-fd N] [-h|--help]
 
 Collect switch information from the CSV linked in this monitor directory.
 
@@ -49,6 +49,13 @@ Options:
   --wait-lock SECONDS
                 Wait up to SECONDS for an existing collector to finish.
                 Default 0 keeps scheduled cron runs non-blocking.
+  --credentials-fd N
+                For a managed direct switch run: read one JSON object with
+                switch_password from an inherited pipe (N >= 3), then close it.
+                Give the descriptor number, not a password or a file name.
+                Try the public key first; after an authentication refusal, use
+                the supplied answer without prompting. Without this option,
+                the usual interactive retry and no-terminal handling apply.
   -h, --help    Show these instructions and exit.
 
 Examples:
@@ -72,7 +79,17 @@ LOCK_WAIT=0
 WORKER_CONTEXT_FD=""
 EMIT_TARGET_PLAN_FD=""
 PREHELD_LOCK_FD=""
+CREDENTIALS_FD=""
 CRON_ARGS=("$@")   # a re-run as the operator gets the same arguments (v3.1.2 WP-11)
+lower_type_arg() {
+    # Type names are ASCII. Stay in this Bash 3 shell: a tr child would
+    # inherit the caller's credential pipe before --credentials-fd is read.
+    local upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ lower=abcdefghijklmnopqrstuvwxyz i
+    value="$1"
+    for ((i=0; i<26; i++)); do
+        value=${value//${upper:i:1}/${lower:i:1}}
+    done
+}
 set_type_filter() {
     local value="$1" option="$2"
     if [[ -n "$TYPE_FILTER" && "$TYPE_FILTER" != "$value" ]]; then
@@ -104,13 +121,12 @@ while (( $# )); do
             ;;
         --type)
             [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --type requires a value" >&2; usage >&2; exit 2; }
-            value=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+            lower_type_arg "$2"
             set_type_filter "$value" "--type $value"
             shift 2
             ;;
         --type=*)
-            value=${1#*=}
-            value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
+            lower_type_arg "${1#*=}"
             [[ -n "$value" ]] || { echo "ERROR: --type requires a value" >&2; usage >&2; exit 2; }
             set_type_filter "$value" "--type=$value"
             shift
@@ -160,6 +176,14 @@ while (( $# )); do
             PREHELD_LOCK_FD="$2"
             shift 2
             ;;
+        --credentials-fd)
+            [[ -z "$CREDENTIALS_FD" && $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,8}$ && "$2" -ge 3 ]] || {
+                printf '%s\n' 'ERROR: --credentials-fd requires one canonical inherited descriptor (at least 3)' >&2
+                exit 2
+            }
+            CREDENTIALS_FD="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -171,6 +195,42 @@ while (( $# )); do
             ;;
     esac
 done
+
+# Read before identity helpers or any transport. Neither the caller's FD nor a
+# reply is inherited by id, runuser or SSH. This slice covers direct switches.
+if [[ -n "$CREDENTIALS_FD" ]]; then
+    set +x
+    set +a
+    unset cron_fd_reply MONITOR_SSH_PASSWORD
+    [[ "$CREDENTIALS_FD" != "$WORKER_CONTEXT_FD" && "$CREDENTIALS_FD" != "$EMIT_TARGET_PLAN_FD" &&
+       "$CREDENTIALS_FD" != "$PREHELD_LOCK_FD" && -z "${HTTP_ZTP_ASKPASS_TMPDIR:-}" &&
+       "${HTTP_ZTP_RUNTIME_BACKEND:-}" != supervisor ]] || exit 2
+    # Bash 3.2 can skip the status check and close below with a heredoc
+    # nested in process substitution. Keep the heredoc in a shell function.
+    cron_read_fd_reply() {
+        python3 -I -B - "${BASH_SOURCE[0]}" "$CREDENTIALS_FD" <<'CREDENTIALS_PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2] / "tools"))
+from credentials_fd import CredentialsError, read_credentials
+try:
+    values = read_credentials(int(sys.argv[2]), required=("switch_password",), optional=("jump_passwords",))
+    # The shared reader validates the optional table. This direct connection has
+    # no jump peer; only the switch reply crosses the reader's output pipe.
+    reply = values["switch_password"]
+    if any(c in reply for c in "\r\n\0"):
+        raise ValueError
+    sys.stdout.buffer.write(reply.encode("utf-8") + b"\0")
+except (CredentialsError, OSError, ValueError):
+    raise SystemExit(2)
+CREDENTIALS_PY
+    }
+    IFS= read -r -d '' cron_fd_reply < <(cron_read_fd_reply)
+    cron_fd_status=$?
+    # Bash 3 has no {var} close syntax. Only canonical digits >=3 got through.
+    eval "exec ${CREDENTIALS_FD}<&-" || exit 2
+    (( cron_fd_status == 0 )) || { echo 'ERROR: unsupported or invalid direct switch credential input' >&2; exit 2; }
+fi
 
 # ── Config ────────────────────────────────────────────────────────────────────
 BASE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -231,6 +291,10 @@ IDENTITY_PY
     esac
     case "${cron_identity%%$'\n'*}" in
         reexec)
+            if [[ -n "$CREDENTIALS_FD" ]]; then
+                echo '[IDENTITY] ERROR: FD mode requires the selected operator or the existing managed root parent' >&2
+                exit 2
+            fi
             cron_reexec=()
             while IFS= read -r cron_word; do cron_reexec+=("$cron_word"); done <<< "${cron_identity#*$'\n'}"
             exec "${cron_reexec[@]}" "${CRON_ARGS[@]}"
@@ -1457,6 +1521,36 @@ deploy_ssh_keys_legacy() {
 # Classify one SSH preparation attempt. Return 10 only when credentials were
 # rejected; every transport/connectivity/remote-command failure returns 11.
 # PREPARE_FAILURE names the reason of a failure (I-018), read like PREPARED_ENTRY in the caller's subshell.
+# OpenSSH may close inherited extra descriptors. Offer the answer through a
+# one-shot private FIFO instead: the helper and env carry only names, and the
+# writer is our Bash child (printf is builtin). No cleartext regular file.
+cron_fd_ssh() (
+    umask 077
+    local target="$1" dir writer='' rc
+    shift
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/monitor-fd.XXXXXXXX") || return 1
+    trap 'if [[ -n "$writer" ]]; then kill "$writer" 2>/dev/null; wait "$writer" 2>/dev/null; fi; rm -f "$dir/helper" "$dir/reply"; rmdir "$dir/claimed" "$dir" 2>/dev/null || :' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkfifo "$dir/reply" || return 1
+    cat > "$dir/helper" <<'DIRECT_ASKPASS' || return 1
+#!/bin/sh
+d=${0%/*}
+case "$1" in
+    "$CRON_ASK_TARGET's password:"*|"($CRON_ASK_TARGET) Password:"*) ;;
+    *) exit 1 ;;
+esac
+mkdir "$d/claimed" || exit 1
+exec cat "$d/reply"
+DIRECT_ASKPASS
+    chmod 700 "$dir/helper" || return 1
+    ( builtin printf '%s\n' "$cron_fd_reply" > "$dir/reply" ) &
+    writer=$!
+    SSH_ASKPASS="$dir/helper" SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-:0}" \
+        CRON_ASK_TARGET="$target" ssh "$@"
+    rc=$?
+    return "$rc"
+)
+
 prepare_ssh_host_resilient() {
     local entry="$1" user="$2" remote_dir="$3" ssh_options="$4"
     local name host fallback candidate output rc remote_command auth_failed=0
@@ -1534,9 +1628,16 @@ mkdir -p '${remote_dir}'"
     for candidate in "${candidates[@]}"; do
         # This worker is spawned from a ``while read`` host-list loop. Detach
         # SSH stdin, otherwise OpenSSH may consume and skip a later row.
-        output=$(ssh -n $ssh_options "${user}@${candidate}" "$remote_command" 2>&1)
-        rc=$?
-        [[ -n "$output" ]] && printf '%s\n' "$output"
+        if [[ "${fd_retry:-0}" == 1 && -n "${CREDENTIALS_FD:-}" ]]; then
+            output=$(cron_fd_ssh "${user}@${candidate}" -n $ssh_options "${user}@${candidate}" "$remote_command" 2>&1)
+            rc=$?
+        else
+            output=$(ssh -n $ssh_options "${user}@${candidate}" "$remote_command" 2>&1)
+            rc=$?
+        fi
+        # The authenticated peer controls its output. Keep only the existing
+        # fixed result classification for FD login; never relay an echoed answer.
+        if [[ "${fd_retry:-0}" != 1 && -n "$output" ]]; then printf '%s\n' "$output"; fi
         if (( rc == 0 )); then
             PREPARED_ENTRY="${name}|${candidate}"
             if [[ "$candidate" == "$host" ]]; then
@@ -1627,6 +1728,7 @@ deploy_ssh_keys() {
     local hosts_file="$1" label="$2" user="$3" remote_dir="$4" extra_opts="${5:-}"
     local ready auth_failed unavailable next_auth attempt read_status
     local prepared_count unavailable_count reason
+    local fd_retry=0
     log "[KEY] ── ${label}: validating key login and deploying shared key ──"
     ready=$(mktemp) || return 1
     auth_failed=$(mktemp) || { rm -f "$ready"; return 1; }
@@ -1640,13 +1742,22 @@ deploy_ssh_keys() {
         log "[KEY] WARN: no authentication failures; password prompt skipped"
     fi
 
-    if hosts_file_has_entries "$auth_failed" && [[ ! -t 0 && ! -t 1 && ! -t 2 ]]; then
+    if hosts_file_has_entries "$auth_failed" && [[ -n "${CREDENTIALS_FD:-}" ]]; then
+        if [[ "$label" != UFM ]]; then
+            next_auth=$(mktemp) || return 1
+            fd_retry=1
+            prepare_ssh_batch_resilient "$auth_failed" "$ready" "$next_auth" "$unavailable" \
+                "$user" "$remote_dir" "$SSH_PASSWORD_OPTS${extra_opts:+ $extra_opts}"
+            fd_retry=0
+            mv "$next_auth" "$auth_failed"
+        fi
+    elif hosts_file_has_entries "$auth_failed" && [[ ! -t 0 && ! -t 1 && ! -t 2 ]]; then
         log "[KEY] WARN: no interactive terminal for password authentication; affected hosts marked unavailable"
         awk '{ print $0 "\tauthentication rejected" }' "$auth_failed" >> "$unavailable"
         : > "$auth_failed"
     fi
 
-    if hosts_file_has_entries "$auth_failed"; then
+    if [[ -z "${CREDENTIALS_FD:-}" ]] && hosts_file_has_entries "$auth_failed"; then
         create_ssh_askpass_helper || {
             rm -f "$ready" "$auth_failed" "$unavailable"
             return 1
@@ -1654,6 +1765,7 @@ deploy_ssh_keys() {
     fi
 
     for attempt in 1 2 3; do
+        [[ -z "${CREDENTIALS_FD:-}" ]] || break
         hosts_file_has_entries "$auth_failed" || break
         MONITOR_SSH_PASSWORD=""
         if [[ -t 0 ]]; then

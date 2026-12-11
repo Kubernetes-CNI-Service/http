@@ -395,6 +395,221 @@ switches:
         self.assertTrue((run / "plan.json").is_file(), "the run directory must contain plan.json")
         return run
 
+    def test_fd_plan_real_main_key_refusal_then_one_password_with_normal_summary(self):
+        self._fd_plan_one_switch(accept=True)
+
+    def test_fd_plan_real_main_rejected_password_returns_two_without_second_prompt(self):
+        self._fd_plan_one_switch(accept=False)
+
+    def test_single_fd_target_defaults_to_read_only_plan(self):
+        self._fd_plan_one_switch(accept=True, implicit_plan=True)
+
+    def test_single_fd_plan_uses_the_active_project(self):
+        self._fd_plan_one_switch(accept=True, active_project=True)
+
+    def test_fd_scp_plan_does_not_require_or_use_a_server_password(self):
+        self._fd_plan_one_switch(accept=True, scp=True)
+
+    def test_fd_default_selection_plans_both_devices_and_only_uses_password_after_key_refusal(self):
+        self._fd_two_switches("default-plan")
+
+    def test_fd_explicit_two_switch_upgrade_reaches_both_targets_and_preserves_other_versions(self):
+        self._fd_two_switches("selected-upgrade")
+
+    def test_fd_first_refusal_stops_not_yet_started_selected_switch(self):
+        self._fd_two_switches("refused")
+
+    def test_fd_confirmed_push_upgrade_uses_original_transport_and_only_selected_devices(self):
+        self._fd_two_switches("selected-upgrade", push=True)
+
+    def test_fd_confirmed_push_rejected_password_does_not_send_or_change_targets(self):
+        self._fd_two_switches("refused", push=True)
+
+    def _fd_two_switches(self, scenario, *, push=False):
+        import json
+        import os
+        import secrets
+        import threading
+        from unittest import mock
+        from tools import credentials_fd
+        import ib_bringup_runtime_guard as guard
+
+        first, second, other = self.switches
+        secret = secrets.token_hex(24)
+        first.login_password = secrets.token_hex(24) if scenario == "refused" else secret
+        second.login_password = secret
+        untouched_version = (other.state / "version").read_text()
+        if push:
+            def device_files(switch):
+                return {p.relative_to(switch.home): p.read_bytes() for p in switch.home.rglob("*") if p.is_file()}
+            original_files = [device_files(switch) for switch in self.switches]
+        if scenario == "default-plan":
+            inventory = self.project / "02-devices_config.csv"
+            rows = inventory.read_text().splitlines()
+            inventory.write_text("\n".join([rows[0], *(r for r in rows[1:] if r.split(",")[0] in ("sw01", "sw02"))]) + "\n")
+            with (first.home / ".ssh/authorized_keys").open("a") as keys:
+                keys.write(self.public.read_text())
+        selectors = [] if scenario == "default-plan" else ["--devices", "sw01,sw02", "--upgrade", "--yes"]
+        if push:
+            selectors.append("--push")
+        if scenario == "refused":
+            selectors += ["--check-workers", "1"]  # distinguish queued from already-running work
+        entry = load_entry()
+        reader, writer = os.pipe()
+        original = os.fstat(reader)
+        os.set_inheritable(reader, True)
+        def same_pipe():
+            try:
+                return os.path.samestat(os.fstat(reader), original)
+            except OSError:
+                return False
+        self.addCleanup(lambda: os.close(reader) if same_pipe() else None)
+        with os.fdopen(writer, "wb") as stream:
+            stream.write(json.dumps({"switch_password": secret}).encode())
+        attempts, reads = [], []
+        connect0, read0, run0 = self.fleet.connector, credentials_fd.read_credentials, entry.run
+        def connect(device, method, **kwargs):
+            self.assertFalse(same_pipe(), "no fleet worker may inherit custody of the input pipe")
+            attempts.append((device.hostname, method))
+            return connect0(device, method, **kwargs)
+        def read(fd, **kwargs):
+            reads.append((fd == reader, os.get_inheritable(fd), threading.current_thread() is threading.main_thread()))
+            return read0(fd, **kwargs)
+        out, data = io.StringIO(), io.StringIO()
+        def run():
+            return run0(sys.argv[1:], out=out, stdout=data, ops_factory=self.ops_factory, link_run=self.ip.run,
+                        timings=FAST, password_reader=lambda _: self.fail("FD batch prompted"))
+        argv = [str(ENTRY), *self.common, *selectors, "--json", "--credentials-fd", str(reader)]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(entry, "run", side_effect=run), \
+                mock.patch.object(guard, "_RUNTIME_GUARD_PATH", Path(self.tmp.name) / "guard"), \
+                mock.patch.object(self.fleet, "connector", side_effect=connect), \
+                mock.patch.object(credentials_fd, "read_credentials", side_effect=read), contextlib.redirect_stderr(out):
+            rc = entry.main()
+        self.assertEqual({"default-plan": 3, "selected-upgrade": 0, "refused": 2}[scenario], rc)
+        self.assertEqual(reads, [(True, False, True)])
+        self.assertFalse(same_pipe())
+        report = json.loads(data.getvalue())
+        rows = {r["hostname"]: (r["category"], r["reason"]) for r in report["devices"]}
+        self.assertEqual(set(rows), {"sw01", "sw02"})
+        self.assertEqual((other.state / "version").read_text(), untouched_version)
+        if scenario == "refused":
+            self.assertEqual(attempts, [("sw01", "key"), ("sw01", "password")])
+            self.assertEqual(rows, {"sw01": ("FAILED", "PASSWORD_REJECTED"), "sw02": ("SKIPPED", "PASSWORD_REJECTED_HOLD")})
+        elif scenario == "default-plan":
+            self.assertEqual(self.fleet.password_logins, [("sw02", True)])
+            self.assertEqual(set(rows.values()), {("NOT_EXECUTED", "PLAN_ONLY")})
+        else:
+            self.assertEqual(set(self.fleet.password_logins), {("sw01", True), ("sw02", True)})
+            self.assertEqual({category for category, reason in rows.values()}, {"UPGRADED"})
+        version = "25.02.8008" if scenario == "selected-upgrade" else "25.02.7002"
+        self.assertEqual([(s.state / "version").read_text() for s in (first, second)], [version, version])
+        if push:
+            self.assertEqual("push", self.plan_json()["method"])
+            self.assertEqual(device_files(other), original_files[2], "unselected switch received nothing")
+            if scenario == "refused":
+                self.assertEqual({"server": 0, "switches": 0}, report["push"])
+                self.assertEqual([device_files(first), device_files(second)], original_files[:2])
+                self.assertFalse(self.fleet.contexts, "no fetch/forward command after password refusal")
+            else:
+                self.assertGreaterEqual(report["push"]["server"], 1, "at least one actual local server push")
+                for name in ("sw01", "sw02"):
+                    logins = [method for host, method in attempts if host == name]
+                    self.assertEqual(["key", "password"], logins[:2])
+        self.assertFalse(secret in out.getvalue() + data.getvalue())
+        for path in self.run_dir().rglob("*"):
+            if path.is_file():
+                self.assertFalse(secret.encode() in path.read_bytes(), "credential appeared in batch evidence")
+
+    def _scp_pull_arguments(self):
+        server_pins = Path(self.tmp.name) / "scp-known-hosts"
+        key = self.fleet.host_key("package-server")
+        server_pins.write_text("192.0.2.10 " + key.get_name() + " " + key.get_base64() + "\n")
+        return ["--method", "scp", "--mgmt-server", "192.0.2.10", "--mgmt-user", "package-user",
+                "--scp-known-hosts", str(server_pins)]
+
+    def test_fd_push_plan_records_push_without_upload_or_device_write(self):
+        self._fd_plan_one_switch(accept=True, push=True)
+
+    def test_fd_push_plan_rejected_switch_password_stops_without_retry(self):
+        self._fd_plan_one_switch(accept=False, push=True)
+
+    def _fd_plan_one_switch(self, *, accept, implicit_plan=False, active_project=False, scp=False, push=False):
+        import json, os, secrets, stat
+        from unittest import mock
+        import ib_bringup_runtime_guard as guard
+
+        self.assertFalse(sys.stdin.isatty(), "run in the same non-interactive mode as bringup")
+        entry = load_entry()
+        secret = secrets.token_hex(24)
+        self.switches[0].login_password = secret if accept else secrets.token_hex(24)
+        keyfile = self.switches[0].home / ".ssh/authorized_keys"
+        initial = keyfile.read_bytes()
+        if push:
+            def simulated_state():
+                return [{p.relative_to(s.home):p.read_bytes() for p in s.home.rglob("*") if p.is_file()}
+                        for s in self.switches], [(s.state/"version").read_bytes() for s in self.switches]
+            device_before=simulated_state()
+        trace = []
+        original_connect = self.fleet.connector
+        def connect(device, method, **kwargs):
+            trace.append((device.hostname, method))
+            return original_connect(device, method, **kwargs)
+
+        original_run = entry.run
+        out, data = io.StringIO(), io.StringIO()
+        def original_with_public_transport(**kwargs):
+            return original_run(sys.argv[1:], out=out, stdout=data, ops_factory=self.ops_factory,
+                                link_run=self.ip.run, password_reader=lambda _: self.fail("FD prompted"), **kwargs)
+        fd, write = os.pipe()
+        pipe = os.fstat(fd)
+        with os.fdopen(write, "wb") as stream:
+            stream.write(json.dumps({"switch_password":secret}).encode())
+        common = list(self.common)
+        repo = entry.REPOSITORY
+        if active_project:
+            repo = Path(self.tmp.name) / "private-repo"
+            day0 = repo / "DAY0-Prepare"
+            day0.mkdir(parents=True)
+            self.project = self.project.rename(day0 / "active-example")
+            (day0 / "activate-project").symlink_to("active-example")
+            self.assertEqual(common[0], "--project")
+            common = common[2:]
+        argv=[str(ENTRY), *common, *(self._scp_pull_arguments() if scp else []), *([] if implicit_plan else ["--plan"]),
+              *(["--push"] if push else []),"--devices", "sw01", "--json", "--credentials-fd", str(fd)]
+        try:
+            with mock.patch.object(entry, "REPOSITORY", repo), mock.patch.object(sys,"argv",argv), \
+                    mock.patch.object(entry,"run",side_effect=original_with_public_transport), \
+                    mock.patch.object(self.fleet,"connector",side_effect=connect), \
+                    mock.patch.object(guard,"_RUNTIME_GUARD_PATH",Path(self.tmp.name)/"guard"), \
+                    contextlib.redirect_stderr(out):
+                rc=entry.main()
+            self.assertEqual(3 if accept else 2,rc,"normal PLAN_ONLY or the original credential rejection")
+            self.assertEqual([("sw01","key"),("sw01","password")],trace[:2])
+            self.assertEqual([("sw01",accept)],self.fleet.password_logins)
+            report=json.loads(data.getvalue())
+            if scp or push:
+                self.assertFalse(self.fleet.contexts, "a plan must not transfer packages")
+            if push:
+                self.assertEqual(self.plan_json()["method"],"push")
+                self.assertEqual(simulated_state(),device_before, "a push plan must not mutate any simulated switch")
+            self.assertEqual([("sw01","NOT_EXECUTED" if accept else "FAILED","PLAN_ONLY" if accept else "PASSWORD_REJECTED")],
+                             [(r["hostname"],r["category"],r["reason"]) for r in report["devices"]])
+            self.assertEqual(initial,keyfile.read_bytes())
+            self.assertFalse(secret in out.getvalue()+data.getvalue(), "secret appeared in output")
+            for artifact in self.project.rglob("*.json"):
+                self.assertFalse(secret.encode() in artifact.read_bytes(), "credential appeared in evidence")
+            try:
+                after=os.fstat(fd)
+            except OSError:
+                pass
+            else:
+                self.assertFalse(stat.S_ISFIFO(after.st_mode) and os.path.samestat(after,pipe))
+        finally:
+            try:
+                if os.path.samestat(os.fstat(fd),pipe):os.close(fd)
+            except OSError:
+                pass
+
     def test_plan_reads_only_and_reports_every_switch(self):
         for switch in self.switches:
             keys = switch.home / ".ssh/authorized_keys"
@@ -417,6 +632,148 @@ switches:
             self.assertEqual((switch.home / ".ssh/authorized_keys").read_bytes(), before[switch.hostname])
             self.assertEqual([path.name for path in switch.home.iterdir() if path.name.startswith(".ibsw-")], [])
         self.assertTrue((self.run_dir() / "plan.json").is_file())
+
+    def test_fd_upgrade_yes_http_single_simulated_switch_reaches_target(self):
+        self._single_fd_upgrade("http")
+
+    def test_fd_scp_switch_login_and_server_pull_use_distinct_answers(self):
+        self._single_fd_upgrade("scp")
+
+    def test_fd_scp_refused_server_answer_returns_two_without_a_second_prompt(self):
+        self._single_fd_upgrade("scp", reject=True)
+
+    def test_fd_scp_correct_login_but_source_read_denied_is_incomplete(self):
+        self._single_fd_upgrade("scp", source_denied=True)
+
+    def test_prompted_scp_source_read_denied_still_exits_three(self):
+        self._single_fd_upgrade("scp", source_denied=True, prompted=True)
+
+    def test_prompted_scp_login_refusal_still_exits_three(self):
+        self._single_fd_upgrade("scp", reject=True, prompted=True)
+
+    def test_direct_scp_does_not_use_or_expose_either_jump_password(self):
+        # Direct login only, not evidence that the upgrader traverses a jump.
+        self._single_fd_upgrade("scp", extra_hops=True)
+
+    def _single_fd_upgrade(self, method, *, reject=False, source_denied=False, prompted=False, extra_hops=False):
+        import json, os, secrets
+        import hashlib
+        from unittest import mock
+        import ib_bringup_runtime_guard as guard
+        from tools import credentials_fd
+
+        self.assertFalse(sys.stdin.isatty(), "the bringup caller has no TTY")
+        target, *others = self.switches
+        self.assertEqual((target.hostname, (target.state / "version").read_text()), ("sw01", "25.02.7002"))
+        other_versions = [(s.state / "version").read_bytes() for s in others]
+        secret = secrets.token_hex(24)
+        pull = secrets.token_hex(24)
+        hops = {name: secrets.token_hex(24) for name in ("jump-a", "jump-b")} if extra_hops else {}
+        canaries = (secret, pull, *hops.values())
+        self.assertEqual(len(canaries), len(set(canaries)))
+        target.login_password = secret
+        transport = ["--method", "http"]
+        if method == "scp":
+            expected = secrets.token_hex(24) if reject else pull
+            target.scp_reply_sha256 = hashlib.sha256(expected.encode()).hexdigest()
+            if source_denied:
+                (target.state / "deny-source-read").touch()
+            transport = self._scp_pull_arguments()
+        entry = load_entry()
+        original_run, original_connect = entry.run, self.fleet.connector
+        out, data, trace = io.StringIO(), io.StringIO(), []
+
+        def run_simulated():
+            return original_run(sys.argv[1:], out=out, stdout=data, link_run=self.ip.run,
+                                ops_factory=self.ops_factory, timings=FAST,
+                                password_reader=answer)
+
+        def answer(prompt):
+            if not prompted:
+                self.fail("FD upgrade prompted")
+            return {
+                "Switch password: ": secret,
+                "Password for the ztp-server scp account: ": pull,
+            }[prompt]
+
+        def connect(device, method, **kwargs):
+            trace.append((device.hostname, method))
+            return original_connect(device, method, **kwargs)
+
+        fd, write = os.pipe()
+        pipe = os.fstat(fd)
+        try:
+            with os.fdopen(write, "wb") as stream:
+                payload = {"switch_password": secret}
+                if method == "scp":
+                    payload["scp_password"] = pull
+                if extra_hops:
+                    payload["jump_passwords"] = hops
+                stream.write(json.dumps(payload).encode())
+            argv = [str(ENTRY), *self.common, "--upgrade", "--yes", *transport, "--devices", "sw01",
+                    "--json", "--credentials-fd", str(fd)]
+            if prompted:
+                del argv[-2:]
+            original_process = subprocess.run
+            child_exposures = []
+            def observe_process(command, *args, **kwargs):
+                words = [command] if isinstance(command, (str, bytes)) else command
+                environment = kwargs.get("env")
+                fields = [*words, *(os.environ if environment is None else environment).values()]
+                child_exposures.append(any(value in os.fsdecode(field) for field in fields
+                                           for value in canaries))
+                return original_process(command, *args, **kwargs)
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(entry, "run", side_effect=run_simulated), \
+                    mock.patch.object(self.fleet, "connector", side_effect=connect), \
+                    mock.patch.object(subprocess, "run", side_effect=observe_process), \
+                    mock.patch.object(credentials_fd, "read_credentials", wraps=credentials_fd.read_credentials) as fd_read, \
+                    mock.patch.object(guard, "_RUNTIME_GUARD_PATH", Path(self.tmp.name) / "guard"), \
+                    contextlib.redirect_stderr(out):
+                rc = run_simulated() if prompted else entry.main()
+            self.assertTrue(child_exposures and not any(child_exposures),
+                            "switch or SCP credential was present in a child argument or environment")
+            expected_exit = 3 if source_denied or (prompted and reject) else (2 if reject else 0)
+            self.assertEqual(rc, expected_exit, "only an FD authentication refusal is an input error")
+            if not prompted:
+                self.assertEqual(trace[:2], [("sw01", "key"), ("sw01", "password")])
+            self.assertEqual({host for host, _method in trace}, {"sw01"})
+            if method == "http":
+                fd_read.assert_called_once_with(fd, required=("switch_password",), optional=("jump_passwords", "scp_password"))
+            else:
+                self.assertEqual(fd_read.call_count, 0 if prompted else 1)
+                pulls = [c for c in self.fleet.contexts if c.get("method") == "scp"]
+                self.assertTrue(pulls and all(c.get("password") == pull and c["user"] == "package-user"
+                                               and c["host"] == "192.0.2.10" for c in pulls),
+                                "the SCP server must receive only its own answer")
+                if reject or source_denied:
+                    self.assertEqual(len(pulls), 1)
+                if extra_hops:
+                    self.assertFalse(any(v in json.dumps(c) for c in self.fleet.contexts for v in hops.values()),
+                                     "jump password forwarded to direct receiver")
+            # The fallback and later recovery-access checks reuse the one FD credential.
+            # SimFleet authenticates each connection against the switch's generated secret.
+            self.assertEqual(self.fleet.password_logins[0], ("sw01", True))
+            self.assertEqual(set(self.fleet.password_logins), {("sw01", True)})
+            rows = json.loads(data.getvalue())["devices"]
+            self.assertEqual([(d["hostname"], d["category"]) for d in rows],
+                             [("sw01", "FAILED" if reject or source_denied else "UPGRADED")])
+            if reject:
+                self.assertEqual(rows[0]["reason"], "DISTRIBUTION_SOURCE_AUTH_FAILED")
+            if source_denied:
+                self.assertEqual(rows[0]["reason"], "DISTRIBUTION_SOURCE_READ_DENIED")
+            self.assertEqual((target.state / "version").read_text(), "25.02.7002" if reject or source_denied else "25.02.8008")
+            self.assertEqual(other_versions, [(s.state / "version").read_bytes() for s in others])
+            self.assertFalse(any(value in out.getvalue() + data.getvalue() for value in canaries), "credential appeared in output")
+            for path in self.run_dir().parent.rglob("*"):
+                if path.is_file():
+                    self.assertFalse(any(value.encode() in path.read_bytes() for value in canaries), "credential appeared in run evidence")
+        finally:
+            try:
+                still_owned = os.path.samestat(os.fstat(fd), pipe)
+            except OSError:
+                still_owned = False
+            if still_owned:
+                os.close(fd)
 
     def test_upgrade_through_the_entry(self):
         out = io.StringIO()
@@ -512,7 +869,114 @@ switches:
         self.assertEqual(load_entry().run(["--refresh-host-key", "sw03", "--json"], out=out), 2)
         self.assertIn("--refresh-host-key and --json cannot be used together", out.getvalue())
 
+    def test_interactive_upgrade_already_at_target_with_management_key_needs_no_password(self):
+        """L1 §2.1: all selected keys work. No update is needed, so the G6 pre-write check is not due."""
+        import json
+        switch = self.switches[2]
+        self.assertEqual(switch.hostname, "sw03")
+        self.assertEqual((switch.state / "version").read_text(), "25.02.8008")
+        keys = switch.home / ".ssh/authorized_keys"
+        with keys.open("a") as handle:
+            handle.write(self.public.read_text())
+        before = keys.read_bytes()
+        out = io.StringIO()
+        read, asked = self.reader(SENTINEL)
+        rc = self.entry(self.common + ["--devices", "sw03", "--upgrade", "-y"], out=out,
+                        password_reader=read, ops_factory=self.ops_factory, timings=FAST)
+        self.assertEqual(asked, [], "a selected, keyed, at-target device never needs the switch password")
+        self.assertEqual(self.fleet.password_logins, [])
+        self.assertEqual(rc, 0, out.getvalue())
+        report = json.loads((self.run_dir() / "run-report.json").read_text())
+        self.assertEqual([(row["hostname"], row["category"]) for row in report["devices"]], [("sw03", "AT_TARGET")])
+        self.assertEqual(keys.read_bytes(), before)
+        self.assertFalse(any(path.name.startswith(".ibsw-") for path in switch.home.iterdir()))
+        self.assertEqual((switch.state / "version").read_text(), "25.02.8008")
+
+    def test_interactive_two_keyed_at_target_switches_each_run_one_full_precheck(self):
+        """Both switches are already current: one full precheck each, no dispatch-time recheck is due."""
+        import json
+        a, _, b = self.switches
+        self.assertEqual((a.hostname, b.hostname), ("sw01", "sw03"))
+        (a.state / "version").write_text("25.02.8008\n")
+        for switch in (a, b):
+            with (switch.home / ".ssh/authorized_keys").open("a") as keys:
+                keys.write(self.public.read_text())
+        out = io.StringIO()
+        read, asked = self.reader(SENTINEL)
+        rc = self.entry(self.common + ["--devices", "sw01,sw03", "--upgrade", "-y"], out=out,
+                        password_reader=read, ops_factory=self.ops_factory, timings=FAST)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(asked, [])
+        self.assertEqual(self.fleet.password_logins, [])
+        report = json.loads((self.run_dir() / "run-report.json").read_text())
+        self.assertCountEqual([(d["hostname"], d["category"]) for d in report["devices"]],
+                              [("sw01", "AT_TARGET"), ("sw03", "AT_TARGET")])
+        # SimFleet records the executed command, not a call to a Python implementation helper.
+        # Count only the full fact query; do not restrict lightweight login or actual dispatch verification.
+        checks = [(host, auth) for host, auth, command in self.fleet.commands
+                  if command.startswith("/bin/bash -s -- precheck ")]
+        self.assertCountEqual(checks, [("sw01", "key"), ("sw03", "key")])
+
     # ------------------------------------------------------------ mistyped password (field 2026-10-24)
+    def test_interactive_mixed_key_fleet_shares_one_answer_only_after_key_refusal(self):
+        self._interactive_http_credential_timing(writer_key=False)
+
+    def test_interactive_keyed_fleet_needing_an_update_still_checks_recovery_password(self):
+        self._interactive_http_credential_timing(writer_key=True)
+
+    def _interactive_http_credential_timing(self, *, writer_key):
+        import json
+        from unittest import mock
+
+        writer, untouched, current = self.switches
+        self.assertEqual([s.hostname for s in self.switches], ["sw01", "sw02", "sw03"])
+        for switch in ([current, writer] if writer_key else [current]):
+            with (switch.home / ".ssh/authorized_keys").open("a") as handle:
+                handle.write(self.public.read_text())
+        current_keys = (current.home / ".ssh/authorized_keys").read_bytes()
+        history, observed, at_prompt = [], [], []
+        connect = self.fleet.connector
+        original_facts_from = ib.facts_from
+
+        def traced(device, method, **kwargs):
+            try:
+                result = connect(device, method, **kwargs)
+            except ssh.SshError as exc:
+                history.append((device.hostname, method, exc.code))
+                raise
+            history.append((device.hostname, method, "accepted"))
+            return result
+
+        def observe_facts(items, device):
+            facts = original_facts_from(items, device)
+            observed.append((device.hostname, facts.os_version))
+            return facts
+
+        def read(prompt):
+            at_prompt.append((prompt, tuple(history), tuple(observed)))
+            return SENTINEL
+
+        out = io.StringIO()
+        with mock.patch.object(self.fleet, "connector", side_effect=traced), \
+                mock.patch.object(ib, "facts_from", new=observe_facts):
+            rc = self.entry(self.common + ["--devices", "sw01,sw03", "--upgrade", "-y"], out=out,
+                            password_reader=read, ops_factory=self.ops_factory, timings=FAST)
+        self.assertEqual([prompt for prompt, _, _ in at_prompt], ["Switch password: "])
+        _, earlier_logins, earlier_facts = at_prompt[0]
+        self.assertIn(("sw01", "key", "accepted" if writer_key else "AUTH_REJECTED"), earlier_logins)
+        self.assertFalse(any(method == "password" for _, method, _ in earlier_logins))
+        if writer_key:
+            self.assertIn(("sw01", "25.02.7002"), earlier_facts,
+                          "the original precheck parsed the selected writer's actual OS before the recovery prompt")
+        self.assertEqual(rc, 0, out.getvalue())
+        report = json.loads((self.run_dir() / "run-report.json").read_text())
+        self.assertEqual({r["hostname"]: r["category"] for r in report["devices"]},
+                         {"sw01": "UPGRADED", "sw03": "AT_TARGET"})
+        self.assertIn(("sw01", True), self.fleet.password_logins)
+        self.assertEqual((writer.state / "version").read_text(), "25.02.8008")
+        self.assertEqual((untouched.state / "version").read_text(), "25.02.7002")
+        self.assertEqual((current.home / ".ssh/authorized_keys").read_bytes(), current_keys)
+
     def test_a_refused_password_is_asked_again_before_the_fan_out(self):
         read, asked = self.reader(TYPO, SENTINEL)
         out = io.StringIO()
@@ -530,6 +994,48 @@ switches:
             if path.is_file():
                 self.assertNotIn(SENTINEL.encode(), path.read_bytes(), path)
                 self.assertNotIn(TYPO.encode(), path.read_bytes(), path)
+
+    def test_parallel_key_refusals_retry_on_first_selected_switch_needing_password(self):
+        """A faster later device does not receive the typo; an earlier keyed, current device needs no password."""
+        from threading import Event
+
+        a, b, keyed = self.switches
+        self.assertEqual((a.hostname, b.hostname, keyed.hostname), ("sw01", "sw02", "sw03"))
+        for switch in (a, b):
+            (switch.state / "version").write_text("25.02.8008")
+        with (keyed.home / ".ssh/authorized_keys").open("a") as keys:
+            keys.write(self.public.read_text())
+        before = {s.hostname: (s.home / ".ssh/authorized_keys").read_bytes() for s in self.switches}
+        inventory = self.project / "02-devices_config.csv"
+        header, *rows = inventory.read_text().splitlines()
+        inventory.write_text("\n".join([header, *sorted(rows, key=lambda row: not row.startswith("sw03,"))]) + "\n")
+
+        b_refused, arrived = Event(), []
+        original = self.fleet.connector
+        def connect(device, method, **kwargs):
+            if method == "key" and device.hostname == "sw01":
+                # A bound for a broken fixture, not a product latency assertion. No dependence on the prompt.
+                self.assertTrue(b_refused.wait(30), "the later worker never reached its key-only result")
+            try:
+                return original(device, method, **kwargs)
+            except ssh.SshError as error:
+                if method == "key" and error.code == "AUTH_REJECTED" and device.hostname in ("sw01", "sw02"):
+                    arrived.append(device.hostname)
+                    if device.hostname == "sw02":
+                        b_refused.set()
+                raise
+        self.fleet.connector = connect
+        read, asked = self.reader(TYPO, SENTINEL)
+        out = io.StringIO()
+        rc = self.entry(self.common + ["--upgrade", "-y", "--devices", "sw03,sw01,sw02"], out=out,
+                        password_reader=read, ops_factory=self.ops_factory, timings=FAST)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertLess(arrived.index("sw02"), arrived.index("sw01"))
+        self.assertEqual(asked, ["Switch password: "] * 2)
+        self.assertEqual(self.fleet.password_logins[:2], [("sw01", False), ("sw01", True)])
+        self.assertEqual([host for host, ok in self.fleet.password_logins if not ok], ["sw01"])
+        self.assertNotIn("sw03", [host for host, _ in self.fleet.password_logins])
+        self.untouched(before)
 
     def test_the_third_refusal_exits_without_touching_a_switch(self):
         before = {switch.hostname: (switch.home / ".ssh/authorized_keys").read_bytes() for switch in self.switches}
@@ -641,6 +1147,26 @@ switches:
     def pinned_ops(self, **kwargs):
         return ib.LiveOps(**kwargs, connector=self.fleet.pinned_connector(kwargs["credentials"], kwargs["pins"]),
                           ping_run=self.fleet.ping_run, tcp_probe=self.fleet.tcp, dir_for=self.fleet.dir_for)
+
+    def test_interactive_pinning_uses_one_presented_session_and_only_prompts_after_key_rejection(self):
+        switch = self.switches[2]  # sw03 already runs the target OS
+        keys = switch.home / ".ssh/authorized_keys"
+        original = keys.read_bytes()
+        for has_key in (True, False):
+            with self.subTest(has_management_key=has_key):
+                keys.write_bytes(original + (self.public.read_bytes() if has_key else b""))
+                known = self.own_known_hosts(unpinned=("sw03",))
+                self.fleet.presented_to.clear()
+                reader, prompts = self.reader(SENTINEL)
+                out = io.StringIO()
+                rc = self.entry(self.common + ["--devices", "sw03", "--upgrade", "-y", "--pin-unknown-host-keys"],
+                                out=out, password_reader=reader, ops_factory=self.pinned_ops, timings=FAST,
+                                home=self.home, presented_connector=self.fleet.presented)
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertEqual(ssh.HostPins.load(known).fingerprints(switch.address),
+                                 {ssh.fingerprint(self.fleet.host_key("sw03").asbytes())})
+                self.assertEqual(prompts, [] if has_key else ["Switch password: "])
+                self.assertEqual(self.fleet.presented_to, ["sw03"])
 
     def run_pin(self, *extra):
         out = io.StringIO()

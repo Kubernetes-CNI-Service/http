@@ -34,7 +34,8 @@ TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 SCP_REASONS = (
     (r"Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No [A-Z0-9-]+ host key is known",
      "source", "SOURCE_HOST_KEY"),
-    (r"Permission denied|Too many authentication failures", "source", "SOURCE_AUTH_FAILED"),
+    (r"(?m)^(?:(?:[^\s:@]+@[^\s:]+: )?Permission denied(?: \([a-zA-Z0-9,._@-]+\)\.?|, please try again\.)?"
+     r"|(?:Received disconnect from [^\r\n]+: )?Too many authentication failures)\r?$", "source", "SOURCE_AUTH_FAILED"),
     (r"Connection refused|Connection timed out|No route to host|Network is unreachable|Connection closed"
      r"|Connection reset|lost connection", "source", "SOURCE_CONNECT_FAILED"),
     (r"No such file or directory|not a regular file", "source", "SOURCE_FILE_MISSING"),
@@ -170,6 +171,9 @@ def scp(cfg, temporary, attempts):
     if timed_out:
         raise Failure("unknown", "TIMEOUT")
     text = output.decode("utf-8", "replace")
+    # In legacy SCP mode a source file access error is distinct from an SSH login refusal.
+    if re.search(r"(?m)^(?:scp: )?" + re.escape(cfg["path"]) + r": Permission denied\r?$", text):
+        raise Failure("source", "SOURCE_READ_DENIED")
     for pattern, side, reason in SCP_REASONS:
         if re.search(pattern, text):
             raise Failure(side, reason)

@@ -182,6 +182,167 @@ PAGE_FILES = ("ethernet/monitor/post-collect.py", "monitor/generate-monitor-html
 PAGE_END = "=== generate-monitor-html end ==="
 
 
+class CronCredentialPipeWorkflowTests(direct.CronIdentityCase):
+    def test_one_switch_uses_fd_after_key_refusal_without_tty_or_secret_export(self):
+        self.one_direct_switch()
+
+    def test_refused_fd_reply_without_tty_reports_authentication_without_reprompt(self):
+        self.one_direct_switch(refuse_reply=True)
+
+    def test_root_parent_marker_keeps_direct_child_and_no_credential_pipe_reaches_identity(self):
+        # R-012 §10: bringup invokes cron directly, not through a scheduled worker.
+        # The parent sets the existing M6 marker; actual UID remains non-root.
+        self.one_direct_switch(marked=True)
+
+    def test_direct_device_with_unrelated_jump_passwords_uses_only_the_switch_reply(self):
+        # A table in the parent's shared JSON is not evidence of a routed login.
+        self.one_direct_switch(with_jump_table=True)
+
+    def one_direct_switch(self, *, marked=False, with_jump_table=False, refuse_reply=False):
+        # WP-1: full CLI -> shared decoder -> askpass -> transport fake -> real summary.
+        # The fake records only fixed observations; it never prints the test password.
+        root = self.stage(pointer=marked)
+        shutil.copy2(ROOT / "tools/credentials_fd.py", root / "tools/credentials_fd.py")
+        if sys.platform == "darwin":
+            # BSD's zero-argument form may ignore the already fixture-owned TMPDIR.
+            direct.write_exec(root / "bin/mktemp", '#!/bin/sh\n'
+                              'if [ "$#" -eq 0 ]; then set -- "${TMPDIR:?}/cron.XXXXXXXXXX"; fi\n'
+                              'exec /usr/bin/mktemp "$@"\n')
+        probe = root / "bin/ssh"
+        fallback = root / "bin/ssh-ok"
+        probe.rename(fallback)
+        import secrets
+        token = "synthetic-" + secrets.token_hex(12)
+        payload = {"switch_password": token}
+        extras = []
+        if with_jump_table:
+            extras = ["fake-jump-" + secrets.token_hex(12) for _ in range(2)]
+            payload["jump_passwords"] = dict(zip(("one.example", "two.example"), extras))
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        check_transport = ""
+        if with_jump_table:
+            # The fixture script must not itself persist the three plaintext canaries.
+            # Keep only their public prefixes, lengths and hashes for substring checks.
+            signatures = [(value[:-24].encode(), len(value), hashlib.sha256(value.encode()).digest())
+                          for value in (token, *extras)]
+            check_transport = f"""
+def carries_reply(fields):
+    for field in fields:
+        for prefix, size, expected in {signatures!r}:
+            pos = field.find(prefix)
+            while pos != -1:
+                if hashlib.sha256(field[pos:pos + size]).digest() == expected:
+                    return True
+                pos = field.find(prefix, pos + 1)
+    return False
+argv_leak = carries_reply(map(os.fsencode, sys.argv))
+env_leak = carries_reply(item for pair in os.environb.items() for item in pair)
+with (events.parent / "r012.ssh-boundary").open("a") as obs:
+    obs.write(("argv-secret" if argv_leak else "argv-clean") + " " +
+              ("env-secret" if env_leak else "env-clean") + "\\n")
+if argv_leak or env_leak:
+    raise SystemExit(86)
+"""
+        direct.write_exec(probe, f"""#!{sys.executable}
+import hashlib, os, subprocess, sys
+from pathlib import Path
+events = Path(os.environ["FAKE_LOG_DIR"]) / "fd.events"
+def event(value):
+    with events.open("a") as f:
+        f.write(value + "\\n")
+{check_transport}
+if "authorized_keys" not in sys.argv[-1]:
+    os.execv({str(fallback)!r}, sys.argv)
+if not any("@" in a and a.endswith("@192.0.2.11") for a in sys.argv):
+    raise SystemExit(3)
+if "BatchMode=yes" in sys.argv:
+    event("key-refused")
+    print("Permission denied (publickey).", file=sys.stderr)
+    raise SystemExit(255)
+helper = os.environ.get("SSH_ASKPASS")
+if not helper or os.environ.get("SSH_ASKPASS_REQUIRE") != "force":
+    raise SystemExit(4)
+target = next(a for a in sys.argv if a.endswith("@192.0.2.11"))
+p = subprocess.run([helper, target + "'s password: "], stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=8)
+reply = p.stdout.rstrip(b"\\n")
+if p.returncode or hashlib.sha256(reply).hexdigest() != {digest!r}:
+    raise SystemExit(5)
+if any(reply in os.fsencode(a) for a in [*sys.argv,*os.environ.values()]):
+    event("disclosed")
+    raise SystemExit(6)
+if {refuse_reply!r}:
+    event("password-refused")
+    print("Permission denied (password).", file=sys.stderr)
+    raise SystemExit(255)
+event("accepted-without-export")
+""")
+        marker = {ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE,
+                  "SUDO_USER": direct.ME.pw_name, "SUDO_UID": str(direct.ME.pw_uid)} if marked else {}
+        env = direct.fixture_environment(root, FAKE_EUID="0" if marked else "501", HOME=str(root), **marker)
+        r, w = os.pipe()
+        try:
+            if marked:
+                identity = root / "bin/id"
+                next_id = root / "bin/id-fixture"
+                identity.rename(next_id)
+                expected = os.fstat(r)
+                direct.write_exec(identity, f"""#!{sys.executable}
+import os,sys
+try:
+    st = os.fstat({r})
+    inherited = (st.st_dev, st.st_ino) == ({expected.st_dev}, {expected.st_ino})
+except OSError:
+    inherited = False
+with open({str(root / 'logs/fd.custody')!r}, 'a') as event:
+    event.write(('leaked' if inherited else 'not-inherited') + '\\n')
+os.execv({str(next_id)!r}, sys.argv)
+""")
+            with os.fdopen(w, "wb") as stream:
+                stream.write(json.dumps(payload).encode())
+            p = subprocess.run(["bash", str(root / "infiniband/monitor/cron.sh"),
+                                "--type", "ib", "--credentials-fd", str(r)],
+                               pass_fds=(r,), stdin=subprocess.DEVNULL, env=env, cwd=root,
+                               capture_output=True, timeout=120, start_new_session=True)
+        finally:
+            os.close(r)
+        events = (root / "logs/fd.events").read_text().splitlines()
+        if refuse_reply:
+            self.assertEqual(["key-refused", "password-refused"], events)
+            self.assertEqual(1, p.returncode, "the only selected device failed")
+            self.assertNotIn(b"no interactive terminal for password authentication", p.stdout + p.stderr)
+            prefix = b"[HTTP_ZTP_TASK_RESULT] "
+            rows = [json.loads(line[len(prefix):]) for line in p.stdout.splitlines() if line.startswith(prefix)]
+            self.assertEqual(1, len(rows))
+            self.assertEqual(("failed", 1, 0, 1),
+                             tuple(rows[0][k] for k in ("state", "planned", "succeeded", "failed_count")))
+            self.assertEqual([{"hostname": "EXAMPLE-IB01", "operation": "ssh_prepare",
+                               "reason": "authentication rejected"}], rows[0]["failed_devices"])
+        else:
+            self.assertEqual(0, p.returncode, "one synthetic IB target must complete")
+            self.assertEqual(["key-refused", "accepted-without-export"], events)
+            self.assertTrue(b"prepared=1, unavailable=0" in p.stdout)
+        self.assertFalse(b"attempt 1/3" in p.stdout + p.stderr)
+        if with_jump_table:
+            # The existing key-refusal/accepted events require two distinct SSH calls;
+            # inspect every invocation, including any forwarded to the older fake.
+            observations = (root / "logs/r012.ssh-boundary").read_text().splitlines()
+            self.assertGreaterEqual(len(observations), 2)
+            self.assertEqual({"argv-clean env-clean"}, set(observations))
+        if marked:
+            self.assertEqual([], direct.records(root, "runuser.jsonl"))
+            observations = (root / "logs/fd.custody").read_text().splitlines()
+            self.assertTrue(observations and set(observations) == {"not-inherited"})
+            self.assertIn(ROOT_PARENT_MARKER_VALUE + "\t" + direct.ME.pw_name,
+                          (root / "logs/id.log").read_text().splitlines())
+        self.assertFalse(any(value.encode() in p.stdout + p.stderr for value in [token, *extras]))
+        for path in root.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                content = path.read_bytes()
+                self.assertFalse(any(value.encode() in content for value in [token, *extras]),
+                                 "fixture output exposed a token")
+
+
 class CronOperatorSudoRefreshWorkflowTests(direct.CronIdentityCase):
     def stage_page(self) -> Path:
         """The staged tree with the real post-collect and page generator in place of their recorders."""

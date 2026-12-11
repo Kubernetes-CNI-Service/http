@@ -81,6 +81,34 @@ class CredentialsFdTests(unittest.TestCase):
     def setUp(self) -> None:
         self.CF = load()
 
+    def test_l1_expands_only_the_four_reviewed_fd_fields(self) -> None:
+        # v3.1.10 guide WP-1 step 1: add exactly L1's four caller-requested
+        # strings without altering the existing three keys or fd semantics.
+        names = ("ufm_root_password", "ufm_factory_password", "switch_password", "scp_password")
+        legacy = {"jump_passwords", "nvos_initial_password", "ib_target_password"}
+        self.assertEqual(set(self.CF.KEY_TYPES), legacy | set(names))
+        synthetic = {name: secret(f"l1-{index}") for index, name in enumerate(names)}
+        fd = pipe_with(json.dumps({**synthetic, "unrequested_future": 42}).encode("utf-8"))
+        selected = self.CF.read_credentials(fd, required=(names[0], names[2]), optional=(names[1], names[3]))
+        self.assertEqual(set(selected), set(names))
+        self.assertTrue(all(selected[name] == synthetic[name] for name in names))
+        assert_closed(self, fd)
+        fd = pipe_with(b"{}")
+        absent = self.CF.read_credentials(fd, required=(), optional=(names[1], names[3]))
+        self.assertEqual({}, absent)
+        assert_closed(self, fd)
+        private_synthetic_marker = secret("invalid-shape")
+        for name in names:
+            with self.subTest(key=name):
+                invalid = {name: [private_synthetic_marker]}
+                fd = pipe_with(json.dumps(invalid).encode("utf-8"))
+                with self.assertRaises(self.CF.CredentialsError) as caught:
+                    self.CF.read_credentials(fd, required=(name,), optional=())
+                self.assertIn(name, str(caught.exception))
+                self.assertFalse(private_synthetic_marker in chain_text(caught.exception),
+                                 "wrong-type rejection must redact the supplied input")
+                assert_closed(self, fd)
+
     def test_reads_one_json_object_and_closes_fd(self) -> None:
         # R-012 design :343: read one JSON object from the inherited pipe fd, then close it.
         initial = secret("initial")
