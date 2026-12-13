@@ -31,12 +31,18 @@ moves the modelled owner, nothing else changes; os.fchmod is real because every 
 
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
+import hashlib
+import inspect
 import io
 import os
 from pathlib import Path
 import pwd
+import socket
 import stat
+import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -823,6 +829,356 @@ class PermissionRepairTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         self.assertEqual(([], []), (model.chowns, model.chmods))
         self.assertEqual((0o700, 0o666), (mode(result.project), mode(loose[0])))
         self.assertNotIn("[PERM]", result.stdout)
+
+
+class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
+    """R-004 / WP-2: the real LOAD finally orders the final repair, H4 and unlock."""
+
+    load_module = LOAD
+
+    def _h4_harness(self, outcome, events, *, fixture=True, host_role="management-server",
+                    host_os="Linux", backend="systemd", dry_run=False, container=False):
+        from test_cases.native_cpld_physical_io import owned_test_root
+        from tools import etc_hosts, h4_host_role
+
+        parent = owned_test_root()
+        holder = tempfile.TemporaryDirectory(prefix="h4-load-order-", dir=parent)
+        self.addCleanup(holder.cleanup)
+        sandbox = Path(holder.name)
+        self.assertEqual((parent, sandbox), (sandbox.parent, sandbox.resolve(strict=True)))
+        self.assertEqual((os.geteuid(), 0o700), (sandbox.lstat().st_uid, mode(sandbox)))
+        fixture_root = owned_fixture_root = sandbox
+        invalid_fixture = outcome in {"fixture-0755", "fixture-symlink"}
+        if invalid_fixture:
+            owned_fixture_root = sandbox / "actual-fixture"
+            owned_fixture_root.mkdir(mode=0o700)
+            fixture_root = owned_fixture_root
+            if outcome == "fixture-0755":
+                fixture_root.chmod(0o755)
+                self.assertEqual((os.geteuid(), 0o755), (fixture_root.lstat().st_uid, mode(fixture_root)))
+            else:
+                fixture_root = sandbox / "fixture-alias"
+                fixture_root.symlink_to(owned_fixture_root, target_is_directory=True)
+                self.assertTrue(fixture_root.is_symlink())
+                self.assertEqual(owned_fixture_root, fixture_root.resolve(strict=True))
+        target = owned_fixture_root / "synthetic.hosts"
+        original_hosts = b"127.0.0.1 localhost\n"
+        if outcome == "ordinary-updated":
+            original_hosts += (b"# local inventory: keep spacing  \n"
+                               b"198.51.100.10\tbackup.local backup  # administrator entry\n")
+        writes_owned_target = outcome in {"ordinary-updated", "unlock-raises"}
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as handle:
+            handle.write(original_hosts)
+        lock_path = sandbox / "mock-deployment-lock"
+        with lock_path.open("xb"):
+            pass
+        lock = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, lock)
+        state = SimpleNamespace(held=False, repairs=0)
+        inputs = self.main_inputs(http=False, dhcp=False)
+        raw_csv = (b"hostname,type,eth0_ip\n"
+                   b"leaf-a.lab.example.test,eth,192.0.2.41/24\n"
+                   b"ufm-a.lab.example.test,server_ufm,192.0.2.52\n")
+        expected_rows = (
+            ("leaf-a.lab.example.test", "192.0.2.41/24"),
+            ("ufm-a.lab.example.test", "192.0.2.52"),
+        )
+        expected_names = frozenset(name for name, _address in expected_rows)
+        release = {"schema_version": 1, "release_id": "h4-synthetic"}
+        candidate = SimpleNamespace(committed=False, directory_synced=True)
+
+        def forbid(*_args, **_kwargs):
+            self.fail("H4 LOAD order fixture reached a real process, system target or kernel lock probe")
+
+        def resolve_project(argument):
+            self.assertEqual(argument, "demo")
+            project = LOAD.HTTP_ROOT / "DAY0-Prepare/demo"
+            self.assertTrue(project.is_relative_to(fixture_root))
+            canonical_project = project.resolve(strict=True)
+            self.assertEqual(owned_fixture_root / project.relative_to(fixture_root), canonical_project)
+            self.assertTrue(canonical_project.is_relative_to(sandbox))
+            project.chmod(0o700)
+            inputs.devices_file = project / "02-devices_config.csv"
+            if outcome == "master-alias":
+                same_bytes = sandbox / "same-bytes-not-the-master.csv"
+                same_bytes.write_bytes(raw_csv)
+                inputs.devices_file.symlink_to(same_bytes)
+            else:
+                inputs.devices_file.write_bytes(raw_csv)
+            inputs.source_identities["devices"] = hashlib.sha256(raw_csv).hexdigest()
+            return project
+
+        def acquire(*, exclusive=True):
+            self.assertTrue(exclusive)
+            self.assertFalse(state.held)
+            state.held = True
+            return lock
+
+        def require_lock(descriptor):
+            self.assertEqual(descriptor, lock)
+            self.assertTrue(state.held)
+            metadata = os.fstat(lock)
+            self.assertEqual((metadata.st_dev, metadata.st_ino), key(lock_path))
+
+        def verify_lock(descriptor):
+            require_lock(descriptor)
+            if invalid_fixture:
+                events.append(("lock-recheck", descriptor))
+            if outcome == "lock-refuses":
+                raise LOAD.LoadError("synthetic H4 deployment lock proof refusal")
+
+        def unlock(descriptor):
+            if descriptor is None:
+                self.assertFalse(state.held)
+                events.append(("unlock", None))
+                return
+            require_lock(descriptor)
+            events.append(("unlock", descriptor))
+            state.held = False
+            if outcome == "unlock-raises":
+                raise LOAD.LoadError("synthetic H4 deployment lock release failure")
+
+        def commit(prepared):
+            require_lock(lock)
+            self.assertIs(prepared, candidate)
+            self.assertFalse(prepared.committed)
+            prepared.committed = True
+
+        def repair(*_args, **_kwargs):
+            if dry_run:
+                self.assertFalse(state.held)
+                return 0
+            require_lock(lock)
+            state.repairs += 1
+            if state.repairs == 3:  # final repeat, after main has chosen a success return
+                self.assertTrue(candidate.committed)
+                events.append(("final-repair", lock))
+                if outcome == "late-repair":
+                    raise LOAD.LoadError("synthetic final permission repair failure")
+                if outcome == "master-drift":
+                    inputs.devices_file.write_bytes(raw_csv + b"other.example.test,eth,192.0.2.53\n")
+            return 0
+
+        def write_hosts(hosts_path, *, project, rows, verified_device_names):
+            # Record the dispatch; only the two byte-level checks call the writer.
+            require_lock(lock)
+            self.assertTrue(candidate.committed)
+            self.assertEqual(target, hosts_path)
+            self.assertEqual("demo", project)
+            self.assertEqual(expected_rows, tuple((row["hostname"], row["eth0_ip"]) for row in rows))
+            self.assertEqual(expected_names, verified_device_names)
+            events.append(("hosts", lock))
+            if writes_owned_target:
+                status, outcomes = original_writer(
+                    target, project=project, rows=rows, verified_device_names=verified_device_names,
+                )
+                self.assertEqual(status, "updated")
+                return status, outcomes
+            if outcome == "writer-raises":
+                raise OSError("synthetic H4 writer failure")
+            if outcome == "writer-refuses":
+                return "refused", ()
+            return "updated", (("leaf-a.lab.example.test", "added", "added"),
+                               ("ufm-a.lab.example.test", "skipped", "existing_ip"))
+
+        reports = SimpleNamespace(
+            build_report=mock.Mock(return_value={}),
+            prepare_generation_report=mock.Mock(return_value=None),
+            discard_prepared_generation_report=mock.Mock(),
+        )
+        operator = L57.passwd_entry(ME.pw_name, ME.pw_uid, ME.pw_gid, sandbox / "operator-home")
+        def record_ok(message):
+            if message.startswith("load 流程完成："):
+                events.append(("load-success", lock))
+
+        patches = {
+            "resolve_project": mock.Mock(side_effect=resolve_project),
+            "_resolve_load_operator": mock.Mock(side_effect=lambda project: L57.represent(project, operator)),
+            "acquire_deployment_lock": mock.Mock(side_effect=acquire),
+            "release_deployment_lock": mock.Mock(side_effect=unlock),
+            "_require_runtime_lock_guard": mock.Mock(side_effect=verify_lock),
+            "_read_runtime_lock_fdinfo": mock.Mock(side_effect=forbid),
+            "_run_subprocess": mock.Mock(side_effect=forbid),
+            "start_switch_collection_worker": mock.Mock(),
+            "repair_project_permissions": mock.Mock(side_effect=repair),
+            "validate_and_publish_release": mock.Mock(return_value=None if dry_run else release),
+            "prepare_current_release": mock.Mock(return_value=candidate),
+            "commit_prepared_release": mock.Mock(side_effect=commit),
+            "discard_prepared_release": mock.Mock(),
+            "generation_report": reports,
+        }
+        if outcome == "unlock-raises":
+            patches["ok"] = mock.Mock(side_effect=record_ok)
+        if host_os != "Linux":
+            patches["runtime_os"] = mock.Mock(return_value=host_os)
+        if backend == "lookalike":
+            patches["service_runtime_backend"] = mock.Mock(return_value=SimpleNamespace(name="systemd"))
+        with ExitStack() as scope:
+            # The real installed LOAD adds tools/ (not the repo root) to sys.path.
+            scope.enter_context(mock.patch.dict(sys.modules, {"etc_hosts":etc_hosts,"h4_host_role":h4_host_role}))
+            capture = scope.enter_context(mock.patch.object(h4_host_role, "capture_administrator_native_management_declaration", return_value=None))
+            recheck = scope.enter_context(mock.patch.object(h4_host_role, "administrator_native_management_declaration_is_current", return_value=False))
+            scope.enter_context(mock.patch.object(LOAD, "_h4_load_outside_container", return_value=not container))
+            def fixed_target(**kwargs):
+                self.assertFalse(fixture)
+                self.assertEqual(host_role, "management-server")
+                self.assertFalse(container)
+                self.assertTrue(candidate.committed)
+                return write_hosts(target, **kwargs)
+            scope.enter_context(mock.patch.object(etc_hosts, "update_native_hosts_with_outcomes", side_effect=fixed_target))
+            # M3 allocates its customary private LOAD tree beneath this verified root.
+            scope.enter_context(mock.patch.object(M3.tempfile, "tempdir", str(fixture_root)))
+            scope.enter_context(mock.patch.object(subprocess, "Popen", side_effect=forbid))
+            scope.enter_context(mock.patch.object(socket, "socket", side_effect=forbid))
+            for name in ("system", "execve", "execvp"):
+                scope.enter_context(mock.patch.object(os, name, side_effect=forbid))
+            original_writer = etc_hosts.update_managed_hosts_with_outcomes
+            # Cover both the module call and any exact already-bound import of its function.
+            for name, value in tuple(vars(LOAD).items()):
+                if value is original_writer:
+                    scope.enter_context(mock.patch.object(LOAD, name, side_effect=write_hosts))
+            scope.enter_context(mock.patch.object(etc_hosts, "update_managed_hosts_with_outcomes",
+                                                  side_effect=write_hosts))
+            scope.enter_context(mock.patch.object(etc_hosts, "update_managed_hosts", side_effect=forbid))
+            # The new inventory reader may legitimately use its own held-parent
+            # path; disallow the actual writer transaction rather than that shared primitive.
+            if writes_owned_target:
+                private_write = etc_hosts._update_managed_hosts
+
+                def owned_write(path, *args, **kwargs):
+                    self.assertEqual(target, path)
+                    return private_write(path, *args, **kwargs)
+
+                scope.enter_context(mock.patch.object(etc_hosts, "_update_managed_hosts", side_effect=owned_write))
+            else:
+                scope.enter_context(mock.patch.object(etc_hosts, "_update_managed_hosts", side_effect=forbid))
+            if invalid_fixture:
+                def record_unexpected_inventory(*_args, **_kwargs):
+                    events.append(("inventory-read", lock))
+                    return None  # never actually read any rejected fixture's master
+
+                scope.enter_context(mock.patch.object(etc_hosts, "read_bound_master_inventory",
+                                                      side_effect=record_unexpected_inventory))
+            real_main = LOAD.main
+            parameter = inspect.signature(real_main).parameters.get("_h4_fixture_root")
+            if fixture and parameter is not None:
+                self.assertEqual(inspect.Parameter.KEYWORD_ONLY, parameter.kind)
+                self.assertIsNone(parameter.default)
+                scope.enter_context(mock.patch.object(
+                    LOAD, "main", side_effect=lambda argv: real_main(argv, _h4_fixture_root=fixture_root)))
+            # On the unmodified tree run actual main without trying an unknown
+            # keyword: causal RED is the missing writer event, not TypeError.
+            if not fixture:
+                scope.enter_context(mock.patch.dict(os.environ, {"HTTP_H4_FIXTURE_ROOT": str(sandbox)}))
+            args = self.main_args(deployment_scope="prod", start_services=False, dry_run=dry_run,
+                                  host_role=host_role,
+                                  ssh_dir=(Path("/root/.ssh") if backend == "supervisor"
+                                           else sandbox / "operator-home/.ssh"))
+            selected_backend = "systemd" if backend == "lookalike" else backend
+            if outcome in {"late-repair", "unlock-raises"}:
+                diagnostic = ("synthetic final permission repair failure" if outcome == "late-repair"
+                              else "synthetic H4 deployment lock release failure")
+                with self.assertRaisesRegex(LOAD.LoadError, diagnostic):
+                    self.run_load_main(args, inputs, backend=selected_backend, patches=patches)
+                result = None
+            else:
+                result = self.run_load_main(args, inputs, backend=selected_backend, patches=patches)
+        capture.assert_not_called()
+        recheck.assert_not_called()
+        if host_os == "Linux" and not dry_run:
+            self.assertTrue(candidate.committed, "must reach the actual final successful transaction phase")
+        if host_os == "Linux" and host_role == "management-server" and not dry_run and backend == "systemd":
+            self.assertEqual(state.repairs, 3)
+        self.assertFalse(state.held, "must end by releasing the exact fixture descriptor")
+        if writes_owned_target:
+            self.assertEqual(target.read_bytes(), original_hosts + (
+                b"# BEGIN http-ztp devices demo\n"
+                b"192.0.2.41 leaf-a.lab.example.test leaf-a\n"
+                b"192.0.2.52 ufm-a.lab.example.test ufm-a\n"
+                b"# END http-ztp devices demo\n"
+            ), "retain the original hosts bytes and append exactly the two verified records")
+        else:
+            self.assertEqual(original_hosts, target.read_bytes(),
+                             "the writer recorder never opens the synthetic target")
+        return result, lock
+
+    def test_h4_load_dispatches_once_after_final_repair_before_unlock(self):
+        for scenario in ("updated", "writer-refuses", "writer-raises"):
+            with self.subTest(scenario=scenario):
+                events = []
+                result, lock = self._h4_harness(scenario, events)
+                self.assertEqual(result.rc, 0, result.stderr)
+                self.assertEqual(events, [("final-repair", lock), ("hosts", lock), ("unlock", lock)])
+                if scenario != "updated":
+                    self.assertRegex(result.stdout + result.stderr,
+                                     r"(?im)^(?=.*(?:hosts|\bh4\b))(?=.*(?:refus|fail|失败|拒绝|未更新|未写)).+$")
+                else:
+                    self.assertRegex(result.stdout + result.stderr,
+                                     r"(?im)^(?=.*ufm-a\.lab\.example\.test)(?=.*(?:existing|skip|已有|跳过)).+$")
+
+    def test_h4_load_skips_writer_when_final_repair_fails(self):
+        events = []
+        _, lock = self._h4_harness("late-repair", events)
+        self.assertEqual(events, [("final-repair", lock), ("unlock", lock)])
+
+    def test_h4_ordinary_load_dispatches_only_current_native_role_after_parent_commit(self):
+        # WP-2 R-004: ordinary LOAD (no fixture kwarg); real root/hosts are never opened here.
+        for container, scenario, writes in ((False,"ordinary-updated",True),(True,"updated",False),
+                                            (False,"master-drift",False),(False,"lock-refuses",False),
+                                            (False,"writer-raises",True)):
+            with self.subTest(container=container,scenario=scenario):
+                events=[]
+                result,lock=self._h4_harness(scenario,events,fixture=False,container=container)
+                self.assertEqual(result.rc,0,result.stderr)
+                self.assertEqual(events,[("final-repair",lock)]+([("hosts",lock)] if writes else [])+[("unlock",lock)])
+                if scenario=="writer-raises":
+                    self.assertRegex(result.stdout+result.stderr,r"(?im)^.*(?:H4|hosts).*(?:failed|未更新|失败).*$")
+
+    def test_h4_native_load_helpers_import_from_installed_tools_without_repository_path(self):
+        child = subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
+            "import sys;sys.path.insert(0,sys.argv[1]);import etc_hosts,h4_host_role;"
+            "assert callable(etc_hosts.update_native_hosts_with_outcomes)"
+            " and callable(h4_host_role.capture_administrator_native_management_declaration)",
+            str(LOAD.TOOLS_DIR)], cwd="/", env={"PATH":"/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15)
+        self.assertEqual(child.returncode, 0, child.stderr)
+
+    def test_h4_load_default_and_ineligible_callers_never_dispatch(self):
+        cases = (
+            ("dry-run", {"dry_run": True}, 0),
+            ("Linux workstation", {"host_role": "workstation"}, 0),
+            ("Darwin management refusal", {"host_os": "Darwin"}, 1),
+            ("non-native supervisor", {"backend": "supervisor"}, 0),
+            ("name-only backend", {"backend": "lookalike"}, 0),
+        )
+        for label, options, expected_code in cases:
+            with self.subTest(eligibility=label):
+                events = []
+                result, lock = self._h4_harness("updated", events, **options)
+                self.assertEqual(expected_code, result.rc, result.stderr)
+                self.assertNotIn(("hosts", lock), events)
+                self.assertNotIn("docs/operations/README.md", result.stdout + result.stderr)
+
+    def test_h4_load_refuses_unproven_lock_and_nonexact_master(self):
+        for scenario in ("lock-refuses", "master-drift", "master-alias"):
+            with self.subTest(authority=scenario):
+                events = []
+                result, lock = self._h4_harness(scenario, events)
+                self.assertEqual(result.rc, 0, result.stderr)
+                self.assertEqual(events, [("final-repair", lock), ("unlock", lock)])
+
+    def test_h4_load_rejects_unsafe_fixture_before_lock_recheck_or_master(self):
+        for scenario in ("fixture-0755", "fixture-symlink"):
+            with self.subTest(fixture=scenario):
+                events = []
+                result, lock = self._h4_harness(scenario, events)
+                self.assertEqual(result.rc, 0, result.stderr)
+                self.assertEqual(events, [("final-repair", lock), ("unlock", lock)])
+
+    def test_h4_load_unlock_failure_never_claims_success_or_reverts_owned_write(self):
+        events = []
+        _, lock = self._h4_harness("unlock-raises", events)
+        self.assertEqual(events, [("final-repair", lock), ("hosts", lock), ("unlock", lock)])
 
 
 if __name__ == "__main__":

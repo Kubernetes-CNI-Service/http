@@ -75,6 +75,7 @@ from collections import deque
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextlib import redirect_stdout, redirect_stderr
+from contextvars import ContextVar
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Optional
@@ -174,12 +175,21 @@ def _runtime_instance_guard():
                 raise
 
 
-def _standalone_main_with_report_cleanup():
+_H4_CHILD_RECEIPT = ContextVar("h4_child_receipt", default=None)
+
+
+def _standalone_main_with_report_cleanup(*, h4_receipt=None):
     """Run the real algorithm and final diagnostic/close within the host guard."""
     primary = None
     try:
         try:
-            return main()
+            # Only the guarded standalone child hands a validated writer to this invocation.
+            # Keep the public managed main signature and the original algorithm in place.
+            ticket = _H4_CHILD_RECEIPT.set(h4_receipt)
+            try:
+                return main()
+            finally:
+                _H4_CHILD_RECEIPT.reset(ticket)
         except SetupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             if REPORT_HANDLE is not None:
@@ -211,10 +221,26 @@ def _guarded_main():
                         and "--help".startswith(arg))
         for arg in option_argv
     )
+    parsed = None
     if argv in (("--help",), ("-h",)) or not requests_help:
         # Pure syntax rejection does not read inputs/passwords/create the lock.
-        parse_args()
+        parsed = parse_args()
     try:
+        token = getattr(parsed, "_h4_receipt", None)
+        if token is not None:
+            if not parsed.apply or parsed.generate_json or parsed.execution_mode == "ethernet":
+                raise SetupError("H4 receipt requires the parent's management APPLY child")
+            with _h4_operator_receipt(token, parsed.credentials_fd) as receipt:
+                # Keep the child's normal project/operator identity and guard checks.
+                delegated = _run_as_operator_if_root(requests_help)
+                if delegated is not None:
+                    raise SetupError("H4 receipt cannot be delegated a second time")
+                try:
+                    with _runtime_instance_guard():
+                        return _standalone_main_with_report_cleanup(h4_receipt=receipt)
+                except _InstanceGuardError as exc:
+                    print(f"{exc.code}: {exc}", file=sys.stderr)
+                    return 75 if exc.code == "ALREADY_RUNNING" else 2
         child_code = _run_as_operator_if_root(requests_help)
     except SetupError as exc:
         # Before the guard and main: no report is open yet.
@@ -230,7 +256,7 @@ def _guarded_main():
         return 75 if exc.code == "ALREADY_RUNNING" else 2
 
 
-def _run_as_operator_if_root(requests_help):
+def _run_as_operator_if_root(requests_help, *, _h4_parent_context=None):
     """I-006 (guide WP-9): root runs this entry again as the project's operator and waits for it.
 
     Help never computes an identity.  Only the repository layout has a project tree (O5): a Leaf
@@ -269,6 +295,35 @@ def _run_as_operator_if_root(requests_help):
     keep = [args.ib_initial_password_env]
     if args.factory_default_admin:
         keep.append("NVOS_FACTORY_DEFAULT_ADMIN_PASSWORD")
+    if (_h4_parent_context is not None and sys.platform == "linux"
+            and args.apply and args.execution_mode == "management"
+            and project.parent == _h4_parent_context.fixture_root
+            and project.name == _h4_parent_context.project):
+        # Only an injected owned fixture reaches this branch. The public
+        # entry supplies no context, and execution mode alone never
+        # confers a native host role or authorizes a hosts write.
+        def launch(*, summary_path, run_id, summary_fd, pass_fds):
+            return operator_identity.run_as_operator(
+                identity.operator, script, sys.argv[1:], keep=keep, pass_fds=pass_fds,
+            )
+
+        code, _verified = _run_owned_h4_handoff(
+            _h4_parent_context.fixture_root,
+            project=_h4_parent_context.project, inventory=_h4_parent_context.inventory,
+            allowed_names=_h4_parent_context.allowed_names, credentials_fd=args.credentials_fd,
+            launch=launch,
+        )
+        return code
+    if (_h4_parent_context is None and args.apply and not args.generate_json and not args.plan
+            and args.execution_mode != "ethernet"):
+        role = _capture_native_init_role()
+        if role is not None:
+            def launch_h4(token, fds):
+                return operator_identity.run_as_operator(identity.operator, script,
+                    ["--_h4-receipt=" + token, *sys.argv[1:]], keep=keep, pass_fds=fds)
+            status = _run_current_h4_parent(project, args, identity.operator.uid, role, launch_h4)
+            if status is not None:
+                return status
     code = operator_identity.run_as_operator(
         identity.operator, script, sys.argv[1:], keep=keep,
         pass_fds=() if args.credentials_fd is None else (args.credentials_fd,))
@@ -8148,11 +8203,12 @@ def run_key_stage(target: Target, neighbor: Neighbor, eth_user: str,
 # layouts, never guessed.  Reserved names: inventory_subset, hostname_ranges (v3.1.1 M4) and
 # login_path (v3.1.4 D3) for later versions; operator_identity and project_contract only from the
 # repository (they bring the project tree and PyYAML).
+_H4_REPOSITORY_TOOLS = frozenset({"tools.etc_hosts", "tools.h4_host_role", "tools.ztp_service_runtime"})
 _TOOLS_MODULES = frozenset({
     "tools.operator_identity", "tools.project_contract", "tools.device_identity",
     "tools.credentials_fd", "tools.inventory_subset", "tools.hostname_ranges", "tools.login_path",
-})
-_REPOSITORY_ONLY_TOOLS = frozenset({"tools.operator_identity", "tools.project_contract"})
+}) | _H4_REPOSITORY_TOOLS
+_REPOSITORY_ONLY_TOOLS = frozenset({"tools.operator_identity", "tools.project_contract"}) | _H4_REPOSITORY_TOOLS
 _TOOLS_ROOT = None
 
 
@@ -8192,6 +8248,12 @@ def _import_tools(name: str):
         _TOOLS_ROOT = root
     if name == "tools.credentials_fd":
         import tools.credentials_fd
+    elif name == "tools.etc_hosts":
+        import tools.etc_hosts
+    elif name == "tools.h4_host_role":
+        import tools.h4_host_role
+    elif name == "tools.ztp_service_runtime":
+        import tools.ztp_service_runtime
     elif name == "tools.device_identity":
         import tools.device_identity
     elif name == "tools.operator_identity":
@@ -8206,7 +8268,8 @@ def _import_tools(name: str):
         import tools.login_path
     module = sys.modules[name]
     # tools is a namespace package: an unrelated "tools" earlier on sys.path would shadow it.
-    if Path(module.__file__).resolve().parent != root / "tools":
+    actual = Path(module.__file__).resolve()
+    if actual.parent != root / "tools" or (name in _H4_REPOSITORY_TOOLS and actual != source):
         raise SetupError(f"{name} was not loaded from {root / 'tools'}")
     return module
 
@@ -8405,6 +8468,7 @@ def parse_args() -> argparse.Namespace:
     )
     # Kept so a former DEV user gets "do not put passwords in argv" instead of "unknown option".
     parser.add_argument("--ethernet-password", help=argparse.SUPPRESS)
+    parser.add_argument("--_h4-receipt", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -10398,7 +10462,7 @@ def _login_path_record_metadata(target):
 
 def run_prepared_tasks(tasks, args, policy, initial_password, services, keys,
                        management_private_key, authority=None, method_cycle=None, *,
-                       preflight_records=None):
+                       preflight_records=None, h4_summary_fd=None):
     """Global dynamic task queue; up to 16 process slots, never OOB-affine.
 
     A fresh process handles each task in a reused slot. One-slot runs execute
@@ -10410,6 +10474,17 @@ def run_prepared_tasks(tasks, args, policy, initial_password, services, keys,
     attempted device is then closed out with fail_unfinished (WP-1 difficulty 2).
     """
     global _ACTIVE_COORDINATOR, _TASK_LOG_BUFFER, _TASK_DEADLINE
+    if h4_summary_fd is not None:
+        try:
+            if type(h4_summary_fd) is not int or h4_summary_fd < 3:
+                raise ValueError("invalid descriptor")
+            metadata = os.fstat(h4_summary_fd)
+            flags = fcntl.fcntl(h4_summary_fd, fcntl.F_GETFL)
+            if (not stat.S_ISFIFO(metadata.st_mode)
+                    or flags & os.O_ACCMODE != os.O_WRONLY or not flags & os.O_NONBLOCK):
+                raise ValueError("invalid writer")
+        except (OSError, ValueError):
+            raise SetupError("H4 summary descriptor must be the owned nonblocking writer") from None
     count = automatic_worker_count(len(tasks), getattr(args, "max_workers", 16))
     if method_cycle is not None:
         count = min(count, 1)
@@ -10420,7 +10495,8 @@ def run_prepared_tasks(tasks, args, policy, initial_password, services, keys,
     stamp = getattr(args, "run_stamp", None) or time.strftime("%Y%m%d-%H%M%S")
     args = copy.copy(args)
     args.run_stamp = stamp
-    directory = Path(tempfile.mkdtemp(prefix=f"devices-{stamp}-", dir=Path(args.report).resolve().parent))
+    directory = Path(tempfile.mkdtemp(prefix=f"devices-{stamp}-", dir=Path(args.report).resolve().parent,
+                                     **({"suffix": "-" + args._h4_run_id} if getattr(args, "_h4_run_id", None) else {})))
     result["log_dir"] = str(directory)
     log(f"Run evidence: {directory} (parent-only writes)")
     if not tasks:
@@ -10662,9 +10738,14 @@ def run_prepared_tasks(tasks, args, policy, initial_password, services, keys,
                     handle = path.open("x", encoding="utf-8")
                     os.chmod(path, 0o600)
                     other_fds.extend(job["handle"].fileno() for job in active.values())
+                    worker_close_fds = [parent.fileno(), handle.fileno(), *other_fds]
+                    # FD_CLOEXEC does not apply to fork. Only the coordinator
+                    # may retain the optional invocation receipt writer.
+                    if h4_summary_fd is not None and h4_summary_fd not in worker_close_fds:
+                        worker_close_fds.append(h4_summary_fd)
                     process = context.Process(target=_worker_entry, args=(child, task, args, policy,
                         initial_password, services, keys, management_private_key,
-                        coordinator.authorized, stop_event, [parent.fileno(), handle.fileno(), *other_fds]))
+                        coordinator.authorized, stop_event, worker_close_fds))
                     try:
                         process.start()
                     except (OSError, RuntimeError) as exc:
@@ -11703,6 +11784,10 @@ def print_initial_setup_summary(project, args, targets, candidate_count, snapsho
             log(f"      {device['hostname']} | {device['oob']}:{device['port']} | stage={device['stage']}")
             report_detail("        Reason: " + device["reason"])
     summary_panel(7, "EVIDENCE & NEXT ACTIONS")
+    # M6's existing root-parent marker suppresses a child notice only.
+    # It is not proof of a host role or permission to update hosts.
+    if args.apply and os.geteuid() != 0 and "HTTP_ZTP_ROOT_PARENT" not in os.environ:
+        log("注意：hosts 没有更新，用 sudo 运行或手工添加（仅在原生管理服务器上更新 hosts）。")
     for number, group in enumerate(facts["attention"], 1):
         log(f"  {number}) [{group['category']}] {group['guidance']}")
     if fatal:
@@ -11715,6 +11800,304 @@ def print_initial_setup_summary(project, args, targets, candidate_count, snapsho
     return status
 
 
+def _read_owned_h4_summary(
+    reader_fd, *, child_rc, expected_path, expected_uid, expected_project,
+    expected_run_id, expected_inventory, expected_parent_identity=None, report_parent=None,
+) -> frozenset[str] | None:
+    """Read the exact fixture receipt; expectations are independent of the locator and payload."""
+    etc_hosts = _import_tools("tools.etc_hosts")
+
+    if (type(child_rc) is not int or child_rc not in (0, 2)
+            or type(expected_uid) is not int or expected_uid < 0
+            or (report_parent is None and expected_uid != os.geteuid())
+            or type(expected_project) is not str or not expected_project
+            or type(expected_run_id) is not str or re.fullmatch(r"[0-9a-f]{32}", expected_run_id) is None
+            or type(expected_inventory) is not dict
+            or set(expected_inventory) != {"status", "subset_sha256", "master_sha256"}
+            or expected_inventory["status"] != "compared"
+            or any(type(expected_inventory[key]) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", expected_inventory[key]) is None
+                   for key in ("subset_sha256", "master_sha256"))):
+        return None
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("ambiguous summary object")
+            result[key] = value
+        return result
+
+    def refuse_constant(_token):
+        raise ValueError("non-JSON summary constant")
+
+    try:
+        offered = etc_hosts.read_handoff_path(reader_fd)
+        if offered is None:
+            return None
+        if report_parent is not None:
+            # Child allocated its fresh private directory. Its caller supplied
+            # both the expected report parent and this invocation's random suffix.
+            if (expected_path is not None or offered.parent.parent != report_parent
+                    or not re.fullmatch(r"devices-[0-9]{8}-[0-9]{6}-[A-Za-z0-9_]+-" + expected_run_id, offered.parent.name)):
+                return None
+            expected_path = offered
+        expected_path = Path(expected_path)
+        if expected_path.name != "summary.json" or offered != expected_path:
+            return None
+        with etc_hosts._held_private_snapshot(
+                expected_path, exact_mode=0o600, parent_identity=expected_parent_identity,
+                **({"owner_uid": expected_uid} if report_parent is not None else {})) as raw:
+            evidence = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                                  parse_constant=refuse_constant)
+            if (type(evidence) is not dict or type(evidence.get("schema_version")) is not int
+                    or evidence["schema_version"] != RESULT_SCHEMA_VERSION
+                    or evidence.get("project") != expected_project or evidence.get("run_id") != expected_run_id
+                    or evidence.get("inventory_check") != expected_inventory
+                    or evidence.get("mode") != "APPLY"
+                    or evidence.get("result") != ("SUCCESS" if child_rc == 0 else "INCOMPLETE")):
+                return None
+            records = evidence.get("records")
+            if type(records) is not dict:
+                return None
+            verified, seen = set(), set()
+            for record in records.values():
+                if type(record) is not dict:
+                    return None
+                if record.get("verified_complete") is not True:
+                    continue
+                hostname = record.get("hostname")
+                if type(hostname) is not str or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}", hostname) is None:
+                    return None
+                key = hostname.casefold().rstrip(".")
+                if key in seen:
+                    return None
+                seen.add(key)
+                verified.add(hostname)
+            return frozenset(verified) if verified else None
+    except (OSError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def _capture_native_init_role(expected=None):
+    """An environment/CLI option never grants this role; a container can only veto it."""
+    if sys.platform != "linux" or os.geteuid() != 0:
+        return None
+    h4_host_role = _import_tools("tools.h4_host_role")
+    ztp_service_runtime = _import_tools("tools.ztp_service_runtime")
+
+    try:
+        if type(ztp_service_runtime.runtime_backend_from_environment(os.environ)) is not ztp_service_runtime.SystemdRuntimeBackend:
+            return None
+        for marker in ("/.dockerenv", "/run/.containerenv", "/run/systemd/container"):
+            try:
+                os.lstat(marker)
+            except FileNotFoundError:
+                continue
+            return None
+        if expected is None:
+            return h4_host_role.capture_administrator_native_management_declaration()
+        return expected if h4_host_role.administrator_native_management_declaration_is_current(expected) else None
+    except (OSError, ValueError, ztp_service_runtime.RuntimeContractError):
+        return None
+
+
+def _run_current_h4_parent(project, args, operator_uid, role, launch):
+    """Collect only this child's locator. A receipt/hosts refusal never changes child_rc."""
+    etc_hosts = _import_tools("tools.etc_hosts")
+
+    project = Path(os.path.abspath(project))
+    subset = Path(os.path.abspath(args.ib_csv)) if args.ib_csv is not None else project / "ib.csv"
+    if role is None or subset.parent != project or args.inventory_checked:
+        print("H4: hosts 未更新：未取得当前项目可复核的清单。", file=sys.stderr)
+        return None
+    report_parent = Path(os.path.abspath(args.report)).parent if args.report is not None else Path.cwd() / "xdr-initial-setup-logs"
+
+    def bind():
+        digests = {"status": "compared"}
+        master = project / "02-devices_config.csv"
+        with etc_hosts._held_parent(project, owner_uid=operator_uid, private=False) as project_fd:
+            directory = os.fstat(project_fd)
+            custody = dict(owner_uid=operator_uid, private_parent=False,
+                           parent_identity=(directory.st_dev, directory.st_ino))
+            entry = os.stat(subset.name, dir_fd=project_fd, follow_symlinks=False)
+            template_link = stat.S_ISLNK(entry.st_mode)
+            if template_link and not (
+                subset.name == "ib.csv" and entry.st_uid == operator_uid and entry.st_nlink == 1
+                and os.readlink(subset.name, dir_fd=project_fd) == master.name
+            ):
+                raise ValueError("not the delivered default inventory link")
+            # Never open through ib.csv when it is the shipped link. Read its literal
+            # sibling under the same owned directory and the usual regular-file checks.
+            with etc_hosts._held_private_snapshot(master, **custody) as raw:
+                digests["master_sha256"] = hashlib.sha256(raw).hexdigest()
+            if template_link:
+                if etc_hosts._stamp(entry) != etc_hosts._stamp(
+                    os.stat(subset.name, dir_fd=project_fd, follow_symlinks=False)
+                ):
+                    raise ValueError("default inventory link changed")
+                digests["subset_sha256"] = digests["master_sha256"]
+            else:
+                with etc_hosts._held_private_snapshot(subset, **custody) as raw:
+                    digests["subset_sha256"] = hashlib.sha256(raw).hexdigest()
+        return digests
+
+    try:
+        expected = bind()
+        nonce = os.urandom(16).hex()
+        reader, writer = os.pipe()
+    except (OSError, ValueError):
+        print("H4: hosts 未更新：无法绑定本次权威清单或管道。", file=sys.stderr)
+        return None  # No child started yet; preserve the original operator call.
+    try:
+        try:
+            os.set_blocking(reader, False)
+            os.set_blocking(writer, False)
+            fds = (writer,) if args.credentials_fd is None else (args.credentials_fd, writer)
+            code = launch(f"{writer}:{nonce}", fds)
+        finally:
+            os.close(writer)
+        names = _read_owned_h4_summary(reader, child_rc=code, expected_path=None, expected_uid=operator_uid,
+            expected_project=project.name, expected_run_id=nonce, expected_inventory=expected,
+            report_parent=report_parent)
+        if not names:
+            print("H4: hosts 未更新：本次子进程没有可核验的 APPLY 成功记录。", file=sys.stderr)
+            return code
+        try:
+            if expected != bind():
+                raise ValueError("changed inventory")
+            rows = etc_hosts.read_bound_master_inventory(project, expected["master_sha256"], operator_uid=operator_uid)
+            if not rows or _capture_native_init_role(role) != role:
+                raise ValueError("unbound management role or master")
+            selected = names & {row["hostname"] for row in rows}
+            if not selected:
+                raise ValueError("no matching verified device")
+            status, outcomes = etc_hosts.update_native_hosts_with_outcomes(
+                project=project.name, rows=rows, verified_device_names=selected)
+            print(f"H4: hosts {status}", file=sys.stderr)
+            for name, outcome, reason in outcomes:
+                print(f"  {name}: {outcome} ({reason})", file=sys.stderr)
+        except (OSError, ValueError):
+            print("H4: hosts 未更新：角色、权威清单或目标校验失败。", file=sys.stderr)
+        return code
+    finally:
+        os.close(reader)
+
+
+def _run_owned_h4_handoff(
+    fixture_root, *, project, inventory, allowed_names, credentials_fd, launch,
+):
+    """Exercise a same-UID owned invocation, without a real identity or hosts-write route.
+
+    The trusted synchronous launch fixture only borrows its descriptors;
+    it must neither close nor rebind them in the parent's descriptor table.
+    """
+    etc_hosts = _import_tools("tools.etc_hosts")
+
+    fixture_root = Path(fixture_root)
+    if (fixture_root.anchor != "/" or not fixture_root.name or ".." in fixture_root.parts
+            or not callable(launch) or type(allowed_names) is not frozenset):
+        raise ValueError("invalid owned H4 invocation")
+    if credentials_fd is not None:
+        if type(credentials_fd) is not int or credentials_fd < 3:
+            raise ValueError("invalid existing credentials descriptor")
+        os.fstat(credentials_fd)   # Borrow only; never consume it.
+    expected_inventory = dict(inventory)
+    run_id = os.urandom(16).hex()
+    name = "h4-owned-" + run_id
+    directory = fixture_root / name
+    summary_path = directory / "summary.json"
+    with etc_hosts._held_parent(fixture_root) as root_fd:
+        os.mkdir(name, 0o700, dir_fd=root_fd)   # Never reuse a previous invocation.
+        original = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        expected_identity = original.st_dev, original.st_ino
+        with etc_hosts._held_parent(directory) as invocation_fd:
+            opened = os.fstat(invocation_fd)
+            if (opened.st_dev, opened.st_ino) != expected_identity:
+                raise ValueError("private H4 invocation directory changed")
+            reader, writer = os.pipe()
+            try:
+                try:
+                    for descriptor in (reader, writer):
+                        os.set_blocking(descriptor, False)
+                    pass_fds = (writer,) if credentials_fd is None else (credentials_fd, writer)
+                    code = launch(summary_path=summary_path, run_id=run_id,
+                                  summary_fd=writer, pass_fds=pass_fds)
+                finally:
+                    os.close(writer)   # EOF is required before accepting a locator.
+                verified = _read_owned_h4_summary(
+                    reader, child_rc=code, expected_path=summary_path,
+                    expected_uid=opened.st_uid, expected_project=project,
+                    expected_run_id=run_id, expected_inventory=expected_inventory,
+                    expected_parent_identity=expected_identity,
+                )
+                selected = verified & allowed_names if verified else None
+                return code, (selected or None)
+            finally:
+                os.close(reader)
+
+
+@contextmanager
+def _h4_operator_receipt(token, credentials_fd):
+    """Own only the parent's anonymous summary writer, never the existing D1 reader."""
+    etc_hosts = _import_tools("tools.etc_hosts")
+
+    match = re.fullmatch(r"([1-9][0-9]{0,8}):([0-9a-f]{32})", token) if isinstance(token, str) else None
+    if match is None or os.geteuid() == 0 or os.environ.get("HTTP_ZTP_ROOT_PARENT") != "1":
+        raise SetupError("invalid H4 parent receipt")
+    writer = int(match[1])
+    try:
+        etc_hosts._handoff_pipe_limit(writer, os.O_WRONLY)
+        if credentials_fd is not None and os.path.samestat(os.fstat(writer), os.fstat(credentials_fd)):
+            raise ValueError("aliased D1 descriptor")
+        os.set_inheritable(writer, False)
+    except (OSError, ValueError):
+        raise SetupError("invalid H4 parent receipt descriptor") from None
+    try:
+        yield writer, match[2]
+    finally:
+        os.close(writer)
+
+
+def _write_current_setup_summary(path, evidence, receipt, inventory):
+    if receipt is None:
+        # Keep the original checked result stream for ordinary INIT runs.
+        with path.open("x", encoding="utf-8") as handle:
+            os.chmod(path, 0o600)
+            handle.write(json.dumps(evidence, indent=2) + "\n")
+        return
+    evidence = dict(evidence, run_id=receipt[1], inventory_check=inventory)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
+                   "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(json.dumps(evidence, indent=2) + "\n")
+    # An absent locator does not alter the child's actual result.
+    _emit_owned_h4_apply_summary(path, evidence=evidence, writer_fd=receipt[0])
+
+
+def _emit_owned_h4_apply_summary(path, *, evidence, writer_fd) -> bool:
+    """Offer an exact private APPLY summary locator; no host role or write authority."""
+    etc_hosts = _import_tools("tools.etc_hosts")
+
+    if (type(evidence) is not dict or evidence.get("schema_version") != RESULT_SCHEMA_VERSION
+            or evidence.get("mode") != "APPLY" or evidence.get("result") not in ("SUCCESS", "INCOMPLETE")):
+        return False
+    records = evidence.get("records")
+    if type(records) is not dict or not any(
+            type(record) is dict and record.get("verified_complete") is True
+            for record in records.values()):
+        return False
+    try:
+        path = Path(path)
+        if path.name != "summary.json":
+            return False
+        expected = (json.dumps(evidence, indent=2) + "\n").encode("utf-8")
+        with etc_hosts._held_private_snapshot(path, exact_mode=0o600) as actual:
+            return actual == expected and etc_hosts.write_handoff_path(writer_fd, path)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 @_jump_session_lifetime()
 def main(*, method_cycle=None) -> int:
     """One run: inputs, cache, credentials, snapshots, task queue, summary.
@@ -11725,6 +12108,7 @@ def main(*, method_cycle=None) -> int:
     the summary, all in this parent process.
     """
     global REPORT_HANDLE, _CONSOLE_VERBOSE, _CREDENTIALS_FD_MODE, _JUMP_SESSIONS
+    _h4_receipt = _H4_CHILD_RECEIPT.get() if method_cycle is None else None
     args = parse_args()
     replace_mode = getattr(args, "config_mode", "patch") == "replace"
     replace_bindings = {}
@@ -12514,10 +12898,12 @@ def main(*, method_cycle=None) -> int:
         f"filtered-ib={selected_candidate_count-len(ready_tasks)} ready-ib={len(ready_tasks)} "
         f"(prerequisite-blocked={len(targets)-len(ready_tasks)} "
         f"unmapped={selected_candidate_count-len(targets)})")
+    if _h4_receipt is not None:
+        args._h4_run_id = _h4_receipt[1]
     batch = run_prepared_tasks(
         ready_tasks, args, policy, initial_ib_password, services, public_keys,
         management_private_key, authority=runtime_authority, method_cycle=method_cycle,
-        preflight_records=records)
+        preflight_records=records, **({"h4_summary_fd": _h4_receipt[0]} if _h4_receipt is not None else {}))
     outcomes.update(batch["outcomes"])
     records.update(batch["records"])
     for target in targets:
@@ -12600,9 +12986,7 @@ def main(*, method_cycle=None) -> int:
                 "eth1_hints": cache_payload["eth1_hints"],
                 "summary": initial_setup_facts(records, direct_rows)}
     results_path = Path(batch["log_dir"]) / "summary.json"
-    with results_path.open("x", encoding="utf-8") as handle:
-        os.chmod(results_path, 0o600)
-        handle.write(json.dumps(evidence, indent=2) + "\n")
+    _write_current_setup_summary(results_path, evidence, _h4_receipt, inventory_check)
     log(f"Structured results: {results_path}")
     if method_cycle is not None:
         method_cycle.close()

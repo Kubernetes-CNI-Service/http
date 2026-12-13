@@ -35,12 +35,14 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import replace
+from inspect import signature
 import json
 import multiprocessing
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
 import shlex
+import stat
 import sys
 import tempfile
 import threading
@@ -51,6 +53,7 @@ from unittest.mock import patch
 
 from test_cases.module_loader import load_script
 from test_cases.initial_setup_jump_fixture import legacy_jump_sessions_factory
+from test_cases.native_cpld_physical_io import owned_test_root
 
 ROOT = Path(__file__).resolve().parents[1]
 INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
@@ -117,6 +120,117 @@ def run_local_pool(simulated, *, count=17, apply=False, yes=False, timeout=20, p
 
 
 class WorkerQueueTests(unittest.TestCase):
+    def test_only_h4_writer_joins_the_existing_fork_worker_close_list(self):
+        # v3.1.10 WP-2: only the owning INIT child may hand the summary path
+        # back. Exercise the real scheduler's worker arguments, not an OS
+        # fork, handoff emission, identity transition, or actual hosts write.
+        def forbidden(*args, **kwargs):
+            self.fail("Not an owned scheduler test operation")
+
+        def identity(fd):
+            item = os.fstat(fd)
+            return (item.st_dev, item.st_ino, stat.S_IFMT(item.st_mode))
+
+        def close_if_owned(fd, original):
+            try:
+                current = identity(fd)
+            except OSError:
+                return
+            if current == original:
+                os.close(fd)
+
+        for handoff in (False, True):
+            with self.subTest(handoff=handoff), ExitStack() as stack:
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                    dir=owned_test_root()))).resolve(strict=True)
+
+                def owned_pipe():
+                    pair = os.pipe()
+                    for fd in pair:
+                        stack.callback(close_if_owned, fd, identity(fd))
+                        os.set_blocking(fd, False)
+                    return pair
+
+                h4_read, h4_write = owned_pipe()
+                d1_read, d1_write = owned_pipe()
+                self.assertEqual(os.write(d1_write, b"{}"), 2)
+                own_fds = (h4_read, h4_write, d1_read, d1_write)
+                before = tuple(identity(fd) for fd in own_fds)
+                ipc_pairs, constructions, run_dirs = [], [], []
+
+                class Endpoint:
+                    def __init__(self, fd):
+                        self.fd, self.closed = fd, False
+
+                    def fileno(self):
+                        return self.fd
+
+                    def close(self):
+                        if not self.closed:
+                            os.close(self.fd)
+                            self.closed = True
+
+                def mock_pipe(*, duplex):
+                    self.assertIs(duplex, True)
+                    endpoints = tuple(Endpoint(fd) for fd in owned_pipe())
+                    ipc_pairs.append(endpoints)
+                    return endpoints
+
+                def real_owned_mkdtemp(*, prefix, dir):
+                    self.assertEqual(dir, directory)
+                    run_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+                    run_dirs.append(run_dir)
+                    return str(run_dir)
+
+                def refuse_start():
+                    raise OSError("controlled synthetic fork refused")
+
+                def capture_worker(*, target, args):
+                    self.assertIs(target, app._worker_entry)
+                    parent, child = ipc_pairs[-1]
+                    self.assertIs(args[0], child)
+                    fd_list = tuple(args[-1])
+                    self.assertGreaterEqual(len(fd_list), 2)
+                    log_fd = fd_list[1]
+                    log = (run_dirs[-1] / (args[1].target.ib.hostname + ".log")).lstat()
+                    self.assertTrue(stat.S_ISREG(log.st_mode))
+                    self.assertEqual((log.st_uid, stat.S_IMODE(log.st_mode)), (os.geteuid(), 0o600))
+                    self.assertEqual(identity(log_fd), (log.st_dev, log.st_ino, stat.S_IFREG))
+                    constructions.append((fd_list, (parent.fileno(), log_fd)))
+                    return SimpleNamespace(start=refuse_start)
+
+                def fork_context(method):
+                    self.assertEqual(method, "fork")
+                    return SimpleNamespace(Event=threading.Event, Pipe=mock_pipe,
+                                           Process=capture_worker)
+
+                args = SimpleNamespace(max_workers=16, task_timeout=20, apply=False,
+                                       yes=False, report=directory / "report.log")
+                kwargs = {}
+                if "h4_summary_fd" in signature(app.run_prepared_tasks).parameters:
+                    kwargs["h4_summary_fd"] = h4_write if handoff else None
+                with patch.multiple(app,
+                                    tempfile=SimpleNamespace(mkdtemp=real_owned_mkdtemp),
+                                    multiprocessing=SimpleNamespace(get_context=fork_context),
+                                    subprocess=SimpleNamespace(Popen=forbidden, run=forbidden),
+                                    execute_ib_task=forbidden, interactive_run=forbidden,
+                                    log=lambda *args, **kwargs: None):
+                    result = app.run_prepared_tasks(lifecycle_tasks(17), args, None,
+                                                    "", None, [], None, **kwargs)
+
+                self.assertEqual(result["workers"], 2)
+                self.assertIn("controlled synthetic fork refused", result["fatal"])
+                self.assertEqual(len(constructions), 1)
+                self.assertEqual(len(ipc_pairs), 1)
+                self.assertTrue(all(endpoint.closed for endpoint in ipc_pairs[0]))
+                self.assertEqual(tuple(identity(fd) for fd in own_fds), before)
+                self.assertEqual(os.read(d1_read, 2), b"{}")
+                actual, ordinary = constructions[0]
+                self.assertNotIn(h4_read, actual)
+                self.assertNotIn(d1_read, actual)
+                self.assertNotIn(d1_write, actual)
+                self.assertCountEqual(actual, (*ordinary, h4_write) if handoff else ordinary)
+
     # -- v15 GlobalWorkerSchedulerTests --------------------------------------------------------------
     # v15 GlobalWorkerSchedulerTests.test_worker_count_is_ceil_n_over_16_and_never_over_16
     # (test_desktop_initial_setup.py:1078); CURRENT-CONTRACT.md:64.

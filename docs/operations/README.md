@@ -1,5 +1,29 @@
 # 运行与恢复
 
+## Native 管理服务器如何启用项目 hosts 更新（H4）
+
+IB initial-setup 没有 LOAD 的显式主机角色参数。仅当这台机器确实是 **Linux 原生管理服务器**，才由管理员在本机为 initial-setup 放置
+`/etc/http-ztp-native/h4-host-role.json`。这是主机声明，不随项目、发布包或容器分发。
+文件内容示例（UTF-8，字段必须正好是这三个，不能重复）：
+
+```json
+{"schema_version":1,"runtime":"native","host_role":"management-server"}
+```
+
+从 `/`、`/etc` 到 `/etc/http-ztp-native` 必须都是 root 所有、非符号链接的目录，
+组和其他用户不可写；声明本身必须是同样不可由组/其他用户写的 root 普通文件，
+非链接、硬链接数为 1、大小 1 至 4096 字节。例如专用目录可用 0755、文件 0644。
+这不是修改既有系统目录权限的要求。不在工作站或 Docker 放置声明；
+`--host-role`、`--execution-mode`、环境变量和项目里的同名文件都不能替代它。
+
+无需额外运行 hosts 命令。普通 Linux Native LOAD 以 root 运行，按其显式 `--host-role management-server` 识别管理端，不要求上述声明文件。在本次 release 已提交、权限修复完成后，
+释放部署锁前，按本次绑定的 `02-devices_config.csv` 更新；dry-run、导入和失败路径不更新。
+普通 IB initial-setup 需由 root（可通过 sudo）启动实际 APPLY；父进程核对本次子进程交回的
+summary 与绑定的主清单、IB 子清单。退出 0 或 2 都只取本次 `verified_complete` 的设备，
+不使用“最新”旧报告。直接以操作员身份运行不写。initial-setup 在写前重核管理员声明；
+缺声明、权限不符或运行中被调换时不应改 hosts。不要把父命令成功当作 hosts 已写。
+验证按[现场卡 TC-REAL-H4-ETC-HOSTS-001](../../test_cases/REAL_ENVIRONMENT.md#tc-real-h4-etc-hosts-001)。
+
 Docker 首次部署优先用参数化 `init` 原子生成私有配置；AIR mini 示例为：
 
 ```bash

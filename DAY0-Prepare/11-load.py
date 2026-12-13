@@ -3650,7 +3650,7 @@ def _sha256(path: Path) -> str:
 
 def _stable_regular_bytes(
     path: Path, label: str, *, maximum_size: int,
-    required_uid: int | None = None, exact_mode: int | None = None,
+    required_uid: int | None = None, exact_mode: int | None = None, allow_writable: bool = False,
 ) -> tuple[bytes, os.stat_result]:
     """Read one trust anchor without following or racing its pathname."""
     descriptor = -1
@@ -3665,7 +3665,7 @@ def _stable_regular_bytes(
             or before.st_nlink != 1
             or before.st_size <= 0
             or before.st_size > maximum_size
-            or before.st_mode & 0o022
+            or (not allow_writable and before.st_mode & 0o022)
             or (required_uid is not None and before.st_uid != required_uid)
             or (exact_mode is not None and stat.S_IMODE(before.st_mode) != exact_mode)
             or (before.st_dev, before.st_ino) != (direct.st_dev, direct.st_ino)
@@ -9089,6 +9089,14 @@ def _project_inventory_authority(
     project: Path, devices_file: Path,
 ) -> tuple[str, dict[str, object]]:
     """Bind one safe inventory file to its canonical project-relative path."""
+    relative, read_path = _project_inventory_source(project, devices_file)
+    identity = _stable_regular_identity(read_path, "splitter inventory", maximum_size=64 * 1024 * 1024,
+                                        allow_writable=relative == Path("02-devices_config.csv"))
+    return PurePosixPath(*relative.parts).as_posix(), identity
+
+
+def _project_inventory_source(project: Path, devices_file: Path) -> tuple[Path, Path]:
+    """Select the same authorized input for load's splitter identity and its H4 projection."""
     read_path = devices_file
     try:
         project_root = project.resolve(strict=True)
@@ -9114,14 +9122,7 @@ def _project_inventory_authority(
         ) from exc
     if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
         raise LoadError(f"splitter inventory project-relative path 无效：{relative}")
-    identity = _stable_regular_identity(
-        read_path, "splitter inventory", maximum_size=64 * 1024 * 1024,
-        # The customer-authored project-root CSV historically permits normal
-        # collaborative 0664 permissions. Only load's private derived file is
-        # a generated trust anchor and must reject group/world write bits.
-        allow_writable=relative == Path("02-devices_config.csv"),
-    )
-    return PurePosixPath(*relative.parts).as_posix(), identity
+    return relative, read_path
 
 
 def _current_splitter_provenance(
@@ -13114,9 +13115,94 @@ def _restore_pending_marker(project: Path, selector_target: str) -> Path:
     return project / "99-output-ztp/rollback-receipts" / f"{Path(selector_target).name}.restore-pending"
 
 
+def _warn_h4_fixture(message: str) -> None:
+    try:
+        warn(message)
+    except OSError:
+        # Reporting must not turn an already finished deployment into failure.
+        pass
+
+
+def _h4_load_outside_container() -> bool:
+    # An explicit management role does not prove that LOAD runs outside a container.
+    for marker in ("/.dockerenv", "/run/.containerenv", "/run/systemd/container"):
+        try:
+            os.lstat(marker)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _apply_current_native_h4(project, inputs, lock):
+    import etc_hosts
+    _require_runtime_lock_guard(lock)
+    master = project / "02-devices_config.csv"
+    expected = (inputs.source_identities or {}).get("devices")
+    if inputs.devices_file != master or not expected:
+        raise LoadError("H4: unbound master")
+    # Reuse LOAD's authorized original (including its explicit R-014 link), never mini/effective devices.
+    # The parent commit establishes the exact byte digest, not directory mode or ownership of a test fixture.
+    relative, source = _project_inventory_source(project, master)
+    raw, _ = _stable_regular_bytes(source, "H4 master", maximum_size=64*1024*1024,
+                                   allow_writable=relative == Path("02-devices_config.csv"))
+    rows = etc_hosts.project_bound_master_rows(raw, expected)
+    if rows is None or (relative, source) != _project_inventory_source(project, master):
+        raise LoadError("H4: no bound master rows")
+    if not _h4_load_outside_container():
+        raise LoadError("H4: native execution not established")
+    _require_runtime_lock_guard(lock)
+    status, outcomes = etc_hosts.update_native_hosts_with_outcomes(
+        project=project.name, rows=rows, verified_device_names=frozenset(row["hostname"] for row in rows))
+    if status == "refused":
+        _warn_h4_fixture("H4 hosts 未更新：写入被拒绝")
+    for hostname, outcome, reason in outcomes:
+        if outcome == "skipped":
+            _warn_h4_fixture(f"H4 hosts 跳过 {hostname}: {reason}")
+
+
+def _apply_owned_h4_fixture(fixture_root: Path, project: Path, inputs: ProjectInputs,
+                            deployment_lock_descriptor: int) -> None:
+    """Exercise only a programmatically supplied private target; no CLI/env authority."""
+    from tools import etc_hosts
+
+    if (not isinstance(fixture_root, Path) or fixture_root.anchor != "/"
+            or ".." in fixture_root.parts or project == fixture_root
+            or not project.is_relative_to(fixture_root)
+            or inputs.devices_file != project / "02-devices_config.csv"):
+        _warn_h4_fixture("H4 hosts fixture refused: project or master is not bound")
+        return
+    with etc_hosts._held_parent(fixture_root) as directory_fd:
+        initial_root = os.fstat(directory_fd)
+        _require_runtime_lock_guard(deployment_lock_descriptor)
+        expected_sha256 = (inputs.source_identities or {}).get("devices")
+        rows = etc_hosts.read_bound_master_inventory(project, expected_sha256)
+        if rows is None:
+            _warn_h4_fixture("H4 hosts fixture refused: exact master inventory is unavailable")
+            return
+        with etc_hosts._held_parent(fixture_root) as current_fd:
+            latest_root = os.fstat(current_fd)
+            if (initial_root.st_dev, initial_root.st_ino) != (latest_root.st_dev, latest_root.st_ino):
+                _warn_h4_fixture("H4 hosts fixture refused: target directory changed")
+                return
+            _require_runtime_lock_guard(deployment_lock_descriptor)
+            status, outcomes = etc_hosts.update_managed_hosts_with_outcomes(
+                fixture_root / "synthetic.hosts", project=project.name, rows=rows,
+                verified_device_names=frozenset(row["hostname"] for row in rows),
+            )
+    if status == "refused":
+        _warn_h4_fixture("H4 hosts fixture refused: no file was updated")
+    for hostname, outcome, reason in outcomes:
+        if outcome == "skipped":
+            _warn_h4_fixture(f"H4 hosts 跳过 {hostname}: {reason}")
+
+
 def main(
     argv: list[str] | None = None, *,
     import_started_at: datetime | None = None,
+    _h4_fixture_root: Path | None = None,
 ) -> int:
     requested_argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
@@ -14125,6 +14211,21 @@ def main(
                 )
             except BaseException as cleanup_exc:
                 final_cleanup_errors.append(("项目权限改正", cleanup_exc))
+        # LOAD has an explicit host role; unlike INIT it does not consult a second role declaration.
+        if (completed_successfully and not final_cleanup_errors
+                and not args.dry_run and import_selector is None
+                and import_selection is None and release_committed and permission_repair_ready
+                and host_os.casefold() == "linux" and host_role == "management-server"
+                and type(runtime_backend_instance) is SystemdRuntimeBackend):
+            try:
+                if _h4_fixture_root is None:
+                    _apply_current_native_h4(project, inputs, deployment_lock_descriptor)
+                else:
+                    _apply_owned_h4_fixture(_h4_fixture_root, project, inputs, deployment_lock_descriptor)
+            except Exception:
+                _warn_h4_fixture("H4 hosts failed; load result unchanged")
+            except BaseException as cleanup_exc:
+                final_cleanup_errors.append(("H4 hosts 夹具中断", cleanup_exc))
         try:
             release_deployment_lock(deployment_lock_descriptor)
         except BaseException as cleanup_exc:

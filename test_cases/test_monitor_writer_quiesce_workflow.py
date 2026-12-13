@@ -29,6 +29,7 @@ if os.fspath(TOOLS) not in sys.path:
 from deployment_lock import DeploymentLockError
 from test_cases.ns1_monitor_stop_source_layer import restore_ns1_runtime_tree
 from test_cases.ns2_load_report_source_layer import _restore as _restore_reviewed_source_regions
+from test_cases.ns3_load_report_source_layer import LOAD_REGIONS as _NS3_REVIEWED_LOAD_REGIONS
 from test_cases.ns3_load_report_source_layer import restore_ns3_load_report_trees
 
 
@@ -863,7 +864,330 @@ _R039_FEEDBACK_REGIONS = (
 )
 
 
+# H4 additions/replacements on the ZTP-MOVE source. Reuse the exact previously reviewed
+# NS3 main text; no historical pin or R039 table is replaced. This restores only
+# load -> report, not an H4 hosts-write certificate.
+_H4_LOAD_PREVIOUS_MAIN = _NS3_REVIEWED_LOAD_REGIONS[0][-1]
+_H4_LOAD_REGIONS = (
+    ('replace', '_stable_regular_bytes', 248, 248,
+        '938229301f74ab36165c424f9ddb16e172fdb93df5af23266c4aaf1b0ee9844d', '44e868d8ff0771b68e76d5ea8b0f8606f7f1a098cc9362abfe47d02953164146',
+        (
+        'def _stable_regular_bytes(\n'
+        '    path: Path, label: str, *, maximum_size: int,\n'
+        '    required_uid: int | None = None, exact_mode: int | None = None,\n'
+        ') -> tuple[bytes, os.stat_result]:\n'
+        '    """Read one trust anchor without following or racing its pathname."""\n'
+        '    descriptor = -1\n'
+        '    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)\n'
+        '    flags |= getattr(os, "O_NOFOLLOW", 0)\n'
+        '    try:\n'
+        '        descriptor = os.open(path, flags)\n'
+        '        before = os.fstat(descriptor)\n'
+        '        direct = os.lstat(path)\n'
+        '        if (\n'
+        '            not stat.S_ISREG(before.st_mode)\n'
+        '            or before.st_nlink != 1\n'
+        '            or before.st_size <= 0\n'
+        '            or before.st_size > maximum_size\n'
+        '            or before.st_mode & 0o022\n'
+        '            or (required_uid is not None and before.st_uid != required_uid)\n'
+        '            or (exact_mode is not None and stat.S_IMODE(before.st_mode) != exact_mode)\n'
+        '            or (before.st_dev, before.st_ino) != (direct.st_dev, direct.st_ino)\n'
+        '        ):\n'
+        '            raise LoadError(f"{label} 必须是安全的 single-link 普通文件：{path}")\n'
+        '        remaining = before.st_size\n'
+        '        blocks: list[bytes] = []\n'
+        '        while remaining:\n'
+        '            block = os.read(descriptor, min(remaining, 4 * 1024 * 1024))\n'
+        '            if not block:\n'
+        '                raise LoadError(f"{label} 在读取时被截断：{path}")\n'
+        '            blocks.append(block)\n'
+        '            remaining -= len(block)\n'
+        '        if os.read(descriptor, 1):\n'
+        '            raise LoadError(f"{label} 在读取时增长：{path}")\n'
+        '        after = os.fstat(descriptor)\n'
+        '        current = os.lstat(path)\n'
+        '        identity_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")\n'
+        '        if any(\n'
+        '            getattr(before, field) != getattr(after, field)\n'
+        '            for field in identity_fields\n'
+        '        ) or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):\n'
+        '            raise LoadError(f"{label} 在读取期间发生变化：{path}")\n'
+        '        return b"".join(blocks), before\n'
+        '    except OSError as exc:\n'
+        '        raise LoadError(f"无法安全读取{label}：{path}: {exc}") from exc\n'
+        '    finally:\n'
+        '        if descriptor >= 0:\n'
+        '            os.close(descriptor)\n'
+    ),
+        (
+        'def _stable_regular_bytes(\n'
+        '    path: Path, label: str, *, maximum_size: int,\n'
+        '    required_uid: int | None = None, exact_mode: int | None = None, allow_writable: bool = False,\n'
+        ') -> tuple[bytes, os.stat_result]:\n'
+        '    """Read one trust anchor without following or racing its pathname."""\n'
+        '    descriptor = -1\n'
+        '    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)\n'
+        '    flags |= getattr(os, "O_NOFOLLOW", 0)\n'
+        '    try:\n'
+        '        descriptor = os.open(path, flags)\n'
+        '        before = os.fstat(descriptor)\n'
+        '        direct = os.lstat(path)\n'
+        '        if (\n'
+        '            not stat.S_ISREG(before.st_mode)\n'
+        '            or before.st_nlink != 1\n'
+        '            or before.st_size <= 0\n'
+        '            or before.st_size > maximum_size\n'
+        '            or (not allow_writable and before.st_mode & 0o022)\n'
+        '            or (required_uid is not None and before.st_uid != required_uid)\n'
+        '            or (exact_mode is not None and stat.S_IMODE(before.st_mode) != exact_mode)\n'
+        '            or (before.st_dev, before.st_ino) != (direct.st_dev, direct.st_ino)\n'
+        '        ):\n'
+        '            raise LoadError(f"{label} 必须是安全的 single-link 普通文件：{path}")\n'
+        '        remaining = before.st_size\n'
+        '        blocks: list[bytes] = []\n'
+        '        while remaining:\n'
+        '            block = os.read(descriptor, min(remaining, 4 * 1024 * 1024))\n'
+        '            if not block:\n'
+        '                raise LoadError(f"{label} 在读取时被截断：{path}")\n'
+        '            blocks.append(block)\n'
+        '            remaining -= len(block)\n'
+        '        if os.read(descriptor, 1):\n'
+        '            raise LoadError(f"{label} 在读取时增长：{path}")\n'
+        '        after = os.fstat(descriptor)\n'
+        '        current = os.lstat(path)\n'
+        '        identity_fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")\n'
+        '        if any(\n'
+        '            getattr(before, field) != getattr(after, field)\n'
+        '            for field in identity_fields\n'
+        '        ) or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):\n'
+        '            raise LoadError(f"{label} 在读取期间发生变化：{path}")\n'
+        '        return b"".join(blocks), before\n'
+        '    except OSError as exc:\n'
+        '        raise LoadError(f"无法安全读取{label}：{path}: {exc}") from exc\n'
+        '    finally:\n'
+        '        if descriptor >= 0:\n'
+        '            os.close(descriptor)\n'
+    )),
+    ('replace', '_project_inventory_authority', 384, 384,
+        'ce314a4efdc6395bd48611edc76d2f3edbafbe203408ca64c056adcfc277bd1f', '78f67b138372183d5ef5941e61d635adf4d07417c794ac6fa3e20fd2fd087c45',
+        (
+        'def _project_inventory_authority(\n'
+        '    project: Path, devices_file: Path,\n'
+        ') -> tuple[str, dict[str, object]]:\n'
+        '    """Bind one safe inventory file to its canonical project-relative path."""\n'
+        '    read_path = devices_file\n'
+        '    try:\n'
+        '        project_root = project.resolve(strict=True)\n'
+        '        if not project_root.is_dir():\n'
+        '            raise LoadError(f"splitter inventory project 不是目录：{project}")\n'
+        '        resolved = devices_file.resolve(strict=True)\n'
+        '        try:\n'
+        '            relative = resolved.relative_to(project_root)\n'
+        '        except ValueError:\n'
+        "            # R-014 第 3 条: the project's own 02-devices_config.csv may be the user's link to a file outside the\n"
+        "            # project (RV5 pending 3); it keeps that project name and is bound by its target's bytes.\n"
+        '            if (devices_file.name != "02-devices_config.csv"\n'
+        '                    or devices_file.parent.resolve(strict=True) != project_root\n'
+        '                    or _user_linked_input_target(\n'
+        '                        project_root, "devices", devices_file.name) != resolved):\n'
+        '                raise\n'
+        '            relative, read_path = Path(devices_file.name), resolved\n'
+        '    except LoadError:\n'
+        '        raise\n'
+        '    except (OSError, RuntimeError, ValueError) as exc:\n'
+        '        raise LoadError(\n'
+        '            f"splitter inventory 必须位于当前 project 内：{devices_file}: {exc}"\n'
+        '        ) from exc\n'
+        '    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):\n'
+        '        raise LoadError(f"splitter inventory project-relative path 无效：{relative}")\n'
+        '    identity = _stable_regular_identity(\n'
+        '        read_path, "splitter inventory", maximum_size=64 * 1024 * 1024,\n'
+        '        # The customer-authored project-root CSV historically permits normal\n'
+        "        # collaborative 0664 permissions. Only load's private derived file is\n"
+        '        # a generated trust anchor and must reject group/world write bits.\n'
+        '        allow_writable=relative == Path("02-devices_config.csv"),\n'
+        '    )\n'
+        '    return PurePosixPath(*relative.parts).as_posix(), identity\n'
+    ),
+        (
+        'def _project_inventory_authority(\n'
+        '    project: Path, devices_file: Path,\n'
+        ') -> tuple[str, dict[str, object]]:\n'
+        '    """Bind one safe inventory file to its canonical project-relative path."""\n'
+        '    relative, read_path = _project_inventory_source(project, devices_file)\n'
+        '    identity = _stable_regular_identity(read_path, "splitter inventory", maximum_size=64 * 1024 * 1024,\n'
+        '                                        allow_writable=relative == Path("02-devices_config.csv"))\n'
+        '    return PurePosixPath(*relative.parts).as_posix(), identity\n'
+    )),
+    ('insert', '_project_inventory_source', None, 385,
+        None, '62755a7f5ae54f8a1596318be2fde8cfe71303671d8629d409ad2aa886252f1b',
+        '',
+        (
+        'def _project_inventory_source(project: Path, devices_file: Path) -> tuple[Path, Path]:\n'
+        '    """Select the same authorized input for load\'s splitter identity and its H4 projection."""\n'
+        '    read_path = devices_file\n'
+        '    try:\n'
+        '        project_root = project.resolve(strict=True)\n'
+        '        if not project_root.is_dir():\n'
+        '            raise LoadError(f"splitter inventory project 不是目录：{project}")\n'
+        '        resolved = devices_file.resolve(strict=True)\n'
+        '        try:\n'
+        '            relative = resolved.relative_to(project_root)\n'
+        '        except ValueError:\n'
+        "            # R-014 第 3 条: the project's own 02-devices_config.csv may be the user's link to a file outside the\n"
+        "            # project (RV5 pending 3); it keeps that project name and is bound by its target's bytes.\n"
+        '            if (devices_file.name != "02-devices_config.csv"\n'
+        '                    or devices_file.parent.resolve(strict=True) != project_root\n'
+        '                    or _user_linked_input_target(\n'
+        '                        project_root, "devices", devices_file.name) != resolved):\n'
+        '                raise\n'
+        '            relative, read_path = Path(devices_file.name), resolved\n'
+        '    except LoadError:\n'
+        '        raise\n'
+        '    except (OSError, RuntimeError, ValueError) as exc:\n'
+        '        raise LoadError(\n'
+        '            f"splitter inventory 必须位于当前 project 内：{devices_file}: {exc}"\n'
+        '        ) from exc\n'
+        '    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):\n'
+        '        raise LoadError(f"splitter inventory project-relative path 无效：{relative}")\n'
+        '    return relative, read_path\n'
+    )),
+    ('insert', '_warn_h4_fixture', None, 466,
+        None, '8f453e3341e1f1fa686cdba17cd6bd499cd08e4b2620ca763140aaa7223da462',
+        '',
+        (
+        'def _warn_h4_fixture(message: str) -> None:\n'
+        '    try:\n'
+        '        warn(message)\n'
+        '    except OSError:\n'
+        '        # Reporting must not turn an already finished deployment into failure.\n'
+        '        pass\n'
+    )),
+    ('insert', '_h4_load_outside_container', None, 467,
+        None, '9d5fea21cd9eb75c3768e902ba00a3caa122bd1dd37d886f94f48ded338bccb6',
+        '',
+        (
+        'def _h4_load_outside_container() -> bool:\n'
+        '    # An explicit management role does not prove that LOAD runs outside a container.\n'
+        '    for marker in ("/.dockerenv", "/run/.containerenv", "/run/systemd/container"):\n'
+        '        try:\n'
+        '            os.lstat(marker)\n'
+        '        except FileNotFoundError:\n'
+        '            continue\n'
+        '        except OSError:\n'
+        '            return False\n'
+        '        return False\n'
+        '    return True\n'
+    )),
+    ('insert', '_apply_current_native_h4', None, 468,
+        None, '95c156d54670c08498c9d825bf2a7774d1ea21ca17ee59f7dfd454946a904461',
+        '',
+        (
+        'def _apply_current_native_h4(project, inputs, lock):\n'
+        '    import etc_hosts\n'
+        '    _require_runtime_lock_guard(lock)\n'
+        '    master = project / "02-devices_config.csv"\n'
+        '    expected = (inputs.source_identities or {}).get("devices")\n'
+        '    if inputs.devices_file != master or not expected:\n'
+        '        raise LoadError("H4: unbound master")\n'
+        "    # Reuse LOAD's authorized original (including its explicit R-014 link), never mini/effective devices.\n"
+        '    # The parent commit establishes the exact byte digest, not directory mode or ownership of a test fixture.\n'
+        '    relative, source = _project_inventory_source(project, master)\n'
+        '    raw, _ = _stable_regular_bytes(source, "H4 master", maximum_size=64*1024*1024,\n'
+        '                                   allow_writable=relative == Path("02-devices_config.csv"))\n'
+        '    rows = etc_hosts.project_bound_master_rows(raw, expected)\n'
+        '    if rows is None or (relative, source) != _project_inventory_source(project, master):\n'
+        '        raise LoadError("H4: no bound master rows")\n'
+        '    if not _h4_load_outside_container():\n'
+        '        raise LoadError("H4: native execution not established")\n'
+        '    _require_runtime_lock_guard(lock)\n'
+        '    status, outcomes = etc_hosts.update_native_hosts_with_outcomes(\n'
+        '        project=project.name, rows=rows, verified_device_names=frozenset(row["hostname"] for row in rows))\n'
+        '    if status == "refused":\n'
+        '        _warn_h4_fixture("H4 hosts 未更新：写入被拒绝")\n'
+        '    for hostname, outcome, reason in outcomes:\n'
+        '        if outcome == "skipped":\n'
+        '            _warn_h4_fixture(f"H4 hosts 跳过 {hostname}: {reason}")\n'
+    )),
+    ('insert', '_apply_owned_h4_fixture', None, 469,
+        None, 'abdb60e8bce50c839548a792fdedd8490955b58a61a37b193bc1042710a1c992',
+        '',
+        (
+        'def _apply_owned_h4_fixture(fixture_root: Path, project: Path, inputs: ProjectInputs,\n'
+        '                            deployment_lock_descriptor: int) -> None:\n'
+        '    """Exercise only a programmatically supplied private target; no CLI/env authority."""\n'
+        '    from tools import etc_hosts\n'
+        '\n'
+        '    if (not isinstance(fixture_root, Path) or fixture_root.anchor != "/"\n'
+        '            or ".." in fixture_root.parts or project == fixture_root\n'
+        '            or not project.is_relative_to(fixture_root)\n'
+        '            or inputs.devices_file != project / "02-devices_config.csv"):\n'
+        '        _warn_h4_fixture("H4 hosts fixture refused: project or master is not bound")\n'
+        '        return\n'
+        '    with etc_hosts._held_parent(fixture_root) as directory_fd:\n'
+        '        initial_root = os.fstat(directory_fd)\n'
+        '        _require_runtime_lock_guard(deployment_lock_descriptor)\n'
+        '        expected_sha256 = (inputs.source_identities or {}).get("devices")\n'
+        '        rows = etc_hosts.read_bound_master_inventory(project, expected_sha256)\n'
+        '        if rows is None:\n'
+        '            _warn_h4_fixture("H4 hosts fixture refused: exact master inventory is unavailable")\n'
+        '            return\n'
+        '        with etc_hosts._held_parent(fixture_root) as current_fd:\n'
+        '            latest_root = os.fstat(current_fd)\n'
+        '            if (initial_root.st_dev, initial_root.st_ino) != (latest_root.st_dev, latest_root.st_ino):\n'
+        '                _warn_h4_fixture("H4 hosts fixture refused: target directory changed")\n'
+        '                return\n'
+        '            _require_runtime_lock_guard(deployment_lock_descriptor)\n'
+        '            status, outcomes = etc_hosts.update_managed_hosts_with_outcomes(\n'
+        '                fixture_root / "synthetic.hosts", project=project.name, rows=rows,\n'
+        '                verified_device_names=frozenset(row["hostname"] for row in rows),\n'
+        '            )\n'
+        '    if status == "refused":\n'
+        '        _warn_h4_fixture("H4 hosts fixture refused: no file was updated")\n'
+        '    for hostname, outcome, reason in outcomes:\n'
+        '        if outcome == "skipped":\n'
+        '            _warn_h4_fixture(f"H4 hosts 跳过 {hostname}: {reason}")\n'
+    )),
+    ('replace', 'main', 465, 470,
+        '3022f6dfabd5c390aa58556279bc6c57706ec708d17c236fd41f36fbf18b357d', '5e92986d7910fa702c334a948289a19ef0d63d03bab8fd50085001fd188794b2',
+        _H4_LOAD_PREVIOUS_MAIN,
+        (_H4_LOAD_PREVIOUS_MAIN
+        .replace('    import_started_at: datetime | None = None,\n', (
+        '    import_started_at: datetime | None = None,\n'
+        '    _h4_fixture_root: Path | None = None,\n'
+    ), 1)
+        .replace('                final_cleanup_errors.append(("项目权限改正", cleanup_exc))\n', (
+        '                final_cleanup_errors.append(("项目权限改正", cleanup_exc))\n'
+        '        # LOAD has an explicit host role; unlike INIT it does not consult a second role declaration.\n'
+        '        if (completed_successfully and not final_cleanup_errors\n'
+        '                and not args.dry_run and import_selector is None\n'
+        '                and import_selection is None and release_committed and permission_repair_ready\n'
+        '                and host_os.casefold() == "linux" and host_role == "management-server"\n'
+        '                and type(runtime_backend_instance) is SystemdRuntimeBackend):\n'
+        '            try:\n'
+        '                if _h4_fixture_root is None:\n'
+        '                    _apply_current_native_h4(project, inputs, deployment_lock_descriptor)\n'
+        '                else:\n'
+        '                    _apply_owned_h4_fixture(_h4_fixture_root, project, inputs, deployment_lock_descriptor)\n'
+        '            except Exception:\n'
+        '                _warn_h4_fixture("H4 hosts failed; load result unchanged")\n'
+        '            except BaseException as cleanup_exc:\n'
+        '                final_cleanup_errors.append(("H4 hosts 夹具中断", cleanup_exc))\n'
+    ), 1)
+    )),
+)
+
+
 def _restore_r039_load_report_trees(load_tree, report_tree):
+    # A historical tree keeps the original R039 route. Only the exact eight H4
+    # regions may reverse from 473 to 468; all other counts still fail R039.
+    if isinstance(load_tree, ast.Module) and len(load_tree.body) == 473:
+        load_tree = _restore_reviewed_source_regions(
+            load_tree, _H4_LOAD_REGIONS, 468, 473, _reviewed_source_ast_sha256,
+        )
+        if load_tree is None:
+            return None
     load = _restore_reviewed_source_regions(
         load_tree, _R039_LOAD_READER_REGIONS, 468, 468, _reviewed_source_ast_sha256,
     )
@@ -9028,6 +9352,10 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             "reordered_layer_statement": (load, report.replace(helper, "", 1) + "\n\n" + helper),
             "changed_layer_hunk": (load.replace(hunk, hunk.replace("True", "False"), 1), report),
             "change_outside_layer": (load.replace(outside, 'LAPTOP_PUBKEY_NAME = "other.pub"\n', 1), report),
+            "h4_allow_dry_run": (load.replace('                and not args.dry_run and import_selector is None',
+                '                and args.dry_run and import_selector is None', 1), report),
+            "h4_redirect_role": (load.replace('                and host_os.casefold() == "linux" and host_role == "management-server"\n                and type(runtime_backend_instance) is SystemdRuntimeBackend):',
+                '                and host_os.casefold() == "linux" and host_role == "workstation"\n                and type(runtime_backend_instance) is SystemdRuntimeBackend):', 1), report),
             "r039_wrong_path": (load.replace(actual_reader, actual_reader.replace(
                 "ib_topology_provenance.py", "unreviewed_cvt_provenance.py", 1), 1), report),
             "r039_changed_reader_body": (load.replace(actual_reader, actual_reader.replace(

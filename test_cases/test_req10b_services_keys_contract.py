@@ -317,6 +317,12 @@ class Req10BServicesKeysContractTests(unittest.TestCase):
             "tools.credentials_fd", "tools.inventory_subset", "tools.hostname_ranges",
             "tools.login_path",
         }
+        # H4 native management code may request only these three additional names.
+        # Only the checked repository loader may import them: not another function,
+        # not a top-level import, not a Leaf entry and not 'from tools import ...'.
+        h4_repository_only = {"tools.etc_hosts", "tools.h4_host_role", "tools.ztp_service_runtime"}
+        loader = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_import_tools")
+        loader_nodes = set(ast.walk(loader))
         # Guide :1250: top level standard library only, the same caliber as
         # test_ibsw225_http_initializer_guard_protocol signature_and_portability.
         top_level = set()
@@ -350,7 +356,10 @@ class Req10BServicesKeysContractTests(unittest.TestCase):
                     continue
                 with self.subTest(line=node.lineno, name=name):
                     self.assertIsInstance(node, ast.Import)
-                    self.assertIn(name, allowed_tools)
+                    if name in h4_repository_only:
+                        self.assertIn(node, loader_nodes)
+                    else:
+                        self.assertIn(name, allowed_tools)
                     self.assertIn(node, in_functions)
         # Guide :1252: yaml, openpyxl and importlib stay refused at every level.
         self.assertFalse({"yaml", "importlib", "openpyxl"} & roots)

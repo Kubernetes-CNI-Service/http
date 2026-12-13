@@ -371,6 +371,14 @@ def script_options(path: Path, *, _facts: _InvocationSources | None = None) -> t
                     continue
                 for argument in node.args:
                     if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                        # Private re-exec options are not operator inputs. Keep the
+                        # historical option inventory for ordinary spellings unchanged.
+                        if argument.value.startswith("--_") and any(
+                            kw.arg == "help" and isinstance(kw.value, ast.Attribute)
+                            and isinstance(kw.value.value, ast.Name) and kw.value.value.id == "argparse"
+                            and kw.value.attr == "SUPPRESS" for kw in node.keywords
+                        ):
+                            continue
                         if argument.value.startswith("-") and argument.value not in options:
                             options.append(argument.value)
     else:
@@ -410,7 +418,7 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
             "project_contract.py", "ztp_service_runtime.py", "switch_collection_gate.py",
             "dhcp_runtime_inventory.py", "dynamic_air_inventory.py", "environment_probe.py",
             "nvue_normalizer.py", "config_sync_authority.py",
-            "login_path.py", "project_pointer.py",
+            "login_path.py", "project_pointer.py", "etc_hosts.py", "h4_host_role.py",
         }
     )
     is_cgi = path.suffix.lower() == ".cgi"

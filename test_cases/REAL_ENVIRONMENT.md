@@ -1,5 +1,34 @@
 # Real-environment acceptance cases
 
+## TC-REAL-H4-ETC-HOSTS-001
+
+**NOT RUN / REAL_ENV REQUIRED** — 普通 Native LOAD、IB initial-setup 成功后更新项目 hosts。
+环境分别记录 prod Ubuntu 24.04 和 AIR Ubuntu 22.04 原生管理服务器；IB APPLY 仅在有授权
+IB 设备时执行。AIR 没有 IB 设备时该项记未执行，不得以 LOAD 或其他环境的回执代替。
+执行人是 owner 或授权现场人员，验证 AI 只读；本卡不是 sudo、设备操作或重跑的授权。
+
+### 步骤与预期
+
+1. 管理员按[运行与恢复](../docs/operations/README.md)核对 LOAD 的显式管理端角色，以及 IB initial-setup 所需的固定角色声明。选用获准的项目、
+   设备和维护窗口，保留已核备份。现场记录版本、项目代号、hosts 原摘要、属主/权限和
+   项目段外字节摘要。使用不同、已获准且可区分的输入验证两个入口；不要为造证删改现场行。（出处：指导 WP-2 :388–389、402（guide-v3.1.10-approved-r1164）；docs/operations/README.md 的 H4 本机角色声明。）
+2. 用既有生产操作步骤由 sudo 执行带 `--host-role management-server` 的普通 Native LOAD。成功后核对本次权威清单：段标为
+   `# BEGIN http-ztp devices <项目名>` 和相应的 END。合法 eth0 IP 去掉前缀，配完整名及
+   适用的短名；已有 IP/名字不重复写，段外逐字不变，属主和权限不变。（出处：指导 WP-2 :387–388、393–394（guide-v3.1.10-approved-r1164），LOAD 成功路径与权威清单。）
+3. 由 sudo 启动普通 IB initial-setup APPLY；以本次回执而不是目录最新报告核对：
+   退出 0/2 都仅纳入本次确证完成的设备，失败设备不得新增。退出 1/75/130、无有效回执
+   时不写。未实际发生的分支记录未覆盖，不在现场人为制造设备故障。（出处：指导 WP-2 :389、395（guide-v3.1.10-approved-r1164），OD-8 父子回执与已确证完成的范围。）
+4. 在获准的重复操作中，对同一输入核对二次零写（内容、inode、修改时间不变）；
+   如设备操作不可安全重复，保留未验证项。记录两次命令退出码、脱敏结果计数、
+   目标文件前后摘要/元数据与本次回执标识；不外带项目清单、完整 hosts 或凭据。
+   任一段外变动、失败设备新增或父结果与实写不符均先留证，交现场负责人决定恢复。（出处：指导 WP-2 :387、393、402（guide-v3.1.10-approved-r1164），段外不动和重复零写。）
+
+### 本机证据边界
+
+本机合成覆盖在 `test_cases/test_etc_hosts.py`、`test_cases/test_load_permission_repair_contract.py`
+与 `test_cases/test_initial_setup_operator_reexec.py`，覆盖固定角色、父成功后的调用和回执筛选；
+它们不构成本卡的任何现场通过项。
+
 ## TC-REAL-IBSW225-INTEGRATION-001 — IB2.25 成套运行、组件恢复及共同运行锁
 
 - Case ID：`TC-REAL-IBSW225-INTEGRATION-001`；类型：direct / integration / scenario / real-environment。

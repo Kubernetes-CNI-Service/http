@@ -458,7 +458,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>843</strong> 个受维护文件</span>
+          <span><strong>846</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -708,7 +708,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 509 个文件</summary>
+          <summary><code>test_cases/</code> — 510 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -881,6 +881,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_docker_management_ssh_key.py"><td><code>test_cases/test_docker_management_ssh_key.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct and workflow contracts for the Docker management SSH identity。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_documentation_catalog.py"><td><code>test_cases/test_documentation_catalog.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Contracts for the generated root README module catalog。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_download_cli_contract.py"><td><code>test_cases/test_download_cli_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>CLI and final-mode contracts for the management-server download archive。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_etc_hosts.py"><td><code>test_cases/test_etc_hosts.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>H4/R-004 direct contract in a caller-owned synthetic hosts file only。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_eth_activity_cycle_handoff_workflow.py"><td><code>test_cases/test_eth_activity_cycle_handoff_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Hermetic real ETH analyzer -&gt; cron -&gt; emitter -&gt; worker cycle handoff。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_eth_jump_duplicate_identity.py"><td><code>test_cases/test_eth_jump_duplicate_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Duplicate management identities must fail in both Day-0 CSV gates。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_eth_jump_transport_contract.py"><td><code>test_cases/test_eth_jump_transport_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for ``eth_jump`` admission and closed jump transport。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1222,7 +1223,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-tools" data-nav-title="tools/ 文件" class="catalog-group">
-          <summary><code>tools/</code> — 106 个文件</summary>
+          <summary><code>tools/</code> — 108 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="tools/_package_common.py"><td><code>tools/_package_common.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Internal shared archive implementation for tar-for-upload/download。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/collect-ztp-diagnostics.py"><td><code>tools/collect-ztp-diagnostics.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a bounded, redacted support bundle for the ZTP management stack。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1234,6 +1235,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/deployment_lock.py"><td><code>tools/deployment_lock.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared fail-fast deployment lock with safe parent-to-child inheritance。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/deployment_prewrite_guard.py"><td><code>tools/deployment_prewrite_guard.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Safely serialize a remote source-tree writer with the ZTP container。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/device_identity.py"><td><code>tools/device_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device identity shared by every script: short host names and MAC addresses (P3b; I-007, I-018, I-041)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/etc_hosts.py"><td><code>tools/etc_hosts.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Manage one project&#x27;s verified device entries in an explicit hosts file。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finish-project.py"><td><code>tools/finish-project.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a resumable, fail-closed finished-project bundle。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finished_bundle.py"><td><code>tools/finished_bundle.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Deterministic, fail-closed finished-project bundle construction。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finished_project_state.py"><td><code>tools/finished_project_state.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Strict shared authority for finished-project deployment interlocks。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1244,6 +1246,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/fleet_probe.py"><td><code>tools/fleet_probe.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Reboot probing for switch fleet jobs (IB upgrade v2; reusable for nvl-sw; owner 2026-10-23, review 15.4-15.5, 15.12)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/fleet_ssh.py"><td><code>tools/fleet_ssh.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>SSH sessions for switch fleet jobs (IB upgrade v2 first; nvl-sw later; owner 2026-10-23)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/generation_report.py"><td><code>tools/generation_report.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>REQ-16 R16-9: record the public keys actually published for a release。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/h4_host_role.py"><td><code>tools/h4_host_role.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read the fixed, administrator-controlled local H4 declaration。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/helper-info-collect.py"><td><code>tools/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collect read-only information from switches with the items in the .sh file of the same name。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/helper-info-collect.sh"><td><code>tools/helper-info-collect.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collection items for the .py of the same name in this directory (read-only by convention)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/hostname_ranges.py"><td><code>tools/hostname_ranges.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device-name ranges shared by every script that lists or selects devices (R-002, R-003; P3b)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1478,7 +1481,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>663</strong> 个脚本型文件</span>
+          <span><strong>666</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -2641,7 +2644,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 479 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 480 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -5197,6 +5200,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_download_cli_contract</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_etc_hosts.py" class="script-reference">
+          <summary><code>test_cases/test_etc_hosts.py</code> — H4/R-004 direct contract in a caller-owned synthetic hosts file only。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>H4/R-004 direct contract in a caller-owned synthetic hosts file only。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_etc_hosts</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_etc_hosts</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_eth_activity_cycle_handoff_workflow.py" class="script-reference">
           <summary><code>test_cases/test_eth_activity_cycle_handoff_workflow.py</code> — Hermetic real ETH analyzer -&gt; cron -&gt; emitter -&gt; worker cycle handoff。</summary>
@@ -11264,7 +11285,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m test_cases.validation_unittest REPORT_PATH</code></pre></div>
         </details>
-        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 97 个脚本</h4>
+        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 99 个脚本</h4>
         <details data-script-reference="tools/_package_common.py" class="script-reference">
           <summary><code>tools/_package_common.py</code> — Internal shared archive implementation for tar-for-upload/download。</summary>
           <div class="script-body"><dl>
@@ -11445,6 +11466,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m py_compile tools/device_identity.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
+        <details data-script-reference="tools/etc_hosts.py" class="script-reference">
+          <summary><code>tools/etc_hosts.py</code> — Manage one project&#x27;s verified device entries in an explicit hosts file。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Manage one project&#x27;s verified device entries in an explicit hosts file。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/etc_hosts.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;etc_hosts&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
         <details data-script-reference="tools/finish-project.py" class="script-reference">
           <summary><code>tools/finish-project.py</code> — Create a resumable, fail-closed finished-project bundle。</summary>
           <div class="script-body"><dl>
@@ -11624,6 +11663,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B tools/generation_report.py --help</code></pre></div>
+        </details>
+        <details data-script-reference="tools/h4_host_role.py" class="script-reference">
+          <summary><code>tools/h4_host_role.py</code> — Read the fixed, administrator-controlled local H4 declaration。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Read the fixed, administrator-controlled local H4 declaration。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/h4_host_role.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;h4_host_role&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/helper-info-collect.py" class="script-reference">
           <summary><code>tools/helper-info-collect.py</code> — Collect read-only information from switches with the items in the .sh file of the same name。</summary>
@@ -13743,6 +13800,7 @@ sudo python3 -B tools/collect-ztp-diagnostics.py \
 
       <div class="callout">
         <h3 id="v2-native-load-summary" data-nav-title="Native load 命令摘要">Native 管理服务器执行 load</h3>
+        <p>Linux 原生管理服务器上，root 使用 <code>--host-role management-server</code> 运行实际 LOAD 时，release 提交且权限修复成功后，会在释放部署锁前按本次绑定的 <code>02-devices_config.csv</code> 更新本项目的 <code>/etc/hosts</code> 受管段。LOAD 不需要 INIT 的角色声明文件；工作站、容器、dry-run、导入和失败的 LOAD 均不更新。</p>
         <pre><code>ssh &lt;user&gt;@&lt;management-server&gt;
 cd /var/www/html
 sudo python3 DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; \
@@ -13782,6 +13840,7 @@ sudo python3 DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; \
 
       <div class="callout">
         <h3 id="v2-initial-setup" data-nav-title="IB 初始配置 initial-setup">IB 交换机初始配置：initial-setup（v3.1.3，D1）</h3>
+        <p>IB initial-setup 更新本项目的 hosts 受管段，需要管理员依照<a href="docs/operations/README.md">运行与恢复说明</a>在原生管理服务器放置 <code>/etc/http-ztp-native/h4-host-role.json</code>。实际 APPLY 结束后，root 父进程只采用本次子进程交回且与清单绑定的 summary：退出 0 或 2 时仅写 <code>verified_complete</code> 的设备。缺声明、直接以操作员运行、容器、失败退出或没有合格回执时不写。</p>
         <p><code>infiniband/bringup/xdr-initial-setup/initial-setup.py</code> 让新装的 NVOS IB 交换机第一次可以被管理。按 CSV 和 P2P 逐台归类：有合法跳板连线按原 Leaf／Spine 路径处理，其余由管理服务器直连，Leaf 本地不执行直连任务。
           跳板路径按 EUI-64 计算 link-local，线路核对使用 FDB 和预期 VLAN。直连同网段先用 link-local，只有符合重试条件的网络失败才改试 CSV IPv4；不同网段或无法确认同网段时直接用 CSV IPv4。
           v3.1.3 起它以现场 v15 为底，并入了仓库版的项目口令核对、管理网核验等功能。它要 import 仓库 <code>tools/</code> 下的模块，只能随整棵代码树部署（sync 或上传包），

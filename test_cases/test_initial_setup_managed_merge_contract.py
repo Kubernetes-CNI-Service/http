@@ -267,6 +267,11 @@ def _managed_initial_from_owned_pipe(app, initial_source):
     result = []
 
     class InitialEnvironment:
+        def __contains__(self, name):
+            if name != "HTTP_ZTP_ROOT_PARENT":
+                raise RuntimeError(_INITIAL_FIXTURE_HOLD)
+            return False  # modeled direct operator; do not consult the host environment
+
         def get(self, name, default):
             if name != "NVOS_INITIAL_PASSWORD" or default != "":
                 raise RuntimeError(_INITIAL_FIXTURE_HOLD)

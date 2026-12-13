@@ -835,6 +835,24 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 self.assertIn("无受支持的独立 CLI", profile["parameters"])
                 self.assertNotIn(f"python3 -B {relative}", profile["example"])
 
+    def test_h4_manual_keeps_private_handoff_out_of_operator_parameters(self):
+        updater = load_path("manual_h4_operator_options", USER_MANUAL_SCRIPT)
+        relative = "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+        options = updater.script_profile(ROOT, relative)["parameters"].split(", ")
+        self.assertIn("--apply", options)
+        self.assertIn("--credentials-fd", options)
+        self.assertNotIn("--_h4-receipt", options)
+
+    def test_h4_manual_identifies_both_helpers_as_import_only(self):
+        updater = load_path("manual_h4_shared_libraries", USER_MANUAL_SCRIPT)
+        for relative in ("tools/etc_hosts.py", "tools/h4_host_role.py"):
+            with self.subTest(library=relative):
+                profile = updater.script_profile(ROOT, relative)
+                self.assertTrue(profile["direct"].startswith("否"))
+                self.assertIn("导入", profile["syntax"])
+                self.assertIn("无受支持的独立 CLI", profile["parameters"])
+                self.assertNotIn(f"python3 -B {relative}", profile["example"])
+
     def test_v3_generated_load_guidance_declares_the_real_host_role(self):
         updater = load_path("manual_v3_host_role", USER_MANUAL_SCRIPT)
         load = load_path("manual_v3_load_parser", ROOT / "DAY0-Prepare/11-load.py")
