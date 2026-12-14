@@ -13891,7 +13891,7 @@ python3 initial-setup.py --apply           # 到第一台真正要改的 IB 时�
           passwd 的 HOME/USER/LOGNAME、框架 marker 优先级和无关环境排除不变；普通载荷错误固定无值消息/2，wait 仍转发 INT/TERM、恢复 handler，并保留 128+信号号。
           Linux runuser/PAM、真实 UID 和终端行为仍 OPEN/NOT RUN，macOS 合成替身不替代现场证据。切到 U 以后仍没有 root 的 ssh-agent。</p>
         <p><strong>v3.1.4 跳板与 IPv4</strong>同跳板复用 SSH master，按跳板限制最多八台 IB 在途；连续两次跳板不可达后暂停该组 240 秒，最多两轮重排，已经写入的工作不重放。
-          结果区分 <code>FAILED_OOB_JUMP_UNREACHABLE</code> 和跳板认证失败，写入尝试与主机密钥删除另计。Network 实际改动后先等 15 秒，否则立即首探测，之后每 10 秒、最多九次；跑满九次时有改动95秒、无改动80秒，提前就绪等待更少；若每探测耗10秒，总耗时分别约185/170秒，都不是最坏上界。原任务与 PTY 预算不变。</p>
+          结果区分 <code>FAILED_OOB_JUMP_UNREACHABLE</code> 和跳板认证失败，写入尝试与主机密钥删除另计。当普通跳板会话复用失败，检查并按需重建 master 后最多重试一次，不另开独立 TCP。每台逻辑跳板 60 秒内最多尝试建立 48 次 master（失败也计入，所有候选地址共享）；到顶即冷却并仅重排尚未写入的任务。Network 实际改动后先等 15 秒，否则立即首探测，之后每 10 秒、最多九次；跑满九次时有改动95秒、无改动80秒，提前就绪等待更少；若每探测耗10秒，总耗时分别约185/170秒，都不是最坏上界。原任务与 PTY 预算不变。</p>
         <p><strong>factory reset 后主机密钥变化</strong>每次运行都加载 <code>tools.login_path</code>。只读模式只核实并记录 <code>CHECKED_HOST_KEY_REFRESH_PENDING</code>，不删除；
           <code>--apply</code> 下通过已认证 link-local 链取得新公钥并核实指纹，才按目标地址删除旧记录并重试一次。无法核实或不一致不自动删；显式 <code>--refresh-host-key 'example-ib[01-02]'</code> 仅处理获批手工名单并标明未核实。
           跳板删除在父进程串行处理；<code>ssh-keygen -R</code> 留下或覆盖 <code>known_hosts.old</code>，远端 inode/权限未采得时不得填造数值。实际 reset、HashKnownHosts、终端和中断行为依现场卡，仍 NOT RUN。</p>

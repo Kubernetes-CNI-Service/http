@@ -82,6 +82,9 @@
 控制目录是操作员进程创建的 `/tmp/isj-*`，权限 0700，正常结束或异常退出时关闭 master 并删除目录。
 root 等待父进程不创建它；在 OOB Leaf 本机执行的命令不创建 master。跳板到 IB 的内层 SSH 不复用，
 不在跳板上创建控制目录。使用前先检查 socket；丢失时由协调进程沿已选地址串行重建，不主动改走独立连接。
+如果普通会话在建立前被拒，外层 SSH 不改开独立 TCP；脚本重新检查 master（需要时重建）后只重试一次，
+仍失败则按跳板不可达处理。每台逻辑跳板最多发起 48 次新 master 连接／60 秒，候选地址共用额度；
+失败的建立尝试也计数，额度用尽后按跳板不可达冷却，已尝试写入的任务不自动重放。
 
 真实 OpenSSH 的后台化、`ControlPersist`、会话上限及检查到使用之间的回退窗口，仍需现场卡
 `TC-REAL-I013-JUMP-MULTIPLEX-001` 验证；本机假 SSH 测试不能代替现场连接数证明。
@@ -551,7 +554,7 @@ master 的所有候选地址都失败后，该跳板暂停派发 240 秒。换�
 
 | `failure_kind` | `category` | 含义 |
 |---|---|---|
-| `OOB_JUMP_UNREACHABLE` | `FAILED_OOB_JUMP_UNREACHABLE` | 实际外层跳板地址网络不可达；查跳板网络/SSH/master，不按失败所处阶段推断密码错误 |
+| `OOB_JUMP_UNREACHABLE` | `FAILED_OOB_JUMP_UNREACHABLE` | 实际外层跳板地址网络不可达，也可能是跳板控制面对同一来源的新 SSH 连接限流；查跳板网络/SSH/master，不按失败所处阶段推断密码错误 |
 | `OOB_JUMP_AUTHENTICATION` | `FAILED_OOB_JUMP_AUTHENTICATION` | 跳板认证被拒绝，既不算网络不可达，也不自动进入网络冷却 |
 | `DIRECT_SSH_NETWORK` | `FAILED_DIRECT_SSH_NETWORK` | 原有管理服务器直连网络失败 |
 | `TARGET_HOST_KEY_CHANGED` | `FAILED_TARGET_HOST_KEY_CHANGED` | 主机密钥冲突；不按网络故障重试，具体处理沿现有授权流程 |

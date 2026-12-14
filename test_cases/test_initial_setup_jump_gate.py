@@ -506,6 +506,69 @@ class JumpGateTests(unittest.TestCase):
                 connection.send.assert_called_once_with(('request', ('jump-master', 'example-jump01')))
                 execute.assert_not_called()
 
+    def test_jump_unreachable_guidance_names_rate_limit_and_keeps_direct_access(self):
+        text = self.app.attention_guidance('FAILED_OOB_JUMP_UNREACHABLE')
+        for required in ('--direct-access', 'control-plane SSH rate limit', '100 new SSH connections',
+                         '60 s', 'one SSH master per jump', 'do not change IB passwords or switch ACLs'):
+            self.assertIn(required, text)
+
+    def assert_refusal_classified_once(self, call):
+        app = self.app
+        path = str(self.root / 'public-control')
+        with mock.patch.object(app, '_jump_control_path_for', return_value=path), \
+                mock.patch.object(app, 'interactive_run', return_value=app.SessionResult(
+                    '__HTTP_IS_JUMP_MUX_REFUSED__\n', 255)) as sent:
+            with self.assertRaises(app.SetupError) as err:
+                call()
+        fact = app._ssh_failure_fact(err.exception)
+        self.assertIsNotNone(fact)
+        self.assertEqual((app.SshFailureKind.JUMP_UNREACHABLE, 'outer', self.jump.login_ip, True),
+                         (fact.kind, fact.hop, fact.address, fact.mux_refused))
+        sent.assert_called_once()
+
+    def test_execute_ib_phase_mux_marker_is_outer_unreachable(self):
+        self.assert_refusal_classified_once(lambda: self.app.run_on_ib(
+            self.target, self.neighbor, 'cumulus', '', 'admin', 'PUBLIC-test-only', 2,
+            ['nv', 'config', 'show', '-o', 'commands'], _phase_operation='auth-probe-readonly'))
+
+    def test_ipv4_probe_mux_marker_is_outer_unreachable(self):
+        self.assert_refusal_classified_once(lambda: self.app._probe_ipv4_read_once(
+            self.target, 'mgmt', 'cumulus', '', 'admin', 2, ['ip', 'route'], local=False, strict=False,
+            password='sentinel', destination=self.ib.login_ip, strict_inner=None, password_policy=None))
+
+    def test_known_hosts_removal_mux_marker_is_outer_unreachable(self):
+        # The lookup is public fixture text; only the closed removal transport
+        # observes the marker. No actual SSH client or known_hosts file is used.
+        change = self.app._import_tools('tools.login_path').HostKeyChange(
+            self.ib.login_ip, 'ED25519', 'SHA256:' + 'B' * 43, '/home/cumulus/.ssh/known_hosts',
+            (1,), 'jump', self.jump.hostname)
+        lookup = '# Host 203.0.113.2 found: line 1\n203.0.113.2 ED25519 SHA256:' + 'A' * 43
+        with mock.patch.object(self.app, 'run_on_ethernet', return_value=lookup):
+            self.assert_refusal_classified_once(lambda: self.app.remove_jump_known_hosts_entries(
+                self.task, change, eth_user='cumulus', apply=True, timeout=2))
+
+    def test_budget_refusal_cools_at_once_without_spawning_ssh(self):
+        sessions = self.app.JumpSessions()
+        record = {'jump': self.jump, 'user': 'cumulus', 'path': str(self.root / 'public-control'),
+                  'address': self.jump.login_ip, 'ready': False, 'error': None, 'mode': 'key',
+                  'master_starts': [1.] * 48}
+        sessions.records['example-jump01'] = record
+        clock = SimpleNamespace(**{**vars(self.app.time), 'monotonic': lambda: 30.})
+        with mock.patch.object(self.app, 'time', clock), \
+                mock.patch.object(self.app, 'interactive_run', side_effect=AssertionError('no new ssh')) as sent:
+            with self.assertRaises(self.app.SshFailure) as err:
+                sessions.open_jump_master(self.jump, 'cumulus', None, candidates=['192.0.2.10', '192.0.2.11'])
+        sent.assert_not_called()
+        self.assertTrue(err.exception.rate_budget and err.exception.candidates_exhausted)
+        self.assertEqual(48, len(record['master_starts']))
+        for wrote, decision in ((False, 'requeue'), (True, 'fail')):
+            gate = self.gate()
+            self.assertTrue(gate.claim_jump_slot('example-jump01', 30))
+            self.assertEqual(decision, gate.report_jump_outcome('example-jump01', err.exception,
+                             writes_attempted=wrote, now=30))
+            self.assertFalse(gate.jump_slot_available('example-jump01', 269))
+            self.assertEqual(['example-jump01'], gate.jump_probes_due(270))
+
     def test_live_socket_network_probe_commits_recovered_ready_state(self):
         from test_cases import test_initial_setup_jump_sessions as fixtures
         case = fixtures.JumpSessionTests()

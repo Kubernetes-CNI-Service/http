@@ -1099,7 +1099,8 @@ class LoginPathCableAndReadonlyIdentityFinalWorkflowTests(unittest.TestCase):
                     path = world._scoped_path(argv)
                     nested = inner[:5] == ["ip", "vrf", "exec", "oob", "ssh"]
                     self.assertEqual(["ssh", *(["-tt"] if nested else []), *ssh_options,
-                        "-o", "ControlMaster=no", "-o", "ControlPath=" + path, destination], argv[:-1])
+                        "-o", "ControlMaster=no", "-o", "ControlPath=" + path,
+                        "-o", "ProxyCommand=/bin/sh -c 'echo __HTTP_IS_JUMP_MUX_REFUSED__ >&2; exit 255'", destination], argv[:-1])
                     if not nested:
                         # Original PUBLIC snapshot/identity/FDB/typed-ping
                         # model; no shell or SSH client is executed.
@@ -1567,7 +1568,8 @@ class LoginPathPlanCheckClassificationWorkflowTests(unittest.TestCase):
                     self.assertEqual("198.51.100.10", world.masters[path])
                     nested = inner[:5] == ["ip", "vrf", "exec", "oob", "ssh"]
                     self.assertEqual(["ssh", *(["-tt"] if nested else []), *ssh_options,
-                        "-o", "ControlMaster=no", "-o", "ControlPath=" + path, destination], argv[:-1])
+                        "-o", "ControlMaster=no", "-o", "ControlPath=" + path,
+                        "-o", "ProxyCommand=/bin/sh -c 'echo __HTTP_IS_JUMP_MUX_REFUSED__ >&2; exit 255'", destination], argv[:-1])
                     if not nested:
                         self.assertEqual(2, timeout)
                         self.assertIn(tuple(inner), {("hostname",), ("nv", "show", "interface"),

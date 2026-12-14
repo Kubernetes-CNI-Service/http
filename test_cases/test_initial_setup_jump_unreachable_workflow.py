@@ -130,7 +130,7 @@ class PublicWorld(existing._World):
 
 
 class JumpUnreachableWorkflowTests(unittest.TestCase):
-    def run_world(self, *, blocked_until):
+    def run_world(self, *, blocked_until, rate_limit=None, refuse_every=0):
         owned_root = owned_test_root()
         app = load_script('wp2_real_main', INITIAL)
         with tempfile.TemporaryDirectory(prefix='wp2-workflow-', dir=owned_root) as folder, ExitStack() as stack:
@@ -161,7 +161,10 @@ class JumpUnreachableWorkflowTests(unittest.TestCase):
                         ['ifquery', 'vlan1000'], ['bridge', 'vlan', 'show']]
             outputs = {address: {shlex.join(command): world.ethernet_output(host, command) for command in commands}
                        for host, address in existing.JUMPS}
-            config.write_text(json.dumps({'outputs': outputs, 'hostname': dict((ip, host) for host, ip in existing.JUMPS)}))
+            settings = {'outputs': outputs, 'hostname': dict((ip, host) for host, ip in existing.JUMPS)}
+            if rate_limit:
+                settings.update(clock=str(clock_path), rate_limit=rate_limit, refuse_every=refuse_every)
+            config.write_text(json.dumps(settings))
             program = master_fixture.FAKE_SSH
             program = program.replace('import json, os, sys', 'import json, os, sys, shlex')
             program = program.replace("if '-O' in a:\n", """blocked = Path(os.environ['WP2_BLOCKED']).exists() and float(Path(os.environ['WP2_CLOCK']).read_text()) < float(os.environ['WP2_UNTIL'])
@@ -206,7 +209,17 @@ if '-O' in a:
                 text = ' '.join(command)
                 inner = bool(re.search(r'admin@\[?(?:fe80:|192\.0\.2\.)', text))
                 if inner:
-                    if 'cumulus@198.51.100.10' in text:
+                    if rate_limit:
+                        # The three B-only paths deliberately do not retry. Inject
+                        # ordinary IB session refusals only at the nested command
+                        # used by run_on_ib, not private phase or standalone IPv4.
+                        if ('fe80:' in text and '__HTTP_IB_AUTH_' not in text
+                                and '-O' not in command and '-M' not in command):
+                            completed = run(command, text=True, capture_output=True, check=False,
+                                            timeout=timeout, env={**os.environ, 'WP18_INNER_TRANSPORT': '1'})
+                            if completed.returncode:
+                                return app.SessionResult(completed.stderr, completed.returncode)
+                    elif 'cumulus@198.51.100.10' in text:
                         if not blocked_path.exists():
                             # Public network-loss fixture: the old outer socket
                             # disappears while the first IB session is blocked.
@@ -299,6 +312,15 @@ if '-O' in a:
                              'independent healthy-jump control must qualify before the blocked-jump oracle')
             outputs_text = stdout.getvalue() + stderr.getvalue() + world.outputs()
             opened = successes.read_text().splitlines() if successes.exists() else []
+            if rate_limit:
+                # Independent TCP counter records even unsuccessful TCP attempts.
+                # No ordinary fallback is permissible on either OOB.
+                tcp = [json.loads(line)[0] for line in (root / 'public-tcp.jsonl').read_text().splitlines()]
+                self.assertEqual(sorted(opened), sorted(tcp))
+                for _, address in existing.JUMPS:
+                    self.assertIn(opened.count(address), (1, 2))
+                    if refuse_every:
+                        self.assertGreaterEqual(int((root / ('public-sessions-' + address)).read_text()), refuse_every)
             self.assertFalse(world.writes)
             self.assertEqual(1, len(sessions), '--generate-json has no session factory; online MAIN creates one')
             self.assertTrue(all(session.directory is None for session in sessions))
@@ -349,6 +371,16 @@ if '-O' in a:
             self.assertEqual('ALREADY_CONFIGURED', record['outcome'])
             self.assertFalse(record['writes_attempted'])
         self.assertNotIn(PUBLIC_BANNER, text)
+
+    def test_two_jumps_under_low_rate_limit_use_only_their_masters(self):
+        code, summary, _, _, _ = self.run_world(blocked_until=0, rate_limit=(5, 60))
+        self.assertEqual(0, code)
+        self.assertTrue(all(row['outcome'] == 'ALREADY_CONFIGURED' for row in summary['records'].values()))
+
+    def test_mux_refusal_under_rate_limit_completes_without_direct_tcp(self):
+        code, summary, _, _, _ = self.run_world(blocked_until=0, rate_limit=(5, 60), refuse_every=2)
+        self.assertEqual(0, code)
+        self.assertTrue(all(row['outcome'] == 'ALREADY_CONFIGURED' for row in summary['records'].values()))
 
     def test_summary_has_no_raw_banner_and_exit_is_incomplete(self):
         code, summary, text, waits, opened = self.run_world(blocked_until=9999)

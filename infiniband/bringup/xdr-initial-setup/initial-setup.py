@@ -572,14 +572,25 @@ class SshFailureKind(enum.Enum):
 
 
 class SshFailure(SetupError):
-    def __init__(self, kind, hop, address, jump=None):
+    def __init__(self, kind, hop, address, jump=None, *, reason=None):
         self.kind, self.hop, self.address, self.jump = kind, hop, address, jump
         self.failure_kind = kind.value
-        super().__init__(f"SSH {kind.value}: {hop} {address}" + (f" via {jump}" if jump else ""))
+        super().__init__(f"SSH {kind.value}: {hop} {address}" + (f" via {jump}" if jump else "")
+                         + (f": {reason}" if reason else ""))
+
+
+_JUMP_MUX_REFUSAL = "__HTTP_IS_JUMP_MUX_REFUSED__"
+_JUMP_REFUSE_PROXY = f"ProxyCommand=/bin/sh -c 'echo {_JUMP_MUX_REFUSAL} >&2; exit 255'"
+JUMP_NEW_CONNECTIONS_PER_MINUTE = 48
 
 
 def classify_ssh_failure(output, *, outer_address, inner_address=None):
     """Classify the address actually named by SSH, never a 255 or address substring."""
+    if outer_address is not None and _JUMP_MUX_REFUSAL in output.splitlines():
+        failure = SshFailure(SshFailureKind.JUMP_UNREACHABLE, "outer", outer_address,
+                             reason="multiplex session refused (no independent connection opened)")
+        failure.mux_refused = True
+        return failure
     named = re.search(r"(?i)(?:connect to host|connection (?:closed|reset) by)\s+(\S+)", output)
     address = named.group(1).strip("[]") if named else None
     if address == "remote" and re.search(r"(?i)kex_exchange_identification", output):
@@ -4008,6 +4019,15 @@ class JumpSessions:
         else:
             command += ["-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey"]
         command.append(record["user"] + "@" + record["address"])
+        now = time.monotonic()
+        starts = record["master_starts"] = [t for t in record.get("master_starts", ()) if now - t < 60]
+        if len(starts) >= JUMP_NEW_CONNECTIONS_PER_MINUTE:
+            failure = SshFailure(SshFailureKind.JUMP_UNREACHABLE, "outer", record["address"],
+                                 record["jump"].hostname,
+                                 reason=f"new-connection budget {JUMP_NEW_CONNECTIONS_PER_MINUTE}/60s reached (no connection attempted)")
+            failure.rate_budget = failure.candidates_exhausted = True
+            raise failure
+        starts.append(now)
         try:
             result = interactive_run(command, record["responder"] if password else lambda _: None,
                                      max(self.timeout * 3, 15))
@@ -4508,6 +4528,7 @@ def outer_ssh_command(ethernet: Device, user: str, remote_argv: list[str],
         )
     return ["ssh", *(["-tt"] if tty else []), *ssh_options(timeout),
             "-o", "ControlMaster=no", "-o", "ControlPath=" + (control_path if control_path is not None else "none"),
+            *(["-o", _JUMP_REFUSE_PROXY] if control_path is not None else []),
             f"{user}@{ethernet.login_ip}", shlex.join(wrapper)]
 
 def ethernet_responder(ethernet_password: str) -> Callable[[str], Optional[str]]:
@@ -4538,10 +4559,18 @@ def run_on_ethernet(ethernet: Device, user: str, password: str,
     outer_options = {"local": local}
     if path is not None:
         outer_options["control_path"] = path
-    result = interactive_run(
-        outer_ssh_command(ethernet, user, command, timeout, **outer_options),
-        (lambda _output: None) if local else ethernet_responder(password), timeout,
-    )
+    for attempt in range(2):
+        result = interactive_run(
+            outer_ssh_command(ethernet, user, command, timeout, **outer_options),
+            (lambda _output: None) if local else ethernet_responder(password), timeout,
+        )
+        if (attempt or local or path is None or result.exit_code != 255
+                or _JUMP_MUX_REFUSAL not in result.output.splitlines()):
+            break
+        refreshed = _jump_control_path_for(ethernet)
+        if refreshed is None:
+            break  # An explicitly supplied path must never downgrade to a fresh connection.
+        outer_options["control_path"] = refreshed
     if result.exit_code != 0:
         if not local:
             failure = _classify_jump_output(result.output, ethernet)
@@ -5514,8 +5543,19 @@ def run_on_ib(target: Target, neighbor: Neighbor, eth_user: str,
         ib_new_password=ib_new_password,
         ib_destination=f"{ib_user}@{neighbor.ipv6}",
     )
-    record_metric("ib_ssh_attempts")
-    result = interactive_run(command, responder, max(timeout * 4, 60))
+    for attempt in range(2):
+        record_metric("ib_ssh_attempts")
+        result = interactive_run(command, responder, max(timeout * 4, 60))
+        if (attempt or local or _JUMP_REFUSE_PROXY not in command
+                or type(result) is not SessionResult or result.exit_code != 255
+                or not isinstance(result.output, str) or _JUMP_MUX_REFUSAL not in result.output.splitlines()):
+            break
+        # Rebuild the outer argv (checks the live socket again); the inner nonce
+        # and the original write authorization are for this one logical command.
+        command = nested_ssh_command(target, neighbor, eth_user, ib_user, timeout, ib_command,
+                                     local=local, marker=marker, password_only=password_only)
+        if _JUMP_REFUSE_PROXY not in command:
+            break
     if (type(result) is SessionResult and type(result.exit_code) is int and result.exit_code != 0
             and type(result.output) is str):
         failure = (_ib_host_key_failure(result.output, target, neighbor, local=local)
@@ -11476,7 +11516,7 @@ def attention_guidance(category):
         "BLOCKED_PASSWORD_CHANGE_REQUIRED": "Use the verified project IB target password with --apply and authorize rotation; do not use the OOB password.",
         "CHECKED_NEEDS_CONFIGURATION": "Review the proposed missing settings; re-run with --apply only when ready to authorize device changes.",
         "FAILED_DIRECT_SSH_NETWORK": "Check management-server routes, neighbor convergence, firewall rules and TCP/22 to the listed IB addresses. Re-test SSH; do not assume the installed key is wrong or replay configuration writes.",
-        "FAILED_OOB_JUMP_UNREACHABLE": "Check the named jump login address, network routes and TCP/22; restore the jump connection before retrying downstream devices. Verify any attempted writes; do not replay them automatically. Select --direct-access <this-IB> explicitly for a separate direct attempt; no automatic path switch is made.",
+        "FAILED_OOB_JUMP_UNREACHABLE": "Check the named jump login address, network routes and TCP/22; restore the jump connection before retrying downstream devices. Verify any attempted writes; do not replay them automatically. Select --direct-access <this-IB> explicitly for a separate direct attempt; no automatic path switch is made. If several devices behind the same jump fail this way while the jump and the IB switches are otherwise reachable, the jump's control-plane SSH rate limit may have dropped new connections (for example Cumulus acl-default-dos: about 100 new SSH connections per source in 60 s). Confirm this run used one SSH master per jump, check other SSH clients on this server, and re-run after the window; do not change IB passwords or switch ACLs for this.",
         "FAILED_OOB_JUMP_AUTHENTICATION": "Verify authentication to the named OOB jump and the intended jump account; this is not an IB target-password failure. Select --direct-access <this-IB> explicitly for a separate direct attempt; no automatic path switch is made.",
         "FAILED_TARGET_HOST_KEY_CHANGED": "Verify this IB host key through an authenticated path, or use --refresh-host-key only after confirming its reset. No unverified entry is removed automatically.",
         "CHECKED_HOST_KEY_REFRESH_PENDING": "The authenticated IB fingerprint matches; re-run with --apply to refresh only this host-key entry. No entry was removed during this read-only run.",

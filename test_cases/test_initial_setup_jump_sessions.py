@@ -39,6 +39,18 @@ state = json.loads(state_path.read_text()) if state_path.exists() else {}
 with Path(os.environ['WP1_CALLS']).open('a') as h:
     h.write(json.dumps(a) + '\n')
 cp = next((x.split('=', 1)[1] for x in a if x.startswith('ControlPath=')), '')
+def new_connection(addr):
+    if not cfg.get('rate_limit'):
+        return
+    window = cfg['rate_limit']
+    clock = float(Path(cfg['clock']).read_text())
+    log = Path(cfg['clock']).with_name('public-tcp.jsonl')
+    prior = [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
+    with log.open('a') as out:
+        out.write(json.dumps([addr, clock]) + '\n')
+    if sum(peer == addr and clock - then < window[1] for peer, then in prior) >= window[0] - 1:
+        print('ssh: connect to host ' + addr + ' port 22: Connection timed out', file=sys.stderr)
+        raise SystemExit(255)
 if '-O' in a:
     op = a[a.index('-O') + 1]
     if op == 'check':
@@ -50,6 +62,7 @@ if '-O' in a:
 if '-M' in a:
     endpoint = next(x for x in reversed(a) if '@' in x)
     addr = endpoint.split('@', 1)[1]
+    new_connection(addr)
     if addr in cfg.get('network', []):
         print('ssh: connect to host ' + addr + ' port 22: Connection timed out', file=sys.stderr)
         raise SystemExit(255)
@@ -70,9 +83,28 @@ if '-M' in a:
     Path(cp).touch()
     raise SystemExit(0)
 addr = state.get(cp)
+refuse = cfg.get('mux_refuse', False)
+if cfg.get('refuse_every') and addr:
+    counter = Path(cfg['clock']).with_name('public-sessions-' + addr)
+    n = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(n))
+    refuse = n % cfg['refuse_every'] == 0
+if cfg.get('rate_limit') and (not addr or not Path(cp).exists() or refuse):
+    print('Session open refused by peer', file=sys.stderr)
+    proxy = next((x for x in a if x.startswith('ProxyCommand=') and x != 'ProxyCommand=none'), None)
+    if proxy:
+        # Only the independently specified test command is executable here.
+        expected = "/bin/sh -c 'echo __HTTP_IS_JUMP_MUX_REFUSED__ >&2; exit 255'"
+        if proxy != 'ProxyCommand=' + expected:
+            raise SystemExit(70)
+        os.execl('/bin/sh', 'sh', '-c', 'echo __HTTP_IS_JUMP_MUX_REFUSED__ >&2; exit 255')
+    addr = a[-2].split('@')[-1]
+    new_connection(addr)
 if not addr:
     print('Control socket connect: fixture socket unavailable', file=sys.stderr)
     raise SystemExit(255)
+if os.environ.get('WP18_INNER_TRANSPORT') == '1':
+    raise SystemExit(0)  # The public IB peer, not the jump fixture, supplies framed stdout.
 print(cfg.get('hostname', {}).get(addr, 'EXAMPLE-JUMP01') if 'hostname' in a[-1] else 'fixture-output')
 '''
 
@@ -193,6 +225,119 @@ class JumpSessionTests(unittest.TestCase):
         commands = [a for a in self.calls() if '-M' not in a and '-O' not in a]
         self.assertTrue(commands)
         self.assertTrue(all('ControlPath=' + path in a for a in commands))
+
+    def enable_rate_limit(self, **settings):
+        clock = self.root / 'public-clock'
+        clock.write_text('0')
+        self.configure(clock=str(clock), rate_limit=[100, 60], **settings)
+        return self.root / 'public-tcp.jsonl'
+
+    def test_mux_refusal_never_opens_independent_tcp(self):
+        tcp = self.enable_rate_limit(mux_refuse=True)
+        argv = self.app.outer_ssh_command(self.jump, 'cumulus', ['hostname'], 2,
+                                           control_path='public-missing-control')
+        result = self.app.subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual((255, '', False), (result.returncode, result.stdout, tcp.exists()))
+        self.assertIn('__HTTP_IS_JUMP_MUX_REFUSED__', result.stderr.splitlines())
+
+    def test_rate_limit_fixture_drops_hundredth_unmultiplexed_connection(self):
+        tcp = self.enable_rate_limit()
+        command = ['ssh', '-o', 'ControlPath=none', '-o', 'ProxyCommand=none', 'cumulus@192.0.2.10', 'true']
+        for attempt in range(101):
+            result = self.app.subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(0 if attempt < 99 else 255, result.returncode, attempt + 1)
+            self.assertEqual(attempt >= 99, 'timed out' in result.stderr)
+        self.assertEqual(101, len(tcp.read_text().splitlines()))
+
+    def test_hundred_twenty_commands_in_one_minute_open_one_tcp(self):
+        tcp = self.enable_rate_limit()
+        self.establish()
+        path = self.sessions.jump_control_path(self.jump)
+        argv = self.app.outer_ssh_command(self.jump, 'cumulus', ['hostname'], 2, control_path=path)
+        for _ in range(120):
+            self.assertEqual('EXAMPLE-JUMP01', self.app.subprocess.run(
+                argv, capture_output=True, text=True, check=True).stdout.strip())
+        self.assertEqual(1, len(tcp.read_text().splitlines()))
+
+    def test_repeated_session_refusal_stops_after_one_recheck_for_both_callers(self):
+        tcp = self.enable_rate_limit()
+        self.establish()
+        self.enable_rate_limit(mux_refuse=True)
+        ib = self.app.Device('EXAMPLE-IB01', 'ib', '203.0.113.2', '203.0.113.2/24', '', '', '', '')
+        target = self.app.Target(ib, self.jump, 'swp7', 'eth0')
+        neighbor = self.app.Neighbor('fe80::1', 'swp7', '02:11:22:33:44:55')
+        with mock.patch.object(self.app, '_JUMP_SESSIONS', self.sessions):
+            for call in (lambda: self.app.run_on_ethernet(self.jump, 'cumulus', '', ['hostname'], 2),
+                         lambda: self.app.run_on_ib(target, neighbor, 'cumulus', '', 'admin', 'PUBLIC',
+                                                   2, ['hostname'])):
+                before = len(self.calls())
+                with self.assertRaises(self.app.SshFailure) as caught:
+                    call()
+                self.assertTrue(caught.exception.mux_refused)
+                sent = self.calls()[before:]
+                self.assertEqual(2, sum('-O' not in argv and '-M' not in argv for argv in sent))
+                self.assertEqual(2, sum('check' in argv for argv in sent))
+        self.assertEqual(1, len(tcp.read_text().splitlines()))
+
+    def test_mux_refusal_is_typed_outer_unreachable(self):
+        tcp = self.enable_rate_limit(mux_refuse=True)
+        with self.assertRaises(self.app.SshFailure) as caught:
+            self.app.run_on_ethernet(self.jump, 'cumulus', '', ['hostname'], 2,
+                                     control_path='public-missing-control')
+        error = caught.exception
+        self.assertEqual((self.app.SshFailureKind.JUMP_UNREACHABLE, 'outer', '192.0.2.10', True),
+                         (error.kind, error.hop, error.address, error.mux_refused))
+        self.assertIn('multiplex session refused (no independent connection opened)', str(error))
+        self.assertFalse(tcp.exists())
+
+    def test_lost_socket_after_check_retries_once_through_rebuilt_master(self):
+        tcp = self.enable_rate_limit()
+        self.establish()
+        original = self.app._jump_control_path_for
+        paths = []
+        def lose_only_first(jump, **kwargs):
+            path = original(jump, **kwargs)
+            paths.append(path)
+            if len(paths) == 1:
+                Path(path).unlink()
+            return path
+        with mock.patch.object(self.app, '_JUMP_SESSIONS', self.sessions), \
+                mock.patch.object(self.app, '_jump_control_path_for', side_effect=lose_only_first):
+            self.assertEqual('fixture-output', self.app.run_on_ethernet(
+                self.jump, 'cumulus', '', ['nv', 'show', 'interface'], 2).strip())
+        self.assertEqual(2, len(paths))
+        self.assertEqual(2, sum('-M' in argv for argv in self.calls()))
+        self.assertEqual(2, len(tcp.read_text().splitlines()))
+
+    def test_new_connection_budget_refuses_before_spawning_ssh(self):
+        sessions = self.make_sessions()
+        record = sessions._record(self.jump, 'cumulus', None, None)
+        points = [0.0]
+        observed = []
+        def fail_network(argv, *_):
+            observed.append(tuple(argv))
+            return SimpleNamespace(exit_code=255, output='ssh: connect to host ' +
+                                   record['address'] + ' port 22: Connection timed out')
+        with mock.patch.object(self.app.time, 'monotonic', side_effect=lambda: points[0]), \
+                mock.patch.object(self.app, 'interactive_run', side_effect=fail_network):
+            for n in range(48):
+                record['address'] = ('192.0.2.10', '192.0.2.11')[n % 2]
+                with self.assertRaises(self.app.SshFailure) as error:
+                    sessions._start_jump_master(record, password=bool(n % 2))
+                self.assertFalse(getattr(error.exception, 'rate_budget', False))
+            self.assertEqual(48, len(observed))
+            points[0] = 59.99
+            with self.assertRaises(self.app.SshFailure) as error:
+                sessions._start_jump_master(record, password=False)
+            self.assertTrue(getattr(error.exception, 'rate_budget', False))
+            self.assertTrue(error.exception.candidates_exhausted)
+            self.assertIn('new-connection budget 48/60s reached (no connection attempted)', str(error.exception))
+            self.assertEqual(48, len(observed))
+            points[0] = 60.0
+            with self.assertRaises(self.app.SshFailure) as error:
+                sessions._start_jump_master(record, password=False)
+            self.assertFalse(getattr(error.exception, 'rate_budget', False))
+            self.assertEqual(49, len(observed))
 
     def test_inner_hop_never_multiplexes(self):
         self.establish()
