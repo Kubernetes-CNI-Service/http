@@ -37,7 +37,7 @@ from test_cases.test_splitter_profile_breakout import GENERATOR, device_for_port
 P2P = load_script(
     "req14_splitter_topology", ROOT / "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
 )
-P2P_DIR = ROOT / "ztp/config/cumulus/template/P2P"
+P2P_DIR = ROOT / "DAY0-Prepare/template/p2p-rules"  # seed for this isolated fixture
 CASES = (
     ("EXAMPLE-OOB-CORE01", "9", "bgp"),
     ("EXAMPLE-OOB-CORE02", "9", "bgp"),

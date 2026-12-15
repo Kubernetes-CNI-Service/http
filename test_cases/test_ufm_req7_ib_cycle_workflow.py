@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -38,6 +39,7 @@ from monitor.tools.collection_ufm_run_binding import (
 from monitor.tools.issue_tracker_cycle_source import read_completed_cycle_evidence
 from test_cases.test_collection_cycle_persistence import WORKER, TOKEN_1
 from test_cases.test_collection_v2_emitter_contract import EMITTER
+from test_cases.test_ib_cvt_project_output import write_one_port_cvt_template
 from test_cases.test_ib_post_collect import ibdiagnet_archive
 from tools.project_contract import summarize_collection_cycle_results
 
@@ -66,6 +68,7 @@ def make_real_cvt(root: Path, project: Path, reports: Path, test: unittest.TestC
     (project / "p2p.xlsx").symlink_to(p2p.name)
     converter = root / "converter"
     converter.mkdir()
+    write_one_port_cvt_template(converter)
     for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n\n[server]\n*server*\n"),
                        ("02-port-mapping.log", ""), ("03-splitter.log", "")):
         (converter / name).write_text(text, encoding="utf-8")
@@ -330,17 +333,15 @@ class UfmReq7RealCronCycleTest(unittest.TestCase):
             write_ibdiagnet_fixture(snapshot)
             with open(root / "fixture-bash-env.sh", "a", encoding="utf-8") as shims:
                 shims.write(f"export FAKE_IBDIAGNET_FIXTURE={snapshot}\n")
-            bootstrap = handoff.BOOTSTRAP
-            self.assertEqual((2, 3), (bootstrap.count('b"/project-fixture"'), bootstrap.count('"/project-fixture"')))
-            bootstrap = bootstrap.replace('b"/project-fixture"', repr(str(project).encode())).replace(
-                '"/project-fixture"', repr(str(project)))
-            with mock.patch.object(handoff, "BOOTSTRAP", bootstrap):
+            run_for_project = functools.partial(harness.run_workflow, project_identity=str(project))
+            with mock.patch.object(harness, "run_workflow", run_for_project):
                 completed, payload, traces = chain.run_worker(harness, root)
             log = (monitor / "cronjob.log").read_text(encoding="utf-8") if (monitor / "cronjob.log").exists() else ""
 
             self.assertEqual(0, completed.returncode, completed.stderr + log)
             self.assertTrue(payload and payload["returned"], f"{payload}\n{log}")
             result = payload["result"]
+            self.assertEqual(sha(str(project).encode("utf-8")), result["identity"]["project_key"])
             self.assertIsNotNone(result["summary"], f"{json.dumps(result['outcomes'], indent=1)[:4000]}\n{log}")
             self.assertTrue(result["summary"]["qualifying"], log)
             [record_path] = collected.glob("*.ufm-run.json")

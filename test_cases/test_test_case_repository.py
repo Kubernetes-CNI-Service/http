@@ -1298,11 +1298,29 @@ class Version314RegistrationTests(unittest.TestCase):
             },
         ]
         historic_support = original["tracked_support"] + [support] + v316_ns_support
-        self.assertEqual(self.r1_project_paths(historic_support) + sorted(self.R1_EXACT_SUPPORT),
+        # WP-7 step 1 only: retained full AIR is a sixth seed; CVT is not yet present.
+        prefix = "DAY0-Prepare/template/p2p-rules/"
+        seeds = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+                 "air-template-no-oob.json", "air-template.json", "lldpq-template.dot")
+        def seed_rule(names, tests):
+            return {"paths": [prefix + name for name in names], "tests": self.names(tests.split())}
+        rules = [
+            dict(seed_rule(["*"], "test_p2p_selection_contract test_setup_link_spec_contract "
+                           "test_upload_package_contract test_deploy_upload_archive test_deployment_writer_lock "
+                           "test_ztp_container_runtime test_image_context_safety"), complete_tracked_support=True),
+            seed_rule(["01-inventory.log", "02-port-mapping.log", "03-splitter.log"],
+                      "test_ib_cvt_project_output test_load_ib_cvt test_p2p_selection_workflow"),
+            seed_rule(["01-inventory.log", "02-port-mapping.log", "air-template-no-oob.json", "lldpq-template.dot"],
+                      "test_xlsx_zero_row_fail_closed test_activate_project_air_contract "
+                      "test_req14_active_provenance_workflow test_splitter_profile_breakout_workflow"),
+            seed_rule(["02-port-mapping.log"], "test_collection_cycle_worker_contract test_collection_cycle_handoff_workflow"),
+            seed_rule(["air-template-no-oob.json", "air-template.json"], "test_project_contracts test_air_retained_servers_contract"),
+        ]
+        self.assertEqual(self.r1_project_paths(historic_support) + sorted(self.R1_EXACT_SUPPORT) + [prefix + n for n in seeds],
                          self.manifest["tracked_support"])
         self.assertEqual(
             self.r1_project_path_rules(original["path_rules"] + [{"paths": [support], "tests": p050_consumers}]
-                                       + v316_ns_rules),
+                                       + v316_ns_rules) + rules,
             self.manifest["path_rules"],
         )
         for name in ("test_rules", "workflows", "test_suites"):

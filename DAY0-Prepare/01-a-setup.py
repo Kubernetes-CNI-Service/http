@@ -402,6 +402,10 @@ def _initialize_project_from_template(proj_dir):
             rel_path = os.path.join(rel_root, dirname) if rel_root else dirname
             _create_symlink(src, os.path.join(dest_root, dirname), rel_path)
 
+        if rel_root == "p2p-rules" and any(
+                os.path.lexists(os.path.join(dest_root, name)) for name in filenames):
+            print(_c(CYAN, "  [INFO] 保留项目内已有 p2p-rules；如需模板中的新规则或 profile，"
+                           "请比较后手动采纳。"))
         for filename in filenames:
             src = os.path.join(src_root, filename)
             dest = os.path.join(dest_root, filename)
@@ -979,7 +983,8 @@ def _remove_legacy_links(proj_dir):
     """旧链接清理（R16-13，切换之后）：旧版 setup 建过、规格表里已经没有的链接，只删链接。
 
     3 条旧 NVOS 输出名和 cumulus AIR/output-p2p（O14 的旧名）、P2P 与 AIR 目录里按工作簿名建的 *.xlsx
-    链接（p2p.xlsx 除外）、旧版建在项目 99-output-monitor/<网络>/ 下的 3 条 CSV 链接（WP-6 D6 交给 setup），
+    链接（保留 p2p.xlsx 和 NVOS 的固定 cvt-template.xlsx）、旧版建在项目 99-output-monitor/<网络>/
+    下的 3 条 CSV 链接（WP-6 D6 交给 setup），
     以及 R-013 退出规格表的 RETIRED_SETUP_LINKS（monitor/99-output-ufm；http dev 2026-11-08：与上面 4 个旧名同样
     处理，WP-10 P1）。同名位置是真实文件或目录时只提示、不计错、不删（WP-3 D6）。
     """
@@ -987,11 +992,12 @@ def _remove_legacy_links(proj_dir):
     candidates = [os.path.join(template, "nvos", "template", name)
                   for name in ("99-output-ib", "99-output-nvl", "99-output-published")]
     candidates.append(os.path.join(template, "cumulus", "template", "AIR", "output-p2p"))
+    active_cvt = os.path.join(template, "nvos", "template", "P2P", "cvt-template.xlsx")
     for directory in (os.path.join(template, "cumulus", "template", "P2P"),
                       os.path.join(template, "nvos", "template", "P2P"),
                       os.path.join(template, "cumulus", "template", "AIR")):
         candidates.extend(sorted(path for path in glob.glob(os.path.join(directory, "*.xlsx"))
-                                 if os.path.basename(path) != "p2p.xlsx"))
+                                 if os.path.basename(path) != "p2p.xlsx" and path != active_cvt))
     candidates.extend(os.path.join(proj_dir, "99-output-monitor", network, csv)
                       for network, csv, *_outputs in NETWORK_MONITOR_SPECS)
     candidates.extend(os.path.join(HTTP_BASE, name) for name in RETIRED_SETUP_LINKS)

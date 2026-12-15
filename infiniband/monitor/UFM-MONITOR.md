@@ -433,16 +433,16 @@ run-id 是部署服务器为**每一次** ibdiagnet 采集生成的唯一编号�
 1. **转换器** `ztp/config/nvos/template/P2P/p2p-to-validation.py`
    - `_project_p2p_cvt` 只放开 `DAY0-Prepare/<项目>/99-output-p2p/<名称>-cvt.xlsx` 这一种 DAY0 目标。其它 DAY0 路径，包括 `01-global.yaml`、`99-output-p2p/report.xlsx`、`99-output-p2p/sub/x-cvt.xlsx`、`99-output-ztp/x-cvt.xlsx`、项目根下的 `x-cvt.xlsx`，照旧拒绝。REQ7 的两条拦截测试原样通过。
    - 默认输出（不带 `--output`）时，先解析 setup 的 `output-p2p` 链接，再写入项目真实的 `99-output-p2p`。原因是发布时用 `O_NOFOLLOW` 持有输出目录，拒绝链接父目录。显式 `--output` 的行为不变。
-   - 在 `nvos/template/P2P` 下直接运行、不带参数即可，所有输入都取自本目录（自包含）。
-   - **设备清单不绑定 CVT**（owner 2026-11-27，04 Q-115 (c)，v3.1.6 DEVHASH；实现细化：http dev 2026-11-27，Codex LC316-066）：`02-devices_config.csv`（与 `ib.csv` 是同一份）决定转换器用 P2P 的哪一列作端点名（`choose_name_label` 选列，之后每个端点都取该列），并对「P2P 里有、清单里没有」的交换机/UFM 打 WARNING。它**不是** CVT provenance 的受校验来源：受校验的只有 6 个来源（P2P、inventory、port_map、splitter、converter、topology_rules）和 CVT 自身。
+   - 不指定项目时，转换器通过 setup 建立的固定入口读取当前活动项目。load 显式选择项目 B 时，从 B 的 `p2p-rules/cvt-template.xlsx` 读取模板，不借用活动项目 A。
+   - **设备清单不绑定 CVT**（04 Q-115 (c)）：`02-devices_config.csv` 用于选择 P2P 的端点名称列，并在清单缺少交换机/UFM 时提示。当前回执校验 P2P、inventory、port_map、splitter、converter、topology_rules、`cvt_template` 及 CVT 自身；设备清单不属于受校验来源。
      - provenance 另有一个可选的顶层对象 `advisory`（**仅供参考，不参与校验**，自带 `"verified": false`）：`devices_path`（清单路径）、`devices_sha256`（生成时清单的 sha256）、`name_column`（选中的名称列表头键，例如 `hostname`；空串表示用紧挨端口的那一列）。没有清单时不写 `advisory`。复核只核它的格式，从不重读清单。
      - 改清单后不用重生成 CVT，IB 闭环照常分析。
-     - **升级后现有 CVT 要重生成一次**：provenance 的 `converter` 来源记的是 `p2p-to-validation.py` 本身的字节，而 v3.1.6 改了这个文件，所以 v3.1.6 以前生成的 CVT 在升级后一律报 `converter source bytes changed`，与清单无关。正常升级流程在同步代码后会重新 load，load 会重生成 CVT（带 `advisory`），之后改清单就不再需要重生成。在「同步代码」与「load」之间，IB 闭环每一轮都会报 `converter source bytes changed` 并停做本轮分析，同时打一行 `[CVT-REMEDY]`（见下）；等 load 完成即恢复，也可以先手工在 `nvos/template/P2P` 下跑一次 `python3 p2p-to-validation.py`。
-     - 复核仍接受 provenance 里旧的 `devices` 来源角色，只核格式、不核字节（与 `advisory` 同样不参与校验）；但如上一条，真正 v3.1.6 以前的 CVT 在走到这一步之前就因 `converter` 字节变化被拒，这条兼容只对「转换器字节未变、而 sidecar 带旧 `devices` 项」的情形起作用。
-     - 提示行：分析器（`validate_ib_topology.py`）用 `advisory`（或旧 CVT 的 `devices` 项）和当前清单比对，不同（或已读不到）时在输出里打一行 `[CVT-DEVICES-CHANGED] 设备清单 02-devices_config.csv 自生成 CVT 后已变；CVT 未重生成，名称列沿用生成时的选择：「hostname」；若清单改了名称，可能需重跑 p2p-to-validation.py`（名称列是空串时写「紧挨端口的那一列」，旧 CVT 写「旧 CVT 未记录」），经 `post-collect.py` 记成 `[IB-CLOSED-LOOP] [stdout] [CVT-DEVICES-CHANGED] …`，然后照常出报告。不重新选列，不中断。
+     - **升级后先检查回执。** 旧回执没有 `cvt_template`，无法证明使用过哪份模板。恢复分析前，对选定项目按正常流程重新 load 一次，由 load 根据该项目的模板生成新 CVT 和回执。读取旧回执不会修改旧文件；不要手改回执补上摘要。
+     - 记录了模板的回执如果另带旧格式的 `devices` 项，只核该项格式，不核设备清单字节。旧回执即使带 `devices`，也不能代替缺失的模板来源。
+     - 对已通过来源校验的 CVT，分析器按 `advisory`（或可选的 `devices` 项）与当前清单比对。清单有变时记录 `[CVT-DEVICES-CHANGED]`，说明继续使用生成时的名称列；没有记列名时提示「旧 CVT 未记录」。这条提示不重新选列，也不中断分析。
      - 剩余风险：清单改了设备名、应当换一列名称时，CVT 仍用生成时选的列；这时手工在 `nvos/template/P2P` 下重跑 `python3 p2p-to-validation.py`（或重新 load）。
-     - 6 个来源和 CVT 自身任一字节变了，仍按原样拒绝（`<角色> source bytes changed`，退出码不变）。拒绝时分析器在 stderr 先打一行 `[CVT-REMEDY]`：P2P 变了写「请重新 load（DAY0-Prepare/11-load.py，按现场常规方式），由 load 校验新的 P2P 并重生成 CVT」；其它来源或 CVT 文件本身变了写「请在 ztp/config/nvos/template/P2P 下重跑 python3 p2p-to-validation.py 重生成 CVT（或重新 load）」。经 `post-collect.py` 记成 `[IB-CLOSED-LOOP] [stderr] [CVT-REMEDY] …`。
-     - 页面 Switch Status 的规划口数（`generate-monitor-html.py::load_planned_ports`）同样只因 6 个来源或 CVT 变化而显示「—」，只改清单不影响。
+     - 已记录的来源或 CVT 自身字节发生变化，分析器仍非零退出。`[CVT-REMEDY]` 会提示：P2P 变化应重新 load；其它来源（含已记录的模板）或 CVT 本身变化，可重跑选定项目的转换器或重新 load。这个分流不适用于缺少模板来源的旧回执。
+     - 页面 Switch Status 无法核实当前 CVT 时，规划口数显示「—」；只改设备清单不影响已验证的规划口数。
    - 测试：`test_ib_cvt_project_output.py`；清单变化：`test_req7_ib_provenance.py::IbCvtDevicesUnboundDirectTests`、`test_ib_post_collect.py::IbPostCollectDeviceListChangeWorkflowTest`、`test_monitor_switch_status_view.py::SwitchStatusV5SourceTests::test_a_changed_device_list_alone_keeps_the_planned_ib_count`；提示行：`test_req7_ib_provenance_workflow.py::IbCvtRemedyLineWorkflowTests`。
 2. **load** `DAY0-Prepare/11-load.py::generate_configs`，在处理 nvos 的那一段：
    - 设备类型含 `ib`、且 deployment scope 不是 air 时，先在 `nvos/template/P2P` 下运行 `p2p-to-validation.py --expect-p2p-sha256 <本次 load 已校验的 P2P sha>`，再运行 `90-c2 --branch ib`。这对应 ETH 先跑 `b-xlsx_to_dot.py`、再生成配置。
@@ -454,7 +454,7 @@ run-id 是部署服务器为**每一次** ibdiagnet 采集生成的唯一编号�
      - `nvos/template/P2P/p2p.xlsx` 链接仍解析到生成 CVT 时用的那个 workbook；
      - 该 workbook 的 sha 等于 `source_identities["p2p"]`；
      - CVT 和 `.provenance.json` 都是单链接普通文件；
-     - `read_cvt_provenance` 复核 6 个来源（P2P、inventory、port_map、splitter、converter、topology_rules）的当前字节，以及 CVT 自身的字节；`advisory` 和旧 CVT 里的 `devices` 项只核格式（见上「设备清单不绑定 CVT」）。
+     - `read_cvt_provenance` 复核 7 个来源（P2P、inventory、port_map、splitter、converter、topology_rules、`cvt_template`）及 CVT 自身的字节。旧回执缺少模板来源时，须对该项目重新 load；`advisory` 和可选的 `devices` 项只核格式，不能代替模板来源。
    - 只含 eth 或 nvl、或者 deployment scope 为 air 时不运行。
    - 转换器只对 `Protocol=unknown` 等情况给 WARNING、退出码仍为 0，load 沿用这个语义。
    - 测试：`test_load_ib_cvt.py`（命令与顺序、`verify_ib_cvt` 的各种拒绝情况）、`test_ib_cvt_project_output.py`（真实转换器：DAY0 窄放行、经链接写入、`--expect-p2p-sha256` 拒绝其它 P2P）。

@@ -111,13 +111,14 @@ class Req14ActiveProvenanceWorkflow(unittest.TestCase):
         self.assertIn("不证明 AIR/prod", section)
 
     def _fixture(self, root: Path):
-        paths = prepare_runtime(root, _write_fixture_workbook)
-        old = root / "rack-links.xlsx"
-        workbook = root / "fixture-0915-transcription.xlsx"
+        paths = prepare_runtime(root, _write_fixture_workbook, project_name="req14-synthetic")
+        project = paths["devices"].parent
+        old = project / "rack-links.xlsx"
+        workbook = project / "fixture-0915-transcription.xlsx"
         old.rename(workbook)
-        link = paths["p2p_dir"] / "p2p.xlsx"
+        link = paths["devices"].parent / "p2p.xlsx"
         link.unlink()
-        link.symlink_to(workbook)
+        link.symlink_to(workbook.name)
         for key, filename in (("inventory", "01-inventory.log"),
                               ("port_map", "02-port-mapping.log")):
             paths[key].write_bytes((P2P_DIR / filename).read_bytes())
@@ -186,14 +187,8 @@ class Req14ActiveProvenanceWorkflow(unittest.TestCase):
 
     def _private_parent_inputs(self, root: Path, paths, *, bare_child: bool = False):
         """Keep every publisher/parent input and output inside one temp tree."""
-        project = root / "DAY0-Prepare/req14-synthetic"
-        project.mkdir(parents=True)
-        workbook = project / paths["workbook"].name
-        paths["workbook"].rename(workbook)
-        paths["workbook"] = workbook
-        (paths["p2p_dir"] / "p2p.xlsx").unlink()
-        (paths["p2p_dir"] / "p2p.xlsx").symlink_to(workbook)
-        (project / "p2p.xlsx").symlink_to(workbook.name)
+        project = paths["devices"].parent
+        workbook = paths["workbook"]
 
         global_file = project / "01-global.yaml"
         global_file.write_text(
@@ -224,8 +219,6 @@ class Req14ActiveProvenanceWorkflow(unittest.TestCase):
                     hostname, "eth", "leaf", "192.0.2.10", "24",
                     "192.0.2.1", f"02:00:00:00:14:{index:02x}", "", "", "", "",
                 ))
-        paths["devices"].unlink()
-        paths["devices"].symlink_to(devices_file)
         subnet_file = project / "03-subnet.csv"
         subnet_file.write_text(
             "shared_network,subnet\nnet,192.0.2.0\n", encoding="utf-8",

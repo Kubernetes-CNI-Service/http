@@ -1136,7 +1136,8 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
             finally:
                 sys.path.remove(str(ROOT / "ztp/tools"))
             sources = {}
-            for role in ("inventory", "port_map", "splitter", "converter", "topology_rules"):
+            # This fixture tests provenance and monitor counts, not parsing the source template.
+            for role in ("inventory", "port_map", "splitter", "converter", "topology_rules", "cvt_template"):
                 path = self.project / ("source-" + role + ".txt")
                 path.write_text("PUBLIC " + role + "\n", encoding="utf-8")
                 sources[role] = path
@@ -1174,7 +1175,7 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
 
     def test_a_changed_device_list_alone_keeps_the_planned_ib_count(self):
         # v3.1.6 DEVHASH (owner 2026-11-27, 04 Q-115 (c)): 02-devices_config.csv never binds a CVT, whether
-        # the sidecar names it as a pre-v3.1.6 source role or in the advisory fields; the planned count stays.
+        # the template-bound sidecar carries the old devices field or the advisory; the planned count stays.
         cvt = self.write_cvt()
         expected = self.load()["ib"]["counts"]
         self.assertIsNotNone(expected)

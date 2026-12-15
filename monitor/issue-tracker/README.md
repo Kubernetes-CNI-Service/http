@@ -95,7 +95,7 @@ python3 monitor/issue-tracker/issue-tracker-sync.py --force          # 输入没
 
 ## 已知限制
 
-- `generate_report.py` 要求 `-cvt.xlsx` 的 Server Profile 表至少有一行数据。我们的 `p2p-to-validation.py` 只在有 smc-b300 主机时才写这张表。没有这类主机时，IB 转换以退出码 1 报错，ETH 不受影响。
+- `generate_report.py` 要求 `-cvt.xlsx` 的 Server Profile 表至少有一行。当前转换器从选定项目的 `p2p-rules/cvt-template.xlsx` 读取这张表，不再要求拓扑里必须有 SMC 主机。旧 CVT 回执没有模板来源时，请先对该项目重新 load；不要用模板的样例拓扑代替实际 P2P。
 - iblinkinfo 降级采集得到的 `.log` 不是 tgz，引擎读不了，不会被选作输入。
 
 ## 兼容引擎与文档的变化

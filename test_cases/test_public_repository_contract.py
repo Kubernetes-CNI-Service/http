@@ -555,6 +555,176 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         self.write("DAY0-Prepare/template/99-output-infra/extra", marker)
         self.assert_rejected(self.audit(), "field-path")
 
+    # WP7: this list is the publication contract, not the audit's allowlist.
+    P1_LOG_SEEDS = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")
+    P1_CUMULUS_RULES = P1_LOG_SEEDS + (
+        "air-template-no-oob.json", "air-template.json", "lldpq-template.dot",
+    )
+    P1_XLSX = "DAY0-Prepare/template/p2p-rules/cvt-template.xlsx"
+    # Digest of the independently reviewed synthetic public workbook (not a site workbook).
+    P1_XLSX_SHA256 = "80e4d1260c24fd33dae6b4cefaf92ac0db5462a30202bc4126ca43aff1a3ba87"
+
+    def p1_workbook(self):
+        seed = ROOT / self.P1_XLSX
+        self.assertEqual(seed, seed.resolve(strict=True))
+        content = seed.read_bytes()
+        self.assertEqual(self.P1_XLSX_SHA256, hashlib.sha256(content).hexdigest())
+        return content
+
+    def assert_audit_rejects_path(self, relative):
+        result = self.audit()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f'"{relative}" [', result.stderr)
+
+    def test_p1_seven_public_seeds_including_exact_workbook_are_publishable(self):
+        # The lifecycle publisher re-indexes its copy with plain git add --all.
+        # Scanning just those members Git happened to select could miss the workbook.
+        self.write(".gitignore", (ROOT / ".gitignore").read_bytes())
+        seed_root = "DAY0-Prepare/template/p2p-rules/"
+        for name in self.P1_CUMULUS_RULES:
+            relative = seed_root + name
+            seed = ROOT / relative
+            self.assertEqual(seed, seed.resolve(strict=True))
+            self.write(relative, seed.read_bytes())
+        self.write(self.P1_XLSX, self.p1_workbook())
+        neighbour = seed_root + "unpublished-example.xlsx"
+        self.write(neighbour, b"synthetic ignored neighbour")
+        self.git("add", "--all")
+        self.git("ls-files", "--error-unmatch", "--", *(seed_root + n for n in self.P1_CUMULUS_RULES), self.P1_XLSX)
+        self.git("check-ignore", "--quiet", "--no-index", "--", neighbour)
+        result = self.audit()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_p1_seed_allowance_excludes_unknown_name_and_replaced_workbook(self):
+        relative = "DAY0-Prepare/template/p2p-rules/extra-rule.log"
+        self.write(relative, "synthetic extra rule\n")
+        self.assert_audit_rejects_path(relative)
+        (self.root / relative).unlink()
+        exact = self.p1_workbook()
+        # Neither the approved bytes nor the template directory alone grants admission.
+        for name, data in (("extra-rule.json", b"{}\n"), ("different-template.xlsx", exact)):
+            with self.subTest(unapproved_seed=name):
+                other = "DAY0-Prepare/template/p2p-rules/" + name
+                self.write(other, data)
+                self.git("add", "--force", "--", other)
+                self.assert_audit_rejects_path(other)
+                self.git("rm", "--cached", "--quiet", "--", other)
+                (self.root / other).unlink()
+        path = self.write(self.P1_XLSX, exact)
+        self.git("add", "--", self.P1_XLSX)
+        # Correct indexed seed with a modified worktree, then the converse.
+        # Flip one timestamp bit in the ZIP local header: keep length and file signature.
+        self.assertEqual(b"PK\x03\x04", exact[:4])
+        path.write_bytes(exact[:10] + bytes([exact[10] ^ 1]) + exact[11:])
+        self.assert_audit_rejects_path(self.P1_XLSX)
+        self.git("add", "--", self.P1_XLSX)
+        self.assert_audit_rejects_path(self.P1_XLSX)  # both copies match, but not the approved digest
+        path.write_bytes(exact)
+        self.assert_audit_rejects_path(self.P1_XLSX)
+
+        # A publishable target is not the named regular workbook on either side.
+        self.write("DAY0-Prepare/template/README.txt", "synthetic\n")
+        self.git("add", "--", "DAY0-Prepare/template/README.txt", self.P1_XLSX)
+        path.unlink()
+        path.symlink_to("../README.txt")
+        self.assert_audit_rejects_path(self.P1_XLSX)
+        self.git("add", "--", self.P1_XLSX)
+        path.unlink()
+        path.write_bytes(exact)
+        self.assert_audit_rejects_path(self.P1_XLSX)
+
+        # A public text seed is still content-scanned, in the worktree and index.
+        self.git("add", "--", self.P1_XLSX)
+        text_seed = "DAY0-Prepare/template/p2p-rules/01-inventory.log"
+        clean = "synthetic rule\n"
+        # WP7 Q-170: a public README cannot replace a regular text seed on either side.
+        text_path = self.write(text_seed, clean)
+        self.git("add", "--", text_seed)
+        text_path.unlink()
+        text_path.symlink_to("../README.txt")
+        self.assert_audit_rejects_path(text_seed)
+        self.git("add", "--", text_seed)
+        text_path.unlink()
+        self.write(text_seed, clean)
+        self.assert_audit_rejects_path(text_seed)
+
+        marker = "gh" + "p_" + "S" * 36
+        text_seeds = tuple("DAY0-Prepare/template/p2p-rules/" + name for name in self.P1_CUMULUS_RULES)
+        for indexed in (False, True):
+            with self.subTest(token_in="index" if indexed else "worktree"):
+                for seed in text_seeds:
+                    self.write(seed, marker + "\n" if indexed else clean)
+                self.git("add", "--", *text_seeds)
+                for seed in text_seeds:
+                    self.write(seed, clean if indexed else marker + "\n")
+                result = self.audit()
+                self.assertEqual(1, result.returncode)
+                self.assertFalse(marker in result.stdout + result.stderr, "marker must be redacted")
+                for seed in text_seeds:
+                    self.assertIn(f'"{seed}":1 [token]', result.stderr)
+
+    def test_p1_nine_indexed_bridges_publish_with_no_active_project(self):
+        for system, names in (("cumulus", self.P1_CUMULUS_RULES), ("nvos", self.P1_LOG_SEEDS)):
+            for name in names:
+                relative = f"ztp/config/{system}/template/P2P/{name}"
+                bridge = self.root / relative
+                bridge.parent.mkdir(parents=True, exist_ok=True)
+                bridge.symlink_to("../../../../../DAY0-Prepare/activate-project/p2p-rules/" + name)
+                self.git("add", "--", relative)
+        self.assertFalse(os.path.lexists(self.root / "DAY0-Prepare/activate-project"))
+        result = self.audit()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_p1_bridge_exception_requires_exact_index_and_worktree_link(self):
+        # Test the wrong platform in isolation, before trying alternate targets.
+        other = "ztp/config/nvos/template/P2P/air-template.json"
+        adjacent = self.root / other
+        adjacent.parent.mkdir(parents=True)
+        adjacent.symlink_to("../../../../../DAY0-Prepare/activate-project/p2p-rules/air-template.json")
+        self.git("add", "--", other)
+        self.assert_audit_rejects_path(other)
+        self.git("rm", "--cached", "--quiet", "--", other)
+        adjacent.unlink()
+
+        relative = "ztp/config/cumulus/template/P2P/01-inventory.log"
+        bridge = self.root / relative
+        bridge.parent.mkdir(parents=True)
+        exact = "../../../../../DAY0-Prepare/activate-project/p2p-rules/01-inventory.log"
+        bridge.symlink_to(exact)
+        self.assert_audit_rejects_path(relative)  # untracked; no runtime exception
+        self.git("add", "--", relative)
+        # A safe, publishable target still does not satisfy this named runtime bridge.
+        self.write("ztp/config/cumulus/template/P2P/alternate.txt", "synthetic\n")
+        self.git("add", "--", "ztp/config/cumulus/template/P2P/alternate.txt")
+        bridge.unlink()
+        bridge.symlink_to("alternate.txt")
+        self.assert_audit_rejects_path(relative)  # correct index, wrong worktree
+        self.git("add", "--", relative)
+        self.assert_audit_rejects_path(relative)  # same incorrect target on both sides
+        bridge.unlink()
+        bridge.symlink_to(exact)
+        self.assert_audit_rejects_path(relative)  # incorrect index, correct worktree
+
+        # Matching link text in a regular file is not a runtime bridge.
+        self.git("add", "--", relative)
+        bridge.unlink()
+        bridge.write_text(exact, encoding="utf-8")
+        self.assert_audit_rejects_path(relative)  # indexed symlink, regular worktree
+        self.git("add", "--", relative)
+        bridge.unlink()
+        bridge.symlink_to(exact)
+        self.assert_audit_rejects_path(relative)  # regular index, worktree symlink
+
+        # WP7 Q-170: a missing leaf in an active project is not an absent pointer.
+        self.git("add", "--", relative)  # Restore the exact bridge on both sides.
+        pointer = "DAY0-Prepare/activate-project"
+        self.write(".gitignore", f"/{pointer}\n/DAY0-Prepare/fixture-project/\n")
+        project = self.root / "DAY0-Prepare/fixture-project"
+        (project / "p2p-rules").mkdir(parents=True)
+        (self.root / pointer).symlink_to(project.name)
+        self.git("check-ignore", "--quiet", "--no-index", "--", pointer)
+        self.assert_audit_rejects_path(relative)
+
     def test_only_tracked_exact_setup_bridge_may_lack_runtime_target(self):
         with mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]), \
                 mock.patch.dict(sys.modules, clear=False):

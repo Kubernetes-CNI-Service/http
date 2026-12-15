@@ -942,8 +942,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 args.archive_dir.resolve() if args.archive_dir
                 else associated_archive_directory(output_dir)
             )
-            latest_archive = discover_latest_archive(archive_dir)
-            archive = link_archive_input(latest_archive, output_dir)
+            archive = discover_latest_archive(archive_dir)
         inventory = (Path(activity_context["activity"]["sources"]["inventory"]["path"])
                      if activity_context is not None else args.inventory.resolve())
         alias_authority = (Path(activity_context["activity"]["sources"]["device_aliases"]["path"])
@@ -954,6 +953,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         ):
             if not path.is_file():
                 raise ValueError(f"{label} file not found: {path}")
+        if args.archive is None:
+            # Linking is an output write; a missing project inventory must leave no artifacts.
+            archive = link_archive_input(archive, output_dir)
         source_paths = {
             "dot": dot, "archive": archive,
             "inventory": inventory, "device_aliases": alias_authority,

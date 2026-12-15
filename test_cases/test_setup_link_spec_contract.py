@@ -148,6 +148,19 @@ NEW_ROWS = {
     # D67-O10 B: setup-owned alias, never a third publisher pointer.
     "infiniband/bringup/xdr-initial-setup/latest_yaml": ("repository", "ztp/config/nvos/latest_yaml", "optional"),
 }
+# WP-7 §32.2/32.3: six Cumulus inputs, only the three shared rule logs in NVOS.
+# These old locations remain tracked relative bridges; the NVOS workbook link is new setup output.
+WP7_SHARED_LOGS = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")
+WP7_TRACKED_RULE_BRIDGES = {
+    f"ztp/config/{family}/template/P2P/{leaf}": "p2p-rules/" + leaf
+    for family, extra in (("cumulus", ("lldpq-template.dot", "air-template-no-oob.json", "air-template.json")),
+                          ("nvos", ()))
+    for leaf in WP7_SHARED_LOGS + extra
+}
+WP7_CVT_BRIDGE = "ztp/config/nvos/template/P2P/cvt-template.xlsx"
+WP7_PROJECT_FILES = {path: (target, "prepared") for path, target in WP7_TRACKED_RULE_BRIDGES.items()}
+WP7_PROJECT_FILES[WP7_CVT_BRIDGE] = ("p2p-rules/cvt-template.xlsx", "required")
+
 # 需求文档 R-013 第 3 条 (owner 2026-11-03 「现在一起确认 R-013」; v3.1.1 WP-8): setup no longer makes it.
 REMOVED_ROWS = {"monitor/99-output-ufm"}
 # R-016 §10.2 decision E (owner 2026-11-04「按照默认处理」; 详细工作指导 WP-12, AP-c): the IB inventory stands on
@@ -234,6 +247,8 @@ class LinkSpecificationTableTest(unittest.TestCase):
         # 74 − monitor/99-output-ufm (WP-8, R-013) + 6 structure + 3 networks' 02 + 3 alias tables + 4 status
         # + 99-output-bringup + 2 (O2) = old92; D67-O10 B adds only one setup alias =93.
         self.assertEqual(93, len(expected))
+        self.assertTrue(expected.keys().isdisjoint(WP7_PROJECT_FILES))
+        expected.update({path: ("project", target) for path, (target, _) in WP7_PROJECT_FILES.items()})
         self.assertEqual(set(expected), set(rows))
         for path, (base, target) in expected.items():
             with self.subTest(path=path):
@@ -257,6 +272,11 @@ class LinkSpecificationTableTest(unittest.TestCase):
         for path, row in rows.items():
             with self.subTest(path=path):
                 target = project_target(row)
+                if path in WP7_PROJECT_FILES:
+                    wanted, role = WP7_PROJECT_FILES[path]
+                    self.assertEqual(("project", wanted, "file", role, "setup", False),
+                                     (row.base, target, row.kind, row.role, row.writer, row.published))
+                    continue
                 if path == "infiniband/bringup/xdr-initial-setup/latest_yaml":
                     self.assertIsNone(target)
                     self.assertEqual(("dir", "optional", "setup", "repository", "ztp/config/nvos/latest_yaml"),
@@ -455,7 +475,22 @@ class GitIgnoreCoverageTest(unittest.TestCase):
         names = set(self.IGNORED)
         if hasattr(CONTRACT, "SETUP_LINK_SPECS"):
             names.update(row.path for row in CONTRACT.SETUP_LINK_SPECS)
-        self.assertEqual(set(), names - self.ignored(sorted(names)))
+        # The nine old tracked names are code-distribution bridges, not host data.
+        # Read the Git object, never follow the checkout's current project pointer.
+        for path, target in WP7_TRACKED_RULE_BRIDGES.items():
+            with self.subTest(tracked_bridge=path):
+                record = subprocess.check_output(["git", "ls-tree", "-z", "HEAD", "--", path], cwd=ROOT)
+                self.assertTrue(record, path)
+                meta, name = record.removesuffix(b"\0").split(b"\t")
+                mode, kind, oid = meta.split()
+                self.assertEqual((b"120000", b"blob", path.encode()), (mode, kind, name))
+                text = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=ROOT)
+                self.assertEqual(os.path.relpath(POINTER + "/" + target, os.path.dirname(path)).encode(), text)
+        runtime = names - WP7_TRACKED_RULE_BRIDGES.keys()
+        self.assertIn(WP7_CVT_BRIDGE, runtime)
+        self.assertEqual(b"", subprocess.check_output(["git", "ls-tree", "-z", "HEAD", "--", WP7_CVT_BRIDGE],
+                                                    cwd=ROOT))
+        self.assertEqual(set(), runtime - self.ignored(sorted(runtime)))
 
     def test_the_template_inventory_link_stays_public(self):
         self.assertEqual(set(), self.ignored(self.PUBLIC))

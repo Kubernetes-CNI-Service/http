@@ -5211,6 +5211,120 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
                 self.assertEqual(2, live_writes)
                 self.assertEqual(before, self._tree_snapshot(root))
 
+    def test_direct_native_guard_rejects_bad_selected_project_rule_shapes_before_staging(self):
+        """WP-7 also covers the direct archive guard, before any materialization."""
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        guard = guard_module()
+        owned_root = owned_test_root()
+        prefix = "DAY0-Prepare/synthetic-customer"
+        selected = prefix + "/p2p-rules"
+        template = "DAY0-Prepare/template/p2p-rules"
+        leaf = "01-inventory.log"
+
+        class StagingBoundaryReached(RuntimeError):
+            pass
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("synthetic direct guard crossed its prewrite boundary")
+
+        def member(name, kind, target=""):
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            info.mode = 0o755 if kind == tarfile.DIRTYPE else 0o777
+            info.linkname = target
+            return info, b""
+
+        for runtime, case, refused in (
+            ("native", "legacy-no-project", False),
+            ("native", "absent-rules", False),
+            ("native", "regular", False),
+            ("native", "full-air", False),
+            ("native", "regular-cvt", False),
+            ("native", "unlisted", True),
+            ("native", "air-alias", True),
+            ("native", "leaf-link", True),
+            ("native", "root-link", True),
+            ("native", "leaf-directory", True),
+            ("docker", "root-link", False),
+        ):
+            with self.subTest(runtime=runtime, case=case), tempfile.TemporaryDirectory(
+                prefix="p10-direct-guard-rules-", dir=owned_root,
+            ) as name:
+                owned = Path(name)
+                self.assertEqual((owned.parent, owned.resolve(strict=True)), (owned_root, owned))
+                mode = owned.lstat()
+                self.assertEqual((mode.st_uid, stat.S_IMODE(mode.st_mode)), (os.geteuid(), 0o700))
+                staging_parent = owned / "synthetic-stage-parent"
+                staging_parent.mkdir(mode=0o700)
+                target = owned / "untouched-synthetic-target"
+                extras = []
+                if case != "legacy-no-project":
+                    extras.extend((
+                        (prefix + "/01-global.yaml", b"schema_version: 2\n"),
+                        (prefix + "/02-devices_config.csv", b"hostname,type\nexample-leaf,eth\n"),
+                        (prefix + "/02-dhcp-subnet_config.csv", b"subnet,netmask\n"),
+                        member(template, tarfile.DIRTYPE),
+                        (template + "/" + leaf, b"# neutral synthetic rule\n"),
+                    ))
+                if case == "root-link":
+                    extras.append(member(selected, tarfile.SYMTYPE, "../template/p2p-rules"))
+                elif case in ("regular", "full-air", "regular-cvt", "unlisted", "air-alias", "leaf-link", "leaf-directory"):
+                    extras.append(member(selected, tarfile.DIRTYPE))
+                    name = {"regular-cvt": "cvt-template.xlsx", "full-air": "air-template.json", "air-alias": "air-template.json",
+                            "unlisted": "unlisted-seventh.json"}.get(case, leaf)
+                    rule = selected + "/" + name
+                    if case in {"regular", "full-air", "regular-cvt", "unlisted"}:
+                        extras.append((rule, b"# distinct user-maintained rule\n"))
+                    elif case in {"leaf-link", "air-alias"}:
+                        extras.append(member(rule, tarfile.SYMTYPE, "../../template/p2p-rules/" + leaf))
+                    else:
+                        extras.append(member(rule, tarfile.DIRTYPE))
+                archive, digest, manifest = self._minimal_overlay_archive(owned, extra_members=extras)
+                archive.chmod(0o600)
+                opened = []
+
+                def stop_at_staging(path, label):
+                    self.assertEqual(path, staging_parent)
+                    self.assertEqual(label, "deployment extraction staging parent")
+                    opened.append(path)
+                    raise StagingBoundaryReached
+
+                def preflight():
+                    return guard.run_locked_archive(
+                        target / ".deployment.lock", target, archive, digest,
+                        hashlib.sha256(manifest).hexdigest(), runtime=runtime,
+                        state_root=owned / "untouched-synthetic-state",
+                    )
+
+                with ExitStack() as fence:
+                    fence.enter_context(mock.patch.object(
+                        guard.tempfile, "gettempdir", return_value=os.fspath(staging_parent)))
+                    fence.enter_context(mock.patch.object(guard.tempfile, "mkdtemp", new=forbidden))
+                    fence.enter_context(mock.patch.object(guard, "_open_held_directory", new=stop_at_staging))
+                    for method in ("ensure_deployment_root", "safe_lock", "quiesce_for_source_update",
+                                   "_write_sync_marker", "_apply_prepared_archive_overlay"):
+                        fence.enter_context(mock.patch.object(guard, method, new=forbidden))
+                    for method in ("run", "Popen"):
+                        fence.enter_context(mock.patch.object(guard.subprocess, method, new=forbidden))
+                    if refused:
+                        try:
+                            preflight()
+                        except StagingBoundaryReached:
+                            self.fail(f"Native {case} passed member preflight and reached staging")
+                        except guard.GuardError as error:
+                            self.assertRegex(str(error), r"(?i)(p2p-rules|p2p rule)")
+                        else:
+                            self.fail(f"Native {case} was not refused")
+                        self.assertEqual(opened, [])
+                    else:
+                        with self.assertRaises(StagingBoundaryReached):
+                            preflight()
+                        self.assertEqual(opened, [staging_parent])
+                self.assertFalse(target.exists())
+                self.assertFalse((owned / "untouched-synthetic-state").exists())
+                self.assertEqual(list(staging_parent.iterdir()), [])
+
     def test_reserved_custom_lock_rejects_before_every_side_effect_boundary(self):
         guard = guard_module()
         with tempfile.TemporaryDirectory() as directory:

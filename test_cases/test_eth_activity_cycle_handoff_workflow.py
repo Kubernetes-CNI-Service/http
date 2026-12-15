@@ -97,6 +97,12 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                     self._analyzer_trace_script(malformed)
 
     def test_real_analyzer_sidecar_is_bound_to_worker_completion(self):
+        self._assert_published_cycle(load_selected_b=False)
+
+    def test_setup_and_explicit_load_bind_b_converters_to_published_worker_cycle(self):
+        self._assert_published_cycle(load_selected_b=True)
+
+    def _assert_published_cycle(self, *, load_selected_b):
         helper = handoff_workflow.CollectionCycleHandoffWorkflowTests(
             "test_managed_real_collectors_emit_run_bound_v2_evidence"
         )
@@ -120,26 +126,46 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
             shutil.copy2(ROOT / "monitor/tools/issue_tracker_activity_source.py",
                          root / "monitor/tools/issue_tracker_activity_source.py")
             p2p = root / "ztp/config/cumulus/template/P2P"
-            p2p.mkdir(parents=True)
-            project = root / "DAY0-Prepare/fixture-project"
-            project.mkdir(parents=True)
-            selected = project / "selected-fabric.xlsx"
-            selected.write_bytes(b"literal selected P2P source bytes")
-            (project / "p2p.xlsx").symlink_to(selected.name)
-            # R-016 §2: the pointer layout; setup's P2P link goes through activate-project.
-            (root / "DAY0-Prepare/activate-project").symlink_to(project.name)
-            (p2p / "p2p.xlsx").symlink_to(
-                pointer_link_target("ztp/config/cumulus/template/P2P/p2p.xlsx", "p2p.xlsx"),
-            )
-            (p2p / "01-inventory.log").write_bytes(b"[Eth-SW]\nleaf-*\n")
+            if load_selected_b:
+                from test_cases.test_load_ib_cvt import SelectedIbProjectTests
+                producer = SelectedIbProjectTests()
+                producer._prepare_selected_projects(root.resolve())
+                project, selected, produced_dot, cvt, a_before, a_state = producer._produce_selected_b(
+                    for_worker=True)
+                dot = produced_dot.read_bytes()
+                cvt_sha = hashlib.sha256(cvt.read_bytes()).hexdigest()
+                # Use setup's real *directory* bridge. Both readers get regular leaves;
+                # post-collect with the worker FD takes its DOT from the private freeze.
+                reports = analyzer / "99-output-p2p"
+                reports.rename(analyzer / "fixture-unused-reports")
+                reports.symlink_to(pointer_link_target("tools/lldp-analyze-tool/99-output-p2p",
+                                                        "99-output-p2p"), target_is_directory=True)
+                self.assertEqual(project / "99-output-p2p", reports.resolve(strict=True))
+                self.assertFalse(produced_dot.is_symlink())
+                self.assertEqual([], list(reports.glob("*-ethernet-topology-validation.xlsx")))
+            else:
+                p2p.mkdir(parents=True)
+                project = root / "DAY0-Prepare/fixture-project"
+                project.mkdir(parents=True)
+                selected = project / "selected-fabric.xlsx"
+                selected.write_bytes(b"literal selected P2P source bytes")
+                (project / "p2p.xlsx").symlink_to(selected.name)
+                # R-016 §2: the pointer layout; setup's P2P link goes through activate-project.
+                (root / "DAY0-Prepare/activate-project").symlink_to(project.name)
+                (p2p / "p2p.xlsx").symlink_to(
+                    pointer_link_target("ztp/config/cumulus/template/P2P/p2p.xlsx", "p2p.xlsx"),
+                )
+                (project / "p2p-rules").mkdir()
+                (project / "p2p-rules/01-inventory.log").write_bytes(b"[Eth-SW]\nleaf-*\n")
+                output = p2p / "output-p2p"
+                output.mkdir()
+                dot = b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n'
+                (output / "selected-fabric-lldpq.dot").write_bytes(dot)
+                (analyzer / "99-output-p2p/selected-fabric-lldpq.dot").write_bytes(dot)
+            project_identity = str(project.resolve())
             topology_rules = root / "ztp/tools/topology_rules.py"
             topology_rules.parent.mkdir(parents=True, exist_ok=True)   # R-039: ztp/tools/
             shutil.copy2(ROOT / "ztp/tools/topology_rules.py", topology_rules)
-            output = p2p / "output-p2p"
-            output.mkdir()
-            dot = b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n'
-            (output / "selected-fabric-lldpq.dot").write_bytes(dot)
-            (analyzer / "99-output-p2p/selected-fabric-lldpq.dot").write_bytes(dot)
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
                          analyzer / "04-lldp-device-aliases.json")
 
@@ -150,7 +176,7 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                 bootstrap.replace('    "sequence": 7,', '    "sequence": 1,', 1),
             ):
                 completed, payload, traces = helper.run_workflow(
-                    root, "prod", action="persisted",
+                    root, "prod", action="persisted", project_identity=project_identity,
                 )
             self.assertEqual(0, completed.returncode, completed.stderr)
             self.assertIsNotNone(payload, completed.stdout)
@@ -197,6 +223,22 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
             self.assertEqual(selected.read_bytes(),
                              Path(activity["topology"]["path"]).read_bytes())
             self.assertEqual(dot, Path(activity["sources"]["dot"]["path"]).read_bytes())
+            if load_selected_b:
+                split = produced_dot.with_name("dual-b-splitter-profiles.json")
+                for origin, frozen in (
+                        (selected, activity["topology"]),
+                        (produced_dot, activity["sources"]["dot"]),
+                        (project / "p2p-rules/01-inventory.log", activity["sources"]["inventory"]),
+                        (project / "p2p-rules/02-port-mapping.log", activity["derivation_sources"]["port_mapping"]),
+                        (split, activity["derivation_sources"]["splitter_profiles"])):
+                    self.assertEqual(origin.read_bytes(), Path(frozen["path"]).read_bytes(), origin.name)
+                    self.assertEqual(hashlib.sha256(origin.read_bytes()).hexdigest(), frozen["sha256"])
+                self.assertEqual(cvt_sha, hashlib.sha256(cvt.read_bytes()).hexdigest())
+                published = list((project / "99-output-p2p").glob("*-ethernet-topology-validation.xlsx"))
+                self.assertEqual(1, len(published))
+                self.assertFalse(published[0].is_symlink())
+                self.assertGreater(published[0].stat().st_size, 0)
+                self.assertEqual(a_before, a_state())
             sidecar_dir = Path(binding["context"]["artifacts"]["evidence"]).parent
             private_sidecar = sidecar_dir / "activity-observation.json"
             self.assertTrue(private_sidecar.is_file(),
@@ -217,7 +259,7 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                 replay = copy.deepcopy(binding["context"])
                 replay["identity"]["run_token"] = "abcdefabcdef4abc8abcdefabcdefabc"
                 replay["identity"] = WORKER.build_collection_cycle_identity(
-                    "/project-fixture", "prod", 1,
+                    project_identity, "prod", 1,
                     replay["identity"]["run_token"],
                 )
                 self.assertFalse(WORKER._collection_slot_artifacts_match(
@@ -250,7 +292,7 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                 finally:
                     frozen_dot.write_bytes(held_dot)
             with WORKER.CollectionGate(
-                "/project-fixture", "prod", status_dir=root / "monitor/status",
+                project_identity, "prod", status_dir=root / "monitor/status",
                 enforce_cooldown=False, lane="collection",
             ) as gate:
                 store = WORKER.CollectionCycleStore(gate=gate)
@@ -262,7 +304,7 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
                 forged = json.loads(private_sidecar.read_bytes())
                 forged["cycle_binding"]["identity"] = (
                     WORKER.build_collection_cycle_identity(
-                        "/project-fixture", "prod", 2,
+                        project_identity, "prod", 2,
                         "abcdefabcdef4abc8abcdefabcdefabc",
                     )
                 )

@@ -1,0 +1,9 @@
+# R-033 splitter rules: declare breakout ratios for device ports.
+# Readers: InfiniBand CVT conversion and Ethernet AIR topology validation.
+# In the project-scoped flow, changes apply when the next conversion or validation reads this project.
+# Write device,port,ratio. Use * in the port column for that device's default.
+# A device/port entry takes precedence over its device default; use # only on full comment lines.
+
+EXAMPLE-LEAF01,*,1to2
+EXAMPLE-LEAF01,15,1to4
+EXAMPLE-SPINE01,*,1to8

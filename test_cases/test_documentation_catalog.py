@@ -853,6 +853,19 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 self.assertIn("无受支持的独立 CLI", profile["parameters"])
                 self.assertNotIn(f"python3 -B {relative}", profile["example"])
 
+    def test_p10_project_rules_reader_is_an_import_not_an_operator_command(self):
+        relative = "tools/p2p_project_rules.py"
+        updater = load_path("manual_p10_project_rules_reader", USER_MANUAL_SCRIPT)
+        profile = updater.script_profile(ROOT, relative)
+        self.assertTrue(profile["direct"].startswith("否"), profile["direct"])
+        self.assertIn("导入", profile["syntax"])
+        self.assertIn("无受支持的独立 CLI", profile["parameters"])
+        manual = (ROOT / "user-manual.html").read_text(encoding="utf-8")
+        start = manual.index(f'<details data-script-reference="{relative}"')
+        card = manual[start:manual.index("</details>", start)]
+        self.assertIn("无受支持的独立 CLI", card)
+        self.assertNotIn(f"python3 -B {relative}", card)
+
     def test_v3_generated_load_guidance_declares_the_real_host_role(self):
         updater = load_path("manual_v3_host_role", USER_MANUAL_SCRIPT)
         load = load_path("manual_v3_load_parser", ROOT / "DAY0-Prepare/11-load.py")

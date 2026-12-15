@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import ExitStack
 import ctypes
 from datetime import datetime
 import fcntl
@@ -2507,13 +2508,14 @@ def _collection_snapshot_inventory(slot: str, bindings: dict) -> bytes:
 
 
 def _collection_freeze_activity_member(source: Path, destination: Path,
-                                       *, maximum: int) -> str:
+                                       *, maximum: int, source_dir_fd: int | None = None) -> str:
     """Freeze one selected topology authority without following a moving name."""
-    named = source.lstat()
+    name = source if source_dir_fd is None else source.name
+    named = os.stat(name, dir_fd=source_dir_fd, follow_symlinks=False)
     if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1:
         raise ValueError("activity source is not one regular file")
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(source, flags)
+    descriptor = os.open(name, flags, dir_fd=source_dir_fd)
     temporary = None
     try:
         before = os.fstat(descriptor)
@@ -2539,7 +2541,7 @@ def _collection_freeze_activity_member(source: Path, destination: Path,
             out.flush()
             os.fsync(out.fileno())
         after = os.fstat(descriptor)
-        named_after = source.lstat()
+        named_after = os.stat(name, dir_fd=source_dir_fd, follow_symlinks=False)
         identity = lambda value: (
             value.st_dev, value.st_ino, value.st_size,
             value.st_mtime_ns, value.st_ctime_ns,
@@ -2656,7 +2658,7 @@ def _collection_activity_verify_selection(selection: tuple, digest: str) -> None
         raise ValueError("activity P2P selection changed during snapshot")
 
 
-def _collection_snapshot_activity_sources(slot: str, bindings: dict) -> dict | None:
+def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_key: str) -> dict | None:
     """Freeze ETH topology inputs for this worker slot before collection.
 
     Absent source files keep the existing operational three-role collector;
@@ -2674,51 +2676,86 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict) -> dict | N
     selected_stem = workbook.stem
     if workbook.is_symlink():
         selected, selected_stem, selection = _collection_activity_selected_workbook(workbook)
+        project = selected.parent
+        pointer, pointed = selection[1]
+    else:
+        project = active_project_dir(HTTP_ROOT)
+        pointer = HTTP_ROOT / "DAY0-Prepare/activate-project"
+        if project is None:
+            raise ValueError("activity has no selected project")
+        pointed = _collection_activity_link_identity(pointer)
+    if (project.parent != HTTP_ROOT / "DAY0-Prepare" or pointed[1] != project.name
+            or collection_cycle_project_key(str(project)) != project_key):
+        raise ValueError("activity selected project differs from the cycle project")
+    rules = project / "p2p-rules"
     suffix = "-air.dot" if slot.endswith("/air") else "-lldpq.dot"
     dot = p2p / "output-p2p" / f"{selected_stem}{suffix}"
     inputs = {
         "topology": (selected, "p2p.xlsx", 64 * 1024 * 1024),
         "dot": (dot, "dot", 16 * 1024 * 1024),
-        "inventory": (p2p / "01-inventory.log", "lldp-inventory.log", 4 * 1024 * 1024),
+        "inventory": (rules / "01-inventory.log", "lldp-inventory.log", 4 * 1024 * 1024),
         "device_aliases": (
             HTTP_ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
             "aliases.json", 4 * 1024 * 1024,
         ),
     }
     if any(not source.exists() and not source.is_symlink()
-           for source, _suffix, _maximum in inputs.values()):
+           for role, (source, _suffix, _maximum) in inputs.items() if role != "inventory"):
         raise ValueError("activity P2P selected source or matching DOT is missing")
     derivation_inputs = {}
-    if slot == "ethernet/prod":
-        port_mapping = p2p / "02-port-mapping.log"
-        splitter_profiles = p2p / "output-p2p" / f"{selected_stem}-splitter-profiles.json"
-        if any(path.is_symlink() or (path.exists() and not path.is_file())
-               for path in (port_mapping, splitter_profiles)):
-            raise ValueError("activity P2P derivation source is not a regular file")
-        found = tuple(path.exists() or path.is_symlink()
-                      for path in (port_mapping, splitter_profiles))
-        # A partially generated old project may still collect LLDP links; it
-        # must not gain a P2P->DOT derivation witness until both roles exist.
-        if all(found):
-            derivation_inputs = {
-                "port_mapping": (port_mapping, "port-mapping.log", 4 * 1024 * 1024),
-                "splitter_profiles": (
-                    splitter_profiles, "splitter-profiles.json", 4 * 1024 * 1024,
-                ),
-            }
     private = Path(bindings["input_inventory"]).parent
     stem = slot.replace("/", "-")
     frozen = {}
-    for role, (source, suffix_name, maximum) in {**inputs, **derivation_inputs}.items():
-        destination = private / f"{stem}.{suffix_name}"
-        frozen[role] = {
-            "path": str(destination),
-            "sha256": _collection_freeze_activity_member(
-                source, destination, maximum=maximum,
-            ),
-        }
-    if selection is not None:
-        _collection_activity_verify_selection(selection, frozen["topology"]["sha256"])
+    # Keep the selected project's real rules directory open throughout the copy.
+    # Neither the compatibility links nor a replacement project may supply bytes.
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    with ExitStack() as held:
+        directories = []
+        parent_fd = None
+        for path in (project.parent, project, rules):
+            fd = os.open(path if parent_fd is None else path.name, dir_flags, dir_fd=parent_fd)
+            held.callback(os.close, fd)
+            directories.append((path, os.fstat(fd)))
+            parent_fd = fd
+        rules_fd = parent_fd
+        rule_stats = {"inventory": os.stat("01-inventory.log", dir_fd=rules_fd, follow_symlinks=False)}
+        if slot.endswith("/prod"):
+            port_mapping = rules / "02-port-mapping.log"
+            splitter_profiles = p2p / "output-p2p" / f"{selected_stem}-splitter-profiles.json"
+            try:
+                mapping = os.stat(port_mapping.name, dir_fd=rules_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                mapping = None
+            if (mapping is not None and (not stat.S_ISREG(mapping.st_mode) or mapping.st_nlink != 1)
+                    or splitter_profiles.is_symlink()
+                    or splitter_profiles.exists() and not splitter_profiles.is_file()):
+                raise ValueError("activity P2P derivation source is not a regular file")
+            # A partially generated old project may collect without a derivation witness.
+            if mapping is not None and splitter_profiles.exists():
+                rule_stats["port_mapping"] = mapping
+                derivation_inputs = {
+                    "port_mapping": (port_mapping, "port-mapping.log", 4 * 1024 * 1024),
+                    "splitter_profiles": (splitter_profiles, "splitter-profiles.json", 4 * 1024 * 1024),
+                }
+        sources = {**inputs, **derivation_inputs}
+        for role, (source, suffix_name, maximum) in sources.items():
+            destination = private / f"{stem}.{suffix_name}"
+            frozen[role] = {
+                "path": str(destination),
+                "sha256": _collection_freeze_activity_member(
+                    source, destination, maximum=maximum,
+                    **({"source_dir_fd": rules_fd} if role in rule_stats else {}),
+                ),
+            }
+        if selection is not None:
+            _collection_activity_verify_selection(selection, frozen["topology"]["sha256"])
+        if (_collection_activity_link_identity(pointer) != pointed
+                or any(not os.path.samestat(path.lstat(), initial) for path, initial in directories)):
+            raise ValueError("activity project or rule selection changed during snapshot")
+        for role, initial in rule_stats.items():
+            named = os.stat(sources[role][0].name, dir_fd=rules_fd, follow_symlinks=False)
+            if _collection_activity_file_identity(named) != _collection_activity_file_identity(initial):
+                raise ValueError("activity project rule changed during snapshot")
     activity = {
         "schema_version": 1,
         "source_slot": slot,
@@ -2951,6 +2988,13 @@ def run_collection_slots(
             cwd = script.parent if script != HTTP_ROOT else HTTP_ROOT
             bindings = artifact_bindings.get(slot)
             area = slot.split("/", 1)[0]
+            if area == "ethernet":
+                current_project = active_project_dir(HTTP_ROOT)
+                if current_project is None:
+                    if os.path.lexists(HTTP_ROOT / "ztp/config/cumulus/template/P2P/p2p.xlsx"):
+                        raise ValueError("activity has no selected project")
+                elif collection_cycle_project_key(str(current_project)) != validated_identity["project_key"]:
+                    raise ValueError("activity selected project differs from the cycle project")
             source_name = {"ethernet": "eth.csv", "infiniband": "ib.csv",
                            "nvlink": "nvsw.csv"}[area]
             inventory_available = (
@@ -3075,7 +3119,9 @@ def run_collection_slots(
                     context["target_plan"] = plan
                     context["target_plan_sha256"] = hashlib.sha256(plan_raw).hexdigest()
                     _collection_freeze_plan_sources(slot, bindings, context, plan_raw)
-                activity = _collection_snapshot_activity_sources(slot, bindings)
+                activity = _collection_snapshot_activity_sources(
+                    slot, bindings, project_key=validated_identity["project_key"],
+                )
                 if activity is not None:
                     context["activity"] = activity
                 with tempfile.TemporaryFile(mode="w+b") as context_file:

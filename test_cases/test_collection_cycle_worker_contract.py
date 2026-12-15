@@ -389,14 +389,18 @@ print('owned-fd-custody-ok')
             fixed.symlink_to(fixed_text)
             dot = output / "selected-fabric-lldpq.dot"
             dot.write_bytes(b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n')
-            (p2p / "01-inventory.log").write_bytes(b"[Eth-SW]\nleaf-*\n")
+            (project / "p2p-rules").mkdir()
+            (project / "p2p-rules/01-inventory.log").write_bytes(b"[Eth-SW]\nleaf-*\n")
             aliases = root / "tools/lldp-analyze-tool/04-lldp-device-aliases.json"
             aliases.parent.mkdir(parents=True)
             aliases.write_bytes(b'{"schema_version":1,"canonical_to_aliases":{}}')
+            def snapshot(slot, bindings):
+                return WORKER._collection_snapshot_activity_sources(
+                    slot, bindings, project_key=hashlib.sha256(os.fsencode(project.resolve())).hexdigest())
             with mock.patch.object(WORKER, "HTTP_ROOT", root):
                 bindings = WORKER._collection_managed_bindings(IDENTITY, "ethernet/prod")
                 Path(bindings["input_inventory"]).parent.mkdir(parents=True)
-                activity = WORKER._collection_snapshot_activity_sources(
+                activity = snapshot(
                     "ethernet/prod", bindings,
                 )
             self.assertIsNotNone(activity, "setup-managed real-stem DOT must be selected")
@@ -408,8 +412,8 @@ print('owned-fd-custody-ok')
             foreign = root / "outside.xlsx"
             foreign.write_bytes(selected.read_bytes())
             original_freeze = WORKER._collection_freeze_activity_member
-            def move_after_first(source, destination, *, maximum):
-                digest = original_freeze(source, destination, maximum=maximum)
+            def move_after_first(source, destination, **kwargs):
+                digest = original_freeze(source, destination, **kwargs)
                 if source.resolve(strict=True) == selected.resolve(strict=True):
                     canonical.unlink()
                     canonical.symlink_to(os.path.relpath(foreign, project))
@@ -425,12 +429,12 @@ print('owned-fd-custody-ok')
                     side_effect=move_after_first,
                 ):
                     with self.assertRaises(ValueError):
-                        WORKER._collection_snapshot_activity_sources(
+                        snapshot(
                             "ethernet/prod", second_bindings,
                         )
                 # The same foreign target must also be rejected before launch.
                 with self.assertRaises(ValueError):
-                    WORKER._collection_snapshot_activity_sources(
+                    snapshot(
                         "ethernet/prod", second_bindings,
                     )
 
@@ -439,7 +443,7 @@ print('owned-fd-custody-ok')
                 wrong_name = output / "p2p-lldpq.dot"
                 dot.rename(wrong_name)
                 with self.assertRaisesRegex(ValueError, "matching DOT is missing"):
-                    WORKER._collection_snapshot_activity_sources(
+                    snapshot(
                         "ethernet/prod", second_bindings,
                     )
                 wrong_name.rename(dot)
@@ -455,8 +459,8 @@ print('owned-fd-custody-ok')
                     third_identity, "ethernet/prod",
                 )
                 Path(third_bindings["input_inventory"]).parent.mkdir(parents=True)
-                def move_outer(source, destination, *, maximum):
-                    digest = original_freeze(source, destination, maximum=maximum)
+                def move_outer(source, destination, **kwargs):
+                    digest = original_freeze(source, destination, **kwargs)
                     if source.resolve(strict=True) == selected.resolve(strict=True):
                         fixed.unlink()
                         fixed.symlink_to(os.path.relpath(other_canonical, p2p))
@@ -466,7 +470,7 @@ print('owned-fd-custody-ok')
                     side_effect=move_outer,
                 ):
                     with self.assertRaisesRegex(ValueError, "selection changed"):
-                        WORKER._collection_snapshot_activity_sources(
+                        snapshot(
                             "ethernet/prod", third_bindings,
                         )
 
@@ -474,8 +478,8 @@ print('owned-fd-custody-ok')
                 # like a retargeted link: the pointer is bound with the two links.
                 fixed.unlink()
                 fixed.symlink_to(fixed_text)
-                def switch_pointer(source, destination, *, maximum):
-                    digest = original_freeze(source, destination, maximum=maximum)
+                def switch_pointer(source, destination, **kwargs):
+                    digest = original_freeze(source, destination, **kwargs)
                     if source.resolve(strict=True) == selected.resolve(strict=True):
                         pointer.unlink()
                         pointer.symlink_to(other_project.name)
@@ -489,7 +493,7 @@ print('owned-fd-custody-ok')
                     side_effect=switch_pointer,
                 ):
                     with self.assertRaisesRegex(ValueError, "selection changed"):
-                        WORKER._collection_snapshot_activity_sources(
+                        snapshot(
                             "ethernet/prod", switched_bindings,
                         )
                 pointer.unlink()
@@ -498,7 +502,7 @@ print('owned-fd-custody-ok')
                 fixed.unlink()
                 fixed.symlink_to(os.path.relpath(canonical, p2p))
                 with self.assertRaisesRegex(ValueError, "through activate-project"):
-                    WORKER._collection_snapshot_activity_sources("ethernet/prod", switched_bindings)
+                    snapshot("ethernet/prod", switched_bindings)
 
                 fixed.unlink()
                 fixed.symlink_to(fixed_text)
@@ -508,8 +512,8 @@ print('owned-fd-custody-ok')
                 )
                 Path(fourth_bindings["input_inventory"]).parent.mkdir(parents=True)
                 original_bytes = selected.read_bytes()
-                def rewrite_same_length(source, destination, *, maximum):
-                    digest = original_freeze(source, destination, maximum=maximum)
+                def rewrite_same_length(source, destination, **kwargs):
+                    digest = original_freeze(source, destination, **kwargs)
                     if source.resolve(strict=True) == selected.resolve(strict=True):
                         selected.write_bytes(b"X" * len(original_bytes))
                     return digest
@@ -518,13 +522,107 @@ print('owned-fd-custody-ok')
                     side_effect=rewrite_same_length,
                 ):
                     with self.assertRaisesRegex(ValueError, "selected workbook identity changed"):
-                        WORKER._collection_snapshot_activity_sources(
+                        snapshot(
                             "ethernet/prod", fourth_bindings,
                         )
 
+    def test_worker_binds_air_and_prod_rules_to_the_cycle_project(self):
+        # The child has B's cycle key, not a grant to chase a new active A.
+        for slot in ("ethernet/air", "ethernet/prod"):
+            for active in ("public-a", "public-b"):
+                with self.subTest(slot=slot, active=active), tempfile.TemporaryDirectory() as name:
+                    root = Path(name).resolve()
+                    day = root / "DAY0-Prepare"
+                    for org in ("public-a", "public-b"):
+                        project = day / org
+                        rules = project / "p2p-rules"
+                        rules.mkdir(parents=True)
+                        (rules / "01-inventory.log").write_bytes((org + " inventory").encode())
+                        (rules / "02-port-mapping.log").write_bytes((org + " mapping").encode())
+                        (project / "spine.xlsx").write_bytes((org + " workbook").encode())
+                        (project / "p2p.xlsx").symlink_to("spine.xlsx")
+                    (day / "activate-project").symlink_to(active)
+                    p2p = root / "ztp/config/cumulus/template/P2P"
+                    out = p2p / "output-p2p"
+                    out.mkdir(parents=True)
+                    (p2p / "p2p.xlsx").symlink_to(pointer_link_target(
+                        "ztp/config/cumulus/template/P2P/p2p.xlsx", "p2p.xlsx"))
+                    # A stale old global file must never supply either rule.
+                    (p2p / "01-inventory.log").write_bytes(b"WRONG shared inventory")
+                    (p2p / "02-port-mapping.log").write_bytes(b"WRONG shared mapping")
+                    (out / "spine-air.dot").write_bytes(b"public air")
+                    (out / "spine-lldpq.dot").write_bytes(b"public prod")
+                    (out / "spine-splitter-profiles.json").write_bytes(b"{}")
+                    aliases = root / "tools/lldp-analyze-tool/04-lldp-device-aliases.json"
+                    aliases.parent.mkdir(parents=True)
+                    aliases.write_bytes(b"{}")
+                    key = hashlib.sha256(os.fsencode(day / "public-b")).hexdigest()
+                    private = root / "private"
+                    bindings = {"input_inventory": str(private / "input.csv")}
+                    with mock.patch.object(WORKER, "HTTP_ROOT", root):
+                        if active == "public-a":
+                            with self.assertRaisesRegex(ValueError, "project"):
+                                WORKER._collection_snapshot_activity_sources(slot, bindings, project_key=key)
+                            self.assertFalse(private.exists())
+                            if slot == "ethernet/air":
+                                script = root / "ethernet/monitor/cron.sh"
+                                script.parent.mkdir(parents=True)
+                                script.write_text("exit 99\n")
+                                (script.parent / "eth.csv").write_text("hostname,type\nalpha,eth\n")
+                                cycle = WORKER.build_collection_cycle_identity(
+                                    str(day / "public-b"), "air", 1, IDENTITY["run_token"])
+                                with mock.patch.object(WORKER, "SCRIPTS", {"ethernet": script}), \
+                                        mock.patch.object(WORKER, "commands_for_scope", return_value=[[str(script)]]), \
+                                        mock.patch.object(WORKER, "_collection_snapshot_inventory") as csv_reader, \
+                                        mock.patch.object(WORKER, "run_interruptible") as collector:
+                                    result = WORKER.run_collection_slots(
+                                        cycle, artifact_bindings={}, timeout=1, lock_wait=0)
+                                self.assertEqual("worker_error", result["outcomes"][0]["outcome"])
+                                self.assertFalse((script.parent / "cron.lock").exists())
+                                csv_reader.assert_not_called()
+                                collector.assert_not_called()
+                            continue
+                        activity = WORKER._collection_snapshot_activity_sources(slot, bindings, project_key=key)
+                    expected = [(activity["sources"]["inventory"], b"public-b inventory")]
+                    if slot.endswith("/prod"):
+                        expected.append((activity["derivation_sources"]["port_mapping"], b"public-b mapping"))
+                    else:
+                        self.assertNotIn("derivation_sources", activity)
+                    for facts, payload in expected:
+                        with self.subTest(expected=payload):
+                            self.assertEqual(payload, Path(facts["path"]).read_bytes())
+                            self.assertEqual(hashlib.sha256(payload).hexdigest(), facts["sha256"])
+                    # Even identical rule bytes do not authorize a replacement directory.
+                    real_freeze = WORKER._collection_freeze_activity_member
+                    rules_b = day / "public-b/p2p-rules"
+                    def rebind(source, destination, **kwargs):
+                        digest = real_freeze(source, destination, **kwargs)
+                        if source.name == "spine.xlsx":
+                            rules_b.rename(rules_b.with_name("saved-rules"))
+                            rules_b.mkdir()
+                            (rules_b / "01-inventory.log").write_bytes(b"public-b inventory")
+                            (rules_b / "02-port-mapping.log").write_bytes(b"public-b mapping")
+                        return digest
+                    with mock.patch.object(WORKER, "HTTP_ROOT", root), mock.patch.object(
+                        WORKER, "_collection_freeze_activity_member", side_effect=rebind,
+                    ), self.assertRaisesRegex(ValueError, "changed"):
+                        WORKER._collection_snapshot_activity_sources(
+                            slot, {"input_inventory": str(root / "rebind/input.csv")}, project_key=key)
+                    leaf = "01-inventory.log" if slot.endswith("/air") else "02-port-mapping.log"
+                    (rules_b / leaf).unlink()
+                    (rules_b / leaf).symlink_to(day / "public-a/p2p-rules" / leaf)
+                    with mock.patch.object(WORKER, "HTTP_ROOT", root), self.assertRaisesRegex(
+                        ValueError, "regular file",
+                    ):
+                        WORKER._collection_snapshot_activity_sources(
+                            slot, {"input_inventory": str(root / "unsafe/input.csv")}, project_key=key)
+
     def test_worker_freezes_exact_eth_plan_sources_before_collector_launch(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
+            project = root / "DAY0-Prepare/public-project"
+            (project / "p2p-rules").mkdir(parents=True)
+            (project.parent / "activate-project").symlink_to(project.name)
             p2p = root / "ztp/config/cumulus/template/P2P"
             output = p2p / "output-p2p"
             output.mkdir(parents=True)
@@ -532,7 +630,7 @@ print('owned-fd-custody-ok')
             workbook.write_bytes(b"literal topology plan bytes")
             dot = output / "p2p-lldpq.dot"
             dot.write_bytes(b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n')
-            inventory = p2p / "01-inventory.log"
+            inventory = project / "p2p-rules/01-inventory.log"
             inventory.write_bytes(b"[Eth-SW]\nleaf-*\n")
             aliases = root / "tools/lldp-analyze-tool/04-lldp-device-aliases.json"
             aliases.parent.mkdir(parents=True)
@@ -544,7 +642,7 @@ print('owned-fd-custody-ok')
                 private = Path(bindings["input_inventory"]).parent
                 private.mkdir(parents=True)
                 activity = WORKER._collection_snapshot_activity_sources(
-                    "ethernet/prod", bindings,
+                    "ethernet/prod", bindings, project_key=hashlib.sha256(os.fsencode(project)).hexdigest(),
                 )
             self.assertEqual("ethernet/prod", activity["source_slot"])
             self.assertEqual({"dot", "inventory", "device_aliases"},
@@ -1376,6 +1474,14 @@ print('owned-fd-custody-ok')
                 "envelope": str(root / "cycle" / stem / "identity-envelope.json"),
                 "input_inventory": str(root / "cycle/inputs" / f"{stem}.csv"),
             }
+        identity = copy.deepcopy(IDENTITY)
+        if (root / "DAY0-Prepare/activate-project").is_symlink():
+            project = (root / "DAY0-Prepare/project-a").resolve(strict=True)
+            identity["project_key"] = hashlib.sha256(os.fsencode(project)).hexdigest()
+            del identity["cycle_id"]
+            identity["cycle_id"] = hashlib.sha256(json.dumps(
+                identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
         stderr = io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(WORKER, "HTTP_ROOT", root))
@@ -1395,7 +1501,7 @@ print('owned-fd-custody-ok')
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(stderr))
             result = WORKER.run_collection_slots(
-                copy.deepcopy(IDENTITY), artifact_bindings=bindings, timeout=10, lock_wait=0,
+                identity, artifact_bindings=bindings, timeout=10, lock_wait=0,
             )
         outcomes = {item["source_slot"]: item for item in result["outcomes"]}
         return outcomes, stderr.getvalue(), received

@@ -90,9 +90,9 @@ with open(os.environ["FIXTURE_FLOCK_RECORD"], "w") as stream:
 '''
 
 
-def cycle_identity(scope: str) -> dict:
+def cycle_identity(scope: str, project: Path | None = None) -> dict:
     body = {
-        "project_key": hashlib.sha256(b"/fixture-project").hexdigest(),
+        "project_key": hashlib.sha256(os.fsencode(project) if project is not None else b"/fixture-project").hexdigest(),
         "run_token": "12345678123442348123456789abcdef",
         "scope": scope,
         "sequence": 7,
@@ -233,8 +233,9 @@ class _LockTree:
             for name in (*SUDO_NAMES, "HTTP_ZTP_RUNTIME_BACKEND"):
                 os.environ.pop(name, None)
             os.environ.update(environment or {})
+            project = root / "DAY0-Prepare/site" if (root / "DAY0-Prepare/activate-project").is_symlink() else None
             result = WORKER.run_collection_slots(
-                cycle_identity("air"), artifact_bindings={"ethernet/air": {}},
+                cycle_identity("air", project), artifact_bindings={"ethernet/air": {}},
                 timeout=10, lock_wait=0,
             )
         launch.assert_not_called()

@@ -20,6 +20,7 @@ import tempfile
 import zipfile
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Optional
 from xml.etree import ElementTree as ET
@@ -44,6 +45,7 @@ from ib_topology_provenance import (  # noqa: E402
     ProvenanceError,
     capture_sources,
     devices_advisory,
+    record_unknown_inventory,
     write_cvt_provenance,
 )
 
@@ -63,7 +65,9 @@ SERVER_PROFILE_HEADER = [
     "ServerProfile", "PhysicalPort", "RDMAName", "CustomNICName", "NICOSName", "PCIAddress",
 ]
 SERVER_PROFILE_BY_DEVICE_TYPE = {
-    "smc-b300": "B300_CX8",
+    "smc-b300": "SMC_B300_CX8",
+    "gigabyte-b300": "GIGABYTE_B300_CX8",
+    "gb300-gpu": "GB300_CX8",
 }
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -239,17 +243,29 @@ def cell_value(cell: ET.Element, shared_strings: list[str]) -> str:
 
 
 def read_sheet_rows(
-    archive: zipfile.ZipFile, part: str, shared_strings: list[str]
+    archive: zipfile.ZipFile, part: str, shared_strings: list[str], *, template: bool = False
 ) -> list[tuple[int, dict[int, str]]]:
     root = ET.fromstring(archive.read(part))
     rows: list[tuple[int, dict[int, str]]] = []
+    pci_column = None
     for row in root.findall(".//m:sheetData/m:row", NS):
         row_number = int(row.attrib.get("r", len(rows) + 1))
         values: dict[int, str] = {}
         for cell in row.findall("m:c", NS):
-            value = clean(cell_value(cell, shared_strings))
+            value = cell_value(cell, shared_strings)
+            if template and cell.find("m:f", NS) is not None:
+                raise ConversionError("CVT template cells must be literal values, not cached formulas")
+            if not template:
+                value = clean(value)
             if value:
-                values[column_index(cell.attrib.get("r", "A1"))] = value
+                col = column_index(cell.attrib.get("r", "A1"))
+                if template and col in values:
+                    raise ConversionError("duplicate CVT template cell")
+                if template and col == pci_column and cell.get("t") not in {"s", "inlineStr", "str"}:
+                    raise ConversionError("CVT template PCIAddress must be text")
+                values[col] = value
+        if template and not rows:
+            pci_column = next((col for col, field in values.items() if field == "PCIAddress"), None)
         rows.append((row_number, values))
     return rows
 
@@ -538,12 +554,108 @@ def server_profile(device_type: str) -> str:
     return SERVER_PROFILE_BY_DEVICE_TYPE.get(device_type.casefold(), "")
 
 
+def read_profile_template(path: Path, identity: dict[str, str]) -> list[list[str]]:
+    """Read the exact source bytes to be signed. Ignore example topology, never profile rows."""
+    fd = os.open(identity["resolved_path"], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or not os.path.samestat(held, path.stat()):
+            raise ConversionError(f"not a bound single-link CVT template: {path}")
+        if held.st_size > MAX_XLSX_UNCOMPRESSED_BYTES:
+            raise ConversionError("CVT template is too large")
+        payload = stream.read(held.st_size + 1)
+    if len(payload) != held.st_size or hashlib.sha256(payload).hexdigest() != identity["sha256"]:
+        raise ConversionError(f"CVT template source changed: {path}")
+    columns = {"Nodes": NODES_HEADER, "DC Floor Layout": DC_LAYOUT_HEADER,
+               "Links": CSV_HEADER, "Server Profile": SERVER_PROFILE_HEADER}
+    try:
+        with zipfile.ZipFile(BytesIO(payload)) as archive:
+            validate_xlsx_archive(archive)
+            sheets = workbook_sheets(archive)
+            if len(sheets) != len(columns) or {name for name, _ in sheets} != set(columns):
+                raise ConversionError("CVT template requires Nodes, DC Floor Layout, Links and Server Profile")
+            strings = load_shared_strings(archive)
+            profiles = []
+            for name, part in sheets:
+                rows = read_sheet_rows(archive, part, strings, template=name == "Server Profile")
+                header = rows[0][1] if rows else {}
+                if len(header) != len(columns[name]) or set(header.values()) != set(columns[name]):
+                    raise ConversionError(f"invalid CVT template header: {name}")
+                if name == "Server Profile":
+                    order = {value: col for col, value in header.items()}
+                    for _, row in rows[1:]:
+                        if row:
+                            if row.keys() - header.keys():
+                                raise ConversionError("unlabelled CVT Server Profile column")
+                            profiles.append([row.get(order[field], "") for field in SERVER_PROFILE_HEADER])
+    except (KeyError, IndexError, ValueError, ET.ParseError, zipfile.BadZipFile) as exc:
+        raise ConversionError(f"invalid CVT template structure: {exc}") from exc
+    if not profiles:
+        raise ConversionError("missing Server Profile rows in CVT template")
+    return profiles
+
+
+def link_protocol(link: ExtractedLink, rules: RuleSet) -> str:
+    protocol = rules.protocol(rules.device_type(link.source_device))
+    return rules.protocol(rules.device_type(link.destination_device)) if protocol == "unknown" else protocol
+
+
+def server_ib_ports(links: list[ExtractedLink], rules: RuleSet,
+                    rows: list[list[str]]) -> dict[tuple[str, str], str]:
+    """Resolve each host independently. Output the logical CVT port, not its OS port."""
+    profiles = defaultdict(dict)
+    aliases = defaultdict(dict)
+    spelling = {}
+    for profile, physical, rdma, custom, nic, pci in rows:
+        if not all((profile, physical, rdma, nic, pci)) or not re.fullmatch(
+                r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", pci):
+            raise ConversionError("incomplete Server Profile row or invalid PCIAddress")
+        if spelling.setdefault(profile.casefold(), profile) != profile:
+            raise ConversionError(f"ambiguous Server Profile name: {profile}")
+        mapping = profiles[profile]
+        if physical.casefold() in mapping:
+            raise ConversionError(f"duplicate physical port in profile {profile}: {physical}")
+        mapping[physical.casefold()] = (physical, rdma)
+        for alias in (physical, rdma, custom, nic):
+            if alias and aliases[profile].setdefault(alias.casefold(), physical) != physical:
+                raise ConversionError(f"ambiguous port alias in profile {profile}: {alias}")
+
+    hosts = defaultdict(set)
+    for link in links:
+        is_ib = link_protocol(link, rules) == "ib"
+        for device, port in ((link.source_device, link.source_port), (link.destination_device, link.destination_port)):
+            profile = server_profile(rules.device_type(device))
+            if profile and profile not in profiles:
+                raise ConversionError(f"missing server profile {profile} for {device}")
+            if profile and is_ib:  # Other ports still use 02, including BF-P1/BF-P2.
+                hosts[device.casefold(), profile].add(port)
+
+    resolved = {}
+    for (host, profile), ports in hosts.items():
+        expected = profiles[profile]
+        if len(ports) != len(expected):
+            raise ConversionError(f"port count mismatch for {host}/{profile}: {len(ports)} vs {len(expected)}")
+        # Preserve exact direct matches, even when only part of a host needs fallback.
+        logical_ports = {pair[0] for pair in expected.values()}
+        matched = ports & logical_ports
+        for port in matched:
+            resolved[host, port] = port
+        pending = sorted(ports - matched, key=natural_key)
+        targets = sorted(logical_ports - matched, key=natural_key)
+        if any(natural_key(a) == natural_key(b)
+               for group in (pending, targets) for a, b in zip(group, group[1:])):
+            raise ConversionError(f"ambiguous natural port order in {host}/{profile}")
+        for port, logical in zip(pending, targets):
+            resolved[host, port] = logical
+            print(f"{host}: {port} -> {logical} ({expected[logical.casefold()][1]})")
+    return resolved
+
+
 def build_nodes_and_layout(
     links: list[ExtractedLink], rules: RuleSet, fabric_id: str
-) -> tuple[list[list[str]], list[list[str]], list[list[str]]]:
+) -> tuple[list[list[str]], list[list[str]]]:
     """Build the CVT Nodes and DC Floor Layout rows from link endpoints."""
     devices: dict[str, dict[str, str]] = {}
-    profile_ports: set[tuple[str, str]] = set()
     for link in links:
         endpoints = (
             (link.source_device, link.source_port,
@@ -565,9 +677,6 @@ def build_nodes_and_layout(
                 info["floor"] = floor
             if not info["unit"] and unit:
                 info["unit"] = first_unit(unit)
-            profile = server_profile(rules.device_type(device))
-            if profile:
-                profile_ports.add((profile, clean(port)))
 
     node_rows: list[list[str]] = []
     racks: dict[str, dict[str, str]] = {}
@@ -614,11 +723,7 @@ def build_nodes_and_layout(
         [fabric_id, data_hall(racks[key]["floor"]), "", racks[key]["name"], racks[key]["type"], ""]
         for key in sorted(racks, key=lambda item: natural_key(racks[item]["name"]))
     ]
-    profile_rows = [
-        [profile, port, "", "", "", ""]
-        for profile, port in sorted(profile_ports, key=lambda item: (natural_key(item[0]), natural_key(item[1])))
-    ]
-    return node_rows, layout_rows, profile_rows
+    return node_rows, layout_rows
 
 
 def excel_column(index: int) -> str:
@@ -630,8 +735,8 @@ def excel_column(index: int) -> str:
     return result
 
 
-def inline_cell(reference: str, value: str, style: int, force: bool = False) -> str:
-    text = clean(value)
+def inline_cell(reference: str, value: str, style: int, force: bool = False, *, verbatim: bool = False) -> str:
+    text = value if verbatim else clean(value)
     if not text:
         return f'<c r={quoteattr(reference)} s="{style}"/>' if force else ""
     space = ' xml:space="preserve"' if text != text.strip() else ""
@@ -642,7 +747,7 @@ def inline_cell(reference: str, value: str, style: int, force: bool = False) -> 
 
 
 def worksheet_xml(
-    rows: list[list[str]], widths: list[float], yellow_cells: set[tuple[int, int]]
+    rows: list[list[str]], widths: list[float], yellow_cells: set[tuple[int, int]], *, verbatim: bool = False
 ) -> str:
     column_count = len(rows[0])
     row_count = len(rows)
@@ -659,6 +764,7 @@ def worksheet_xml(
                 value,
                 1 if row_number == 1 else 3 if (row_number, column) in yellow_cells else 2,
                 force=(row_number, column) in yellow_cells,
+                verbatim=verbatim,
             )
             for column, value in enumerate(row)
         )
@@ -807,7 +913,7 @@ def write_cvt_workbook(
         for index, (name, rows, widths) in enumerate(sheets, 1):
             archive.writestr(
                 f"xl/worksheets/sheet{index}.xml",
-                worksheet_xml(rows, widths, yellow_by_sheet[name]),
+                worksheet_xml(rows, widths, yellow_by_sheet[name], verbatim=name == "Server Profile"),
             )
 
 
@@ -972,7 +1078,34 @@ def source_workbook_stem(path: Path) -> str:
 
 def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, int]]]:
     script_dir = runtime_dir()
-    input_path = choose_input(script_dir)
+    project_arg = getattr(args, "project", None)
+    project = None
+    rules_dir = script_dir
+    if project_arg is not None:
+        from tools.project_pointer import (
+            ACTIVE_PROJECT_EXCLUDED_NAMES, assert_project_workbook_bound, bound_project_workbook,
+            require_project_eligible,
+        )
+        day0 = REPOSITORY_ROOT / "DAY0-Prepare"
+        project = Path(project_arg)
+        if not project.is_absolute():
+            project = day0 / project
+        if (project.parent != day0 or project.name.startswith(".")
+                or project.name in ACTIVE_PROJECT_EXCLUDED_NAMES
+                or project.resolve(strict=True) != project or not project.is_dir()):
+            raise ConversionError(f"not a selected project directory: {project}")
+        try:
+            require_project_eligible(project)
+        except ValueError as exc:
+            raise ConversionError(str(exc)) from exc
+        rules_dir = project / "p2p-rules"
+        if not stat.S_ISDIR(rules_dir.lstat().st_mode):
+            raise ConversionError(f"not a project rules directory: {rules_dir}")
+        try:
+            workbook_binding = bound_project_workbook(project)
+        except ValueError as exc:
+            raise ConversionError(str(exc)) from exc
+    input_path = choose_input(project if project is not None else script_dir)
     expected_p2p = getattr(args, "expect_p2p_sha256", None)
     if expected_p2p is not None:
         # load binds this run to the P2P bytes it validated (owner 2026-10-21, as b-xlsx_to_dot.py
@@ -988,17 +1121,32 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
     workbook_path = (
         Path(args.output).expanduser().absolute()
         if args.output
-        else (script_dir / "output-p2p").resolve(strict=False)
+        else (project / "99-output-p2p" if project is not None
+              else (script_dir / "output-p2p").resolve(strict=False))
         / f"{source_workbook_stem(input_path)}-cvt.xlsx"
     )
+    if project is not None and args.output:
+        # A user-specified export outside DAY0 keeps its existing semantics.
+        # Inside DAY0, an explicit B conversion cannot publish into A's output.
+        for target in (Path(os.path.abspath(workbook_path)), workbook_path.resolve(strict=False)):
+            if target.is_relative_to(project.parent) and target.parent != project / "99-output-p2p":
+                raise ConversionError(f"CVT output is outside the selected project: {workbook_path}")
     source_paths = {
         "p2p": input_path,
-        "inventory": Path(args.inventory),
-        "port_map": Path(args.port_map),
-        "splitter": Path(args.splitter),
         "converter": Path(__file__),
         "topology_rules": ZTP_TOOLS_DIR / "topology_rules.py",
     }
+    for role, leaf in (("inventory", "01-inventory.log"), ("port_map", "02-port-mapping.log"),
+                       ("splitter", "03-splitter.log"), ("cvt_template", "cvt-template.xlsx")):
+        given = getattr(args, role, None)
+        member = Path(given) if given else rules_dir / leaf
+        if project is not None:
+            if member != rules_dir / leaf:
+                raise ConversionError(f"{leaf} must come from the selected project")
+            st = member.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ConversionError(f"not a single-link project rule file: {member}")
+        source_paths[role] = member
     # Owner 2026-10-22: 02-devices_config.csv (a setup link beside the converter) tells which P2P column
     # holds the device names. Without it the column next to the port is used, as before.
     # Owner 2026-11-27 (04 Q-115 (c)): the list is not a verified source role of the CVT provenance; editing
@@ -1006,7 +1154,11 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
     # sha256 and that column are kept as advisory fields (never verified) so the IB closed loop can say the
     # list changed and which column the CVT uses (http dev 2026-11-27, Codex LC316-066).
     requested = getattr(args, "devices", None)
-    devices_path = Path(requested) if requested else script_dir / "02-devices_config.csv"
+    devices_path = Path(requested) if requested else (project or script_dir) / "02-devices_config.csv"
+    # R-014: bind the selected project's *entry*. Its operator-owned CSV link
+    # may legitimately resolve to a regular input outside the project.
+    if project is not None and devices_path != project / "02-devices_config.csv":
+        raise ConversionError(f"device inventory must be the selected project's entry: {devices_path}")
     device_names: Optional[set[str]] = None
     advisory: Optional[dict] = None
     if devices_path.is_file():
@@ -1015,7 +1167,11 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
     elif requested:
         raise ConversionError(f"devices inventory not found: {devices_path}")
     expected_sources = capture_sources(source_paths)
-    rules = RuleSet(Path(args.inventory), Path(args.port_map), Path(args.splitter))
+    inventory_guard = getattr(args, "expect_inventory_sha256", None)
+    if inventory_guard is not None and inventory_guard != expected_sources["inventory"]["sha256"]:
+        raise ConversionError("inventory differs from the ETH conversion in this load")
+    profile_rows = read_profile_template(source_paths["cvt_template"], expected_sources["cvt_template"])
+    rules = RuleSet(source_paths["inventory"], source_paths["port_map"], source_paths["splitter"])
 
     extracted_links: list[ExtractedLink] = []
     malformed = 0
@@ -1104,25 +1260,70 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
 
     validate_links(extracted_links)
 
+    port_map = server_ib_ports(extracted_links, rules, profile_rows)
+
+    unknown_devices = {name for link in extracted_links
+                       for name in (link.source_device, link.destination_device)
+                       if rules.device_type(name) == "unknown"}
+    if unknown_devices:
+        unchecked = sum(link.source_device in unknown_devices or link.destination_device in unknown_devices
+                        for link in extracted_links)
+        print(f"WARNING: 未归类 {unchecked} 条，未检查")
+        inv = source_paths["inventory"]
+        hint_project = project
+        # No --project: edit only through setup's exact managed bridge, never
+        # a stand-alone --inventory, working copy, or arbitrary symlink.
+        if (hint_project is None and not getattr(args, "inventory", None)
+                and script_dir == Path(__file__).resolve().parent and inv.is_symlink()
+                and os.readlink(inv) == "../../../../../DAY0-Prepare/activate-project/p2p-rules/01-inventory.log"):
+            from tools.project_pointer import active_project_dir
+            try:
+                hint_project = active_project_dir(REPOSITORY_ROOT)
+            except ValueError as exc:
+                raise ConversionError(str(exc)) from exc
+            if hint_project is None:
+                raise ConversionError("no active project for inventory suggestions")
+        current = expected_sources["inventory"]
+        if hint_project is not None and Path(current["resolved_path"]) != hint_project / "p2p-rules/01-inventory.log":
+            raise ConversionError("selected inventory changed before adding suggestions")
+        suggestion_csv = hint_project / "02-devices_config.csv" if hint_project is not None else devices_path
+        digest = record_unknown_inventory(unknown_devices, suggestion_csv, hint_project, inv, current["sha256"])
+        expected_sources = dict(expected_sources, inventory=dict(current, sha256=digest))
+        refreshed = RuleSet(inv, source_paths["port_map"], source_paths["splitter"])
+        if (refreshed.inventory_sections != rules.inventory_sections
+                or capture_sources(source_paths) != expected_sources):
+            raise ConversionError("CVT sources or active rules changed during inventory suggestions")
+        rules = refreshed
+
+    def output_port(protocol: str, device: str, port: str) -> str:
+        if protocol == "ib" and (device.casefold(), port) in port_map:
+            return port_map[device.casefold(), port]
+        return rules.resolve_port(device, port)
+
     output_rows: list[list[str]] = []
     for link in extracted_links:
-        protocol = rules.protocol(rules.device_type(link.source_device))
-        if protocol == "unknown":
-            protocol = rules.protocol(rules.device_type(link.destination_device))
+        protocol = link_protocol(link, rules)
         output_rows.append([
             protocol,
             link.source_device,
-            rules.resolve_port(link.source_device, link.source_port),
+            output_port(protocol, link.source_device, link.source_port),
             "", "", "",
             link.destination_device,
-            rules.resolve_port(link.destination_device, link.destination_port),
-            "", "",
+            output_port(protocol, link.destination_device, link.destination_port),
+            "", f"{link.sheet}!{link.row}",
         ])
 
     unknown = sum(row[0] == "unknown" for row in output_rows)
-    node_rows, layout_rows, profile_rows = build_nodes_and_layout(
+    node_rows, layout_rows = build_nodes_and_layout(
         extracted_links, rules, args.fabric_id
     )
+    if project is not None:
+        try:
+            assert_project_workbook_bound(project, workbook_binding)
+        except ValueError as exc:
+            raise ConversionError(str(exc)) from exc
+    if capture_sources(source_paths) != expected_sources:
+        raise ConversionError("CVT sources changed during conversion; existing output is untouched")
     backup_path = publish_cvt_workbook(
         workbook_path, node_rows, layout_rows, output_rows, profile_rows
     )
@@ -1139,7 +1340,6 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
 
 
 def parse_args() -> argparse.Namespace:
-    script_dir = runtime_dir()
     parser = argparse.ArgumentParser(
         description="Convert XLSX sheets whose names contain CL or CS to one CVT workbook.",
     )
@@ -1152,9 +1352,12 @@ def parse_args() -> argparse.Namespace:
         "--fabric-id", default="",
         help="FabricId written to Nodes/DC Floor Layout; default: blank",
     )
-    parser.add_argument("--inventory", default=str(script_dir / "01-inventory.log"), help="设备清单日志路径")
-    parser.add_argument("--port-map", default=str(script_dir / "02-port-mapping.log"), help="端口映射日志路径")
-    parser.add_argument("--splitter", default=str(script_dir / "03-splitter.log"), help="分线器日志路径")
+    parser.add_argument("--project", help="DAY0 项目名或绝对路径；从该项目读取输入并发布 CVT")
+    parser.add_argument("--inventory", help="设备清单日志路径")
+    parser.add_argument("--expect-inventory-sha256", metavar="SHA256",
+                        help="require the exact input rules read by this load's preceding conversion")
+    parser.add_argument("--port-map", help="端口映射日志路径")
+    parser.add_argument("--splitter", help="分线器日志路径")
     parser.add_argument(
         "--devices", default=None,
         help="02-devices_config.csv used to find the P2P device-name column (not recorded in the CVT "

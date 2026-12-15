@@ -517,6 +517,7 @@ scope = sys.argv[2]
 mode = sys.argv[3]
 target = sys.argv[4] or None
 action = sys.argv[5] if len(sys.argv) > 5 else "direct"
+project_identity = sys.argv[6] if len(sys.argv) > 6 else "/project-fixture"
 if mode == "helper_failure":
     (root / "monitor/tools/collection_v2_emitter.py").write_text(
         "import sys\nraise SystemExit(77)\n", encoding="utf-8"
@@ -551,7 +552,7 @@ if missing:
     raise AssertionError("worker must define B3 handoff API: " + ", ".join(missing))
 
 body = {
-    "project_key": hashlib.sha256(b"/project-fixture").hexdigest(),
+    "project_key": hashlib.sha256(project_identity.encode("utf-8")).hexdigest(),
     "run_token": "12345678123442348123456789abcdef",
     "scope": scope,
     "sequence": 7,
@@ -595,7 +596,7 @@ try:
             raise AssertionError("worker must define run_collection_cycle_coordinator")
         status_dir = root / "monitor/status"
         with worker["CollectionGate"](
-            "/project-fixture", scope,
+            project_identity, scope,
             collection_keys=worker["collection_keys_for_scope"](scope),
             status_dir=status_dir,
             enforce_cooldown=False,
@@ -669,7 +670,7 @@ try:
                     "killed_returncode": process.returncode,
                     "next_start": next_start,
                 }
-        project_key = hashlib.sha256(b"/project-fixture").hexdigest()
+        project_key = hashlib.sha256(project_identity.encode("utf-8")).hexdigest()
         cycle_root = (
             status_dir / "collection-cycles" / project_key / scope
             / "switch_collection"
@@ -1291,7 +1292,7 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
 
     def run_workflow(
         self, root: Path, scope: str, mode: str = "success", target: str = "",
-        action: str = "direct",
+        action: str = "direct", *, project_identity: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict | None, list[dict]]:
         trace = root / "fixture-trace.jsonl"
         trace.unlink(missing_ok=True)
@@ -1302,6 +1303,7 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
                 [
                     sys.executable, "-B", "-c", BOOTSTRAP,
                     str(root), scope, mode, target, action,
+                    *([project_identity] if project_identity is not None else []),
                 ],
                 text=True,
                 stdout=subprocess.PIPE,

@@ -7,6 +7,8 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import hashlib
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -74,26 +76,40 @@ def make_legacy_column_workbook(path: Path) -> None:
     workbook.close()
 
 
-def prepare_runtime(root: Path, workbook_writer) -> dict[str, Path]:
+def prepare_runtime(root: Path, workbook_writer, *, project_name="site") -> dict[str, Path]:
+    root = root.resolve()
     p2p_dir = root / "ztp/config/cumulus/template/P2P"
     p2p_dir.mkdir(parents=True)
-    source = root / "rack-links.xlsx"
+    project = root / "DAY0-Prepare" / project_name
+    rules = project / "p2p-rules"
+    rules.mkdir(parents=True)
+    pointer = project.parent / "activate-project"
+    if not pointer.is_symlink():
+        pointer.symlink_to(project.name)
+    source = project / "rack-links.xlsx"
     workbook_writer(source)
-    (p2p_dir / "p2p.xlsx").symlink_to(source)
-    inventory = p2p_dir / "01-inventory.log"
+    (project / "p2p.xlsx").symlink_to(source.name)
+    (p2p_dir / "p2p.xlsx").symlink_to(project / "p2p.xlsx")
+    inventory = rules / "01-inventory.log"
     inventory.write_text("[Eth-SW]\n*leaf*\n", encoding="utf-8")
-    port_map = p2p_dir / "02-port-mapping.log"
+    port_map = rules / "02-port-mapping.log"
     port_map.write_text("[Eth-SW]\nswp1,swp1\n", encoding="utf-8")
-    devices = p2p_dir.parent / "02-devices_config.csv"
-    devices.write_text(
-        "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,"
-        "eth1_ip,netmask,eth1_gw,eth1_mac\n",
-        encoding="utf-8",
-    )
-    air_template = p2p_dir / "air-template-no-oob.json"
+    devices = project / "02-devices_config.csv"
+    if not devices.exists():
+        devices.write_text(
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,"
+            "eth1_ip,netmask,eth1_gw,eth1_mac\n",
+            encoding="utf-8",
+        )
+    (p2p_dir.parent / "02-devices_config.csv").symlink_to(devices)
+    for rule in (inventory, port_map):
+        (p2p_dir / rule.name).symlink_to(rule)
+    air_template = rules / "air-template-no-oob.json"
+    (rules / "lldpq-template.dot").write_text("/* project A */\n", encoding="utf-8")
     air_template.write_text('{"content": {"nodes": {}, "links": {}}}\n', encoding="utf-8")
-    output = p2p_dir / "output-p2p"
+    output = project / "99-output-p2p"
     output.mkdir()
+    (p2p_dir / "output-p2p").symlink_to(output, target_is_directory=True)
     return {
         "p2p_dir": p2p_dir,
         "inventory": inventory,
@@ -150,6 +166,203 @@ def invoke_main(
 
 
 class XlsxFailClosedDirectTests(unittest.TestCase):
+    @staticmethod
+    def _linked_workbook(path):
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "TAN-Links"
+        _detected_headers(sheet)
+        sheet.append(["leaf01", "P1", "leaf02", "P1"])
+        book.save(path)
+        book.close()
+
+    def test_explicit_project_uses_its_workbook_rules_and_output_even_with_other_active(self):
+        with tempfile.TemporaryDirectory() as name:
+            paths = prepare_runtime(Path(name), self._linked_workbook)
+            a = paths["devices"].parent
+            paths["port_map"].write_bytes(b"[Eth-SW]\nP1,swp11\n")
+            b = a.parent / "site-b"
+            rules = b / "p2p-rules"
+            shutil.copytree(a / "p2p-rules", rules)
+            b_map = b"[Eth-SW]\nP1,swp22\n"
+            (rules / "02-port-mapping.log").write_bytes(b_map)
+            (rules / "lldpq-template.dot").write_bytes(b"/* project B */\n")
+            outside = Path(name) / "public-b-inventory.csv"
+            outside.write_bytes(paths["devices"].read_bytes())
+            (b / "02-devices_config.csv").symlink_to(outside)
+            self._linked_workbook(b / "b-design.xlsx")
+            (b / "p2p.xlsx").symlink_to("b-design.xlsx")
+            for pointer_exists in (True, False):
+                if not pointer_exists:
+                    (a.parent / "activate-project").unlink()
+                with self.subTest(active_a=pointer_exists):
+                    caught, out, err = invoke_main(paths, ["-y", "--project", str(b), "--deployment-scope", "prod"])
+                    self.assertIsNone(caught, (repr(caught), out, err))
+                    product = b / "99-output-p2p/b-design-lldpq.dot"
+                    text = product.read_text()
+                    self.assertIn("/* project B */", text)
+                    self.assertIn('"leaf01":"swp22" -- "leaf02":"swp22"', text)
+                    record = json.loads((product.parent / "b-design-splitter-profiles.json").read_text())
+                    self.assertEqual(hashlib.sha256(b_map).hexdigest(), record["port_mapping_sha256"])
+                    self.assertEqual([], list(paths["output"].iterdir()))
+
+    def test_unknown_dot_names_are_suggestions_only_in_the_selected_project(self):
+        # WP-7 step 3 / §32.4: both the CSV-matched and workbook-only devices
+        # must be reported. The CSV recommends a section but cannot grant it.
+        with tempfile.TemporaryDirectory() as name:
+            paths = prepare_runtime(Path(name), self._linked_workbook)
+            a = paths["devices"].parent
+            a_inventory = paths["inventory"].read_bytes()
+            b = a.parent / "site-b"
+            rules = b / "p2p-rules"
+            shutil.copytree(a / "p2p-rules", rules)
+            inv = rules / "01-inventory.log"
+            old = "# operator note\n[Eth-SW]\nleaf01\nleaf02\n"
+            inv.write_text(old, encoding="utf-8")
+            (rules / "02-port-mapping.log").write_text(
+                "[Eth-SW]\nP1,swp11\n[NVL-SW]\nP2,sw999p1\n", encoding="utf-8")
+            devices = b / "02-devices_config.csv"
+            devices.write_text(paths["devices"].read_text() + "amber,nvl\n", encoding="utf-8")
+            book = openpyxl.Workbook()
+            try:
+                sheet = book.active
+                sheet.title = "TAN-Links"
+                _detected_headers(sheet)
+                for row in (("leaf01", "P1", "leaf02", "P1"),
+                            ("amber", "P2", "birch", "P3")):
+                    sheet.append(row)
+                book.save(b / "plant.xlsx")
+            finally:
+                book.close()
+            (b / "p2p.xlsx").symlink_to("plant.xlsx")
+
+            def active(text):
+                return [s.strip() for s in text.splitlines()
+                        if s.strip() and not s.lstrip().startswith("#")]
+
+            counts = []
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    exc, out, err = invoke_main(paths, ["-y", "--project", str(b), "--deployment-scope", "prod"])
+                    self.assertIsNone(exc, (repr(exc), out, err))
+                    # The unrelated classified cable is still delivered.
+                    dot = (b / "99-output-p2p/plant-lldpq.dot").read_text()
+                    self.assertIn('"leaf01":"swp11"', dot)
+                    self.assertIn('"leaf02":"swp11"', dot)
+                    # CSV says nvl, but only the inventory can enable NVL port normalization.
+                    self.assertIn('"amber":"P2"', dot)
+                    self.assertIn('"birch":"P3"', dot)
+                    self.assertNotIn("sw999p1", dot)
+                    for host in ("amber", "birch"):
+                        self.assertIn(host, out + err)
+                    actual = inv.read_text(encoding="utf-8")
+                    self.assertIn("# operator note", actual.splitlines())
+                    self.assertEqual(active(old), active(actual))
+                    comments = [s.strip() for s in actual.splitlines() if s.lstrip().startswith("#")]
+                    for needle in ("amber", "birch", "NVL-SW"):
+                        self.assertIn(needle, "\n".join(comments))
+                    # Accept a suggestion per line or a section heading with names below.
+                    nvl_advice = set()
+                    in_nvl = False
+                    for s in comments:
+                        hosts = {h for h in ("amber", "birch") if h in s}
+                        if "NVL-SW" in s:
+                            nvl_advice.update(hosts)
+                            in_nvl = not hosts
+                        elif "[" in s and "]" in s:
+                            in_nvl = False
+                        elif in_nvl:
+                            nvl_advice.update(hosts)
+                    self.assertEqual({"amber"}, nvl_advice)
+                    counts.append(tuple(sum(host in s for s in comments) for host in ("amber", "birch")))
+                    self.assertEqual(a_inventory, paths["inventory"].read_bytes())
+                    self.assertEqual([], list(paths["output"].iterdir()))
+            if len(counts) == 2:
+                self.assertEqual(counts[0], counts[1], "a second run must not duplicate the hints")
+
+    def test_r014_workbook_contract_with_active_a_selected_b(self):
+        with tempfile.TemporaryDirectory() as name:
+            paths = prepare_runtime(Path(name), self._linked_workbook)
+            a = paths["devices"].parent
+            b = a.parent / "project-b"
+            shutil.copytree(a, b, symlinks=True)
+            entry = b / "p2p.xlsx"
+            entry.unlink()
+            directory = b / "p2p"
+            directory.mkdir()
+            external = a.parent.parent / "operator-books"
+            external.mkdir()
+            self._linked_workbook(directory / "fabric.xlsx")
+            shutil.copyfile(directory / "fabric.xlsx", external / "fabric.xlsx")
+            shutil.copyfile(directory / "fabric.xlsx", a / "other.xlsx")
+            entry.symlink_to("./p2p/fabric.xlsx")
+            output = b / "99-output-p2p/fabric-lldpq.dot"
+            args = ["-y", "--project", str(b), "--deployment-scope", "prod"]
+            for parent in (directory, external):
+                with self.subTest(accepted=parent.name):
+                    if parent == external:
+                        (directory / "fabric.xlsx").unlink()
+                        directory.rmdir()
+                        directory.symlink_to(external, target_is_directory=True)
+                    caught, out, err = invoke_main(paths, args)
+                    self.assertIsNone(caught, (out, err))
+                    self.assertIn('"leaf01":"P1" -- "leaf02":"P1"', output.read_text())
+                    self.assertFalse((paths["output"] / output.name).exists())
+                    if parent == directory:
+                        output.unlink()
+            before = {p.name: p.read_bytes() for p in output.parent.iterdir()}
+            for target in (str(external / "fabric.xlsx"), "../site/other.xlsx", "p2p/leaf-link.xlsx"):
+                with self.subTest(refused=target):
+                    if target.endswith("leaf-link.xlsx"):
+                        (external / "leaf-link.xlsx").symlink_to("fabric.xlsx")
+                    entry.unlink()
+                    entry.symlink_to(target)
+                    caught, out, err = invoke_main(paths, args)
+                    self.assertIsInstance(caught, SystemExit, (out, err))
+                    self.assertNotEqual(0, caught.code)
+                    self.assertEqual(before, {p.name: p.read_bytes() for p in output.parent.iterdir()})
+
+            # The operator alias itself is part of R-014's workbook snapshot.
+            entry.unlink()
+            entry.symlink_to("p2p/fabric.xlsx")
+            copied = external.with_name("replacement")
+            copied.mkdir()
+            shutil.copyfile(external / "fabric.xlsx", copied / "fabric.xlsx")
+            real_extract = P2P._extract_xlsx_rows
+
+            def replace_after_read(path):
+                rows = real_extract(path)
+                directory.unlink()
+                directory.symlink_to(copied, target_is_directory=True)
+                return rows
+
+            caught, out, err = invoke_main(paths, args, extractor=replace_after_read)
+            self.assertIsInstance(caught, SystemExit, (out, err))
+            self.assertNotEqual(0, caught.code)
+            self.assertFalse(output.exists())  # original stale DOT removed, never republished
+
+    def test_no_active_project_refuses_before_old_outputs_are_removed(self):
+        with tempfile.TemporaryDirectory() as name:
+            paths = prepare_runtime(Path(name), self._linked_workbook)
+            (paths["devices"].parent.parent / "activate-project").unlink()
+            old, _, _ = stale_artifacts(paths)
+            caught, _, err = invoke_main(paths, ["-y", "--deployment-scope", "prod"])
+            self.assertIsInstance(caught, SystemExit)
+            self.assertIn("no active project", err)
+            self.assertEqual("stale:rack-links-lldpq.dot\n", old.read_text())
+
+    def test_missing_selected_rule_is_not_replaced_with_template_or_active_rule(self):
+        with tempfile.TemporaryDirectory() as name:
+            paths = prepare_runtime(Path(name), self._linked_workbook)
+            a = paths["devices"].parent
+            b = a.parent / "site-b"
+            shutil.copytree(a, b, symlinks=True)
+            (b / "p2p-rules/01-inventory.log").unlink()
+            caught, _, err = invoke_main(paths, ["-y", "--project=" + str(b), "--deployment-scope", "prod"])
+            self.assertIsInstance(caught, SystemExit)
+            self.assertIn(str(b / "p2p-rules/01-inventory.log"), err)
+            self.assertEqual([], list((b / "99-output-p2p").iterdir()))
+
     def test_profile_writer_rejects_invalid_parent_and_mode_without_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -205,8 +418,6 @@ class XlsxFailClosedDirectTests(unittest.TestCase):
             paths = prepare_runtime(Path(name), make_zero_row_workbook)
             # R-016 §5.1 (O4 左列): --mini resolves the project by DAY0-Prepare/activate-project.
             project = paths["p2p_dir"].parents[4] / "DAY0-Prepare/site"
-            project.mkdir(parents=True)
-            (project.parent / "activate-project").symlink_to("site")
             project = project.resolve()
             policy = project / "03-air-topology-policy.json"
             policy.write_text('{}\n', encoding="utf-8")

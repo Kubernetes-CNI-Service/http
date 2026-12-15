@@ -32,6 +32,11 @@ import zipfile
 
 import yaml
 
+from project_pointer import (
+    P2PSelectionError, _p2p_regular_xlsx, assert_p2p_source_snapshot,
+    p2p_source_relative, p2p_source_snapshot, project_p2p_user_link,
+)
+
 from project_contract import (
     DEPLOYABLE_TOOL_SUBTREES,
     active_project_dir,
@@ -98,6 +103,15 @@ PROJECT_DEPLOYMENT_INPUTS = {
     "02-devices_config.csv",
     "02-dhcp-subnet_config.csv",
 }
+# WP-7 selected-project rule inputs, separate from the shipped template tree.
+PROJECT_P2P_RULE_UPLOAD_NAMES = frozenset({
+    "01-inventory.log",
+    "02-port-mapping.log",
+    "03-splitter.log",
+    "lldpq-template.dot",
+    "air-template-no-oob.json",
+    "air-template.json",
+})
 AIR_TOPOLOGY_POLICY_NAME = "03-air-topology-policy.json"
 MINI_AIR_DEVICES_NAME = "04-air-mini-devices.txt"
 # R-014 第 3 条（owner 2026-11-02「同意你的建议。」）：项目根目录里匹配这些 fnmatch 模式的输入
@@ -117,22 +131,6 @@ P2P_VERSION_TOKEN = re.compile(r"(?<![A-Za-z0-9])v?\d+(?:\.\d+)+", re.IGNORECASE
 P2P_DATE_TOKEN = re.compile(r"(?<!\d)(\d{4})-(\d{2})-?(\d{2})(?!\d)")
 P2P_RECEIPT_NAME = "03-selected-p2p.json"
 P2P_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-
-
-class P2PSelectionError(ValueError):
-    """The project has no safe, unambiguous P2P selection."""
-
-
-def _p2p_regular_xlsx(path: Path) -> bool:
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        return False
-    return (
-        stat.S_ISREG(metadata.st_mode)
-        and metadata.st_size > 0
-        and path.suffix.casefold() == ".xlsx"
-    )
 
 
 def project_p2p_candidates(project: Path) -> tuple[Path, ...]:
@@ -183,28 +181,6 @@ def newest_project_p2p(project: Path) -> Path:
     return ranked[-1][1]
 
 
-def project_p2p_user_link(project: Path) -> Path | None:
-    """Return the workbook of the user's own ``p2p.xlsx -> p2p/<workbook>`` link.
-
-    R-014 第 3 条：用户自己建的链接优先于自动选择（开发计划 G12 关于 I-021）。setup 自己建的
-    ``p2p.xlsx -> <根目录工作簿>`` 不算用户链接，返回 None。返回值是经 ``p2p/`` 的字面路径，
-    p2p/ 本身可以是指向外部资料目录的链接（p2p_source_snapshot 绑定它的身份）。
-    """
-    canonical = project / "p2p.xlsx"
-    if not canonical.is_symlink():
-        return None
-    target = os.readlink(canonical)
-    if PurePosixPath(target).name == target and target not in {".", ".."}:
-        return None
-    parts = PurePosixPath(target).parts
-    if len(parts) != 2 or parts[0] != "p2p" or parts[1] in {".", ".."}:
-        raise P2PSelectionError(f"p2p.xlsx 用户链接只能指向 p2p/<工作簿>.xlsx：{target}")
-    source = project / "p2p" / parts[1]
-    if not _p2p_regular_xlsx(source):
-        raise P2PSelectionError(f"p2p.xlsx 用户链接的目标不存在或不是非空普通 XLSX：{target}")
-    return source
-
-
 def select_project_p2p_source(project: Path, explicit: str | None = None) -> Path:
     """Select a root-local regular XLSX; explicit pins may have another basename.
 
@@ -220,46 +196,6 @@ def select_project_p2p_source(project: Path, explicit: str | None = None) -> Pat
     if not _p2p_regular_xlsx(path):
         raise P2PSelectionError(f"--p2p-file 必须是项目根目录内的非空普通 XLSX：{explicit}")
     return path
-
-
-def p2p_source_relative(project: Path, source: Path) -> str:
-    """Return the sole accepted lexical source identity for a selected file."""
-    project = project.resolve()
-    try:
-        relative = source.relative_to(project).as_posix()
-    except ValueError as exc:
-        raise P2PSelectionError(f"P2P 来源不在项目候选位置：{source}") from exc
-    if relative != source.name and relative != f"p2p/{source.name}":
-        raise P2PSelectionError(f"P2P 来源不在项目候选位置：{source}")
-    if not _p2p_regular_xlsx(source):
-        raise P2PSelectionError(f"P2P 来源不是非空普通 XLSX：{source}")
-    return relative
-
-
-def p2p_source_snapshot(project: Path, source: Path) -> tuple[object, ...]:
-    """Bind lexical parent alias and inode metadata across each workbook read."""
-    relative = p2p_source_relative(project, source)
-    parent = project / "p2p" if relative.startswith("p2p/") else project
-    parent_metadata = parent.stat()
-    source_metadata = source.lstat()
-    alias = project / "p2p"
-    if relative.startswith("p2p/") and alias.is_symlink():
-        alias_metadata = alias.lstat()
-        alias_identity = (alias_metadata.st_dev, alias_metadata.st_ino,
-                          os.readlink(alias))
-    else:
-        alias_identity = None
-    return (
-        relative, alias_identity,
-        (parent_metadata.st_dev, parent_metadata.st_ino),
-        (source_metadata.st_dev, source_metadata.st_ino,
-         source_metadata.st_size, source_metadata.st_mtime_ns),
-    )
-
-
-def assert_p2p_source_snapshot(project: Path, source: Path, before: tuple[object, ...]) -> None:
-    if p2p_source_snapshot(project, source) != before:
-        raise P2PSelectionError(f"P2P 外部目录或源文件在选择/读取期间变化：{source}")
 
 
 def p2p_receipt_bytes(basename: str, digest: str) -> bytes:
@@ -552,7 +488,26 @@ def _add_reproducible_source(
     if selected is None:
         if bound_input is not None:
             raise ValueError(f"bound package input was excluded: {arcname}")
+        if package_filter.artifact_kind == "upload":
+            member = PurePosixPath(arcname)
+            rule_parts = package_filter._selected_project_p2p_rule_suffix(member)
+            if rule_parts == () or (
+                member.name in package_filter.project_rule_upload_names and rule_parts == (member.name,)
+            ):
+                # This entry was observed, not absent. Do not silently
+                # substitute a template on the receiving side.
+                raise ValueError(f"invalid selected project p2p-rules archive source: {arcname}")
         return
+
+    if stat.S_ISREG(initial.st_mode) and initial.st_nlink != 1:
+        member = PurePosixPath(arcname)
+        if (
+            member.name in package_filter.project_rule_upload_names
+            and package_filter._selected_project_p2p_rule_suffix(member) == (member.name,)
+        ):
+            # Archive metadata normalizes filesystem hardlinks to regular
+            # headers; require a single link on the held source before opening.
+            raise ValueError(f"selected project P2P rule must be a single-link regular file: {arcname}")
 
     if bound_input is not None:
         if (not stat.S_ISREG(initial.st_mode)
@@ -1445,6 +1400,7 @@ class PackageFilter:
         selected_p2p_by_project: dict[str, Path] | None = None,
         exclude_project_images: bool = False,
         artifact_kind: str = "upload",
+        runtime: str | None = None,
     ) -> None:
         self.project_rel = project.relative_to(ROOT).as_posix()
         self.output = output.resolve()
@@ -1461,6 +1417,9 @@ class PackageFilter:
         self.selected_p2p_by_project = selected_p2p_by_project or {}
         self.exclude_project_images = exclude_project_images
         self.artifact_kind = artifact_kind
+        self.project_rule_upload_names = PROJECT_P2P_RULE_UPLOAD_NAMES
+        if artifact_kind == "upload" and runtime == "native" and not day0_all:
+            self.project_rule_upload_names = self.project_rule_upload_names | {"cvt-template.xlsx"}
         projects = project_directories() if day0_all else [project]
         self.managed_pubkeys = {
             item.relative_to(ROOT).as_posix()
@@ -1475,6 +1434,16 @@ class PackageFilter:
         self.excluded_files += 1 if info.isfile() else 0
         self.excluded_bytes += info.size if info.isfile() else 0
         self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+    def _selected_project_p2p_rule_suffix(self, path: PurePosixPath) -> tuple[str, ...] | None:
+        parts = path.parts
+        if (
+            self.day0_all or len(parts) < 3 or parts[0] != "DAY0-Prepare"
+            or parts[1] in {"template", "tests", "test_cases", "dumps", "activate-project"}
+            or "/".join(parts[:2]) != self.project_rel or parts[2] != "p2p-rules"
+        ):
+            return None
+        return parts[3:]
 
     def __call__(self, info: tarfile.TarInfo) -> tarfile.TarInfo | None:
         name = info.name.removeprefix("./")
@@ -1778,7 +1747,25 @@ class PackageFilter:
         # planning attachments and alternate XLSX workbooks do not belong on
         # the management server.  The selected P2P workbook is injected later
         # as an image-free temporary copy at its original project path.
-        if not self.day0_all and parts[:len(project_parts)] == project_parts:
+        selected_project_entry = not self.day0_all and parts[:len(project_parts)] == project_parts
+        rule_parts = self._selected_project_p2p_rule_suffix(path)
+        if rule_parts is not None:
+            canonical_header = (
+                name == path.as_posix()
+                and not info.linkname and not info.issparse() and not info.pax_headers
+            )
+            if canonical_header and not rule_parts and info.type == tarfile.DIRTYPE:
+                return info
+            if (
+                not canonical_header or len(rule_parts) != 1
+                or rule_parts[0] not in self.project_rule_upload_names
+                or info.type != tarfile.REGTYPE
+                or project_relative == self.selected_p2p_relative
+            ):
+                self.reject(info, "non-deployable project P2P rule entry")
+                return None
+            # Admitted rules still go through the generic size limit below.
+        elif selected_project_entry:
             if info.isdir():
                 return info
             if info.issym():
@@ -2505,6 +2492,7 @@ def create_package(
         selected_p2p_by_project=selected_p2p_by_project,
         exclude_project_images=getattr(args, "exclude_project_images", False),
         artifact_kind=artifact_kind,
+        runtime=getattr(args, "runtime", None),
     )
     _reject_selected_special_sources(package_filter)
     bound_inputs = _bind_package_project_inputs(

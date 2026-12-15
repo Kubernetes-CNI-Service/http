@@ -628,8 +628,32 @@ class InitialSetupLatestYamlDataLayerTests(_ProjectPointerFixture):
     def test_exact_d7_outer_layer_restores_b_then_original_old_data(self):
         baseline, old, expected = self.sources()
         os_image, layer = self.strict_layer()
-        self.assertEqual(expected, (ROOT / 'tools/project_contract.py').read_bytes())
+        # WP7 forward DATA: the frozen D7 bytes, the selected-project setup rows, then the old anchor.
+        setup_anchor = b'    SetupLinkSpec("ztp/config/cumulus/template/P2P/p2p.xlsx"'
+        wp7_rows = (
+            b'    # Legacy rule names belong to the selected operator project, never to\n'
+            b'    # immutable image source. Setup recreates them; transport carries seeds\n'
+            b"    # and selected project rules, not the outgoing host's active pointer.\n"
+            b'    *(SetupLinkSpec(f"ztp/config/{family}/template/P2P/{name}", "p2p-rules/" + name,\n'
+            b'                    "file", "prepared")\n'
+            b'      for family, names in (\n'
+            b'          ("cumulus", ("01-inventory.log", "02-port-mapping.log", "03-splitter.log",\n'
+            b'                       "lldpq-template.dot", "air-template-no-oob.json", "air-template.json")),\n'
+            b'          ("nvos", ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")),\n'
+            b'      ) for name in names),\n'
+            b"    # Project initialization copies the workbook; never create an empty workbook with 'prepared'.\n"
+            b'    SetupLinkSpec("ztp/config/nvos/template/P2P/cvt-template.xlsx", "p2p-rules/cvt-template.xlsx",\n'
+            b'                  "file", "required"),\n'
+        )
+        self.assertEqual(1, expected.count(setup_anchor))
+        wp7 = expected.replace(setup_anchor, wp7_rows + setup_anchor, 1)
+        self.assertEqual(wp7, (ROOT / 'tools/project_contract.py').read_bytes())
         with mock.patch('subprocess.Popen', side_effect=AssertionError('inverse DATA must not execute')):
+            self.assertEqual(expected, os_image._restore_wp7_project_rules_layer(wp7))
+            self.assertEqual(old, os_image._restore_project_pointer_layer(wp7))
+            for bad in (wp7.replace(wp7_rows, wp7_rows + wp7_rows, 1), wp7[:-1], bytes([wp7[0] ^ 1]) + wp7[1:]):
+                with self.assertRaises(AssertionError):
+                    os_image._restore_project_pointer_layer(bad)
             self.assertEqual(baseline, layer(expected))
             self.assertEqual(old, os_image._restore_project_pointer_layer(expected))
             self.assertEqual(old, os_image._restore_project_pointer_layer(baseline))

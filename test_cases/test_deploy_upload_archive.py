@@ -1224,6 +1224,97 @@ class RelayArchiveInstallerTests(unittest.TestCase):
             self.assertEqual("dir", resolved.kind)
             self.assertEqual(("tools", "lldp-analyze-tool"), resolved.parts)
 
+    def test_native_verify_requires_real_selected_project_p2p_rule_members(self):
+        """WP-7's Native project rule shape must survive the receiving boundary."""
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        root = owned_test_root()
+        installer_bytes = b"# inert synthetic installer identity only\n"
+        guard_bytes = b"# inert synthetic guard; verification must never run it\n"
+        project = "customer"
+        basename = "01-inventory.log"
+        selected = f"DAY0-Prepare/{project}/p2p-rules"
+        template = "DAY0-Prepare/template/p2p-rules"
+        regular = b"# synthetic user-maintained rule bytes\n"
+
+        def directory(name):
+            entry = tarfile.TarInfo("./" + name)
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            return entry
+
+        def link(name, target):
+            entry = tarfile.TarInfo("./" + name)
+            entry.type = tarfile.SYMTYPE
+            entry.mode = 0o777
+            entry.linkname = target
+            return entry
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("synthetic receiver verification crossed the apply boundary")
+
+        for case in ("absent", "regular", "full-air", "regular-cvt", "unlisted", "air-alias",
+                     "leaf-alias", "root-alias", "leaf-directory"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(
+                prefix="p10-native-receiver-rules-", dir=root,
+            ) as name:
+                owned = Path(name)
+                self.assertEqual((owned.parent, owned.resolve(strict=True)), (root, owned))
+                info = owned.lstat()
+                self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.geteuid(), 0o700))
+                live = owned / "unused-synthetic-target"
+                live.mkdir(mode=0o700)
+                installer_file = owned / "never-executed-installer.py"
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with os.fdopen(os.open(installer_file, flags, 0o600), "wb") as stream:
+                    stream.write(installer_bytes)
+                extras = [directory(template), ("./" + template + "/" + basename, b"# neutral template\n")]
+                if case == "root-alias":
+                    extras.append(link(selected, "../template/p2p-rules"))
+                elif case != "absent":
+                    extras.append(directory(selected))
+                    leaf = {"regular-cvt": "cvt-template.xlsx", "full-air": "air-template.json", "air-alias": "air-template.json",
+                            "unlisted": "unlisted-seventh.json"}.get(case, basename)
+                    selected_leaf = selected + "/" + leaf
+                    if case in {"regular", "full-air", "regular-cvt", "unlisted"}:
+                        extras.append(("./" + selected_leaf, regular))
+                    elif case in {"leaf-alias", "air-alias"}:
+                        extras.append(link(selected_leaf, "../../template/p2p-rules/" + basename))
+                    else:
+                        extras.append(directory(selected_leaf))
+                archive = owned / "synthetic.tar.gz"
+                make_archive(archive, installer_bytes, guard_bytes=guard_bytes,
+                             project=project, extra_members=extras)
+                archive.chmod(0o600)
+                options = dict(root=live, verify_only=True, installer_path=installer_file,
+                               required_uid=os.geteuid())
+
+                # These are valid archives under the existing generic grammar.
+                # Do not introduce a blanket symlink ban or change Docker.
+                with mock.patch.object(self.installer, "_private_archive_snapshot", new=forbidden), \
+                        mock.patch.object(self.installer, "run_guard", new=forbidden), \
+                        mock.patch.object(self.installer, "_preflight_live_root", return_value=None) as target:
+                    generic = self.installer.verify_inputs(
+                        archive, installer_file, required_uid=os.geteuid())
+                    self.assertEqual(generic.project, project)
+                    target.assert_not_called()
+                    docker = self.installer.deploy_archive(archive, runtime="docker", **options)
+                    self.assertEqual((docker.project, docker.runtime, docker.archive_sha256),
+                                     (project, "docker", generic.archive_sha256))
+                    target.assert_called_once()
+                    target.reset_mock()
+
+                    if case in ("absent", "regular", "full-air", "regular-cvt"):
+                        native = self.installer.deploy_archive(archive, runtime="native", **options)
+                        self.assertEqual((native.project, native.runtime, native.archive_sha256),
+                                         (project, "native", generic.archive_sha256))
+                        target.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(self.installer.InstallError, r"(?i)(p2p-rules|p2p rule)"):
+                            self.installer.deploy_archive(archive, runtime="native", **options)
+                        target.assert_not_called()
+                self.assertEqual(list(live.iterdir()), [])
+
     def test_source_manifest_may_bind_an_intentional_empty_regular_placeholder(self):
         installer_bytes = INSTALLER_PATH.read_bytes()
 

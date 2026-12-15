@@ -8,9 +8,102 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
+
+class P2PSelectionError(ValueError):
+    """The project has no safe, unambiguous P2P selection."""
+
+
+def _p2p_regular_xlsx(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(metadata.st_mode)
+        and metadata.st_size > 0
+        and path.suffix.casefold() == ".xlsx"
+    )
+
+
+def project_p2p_user_link(project: Path) -> Path | None:
+    """Return the workbook of the user's own ``p2p.xlsx -> p2p/<workbook>`` link.
+
+    R-014 第 3 条：用户自己建的链接优先于自动选择（开发计划 G12 关于 I-021）。setup 自己建的
+    ``p2p.xlsx -> <根目录工作簿>`` 不算用户链接，返回 None。返回值是经 ``p2p/`` 的字面路径，
+    p2p/ 本身可以是指向外部资料目录的链接（p2p_source_snapshot 绑定它的身份）。
+    """
+    canonical = project / "p2p.xlsx"
+    if not canonical.is_symlink():
+        return None
+    target = os.readlink(canonical)
+    if PurePosixPath(target).name == target and target not in {".", ".."}:
+        return None
+    parts = PurePosixPath(target).parts
+    if len(parts) != 2 or parts[0] != "p2p" or parts[1] in {".", ".."}:
+        raise P2PSelectionError(f"p2p.xlsx 用户链接只能指向 p2p/<工作簿>.xlsx：{target}")
+    source = project / "p2p" / parts[1]
+    if not _p2p_regular_xlsx(source):
+        raise P2PSelectionError(f"p2p.xlsx 用户链接的目标不存在或不是非空普通 XLSX：{target}")
+    return source
+
+
+def p2p_source_relative(project: Path, source: Path) -> str:
+    """Return the sole accepted lexical source identity for a selected file."""
+    project = project.resolve()
+    try:
+        relative = source.relative_to(project).as_posix()
+    except ValueError as exc:
+        raise P2PSelectionError(f"P2P 来源不在项目候选位置：{source}") from exc
+    if relative != source.name and relative != f"p2p/{source.name}":
+        raise P2PSelectionError(f"P2P 来源不在项目候选位置：{source}")
+    if not _p2p_regular_xlsx(source):
+        raise P2PSelectionError(f"P2P 来源不是非空普通 XLSX：{source}")
+    return relative
+
+
+def p2p_source_snapshot(project: Path, source: Path) -> tuple[object, ...]:
+    """Bind lexical parent alias and inode metadata across each workbook read."""
+    relative = p2p_source_relative(project, source)
+    parent = project / "p2p" if relative.startswith("p2p/") else project
+    parent_metadata = parent.stat()
+    source_metadata = source.lstat()
+    alias = project / "p2p"
+    if relative.startswith("p2p/") and alias.is_symlink():
+        alias_metadata = alias.lstat()
+        alias_identity = (alias_metadata.st_dev, alias_metadata.st_ino,
+                          os.readlink(alias))
+    else:
+        alias_identity = None
+    return (
+        relative, alias_identity,
+        (parent_metadata.st_dev, parent_metadata.st_ino),
+        (source_metadata.st_dev, source_metadata.st_ino,
+         source_metadata.st_size, source_metadata.st_mtime_ns),
+    )
+
+
+def assert_p2p_source_snapshot(project: Path, source: Path, before: tuple[object, ...]) -> None:
+    if p2p_source_snapshot(project, source) != before:
+        raise P2PSelectionError(f"P2P 外部目录或源文件在选择/读取期间变化：{source}")
+
+
+def bound_project_workbook(project: Path) -> tuple[object, ...]:
+    """Snapshot the canonical project entry, including R-014's operator directory link."""
+    entry = project / "p2p.xlsx"
+    target = os.readlink(entry) if entry.is_symlink() else None
+    source = entry
+    if target is not None:
+        source = project_p2p_user_link(project) or project / target
+    return target, p2p_source_snapshot(project, source)
+
+
+def assert_project_workbook_bound(project: Path, before: tuple[object, ...]) -> None:
+    if bound_project_workbook(project) != before:
+        raise P2PSelectionError("selected project workbook changed during conversion")
+
 
 _RECEIPT_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 

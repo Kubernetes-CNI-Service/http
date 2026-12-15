@@ -7,6 +7,7 @@ These records attest local producer inputs; they do not authorize publishing.
 from __future__ import annotations
 
 import hashlib
+import csv
 import json
 import os
 from pathlib import Path
@@ -18,19 +19,20 @@ from xml.etree import ElementTree as ET
 import zipfile
 
 
-CVT_ROLES = frozenset({
+_PRE_TEMPLATE_ROLES = frozenset({
     "p2p", "inventory", "port_map", "splitter", "converter", "topology_rules",
 })
+CVT_ROLES = _PRE_TEMPLATE_ROLES | {"cvt_template"}
 # Legacy-only roles. Owner 2026-10-22: 02-devices_config.csv decides which P2P column names the devices,
 # and converters before v3.1.6 recorded it as a seventh role. Owner 2026-11-27 (04 Q-115 (c)): the device
 # list has little to do with the expected topology (ib.csv is the same file and is edited in the field), so
 # - writers record exactly CVT_ROLES; `devices` is refused on write;
-# - reading still accepts a `devices` entry in an existing sidecar and checks its shape, but never re-reads
-#   its bytes, so editing the list never makes a CVT stale; the CVT and the six roles stay byte-checked;
+# - a template-bound sidecar may still carry a `devices` entry; check its shape but never re-read
+#   its bytes. The CVT and seven required roles stay byte-checked. Never infer a past template.
 # - devices_changed_since_cvt() tells a caller that the list moved on, for a one-line note.
 OPTIONAL_CVT_ROLES = frozenset({"devices"})
 # http dev 2026-11-27 (Q-115 (c) detail, Codex LC316-066): the list picks the endpoint name column, so a new
-# CVT keeps, beside the six verified roles, an optional top-level "advisory" object: the list's path and
+# CVT keeps, beside its verified roles, an optional top-level "advisory" object: the list's path and
 # sha256 at generation and the name-column key the converter chose. ADVISORY ONLY - never verified: reading
 # checks its shape and never re-reads the list; it only lets the closed loop say that the list changed and
 # which column the CVT still uses. "verified" is always false so the sidecar says so itself.
@@ -51,6 +53,68 @@ class ProvenanceError(ValueError):
 
 def sidecar_path(artifact: Path) -> Path:
     return artifact.with_name(artifact.name + ".provenance.json")
+
+
+def record_unknown_inventory(names, devices, project, inventory, expected_sha, *, frozen=False):
+    """Report all unknowns. Only append comments to a selected project's own 01.
+
+    Return the hash computed from the checked original bytes and our exact
+    suffix, not a fresh digest that might bless someone else's edits.
+    """
+    from topology_rules import unknown_inventory_comments
+    if not names:
+        return expected_sha
+    types = {}
+    if devices and Path(devices).is_file():
+        with Path(devices).open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = {s.strip().casefold(): s for s in reader.fieldnames or ()}
+            for row in reader:
+                host = (row.get(fields["hostname"]) or "").strip().casefold().rstrip(".") if "hostname" in fields else ""
+                kind = (row.get(fields["type"]) or "").strip().casefold() if "type" in fields else ""
+                if host and not host.startswith("#"):
+                    for key in (host, host.split(".")[0]):
+                        types.setdefault(key, set()).add(kind)
+    comments = unknown_inventory_comments(names, types)
+    for line in comments:
+        print("WARNING:", line[2:])
+    if project is None:  # An explicit standalone input is not an editable project rule.
+        return expected_sha
+    target = Path(project) / "p2p-rules" / "01-inventory.log"
+    if target.resolve(strict=True) != target or Path(inventory).resolve(strict=True) != target:
+        raise ProvenanceError("inventory suggestions require the selected project's ordinary 01")
+    import fcntl
+    with _bound_digest_originals(target) as (parent, source, initial):
+        fcntl.flock(source, fcntl.LOCK_EX)
+        held = os.fstat(source)
+        if held.st_nlink != 1 or not stat.S_ISREG(held.st_mode) or not os.path.samestat(initial, held):
+            raise ProvenanceError("not a single-link project inventory")
+        with os.fdopen(os.dup(source), "rb") as inp:
+            original = inp.read()
+        if hashlib.sha256(original).hexdigest() != expected_sha:
+            raise ProvenanceError("project inventory changed before hints; rerun conversion")
+        existing = set(original.decode("utf-8-sig").splitlines())
+        extra = [line.encode("utf-8") for line in comments if line not in existing]
+        if not extra:
+            return expected_sha
+        if frozen:
+            raise ProvenanceError("a frozen inventory revision would require additional hints; rerun load")
+        eol = b"\r\n" if b"\r\n" in original else b"\n"
+        suffix = (eol if original and not original.endswith((b"\r", b"\n")) else b"")
+        suffix += eol.join(extra) + eol
+        dest = os.open(target.name, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       dir_fd=parent)
+        try:
+            now = os.fstat(dest)
+            if (not os.path.samestat(now, held) or now.st_nlink != 1
+                    or (now.st_size, now.st_ctime_ns) != (held.st_size, held.st_ctime_ns)):
+                raise ProvenanceError("inventory identity changed before adding suggestions")
+            with os.fdopen(os.dup(dest), "ab") as out:
+                out.write(suffix)
+            os.fsync(dest)
+        finally:
+            os.close(dest)
+    return hashlib.sha256(original + suffix).hexdigest()
 
 
 @contextmanager
@@ -393,7 +457,7 @@ def _check_report_sheets(report: Path) -> None:
 
 def capture_sources(sources: Mapping[str, Path]) -> dict[str, dict[str, str]]:
     if set(sources) != CVT_ROLES:
-        raise ProvenanceError("CVT provenance requires exactly six named source roles (devices is not recorded)")
+        raise ProvenanceError("CVT provenance requires seven named source roles including cvt_template (devices is not recorded)")
     return {role: _identity(Path(sources[role])) for role in sorted(sources)}
 
 
@@ -454,6 +518,10 @@ def read_cvt_provenance(cvt: Path) -> dict[str, object]:
     if _identity(cvt)["resolved_path"] != identity["resolved_path"]:
         raise ProvenanceError("CVT provenance belongs to another path")
     sources = record["sources"]
+    if isinstance(sources, dict) and set(sources) - OPTIONAL_CVT_ROLES == _PRE_TEMPLATE_ROLES:
+        if "devices" in sources:
+            _check_identity_shape(sources["devices"], "devices")
+        raise ProvenanceError("旧 CVT 未记录所选项目的模板来源，使用前请重新 load")
     if not isinstance(sources, dict) or not _cvt_role_set_ok(sources):
         raise ProvenanceError("invalid CVT source roles")
     for role in sorted(sources):

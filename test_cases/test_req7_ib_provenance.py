@@ -94,7 +94,7 @@ class IbCvtProvenanceDirectTests(unittest.TestCase):
             sources = {}
             for role in (
                 "p2p", "inventory", "port_map", "splitter",
-                "converter", "topology_rules",
+                "converter", "topology_rules", "cvt_template",
             ):
                 path = root / role
                 path.write_bytes(("literal-" + role).encode("ascii"))
@@ -114,7 +114,7 @@ class IbCvtProvenanceDirectTests(unittest.TestCase):
                 read_cvt_provenance(cvt)
 
 
-SIX_CVT_ROLES = ("p2p", "inventory", "port_map", "splitter", "converter", "topology_rules")
+BOUND_CVT_ROLES = ("p2p", "inventory", "port_map", "splitter", "converter", "topology_rules", "cvt_template")
 
 
 def rewrite_in_place(path: Path, data: bytes) -> None:
@@ -126,9 +126,9 @@ def rewrite_in_place(path: Path, data: bytes) -> None:
 
 class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
     """Owner 2026-11-27 (04 Q-115 (c), v3.1.6 DEVHASH): 02-devices_config.csv only picks the P2P name
-    column, so a CVT is no longer bound to its bytes. Writers record exactly the six roles; a sidecar
-    written before v3.1.6 may still carry `devices`, which reading accepts without re-reading its
-    bytes. The six required roles and the CVT itself stay byte-checked."""
+    column, so a CVT is not bound to its bytes. WP-7 adds the project's template to the six
+    original verified inputs. A valid current record may carry a shape-only devices entry;
+    an actual pre-template receipt cannot authorize normal use, with or without devices."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -137,15 +137,15 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         self.cvt = self.root / "expected-cvt.xlsx"
         self.cvt.write_bytes(b"literal-cvt")
         self.sources = {}
-        for role in SIX_CVT_ROLES:
+        for role in BOUND_CVT_ROLES:
             path = self.root / role
             path.write_bytes(("literal-" + role).encode("ascii"))
             self.sources[role] = path
         self.devices = self.root / "02-devices_config.csv"
         self.devices.write_bytes(b"hostname,type\nleaf01,ib\n")
 
-    def write_legacy_seven_role_sidecar(self):
-        """The sidecar a pre-v3.1.6 converter wrote when 02-devices_config.csv was beside it."""
+    def write_template_bound_sidecar_with_devices(self):
+        """Current template-bound record with the tolerated legacy devices field."""
         from ztp.tools.ib_topology_provenance import sidecar_path, write_cvt_provenance
 
         write_cvt_provenance(self.cvt, self.sources)
@@ -157,10 +157,36 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         sidecar.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
         return record
 
+    def test_actual_pre_template_receipts_require_reload_without_rewriting(self):
+        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
+
+        # Hand-build the old wire format: a current writer must never be our historical oracle.
+        def identity(file):
+            return {"path": str(file), "resolved_path": str(file.resolve()), "kind": "file",
+                    "sha256": hashlib.sha256(file.read_bytes()).hexdigest()}
+
+        old_names = ("p2p", "inventory", "port_map", "splitter", "converter", "topology_rules")
+        cvt = identity(self.cvt)
+        original_bytes = self.cvt.read_bytes()
+        sidecar = sidecar_path(self.cvt)
+        for with_devices in (False, True):
+            with self.subTest(with_devices=with_devices):
+                sources = {k: identity(self.sources[k]) for k in old_names}
+                if with_devices:
+                    sources["devices"] = identity(self.devices)
+                record = {"schema": "ib-cvt-provenance-v1", "cvt": cvt, "cvt_sha256": cvt["sha256"],
+                          "sources": sources}
+                encoded = (json.dumps(record, sort_keys=True) + "\n").encode()
+                sidecar.write_bytes(encoded)
+                with self.assertRaisesRegex(ProvenanceError, r"(?i)重新\s*load|re-?load"):
+                    read_cvt_provenance(self.cvt)
+                self.assertEqual(encoded, sidecar.read_bytes())
+                self.assertEqual(original_bytes, self.cvt.read_bytes())
+
     def test_a_legacy_devices_entry_is_accepted_and_its_bytes_are_never_reread(self):
         from ztp.tools import ib_topology_provenance as provenance
 
-        legacy = self.write_legacy_seven_role_sidecar()
+        legacy = self.write_template_bound_sidecar_with_devices()
         self.assertEqual(legacy, provenance.read_cvt_provenance(self.cvt))
         changed = getattr(provenance, "devices_changed_since_cvt", None)
         self.assertTrue(callable(changed), "the closed loop asks whether the device list moved on")
@@ -191,9 +217,9 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
     def test_every_required_role_and_the_cvt_stay_byte_checked_beside_a_legacy_devices_entry(self):
         from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
 
-        self.write_legacy_seven_role_sidecar()
+        self.write_template_bound_sidecar_with_devices()
         rewrite_in_place(self.devices, b"hostname,type\nleaf09,ib\n")
-        for role in SIX_CVT_ROLES:
+        for role in BOUND_CVT_ROLES:
             with self.subTest(role=role):
                 original = self.sources[role].read_bytes()
                 rewrite_in_place(self.sources[role], original + b"changed")
@@ -207,7 +233,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
     def test_a_malformed_legacy_devices_entry_is_still_refused(self):
         from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
 
-        good = self.write_legacy_seven_role_sidecar()
+        good = self.write_template_bound_sidecar_with_devices()
         for field, value in (("sha256", "not-a-digest"), ("path", "relative/02-devices_config.csv"),
                              ("resolved_path", "relative/02-devices_config.csv"), ("kind", "directory")):
             with self.subTest(field=field):
@@ -243,7 +269,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         advisory = api["devices_advisory"](self.devices, "hostname")
         self.assertEqual(self.expected_advisory(), advisory)
         written = provenance.write_cvt_provenance(self.cvt, self.sources, advisory=advisory)
-        self.assertEqual(set(SIX_CVT_ROLES), set(written["sources"]), "devices is no verified role")
+        self.assertEqual(set(BOUND_CVT_ROLES), set(written["sources"]), "devices is no verified role")
         self.assertEqual(self.expected_advisory(), written["advisory"])
         self.assertEqual(written, provenance.read_cvt_provenance(self.cvt))
         self.assertFalse(api["devices_changed_since_cvt"](written))
@@ -298,7 +324,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
         provenance.write_cvt_provenance(
             self.cvt, self.sources, advisory=api["devices_advisory"](self.devices, "hostname"))
         rewrite_in_place(self.devices, b"hostname,type\nleaf09,ib\n")
-        for role in SIX_CVT_ROLES:
+        for role in BOUND_CVT_ROLES:
             with self.subTest(role=role):
                 original = self.sources[role].read_bytes()
                 rewrite_in_place(self.sources[role], original + b"changed")
@@ -312,16 +338,21 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
 
     def test_a_legacy_cvt_has_no_recorded_name_column(self):
         provenance, api = self.advisory_api()
-        legacy = self.write_legacy_seven_role_sidecar()
+        legacy = self.write_template_bound_sidecar_with_devices()
         self.assertNotIn("advisory", legacy)
         self.assertIsNone(api["recorded_name_column"](provenance.read_cvt_provenance(self.cvt)))
         self.assertIsNone(api["recorded_name_column"](provenance.write_cvt_provenance(self.cvt, self.sources)))
 
     def test_writers_record_exactly_the_six_roles(self):
+        # Historical test ID retained; current writers need the original six AND the selected template.
         from ztp.tools.ib_topology_provenance import (
             ProvenanceError, capture_sources, sidecar_path, write_cvt_provenance,
         )
 
+        without_template = {k: v for k, v in self.sources.items() if k != "cvt_template"}
+        with self.assertRaises(ProvenanceError):
+            write_cvt_provenance(self.cvt, without_template)
+        self.assertFalse(sidecar_path(self.cvt).exists())
         with self.assertRaises(ProvenanceError, msg="Q-115: devices is never recorded again"):
             write_cvt_provenance(self.cvt, {**self.sources, "devices": self.devices})
         self.assertFalse(sidecar_path(self.cvt).exists())
@@ -329,7 +360,7 @@ class IbCvtDevicesUnboundDirectTests(unittest.TestCase):
             capture_sources({**self.sources, "devices": self.devices})
         with self.assertRaises(ProvenanceError):
             write_cvt_provenance(self.cvt, {**self.sources, "extra": self.devices})
-        self.assertEqual(set(SIX_CVT_ROLES), set(write_cvt_provenance(self.cvt, self.sources)["sources"]))
+        self.assertEqual(set(BOUND_CVT_ROLES), set(write_cvt_provenance(self.cvt, self.sources)["sources"]))
 
 
 if __name__ == "__main__":

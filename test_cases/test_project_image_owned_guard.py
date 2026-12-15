@@ -159,8 +159,8 @@ def interpreter_fixture(interpreter):
         '--archive-sha256', 'a'*64, '--source-manifest-sha256', 'b'*64]
     argv = [interpreter, '-I', '-S', '-B', '-c', BOOTSTRAP, *domain]
     binding = dict(parent='/literal-owned', root=root, directory=directory,
-        bootstrap_sha256='7f90e759a19e14cc034fc975eedcce17397d2f67e2d2d30eb074509d5b595302',
-        guard_sha256='8ecfd160de2fa55fbc2d5ef3c73af570c375c2bc1ea52043e31dca4ca9cf3970',
+        bootstrap_sha256='5fa9639af2973fce141ca001c1f69087f4bbf178cdf023af77940f99c2f63246',
+        guard_sha256='dae20d47d0bd5d073e504dddc545a88861f8d13b841221a73e3ec9890947cb2d',
         archive_key=[str(n) for n in key], domain_argv=domain, phase='OWNED_PARAMETERS')
     env = dict(PATH=directory+'/bin', TMPDIR=directory+'/tmp',
         PYTHONDONTWRITEBYTECODE='1', HTTP_TEST_GUARD_BINDING=json.dumps(binding, sort_keys=True))
@@ -219,8 +219,8 @@ def phase_fixture(phase):
     domain=['--lock',root+'/.deployment.lock','--root',root,'--runtime','native','--archive-fd','77','--archive-sha256','a'*64,'--source-manifest-sha256','b'*64]
     argv=[sys.executable,'-I','-S','-B','-c',BOOTSTRAP,*domain]
     binding=dict(parent='/literal-owned',root=root,directory=directory,
-        bootstrap_sha256='7f90e759a19e14cc034fc975eedcce17397d2f67e2d2d30eb074509d5b595302',
-        guard_sha256='8ecfd160de2fa55fbc2d5ef3c73af570c375c2bc1ea52043e31dca4ca9cf3970',
+        bootstrap_sha256='5fa9639af2973fce141ca001c1f69087f4bbf178cdf023af77940f99c2f63246',
+        guard_sha256='dae20d47d0bd5d073e504dddc545a88861f8d13b841221a73e3ec9890947cb2d',
         archive_key=[str(n) for n in key],domain_argv=domain,phase=phase)
     env=dict(PATH=directory+'/bin',TMPDIR=directory+'/tmp',PYTHONDONTWRITEBYTECODE='1',HTTP_TEST_GUARD_BINDING=json.dumps(binding,sort_keys=True))
     return argv,env,key
@@ -309,8 +309,8 @@ class MemoryWorld:
             '--source-manifest-sha256','b'*64]
         binding=dict(parent='/literal-owned',root='/literal-owned/live',
             directory='/literal-owned/owned-native-guard.literal',
-            bootstrap_sha256='7f90e759a19e14cc034fc975eedcce17397d2f67e2d2d30eb074509d5b595302',
-            guard_sha256='8ecfd160de2fa55fbc2d5ef3c73af570c375c2bc1ea52043e31dca4ca9cf3970',
+            bootstrap_sha256='5fa9639af2973fce141ca001c1f69087f4bbf178cdf023af77940f99c2f63246',
+            guard_sha256='dae20d47d0bd5d073e504dddc545a88861f8d13b841221a73e3ec9890947cb2d',
             archive_key=[str(getattr(self.archive,n)) for n in ('st_dev','st_ino','st_mode',
                 'st_nlink','st_uid','st_gid','st_size','st_mtime_ns','st_ctime_ns')],
             domain_argv=list(self.argv[6:]),phase='OBSERVE_DEFAULTS')

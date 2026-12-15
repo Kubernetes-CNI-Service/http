@@ -275,6 +275,11 @@ def lay_out_direct_tree(space: Workspace, name: str, *, v310: bool, infra_logs: 
     for row in CONTRACT.SETUP_LINK_SPECS:
         if row.writer != "setup" or row.path == "infra/logs" or (v310 and row.view is None):
             continue
+        # The copied checkout already carries the tracked WP7 rule bridges.
+        bridge = root / row.path
+        if (row.target.startswith("p2p-rules/") and bridge.is_symlink()
+                and os.readlink(bridge) == "../../../../../DAY0-Prepare/activate-project/" + row.target):
+            bridge.unlink()
         link(row.path, direct_text(row.path, name, row.target) if row.base == "project"
              else posixpath.relpath(row.target, posixpath.dirname(row.path)))
     if v310:

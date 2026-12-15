@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Usage: python3 b-xlsx_to_dot.py [-y] [--deployment-scope all|prod|air]
+Usage: python3 b-xlsx_to_dot.py [-y] [--project ABSOLUTE_PROJECT_DIR] [--deployment-scope all|prod|air]
                                     [--air-template FILE] [--os-version VERSION] [--mini]
                                     [--air-link-policy FILE] [--legacy-columns]
 
-The inventory and port-mapping files are loaded automatically from the same
-directory as this script. Breakout fanout is inferred globally from all P2P
+The inventory and port mapping come from p2p-rules in the explicitly selected
+project, or the active project when --project is omitted. Breakout fanout is inferred globally from all P2P
 link rows, including rows whose peer device is ``NA``.
 
 Reads TAN/OOB sheets from the P2P xlsx file, resolves device ports via the
 inventory / port-mapping files plus global splitter inference, and writes DOT topologies plus
-an NVIDIA AIR import JSON file under the fixed name output-p2p/p2p-air.json (I-031).
-The input is always p2p.xlsx beside this script; DAY0 setup manages that link.
+an NVIDIA AIR import JSON file under the project's fixed name 99-output-p2p/p2p-air.json (I-031).
+The input is always the selected project's p2p.xlsx; its source file may be a link.
 
 Column auto-detection:
   Row 1: section labels (e.g. "Source", "Dest")
@@ -31,6 +31,7 @@ Port resolution pipeline per device+port:
 
 import csv
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -46,6 +47,8 @@ ZTP_TOOLS_DIR = Path(__file__).resolve().parents[4] / "tools"
 if str(ZTP_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(ZTP_TOOLS_DIR))
 HTTP_ROOT = Path(__file__).resolve().parents[5]
+if str(HTTP_ROOT) not in sys.path:
+    sys.path.insert(0, str(HTTP_ROOT))
 TOOLS_DIR = HTTP_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -54,6 +57,7 @@ from topology_rules import (  # noqa: E402
     load_inventory as _shared_load_inventory,
     resolve_inventory_device_type,
 )
+from ib_topology_provenance import record_unknown_inventory  # noqa: E402
 from deployment_lock import DeploymentLockError, deployment_lock  # noqa: E402
 from project_contract import (  # noqa: E402
     AIR_OUTBOUND_ENDPOINT, AIR_UNCONNECTED_ENDPOINT, ActiveProjectPointerError, active_project_dir,
@@ -242,25 +246,29 @@ def load_inventory(path):
 
 
 def load_port_map(path):
+    with open(path, encoding="utf-8") as stream:
+        return _parse_port_map_rows(stream)
+
+
+def _parse_port_map_rows(rows):
     direct  = {}
     switch  = {}
     cur_sec = None
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                cur_sec = line[1:-1]
-                continue
-            if cur_sec is None or "," not in line:
-                continue
-            pattern, os_name = line.split(",", 1)
-            pattern, os_name = pattern.strip(), os_name.strip()
-            if "#" in pattern:
-                switch[f"{cur_sec}:{pattern}"] = os_name
-            else:
-                direct[f"{cur_sec}:{pattern}"] = os_name
+    for line in rows:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur_sec = line[1:-1]
+            continue
+        if cur_sec is None or "," not in line:
+            continue
+        pattern, os_name = line.split(",", 1)
+        pattern, os_name = pattern.strip(), os_name.strip()
+        if "#" in pattern:
+            switch[f"{cur_sec}:{pattern}"] = os_name
+        else:
+            direct[f"{cur_sec}:{pattern}"] = os_name
     return direct, switch
 
 
@@ -614,7 +622,7 @@ _MAX_AIR_POLICY_REWRITES = 256
 
 def _usage():
     return (
-        f"Usage: {sys.argv[0]} [-y] [--deployment-scope all|prod|air] "
+        f"Usage: {sys.argv[0]} [-y] [--project ABSOLUTE_PROJECT_DIR] [--deployment-scope all|prod|air] "
         "[--air-template FILE] "
         "[--os-version VERSION] [--air-link-policy FILE] "
         "[--mini [DEVICES.txt]] [--legacy-columns]"
@@ -623,7 +631,8 @@ def _usage():
 
 def _parse_cli_args(args):
     """Parse value options without weakening unknown-option checks."""
-    air_template = AIR_JSON_TEMPLATE
+    air_template = None  # the selected project's default, unless explicitly overridden
+    project = None
     os_version = None
     air_link_policy = None
     mini_devices = None
@@ -641,13 +650,18 @@ def _parse_cli_args(args):
                 value = _MINI_AIR_DEVICES_NAME
         elif argument in {
             "--air-template", "--os-version", "--air-link-policy",
-            "--deployment-scope",
+            "--deployment-scope", "--project",
         }:
             option = argument
             index += 1
             if index >= len(args) or not args[index]:
                 raise ValueError(f"{option} requires a non-empty value")
             value = args[index]
+        elif argument.startswith("--project="):
+            option = "--project"
+            value = argument.split("=", 1)[1]
+            if not value:
+                raise ValueError("--project requires a non-empty value")
         elif argument.startswith("--air-template="):
             option = "--air-template"
             value = argument.split("=", 1)[1]
@@ -682,7 +696,11 @@ def _parse_cli_args(args):
         if option in seen:
             raise ValueError(f"duplicate argument: {option}")
         seen.add(option)
-        if option == "--air-template":
+        if option == "--project":
+            if not Path(value).is_absolute():
+                raise ValueError("--project requires an absolute project directory")
+            project = value
+        elif option == "--air-template":
             air_template = value
         elif option == "--os-version":
             os_version = value
@@ -703,7 +721,7 @@ def _parse_cli_args(args):
         raise ValueError("--mini requires --deployment-scope air")
     return (
         air_template, os_version, air_link_policy, mini_devices,
-        deployment_scope,
+        deployment_scope, project,
     )
 
 
@@ -1620,6 +1638,14 @@ def _air_policy_allows_node(name, inv_patterns, type_order, policy):
 def main():
     global _AUTO_YES
     args = sys.argv[1:]
+    # Internal optimistic guard used only when LOAD regenerates this producer
+    # after the IB producer added its independently discovered comments.
+    guards = [a for a in args if a.startswith("--expect-inventory-sha256=")]
+    if len(guards) > 1 or (guards and not re.fullmatch(r"--expect-inventory-sha256=[0-9a-f]{64}", guards[0])):
+        print("ERROR: invalid --expect-inventory-sha256", file=sys.stderr)
+        sys.exit(1)
+    expected_inventory = guards[0].partition("=")[2] if guards else None
+    args = [a for a in args if a not in guards]
     if "-y" in args:
         _AUTO_YES = True
         args = [a for a in args if a != "-y"]
@@ -1637,13 +1663,16 @@ def main():
         print(_usage())
         return
 
+    from tools.p2p_project_rules import ProjectRulesError, read_project_port_map
+    from tools.project_pointer import assert_project_workbook_bound, bound_project_workbook
+
     try:
         (
             air_json_template,
             explicit_os_version,
             air_link_policy_file,
             mini_devices_argument,
-            deployment_scope,
+            deployment_scope, selected_project,
         ) = _parse_cli_args(args)
         if explicit_os_version is not None:
             explicit_os_version = _validate_air_os_version(explicit_os_version)
@@ -1651,7 +1680,18 @@ def main():
         print(f"ERROR: {exc}", file=sys.stderr)
         print(_usage(), file=sys.stderr)
         sys.exit(1)
-    if not os.path.isabs(air_json_template):
+    try:
+        port_map = read_project_port_map(HTTP_ROOT, project=selected_project)
+        port_direct, port_switch = _parse_port_map_rows(io.StringIO(port_map.data.decode("utf-8")))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    project_root = port_map.project
+    rules_dir = project_root / "p2p-rules"
+    default_air_template = air_json_template is None
+    if default_air_template:
+        air_json_template = str(rules_dir / "air-template-no-oob.json")
+    elif not os.path.isabs(air_json_template):
         air_json_template = os.path.join(SCRIPT_DIR, air_json_template)
     air_json_template = os.path.abspath(air_json_template)
     if air_link_policy_file is not None:
@@ -1661,45 +1701,47 @@ def main():
             )
         air_link_policy_file = os.path.abspath(air_link_policy_file)
     mini_devices_file = None
-    project_root = None
     if mini_devices_argument is not None:
-        # R-016 §5.1 (R16-06): the project is DAY0-Prepare/activate-project's, never the directory of a
-        # resolved input link (a project's 02-devices_config.csv may link outside it, R-014 第 3 条).
-        try:
-            project_root = active_project_dir(HTTP_ROOT)
-        except ActiveProjectPointerError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            sys.exit(1)
-        if project_root is None:
-            print("ERROR: --mini needs an active project (DAY0-Prepare/activate-project)", file=sys.stderr)
-            sys.exit(1)
         candidate = Path(mini_devices_argument)
         if not candidate.is_absolute():
             candidate = project_root / candidate
         if candidate.parent.resolve() != project_root:
             print(
-                "ERROR: --mini device list must be directly inside the active "
+                "ERROR: --mini device list must be directly inside the selected "
                 "project root",
                 file=sys.stderr,
             )
             sys.exit(1)
         mini_devices_file = str(candidate)
 
-    xlsx_path = os.path.join(SCRIPT_DIR, "p2p.xlsx")
+    try:
+        workbook_binding = bound_project_workbook(project_root)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    xlsx_path = str(project_root / "p2p.xlsx")
     print("使用固定输入：p2p.xlsx")
 
-    inv_file, port_map_file = DEFAULT_INV, DEFAULT_PORT_MAP
+    inv_file = str(rules_dir / "01-inventory.log")
+    port_map_file = str(rules_dir / "02-port-mapping.log")
+    dot_template = str(rules_dir / "lldpq-template.dot")
+    devices_config = str(project_root / "02-devices_config.csv")
 
     required_inputs = [
         xlsx_path,
         inv_file,
         port_map_file,
         air_json_template,
-        DEVICES_CONFIG,
+        dot_template,
+        devices_config,
     ]
     if air_link_policy_file is not None:
         required_inputs.append(air_link_policy_file)
     missing_inputs = _missing_required_files(required_inputs)
+    for item in (inv_file, dot_template, *((air_json_template,) if default_air_template else ())):
+        if os.path.islink(item):
+            print(f"ERROR: expected ordinary project rule file: {item}", file=sys.stderr)
+            sys.exit(1)
     if missing_inputs:
         for path in missing_inputs:
             print(f"ERROR: File not found: {path}", file=sys.stderr)
@@ -1715,7 +1757,7 @@ def main():
     if air_link_policy_file is not None:
         try:
             air_topology_policy = load_air_topology_policy(
-                air_link_policy_file, project_root=project_root,
+                air_link_policy_file, project_root=project_root if mini_devices_argument is not None else None,
             )
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
@@ -1724,17 +1766,27 @@ def main():
 
     try:
         with deployment_lock(HTTP_ROOT):
+            if read_project_port_map(HTTP_ROOT, project=selected_project) != port_map:
+                raise ProjectRulesError("selected project port map changed before generation")
+            try:
+                assert_project_workbook_bound(project_root, workbook_binding)
+            except (OSError, ValueError) as exc:
+                raise ProjectRulesError(str(exc)) from exc
             stop_native_ztp_monitors(HTTP_ROOT)
-            out_dir = os.path.join(SCRIPT_DIR, "output-p2p")
+            out_dir = str(project_root / "99-output-p2p")
             os.makedirs(out_dir, exist_ok=True)
             base        = _source_workbook_stem(xlsx_path)
             output_file = os.path.join(out_dir, base + "-lldpq.dot")
 
-            try:
-                _remove_stale_workbook_outputs(output_file)
-            except ValueError as exc:
-                print(f"[ERROR] {exc}", file=sys.stderr)
-                sys.exit(1)
+            def clear_previous_outputs():
+                try:
+                    _remove_stale_workbook_outputs(output_file)
+                except ValueError as exc:
+                    print(f"[ERROR] {exc}", file=sys.stderr)
+                    sys.exit(1)
+
+            if expected_inventory is None:
+                clear_previous_outputs()
 
             # ── Extract p2p records from xlsx ────────────────────────────────────────
             print(f"Reading: {xlsx_path}")
@@ -1742,13 +1794,18 @@ def main():
                 splitter_input_hashes = _splitter_source_hashes(
                     xlsx_path, inv_file, port_map_file,
                 )
+                if splitter_input_hashes["port_mapping_sha256"] != port_map.sha256:
+                    raise ValueError("selected project port map changed before conversion")
+                if expected_inventory is not None and splitter_input_hashes["inventory_sha256"] != expected_inventory:
+                    raise ValueError("inventory differs from the IB conversion in this load")
                 if legacy_columns:
                     source_rows = _extract_xlsx_rows(
                         xlsx_path, legacy_columns=True,
                     )
                 else:
                     source_rows = _extract_xlsx_rows(xlsx_path)
-            except ValueError as exc:
+                assert_project_workbook_bound(project_root, workbook_binding)
+            except (OSError, ValueError) as exc:
                 print(f"[ERROR] {exc}", file=sys.stderr)
                 sys.exit(1)
             records = [row["fields"] for row in source_rows]
@@ -1770,7 +1827,6 @@ def main():
 
             # ── Load resolution data ─────────────────────────────────────────────────
             inv_patterns, type_order = load_inventory(inv_file)
-            port_direct, port_switch = load_port_map(port_map_file)
             try:
                 for source_row in source_rows:
                     record = source_row["fields"]
@@ -1801,6 +1857,30 @@ def main():
             except ValueError as exc:
                 print(f"[ERROR] {exc}", file=sys.stderr)
                 sys.exit(1)
+            unknown = {device for src, _, dst, _ in records for device in (src, dst)
+                       if not _placeholder_device(device)
+                       and get_device_type(device, inv_patterns, type_order) == "unknown"}
+            if unknown:
+                unchecked = sum(src in unknown or dst in unknown for src, _, dst, _ in records)
+                print(f"WARNING: 未归类 {unchecked} 条，未检查")
+                try:
+                    digest = record_unknown_inventory(unknown, devices_config, project_root,
+                                                      inv_file, splitter_input_hashes["inventory_sha256"],
+                                                      frozen=expected_inventory is not None)
+                    expected = dict(splitter_input_hashes, inventory_sha256=digest)
+                    current = load_inventory(inv_file)
+                    if (current != (inv_patterns, type_order)
+                            or _splitter_source_hashes(xlsx_path, inv_file, port_map_file) != expected):
+                        raise ValueError("P2P sources or active rules changed during inventory suggestions")
+                    inv_patterns, type_order = current
+                    splitter_input_hashes = expected
+                except (OSError, ValueError) as exc:
+                    print(f"[ERROR] {exc}", file=sys.stderr)
+                    sys.exit(1)
+                answer = _timed_input("\n是否继续生成？[y/N] ", default="y").strip().lower()
+                if answer not in ("y", "yes"):
+                    print("已中止。")
+                    sys.exit(1)
             splitter_profiles, splitter_warnings = infer_splitter_profiles(
                 records, inv_patterns, type_order, port_direct, port_switch
             )
@@ -1812,28 +1892,6 @@ def main():
                 )
                 for message in splitter_warnings:
                     print(f"  {message}", file=sys.stderr)
-
-            # ── Check for devices not in inventory ───────────────────────────────────
-            unknown_devs = {}
-            for lineno, (src_dev, _sp, dst_dev, _dp) in enumerate(records, 1):
-                for dev in (src_dev, dst_dev):
-                    if _placeholder_device(dev):
-                        continue
-                    if get_device_type(dev, inv_patterns, type_order) == "unknown":
-                        if dev not in unknown_devs:
-                            unknown_devs[dev] = lineno
-
-            if unknown_devs:
-                print("\nWARNING: 以下设备在 inventory 中未定义（将以原始端口名写入 dot 文件）：")
-                for dev, lineno in sorted(unknown_devs.items()):
-                    print(f"  {dev}  (首次出现于第 {lineno} 行)")
-                try:
-                    answer = _timed_input("\n是否继续生成？[y/N] ", default="y").strip().lower()
-                except EOFError:
-                    answer = "n"
-                if answer not in ("y", "yes"):
-                    print("已中止。")
-                    sys.exit(1)
 
             # AIR policy selectors use resolved OS ports (for example raw ``32`` is
             # matched as ``swp32``) while diagnostics keep the original record index.
@@ -1900,7 +1958,7 @@ def main():
                      for s, sp, d, dp in (_normalize_edge(*e) for e in resolved)]
 
             network_name = base
-            header       = _lldpq_header(LLDPQ_TEMPLATE)
+            header       = _lldpq_header(dot_template)
 
             dot_text = ""
             if header:
@@ -1909,6 +1967,9 @@ def main():
             dot_text += "\n".join(lines)
             dot_text += "\n\n}\n"
             dot_bytes = dot_text.encode("utf-8")
+            if expected_inventory is not None:
+                # A LOAD retry must not discard the first ETH result if its frozen input is rejected.
+                clear_previous_outputs()
             with open(output_file, "wb") as f:
                 f.write(dot_bytes)
 
@@ -1949,7 +2010,7 @@ def main():
                 port_direct, port_switch,
             )
             configured_port_inventory = _configured_bond_member_inventory(
-                DEVICES_CONFIG
+                devices_config
             )
             required_unconnected_ports = _merge_port_inventories(
                 inferred_port_inventory, configured_port_inventory
@@ -2002,7 +2063,7 @@ def main():
             )
 
             print(f"DOT and AIR JSON files are ready in: {out_dir}")
-    except (DeploymentLockError, RuntimeContractError) as exc:
+    except (DeploymentLockError, RuntimeContractError, ProjectRulesError) as exc:
         print(f"[ERROR] 部署/Monitor 写前保护失败：{exc}", file=sys.stderr)
         sys.exit(1)
 

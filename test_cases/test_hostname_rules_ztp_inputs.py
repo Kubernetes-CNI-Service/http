@@ -97,6 +97,7 @@ class HostnameRulesZtpInputsTests(unittest.TestCase):
             for name in ("device_identity.py", "hostname_ranges.py"):   # M4 by package name (guide 2.2 #10)
                 shutil.copy2(ROOT / "tools" / name, root / "tools" / name)
             leaf, spine = f"ew-leaf001.ufm-pod.{DOMAIN}", f"ew-spine001.{DOMAIN}"
+            cvt_fixture.write_one_port_cvt_template(p2p_dir)
             cvt_fixture.write_endpoint_sheets(p2p_dir / "fabric.xlsx", [],
                                               [("IBSW-Leaf01", leaf, "37/1", "IBSW-Spine01", spine, "1/1")])
             (p2p_dir / "p2p.xlsx").symlink_to("fabric.xlsx")
@@ -170,6 +171,7 @@ class ConverterNameListRangesTests(unittest.TestCase):
             for name in ("device_identity.py", "hostname_ranges.py"):
                 shutil.copy2(ROOT / "tools" / name, root / "tools" / name)
             spine = SPINE
+            cvt_fixture.write_one_port_cvt_template(p2p_dir)
             cvt_fixture.write_endpoint_sheets(p2p_dir / "fabric.xlsx", [],
                                               [(f"IBSW-{number}", device, "37/1", "IBSW-Spine01", spine, f"{number}/1")
                                                for number, device in enumerate(devices, 1)])

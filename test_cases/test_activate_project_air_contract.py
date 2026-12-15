@@ -32,7 +32,7 @@ from test_cases.test_xlsx_zero_row_fail_closed import P2P as PRODUCER, invoke_ma
 
 
 ROOT = Path(__file__).resolve().parents[1]
-P2P_DIR = ROOT / "ztp/config/cumulus/template/P2P"
+P2P_DIR = ROOT / "DAY0-Prepare/template/p2p-rules"  # immutable sample, not a live project
 SETUP = load_script("activate_air_contract_setup", ROOT / "DAY0-Prepare/01-a-setup.py")
 GENERATOR = load_script(
     "activate_air_contract_generator", ROOT / "ztp/config/cumulus/template/90-c2-generate_configs.py",
@@ -147,11 +147,12 @@ class ProducerFixedNameTests(unittest.TestCase):
 
     def run_producer(self, root: Path, argv: list[str]):
         paths = prepare_runtime(root, write_air_workbook)
-        source = root / "rack-links.xlsx"
-        renamed = root / f"{STEM}.xlsx"
+        source = paths["devices"].parent / "rack-links.xlsx"
+        renamed = source.with_name(f"{STEM}.xlsx")
         source.rename(renamed)
-        (paths["p2p_dir"] / "p2p.xlsx").unlink()
-        (paths["p2p_dir"] / "p2p.xlsx").symlink_to(renamed)
+        selector = paths["devices"].parent / "p2p.xlsx"
+        selector.unlink()
+        selector.symlink_to(renamed.name)
         for key, name in (("inventory", "01-inventory.log"), ("port_map", "02-port-mapping.log"),
                           ("air_template", "air-template-no-oob.json")):
             paths[key].write_bytes((P2P_DIR / name).read_bytes())
@@ -230,11 +231,8 @@ class PointerReaderTests(unittest.TestCase):
     def test_mini_list_is_resolved_in_the_pointer_project(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            paths = prepare_runtime(root, write_air_workbook)
             project, _work = pointer_tree(root)
-            # ztp/config/cumulus/02-devices_config.csv is setup's tree link to the project's (outside) 02.
-            paths["devices"].unlink()
-            tree_link(root, "ztp/config/cumulus/template/02-devices_config.csv", "02-devices_config.csv")
+            paths = prepare_runtime(root, write_air_workbook, project_name=project.name)
             for key, name in (("inventory", "01-inventory.log"), ("port_map", "02-port-mapping.log"),
                               ("air_template", "air-template-no-oob.json")):
                 paths[key].write_bytes((P2P_DIR / name).read_bytes())

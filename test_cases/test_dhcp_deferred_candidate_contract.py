@@ -133,6 +133,8 @@ class DeferredDhcpCandidateDirectTests(unittest.TestCase):
             outside.mkdir(mode=0o700)
             permissive = output / ".load-dhcp-candidate-permissive"
             permissive.mkdir(mode=0o755)
+            # A restrictive runner umask must not turn the rejection case into a valid private directory.
+            permissive.chmod(0o755)
             occupied = output / ".load-dhcp-candidate-occupied"
             occupied.mkdir(mode=0o700)
             (occupied / "sentinel").write_bytes(b"do not replace")

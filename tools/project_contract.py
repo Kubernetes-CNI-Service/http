@@ -1235,6 +1235,19 @@ SETUP_LINK_SPECS = (
                   "prepared", view="analyzer-input"),
     # P2P: every consumer reads the fixed name p2p.xlsx (the first is Docker's P2P input); both converters
     # share one output directory; the AIR json exists only in AIR projects.
+    # Legacy rule names belong to the selected operator project, never to
+    # immutable image source. Setup recreates them; transport carries seeds
+    # and selected project rules, not the outgoing host's active pointer.
+    *(SetupLinkSpec(f"ztp/config/{family}/template/P2P/{name}", "p2p-rules/" + name,
+                    "file", "prepared")
+      for family, names in (
+          ("cumulus", ("01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+                       "lldpq-template.dot", "air-template-no-oob.json", "air-template.json")),
+          ("nvos", ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")),
+      ) for name in names),
+    # Project initialization copies the workbook; never create an empty workbook with 'prepared'.
+    SetupLinkSpec("ztp/config/nvos/template/P2P/cvt-template.xlsx", "p2p-rules/cvt-template.xlsx",
+                  "file", "required"),
     SetupLinkSpec("ztp/config/cumulus/template/P2P/p2p.xlsx", "p2p.xlsx", "file", "required", view="p2p-input"),
     SetupLinkSpec("ztp/config/nvos/template/P2P/p2p.xlsx", "p2p.xlsx", "file", "required", view="p2p-input"),
     SetupLinkSpec("ethernet/p2p.xlsx", "p2p.xlsx", "file", "required", view="p2p-input"),

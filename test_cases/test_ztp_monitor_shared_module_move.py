@@ -76,6 +76,33 @@ BASE_SHA256 = {
     "ztp/nvue_normalizer.py": "df197b4025fcaeac452dd9a2fdefbf8e9007ba2c46a399e3f7f573c152da6d0e",
     "ztp/optimize/sample_links.py": "23d298729932260ad390cfbbb901e1b08c03f918030bf4e3bba9f15cc4df28af",
 }
+# Q-172 approved WP7 delta. Independent WP7 donor 620ef815..2e986342, two-file
+# full-index diff SHA256 f1a3a99e023df057af825e7583d295c2058d263ba417557b72325c78b476643d.
+# (one-based post-change line, length, exact block digest, original bytes)
+WP7_REVERSE_BLOCKS = {
+    "ztp/tools/ib_topology_provenance.py": (
+        (10, 1, "ac580dadffeea2191ae6e8a139f2d83a843a2bba10383db992ac08c7091b9843",
+         b""),
+        (22, 1, "41f99984c5d3b3032ec3be24b465ed5e0d7233e0bf0202848962c28b2fc2d60d",
+         b"CVT_ROLES = frozenset({\n"),
+        (25, 1, "aae810d93bb1894389163f34aecbffb74312187b85ec2ea53593594a70e7c398",
+         b""),
+        (30, 2, "df4eb2c15aa9346b3c4122f0ffdba6c19a8a3d134a3176d4573c1df9931d2b72",
+         b"# - reading still accepts a `devices` entry in an existing sidecar and checks its shape, but never re-reads\n#   its bytes, so editing the list never makes a CVT stale; the CVT and the six roles stay byte-checked;\n"),
+        (35, 1, "a7e4386c84ec076a6a250d26146ce27226cc9e934e742376c91eae81ba652e83",
+         b"# CVT keeps, beside the six verified roles, an optional top-level \"advisory\" object: the list's path and\n"),
+        (58, 62, "c0a39a8484a589d8624854cb393449c62b2d69bff48a6aa87802a944e19f6782",
+         b""),
+        (460, 1, "a9d13cd17c0d3335419f6ee4f87d369c20ded8937d5acf8e96bb09f410c63671",
+         b"        raise ProvenanceError(\"CVT provenance requires exactly six named source roles (devices is not recorded)\")\n"),
+        (521, 4, "865c75a83b509b8700545359ee14679400598d4c5017cdab8d1374e5f4e08a34",
+         b""),
+    ),
+    "ztp/tools/topology_rules.py": (
+        (12, 38, "6667af1d4702220704fcd103c9349fa27a31715befcc468eee31e2b69449e030",
+         b""),
+    ),
+}
 BASE_MODE = {old: 0o644 for old in MOVES}
 BASE_MODE["monitor/dot_to_html.py"] = 0o755
 # --help of the six command-line modules (stdout sha256, exit 0), run on the base before the move.
@@ -175,6 +202,13 @@ EXPECTED_IMPORTS = frozenset({
     ("topology_rules", "from topology_rules", "tools/lldp-analyze-tool/analyze_lldp.py"),
     ("topology_rules", "from topology_rules", "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"),
     ("topology_rules", "from topology_rules", "ztp/config/nvos/template/P2P/p2p-to-validation.py"),
+})
+# WP7 adds consumers, not alternative import identities.
+WP7_IMPORTS = frozenset({
+    ("ib_topology_provenance", "from ib_topology_provenance", "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"),
+    ("ib_topology_provenance", "from ztp.tools.ib_topology_provenance", "monitor/issue-tracker/issue-tracker-sync.py"),
+    ("topology_rules", "from topology_rules", "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py"),
+    ("topology_rules", "from topology_rules", "ztp/tools/ib_topology_provenance.py"),
 })
 IMPORT_PACKAGES = frozenset({
     "ztp", "ztp.config", "ztp.backup", "ztp.optimize", "ztp.tools", "monitor", "monitor.tools", "tools",
@@ -279,7 +313,16 @@ class SharedModuleLocationTests(unittest.TestCase):
             with self.subTest(module=new):
                 path = ROOT / new
                 self.assertTrue(path.is_file(), f"{new} is missing")
-                lines = path.read_bytes().decode("utf-8").split("\n")
+                data = path.read_bytes()
+                if new in WP7_REVERSE_BLOCKS:
+                    chunks = data.splitlines(keepends=True)
+                    for start, count, digest, prior in reversed(WP7_REVERSE_BLOCKS[new]):
+                        region = slice(start - 1, start - 1 + count)
+                        self.assertEqual(digest, hashlib.sha256(b"".join(chunks[region])).hexdigest(),
+                                         f"{new}: unexpected WP7 block at {start}")
+                        chunks[region] = prior.splitlines(keepends=True)
+                    data = b"".join(chunks)
+                lines = data.decode("utf-8").split("\n")
                 for base_line, moved_line in PATH_LINE_EDITS.get(new, ()):
                     self.assertEqual(1, lines.count(moved_line), f"reviewed line not found once: {moved_line}")
                     self.assertEqual(0, lines.count(base_line), f"base line left in place: {base_line}")
@@ -380,7 +423,7 @@ class SharedModuleCallerTests(unittest.TestCase):
     def test_every_module_keeps_its_base_import_identities(self):
         # Guide :520: keep the frozen inventory except the shared gate's one
         # canonical identity across both real entrypoints, verified above.
-        self.assertEqual(sorted(EXPECTED_IMPORTS), sorted(import_inventory(production_python_files())))
+        self.assertEqual(sorted(EXPECTED_IMPORTS | WP7_IMPORTS), sorted(import_inventory(production_python_files())))
 
     def test_no_moved_module_is_reachable_as_a_tools_namespace_member(self):
         # guide :520: scripts in ztp/ or monitor/ see both tools/ directories through the namespace; no file

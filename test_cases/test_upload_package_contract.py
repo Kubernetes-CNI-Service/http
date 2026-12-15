@@ -1004,6 +1004,261 @@ class UploadPackageContractTests(unittest.TestCase):
                 arbitrary.linkname = "../../missing"
                 self.assertIs(arbitrary, selected(arbitrary))
 
+    def test_native_upload_admits_only_named_regular_selected_project_p2p_rules(self):
+        """WP-7 rules are exact selected-project inputs, not a tree-wide allow."""
+        # Approved v3.1.10 guide r1089, WP-7 steps 1/2. CVT is a separate
+        # artifact contract; this test does not establish its upload authority.
+        rule_names = (
+            "01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+            "lldpq-template.dot", "air-template-no-oob.json", "air-template.json",
+        )
+
+        def member(relative, kind=tarfile.REGTYPE):
+            info = tarfile.TarInfo(f"./DAY0-Prepare/{relative}")
+            info.type = kind
+            if kind == tarfile.REGTYPE:
+                info.size = 1
+            elif kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                info.linkname = "synthetic-target"
+            return info
+
+        with tempfile.TemporaryDirectory(prefix="p10-native-rule-filter-") as directory:
+            workspace = Path(directory).resolve(strict=True)
+            day0 = workspace / "DAY0-Prepare"
+            project = day0 / "selected-project"
+            project.mkdir(parents=True)
+            with mock.patch.multiple(
+                package, ROOT=workspace, DAY0=day0,
+                MANIFEST=workspace / "ztp/.setup_manifest",
+            ), mock.patch.object(
+                package.subprocess, "Popen",
+                side_effect=AssertionError("package policy test cannot run a command"),
+            ):
+                selected = package.PackageFilter(
+                    project, workspace / "unused.tar.gz",
+                    include_images=False, include_apps=False, include_firmware=False,
+                    max_file_size=1024, day0_all=False, artifact_kind="upload",
+                )
+
+                # The real archive walker prunes this directory (and all its
+                # children) when the filter refuses its root entry.
+                self.assertIsNone(selected(member("other-project", tarfile.DIRTYPE)))
+                self.assertEqual(1, selected.reasons.get("other deployment project"))
+                for entry in (
+                    member("selected-project", tarfile.DIRTYPE),
+                    member("selected-project/p2p-rules", tarfile.DIRTYPE),
+                    member("selected-project/02-devices_config.csv"),
+                    member("template", tarfile.DIRTYPE),
+                    member("template/p2p-rules", tarfile.DIRTYPE),
+                    *(member(f"template/p2p-rules/{name}") for name in rule_names),
+                ):
+                    self.assertIs(entry, selected(entry), entry.name)
+
+                for relative in (
+                    "custom-attachment.log",
+                    "p2p-rules/custom-attachment.log",
+                    "p2p-rules/profiles/01-inventory.log",
+                    "p2p-rules-other/01-inventory.log",
+                    "99-output-p2p/01-inventory.log",
+                ):
+                    with self.subTest(excluded=relative):
+                        self.assertIsNone(selected(member(f"selected-project/{relative}")))
+
+                for name in rule_names:
+                    with self.subTest(admitted=name):
+                        entry = member(f"selected-project/p2p-rules/{name}")
+                        self.assertIs(entry, selected(entry), entry.name)
+                for kind in (
+                    tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.DIRTYPE,
+                ):
+                    with self.subTest(unsafe_type=kind):
+                        self.assertIsNone(selected(member(
+                            "selected-project/p2p-rules/01-inventory.log", kind,
+                        )))
+
+    def test_native_upload_refuses_a_held_project_p2p_rule_hardlink_before_read(self):
+        """A tar regular type alone does not prove a rule has a private inode."""
+        prefix = "./DAY0-Prepare/selected-project/p2p-rules/"
+        admitted_name = "01-inventory.log"
+        linked_name = "02-port-mapping.log"
+        payload = b"synthetic public inventory rule\n"
+        with tempfile.TemporaryDirectory(prefix="p10-native-rule-inode-") as directory:
+            owned = Path(directory).resolve(strict=True)
+            metadata = owned.stat()
+            self.assertEqual(os.geteuid(), metadata.st_uid)
+            self.assertEqual(0o700, metadata.st_mode & 0o777)
+            workspace = owned / "workspace"
+            day0 = workspace / "DAY0-Prepare"
+            project = day0 / "selected-project"
+            rules = project / "p2p-rules"
+            rules.mkdir(parents=True)
+            admitted = rules / admitted_name
+            admitted.write_bytes(payload)
+            outside = owned / "not-in-project.log"
+            outside.write_bytes(b"synthetic outside-project marker only\n")
+            linked = rules / linked_name
+            os.link(outside, linked)
+            self.assertTrue(linked.samefile(outside))
+            self.assertEqual(2, linked.lstat().st_nlink)
+
+            with mock.patch.multiple(
+                package, ROOT=workspace, DAY0=day0,
+                MANIFEST=workspace / "ztp/.setup_manifest",
+            ), mock.patch.object(
+                package.subprocess, "Popen",
+                side_effect=AssertionError("local archive check cannot run a command"),
+            ):
+                selected = package.PackageFilter(
+                    project, owned / "unused.tar.gz",
+                    include_images=False, include_apps=False, include_firmware=False,
+                    max_file_size=1024, day0_all=False, artifact_kind="upload",
+                )
+                descriptor = os.open(rules, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    accepted = io.BytesIO()
+                    with tarfile.open(fileobj=accepted, mode="w") as archive:
+                        package._add_reproducible_source(
+                            archive, admitted, prefix + admitted_name, selected,
+                            parent_fd=descriptor, entry_name=admitted_name,
+                        )
+                    accepted.seek(0)
+                    with tarfile.open(fileobj=accepted, mode="r") as archive:
+                        self.assertEqual([prefix + admitted_name], archive.getnames())
+                        member = archive.getmember(prefix + admitted_name)
+                        self.assertTrue(member.isfile())
+                        with archive.extractfile(member) as extracted:
+                            self.assertEqual(payload, extracted.read())
+
+                    with tarfile.open(fileobj=io.BytesIO(), mode="w") as archive:
+                        with mock.patch.object(
+                            package, "_entry_open", side_effect=AssertionError(
+                                "a multiple-link project rule reached a source open",
+                            ),
+                        ) as source_open:
+                            with self.assertRaisesRegex(ValueError, "single-link regular file"):
+                                package._add_reproducible_source(
+                                    archive, linked, prefix + linked_name, selected,
+                                    parent_fd=descriptor, entry_name=linked_name,
+                                )
+                            source_open.assert_not_called()
+                        self.assertEqual([], archive.getmembers())
+                finally:
+                    os.close(descriptor)
+
+    def test_native_upload_distinguishes_absent_from_invalid_selected_p2p_rule(self):
+        """WP-7: a present invalid project rule cannot turn into a default after upload."""
+        from contextlib import ExitStack
+        import socket
+
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        owner_root = owned_test_root()
+        custom = b"# User-maintained synthetic project rule\n[FW]\nexample-leaf*\n"
+        prior = b"independent synthetic prior archive bytes\n"
+
+        def forbidden(*_args, **_kwargs):
+            self.fail("the synthetic archive builder attempted a process or network action")
+
+        for case in ("absent", "regular", "full-air", "leaf-alias", "root-alias", "leaf-directory",
+                     "cvt-native", "cvt-docker", "cvt-hardlink"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(
+                prefix="p10-native-rule-presence-", dir=owner_root,
+            ) as folder, ExitStack() as fence:
+                owned = Path(folder)
+                self.assertEqual((owned.parent, owned.resolve(strict=True)), (owner_root, owned))
+                self.assertEqual((owned.lstat().st_uid, stat.S_IMODE(owned.lstat().st_mode)),
+                                 (os.geteuid(), 0o700))
+                local_tmp = owned / "tmp"
+                local_tmp.mkdir(mode=0o700)
+                workspace, day0, project = self._minimal_package_workspace(owned)
+                # Keep the published template visibly distinct from the user's
+                # rule; it must not be injected into a genuinely absent slot.
+                fallback = day0 / "template" / "p2p-rules"
+                fallback.mkdir(mode=0o700, parents=True)
+                leaf_name = "air-template.json" if case == "full-air" else "01-inventory.log"
+                payload = (ROOT / "DAY0-Prepare/template/p2p-rules" / leaf_name).read_bytes() if case == "full-air" else custom
+                if case.startswith("cvt-"):
+                    leaf_name = "cvt-template.xlsx"
+                    payload = b"public user-edited CVT template; not the shipped default"
+                if case == "full-air":
+                    self.assertEqual("aa0a54187961c0e321adf3eb43317ebbdb38bf2eeeec3d092940fef791d44cec",
+                                     hashlib.sha256(payload).hexdigest())
+                (fallback / leaf_name).write_bytes(b"# Independent synthetic fallback\n")
+                rules = project / "p2p-rules"
+                if case == "root-alias":
+                    detached = owned / "detached-regular-rules"
+                    detached.mkdir(mode=0o700)
+                    (detached / leaf_name).write_bytes(custom)
+                    rules.symlink_to(detached, target_is_directory=True)
+                else:
+                    rules.mkdir(mode=0o700)
+                    if case in {"regular", "full-air", "cvt-native", "cvt-docker"}:
+                        (rules / leaf_name).write_bytes(payload)
+                        (rules / "unlisted-seventh.json").write_bytes(b"not a deployable rule")
+                        (rules / "customer-cvt.xlsx").write_bytes(b"generated output; not an input")
+                    elif case == "cvt-hardlink":
+                        donor = owned / "synthetic-other.xlsx"
+                        donor.write_bytes(payload)
+                        os.link(donor, rules / leaf_name)
+                    elif case == "leaf-alias":
+                        detached = owned / "detached-regular-rule"
+                        detached.write_bytes(custom)
+                        (rules / leaf_name).symlink_to(detached)
+                    elif case == "leaf-directory":
+                        (rules / leaf_name).mkdir(mode=0o700)
+                output = owned / "upload.tar.gz"
+                invalid = case not in {"absent", "regular", "full-air", "cvt-native", "cvt-docker"}
+                if invalid:
+                    output.write_bytes(prior)
+                    published = output.lstat()
+
+                def synthetic_manifest(destination):
+                    self.assertEqual(destination.parent.parent.resolve(strict=True), local_tmp)
+                    destination.write_bytes(b'{"schema_version":1,"files":[]}\n')
+                    return destination
+
+                fence.enter_context(mock.patch.dict(os.environ, {"TMPDIR": os.fspath(local_tmp)}))
+                fence.enter_context(mock.patch.object(tempfile, "tempdir", os.fspath(local_tmp)))
+                fence.enter_context(mock.patch.multiple(
+                    package, ROOT=workspace, DAY0=day0, MANIFEST=workspace / "ztp/.setup_manifest",
+                    TOOLS_DIR=workspace / "tools", write_deployment_source_manifest=synthetic_manifest,
+                ))
+                for namespace, path_names in (
+                    (subprocess, ("Popen", "run", "check_output")),
+                    (os, ("system", "popen", "fork", "posix_spawn", "posix_spawnp")),
+                    (socket, ("create_connection", "getaddrinfo")),
+                    (socket.socket, ("connect", "connect_ex", "bind", "sendto")),
+                ):
+                    for name in path_names:
+                        if hasattr(namespace, name):
+                            fence.enter_context(mock.patch.object(namespace, name, side_effect=forbidden))
+                args = self._r22_package_args(project, output, force=invalid)
+                if case.startswith("cvt-"):
+                    args.runtime = "docker" if case == "cvt-docker" else "native"
+                if invalid:
+                    with self.assertRaisesRegex(ValueError, r"(?i)(p2p-rules|project.*rule)"):
+                        package.create_package(args, day0_all=False, artifact_kind="upload")
+                    now = output.lstat()
+                    self.assertEqual((now.st_dev, now.st_ino), (published.st_dev, published.st_ino))
+                    self.assertEqual(output.read_bytes(), prior)
+                    self.assertEqual(list(owned.glob(".http-air-package-*")), [])
+                else:
+                    self.assertEqual(package.create_package(
+                        args, day0_all=False, artifact_kind="upload",
+                    ), output)
+                    name = f"./DAY0-Prepare/{project.name}/p2p-rules/{leaf_name}"
+                    with tarfile.open(output, "r:gz") as archive:
+                        self.assertNotIn(f"./DAY0-Prepare/{project.name}/p2p-rules/unlisted-seventh.json",
+                                         archive.getnames())
+                        self.assertNotIn(f"./DAY0-Prepare/{project.name}/p2p-rules/customer-cvt.xlsx", archive.getnames())
+                        if case in {"absent", "cvt-docker"}:
+                            self.assertNotIn(name, archive.getnames())
+                        else:
+                            record = archive.getmember(name)
+                            self.assertEqual(record.type, tarfile.REGTYPE)
+                            with archive.extractfile(record) as source:
+                                self.assertEqual(source.read(), payload)
+
     @staticmethod
     def _minimal_package_workspace(base: Path) -> tuple[Path, Path, Path]:
         workspace = (base / "http").resolve()

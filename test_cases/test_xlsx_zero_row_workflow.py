@@ -40,6 +40,94 @@ LOAD = load_module("xlsx_zero_row_day0_load", ROOT / "DAY0-Prepare/11-load.py")
 
 
 class XlsxFailClosedWorkflowTests(unittest.TestCase):
+    def _unknown_cli(self, *, explicit_no, duplicate):
+        """D3: real main, real select/readline on a pipe or /dev/null, real isolated project."""
+        from contextlib import redirect_stdout, redirect_stderr
+        import finished_project_state
+        import hashlib
+        import io
+        import os
+
+        def workbook(path):
+            book = DIRECT.openpyxl.Workbook()
+            try:
+                sheet = book.active
+                sheet.title = "TAN-Links"
+                DIRECT._detected_headers(sheet)
+                row = ["leaf01", "swp1", "unlisted-node", "eth2"]
+                sheet.append(row)
+                if duplicate:
+                    sheet.append(row)
+                book.save(path)
+            finally:
+                book.close()
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            paths = DIRECT.prepare_runtime(root, workbook)
+            leaves = [paths["output"] / ("rack-links" + suffix) for suffix in
+                      ("-lldpq.dot", "-description-intent.json", "-splitter-profiles.json")]
+            for leaf in leaves:
+                leaf.write_bytes(b"stale triplet\n")
+            other = paths["output"] / "other-lldpq.dot"
+            other.write_bytes(b"unrelated\n")
+            if explicit_no:
+                rd, wr = os.pipe()
+                with os.fdopen(wr, "wb") as sender:
+                    sender.write(b"n\n")
+                stdin = os.fdopen(rd, encoding="ascii")
+            else:
+                stdin = open(os.devnull, encoding="ascii")
+            out, err = io.StringIO(), io.StringIO()
+            argv = [str(DIRECT.SCRIPT), "--project", str(paths["devices"].parent),
+                    "--deployment-scope", "prod"]  # no -y
+            cli = DIRECT.P2P
+            with stdin, mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(cli, "HTTP_ROOT", root), mock.patch.object(cli, "_AUTO_YES", False), \
+                    mock.patch.object(finished_project_state, "FINISH_STATE_ROOT", root / "absent-finish"), \
+                    mock.patch.object(cli, "stop_native_ztp_monitors"), \
+                    redirect_stdout(out), redirect_stderr(err):
+                try:
+                    cli.main()
+                except SystemExit as stop:
+                    rc = stop.code
+                else:
+                    rc = 0
+            stdout, stderr = out.getvalue(), err.getvalue()
+            self.assertEqual(other.read_bytes(), b"unrelated\n")
+            self.assertIn("WARNING:", stdout)
+            self.assertIn("unlisted-node", stdout)
+            cancel = "已中止。"
+            reason = "[重复链路] leaf01:swp1 -- unlisted-node:eth2  (记录 #1 与 #2)"
+            if explicit_no or duplicate:
+                self.assertEqual(rc, 1, (stdout, stderr))
+                self.assertNotIn("Generated:", stdout)
+                self.assertFalse(any(leaf.exists() for leaf in leaves))
+                if explicit_no:
+                    self.assertIn(cancel, stdout)
+                    self.assertNotIn("重复或端口冲突记录", stderr)
+                else:
+                    self.assertNotIn(cancel, stdout)
+                    self.assertIn("2 条自连接、重复或端口冲突记录", stderr)
+                    self.assertIn(reason, stderr)
+            else:
+                self.assertEqual(rc, 0, (stdout, stderr))
+                self.assertNotIn(cancel, stdout)
+                dot = leaves[0].read_bytes()
+                self.assertIn(b'"leaf01":"swp1" -- "unlisted-node":"eth2"', dot)
+                for sidecar in leaves[1:]:
+                    self.assertEqual(json.loads(sidecar.read_bytes())["lldpq_sha256"],
+                                     hashlib.sha256(dot).hexdigest())
+
+    def test_unknown_cli_explicit_n_aborts_before_duplicate_check(self):
+        self._unknown_cli(explicit_no=True, duplicate=True)
+
+    def test_unknown_cli_eof_reaches_duplicate_rejection(self):
+        self._unknown_cli(explicit_no=False, duplicate=True)
+
+    def test_unknown_cli_eof_without_duplicates_publishes_triplet(self):
+        self._unknown_cli(explicit_no=False, duplicate=False)
+
     def test_explicit_load_legacy_flag_reaches_real_producer_once_for_mixed_workbook(self):
         import openpyxl
 

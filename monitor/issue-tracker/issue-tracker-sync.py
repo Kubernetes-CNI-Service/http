@@ -435,6 +435,21 @@ def _run(command: list, log: Log, timeout: int, cwd: Path | None = None, echo: b
 
 
 def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Log) -> None:
+    from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
+
+    # A standalone workbook has no receipt. A present receipt must validate before conversion.
+    try:
+        sidecar_path(cvt).lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise SyncError(f"IB: cannot inspect CVT provenance: {exc}") from None
+    else:
+        try:
+            read_cvt_provenance(cvt)
+        except ProvenanceError as exc:
+            raise SyncError(f"IB: {exc}") from None
+
     summary = destination.with_name(destination.name[:-len(".json")] + ".summary.json")
     command = [sys.executable, str(GENERATE_REPORT), "--p2p", str(cvt), "--ibdiagnet-tar", str(tgz),
                "--output", str(destination), "--summary-output", str(summary), "--force"]
@@ -451,10 +466,21 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Log) -> None:
         log("IB: converted (no summary)")
 
 
-def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Log) -> None:
+def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Log, *, project: Path) -> None:
+    # The analyzer's default bridge follows activate-project, which may not be --project-dir.
+    rules = project / "p2p-rules"
+    inventory = rules / "01-inventory.log"
+    try:
+        if not stat.S_ISDIR(rules.lstat().st_mode):
+            raise StepError(f"{rules} must be a real project rules directory")
+        info = inventory.lstat()
+    except OSError as exc:
+        raise StepError(f"cannot inspect {inventory}: {exc.strerror or exc}") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise StepError(f"{inventory} must be a single-link regular project inventory")
     payload_path = work / "eth-payload.json"
     command = [sys.executable, str(LLDP_ANALYZER), "--archive", str(archive), "--dot", str(dot),
-               "--output-dir", str(work), "--payload-json", str(payload_path)]
+               "--inventory", str(inventory), "--output-dir", str(work), "--payload-json", str(payload_path)]
     log(f"ETH: analyzing {archive.name} against {dot.name}")
     returncode = _run(command, log, STEP_TIMEOUT)
     # analyze_lldp exits 1 when the report was written and shows mismatches
@@ -617,7 +643,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
         if domain.name == "ib":
             convert_ib(source_input, planned, destination, log)
         else:
-            convert_eth(source_input, planned, destination, Path(work), log)
+            convert_eth(source_input, planned, destination, Path(work), log, project=project)
     if args.convert_only:
         log(f"{domain.name.upper()}: wrote {destination.name} (no sync: --convert-only)")
         return "converted"

@@ -13,6 +13,7 @@ import unittest
 
 import xlsxwriter
 
+from test_cases.test_ib_cvt_project_output import write_one_port_cvt_template
 from ztp.tools.ib_topology_provenance import (
     ProvenanceError, read_cvt_provenance, read_report_provenance,
 )
@@ -86,6 +87,7 @@ class IbCvtProvenanceWorkflowTests(unittest.TestCase):
             port_map.write_text("", encoding="utf-8")
             splitter = root / "03-splitter.log"
             splitter.write_text("", encoding="utf-8")
+            write_one_port_cvt_template(root)
             cvt = root / "expected-cvt.xlsx"
             env = {**os.environ, "XLSX_TO_CSV_BASE_DIR": str(root),
                    "PYTHONDONTWRITEBYTECODE": "1"}
@@ -149,6 +151,7 @@ class IbCvtProvenanceWorkflowTests(unittest.TestCase):
             port_map.write_text("", encoding="utf-8")
             splitter = root / "03-splitter.log"
             splitter.write_text("", encoding="utf-8")
+            write_one_port_cvt_template(root)
             cvt = root / "expected-cvt.xlsx"
             completed = subprocess.run(
                 [sys.executable, "-B", str(CONVERTER), "--output", str(cvt),
@@ -198,6 +201,7 @@ class IbCvtRemedyLineWorkflowTests(unittest.TestCase):
             inputs["inventory"].write_text("[ib]\n*leaf*\n\n[server]\n*server*\n", encoding="utf-8")
             inputs["port_map"].write_text("", encoding="utf-8")
             inputs["splitter"].write_text("", encoding="utf-8")
+            template = write_one_port_cvt_template(root)
             cvt = root / "expected-cvt.xlsx"
             env = {**os.environ, "XLSX_TO_CSV_BASE_DIR": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
             conversion = subprocess.run(
@@ -206,6 +210,11 @@ class IbCvtRemedyLineWorkflowTests(unittest.TestCase):
                  "--splitter", str(inputs["splitter"])],
                 cwd=root, text=True, capture_output=True, timeout=60, check=False, env=env)
             self.assertEqual(0, conversion.returncode, conversion.stderr)
+            sources = read_cvt_provenance(cvt)["sources"]
+            self.assertEqual({"p2p", "inventory", "port_map", "splitter", "converter",
+                              "topology_rules", "cvt_template"}, set(sources))
+            self.assertEqual(str(template.resolve()), sources["cvt_template"]["resolved_path"])
+            self.assertEqual(hashlib.sha256(template.read_bytes()).hexdigest(), sources["cvt_template"]["sha256"])
             actual = root / "iblinkinfo.log"
             actual.write_text(
                 "Switch: 0x1 MF0;leaf01:MQM9700/U1:\n"
@@ -225,7 +234,8 @@ class IbCvtRemedyLineWorkflowTests(unittest.TestCase):
                 os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
             for role, path, wanted in (("p2p", p2p, ("重新 load", "11-load.py")),
-                                       ("splitter", inputs["splitter"], ("splitter", "python3 p2p-to-validation.py"))):
+                                       ("splitter", inputs["splitter"], ("splitter", "python3 p2p-to-validation.py")),
+                                       ("cvt_template", template, ("cvt_template", "python3 p2p-to-validation.py"))):
                 with self.subTest(role=role):
                     original = path.read_bytes()
                     rewrite(path, original + b"changed")

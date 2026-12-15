@@ -248,6 +248,33 @@ class FqdnDeviceNameTests(unittest.TestCase):
             self.assertEqual((1, 0, 0, 0), (len(compared.matching), len(compared.missing),
                                             len(compared.undefined), len(compared.miswired)))
 
+    def test_missing_rdma_keeps_wrong_host_and_real_port_conflicts_visible(self):
+        with isolated_tool_imports(IBDIAGNET_ROOT) as load:
+            topology = load("lib.topology")
+            actual, failed = self.frames(
+                [("leaf01", "sw1p1", "amber", "")],
+                [("leaf01", "sw1p1", "amber", "mlx5_99"),
+                 ("leaf01", "sw1p1", "birch", "mlx5_98")])
+            actual["_dst_is_sw"] = False
+            failed["DstType"] = "host"
+            failed["DstPort_Alias"] = "IB1"
+            failed["Reason"] = "no RDMA mapping for amber/IB1 (profile=<none>)"
+            empty = failed.iloc[:0]
+            compared = topology.compare_links(actual, empty, mapping_failed=failed)
+            self.assertCountEqual(["amber", "birch"], compared.actual_conflicts["DstDevice"].tolist())
+            self.assertTrue(compared.undefined.empty)
+
+            wrong = topology.compare_links(actual.iloc[1:], empty, mapping_failed=failed)
+            self.assertEqual(["birch"], wrong.undefined["DstDevice"].tolist())
+            self.assertTrue(wrong.matching.empty)
+
+            planned = failed.assign(SrcPort="sw1p3", SrcPort_Alias="sw1p3",
+                                    DstPort="mlx5_3", DstPort_Alias="IB3").drop(columns="Reason")
+            mixed = topology.compare_links(actual.iloc[:1], planned, mapping_failed=failed)
+            self.assertTrue(mixed.undefined.empty)
+            self.assertTrue(mixed.matching.empty)
+            self.assertEqual(["sw1p3"], mixed.missing["SrcPort"].tolist())
+
     def test_a_label_shared_by_two_planned_devices_is_not_guessed(self):
         with isolated_tool_imports(IBDIAGNET_ROOT) as load:
             topology = load("lib.topology")
@@ -390,6 +417,33 @@ class SharedIbLibraryDomainTests(unittest.TestCase):
 
 
 class IbdiagnetExtensionDomainTests(unittest.TestCase):
+    def test_all_unclassified_cvt_rows_write_zero_comparable_and_two_unchecked(self):
+        # Two physical cables, one recurring endpoint name, no classified end.
+        with tempfile.TemporaryDirectory() as name, isolated_tool_imports(IBDIAGNET_ROOT) as load:
+            root = Path(name)
+            topology = load("lib.topology")
+            validator = load("scripts.validate_ib_topology")
+            nodes = pd.DataFrame(columns=["NodeName", "NodeType"])
+            links = pd.DataFrame([
+                ("amber", "P1", "birch", "P1", "IB", "CL links!3"),
+                ("amber", "P2", "cedar", "P1", "IB", "CL links!4"),
+            ], columns=["A-Node", "A-Port", "Z-Node", "Z-Port", "Protocol", "Source-Ref"])
+            plan = topology.parse_cvt_plan({"Nodes": nodes, "Links": links}, [],
+                                           device_type_for=lambda name: "unknown")
+            actual = topology.ActualResult()
+            compared = topology.compare_links(actual.links, plan.links)
+            report = root / "report.xlsx"
+            validator.write_report(report, root / "actual", "iblinkinfo", root / "plan.xlsx",
+                                   plan, actual, compared)
+            summary = pd.read_excel(report, sheet_name="Summary").set_index("Metric")["Value"]
+            self.assertEqual([2, 0, 2, 0, 0], [summary[key] for key in (
+                "P2P Raw Links", "P2P Valid Links", "Unchecked Links", "Matching", "Miswired")])
+            rows = pd.read_excel(report, sheet_name="Unchecked_Links")
+            self.assertCountEqual([("CL links!3", "amber", "P1", "birch", "P1"),
+                                   ("CL links!4", "amber", "P2", "cedar", "P1")],
+                                  rows[["Source-Ref", "SrcDevice", "SrcPort_Alias", "DstDevice",
+                                        "DstPort_Alias"]].itertuples(index=False, name=None))
+
     def test_iblinkinfo_snapshot_topology_and_dispatch_success_and_failure(self):
         with tempfile.TemporaryDirectory() as name, isolated_tool_imports(IBDIAGNET_ROOT) as load:
             root = Path(name)
@@ -436,7 +490,12 @@ class IbdiagnetExtensionDomainTests(unittest.TestCase):
             compared = topology.compare_links(actual, planned)
             self.assertEqual(1, len(compared.matching))
             actual.loc[0, "DstDevice"] = "wrong-server"
-            self.assertEqual(1, len(topology.compare_links(actual, planned).miswired))
+            for wrong_host_port in ("mlx5_0", "mlx5_99"):
+                actual.loc[0, "DstPort"] = wrong_host_port
+                wrong_destination = topology.compare_links(actual, planned).miswired
+                self.assertEqual(1, len(wrong_destination))
+                self.assertNotRegex(" ".join(map(str, wrong_destination.iloc[0])),
+                                    r"(?:核查|检查|修复?|修正|调整).{0,14}(?:本机|该机|服务器)")
             with self.assertRaises(ValueError):
                 topology.detect_plan_format({"Unknown": pd.DataFrame()})
 

@@ -29,6 +29,11 @@ CORE_INPUTS = (
     "01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv",
 )
 RESERVED_PROJECTS = frozenset({"template", "tests", "test_cases"})
+NATIVE_PROJECT_RULE_FILES = frozenset({
+    "01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+    "lldpq-template.dot", "air-template-no-oob.json", "air-template.json",
+    "cvt-template.xlsx",
+})
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024 * 1024
 MAX_MEMBER_BYTES = 8 * 1024 * 1024 * 1024
 MAX_EXPANDED_BYTES = 64 * 1024 * 1024 * 1024
@@ -1380,6 +1385,17 @@ def deploy_archive(
         verify_native_provenance=runtime == "native",
         expected_native_release=expected_native_release,
     ) as (verified, archive_fd, _archive_status):
+        if runtime == "native":
+            rule_root = ("DAY0-Prepare", verified.project, "p2p-rules")
+            for record in verified.members:
+                if record.parts[:3] != rule_root:
+                    continue
+                leaf = record.parts[3:]
+                if (not leaf and record.kind != "dir") or (
+                    leaf and (len(leaf) != 1 or leaf[0] not in NATIVE_PROJECT_RULE_FILES
+                              or record.kind != "file")
+                ):
+                    raise InstallError("invalid project p2p-rules member: " + "/".join(record.parts))
         if runtime == "docker" and any(
             record.parts == NATIVE_PROVENANCE_MEMBER for record in verified.members
         ):

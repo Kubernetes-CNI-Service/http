@@ -9125,6 +9125,58 @@ def _project_inventory_source(project: Path, devices_file: Path) -> tuple[Path, 
     return relative, read_path
 
 
+def _checked_splitter_sources(project: Path, selected: Path):
+    """Check the real producer's source bindings; never amend its record."""
+    # DOT now publishes for the selected project; the template paths can
+    # still point at another active project when the parent validates B.
+    p2p = project / "p2p-rules"
+    if not stat.S_ISDIR(p2p.lstat().st_mode):
+        raise LoadError("P2P splitter 项目规则目录无效")
+    for rule_name in ("01-inventory.log", "02-port-mapping.log"):
+        rule = (p2p / rule_name).lstat()
+        if not stat.S_ISREG(rule.st_mode) or rule.st_nlink != 1:
+            raise LoadError(f"P2P splitter 项目规则不是单链接普通文件：{rule_name}")
+    output = project / "99-output-p2p"
+    sidecar = output / f"{selected.stem}-splitter-profiles.json"
+    lldpq = output / f"{selected.stem}-lldpq.dot"
+    metadata = sidecar.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise LoadError("P2P splitter sidecar 不是单链接普通文件")
+
+    def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate splitter sidecar key: {key}")
+            result[key] = value
+        return result
+
+    document = json.loads(sidecar.read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_keys)
+    keys = {"schema_version", "source_workbook", "workbook_sha256",
+            "inventory_sha256", "port_mapping_sha256", "lldpq_sha256",
+            "profiles"}
+    if (not isinstance(document, dict) or set(document) != keys
+            or type(document["schema_version"]) is not int
+            or document["schema_version"] != 1
+            or document["source_workbook"] != selected.name
+            or not isinstance(document["profiles"], list)):
+        raise ValueError("invalid splitter sidecar schema/source")
+    bindings = {
+        "workbook_sha256": selected,
+        "inventory_sha256": p2p / "01-inventory.log",
+        "port_mapping_sha256": p2p / "02-port-mapping.log",
+        "lldpq_sha256": lldpq,
+    }
+    for field, path in bindings.items():
+        actual = _sha256_path(path)
+        if not isinstance(document[field], str) or not hmac.compare_digest(
+            document[field].casefold(), actual,
+        ):
+            raise ValueError(f"splitter sidecar source binding changed: {field}")
+    return document, bindings, sidecar
+
+
 def _current_splitter_provenance(
     project: Path, devices_file: Path, p2p_file: Path, release_dir: Path,
     manifest: dict[str, object], schema_version: int,
@@ -9187,48 +9239,7 @@ def _current_splitter_provenance(
         selected = select_upload_p2p(project)
         if p2p_file.resolve(strict=True) != selected.resolve(strict=True):
             raise LoadError("P2P splitter workbook 与本次选择不一致")
-        p2p = ZTP_DIR / "config/cumulus/template/P2P"
-        workbook = p2p / "p2p.xlsx"
-        if workbook.resolve(strict=True) != selected.resolve(strict=True):
-            raise LoadError("P2P splitter 固定 workbook 不是本次项目来源")
-        output = p2p / "output-p2p"
-        sidecar = output / f"{selected.stem}-splitter-profiles.json"
-        lldpq = output / f"{selected.stem}-lldpq.dot"
-        metadata = sidecar.lstat()
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise LoadError("P2P splitter sidecar 不是单链接普通文件")
-
-        def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            result: dict[str, object] = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError(f"duplicate splitter sidecar key: {key}")
-                result[key] = value
-            return result
-
-        document = json.loads(sidecar.read_text(encoding="utf-8"),
-                              object_pairs_hook=unique_keys)
-        keys = {"schema_version", "source_workbook", "workbook_sha256",
-                "inventory_sha256", "port_mapping_sha256", "lldpq_sha256",
-                "profiles"}
-        if (not isinstance(document, dict) or set(document) != keys
-                or type(document["schema_version"]) is not int
-                or document["schema_version"] != 1
-                or document["source_workbook"] != selected.name
-                or not isinstance(document["profiles"], list)):
-            raise ValueError("invalid splitter sidecar schema/source")
-        bindings = {
-            "workbook_sha256": selected,
-            "inventory_sha256": p2p / "01-inventory.log",
-            "port_mapping_sha256": p2p / "02-port-mapping.log",
-            "lldpq_sha256": lldpq,
-        }
-        for field, path in bindings.items():
-            actual = _sha256_path(path)
-            if not isinstance(document[field], str) or not hmac.compare_digest(
-                document[field].casefold(), actual,
-            ):
-                raise ValueError(f"splitter sidecar source binding changed: {field}")
+        document, bindings, sidecar = _checked_splitter_sources(project, selected)
         expected: dict[str, dict[str, str]] = {}
         for item in document["profiles"]:
             if (not isinstance(item, dict)
@@ -10056,6 +10067,7 @@ def verify_ib_cvt(source_identities: dict[str, str] | None = None) -> dict[str, 
 
 def generate_configs(
     device_types: frozenset[str], *, install_dhcp: bool, dry_run: bool = False,
+    selected_project: Path | None = None,
     dhcp_enabled: bool = True,
     schema_version: int = GLOBAL_SCHEMA_VERSION,
     eth_version: str | None = None,
@@ -10126,6 +10138,8 @@ def generate_configs(
     p2p_command = [
         sys.executable, "b-xlsx_to_dot.py", "-y", *scope_args,
     ]
+    if selected_project is not None:
+        p2p_command.extend(["--project", str(selected_project)])
     if p2p_legacy_columns:
         p2p_command.append("--legacy-columns")
     if eth_version:
@@ -10240,10 +10254,43 @@ def generate_configs(
             # converter runs from its own directory with its default inputs (self-contained) and
             # refuses to publish unless p2p.xlsx has the bytes this load validated.
             converter = [sys.executable, IB_CVT_CONVERTER]
+            if selected_project is not None:
+                converter.extend(["--project", str(selected_project)])
             expected_p2p = (source_identities or {}).get("p2p")
             if expected_p2p:
                 converter += ["--expect-p2p-sha256", expected_p2p]
+            # Same predicate as the actual earlier DOT invocation, not an
+            # inference from the names or types in the device CSV.
+            mixed = not dry_run and selected_project is not None and selected_switch in {"all", "eth"}
+            if mixed:
+                selected = select_upload_p2p(selected_project)
+                try:
+                    eth_inputs, _, _ = _checked_splitter_sources(selected_project, selected)
+                except (OSError, ValueError) as exc:
+                    raise LoadError(f"mixed P2P: first ETH producer is not current: {exc}") from exc
+                converter += ["--expect-inventory-sha256", eth_inputs["inventory_sha256"]]
             run(converter, cwd=template_dir / "P2P", dry_run=dry_run)
+            if mixed:
+                # IB accepted the ETH revision on entry. Its only permitted
+                # change was the exact suffix it wrote and verified itself.
+                # Never refresh a prior JSON digest: regenerate the ETH output.
+                cvt = selected_project / "99-output-p2p" / f"{selected.stem}-cvt.xlsx"
+                try:
+                    sources = _ib_topology_provenance().read_cvt_provenance(cvt)["sources"]
+                    ib = sources["inventory"]
+                    if (Path(ib["resolved_path"]) != selected_project / "p2p-rules/01-inventory.log"
+                            or sources["p2p"]["sha256"] != eth_inputs["workbook_sha256"]
+                            or sources["port_map"]["sha256"] != eth_inputs["port_mapping_sha256"]
+                            or Path(sources["p2p"]["resolved_path"]) != selected.resolve(strict=True)):
+                        raise ValueError("IB and ETH did not consume the same project inputs")
+                    if ib["sha256"] != eth_inputs["inventory_sha256"]:
+                        run([*p2p_command, "--expect-inventory-sha256=" + ib["sha256"]],
+                            cwd=p2p_dir, dry_run=False, **inherited_lock)
+                        final_eth, _, _ = _checked_splitter_sources(selected_project, selected)
+                        if final_eth != dict(eth_inputs, inventory_sha256=ib["sha256"]):
+                            raise ValueError("regenerated ETH bindings differ beyond the authorized comments")
+                except (OSError, ValueError) as exc:
+                    raise LoadError(f"mixed P2P: final producer bindings disagree: {exc}") from exc
         run(
             [sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",
              "--presentation-context", "load-parent",
@@ -13792,6 +13839,7 @@ def main(
             if not args.dry_run:
                 release_link_snapshot = snapshot_release_links(project)
             generation_options = {
+                "selected_project": project,
                 "source_identities": inputs.source_identities,
                 "install_dhcp": dhcp_service_available,
                 "dry_run": args.dry_run,

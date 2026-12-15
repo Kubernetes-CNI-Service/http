@@ -35,6 +35,8 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# WP7: these are seed-content checks, independent of any active project.
+P2P_SEEDS = ROOT / "DAY0-Prepare/template/p2p-rules"
 DEVICE_HEADER = (
     "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,"
     "eth1_ip,netmask,eth1_gw,eth1_mac\n"
@@ -2119,7 +2121,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
                 self.nvos.MAX_XLSX_ENTRIES = old_limit
 
     def test_lldpq_template_contains_only_synthetic_example_topology(self):
-        template = Path(self.topology.LLDPQ_TEMPLATE)
+        template = P2P_SEEDS / "lldpq-template.dot"
         source = template.read_text(encoding="utf-8")
         header = self.topology._lldpq_header(str(template))
         self.assertTrue(header.startswith("/*"))
@@ -2139,9 +2141,10 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertNotRegex(splitter.casefold(), forbidden)
-        for line in splitter.splitlines():
-            if line.strip():
-                self.assertTrue(line.startswith("EXAMPLE-"), line)
+        rows = [line for line in splitter.splitlines() if line.strip() and not line.startswith("#")]
+        self.assertTrue(rows)
+        for line in rows:
+            self.assertTrue(line.startswith("EXAMPLE-"), line)
 
     def test_cumulus_p2p_help_succeeds_but_unknown_argument_fails(self):
         script = ROOT / "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"
@@ -2178,7 +2181,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
                 {"Eth-SW": ["example-*"]},
                 ["Eth-SW"],
                 os_version="5.18",
-                template_file=self.topology.AIR_JSON_TEMPLATE,
+                template_file=P2P_SEEDS / "air-template-no-oob.json",
             )
             dot_nodes, _links = self.topology._parse_air_dot(generated_dot)
             self.assertTrue(dot_nodes)
@@ -2203,9 +2206,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
                 encoding="utf-8",
             )
             generated_json = root / "generated-air.json"
-            template = (
-                ROOT / "ztp/config/cumulus/template/P2P/air-template.json"
-            )
+            template = P2P_SEEDS / "air-template.json"
             self.topology.generate_air_json(
                 low_memory_dot,
                 generated_json,
@@ -2238,7 +2239,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
                 "air-template-no-oob.json",
             ):
                 with self.subTest(template=template_name):
-                    template = Path(self.topology.SCRIPT_DIR) / template_name
+                    template = P2P_SEEDS / template_name
                     dot = root / f"{template_name}.dot"
                     output = root / f"{template_name}.output.json"
                     self.topology.generate_air_dot(
@@ -2423,7 +2424,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
 
     def test_cumulus_p2p_inventory_keeps_pdu_out_of_air_switches(self):
         patterns, order = self.topology.load_inventory(
-            self.topology.DEFAULT_INV
+            P2P_SEEDS / "01-inventory.log"
         )
         pdu = "example-oob-corepod-pdu01"
         self.assertEqual("PDU", self.topology.get_device_type(
@@ -2442,20 +2443,22 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
 
     def test_cumulus_p2p_os_version_option_is_explicit_and_fail_closed(self):
         (
-            template, version, policy, mini_devices, deployment_scope,
+            template, version, policy, mini_devices, deployment_scope, project,
         ) = self.topology._parse_cli_args([
             "--os-version", "5.18", "--air-template=air-template-no-oob.json",
             "--air-link-policy", "03-air-topology-policy.json",
             "--deployment-scope", "air", "--mini", "customer-devices.txt",
+            "--project=/public/site-b",
         ])
         self.assertEqual("air-template-no-oob.json", template)
         self.assertEqual("5.18", version)
         self.assertEqual("03-air-topology-policy.json", policy)
         self.assertEqual("customer-devices.txt", mini_devices)
         self.assertEqual("air", deployment_scope)
+        self.assertEqual("/public/site-b", project)
         self.assertEqual("5.18", self.topology._validate_air_os_version(version))
         self.assertEqual(
-            (self.topology.AIR_JSON_TEMPLATE, None, None, None, "all"),
+            (None, None, None, None, "all", None),
             self.topology._parse_cli_args([]),
         )
         self.assertEqual(
@@ -2940,7 +2943,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
                 ],
             }],
         }
-        patterns, order = self.topology.load_inventory(self.topology.DEFAULT_INV)
+        patterns, order = self.topology.load_inventory(P2P_SEEDS / "01-inventory.log")
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2973,7 +2976,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
                 patterns,
                 order,
                 os_version="5.18",
-                template_file=self.topology.AIR_JSON_TEMPLATE,
+                template_file=P2P_SEEDS / "air-template-no-oob.json",
                 air_topology_policy=policy,
             )
             air_source = air_dot.read_text(encoding="utf-8")
@@ -2996,14 +2999,14 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             self.topology.generate_air_json(
                 air_dot,
                 air_json,
-                self.topology.AIR_JSON_TEMPLATE,
+                P2P_SEEDS / "air-template-no-oob.json",
                 lldpq_file=lldpq,
                 air_topology_policy=policy,
             )
             generated = json.loads(air_json.read_text(encoding="utf-8"))
             leaf_node = generated["content"]["nodes"][f"AIR-{leaf}"]
             template = json.loads(
-                Path(self.topology.AIR_JSON_TEMPLATE).read_text(encoding="utf-8")
+                (P2P_SEEDS / "air-template-no-oob.json").read_text(encoding="utf-8")
             )["content"]["nodes"]["OOB-Leaf"]
             # OOBofOOB inherits the OOB leaf hardware shape, but the explicit
             # project OS version must replace the prototype's stale image.
@@ -3124,25 +3127,29 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
 
     def test_cumulus_p2p_main_fails_closed_on_self_link_workbook(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
+            project = root / "DAY0-Prepare/site"
+            rules = project / "p2p-rules"
+            rules.mkdir(parents=True)
+            (project.parent / "activate-project").symlink_to("site")
             workbook = self.topology.openpyxl.Workbook()
             sheet = workbook.active
             sheet.title = "TAN synthetic"
             sheet.append(["Source", "", "Dest", ""])
             sheet.append(["name", "port", "name", "port"])
             sheet.append(["Leaf01", "swp1", "leaf01", "swp2"])
-            workbook.save(root / "p2p.xlsx")
+            workbook.save(project / "p2p.xlsx")
             workbook.close()
 
-            inventory = root / "01-inventory.log"
+            inventory = rules / "01-inventory.log"
             inventory.write_text("[Eth-SW]\n*leaf*\n", encoding="utf-8")
-            port_map = root / "02-port-mapping.log"
+            port_map = rules / "02-port-mapping.log"
             port_map.write_text("", encoding="utf-8")
-            devices = root / "02-devices_config.csv"
+            devices = project / "02-devices_config.csv"
             devices.write_text(DEVICE_HEADER, encoding="utf-8")
-            lldpq = root / "lldpq-template.dot"
+            lldpq = rules / "lldpq-template.dot"
             lldpq.write_text("/* synthetic */\n", encoding="utf-8")
-            air_template = root / "air-template-no-oob.json"
+            air_template = rules / "air-template-no-oob.json"
             air_template.write_text("{}\n", encoding="utf-8")
 
             stdout = io.StringIO()
@@ -3168,7 +3175,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             )
             with patches[0], patches[1], patches[2], patches[3], patches[4], \
                     patches[5], patches[6], patches[7], patches[8], patches[9], \
-                    patches[10]:
+                    patches[10], mock.patch.object(self.topology, "stop_native_ztp_monitors"):
                 with self.assertRaises(SystemExit) as raised:
                     self.topology.main()
 
@@ -3177,7 +3184,7 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             self.assertIn("记录 #1", error)
             self.assertIn("Leaf01:swp1 -- leaf01:swp2", error)
             self.assertNotIn("Generated:", stdout.getvalue())
-            self.assertFalse(any((root / "output-p2p").glob("*.dot")))
+            self.assertFalse(any((project / "99-output-p2p").glob("*.dot")))
 
 
 class BackupUnsafeRootFixtureTests(unittest.TestCase):

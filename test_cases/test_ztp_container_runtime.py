@@ -162,10 +162,12 @@ REQUIRED_LIFECYCLE_SOURCE_PATHS = (
     "ztp/config/cumulus/d-hostname2mac.py",
     "ztp/config/cumulus/template/90-c2-generate_configs.py",
     "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
-    "ztp/config/cumulus/template/P2P/01-inventory.log",
-    "ztp/config/cumulus/template/P2P/02-port-mapping.log",
-    "ztp/config/cumulus/template/P2P/lldpq-template.dot",
-    "ztp/config/cumulus/template/P2P/air-template-no-oob.json",
+    "DAY0-Prepare/template/p2p-rules/01-inventory.log",
+    "DAY0-Prepare/template/p2p-rules/02-port-mapping.log",
+    "DAY0-Prepare/template/p2p-rules/03-splitter.log",
+    "DAY0-Prepare/template/p2p-rules/lldpq-template.dot",
+    "DAY0-Prepare/template/p2p-rules/air-template-no-oob.json",
+    "DAY0-Prepare/template/p2p-rules/air-template.json",
     "ztp/config/cumulus/template/03-templates-j2/_global_evpn.yaml.j2",
     "ztp/templates/ztp-bootstrap.sh",
     "ztp/templates/ztp.json",
@@ -4486,6 +4488,38 @@ def monitor_authority_recovery_decision(_payload, _diagnostics):
 
 
 class ActivationContractTests(QuietContractTest):
+    def test_source_export_binds_owned_air_seed_without_following_active_project_bridges(self):
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        activate = load_script("activate.py")
+        with tempfile.TemporaryDirectory(dir=owned_test_root()) as temporary:
+            root = Path(temporary)
+            for folder in activate.IMAGE_SOURCE_SCAN_ROOTS:
+                (root / folder).mkdir(parents=True)
+            (root / CONTAINER_TOPLEVEL_LOCK).write_bytes(b"synthetic top-level lock\n")
+            relative = "DAY0-Prepare/template/p2p-rules/air-template.json"
+            target = root / relative
+            target.parent.mkdir(parents=True)
+            target.write_bytes((ROOT / relative).read_bytes())
+            logs = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")
+            bridges = {}
+            for family, members in (("nvos", logs), ("cumulus", logs + (
+                    "air-template.json", "air-template-no-oob.json", "lldpq-template.dot"))):
+                for leaf in members:
+                    path = f"ztp/config/{family}/template/P2P/{leaf}"
+                    text = "../../../../../DAY0-Prepare/activate-project/p2p-rules/" + leaf
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).symlink_to(text)
+                    bridges[path] = text
+            receipt = root / "source.json"
+            activate.write_image_source_manifest(root, receipt)
+            records = {row["path"]: row for row in json.loads(receipt.read_bytes())["files"]}
+            self.assertEqual({"path": relative, "type": "file", "target": None,
+                              "sha256": "aa0a54187961c0e321adf3eb43317ebbdb38bf2eeeec3d092940fef791d44cec"},
+                             records[relative])
+            self.assertFalse(set(bridges).intersection(records))
+            self.assertEqual(bridges, {name: activate.POINTER_LINK_TEXT.get(name) for name in bridges})
+
     @staticmethod
     def _dhcp_mode_fixture(http_root, mode, *, legacy=False):
         # The fixture is hand-authored in the manual consumer tests and is
@@ -6516,7 +6550,7 @@ class ActivationContractTests(QuietContractTest):
                 "ztp/config/cumulus/default.yaml",
                 "ztp/config/nvos/default.yaml",
                 "ztp/config/cumulus/template/03-templates-j2/_extra_aaa_users.yaml.j2",
-                "ztp/config/cumulus/template/P2P/air-template.json",
+                "DAY0-Prepare/template/p2p-rules/air-template.json",
                 "DAY0-Prepare/template/02-dhcp-subnet_config.csv",
             },
             set(impact_manifest["tracked_support"]),

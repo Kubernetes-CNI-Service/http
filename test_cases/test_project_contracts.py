@@ -667,7 +667,7 @@ class TemplateContractTests(unittest.TestCase):
 
         for name in ("air-template.json", "air-template-no-oob.json"):
             air_text = (
-                ROOT / "ztp/config/cumulus/template/P2P" / name
+                ROOT / "DAY0-Prepare/template/p2p-rules" / name
             ).read_text(encoding="utf-8")
             air_addresses = {
                 ipaddress.ip_address(value)

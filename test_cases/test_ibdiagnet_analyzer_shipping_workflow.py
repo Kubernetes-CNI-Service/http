@@ -30,6 +30,7 @@ from unittest import mock
 import xlsxwriter
 
 from test_cases import test_upload_package_contract as upload_contract
+from test_cases.test_ib_cvt_project_output import write_one_port_cvt_template
 from test_cases.test_ib_post_collect import ibdiagnet_archive
 from test_cases.test_project_contracts import load_module
 
@@ -60,7 +61,8 @@ class IbAnalyzerShippingWorkflowTest(unittest.TestCase):
             upload_contract.UploadPackageContractTests._minimal_package_workspace(self.base))
         workspace = self.workspace
         sources = tracked("tools/ibdiagnet-analyze-tool", "tools/lldp-analyze-tool")
-        sources += ["infiniband/monitor/post-collect.py", "ztp/tools/ib_topology_provenance.py"]
+        sources += ["infiniband/monitor/post-collect.py", "ztp/tools/ib_topology_provenance.py",
+                    "ztp/tools/topology_rules.py"]
         for relative in sources:
             target = workspace / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +101,7 @@ class IbAnalyzerShippingWorkflowTest(unittest.TestCase):
         (project / "p2p.xlsx").symlink_to("fabric-blue.xlsx")
         setup = self.base / "converter"
         setup.mkdir()
+        write_one_port_cvt_template(setup)
         for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n\n[server]\n*server*\n"),
                            ("02-port-mapping.log", ""), ("03-splitter.log", "")):
             (setup / name).write_text(text, encoding="utf-8")

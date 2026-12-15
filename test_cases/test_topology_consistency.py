@@ -17,7 +17,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INVENTORY = ROOT / "ztp/config/cumulus/template/P2P/01-inventory.log"
+INVENTORY = ROOT / "DAY0-Prepare/template/p2p-rules/01-inventory.log"
 TOPOLOGY_RULES = ROOT / "ztp/tools/topology_rules.py"
 ALIASES = ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json"
 
@@ -47,9 +47,12 @@ LLDP = load_module(
 
 
 class InventoryResolutionDirectTests(unittest.TestCase):
-    LITERAL_EXPECTATIONS = {
+    # WP7 step 2: the shipped inventory assigns *gpusrv* to Gigabyte
+    # before the generic *GPU* match; the separate project below keeps its own rules.
+    SHIPPED_EXPECTATIONS = {
         "PDU-01": "PDU",
-        "gpusrv-GPU-01": "SMC-B300",
+        "gpusrv-GPU-01": "Gigabyte-B300",
+        "HGX-GPU-01": "SMC-B300",
         "GPU-01": "GB300-GPU",
     }
 
@@ -76,9 +79,9 @@ class InventoryResolutionDirectTests(unittest.TestCase):
         patterns, order = CUMULUS.load_inventory(INVENTORY)
         actual = {
             name: CUMULUS.get_device_type(name, patterns, order)
-            for name in self.LITERAL_EXPECTATIONS
+            for name in self.SHIPPED_EXPECTATIONS
         }
-        self.assertEqual(self.LITERAL_EXPECTATIONS, actual)
+        self.assertEqual(self.SHIPPED_EXPECTATIONS, actual)
 
     def test_nvos_direct_literal_device_types(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -87,17 +90,17 @@ class InventoryResolutionDirectTests(unittest.TestCase):
             rules = NVOS.RuleSet(INVENTORY, empty, empty)
             actual = {
                 name: rules.device_type(name)
-                for name in self.LITERAL_EXPECTATIONS
+                for name in self.SHIPPED_EXPECTATIONS
             }
-        self.assertEqual(self.LITERAL_EXPECTATIONS, actual)
+        self.assertEqual(self.SHIPPED_EXPECTATIONS, actual)
 
     def test_lldp_direct_literal_device_types(self):
         patterns, order = LLDP.load_inventory(INVENTORY)
         actual = {
             name: LLDP.device_type(name, patterns, order)
-            for name in self.LITERAL_EXPECTATIONS
+            for name in self.SHIPPED_EXPECTATIONS
         }
-        self.assertEqual(self.LITERAL_EXPECTATIONS, actual)
+        self.assertEqual(self.SHIPPED_EXPECTATIONS, actual)
 
     def test_section_first_not_longest_pattern_wins_in_every_consumer(self):
         inventory_text = "[broad]\n*GPU*\n\n[precise]\n*gpusrv*\n"
@@ -181,9 +184,20 @@ class InventoryResolutionDirectTests(unittest.TestCase):
     def test_nvos_shipped_inventory_alias_resolves_to_cumulus_authority(self):
         nvos_inventory = ROOT / "ztp/config/nvos/template/P2P/01-inventory.log"
         self.assertTrue(nvos_inventory.is_symlink())
-        self.assertEqual(
-            INVENTORY.resolve(strict=True), nvos_inventory.resolve(strict=True),
-        )
+        cumulus_inventory = ROOT / "ztp/config/cumulus/template/P2P/01-inventory.log"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / "DAY0-Prepare/fabric"
+            rules = project / "p2p-rules"
+            rules.mkdir(parents=True)
+            chosen = rules / "01-inventory.log"
+            chosen.write_text("[fabric-only]\n", encoding="utf-8")
+            (project.parent / "activate-project").symlink_to(project.name)
+            for bridge in (cumulus_inventory, nvos_inventory):
+                clone_bridge = root / bridge.relative_to(ROOT)
+                clone_bridge.parent.mkdir(parents=True)
+                clone_bridge.symlink_to(os.readlink(bridge))
+                self.assertEqual(chosen, clone_bridge.resolve(strict=True))
         manifest = json.loads(
             (ROOT / "test_cases/script_test_manifest.json").read_text(encoding="utf-8")
         )
@@ -486,7 +500,9 @@ class TopologyWorkflowTests(unittest.TestCase):
                 output,
                 patterns,
                 order,
-                template_file=CUMULUS.AIR_JSON_TEMPLATE,
+                # This direct PDU case has no activated project. Select the shipped
+                # ruleset paired with INVENTORY instead of following a deployment link.
+                template_file=INVENTORY.with_name("air-template-no-oob.json"),
             )
             rendered = output.read_text(encoding="utf-8")
         self.assertNotIn("AIR-OOB-Core-PDU-01", rendered)
@@ -533,7 +549,9 @@ class TopologyWorkflowTests(unittest.TestCase):
             c_patterns, c_order = CUMULUS.load_inventory(inventory)
             n_rules = NVOS.RuleSet(inventory, empty, empty)
             l_patterns, l_order = LLDP.load_inventory(inventory)
-            for hostname, expected in InventoryResolutionDirectTests.LITERAL_EXPECTATIONS.items():
+            # This project explicitly assigns *gpusrv* to SMC, regardless of the shipped template.
+            for hostname, expected in (("PDU-01", "PDU"), ("gpusrv-GPU-01", "SMC-B300"),
+                                       ("GPU-01", "GB300-GPU")):
                 with self.subTest(hostname=hostname):
                     self.assertEqual(
                         [expected, expected, expected],

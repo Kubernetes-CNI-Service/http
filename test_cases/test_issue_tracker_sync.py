@@ -568,9 +568,11 @@ class MainFlowTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         base = Path(self.directory.name)
-        self.project = base / "project"
+        self.project = base / "DAY0-Prepare/B"
         p2p = self.project / "99-output-p2p"
         p2p.mkdir(parents=True)
+        (self.project / "p2p-rules").mkdir()
+        (self.project / "p2p-rules/01-inventory.log").write_text("[Eth-SW]\nleaf-*\n", encoding="utf-8")
         (p2p / "plan-lldpq.dot").write_bytes(b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n')
         write_archive(self.project / "99-output-monitor/ethernet/eth-info/20261023-0900-prod.tar.gz", {
             "leaf-a.info": info_text("swp1", "leaf-z", "swp2"),
@@ -717,16 +719,45 @@ class MainFlowTests(unittest.TestCase):
 
     def test_convert_only_needs_no_key_and_never_runs_the_engine(self):
         (self.project / "cre.json").unlink()
-        code, text = self.run_main("--convert-only")
+        # Explicit B owns the inventory even while the active-project bridge selects A.
+        day0 = self.project.parent
+        (day0 / "A/p2p-rules").mkdir(parents=True)
+        active = day0 / "A/p2p-rules/01-inventory.log"
+        active.write_text("[Eth-SW]\nother-*\n", encoding="utf-8")
+        (day0 / "activate-project").symlink_to("A")
+        selected = self.project / "p2p-rules/01-inventory.log"
+        # Neither endpoint has a snapshot: only B's leaf-* rule retains this planned link.
+        with (self.project / "99-output-p2p/plan-lldpq.dot").open("ab") as dot:
+            dot.write(b'"leaf-b-only1":"swp3" -- "leaf-b-only2":"swp4"\n')
+        with mock.patch.object(self.sync, "HTTP_ROOT", day0.parent.resolve()), \
+                mock.patch.object(self.sync, "_run", wraps=self.sync._run) as run:
+            code, text = self.run_main("--convert-only")
         self.assertEqual(0, code, text)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(1, command.count("--inventory"))
+        self.assertEqual(str(selected.resolve()), command[command.index("--inventory") + 1])
         self.assertEqual([], self.engine_calls())
         self.assertTrue((self.output / "eth-lldpq.json").is_file())
         document = json.loads((self.output / "eth-lldpq.json").read_text())
-        self.assertEqual(1, document["row_count"])
+        self.assertEqual(2, document["row_count"])
         self.assertEqual("SUCCESS", document["rows"][0]["status"])
+        missing = document["rows"][1]
+        self.assertEqual(("leaf-b-only1", "swp3", "leaf-b-only2", "swp4"),
+                         (missing["local_device"], missing["local_port"],
+                          missing["expected_device"], missing["expected_port"]))
+        self.assertEqual(("MISSING_DEVICE", "NO INFO"), (missing["lldp_status"], missing["status"]))
         code, text = self.run_main()
         self.assertEqual(2, code, text)
         self.assertIn("service account key not found", text)
+        selected.unlink()
+        selected.symlink_to(active.resolve())
+        with mock.patch.object(self.sync, "_run", wraps=self.sync._run) as run:
+            code, text = self.run_main("--convert-only")
+        self.assertEqual(1, code, text)
+        self.assertIn("01-inventory.log", text)
+        run.assert_not_called()
+        self.assertEqual([], self.engine_calls())
 
     def test_only_a_domain_without_input_is_a_configuration_error(self):
         code, text = self.run_main("--only", "ib")

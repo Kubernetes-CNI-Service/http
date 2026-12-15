@@ -94,6 +94,9 @@ class IssueTrackerSyncWorkflowTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.project = Path(self.directory.name) / "project"
         (self.project / "99-output-p2p").mkdir(parents=True)
+        (self.project / "p2p-rules").mkdir()
+        self.inventory = self.project / "p2p-rules/01-inventory.log"
+        self.inventory.write_text("[Eth-SW]\nleaf-*\n", encoding="utf-8")
         # conversion needs a set-up project; the online sync itself stays disabled here
         (self.project / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
 
@@ -134,6 +137,7 @@ class IssueTrackerSyncWorkflowTests(unittest.TestCase):
         payload = base / "kept/payload.json"
         completed = subprocess.run(
             [sys.executable, "-B", str(ANALYZER), "--dot", str(dot), "--archive", str(archive),
+             "--inventory", str(self.inventory),
              "--output-dir", str(base / "reports"), "--payload-json", str(payload)],
             capture_output=True, text=True, check=False, timeout=120)
         self.assertEqual(0, completed.returncode, completed.stderr or completed.stdout)
@@ -163,18 +167,7 @@ class IssueTrackerSyncWorkflowTests(unittest.TestCase):
             for row in rows:
                 sheet.append(row)
         workbook.save(self.project / "99-output-p2p/plan-cvt.xlsx")
-        iblinkinfo = (
-            "Switch: 0x0000000000000001 MF0;spine-1:Q3400/U1:\n"
-            '   1    1[  ] ==( 4X 212.5 Gbps Active/  LinkUp)==>       2    1[  ] "MF0;leaf-1:Q3400/U1" ( )\n'
-            "Switch: 0x0000000000000002 MF0;leaf-1:Q3400/U1:\n"
-            '   2    1[  ] ==( 4X 212.5 Gbps Active/  LinkUp)==>       1    1[  ] "MF0;spine-1:Q3400/U1" ( )\n'
-        ).encode()
-        run = "20261023-0900-prod-" + "f" * 16 + "_ufm01"
-        write_tar(self.project / f"99-output-monitor/infiniband/ufm-ibdiagnet/{run}_ibdiagnet2.tgz", {
-            "ibdiagnet2/ibdiagnet2.iblinkinfo": iblinkinfo,
-            "ibdiagnet2/ibdiagnet2.net_dump_ext": b"# synthetic: no port runtime rows\n",
-            "ibdiagnet2/ibdiagnet2.net_dump": b"# synthetic\n",
-        })
+        self.write_ib_snapshot(self.project)
         text = self.convert("ib")
         self.assertIn("IB: 1 records", text)
         circuits = json.loads((self.project / "99-output-monitor/infiniband/issue-tracker/ib-cvt.json").read_text())
@@ -185,6 +178,68 @@ class IssueTrackerSyncWorkflowTests(unittest.TestCase):
         self.assertEqual(("ib", ["spine-1", "1"], ["leaf-1", "1"]),
                          (links[0]["protocol"], links[0]["a"], links[0]["z"]))
         self.assertIn(links[0]["status"], ("Pass", "Fail", None))
+
+    @staticmethod
+    def write_ib_snapshot(project):
+        iblinkinfo = (
+            "Switch: 0x0000000000000001 MF0;spine-1:Q3400/U1:\n"
+            '   1    1[  ] ==( 4X 212.5 Gbps Active/  LinkUp)==>       2    1[  ] "MF0;leaf-1:Q3400/U1" ( )\n'
+            "Switch: 0x0000000000000002 MF0;leaf-1:Q3400/U1:\n"
+            '   2    1[  ] ==( 4X 212.5 Gbps Active/  LinkUp)==>       1    1[  ] "MF0;spine-1:Q3400/U1" ( )\n'
+        ).encode()
+        run = "20261023-0900-prod-" + "f" * 16 + "_ufm01"
+        write_tar(project / f"99-output-monitor/infiniband/ufm-ibdiagnet/{run}_ibdiagnet2.tgz", {
+            "ibdiagnet2/ibdiagnet2.iblinkinfo": iblinkinfo,
+            "ibdiagnet2/ibdiagnet2.net_dump_ext": b"# synthetic: no port runtime rows\n",
+            "ibdiagnet2/ibdiagnet2.net_dump": b"# synthetic\n",
+        })
+
+    def prepare_generated_ib_cvt(self):
+        from test_cases.test_ib_cvt_project_output import converter_layout, run_converter, write_endpoint_sheets
+
+        entry, project, workbook = converter_layout(Path(self.directory.name).resolve())
+        # The report reader requires a real rack row. Supply it in the source P2P,
+        # not by editing the generated workbook (which would invalidate its receipt).
+        write_endpoint_sheets(workbook, [], [("SW-A", "spine-1", "1", "SW-Z", "leaf-1", "1")])
+        (entry / "01-inventory.log").write_text("[IB-SW]\n*spine*\n*leaf*\n", encoding="utf-8")
+        run_converter(entry)
+        cvt = project / "99-output-p2p/fabric-blue-cvt.xlsx"
+        (project / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        self.write_ib_snapshot(project)
+        return project, cvt, Path(f"{cvt}.provenance.json")
+
+    def test_ib_convert_only_accepts_cvt_with_current_project_template_receipt(self):
+        project, cvt, sidecar = self.prepare_generated_ib_cvt()
+        before = (cvt.read_bytes(), sidecar.read_bytes())
+        self.assertIn("cvt_template", json.loads(before[1])["sources"])
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = load_wrapper().main(["--project-dir", str(project), "--only", "ib", "--convert-only"])
+        self.assertEqual(0, code, stream.getvalue())
+        output = project / "99-output-monitor/infiniband/issue-tracker"
+        circuits = json.loads((output / "ib-cvt.json").read_bytes())
+        self.assertEqual(["ib"], [c["protocol"] for c in circuits])
+        self.assertEqual(1, json.loads((output / "ib-cvt.summary.json").read_bytes())["records"])
+        self.assertEqual(before, (cvt.read_bytes(), sidecar.read_bytes()))
+
+    def test_ib_convert_only_requires_reload_for_pre_template_cvt(self):
+        project, cvt, sidecar = self.prepare_generated_ib_cvt()
+        before_cvt = cvt.read_bytes()
+        receipt = json.loads(sidecar.read_bytes())
+        del receipt["sources"]["cvt_template"]
+        before_receipt = json.dumps(receipt).encode("utf-8")
+        sidecar.write_bytes(before_receipt)
+
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = load_wrapper().main(["--project-dir", str(project), "--only", "ib", "--convert-only"])
+        self.assertEqual(2, code, stream.getvalue())
+        self.assertIn("重新 load", stream.getvalue())
+        output = project / "99-output-monitor/infiniband/issue-tracker"
+        self.assertFalse((output / "ib-cvt.json").exists())
+        self.assertFalse((output / "ib-cvt.summary.json").exists())
+        self.assertEqual(before_cvt, cvt.read_bytes())
+        self.assertEqual(before_receipt, sidecar.read_bytes())
 
 
 if __name__ == "__main__":

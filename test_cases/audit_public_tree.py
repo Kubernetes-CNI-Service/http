@@ -88,8 +88,22 @@ SETUP_RUNTIME_BRIDGES = {
 SETUP_PUBLICKEY_BRIDGES = frozenset(name for name, (target, _runtime) in SETUP_RUNTIME_BRIDGES.items()
                                     if target == SETUP_PUBLICKEY_BRIDGE_TARGET)
 
+# Q-170: six text seeds retain the ordinary text scanner. Only the exact
+# synthetic workbook may pass the binary check.
+P2P_LOG_NAMES = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")
+P2P_TEXT_NAMES = P2P_LOG_NAMES + ("air-template-no-oob.json", "air-template.json", "lldpq-template.dot")
+P2P_SEED_ROOT = "DAY0-Prepare/template/p2p-rules/"
+P2P_WORKBOOK = P2P_SEED_ROOT + "cvt-template.xlsx"
+P2P_SEEDS = frozenset(P2P_SEED_ROOT + name for name in P2P_TEXT_NAMES) | {P2P_WORKBOOK}
+P2P_BRIDGES = {
+    f"ztp/config/{platform}/template/P2P/{name}": f"../../../../../DAY0-Prepare/activate-project/p2p-rules/{name}"
+    for platform, names in (("cumulus", P2P_TEXT_NAMES), ("nvos", P2P_LOG_NAMES))
+    for name in names
+}
+
 PUBLIC_DAY0_TEMPLATE_FILES = frozenset(
     {
+        *P2P_SEEDS,
         "DAY0-Prepare/template/.management-pubkeys",
         "DAY0-Prepare/template/01-global.yaml",
         "DAY0-Prepare/template/02-devices_config.csv",
@@ -105,6 +119,7 @@ PUBLIC_DAY0_TEMPLATE_FILES = frozenset(
 
 PUBLIC_LOG_RULES = frozenset(
     {
+        *(P2P_SEED_ROOT + name for name in P2P_LOG_NAMES),
         "ztp/config/cumulus/template/P2P/01-inventory.log",
         "ztp/config/cumulus/template/P2P/02-port-mapping.log",
         "ztp/config/cumulus/template/P2P/03-splitter.log",
@@ -902,6 +917,12 @@ def inspect_regular_data(relative: str, data: bytes) -> list[Finding]:
         if relative not in ZERO_BYTE_PLACEHOLDERS or data:
             findings.append(Finding("credential-file", relative, "credential/key files are not public"))
             return findings
+    if relative == P2P_WORKBOOK:
+        if len(data) == 7105 and hashlib.sha256(data).hexdigest() == (
+            "80e4d1260c24fd33dae6b4cefaf92ac0db5462a30202bc4126ca43aff1a3ba87"
+        ):
+            return findings
+        return [Finding("binary-artifact", relative, "synthetic P2P workbook changed")]
     if suffix in FORBIDDEN_ARTIFACT_SUFFIXES:
         if relative not in ZERO_BYTE_PLACEHOLDERS or data:
             findings.append(Finding("binary-artifact", relative, "binary/package artifact is not public"))
@@ -987,6 +1008,22 @@ def exact_setup_runtime_bridge(
     return False
 
 
+def inspect_p2p_bridge(
+    root: Path, relative: str, entry: IndexEntry | None, target: str,
+) -> list[Finding]:
+    if entry is None or entry.mode != "120000" or target != P2P_BRIDGES[relative]:
+        return [Finding("invalid-runtime-bridge", relative, "expected the exact indexed P2P link")]
+    # A runtime project is not a source input. Check the pointer itself,
+    # never resolve it into a project or treat a missing rule as no project.
+    try:
+        (root / "DAY0-Prepare/activate-project").lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise AuditError("P2P project pointer cannot be inspected") from exc
+    return [Finding("unpublished-symlink", relative, "active project is not a public source target")]
+
+
 def inspect_index_candidate(
     root: Path,
     relative: str,
@@ -1001,6 +1038,10 @@ def inspect_index_candidate(
     if size > MAX_BLOB_BYTES:
         return [Finding("large-blob", relative, "indexed blob exceeds the 5 MiB public limit")]
     assert data is not None
+    if relative in P2P_SEEDS and entry.mode not in {"100644", "100755"}:
+        return [Finding("special-file", relative, "P2P seed must be an indexed regular file")]
+    if relative in P2P_BRIDGES:
+        return inspect_p2p_bridge(root, relative, entry, os.fsdecode(data))
     if relative in SETUP_RUNTIME_BRIDGES and entry.mode != "120000":
         return [Finding("invalid-runtime-bridge", relative, "setup bridge must be an indexed symlink")]
     if entry.mode == "120000":
@@ -1047,6 +1088,15 @@ def inspect_candidate(
         findings.append(Finding("missing-candidate", relative, "Git candidate is absent"))
         return findings
 
+    if relative in P2P_SEEDS:
+        if entry is None:
+            findings.append(Finding("missing-index", relative, "P2P seed must be tracked"))
+        if not stat.S_ISREG(info.st_mode):
+            findings.append(Finding("special-file", relative, "P2P seed must be a regular file"))
+            return findings
+    if relative in P2P_BRIDGES and not stat.S_ISLNK(info.st_mode):
+        findings.append(Finding("invalid-runtime-bridge", relative, "P2P bridge must be a symlink"))
+        return findings
     if relative in SETUP_RUNTIME_BRIDGES and not stat.S_ISLNK(info.st_mode):
         findings.append(Finding("invalid-runtime-bridge", relative, "setup bridge must be a symlink"))
         return findings
@@ -1056,6 +1106,9 @@ def inspect_candidate(
             target = os.readlink(path)
         except OSError:
             findings.append(Finding("broken-symlink", relative, "symlink target cannot be read"))
+            return findings
+        if relative in P2P_BRIDGES:
+            findings.extend(inspect_p2p_bridge(root, relative, entry, target))
             return findings
         if relative in SETUP_PUBLICKEY_BRIDGES and target != SETUP_PUBLICKEY_BRIDGE_TARGET:
             findings.append(Finding("invalid-runtime-bridge", relative, "public-key bridge target changed"))

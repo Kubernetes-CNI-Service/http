@@ -315,12 +315,12 @@ class FinishedBundleWhitelistTests(unittest.TestCase):
             (project / "p2p-rules/token.key").write_bytes(SENTINEL)
             (project / "p2p-rules/99-output-x").mkdir()
             (project / "p2p-rules/99-output-x/r.txt").write_bytes(SENTINEL)
-            rows = tuple(finished_bundle.PROJECT_ALLOWED_PATHS) + (("p2p-rules/", "rules"),)
+            rows = tuple(finished_bundle.PROJECT_ALLOWED_PATHS)
+            self.assertEqual(1, sum(path == "p2p-rules/" for path, _ in rows))
             rejects = tuple(finished_bundle.PROJECT_REJECTED_PATHS) + (
                 ("p2p-rules/99-output-*/", "nested output"),
             )
-            with mock.patch.object(finished_bundle, "PROJECT_ALLOWED_PATHS", rows), \
-                    mock.patch.object(finished_bundle, "PROJECT_REJECTED_PATHS", rejects):
+            with mock.patch.object(finished_bundle, "PROJECT_REJECTED_PATHS", rejects):
                 selected, rejected = finished_bundle.project_inventory(project)
             self.assertEqual(
                 {"p2p-rules", "p2p-rules/profiles", "p2p-rules/profiles/server.csv",
@@ -329,9 +329,75 @@ class FinishedBundleWhitelistTests(unittest.TestCase):
             )
             self.assertEqual("credential", rejected["p2p-rules/token.key"])
             self.assertEqual("nested output", rejected["p2p-rules/99-output-x"])
-            without, rejected_without = finished_bundle.project_inventory(project)
+            # WP-7 now ships the allow row. Remove just that row for the negative control.
+            absent = tuple(row for row in rows if row[0] != "p2p-rules/")
+            with mock.patch.object(finished_bundle, "PROJECT_ALLOWED_PATHS", absent):
+                without, rejected_without = finished_bundle.project_inventory(project)
             self.assertEqual({}, without)
             self.assertIn("p2p-rules", rejected_without)
+
+    def test_p1_0_finish_keeps_real_project_rules_without_unselected_outputs(self):
+        # r1089 WP-5 :475 + WP-7 :565: carry this project's real rules after P1-0,
+        # but never let the new directory allow row shadow an old output rejection.
+        guard = AssertionError("P1-0 inventory must not execute a command or connect")
+        with tempfile.TemporaryDirectory(prefix="p10-finish-rules-") as directory:
+            owned = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), owned.stat().st_uid)
+            self.assertEqual(0o700, owned.stat().st_mode & 0o777)
+            project = owned / "project"
+            rules = (
+                "p2p-rules/01-inventory.log",
+                "p2p-rules/02-port-mapping.log",
+                "p2p-rules/profiles/server-99-output-note.csv",
+            )
+            output_folders = (
+                "p2p-rules/99-output-local",
+                "p2p-rules/profiles/99-output-nested",
+                "99-output-ztp",
+            )
+            output_file = "p2p-rules/profiles/99-output-local.txt"
+            for relative in (
+                "01-global.yaml", *rules, "p2p-rules-other/01-inventory.log",
+                output_file, *(f"{folder}/probe.txt" for folder in output_folders),
+            ):
+                file = project / relative
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"synthetic P1-0 file\n")
+            other = owned / "other-project"
+            other.mkdir()
+            (other / "p2p-rules").symlink_to("../project/p2p-rules")
+
+            with mock.patch("subprocess.run", side_effect=guard), \
+                    mock.patch("subprocess.Popen", side_effect=guard), \
+                    mock.patch("os.system", side_effect=guard), \
+                    mock.patch("socket.create_connection", side_effect=guard), \
+                    mock.patch("socket.socket", side_effect=guard):
+                selected, rejected = finished_bundle.project_inventory(project)
+                other_selected, other_rejected = finished_bundle.project_inventory(other)
+
+            with self.subTest(policy="real selected-project rules"):
+                expected = {
+                    "01-global.yaml": "file",
+                    "p2p-rules": "directory",
+                    "p2p-rules/profiles": "directory",
+                    **{relative: "file" for relative in rules},
+                }
+                self.assertEqual(expected, {
+                    relative: selected.get(relative, {}).get("type") for relative in expected
+                })
+            for relative in output_folders:
+                with self.subTest(policy="unselected output directory pruned", relative=relative):
+                    self.assertNotIn(relative, selected)
+                    self.assertNotIn(f"{relative}/probe.txt", selected)
+                    self.assertEqual("unselected project output group", rejected.get(relative))
+                    self.assertNotIn(f"{relative}/probe.txt", rejected)
+            with self.subTest(policy="unselected output file refused"):
+                self.assertNotIn(output_file, selected)
+                self.assertEqual("unselected project output group", rejected.get(output_file))
+            self.assertIn("p2p-rules-other", rejected)
+            self.assertNotIn("p2p-rules-other/01-inventory.log", rejected)
+            self.assertEqual({}, other_selected)
+            self.assertIn("p2p-rules", other_rejected)
 
     def test_existing_output_is_kept_and_no_partial_is_left(self):
         # 指导 :476「清自己的临时文件，保旧 bundle」。

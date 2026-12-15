@@ -265,6 +265,8 @@ class SwitchStatusV5Workflow(unittest.TestCase):
     """8.17 real workflow: the real IB converter publishes a CVT -> page counts P -> no page writes."""
 
     def run_converter(self, root, project):
+        from test_cases.test_ib_cvt_project_output import link_project_cvt_template
+
         converter = ROOT / "ztp/config/nvos/template/P2P/p2p-to-validation.py"
         config = root / "ztp/config"
         p2p_dir = config / "nvos/template/P2P"
@@ -282,6 +284,7 @@ class SwitchStatusV5Workflow(unittest.TestCase):
             (day0 / "activate-project").symlink_to(project)
             (p2p_dir / "p2p.xlsx").symlink_to(day0 / "activate-project/p2p.xlsx")
             (p2p_dir / "output-p2p").symlink_to(day0 / "activate-project/99-output-p2p")
+        link_project_cvt_template(p2p_dir, project)
         for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n*spine*\n\n[server]\n*server*\n"),
                            ("02-port-mapping.log", ""), ("03-splitter.log", "")):
             (p2p_dir / name).write_text(text, encoding="utf-8")

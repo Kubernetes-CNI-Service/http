@@ -43,6 +43,66 @@ def write_p2p(path: Path) -> None:
     book.close()
 
 
+CVT_STEP2_HEADERS = {
+    "Nodes": "FabricId Rack Unit TrayIndex NodeName NodeType NodeOs NodeModel ServerProfile Managed CredentialProfile IP",
+    "DC Floor Layout": "FabricId DataHall ScalableUnit Rack RackType RackGroup",
+    "Links": "Protocol A-Node A-Port A-Module-PN A-Connector A-MPO-Connector Z-Node Z-Port Z-MPO-Connector Source-Ref",
+    "Server Profile": "ServerProfile PhysicalPort RDMAName CustomNICName NICOSName PCIAddress",
+}
+
+
+def write_one_port_cvt_template(directory: Path) -> Path:
+    """An operator's public one-port project fixture, not the 8/8/4 release seed."""
+    directory.mkdir(exist_ok=True)
+    path = directory / "cvt-template.xlsx"
+    with xlsxwriter.Workbook(str(path)) as book:
+        for name, headers in CVT_STEP2_HEADERS.items():
+            sheet = book.add_worksheet(name)
+            sheet.write_row(0, 0, headers.split())
+            if name == "Server Profile":
+                sheet.write_row(1, 0, ("SMC_B300_CX8", "1", "mlx5_1", None, "ibp61s0", "0000:3d:00.0"))
+    return path
+
+
+def link_project_cvt_template(p2p_dir: Path, project: Path) -> None:
+    write_one_port_cvt_template(project / "p2p-rules")
+    (p2p_dir / "cvt-template.xlsx").symlink_to("../../../../../DAY0-Prepare/activate-project/p2p-rules/cvt-template.xlsx")
+
+
+def converter_layout(root: Path) -> tuple[Path, Path, Path]:
+    """root/ztp as load's ZTP_DIR with the converter and the links setup creates."""
+    config = root / "ztp/config"
+    p2p_dir = config / "nvos/template/P2P"
+    p2p_dir.mkdir(parents=True)
+    shutil.copy2(ROOT / "ztp/config/nvos/template/P2P/p2p-to-validation.py", p2p_dir / "p2p-to-validation.py")
+    (root / "ztp/tools").mkdir(parents=True, exist_ok=True)   # R-039: the converter's shared modules
+    for name in ("topology_rules.py", "ib_topology_provenance.py"):
+        shutil.copy2(ROOT / "ztp/tools" / name, root / "ztp/tools" / name)
+    (root / "tools").mkdir(exist_ok=True)   # may share the real worker fixture's tools directory
+    shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
+    shutil.copy2(ROOT / "tools/hostname_ranges.py", root / "tools/hostname_ranges.py")   # WP-12: compress
+    project = root / "DAY0-Prepare/fabric-a"
+    (project / "99-output-p2p").mkdir(parents=True)
+    write_p2p(project / "fabric-blue.xlsx")
+    (project / "p2p.xlsx").symlink_to("fabric-blue.xlsx")
+    # setup's links name the pointer, which selects the project (R-016 §2)
+    (root / "DAY0-Prepare/activate-project").symlink_to("fabric-a")
+    (p2p_dir / "p2p.xlsx").symlink_to("../../../../../DAY0-Prepare/activate-project/p2p.xlsx")
+    (p2p_dir / "output-p2p").symlink_to("../../../../../DAY0-Prepare/activate-project/99-output-p2p")
+    for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n\n[server]\n*server*\n"),
+                       ("02-port-mapping.log", ""), ("03-splitter.log", "")):
+        (p2p_dir / name).write_text(text, encoding="utf-8")
+    link_project_cvt_template(p2p_dir, project)
+    return p2p_dir, project, project / "fabric-blue.xlsx"
+
+
+def run_converter(p2p_dir: Path) -> None:
+    completed = subprocess.run([sys.executable, "-B", "p2p-to-validation.py"], cwd=p2p_dir,
+                               capture_output=True, text=True, timeout=120, check=False,
+                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
 class CvtProjectOutputDirectTest(unittest.TestCase):
     def setUp(self):
         self.converter = load_converter()
@@ -81,7 +141,7 @@ class ShippedInventoryRulesTest(unittest.TestCase):
 
     def test_ew_spine_and_ew_leaf_are_ib_switches_and_other_names_keep_their_type(self):
         converter = load_converter()
-        p2p = ROOT / "ztp/config/cumulus/template/P2P"
+        p2p = ROOT / "DAY0-Prepare/template/p2p-rules"
         rules = converter.RuleSet(p2p / "01-inventory.log", p2p / "02-port-mapping.log", p2p / "03-splitter.log")
         expected = {
             "ew-spine001.site.example.test": "IB-SW", "ew-leaf108": "IB-SW", "EW-LEAF001": "IB-SW",
@@ -99,7 +159,7 @@ DEVICES_CONFIG = ("hostname,type,eth0_ip\n"
                   "ufm01.site.example.test,server_ufm,192.0.2.30\n")
 INVENTORY_RULES = "[IB-SW]\n*ew-leaf*\n*ew-spine*\n\n[SMC-B300]\n*gpu*\n*hgx*\n\n[ufm]\n*ufm*\n"
 PORT_RULES = "[IB-SW]\n1to2#/1,sw#p1\n1to2#/2,sw#p2\n"
-SIX_CVT_ROLES = {"p2p", "inventory", "port_map", "splitter", "converter", "topology_rules"}
+BOUND_CVT_ROLES = {"p2p", "inventory", "port_map", "splitter", "converter", "topology_rules", "cvt_template"}
 
 
 def write_endpoint_sheets(path: Path, gpu_rows, switch_rows, *, name_first=True) -> None:
@@ -155,6 +215,7 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
         for name, text in (("01-inventory.log", INVENTORY_RULES), ("02-port-mapping.log", PORT_RULES),
                            ("03-splitter.log", "")):
             (p2p_dir / name).write_text(text, encoding="utf-8")
+        link_project_cvt_template(p2p_dir, project)
         completed = subprocess.run(
             [sys.executable, "-B", str(p2p_dir / "p2p-to-validation.py")],
             cwd=p2p_dir, text=True, capture_output=True, timeout=120, check=False,
@@ -188,16 +249,16 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
         self.assertIn("'Hostname'", completed.stdout)
         provenance = json.loads(Path(f"{cvt}.provenance.json").read_text(encoding="utf-8"))
         # Owner 2026-11-27 (04 Q-115 (c)): 02-devices_config.csv picks the name column but is no longer
-        # recorded; the CVT is bound to the six source roles only.
-        self.assertEqual(SIX_CVT_ROLES, set(provenance["sources"]), "Q-115: devices is not recorded")
+        # recorded; the CVT is bound to the six original source roles and the selected CVT template.
+        self.assertEqual(BOUND_CVT_ROLES, set(provenance["sources"]), "Q-115: devices is not recorded")
         # http dev 2026-11-27 (Q-115 (c) detail): the list's sha256 and the chosen name column stay beside
-        # the six roles as advisory fields for the closed loop's note; they are never verified.
+        # the verified roles as advisory fields for the closed loop's note; they are never verified.
         self.assertEqual(self.advisory(cvt, "hostname"), provenance.get("advisory"))
         sys.path.insert(0, str(ROOT / "ztp/tools"))
         try:
             from ib_topology_provenance import ProvenanceError, read_cvt_provenance
             self.assertEqual(read_cvt_provenance(cvt)["sources"], provenance["sources"])
-            # only a legacy `devices` entry may join the six roles: any other extra role is refused
+            # only a legacy `devices` entry may join the verified roles: any other extra role is refused
             sidecar = Path(f"{cvt}.provenance.json")
             provenance["sources"]["extra"] = provenance["sources"]["p2p"]
             sidecar.write_text(json.dumps(provenance), encoding="utf-8")
@@ -225,7 +286,7 @@ class CvtDeviceNameColumnTest(unittest.TestCase):
                 record = read_cvt_provenance(cvt)
             except ProvenanceError as exc:
                 self.fail(f"Q-115: editing 02-devices_config.csv must not make the CVT stale: {exc}")
-            self.assertEqual(SIX_CVT_ROLES, set(record["sources"]))
+            self.assertEqual(BOUND_CVT_ROLES, set(record["sources"]))
         finally:
             sys.path.remove(str(ROOT / "ztp/tools"))
 
@@ -293,6 +354,7 @@ class CvtProjectOutputWorkflowTest(unittest.TestCase):
             for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n\n[server]\n*server*\n"),
                                ("02-port-mapping.log", ""), ("03-splitter.log", "")):
                 (p2p_dir / name).write_text(text, encoding="utf-8")
+            link_project_cvt_template(p2p_dir, project)
             completed = subprocess.run(
                 [sys.executable, "-B", str(p2p_dir / "p2p-to-validation.py")],
                 cwd=p2p_dir, text=True, capture_output=True, timeout=120, check=False,

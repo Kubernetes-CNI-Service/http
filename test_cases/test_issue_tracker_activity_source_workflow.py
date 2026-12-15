@@ -38,6 +38,47 @@ def _info(local_port: str, remote_host: str, remote_port: str) -> bytes:
 
 
 class EthActivitySourceWorkflowTests(unittest.TestCase):
+    def test_missing_project_inventory_does_not_publish_discovered_archive_link(self):
+        from contextlib import redirect_stderr
+        from test_cases.module_loader import load_script
+        analyzer = load_script("lldp_no_project", ANALYZER)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            p2p = root / "ztp/config/cumulus/template/P2P"
+            p2p.mkdir(parents=True)
+            day = root / "DAY0-Prepare"
+            seed = day / "template/p2p-rules/01-inventory.log"
+            seed.parent.mkdir(parents=True)
+            seed.write_text("[Eth-SW]\n*\n")
+            (p2p / "01-inventory.log").symlink_to(day / "activate-project/p2p-rules/01-inventory.log")
+            dot = root / "planned.dot"
+            dot.write_text('graph topology {\n"leaf-a":"swp1" -- "leaf-z":"swp2";\n}\n')
+            archive_dir = root / "eth-info"
+            archive_dir.mkdir()
+            with tarfile.open(archive_dir / "collection.tgz", "w:gz") as bundle:
+                for name, body in (("leaf-a.info", _info("swp1", "leaf-z", "swp2")),
+                                   ("leaf-z.info", _info("swp2", "leaf-a", "swp1"))):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(body)
+                    bundle.addfile(member, io.BytesIO(body))
+            output = root / "reports"
+            with mock.patch.object(analyzer, "CUMULUS_P2P_DIR", p2p), redirect_stderr(io.StringIO()) as errors:
+                rc = analyzer.main(["--dot", str(dot), "--archive-dir", str(archive_dir),
+                                    "--output-dir", str(output)])
+            self.assertEqual(2, rc)
+            self.assertIn("inventory file not found", errors.getvalue())
+            self.assertFalse(output.exists(), "missing rules must not create a result directory or archive link")
+            # A manual analysis with explicit inventory does not require an active project.
+            manual = root / "manual-inventory.log"
+            manual.write_text("[Eth-SW]\nleaf-*\n")
+            with mock.patch.object(analyzer, "CUMULUS_P2P_DIR", p2p):
+                rc = analyzer.main(["--dot", str(dot), "--archive-dir", str(archive_dir),
+                                    "--output-dir", str(output), "--inventory", str(manual)])
+            self.assertEqual(0, rc)
+            self.assertTrue((output / "collection.tgz").is_symlink())
+            self.assertEqual(archive_dir / "collection.tgz", (output / "collection.tgz").resolve())
+            self.assertTrue((output / "collection-ethernet-topology-validation.xlsx").is_file())
+
     def test_analyzer_frozen_input_rejects_same_size_midcopy_rewrite(self):
         spec = importlib.util.spec_from_file_location("eth_activity_analyzer", ANALYZER)
         assert spec is not None and spec.loader is not None

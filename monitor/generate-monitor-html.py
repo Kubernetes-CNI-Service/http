@@ -1917,6 +1917,7 @@ _TOPOLOGY_SHEETS = (
     ("Missing", "Missing_Links"),
     ("Undefined", "Undefined_Links"),
 )
+_IB_UNCHECKED_SHEET = ("Unchecked", "Unchecked_Links")
 _TOPOLOGY_FILTER_MODES = (
     ("contains", "Contains"),
     ("not_contains", "Not Contains"),
@@ -2133,7 +2134,7 @@ def read_xlsx_tables(path: Path) -> dict[str, list[list[object]]]:
         return tables
 
 
-def load_topology_report(path: Path) -> dict:
+def load_topology_report(path: Path, *, network: str = "") -> dict:
     """读取单个拓扑验证工作簿。"""
     tables = read_xlsx_tables(path)
     summary_rows = tables.get("Summary", [])
@@ -2143,7 +2144,10 @@ def load_topology_report(path: Path) -> dict:
     }
     sections = []
     counts = {}
-    for label, sheet_name in _TOPOLOGY_SHEETS:
+    sheets = _TOPOLOGY_SHEETS
+    if network == "infiniband" and _IB_UNCHECKED_SHEET[1] in tables:
+        sheets += (_IB_UNCHECKED_SHEET,)
+    for label, sheet_name in sheets:
         rows = tables.get(sheet_name, [])
         headers = [str(value) for value in rows[0]] if rows else []
         data_rows = sorted(
@@ -2161,6 +2165,8 @@ def load_topology_report(path: Path) -> dict:
             if all(counts.get(label, 0) == 0 for label in ("Miswired", "Missing", "Undefined"))
             else "FAIL"
         )
+    if result == "PASS" and counts.get("Unchecked"):
+        result = "INCOMPLETE"
     return {
         "path": path,
         "source": path.name,
@@ -2232,7 +2238,7 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
     environments = selected_environments(scope)
     selected: dict[str, dict] = {}
     for path in paths:
-        report = load_topology_report(path)
+        report = load_topology_report(path, network=network)
         for environment in topology_report_environments(report):
             if environment in environments:
                 selected.setdefault(environment, report)
@@ -2240,8 +2246,11 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
             break
 
     sections = []
-    counts = {label: 0 for label, _sheet in _TOPOLOGY_SHEETS}
-    for label, sheet_name in _TOPOLOGY_SHEETS:
+    counts = {}
+    sheets = _TOPOLOGY_SHEETS
+    if any("Unchecked" in report["counts"] for report in selected.values()):
+        sheets += (_IB_UNCHECKED_SHEET,)
+    for label, sheet_name in sheets:
         headers: list[str] = []
         rows: list[list[object]] = []
         environment_rows: dict[str, list[list[object]]] = {
@@ -2288,6 +2297,7 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
     result = (
         "FAIL" if "FAIL" in results
         else "ERROR" if "ERROR" in results
+        else "INCOMPLETE" if "Unchecked" in counts and (counts["Unchecked"] or "INCOMPLETE" in results)
         else "PASS" if results and results == {"PASS"}
         else "NO DATA"
     )
@@ -2338,7 +2348,7 @@ def render_topology_tables(
     prefix: str,
     hidden_headers: tuple[str, ...] = (),
 ) -> tuple[str, list[str]]:
-    """将四类验证结果渲染为独立表格，并返回可筛选状态列表。"""
+    """渲染报告中的各类验证结果，并返回可筛选状态列表。"""
     blocks: list[str] = []
     statuses: set[str] = set()
     hidden = {header.strip().casefold() for header in hidden_headers}
@@ -2459,7 +2469,7 @@ def render_topology_panel(
     title: str,
     hidden_headers: tuple[str, ...] = (),
 ) -> str:
-    """渲染一个网络的拓扑验证页签，四类结果在同一页内连续展示。"""
+    """渲染一个网络的拓扑验证页签，按报告支持的类别展示。"""
     prefix = f"{panel_name}-topo"
     tables, statuses = render_topology_tables(topology, prefix, hidden_headers)
     counts = topology.get("counts", {})
@@ -2501,6 +2511,7 @@ def render_topology_panel(
     <span class="topo-count topo-miswired">Miswired {counts.get('Miswired', 0)}</span>
     <span class="topo-count topo-missing">Missing {counts.get('Missing', 0)}</span>
     <span class="topo-count topo-undefined">Undefined {counts.get('Undefined', 0)}</span>
+    {f'<span class="topo-count topo-unknown">Unchecked {counts["Unchecked"]}</span>' if "Unchecked" in counts else ""}
     {download}
   </div>
   <div class="topo-toolbar">
@@ -2518,6 +2529,7 @@ def render_topology_panel(
         <option value="miswired">Miswired</option>
         <option value="missing">Missing</option>
         <option value="undefined">Undefined</option>
+        {'<option value="unchecked">Unchecked</option>' if "Unchecked" in counts else ""}
       </select>
     </label>
     <label>状态：

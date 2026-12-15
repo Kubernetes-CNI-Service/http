@@ -15,6 +15,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import pandas as pd
 
@@ -51,6 +52,12 @@ class PlanResult:
     mapping_failed: pd.DataFrame = field(default_factory=pd.DataFrame)
     endpoint_conflicts: pd.DataFrame = field(default_factory=pd.DataFrame)
     raw_count: int = 0
+    unclassified: pd.DataFrame = field(default_factory=pd.DataFrame)
+
+    def unchecked_links(self) -> pd.DataFrame:
+        # Unclassified rows are removed before translation. A row with two
+        # unknown ends, or two bad RDMA names, is still one physical wire.
+        return pd.concat([self.unclassified, self.mapping_failed], ignore_index=True)
 
 
 @dataclass
@@ -247,11 +254,12 @@ def detect_plan_format(sheets: dict[str, pd.DataFrame]) -> str:
     )
 
 
-def parse_plan(path: Path, profile_catalog: Path | None = None) -> PlanResult:
+def parse_plan(path: Path, profile_catalog: Path | None = None, *,
+               device_type_for: Callable[[str], str] | None = None) -> PlanResult:
     sheets = pd.read_excel(path, sheet_name=None, engine="openpyxl", dtype=str)
     format_name = detect_plan_format(sheets)
     if format_name == "cvt":
-        return parse_cvt_plan(sheets, load_profile_catalog(profile_catalog))
+        return parse_cvt_plan(sheets, load_profile_catalog(profile_catalog), device_type_for=device_type_for)
     return parse_legacy_plan(sheets)
 
 
@@ -377,7 +385,8 @@ def _catalog_port_map(
 
 
 def parse_cvt_plan(
-    sheets: dict[str, pd.DataFrame], catalog: list[dict[str, str]]
+    sheets: dict[str, pd.DataFrame], catalog: list[dict[str, str]], *,
+    device_type_for: Callable[[str], str] | None = None,
 ) -> PlanResult:
     nodes = _normalize_frame(sheets["Nodes"])
     links_sheet = _normalize_frame(sheets["Links"])
@@ -389,6 +398,22 @@ def parse_cvt_plan(
     if not required_links.issubset(links_sheet.columns):
         raise ValueError(f"CVT Links missing columns: {sorted(required_links - set(links_sheet.columns))}")
 
+    # Preserve the original row reference before filtering or deduplicating.
+    refs = links_sheet.get("Source-Ref", [""] * len(links_sheet))
+    links_sheet["Source-Ref"] = [clean_text(value) or f"Links!{row}"
+                                 for row, value in enumerate(refs, 2)]
+    unclassified = []
+    if device_type_for is not None:
+        keep = []
+        for row in links_sheet.to_dict("records"):
+            ends = (row["A-Node"], row["Z-Node"])
+            missing = [n for n in dict.fromkeys(ends) if n and device_type_for(n) == "unknown"]
+            keep.append(not missing)
+            if missing:
+                unclassified.append({"SrcDevice": ends[0], "SrcPort_Alias": row["A-Port"],
+                                     "DstDevice": ends[1], "DstPort_Alias": row["Z-Port"],
+                                     "Source-Ref": row["Source-Ref"], "Reason": "未归类：" + "、".join(missing)})
+        links_sheet = links_sheet.loc[keep].copy()
     if "Protocol" in links_sheet.columns:
         links_sheet = links_sheet[links_sheet["Protocol"].str.casefold() == "ib"].copy()
     node_info: dict[str, dict[str, str]] = {}
@@ -419,7 +444,7 @@ def parse_cvt_plan(
                     workbook_profiles.setdefault(profile.casefold(), {})[port_key(alias)] = target
 
     required = ["A-Node", "A-Port", "Z-Node", "Z-Port"]
-    raw_count = len(links_sheet)
+    raw_count = len(links_sheet) + len(unclassified)
     incomplete_mask = links_sheet[required].apply(
         lambda row: any(not clean_text(value) for value in row), axis=1
     )
@@ -450,7 +475,7 @@ def parse_cvt_plan(
 
     output = []
     failures = []
-    for excel_row, (_, row) in enumerate(complete.iterrows(), start=2):
+    for _, row in complete.iterrows():
         a_node, z_node = row["A-Node"], row["Z-Node"]
         a_alias, z_alias = port_alias(row["A-Port"]), port_alias(row["Z-Port"])
         a_port, a_type, a_error = translate(a_node, a_alias)
@@ -461,7 +486,7 @@ def parse_cvt_plan(
             a_port, z_port = z_port, a_port
             a_type, z_type = z_type, a_type
             a_error, z_error = z_error, a_error
-        source_ref = clean_text(row.get("Source-Ref")) or f"Links!{excel_row}"
+        source_ref = row["Source-Ref"]
         record = {
             "SrcDevice": a_node, "SrcPort_Alias": a_alias, "SrcPort": a_port,
             "DstDevice": z_node, "DstPort_Alias": z_alias, "DstPort": z_port,
@@ -480,6 +505,7 @@ def parse_cvt_plan(
         duplicates=duplicates,
         mapping_failed=pd.DataFrame(failures, columns=PLAN_COLUMNS + ["Reason"]),
         endpoint_conflicts=conflicts, raw_count=raw_count,
+        unclassified=pd.DataFrame(unclassified, columns=PLAN_COLUMNS + ["Reason"]),
     )
 
 
@@ -638,7 +664,33 @@ def build_actual_links_from_iblinkinfo(path: Path) -> tuple[ActualResult, pd.Dat
     )
 
 
-def compare_links(actual: pd.DataFrame, planned: pd.DataFrame) -> CompareResult:
+def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
+                  mapping_failed: pd.DataFrame | None = None) -> CompareResult:
+    result = _compare_mapped_links(actual, planned)
+    if mapping_failed is None or mapping_failed.empty or result.undefined.empty:
+        return result
+
+    # CVT rows with a known switch port and host but no RDMA mapping
+    # already count as unchecked. They can never establish a match.
+    peers = {}
+    for row in mapping_failed.itertuples():
+        if (is_switch_type(row.SrcType) and row.SrcPort
+                and is_host_type(row.DstType) and not row.DstPort):
+            key = (device_key(row.SrcDevice), port_key(row.SrcPort))
+            peers.setdefault(key, []).append(device_key(row.DstDevice))
+    if not peers:
+        return result
+
+    resolve = _actual_device_key_resolver(pd.concat([planned, mapping_failed], ignore_index=True))
+    keep = []
+    for row in result.undefined.itertuples():
+        source = (resolve(row.SrcDevice), port_key(row.SrcPort))
+        keep.append(peers.get(source) != [resolve(row.DstDevice)])
+    result.undefined = result.undefined.loc[keep].reset_index(drop=True)
+    return result
+
+
+def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame) -> CompareResult:
     actual_valid, actual_conflicts = _find_endpoint_conflicts(actual)
     if planned.empty or actual_valid.empty:
         return CompareResult(
@@ -673,6 +725,18 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame) -> CompareResult:
     )
     matching = merged.loc[match_mask].copy()
     miswired = merged.loc[(merged["_merge"] == "both") & ~match_mask].copy()
+    # Same planned server, different observed HCA: advise a local check, not a profile change.
+    # A cable to another host or switch remains an ordinary wrong destination.
+    if not miswired.empty and "DstType" in miswired:
+        hca = r"(?:mlx5_\d+|hca-\d+)"
+        local_hca = (miswired["DstType"].map(is_host_type)
+                     & miswired["_DstDeviceKey"].eq(miswired["_ActualDstDeviceKey"])
+                     & miswired["_DstPortKey"].str.fullmatch(hca, na=False)
+                     & miswired["_ActualDstPortKey"].str.fullmatch(hca, na=False))
+        if local_hca.any():
+            miswired.loc[local_hca, "Operator action"] = (
+                "实测 HCA 与同批预期不符，请核查该服务器的本机配置；不要改动共用的 Server Profile。"
+            )
     missing = merged.loc[merged["_merge"] == "left_only"].copy()
     undefined = merged.loc[merged["_merge"] == "right_only"].copy()
 

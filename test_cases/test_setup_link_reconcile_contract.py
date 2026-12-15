@@ -130,7 +130,7 @@ def no_prompt(*_args, **_kwargs):
     raise AssertionError("R-014 第 1 条: setup never asks before replacing a managed link")
 
 
-def run_setup(root: Path, project: Path) -> tuple[str, int, object]:
+def run_setup(root: Path, project: Path, *, confirm_switch=False) -> tuple[str, int, object]:
     """The real _setup_impl; only input validation, the operator key and the closing hints are inert.
 
     Returns (output, link errors, SystemExit code or None when setup ran to its end).
@@ -138,7 +138,9 @@ def run_setup(root: Path, project: Path) -> tuple[str, int, object]:
     output = io.StringIO()
     exited = None
     with ExitStack() as stack:
-        stack.enter_context(mock.patch.multiple(SETUP, **setup_globals(root)))
+        settings = setup_globals(root)
+        settings["_CONFIRM_PROJECT_SWITCH"] = confirm_switch
+        stack.enter_context(mock.patch.multiple(SETUP, **settings))
         for name, value in (("_require_r22_subnet_input", (False, False, "fixture")),
                             ("_r22_subnet_source_fingerprint", "fixture"),
                             ("_validate_project", True),
@@ -306,6 +308,59 @@ class ReconcileEngineTest(unittest.TestCase):
 
 class TableRowsTest(unittest.TestCase):
     """The engine walks every setup row of the G12 table, including the WP-1 rows no older stage made."""
+
+    def test_nvos_cvt_template_follows_active_project_after_real_setup_and_cleanup(self):
+        import shutil
+        import subprocess
+        import zipfile
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        leaf = "cvt-template.xlsx"
+        member = "p2p-rules/" + leaf
+        seed = subprocess.check_output(["git", "show", "HEAD:DAY0-Prepare/template/" + member], cwd=ROOT)
+        buf = io.BytesIO(seed)
+        with zipfile.ZipFile(buf, "a") as book:
+            book.comment = b"public site B's edited template"
+        b_bytes = buf.getvalue()
+        self.assertNotEqual(seed, b_bytes)
+        with tempfile.TemporaryDirectory(dir=owned_test_root()) as tmp:
+            root = Path(tmp).resolve()
+            a = build_tree(root, template={member: seed})
+            b = a.with_name("site-b")
+            shutil.copytree(a, b)
+            (b / member).parent.mkdir()
+            (b / member).write_bytes(b_bytes)
+            nvos = root / "ztp/config/nvos/template/P2P"
+            cumulus = root / "ztp/config/cumulus/template/P2P"
+            for directory in (nvos, cumulus):
+                directory.mkdir(parents=True)
+            bridge = nvos / leaf
+            self.assertFalse(os.path.lexists(bridge))
+            # Same basename in Cumulus and an old workbook alias in NVOS remain retired.
+            old = (cumulus / leaf, nvos / "old-plan.xlsx")
+            for link in old:
+                link.symlink_to("obsolete-workbook")
+
+            out, errors, exited = run_setup(root, a)
+            self.assertEqual((0, None), (errors, exited), out)
+            expected = "../../../../../DAY0-Prepare/activate-project/" + member
+            self.assertTrue(bridge.is_symlink())
+            self.assertEqual(expected, os.readlink(bridge))
+            link_id = (bridge.lstat().st_dev, bridge.lstat().st_ino)
+            self.assertEqual(a.name, os.readlink(a.parent / "activate-project"))
+            self.assertTrue(bridge.samefile(a / member))
+            self.assertEqual(seed, bridge.read_bytes())
+            self.assertFalse(any(os.path.lexists(link) for link in old))
+
+            out, errors, exited = run_setup(root, b, confirm_switch=True)
+            self.assertEqual((0, None), (errors, exited), out)
+            self.assertEqual(b.name, os.readlink(b.parent / "activate-project"))
+            self.assertEqual(expected, os.readlink(bridge))
+            self.assertEqual(link_id, (bridge.lstat().st_dev, bridge.lstat().st_ino))
+            self.assertTrue(bridge.samefile(b / member))
+            self.assertEqual(b_bytes, bridge.read_bytes())
+            self.assertEqual(seed, (a / member).read_bytes())
+            self.assertFalse(any(os.path.lexists(link) for link in old))
 
     def test_setup_reconciles_every_setup_row_and_optional_rows_may_dangle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -485,6 +540,73 @@ class PublicKeyLinksTest(unittest.TestCase):
 
 class TemplateCompletionTest(unittest.TestCase):
     """详细工作指导 WP-2: setup's _initialize_project_from_template is the only implementation."""
+
+    def test_setup_and_load_backfill_the_shipped_cvt_for_b_without_overwriting_either_project(self):
+        """WP-7 §32.2/32.3: provision a missing project copy, never update an operator's copy."""
+        import subprocess
+        import zipfile
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        member = Path("p2p-rules/cvt-template.xlsx")
+        ref = f"HEAD:DAY0-Prepare/template/{member.as_posix()}"
+        tracked = subprocess.run(["git", "show", ref], cwd=ROOT, capture_output=True, check=False)
+        self.assertEqual(tracked.returncode, 0, "the release tree must first ship the CVT template")
+        seed = tracked.stdout
+
+        def customized(label):
+            # Preserve a valid public workbook; distinguish the two operator copies by ZIP comment.
+            buf = io.BytesIO(seed)
+            with zipfile.ZipFile(buf, "a") as archive:
+                archive.comment = label
+            return buf.getvalue()
+
+        def stamp(path):
+            s = path.lstat()
+            return (s.st_dev, s.st_ino, s.st_mode, s.st_mtime_ns, s.st_ctime_ns)
+
+        for entry in ("setup", "load"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory(dir=owned_test_root()) as tmp:
+                day0 = Path(tmp).resolve() / "DAY0-Prepare"
+                template, a, b = (day0 / name for name in ("template", "fabric-a", "fabric-b"))
+                for parent in (template, a, b):
+                    (parent / member.parent).mkdir(parents=True)
+                # Only the template, never B, receives the tracked release seed from the fixture.
+                (template / member).write_bytes(seed)
+                (a / member).write_bytes(customized(b"PUBLIC Active A"))
+                pointer = day0 / "activate-project"
+                pointer.symlink_to(a.name)
+                active = (snapshot(a), stamp(a / member), os.readlink(pointer), stamp(pointer))
+                def sync():
+                    if entry == "setup":
+                        with mock.patch.multiple(SETUP, HERE=str(day0), HTTP_BASE=str(day0.parent)):
+                            output, errors = self.complete(template, b)
+                        self.assertEqual(errors, 0, output)
+                    else:
+                        # Preserve load's real setup-module loader and both completion functions.
+                        # initialize_from_template changes the cached module's globals; restore them.
+                        backend = LOAD._setup_module()
+                        with mock.patch.multiple(backend, HERE=str(day0), HTTP_BASE=str(day0.parent),
+                                                 TEMPLATE_DIR=str(template), _DRY_RUN=False, _LINK_ERRORS=0), \
+                                mock.patch.multiple(LOAD, HERE=day0, TEMPLATE_DIR=template), \
+                                redirect_stdout(io.StringIO()):
+                            LOAD.initialize_from_template(b)
+                    self.assertEqual(active, (snapshot(a), stamp(a / member), os.readlink(pointer), stamp(pointer)))
+
+                target = b / member
+                self.assertFalse(os.path.lexists(target))
+                sync()
+                self.assertTrue(stat.S_ISREG(target.lstat().st_mode))
+                self.assertFalse(target.samefile(template / member))
+                self.assertEqual(target.read_bytes(), seed)
+                owner_copy = customized(b"PUBLIC Customized B")
+                self.assertNotEqual(owner_copy, seed)
+                target.write_bytes(owner_copy)
+                before = stamp(target)
+                revised = customized(b"PUBLIC Revised template")
+                (template / member).write_bytes(revised)
+                sync()
+                self.assertEqual((target.read_bytes(), stamp(target)), (owner_copy, before))
+                self.assertEqual((template / member).read_bytes(), revised)
 
     def complete(self, template: Path, project: Path, *, dry_run=False) -> tuple[str, int]:
         output = io.StringIO()

@@ -17,7 +17,7 @@ from test_cases.test_splitter_profile_breakout_workflow import P2P
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INVENTORY = ROOT / "ztp/config/cumulus/template/P2P/01-inventory.log"
+INVENTORY = ROOT / "DAY0-Prepare/template/p2p-rules/01-inventory.log"
 ZTP = "ztp-server"
 BCM = "AIR-Rack-BCM-A"
 UFM = "AIR-site-UfM-01"

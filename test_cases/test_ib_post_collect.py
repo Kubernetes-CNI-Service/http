@@ -21,6 +21,7 @@ from unittest import mock
 import xlsxwriter
 
 from test_cases.test_ib_analysis_domain import write_ibdiagnet_fixture
+from test_cases.test_ib_cvt_project_output import write_one_port_cvt_template
 from test_cases.test_project_contracts import load_module
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -221,6 +222,59 @@ class IbPostCollectDirectTest(unittest.TestCase):
         self.assertEqual(2, self.module.main(["--archive", str(self.archive())]))
 
 
+class IbUncheckedPageTest(unittest.TestCase):
+    def test_scoped_original_links_are_unchecked_not_miswired_or_passed(self):
+        page = load_module("p1_scoped_unchecked_page", ROOT / "monitor/generate-monitor-html.py")
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            report = out / "ibdiagnet-topology-validation.xlsx"
+            rows = (
+                ("leaf01", "sw1p1", "amber", "IB1", "CL links!2", "RDMA absent"),
+                ("air-leaf02", "sw1p1", "air-birch", "IB2", "CL links!3", "RDMA absent"),
+                ("air-leaf03", "sw1p1", "air-birch", "IB3", "CL links!4", "RDMA absent"),
+            )
+            headers = ("SrcDevice", "SrcPort_Alias", "DstDevice", "DstPort_Alias", "Source-Ref", "Reason")
+            for mark in ("PASS", "FAIL", "ERROR"):
+                with xlsxwriter.Workbook(str(report)) as book:
+                    summary = book.add_worksheet("Summary")
+                    for i, row in enumerate((("Item", "Value"), ("Validation Result", mark), ("Unchecked Links", 3))):
+                        summary.write_row(i, 0, row)
+                    sheet = book.add_worksheet("Unchecked_Links")
+                    for i, row in enumerate((headers, *rows)):
+                        sheet.write_row(i, 0, row)
+                for scope, expected in (("prod", (rows[0],)), ("air", rows[1:]), ("all", rows)):
+                    with self.subTest(mark=mark, scope=scope):
+                        tab = page.load_topology_validation(out, "infiniband", scope)
+                        self.assertEqual(mark if mark != "PASS" else "INCOMPLETE", tab["result"])
+                        self.assertEqual((len(expected), 0), (tab["counts"]["Unchecked"], tab["counts"]["Miswired"]))
+                        section = next(s for s in tab["sections"] if s["label"] == "Unchecked")
+                        self.assertCountEqual(expected, [tuple(r) for r in section["rows"]])
+                        html = page.render_topology_panel(tab, "itop", "InfiniBand")
+                        self.assertIn(f"Unchecked {len(expected)}", html)
+                        self.assertIn('<option value="unchecked">', html)
+                        for row in rows:
+                            self.assertEqual(row in expected, f"<td>{row[4]}</td>" in html)
+
+    def test_old_ib_and_ethernet_keep_four_results(self):
+        page = load_module("p1_previous_topology_page", ROOT / "monitor/generate-monitor-html.py")
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            for network, filename in (("infiniband", "iblinkinfo-topology-validation.xlsx"),
+                                      ("ethernet", "ethernet-topology-validation.xlsx")):
+                with xlsxwriter.Workbook(str(out / filename)) as book:
+                    summary = book.add_worksheet("Summary")
+                    summary.write_row(0, 0, ("Item", "Value"))
+                    summary.write_row(1, 0, ("Validation Result", "PASS"))
+                    if network == "ethernet":
+                        sheet = book.add_worksheet("Unchecked_Links")
+                        sheet.write_row(0, 0, ("SrcDevice", "DstDevice"))
+                        sheet.write_row(1, 0, ("leaf01", "other01"))
+                tab = page.load_topology_validation(out, network, "prod")
+                self.assertEqual(["Matching", "Miswired", "Missing", "Undefined"], list(tab["counts"]))
+                self.assertEqual("PASS", tab["result"])
+                self.assertNotIn("Unchecked", page.render_topology_panel(tab, "topo", network))
+
+
 class IbPagePartialNoticeTest(unittest.TestCase):
     """I-065 8.2 item 4: the IB Link Validation page reads the collector metadata only from a receipt that
     names this report's bytes, adds the fixed suffix after the original collection text in the existing
@@ -304,6 +358,7 @@ class IbPostCollectRealAnalyzerWorkflowTest(unittest.TestCase):
             (project / "p2p.xlsx").symlink_to(p2p.name)
             setup = root / "converter"
             setup.mkdir()
+            write_one_port_cvt_template(setup)
             # [IB-SW] as in the real template inventory: a section name with "-sw" makes a switch
             for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n\n[server]\n*server*\n"),
                                ("02-port-mapping.log", ""), ("03-splitter.log", "")):
@@ -411,6 +466,7 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
             devices.write_text("hostname,type,eth0_ip\nleaf01,ib,192.0.2.11\n", encoding="utf-8")
             setup = root / "converter"
             setup.mkdir()
+            write_one_port_cvt_template(setup)
             for name, text in (("01-inventory.log", "[IB-SW]\n*leaf*\n\n[server]\n*server*\n"),
                                ("02-port-mapping.log", ""), ("03-splitter.log", "")):
                 (setup / name).write_text(text, encoding="utf-8")
@@ -470,7 +526,7 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
             self.assertEqual(f"Production: {report_name}", tab["source"])
             self.assertEqual("PASS", tab["result"])
 
-            # the six required sources still stop the loop: here the inventory rules change
+            # the seven required sources still stop the loop: here the inventory rules change
             (setup / "01-inventory.log").write_text("[IB-SW]\n*leaf*\n*spine*\n\n[server]\n*server*\n",
                                                     encoding="utf-8")
             refused, refused_report = self.run_post_collect(monitor, data, "20261127-0320-prod-0123456789abcdef")

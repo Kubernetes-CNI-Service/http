@@ -439,8 +439,13 @@ class ProjectLinkInputsWorkflowTests(unittest.TestCase):
         p2p_receipt = json.loads(archive_bytes(archive, f"{project_prefix}03-selected-p2p.json"))
         self.assertEqual(selected.name, p2p_receipt["basename"])
         self.assertNotIn(f"{project_prefix}p2p.xlsx", members)
+        # The selected project's p2p-rules/ is shipped (WP-7); the external
+        # workbook directory p2p/ and every other p2p-prefixed path are not.
+        rules = f"{project_prefix}p2p-rules"
+        self.assertTrue(members[f"{rules}/01-inventory.log"].isfile())
         self.assertEqual(
-            [], [name for name in members if name.startswith(f"{project_prefix}p2p")],
+            [], [name for name in members if name.startswith(f"{project_prefix}p2p")
+                 and name != rules and not name.startswith(rules + "/")],
         )
         self.assertEqual(
             [], [name for name, member in members.items()

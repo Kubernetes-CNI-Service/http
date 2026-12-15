@@ -246,8 +246,7 @@ def _private_real_chain(
     resources = (
         "ztp/tools/nvue_normalizer.py",
         "ztp/tools/topology_rules.py",
-        "ztp/config/cumulus/template/P2P/lldpq-template.dot",
-        "ztp/config/cumulus/template/P2P/air-template-no-oob.json",
+        "ztp/tools/ib_topology_provenance.py",
         "ztp/config/cumulus/default.yaml",
         "ztp/tools/sample_links.py",
         *REAL_CHILD_SCRIPTS,
@@ -266,10 +265,18 @@ def _private_real_chain(
         path.symlink_to(os.path.relpath(target, path.parent))
 
     p2p = ztp / "config/cumulus/template/P2P"
-    link(p2p / "p2p.xlsx", project / "p2p.xlsx")
-    (p2p / "01-inventory.log").write_text("[Eth-SW]\nBorder01\nBorder02\n")
-    (p2p / "02-port-mapping.log").write_text("[Eth-SW]\nswp53,swp53\n")
-    (p2p / "output-p2p").mkdir()
+    active = project.parent / "activate-project"
+    rules = project / "p2p-rules"
+    rules.mkdir()
+    (rules / "01-inventory.log").write_text("[Eth-SW]\nBorder01\nBorder02\n")
+    (rules / "02-port-mapping.log").write_text("[Eth-SW]\nswp53,swp53\n")
+    for leaf in ("lldpq-template.dot", "air-template-no-oob.json"):
+        shutil.copy2(ROOT / "DAY0-Prepare/template/p2p-rules" / leaf, rules / leaf)
+    for leaf in ("01-inventory.log", "02-port-mapping.log", "lldpq-template.dot", "air-template-no-oob.json"):
+        link(p2p / leaf, active / "p2p-rules" / leaf)
+    link(p2p / "p2p.xlsx", active / "p2p.xlsx")
+    (project / "99-output-p2p").mkdir()
+    link(p2p / "output-p2p", active / "99-output-p2p")
     for directory in (ztp / "config/isc-dhcp-server", ztp / "config/cumulus/template"):
         link(directory / "01-global.yaml", global_file)
         link(directory / "02-devices_config.csv", project / "02-devices_config.csv")

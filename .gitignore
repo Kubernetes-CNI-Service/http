@@ -157,6 +157,14 @@ core.*
 !/DAY0-Prepare/template/
 /DAY0-Prepare/template/**
 !/DAY0-Prepare/template/README.txt
+!/DAY0-Prepare/template/p2p-rules/
+!/DAY0-Prepare/template/p2p-rules/01-inventory.log
+!/DAY0-Prepare/template/p2p-rules/02-port-mapping.log
+!/DAY0-Prepare/template/p2p-rules/03-splitter.log
+!/DAY0-Prepare/template/p2p-rules/cvt-template.xlsx
+!/DAY0-Prepare/template/p2p-rules/lldpq-template.dot
+!/DAY0-Prepare/template/p2p-rules/air-template-no-oob.json
+!/DAY0-Prepare/template/p2p-rules/air-template.json
 # R-016 §7: the active-project pointer and its atomic temp are host runtime
 # links; /DAY0-Prepare/*/ above matches directories only.
 /DAY0-Prepare/activate-project

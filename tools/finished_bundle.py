@@ -83,6 +83,7 @@ PROJECT_ALLOWED_PATHS: tuple[tuple[str, str], ...] = (
     ("01-global.yaml", "global input"),
     ("02-*.csv", "device and subnet inputs"),
     ("p2p.xlsx", "selected P2P workbook"),
+    ("p2p-rules/", "selected-project P2P rules"),
     ("*[Pp]2[Pp]*.[Xx][Ll][Ss][Xx]", "original P2P workbook"),
     ("ib.csv", "IB inventory input"),
     ("03-air-topology-policy.json", "AIR topology policy"),
@@ -503,6 +504,11 @@ def project_member_rejection(relative: str, *, is_directory: bool,
     if relative in managed_keys:
         return "management-server public key"
     parts = PurePosixPath(relative).parts
+    # Carry rule inputs, not unselected outputs below the newly admitted tree.
+    if parts[:1] == ("p2p-rules",) and any(
+        part.startswith("99-output-") for part in parts[1:]
+    ):
+        return "unselected project output group"
     for depth in range(1, len(parts)):
         if _matches("/".join(parts[:depth]), True, PROJECT_ALLOWED_PATHS,
                     plain_matches_directories=False) is not None:

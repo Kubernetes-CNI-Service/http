@@ -8,6 +8,7 @@ import hashlib
 import io
 import re
 import sys
+from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,7 +70,7 @@ def devices_changed_note(cvt_record: dict) -> str | None:
 # and the exit code are unchanged. A new P2P goes through load (it validates the P2P and regenerates the
 # CVT); any other recorded source (or the CVT itself) only needs the converter run again.
 CVT_SOURCE_CHANGED_RE = re.compile(
-    r"(?P<role>p2p|inventory|port_map|splitter|converter|topology_rules|CVT) source bytes changed\Z")
+    r"(?P<role>p2p|inventory|port_map|splitter|converter|topology_rules|cvt_template|CVT) source bytes changed\Z")
 
 
 def cvt_remedy_line(exc: ProvenanceError) -> str | None:
@@ -188,6 +189,9 @@ def _summary_frame(
         ("Undefined", len(compared.undefined), "in actual topology, not in P2P"),
         ("Miswired", len(compared.miswired), "wrong destination"),
     ]
+    if plan.format_name == "cvt":
+        rows.append(("Unchecked Links", len(plan.unclassified) + len(plan.mapping_failed),
+                     f"未归类 {len(plan.unclassified)} 条，未检查；口映射失败 {len(plan.mapping_failed)} 条"))
     return pd.DataFrame(rows, columns=["Metric", "Value", "Notes"])
 
 
@@ -227,6 +231,8 @@ def write_report(
         ("Undefined_Links", compared.undefined, True),
         ("Miswired_Links", _strip_internal(compared.miswired), True),
     ])
+    if plan.format_name == "cvt":
+        sheets.append(("Unchecked_Links", _strip_internal(plan.unchecked_links()), True))
     write_sheets(workbook, sheets)
     workbook.close()
 
@@ -269,8 +275,18 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"Using ibdiagnet snapshot: {ibdir}")
                 actual = build_actual_links(ibdir)
         print(f"Loading P2P/CVT: {p2p_path} ...")
-        plan = parse_plan(io.BytesIO(cvt_bytes), profile_catalog)
-        compared = compare_links(actual.links, plan.links)
+        from topology_rules import load_inventory_sections, resolve_inventory_device_type
+        sections = load_inventory_sections(Path(cvt_record["sources"]["inventory"]["resolved_path"]))
+
+        @lru_cache(maxsize=None)
+        def device_type_for(name):
+            return resolve_inventory_device_type(name, sections)
+
+        plan = parse_plan(io.BytesIO(cvt_bytes), profile_catalog, device_type_for=device_type_for)
+        compared = compare_links(
+            actual.links, plan.links,
+            mapping_failed=plan.mapping_failed if plan.format_name == "cvt" else None,
+        )
         write_report(
             output, actual_input, actual_format, p2p_path, plan, actual,
             compared, actual_details, expected_digest,

@@ -309,6 +309,25 @@ p2p.xlsx
     infiniband/bringup/ufm-setup-upgrade/p2p.xlsx -----> ../../p2p.xlsx
   P2P 派生结果统一写入项目的 99-output-p2p/，链接见下文 99-output-p2p/。
 
+p2p-rules/（项目自己的规则及 CVT 模板）
+  setup/load 从发行模板补齐缺项，不覆盖已有项目文件。需要调整规则或端口映射时，编辑所选项目的
+  p2p-rules/ 副本，不要编辑发行种子。显式选 B 的转换读取 B 的副本，而不是当前活动项目 A。
+  直接从转换器目录运行时，下面的固定名称经 DAY0-Prepare/activate-project 到达活动项目；
+  无活动项目时先运行 setup 选择项目，不会退回发行种子。切换时链接文字不变，目标随指针切换。
+  原有九条规则链接（setup 规格 prepared）：
+    ztp/config/cumulus/template/P2P/01-inventory.log -----> DAY0-Prepare/activate-project/p2p-rules/01-inventory.log
+    ztp/config/cumulus/template/P2P/02-port-mapping.log -----> DAY0-Prepare/activate-project/p2p-rules/02-port-mapping.log
+    ztp/config/cumulus/template/P2P/03-splitter.log -----> DAY0-Prepare/activate-project/p2p-rules/03-splitter.log
+    ztp/config/cumulus/template/P2P/lldpq-template.dot -----> DAY0-Prepare/activate-project/p2p-rules/lldpq-template.dot
+    ztp/config/cumulus/template/P2P/air-template-no-oob.json -----> DAY0-Prepare/activate-project/p2p-rules/air-template-no-oob.json
+    ztp/config/cumulus/template/P2P/air-template.json -----> DAY0-Prepare/activate-project/p2p-rules/air-template.json
+    ztp/config/nvos/template/P2P/01-inventory.log -----> DAY0-Prepare/activate-project/p2p-rules/01-inventory.log
+    ztp/config/nvos/template/P2P/02-port-mapping.log -----> DAY0-Prepare/activate-project/p2p-rules/02-port-mapping.log
+    ztp/config/nvos/template/P2P/03-splitter.log -----> DAY0-Prepare/activate-project/p2p-rules/03-splitter.log
+  NVOS 另需一份完整的四表工作簿（setup 规格 required）。链接由 setup 创建，不是发行库跟踪的链接；
+  setup 不应以空文件代替工作簿。旧 CVT 没有记录项目模板来源时，须重新 load。
+    ztp/config/nvos/template/P2P/cvt-template.xlsx -----> DAY0-Prepare/activate-project/p2p-rules/cvt-template.xlsx
+
 03-air-topology-policy.json（可选）
   作用：只调整由 P2P 派生的 AIR 拓扑，不改写原始 P2P、LLDPQ DOT 或生产设备配置。
         当前支持按 inventory 类型精确限制 AIR 节点，以及用完整的设备名和端口匹配一条

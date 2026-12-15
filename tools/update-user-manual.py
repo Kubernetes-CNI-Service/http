@@ -419,6 +419,7 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
             "dhcp_runtime_inventory.py", "dynamic_air_inventory.py", "environment_probe.py",
             "nvue_normalizer.py", "config_sync_authority.py",
             "login_path.py", "project_pointer.py", "etc_hosts.py", "h4_host_role.py",
+            "p2p_project_rules.py",
         }
     )
     is_cgi = path.suffix.lower() == ".cgi"

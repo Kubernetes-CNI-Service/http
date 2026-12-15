@@ -20,6 +20,8 @@
 5. `P2P/` 的 CVT、ibdiagnet 和 iblinkinfo 工具验证实际 fabric。
    - 设备类型含 `ib` 时，load 在 IB 配置生成之前运行 `P2P/p2p-to-validation.py`（owner 2026-10-21，对应
      Ethernet 的 `cumulus/template/P2P/b-xlsx_to_dot.py`）。
+   - CVT 模板位于所选项目的 `p2p-rules/cvt-template.xlsx`。前三张表从实际 P2P 生成，Server Profile 取自该模板；setup/load 可补齐缺失模板，不覆盖已有项目副本。
+   - **从旧版本升级：** 旧回执未记录 `cvt_template`。使用旧 CVT 前，对选定项目重新 load，让新回执绑定实际模板；不手改旧 CVT 或回执。只改设备清单不会使已绑定模板的 CVT 失效。
    - 输出 `<P2P 源文件名>-cvt.xlsx` 加 `.provenance.json`，经 setup 的 `P2P/output-p2p` 链接写入项目的
      `99-output-p2p`，与 `<p2p>-lldpq.dot` 并列。
    - load 运行时传入 `--expect-p2p-sha256 <本次 load 已校验的 P2P sha>`，`p2p.xlsx` 不是这份字节时转换器不发布，load 失败。

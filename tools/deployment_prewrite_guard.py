@@ -46,6 +46,11 @@ _NATIVE_ARCHIVE_PROVENANCE_LIMIT = 4096
 _NATIVE_ARCHIVE_PROJECT_INPUTS = (
     "01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv",
 )
+_NATIVE_PROJECT_RULE_FILES = frozenset({
+    "01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+    "lldpq-template.dot", "air-template-no-oob.json", "air-template.json",
+    "cvt-template.xlsx",
+})
 DEFAULT_DEPLOYMENT_LOCK_NAME = ".deployment.lock"
 GUARD_CONTROL_ROOT_PATHS = frozenset({
     (DEFAULT_DEPLOYMENT_LOCK_NAME,),
@@ -1500,6 +1505,29 @@ def _remove_archive_staging(staging: Path) -> None:
         raise GuardError(f"cannot clean deployment archive staging: {exc}") from exc
 
 
+def _native_archive_projects(members: list) -> set[str]:
+    project_inputs = {}
+    for member, parts, kind in members:
+        if (len(parts) == 3 and parts[0] == "DAY0-Prepare" and kind == "file" and member.size > 0
+                and parts[1] not in {"template", "tests", "test_cases"}
+                and parts[2] in _NATIVE_ARCHIVE_PROJECT_INPUTS):
+            project_inputs.setdefault(parts[1], set()).add(parts[2])
+    return {name for name, inputs in project_inputs.items() if inputs == set(_NATIVE_ARCHIVE_PROJECT_INPUTS)}
+
+
+def _validate_native_project_rules(members: list) -> None:
+    projects = _native_archive_projects(members)
+    for _member, parts, kind in members:
+        if (len(parts) < 3 or parts[0] != "DAY0-Prepare"
+                or parts[1] not in projects or parts[2] != "p2p-rules"):
+            continue
+        leaf = parts[3:]
+        if (not leaf and kind != "dir") or (
+            leaf and (len(leaf) != 1 or leaf[0] not in _NATIVE_PROJECT_RULE_FILES or kind != "file")
+        ):
+            raise GuardError("invalid project p2p-rules member: " + "/".join(parts))
+
+
 def _extract_archive_staging_descriptor(
     descriptor: int,
     expected_sha256: str,
@@ -1507,6 +1535,7 @@ def _extract_archive_staging_descriptor(
     lock_parts: Optional[tuple[str, ...]] = None,
     _approved_native: Optional[_NativeArchiveReleaseAuthority] = None,
     _staging_parent: Optional[Path] = None,
+    native_project_rules: bool = False,
 ) -> tuple[Path, list]:
     if _approved_native is not None:
         if type(_approved_native) is not _NativeArchiveReleaseAuthority:
@@ -1535,6 +1564,8 @@ def _extract_archive_staging_descriptor(
                             continue  # Verified control input, never an installed source-tree member.
                         filtered.append(item)
                     members = filtered
+                    if native_project_rules or _approved_native is not None:
+                        _validate_native_project_rules(members)
                     explicit_directories = sum(
                         1 for _member, _parts, kind in members if kind == "dir"
                     )
@@ -1647,6 +1678,7 @@ def _extract_archive_staging(
     expected_sha256: str,
     *,
     lock_parts: Optional[tuple[str, ...]] = None,
+    native_project_rules: bool = False,
 ) -> tuple[Path, list]:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = -1
@@ -1662,6 +1694,7 @@ def _extract_archive_staging(
             raise GuardError("deployment archive must be one stable regular file")
         result = _extract_archive_staging_descriptor(
             descriptor, expected_sha256, lock_parts=lock_parts,
+            native_project_rules=native_project_rules,
         )
         current = archive_path.lstat()
         if (
@@ -4157,15 +4190,7 @@ def _verify_held_native_archive_provenance(
                 if manifest_sha != release.source_manifest_sha256 or manifest_sha != expected_manifest_sha256:
                     refuse("source_manifest_sha256")
                 _manifest_records_from_bytes(manifest, "native source provenance source manifest")
-                project_inputs = {}
-                for member, parts, kind in members:
-                    if (len(parts) == 3 and parts[0] == "DAY0-Prepare" and kind == "file" and member.size > 0
-                            and parts[1] not in {"template", "tests", "test_cases"}
-                            and parts[2] in _NATIVE_ARCHIVE_PROJECT_INPUTS):
-                        project_inputs.setdefault(parts[1], set()).add(parts[2])
-                projects = {name for name, inputs in project_inputs.items()
-                            if inputs == set(_NATIVE_ARCHIVE_PROJECT_INPUTS)}
-                if projects != {release.project}:
+                if _native_archive_projects(members) != {release.project}:
                     refuse("project")
                 payload = read_regular(_NATIVE_ARCHIVE_PROVENANCE_PARTS,
                                        _NATIVE_ARCHIVE_PROVENANCE_LIMIT, "carrier")
@@ -4375,12 +4400,14 @@ def run_locked_archive(
             raise GuardError("archive path authority is missing")
         staging, members = _extract_archive_staging(
             archive_path, expected_sha256, lock_parts=lock_parts,
+            native_project_rules=runtime == "native",
         )
     else:
         if archive_path is not None:
             raise GuardError("archive path and descriptor authority are mutually exclusive")
         staging, members = _extract_archive_staging_descriptor(
             _archive_fd, expected_sha256, lock_parts=lock_parts,
+            native_project_rules=runtime == "native",
             **({"_approved_native": _selected_release} if _selected_release is not None else {}),
         )
     live_capacity = None

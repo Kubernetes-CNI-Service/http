@@ -1179,7 +1179,528 @@ _H4_LOAD_REGIONS = (
 )
 
 
+# P1/WP7: exact NS2 DATA rows generated from b942b677 -> ba5e908d.
+# Only compact their storage; _restore_reviewed_source_regions checks both literal
+# source hashes and the observed ASTs. The unchanged H4 main is already stored above.
+def _p1_reviewed_regions():
+    rows = []
+    old = ''
+    new = old.splitlines(keepends=True)
+    new[0:0] = [
+        'def _checked_splitter_sources(project: Path, selected: Path):\n',
+        '    """Check the real producer\'s source bindings; never amend its record."""\n',
+        '    # DOT now publishes for the selected project; the template paths can\n',
+        '    # still point at another active project when the parent validates B.\n',
+        '    p2p = project / "p2p-rules"\n',
+        '    if not stat.S_ISDIR(p2p.lstat().st_mode):\n',
+        '        raise LoadError("P2P splitter 项目规则目录无效")\n',
+        '    for rule_name in ("01-inventory.log", "02-port-mapping.log"):\n',
+        '        rule = (p2p / rule_name).lstat()\n',
+        '        if not stat.S_ISREG(rule.st_mode) or rule.st_nlink != 1:\n',
+        '            raise LoadError(f"P2P splitter 项目规则不是单链接普通文件：{rule_name}")\n',
+        '    output = project / "99-output-p2p"\n',
+        '    sidecar = output / f"{selected.stem}-splitter-profiles.json"\n',
+        '    lldpq = output / f"{selected.stem}-lldpq.dot"\n',
+        '    metadata = sidecar.lstat()\n',
+        '    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:\n',
+        '        raise LoadError("P2P splitter sidecar 不是单链接普通文件")\n',
+        '\n',
+        '    def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:\n',
+        '        result: dict[str, object] = {}\n',
+        '        for key, value in pairs:\n',
+        '            if key in result:\n',
+        '                raise ValueError(f"duplicate splitter sidecar key: {key}")\n',
+        '            result[key] = value\n',
+        '        return result\n',
+        '\n',
+        '    document = json.loads(sidecar.read_text(encoding="utf-8"),\n',
+        '                          object_pairs_hook=unique_keys)\n',
+        '    keys = {"schema_version", "source_workbook", "workbook_sha256",\n',
+        '            "inventory_sha256", "port_mapping_sha256", "lldpq_sha256",\n',
+        '            "profiles"}\n',
+        '    if (not isinstance(document, dict) or set(document) != keys\n',
+        '            or type(document["schema_version"]) is not int\n',
+        '            or document["schema_version"] != 1\n',
+        '            or document["source_workbook"] != selected.name\n',
+        '            or not isinstance(document["profiles"], list)):\n',
+        '        raise ValueError("invalid splitter sidecar schema/source")\n',
+        '    bindings = {\n',
+        '        "workbook_sha256": selected,\n',
+        '        "inventory_sha256": p2p / "01-inventory.log",\n',
+        '        "port_mapping_sha256": p2p / "02-port-mapping.log",\n',
+        '        "lldpq_sha256": lldpq,\n',
+        '    }\n',
+        '    for field, path in bindings.items():\n',
+        '        actual = _sha256_path(path)\n',
+        '        if not isinstance(document[field], str) or not hmac.compare_digest(\n',
+        '            document[field].casefold(), actual,\n',
+        '        ):\n',
+        '            raise ValueError(f"splitter sidecar source binding changed: {field}")\n',
+        '    return document, bindings, sidecar\n',
+    ]
+    rows.append(('insert', '_checked_splitter_sources', None, 386,
+                 '',
+                 '44797c160af20fed880a7fc83deff140b661b1db376d1ebb3db1786ed20c8367', old, ''.join(new)))
+    old = (
+        'def _current_splitter_provenance(\n'
+        '    project: Path, devices_file: Path, p2p_file: Path, release_dir: Path,\n'
+        '    manifest: dict[str, object], schema_version: int,\n'
+        ') -> dict[str, object] | None:\n'
+        '    """Bind published breakout YAML to current source authority, not a stale cache."""\n'
+        '    rows = manifest.get("devices")\n'
+        '    if not isinstance(rows, list):\n'
+        '        raise LoadError("cumulus manifest.devices 必须是 list")\n'
+        '    breakouts: dict[str, dict[str, str]] = {}\n'
+        '    configs: dict[str, Path] = {}\n'
+        '    for row in rows:\n'
+        '        if not isinstance(row, dict):\n'
+        '            raise LoadError("cumulus manifest.devices 包含非 object 元素")\n'
+        '        hostname = str(row.get("hostname") or "").strip()\n'
+        '        config = release_dir / str(row.get("config") or "")\n'
+        '        profiles = _published_breakouts(config)\n'
+        '        if profiles:\n'
+        '            key = hostname.casefold()\n'
+        '            breakouts[key] = profiles\n'
+        '            configs[key] = config\n'
+        '    if not breakouts:\n'
+        '        return None\n'
+        '\n'
+        '    devices_path, devices_identity = _project_inventory_authority(\n'
+        '        project, devices_file,\n'
+        '    )\n'
+        '    receipts = _source_yaml_receipts(devices_file, schema_version)\n'
+        '    devices_path_after, devices_identity_after = _project_inventory_authority(\n'
+        '        project, devices_file,\n'
+        '    )\n'
+        '    if (\n'
+        '        devices_path_after != devices_path\n'
+        '        or devices_identity_after != devices_identity\n'
+        '    ):\n'
+        '        raise LoadError("splitter inventory 在 provenance 读取期间发生变化")\n'
+        '    source_yaml: dict[str, str] = {}\n'
+        '    generated: dict[str, dict[str, str]] = {}\n'
+        '    for hostname, profiles in breakouts.items():\n'
+        '        if hostname in receipts:\n'
+        '            source = receipts[hostname]\n'
+        '            if configs[hostname].read_bytes() != source:\n'
+        '                raise LoadError(f"cumulus source YAML 与 child 发布字节不一致：{hostname}")\n'
+        '            source_yaml[hostname] = hashlib.sha256(source).hexdigest()\n'
+        '        else:\n'
+        '            generated[hostname] = profiles\n'
+        '\n'
+        '    provenance: dict[str, object] = {\n'
+        '        "schema_version": 1,\n'
+        '        "devices_schema_version": schema_version,\n'
+        '        "devices_name": devices_file.name,\n'
+        '        "devices_path": devices_path,\n'
+        '        "devices_sha256": devices_identity["sha256"],\n'
+        '        "published_profiles": breakouts,\n'
+        '        "source_yaml_sha256": source_yaml,\n'
+        '    }\n'
+        '    if not generated:\n'
+        '        return provenance\n'
+        '\n'
+        '    try:\n'
+        '        selected = select_upload_p2p(project)\n'
+        '        if p2p_file.resolve(strict=True) != selected.resolve(strict=True):\n'
+        '            raise LoadError("P2P splitter workbook 与本次选择不一致")\n'
+        '        p2p = ZTP_DIR / "config/cumulus/template/P2P"\n'
+        '        workbook = p2p / "p2p.xlsx"\n'
+        '        if workbook.resolve(strict=True) != selected.resolve(strict=True):\n'
+        '            raise LoadError("P2P splitter 固定 workbook 不是本次项目来源")\n'
+        '        output = p2p / "output-p2p"\n'
+        '        sidecar = output / f"{selected.stem}-splitter-profiles.json"\n'
+        '        lldpq = output / f"{selected.stem}-lldpq.dot"\n'
+        '        metadata = sidecar.lstat()\n'
+        '        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:\n'
+        '            raise LoadError("P2P splitter sidecar 不是单链接普通文件")\n'
+        '\n'
+        '        def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:\n'
+        '            result: dict[str, object] = {}\n'
+        '            for key, value in pairs:\n'
+        '                if key in result:\n'
+        '                    raise ValueError(f"duplicate splitter sidecar key: {key}")\n'
+        '                result[key] = value\n'
+        '            return result\n'
+        '\n'
+        '        document = json.loads(sidecar.read_text(encoding="utf-8"),\n'
+        '                              object_pairs_hook=unique_keys)\n'
+        '        keys = {"schema_version", "source_workbook", "workbook_sha256",\n'
+        '                "inventory_sha256", "port_mapping_sha256", "lldpq_sha256",\n'
+        '                "profiles"}\n'
+        '        if (not isinstance(document, dict) or set(document) != keys\n'
+        '                or type(document["schema_version"]) is not int\n'
+        '                or document["schema_version"] != 1\n'
+        '                or document["source_workbook"] != selected.name\n'
+        '                or not isinstance(document["profiles"], list)):\n'
+        '            raise ValueError("invalid splitter sidecar schema/source")\n'
+        '        bindings = {\n'
+        '            "workbook_sha256": selected,\n'
+        '            "inventory_sha256": p2p / "01-inventory.log",\n'
+        '            "port_mapping_sha256": p2p / "02-port-mapping.log",\n'
+        '            "lldpq_sha256": lldpq,\n'
+        '        }\n'
+        '        for field, path in bindings.items():\n'
+        '            actual = _sha256_path(path)\n'
+        '            if not isinstance(document[field], str) or not hmac.compare_digest(\n'
+        '                document[field].casefold(), actual,\n'
+        '            ):\n'
+        '                raise ValueError(f"splitter sidecar source binding changed: {field}")\n'
+        '        expected: dict[str, dict[str, str]] = {}\n'
+        '        for item in document["profiles"]:\n'
+        '            if (not isinstance(item, dict)\n'
+        '                    or set(item) != {"device", "parent", "profile"}\n'
+        '                    or not isinstance(item["device"], str)\n'
+        '                    or not SAFE_HOSTNAME.fullmatch(item["device"])\n'
+        '                    or not isinstance(item["parent"], str)\n'
+        '                    or not re.fullmatch(r"swp[0-9]+", item["parent"])\n'
+        '                    or not isinstance(item["profile"], str)\n'
+        '                    or item["profile"] not in {"1to2", "1to4", "1to8"}):\n'
+        '                raise ValueError("invalid splitter sidecar profile entry")\n'
+        '            host = item["device"].casefold()\n'
+        '            profiles = expected.setdefault(host, {})\n'
+        '            if item["parent"] in profiles:\n'
+        '                raise ValueError(f"duplicate splitter sidecar profile: {host}:{item[\'parent\']}")\n'
+        '            profiles[item["parent"]] = item["profile"]\n'
+        '        for hostname, profiles in generated.items():\n'
+        '            if _sidecar_profiles_for_child(expected, hostname) != profiles:\n'
+        '                raise ValueError(f"splitter profiles disagree with child YAML: {hostname}")\n'
+        '        provenance["splitter_sidecar_sha256"] = _sha256_path(sidecar)\n'
+        '        provenance["splitter_sources"] = {\n'
+        '            field: _sha256_path(path) for field, path in bindings.items()\n'
+        '        }\n'
+        '        provenance["generator_profiles"] = generated\n'
+        '    except (OSError, UnicodeError, ValueError) as exc:\n'
+        '        raise LoadError(f"P2P splitter current authority 无效：{exc}") from exc\n'
+        '    return provenance\n'
+    )
+    new = old.splitlines(keepends=True)
+    new[62:104] = [
+        '        document, bindings, sidecar = _checked_splitter_sources(project, selected)\n',
+    ]
+    rows.append(('replace', '_current_splitter_provenance', 386, 387,
+                 'c00409df63c694bd5d4e53647470703fbf49bf5e740079dc8e390bcb991c4b0a',
+                 'f3e2e6e32e0daf3c230378964cfb1914a5306629c27e1569c4dd471a35fdc66c', old, ''.join(new)))
+    old = (
+        'def generate_configs(\n'
+        '    device_types: frozenset[str], *, install_dhcp: bool, dry_run: bool = False,\n'
+        '    dhcp_enabled: bool = True,\n'
+        '    schema_version: int = GLOBAL_SCHEMA_VERSION,\n'
+        '    eth_version: str | None = None,\n'
+        '    air_topology_policy: Path | None = None,\n'
+        '    p2p_legacy_columns: bool = False,\n'
+        '    mini_air: bool = False,\n'
+        '    mini_devices_file: Path | None = None,\n'
+        '    deployment_scope: str = "all",\n'
+        '    switch_scope: str = "all",\n'
+        '    deployment_lock_descriptor: int | None = None,\n'
+        '    source_identities: dict[str, str] | None = None,\n'
+        '    inventory_directory: Path | None = None,\n'
+        '    dhcp_candidate_dir: Path | None = None,\n'
+        '    imported_configs: ImportedConfigSnapshot | None = None,\n'
+        '    import_selection: ImportConfigSelection | None = None,\n'
+        '    import_devices_file: Path | None = None,\n'
+        '    import_output_timestamp: str | None = None,\n'
+        ') -> DerivedInventory | None:\n'
+        '    if dhcp_candidate_dir is not None and not dhcp_enabled:\n'
+        '        raise LoadError("DHCP disabled generation cannot accept a DHCP candidate")\n'
+        '    mini_policy_hash_before: str | None = None\n'
+        '    mini_customer_hash: str | None = None\n'
+        '    mini_generation_key: tuple[str, str] | None = None\n'
+        '    if mini_air:\n'
+        '        if air_topology_policy is None:\n'
+        '            raise LoadError(\n'
+        '                "--mini requires project 03-air-topology-policy.json with "\n'
+        '                "mini_sampling"\n'
+        '            )\n'
+        '        if mini_devices_file is None:\n'
+        '            raise LoadError("--mini 缺少项目设备清单路径")\n'
+        '        canonical = Path(mini_devices_file).parent / MINI_AIR_DEVICES_NAME\n'
+        '        mini_generation_key = (\n'
+        '            os.path.realpath(os.fspath(air_topology_policy)),\n'
+        '            os.path.realpath(os.fspath(canonical)),\n'
+        '        )\n'
+        '        # A failed/retried generation must never inherit an authority receipt\n'
+        '        # from an earlier call in the same long-lived load process.\n'
+        '        _MINI_GENERATION_AUTHORITIES.pop(mini_generation_key, None)\n'
+        '        try:\n'
+        '            mini_policy_hash_before = _sha256_path(air_topology_policy)\n'
+        '            if Path(mini_devices_file).name != MINI_AIR_DEVICES_NAME:\n'
+        '                mini_customer_hash = _sha256_path(Path(mini_devices_file))\n'
+        '        except OSError as exc:\n'
+        '            raise LoadError(f"无法读取 --mini AIR 拓扑策略：{exc}") from exc\n'
+        '        expected_customer = (source_identities or {}).get(\n'
+        '            "mini_air_customer_source"\n'
+        '        )\n'
+        '        if expected_customer is not None and mini_customer_hash != expected_customer:\n'
+        '            raise LoadError("mini AIR customer source changed before generation")\n'
+        '    scope_args = (\n'
+        '        [] if deployment_scope == "all"\n'
+        '        else ["--deployment-scope", deployment_scope]\n'
+        '    )\n'
+        '    selected_switch = str(switch_scope or "").strip().casefold()\n'
+        '    if selected_switch not in SWITCH_SCOPE_TYPES:\n'
+        '        raise LoadError(f"无法识别 switch scope：{switch_scope!r}")\n'
+        '    switch_args = (\n'
+        '        [] if selected_switch == "all"\n'
+        '        else ["--switch", selected_switch]\n'
+        '    )\n'
+        '    p2p_dir = ZTP_DIR / "config/cumulus/template/P2P"\n'
+        '    inherited_lock = (\n'
+        '        {}\n'
+        '        if deployment_lock_descriptor is None\n'
+        '        else {"inherited_lock_descriptor": deployment_lock_descriptor}\n'
+        '    )\n'
+        '    p2p_command = [\n'
+        '        sys.executable, "b-xlsx_to_dot.py", "-y", *scope_args,\n'
+        '    ]\n'
+        '    if p2p_legacy_columns:\n'
+        '        p2p_command.append("--legacy-columns")\n'
+        '    if eth_version:\n'
+        '        p2p_command.extend(["--os-version", eth_version])\n'
+        '    if air_topology_policy is not None:\n'
+        '        p2p_command.extend([\n'
+        '            "--air-link-policy", str(air_topology_policy),\n'
+        '        ])\n'
+        '    if mini_air:\n'
+        '        p2p_command.extend(["--mini", str(mini_devices_file)])\n'
+        '    if selected_switch in {"all", "eth"}:\n'
+        '        run(\n'
+        '            p2p_command, cwd=p2p_dir, dry_run=dry_run,\n'
+        '            **inherited_lock,\n'
+        '        )\n'
+        '\n'
+        '    # AIR node identity/MAC comes from p2p-air.json. c1-generate_dhcp.py copies\n'
+        '    # template/IP/netmask/gateway from the matching production CSV row. It must\n'
+        '    # run before hostname2mac validates each pair and points both MACs at the\n'
+        '    # same production full-config YAML.\n'
+        '    derived_path = None\n'
+        '    source_inventory = ZTP_DIR / "config/isc-dhcp-server/02-devices_config.csv"\n'
+        '    source_hash = None\n'
+        '    inventory_options = []\n'
+        '    if (not dry_run and selected_switch in {"all", "eth"}\n'
+        '            and deployment_scope != "prod"\n'
+        '            and (ZTP_DIR / "config/isc-dhcp-server/p2p-air.json").is_file()):\n'
+        '        source_inventory = source_inventory.resolve(strict=True)\n'
+        '        source_hash = _sha256_path(source_inventory)\n'
+        '        if (source_identities is not None\n'
+        '                and source_identities.get("devices") != source_hash):\n'
+        '            raise LoadError("customer inventory changed before generation")\n'
+        '        private = inventory_directory or Path(tempfile.mkdtemp(\n'
+        '            prefix=".load-inventory-", dir=source_inventory.parent))\n'
+        '        private_stat = private.lstat()\n'
+        '        if (not stat.S_ISDIR(private_stat.st_mode)\n'
+        '                or stat.S_IMODE(private_stat.st_mode) != 0o700\n'
+        '                or private.parent.resolve() != source_inventory.parent):\n'
+        '            raise LoadError("derived inventory directory must be private and project-local")\n'
+        '        derived_path = private / "02-devices_config.csv"\n'
+        '        inventory_options = ["--inventory-output", str(derived_path)]\n'
+        '    if dhcp_enabled or derived_path is not None:\n'
+        '        run(\n'
+        '            [\n'
+        '                sys.executable, "c1-generate_dhcp.py", "-y",\n'
+        '                "--preserve-input-csv",\n'
+        '                *scope_args, *switch_args,\n'
+        '                *inventory_options,\n'
+        '                *(["--candidate-dir", str(dhcp_candidate_dir)]\n'
+        '                  if dhcp_candidate_dir is not None else []),\n'
+        '                *([] if dhcp_enabled else ["--inventory-only"]),\n'
+        '            ],\n'
+        '            cwd=ZTP_DIR / "config/isc-dhcp-server",\n'
+        '            dry_run=dry_run,\n'
+        '            expected_global_sha256=(source_identities or {}).get("global"),\n'
+        '            **inherited_lock,\n'
+        '        )\n'
+        '    derived_sha = None\n'
+        '    if derived_path is not None:\n'
+        '        metadata = derived_path.lstat()\n'
+        '        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:\n'
+        '            raise LoadError("derived inventory must be a single-link regular file")\n'
+        '        derived_sha = _sha256_path(derived_path)\n'
+        '    effective_options = ["--csv", str(derived_path)] if derived_path else []\n'
+        '    device_types = _device_types_after_dhcp(\n'
+        '        device_types, dry_run=dry_run, schema_version=schema_version,\n'
+        '        deployment_scope=deployment_scope,\n'
+        '        switch_scope=selected_switch,\n'
+        '    )\n'
+        '\n'
+        '    if device_types & {"eth", "eth_spx", "spx", "air"}:\n'
+        '        template_dir = ZTP_DIR / "config/cumulus/template"\n'
+        '        if imported_configs is None:\n'
+        '            run(\n'
+        '                [sys.executable, "90-c2-generate_configs.py", "--branch", "eth", "-y",\n'
+        '                 "--presentation-context", "load-parent",\n'
+        '                 *scope_args, *switch_args, *effective_options],\n'
+        '                cwd=template_dir, dry_run=dry_run,\n'
+        '                expected_global_sha256=(source_identities or {}).get("global"),\n'
+        '            )\n'
+        '        elif (deployment_scope != "prod" or selected_switch != "eth"\n'
+        '              or import_selection is None or import_devices_file is None\n'
+        '              or import_output_timestamp is None):\n'
+        '            raise LoadError("import-configs requires Production Cumulus source authority")\n'
+        '        if not dry_run:\n'
+        '            output_root = template_dir / "99-output"\n'
+        '            if imported_configs is None:\n'
+        '                generated = newest_directory(output_root, re.compile(r"\\d{8}_\\d{6}"))\n'
+        '            else:\n'
+        '                assert_import_source_unchanged(\n'
+        '                    import_selection, imported_configs, import_devices_file,\n'
+        '                )\n'
+        '                generated = publish_imported_output(\n'
+        '                    imported_configs, output_root, import_output_timestamp,\n'
+        '                )\n'
+        '            if not generated:\n'
+        '                raise LoadError("Cumulus 生成器执行成功但没有找到输出目录")\n'
+        '            publish = _select_cumulus_description_publication(generated)\n'
+        '            run(\n'
+        '                [sys.executable, "d-hostname2mac.py", "-y",\n'
+        '                 "--presentation-context", "load-parent", *scope_args,\n'
+        '                 *switch_args, *effective_options,\n'
+        '                 str(publish)],\n'
+        '                cwd=ZTP_DIR / "config/cumulus",\n'
+        '            )\n'
+        '\n'
+        '    if deployment_scope != "air" and device_types & {"ib", "nvl"}:\n'
+        '        template_dir = ZTP_DIR / "config/nvos/template"\n'
+        '        if "ib" in device_types:\n'
+        '            # Like b-xlsx_to_dot.py for Ethernet (owner 2026-10-21): the project P2P becomes the IB\n'
+        '            # expected topology <p2p>-cvt.xlsx in 99-output-p2p before IB configs are generated. The\n'
+        '            # converter runs from its own directory with its default inputs (self-contained) and\n'
+        '            # refuses to publish unless p2p.xlsx has the bytes this load validated.\n'
+        '            converter = [sys.executable, IB_CVT_CONVERTER]\n'
+        '            expected_p2p = (source_identities or {}).get("p2p")\n'
+        '            if expected_p2p:\n'
+        '                converter += ["--expect-p2p-sha256", expected_p2p]\n'
+        '            run(converter, cwd=template_dir / "P2P", dry_run=dry_run)\n'
+        '        run(\n'
+        '            [sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",\n'
+        '             "--presentation-context", "load-parent",\n'
+        '             *scope_args, *switch_args],\n'
+        '            cwd=template_dir, dry_run=dry_run,\n'
+        '            expected_global_sha256=(source_identities or {}).get("global"),\n'
+        '        )\n'
+        '        if not dry_run:\n'
+        '            output_root = template_dir / "99-output-ib_nvl"\n'
+        '            kinds = []\n'
+        '            for kind in ("ib", "nvl"):\n'
+        '                if kind not in device_types:\n'
+        '                    continue\n'
+        '                directory = newest_directory(\n'
+        '                    output_root, re.compile(rf"\\d{{8}}_\\d{{6}}-{kind}")\n'
+        '                )\n'
+        '                if not directory:\n'
+        '                    raise LoadError(f"NVOS 生成器执行成功但没有找到 {kind} 输出目录")\n'
+        '                kinds.append(directory)\n'
+        '            run(\n'
+        '                [sys.executable, "d-hostname2mac.py", "-y",\n'
+        '                 "--presentation-context", "load-parent", *scope_args,\n'
+        '                 *switch_args,\n'
+        '                 *map(str, kinds)],\n'
+        '                cwd=ZTP_DIR / "config/nvos",\n'
+        '            )\n'
+        '\n'
+        '    if not dhcp_enabled:\n'
+        '        info("global 中 DHCP 已禁用；未生成、读取或安装五个 DHCP 制品")\n'
+        '    elif install_dhcp:\n'
+        '        info("DHCP 安装已延后到统一 release 验证通过之后")\n'
+        '    else:\n'
+        '        warn("本机没有可用 service_ip：已生成 DHCP 文件，但不复制到 /etc/dhcp，也不执行 dhcpd -t")\n'
+        '    if mini_air:\n'
+        '        canonical = Path(mini_devices_file).parent / MINI_AIR_DEVICES_NAME\n'
+        '        try:\n'
+        '            policy_hash_after = _sha256_path(Path(air_topology_policy))\n'
+        '            canonical_hash = _sha256_path(canonical)\n'
+        '        except OSError:\n'
+        '            # A normal dry-run executes no generators and creates no canonical\n'
+        '            # selection.  A materializing test or real run must bind both.\n'
+        '            if not dry_run:\n'
+        '                raise LoadError(\n'
+        '                    "--mini generation did not produce its canonical authority"\n'
+        '                )\n'
+        '        else:\n'
+        '            if policy_hash_after != mini_policy_hash_before:\n'
+        '                raise LoadError("AIR topology policy changed during mini generation")\n'
+        '            assert mini_generation_key is not None\n'
+        '            _MINI_GENERATION_AUTHORITIES[mini_generation_key] = (\n'
+        '                policy_hash_after, canonical_hash, mini_customer_hash,\n'
+        '            )\n'
+        '    if derived_path is not None:\n'
+        '        if (_sha256_path(source_inventory) != source_hash\n'
+        '                or _sha256_path(derived_path) != derived_sha):\n'
+        '            raise LoadError("source or derived inventory changed during generation")\n'
+        '        return DerivedInventory(derived_path, derived_sha)\n'
+        '    return None\n'
+    )
+    new = old.splitlines(keepends=True)
+    new[190:190] = [
+        '            if mixed:\n',
+        '                # IB accepted the ETH revision on entry. Its only permitted\n',
+        '                # change was the exact suffix it wrote and verified itself.\n',
+        '                # Never refresh a prior JSON digest: regenerate the ETH output.\n',
+        '                cvt = selected_project / "99-output-p2p" / f"{selected.stem}-cvt.xlsx"\n',
+        '                try:\n',
+        '                    sources = _ib_topology_provenance().read_cvt_provenance(cvt)["sources"]\n',
+        '                    ib = sources["inventory"]\n',
+        '                    if (Path(ib["resolved_path"]) != selected_project / "p2p-rules/01-inventory.log"\n',
+        '                            or sources["p2p"]["sha256"] != eth_inputs["workbook_sha256"]\n',
+        '                            or sources["port_map"]["sha256"] != eth_inputs["port_mapping_sha256"]\n',
+        '                            or Path(sources["p2p"]["resolved_path"]) != selected.resolve(strict=True)):\n',
+        '                        raise ValueError("IB and ETH did not consume the same project inputs")\n',
+        '                    if ib["sha256"] != eth_inputs["inventory_sha256"]:\n',
+        '                        run([*p2p_command, "--expect-inventory-sha256=" + ib["sha256"]],\n',
+        '                            cwd=p2p_dir, dry_run=False, **inherited_lock)\n',
+        '                        final_eth, _, _ = _checked_splitter_sources(selected_project, selected)\n',
+        '                        if final_eth != dict(eth_inputs, inventory_sha256=ib["sha256"]):\n',
+        '                            raise ValueError("regenerated ETH bindings differ beyond the authorized comments")\n',
+        '                except (OSError, ValueError) as exc:\n',
+        '                    raise LoadError(f"mixed P2P: final producer bindings disagree: {exc}") from exc\n',
+    ]
+    new[189:189] = [
+        '            # Same predicate as the actual earlier DOT invocation, not an\n',
+        '            # inference from the names or types in the device CSV.\n',
+        '            mixed = not dry_run and selected_project is not None and selected_switch in {"all", "eth"}\n',
+        '            if mixed:\n',
+        '                selected = select_upload_p2p(selected_project)\n',
+        '                try:\n',
+        '                    eth_inputs, _, _ = _checked_splitter_sources(selected_project, selected)\n',
+        '                except (OSError, ValueError) as exc:\n',
+        '                    raise LoadError(f"mixed P2P: first ETH producer is not current: {exc}") from exc\n',
+        '                converter += ["--expect-inventory-sha256", eth_inputs["inventory_sha256"]]\n',
+    ]
+    new[186:186] = [
+        '            if selected_project is not None:\n',
+        '                converter.extend(["--project", str(selected_project)])\n',
+    ]
+    new[72:72] = [
+        '    if selected_project is not None:\n',
+        '        p2p_command.extend(["--project", str(selected_project)])\n',
+    ]
+    new[2:2] = [
+        '    selected_project: Path | None = None,\n',
+    ]
+    rows.append(('replace', 'generate_configs', 400, 401,
+                 '5db09bd9691ebd7cddcc6b204f63dded80e906d6131e7f484cadd925a25c3bec',
+                 'd3e032bdfab05fbc677d2a389a5ac4668c8744e34c56efe450d212404f9ffe38', old, ''.join(new)))
+    old = next(r[7] for r in _H4_LOAD_REGIONS if r[1] == 'main')
+    new = old.splitlines(keepends=True)
+    new[593:593] = [
+        '                "selected_project": project,\n',
+    ]
+    rows.append(('replace', 'main', 470, 471,
+                 '5e92986d7910fa702c334a948289a19ef0d63d03bab8fd50085001fd188794b2',
+                 '15887ea12daa8026cf4dc87b57164b5741dd63f5556022ec5fe12e79e7b68d9e', old, ''.join(new)))
+    return tuple(rows)
+
+
+_P1_LOAD_REGIONS = _p1_reviewed_regions()
+
+
 def _restore_r039_load_report_trees(load_tree, report_tree):
+    if isinstance(load_tree, ast.Module) and len(load_tree.body) == 474:
+        load_tree = _restore_reviewed_source_regions(
+            load_tree, _P1_LOAD_REGIONS, 473, 474, _reviewed_source_ast_sha256)
+        if load_tree is None:
+            return None
     # A historical tree keeps the original R039 route. Only the exact eight H4
     # regions may reverse from 473 to 468; all other counts still fail R039.
     if isinstance(load_tree, ast.Module) and len(load_tree.body) == 473:
@@ -5770,6 +6291,15 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         self.assertLess(events.index("monitor-stop"), events.index("dhcp-conf"))
         self.assertLess(events.index("dhcp-conf"), events.index("active-csv"))
 
+    def _p2p_generator_root(self) -> Path:
+        from test_cases.test_xlsx_zero_row_fail_closed import make_legacy_column_workbook, prepare_runtime
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        prepare_runtime(root, make_legacy_column_workbook)
+        return root
+
     def test_standalone_generator_lock_failure_performs_zero_mutation(self) -> None:
         dhcp = load_module(
             "mwq_dhcp_lock_fail", "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
@@ -5801,18 +6331,15 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         dhcp_csv.assert_not_called()
 
         makedirs = mock.Mock()
-        parsed = (
-            os.fspath(ROOT / "ztp/config/cumulus/template/P2P/default-air.json"),
-            None, None, None, "all",
-        )
+        root = self._p2p_generator_root()
         with mock.patch.object(sys, "argv", ["b-xlsx_to_dot.py", "-y"]), \
-             mock.patch.object(p2p, "_parse_cli_args", return_value=parsed), \
-             mock.patch.object(p2p, "_missing_required_files", return_value=[]), \
-             mock.patch.object(p2p, "deployment_lock", side_effect=DeploymentLockError("fixture lock failure"), create=True), \
+             mock.patch.object(p2p, "HTTP_ROOT", root), \
+             mock.patch.object(p2p, "deployment_lock", side_effect=DeploymentLockError("fixture lock failure")) as lock, \
              mock.patch.object(p2p.os, "makedirs", makedirs):
             with self.assertRaises(SystemExit) as raised:
                 p2p.main()
         self.assertEqual(1, raised.exception.code)
+        lock.assert_called_once_with(root)
         makedirs.assert_not_called()
 
     def test_p2p_generator_stop_failure_precedes_project_and_air_mutations(self) -> None:
@@ -5823,10 +6350,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         air_dot = mock.Mock()
         air_json = mock.Mock()
         extraction = mock.Mock(return_value=[])
-        parsed = (
-            os.fspath(ROOT / "ztp/config/cumulus/template/P2P/default-air.json"),
-            None, None, None, "all",
-        )
+        root = self._p2p_generator_root()
         events = []
 
         @contextmanager
@@ -5838,8 +6362,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                 events.append("lock-exit")
 
         with mock.patch.object(sys, "argv", ["b-xlsx_to_dot.py", "-y"]), \
-             mock.patch.object(p2p, "_parse_cli_args", return_value=parsed), \
-             mock.patch.object(p2p, "_missing_required_files", return_value=[]), \
+             mock.patch.object(p2p, "HTTP_ROOT", root), \
              mock.patch.object(p2p.os, "makedirs", makedirs), \
              mock.patch.object(p2p, "_extract_xlsx_rows", extraction), \
              mock.patch.object(p2p, "generate_air_dot", air_dot), \
@@ -5877,10 +6400,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             finally:
                 events.append("lock-exit")
 
-        parsed = (
-            os.fspath(ROOT / "ztp/config/cumulus/template/P2P/default-air.json"),
-            None, None, None, "all",
-        )
+        root = self._p2p_generator_root()
         source_rows = [{
             "fields": ("leaf01", "1", "leaf02", "2"),
             "sheet": "TAN", "row": 3,
@@ -5889,8 +6409,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         opened = mock.mock_open()
         patches = (
             mock.patch.object(sys, "argv", ["b-xlsx_to_dot.py", "-y"]),
-            mock.patch.object(p2p, "_parse_cli_args", return_value=parsed),
-            mock.patch.object(p2p, "_missing_required_files", return_value=[]),
+            mock.patch.object(p2p, "HTTP_ROOT", root),
             mock.patch.object(p2p, "deployment_lock", fake_lock, create=True),
              mock.patch.object(
                  p2p, "stop_native_ztp_monitors",
@@ -5902,14 +6421,8 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                  side_effect=lambda *_a, **_k: events.append("mkdir"),
              ),
             mock.patch.object(p2p, "_source_workbook_stem", return_value="fabric"),
-            mock.patch.object(p2p, "_splitter_source_hashes", return_value={
-                "workbook_sha256": "1" * 64,
-                "inventory_sha256": "2" * 64,
-                "port_mapping_sha256": "3" * 64,
-            }),
             mock.patch.object(p2p, "_extract_xlsx_rows", return_value=source_rows),
             mock.patch.object(p2p, "load_inventory", return_value=({}, [])),
-            mock.patch.object(p2p, "load_port_map", return_value=({}, {})),
             mock.patch.object(p2p, "_classify_p2p_endpoint", return_value="real"),
             mock.patch.object(p2p, "_validate_dot_token"),
             mock.patch.object(p2p, "_is_eth_sw", return_value=False),
@@ -7052,6 +7565,23 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             with self.subTest(module="generation_report", mutation=label):
                 self.assertIn(before, report)
                 self.assertEqual({}, inspect(load, report.replace(before, after, 1)))
+
+    def test_p1_splitter_update_preserves_only_the_reviewed_load_report_path(self) -> None:
+        load = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
+        report = ast.parse((ROOT / "tools/generation_report.py").read_text(encoding="utf-8"))
+        # The existing native stop -> commit -> descriptor-relative replace path, not splitter authority.
+        expected = {"native_guard", "quiesce", "handoff", "mutation"}
+        self.assertEqual(expected, set(_source_bound_load_report_path(ast.parse(load), report)))
+        for label, before, after in (
+            ("unbound_input", "return document, bindings, sidecar", "return document, {}, sidecar"),
+            ("wrong_project", "_checked_splitter_sources(project, selected)",
+             "_checked_splitter_sources(project.parent, selected)"),
+            ("unchecked_final", "final_eth, _, _ = _checked_splitter_sources(selected_project, selected)",
+             "final_eth, _, _ = _checked_splitter_sources(selected_project.parent, selected)"),
+        ):
+            with self.subTest(variant=label):
+                self.assertEqual(1, load.count(before))
+                self.assertEqual({}, _source_bound_load_report_path(ast.parse(load.replace(before, after)), report))
 
     def test_native_load_report_structure_rejects_order_and_destination_mutants(self) -> None:
         """Independent structure must reject a late stop and wrong report target."""

@@ -85,6 +85,14 @@ GENERATED_RUNTIME_SCRIPTS = frozenset({
     "ztp/ztp-bootstrap_oobofoob.sh",
 })
 NON_SOURCE_ROOTS = frozenset({".git", ".codex", ".agents", "outputs"})
+P10_RUNTIME_RULE_BRIDGES = frozenset(
+    f"ztp/config/{family}/template/P2P/{name}"
+    for family, names in (
+        ("cumulus", ("01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+                     "lldpq-template.dot", "air-template-no-oob.json", "air-template.json")),
+        ("nvos", ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")),
+    ) for name in names
+)
 # Keep this aligned with tools/project_contract.py.  These names describe
 # development/test data wherever they occur; they are not deployable scripts.
 
@@ -169,6 +177,21 @@ def sha256_support_path(root: Path, relative: str) -> str:
         info = path.lstat()
     except FileNotFoundError as exc:
         raise ImpactError(f"missing tracked support file: {relative}") from exc
+    if normalized in P10_RUNTIME_RULE_BRIDGES:
+        # Only the tracked setup bridge is source. Never resolve its leaf:
+        # usability and the selected project's bytes belong to runtime proof.
+        from project_contract import pointer_link_specs, pointer_link_target
+        expected = pointer_link_target(normalized, "p2p-rules/" + path.name)
+        if (dict(pointer_link_specs()).get(normalized) != expected
+                or not stat.S_ISLNK(info.st_mode) or info.st_nlink != 1
+                or path.parent.resolve(strict=True) != root.resolve(strict=True) / Path(normalized).parent):
+            raise ImpactError(f"expected registered setup rule bridge: {relative}")
+        raw = os.readlink(path)
+        if raw != expected:
+            raise ImpactError(f"unexpected setup rule bridge target: {relative}")
+        # Same literal link identity as _full_shard_tracked_digest; include
+        # the source path so the Cumulus and NVOS aliases remain distinct.
+        return hashlib.sha256((normalized + "\0link:" + raw).encode("utf-8")).hexdigest()
     if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
         return sha256_file(path)
     if not stat.S_ISLNK(info.st_mode) or info.st_nlink != 1:

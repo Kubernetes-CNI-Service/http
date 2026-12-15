@@ -9,6 +9,44 @@ from pathlib import Path
 from typing import Optional, Union
 
 
+def unknown_inventory_comments(names, csv_types):
+    """Offer a rule to the operator, never to the matcher. Only 01 grants a type."""
+    sections = {"ib": "IB-SW", "nvl": "NVL-SW", "eth": "Eth-SW",
+                "eth_spx": "Eth-SW", "spx": "Eth-SW", "air": "Eth-SW", "server_ufm": "ufm"}
+    rows = []
+    for host in sorted(set(names)):
+        key = host.casefold().rstrip(".")
+        short = key.split(".")[0]
+        types = csv_types.get(key, csv_types.get(short, set()))
+        kind = next(iter(types)) if len(types) == 1 else None
+        section = sections.get(kind)
+        if types:
+            advice = "CSV type=" + ", ".join(ascii(t) for t in sorted(types))
+            advice += f"；建议 [{section}]" if section else "；请核对类型再选节"
+        else:
+            advice = "仅 P2P；请在 [SMC-B300]、[Gigabyte-B300]、[GB300-GPU] 等服务器节中选择"
+        # The real resolver matches only the first DNS label (I-007). Group a
+        # meaningful fixed stem plus a narrow digit suffix, not "*.domain.*".
+        stem = short.rstrip("0123456789")
+        group = (stem, len(short) - len(stem))
+        rows.append((host, short, advice, group))
+    groups = {}
+    for _, short, advice, group in rows:
+        groups.setdefault(group, {}).setdefault(advice, set()).add(short)
+    result = []
+    for host, short, advice, group in rows:
+        stem, digits = group
+        if (digits and len(stem) >= 4 and all(c.isascii() and (c.isalnum() or c == "-") for c in stem)
+                and len(groups[group]) == 1 and len(groups[group][advice]) >= 2):
+            # A rule ending in ']' is reserved section syntax in the 01 reader.
+            pattern = stem + "?" * digits
+        else:
+            pattern = short if short and all(c.isalnum() or c in "-_" for c in short) else None
+        spelling = f"待确认写法 {ascii(pattern)}" if pattern else "请人工确认 01 可接受的名称"
+        result.append(f"# P2P 未归类 {ascii(host)}：{advice}；{spelling}")
+    return result
+
+
 @dataclass(frozen=True)
 class InventorySection:
     """One ordered inventory section and its ordered glob patterns."""

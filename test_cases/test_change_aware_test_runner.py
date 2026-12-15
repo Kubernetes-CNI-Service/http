@@ -630,6 +630,67 @@ class ImpactManifestTests(unittest.TestCase):
             "when both targets currently have identical bytes",
         )
 
+    def test_p10_bridge_support_hash_is_project_independent_without_following_the_leaf(self):
+        logs = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            day0 = root / "DAY0-Prepare"
+            expected = {}
+            for family, members in (("nvos", logs), ("cumulus", logs + (
+                    "lldpq-template.dot", "air-template-no-oob.json", "air-template.json"))):
+                for member in members:
+                    name = f"ztp/config/{family}/template/P2P/{member}"
+                    raw = "../../../../../DAY0-Prepare/activate-project/p2p-rules/" + member
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).symlink_to(raw)
+                    # The whole-shard source identity uses link: + literal
+                    # readlink text; retain the source path in this SHA too.
+                    expected[name] = hashlib.sha256((name + "\0link:" + raw).encode()).hexdigest()
+            for project in ("a", "b"):
+                rules = day0 / project / "p2p-rules"
+                rules.mkdir(parents=True)
+                for member in {Path(n).name for n in expected}:
+                    (rules / member).write_text(project + "-" + member)
+            for selection in (None, "a", "b"):
+                if selection:
+                    (day0 / "activate-project").symlink_to(selection)
+                with self.subTest(selection=selection), mock.patch.object(
+                        RUNNER, "sha256_file", side_effect=AssertionError("must not read project bytes")):
+                    self.assertEqual(expected, {n: RUNNER.sha256_support_path(root, n) for n in expected})
+                if selection:
+                    (day0 / "activate-project").unlink()
+
+    def test_p10_bridge_support_hash_refuses_replacement_and_keeps_ordinary_support_rules(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            name = "ztp/config/cumulus/template/P2P/air-template.json"
+            leaf = root / name
+            leaf.parent.mkdir(parents=True)
+            file = leaf.parent / "other.json"
+            file.write_bytes(b"first")
+            leaf.symlink_to(file.name)
+            with self.assertRaises(RUNNER.ImpactError):
+                RUNNER.sha256_support_path(root, name)
+            leaf.unlink()
+            leaf.write_bytes(b"regular substitute")
+            with self.assertRaises(RUNNER.ImpactError):
+                RUNNER.sha256_support_path(root, name)
+            ordinary = leaf.parent / "other-link.json"
+            ordinary.symlink_to(file.name)
+            before = RUNNER.sha256_support_path(root, ordinary.relative_to(root).as_posix())
+            file.write_bytes(b"second")
+            self.assertNotEqual(before, RUNNER.sha256_support_path(root, ordinary.relative_to(root).as_posix()))
+            file.unlink()
+            with self.assertRaises(RUNNER.ImpactError):
+                RUNNER.sha256_support_path(root, ordinary.relative_to(root).as_posix())
+            for member in ("01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+                           "air-template-no-oob.json", "air-template.json", "lldpq-template.dot"):
+                seed = "DAY0-Prepare/template/p2p-rules/" + member
+                (root / seed).parent.mkdir(exist_ok=True, parents=True)
+                for payload in (b"template-v1", b"template-v2"):
+                    (root / seed).write_bytes(payload)
+                    self.assertEqual(hashlib.sha256(payload).hexdigest(), RUNNER.sha256_support_path(root, seed))
+
     def test_every_test_module_has_exactly_one_primary_suite(self):
         manifest = RUNNER.load_and_validate_manifest(ROOT, MANIFEST_PATH)
         suites = manifest["test_suites"]
@@ -1206,6 +1267,12 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases/ibsw_upgrade_runtime_fixture.py",
                 "test_cases/initial_setup_public_workflow_vector.py",
                 "test_cases/native_v2_source_cohort.py",
+                "DAY0-Prepare/template/p2p-rules/01-inventory.log",
+                "DAY0-Prepare/template/p2p-rules/02-port-mapping.log",
+                "DAY0-Prepare/template/p2p-rules/03-splitter.log",
+                "DAY0-Prepare/template/p2p-rules/air-template-no-oob.json",
+                "DAY0-Prepare/template/p2p-rules/air-template.json",
+                "DAY0-Prepare/template/p2p-rules/lldpq-template.dot",
             ],
             manifest["tracked_support"],
         )
@@ -1406,11 +1473,11 @@ class ImpactManifestTests(unittest.TestCase):
             if rule.get("complete_tracked_support") is True
         ]
         # The third rule, the IBSW 2.25 fixture support, came with codex 4693d8d (2026-10-19).
-        self.assertEqual(3, len(complete))
+        self.assertEqual(4, len(complete))
         by_paths = {tuple(rule["paths"]): rule for rule in complete}
         self.assertEqual(
             {TEMPLATE_AUTHORITY_PATTERN, *DEFAULT_AUTHORITY_PATTERNS,
-             IBSW225_FIXTURE_SUPPORT_PATTERN},
+             IBSW225_FIXTURE_SUPPORT_PATTERN, "DAY0-Prepare/template/p2p-rules/*"},
             {path for paths in by_paths for path in paths},
         )
         template_rule = by_paths[(TEMPLATE_AUTHORITY_PATTERN,)]
@@ -1443,6 +1510,33 @@ class ImpactManifestTests(unittest.TestCase):
             ],
             default_rule["tests"],
         )
+
+    def test_p10_rule_seed_registration_is_exact_and_selects_its_consumers(self):
+        prefix = "DAY0-Prepare/template/p2p-rules/"
+        expected = {"01-inventory.log", "02-port-mapping.log", "03-splitter.log",
+                    "air-template-no-oob.json", "air-template.json", "lldpq-template.dot"}
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(prefix + n for n in expected),
+                         [p for p in manifest["tracked_support"] if p.startswith(prefix)])
+        actual = RUNNER._complete_tracked_support_snapshot(ROOT, prefix + "*")
+        self.assertEqual({prefix + n for n in expected}, set(actual))
+        [authority] = [r for r in manifest["path_rules"] if r["paths"] == [prefix + "*"]]
+        self.assertIs(True, authority["complete_tracked_support"])
+        for member in sorted(expected):
+            with self.subTest(member=member):
+                required = {"test_p2p_selection_contract", "test_upload_package_contract",
+                            "test_ztp_container_runtime"}
+                if member.endswith(".log"):
+                    required.update(("test_ib_cvt_project_output", "test_load_ib_cvt"))
+                if member == "02-port-mapping.log":
+                    required.update(("test_collection_cycle_worker_contract", "test_collection_cycle_handoff_workflow"))
+                if member in ("01-inventory.log", "02-port-mapping.log", "lldpq-template.dot", "air-template-no-oob.json"):
+                    required.add("test_xlsx_zero_row_fail_closed")
+                if member.endswith(".json"):
+                    required.add("test_air_retained_servers_contract")
+                selected = RUNNER.select_tests(ROOT, manifest, [prefix + member], RUNNER.PendingChanges())
+                self.assertFalse(selected.full_suite)
+                self.assertLessEqual({"test_cases." + n for n in required}, selected.tests)
 
     def test_manifest_rejects_unbound_complete_member_with_proof_diagnostic(self):
         template_missing = (
