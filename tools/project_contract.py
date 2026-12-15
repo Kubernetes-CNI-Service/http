@@ -1338,6 +1338,13 @@ TRACKED_SETUP_BRIDGES = (
 # settled by http dev 2026-11-08).  unsetup removes the leftover link; tar and sync never carry it.
 RETIRED_SETUP_LINKS = ("monitor/99-output-ufm",)
 
+# Helper collection creates these workstation-local links, not setup.
+HELPER_INFO_RUNTIME_LINKS = frozenset({
+    "ethernet/monitor/99-output-info",
+    "infiniband/monitor/99-output-info",
+    "nvlink/monitor/99-output-info",
+})
+
 
 def setup_dynamic_link_patterns() -> tuple[str, ...]:
     """Glob patterns of setup links whose names vary with the project: one link per public key in each
@@ -2446,6 +2453,8 @@ def transfer_exclude_reason(path: PurePosixPath | str) -> str | None:
                  or parts[1].startswith(".logs-migration."))):
         return "private infra log migration state"
     disposition = path_disposition(path)
+    if value.as_posix() in HELPER_INFO_RUNTIME_LINKS:
+        return "local helper-info-collect output link"
     if parts and parts[0] == FINISHED_PROJECT_ROOT_NAME:
         return "finished project archive"
     if (

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import fcntl
@@ -1189,6 +1190,180 @@ class RelayArchiveInstallerTests(unittest.TestCase):
                         self.installer.verify_inputs(
                             archive, INSTALLER_PATH, required_uid=os.getuid(),
                         )
+
+    def test_dangling_archive_symlink_reports_only_the_original_member(self):
+        # WP-9: reject the whole archive and identify the original dangling member.
+        installer_bytes = INSTALLER_PATH.read_bytes()
+        original_name = "./links/operator's alias"
+        absent = "../PUBLIC-never-created-member"
+        hop_name = "./links/PUBLIC-intermediate-member"
+        with tempfile.TemporaryDirectory(prefix="public-dangling-archive-") as directory:
+            for chained in (False, True):
+                with self.subTest(chained=chained):
+                    original = tarfile.TarInfo(original_name)
+                    original.type = tarfile.SYMTYPE
+                    original.linkname = "PUBLIC-intermediate-member" if chained else absent
+                    members = [original]
+                    if chained:
+                        intermediate = tarfile.TarInfo(hop_name)
+                        intermediate.type = tarfile.SYMTYPE
+                        intermediate.linkname = absent
+                        members.append(intermediate)
+                    archive = Path(directory) / ("chain.tar.gz" if chained else "direct.tar.gz")
+                    make_archive(archive, installer_bytes, extra_members=members)
+                    with mock.patch.object(
+                        self.installer, "_extract_bytes",
+                        side_effect=AssertionError("dangling member must refuse before archive payload reads"),
+                    ) as extract, self.assertRaises(self.installer.InstallError) as caught:
+                        self.installer.verify_inputs(archive, INSTALLER_PATH, required_uid=os.getuid())
+                    self.assertEqual(f"archive symlink target is missing: {original_name!r}", str(caught.exception))
+                    self.assertNotIn("PUBLIC-never-created-member", str(caught.exception))
+                    self.assertNotIn("PUBLIC-intermediate-member", str(caught.exception))
+                    extract.assert_not_called()
+
+    def test_q117_helper_created_output_links_do_not_break_native_relay_verify_only(self):
+        # 04 Q-117(a), WP-9: helper links must not break native verify-only.
+        # Local composition diagnostic, not the guarded tar-for-upload CLI or
+        # a release proof. Use only the helper's local output resolver as a
+        # fixture producer; never import/call the standalone collection entry.
+        helper_source = TOOLS / "helper-info-collect.py"
+        parsed = ast.parse(helper_source.read_bytes(), filename=os.fspath(helper_source))
+        resolver, = (
+            node for node in parsed.body if isinstance(node, ast.FunctionDef) and node.name == "output_root"
+        )
+        constants = {
+            target.id: node.value
+            for node in parsed.body if isinstance(node, ast.Assign)
+            for target in node.targets if isinstance(target, ast.Name)
+            if target.id in {"OUTPUT_LINK", "OUTPUT_TARGET"}
+        }
+        self.assertEqual({"OUTPUT_LINK", "OUTPUT_TARGET"}, constants.keys())
+        target_call = constants["OUTPUT_TARGET"]
+        self.assertIsInstance(target_call, ast.Call)
+        self.assertIsInstance(target_call.func, ast.Name)
+        self.assertEqual("Path", target_call.func.id)
+        self.assertFalse(target_call.keywords)
+        target_arg, = target_call.args
+        output_target = Path(ast.literal_eval(target_arg))
+        output_link = ast.literal_eval(constants["OUTPUT_LINK"])
+        self.assertEqual(Path("DAY0-Prepare/activate-project/99-output-info"), output_target)
+        self.assertEqual("99-output-info", output_link)
+        self.assertFalse(resolver.decorator_list)
+        self.assertFalse(resolver.args.defaults)
+        self.assertEqual([], resolver.args.kwonlyargs)
+        trap = AssertionError("Q117 local fixture must not execute, connect, stage or deploy")
+        with tempfile.TemporaryDirectory(prefix="q117-helper-relay-") as directory, ExitStack() as stack:
+            base = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), base.stat().st_uid)
+            self.assertEqual(0o700, stat.S_IMODE(base.stat().st_mode))
+            source, live = base / "source", base / "receiver"
+            live.mkdir()
+            sentinel = live / "public-unchanged"
+            sentinel.write_bytes(b"keep\n")
+            before = (live.stat().st_ino, sentinel.stat().st_ino, sentinel.read_bytes())
+            day0 = source / "DAY0-Prepare"
+            project = day0 / "synthetic"
+            project.mkdir(parents=True)
+            active = day0 / "activate-project"
+            active.symlink_to("synthetic", target_is_directory=True)
+            installer_payload = b"# public inert relay installer fixture; never executed\n"
+            guard_payload = b"# public inert relay guard fixture; never executed\n"
+            authority_files = {
+                "tools/deploy-upload-archive.py": installer_payload,
+                "tools/deployment_prewrite_guard.py": guard_payload,
+            }
+            for path, payload in {
+                **authority_files,
+                "DAY0-Prepare/synthetic/01-global.yaml": b"schema_version: 2\n",
+                "DAY0-Prepare/synthetic/02-devices_config.csv": b"hostname,type\nleaf01,eth\n",
+                "DAY0-Prepare/synthetic/02-dhcp-subnet_config.csv": b"subnet,netmask\n192.0.2.0,255.255.255.0\n",
+                "ethernet/monitor/99-output-info-kept": b"unrelated regular file\n",
+            }.items():
+                destination = source / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(payload)
+            installer_fixture = base / "installed-relay-fixture.py"
+            installer_fixture.write_bytes(installer_payload)
+            installer_fixture.chmod(0o500)
+            # Only the small fixture's independently known schema-1 bytes;
+            # this test does not generate a governance or native release receipt.
+            manifest_name = "infra/docker/deployment-source-manifest.json"
+            manifest = json.dumps({"schema_version": 1, "files": [
+                {"path": path, "type": "file", "target": None, "sha256": hashlib.sha256(payload).hexdigest()}
+                for path, payload in authority_files.items()
+            ]}, ensure_ascii=True, sort_keys=True).encode("ascii") + b"\n"
+            for module, member in (
+                (subprocess, "Popen"), (subprocess, "run"), (os, "system"),
+                (self.installer, "run_guard"), (self.installer, "_private_archive_snapshot"),
+            ):
+                stack.enter_context(mock.patch.object(module, member, side_effect=trap))
+            for dotted in ("socket.socket", "socket.create_connection"):
+                stack.enter_context(mock.patch(dotted, side_effect=trap))
+            stack.enter_context(mock.patch.multiple(package, ROOT=source, DAY0=day0))
+            scope = {
+                "__builtins__": {"SystemExit": SystemExit},
+                "__file__": os.fspath(source / "tools/helper-info-collect.py"),
+                "Path": Path, "OUTPUT_LINK": output_link, "OUTPUT_TARGET": output_target,
+                "os": SimpleNamespace(geteuid=os.geteuid, path=SimpleNamespace(relpath=os.path.relpath)),
+            }
+            exec(compile(ast.Module(body=[resolver], type_ignores=[]), os.fspath(helper_source), "exec"), scope)
+            helper_links = set()
+            for family in ("ethernet", "infiniband", "nvlink"):
+                entry = source / family / "monitor"
+                entry.mkdir(parents=True, exist_ok=True)
+                scope["output_root"](entry)
+                helper_links.add(f"{family}/monitor/99-output-info")
+            (project / "99-output-info" / "public-result").write_bytes(b"local only\n")
+            # Simulate a stale active selection by removing only our fixture's
+            # pointer. The real helper's now-dangling links remain in source.
+            active.unlink()
+            for relative in helper_links:
+                link = source / relative
+                self.assertEqual("../../DAY0-Prepare/activate-project/99-output-info", os.readlink(link))
+                self.assertFalse(link.exists())
+
+            def build(path):
+                member_filter = package.PackageFilter(
+                    project, path, include_images=False, include_apps=False, include_firmware=False,
+                    max_file_size=4096, day0_all=False, artifact_kind="upload",
+                )
+                with tarfile.open(path, mode="w:gz", dereference=False, format=tarfile.PAX_FORMAT) as archive:
+                    for child in sorted(source.iterdir()):
+                        package._add_reproducible_source(
+                            archive, child, f"./{child.name}", package_filter=member_filter, recursive=True,
+                        )
+                    add_bytes(archive, f"./{manifest_name}", manifest)
+                path.chmod(0o600)
+                self.assertEqual(3, member_filter.reasons.get("local helper-info-collect output link", 0))
+                with tarfile.open(path, mode="r:gz") as archive:
+                    return {member.name.removeprefix("./"): member for member in archive.getmembers()}
+
+            positive, negative = base / "good.tar.gz", base / "bad.tar.gz"
+            members = build(positive)
+            self.assertFalse(helper_links & members.keys())
+            self.assertTrue(members["ethernet/monitor/99-output-info-kept"].isfile())
+            self.assertNotIn("DAY0-Prepare/synthetic/99-output-info/public-result", members)
+            options = {
+                "root": live, "runtime": "native", "verify_only": True,
+                "installer_path": installer_fixture, "required_uid": os.geteuid(),
+            }
+            result = self.installer.deploy_archive(positive, **options)
+            self.assertEqual(("synthetic", "native", None), (result.project, result.runtime, result.next_runtime))
+            self.assertEqual(hashlib.sha256(positive.read_bytes()).hexdigest(), result.archive_sha256)
+            self.assertEqual(hashlib.sha256(manifest).hexdigest(), result.source_manifest_sha256)
+
+            kept_link = "ethernet/monitor/99-output-info-unrelated"
+            (source / kept_link).symlink_to("../../PUBLIC-never-created-target")
+            self.assertTrue(build(negative)[kept_link].issym())
+            with mock.patch.object(self.installer, "_extract_bytes", side_effect=trap) as extract, \
+                    mock.patch.object(self.installer, "_preflight_live_root", side_effect=trap) as preflight, \
+                    self.assertRaises(self.installer.InstallError) as caught:
+                self.installer.deploy_archive(negative, **options)
+            self.assertEqual(f"archive symlink target is missing: './{kept_link}'", str(caught.exception))
+            extract.assert_not_called()
+            preflight.assert_not_called()
+            self.assertEqual([sentinel], list(live.iterdir()))
+            self.assertEqual(before, (live.stat().st_ino, sentinel.stat().st_ino, sentinel.read_bytes()))
 
     def test_in_archive_relative_symlink_may_resolve_to_a_verified_directory(self):
         installer_bytes = INSTALLER_PATH.read_bytes()

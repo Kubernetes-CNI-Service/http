@@ -630,13 +630,16 @@ def _validated_members(archive: tarfile.TarFile) -> tuple[MemberRecord, ...]:
 
 def _resolve_archive_target(
     parts: tuple[str, ...], members: dict[tuple[str, ...], MemberRecord],
-    visited: set[tuple[str, ...]],
+    visited: set[tuple[str, ...]], *, original_link: Optional[str] = None,
 ) -> MemberRecord:
     if parts in visited:
         raise InstallError("archive symlink cycle is unsafe")
     record = members.get(parts)
     if record is None:
-        raise InstallError("archive symlink target is missing")
+        message = "archive symlink target is missing"
+        if original_link is not None:
+            message += f": {original_link!r}"
+        raise InstallError(message)
     if record.kind in {"file", "dir"}:
         return record
     if record.kind != "symlink":
@@ -654,7 +657,10 @@ def _resolve_archive_target(
             target_parts.append(part)
     if not target_parts:
         raise InstallError("archive symlink target is unsafe")
-    return _resolve_archive_target(tuple(target_parts), members, visited | {parts})
+    return _resolve_archive_target(
+        tuple(target_parts), members, visited | {parts},
+        original_link=record.member.name if original_link is None else original_link,
+    )
 
 
 def _extract_bytes(

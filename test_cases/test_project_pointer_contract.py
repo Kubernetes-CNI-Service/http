@@ -647,8 +647,32 @@ class InitialSetupLatestYamlDataLayerTests(_ProjectPointerFixture):
         )
         self.assertEqual(1, expected.count(setup_anchor))
         wp7 = expected.replace(setup_anchor, wp7_rows + setup_anchor, 1)
-        self.assertEqual(wp7, (ROOT / 'tools/project_contract.py').read_bytes())
+        family_anchor = b'RETIRED_SETUP_LINKS = ("monitor/99-output-ufm",)\n\n'
+        reason_anchor = (b'    disposition = path_disposition(path)\n'
+                         b'    if parts and parts[0] == FINISHED_PROJECT_ROOT_NAME:\n')
+        family = (b'# Helper collection creates these workstation-local links, not setup.\n'
+                  b'HELPER_INFO_RUNTIME_LINKS = frozenset({\n'
+                  + b''.join(b'    "' + item + b'/monitor/99-output-info",\n'
+                             for item in (b'ethernet', b'infiniband', b'nvlink')) + b'})\n\n')
+        reason = (b'    if value.as_posix() in HELPER_INFO_RUNTIME_LINKS:\n'
+                  b'        return "local helper-info-collect output link"\n')
+        self.assertEqual((1, 1), (wp7.count(family_anchor), wp7.count(reason_anchor)))
+        declaration_only = wp7.replace(family_anchor, family_anchor + family, 1)
+        first, second = reason_anchor.splitlines(keepends=True)
+        current = declaration_only.replace(reason_anchor, first + reason + second, 1)
+        self.assertEqual(current, (ROOT / 'tools/project_contract.py').read_bytes())
         with mock.patch('subprocess.Popen', side_effect=AssertionError('inverse DATA must not execute')):
+            self.assertEqual(wp7, os_image._restore_q117_transfer_layer(current))
+            self.assertEqual(old, os_image._restore_project_pointer_layer(current))
+            for label, broken in (
+                    ('only-declaration', declaration_only),
+                    ('only-reason', current.replace(family, b'', 1)),
+                    ('duplicate', current.replace(reason, reason + reason, 1)),
+                    ('same-length-inside', current.replace(b'nvlink/monitor/99-output-info",',
+                                                           b'nvlinX/monitor/99-output-info",', 1)),
+                    ('same-length-outside', bytes([current[0] ^ 1]) + current[1:])):
+                with self.subTest(label=label), self.assertRaises(AssertionError):
+                    os_image._restore_project_pointer_layer(broken)
             self.assertEqual(expected, os_image._restore_wp7_project_rules_layer(wp7))
             self.assertEqual(old, os_image._restore_project_pointer_layer(wp7))
             for bad in (wp7.replace(wp7_rows, wp7_rows + wp7_rows, 1), wp7[:-1], bytes([wp7[0] ^ 1]) + wp7[1:]):

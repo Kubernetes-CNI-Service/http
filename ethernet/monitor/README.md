@@ -242,9 +242,9 @@ python3 helper-info-collect.py --commands "nv show system" --type ib
   SKIPPED、FAILED（没登上或没有输出）；有 FAILED 或 CUT 时退出 1。
 - 运行身份：必须是 `activate-project` 指向的项目目录的属主，否则报错退出，不要用 sudo（整棵目录归 root
   的服务器上用 root 运行仍允许）。
-- `99-output-info` 链接被 `.gitignore` 忽略、不进 git；但上传打包按文件系统打包，不按 `.gitignore`：在
-  打包所用的机器上运行过本脚本时，打包前先移走该目录下的 `99-output-info` 链接（它的目标在
-  `activate-project` 下，不进包，部署端会以 `archive symlink target is missing` 拒收）。
+- Ethernet、InfiniBand、NVLink 三个监控入口下的 `99-output-info` 是本机运行时链接。
+  代码上传包和 `sync-code` 按这三个确切路径排除，不必在打包前手工移走链接。
+  这条规则不放宽其他归档成员或符号链接的部署校验。
 
 ## 安全边界
 

@@ -99,7 +99,7 @@ PRODUCTION_PINS = MappingProxyType({
     'tools/ibsw_upgrade_executor.py': (24644, 'c89c6c1c267e490ee507941c3a3480e314ef8564dfc054063af721399f9aa500'),
     'tools/ibsw_upgrade_observer.py': (29684, '90a8cb1a59e39b27c3789b1ed7e66ea9cf17d8d1d6a8bf9c8e45ba076778b5a9'),
     'tools/ibsw_upgrade_schedule.py': (21605, 'ca386331fa80fcd7aea40549bc31f4671d6492752950465f89c0d0201a1205a7'),
-    'tools/project_contract.py': (157148, 'f213d9b38aea412ab55bfc87230023f4ab89d322b1b6183359fd1b3a5d92ff24'),
+    'tools/project_contract.py': (157488, 'eb85a8946f35a1be4c1cd5d9c7b19ed3215b76f07d4f3f2f1959d42dc650441d'),
     'tools/ssh_key_preparation.py': (25525, '16a383dfff78cfb9410db50d63ae4b25ad885021445ce8567c9a6d95f2a36352'),
 })
 
@@ -2699,10 +2699,23 @@ def _restore_wp7_project_rules_layer(payload):
     return prior
 
 
+def _restore_q117_transfer_layer(payload):
+    """Remove the transfer filter and its three names, outermost first."""
+    if type(payload) is not bytes or _sha(payload) != 'eb85a8946f35a1be4c1cd5d9c7b19ed3215b76f07d4f3f2f1959d42dc650441d':
+        raise AssertionError('whole Q117 project source required')
+    prior = payload[:109932] + payload[110041:]
+    prior = prior[:62051] + prior[62282:]
+    if _sha(prior) != 'f213d9b38aea412ab55bfc87230023f4ab89d322b1b6183359fd1b3a5d92ff24':
+        raise AssertionError('Q117 inverse did not reproduce WP7 source')
+    return prior
+
+
 def _restore_project_pointer_layer(payload):
     before = HISTORICAL_PRODUCTION_PINS['tools/project_contract.py']
     if type(payload) is not bytes:
         raise AssertionError('whole project pointer source bytes required')
+    if len(payload) == 157488:
+        payload = _restore_q117_transfer_layer(payload)
     if len(payload) == 157148:
         payload = _restore_wp7_project_rules_layer(payload)
     if _sha(payload) == _INITIAL_SETUP_LATEST_YAML_PC_POSTIMAGE:

@@ -1013,6 +1013,189 @@ class TemplateContractTests(unittest.TestCase):
             selected = sync.matching_files(root, ("*.md", "*.txt"))
             self.assertEqual((root / "guide.md",), selected)
 
+    def test_q117_shared_transfer_excludes_only_the_three_exact_monitor_links(self):
+        # r1089 WP-9 / Q-117(a): exact workspace path, not a prefix or basename rule.
+        contract = load_module(
+            "project_contract_q117_transfer", ROOT / "tools/project_contract.py",
+        )
+        for relative in (
+            "ethernet/monitor/99-output-info",
+            "infiniband/monitor/99-output-info",
+            "nvlink/monitor/99-output-info",
+        ):
+            with self.subTest(relative=relative):
+                self.assertEqual(
+                    "local helper-info-collect output link",
+                    contract.transfer_exclude_reason(relative),
+                )
+        for relative in (
+            "ethernet/monitor/99-output-info-other",
+            "ethernet/monitor/sub/99-output-info",
+            "ethernet/monitor/99-output-p2p",
+            "ethernet/99-output-info",
+            "monitor/99-output-info",
+            "ztp/monitor/99-output-info",
+        ):
+            with self.subTest(relative=relative):
+                self.assertIsNone(contract.transfer_exclude_reason(relative))
+        self.assertEqual(
+            "retired setup link",
+            contract.transfer_exclude_reason("monitor/99-output-ufm"),
+        )
+        self.assertEqual(
+            "README documentation",
+            contract.transfer_exclude_reason("ethernet/monitor/README.md"),
+        )
+
+    def test_q117_family_rsync_jobs_receive_only_the_exact_anchored_monitor_exclusion(self):
+        # 04 Q-117(a), WP-9: the new sync rule is limited to /monitor/99-output-info.
+        # Build real SyncJobs for an invented tree. Never send a job or discover project credentials.
+        families = ("ethernet", "infiniband", "nvlink")
+        old_links = {"monitor/99-output-ufm", "ethernet/monitor/99-output-p2p"}
+        trap = AssertionError("Q117 job construction must not execute a command or connect")
+        with tempfile.TemporaryDirectory(prefix="q117-sync-jobs-") as directory:
+            root = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), root.stat().st_uid)
+            self.assertEqual(0o700, root.stat().st_mode & 0o777)
+            day0 = root / "DAY0-Prepare"
+            project = day0 / "synthetic"
+            # Real matching_files freezes this nonempty, single-link regular file.
+            # A comment-only requirements fixture requires no install or private input.
+            lock = root / "requirements-container-top-level.lock"
+            lock.write_bytes(b"# synthetic Q117 lock; fixture bytes only\n")
+            for relative in (
+                "infra", "ztp/monitor", "monitor", "DAY0-Prepare/template",
+                "DAY0-Prepare/synthetic", "tools/lldp-analyze-tool",
+                "tools/ibdiagnet-analyze-tool",
+            ):
+                (root / relative).mkdir(parents=True, exist_ok=True)
+            for family in families:
+                monitor = root / family / "monitor"
+                monitor.mkdir(parents=True)
+                (monitor / "99-output-info").symlink_to(
+                    "../../DAY0-Prepare/activate-project/99-output-info",
+                )
+                self.assertFalse((monitor / "99-output-info").exists())
+                (monitor / "99-output-info-other").touch()
+            (root / "ztp/monitor/99-output-info").touch()
+
+            with mock.patch.object(subprocess, "run", side_effect=trap), \
+                    mock.patch.object(subprocess, "Popen", side_effect=trap), \
+                    mock.patch.object(os, "system", side_effect=trap), \
+                    mock.patch("socket.create_connection", side_effect=trap), \
+                    mock.patch("socket.socket", side_effect=trap):
+                sync = load_module("sync_code_q117_jobs", ROOT / "tools/sync-code.py")
+                with mock.patch.multiple(sync, ROOT=root, DAY0=day0), \
+                        mock.patch.object(sync, "package_setup_managed_links", return_value=old_links), \
+                        mock.patch.object(sync.project_contract, "read_project_input_links", return_value=()) as links:
+                    jobs = {
+                        job.label: job for job in sync.build_jobs(project, "/synthetic-remote-root")
+                    }
+                links.assert_called_once_with(project)
+            self.assertEqual((lock,), jobs["workspace files"].sources)
+            for family in families:
+                self.assertEqual((root / family,), jobs[f"code:{family}"].sources)
+            self.assertIn("/99-output-ufm", jobs["code:monitor"].excludes)
+            self.assertIn("/monitor/99-output-p2p", jobs["code:ethernet"].excludes)
+            self.assertIn("/99-output-*/", jobs["project:synthetic"].excludes)
+            helper_excludes = {
+                label: tuple(pattern for pattern in job.excludes if "99-output-info" in pattern)
+                for label, job in jobs.items()
+            }
+            self.assertEqual(
+                {f"code:{family}": ("/monitor/99-output-info",) for family in families},
+                {label: patterns for label, patterns in helper_excludes.items() if patterns},
+            )
+            # Keep the old project/output rules; a second, broad wildcard would
+            # silently hide neighbours even with the exact helper rule present.
+            for label, expected in {
+                "code:ethernet": ["/monitor/99-output-info", "/monitor/99-output-p2p"],
+                "code:infiniband": ["/monitor/99-output-info"],
+                "code:nvlink": ["/monitor/99-output-info"],
+                "code:ztp": [],
+                "code:monitor": ["/99-output-ufm"],
+                "project:synthetic": ["/99-output-*/"],
+            }.items():
+                with self.subTest(job=label):
+                    self.assertCountEqual(expected, [
+                        rule for rule in jobs[label].excludes
+                        if "99-output" in rule and not rule.startswith("/config/")
+                    ])
+
+    def test_q117_native_tar_members_exclude_only_exact_helper_links(self):
+        # 04 Q-117(a), WP-9: exclude only those three paths from the upload tar.
+        # Exercise the actual upload archive's member writer/filter without running any entrypoint.
+        helper_links = (
+            "ethernet/monitor/99-output-info",
+            "infiniband/monitor/99-output-info",
+            "nvlink/monitor/99-output-info",
+        )
+        near_names = (
+            "ethernet/monitor/99-output-info-other",
+            "infiniband/monitor/nested/99-output-info",
+            "nvlink/99-output-info",
+            "monitor/99-output-info",
+            "ztp/monitor/99-output-info",
+        )
+        old_link = "monitor/99-output-ufm"
+        old_output = "DAY0-Prepare/synthetic/99-output-monitor/probe.txt"
+        selected_input = "DAY0-Prepare/synthetic/01-global.yaml"
+        trap = AssertionError("Q117 archive member regression must not execute or connect")
+        with tempfile.TemporaryDirectory(prefix="q117-tar-members-") as directory:
+            root = Path(directory).resolve(strict=True)
+            self.assertEqual(os.geteuid(), root.stat().st_uid)
+            self.assertEqual(0o700, root.stat().st_mode & 0o777)
+            day0 = root / "DAY0-Prepare"
+            project = day0 / "synthetic"
+            for relative in (*near_names, old_output, selected_input):
+                entry = root / relative
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_bytes(b"synthetic Q117 member\n")
+            for relative in (*helper_links, old_link):
+                entry = root / relative
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                missing = day0 / "activate-project" / entry.name
+                entry.symlink_to(os.path.relpath(missing, entry.parent))
+                self.assertTrue(entry.is_symlink())
+                self.assertEqual(missing, entry.resolve(strict=False))
+                self.assertFalse(entry.exists())
+
+            with mock.patch.object(subprocess, "run", side_effect=trap), \
+                    mock.patch.object(subprocess, "Popen", side_effect=trap), \
+                    mock.patch.object(os, "system", side_effect=trap), \
+                    mock.patch("socket.create_connection", side_effect=trap), \
+                    mock.patch("socket.socket", side_effect=trap):
+                package = load_module("package_common_q117_members", ROOT / "tools/_package_common.py")
+                with mock.patch.multiple(
+                    package, ROOT=root, DAY0=day0, MANIFEST=root / "ztp/.setup_manifest",
+                ):
+                    package_filter = package.PackageFilter(
+                        project, root / "unused-output.tar",
+                        include_images=False, include_apps=False, include_firmware=False,
+                        max_file_size=4096, day0_all=False, artifact_kind="upload",
+                    )
+                    output = io.BytesIO()
+                    with tarfile.open(
+                        fileobj=output, mode="w", dereference=False, format=tarfile.PAX_FORMAT,
+                    ) as archive:
+                        for source in sorted(root.iterdir()):
+                            package._add_reproducible_source(
+                                archive, source, f"./{source.name}",
+                                package_filter=package_filter, recursive=True,
+                            )
+                    output.seek(0)
+                    with tarfile.open(fileobj=output, mode="r:") as archive:
+                        members = {member.name.removeprefix("./"): member for member in archive.getmembers()}
+
+            for relative in (*near_names, selected_input):
+                with self.subTest(kept=relative):
+                    self.assertIn(relative, members)
+                    self.assertTrue(members[relative].isfile())
+            self.assertNotIn(old_link, members)
+            self.assertNotIn(old_output, members)
+            self.assertEqual(set(), set(helper_links) & members.keys())
+            self.assertEqual(3, package_filter.reasons.get("local helper-info-collect output link", 0))
+
     def test_workspace_artifact_scope_is_explicit_and_never_transferred(self):
         contract = load_module(
             "project_contract_root_workspace_exclude",

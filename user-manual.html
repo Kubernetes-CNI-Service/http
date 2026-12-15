@@ -365,6 +365,7 @@ python3 DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt;</code></pre></div>
         <h2>6. 场景：Native 首次部署</h2>
         <div id="v1-native-bootstrap" data-nav-title="Native 首次部署流程" class="scenario" data-scenario="native-bootstrap"><span id="v1-native-bootstrap-steps" class="manual-contract-anchor" data-manual-role="steps" aria-label="操作步骤"></span><span id="v1-native-bootstrap-risk" class="manual-contract-anchor" data-manual-role="risk" aria-label="风险"></span><span id="v1-native-bootstrap-rollback" class="manual-contract-anchor" data-manual-role="rollback" aria-label="回滚与恢复"></span><h3>Native bootstrap</h3><div class="scenario-grid">
           <div><h4>前置条件</h4><p>管理服务器可达，宿主端口和服务归属明确，本机生成已通过。</p></div>
+          <p data-q117-transfer-scope="monitor-links">上传（<code>tools/tar-for-upload.py</code>）和代码同步（<code>tools/sync-code.py</code>）会自动排除三个采集器的本地运行链接：<code>ethernet/monitor/99-output-info</code>、<code>infiniband/monitor/99-output-info</code>、<code>nvlink/monitor/99-output-info</code>。打包或同步前不必手工移走它们。排除按完整路径匹配，不是排除所有 <code>99-output-*</code>；其他同前缀名称及其他目录仍按原规则处理，部署端对其余归档链接的校验不变。</p>
           <div><h4>操作步骤</h4><pre><code>python3 tools/tar-for-upload.py &lt;project&gt; &lt;host&gt; --deploy
 ssh &lt;host&gt;
 cd /var/www/html

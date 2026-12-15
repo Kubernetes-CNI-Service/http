@@ -36,6 +36,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import _package_common as project_contract
 from project_contract import (
     DEPLOYABLE_TOOL_SUBTREES,
+    HELPER_INFO_RUNTIME_LINKS,
     NON_DEPLOYMENT_DIR_NAMES,
     is_readme_name,
     is_tools_deployable_file,
@@ -548,14 +549,14 @@ def build_jobs(
     project: Path, remote_root: str, *, include_ztp_runtime: bool = False,
 ) -> list[SyncJob]:
     jobs: list[SyncJob] = []
-    managed_links = package_setup_managed_links()
+    runtime_links = package_setup_managed_links() | HELPER_INFO_RUNTIME_LINKS
 
     def runtime_link_excludes(source_relative: str) -> tuple[str, ...]:
         """Translate workspace-relative runtime links for one rsync root."""
         prefix = source_relative.rstrip("/") + "/"
         return tuple(
             "/" + relative.removeprefix(prefix)
-            for relative in sorted(managed_links)
+            for relative in sorted(runtime_links)
             if relative.startswith(prefix)
         )
 
