@@ -216,12 +216,16 @@ python3 helper-info-collect.py --list     # 列出全部组和项，不写任何
 python3 helper-info-collect.py identity   # 整组；identity.eth0-mac 与清单 eth0_mac 比对
 python3 helper-info-collect.py version.ssd,health.system --devices 'leaf[001-004]'
 python3 helper-info-collect.py --commands "nv show system" --type ib
+python3 helper-info-collect.py --full --all     # 全量只读样本：每台按类型跑对应的 full-* 组
 ```
 
 - 采集项：`tools/` 下与程序同名的 `.sh`，两级分组：`#@group <组> <说明>` 开组，`#@item <项> <说明>` 开项，
   下面的命令到下一个 `#@item`/`#@group` 为止；可选 `#@family ib,nvl`（只在这些设备族上跑，其他记
   SKIPPED）、`#@pick <正则>`（汇总里显示的值）、`#@compare <清单列> <mac|text>`（与清单那一列比对，MAC
-  多种写法规整后比）。现有 9 组 30 项，用户可按同样格式自加。每次只把选中的项拼起来经
+  多种写法规整后比）、`#@type <CSV 类型,…>`（只在这些清单类型上跑；与 `#@family` 任一命中即跑）、
+  `#@timeout <秒>`（这一项自己的超时）、`#@origin <文件:函数>`（full 项的出处，可多行；自加的写
+  `#@origin none <理由>`）、`#@meta model|os_version <正则>`（full 项从输出抽型号、版本写进 meta.json）。
+  现有 9 组 30 项，另有 6 组 full 项（131 项，见下），用户可按同样格式自加。每次只把选中的项拼起来经
   `ssh … bash -s` 发到设备上执行，设备上不留文件；`.sh` 本身不单独运行（`--help` 只打印说明）。
   位置参数写 `组` 或 `组.项`，逗号分隔；`--commands "命令行"` 可写多次，每条作为 `cmd.1`、`cmd.2`… 在每台
   设备上照原样执行，可单独用，也可与组/项一起用；命令以登录用户身份执行，是否只读由操作员负责。
@@ -230,10 +234,24 @@ python3 helper-info-collect.py --commands "nv show system" --type ib
   类型（eth：eth、eth_spx、spx、air；ib：ib；nvl：nvl），`--type` 另指定；`--devices` 与其他脚本同一写法
   （逗号名单、`*`、`leaf[001-039]`、`pod[a-d]`，写错或有一项没匹配上即用法错误退出 2）；`--all` 选清单里
   所有行，含 server_ufm 等非交换机行。先按 `--type`/`--all` 定范围，再按 `--devices` 选。
-- 登录：用户默认 eth 为 cumulus、ib/nvl 为 admin、其他类型为 root（与 cron.sh 登 UFM 一致），`--user` 可改；
+- 登录：用户默认 eth 为 cumulus、ib/nvl 为 admin、eth_jump 为 cumulus（Cumulus 跳板，04 Q-150）、其他类型为
+  root（与 cron.sh 登 UFM 一致），`--user` 可改；
   地址用清单的 eth0_ip，没有就用主机名。先用密钥；某类型有设备因认证被拒，就对这一类型问一次密码，只
   重试被拒的设备，连不上的不问。密码经 0700 临时目录里的 SSH_ASKPASS 交给 ssh，用完即删，不写日志。
-  并发 `--jobs`（默认 16），每台超时 `--timeout`（默认 120 秒）。
+  并发 `--jobs`（默认 16）；ssh 带 `ServerAliveInterval=15`、`ServerAliveCountMax=4`，网络半断的设备约 60 秒
+  判为断开。
+- 条目互不影响（owner 04 Q-151「对了，任何类型设备的信息采集和任何命令的采集都不能互相影响，这个要确认」，
+  full、非 full 与 `--commands` 一样）：每项的 stdin 是 /dev/null（读 stdin 的命令只读到结尾，不会吞掉后面的
+  项）；每项在自己的进程组里、有自己的超时（`#@timeout`，没写取 `--timeout`，都没给时 full 项 60 秒、其他项
+  与 `--commands` 120 秒），超时记 rc 124（.csv 的 detail 写超时秒数），下一项照常执行；这一项留下的后台
+  进程随后被清理；`exit`、`cd`、`export`、`set -e` 不带到下一项；输出末尾没有换行也不会与下一项粘在一起。
+  `--timeout` 是未注明超时的条目的默认秒数（须为正整数）。每台的上限是发给它的各项超时之和加 30 秒；
+  若显式给的 `--timeout` 更长，就取该值。例如，唯一条目注明 300 秒、命令行给 `--timeout 600` 时，
+  条目仍限 300 秒，整台上限为 600 秒。设备之间本来就各自一条 ssh、各自超时，一台挂住或一类认证失败不影响
+  别的设备。已知限制：非 full 项与 `--commands` 里的 `kill`、`pkill`、`killall` 可能杀掉这台的外层 shell，
+  使后面的项丢失（full 项由只读检查禁止）；设备上没有可用的 `timeout` 时各项不限时、只受整台上限约束，
+  `.log` 记一行、结尾提示、full 的 meta.json 记 `item_timeout: unavailable`；既没有 `setsid` 也没有 GNU
+  `timeout` 时残留的后台进程清理不了。
 - 结果：写到入口目录下的 `99-output-info` 链接，第一次运行时自动建，指向
   `DAY0-Prepare/activate-project/99-output-info`（目录不在就建，切换项目后同样在新项目里建）。每次运行
   `info-<YYYYMMDD-HHMMSS>-<选项>/<主机>.out`（每项一段，带说明和退出码）、`info-….csv`（hostname、type、
@@ -242,11 +260,36 @@ python3 helper-info-collect.py --commands "nv show system" --type ib
   SKIPPED、FAILED（没登上或没有输出）；有 FAILED 或 CUT 时退出 1。
 - 运行身份：必须是 `activate-project` 指向的项目目录的属主，否则报错退出，不要用 sudo（整棵目录归 root
   的服务器上用 root 运行仍允许）。
+- 全量样本 `--full`（04 Q-149）：为以后页面展示与取值留真机样例。`.sh` 里每种设备类型一组 full 项：
+  `full-eth`（eth、eth_spx、spx、air）、`full-eth_jump`、`full-ib`、`full-nvl`、`full-ufm`（server_ufm）、
+  `full-server`（server、server_mgmt；默认 root，可用 `--user` 改为操作员），列出该类设备上可采的全部只读
+  命令（生产采集命令管道的第一段，`#@origin` 指到出处；逐口命令只抽 up 的前 4 口加非 up 的前 4 口）。
+  `--full` 选全部 full 组，也可以位置参数只选某个 full 组或项；`--type`、`--all`、`--devices` 照旧，每台
+  只发它适用的项。full 项不能与非 full 项或 `--commands` 混用（用法错误，退出 2）。载入时 full 项要过只读
+  检查（`.py` 里的规则表：nv 只许 show 与 config show/diff/history，禁 systemctl 写操作、写文件的重定向、
+  rm/mv/cp/tee、kill、后台 `&`、scp/ssh/wget、eval/bash -c、改主机名、sysctl -w、modprobe、防火墙改动（含
+  iptables-restore）、ifconfig/route 改动、vtysh 写配置与 -b/-f、chattr、busybox、带参数的 mount、umount、
+  python -m 与执行脚本文件等；规则版本记进 meta.json），任一项违规整次不运行、不登录任何设备、
+  不建目录，退出 2；这是防误写的护栏，不是沙箱，自加命令的有效与安全由用户负责。不放进 full 的生产命令
+  （ibdiagnet、mst start、ha_check_script 等）和理由写在 `.sh` 的注释里。
+  结果在 `99-output-info/full-<YYYYMMDD-HHMMSS>-<范围>/`：每台一个 `<主机>.out`（只含发给它的项，每段是
+  命令原样输出）加一份 `meta.json`（工具版本与哈希、选择、清单哈希、只读检查的规则版本、每台的类型、
+  登录用户、型号与系统版本、每项的命令原文、退出码、设备时钟、字节数、sha256 与在 `.out` 里的行区间；
+  设备输出有不是 UTF-8 的字节时换成 U+FFFD、这台记 `decoded_lossy: true`，其段不再是设备原字节）；
+  `<范围>` 是 `all`、`--type` 的值（逗号换成 `+`）或本族默认类型，带 `--devices` 时加 `-dev`；同级的
+  `.csv`、`.log` 照旧。原始样本含口令哈希、密钥与公钥（`nv config show`、`-o commands`、startup.yaml、
+  applied-config、authorized_keys、netplan），只留在项目的 `99-output-info`；取回用 `tar-for-download`
+  的默认项目包，要放进 test_cases 前须先脱敏并过私有扫描与公开审计。在 UFM 上跑时避开 cron 的
+  ibdiagnet 运行窗口（同时跑 iblinkinfo 多占资源）。
 - Ethernet、InfiniBand、NVLink 三个监控入口下的 `99-output-info` 是本机运行时链接。
+  full 开始前会核对入口链接确实指向当前活动项目，并拒绝项目内再次重定向的输出目录；
+  遇到此错误请核对活动项目和链接，不要以 sudo 或写进其他项目的方式绕过。
   代码上传包和 `sync-code` 按这三个确切路径排除，不必在打包前手工移走链接。
   这条规则不放宽其他归档成员或符号链接的部署校验。
 
 ## 安全边界
+
+- 逐项超时会清理该条目原进程组；命令主动用 `setsid` 或 `systemd-run` 脱组后不受它管理。不要给采集条目添加这类后台任务。
 
 - 脚本会连接并修改交换机的 `authorized_keys` 和远端监控目录。
 - 设备 CSV 应视为受信任配置，hostname 和管理 IP 必须先做严格格式校验。

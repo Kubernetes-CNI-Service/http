@@ -380,6 +380,7 @@ sudo python3 DAY0-Prepare/11-load.py &lt;project&gt;</code></pre></div>
 
       <section id="v1-scenario-operate" data-chapter>
         <h2>7. 场景：运行、监控与设备操作</h2>
+        <p data-landing-note="HIC-FULL">人工采集时，先用 <code>--list</code> 查看采集组、条目和适用设备类型，再按 <a href="ethernet/monitor/README.md">监控采集说明</a>指定范围。<code>--full</code> 选择六组中的适用只读条目，不能同普通条目或 <code>--commands</code> 混用；只读检查失败时不登录设备。每条命令使用独立进程组，标准输入接到 <code>/dev/null</code>；未配置超时时 full 默认每条 60 秒，普通条目默认 120 秒。<code>eth_jump</code> 未指定用户时用 <code>cumulus</code>。原始输出和 <code>meta.json</code> 位于当前项目的 <code>99-output-info/full-…/</code>，原始样本可能含敏感材料，不要贴进文档或提交到仓库。</p>
         <p>在 <a href="monitor/monitor.html">Switch Status</a> 和 <a href="monitor/monitor.html#panel-ztp">ZTP Status</a> 查看现场；页面刷新不等于重新抓取设备。手工 ZTP/reset 前必须核对 hostname、MAC、当前项目和 release。</p>
         <ul><li>状态缺失：先查 worker 与项目输出，不删除 lock/PID。</li><li>设备失败：核对 lease、bootstrap URL、镜像 HTTP 和配置应用日志。</li><li>基础设施失败：先运行只读 check/diagnostic，再决定修复。</li></ul>
       </section>
@@ -460,7 +461,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>857</strong> 个受维护文件</span>
+          <span><strong>858</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -717,7 +718,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 513 个文件</summary>
+          <summary><code>test_cases/</code> — 514 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -945,6 +946,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_h_special_receiver_namespace.py"><td><code>test_cases/test_h_special_receiver_namespace.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Special receiver namespaces: independent literal AST DATA, SOURCE NOT RUN。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_h_static_receiver_scope.py"><td><code>test_cases/test_h_static_receiver_scope.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>A static helper&#x27;s first parameter is not a bound instance, AST-only。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_h_two_hop_receiver_handoff.py"><td><code>test_cases/test_h_two_hop_receiver_handoff.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Two-hop lexical receiver handoff contract; literal AST DATA, SOURCE NOT RUN。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_helper_info_collect_full.py"><td><code>test_cases/test_helper_info_collect_full.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>HIC-FULL (v3.1.10 WP-20; 04 Q-149, Q-150, Q-151): tools/helper-info-collect.py --full。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_hostname_ranges.py"><td><code>test_cases/test_hostname_ranges.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contract of tools/hostname_ranges.py: merged device lists and the --devices selector (v3.1.1 M4)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_hostname_rules_ztp_inputs.py"><td><code>test_cases/test_hostname_rules_ztp_inputs.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Host-name rules of the ZTP inputs N6 added to I-007 (v3.1.7 H10 WP-6)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_http_port_contract.py"><td><code>test_cases/test_http_port_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for the optional project HTTP service port。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1259,7 +1261,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/fleet_ssh.py"><td><code>tools/fleet_ssh.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>SSH sessions for switch fleet jobs (IB upgrade v2 first; nvl-sw later; owner 2026-10-23)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/generation_report.py"><td><code>tools/generation_report.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>REQ-16 R16-9: record the public keys actually published for a release。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/h4_host_role.py"><td><code>tools/h4_host_role.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read the fixed, administrator-controlled local H4 declaration。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/helper-info-collect.py"><td><code>tools/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collect read-only information from switches with the items in the .sh file of the same name。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/helper-info-collect.py"><td><code>tools/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collect read-only information from switches and servers with the items in the .sh file of the same name。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/helper-info-collect.sh"><td><code>tools/helper-info-collect.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collection items for the .py of the same name in this directory (read-only by convention)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/hostname_ranges.py"><td><code>tools/hostname_ranges.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device-name ranges shared by every script that lists or selects devices (R-002, R-003; P3b)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/README.md"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：IB Tool Box 共享库。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
@@ -1494,7 +1496,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>670</strong> 个脚本型文件</span>
+          <span><strong>671</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -2657,7 +2659,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 483 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 484 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -6203,6 +6205,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_h_two_hop_receiver_handoff</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_helper_info_collect_full.py" class="script-reference">
+          <summary><code>test_cases/test_helper_info_collect_full.py</code> — HIC-FULL (v3.1.10 WP-20; 04 Q-149, Q-150, Q-151): tools/helper-info-collect.py --full。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>HIC-FULL (v3.1.10 WP-20; 04 Q-149, Q-150, Q-151): tools/helper-info-collect.py --full。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_helper_info_collect_full</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_helper_info_collect_full</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_hostname_ranges.py" class="script-reference">
           <summary><code>test_cases/test_hostname_ranges.py</code> — Direct contract of tools/hostname_ranges.py: merged device lists and the --devices selector (v3.1.1 M4)。</summary>
@@ -11750,15 +11770,15 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>rg -n &quot;h4_host_role&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/helper-info-collect.py" class="script-reference">
-          <summary><code>tools/helper-info-collect.py</code> — Collect read-only information from switches with the items in the .sh file of the same name。</summary>
+          <summary><code>tools/helper-info-collect.py</code> — Collect read-only information from switches and servers with the items in the .sh file of the same name。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Collect read-only information from switches with the items in the .sh file of the same name。</dd>
+            <dt>作用：</dt><dd>Collect read-only information from switches and servers with the items in the .sh file of the same name。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
             <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B tools/helper-info-collect.py [options]</dd>
-            <dt>主要参数：</dt><dd>--list, --commands, --csv, --type, --devices, --all, --user, --jobs, --timeout, --quiet, --items, --ssh</dd>
+            <dt>主要参数：</dt><dd>--list, --full, --commands, --csv, --type, --devices, --all, --user, --jobs, --timeout, --quiet, --items, --ssh</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -11776,7 +11796,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>bash tools/helper-info-collect.sh [options]</dd>
-            <dt>主要参数：</dt><dd>--list, --help</dd>
+            <dt>主要参数：</dt><dd>--list, --timeout, --commands, --help, --full, --spider, --no-pager, --property, --filter, --format, --state, --no-legend, --plain, --value, --user, --failed</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>

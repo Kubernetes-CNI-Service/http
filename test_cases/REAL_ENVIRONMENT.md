@@ -4982,3 +4982,22 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   3. 在现场批准的采集窗口内，对已确认能公钥登录的目标手工运行一次原有 `ethernet/monitor/cron.sh` 入口；不更改定时配置，不临时添加/替换公钥来使测试通过。 通过条件：本次实际采集走公钥成功路径，登录口令提示次数为 0；核对同一次运行的采集摘要，不拿旧 cron 记录作证。（出处：指导 WP-1 :361（guide-v3.1.10-approved-r1164），TC-REAL-L1-CREDENTIALS-FD-001。）
 
 - 记录与清理：每项只记录时间（含时区）、版本提交、入口和模式、脱敏目标代号、退出状态、提示次数及摘要结论；关闭本次专用 FD，不收集原始凭据或真实设备清单。若出现口令提示、意外写入请求或授权范围外的目标，停止该步，不输入口令、不放宽保护，记下发生阶段交 owner 核实。三项分别记 PASS / FAIL / NOT RUN；只有三项都有本次现场回执才可给整卡结论。
+
+## TC-REAL-HIC-FULL-001 — 核对原生只读采集的设备覆盖和输出元数据
+
+**OPEN / NOT RUN — REAL_ENV REQUIRED。** 依据：v3.1.10 WP‑20 §8.4（Q‑149/Q‑150）。由 owner 在 prod 的获准窗口只读执行 `--full`，验证者只读核对；本地合成用例与只读命令表检查均不算本卡通过。预计现场 1～2 小时。
+
+### 集成后如何交给现场
+
+HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本卡交给 owner；不必等整版发布。可用以下任一方式取得程序：
+
+1. 管理机已有与该提交一致、可用的程序树：核对下列七个路径和链接目标，直接使用，无须另行复制。
+2. 需要单交 helper：接手方从该次实际 HIC 提交用 `git archive` 按原相对路径仅取 `ethernet/monitor/helper-info-collect.py`、`infiniband/monitor/helper-info-collect.py`、`nvlink/monitor/helper-info-collect.py` 三个软链，和 `tools/helper-info-collect.py`、`tools/helper-info-collect.sh`、`tools/hostname_ranges.py`、`tools/device_identity.py` 四个公开常规文件。交前核归档不含其余非目录成员，三链目标都是 `../../tools/helper-info-collect.py`，四文件字节与该提交一致；不解引用链接，不从工作目录打包。此为公开 helper 源码包，不是发布包，不含项目清单、凭据、原始样本或 `99-output-info`。
+
+两种方式均沿用现场管理机原有程序目录布局、已选项目和本地清单，从原族入口执行。源码包不包含、也不创建现场项目。是否及何时接入、如何操作由 owner 在获准窗口决定，交件人不代部署、不在交换机上安装。若链接、版本或活动项目不符，停在准备步骤，不用 sudo 或换输出位置绕过。
+
+### 预期结果
+
+- 从本项目的设备清单各选至少一台：eth、eth_spx 或 spx、ib、nvl、server_ufm、server 或 server_mgmt、eth_jump。按正常操作说明将 `--full` 限定到这些设备；eth_jump 不传 `--user`，核对默认以 cumulus 登录。避开正在运行的 UFM ibdiagnet 采集窗口。（出处：指导 WP-20 §8.4「REAL_ENV」及文档第 10 步，R-1156 :1215、:1182。）
+- 核对实际生成的 `meta.json`：所选设备与输出计数是否对应，只读检查 `readonly_check` 的结果，以及型号/版本的 `observed` 是否实际取到值。若有失败、未覆盖类型或未取到值，逐类记明，不能按整卡通过。（出处：指导 WP-20 §8.4「REAL_ENV」，R-1156 :1215。）
+- 可带出项目供验证的记录仅为各 `meta.json` 的 SHA‑256、计数、`readonly_check` 结果及 `observed` 是否取到值。原始输出和元数据内容留在项目目录，不写入本卡、聊天或文档。验证者只读核对，不代做现场采集。（出处：指导 WP-20 §8.4「REAL_ENV」，R-1156 :1215。）
