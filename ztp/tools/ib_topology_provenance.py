@@ -374,7 +374,14 @@ def _load(path: Path) -> dict[str, object]:
     return value
 
 
-def _publish(path: Path, value: dict[str, object], parent_fd: int) -> None:
+def set_publication_owner(fd, owner):
+    """Set attributes on the temporary inode, never on the visible name."""
+    uid, gid, mode = owner
+    os.fchown(fd, uid, gid)
+    os.fchmod(fd, mode)
+
+
+def _publish(path: Path, value: dict[str, object], parent_fd: int, *, fresh=False, owner=None, on_published=None) -> None:
     data = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     temporary = f".{path.name}.{os.urandom(16).hex()}.tmp"
     temporary_fd = os.open(
@@ -387,6 +394,8 @@ def _publish(path: Path, value: dict[str, object], parent_fd: int) -> None:
         with os.fdopen(temporary_fd, "wb") as target:
             target.write(data)
             target.flush()
+            if owner is not None:
+                set_publication_owner(target.fileno(), owner)
             os.fsync(target.fileno())
         named_stat = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
         if (named_stat.st_dev, named_stat.st_ino) != (
@@ -395,16 +404,30 @@ def _publish(path: Path, value: dict[str, object], parent_fd: int) -> None:
             raise ProvenanceError("provenance temporary file was replaced")
         # The caller holds this parent FD from before source attestation. Both
         # names stay bound to it even if the lexical parent becomes a new dir.
+        try:
+            os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            created = True
+        else:
+            created = False
+            if fresh:
+                raise ProvenanceError("page generation refuses an existing provenance entry")
         os.replace(
             temporary, path.name,
             src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
         )
-        published = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-        if (published.st_dev, published.st_ino) != (
-            temporary_stat.st_dev, temporary_stat.st_ino
-        ):
-            raise ProvenanceError("published provenance file was replaced")
-        os.fsync(parent_fd)
+        try:
+            if on_published is not None:
+                on_published(temporary_stat)
+            published = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if not os.path.samestat(published, temporary_stat):
+                raise ProvenanceError("published provenance file was replaced")
+            os.fsync(parent_fd)
+        except BaseException:
+            if created and os.path.samestat(temporary_stat, os.stat(
+                    path.name, dir_fd=parent_fd, follow_symlinks=False)):
+                os.unlink(path.name, dir_fd=parent_fd)
+            raise
     finally:
         try:
             leftover = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
@@ -491,8 +514,12 @@ def write_cvt_provenance(
     *, expected_sources: Mapping[str, dict[str, str]] | None = None,
     advisory: Mapping[str, object] | None = None,
     expected_cvt: Mapping[str, str] | None = None,
+    fresh: bool = False,
+    owner=None,
+    on_published=None,
 ) -> dict[str, object]:
-    return _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, None)
+    return _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, None,
+                      fresh=fresh, owner=owner, on_published=on_published)
 
 
 def renew_cvt_provenance(cvt, sources, expected_sources, previous, changed):
@@ -505,7 +532,8 @@ def renew_cvt_provenance(cvt, sources, expected_sources, previous, changed):
     return _write_cvt(cvt, sources, expected_sources, recorded.get("advisory"), recorded["cvt"], legacy)
 
 
-def _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, legacy):
+def _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, legacy, *, fresh=False, owner=None,
+               on_published=None):
     with _bound_parent(cvt) as parent_fd:
         captured = capture_sources(sources)
         if expected_sources is not None and captured != expected_sources:
@@ -523,7 +551,12 @@ def _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, legacy):
             record["advisory"] = _check_advisory(dict(advisory))
         if legacy is not None:
             captured["devices"] = legacy  # shape already checked, never re-hash the devices file
-        _publish(sidecar_path(cvt), record, parent_fd)
+        options = {"fresh": True} if fresh else {}
+        if owner is not None:
+            options["owner"] = owner
+        if on_published is not None:
+            options["on_published"] = on_published
+        _publish(sidecar_path(cvt), record, parent_fd, **options)
         return record
 
 
@@ -540,17 +573,25 @@ def cvt_regeneration_source(role, old):
     return path
 
 
-def _read_cvt(cvt: Path, *, for_renewal=False):
+def _load_cvt_record(cvt: Path, *, page=False):
     record = _load(sidecar_path(cvt))
     if set(record) - {"advisory"} != CVT_RECORD_KEYS or record["schema"] != "ib-cvt-provenance-v1":
         raise ProvenanceError("invalid CVT provenance schema")
     if "advisory" in record:
         _check_advisory(record["advisory"])   # advisory only: shape checked, the list is never re-read
     identity = record["cvt"]
-    if _same_file_identity(identity, "CVT") != record["cvt_sha256"]:
+    if page:
+        _check_identity_shape(identity, "CVT")
+        if (identity["path"] != str(cvt) or identity["resolved_path"] != str(cvt)
+                or cvt.resolve(strict=True) != cvt or _identity(cvt) != identity):
+            raise ProvenanceError("CVT provenance does not match the project's published CVT")
+    else:
+        if _same_file_identity(identity, "CVT") != record["cvt_sha256"]:
+            raise ProvenanceError("CVT summary digest differs from source identity")
+        if _identity(cvt)["resolved_path"] != identity["resolved_path"]:
+            raise ProvenanceError("CVT provenance belongs to another path")
+    if page and identity["sha256"] != record["cvt_sha256"]:
         raise ProvenanceError("CVT summary digest differs from source identity")
-    if _identity(cvt)["resolved_path"] != identity["resolved_path"]:
-        raise ProvenanceError("CVT provenance belongs to another path")
     sources = record["sources"]
     if isinstance(sources, dict) and set(sources) - OPTIONAL_CVT_ROLES == _PRE_TEMPLATE_ROLES:
         if "devices" in sources:
@@ -558,6 +599,48 @@ def _read_cvt(cvt: Path, *, for_renewal=False):
         raise ProvenanceError("旧 CVT 未记录所选项目的模板来源，使用前请重新 load")
     if not isinstance(sources, dict) or not _cvt_role_set_ok(sources):
         raise ProvenanceError("invalid CVT source roles")
+    return record
+
+
+def page_cvt_inputs_changed(cvt: Path, project: Path, book: Path, root: Path) -> bool:
+    """Only the page may rebuild a changed P2P/template; never read a path chosen by a receipt."""
+    record = _load_cvt_record(cvt, page=True)
+    runtime = root / "ztp/config/nvos/template/P2P"
+    tools = root / "ztp/tools"
+    inputs = {
+        "p2p": (book, (project / "p2p.xlsx", runtime / "p2p.xlsx", book)),
+        "converter": (runtime / "p2p-to-validation.py", (runtime / "p2p-to-validation.py",)),
+        "topology_rules": (tools / "topology_rules.py", (tools / "topology_rules.py",)),
+    }
+    for role, name in (("inventory", "01-inventory.log"), ("port_map", "02-port-mapping.log"),
+                       ("splitter", "03-splitter.log"), ("cvt_template", "cvt-template.xlsx")):
+        path = project / "p2p-rules" / name
+        inputs[role] = (path, (path, runtime / name))
+
+    changed = False
+    previous_rules = root / "ztp/config/topology_rules.py"
+    for role, old in record["sources"].items():
+        _check_identity_shape(old, role)
+        if role in OPTIONAL_CVT_ROLES:  # advisory only
+            continue
+        current, aliases = inputs[role]
+        if (role == "topology_rules" and old["path"] == old["resolved_path"] == str(previous_rules)
+                and not os.path.lexists(previous_rules)):
+            changed = True  # exact supported ZTP-MOVE transition
+        else:
+            alias = Path(old["path"])
+            if alias not in aliases or old["resolved_path"] != str(current) or alias.resolve(strict=True) != current:
+                raise ProvenanceError(f"{role} source is not bound to the selected project's inputs")
+        if current.resolve(strict=True) != current:
+            raise ProvenanceError(f"{role} bound source path changed")
+        if _identity(current)["sha256"] != old["sha256"]:
+            changed = True
+    return changed
+
+
+def _read_cvt(cvt: Path, *, for_renewal=False):
+    record = _load_cvt_record(cvt)
+    sources = record["sources"]
     changed = []
     for role in sorted(sources):
         if role in OPTIONAL_CVT_ROLES:

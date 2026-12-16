@@ -4805,6 +4805,55 @@ exit 0
         # even when another part of the run failed.
         self.assertIn('elif [[ -n "$INFO_ARCHIVE$LINK_ARCHIVE" ]] || (( UFM_COLLECTED )); then', script)
 
+    def test_ethernet_cron_scopes_no_p2p_convert_to_manual_sudo_argv(self):
+        """V5-T01 r3 D21 source contract; do not execute cron, sudo, or the recorders."""
+        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
+        logical = re.sub(r"[ \t]*\\[ \t]*\n[ \t]*", " ", source)
+        _, section, dispatch = logical.partition('\nif [[ -n "$ETH_ARCHIVE" ]]; then\n')
+        self.assertTrue(section, "the Ethernet dispatch must start from this run's archive")
+        ib_nv = 'elif [[ -n "$INFO_ARCHIVE$LINK_ARCHIVE" ]] || (( UFM_COLLECTED )); then'
+        eth_branch, section, page_branch = dispatch.partition(ib_nv)
+        self.assertTrue(section, "IB/NV/UFM use the page fallback, not the Ethernet analyzer")
+        page_branch, section, _ = page_branch.partition("\n# Switch status ")
+        self.assertTrue(section, "page refresh precedes the independent switch-status stage")
+
+        def body_lines(text):
+            return [line.strip() for line in text.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
+
+        # The shared sudo wrapper supplies no policy flag; it forwards the exact leaf arguments.
+        self.assertIn('local command=(python3 -B "$program" "$@")', body_lines(logical))
+        self.assertIn('post_args=(--archive "$ETH_ARCHIVE" --environment "${COLLECTION_ENV:-prod}")',
+                      body_lines(eth_branch))
+        self.assertIn('post_args+=(--worker-context-fd 0)', body_lines(eth_branch))
+        self.assertEqual([
+            'with_report_writer "$eth_reports" python3 "$POST_COLLECT" "${post_args[@]}" '
+            '<&"$WORKER_CONTEXT_FD" || post_rc=$?',
+            'with_report_writer "$eth_reports" python3 "$POST_COLLECT" "${post_args[@]}" || post_rc=$?',
+        ], [line for line in body_lines(eth_branch) if 'python3 "$POST_COLLECT"' in line])
+        self.assertIn('elif ! with_report_writer "${BASE}/99-output-p2p" python3 "$POST_COLLECT" '
+                      '--archive "$UFM_IBDIAG_ARCHIVE"; then', body_lines(page_branch))
+        self.assertIn('elif ! python3 "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}"; then',
+                      body_lines(page_branch))
+
+        expected = [
+            'with_report_writer "$eth_reports" run_root_step ETH-CLOSED-LOOP "$POST_COLLECT" '
+            '--archive "$ETH_ARCHIVE" --environment "${COLLECTION_ENV:-prod}" --no-p2p-convert || post_rc=$?',
+            'run_root_step MONITOR-HTML "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}" '
+            '--no-p2p-convert || page_rc=$?',
+        ]
+        actual_flagged = [line for line in body_lines(logical) if "--no-p2p-convert" in line]
+        self.assertEqual([], [line for line in actual_flagged if line not in expected],
+                         "no unattended, worker or shared sudo argument may inherit the manual flag")
+        for role, branch, command in zip(("ETH-CLOSED-LOOP", "MONITOR-HTML"),
+                                         (eth_branch, page_branch), expected):
+            with self.subTest(role=role):
+                operator = re.search(r"^    if \(\( CRON_COLLECT_ONLY \)\); then\n(.*?)^    elif ",
+                                     branch, re.M | re.S)
+                self.assertIsNotNone(operator, "the sudo call must stay inside the manual operator branch")
+                self.assertEqual([command], [line for line in body_lines(operator.group(1))
+                                             if "run_root_step " in line])
+
     def test_ethernet_post_collect_accepts_mismatch_report_and_refreshes_scope(self):
         module = load_module(
             "ethernet_post_collect",
@@ -4855,6 +4904,59 @@ exit 0
                 [sys.executable, str(html_generator), "--type", "air"],
                 run.call_args_list[1].args[0],
             )
+
+    def test_ethernet_post_collect_forwards_no_p2p_convert_only_to_page_when_requested(self):
+        """V5-T01 r3 D14: run real post-collect main, record children instead of launching them."""
+        from test_cases.native_cpld_physical_io import owned_test_root
+
+        module = load_module(
+            "ethernet_post_collect_v5r_flag",
+            ROOT / "ethernet/monitor/post-collect.py",
+        )
+        flag = "--no-p2p-convert"
+        for manual in (False, True):
+            with self.subTest(manual=manual), tempfile.TemporaryDirectory(
+                prefix="ethpost-v5r-", dir=owned_test_root(),
+            ) as directory:
+                root = Path(directory).resolve()
+                archive = root / "public-fixture-air.tar.gz"
+                archive.write_bytes(b"PUBLIC synthetic archive")
+                analyzer = root / "analyze_lldp.py"
+                analyzer.touch()
+                page = root / "generate-monitor-html.py"
+                page.touch()
+                output = root / "99-output-p2p"
+                output.mkdir()
+                dot = output / "fixture-air.dot"
+                dot.write_text("digraph public_fixture {}\n", encoding="utf-8")
+                report = output / "public-fixture-air-ethernet-topology-validation.xlsx"
+                analyzer_argv = [sys.executable, str(analyzer), "--archive", str(archive),
+                                 "--dot", str(dot), "--output-dir", str(output)]
+                page_argv = [sys.executable, str(page), "--type", "air"]
+
+                def fake_run(command):
+                    if command[1] == str(analyzer):
+                        report.write_bytes(b"PUBLIC synthetic report")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                argv = ["--archive", str(archive), "--environment", "air"]
+                if manual:
+                    argv.append(flag)
+                    page_argv.append(flag)
+                with mock.patch.object(module, "ANALYZER", analyzer), \
+                        mock.patch.object(module, "HTML_GENERATOR", page), \
+                        mock.patch.object(module, "OUTPUT_DIR", output), \
+                        mock.patch.object(module, "run_command", side_effect=fake_run) as run, \
+                        mock.patch.object(subprocess, "Popen",
+                                          side_effect=AssertionError("fixture must not launch a process")), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    try:
+                        result = module.main(argv)
+                    except SystemExit as exc:
+                        self.fail(f"post-collect rejected the requested options (rc {exc.code}): {stderr.getvalue()}")
+                self.assertEqual(0, result)
+                self.assertEqual([mock.call(analyzer_argv), mock.call(page_argv)], run.call_args_list)
 
     def test_ethernet_post_collect_does_not_refresh_html_without_report(self):
         module = load_module(

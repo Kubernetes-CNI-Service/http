@@ -24,6 +24,10 @@
    - **从旧版本升级：** 旧回执未记录 `cvt_template`。使用旧 CVT 前，对选定项目重新 load，让新回执绑定实际模板；不手改旧 CVT 或回执。只改设备清单不会使已绑定模板的 CVT 失效。
    - 输出 `<P2P 源文件名>-cvt.xlsx` 加 `.provenance.json`，经 setup 的 `P2P/output-p2p` 链接写入项目的
      `99-output-p2p`，与 `<p2p>-lldpq.dot` 并列。
+   - 替换已有 CVT 时，`<文件名>-cvt.xlsx.bak` 保存上一份 CVT 的副本，不是当前来源证明。
+     发布失败时程序会尝试恢复原件。若报恢复失败，请保留现场，核对 CVT 和来源记录后再重试。
+     后台生成生产环境的 IB 监控页面时，仅在 CVT、来源记录和备份均不存在时可新建 CVT。
+     若 CVT 和来源记录可核验，可按输入变化重建；旧件来源缺失或无法核验时请保留旧件并重新 load。
    - load 运行时传入 `--expect-p2p-sha256 <本次 load 已校验的 P2P sha>`，`p2p.xlsx` 不是这份字节时转换器不发布，load 失败。
      provenance 的整体复核（`11-load.py::verify_ib_cvt`）留给父 release 阶段。
    - 转换器只允许写项目 `99-output-p2p` 下的 `*-cvt.xlsx`，其它 DAY0 路径一律拒绝。

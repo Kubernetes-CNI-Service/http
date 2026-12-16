@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -133,6 +134,167 @@ class CvtProjectOutputDirectTest(unittest.TestCase):
                     self.converter.publish_cvt_workbook(self.project / relative, [], [], [], [])
         self.assertEqual(b"PRESERVE\n", (self.project / "01-global.yaml").read_bytes())
         self.assertFalse((self.project / "99-output-p2p/report.xlsx").exists())
+
+
+class CvtPublicationTransactionTest(unittest.TestCase):
+    def test_p2p_replaced_after_digest_raises_conversion_error_without_publishing(self):
+        from argparse import Namespace
+        from openpyxl import load_workbook
+        from test_cases.test_load_ib_cvt import converter_layout
+
+        with tempfile.TemporaryDirectory() as folder:
+            entry, project, source = converter_layout(Path(folder).resolve())
+            output = project / "99-output-p2p"
+            converter = load_converter()
+            args = Namespace(output=None, fabric_id="", report_only_inventory_hints=True,
+                             expect_p2p_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+
+            def published_files():
+                return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in output.iterdir()}
+
+            with mock.patch.dict(os.environ, {"XLSX_TO_CSV_BASE_DIR": str(entry)}):
+                converter.convert(args)
+                before = published_files()
+                self.assertIn("fabric-blue-cvt.xlsx", before)
+                self.assertIn("fabric-blue-cvt.xlsx.provenance.json", before)
+
+                replacement = project / "replacement.xlsx"
+                book = load_workbook(source)
+                try:
+                    book["CL links"]["C2"] = "server02"
+                    book.save(replacement)
+                finally:
+                    book.close()
+                replacement.replace(source)
+                current = hashlib.sha256(source.read_bytes()).hexdigest()
+                self.assertNotEqual(args.expect_p2p_sha256, current)
+                with self.assertRaisesRegex(converter.ConversionError, "not the workbook this load validated"):
+                    converter.convert(args)
+                self.assertEqual(before, published_files())
+
+                args.expect_p2p_sha256 = current
+                converter.convert(args)
+                proof = json.loads((output / "fabric-blue-cvt.xlsx.provenance.json").read_text(encoding="utf-8"))
+                self.assertEqual(current, proof["sources"]["p2p"]["sha256"])
+
+    def test_failed_restore_keeps_old_workbook_and_still_restores_backup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            converter, build, inventory = self.build_fixture(folder)
+            converter.publish_cvt_build(build)
+            cvt = build.path
+            proof, bak = Path(f"{cvt}.provenance.json"), Path(f"{cvt}.bak")
+            prior_cvt, prior_proof = cvt.read_bytes(), proof.read_bytes()
+            prior_backup = b"earlier operator backup, different from current CVT"
+            bak.write_bytes(prior_backup)
+            inventory.write_bytes(inventory.read_bytes() + b"\n# changed after build\n")
+
+            replace = os.replace
+            def fail_restoring_workbook(src, dst, **kwargs):
+                if os.fsdecode(src).endswith(".keep.tmp") and dst == cvt.name:
+                    raise OSError("injected restoration failure for workbook")
+                return replace(src, dst, **kwargs)
+            with mock.patch.object(os, "replace", side_effect=fail_restoring_workbook):
+                with self.assertRaises(Exception) as caught:
+                    converter.publish_cvt_build(build)
+            self.assertEqual(prior_backup, bak.read_bytes(), "failure restoring CVT must not stop .bak recovery")
+            self.assertEqual(prior_proof, proof.read_bytes())
+            kept = list(cvt.parent.glob("." + cvt.name + ".*.keep.tmp"))
+            # Backup and provenance copies have an extra dotted component; identify the
+            # actual prior workbook by its bytes, not by a token chosen by the implementation.
+            workbook_copies = [p for p in kept if p.read_bytes() == prior_cvt]
+            self.assertEqual(1, len(workbook_copies))
+            message = str(caught.exception)
+            for fragment in ("sources changed", "injected restoration failure", "复原未完成", workbook_copies[0].name):
+                self.assertIn(fragment, message)
+
+    def build_fixture(self, folder):
+        from argparse import Namespace
+        from test_cases.test_load_ib_cvt import converter_layout
+
+        nvos, _, _ = converter_layout(Path(folder).resolve())
+        converter = load_converter()
+        with mock.patch.object(converter, "runtime_dir", return_value=nvos):
+            build = converter.build_cvt(Namespace(output=None, fabric_id="", report_only_inventory_hints=True))
+        return converter, build, nvos / "01-inventory.log"
+
+    @contextmanager
+    def observe_publication(self, cvt, original):
+        real_replace, real_unlink = os.replace, os.unlink
+        samples, changes = [], []
+
+        def observe():
+            names = tuple((p.name, p.lstat().st_nlink if p.exists() else 0) for p in original)
+            workbooks = sorted(p.name for p in cvt.parent.iterdir() if p.name.endswith(".xlsx"))
+            samples.append((names, workbooks))
+
+        def observed(operation, *args, **kwargs):
+            observe()
+            try:
+                result = operation(*args, **kwargs)
+                changes.append(os.fsdecode(args[-1]))
+                return result
+            finally:
+                observe()
+
+        def unlink(path, **kwargs):
+            if os.fsdecode(path) in (cvt.name, cvt.name + ".bak"):
+                return observed(real_unlink, path, **kwargs)
+            return real_unlink(path, **kwargs)
+
+        with mock.patch.object(os, "replace", side_effect=lambda *a, **kw: observed(real_replace, *a, **kw)), \
+                mock.patch.object(os, "unlink", side_effect=unlink):
+            yield changes
+        self.assertIn(cvt.name, changes, "refresh used no workbook replacement")
+        expected = tuple((p.name, 1) for p in original)
+        allowed = ([cvt.name],) if cvt in original else ([], [cvt.name])
+        self.assertTrue(all(names == expected and books in allowed for names, books in samples),
+                        "each original leaf must remain visible and single-linked; no extra XLSX may be exposed")
+
+    def test_source_fault_restores_the_exact_old_cvt_sidecar_and_backup(self):
+        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
+
+        for existing in ("all", "pair", "none"):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as folder:
+                converter, build, inventory = self.build_fixture(folder)
+                cvt = build.path
+                proof, bak = Path(f"{cvt}.provenance.json"), Path(f"{cvt}.bak")
+                if existing != "none":
+                    converter.publish_cvt_build(build)
+                    self.assertTrue(read_cvt_provenance(cvt))
+                    cvt.chmod(0o640)
+                if existing == "all":
+                    bak.write_bytes(b"earlier synthetic backup, not the current workbook")
+                    bak.chmod(0o644)
+                def snapshot():
+                    return {p.name: (p.read_bytes(), p.stat().st_mode & 0o7777,
+                                     p.stat().st_uid, p.stat().st_gid) for p in cvt.parent.iterdir()}
+                before = snapshot()
+                with inventory.open("a", encoding="utf-8") as st:
+                    st.write("# operator changes a rule after build\n")
+                if existing != "none":
+                    with self.assertRaisesRegex(ProvenanceError, "inventory source bytes changed"):
+                        read_cvt_provenance(cvt)
+                original = {"all": (cvt, proof, bak), "pair": (cvt, proof), "none": ()}[existing]
+                with self.observe_publication(cvt, original) as changes:
+                    with self.assertRaisesRegex(ValueError, "sources changed during conversion"):
+                        converter.publish_cvt_build(build)
+                self.assertGreaterEqual(changes.count(cvt.name), 2, "must observe CVT install and rollback")
+                if existing != "none":
+                    self.assertGreaterEqual(changes.count(bak.name), 2, "must observe backup install and rollback")
+                self.assertTrue(before == snapshot(), "rollback must restore every original name, byte, uid/gid and mode without temp artifacts")
+                if existing != "none":
+                    with self.assertRaisesRegex(ProvenanceError, "inventory source bytes changed"):
+                        read_cvt_provenance(cvt)
+
+    def test_all_existing_cvt_names_stay_readable_across_each_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            converter, build, _ = self.build_fixture(folder)
+            cvt = build.path
+            proof, bak = Path(f"{cvt}.provenance.json"), Path(f"{cvt}.bak")
+            converter.publish_cvt_build(build)
+            bak.write_bytes(b"previous backup")
+            with self.observe_publication(cvt, (cvt, proof, bak)):
+                converter.publish_cvt_build(build)
 
 
 class ShippedInventoryRulesTest(unittest.TestCase):

@@ -3094,7 +3094,7 @@ if [[ -n "$ETH_ARCHIVE" ]]; then
         # operator run hands it to sudo, still under the shared report lock
         post_rc=0
         with_report_writer "$eth_reports" run_root_step ETH-CLOSED-LOOP "$POST_COLLECT" \
-            --archive "$ETH_ARCHIVE" --environment "${COLLECTION_ENV:-prod}" || post_rc=$?
+            --archive "$ETH_ARCHIVE" --environment "${COLLECTION_ENV:-prod}" --no-p2p-convert || post_rc=$?
         if (( post_rc == 1 )); then
             log "[ETH-CLOSED-LOOP] ERROR: validation report or monitor.html refresh failed"
             collection_failed=1
@@ -3154,7 +3154,7 @@ elif [[ -n "$INFO_ARCHIVE$LINK_ARCHIVE" ]] || (( UFM_COLLECTED )); then
     if (( CRON_COLLECT_ONLY )); then
         # O14: monitor.html belongs to the root side before K4; R-038: the operator run refreshes it through sudo
         page_rc=0
-        run_root_step MONITOR-HTML "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}" || page_rc=$?
+        run_root_step MONITOR-HTML "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}" --no-p2p-convert || page_rc=$?
         if (( page_rc == 1 )); then
             log "[MONITOR-HTML] ERROR: monitor.html refresh failed"
             collection_failed=1

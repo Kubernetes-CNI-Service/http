@@ -635,16 +635,17 @@ class CronOperatorSudoRefreshTests(CronIdentityCase):
         completed = self.run_cron(root, *arguments, area=area, tty=tty, FAKE_EUID=str(ME.pw_uid), **extra)
         return root, completed, completed.stdout + completed.stderr
 
-    def root_step(self, root: Path, area: str) -> tuple:
+    def root_step(self, root: Path, area: str, *, manual: bool = True) -> tuple:
         """This lane's root-side program with its fixed arguments, and the recorder that notes it ran (8.24 第 2 条:
         the Ethernet lane's post-collect with this run's archive and environment; the page generator)."""
+        page_options = ["--no-p2p-convert"] if manual else []
         if area == "ethernet":
             archives = sorted((root / "ethernet/monitor/eth-info").glob("*.tar.gz"))
             self.assertEqual(1, len(archives), archives)
             return ([str(root / "ethernet/monitor/post-collect.py"), "--archive", str(archives[0]),
-                     "--environment", "air"], "post-collect.jsonl")
+                     "--environment", "air", *page_options], "post-collect.jsonl")
         self.assertTrue(list((root / "infiniband/monitor/ib-info").glob("*.tar.gz")))   # it collected
-        return [str(root / "monitor/generate-monitor-html.py"), "--type", "prod"], "generator.jsonl"
+        return [str(root / "monitor/generate-monitor-html.py"), "--type", "prod", *page_options], "generator.jsonl"
 
     def assert_ran(self, root: Path, step: list, record: str, times: int) -> None:
         expected = {"post-collect.jsonl": [], "generator.jsonl": []}
@@ -734,7 +735,7 @@ class CronOperatorSudoRefreshTests(CronIdentityCase):
                     completed = self.run_cron(root, *arguments, area=area, FAKE_SUDO="nopasswd", **extra)
                     output = completed.stdout + completed.stderr
                     self.assertEqual([], records(root, "sudo.jsonl"), output)
-                    step, record = self.root_step(root, area)
+                    step, record = self.root_step(root, area, manual=False)
                     self.assert_ran(root, step, record, 1)   # the root side runs the step itself, as before
                     self.assertNotIn("[ROOT-STEP]", output)
 

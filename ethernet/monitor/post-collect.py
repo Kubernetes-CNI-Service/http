@@ -73,6 +73,8 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
                         help="collection environment and HTML generation scope")
     parser.add_argument("--worker-context-fd", type=int,
                         help="inherited worker context for cycle-bound ETH analysis")
+    parser.add_argument("--no-p2p-convert", action="store_true",
+                        help="refresh the page without generating missing P2P products")
     return parser.parse_args(argv)
 
 
@@ -159,6 +161,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--type",
         args.environment,
     ]
+    if args.no_p2p_convert:
+        html_command.append("--no-p2p-convert")
     log(f"refreshing monitor.html with scope={args.environment}")
     generated = run_command(html_command)
     emit_process_output(generated)

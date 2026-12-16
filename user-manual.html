@@ -383,6 +383,7 @@ sudo python3 DAY0-Prepare/11-load.py &lt;project&gt;</code></pre></div>
         <h2>7. 场景：运行、监控与设备操作</h2>
         <p data-landing-note="Q116">默认链接下改 <code>ib.csv</code> 就是修改设备总清单。若监控提示清单或全局配置自 load 后已变，请重新 load。IB 采集后的 CVT 校验是另一道检查：仅对允许的非 P2P 来源变化重生成作比较；内容相同可更新来源回执，不重写 CVT。P2P 改变、内容不同或重生成失败时仍拒绝续签，按提示重新 load；部署锁忙时跳过本轮续签。</p>
         <p data-landing-note="LC065">Switch Status 的 IB 规划端口若显示“—”，请看对应原因。已有 CVT 但来源校验模块不可用时，页面仍会显示其他信息；“—”是无法核实，不是端口数为零。</p>
+        <p data-landing-note="V5R">浏览器刷新只读取页面。后台生成页面时，若输入和输出均绑定当前活动项目且能取得部署锁，默认可为所选设备补齐或重建缺失、过期的 Ethernet 规划文件（LLDPQ DOT、description intent、splitter profiles），不重新生成 AIR 拓扑。生产环境的 IB 仅在 CVT、出处和备份均不存在时可新建；已有 CVT 和出处可核验时，可按变化的输入重建。旧件缺少出处、模板来源或无法核验时，请保留旧件并重新 load。锁忙时等待占用方结束后重试；规划数仍为“—”时查看悬停原因。中断恢复见<a href="ethernet/monitor/README.md">监控说明</a>。</p>
         <p data-landing-note="HIC-FULL">人工采集时，先用 <code>--list</code> 查看采集组、条目和适用设备类型，再按 <a href="ethernet/monitor/README.md">监控采集说明</a>指定范围。<code>--full</code> 选择六组中的适用只读条目，不能同普通条目或 <code>--commands</code> 混用；只读检查失败时不登录设备。每条命令使用独立进程组，标准输入接到 <code>/dev/null</code>；未配置超时时 full 默认每条 60 秒，普通条目默认 120 秒。<code>eth_jump</code> 未指定用户时用 <code>cumulus</code>。原始输出和 <code>meta.json</code> 位于当前项目的 <code>99-output-info/full-…/</code>，原始样本可能含敏感材料，不要贴进文档或提交到仓库。</p>
         <p>在 <a href="monitor/monitor.html">Switch Status</a> 和 <a href="monitor/monitor.html#panel-ztp">ZTP Status</a> 查看现场；页面刷新不等于重新抓取设备。手工 ZTP/reset 前必须核对 hostname、MAC、当前项目和 release。</p>
         <ul><li>状态缺失：先查 worker 与项目输出，不删除 lock/PID。</li><li>设备失败：核对 lease、bootstrap URL、镜像 HTTP 和配置应用日志。</li><li>基础设施失败：先运行只读 check/diagnostic，再决定修复。</li></ul>
@@ -464,7 +465,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>868</strong> 个受维护文件</span>
+          <span><strong>871</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -721,7 +722,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 522 个文件</summary>
+          <summary><code>test_cases/</code> — 525 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1095,6 +1096,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_monitor_legacy_tracker_retirement.py"><td><code>test_cases/test_monitor_legacy_tracker_retirement.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>The old online / Stage L Issue Tracker surface is retired (codex REQ7 retirement, batch 1, 2026-10-23)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_monitor_legacy_tracker_retirement_workflow.py"><td><code>test_cases/test_monitor_legacy_tracker_retirement_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow: after a real worker cycle no old Issue Tracker status exists, is served or is polled。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_monitor_stack_review.py"><td><code>test_cases/test_monitor_stack_review.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Focused contracts for the monitor/GUI/worker and bring-up review。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_monitor_switch_status_eth_dot_workflow.py"><td><code>test_cases/test_monitor_switch_status_eth_dot_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP11 W1/W2. No ETH service or network; analyzer runs before each page refresh。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_monitor_switch_status_view.py"><td><code>test_cases/test_monitor_switch_status_view.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.6 C1 V2-V5 Switch Status view: independent PUBLIC direct contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_monitor_switch_status_view_workflow.py"><td><code>test_cases/test_monitor_switch_status_view_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.6 C1 V2-V5 real workflow: PUBLIC archives -&gt; real page main -&gt; switch-status CLI。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_monitor_ufm_status.py"><td><code>test_cases/test_monitor_ufm_status.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct tests: UFM servers in the monitor page&#x27;s Switch Status, at the top of the InfiniBand group。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1223,6 +1225,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_upload_package_contract.py"><td><code>test_cases/test_upload_package_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Upload archive deployment-input and image-free XLSX contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_v2_generation_flow.py"><td><code>test_cases/test_v2_generation_flow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Schema-v2 workflow across setup, load, DHCP, generators, and Jinja output。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_v2_project_schema.py"><td><code>test_cases/test_v2_project_schema.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for project schema v2, VRR, native VLANs, and bonds。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v5r_page_lock_workflow.py"><td><code>test_cases/test_v5r_page_lock_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>W4. Real, unprivileged deployment exclusion; no valid LOAD target or services。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_vm_validation_runner.py"><td><code>test_cases/test_vm_validation_runner.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Contracts for the read-only Ubuntu management-VM acceptance runner。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_worker_status_publication.py"><td><code>test_cases/test_worker_status_publication.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Manual worker status publication: held stage identity and worker/CGI status。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_wp7_three_profile_engine_workflow.py"><td><code>test_cases/test_wp7_three_profile_engine_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP7, step 2: one public project, one converted CVT, both offline IB consumers。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1244,6 +1247,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_ztp_service_runtime.py"><td><code>test_cases/test_ztp_service_runtime.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Dynamic DHCP listeners and explicit service-runtime backend contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ztp_sort_restore_headers.py"><td><code>test_cases/test_ztp_sort_restore_headers.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent declared-header restore contract and real report/page workflow。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/user_manual_contract.json"><td><code>test_cases/user_manual_contract.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>direct、workflow、治理、真机计划与批准状态测试使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/v5r_converter_launch_guard.py"><td><code>test_cases/v5r_converter_launch_guard.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>V5-T01 r3 §6.1 D6b: distinguish converter entrypoints from ordinary child commands。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/validation_unittest.py"><td><code>test_cases/validation_unittest.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Canonical unittest discovery with an exact, machine-readable result report。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
           </tbody></table></div>
         </details>
@@ -1509,7 +1513,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>682</strong> 个脚本型文件</span>
+          <span><strong>685</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -1615,7 +1619,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“Ethernet 拓扑数据、交换机信息与链路采集”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>bash ethernet/monitor/cron.sh [options]</dd>
-            <dt>主要参数：</dt><dd>--air, --prod, --type, --devices, --wait-lock, --credentials-fd, --help, --worker-context-fd, --emit-target-plan-fd, --preheld-lock-fd, --inventory, --user, --allow-single-environment, --air-json, --leases, --include-static-transitions, --format, --stdout, --dhcp-log, --journal, --ha, --iblinkinfo, --max-bytes, --keep, --retain-days, --archive, --environment, --no-archive, --planned, --target, --only, --engine-python, --context-file, --legacy-result-file, --planned-file, --info, --link, --csv, --ufm-run-record, --activity</dd>
+            <dt>主要参数：</dt><dd>--air, --prod, --type, --devices, --wait-lock, --credentials-fd, --help, --worker-context-fd, --emit-target-plan-fd, --preheld-lock-fd, --inventory, --user, --allow-single-environment, --air-json, --leases, --include-static-transitions, --format, --stdout, --dhcp-log, --journal, --ha, --iblinkinfo, --max-bytes, --keep, --retain-days, --archive, --environment, --no-p2p-convert, --no-archive, --planned, --target, --only, --engine-python, --context-file, --legacy-result-file, --planned-file, --info, --link, --csv, --ufm-run-record, --activity</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -1651,7 +1655,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“Ethernet 拓扑数据、交换机信息与链路采集”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B ethernet/monitor/post-collect.py [options]</dd>
-            <dt>主要参数：</dt><dd>--archive, --environment, --worker-context-fd</dd>
+            <dt>主要参数：</dt><dd>--archive, --environment, --worker-context-fd, --no-p2p-convert</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -2266,7 +2270,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B monitor/generate-monitor-html.py [options]</dd>
-            <dt>主要参数：</dt><dd>--type, --air, --prod</dd>
+            <dt>主要参数：</dt><dd>--type, --air, --prod, --no-p2p-convert</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -2672,7 +2676,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 492 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 495 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -8847,6 +8851,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_monitor_stack_review</code></pre></div>
         </details>
+        <details data-script-reference="test_cases/test_monitor_switch_status_eth_dot_workflow.py" class="script-reference">
+          <summary><code>test_cases/test_monitor_switch_status_eth_dot_workflow.py</code> — WP11 W1/W2. No ETH service or network; analyzer runs before each page refresh。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WP11 W1/W2. No ETH service or network; analyzer runs before each page refresh。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_monitor_switch_status_eth_dot_workflow</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_monitor_switch_status_eth_dot_workflow</code></pre></div>
+        </details>
         <details data-script-reference="test_cases/test_monitor_switch_status_view.py" class="script-reference">
           <summary><code>test_cases/test_monitor_switch_status_view.py</code> — v3.1.6 C1 V2-V5 Switch Status view: independent PUBLIC direct contracts。</summary>
           <div class="script-body"><dl>
@@ -11151,6 +11173,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v2_project_schema</code></pre></div>
         </details>
+        <details data-script-reference="test_cases/test_v5r_page_lock_workflow.py" class="script-reference">
+          <summary><code>test_cases/test_v5r_page_lock_workflow.py</code> — W4. Real, unprivileged deployment exclusion; no valid LOAD target or services。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>W4. Real, unprivileged deployment exclusion; no valid LOAD target or services。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v5r_page_lock_workflow</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v5r_page_lock_workflow</code></pre></div>
+        </details>
         <details data-script-reference="test_cases/test_vm_validation_runner.py" class="script-reference">
           <summary><code>test_cases/test_vm_validation_runner.py</code> — Contracts for the read-only Ubuntu management-VM acceptance runner。</summary>
           <div class="script-body"><dl>
@@ -11510,6 +11550,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_ztp_sort_restore_headers</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/v5r_converter_launch_guard.py" class="script-reference">
+          <summary><code>test_cases/v5r_converter_launch_guard.py</code> — V5-T01 r3 §6.1 D6b: distinguish converter entrypoints from ordinary child commands。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>V5-T01 r3 §6.1 D6b: distinguish converter entrypoints from ordinary child commands。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.v5r_converter_launch_guard</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.v5r_converter_launch_guard</code></pre></div>
         </details>
         <details data-script-reference="test_cases/validation_unittest.py" class="script-reference">
           <summary><code>test_cases/validation_unittest.py</code> — Canonical unittest discovery with an exact, machine-readable result report。</summary>
@@ -13863,7 +13921,7 @@ python3 -B DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; --prod --switch 
 PYTHONPYCACHEPREFIX=/tmp/http-test-pyc \
 python3 -B test_cases/run_related_tests.py --check --require-full</code></pre>
           <div class="callout warning"><strong>先替换模板密码占位符</strong><code>validate_inputs()</code> 会在配置生成、制品复制、密钥准备和服务变更前检查 Ethernet、IB 与 NVLink 的 AAA 字段。若仍为模板占位符，load 会列出受影响平台并停止。三个系统通常使用 <code>python3 -B DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; --update-passwords</code>，也可用 <code>python3 -B tools/password-update.py DAY0-Prepare/&lt;project&gt; --platform all</code>；只轮换部分平台时，其余平台仍会被拒绝。</div>
-          <div class="callout warning"><strong>P2P XLSX 严格门禁</strong>TAN/OOB sheet 的两行表头必须能自动识别；表头失败或所有已扫描 sheet 合计提取零行时，转换返回 1、列出扫描 sheet，并在 DHCP、交换机配置生成和发布前停止。仅单独处理确认过的历史固定列 workbook 时才显式且仅一次使用 <code>b-xlsx_to_dot.py --legacy-columns</code>；正式 load 不会隐式兼容。每次提取前只删除当前解析后 workbook stem 的旧 <code>*-lldpq.dot</code> 与 <code>*-description-intent.json</code>，其他 workbook/AIR 输出不受影响。</div>
+          <div class="callout warning"><strong>P2P XLSX 严格门禁</strong>TAN/OOB sheet 的两行表头必须能自动识别；表头失败或所有已扫描 sheet 合计提取零行时，转换返回 1、列出扫描 sheet，并在 DHCP、交换机配置生成和发布前停止。仅单独处理确认过的历史固定列 workbook 时才显式且仅一次使用 <code>b-xlsx_to_dot.py --legacy-columns</code>；正式 load 不会隐式兼容。Ethernet 普通新转换会先清除当前工作簿同名的 <code>*-lldpq.dot</code>、<code>*-description-intent.json</code> 和 <code>*-splitter-profiles.json</code>，这一步不预删其他工作簿或 AIR 输出。混合 load 指定清单摘要的重试和页面生成不预删这三件。清单错误或冲突时先修正输入，勿使用残缺产物。</div>
           <p><strong>成功判据</strong>load 在生成前完成全量测试，生成/校验/统一 release 全部返回 0；人工抽查目标设备 YAML、DHCP、DOT/JSON 和输出报告；最后 <code>--check --require-full</code> 显示当前 production scripts approved。</p>
           <p><strong>失败处理</strong>从第一个测试、输入或生成错误开始修复并完整重跑。<code>--dry-run</code> 不生成文件也不签发 proof；任何源码、测试、manifest、Python 或平台变化都会令证明失效。禁止手工编辑 approval ledger。</p>
           <p><strong>下一步</strong>首次交付走 Runbook 3（直连）或 Runbook 4（中转）；目标已有可信部署时走 Runbook 8（增量更新）。</p>
@@ -14072,6 +14130,7 @@ sudo python3 tools/deploy-upload-archive.py /tmp/&lt;archive&gt; --runtime nativ
           标记 <code>HTTP_ZTP_ROOT_PARENT</code>）和 root 的 crontab 仍以 root 运行，登录交换机时先用操作员的
           <code>~/.ssh/id_ed25519</code>。没有当前项目或在 Docker 容器里时照原样运行。详见
           <code>ethernet/monitor/README.md</code>「运行身份」。</p>
+        <p>普通操作员的 cron 经 sudo 运行 Ethernet 的 <code>post-collect.py</code> 或生成页面时，自动带上 <code>--no-p2p-convert</code>。手工执行这两个入口也可加此选项：只停用 Excel 转换，仍会读取现有产物，必要时可从已有 DOT 刷新拓扑 HTML。</p>
         <p><strong>操作命令</strong></p>
         <pre><code># 浏览器：Switch Status → 手工 Collect，或选择最小 10m 的持续收集
 # 浏览器：Yaml Backup，或选择最小 10m 的持续备份
@@ -14457,6 +14516,7 @@ python3 -B tools/import-from-download.py &lt;download.tar.gz&gt; --review-only
 # 阅读 package-imports/.../import-report.{json,md} 后，才允许 no-overwrite 导入
 python3 -B tools/import-from-download.py &lt;download.tar.gz&gt;</code></pre>
           <p><strong>成功判据</strong>服务器打印 archive 路径、size 和 SHA；下载后 SHA 不变；review snapshot 权限受限且报告列出 added/identical/conflict；正式 import 只增加本地不存在的文件，绝不覆盖同名不同内容或导入运行态 latest。</p>
+          <p>导入后，工具可能建议把该项目的 <code>99-output-ztp/latest</code> 指向一次完整运行并重新生成页面。建议命令不会自动执行，也不切换活动项目。请先核对项目和目标运行记录。若只想刷新显示，单独运行页面生成命令并加 <code>--no-p2p-convert</code>；该选项不会阻止组合命令前半段更新 <code>latest</code>。</p>
           <p><strong>失败处理</strong>归档、传输或 import 任一步失败就保留原文件和报告，先解决空间、权限、成员路径、硬链接/软链接或 conflict；不要用 <code>tar -x</code> 直接覆盖 canonical 项目，也不要删除本地文件制造“可导入”。</p>
           <p><strong>下一步</strong>确认关键 99-output、日志、backup 和报告可读且 SHA 已记录；需要停止部署时再执行 Runbook 10。</p>
         </div>

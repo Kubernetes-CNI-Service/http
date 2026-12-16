@@ -372,7 +372,386 @@ class IbPagePartialNoticeTest(unittest.TestCase):
 
 
 class IbPostCollectRealAnalyzerWorkflowTest(unittest.TestCase):
+    def test_page_missing_openpyxl_reports_eth_reason_but_publishes_real_ib_cvt(self):
+        self._page_creates_missing_cvt("missing-openpyxl")
+
     """Real P2P→CVT converter, real UFM-layout ibdiagnet archive, real analyzer, real page reader."""
+
+    def test_page_creates_missing_cvt_consumed_by_the_real_ib_analyzer(self):
+        self._page_creates_missing_cvt()
+
+    def test_page_refreshes_a_supported_stale_cvt_and_preserves_old_bytes_and_modes(self):
+        self._page_creates_missing_cvt(d24="stale")
+
+    def test_page_leaves_pre_template_receipt_bytes_untouched(self):
+        self._page_creates_missing_cvt(d24="pre-template")
+
+    def test_page_without_a_load_lock_does_not_create_the_lock_or_ib_products(self):
+        self._page_creates_missing_cvt(d24="no-load-lock")
+
+    def test_page_reads_and_counts_ports_without_the_deployment_write_lock(self):
+        self._page_creates_missing_cvt(d24="read-lock")
+
+    def test_monitor_output_alias_cannot_select_a_different_projects_cvt(self):
+        self._page_creates_missing_cvt(d24="foreign-monitor-output")
+
+    def test_page_refreshes_when_the_selected_project_p2p_changes(self):
+        self._page_creates_missing_cvt(d24="p2p")
+
+    def test_page_refreshes_when_the_selected_project_cvt_template_changes(self):
+        self._page_creates_missing_cvt(d24="cvt_template")
+
+    def test_page_handles_each_missing_or_malformed_input_without_partial_products(self):
+        # D23, independent of the converter's returned list. Each case gets a fresh
+        # loaded project, the real page CLI and the same dual-network workbook.
+        for case in ("intact", "p2p.xlsx", "01-inventory.log", "02-port-mapping.log",
+                     "air-template-no-oob.json", "lldpq-template.dot", "02-devices_config.csv",
+                     "bad-zip", "bad-inventory"):
+            with self.subTest(case=case):
+                self._page_creates_missing_cvt(d23=case)
+
+    def _page_creates_missing_cvt(self, d24=None, *, d23=None):
+        from test_cases.native_cpld_physical_io import owned_test_root
+        from test_cases.test_load_ib_cvt import converter_layout
+        from test_cases.test_monitor_switch_status_view_workflow import write_project
+        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
+
+        with tempfile.TemporaryDirectory(prefix="v5r-w3-", dir=owned_test_root()) as folder:
+            root = Path(folder).resolve()
+            lock = root / ".deployment.lock"
+            if d24 != "no-load-lock":
+                lock.touch(mode=0o644)  # public equivalent of a project that has been loaded
+            nvos, project, workbook = converter_layout(root)  # stages source and links; does not convert
+            devices = [("leaf01", "ib", "NA")]
+            if d24 == "missing-openpyxl":
+                devices.append(("public-eth-tan01", "eth", "tan-leaf"))
+            if d23 is not None:
+                devices.extend([("eth-b-one", "eth", "tan-leaf"), ("eth-b-two", "eth", "tan-leaf")])
+            write_project(project, devices)
+            output = project / "99-output-p2p"
+            active = root / "DAY0-Prepare/activate-project"
+            eth = root / "ztp/config/cumulus/template/P2P"
+            for rel in ("monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
+                        "infiniband/monitor/post-collect.py",
+                        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+                        "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py",
+                        "tools/project_contract.py", "tools/project_pointer.py", "tools/generation_report.py",
+                        "tools/log_rotation.py", "tools/deployment_lock.py", "tools/finished_project_state.py",
+                        "tools/ztp_service_runtime.py"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, root / rel)
+            for name in ("01-inventory.log", "02-port-mapping.log", "03-splitter.log"):
+                (nvos / name).rename(project / "p2p-rules" / name)
+                (nvos / name).symlink_to(active / "p2p-rules" / name)
+                (eth / name).symlink_to(active / "p2p-rules" / name)
+            (eth / "p2p.xlsx").symlink_to(active / "p2p.xlsx")
+            (eth / "output-p2p").symlink_to(active / "99-output-p2p")
+            monitor = root / "monitor"
+            collector = root / "infiniband/monitor"
+            for name in ("01-global.yaml", "02-devices_config.csv", "99-output-p2p"):
+                (monitor / name).symlink_to(active / name)
+            (collector / "ib.csv").symlink_to(active / "02-devices_config.csv")
+            (collector / "99-output-p2p").symlink_to(active / "99-output-p2p")
+            cvt = output / "fabric-blue-cvt.xlsx"
+            self.assertEqual([], list(output.iterdir()))
+            if d23 is not None:
+                from openpyxl import load_workbook
+                from test_cases.test_monitor_switch_status_view_workflow import info_text, write_archive
+
+                # Keep converter_layout's real CL sheet. Add TAN using the same
+                # public dual-workbook shape as the selected-project load test.
+                shutil.copy2(ROOT / "tools/p2p_project_rules.py", root / "tools")
+                book = load_workbook(workbook)
+                try:
+                    sheet = book.create_sheet("TAN-Links")
+                    sheet.append(["Source", "", "Dest", ""])
+                    sheet.append(["Name", "Port", "Name", "Port"])
+                    sheet.append(["eth-b-one", "P1", "eth-b-two", "P1"])
+                    book.save(workbook)
+                finally:
+                    book.close()
+                rules = project / "p2p-rules"
+                inventory = rules / "01-inventory.log"
+                inventory.write_text("[Eth-SW]\neth-b-*\n[IB-SW]\nleaf*\n[server]\nserver*\n")
+                (rules / "02-port-mapping.log").write_text("[Eth-SW]\nP1,swp17\n[IB-SW]\nsw1p1,port29\n")
+                (rules / "lldpq-template.dot").write_text("/* public D23 */\n")
+                (rules / "air-template-no-oob.json").write_text('{"content":{"nodes":{},"links":{}}}')
+                write_archive(monitor / "ethernet/eth-info", "20260102-0304-prod",
+                              {name: info_text("ETH", health="OK") for name in ("eth-b-one", "eth-b-two")})
+                if d23 == "bad-zip":
+                    workbook.write_bytes(b"public invalid ZIP\n")
+                elif d23 == "bad-inventory":
+                    inventory.write_text("[]\n")
+                elif d23 != "intact":
+                    directory = project if d23 in ("p2p.xlsx", "02-devices_config.csv") else rules
+                    (directory / d23).unlink()
+
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            # Redirect only the location of finish state. The original writer gate, deployment lock,
+            # page CLI and converter all execute; no real /var/lib state is a fixture input.
+            boot = ("import pathlib,runpy,sys; "
+                    "sys.path.insert(0,str(pathlib.Path.cwd()/'tools')); import finished_project_state as state; "
+                    "state.FINISH_STATE_ROOT=pathlib.Path.cwd()/'absent-test-finish-state'; "
+                    "sys.argv=sys.argv[1:];")
+            if d24 == "missing-openpyxl":
+                # Scope the unavailable dependency to the real page/CLI child processes.
+                # All other modules remain on the normal import path; no converter is substituted.
+                from test_cases.test_monitor_switch_status_view_workflow import write_archive, info_text
+                write_archive(monitor / "ethernet/eth-info", "20260102-0304-prod",
+                              {"public-eth-tan01": info_text("ETH", health="OK")})
+                boot += """
+class MissingEthDependency:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'openpyxl':
+            raise ModuleNotFoundError("No module named 'openpyxl'", name=fullname)
+sys.modules.pop('openpyxl', None)
+sys.meta_path.insert(0, MissingEthDependency())
+"""
+            if d24 in ("read-lock", "foreign-monitor-output"):
+                # Observe entry into the real reader and counter in the original page
+                # process. A separate file description must be able to take LOCK_SH.
+                boot += """
+import fcntl
+page_file = str(pathlib.Path(sys.argv[0]).resolve())
+def observe(frame, event, arg):
+    name = frame.f_code.co_name
+    if event == 'return' and name == 'load_planned_ports' and frame.f_code.co_filename == page_file and isinstance(arg, dict):
+        pathlib.Path('read-lock-reason').write_text(arg['ib']['reason'])
+    if event != 'call' or name not in ('load_planned_ports', 'planned_port_counts') or frame.f_code.co_filename != page_file:
+        return
+    with pathlib.Path('.deployment.lock').open('rb') as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            result = 'busy'
+        else:
+            result = 'shared'
+    with pathlib.Path('read-lock-observations').open('a') as observations:
+        print(name, result, file=observations)
+sys.setprofile(observe)
+"""
+            run_page = "runpy.run_path(sys.argv[0],run_name='__main__')"
+            if d24 is None:  # fresh normal W3: observe in the actual page child, not its parent
+                guard = "v5r_converter_launch_guard.py"
+                shutil.copyfile(ROOT / "test_cases" / guard, root / guard)
+                boot += (f"\nwith runpy.run_path({guard!r})['no_converter_children']():\n    " + run_page)
+            else:
+                boot += run_page
+            proof, bak = Path(f"{cvt}.provenance.json"), Path(f"{cvt}.bak")
+
+            def refresh():
+                page = subprocess.run([sys.executable, "-B", "-c", boot, str(monitor / "generate-monitor-html.py"),
+                                       "--prod"], cwd=root, env=env, capture_output=True, text=True,
+                                      timeout=120, check=False)
+                self.assertEqual(0, page.returncode, page.stderr)
+                self.assertTrue((monitor / "monitor.html").is_file())
+                return page.stdout
+
+            first_log = refresh()
+            if d23 is not None:
+                if d23 == "intact":
+                    for suffix in ("-lldpq.dot", "-description-intent.json", "-splitter-profiles.json"):
+                        self.assertTrue((output / ("fabric-blue" + suffix)).is_file(), first_log)
+                    self.assertIn('"eth-b-one":"swp17"', (output / "fabric-blue-lldpq.dot").read_text())
+                else:
+                    why = {"bad-zip": r"(?i:zip)", "bad-inventory": r"inventory section",
+                           "02-port-mapping.log": r"(?:port map|02-port-mapping\.log)", "02-devices_config.csv": r"未找到.*DOT"}
+                    self.assertRegex(first_log, r"\[PLAN-ETH\][^\n]*" + why.get(d23, re.escape(d23)))
+                if d23 in ("intact", "air-template-no-oob.json", "lldpq-template.dot"):
+                    # ETH-only omissions must not block IB publication.
+                    self.assertTrue(cvt.is_file() and proof.is_file(), first_log)
+                    self.assertEqual(hashlib.sha256(cvt.read_bytes()).hexdigest(),
+                                     read_cvt_provenance(cvt)["cvt_sha256"])
+                    if d23 != "intact":
+                        self.assertEqual({cvt, proof}, set(output.iterdir()))
+                else:
+                    # The active workbook and rules are shared. Without the
+                    # device CSV neither family has any selected devices.
+                    self.assertEqual([], list(output.iterdir()), first_log)
+                    reason = {"bad-zip": r"(?i:zip)", "bad-inventory": r"inventory section",
+                              "02-devices_config.csv": r"未找到.*CVT"}
+                    self.assertRegex(first_log, r"\[PLAN-IB\][^\n]*" + reason.get(d23, re.escape(d23)))
+                return
+            if d24 == "no-load-lock":
+                self.assertFalse(os.path.lexists(lock), "the page must not create a deployment lock before load")
+                self.assertEqual([], list(output.iterdir()))
+                self.assertIn("部署锁不存在（本项目尚未 load），本次不生成", first_log)
+                return
+            if d24 == "read-lock":
+                self.assertTrue(cvt.is_file() and proof.is_file())
+                observed = (root / "read-lock-observations").read_text().splitlines()
+                self.assertEqual({"load_planned_ports shared", "planned_port_counts shared"}, set(observed),
+                                 (root / "read-lock-reason").read_text())
+                return
+            if d24 == "foreign-monitor-output":
+                self.assertTrue(cvt.is_file() and proof.is_file())
+                other = root / "DAY0-Prepare/other-project/99-output-p2p"
+                other.mkdir(parents=True)
+                # The foreign workbook is readable and has exactly the expected name;
+                # refuse the incorrect project even before opening a provenance file.
+                (other / cvt.name).write_bytes(cvt.read_bytes())
+                before = {p.name: p.read_bytes() for p in other.iterdir()}
+                (monitor / "99-output-p2p").unlink()
+                (monitor / "99-output-p2p").symlink_to(other)
+                refresh()
+                self.assertIn("不属于当前项目", (root / "read-lock-reason").read_text())
+                self.assertEqual(before, {p.name: p.read_bytes() for p in other.iterdir()})
+                return
+            self.assertTrue(cvt.is_file() and proof.is_file(),
+                            "the page itself must publish both files before the collector runs")
+            record = read_cvt_provenance(cvt)
+            for role, path in (("p2p", workbook), ("cvt_template", project / "p2p-rules/cvt-template.xlsx")):
+                self.assertEqual(str(path.resolve()), record["sources"][role]["resolved_path"])
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), record["sources"][role]["sha256"])
+
+            if d24 == "missing-openpyxl":
+                self.assertRegex(first_log, r"\[ETH-DOT\] 未生成：[^\n]*openpyxl")
+                self.assertRegex(first_log, r"\[PLAN-ETH\][^\n]*本次未生成：[^\n]*openpyxl")
+                self.assertEqual(record["cvt_sha256"], hashlib.sha256(cvt.read_bytes()).hexdigest())
+                for suffix in ("-lldpq.dot", "-description-intent.json", "-splitter-profiles.json"):
+                    self.assertFalse(any(output.glob("*" + suffix)), "ETH must leave its missing product absent")
+                cli = subprocess.run([sys.executable, "-B", "-c", boot, str(eth / "b-xlsx_to_dot.py"), "--help"],
+                                     cwd=root, env=env, capture_output=True, text=True, timeout=45, check=False)
+                self.assertEqual(cli.returncode, 1)
+                self.assertIn("ERROR: openpyxl not installed.", cli.stderr)
+                return
+
+            if d24 is not None:
+                def metadata(path):
+                    st = path.stat()
+                    return st.st_uid, st.st_gid, st.st_mode & 0o7777
+
+                parent = output.stat()
+                for leaf in (cvt, proof):
+                    self.assertEqual((parent.st_uid, parent.st_gid, 0o600), metadata(leaf))
+                self.assertFalse(bak.exists())
+                cvt.chmod(0o640)
+                proof.chmod(0o600)
+                bak.write_bytes(b"earlier public backup")
+                bak.chmod(0o640)
+                self.assertEqual(read_cvt_provenance(cvt), record)
+                if d24 == "pre-template":
+                    legacy = json.loads(proof.read_bytes())
+                    del legacy["sources"]["cvt_template"]
+                    proof.write_text(json.dumps(legacy), encoding="utf-8")
+
+                leaves = (cvt, proof, bak)
+                before = {p: p.read_bytes() for p in leaves}
+                attrs = {p: metadata(p) for p in leaves}
+                if d24 in {"p2p", "cvt_template"}:
+                    from openpyxl import load_workbook
+                    from ztp.tools.ib_topology_provenance import cvt_renewal_inputs
+
+                    if d24 == "p2p":
+                        source, sheet, cell, expected = workbook, "CL links", "C2", "server02"
+                        output_sheet, output_cell = "Links", "G2"
+                    else:
+                        source = project / "p2p-rules/cvt-template.xlsx"
+                        sheet, cell, expected = "Server Profile", "F2", "0000:3e:00.0"
+                        output_sheet, output_cell = sheet, cell
+                    edited = load_workbook(source)
+                    try:
+                        self.assertNotEqual(expected, edited[sheet][cell].value)
+                        edited[sheet][cell] = expected
+                        edited.save(source)
+                    finally:
+                        edited.close()
+                    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                    self.assertNotEqual(record["sources"][d24]["sha256"], digest)
+                    for strict in (read_cvt_provenance, cvt_renewal_inputs):
+                        with self.assertRaisesRegex(ProvenanceError, d24):
+                            strict(cvt)
+                    refresh()
+                    updated = read_cvt_provenance(cvt)
+                    self.assertEqual(digest, updated["sources"][d24]["sha256"])
+                    self.assertEqual(attrs, {p: metadata(p) for p in leaves})
+                    self.assertEqual(before[cvt], bak.read_bytes())
+                    result = load_workbook(cvt, read_only=True)
+                    try:
+                        self.assertEqual(expected, result[output_sheet][output_cell].value)
+                    finally:
+                        result.close()
+                    return
+                rules = project / "p2p-rules/02-port-mapping.log"
+                self.assertEqual(str(rules.resolve()), record["sources"]["port_map"]["resolved_path"])
+                rules.write_text("[IB-SW]\nsw1p1,port29\n", encoding="utf-8")
+                digest = hashlib.sha256(rules.read_bytes()).hexdigest()
+                self.assertNotEqual(record["sources"]["port_map"]["sha256"], digest)
+                with self.assertRaisesRegex(ProvenanceError, "重新 load" if d24 == "pre-template" else "port_map"):
+                    read_cvt_provenance(cvt)
+                refresh()
+                self.assertEqual(attrs, {p: metadata(p) for p in leaves})
+                if d24 == "pre-template":
+                    self.assertEqual(before, {p: p.read_bytes() for p in leaves})
+                    with self.assertRaisesRegex(ProvenanceError, "重新 load"):
+                        read_cvt_provenance(cvt)
+                else:
+                    from openpyxl import load_workbook
+
+                    renewed = read_cvt_provenance(cvt)
+                    self.assertEqual(digest, renewed["sources"]["port_map"]["sha256"])
+                    self.assertEqual(record["sources"]["cvt_template"], renewed["sources"]["cvt_template"])
+                    self.assertNotEqual(before[cvt], cvt.read_bytes())
+                    self.assertEqual(before[cvt], bak.read_bytes())
+                    result = load_workbook(cvt, read_only=True)
+                    try:
+                        self.assertEqual([("leaf01", "port29", "server01", "mlx5_0")],
+                                         [(r[1], r[2], r[6], r[7])
+                                          for r in result["Links"].iter_rows(min_row=2, values_only=True)])
+                    finally:
+                        result.close()
+                return
+
+            archive_dir = collector / "ufm-ibdiagnet"
+            archive_dir.mkdir()
+            archive = ibdiagnet_archive(archive_dir, f"{RUN_ID}_ufm01_ibdiagnet2.tgz")
+            analyzer = root / "tools/ibdiagnet-analyze-tool/analyze.py"
+            analyzer.parent.mkdir()
+            analyzer.symlink_to(ROOT / "tools/ibdiagnet-analyze-tool/analyze.py")
+            completed = subprocess.run([sys.executable, "-B", str(collector / "post-collect.py")],
+                                       cwd=root, env=env, capture_output=True, text=True, timeout=300, check=False)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            report = output / f"{RUN_ID}_ufm01-ibdiagnet-topology-validation.xlsx"
+            receipt = json.loads(report.with_suffix(".receipt.json").read_text())
+            self.assertEqual(receipt["input"]["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+            analyzer_proof = Path(f"{report}.provenance.json")
+            expected_cvt = hashlib.sha256(cvt.read_bytes()).hexdigest()
+            self.assertEqual(receipt["provenance"]["sha256"], hashlib.sha256(analyzer_proof.read_bytes()).hexdigest())
+            self.assertEqual(receipt["cvt"]["sha256"], expected_cvt)
+            self.assertEqual(json.loads(analyzer_proof.read_bytes())["expected_topology_sha256"], expected_cvt)
+            self.assertEqual(record["cvt_sha256"], expected_cvt)
+            reader = load_module("v5r_w3_page_reader", ROOT / "monitor/generate-monitor-html.py")
+            tab = reader.load_topology_validation(output, "infiniband", "prod")
+            self.assertEqual(("PASS", 1, f"Production: {report.name}"),
+                             (tab["result"], tab["counts"]["Matching"], tab["source"]))
+
+    def test_source_change_before_new_cvt_attestation_leaves_neither_page_artifact(self):
+        from argparse import Namespace
+        from test_cases.native_cpld_physical_io import owned_test_root
+        from test_cases.test_ib_cvt_project_output import load_converter
+        from test_cases.test_load_ib_cvt import converter_layout
+
+        with tempfile.TemporaryDirectory(prefix="v5r-w3-failure-", dir=owned_test_root()) as folder:
+            root = Path(folder).resolve()
+            nvos, project, workbook = converter_layout(root)
+            converter = load_converter()
+            with mock.patch.object(converter, "runtime_dir", return_value=nvos):
+                build = converter.build_cvt(Namespace(output=None, fabric_id="", report_only_inventory_hints=True))
+            cvt = project / "99-output-p2p/fabric-blue-cvt.xlsx"
+            self.assertEqual(build.path, cvt)
+            changed = []
+
+            def change_at_attestation():
+                if cvt.is_file():
+                    changed.append(cvt.name)
+                    with (nvos / "01-inventory.log").open("a", encoding="utf-8") as stream:
+                        stream.write("# operator edit during publication\n")
+
+            with self.assertRaisesRegex(ValueError, "sources changed during conversion"):
+                converter.publish_cvt_build(build, missing_pair_guard=change_at_attestation)
+            self.assertEqual([cvt.name], changed)
+            self.assertEqual([], sorted(cvt.parent.iterdir()))
+            self.assertIn("# operator edit during publication", (nvos / "01-inventory.log").read_text())
 
     def test_a_ufm_ibdiagnet_archive_reaches_the_ib_link_validation_tab(self):
         with tempfile.TemporaryDirectory(prefix="ib-post-collect-") as directory:

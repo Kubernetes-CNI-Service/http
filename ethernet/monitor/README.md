@@ -386,7 +386,24 @@ _版本去 REV」用「/」连接，型号与版本都相同的槽只写一次�
 产物（IB 的 `<stem>-cvt.xlsx` 及其 provenance，Ethernet 的 `<stem>-lldpq.dot` 及其
 `-splitter-profiles.json`），按（网络，短名）两端去重只数业务口；缺失、过期或设备不在 P2P
 里时显示「—」并在悬停里写原因，UFM 与 NVLink 固定为「—」。只给可用数上色：有 Down 时橙色
-加「(n↓)」，否则等于规划数绿、不等黄。页面不调用转换器、不写 `99-output-p2p/`（v3.1.6 R-030）。
+加「(n↓)」，否则等于规划数绿、不等黄。
+
+**刷新页面会不会改规划文件？** 页面优先读取已有的有效产物。默认刷新时，如果当前活动项目的输入、输出绑定正确，
+且所选范围内有 Ethernet 设备时，页面可在部署锁内补齐或重建缺失、过期的 LLDPQ DOT、description intent 和 splitter profiles。
+对 IB，生产范围内有 IB 设备时，规划产物缺失或来源过期需要按当前项目重新生成 CVT 和出处。有效 CVT 不重写；
+替换旧 CVT 时，备份保存旧内容，原有属主、组和权限按目标继承。旧 CVT 没有模板来源记录的，按 P1 约定先重新 load；
+规划数无法验证时看悬停原因，不把「—」当零。页面持部署锁时另起 load 可能因锁忙被拒，待刷新结束后重试。
+
+人工提权只想刷新显示时，从仓库根运行 `sudo python3 monitor/generate-monitor-html.py --no-p2p-convert`。
+这个开关停用上述 Excel 转换，不停用已有产物的读取，也不是整个目录只读：已有 DOT 对应的拓扑 HTML 缺失或落后时仍可刷新。
+普通账号的 cron 经 sudo 执行页面或 post-collect 时已带此开关。
+
+**生成中断后、打包前：**
+
+1. 确认 load、页面生成和转换器均已停止，部署锁与页面生成锁都空闲。先保全需要恢复的旧件：重新生成可能清掉同名 ETH 产物，也可能替换 IB 的 `<stem>-cvt.xlsx.bak`。这个备份只保留上一次的内容，不保证有效。
+2. 检查原项目 `99-output-p2p/`，包括隐藏文件。`monitor/generate-monitor.log` 的 `[ETH-DOT]` 和 `[IB-CVT]` 只提供线索，中断时可能没有记录。不要只凭文件名或日志删除文件。
+3. 按原工作簿和对应范围重新运行原项目的 `11-load.py`。确认实际生成成功、锁已释放，再核对 ETH 的 DOT、description intent、splitter profiles 三件及输入摘要，或 IB 的 CVT 和 `.provenance.json`。新出处只能证明当前产物，不能证明旧残件。
+4. 仅清理已逐一确认不再需要的同名目标暂存件（`.keep.tmp`、`.new.tmp`、IB 的 `.backup.tmp` 及出处文件的隐藏暂存件）。保留正式 `.bak`，不要批量删除 `.tmp`。标准上传包排除项目结果，但保留项目输出的下载包或归档包可能带出残件；打包前复查，无法确认时保留旧件、暂停打包。
 
 ZTP Status 每个环境行头（AIR、Production、Unknown / 未归类）和 wave 行头显示三行（v3.1.6 R-045）：
 「<名> Total: N – 完成 a 未完成 b」「完成: a – 成功 x 警告 y」「未完成: b – 进行中 p 等待 q 失败 r 未知 u」。

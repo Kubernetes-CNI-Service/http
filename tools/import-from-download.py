@@ -754,7 +754,8 @@ def post_import_actions(targets: dict[str, Path]) -> list[dict[str, str]]:
             "local_project": project.name,
             "target": target,
             "command": f"{switch} && {regenerate}",
-            "reason": f"当前 latest={current or '（无）'}",
+            "reason": (f"当前 latest={current or '（无）'}；如只需刷新页面，可在页面生成命令末尾加 "
+                       "--no-p2p-convert，不重新生成 P2P 产物"),
         })
     return actions
 

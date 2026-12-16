@@ -43,6 +43,16 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 
+# Resolve the workbook reader before loading project tools. Library callers need
+# the actual import failure; the standalone CLI keeps its missing-package message.
+try:
+    import openpyxl
+except ImportError:
+    if __name__ != "__main__":
+        raise
+    print("ERROR: openpyxl not installed. Run: pip3 install openpyxl", file=sys.stderr)
+    sys.exit(1)
+
 ZTP_TOOLS_DIR = Path(__file__).resolve().parents[4] / "tools"
 if str(ZTP_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(ZTP_TOOLS_DIR))
@@ -95,12 +105,6 @@ def _timed_input(prompt, timeout=10, default=""):
     print(f"\n（{timeout}s 内无输入，使用默认值：{default!r}）")
     return default
 
-
-try:
-    import openpyxl
-except ImportError:
-    print("ERROR: openpyxl not installed. Run: pip3 install openpyxl", file=sys.stderr)
-    sys.exit(1)
 
 # ── xlsx extraction config ────────────────────────────────────────────────────
 
@@ -735,6 +739,26 @@ def _validate_air_os_version(value):
     return version
 
 
+def required_input_paths(*, project_map=None, air_template=None, air_link_policy=None):
+    """List CLI prerequisites for its already selected project, or P1's active project.
+
+    This returns names, not authority to convert or publish. The CLI still
+    binds the workbook and rechecks its identity and the original rule snapshot.
+    """
+    if project_map is None:
+        from tools.p2p_project_rules import read_project_port_map
+        project_map = read_project_port_map(HTTP_ROOT)
+    project = project_map.project
+    rules = project / "p2p-rules"
+    paths = [str(project / "p2p.xlsx"), str(rules / "01-inventory.log"),
+             str(rules / "02-port-mapping.log"),
+             str(rules / "air-template-no-oob.json") if air_template is None else air_template,
+             str(rules / "lldpq-template.dot"), str(project / "02-devices_config.csv")]
+    if air_link_policy is not None:
+        paths.append(air_link_policy)
+    return paths
+
+
 def _missing_required_files(paths):
     """Return required inputs that are missing or are not regular files."""
     return [path for path in paths if not os.path.isfile(path)]
@@ -1020,11 +1044,13 @@ def _build_description_intent_document(
     }
 
 
-def _write_description_intent(lldpq_file, document):
+def _write_description_intent(lldpq_file, document, *, bytes_only=False):
     destination = _description_intent_path(lldpq_file)
     payload = (json.dumps(
         document, ensure_ascii=False, sort_keys=True, indent=2,
     ) + "\n").encode("utf-8")
+    if bytes_only:
+        return payload
     _mini_air_atomic_write(destination, payload)
     return destination
 
@@ -1046,7 +1072,7 @@ def _splitter_source_hashes(workbook, inventory, port_mapping):
 
 
 def _write_splitter_profiles(lldpq_file, profiles, workbook, inventory,
-                             port_mapping, *, expected_hashes=None):
+                             port_mapping, *, expected_hashes=None, dot_bytes=None):
     """Persist the already inferred authority; never infer mode a second time."""
     hashes = _splitter_source_hashes(workbook, inventory, port_mapping)
     if expected_hashes is not None and hashes != expected_hashes:
@@ -1059,13 +1085,16 @@ def _write_splitter_profiles(lldpq_file, profiles, workbook, inventory,
         entries.append(dict(device=device, parent="swp" + base, profile=profile))
     document = dict(
         schema_version=1, source_workbook=Path(os.path.realpath(workbook)).name,
-        lldpq_sha256=hashlib.sha256(Path(lldpq_file).read_bytes()).hexdigest(),
+        lldpq_sha256=hashlib.sha256(Path(lldpq_file).read_bytes() if dot_bytes is None else dot_bytes).hexdigest(),
         profiles=entries, **hashes,
     )
     destination = _splitter_profiles_path(lldpq_file)
-    _mini_air_atomic_write(destination, (json.dumps(
+    payload = (json.dumps(
         document, ensure_ascii=False, sort_keys=True, indent=2,
-    ) + "\n").encode("utf-8"))
+    ) + "\n").encode("utf-8")
+    if dot_bytes is not None:
+        return payload
+    _mini_air_atomic_write(destination, payload)
     return destination
 
 
@@ -1398,7 +1427,7 @@ def _validate_mini_sampling(value):
     }
 
 
-def load_air_topology_policy(path, *, project_root=None):
+def load_air_topology_policy(path, *, project_root=None, require_mini_sampling=True):
     """Load a strict project-scoped policy for AIR-only topology changes."""
     document = _load_policy_document(path, project_root=project_root)
     if not isinstance(document, dict):
@@ -1519,7 +1548,7 @@ def load_air_topology_policy(path, *, project_root=None):
         result["mini_sampling"] = _validate_mini_sampling(
             document["mini_sampling"]
         )
-    elif project_root is not None:
+    elif project_root is not None and require_mini_sampling:
         raise ValueError(
             "AIR topology policy mini_sampling is required for --mini"
         )
@@ -1635,6 +1664,281 @@ def _air_policy_allows_node(name, inv_patterns, type_order, policy):
     return _normalized_device_name(name) in allowed
 
 
+def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=False, expected_inventory=None,
+                         update_hints=False, confirm_unknown=None):
+    from tools.project_pointer import assert_project_workbook_bound
+    xlsx_path, inv_file, port_map_file, _, _, devices_config = paths[:6]
+    project_root = port_map.project
+    port_direct, port_switch = _parse_port_map_rows(io.StringIO(port_map.data.decode("utf-8")))
+    # ── Extract p2p records from xlsx ────────────────────────────────────────
+    print(f"Reading: {xlsx_path}")
+    splitter_input_hashes = _splitter_source_hashes(
+        xlsx_path, inv_file, port_map_file,
+    )
+    if splitter_input_hashes["port_mapping_sha256"] != port_map.sha256:
+        raise ValueError("selected project port map changed before conversion")
+    if expected_inventory is not None and splitter_input_hashes["inventory_sha256"] != expected_inventory:
+        raise ValueError("inventory differs from the IB conversion in this load")
+    if legacy_columns:
+        source_rows = _extract_xlsx_rows(
+            xlsx_path, legacy_columns=True,
+        )
+    else:
+        source_rows = _extract_xlsx_rows(xlsx_path)
+    assert_project_workbook_bound(project_root, workbook_binding)
+    records = [row["fields"] for row in source_rows]
+    print(f"\nTotal: {len(records)} records")
+
+    if not records:
+        try:
+            scanned_sheets = _scanned_xlsx_sheets(xlsx_path)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法读取已扫描 sheet 名称: {exc}") from exc
+        scanned = ", ".join(scanned_sheets) if scanned_sheets else "<none>"
+        raise ValueError("No P2P records extracted; scanned sheets: " + scanned)
+
+    # ── Load resolution data ─────────────────────────────────────────────────
+    inv_patterns, type_order = load_inventory(inv_file)
+    for source_row in source_rows:
+        record = source_row["fields"]
+        context = f"{source_row['sheet']} 第 {source_row['row']} 行"
+        endpoint_states = (
+            _classify_p2p_endpoint(
+                record[0], record[1], context=f"{context} source",
+            ),
+            _classify_p2p_endpoint(
+                record[2], record[3], context=f"{context} destination",
+            ),
+        )
+        for endpoint_index, state in zip((0, 2), endpoint_states):
+            if state != "real":
+                continue
+            for label, value in (
+                ("device", record[endpoint_index]),
+                ("port", record[endpoint_index + 1]),
+            ):
+                _validate_dot_token(value, context=f"{context} {label}")
+            device = record[endpoint_index]
+            if (_is_eth_sw(device, inv_patterns, type_order)
+                    and not _SAFE_AIR_HOSTNAME_RE.fullmatch(_air_hostname(device))):
+                raise ValueError(
+                    f"{context} 交换机名无法作为 AIR/ZTP hostname: "
+                    f"{device!r}"
+                )
+    unknown = {device for src, _, dst, _ in records for device in (src, dst)
+               if not _placeholder_device(device)
+               and get_device_type(device, inv_patterns, type_order) == "unknown"}
+    if unknown:
+        unchecked = sum(src in unknown or dst in unknown for src, _, dst, _ in records)
+        print(f"WARNING: 未归类 {unchecked} 条，未检查")
+        digest = record_unknown_inventory(unknown, devices_config, project_root if update_hints else None,
+                                          inv_file, splitter_input_hashes["inventory_sha256"],
+                                          frozen=expected_inventory is not None)
+        expected = dict(splitter_input_hashes, inventory_sha256=digest)
+        current = load_inventory(inv_file)
+        if (current != (inv_patterns, type_order)
+                or _splitter_source_hashes(xlsx_path, inv_file, port_map_file) != expected):
+            raise ValueError("P2P sources or active rules changed during inventory suggestions")
+        inv_patterns, type_order = current
+        splitter_input_hashes = expected
+        if confirm_unknown is not None:
+            confirm_unknown()
+    splitter_profiles, splitter_warnings = infer_splitter_profiles(
+        records, inv_patterns, type_order, port_direct, port_switch
+    )
+    print(f"推断出 {len(splitter_profiles)} 组拆分端口配置")
+    if splitter_warnings:
+        print(
+            f"[WARNING] 拆分端口检查发现 {len(splitter_warnings)} 个问题：",
+            file=sys.stderr,
+        )
+        for message in splitter_warnings:
+            print(f"  {message}", file=sys.stderr)
+
+    return source_rows, records, inv_patterns, type_order, splitter_profiles, port_direct, port_switch, splitter_input_hashes
+
+
+def render_lldpq_products(analysis, *, air_topology_policy, stem, dot_template, xlsx_path):
+    source_rows, records, inv_patterns, type_order, splitter_profiles, port_direct, port_switch, hashes = analysis
+    base = stem
+    # AIR policy selectors use resolved OS ports (for example raw ``32`` is
+    # matched as ``swp32``) while diagnostics keep the original record index.
+    policy_edges = []
+    policy_record_indices = []
+    for record_index, (src_dev, src_port, dst_dev, dst_port) in enumerate(records):
+        if _placeholder_device(src_dev) or _placeholder_device(dst_dev):
+            continue
+        policy_edges.append((
+            src_dev,
+            resolve_port(
+                src_dev, src_port, inv_patterns, type_order,
+                port_direct, port_switch, splitter_profiles,
+            ),
+            dst_dev,
+            resolve_port(
+                dst_dev, dst_port, inv_patterns, type_order,
+                port_direct, port_switch, splitter_profiles,
+            ),
+        ))
+        policy_record_indices.append(record_index)
+    try:
+        policy_match_indices = _validate_air_topology_policy(
+            air_topology_policy, policy_edges, inv_patterns, type_order,
+        )
+    except ValueError as exc:
+        raise
+    allowed_self_link_indices = {
+        policy_record_indices[index] for index in policy_match_indices
+    }
+
+    # ── Detect duplicate / conflicting port usage ─────────────────────────────
+    # Case 0: same normalized device on both endpoints, unless AIR rewrites it
+    # Case 1: exact same link appears twice (A:p -- B:q and again A:p -- B:q)
+    # Case 2: same port connected to two different peers (A:p -- B:q and A:p -- C:r)
+    # Every case fails closed before generation; no record is silently omitted.
+    dup_indices, dup_messages = _find_duplicate_or_conflicting_links(
+        records, allowed_self_link_indices=allowed_self_link_indices,
+    )
+
+    if dup_indices:
+        raise ValueError(f"P2P 存在 {len(dup_indices)} 条自连接、重复或端口冲突记录；不会排除后继续生成：\n" + "\n".join(dup_messages))
+
+    # ── Generate dot file ─────────────────────────────────────────────────────
+    resolved, ztp_bmc_endpoints = _resolved_physical_links(
+        records,
+        inv_patterns=inv_patterns,
+        type_order=type_order,
+        port_direct=port_direct,
+        port_switch=port_switch,
+        splitter_profiles=splitter_profiles,
+    )
+
+    resolved.sort(key=_edge_sort_key)
+    lines = [f'"{s}":"{sp}" -- "{d}":"{dp}"'
+             for s, sp, d, dp in (_normalize_edge(*e) for e in resolved)]
+
+    network_name = base
+    header       = _lldpq_header(dot_template)
+
+    dot_text = ""
+    if header:
+        dot_text += header + "\n"
+    dot_text += f'graph "{network_name}" {{\n\n'
+    dot_text += "\n".join(lines)
+    dot_text += "\n\n}\n"
+    dot_bytes = dot_text.encode("utf-8")
+    intent = _build_description_intent_document(source_rows, inv_patterns=inv_patterns, type_order=type_order,
+        port_direct=port_direct, port_switch=port_switch, splitter_profiles=splitter_profiles,
+        lldpq_bytes=dot_bytes, source_workbook=xlsx_path)
+    return dot_bytes, intent, ztp_bmc_endpoints, len(lines)
+
+
+def project_air_topology_policy(project):
+    path = project / "03-air-topology-policy.json"
+    if not os.path.lexists(path):
+        return None
+    old = path.lstat()
+    if not stat.S_ISREG(old.st_mode) or old.st_nlink != 1 or not 0 < old.st_size <= 1024*1024:
+        raise ValueError("unsafe or empty 03-air-topology-policy.json")
+    return path
+
+
+def publish_lldpq_products(dot, payloads, guard):
+    """Publish DOT then intent then splitter; keep each old name until its replacement is ready."""
+    from secrets import token_hex
+    dot = Path(dot)
+    folder = dot.parent
+    names = (dot.name, _description_intent_path(dot).name, Path(_splitter_profiles_path(dot)).name)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open(folder, flags)
+    parent = os.fstat(directory)
+    old, backups, new, installed = {}, {}, {}, []
+    keep_on_failure = False
+    token = token_hex(12)
+
+    def visible():
+        if folder.resolve(strict=True) != folder or not os.path.samestat(parent, folder.lstat()):
+            raise ValueError("P2P output directory changed")
+    def identity(name):
+        try:
+            s = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+            raise ValueError("unsafe P2P output: "+name)
+        return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode)
+    def stage(name,which,data):
+        temp = "."+name+"."+token+"."+which+".tmp"
+        fd = os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory)
+        (new if which=="new" else backups)[name] = temp
+        uid,gid,mode = old[name][-3:] if old[name] is not None else (parent.st_uid,parent.st_gid,0o644)
+        with os.fdopen(fd,"wb") as out:
+            if (os.fstat(out.fileno()).st_uid,os.fstat(out.fileno()).st_gid) != (uid,gid):
+                os.fchown(out.fileno(),uid,gid)
+            os.fchmod(out.fileno(),mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+
+    try:
+        visible()
+        guard()
+        old = {name:identity(name) for name in names}
+        for name,data in zip(names,payloads):
+            if old[name] is not None:
+                fd = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+                with os.fdopen(fd,"rb") as inp:
+                    obj = os.fstat(inp.fileno())
+                    if (obj.st_dev,obj.st_ino) != old[name][:2] or identity(name) != old[name]:
+                        raise ValueError("P2P output changed before backup")
+                    stage(name,"keep",inp.read())
+                if identity(name) != old[name]:
+                    raise ValueError("P2P output changed during backup")
+            stage(name,"new",data)
+        os.fsync(directory)
+        visible()
+        guard()
+        for name in names:
+            if identity(name) != old[name]:
+                raise ValueError("P2P output changed before publication")
+            os.replace(new[name],name,src_dir_fd=directory,dst_dir_fd=directory)
+            del new[name]
+            installed.append(name)
+        visible()
+        guard()
+        os.fsync(directory)
+    except BaseException as original:
+        errors = []
+        for name in reversed(installed):
+            try:
+                if name in backups:
+                    os.replace(backups[name],name,src_dir_fd=directory,dst_dir_fd=directory)
+                    del backups[name]
+                else:
+                    os.unlink(name,dir_fd=directory)
+            except OSError as exc:
+                errors.append(str(exc))
+        if errors:
+            keep_on_failure = True
+            raise ValueError(f"发布失败且复原未完成：{original}; {errors}; 旧件保留 {backups}，请重新 load") from original
+        raise
+    finally:
+        try:
+            if not keep_on_failure:
+                for temp in (*backups.values(),*new.values()):
+                    os.unlink(temp,dir_fd=directory)
+                os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def _confirm_unknown_cli():
+    answer = _timed_input("\n是否继续生成？[y/N] ", default="y").strip().lower()
+    if answer not in ("y", "yes"):
+        print("已中止。")
+        sys.exit(1)
+
+
 def main():
     global _AUTO_YES
     args = sys.argv[1:]
@@ -1687,13 +1991,9 @@ def main():
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
     project_root = port_map.project
-    rules_dir = project_root / "p2p-rules"
     default_air_template = air_json_template is None
-    if default_air_template:
-        air_json_template = str(rules_dir / "air-template-no-oob.json")
-    elif not os.path.isabs(air_json_template):
-        air_json_template = os.path.join(SCRIPT_DIR, air_json_template)
-    air_json_template = os.path.abspath(air_json_template)
+    if not default_air_template:
+        air_json_template = os.path.abspath(os.path.join(SCRIPT_DIR, air_json_template))
     if air_link_policy_file is not None:
         if not os.path.isabs(air_link_policy_file):
             air_link_policy_file = os.path.join(
@@ -1719,24 +2019,11 @@ def main():
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
-    xlsx_path = str(project_root / "p2p.xlsx")
     print("使用固定输入：p2p.xlsx")
 
-    inv_file = str(rules_dir / "01-inventory.log")
-    port_map_file = str(rules_dir / "02-port-mapping.log")
-    dot_template = str(rules_dir / "lldpq-template.dot")
-    devices_config = str(project_root / "02-devices_config.csv")
-
-    required_inputs = [
-        xlsx_path,
-        inv_file,
-        port_map_file,
-        air_json_template,
-        dot_template,
-        devices_config,
-    ]
-    if air_link_policy_file is not None:
-        required_inputs.append(air_link_policy_file)
+    required_inputs = required_input_paths(project_map=port_map, air_template=air_json_template,
+                                          air_link_policy=air_link_policy_file)
+    xlsx_path, inv_file, port_map_file, air_json_template, dot_template, devices_config = required_inputs[:6]
     missing_inputs = _missing_required_files(required_inputs)
     for item in (inv_file, dot_template, *((air_json_template,) if default_air_template else ())):
         if os.path.islink(item):
@@ -1778,228 +2065,35 @@ def main():
             base        = _source_workbook_stem(xlsx_path)
             output_file = os.path.join(out_dir, base + "-lldpq.dot")
 
-            def clear_previous_outputs():
-                try:
-                    _remove_stale_workbook_outputs(output_file)
-                except ValueError as exc:
-                    print(f"[ERROR] {exc}", file=sys.stderr)
-                    sys.exit(1)
-
-            if expected_inventory is None:
-                clear_previous_outputs()
-
-            # ── Extract p2p records from xlsx ────────────────────────────────────────
-            print(f"Reading: {xlsx_path}")
             try:
-                splitter_input_hashes = _splitter_source_hashes(
-                    xlsx_path, inv_file, port_map_file,
-                )
-                if splitter_input_hashes["port_mapping_sha256"] != port_map.sha256:
-                    raise ValueError("selected project port map changed before conversion")
-                if expected_inventory is not None and splitter_input_hashes["inventory_sha256"] != expected_inventory:
-                    raise ValueError("inventory differs from the IB conversion in this load")
-                if legacy_columns:
-                    source_rows = _extract_xlsx_rows(
-                        xlsx_path, legacy_columns=True,
-                    )
-                else:
-                    source_rows = _extract_xlsx_rows(xlsx_path)
-                assert_project_workbook_bound(project_root, workbook_binding)
+                # On a LOAD retry the publisher needs the old triplet for its
+                # ownership, mode and rollback copy. A new conversion still clears stale output.
+                if expected_inventory is None:
+                    _remove_stale_workbook_outputs(output_file)
+                analysis = analyze_p2p_workbook(required_inputs, port_map, workbook_binding,
+                    legacy_columns=legacy_columns, expected_inventory=expected_inventory, update_hints=True,
+                    confirm_unknown=_confirm_unknown_cli)
+                (_rows, records, inv_patterns, type_order, splitter_profiles, port_direct,
+                 port_switch, splitter_input_hashes) = analysis
+                dot_bytes, description_intent, ztp_bmc_endpoints, edge_count = render_lldpq_products(
+                    analysis, air_topology_policy=air_topology_policy, stem=base, dot_template=dot_template,
+                    xlsx_path=xlsx_path)
+                # Serialize both CLI documents under its existing lock. The same original
+                # functions are used by the page; byte construction never touches old artifacts.
+                intent_bytes = _write_description_intent(output_file, description_intent, bytes_only=True)
+                split_bytes = _write_splitter_profiles(output_file, splitter_profiles, xlsx_path, inv_file,
+                    port_map_file, expected_hashes=splitter_input_hashes, dot_bytes=dot_bytes)
+                def guard():
+                    assert_project_workbook_bound(project_root, workbook_binding)
+                    if _splitter_source_hashes(xlsx_path,inv_file,port_map_file) != splitter_input_hashes:
+                        raise ValueError("P2P splitter profile inputs changed during generation; rerun P2P")
+                publish_lldpq_products(output_file, (dot_bytes,intent_bytes,split_bytes), guard)
             except (OSError, ValueError) as exc:
                 print(f"[ERROR] {exc}", file=sys.stderr)
                 sys.exit(1)
-            records = [row["fields"] for row in source_rows]
-            print(f"\nTotal: {len(records)} records")
-
-            if not records:
-                try:
-                    scanned_sheets = _scanned_xlsx_sheets(xlsx_path)
-                except (OSError, ValueError) as exc:
-                    print(f"[ERROR] 无法读取已扫描 sheet 名称: {exc}", file=sys.stderr)
-                    sys.exit(1)
-                scanned = ", ".join(scanned_sheets) if scanned_sheets else "<none>"
-                print(
-                    "[ERROR] No P2P records extracted; scanned sheets: "
-                    + scanned,
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-
-            # ── Load resolution data ─────────────────────────────────────────────────
-            inv_patterns, type_order = load_inventory(inv_file)
-            try:
-                for source_row in source_rows:
-                    record = source_row["fields"]
-                    context = f"{source_row['sheet']} 第 {source_row['row']} 行"
-                    endpoint_states = (
-                        _classify_p2p_endpoint(
-                            record[0], record[1], context=f"{context} source",
-                        ),
-                        _classify_p2p_endpoint(
-                            record[2], record[3], context=f"{context} destination",
-                        ),
-                    )
-                    for endpoint_index, state in zip((0, 2), endpoint_states):
-                        if state != "real":
-                            continue
-                        for label, value in (
-                            ("device", record[endpoint_index]),
-                            ("port", record[endpoint_index + 1]),
-                        ):
-                            _validate_dot_token(value, context=f"{context} {label}")
-                        device = record[endpoint_index]
-                        if (_is_eth_sw(device, inv_patterns, type_order)
-                                and not _SAFE_AIR_HOSTNAME_RE.fullmatch(_air_hostname(device))):
-                            raise ValueError(
-                                f"{context} 交换机名无法作为 AIR/ZTP hostname: "
-                                f"{device!r}"
-                            )
-            except ValueError as exc:
-                print(f"[ERROR] {exc}", file=sys.stderr)
-                sys.exit(1)
-            unknown = {device for src, _, dst, _ in records for device in (src, dst)
-                       if not _placeholder_device(device)
-                       and get_device_type(device, inv_patterns, type_order) == "unknown"}
-            if unknown:
-                unchecked = sum(src in unknown or dst in unknown for src, _, dst, _ in records)
-                print(f"WARNING: 未归类 {unchecked} 条，未检查")
-                try:
-                    digest = record_unknown_inventory(unknown, devices_config, project_root,
-                                                      inv_file, splitter_input_hashes["inventory_sha256"],
-                                                      frozen=expected_inventory is not None)
-                    expected = dict(splitter_input_hashes, inventory_sha256=digest)
-                    current = load_inventory(inv_file)
-                    if (current != (inv_patterns, type_order)
-                            or _splitter_source_hashes(xlsx_path, inv_file, port_map_file) != expected):
-                        raise ValueError("P2P sources or active rules changed during inventory suggestions")
-                    inv_patterns, type_order = current
-                    splitter_input_hashes = expected
-                except (OSError, ValueError) as exc:
-                    print(f"[ERROR] {exc}", file=sys.stderr)
-                    sys.exit(1)
-                answer = _timed_input("\n是否继续生成？[y/N] ", default="y").strip().lower()
-                if answer not in ("y", "yes"):
-                    print("已中止。")
-                    sys.exit(1)
-            splitter_profiles, splitter_warnings = infer_splitter_profiles(
-                records, inv_patterns, type_order, port_direct, port_switch
-            )
-            print(f"推断出 {len(splitter_profiles)} 组拆分端口配置")
-            if splitter_warnings:
-                print(
-                    f"[WARNING] 拆分端口检查发现 {len(splitter_warnings)} 个问题：",
-                    file=sys.stderr,
-                )
-                for message in splitter_warnings:
-                    print(f"  {message}", file=sys.stderr)
-
-            # AIR policy selectors use resolved OS ports (for example raw ``32`` is
-            # matched as ``swp32``) while diagnostics keep the original record index.
-            policy_edges = []
-            policy_record_indices = []
-            for record_index, (src_dev, src_port, dst_dev, dst_port) in enumerate(records):
-                if _placeholder_device(src_dev) or _placeholder_device(dst_dev):
-                    continue
-                policy_edges.append((
-                    src_dev,
-                    resolve_port(
-                        src_dev, src_port, inv_patterns, type_order,
-                        port_direct, port_switch, splitter_profiles,
-                    ),
-                    dst_dev,
-                    resolve_port(
-                        dst_dev, dst_port, inv_patterns, type_order,
-                        port_direct, port_switch, splitter_profiles,
-                    ),
-                ))
-                policy_record_indices.append(record_index)
-            try:
-                policy_match_indices = _validate_air_topology_policy(
-                    air_topology_policy, policy_edges, inv_patterns, type_order,
-                )
-            except ValueError as exc:
-                print(f"[ERROR] {exc}", file=sys.stderr)
-                sys.exit(1)
-            allowed_self_link_indices = {
-                policy_record_indices[index] for index in policy_match_indices
-            }
-
-            # ── Detect duplicate / conflicting port usage ─────────────────────────────
-            # Case 0: same normalized device on both endpoints, unless AIR rewrites it
-            # Case 1: exact same link appears twice (A:p -- B:q and again A:p -- B:q)
-            # Case 2: same port connected to two different peers (A:p -- B:q and A:p -- C:r)
-            # Every case fails closed before generation; no record is silently omitted.
-            dup_indices, dup_messages = _find_duplicate_or_conflicting_links(
-                records, allowed_self_link_indices=allowed_self_link_indices,
-            )
-
-            if dup_indices:
-                print(
-                    f"[ERROR] P2P 存在 {len(dup_indices)} 条自连接、重复或端口冲突记录；"
-                    "不会排除后继续生成，请先修正 XLSX 或显式 AIR 策略：",
-                    file=sys.stderr,
-                )
-                for msg in dup_messages:
-                    print(msg, file=sys.stderr)
-                sys.exit(1)
-
-            # ── Generate dot file ─────────────────────────────────────────────────────
-            resolved, ztp_bmc_endpoints = _resolved_physical_links(
-                records,
-                inv_patterns=inv_patterns,
-                type_order=type_order,
-                port_direct=port_direct,
-                port_switch=port_switch,
-                splitter_profiles=splitter_profiles,
-            )
-
-            resolved.sort(key=_edge_sort_key)
-            lines = [f'"{s}":"{sp}" -- "{d}":"{dp}"'
-                     for s, sp, d, dp in (_normalize_edge(*e) for e in resolved)]
-
-            network_name = base
-            header       = _lldpq_header(dot_template)
-
-            dot_text = ""
-            if header:
-                dot_text += header + "\n"
-            dot_text += f'graph "{network_name}" {{\n\n'
-            dot_text += "\n".join(lines)
-            dot_text += "\n\n}\n"
-            dot_bytes = dot_text.encode("utf-8")
-            if expected_inventory is not None:
-                # A LOAD retry must not discard the first ETH result if its frozen input is rejected.
-                clear_previous_outputs()
-            with open(output_file, "wb") as f:
-                f.write(dot_bytes)
-
-            try:
-                description_intent = _build_description_intent_document(
-                    source_rows,
-                    inv_patterns=inv_patterns,
-                    type_order=type_order,
-                    port_direct=port_direct,
-                    port_switch=port_switch,
-                    splitter_profiles=splitter_profiles,
-                    lldpq_bytes=dot_bytes,
-                    source_workbook=xlsx_path,
-                )
-                description_intent_file = _write_description_intent(
-                    output_file, description_intent,
-                )
-                _write_splitter_profiles(
-                    output_file, splitter_profiles, xlsx_path, inv_file,
-                    port_map_file, expected_hashes=splitter_input_hashes,
-                )
-            except ValueError as exc:
-                print(f"[ERROR] {exc}", file=sys.stderr)
-                sys.exit(1)
-
-            print(f"\nGenerated: {output_file}  ({len(lines)} edges)")
-            print(
-                f"Description intent: {description_intent_file}  "
-                f"({len(description_intent['empty_endpoints'])} empty endpoints)"
-            )
+            print(f"\nGenerated: {output_file}  ({edge_count} edges)")
+            print(f"Description intent: {_description_intent_path(output_file)}  "
+                  f"({len(description_intent['empty_endpoints'])} empty endpoints)")
 
             if deployment_scope == "prod":
                 print("Production topology is ready; AIR DOT/JSON generation was skipped.")

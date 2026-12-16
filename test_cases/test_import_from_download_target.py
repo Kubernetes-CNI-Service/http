@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -238,6 +239,30 @@ class LocalTargetConsistencyTests(unittest.TestCase):
         )
         self.assertEqual(1, len(report["target_name_mismatches"]))
         self.assertFalse((self.day0 / "local-two").exists())
+
+    def test_post_import_refresh_hint_is_optional_and_not_in_suggested_command(self):
+        archive = self.root / "public-download.tar.gz"
+        project_archive(archive, ["customer"])
+        target = self.valid_target("customer")
+        run = target / "99-output-ztp" / "run-001"
+        run.mkdir(parents=True)
+        (run / "report.json").write_text('{"devices": []}', encoding="utf-8")
+        reviews = self.root / "reviews"
+        console = io.StringIO()
+        with redirect_stdout(console), redirect_stderr(console):
+            result = IMPORTER.main([str(archive), "--review-root", str(reviews), "--yes"])
+        self.assertEqual(0, result, console.getvalue())
+        report_file, = reviews.glob("*/import-report.json")
+        action, = json.loads(report_file.read_text(encoding="utf-8"))["post_import_actions"]
+        command = action["command"]
+        self.assertEqual("run-001", action["target"])
+        self.assertIn("monitor/generate-monitor-html.py", command)
+        self.assertNotIn("--no-p2p-convert", command)
+        self.assertFalse(os.path.lexists(target / "99-output-ztp" / "latest"))
+        for output in (console.getvalue(), report_file.with_suffix(".md").read_text(encoding="utf-8")):
+            with self.subTest(output="console" if output == console.getvalue() else "report"):
+                self.assertIn(command, output)
+                self.assertIn("--no-p2p-convert", output.replace(command, ""))
 
     def test_yes_allows_merge_into_confirmed_different_name(self):
         archive = self.root / "source.tar.gz"

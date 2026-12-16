@@ -469,7 +469,11 @@ README.txt
 
 99-output-p2p/
   作用：保存 P2P 转换产生的 *-lldpq.dot、*-air.dot、上传 NVIDIA AIR 的 p2p-air.json（固定名）、
+       配套的 description intent 和 splitter profiles、IB 的 *-cvt.xlsx 和来源记录、
        HTML 或其他拓扑派生文件，以及拓扑分析器的报告。
+  后台生成监控页面时可能更新当前项目的 ETH 规划文件及生产 IB 的 CVT，不重建 AIR 拓扑。
+  只刷新显示时，手工生成页面可加 --no-p2p-convert。生成中断后先保全旧件，
+  再按 ethernet/monitor/README.md 的步骤核对；不要将 .bak 当成当前 CVT。
   可能创建的连接：
     ztp/config/cumulus/template/P2P/output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p
     ztp/config/nvos/template/P2P/output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p

@@ -79,10 +79,22 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
             else:
                 stdin = open(os.devnull, encoding="ascii")
             out, err = io.StringIO(), io.StringIO()
+            reads = []
+            readline = stdin.readline
+
+            def observe_read(*args, **kwargs):
+                # Preserve the real fd, select and readline; sample both channels
+                # at the read boundary instead of concatenating stdout and stderr.
+                before = out.getvalue(), err.getvalue()
+                answer = readline(*args, **kwargs)
+                reads.append((*before, answer))
+                return answer
+
             argv = [str(DIRECT.SCRIPT), "--project", str(paths["devices"].parent),
                     "--deployment-scope", "prod"]  # no -y
             cli = DIRECT.P2P
             with stdin, mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(stdin, "readline", observe_read), \
                     mock.patch.object(cli, "HTTP_ROOT", root), mock.patch.object(cli, "_AUTO_YES", False), \
                     mock.patch.object(finished_project_state, "FINISH_STATE_ROOT", root / "absent-finish"), \
                     mock.patch.object(cli, "stop_native_ztp_monitors"), \
@@ -99,6 +111,13 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
             self.assertIn("unlisted-node", stdout)
             cancel = "已中止。"
             reason = "[重复链路] leaf01:swp1 -- unlisted-node:eth2  (记录 #1 与 #2)"
+            self.assertEqual(1, len(reads), (stdout, stderr))
+            prior_out, prior_err, answer = reads[0]
+            self.assertEqual("n\n" if explicit_no else "", answer)
+            self.assertIn("是否继续生成？[y/N]", prior_out)
+            self.assertNotIn(cancel, prior_out)
+            self.assertNotIn("重复或端口冲突记录", prior_err)
+            self.assertNotIn("Generated:", prior_out)
             if explicit_no or duplicate:
                 self.assertEqual(rc, 1, (stdout, stderr))
                 self.assertNotIn("Generated:", stdout)
@@ -113,6 +132,7 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
             else:
                 self.assertEqual(rc, 0, (stdout, stderr))
                 self.assertNotIn(cancel, stdout)
+                self.assertIn("Generated:", stdout)
                 dot = leaves[0].read_bytes()
                 self.assertIn(b'"leaf01":"swp1" -- "unlisted-node":"eth2"', dot)
                 for sidecar in leaves[1:]:

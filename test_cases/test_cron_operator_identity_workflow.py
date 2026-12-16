@@ -368,7 +368,7 @@ class CronOperatorSudoRefreshWorkflowTests(direct.CronIdentityCase):
         archives = sorted((root / "ethernet/monitor/eth-info").glob("*.tar.gz"))
         self.assertEqual(1, len(archives), output)
         self.assertEqual([["-n", "--", "python3", "-B", str(root / "ethernet/monitor/post-collect.py"),
-                           "--archive", str(archives[0]), "--environment", "air"]],
+                           "--archive", str(archives[0]), "--environment", "air", "--no-p2p-convert"]],
                          direct.records(root, "sudo.jsonl"), output)
 
     def test_manual_operator_run_refreshes_the_page_once_through_sudo(self):

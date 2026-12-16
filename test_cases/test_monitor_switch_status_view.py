@@ -9,6 +9,7 @@ the interactions are witnessed by the REAL_ENVIRONMENT cards instead).
 """
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import importlib.util
@@ -36,6 +37,48 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
 # monitor/generate-monitor.log.  A test that reaches log() must neither create nor
 # change that file (v3.1.6 full run v316-full-96c2ca2-20261128-01, lane w3 leftover).
 REPOSITORY_PAGE_LOG = PAGE.parent / "generate-monitor.log"
+
+
+class SharedConversionSourceTests(unittest.TestCase):
+    """V5-T01 design r3 §6.1 D2: one conversion implementation, witnessed in source."""
+
+    def test_cli_functions_call_the_shared_conversion_steps(self):
+        def calls(relative, function):
+            module = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
+            [entry] = [node for node in module.body
+                       if isinstance(node, ast.FunctionDef) and node.name == function]
+            return [node.func.id for node in ast.walk(entry)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+
+        eth = calls("ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py", "main")
+        for step in ("required_input_paths", "analyze_p2p_workbook", "render_lldpq_products",
+                     "publish_lldpq_products"):
+            with self.subTest(step=step):
+                self.assertEqual(eth.count(step), 1)
+        ib = calls("ztp/config/nvos/template/P2P/p2p-to-validation.py", "convert")
+        for step in ("build_cvt", "publish_cvt_build"):
+            with self.subTest(step=step):
+                self.assertIn(step, ib)
+
+    def test_page_does_not_launch_or_call_the_converter_entrypoints(self):
+        from test_cases.v5r_converter_launch_guard import forbidden_calls
+        self.assertEqual([], forbidden_calls(PAGE.read_text(encoding="utf-8")))
+
+    def test_page_does_not_implement_or_import_the_converters_internals(self):
+        forbidden = {"detect_field_cols", "_extract_xlsx_rows", "resolve_port",
+                     "_find_duplicate_or_conflicting_links", "read_sheet_rows",
+                     "infer_splitter_profiles", "write_cvt_workbook"}
+        for node in ast.walk(ast.parse(PAGE.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.assertNotIn(node.name, forbidden, f"duplicate conversion definition at {node.lineno}")
+            elif isinstance(node, (ast.ImportFrom, ast.Import)):
+                modules = ([node.module or ""] if isinstance(node, ast.ImportFrom)
+                           else [alias.name for alias in node.names])
+                self.assertNotIn("openpyxl", [name.split(".")[0] for name in modules],
+                                 f"page imports the converter dependency at {node.lineno}")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for marker in ('graph "', '" -- "'):
+                    self.assertNotIn(marker, node.value, f"page owns a DOT template at {node.lineno}")
 
 
 def repository_page_log_state():
@@ -1075,6 +1118,33 @@ class SwitchStatusV5InterfaceTests(unittest.TestCase):
         self.assertNotIn("接口", heads)
 
 
+class SwitchStatusV5PublicationOwnerTests(unittest.TestCase):
+    """D24 / Q-126(a): logical writer identity is an argument, never a UID change."""
+
+    def test_owner_plan_uses_old_cvt_or_parent_without_taking_root_identity(self):
+        self.assertNotEqual(os.geteuid(), 0, "run D24 as the non-root fixture owner")
+        page = load_page("_d24_publication_owner")
+        plan = getattr(page, "plan_publication_owner", None)
+        self.assertTrue(callable(plan), "D24 needs the page's publication owner decision")
+        with tempfile.TemporaryDirectory(dir=owned_test_root()) as folder:
+            output = Path(folder)
+            cvt = output / "public-cvt.xlsx"
+            parent = output.stat()
+            # Check the real no-op kernel operation only on our own synthetic descriptor.
+            # It does not prove that another UID can be set.
+            with cvt.open("xb") as f:
+                os.fchown(f.fileno(), os.geteuid(), os.fstat(f.fileno()).st_gid)
+                os.fchmod(f.fileno(), 0o640)
+            original = cvt.stat()
+            for logical_euid in (0, os.geteuid()):
+                self.assertEqual((original.st_uid, original.st_gid, 0o640),
+                                 tuple(plan(cvt, output, euid=logical_euid)))
+            cvt.unlink()
+            self.assertEqual((parent.st_uid, parent.st_gid, 0o600),
+                             tuple(plan(cvt, output, euid=0)))
+            self.assertFalse(cvt.exists(), "planning ownership is not publication")
+
+
 class SwitchStatusV5SourceTests(unittest.TestCase):
     """8.17 sources: only valid existing products are read; nothing is converted or written."""
 
@@ -1107,11 +1177,16 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
         dot = self.output / (stem + "-lldpq.dot")
         dot.write_text('graph "public" {\n"oob01":"swp1" -- "leaf01":"swp49"\n'
                        '"oob01":"swp2" -- "host01":"eth0"\n}\n', encoding="utf-8")
+        rules = self.project / "p2p-rules"
+        rules.mkdir(exist_ok=True)
+        (rules / "01-inventory.log").write_bytes(b"[Eth-SW]\nleaf*\n")
+        (rules / "02-port-mapping.log").write_bytes(b"[Eth-SW]\nP1,swp1\n")
         sidecar = {
             "schema_version": 1, "source_workbook": "fabric-a.xlsx", "profiles": [],
             "lldpq_sha256": lldpq or hashlib.sha256(dot.read_bytes()).hexdigest(),
             "workbook_sha256": workbook or hashlib.sha256(self.p2p.read_bytes()).hexdigest(),
-            "inventory_sha256": "0" * 64, "port_mapping_sha256": "0" * 64,
+            "inventory_sha256": hashlib.sha256((rules / "01-inventory.log").read_bytes()).hexdigest(),
+            "port_mapping_sha256": hashlib.sha256((rules / "02-port-mapping.log").read_bytes()).hexdigest(),
         }
         (self.output / (stem + "-splitter-profiles.json")).write_text(json.dumps(sidecar), encoding="utf-8")
         return dot
@@ -1132,11 +1207,7 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
                 sheet.write(number, column, value)
         book.close()
         if provenance:
-            sys.path.insert(0, str(ROOT / "ztp/tools"))
-            try:
-                import ib_topology_provenance as provenance_api
-            finally:
-                sys.path.remove(str(ROOT / "ztp/tools"))
+            from ztp.tools import ib_topology_provenance as provenance_api
             sources = {}
             # This fixture tests provenance and monitor counts, not parsing the source template.
             for role in ("inventory", "port_map", "splitter", "converter", "topology_rules", "cvt_template"):
@@ -1149,9 +1220,24 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
         return cvt
 
     def test_valid_dot_is_read_and_any_drift_gives_a_dash(self):
-        self.write_dot()
-        plans = self.load()
-        self.assertEqual({"oob01": 2, "leaf01": 1, "host01": None}, plans["eth"]["counts"])
+        dot = self.write_dot()
+        splitter = self.output / "fabric-a-splitter-profiles.json"
+        intent = self.output / "fabric-a-description-intent.json"
+        intent.write_text(json.dumps({"schema_version": 1, "source_workbook": "p2p.xlsx",
+                                     "lldpq_sha256": hashlib.sha256(dot.read_bytes()).hexdigest(),
+                                     "empty_endpoints": []}), encoding="utf-8")
+        products = {path: path.read_bytes() for path in (dot, splitter, intent)}
+        for rule, extra in (("01-inventory.log", b"spine*\n"), ("02-port-mapping.log", b"P2,swp2\n")):
+            with self.subTest(rule=rule):
+                self.assertEqual({"oob01": 2, "leaf01": 1, "host01": None}, self.load()["eth"]["counts"])
+                source = self.project / "p2p-rules" / rule
+                original = source.read_bytes()
+                try:
+                    source.write_bytes(original + extra)
+                    self.assertIsNone(self.load()["eth"]["counts"], "old DOT no longer matches the rules")
+                    self.assertEqual(products, {path: path.read_bytes() for path in products})
+                finally:
+                    source.write_bytes(original)
         self.write_dot(lldpq="1" * 64)
         self.assertIsNone(self.load()["eth"]["counts"])
         self.write_dot(workbook="2" * 64)
@@ -1174,6 +1260,47 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
         other.write_bytes(b"PUBLIC OTHER P2P\n")
         self.write_cvt(p2p=other)
         self.assertIsNone(self.load()["ib"]["counts"])
+
+        # D16: the same workbook name and bytes in a sibling project are not our source.
+        from ztp.tools.ib_topology_provenance import read_cvt_provenance
+        sibling = self.project.parent / "project-b"
+        sibling.mkdir()
+        foreign = sibling / "fabric-a.xlsx"
+        foreign.write_bytes(self.p2p.read_bytes())
+        link = sibling / "p2p.xlsx"
+        link.symlink_to(foreign.name)
+        cvt = self.write_cvt(p2p=link)
+        source = read_cvt_provenance(cvt)["sources"]["p2p"]
+        self.assertEqual(str(foreign.resolve()), source["resolved_path"])
+        self.assertEqual(hashlib.sha256(self.p2p.read_bytes()).hexdigest(), source["sha256"])
+        self.assertIsNone(self.load()["ib"]["counts"])
+
+    def test_page_counts_any_required_role_accepted_by_the_cvt_reader(self):
+        from ztp.tools import ib_topology_provenance as provenance
+
+        cvt = self.write_cvt()
+        role = "public_future_role"
+        source = self.project / "extra-source.txt"
+        source.write_bytes(b"PUBLIC D22 source\n")
+        with mock.patch.object(provenance, "CVT_ROLES", provenance.CVT_ROLES | {role}):
+            provenance.write_cvt_provenance(cvt, {**self.sources, role: source})
+            record = provenance.read_cvt_provenance(cvt)
+            self.assertEqual(str(source.resolve()), record["sources"][role]["resolved_path"])
+            self.assertEqual({"leaf01": 2, "spine01": 2, "ufm01": None,
+                              "mystery01": None, "mystery02": None}, self.load()["ib"]["counts"])
+            source.write_bytes(b"PUBLIC D22 changed\n")
+            with self.assertRaises(provenance.ProvenanceError):
+                provenance.read_cvt_provenance(cvt)
+            self.assertIsNone(self.load()["ib"]["counts"])
+
+        # Role ownership stays in the reader, even if a page-side copy is unused.
+        for node in ast.walk(ast.parse(PAGE.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                items = node.keys if isinstance(node, ast.Dict) else node.elts
+                literals = {item.value for item in items if isinstance(item, ast.Constant)
+                            and isinstance(item.value, str)}
+                self.assertFalse({"p2p", "inventory", "port_map"} <= literals,
+                                 f"page contains a provenance role list at line {node.lineno}")
 
     def test_staged_monitor_degrades_when_cvt_provenance_module_is_missing(self):
         yaml_spec = importlib.util.find_spec("yaml")
@@ -1280,14 +1407,22 @@ print(json.dumps({"plans": plans, "row": page.render_sw_list_row(device, "ib", N
                 self.assertEqual(expected, self.load()["ib"]["counts"], label + ", only the list changed")
 
     def test_missing_products_give_reasons_and_no_generation(self):
-        plans = self.load()
+        from tools import deployment_lock
+        with mock.patch.dict(sys.modules, {"deployment_lock": deployment_lock}), \
+             mock.patch.object(self.page, "_generate_missing_page_cvt", create=True,
+                               side_effect=AssertionError("pure reader dispatched conversion")) as generate, \
+             mock.patch.object(deployment_lock, "deployment_lock",
+                               side_effect=AssertionError("pure reader took deployment lock")) as lock, \
+             mock.patch("importlib.util.spec_from_file_location",
+                        side_effect=AssertionError("pure reader loaded a converter")) as load:
+            plans = self.load()  # also compares the real output-directory entries before and after
+        generate.assert_not_called()
+        lock.assert_not_called()
+        load.assert_not_called()
         self.assertIsNone(plans["ib"]["counts"])
         self.assertIsNone(plans["eth"]["counts"])
         self.assertIn("CVT", plans["ib"]["reason"])
         self.assertIn("DOT", plans["eth"]["reason"])
-        source = PAGE.read_text(encoding="utf-8")
-        for converter in ("b-xlsx_to_dot.py", "p2p-to-validation.py", "deployment_lock"):
-            self.assertNotIn(converter, source, "the page never runs a P2P converter (guide :2312)")
 
 
 if __name__ == "__main__":

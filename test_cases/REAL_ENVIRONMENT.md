@@ -4154,6 +4154,8 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
    不出现 `refresh failed`；`monitor.html` 的 mtime 不变。
 5. 与 worker 同时刷新：页面上点一次「采集」，同时 `U` 在终端按第 2 步运行一次。证据：两个页面生成依次完成（`generate-monitor.log`
    两段完整的 `=== generate-monitor-html end ===`，没有交错），`monitor.html` 完整可打开。
+6. 对照两条实际 sudo 调用：普通账号经由 ETH post-collect 和直接页面入口时，记录的命令末尾均有 `--no-p2p-convert`；
+   前者传给页面。二者都可刷新显示，不从 Excel 生成 P2P 产物。不要把已有 DOT 的 HTML 刷新计为 Excel 转换。
 
 ### 预期结果
 
@@ -4858,7 +4860,8 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 ## TC-REAL-SWITCH-STATUS-V5-INTERFACE-001 — 接口「可用 / 规划 / 总数」与现存 P2P 产物
 
 - 基本信息：real-environment / scenario；R-030（v3.1.6 C1/V5，指导 :2304-2343），owner 2026-11-20 第 1 条 (a)。状态 **NOT RUN / REAL_ENV REQUIRED**。执行人为 owner 或其授权人员；本卡只写验收条件，不授权跑 load、转换器或改项目。
-- 本版范围：页面只读已存在且来源校验有效的产物（IB `<stem>-cvt.xlsx` 加 provenance，ETH `<stem>-lldpq.dot` 加 `-splitter-profiles.json`），缺失或过期时规划数显示「—」并写原因；页面自动生成产物的支路属于设计门 V5-T01，本版未实现（HOLD），所以本卡不含「页面持锁时 load 被拒」的分项（指导 :2319、:2324）。
+- 范围：v3.1.6 只验证读取现存产物；以下新增条件用于 V5R 候选（批准设计 §8.1、04 Q-126），未在现场验收。
+  有效规划产物复用；默认刷新可在部署锁内补当前项目的规划产物，已有 DOT 也可独立刷新 HTML。普通账号经 sudo 的 cron 不做 Excel 转换。
 - 风险与目标：规划数 P 按（网络，短名）只查本网络产物，两端都数、按端口去重、只数业务口；A、T 沿 C4；颜色只给 A：有 Down 时橙色加「(n↓)」优先，否则 A=P 绿、不等黄；P 拿不到为「—」不为 0（指导 :2327-2330）。
 - 前置条件与输入：已部署本版的管理服务器上的项目，已由正常 load 生成当前 P2P 的 CVT（含 provenance）和/或 DOT（含两份伴随文件）；至少一台有规划连线的 IB 或 Ethernet 交换机已采集。记录本轮源码提交、`99-output-p2p/` 文件列表及各产物 SHA256、`monitor.html` 的 SHA256。
 
@@ -4867,17 +4870,30 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 1. 列表「接口 可用/规划/总数」列：与设备 `nv show interface` 及 CVT `Links`/DOT 逐端口连线对照三个数（指导 :2327，`planned_port_counts`、`load_planned_ports`）。
 2. 颜色与悬停：无 Down 且 A=P 绿；A≠P 黄；有 Down 时橙色加红「(n↓)」，悬停写「实际可用 A，P2P 规划 P，设备总口数 T」并照旧列出故障口名；例如 owner 例 `112/120/144 (32↓)` 为橙色（指导 :2329-2330）。
 3. 观察 UFM 与 NVLink 行的 P 固定为「—」；不在 P2P 里的设备、产物里没有业务口的设备 P 为「—」，悬停写原因（指导 :2306、:2328）。
-4. 在获准窗口由操作员按正常流程改动 P2P 并重新 load 前，先看页面：旧 CVT/DOT 不再对应当前 `p2p.xlsx` 时 P 为「—」并写过期原因；页面没有生成或改写 `99-output-p2p/` 下任何文件（只核文件列表与 SHA256 不变）（指导 :2321、:2331）。
+4. 先用有效产物刷新；核对计数不变、规划文件未被替换。已有 DOT 的 HTML 缺失或落后时单列它的变化。
+5. 在获准的正常变更窗口改动工作簿或 inventory，重新 load 前观察一轮 root 刷新。记录刷新前后名称、SHA256、uid/gid、模式。
+   ETH 只允许当前 stem 的 LLDPQ DOT、description intent、splitter profiles 按输入更新；不要把 AIR DOT 或其它 stem 的变化当作预期。
+   对 IB 分别观察产物缺失和已有有效来源记录但输入过期两种情况；后者核新 CVT/出处及备份保有旧 CVT 原内容。
+   源输入、锁或校验不满足时不得把旧件判为有效。核 Q-126：替换件继承旧件 uid/gid/模式；
+   新件继承父目录 uid/gid，CVT/provenance 为 0600，其余规划产物为 0644。跨用户归属以现场 stat 为证。
+   DOT 完全缺失的正例从 worker、12-ztp-monitor 或 IB/NV 刷新观察，不用会提前返回的 ETH post-collect 充当正例。
+6. 在观察到页面生成期间，由授权操作员同时运行 load；预期报锁忙、没有发布写入，页面结束后重试成功。未撞到窗口记「未复现」，不记通过或失败。
+7. 普通账号经 cron 的两条 sudo 路径只刷新页面；规划文件缺失时原因含「本次为手工提权刷新，不生成」。
+8. 选用需要 legacy columns 的工作簿；页面不得回退用旧列生成，记录拒绝原因。
+9. 记录一次大工作簿的转换和页面总耗时，与 180 秒预算对照；不从小样本外推。
+10. 每次观察后列出输出目录隐藏的 `.keep.tmp`、`.new.tmp`、`.tmp` 残留，正常结束应为零。按 ETH/IB monitor README 的锁空闲、目标及摘要核对步骤处理，打包前复查。
 
 ### 预期结果
 
 - 正向：上述每步成立；三个数与原件可逐一对账（指导 :2327-2329；`load_planned_ports` → `planned_port_counts` → `planned_ports_for` → `render_sw_list_row`）。
-- 拒绝/不允许：P 显示为 0；IB 设备用 DOT 计数或 ETH 设备用 CVT；页面写入 `99-output-p2p/`、调用转换器或占用部署锁；接口不一致新增健康或 Tracker High（指导 :2312、:2328、:2330、:2341）。
+- 拒绝/不允许：把不可用的 P 显示为 0、跨网络取数、因接口不一致新增健康或 Tracker High；为测试停服，删除其它 stem 或生成 AIR DOT，
+  load 持部署锁时仍发布、普通账号 sudo cron 仍执行 Excel 转换、发布中已存在的目标名消失。
 - 证据：脱敏截图、`99-output-p2p/` 文件列表与 SHA256（前后各一份）、本轮源码提交；不外带真实 P2P（指导 :2343「现场设备/服务只由owner或授权人员执行」）。
 
 ### 故障注入与清理
 
-- 不改设备端口、不改 P2P、不跑转换器；第 4 步只在正常变更窗口顺带观察。结束时不留文件。
+- 不改设备端口、不为本卡制造停服。工作簿变更、load 与并发观察仅由现场授权人员在正常变更窗口执行；
+  保留脱敏日志与摘要，按第 10 步检查残留并恢复正常配置。本文不是现场执行授权。
 - 自动化映射：`test_monitor_switch_status_view.SwitchStatusV5InterfaceTests`、`SwitchStatusV5SourceTests`，`test_monitor_switch_status_view_workflow.SwitchStatusV5Workflow`；本机模型通过不代表现场通过。本卡 **NOT RUN / REAL_ENV REQUIRED**。
 
 ## TC-REAL-ZTP-STATUS-V6-FILTER-001 — ZTP Status 行头子状态筛选、标签与地址栏 hash 的浏览器交互

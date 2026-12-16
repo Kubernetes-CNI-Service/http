@@ -4641,8 +4641,8 @@ def render_upgrade_cell(comparison: dict) -> str:
 # ── 接口「可用 / 规划 / 总数」的规划数（R-030 V5，指导 8.17） ─────────────────
 # 规划数 P 只读当前项目里已经存在、且经来源校验有效的转换产物：IB 读 CVT 的 Links，
 # ETH 读 <stem>-lldpq.dot 的逐端口连线；两张表不合并，查找键是（网络，短名）。
-# 页面不调用转换器、不持部署锁、不写任何 P2P 产物：缺失或过期时 P 显示「—」并写原因
-# （生成支路属于设计门 V5-T01，等 http dev 设计复核后另行落地）。
+# 页面刷新可在满足生成条件时持部署锁补齐或更新产物；--no-p2p-convert 只禁用生成，不禁用读取。
+# 计数本身只读：若没有通过来源校验的产物（包括生成失败后），P 显示「—」并记录原因。
 _PLAN_PORT_PATTERNS = {"eth": re.compile(r"swp\S+"), "ib": re.compile(r"sw\d+p\d+")}
 _DOT_LINK = re.compile(r'^\s*"([^"]+)":"([^"]+)"\s*--\s*"([^"]+)":"([^"]+)"')
 PLAN_UNCLASSIFIED_REASON = "设备未在01-inventory归类"
@@ -4723,6 +4723,18 @@ def load_planned_ports(directory: Path = P2P_OUTPUT_DIR,
             result["ib"] = {"counts": None, "reason": f"CVT 来源校验模块不可用：{module}"}
         else:
             try:
+                if directory.is_symlink():
+                    # setup exposes the active output through this one monitor alias.
+                    # Keep the provenance reader strict: pass the bound real parent.
+                    from project_pointer import active_project_dir
+                    project = active_project_dir(HTTP_ROOT)
+                    if directory != P2P_OUTPUT_DIR or project is None:
+                        raise ProvenanceError("CVT 输出目录未绑定当前项目")
+                    expected = project / "99-output-p2p"
+                    if (expected.resolve(strict=True) != expected or directory.resolve(strict=True) != expected
+                            or (project / "p2p.xlsx").resolve(strict=True) != current_p2p):
+                        raise ProvenanceError("CVT 输出目录或工作簿不属于当前项目")
+                    cvt = expected / cvt.name
                 record = read_cvt_provenance(cvt)
                 source = record["sources"]["p2p"]["resolved_path"]
                 if Path(source) != current_p2p:
@@ -4736,23 +4748,310 @@ def load_planned_ports(directory: Path = P2P_OUTPUT_DIR,
     # ETH: the current stem's DOT; its splitter-profiles sidecar must name this DOT
     # and this p2p.xlsx by their own sha256 (the Ethernet converter writes both).
     dot = directory / f"{stem}-lldpq.dot" if stem else None
-    sidecar = directory / f"{stem}-splitter-profiles.json" if stem else None
     if current_p2p is None:
         result["eth"] = {"counts": None, "reason": "当前项目没有 p2p.xlsx"}
     elif dot is None or not dot.is_file():
         result["eth"] = {"counts": None, "reason": "未找到当前 P2P 的 DOT（*-lldpq.dot）"}
     else:
         try:
-            document = json.loads(sidecar.read_text(encoding="utf-8"))
-            if document.get("lldpq_sha256") != _file_sha256(dot):
-                raise ValueError("DOT 与伴随文件不对应")
-            if document.get("workbook_sha256") != _file_sha256(current_p2p):
-                raise ValueError("DOT 不是当前 p2p.xlsx 生成的")
+            _eth_plan_matches(directory,current_p2p)
             result["eth"] = {"counts": planned_port_counts(_dot_endpoints(dot), "eth"),
                              "reason": f"DOT {dot.name}"}
         except (OSError, UnicodeError, ValueError, AttributeError) as exc:
             result["eth"] = {"counts": None, "reason": f"DOT 已过期或伴随文件无效：{exc}"}
     return result
+
+
+def _eth_plan_matches(directory, book):
+    project = directory.resolve(strict=True).parent
+    from project_pointer import bound_project_workbook
+    bound_project_workbook(project)
+    if (project / "p2p.xlsx").resolve(strict=True) != book:
+        raise ValueError("P2P 与 DOT 不属于同一项目")
+    rules = project / "p2p-rules"
+    dot = directory / (book.stem+"-lldpq.dot")
+    leaf = directory / (book.stem+"-splitter-profiles.json")
+    paths = [dot,leaf,rules/"01-inventory.log",rules/"02-port-mapping.log"]
+    for path in paths:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("不是普通单链接文件："+path.name)
+    if rules.resolve(strict=True) != rules:
+        raise ValueError("规则目录不属于所选项目")
+    record = json.loads(leaf.read_text(encoding="utf-8"))
+    if (not isinstance(record,dict) or set(record) != {
+            "schema_version","source_workbook","profiles","lldpq_sha256","workbook_sha256",
+            "inventory_sha256","port_mapping_sha256"} or type(record["schema_version"]) is not int
+            or record["schema_version"] != 1 or record["source_workbook"] != book.name
+            or not isinstance(record["profiles"],list)):
+        raise ValueError("DOT 与伴随文件身份不对应")
+    for key,source in zip(("lldpq","workbook","inventory","port_mapping"),(dot,book,*paths[2:])):
+        if record[key+"_sha256"] != _file_sha256(source):
+            raise ValueError("DOT 与当前输入不对应："+key)
+
+
+@contextmanager
+def _page_conversion_lock():
+    """Use LOAD's existing lock and finish gate; the page never creates deployment state."""
+    from deployment_lock import DeploymentLockError, acquire_lock_descriptor, release_lock_descriptor
+    from finished_project_state import FinishStateError, assert_writer_allowed
+
+    try:
+        descriptor = acquire_lock_descriptor(HTTP_ROOT, exclusive=True, create=False)
+    except DeploymentLockError as exc:
+        if isinstance(exc.__cause__, BlockingIOError):
+            raise DeploymentLockError(f"load/setup/unload 等部署操作进行中，本次不生成：{exc}") from exc
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise DeploymentLockError("部署锁不存在（本项目尚未 load），本次不生成") from exc
+        if isinstance(exc.__cause__, PermissionError):
+            raise DeploymentLockError("无权取得部署锁，本次不生成") from exc
+        raise DeploymentLockError(f"部署锁异常：{exc}") from exc
+    try:
+        try:
+            assert_writer_allowed()
+        except FinishStateError as exc:
+            raise DeploymentLockError("finish 事务未完成，本次不生成") from exc
+        yield
+    finally:
+        release_lock_descriptor(descriptor)
+
+
+def _generate_page_lldpq(scope, eth_devices):
+    """Repair this active project's Ethernet triplet, independent of IB availability."""
+    from contextlib import redirect_stdout, redirect_stderr
+    from importlib.util import module_from_spec, spec_from_file_location
+    eth = HTTP_ROOT / "ztp/config/cumulus/template/P2P"
+    nvos = HTTP_ROOT / "ztp/config/nvos/template/P2P"
+    if (not any(eth_devices.get(env) for env in selected_ztp_environments(scope))
+            or P2P_INPUT_LINK != eth / "p2p.xlsx"
+            or P2P_OUTPUT_DIR != HTTP_ROOT / "monitor/99-output-p2p"):
+        return
+    if "HTTP_DEPLOYMENT_LOCK_FD" in os.environ:
+        return "部署父进程持锁中，本次不生成"
+
+    def fresh(book):
+        try:
+            _eth_plan_matches(P2P_OUTPUT_DIR,book)
+            intent = P2P_OUTPUT_DIR/(book.stem+"-description-intent.json")
+            st = intent.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return False
+            doc = json.loads(intent.read_text(encoding="utf-8"))
+            return (doc["lldpq_sha256"] == _file_sha256(P2P_OUTPUT_DIR/(book.stem+"-lldpq.dot"))
+                    and doc["source_workbook"] == "p2p.xlsx")
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+
+    try:
+        if not P2P_INPUT_LINK.is_file() or not P2P_OUTPUT_DIR.is_dir():
+            return
+        from project_pointer import active_project_dir, bound_project_workbook
+
+        def binding():
+            project = active_project_dir(HTTP_ROOT)
+            if project is None:
+                raise ValueError("没有活动项目")
+            book = (project / "p2p.xlsx").resolve(strict=True)
+            output = project / "99-output-p2p"
+            if (output.resolve(strict=True) != output or not output.is_dir()
+                    or not P2P_OUTPUT_DIR.is_symlink() or P2P_OUTPUT_DIR.resolve(strict=True) != output):
+                raise ValueError("页面输出未绑定活动项目")
+            for runtime in (eth,nvos):
+                for leaf,expected in (("p2p.xlsx",book),("output-p2p",output)):
+                    path = runtime / leaf
+                    if not path.is_symlink() or path.resolve(strict=True) != expected:
+                        raise ValueError("转换器未绑定活动项目")
+            st = output.stat()
+            return project,book,output,(st.st_dev,st.st_ino),bound_project_workbook(project)
+
+        original = binding()
+        if fresh(original[1]):
+            return
+        with _page_conversion_lock():
+            if binding() != original:
+                raise ValueError("活动项目或输入已变")
+            project,book,output = original[:3]
+            if fresh(book):
+                return
+            source = eth / "b-xlsx_to_dot.py"
+            if source.resolve(strict=True) != source:
+                raise ValueError("ETH converter path changed")
+            name = "_http_v5_eth_converter"
+            module = sys.modules.get(name)
+            if module is None:
+                spec = spec_from_file_location(name,source)
+                if spec is None or spec.loader is None:
+                    raise ImportError("ETH converter unavailable")
+                module = module_from_spec(spec)
+                previous = sys.path[:]
+                sys.modules[name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    sys.modules.pop(name,None)
+                    raise
+                finally:
+                    sys.path[:] = previous
+            if Path(module.__file__) != source:
+                raise ValueError("ETH converter has different origin")
+            from tools.p2p_project_rules import read_project_port_map
+            port_map = read_project_port_map(HTTP_ROOT)
+            if port_map.project != project:
+                raise ValueError("活动项目已变")
+            policy = module.project_air_topology_policy(project)
+            paths = module.required_input_paths(project_map=port_map,air_link_policy=policy)
+            for path in map(Path, paths[1:]):
+                if path.resolve(strict=True) != path or not path.is_file():
+                    raise ValueError("ETH 页面所需文件未绑定项目："+path.name)
+            with open(os.devnull,"w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                parsed = module.load_air_topology_policy(
+                    policy, project_root=project, require_mini_sampling=False,
+                ) if policy else None
+                analysis = module.analyze_p2p_workbook(paths,port_map,original[4],update_hints=False)
+                xlsx,inventory,mapping,_,template,_ = paths[:6]
+                dot,intent,_endpoints,count = module.render_lldpq_products(
+                    analysis,air_topology_policy=parsed,stem=book.stem,dot_template=template,xlsx_path=xlsx)
+                target = output/(book.stem+"-lldpq.dot")
+                intent_bytes = module._write_description_intent(target,intent,bytes_only=True)
+                split_bytes = module._write_splitter_profiles(target,analysis[4],xlsx,inventory,mapping,
+                                           expected_hashes=analysis[-1],dot_bytes=dot)
+                def unchanged():
+                    if (binding() != original or read_project_port_map(HTTP_ROOT) != port_map or
+                            module._splitter_source_hashes(xlsx,inventory,mapping) != analysis[-1]):
+                        raise ValueError("P2P splitter profile inputs changed during generation; rerun P2P")
+                module.publish_lldpq_products(target,(dot,intent_bytes,split_bytes),unchanged)
+            log(f"[ETH-DOT] 已生成 {target.name} 与两份伴随文件；{count} 条链路")
+    except (Exception,SystemExit) as exc:
+        log(f"[ETH-DOT] 未生成：{exc}")
+        return str(exc)
+    return None
+
+
+def plan_publication_owner(cvt_path: Path, out_dir: Path, *, euid=None) -> tuple[int, int, int]:
+    """Preserve the replaced IB artifact's identity; new private artifacts belong to the output owner."""
+    if cvt_path.parent != out_dir:
+        raise ValueError("CVT 发布目标不在项目输出目录")
+    parent = out_dir.lstat()
+    if not stat.S_ISDIR(parent.st_mode):
+        raise ValueError("CVT 输出位置不是项目目录")
+    try:
+        old = cvt_path.lstat()
+    except FileNotFoundError:
+        uid, gid, mode = parent.st_uid, parent.st_gid, 0o600
+    else:
+        if not stat.S_ISREG(old.st_mode) or old.st_nlink != 1:
+            raise ValueError(f"不安全的 CVT 发布目标：{cvt_path.name}")
+        uid, gid, mode = old.st_uid, old.st_gid, stat.S_IMODE(old.st_mode)
+    effective = os.geteuid() if euid is None else euid
+    if effective not in (0, uid):
+        raise PermissionError("无法以当前身份保留 CVT 产物属主，请重新 load")
+    return uid, gid, mode
+
+
+def _generate_missing_page_cvt(scope: str, *, owner_euid=None) -> Optional[str]:
+    """Publish missing IB products or rebuild a bound CVT whose supported inputs have drifted."""
+    from contextlib import redirect_stdout, redirect_stderr
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    nvos = HTTP_ROOT / "ztp/config/nvos/template/P2P"
+    eth = HTTP_ROOT / "ztp/config/cumulus/template/P2P"
+    if (scope == "air"
+            or P2P_INPUT_LINK != eth / "p2p.xlsx" or P2P_OUTPUT_DIR != HTTP_ROOT / "monitor/99-output-p2p"):
+        return
+    if "HTTP_DEPLOYMENT_LOCK_FD" in os.environ:
+        return "部署父进程持锁中，本次不生成"
+
+    def missing(cvt):
+        return not any(os.path.lexists(entry) for entry in (cvt, Path(f"{cvt}.provenance.json"),
+                                                            Path(f"{cvt}.bak")))
+
+    def needs_build(cvt, project, book):
+        if missing(cvt):
+            return True
+        from ztp.tools.ib_topology_provenance import page_cvt_inputs_changed
+        return page_cvt_inputs_changed(cvt, project, book, HTTP_ROOT)
+
+    try:
+        if not P2P_INPUT_LINK.is_file() or not P2P_OUTPUT_DIR.is_dir():
+            return
+        if not any(row["type"].strip().casefold() == "ib" for row in load_ztp_inventory(IB_LOG).values()):
+            return
+        from project_pointer import active_project_dir, bound_project_workbook
+
+        def binding():
+            project = active_project_dir(HTTP_ROOT)
+            if project is None:
+                raise ValueError("no active project")
+            book = (project / "p2p.xlsx").resolve(strict=True)
+            output = project / "99-output-p2p"
+            if (project not in book.parents or output.resolve(strict=True) != output or not output.is_dir()
+                    or not P2P_OUTPUT_DIR.is_symlink() or P2P_OUTPUT_DIR.resolve(strict=True) != output):
+                raise ValueError("P2P input/output is not owned by the active project")
+            for runtime in (eth, nvos):
+                for leaf, expected in (("p2p.xlsx", book), ("output-p2p", output)):
+                    path = runtime / leaf
+                    if not path.is_symlink() or path.resolve(strict=True) != expected:
+                        raise ValueError("P2P runtime link disagrees with the active project")
+            st = output.stat()
+            return project, book, output, (st.st_dev, st.st_ino), bound_project_workbook(project)
+
+        project, book, output = binding()[:3]
+        if not needs_build(output / f"{book.stem}-cvt.xlsx", project, book):
+            return
+        with _page_conversion_lock():
+            original = binding()
+            project, book, output = original[:3]
+            cvt = output / f"{book.stem}-cvt.xlsx"
+            if not needs_build(cvt, project, book):
+                return
+            initially_missing = missing(cvt)
+
+            def owner(target, parent):
+                return plan_publication_owner(target, parent, euid=owner_euid)
+
+            owner(cvt, output)
+
+            def unchanged():
+                if binding() != original:
+                    raise ValueError("active project or input changed during page conversion")
+
+            source = nvos / "p2p-to-validation.py"
+            if source.resolve(strict=True) != source:
+                raise ValueError("unexpected IB converter location")
+            name = "_http_v5_ib_converter"
+            module = sys.modules.get(name)
+            if module is None:
+                spec = spec_from_file_location(name, source)
+                if spec is None or spec.loader is None:
+                    raise ImportError("IB converter is unavailable")
+                module = module_from_spec(spec)
+                sys.modules[name] = module
+                previous = list(sys.path)
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    sys.modules.pop(name, None)
+                    raise
+                finally:
+                    sys.path[:] = previous
+            if Path(module.__file__) != source:
+                raise ValueError("IB converter module belongs to a different checkout")
+            with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                digest = _file_sha256(book)
+                build = module.build_cvt(argparse.Namespace(project=str(project), output=None, fabric_id="",
+                                                            expect_p2p_sha256=digest,
+                                                            report_only_inventory_hints=True))
+                if build.path != cvt or build.expected["p2p"]["sha256"] != digest:
+                    raise ValueError("IB converter selected a different input or output")
+                if initially_missing:
+                    module.publish_cvt_build(build, missing_pair_guard=unchanged, publication_owner=owner)
+                else:
+                    module.publish_cvt_build(build, page_guard=unchanged, publication_owner=owner)
+            log(f"[IB-CVT] 已生成并验证来源：{cvt.name}；未分类 {build.summary[0]}，不完整 {build.summary[1]}")
+    except (Exception, SystemExit) as exc:
+        log(f"[IB-CVT] 未生成：{exc}")
+        return str(exc)
+    return None
 
 
 def planned_ports_for(sw: dict, family: str, plans: Optional[dict]) -> tuple[Optional[int], str]:
@@ -9163,7 +9462,7 @@ filterTopology('itop-topo');
 # 主函数
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _generate_monitor_html(scope: str = "all") -> None:
+def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> None:
     global ENVIRONMENT_SCOPE
     ENVIRONMENT_SCOPE = scope
     selected_inventory = committed_mini_inventory(DEVICES_CSV)
@@ -9728,6 +10027,8 @@ def _generate_monitor_html(scope: str = "all") -> None:
     else:
         log(f"[NVL-LINK] 目录不存在: {NVL_LINK_DIR}")
 
+    eth_generation_reason = _generate_page_lldpq(scope,eth_devices) if convert_p2p else None
+    ib_generation_reason = _generate_missing_page_cvt(scope) if convert_p2p else None
     # ── 拓扑验证报告 ─────────────────────────────────────────────────────────
     topology_reports = {}
     for network in ("ethernet", "infiniband"):
@@ -9805,7 +10106,13 @@ def _generate_monitor_html(scope: str = "all") -> None:
     version_targets = load_version_targets(GLOBAL_FILE)
     # R-030 V5: planned ports only from valid existing CVT / DOT products (no conversion here).
     planned_ports = load_planned_ports(P2P_OUTPUT_DIR, P2P_INPUT_LINK)
+    if eth_generation_reason and planned_ports["eth"]["counts"] is None:
+        planned_ports["eth"]["reason"] += f"；本次未生成：{eth_generation_reason}"
+    if ib_generation_reason and planned_ports["ib"]["counts"] is None:
+        planned_ports["ib"]["reason"] += f"；本次未生成：{ib_generation_reason}"
     for network, plan in planned_ports.items():
+        if not convert_p2p and plan["counts"] is None:
+            plan["reason"] += "；本次为手工提权刷新，不生成"
         log(f"[PLAN-{network.upper()}] {plan['reason']}")
 
     # ── 写出 HTML ────────────────────────────────────────────────────────────
@@ -9833,10 +10140,13 @@ def _generate_monitor_html(scope: str = "all") -> None:
     log("=== generate-monitor-html end ===")
 
 
-def main(scope: str = "all") -> None:
+def main(scope: str = "all", *, convert_p2p: bool = True) -> None:
     """Build and atomically publish one coherent monitor page."""
     with generation_lock():
-        _generate_monitor_html(scope)
+        if convert_p2p:
+            _generate_monitor_html(scope)
+        else:
+            _generate_monitor_html(scope, convert_p2p=False)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -9847,9 +10157,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     environment.add_argument("--type", choices=("all", "prod", "air"), dest="scope", help="选择全部、Production 或 AIR 数据（默认 all）")
     environment.add_argument("--air", action="store_const", const="air", dest="scope", help="仅汇总 AIR 数据；等价于 --type air")
     environment.add_argument("--prod", action="store_const", const="prod", dest="scope", help="仅汇总 Production 数据；等价于 --type prod")
+    parser.add_argument("--no-p2p-convert", action="store_false", dest="convert_p2p",
+                        help="手工提权刷新时只使用现存有效 P2P 产物，不生成缺失的产物")
     parser.set_defaults(scope="all")
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    main(parse_args().scope)
+    args = parse_args()
+    main(args.scope, convert_p2p=args.convert_p2p)

@@ -32,6 +32,11 @@ sidecar 必须与精确 workbook、inventory、port map、生成的 LLDPQ DOT �
 重复键、无效记录或设备归属歧义均在渲染前失败。不要手工生成/修改 sidecar；应重新运行
 受管 P2P producer。未用 lane 只生成最小接口配置，不伪造已接线邻居。
 
+单独运行新的 ETH 转换前，请先保留要恢复的旧文件。转换器会先清除当前工作簿同名的
+LLDPQ DOT、description intent 和 splitter profiles。混合 load 按指定清单摘要重试、
+后台生成监控页面时，不会预先清除这三件。遇到清单 `[ERROR]` 或冲突时先修正输入；
+若发布中断，不要混用新旧产物，按 [监控说明](../../../ethernet/monitor/README.md) 核对后再运行。
+
 ```bash
 cd template
 python3 90-c2-generate_configs.py -y

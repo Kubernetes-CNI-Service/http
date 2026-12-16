@@ -14,6 +14,7 @@ import hashlib
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import tempfile
@@ -46,6 +47,7 @@ from ib_topology_provenance import (  # noqa: E402
     capture_sources,
     devices_advisory,
     record_unknown_inventory,
+    set_publication_owner,
     write_cvt_provenance,
 )
 
@@ -963,96 +965,145 @@ def publish_cvt_workbook(
     layout_rows: list[list[str]],
     link_rows: list[list[str]],
     profile_rows: list[list[str]],
+    *,
+    guard=None, fresh=False, commit_provenance=None, publication_owner=None,
 ) -> Optional[Path]:
-    """Generate privately and publish through a held output-directory handle."""
+    """Replace visible names atomically; a failed publication restores the previous set."""
     path = Path(path)
     _reject_governed_cvt_output(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    parent_fd = os.open(
-        path.parent,
-        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-    )
-    stage_name = f".{path.name}.{secrets.token_hex(12)}.tmp"
-    staged = False
-    published = False
-    moved_old = False
-    backup_path: Optional[Path] = None
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    backup = path.name + ".bak"
+    sidecar = path.name + ".provenance.json"
+    temporaries, saved, installed = {}, {}, {}
+    keep_for_recovery = False
 
-    def assert_parent_bound() -> None:
-        held = os.fstat(parent_fd)
-        visible = os.stat(path.parent, follow_symlinks=False)
-        if (not stat.S_ISDIR(visible.st_mode)
-                or (held.st_dev, held.st_ino) != (visible.st_dev, visible.st_ino)):
-            raise ConversionError("CVT output directory changed during publication")
-
-    def regular_target(name: str) -> bool:
+    def stat_name(name):
         try:
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
-            return False
-        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
-            raise ConversionError(f"unsafe CVT output or backup: {name}")
-        return True
+            return None
+
+    def check_binding():
+        if not os.path.samestat(os.fstat(parent_fd), os.stat(path.parent, follow_symlinks=False)):
+            raise ConversionError("CVT output directory changed during publication")
+        if guard is not None:
+            guard()
+
+    def stage(source, name, kind, owner=None, *, page=False):
+        temp = f".{name}.{secrets.token_hex(12)}.{kind}.tmp"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=parent_fd)
+        with os.fdopen(fd, "wb") as stream:
+            opened = os.fstat(fd)
+            temporaries[temp] = opened
+            shutil.copyfileobj(source, stream)
+            stream.flush()
+            if owner is not None:
+                if page or (opened.st_uid, opened.st_gid) != owner[:2]:
+                    set_publication_owner(fd, owner)
+                else:
+                    os.fchmod(fd, owner[2])
+            os.fsync(fd)
+        return temp
+
+    def copy_existing(name, info, kind, owner):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as source:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ConversionError(f"CVT publication input changed: {name}")
+            return stage(source, name, kind, owner, page=publication_owner is not None)
+
+    def install(temp, name):
+        identity = temporaries[temp]
+        named = stat_name(temp)
+        if named is None or not os.path.samestat(identity, named):
+            raise ConversionError(f"CVT publication temporary changed: {name}")
+        os.replace(temp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        installed[name] = identity
 
     try:
-        assert_parent_bound()
-        # Workbook generation is path-based, so keep it outside the output
-        # parent until the complete image exists in a private 0700 directory.
+        check_binding()
+        names = [path.name, backup]
+        if commit_provenance is not None:
+            names.append(sidecar)
+        previous = {name: stat_name(name) for name in names}
+        for name, info in previous.items():
+            if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                raise ConversionError(f"unsafe CVT output or backup: {name}")
+        if fresh and any(info is not None for info in previous.values()):
+            raise ConversionError("page generation requires an absent CVT, provenance and backup")
+        owners = ({name: publication_owner(path.parent / name, path.parent) for name in names}
+                  if publication_owner is not None else {})
         with tempfile.TemporaryDirectory(prefix="cvt-workbook-") as workspace:
             rendered = Path(workspace) / "candidate.xlsx"
-            write_cvt_workbook(
-                rendered, node_rows, layout_rows, link_rows, profile_rows
-            )
-            assert_parent_bound()
-            descriptor = os.open(
-                stage_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-                dir_fd=parent_fd,
-            )
-            staged = True
-            with open(rendered, "rb") as source, os.fdopen(descriptor, "wb") as stage:
-                while True:
-                    block = source.read(1024 * 1024)
-                    if not block:
-                        break
-                    stage.write(block)
-                stage.flush()
-                os.fsync(stage.fileno())
-        os.fsync(parent_fd)
-        assert_parent_bound()
-        old_exists = regular_target(path.name)
-        if old_exists:
-            backup_path = Path(f"{path}.bak")
-            regular_target(backup_path.name)
+            write_cvt_workbook(rendered, node_rows, layout_rows, link_rows, profile_rows)
+            with rendered.open("rb") as source:
+                candidate = stage(source, path.name, "new", owners.get(path.name),
+                                  page=publication_owner is not None)
+
+        old_cvt = previous[path.name]
+        for name, info in previous.items():
+            if info is not None and (name != backup or old_cvt is not None):
+                saved[name] = copy_existing(name, info, "keep", (info.st_uid, info.st_gid,
+                                                                   stat.S_IMODE(info.st_mode)))
+        if old_cvt is not None:
             print(f"WARNING: Output file already exists: {path}", file=sys.stderr)
-            print(f"WARNING: Backing up existing file to: {backup_path}", file=sys.stderr)
-            # Both rename endpoints stay relative to the held parent. The
-            # visible-name check detects drift; it is not the write guard.
-            os.replace(path.name, backup_path.name,
-                       src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            moved_old = True
-        try:
-            os.replace(stage_name, path.name,
-                       src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            staged = False
-            published = True
-            os.fsync(parent_fd)
-            assert_parent_bound()
-        except (OSError, ConversionError):
-            if moved_old:
-                os.replace(backup_path.name, path.name,
-                           src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                moved_old = False
-            elif published:
-                os.unlink(path.name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
-            raise
-        return backup_path
+            print(f"WARNING: Backing up existing file to: {path.parent / backup}", file=sys.stderr)
+            backup_copy = copy_existing(path.name, old_cvt, "backup",
+                                        owners.get(backup, (old_cvt.st_uid, old_cvt.st_gid,
+                                                            stat.S_IMODE(old_cvt.st_mode))))
+
+        check_binding()
+        for name, info in previous.items():
+            now = stat_name(name)
+            if ((info is None) != (now is None) or
+                    (info is not None and not os.path.samestat(info, now))):
+                raise ConversionError(f"CVT publication target changed: {name}")
+        if old_cvt is not None:
+            install(backup_copy, backup)
+        install(candidate, path.name)
+        os.fsync(parent_fd)
+        check_binding()
+        if commit_provenance is not None:
+            commit_provenance(owners.get(sidecar), lambda info: installed.update({sidecar: info}))
+        check_binding()
+        return path.parent / backup if old_cvt is not None else None
+    except BaseException as original:
+        recovery_errors = []
+        for name, identity in reversed(list(installed.items())):
+            try:
+                now = stat_name(name)
+                if now is None and name not in saved:
+                    continue  # A failed fresh sidecar publish already removed its own inode.
+                if now is None or not os.path.samestat(identity, now):
+                    raise OSError(f"published entry changed: {name}")
+                if name in saved:
+                    os.replace(saved[name], name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    del saved[name]
+                else:
+                    os.unlink(name, dir_fd=parent_fd)
+            except OSError as error:
+                recovery_errors.append(f"{name}: {error}")
+        if installed:
+            try:
+                os.fsync(parent_fd)
+            except OSError as error:
+                recovery_errors.append(str(error))
+        if recovery_errors:
+            keep_for_recovery = True
+            raise ConversionError(
+                f"发布失败且复原未完成：{original}；{'; '.join(recovery_errors)}；"
+                f"旧件保留 {saved}，请重新 load"
+            ) from original
+        raise
     finally:
         try:
-            if staged:
-                os.unlink(stage_name, dir_fd=parent_fd)
+            if not keep_for_recovery:
+                for temp, identity in temporaries.items():
+                    now = stat_name(temp)
+                    if now is not None and os.path.samestat(identity, now):
+                        os.unlink(temp, dir_fd=parent_fd)
         finally:
             os.close(parent_fd)
 
@@ -1076,7 +1127,17 @@ def source_workbook_stem(path: Path) -> str:
     return source.stem
 
 
-def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, int]]]:
+@dataclass
+class CvtBuild:
+    path: Path
+    sheets: tuple
+    sources: dict
+    expected: dict
+    advisory: Optional[dict]
+    summary: tuple
+
+
+def build_cvt(args: argparse.Namespace) -> CvtBuild:
     script_dir = runtime_dir()
     project_arg = getattr(args, "project", None)
     project = None
@@ -1327,19 +1388,30 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
             raise ConversionError(str(exc)) from exc
     if capture_sources(source_paths) != expected_sources:
         raise ConversionError("CVT sources changed during conversion; existing output is untouched")
-    backup_path = publish_cvt_workbook(
-        workbook_path, node_rows, layout_rows, output_rows, profile_rows
-    )
-    # The sidecar is only published for final CVT bytes. A missing or stale
-    # sidecar keeps this output unusable as REQ7 expected-topology authority.
     if advisory is not None:
         advisory["name_column"] = label   # "" = the column next to the port
-    write_cvt_provenance(
-        workbook_path, source_paths, expected_sources=expected_sources, advisory=advisory,
-    )
+    return CvtBuild(workbook_path, (node_rows, layout_rows, output_rows, profile_rows),
+                    source_paths, expected_sources, advisory, (unknown, malformed, matched_sheets))
+
+
+def publish_cvt_build(build: CvtBuild, *, missing_pair_guard=None, page_guard=None,
+                      publication_owner=None) -> Optional[Path]:
+    def provenance(owner, on_published):
+        write_cvt_provenance(build.path, build.sources, expected_sources=build.expected,
+                             advisory=build.advisory, fresh=missing_pair_guard is not None,
+                             owner=owner, on_published=on_published)
+
+    return publish_cvt_workbook(build.path, *build.sheets, guard=missing_pair_guard or page_guard,
+                                fresh=missing_pair_guard is not None, commit_provenance=provenance,
+                                publication_owner=publication_owner)
+
+
+def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, int]]]:
+    build = build_cvt(args)
+    backup_path = publish_cvt_build(build)
     if backup_path is not None:
         print(f"Backup created: {backup_path}")
-    return workbook_path, unknown, malformed, matched_sheets
+    return (build.path, *build.summary)
 
 
 def parse_args() -> argparse.Namespace:

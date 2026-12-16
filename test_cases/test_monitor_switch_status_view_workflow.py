@@ -10,10 +10,12 @@ sections 8.13 and 8.15-8.17, never from the generator's output.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -263,6 +265,158 @@ class SwitchStatusV3V4Workflow(unittest.TestCase):
 
 class SwitchStatusV5Workflow(unittest.TestCase):
     """8.17 real workflow: the real IB converter publishes a CVT -> page counts P -> no page writes."""
+
+    def test_manual_refresh_reports_missing_cvt_without_conversion_or_deployment_lock(self):
+        """V5-T01 r3 D13, missing-product half; the real page refresh may still publish HTML."""
+        import xlsxwriter
+
+        with tempfile.TemporaryDirectory(prefix="v5r-manual-", dir=owned_test_root()) as folder:
+            project = Path(folder).resolve() / "project"
+            output = project / "99-output-p2p"
+            output.mkdir(parents=True)
+            sentinel = output / "unrelated.txt"
+            sentinel.write_bytes(b"PUBLIC unrelated product\n")
+            workbook = project / "public-fabric.xlsx"
+            with xlsxwriter.Workbook(str(workbook)) as book:
+                sheet = book.add_worksheet("CL links")
+                sheet.write_row(0, 0, ("Name", "Port", "Name", "Port"))
+                sheet.write_row(1, 0, ("leaf01", "sw1p1", "spine01", "sw1p1"))
+            (project / "p2p.xlsx").symlink_to(workbook.name)
+            write_project(project, [("leaf01", "ib", "NA")])
+            write_archive(project / "99-output-monitor/infiniband/ib-info", "20260102-0304", {
+                "leaf01": info_text("IB", interfaces=V.ib_ports(1, 0))})
+
+            document = self._render_manual_page(project)
+            self.assertEqual([sentinel], list(output.iterdir()))
+            self.assertEqual(b"PUBLIC unrelated product\n", sentinel.read_bytes())
+            cell = V.interface_cell(row_for(document, "leaf01"))
+            self.assertEqual("1/—/1", V.interface_numbers(cell)[0])
+            self.assertIn("CVT", cell.attrs.get("title", ""))
+            self.assertIn("本次为手工提权刷新，不生成", cell.attrs.get("title", ""))
+
+    def _render_manual_page(self, project):
+        page = load_page("_switch_status_v5r_manual_page")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            try:
+                args = page.parse_args(["--type", "prod", "--no-p2p-convert"])
+            except SystemExit as exc:
+                self.fail(f"manual refresh option rejected (rc {exc.code}): {stderr.getvalue()}")
+        self.assertEqual("prod", args.scope)
+        self.assertIs(args.convert_p2p, False)
+        paths = C4.page_paths(page, project)
+        paths["P2P_INPUT_LINK"] = project / "p2p.xlsx"
+        page_lock = paths["GENERATION_LOCK"]
+        real_flock = page.fcntl.flock
+        real_spec = importlib.util.spec_from_file_location
+        real_generation_lock = page.generation_lock
+        lock_operations = []
+        unexpected = []
+
+        def page_lock_only(fd, operation):
+            status, expected = os.fstat(fd), page_lock.stat()
+            if (status.st_dev, status.st_ino) != (expected.st_dev, expected.st_ino):
+                unexpected.append("other lock")
+                self.fail("manual refresh tried to acquire or release a non-page lock")
+            lock_operations.append(operation)
+            return real_flock(fd, operation)
+
+        def deny_converter_load(name, location=None, *args, **kwargs):
+            filename = Path(location).name if location is not None else ""
+            if name in ("_http_v5_eth_converter", "_http_v5_ib_converter") or filename in (
+                    "b-xlsx_to_dot.py", "p2p-to-validation.py"):
+                unexpected.append("converter load")
+                self.fail("manual refresh tried to load a P2P converter")
+            return real_spec(name, location, *args, **kwargs)
+
+        def deny_child(*args, **kwargs):
+            unexpected.append("child process")
+            self.fail("manual refresh tried to launch a child process")
+
+        with mock.patch.multiple(page, **paths), \
+                mock.patch.dict(os.environ, {"MONITOR_TIMEZONE": "UTC"}), \
+                mock.patch.object(page, "generation_lock",
+                                  side_effect=lambda: real_generation_lock(page_lock)), \
+                mock.patch.object(page.fcntl, "flock", side_effect=page_lock_only), \
+                mock.patch.object(importlib.util, "spec_from_file_location",
+                                  side_effect=deny_converter_load), \
+                mock.patch.object(subprocess, "Popen", side_effect=deny_child), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            os.environ.pop("HTTP_DEPLOYMENT_LOCK_FD", None)
+            page.main(args.scope, convert_p2p=args.convert_p2p)
+            document = parse_html(page.OUTPUT.read_text(encoding="utf-8"))
+        self.assertEqual([], unexpected)
+        self.assertEqual([page.fcntl.LOCK_EX, page.fcntl.LOCK_UN], lock_operations)
+        return document
+
+    def test_manual_refresh_reads_valid_cvt_and_keeps_stale_cvt_unchanged(self):
+        """V5-T01 r3 D13: an existing CVT stays byte-for-byte untouched in both states."""
+        import xlsxwriter
+        from test_cases.test_ib_cvt_project_output import write_one_port_cvt_template
+        from ztp.tools import ib_topology_provenance as provenance
+
+        self.assertEqual(ROOT / "ztp/tools/ib_topology_provenance.py",
+                         Path(provenance.__file__).resolve())
+        with tempfile.TemporaryDirectory(prefix="v5r-manual-cvt-", dir=owned_test_root()) as folder:
+            project = Path(folder).resolve() / "project"
+            output = project / "99-output-p2p"
+            output.mkdir(parents=True)
+            workbook = project / "public-fabric.xlsx"
+            p2p = project / "p2p.xlsx"
+            p2p.symlink_to(workbook.name)
+
+            def write_input(leaf_ports):
+                with xlsxwriter.Workbook(str(workbook)) as book:
+                    sheet = book.add_worksheet("CL links")
+                    sheet.write_row(0, 0, ("Name", "Port", "Name", "Port"))
+                    for index, port in enumerate(leaf_ports, 1):
+                        sheet.write_row(index, 0, ("leaf01", port, "spine01", f"sw{index}p1"))
+
+            write_input(("sw1p1", "sw2p1"))
+            cvt = output / "public-fabric-cvt.xlsx"
+            with xlsxwriter.Workbook(str(cvt)) as book:
+                sheet = book.add_worksheet("Links")
+                sheet.write_row(0, 0, ("Protocol", "A-Node", "A-Port", "", "", "", "Z-Node", "Z-Port"))
+                sheet.write_row(1, 0, ("ib", "leaf01", "sw1p1", "", "", "", "spine01", "sw1p1"))
+                sheet.write_row(2, 0, ("ib", "leaf01", "sw2p1", "", "", "", "spine01", "sw2p1"))
+            sources = {"p2p": p2p, "cvt_template": write_one_port_cvt_template(project / "p2p-rules")}
+            for role in ("inventory", "port_map", "splitter", "converter", "topology_rules"):
+                path = project / f"public-{role}.txt"
+                path.write_text(f"PUBLIC synthetic {role}\n", encoding="utf-8")
+                sources[role] = path
+            provenance.write_cvt_provenance(cvt, sources)
+            sidecar = Path(f"{cvt}.provenance.json")
+            write_project(project, [("leaf01", "ib", "NA")])
+            write_archive(project / "99-output-monitor/infiniband/ib-info", "20260102-0304", {
+                "leaf01": info_text("IB", interfaces=V.ib_ports(1, 0))})
+
+            def product_snapshot():
+                self.assertCountEqual((cvt, sidecar), output.iterdir())
+                entries = []
+                for path in (cvt, sidecar):
+                    status = path.lstat()
+                    self.assertTrue(stat.S_ISREG(status.st_mode), path.name)
+                    entries.append((status.st_dev, status.st_ino, status.st_mode, status.st_size,
+                                    status.st_mtime_ns, status.st_ctime_ns, path.read_bytes()))
+                return entries
+
+            before = product_snapshot()
+            valid = V.interface_cell(row_for(self._render_manual_page(project), "leaf01"))
+            self.assertEqual("1/2/1", V.interface_numbers(valid)[0])
+            self.assertEqual("实际可用 1，P2P 规划 2，设备总口数 1", valid.attrs.get("title"))
+            self.assertEqual(before, product_snapshot())
+
+            # Change only the attested P2P source; both old CVT artifacts must remain intact.
+            p2p_before = workbook.read_bytes()
+            write_input(("sw1p1",))
+            self.assertNotEqual(p2p_before, workbook.read_bytes())
+            stale = V.interface_cell(row_for(self._render_manual_page(project), "leaf01"))
+            self.assertEqual("1/—/1", V.interface_numbers(stale)[0])
+            self.assertEqual(
+                "实际可用 1，P2P 规划 —，设备总口数 1\n规划数："
+                "CVT 已过期或来源记录无效：p2p source bytes changed；本次为手工提权刷新，不生成",
+                stale.attrs.get("title"),
+            )
+            self.assertEqual(before, product_snapshot())
 
     def run_converter(self, root, project):
         from test_cases.test_ib_cvt_project_output import link_project_cvt_template

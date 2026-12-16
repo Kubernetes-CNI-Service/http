@@ -72,7 +72,7 @@ class SharedAaaReadersTests(unittest.TestCase):
                     reader()
 
     def test_nvos_admin_password_is_not_an_eth_extra_user(self):
-        system = {"aaa": {"user": {"admin": {"password": "sentinel"}}}}
+        system = {"aaa": {"user": {"admin": {"password": "public-sentinel"}}}}
         with tempfile.TemporaryDirectory() as tmp:
             service = Path(tmp)
             site = service / "public-global.yaml"

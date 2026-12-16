@@ -6713,7 +6713,22 @@ print("actual-copied-validator-selected-B")
         self._dual_conversion_inventory_authority(automatic=True)
 
     def test_distinct_tan_and_cl_unknowns_share_the_final_rule_revision_on_publish(self):
-        self._dual_conversion_inventory_authority(automatic=True, distinct=True)
+        previous = {}
+
+        def set_prior_modes(_command, _inventory, output):
+            for suffix in ("-lldpq.dot", "-description-intent.json", "-splitter-profiles.json"):
+                leaf = output / (self.p2p_source.stem + suffix)
+                leaf.chmod(0o640)
+                s = leaf.stat()
+                previous[leaf] = (s.st_uid, s.st_gid, 0o640)
+
+        self._dual_conversion_inventory_authority(automatic=True, distinct=True,
+                                                  before_eth_retry=set_prior_modes)
+        self.assertEqual(len(previous), 3, "the second ETH conversion must actually run")
+        for leaf, expected in previous.items():
+            with self.subTest(product=leaf.name):
+                s = leaf.stat()
+                self.assertEqual(expected, (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)))
 
     def test_published_dual_conversion_reports_the_original_unchecked_ib_cables(self):
         from openpyxl import load_workbook
