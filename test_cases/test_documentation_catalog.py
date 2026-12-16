@@ -853,6 +853,19 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 self.assertIn("无受支持的独立 CLI", profile["parameters"])
                 self.assertNotIn(f"python3 -B {relative}", profile["example"])
 
+    def test_lr_native_reader_and_import_only_helpers(self):
+        updater = load_path("manual_lr_native_reader", USER_MANUAL_SCRIPT)
+        cli = updater.script_profile(ROOT, "tools/load-record.py")
+        self.assertEqual("python3 -B tools/load-record.py show [--json]", cli["syntax"])
+        self.assertEqual("python3 -B tools/load-record.py show --json", cli["example"])
+        self.assertIn("不证明服务", cli["success"])
+        for relative in ("tools/load_invocation.py", "tools/load_record_store.py"):
+            with self.subTest(relative=relative):
+                profile = updater.script_profile(ROOT, relative)
+                self.assertTrue(profile["direct"].startswith("否"))
+                self.assertIn("导入", profile["syntax"])
+                self.assertIn("无受支持的独立 CLI", profile["parameters"])
+
     def test_p10_project_rules_reader_is_an_import_not_an_operator_command(self):
         relative = "tools/p2p_project_rules.py"
         updater = load_path("manual_p10_project_rules_reader", USER_MANUAL_SCRIPT)

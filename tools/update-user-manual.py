@@ -419,7 +419,7 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
             "dhcp_runtime_inventory.py", "dynamic_air_inventory.py", "environment_probe.py",
             "nvue_normalizer.py", "config_sync_authority.py",
             "login_path.py", "project_pointer.py", "etc_hosts.py", "h4_host_role.py",
-            "p2p_project_rules.py",
+            "p2p_project_rules.py", "load_invocation.py", "load_record_store.py",
         }
     )
     is_cgi = path.suffix.lower() == ".cgi"
@@ -508,6 +508,18 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
         success = "上层备份流程完成原件与收尾检查；单个内部返回码不是备份完成或发布证明。"
         recovery = "保留原始失败和日志，由 collector 失败关闭；不单独执行 launcher 或按裸 PID 清理。"
         example = "python3 -B -m unittest -v test_cases.test_backup_bounded_process_workflow  # 仅本地开发验证"
+    elif relative == "tools/load-record.py":
+        direct = "是；操作员只读核验当前 Native load 回执。"
+        environment = "Native 安装目录，用已有读权限运行；不支持用它核验 Docker 部署。"
+        scenario = "load 后确认上一次成功回执是否匹配当前激活项目和所选发布。"
+        prerequisite = "使用实际安装中的工具；查询不创建回执，不重放部署。"
+        syntax = "python3 -B tools/load-record.py show [--json]"
+        parameters = "show 查看；--json 输出机器可读结果。"
+        inputs = "当前项目、已提交回执、发布清单和当前选择器。"
+        outputs = "文本或 JSON。退出码：0 匹配，3 缺记录或项目，4 无法核验，5 部署忙。"
+        success = "0 只表示回执与当前发布匹配，不证明服务或 monitor 正在运行。"
+        recovery = "忙时待部署结束再查；无法核验时检查项目和发布记录，不手工改回执。"
+        example = "python3 -B tools/load-record.py show --json"
     elif is_library:
         direct = "否；这是共享库/安全边界，由其列出的生产入口导入。"
         environment = "随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。"

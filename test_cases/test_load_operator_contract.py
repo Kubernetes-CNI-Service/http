@@ -813,6 +813,7 @@ class LoadRootCreatedFilesTests(M3.SystemdLoadMainFixture, unittest.TestCase):
     def test_root_private_state_is_never_handed_over(self) -> None:
         # agentOP 报告 4.4（http dev 采纳为 WP-6 排除清单）；派工：fchown 不得碰 generations、rollback-receipts。
         self.assertEqual((
+            "99-output-ztp/load-records",  # WP-14 R4-2 / OD-4: the full receipt subtree stays private.
             "99-output-ztp/manual-config-sync",
             "99-output-ztp/configuration-methods",
             "99-output-dhcp/.load-dhcp-candidate-*",
@@ -831,6 +832,8 @@ class LoadRootCreatedFilesTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         template = base / "template"
         private = (
             "99-output-ztp/generations/g1/current-release.json",
+            "99-output-ztp/load-records/current_success.json",
+            "99-output-ztp/load-records/attempt-0123456789abcdef0123456789abcdef.json",
             "99-output-ztp/rollback-receipts/r1.json",
             "99-output-ztp/manual-config-sync/a/.authority",
             "99-output-dhcp/.load-dhcp-candidate-x/dhcpd.conf",

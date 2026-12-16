@@ -1450,6 +1450,7 @@ def _resolve_load_operator(project: Path) -> operator_identity.Resolution:
 # root creates it and checks it by euid or through a receipt, so a load run by root never hands it to
 # the operator.  A pattern matches a project-relative name or one of its ancestors (the whole subtree).
 ROOT_PRIVATE_PROJECT_STATE: tuple[str, ...] = (
+    "99-output-ztp/load-records",
     "99-output-ztp/manual-config-sync",
     "99-output-ztp/configuration-methods",
     "99-output-dhcp/.load-dhcp-candidate-*",
@@ -2478,6 +2479,7 @@ def select_p2p(
     project: Path, explicit: str | None = None, *,
     migrate_legacy_canonical: bool = False,
     management_server: bool = False,
+    receipt_choice: dict | None = None,
 ) -> Path:
     project = project.resolve()
     canonical = project / "p2p.xlsx"
@@ -2512,6 +2514,10 @@ def select_p2p(
         assert_p2p_source_snapshot(project, path, before)
     except P2PSelectionError as exc:
         raise LoadError(str(exc)) from exc
+    if receipt_choice is not None:
+        receipt_choice.update(value=path.relative_to(project).as_posix(),
+                              source="transfer_receipt" if receipt is not None else
+                                     "flag" if explicit is not None else "auto_resolved")
     return path
 
 
@@ -10366,9 +10372,15 @@ def _service_start_declined_message(
 
 def confirm_service_start(
     *, http_available: bool = True, dhcp_available: bool = True,
+    receipt_effective: dict | None = None,
 ) -> bool:
+    def decided(start: bool, source: str) -> bool:
+        if receipt_effective is not None:
+            receipt_effective["service_start_source"] = source
+        return start
+
     if not http_available and not dhcp_available:
-        return False
+        return decided(False, "auto_resolved")
     prompt_label = " 和 ".join(
         name for available, name in (
             (http_available, "Apache"), (dhcp_available, "DHCP"),
@@ -10381,7 +10393,7 @@ def confirm_service_start(
     )
     if not sys.stdin.isatty():
         warn(f"非交互终端默认不启动 {warning_label}；使用 --start-services 明确启用")
-        return False
+        return decided(False, "non_tty_default")
     print(
         f"是否启动 {prompt_label}？直接回车或 "
         f"{PROMPT_TIMEOUT} 秒无输入默认启动 [yes]：",
@@ -10390,12 +10402,12 @@ def confirm_service_start(
     ready, _, _ = select.select([sys.stdin], [], [], PROMPT_TIMEOUT)
     if not ready:
         print("yes")
-        return True
+        return decided(True, "timeout_default")
     try:
-        answer = sys.stdin.readline().strip().casefold()
+        line = sys.stdin.readline()
     except EOFError:
-        return False
-    return answer in {"", "y", "yes"}
+        return decided(False, "auto_resolved")
+    return decided(line.strip().casefold() in {"", "y", "yes"}, "answer" if line else "auto_resolved")
 
 
 def confirm_ztp_monitor_start() -> bool:
@@ -12685,6 +12697,7 @@ def validate_inputs(
     host_role: str | None = None,
     identity: operator_identity.Resolution | None = None,
     laptop_key_optional: bool = False,
+    receipt_effective: dict | None = None,
 ) -> tuple[ProjectInputs, dict[str, Path]]:
     host_role = resolve_host_role(host_role or getattr(args, "host_role", None))
     global_file = project / "01-global.yaml"
@@ -12736,10 +12749,12 @@ def validate_inputs(
         )
     except LoadError as exc:
         validation_errors.append(str(exc))
+    p2p_choice = {} if receipt_effective is not None else None
     try:
         p2p_file = select_p2p(
             project, args.p2p_file, migrate_legacy_canonical=True,
             management_server=host_role == "management-server",
+            **({"receipt_choice": p2p_choice} if p2p_choice is not None else {}),
         )
     except LoadError as exc:
         validation_errors.append(str(exc))
@@ -12861,6 +12876,13 @@ def validate_inputs(
         f"输入检查通过：types={','.join(sorted(device_types))}，"
         f"P2P={p2p_file.name}，keys={','.join(item.name for item in pubkeys[:2])}"
     )
+    if receipt_effective is not None:
+        if p2p_choice:
+            receipt_effective["p2p"] = p2p_choice
+        receipt_effective["mini"] = {
+            "value": mini_source_file.name if mini_source_file is not None else None,
+            "source": "flag" if mini_source_file is not None else "auto_resolved",
+        }
     return replace(provisional_inputs, pubkeys=pubkeys), images
 
 
@@ -13151,6 +13173,18 @@ def dry_run_next_step(requested_argv: list[str]) -> str:
     )
 
 
+def _native_receipt_hint(invocation, status, *, file=None):
+    """Read-only guidance: never infer the invocation directory or claim a new record."""
+    cwd = (invocation or {}).get("cwd")
+    display = ascii(cwd) if isinstance(cwd, str) else "未采集"
+    args = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools/load-record.py"), "show"]
+    if all(word.isprintable() for word in args):
+        command = " ".join(shlex_quote(word) for word in args)
+    else:
+        command = "安装路径含控制字符或不可打印字符，不生成命令；请在安装目录手动查看 load-record.py 帮助"
+    print(f"[RECEIPT] 原目录 {display}；{status}；只读核验活动项目；查看：{command}", file=file)
+
+
 def _restore_pending_marker(project: Path, selector_target: str) -> Path:
     """The "A restore pending" marker of the A that ``selector_target`` (generations/<id>) names (I-048, BF-9).
 
@@ -13208,6 +13242,7 @@ def _apply_current_native_h4(project, inputs, lock):
     for hostname, outcome, reason in outcomes:
         if outcome == "skipped":
             _warn_h4_fixture(f"H4 hosts 跳过 {hostname}: {reason}")
+    return status
 
 
 def _apply_owned_h4_fixture(fixture_root: Path, project: Path, inputs: ProjectInputs,
@@ -13249,6 +13284,7 @@ def _apply_owned_h4_fixture(fixture_root: Path, project: Path, inputs: ProjectIn
 def main(
     argv: list[str] | None = None, *,
     import_started_at: datetime | None = None,
+    load_invocation: dict | None = None,
     _h4_fixture_root: Path | None = None,
 ) -> int:
     requested_argv = list(sys.argv[1:] if argv is None else argv)
@@ -13295,6 +13331,13 @@ def main(
     failure_phase = "启动前参数检查"
     primary_failure = False
     completed_successfully = False
+    receipt_attempt = None
+    receipt_root_gate = False
+    receipt_effective = {}
+    receipt_hosts = "not_attempted"
+    receipt_serving = False
+    receipt_release = None
+    receipt_parent_sha = None
     host_role: str | None = None
     native_http_only_inputs: ProjectInputs | None = None
     # I-006 (v3.1.2 WP-5): the operator, set once after the project is resolved; None for the Docker
@@ -13358,7 +13401,9 @@ def main(
                 )
         if runtime_backend_instance is None or runtime_backend_instance.name != "supervisor":
             # Docker frozen (http dev 2026-11-09): the supervisor container keeps v3.1.1's behavior.
+            receipt_root_gate = True
             _require_root_for_load(host_os, host_role, args.dry_run, requested_argv)
+            receipt_root_gate = False
         if not args.dry_run:
             deployment_lock_descriptor = acquire_deployment_lock(exclusive=True)
             if local_services_supported:
@@ -13396,6 +13441,18 @@ def main(
             if load_identity.refusal is not None:
                 raise LoadError(load_identity.refusal)
             info(load_identity.banner)
+            if (not args.dry_run and host_os.casefold() == "linux" and host_role == "management-server"
+                    and type(runtime_backend_instance) is SystemdRuntimeBackend):
+                import load_record_store
+                if os.geteuid() == load_record_store.RECORD_UID:
+                    operator = load_identity.operator
+                    receipt_effective.update(host_role=host_role,
+                                             operator_uid=operator.uid if operator is not None else None,
+                                             scope=deployment_scope, switch=switch_scope,
+                                             import_output_timestamp=import_output_timestamp)
+                    receipt_attempt = load_record_store.begin(
+                        project, lambda: _require_runtime_lock_guard(deployment_lock_descriptor),
+                        invocation=load_invocation, effective=receipt_effective.copy())
             if getattr(args, "ssh_dir", None) is None:
                 # 问题文档 I-006 方案第 1 条: a root load acting for the operator reads the operator's key from
                 # the passwd home; otherwise (macOS, a plain user, 方式 B) the running user's HOME as before.
@@ -13438,6 +13495,8 @@ def main(
             import_snapshot = preflight_import_configs(
                 import_selection, project / "02-devices_config.csv",
             )
+            if receipt_attempt is not None:
+                receipt_effective["import_source_timestamp"] = import_snapshot.source_name
         if (
             local_services_supported
             and runtime_backend_instance.name == "systemd"
@@ -13563,6 +13622,7 @@ def main(
             allow_management_key_generation=allow_management_key_generation,
             host_role=host_role,
             identity=load_identity,
+            **({"receipt_effective": receipt_effective} if receipt_attempt is not None else {}),
             **native_key_policy,
         )
         if (host_role == "management-server" and local_services_supported
@@ -13767,6 +13827,8 @@ def main(
                 "本机不具备 ZTP 服务发布条件：保留配置中的 URL path "
                 f"{inputs.settings.ztp_prefix}，跳过 prefix 运行态"
             )
+        if receipt_attempt is not None:
+            receipt_effective["upgrade_enabled"] = not args.no_upgrade
         render_ztp_runtime(
             inputs.settings, inputs.pubkeys,
             _device_types_after_dhcp(
@@ -13922,9 +13984,16 @@ def main(
             # Materialize and fsync the parent before touching /etc/dhcp.  The
             # remaining commit is one os.replace performed while DHCP backups
             # and the global deployment lock are still held.
+            receipt_release = parent_release.get("release_id")
             parent_candidate = prepare_current_release(
                 project, parent_release, **dhcp_candidate_option,
             )
+            if receipt_attempt is not None:
+                receipt_parent_sha = _sha256_path(parent_candidate.temporary)
+                # Setup can rescue a legacy regular p2p.xlsx under a new name.
+                # Use the already bound release path, never resolve the user's link for the record.
+                if receipt_effective.get("p2p", {}).get("value") == "p2p.xlsx":
+                    receipt_effective["p2p"]["value"] = parent_release["input_sources"]["p2p"]["path"]
             if import_snapshot is not None:
                 parent_candidate.precommit_check = lambda: assert_import_source_unchanged(
                     import_selection, import_snapshot, project / "02-devices_config.csv",
@@ -14033,15 +14102,21 @@ def main(
                 not args.dry_run and confirm_service_start(
                     http_available=http_service_available,
                     dhcp_available=dhcp_service_available,
+                    **({"receipt_effective": receipt_effective} if receipt_attempt is not None else {}),
                 )
             )
             if should_start:
+                if args.start_services and receipt_attempt is not None:
+                    receipt_effective["service_start_source"] = "flag"
+                receipt_effective["service_start"] = "flag" if args.start_services else "confirmed"
                 start_services(
                     inputs, images, args.dry_run,
                     dhcp_runtime_plan=dhcp_runtime_plan,
                     runtime_backend=runtime_backend_instance,
                 )
+                receipt_serving = not args.dry_run
             else:
+                receipt_effective["service_start"] = "declined" if sys.stdin.isatty() else "non_tty_default"
                 info(_service_start_declined_message(
                     http_available=http_service_available,
                     dhcp_available=dhcp_service_available,
@@ -14098,6 +14173,9 @@ def main(
             warn(f"{host_os} 不运行 ZTP 后台监控，已忽略 --start-ztp-monitor")
         if args.dry_run:
             print(dry_run_next_step(requested_argv))
+            if (host_role == "management-server" and host_os.casefold() == "linux"
+                    and type(runtime_backend_instance) is SystemdRuntimeBackend):
+                _native_receipt_hint(load_invocation, "Native dry-run；本次未写回执")
 
         completed_successfully = True
         return 0
@@ -14200,6 +14278,18 @@ def main(
             + " ".join(shlex_quote(part) for part in rerun),
             file=sys.stderr,
         )
+        if (receipt_attempt is None and not receipt_root_gate and host_role == "management-server"
+                and host_os.casefold() == "linux"):
+            # Input validation can fail before backend selection. Its existing selector
+            # resolves a typed object from the explicit setting/default without doing I/O.
+            backend = runtime_backend_instance
+            if backend is None:
+                try:
+                    backend = service_runtime_backend()
+                except LoadError:
+                    pass  # Invalid backend isn't evidence of a Native invocation.
+            if type(backend) is SystemdRuntimeBackend:
+                _native_receipt_hint(load_invocation, "Native；未确认本次完成回执", file=sys.stderr)
         if isinstance(exc, KeyboardInterrupt):
             print("[CANCEL] load 被用户中断；已执行事务清理", file=sys.stderr)
         elif isinstance(exc, Exception):
@@ -14267,13 +14357,35 @@ def main(
                 and type(runtime_backend_instance) is SystemdRuntimeBackend):
             try:
                 if _h4_fixture_root is None:
-                    _apply_current_native_h4(project, inputs, deployment_lock_descriptor)
+                    receipt_hosts = _apply_current_native_h4(project, inputs, deployment_lock_descriptor)
                 else:
-                    _apply_owned_h4_fixture(_h4_fixture_root, project, inputs, deployment_lock_descriptor)
+                    receipt_hosts = _apply_owned_h4_fixture(_h4_fixture_root, project, inputs, deployment_lock_descriptor)
+                if receipt_hosts not in ("updated", "unchanged", "refused"):
+                    receipt_hosts = "attempted"
             except Exception:
+                receipt_hosts = "failed"
                 _warn_h4_fixture("H4 hosts failed; load result unchanged")
             except BaseException as cleanup_exc:
                 final_cleanup_errors.append(("H4 hosts 夹具中断", cleanup_exc))
+        if receipt_attempt is not None:
+            try:
+                committed = release_committed or bool(parent_candidate is not None and parent_candidate.committed)
+                failed = primary_failure or final_cleanup_errors or not completed_successfully
+                result = ("not_committed" if not committed else "committed_then_failed" if failed
+                          else "committed_serving" if receipt_serving else "committed_not_started")
+                receipt_attempt.finish(result, release_id=receipt_release if committed else None,
+                                       expected_manifest_sha256=receipt_parent_sha,
+                                       failure_phase=(final_cleanup_errors[0][0] if final_cleanup_errors
+                                                      else failure_phase) if failed else None,
+                                       hosts_write=receipt_hosts, effective=receipt_effective)
+                _native_receipt_hint(load_invocation, f"Native {result}")
+            except BaseException as exc:
+                final_cleanup_errors.append(("Native load 回执", exc))
+            finally:
+                try:
+                    receipt_attempt.stack.close()
+                except BaseException as exc:
+                    final_cleanup_errors.append(("Native load 回执关闭", exc))
         try:
             release_deployment_lock(deployment_lock_descriptor)
         except BaseException as cleanup_exc:
@@ -14297,22 +14409,34 @@ def cli(argv: list[str] | None = None) -> int:
     """Own the workstation test gate while keeping Linux production load lean."""
     invocation_started_at = datetime.now().astimezone()
     requested_argv = list(sys.argv[1:] if argv is None else argv)
+    from load_invocation import accepted_argv, capture
+    invocation = capture(invocation_started_at)
     try:
         args = parse_args(requested_argv)
         deployment_scope = validate_deployment_scope_options(args)
-        validate_switch_scope_options(args, deployment_scope)
+        switch_scope = validate_switch_scope_options(args, deployment_scope)
         validation_only = getattr(args, "validation_only", False)
         if validation_only and (deployment_scope not in {"air", "prod"} or args.dry_run):
             raise LoadError("--validation-only 仅可用于正式 AIR/prod 验证 load")
-        local_formal_load = (
-            runtime_os().casefold() == "darwin" and not args.dry_run
-        )
+        platform_name = runtime_os().casefold()
+        local_formal_load = platform_name == "darwin" and not args.dry_run
         if local_formal_load:
             run_local_full_test_gate(**({"validation_only": True} if validation_only else {}))
-        result = (
-            main(requested_argv, import_started_at=invocation_started_at)
-            if getattr(args, "import_configs", None) is not None else main(requested_argv)
-        )
+        call_options = {}
+        if getattr(args, "import_configs", None) is not None:
+            call_options["import_started_at"] = invocation_started_at
+        declared_role = getattr(args, "host_role", None)
+        invocation["argv"] = accepted_argv(requested_argv)
+        if platform_name == "linux" and declared_role == "management-server":
+            call_options["load_invocation"] = invocation
+        elif ((platform_name == "darwin" and declared_role in (None, "workstation"))
+              or (platform_name == "linux" and declared_role == "workstation")):
+            # This is a caller preview, not evidence of a completed deployment.
+            # JSON escaping prevents terminal controls in paths or argv from running.
+            print("[RECEIPT] 本次调用（仅显示）：" + json.dumps(
+                {**invocation, "host_role": "workstation", "deployment_scope": deployment_scope,
+                 "switch_scope": switch_scope}, ensure_ascii=True))
+        result = main(requested_argv, **call_options)
         if result == 0 and local_formal_load:
             verify_local_full_test_attestation(**({"validation_only": True} if validation_only else {}))
         return result

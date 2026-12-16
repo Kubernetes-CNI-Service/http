@@ -376,7 +376,9 @@ sudo python3 DAY0-Prepare/11-load.py &lt;project&gt;</code></pre></div>
           <div><h4>验收证据</h4><p>记录 upload SHA、load 退出码、服务状态、HTTP/DHCP 结果。</p></div>
         </div></div>
         <p>运行身份（v3.1.2 I-006、I-014）：Native 管理服务器上的实际 load 必须以 root 运行（<code>sudo</code> 或 root 直接登录），普通用户直接运行会在加锁前被拒绝并给出完整命令；<code>--dry-run</code> 不检查。项目目录的属主就是操作员，load 开头打印一行身份说明。root 代表操作员运行时，管理 key 取操作员 passwd 家目录下的 <code>.ssh/id_ed25519</code>，缺失时只提示操作员自己执行 <code>ssh-keygen</code>，不替操作员生成；属主不对时报出路径、实际和期望的 uid:gid 和 <code>sudo chown</code> 命令；本次从模板新建的项目条目交给操作员，root 私有状态保持 root；别的用户在 <code>~/.ssh</code> 里新建文件或 touch 它不再让 load 中止。加锁失败分四类报：被占用、打不开（如没有权限）、锁文件异常、finish 事务未完成。Docker 不变。</p>
-        <p>权限检查与改正（v3.1.2 I-006）：root 运行的 load 在 HTTP 公开源闸门之前、monitor 重启之前和 load 结束时（成功或失败）各检查并改正一次项目权限：项目目录下的全部条目和操作员 <code>~/.ssh</code> 的目录、<code>id_ed25519</code>、<code>id_ed25519.pub</code> 三项，属主改为操作员的 uid 和 passwd 主组；代码树不改，链接只跳过不跟随。模式只收紧不放宽（去掉组和其他人的写），固定项是项目目录 0755、项目根的 <code>*.pub</code> 0644、<code>~/.ssh</code> 0700、私钥 0600、公钥 0644。每改一项打印一行 <code>[PERM] &lt;路径&gt; &lt;原 uid:gid 原模式&gt; -&gt; &lt;新 uid:gid 新模式&gt;</code>，最后汇总改了几项；<code>sudo … --dry-run</code> 只列不改，普通用户不加 <code>sudo</code> 的 <code>--dry-run</code> 也逐项列出同样的项、不改。有属主既不是 root 也不是操作员的条目时，列出全部（路径、实际和期望的 uid:gid、<code>sudo chown</code> 命令）并停止，什么都不改。root 新建的条目（模板补齐、<code>laptop.pub</code> 占位、新项目目录本身）交给操作员时打印 <code>[OWNER]</code> 汇总行。升级到 v3.1.2 时：项目属于 root 的（root 直接运行，v3.1.1 上能 load 成功的项目都是），不属于 root 的条目都按上面的第三方属主处理；每台服务器第一次 v3.1.2 load 之前，先以 root 跑同样的 load 命令加 <code>--dry-run</code>，它只列不改：该归 root 的按列出的 <code>sudo chown</code> 改好再正式 load，该归某个人的，这台服务器改用「普通用户 + sudo」方式、由那个人当操作员。v3.1.3 起 sync-code 同步项目不带开发机属主（I-058）：服务器上已有的项目目录属主不变；同步写入的条目属于 root（经 sudo 或 root 登录接收），由 load 在 HTTP 闸门前的改正交给操作员；服务器上还没有的项目，目录属于 SSH 登录身份（经 sudo 时是发起人，root 登录时是 root）。用 v3.1.2 及更早的 sync-code 同步过的服务器（<code>--sudo</code> 和 root 登录加 <code>--no-sudo</code> 都算），项目目录和条目可能已带上开发机属主：第一次 v3.1.3 load 之前先 <code>stat -c '%u:%g %U:%G' DAY0-Prepare/&lt;项目&gt;</code>，方式 B 不是 <code>0:0 root:root</code> 就 <code>chown root:root DAY0-Prepare/&lt;项目&gt;</code>，方式 A 不是 U 就 <code>sudo chown U:&lt;U 的主组&gt; DAY0-Prepare/&lt;项目&gt;</code>（只改目录本身）；再以 root（方式 A 加 sudo）跑同样的 load 命令加 <code>--dry-run</code>，确认身份说明行里的操作员是预期的人，按列出的 <code>sudo chown</code> 逐项改。不要用 <code>chown -R</code>，root 私有状态要保持 root。不改的 root 私有状态（12 类）：<code>99-output-ztp/manual-config-sync</code>、<code>99-output-ztp/configuration-methods</code>、<code>99-output-dhcp/.load-dhcp-candidate-*</code>、<code>.load-inventory-*</code>、<code>99-output-backup</code> 及其三个 retention 文件、<code>99-output-ztp/.ztp-monitor.pid.lock</code>、<code>99-output-ztp/..collection-attribution.json.lock</code>、<code>99-output-ztp/generations</code>、<code>99-output-ztp/rollback-receipts</code>、<code>99-output-ztp/ztp-monitor.control</code>。release 没有提交就失败时，结束时的改正不碰 <code>99-output-dhcp</code> 的五个发布文件和项目根的 <code>*.pub</code>（下一次 load 要用回执恢复）。Docker 不变。</p>
+        <p>权限检查与改正（v3.1.2 I-006）：root 运行的 load 在 HTTP 公开源闸门之前、monitor 重启之前和 load 结束时（成功或失败）各检查并改正一次项目权限：项目目录下的全部条目和操作员 <code>~/.ssh</code> 的目录、<code>id_ed25519</code>、<code>id_ed25519.pub</code> 三项，属主改为操作员的 uid 和 passwd 主组；代码树不改，链接只跳过不跟随。模式只收紧不放宽（去掉组和其他人的写），固定项是项目目录 0755、项目根的 <code>*.pub</code> 0644、<code>~/.ssh</code> 0700、私钥 0600、公钥 0644。每改一项打印一行 <code>[PERM] &lt;路径&gt; &lt;原 uid:gid 原模式&gt; -&gt; &lt;新 uid:gid 新模式&gt;</code>，最后汇总改了几项；<code>sudo … --dry-run</code> 只列不改，普通用户不加 <code>sudo</code> 的 <code>--dry-run</code> 也逐项列出同样的项、不改。有属主既不是 root 也不是操作员的条目时，列出全部（路径、实际和期望的 uid:gid、<code>sudo chown</code> 命令）并停止，什么都不改。root 新建的条目（模板补齐、<code>laptop.pub</code> 占位、新项目目录本身）交给操作员时打印 <code>[OWNER]</code> 汇总行。升级到 v3.1.2 时：项目属于 root 的（root 直接运行，v3.1.1 上能 load 成功的项目都是），不属于 root 的条目都按上面的第三方属主处理；每台服务器第一次 v3.1.2 load 之前，先以 root 跑同样的 load 命令加 <code>--dry-run</code>，它只列不改：该归 root 的按列出的 <code>sudo chown</code> 改好再正式 load，该归某个人的，这台服务器改用「普通用户 + sudo」方式、由那个人当操作员。v3.1.3 起 sync-code 同步项目不带开发机属主（I-058）：服务器上已有的项目目录属主不变；同步写入的条目属于 root（经 sudo 或 root 登录接收），由 load 在 HTTP 闸门前的改正交给操作员；服务器上还没有的项目，目录属于 SSH 登录身份（经 sudo 时是发起人，root 登录时是 root）。用 v3.1.2 及更早的 sync-code 同步过的服务器（<code>--sudo</code> 和 root 登录加 <code>--no-sudo</code> 都算），项目目录和条目可能已带上开发机属主：第一次 v3.1.3 load 之前先 <code>stat -c '%u:%g %U:%G' DAY0-Prepare/&lt;项目&gt;</code>，方式 B 不是 <code>0:0 root:root</code> 就 <code>chown root:root DAY0-Prepare/&lt;项目&gt;</code>，方式 A 不是 U 就 <code>sudo chown U:&lt;U 的主组&gt; DAY0-Prepare/&lt;项目&gt;</code>（只改目录本身）；再以 root（方式 A 加 sudo）跑同样的 load 命令加 <code>--dry-run</code>，确认身份说明行里的操作员是预期的人，按列出的 <code>sudo chown</code> 逐项改。不要用 <code>chown -R</code>，root 私有状态要保持 root。不改的 root 私有状态：<code>99-output-ztp/load-records</code>、<code>99-output-ztp/manual-config-sync</code>、<code>99-output-ztp/configuration-methods</code>、<code>99-output-dhcp/.load-dhcp-candidate-*</code>、<code>.load-inventory-*</code>、<code>99-output-backup</code> 及其三个 retention 文件、<code>99-output-ztp/.ztp-monitor.pid.lock</code>、<code>99-output-ztp/..collection-attribution.json.lock</code>、<code>99-output-ztp/generations</code>、<code>99-output-ztp/rollback-receipts</code>、<code>99-output-ztp/ztp-monitor.control</code>。release 没有提交就失败时，结束时的改正不碰 <code>99-output-dhcp</code> 的五个发布文件和项目根的 <code>*.pub</code>（下一次 load 要用回执恢复）。Docker 不变。</p>
+        <p data-landing-note="LR"><strong>核对 Native load 回执。</strong>在管理端代码根目录，有读取权限的操作员可运行 <code>python3 -B tools/load-record.py show</code>，需要结构化结果时在末尾加 <code>--json</code>。退出码 0 表示最近的成功回执与当前项目、发布摘要和选择器匹配，不证明服务正在运行。3 表示未找到活动项目或成功回执；4 表示失配、权限不足、无法核验或不支持 Docker 回执，请先人工核对；5 表示部署锁正被独占，请稍后重查。查询不会执行 load。回执只留在管理端，不随下载包转移。</p>
+        <p><code>[RECEIPT]</code> 是本次调用的提示，不等于部署成功。工作站只显示调用信息，dry-run 不写回执。失败或提交后未启动服务不会替换当前成功回执，查询匹配的可能是此前一次成功部署。</p>
       </section>
 
       <section id="v1-scenario-operate" data-chapter>
@@ -465,7 +467,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>871</strong> 个受维护文件</span>
+          <span><strong>877</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -722,7 +724,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 525 个文件</summary>
+          <summary><code>test_cases/</code> — 528 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1074,9 +1076,12 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_load_collection_worker_contract.py"><td><code>test_cases/test_load_collection_worker_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>I-028 (v3.1.2 M3 WP-3): load starts the Switch collection worker on the management server。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_load_collection_worker_workflow.py"><td><code>test_cases/test_load_collection_worker_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>I-028 workflow (v3.1.2 M3 WP-3): load&#x27;s worker start, the real worker, and unload&#x27;s stop。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_load_ib_cvt.py"><td><code>test_cases/test_load_ib_cvt.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Load turns the project P2P into the IB expected topology, as it does for Ethernet。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_load_invocation_capture.py"><td><code>test_cases/test_load_invocation_capture.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-14 S9/S10/N2/N3 — the caller&#x27;s invocation, not a replay command。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_load_operator_contract.py"><td><code>test_cases/test_load_operator_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>I-006 WP-5 and I-014 WP-7 (v3.1.2 M6): 11-load&#x27;s operator identity and its ~/.ssh binding。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_load_operator_workflow.py"><td><code>test_cases/test_load_operator_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Workflow (v3.1.2 WP-13, M6, I-006): way A, way B, mixing them, and the cross-script owners around load。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_load_permission_repair_contract.py"><td><code>test_cases/test_load_permission_repair_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>I-006 WP-6 (v3.1.2 M6): load checks and repairs the project&#x27;s permissions for its operator。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_load_record_reader.py"><td><code>test_cases/test_load_record_reader.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-14 R4-8 / S5,S9: reading a missing record is not a write operation。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_load_record_store.py"><td><code>test_cases/test_load_record_store.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Native receipt-store invariants, using only an owned synthetic project。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_load_release_transaction.py"><td><code>test_cases/test_load_release_transaction.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Unified release validation, DHCP installation, and rollback transactions。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_log_rotation.py"><td><code>test_cases/test_log_rotation.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Log rotation (owner 2026-10-22): whoever writes a log rotates it, with one shared module,。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_login_path.py"><td><code>test_cases/test_login_path.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP3 parser and WP4 local editor/refresh contracts, r508 K7 and items 1-8。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1252,7 +1257,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-tools" data-nav-title="tools/ 文件" class="catalog-group">
-          <summary><code>tools/</code> — 112 个文件</summary>
+          <summary><code>tools/</code> — 115 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="tools/_package_common.py"><td><code>tools/_package_common.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Internal shared archive implementation for tar-for-upload/download。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/collect-ztp-diagnostics.py"><td><code>tools/collect-ztp-diagnostics.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a bounded, redacted support bundle for the ZTP management stack。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1346,6 +1351,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/lldp-analyze-tool/04-lldp-device-aliases.json"><td><code>tools/lldp-analyze-tool/04-lldp-device-aliases.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>跨主机打包、同步、导入、诊断、制品与分析工具使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/lldp-analyze-tool/analyze_lldp.py"><td><code>tools/lldp-analyze-tool/analyze_lldp.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Compare expected LLDPq DOT links with the latest Ethernet collection archive。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/lldp-analyze-tool/build_report.py"><td><code>tools/lldp-analyze-tool/build_report.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Render a normalized LLDP validation payload as an XLSX workbook。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/load-record.py"><td><code>tools/load-record.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Show Native load record availability without holding a lock during reads。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/load_invocation.py"><td><code>tools/load_invocation.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Native LOAD invocation facts, independent of storage or display。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/load_record_store.py"><td><code>tools/load_record_store.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Native management LOAD receipts. The caller holds and revalidates its original deployment lock。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/log_rotation.py"><td><code>tools/log_rotation.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Size-based log rotation shared by every script that writes a log (owner 2026-10-22: whoever writes a。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/login_path.py"><td><code>tools/login_path.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Pure SSH host-key change facts; callers own transport and any later edits。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/mini_inventory_scope.py"><td><code>tools/mini_inventory_scope.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Which committed projects the Monitor and HTML readers bind to their mini inventory。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1513,7 +1521,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>685</strong> 个脚本型文件</span>
+          <span><strong>691</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -2676,7 +2684,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 495 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 498 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -8455,6 +8463,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_load_ib_cvt</code></pre></div>
         </details>
+        <details data-script-reference="test_cases/test_load_invocation_capture.py" class="script-reference">
+          <summary><code>test_cases/test_load_invocation_capture.py</code> — WP-14 S9/S10/N2/N3 — the caller&#x27;s invocation, not a replay command。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WP-14 S9/S10/N2/N3 — the caller&#x27;s invocation, not a replay command。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_load_invocation_capture</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_load_invocation_capture</code></pre></div>
+        </details>
         <details data-script-reference="test_cases/test_load_operator_contract.py" class="script-reference">
           <summary><code>test_cases/test_load_operator_contract.py</code> — I-006 WP-5 and I-014 WP-7 (v3.1.2 M6): 11-load&#x27;s operator identity and its ~/.ssh binding。</summary>
           <div class="script-body"><dl>
@@ -8508,6 +8534,42 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_load_permission_repair_contract</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_load_record_reader.py" class="script-reference">
+          <summary><code>test_cases/test_load_record_reader.py</code> — WP-14 R4-8 / S5,S9: reading a missing record is not a write operation。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WP-14 R4-8 / S5,S9: reading a missing record is not a write operation。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_load_record_reader</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_load_record_reader</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_load_record_store.py" class="script-reference">
+          <summary><code>test_cases/test_load_record_store.py</code> — Native receipt-store invariants, using only an owned synthetic project。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Native receipt-store invariants, using only an owned synthetic project。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_load_record_store</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_load_record_store</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_load_release_transaction.py" class="script-reference">
           <summary><code>test_cases/test_load_release_transaction.py</code> — Unified release validation, DHCP installation, and rollback transactions。</summary>
@@ -11587,7 +11649,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m test_cases.validation_unittest REPORT_PATH</code></pre></div>
         </details>
-        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 103 个脚本</h4>
+        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 106 个脚本</h4>
         <details data-script-reference="tools/_package_common.py" class="script-reference">
           <summary><code>tools/_package_common.py</code> — Internal shared archive implementation for tar-for-upload/download。</summary>
           <div class="script-body"><dl>
@@ -13081,6 +13143,60 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B tools/lldp-analyze-tool/build_report.py --help</code></pre></div>
+        </details>
+        <details data-script-reference="tools/load-record.py" class="script-reference">
+          <summary><code>tools/load-record.py</code> — Show Native load record availability without holding a lock during reads。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Show Native load record availability without holding a lock during reads。</dd>
+            <dt>是否直接运行：</dt><dd>是；操作员只读核验当前 Native load 回执。</dd>
+            <dt>运行环境：</dt><dd>Native 安装目录，用已有读权限运行；不支持用它核验 Docker 部署。</dd>
+            <dt>使用场景：</dt><dd>load 后确认上一次成功回执是否匹配当前激活项目和所选发布。</dd>
+            <dt>前置条件：</dt><dd>使用实际安装中的工具；查询不创建回执，不重放部署。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B tools/load-record.py show [--json]</dd>
+            <dt>主要参数：</dt><dd>show 查看；--json 输出机器可读结果。</dd>
+            <dt>输入：</dt><dd>当前项目、已提交回执、发布清单和当前选择器。</dd>
+            <dt>输出/状态：</dt><dd>文本或 JSON。退出码：0 匹配，3 缺记录或项目，4 无法核验，5 部署忙。</dd>
+            <dt>成功判据：</dt><dd>0 只表示回执与当前发布匹配，不证明服务或 monitor 正在运行。</dd>
+            <dt>失败恢复：</dt><dd>忙时待部署结束再查；无法核验时检查项目和发布记录，不手工改回执。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B tools/load-record.py show --json</code></pre></div>
+        </details>
+        <details data-script-reference="tools/load_invocation.py" class="script-reference">
+          <summary><code>tools/load_invocation.py</code> — Native LOAD invocation facts, independent of storage or display。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Native LOAD invocation facts, independent of storage or display。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/load_invocation.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;load_invocation&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="tools/load_record_store.py" class="script-reference">
+          <summary><code>tools/load_record_store.py</code> — Native management LOAD receipts. The caller holds and revalidates its original deployment lock。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Native management LOAD receipts. The caller holds and revalidates its original deployment lock。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/load_record_store.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;load_record_store&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/log_rotation.py" class="script-reference">
           <summary><code>tools/log_rotation.py</code> — Size-based log rotation shared by every script that writes a log (owner 2026-10-22: whoever writes a。</summary>

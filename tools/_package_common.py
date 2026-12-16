@@ -920,6 +920,13 @@ def is_transport_archive_name(name: str) -> bool:
     ))
 
 
+def is_project_load_record(path: PurePosixPath) -> bool:
+    """Native invocation records stay on the management server, outside downloads."""
+    parts = path.parts
+    return (len(parts) >= 4 and parts[0] == "DAY0-Prepare"
+            and parts[2:4] == ("99-output-ztp", "load-records"))
+
+
 def classify_project_entry(relative: PurePosixPath | str) -> str:
     """Classify a path below one DAY0 project using the shared data contract."""
     path = PurePosixPath(relative)
@@ -1515,6 +1522,9 @@ class PackageFilter:
         # Apply the shared metadata/development boundary before any subtree
         # allowlist returns early. In particular, deployable tool subtrees
         # must never carry a nested .git/.codex/.agents/Codex scratch tree.
+        if self.artifact_kind == "download" and is_project_load_record(path):
+            self.reject(info, "private native load records")
+            return None
         shared_reason = transfer_exclude_reason(path)
         if shared_reason:
             self.reject(info, shared_reason)

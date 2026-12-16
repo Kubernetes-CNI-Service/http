@@ -552,6 +552,8 @@ README.txt
   作用：保存 12-ztp-monitor.py 按次生成的 ZTP 状态快照、report.json 和
         latest 发布链接。目录作为完整项目模板的空骨架保留，运行数据
         由 ZTP 监控流程写入，不在 upload/sync 部署时传输。
+  Native load 的 load-records/ 是管理端私有回执目录，不随下载包转移。
+  在管理端代码根目录用 python3 -B tools/load-record.py show 核对，不要手工复制回执。
   可能创建的连接：
     ztp/status -----> DAY0-Prepare/<项目>/99-output-ztp
     monitor/ztp-status -----> ../ztp/status

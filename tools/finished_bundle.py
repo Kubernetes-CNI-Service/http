@@ -71,6 +71,7 @@ MANAGEMENT_PUBKEY_MARKER_LIMIT = 64 * 1024
 # package to narrow the "99-output-*" rejection row as well; an allowed row
 # alone stays shadowed.
 PROJECT_REJECTED_PATHS: tuple[tuple[str, str], ...] = (
+    ("99-output-ztp/load-records/", "private native load records"),
     ("99-output-*", "unselected project output group"),
     ("99-backup-all", "project backup output"),
     (MANAGEMENT_PUBKEY_MARKER, "management-server public key marker"),

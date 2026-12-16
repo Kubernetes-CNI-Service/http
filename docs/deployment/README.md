@@ -92,7 +92,7 @@ Native 管理服务器上的实际 load 以 root 运行（普通用户加 `sudo`
   改完再跑不再有改动。`sudo … --dry-run` 只列出将改的项，不改；普通用户不加 `sudo` 的 `--dry-run` 也逐项列出同样的项，不改。
 - 有条目的属主既不是 root 也不是操作员时，列出全部这类条目（路径、实际和期望的 uid:gid、`sudo chown`
   命令）并停止，什么都不改。
-- 不改的 root 私有状态（12 类）：`99-output-ztp/manual-config-sync`、`99-output-ztp/configuration-methods`、
+- 不改的 root 私有状态：`99-output-ztp/load-records`、`99-output-ztp/manual-config-sync`、`99-output-ztp/configuration-methods`、
   `99-output-dhcp/.load-dhcp-candidate-*`、项目根的 `.load-inventory-*`、`99-output-backup`、项目根的
   `.99-output-backup.retention.lock` 与 `.99-output-backup.retention.jsonl`、
   `.99-output-backup.retention-migration.json`、`99-output-ztp/.ztp-monitor.pid.lock`、
@@ -103,6 +103,24 @@ Native 管理服务器上的实际 load 以 root 运行（普通用户加 `sudo`
 - 不替换公钥：`mgmt-server.pub` 不是操作员的 key 时照旧报 `management public key mismatch`。
 
 Docker（supervisor 后端）不变：仍以容器内 root 和 `/root/.ssh` 运行，不做操作员判定，也不改权限。
+
+**核对 Native load 回执**：由已有读取权限的操作员在管理端代码根目录运行
+`python3 -B tools/load-record.py show`，加 `--json` 可读取结构化结果。
+`[RECEIPT]` 是本次调用的提示，不等于部署成功。工作站只显示调用信息，dry-run 不写回执。失败或提交后未启动服务不会替换当前成功回执，查询匹配的可能是此前一次成功部署。
+回执保存在活动项目的 `99-output-ztp/load-records/`，不随下载包转移。查询不创建文件、不重放调用。
+Linux 只对已有部署锁做一次非阻塞共享锁探测，立即关闭后再读回执；这不保证读取期间没有新写者。
+Darwin 只查询锁状态。按退出码处理：
+
+- 0：当前成功回执与项目、发布摘要和选择器匹配；服务与 monitor 是否正在运行仍须另查。
+- 3：缺少活动项目或成功回执，先核对项目和 load 记录。
+- 4：失配、权限不足、无法核验或不支持 Docker 回执；请人工核对，不要直接重放旧调用。
+- 5：部署锁正被独占，等部署结束再查。
+
+最近一次尝试不一定是上一次成功。若提示“已提交，但后续步骤失败”或“已提交，但未启动服务”，
+先核对本次发布和服务状态，不要盲目重跑。即使旧成功回执仍匹配，退出码 0 也不代表最近一次尝试成功。
+JSON 中 `latest_attempt_result` 表示最近尝试，`result` 表示匹配的成功回执；
+有导入记录时，`import_source_timestamp` 是成功回执的来源批次，
+`latest_attempt_import_source_timestamp` 是最近尝试的来源批次。两者都不是本次输出时间。
 
 | 部署场景 | 源码进入运行主机 | 唯一生命周期 | 同一 Service IP 换接口 |
 |---|---|---|---|

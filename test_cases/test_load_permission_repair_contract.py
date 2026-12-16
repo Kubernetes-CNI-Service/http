@@ -402,6 +402,8 @@ class PermissionRepairTests(M3.SystemdLoadMainFixture, unittest.TestCase):
                         "99-output-dhcp/.load-dhcp-candidate-*", "99-output-ztp/ztp-monitor.control"):
             self.assertIn(pattern, LOAD.ROOT_PRIVATE_PROJECT_STATE)
         private_files = (
+            "99-output-ztp/load-records/current_success.json",
+            "99-output-ztp/load-records/attempt-0123456789abcdef0123456789abcdef.json",
             "99-output-ztp/manual-config-sync/scope/.authority",
             "99-output-ztp/configuration-methods/method/.authority",
             "99-output-dhcp/.load-dhcp-candidate-a1/dhcpd.conf",
@@ -837,7 +839,10 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
     load_module = LOAD
 
     def _h4_harness(self, outcome, events, *, fixture=True, host_role="management-server",
-                    host_os="Linux", backend="systemd", dry_run=False, container=False):
+                    host_os="Linux", backend="systemd", dry_run=False, container=False,
+                    serving_checkpoint=None, start_flag=None, service_tty=False,
+                    selection_fixture=None, input_flags=None):
+        import fcntl
         from test_cases.native_cpld_physical_io import owned_test_root
         from tools import etc_hosts, h4_host_role
 
@@ -875,7 +880,8 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         lock = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
         self.addCleanup(os.close, lock)
         state = SimpleNamespace(held=False, repairs=0)
-        inputs = self.main_inputs(http=False, dhcp=False)
+        serving = serving_checkpoint is not None
+        inputs = self.main_inputs(http=serving, dhcp=False)
         raw_csv = (b"hostname,type,eth0_ip\n"
                    b"leaf-a.lab.example.test,eth,192.0.2.41/24\n"
                    b"ufm-a.lab.example.test,server_ufm,192.0.2.52\n")
@@ -886,6 +892,7 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         expected_names = frozenset(name for name, _address in expected_rows)
         release = {"schema_version": 1, "release_id": "h4-synthetic"}
         candidate = SimpleNamespace(committed=False, directory_synced=True)
+        prepare_parent, commit_parent = LOAD.prepare_current_release, LOAD.commit_prepared_release
 
         def forbid(*_args, **_kwargs):
             self.fail("H4 LOAD order fixture reached a real process, system target or kernel lock probe")
@@ -911,6 +918,8 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         def acquire(*, exclusive=True):
             self.assertTrue(exclusive)
             self.assertFalse(state.held)
+            if serving:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             state.held = True
             return lock
 
@@ -933,6 +942,11 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
                 events.append(("unlock", None))
                 return
             require_lock(descriptor)
+            if serving:
+                try:
+                    serving_checkpoint("before-unlock", inputs.devices_file.parent)
+                finally:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
             events.append(("unlock", descriptor))
             state.held = False
             if outcome == "unlock-raises":
@@ -942,7 +956,10 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
             require_lock(lock)
             self.assertIs(prepared, candidate)
             self.assertFalse(prepared.committed)
-            prepared.committed = True
+            if serving:
+                commit_parent(prepared)
+            else:
+                prepared.committed = True
 
         def repair(*_args, **_kwargs):
             if dry_run:
@@ -960,7 +977,7 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
             return 0
 
         def write_hosts(hosts_path, *, project, rows, verified_device_names):
-            # Record the dispatch; only the two byte-level checks call the writer.
+            # Record dispatch; only the byte-level checks call the owned writer.
             require_lock(lock)
             self.assertTrue(candidate.committed)
             self.assertEqual(target, hosts_path)
@@ -968,11 +985,14 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
             self.assertEqual(expected_rows, tuple((row["hostname"], row["eth0_ip"]) for row in rows))
             self.assertEqual(expected_names, verified_device_names)
             events.append(("hosts", lock))
-            if writes_owned_target:
+            if writes_owned_target or serving:
+                # The real writer can only receive the exact owned target.
                 status, outcomes = original_writer(
                     target, project=project, rows=rows, verified_device_names=verified_device_names,
                 )
                 self.assertEqual(status, "updated")
+                if serving:
+                    serving_checkpoint("hosts-written", inputs.devices_file.parent)
                 return status, outcomes
             if outcome == "writer-raises":
                 raise OSError("synthetic H4 writer failure")
@@ -1009,11 +1029,69 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         }
         if outcome == "unlock-raises":
             patches["ok"] = mock.Mock(side_effect=record_ok)
+        if serving:
+            # Minimal public DHCP-disabled v2 parent. The original stage/commit code verifies
+            # the four real file digests, recomputes the release id, freezes the files, and
+            # installs current; the fixture does not manufacture a matching selector.
+            def serving_parent(project, validated, **_kwargs):
+                import json
+                names = {"global":"01-global.yaml", "devices":"02-devices_config.csv",
+                         "subnet":"02-dhcp-subnet_config.csv",
+                         "p2p": (validated.p2p_file.relative_to(project).as_posix()
+                                 if selection_fixture is not None else "fixture-lr.xlsx")}
+                for key in ("global","subnet"):
+                    leaf = project / names[key]
+                    if not leaf.exists():
+                        leaf.write_bytes(("public-" + key).encode())
+                workbook = project / names["p2p"]
+                if not workbook.exists():
+                    from openpyxl import Workbook
+                    book = Workbook()
+                    try:
+                        book.active.title = "TAN-Links"
+                        book.active.append(["A-Node", "A-Port", "Z-Node", "Z-Port"])
+                        book.active.append(["leaf-a", "swp1", "leaf-b", "swp1"])
+                        book.save(workbook)
+                    finally:
+                        book.close()
+                if not os.path.lexists(project / "p2p.xlsx"):
+                    (project / "p2p.xlsx").symlink_to(names["p2p"])
+                hashes = {key: hashlib.sha256((project/name).read_bytes()).hexdigest() for key,name in names.items()}
+                basis = dict(project=project.name,
+                             deployment_scope=validated.deployment_scope if selection_fixture else "prod",
+                             switch_scope=validated.switch_scope if selection_fixture else "all", inputs=hashes,
+                             input_sources={"p2p":{"path":names["p2p"], "sha256":hashes["p2p"]}},
+                             components={}, inventory=[], dhcp_status="disabled")
+                rid = hashlib.sha256(json.dumps(basis, ensure_ascii=False, sort_keys=True,
+                                                separators=(",", ":")).encode()).hexdigest()[:20]
+                return dict(basis, input_paths=names, schema_version=2, release_id=rid, validation="passed")
+            def prepare_serving(project, parent, **options):
+                nonlocal candidate
+                candidate = prepare_parent(project,parent,**options)
+                return candidate
+            patches["validate_and_publish_release"] = mock.Mock(side_effect=serving_parent)
+            patches["prepare_current_release"] = mock.Mock(side_effect=prepare_serving)
+            def start_services(start_inputs, _images, dry_run, **kwargs):
+                require_lock(lock)
+                self.assertTrue(candidate.committed)
+                self.assertTrue(start_inputs.settings.http_enabled)
+                self.assertFalse(dry_run)
+                self.assertIs(type(kwargs["runtime_backend"]), LOAD.SystemdRuntimeBackend)
+                events.append(("start-services", lock))
+                serving_checkpoint("start-services", inputs.devices_file.parent)
+
+            patches["start_services"] = mock.Mock(side_effect=start_services)
+            if selection_fixture is not None:
+                patches["validate_inputs"] = selection_fixture(inputs)
         if host_os != "Linux":
             patches["runtime_os"] = mock.Mock(return_value=host_os)
         if backend == "lookalike":
             patches["service_runtime_backend"] = mock.Mock(return_value=SimpleNamespace(name="systemd"))
         with ExitStack() as scope:
+            if serving:
+                from tools import load_record_store
+                scope.enter_context(mock.patch.dict(sys.modules, {"load_record_store": load_record_store}))
+                scope.enter_context(mock.patch.object(load_record_store, "RECORD_UID", os.geteuid()))
             # The real installed LOAD adds tools/ (not the repo root) to sys.path.
             scope.enter_context(mock.patch.dict(sys.modules, {"etc_hosts":etc_hosts,"h4_host_role":h4_host_role}))
             capture = scope.enter_context(mock.patch.object(h4_host_role, "capture_administrator_native_management_declaration", return_value=None))
@@ -1042,7 +1120,7 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
             scope.enter_context(mock.patch.object(etc_hosts, "update_managed_hosts", side_effect=forbid))
             # The new inventory reader may legitimately use its own held-parent
             # path; disallow the actual writer transaction rather than that shared primitive.
-            if writes_owned_target:
+            if writes_owned_target or serving:
                 private_write = etc_hosts._update_managed_hosts
 
                 def owned_write(path, *args, **kwargs):
@@ -1065,15 +1143,17 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
                 self.assertEqual(inspect.Parameter.KEYWORD_ONLY, parameter.kind)
                 self.assertIsNone(parameter.default)
                 scope.enter_context(mock.patch.object(
-                    LOAD, "main", side_effect=lambda argv: real_main(argv, _h4_fixture_root=fixture_root)))
+                    LOAD, "main", side_effect=lambda argv, **opts: real_main(argv, _h4_fixture_root=fixture_root, **opts)))
             # On the unmodified tree run actual main without trying an unknown
             # keyword: causal RED is the missing writer event, not TypeError.
             if not fixture:
                 scope.enter_context(mock.patch.dict(os.environ, {"HTTP_H4_FIXTURE_ROOT": str(sandbox)}))
-            args = self.main_args(deployment_scope="prod", start_services=False, dry_run=dry_run,
+            args = self.main_args(deployment_scope="prod", start_services=serving if start_flag is None else start_flag, dry_run=dry_run,
                                   host_role=host_role,
                                   ssh_dir=(Path("/root/.ssh") if backend == "supervisor"
                                            else sandbox / "operator-home/.ssh"))
+            for option, value in (input_flags or {}).items():
+                setattr(args, option, value)
             selected_backend = "systemd" if backend == "lookalike" else backend
             if outcome in {"late-repair", "unlock-raises"}:
                 diagnostic = ("synthetic final permission repair failure" if outcome == "late-repair"
@@ -1082,7 +1162,9 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
                     self.run_load_main(args, inputs, backend=selected_backend, patches=patches)
                 result = None
             else:
-                result = self.run_load_main(args, inputs, backend=selected_backend, patches=patches)
+                result = self.run_load_main(args, inputs, backend=selected_backend, patches=patches, tty=service_tty)
+                if selection_fixture is not None:
+                    self.assertEqual(0, result.rc, result.stderr)
         capture.assert_not_called()
         recheck.assert_not_called()
         if host_os == "Linux" and not dry_run:
@@ -1090,7 +1172,7 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         if host_os == "Linux" and host_role == "management-server" and not dry_run and backend == "systemd":
             self.assertEqual(state.repairs, 3)
         self.assertFalse(state.held, "must end by releasing the exact fixture descriptor")
-        if writes_owned_target:
+        if writes_owned_target or serving:
             self.assertEqual(target.read_bytes(), original_hosts + (
                 b"# BEGIN http-ztp devices demo\n"
                 b"192.0.2.41 leaf-a.lab.example.test leaf-a\n"
@@ -1101,6 +1183,207 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
             self.assertEqual(original_hosts, target.read_bytes(),
                              "the writer recorder never opens the synthetic target")
         return result, lock
+
+    def test_lr_import_attempt_keeps_validated_source_batch_separate_from_output_time(self):
+        """WP-14 step 2: naked --import-configs means the chosen source, not the load clock."""
+        import json
+        from tools import load_record_store
+
+        older, newer = "20220101_010101", "20220202_020202"
+        for selector, expected, reject in (("", newer, False), (older, older, False), ("", None, True)):
+            with self.subTest(selector=selector, reject=reject):
+                def project(_):
+                    root = LOAD.HTTP_ROOT / "DAY0-Prepare/demo"
+                    for name in (older, newer):
+                        (root / "import-configs" / name).mkdir(parents=True)
+                    return root
+
+                def preflight(selected, devices):
+                    self.assertEqual(devices.parent / "import-configs", selected.root_path)
+                    if reject:
+                        raise LOAD.LoadError("public import validation refused")
+                    # Only the unrelated Cumulus payload validator is a fixture. main uses
+                    # the original fd-bound selector and writes the original Native store.
+                    return LOAD.ImportedConfigSnapshot(selected.name, (), "0"*64, ())
+
+                stop = mock.Mock(side_effect=LOAD.LoadError("public stop after validated import"))
+                with mock.patch.dict(sys.modules, {"load_record_store": load_record_store}), \
+                     mock.patch.object(load_record_store, "RECORD_UID", os.geteuid()):
+                    result = self.run_load_main(self.main_args(deployment_scope="prod", switch_scope="eth",
+                        import_configs=selector), self.main_inputs(http=False, dhcp=False), patches={
+                        "resolve_project": project,
+                        "_resolve_load_operator": lambda p: SimpleNamespace(refusal=None,
+                            banner="public operator", operator=None),
+                        "_require_runtime_lock_guard": lambda fd: self.assertEqual(fd, 97),
+                        "preflight_import_configs": preflight,
+                        "stop_native_ztp_monitors": stop,
+                    })
+                self.assertEqual(1, result.rc, result.stderr)
+                self.assertIn("public import validation refused" if reject else
+                              "public stop after validated import", result.stderr)
+                self.assertEqual(0 if reject else 1, stop.call_count)
+                directory = result.project / "99-output-ztp/load-records"
+                ticket, = directory.glob("attempt-*.json")
+                row = json.loads(ticket.read_bytes())
+                self.assertEqual(("finished", "not_committed"), (row["phase"], row["result"]))
+                self.assertFalse((directory / "current_success.json").exists())
+                self.assertRegex(row["effective"]["import_output_timestamp"], r"^\d{8}_\d{6}$")
+                self.assertEqual(expected, row["effective"].get("import_source_timestamp"))
+
+    def test_lr_native_service_decision_records_its_actual_origin_before_promotion(self):
+        """WP-14 steps 2/4: timeout and explicit yes start the same service for different reasons."""
+        import json
+
+        # Fixed independent expectations; no product parser or receipt helper calculates these rows.
+        cases = (  # flag, tty, readable, reply, expected provenance, expected serving
+            (True, False, False, None, "flag", True),
+            (False, False, False, None, "non_tty_default", False),
+            (False, True, False, None, "timeout_default", True),
+            (False, True, True, "yes\n", "answer", True),
+            (False, True, True, "no\n", "answer", False),
+        )
+        for flag, tty, ready, reply, origin, serving in cases:
+            with self.subTest(origin=origin, serving=serving):
+                events = []
+                def wait_for_reply(readers, writers, failures, timeout):
+                    self.assertEqual(([LOAD.sys.stdin], [], [], 15), (readers, writers, failures, timeout))
+                    return (readers if ready else [], [], [])
+                with mock.patch.object(LOAD.select, "select", side_effect=wait_for_reply) as waited, \
+                     mock.patch.object(M3._FakeStdin, "readline", return_value=reply) as read:
+                    result, _ = self._h4_harness("updated", events, fixture=False,
+                        serving_checkpoint=lambda *_: None, start_flag=flag, service_tty=tty)
+                self.assertEqual(0, result.rc, result.stderr)
+                self.assertEqual(int(tty and not flag), waited.call_count)
+                self.assertEqual(int(reply is not None), read.call_count)
+                self.assertEqual(serving, any(name == "start-services" for name, _ in events))
+                folder = result.project / "99-output-ztp" / "load-records"
+                attempt, = folder.glob("attempt-*.json")
+                row = json.loads(attempt.read_bytes())
+                self.assertEqual("finished", row["phase"])
+                self.assertEqual("committed_serving" if serving else "committed_not_started", row["result"])
+                success = folder / "current_success.json"
+                self.assertEqual(serving, success.exists())
+                if serving:
+                    self.assertEqual(row, json.loads(success.read_bytes()))
+                self.assertEqual(origin, row["effective"].get("service_start_source"))
+
+    def test_lr_native_serving_persists_validated_p2p_and_mini_selection(self):
+        import json
+        from test_cases.test_p2p_selection_contract import workbook
+
+        name = "Lab P2P_v1.0.xlsx"
+        for explicit, mini, transfer, p_origin, expected_mini in (
+            (None, None, False, "auto_resolved", {"value": None, "source": "auto_resolved"}),
+            (name, "04-air-mini-devices.txt", False, "flag",
+             {"value": "04-air-mini-devices.txt", "source": "flag"}),
+            (name, "customer.txt", True, "transfer_receipt", {"value": "customer.txt", "source": "flag"}),
+            (None, None, True, "transfer_receipt", {"value": None, "source": "auto_resolved"}),
+        ):
+            with self.subTest(explicit=explicit, mini=mini, transfer=transfer):
+                original = LOAD.validate_inputs
+                def with_public_inputs(runtime):
+                    def validate(project, parsed, **kwargs):
+                        book = workbook(project / name)
+                        if transfer:
+                            (project / "03-selected-p2p.json").write_text(json.dumps({
+                                "schema_version": 1, "basename": name,
+                                "sha256": hashlib.sha256(book.read_bytes()).hexdigest()}))
+                        (project / "02-dhcp-subnet_config.csv").write_text("network\n")
+                        (project / "03-air-topology-policy.json").write_text('{"mini_sampling":{}}')
+                        (project / "customer.txt").write_text("leaf-a\n")
+                        # Real selectors, XLSX/receipt checks, mini resolution and source identities;
+                        # unrelated service, network and key preflights stay synthetic.
+                        with mock.patch.multiple(LOAD,
+                            _load_global_document=lambda *_: {}, load_global=lambda *a, **k: runtime.settings,
+                            require_http_project_source_access=lambda *a, **k: None,
+                            find_placeholder_password_sections=lambda *a, **k: (),
+                            apply_subnet_service_ips=lambda settings, _: settings,
+                            validate_subnet_file=lambda *_: None, load_device_types=lambda *a, **k: frozenset({"eth"}),
+                            validate_shared_artifact_receipts=lambda *a, **k: None, prepare_pubkeys=lambda *a, **k: ()):
+                            return original(project, parsed, **kwargs)
+                    return validate
+                result, _ = self._h4_harness("updated", [], fixture=False,
+                    serving_checkpoint=lambda *_: None, selection_fixture=with_public_inputs,
+                    input_flags={"p2p_file": explicit, "mini": mini, "deployment_scope": "air" if mini else "prod"})
+                self.assertEqual(0, result.rc, result.stderr)
+                folder = result.project / "99-output-ztp" / "load-records"
+                attempt, = folder.glob("attempt-*.json")
+                row = json.loads(attempt.read_bytes())
+                self.assertEqual("committed_serving", row["result"])
+                self.assertEqual(row, json.loads((folder / "current_success.json").read_bytes()))
+                self.assertEqual(({"value": name, "source": p_origin}, expected_mini),
+                                 (row["effective"].get("p2p"), row["effective"].get("mini")))
+
+    def test_lr_native_serving_records_success_after_hosts_before_unlock(self):
+        """WP-14 R4-2/3/5/9: explicit Native start; no particular JSON key or filename."""
+        import json
+
+        snapshots = {}
+
+        def has_value(node, token):
+            if isinstance(node, dict):
+                return any(has_value(value, token) for value in node.values())
+            if isinstance(node, list):
+                return any(has_value(value, token) for value in node)
+            return node == token
+
+        def capture(stage, project):
+            records = project / "99-output-ztp" / "load-records"
+            states = {token: set() for token in ("started", "finished", "committed_serving")}
+            states["documents"] = set()
+            if os.path.lexists(records):
+                self.assertEqual(records, records.resolve(strict=True))
+                self.assertTrue(records.is_dir())
+                self.assertEqual(0o700, mode(records))
+                for folder, dirs, files in os.walk(records, followlinks=False):
+                    self.assertFalse(any((Path(folder) / name).is_symlink() for name in dirs))
+                    for name in files:
+                        path = Path(folder) / name
+                        info = path.lstat()
+                        self.assertTrue(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                        self.assertLessEqual(info.st_size, 65536)
+                        self.assertEqual(0o600, stat.S_IMODE(info.st_mode))
+                        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as fh:
+                            data = fh.read(65537)
+                            self.assertLessEqual(len(data), 65536)
+                            try:
+                                record = json.loads(data)
+                            except (ValueError, UnicodeError):
+                                continue  # An unrelated bookkeeping file is not a receipt.
+                        identity = (path.relative_to(records), hashlib.sha256(data).digest())
+                        states["documents"].add(identity)
+                        for token in ("started", "finished", "committed_serving"):
+                            if has_value(record, token):
+                                states[token].add(identity)
+            self.assertNotIn(stage, snapshots)
+            snapshots[stage] = states
+
+        events = []
+        result, lock = self._h4_harness("updated", events, fixture=False, serving_checkpoint=capture)
+        self.assertEqual(0, result.rc, result.stderr)
+        self.assertEqual([("start-services", lock), ("final-repair", lock),
+                          ("hosts", lock), ("unlock", lock)], events)
+        self.assertIn("load 流程完成", result.stdout)
+        self.assertEqual(["start-services", "hosts-written", "before-unlock"], list(snapshots))
+        capture("after-return", result.project)
+        output = result.project / "99-output-ztp"
+        manifest = (output / "current-release.json").read_bytes()
+        rid = json.loads(manifest)["release_id"]
+        success = json.loads((output / "load-records/current_success.json").read_bytes())
+        self.assertEqual((rid, hashlib.sha256(manifest).hexdigest(), "generations/"+rid),
+                         (success["release_id"], success["release_manifest_sha256"], success["selector_target"]))
+        self.assertEqual(os.readlink(output / "current"), success["selector_target"])
+        self.assertTrue((output / "generations" / rid).is_dir())
+        self.assertTrue(snapshots["start-services"]["started"], "locked attempt was not recorded")
+        self.assertFalse(snapshots["start-services"]["committed_serving"])
+        # The latest-success record may refer to the finished attempt instead of
+        # repeating its state. Require a durable-view change, not a file layout.
+        self.assertTrue(snapshots["before-unlock"]["documents"]
+                        - snapshots["hosts-written"]["documents"])
+        self.assertTrue(snapshots["before-unlock"]["committed_serving"])
+        self.assertTrue(snapshots["before-unlock"]["finished"])
+        self.assertEqual(snapshots["before-unlock"], snapshots["after-return"])
+        self.assertIn("[RECEIPT]", result.stdout)
 
     def test_h4_load_dispatches_once_after_final_repair_before_unlock(self):
         for scenario in ("updated", "writer-refuses", "writer-raises"):

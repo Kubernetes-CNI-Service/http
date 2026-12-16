@@ -2187,6 +2187,7 @@ class ReleaseTransactionTests(unittest.TestCase):
         activation_action=None,
         after_parent_commit=None,
         start_services: bool = False,
+        before_owned_unlock=None,
     ):
         # P7 (T+, 2026-10-25) without its WAL-only real_dhcp_publish option (AP-b): the post-commit
         # publish is patched here and exercised for real by the test_committed_dhcp_* tests.
@@ -2217,7 +2218,8 @@ class ReleaseTransactionTests(unittest.TestCase):
         restore_links = mock.Mock()
         restore_prefix = mock.Mock()
         release_lock = mock.Mock()
-        runtime_backend = SimpleNamespace(name="supervisor")
+        runtime_backend = (LOAD.SystemdRuntimeBackend() if before_owned_unlock is not None
+                           else SimpleNamespace(name="supervisor"))
         runtime_plan = SimpleNamespace(
             listener_names=("eno2",), endpoint_ips=("192.0.2.10",),
         )
@@ -2231,7 +2233,40 @@ class ReleaseTransactionTests(unittest.TestCase):
                 LOAD, "active_project",
                 return_value=(active_project_value or self.project).resolve(),
             ))
-            stack.enter_context(mock.patch.object(LOAD, "acquire_deployment_lock", return_value=91))
+            if before_owned_unlock is None:
+                stack.enter_context(mock.patch.object(LOAD, "acquire_deployment_lock", return_value=91))
+            else:
+                import load_record_store
+                import fcntl
+                stack.enter_context(mock.patch.object(load_record_store, "RECORD_UID", os.geteuid()))
+                lock = self.root / ".deployment.lock"
+                # This original S12 method specifically models Native Linux. Keep the real
+                # temp lock/commit and service failure; never enter host service or key paths.
+                args.ssh_dir = self.root / "synthetic-ssh"
+                stack.enter_context(mock.patch.object(LOAD, "_require_root_for_load"))
+                # Use the real operator resolved from this owned project: the public-source
+                # prewrite gate verifies its UID before the injected service failure.
+                for boundary in ("repair_project_permissions","stop_native_ztp_monitors",
+                                 "publish_native_apache_listener_config","start_switch_collection_worker"):
+                    stack.enter_context(mock.patch.object(LOAD,boundary))
+                def held(fd):
+                    self.assertTrue(os.path.samestat(os.fstat(fd),lock.lstat()))
+                    with lock.open("rb") as peer:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(peer.fileno(),fcntl.LOCK_SH|fcntl.LOCK_NB)
+                stack.enter_context(mock.patch.object(LOAD,"_require_runtime_lock_guard",side_effect=held))
+                stack.enter_context(mock.patch.object(LOAD, "DEPLOYMENT_LOCK", lock))
+                stack.enter_context(mock.patch.object(
+                    LOAD, "acquire_deployment_lock",
+                    side_effect=lambda *, exclusive: LOAD.acquire_lock_path_descriptor(lock, exclusive=exclusive),
+                ))
+                real_release = LOAD.release_deployment_lock
+                def observe_release(fd):
+                    try:
+                        before_owned_unlock()
+                    finally:
+                        real_release(fd)
+                release_lock.side_effect = observe_release
             stack.enter_context(mock.patch.object(LOAD, "release_deployment_lock", release_lock))
             stack.enter_context(mock.patch.object(LOAD, "runtime_os", return_value="Linux"))
             stack.enter_context(mock.patch.object(LOAD, "supports_local_ztp_services", return_value=True))
@@ -2416,8 +2451,10 @@ class ReleaseTransactionTests(unittest.TestCase):
                 report_build.assert_called_once_with(
                     self.project, fake_parent,
                     published_dir=LOAD.ZTP_DIR / "config/publickey",
+                    **({"laptop_key_optional": True} if before_owned_unlock is not None else {}),
                 )
-                report_stage.assert_called_once_with(self.project, report_payload)
+                report_stage.assert_called_once_with(self.project, report_payload,
+                    **({"laptop_key_optional": True} if before_owned_unlock is not None else {}))
                 if failure_at == "publication":
                     report_discard.assert_not_called()
                 else:
@@ -9269,6 +9306,67 @@ print("actual-copied-validator-selected-B")
         self.assertEqual(1, quiesce.call_count)
         self.assertIn("load 流程完成", stdout.getvalue())
 
+    def test_native_postcommit_service_failure_records_failed_attempt_before_unlock(self):
+        # WP-14 R4-2/3/5 and req4-review S12 #3. Check the business state,
+        # not an implementation's JSON field names, filenames or reader CLI.
+        records = self.project / "99-output-ztp" / "load-records"
+        self.assertFalse(os.path.lexists(records))
+        events, states = [], set()
+
+        def service_failure(*args, **kwargs):
+            events.append("start")
+            raise LOAD.LoadError("synthetic service start failure")
+
+        def collect_values(value):
+            if isinstance(value, dict):
+                for item in value.values():
+                    collect_values(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect_values(item)
+            elif isinstance(value, str) and value in {"committed_then_failed", "committed_serving"}:
+                states.add(value)
+
+        def before_unlock():
+            events.append("unlock")
+            if not records.is_dir():
+                return
+            self.assertEqual(records, records.resolve(strict=True))
+            for folder, _, files in os.walk(records, followlinks=False):
+                for name in files:
+                    leaf = Path(folder) / name
+                    info = leaf.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                        continue
+                    try:
+                        payload = json.loads(leaf.read_bytes())
+                    except (UnicodeError, ValueError):
+                        continue  # Any non-record metadata is not evidence of an attempt.
+                    collect_values(payload)
+
+        output = io.StringIO()
+        with mock.patch.object(LOAD, "MANIFEST", self.ztp / ".setup_manifest"), \
+                mock.patch.object(LOAD, "preflight_services"), \
+                mock.patch.object(LOAD, "start_services", side_effect=service_failure) as start, \
+                redirect_stdout(output), redirect_stderr(output):
+            rc, caught, candidate, *_ = self._exercise_main_transaction_failure(
+                LOAD.LoadError("unused completion fixture"), failure_at="completion", start_services=True,
+                after_parent_commit=lambda: events.append("commit"), before_owned_unlock=before_unlock,
+            )
+        self.assertIsNone(caught)
+        self.assertEqual(1, rc)
+        self.assertTrue(candidate.committed and candidate.directory_synced)
+        start.assert_called_once()
+        self.assertEqual(["commit", "start", "unlock"], events)
+        self.assertIn("synthetic service start failure", output.getvalue())
+        self.assertEqual({"committed_then_failed"}, states)
+        self.assertIn("[RECEIPT]", output.getvalue())
+        rows = [row for row in output.getvalue().splitlines() if row.startswith("[RECEIPT]")]
+        self.assertEqual(1, len(rows))
+        self.assertIn("committed_then_failed", rows[0])
+        self.assertEqual([sys.executable, str(ROOT / "tools/load-record.py"), "show"],
+                         shlex.split(rows[0].split("查看：", 1)[1]))
+
     def test_main_visible_parent_sync_failure_stops_without_claiming_durable_commit(self) -> None:
         stderr = io.StringIO()
         with mock.patch.object(LOAD, "preflight_services") as preflight, \
@@ -9407,9 +9505,11 @@ print("actual-copied-validator-selected-B")
             "demo", "--skip-doca", "--download-doca", "--no-upgrade",
             "--ztp-monitor-scope", "prod", "--host-role=management-server",
         ]
+        captured_cwd = "/public/demo\nwith\x1b[31m tab\tquote'"
         with mock.patch.object(LOAD, "runtime_os", return_value="Linux"), \
+                mock.patch.dict(os.environ, {"HTTP_ZTP_RUNTIME_BACKEND": "systemd", "PWD": "/wrong"}), \
                 redirect_stderr(stderr):
-            result = LOAD.main(argv)
+            result = LOAD.main(argv, load_invocation={"cwd": captured_cwd})
 
         self.assertEqual(1, result)
         output = stderr.getvalue()
@@ -9419,6 +9519,67 @@ print("actual-copied-validator-selected-B")
         self.assertIn("--skip-doca --download-doca --no-upgrade", output)
         self.assertIn("--ztp-monitor-scope prod", output)
         self.assertNotIn("[SAFE] 受管服务保持停止", output)
+        rows = output.splitlines()
+        next_pos = next(i for i, row in enumerate(rows) if row.startswith("[NEXT]"))
+        receipt = rows[next_pos + 1]
+        self.assertTrue(receipt.startswith("[RECEIPT]"))
+        self.assertEqual(1, sum(x.startswith("[RECEIPT]") for x in rows))
+        self.assertIn(ascii(captured_cwd), receipt)
+        self.assertNotIn("/wrong", receipt)
+        self.assertIn("未确认本次完成回执", receipt)
+        self.assertEqual([sys.executable, str(ROOT / "tools/load-record.py"), "show"],
+                         shlex.split(receipt.split("查看：", 1)[1]))
+        self.assertFalse((self.project/"99-output-ztp/load-records").exists())
+
+    def test_native_receipt_hint_excludes_root_gate_and_other_backends(self):
+        # The ordinary user's original demand for sudo is a gate, not an attempt.
+        for role,backend,gate in (("management-server","systemd",True),
+                                  ("management-server","supervisor",False),
+                                  ("management-server","unrecognized",False),
+                                  ("workstation","systemd",False)):
+            with self.subTest(role=role,backend=backend,gate=gate):
+                stderr=io.StringIO()
+                out=io.StringIO()
+                args=["demo","--host-role",role]
+                if not gate: args.extend(["--skip-doca","--download-doca"])
+                with mock.patch.object(LOAD,"runtime_os",return_value="Linux"), \
+                     mock.patch.dict(os.environ,{"HTTP_ZTP_RUNTIME_BACKEND":backend}), \
+                     mock.patch.object(LOAD,"_require_root_for_load",side_effect=LOAD.LoadError("请用 sudo 运行")), \
+                     redirect_stdout(out), redirect_stderr(stderr):
+                    self.assertEqual(1,LOAD.main(args))
+                self.assertIn("[NEXT]",stderr.getvalue())
+                if gate: self.assertIn("请用 sudo 运行",stderr.getvalue())
+                self.assertNotIn("[RECEIPT]",out.getvalue()+stderr.getvalue())
+
+    def test_receipt_reader_command_works_from_an_unrelated_cwd_with_escaped_install_path(self):
+        # Printable paths (including spaces and quotes) still offer a usable command.
+        deploy=self.root/"owned install' root"
+        scripts=deploy/"tools"
+        scripts.mkdir(parents=True)
+        for name in ("load-record.py","deployment_lock.py","project_pointer.py","finished_project_state.py"):
+            shutil.copyfile(ROOT/"tools"/name,scripts/name)
+        hint=io.StringIO()
+        with mock.patch.object(LOAD,"__file__",str(deploy/"DAY0-Prepare/11-load.py")):
+            LOAD._native_receipt_hint({"cwd":"/public/\x1b\nrun"},"dry-run",file=hint)
+        self.assertNotIn("\x1b",hint.getvalue())
+        self.assertEqual(1,len(hint.getvalue().splitlines()))
+        command=shlex.split(hint.getvalue().split("查看：",1)[1])
+        self.assertEqual([sys.executable, str((scripts/"load-record.py").resolve()), "show"], command)
+        result=subprocess.run(command,cwd=self.root,capture_output=True,text=True,timeout=20,
+                              env=dict(os.environ,PYTHONDONTWRITEBYTECODE="1"))
+        self.assertEqual(3,result.returncode,result.stderr)
+        self.assertIn("没有已激活项目",result.stdout)
+        self.assertEqual({"tools"},{p.name for p in deploy.iterdir()})
+
+        hint=io.StringIO()
+        unsafe=self.root/"owned \x1b install'\nroot"
+        with mock.patch.object(LOAD,"__file__",str(unsafe/"DAY0-Prepare/11-load.py")):
+            LOAD._native_receipt_hint({"cwd":"/public/\x1b\nrun"},"dry-run",file=hint)
+        self.assertEqual(1,len(hint.getvalue().splitlines()))
+        self.assertNotIn("\x1b",hint.getvalue())
+        self.assertIn("[RECEIPT]",hint.getvalue())
+        self.assertEqual("安装路径含控制字符或不可打印字符，不生成命令；请在安装目录手动查看 load-record.py 帮助",
+                         hint.getvalue().split("查看：",1)[1].strip())
 
     def test_main_value_error_rolls_back_links_parent_temp_and_services(self) -> None:
         (
@@ -13400,6 +13561,23 @@ class InterruptedLoadReceiptRecoveryTests(unittest.TestCase):
         self.marker.unlink()   # the same dry-run without the marker prints the same
         without_marker = self._run("--dry-run", setup=lambda *_args, **_kwargs: None)
         self.assertEqual(without_marker[:3], with_marker[:3])
+
+    def test_native_dry_run_next_and_receipt_without_writes(self):
+        before=self._tree()
+        rc,out,err,_=self._run("--dry-run", setup=lambda *_a,**_kw:None, patches={
+            "service_runtime_backend": lambda: LOAD.SystemdRuntimeBackend(),
+            "acquire_deployment_lock": mock.Mock(side_effect=AssertionError("dry-run locked"))})
+        self.assertEqual(0,rc,err)
+        self.assertEqual(before,self._tree())
+        self.assertFalse((self.project/"99-output-ztp/load-records").exists())
+        rows=out.splitlines()
+        pos=next(i for i,row in enumerate(rows) if row.startswith("[NEXT] dry-run 已完成"))
+        self.assertEqual(1,sum(row.startswith("[RECEIPT]") for row in rows))
+        self.assertTrue(rows[pos+1].startswith("[RECEIPT]"))
+        self.assertIn("原目录 未采集",rows[pos+1])  # direct main has no caller snapshot
+        self.assertIn("dry-run",rows[pos+1])
+        self.assertEqual([sys.executable,str(ROOT/"tools/load-record.py"),"show"],
+                         shlex.split(rows[pos+1].split("查看：",1)[1]))
 
     @classmethod
     def _killed_load_child(cls, config_path: str) -> None:

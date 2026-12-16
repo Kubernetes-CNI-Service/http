@@ -2613,6 +2613,55 @@ class UploadPackageContractTests(unittest.TestCase):
                     1, package_filter.reasons.get("README documentation", 0),
                 )
 
+    def test_native_load_records_never_enter_download_archives(self):
+        # WP-14 / Q-119 R4-2: keep normal downloaded results, not Native LOAD records.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            workspace, day0, project = self._minimal_package_workspace(base)
+            receipts = project / "99-output-ztp/load-records"
+            (receipts / "attempts").mkdir(parents=True)
+            receipts.chmod(0o700)
+            for relative in ("current-success.json", "attempts/public-test.json"):
+                leaf = receipts / relative
+                leaf.write_bytes(b'{"fixture":"synthetic load record"}\n')
+                leaf.chmod(0o600)
+
+            retained = {
+                "99-output-ztp/status.json": b'{"fixture":"normal status"}\n',
+                "99-output-ztp/load-records-notes.json": b'{"fixture":"ordinary sibling"}\n',
+            }
+            for relative, content in retained.items():
+                (project / relative).write_bytes(content)
+
+            prefix = f"DAY0-Prepare/{project.name}/"
+            excluded = prefix + "99-output-ztp/load-records"
+            cases = (
+                ("project", [str(project)]),
+                ("all-day0", ["--all-day0"]),
+                ("full-workspace", ["--full-workspace", "-p", str(project)]),
+            )
+            with mock.patch.multiple(
+                package, ROOT=workspace, DAY0=day0,
+                MANIFEST=workspace / "ztp/.setup_manifest",
+                TOOLS_DIR=workspace / "tools",
+            ):
+                for scope, arguments in cases:
+                    with self.subTest(scope=scope):
+                        output = base / f"download-{scope}.tar.gz"
+                        with mock.patch("sys.stdout", new_callable=io.StringIO):
+                            self.assertEqual(0, download_tool.main([*arguments, "-o", str(output)]))
+                        with tarfile.open(output, "r:gz") as archive:
+                            names = {name.rstrip("/") for name in archive.getnames()}
+                            self.assertIn(prefix + "02-devices_config.csv", names)
+                            for relative, expected in retained.items():
+                                self.assertIn(prefix + relative, names)
+                                with archive.extractfile(prefix + relative) as stream:
+                                    self.assertEqual(expected, stream.read())
+                            self.assertEqual([], sorted(
+                                name for name in names
+                                if name == excluded or name.startswith(excluded + "/")
+                            ))
+
     def test_package_bytes_are_reproducible_across_clock_and_output_name(self):
         """The same governed tree produces one byte-identical tar.gz."""
         with tempfile.TemporaryDirectory() as directory:

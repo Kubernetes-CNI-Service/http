@@ -101,6 +101,95 @@ def _assert_governed_writer_is_classified(
         )
 
 
+# LR writes private records, not Monitor authorities. Check destinations and
+# ordering as well as the ordinary full-tree sink scan, not local spellings.
+def _lr_receipt_writes_bound(store: ast.Module, load: ast.Module) -> bool:
+    main = next(n for n in load.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    order = ("acquire_deployment_lock", "load_record_store.begin", "stop_native_ztp_monitors",
+             "confirm_service_start", "_apply_current_native_h4", "finish", "release_deployment_lock")
+    sites = sorted((n for n in ast.walk(main) if isinstance(n, ast.Call)), key=lambda n: n.lineno)
+    selected = []
+    for n in sites:
+        name = "finish" if isinstance(n.func, ast.Attribute) and n.func.attr == "finish" else ast.unparse(n.func)
+        if name in order:
+            selected.append((name, n))
+    if tuple(name for name, _ in selected) != order:
+        return False
+    finish, release = selected[-2][1], selected[-1][1]
+    if not any({finish, release} <= {n for s in t.finalbody for n in ast.walk(s)}
+               for t in ast.walk(main) if isinstance(t, ast.Try)):
+        return False
+
+    calls = [n for n in ast.walk(store) if isinstance(n, ast.Call)]
+    directories = sorted((getattr(n.args[0], "attr", ""), ast.literal_eval(n.args[1]), ast.literal_eval(n.args[2]))
+                         for n in calls if ast.unparse(n.func) == "directory")
+    if directories != [("out", "load-records", 0o700), ("proj", "99-output-ztp", 0o755)]:
+        return False
+    constants = {n.value for n in ast.walk(store) if isinstance(n, ast.Constant)}
+    if not {"current_success.json", "attempt-", ".json", ".lr-", ".tmp"} <= constants:
+        return False
+    # Derive leaf bindings from the method signature and each call's receiver.
+    put = next(n for n in ast.walk(store) if isinstance(n, ast.FunctionDef) and n.name == "put")
+    destination = put.args.args[1].arg
+    puts = sorted((n for n in calls if isinstance(n.func, ast.Attribute) and n.func.attr == "put"),
+                  key=lambda n: n.lineno)
+    if len(puts) != 4:
+        return False
+    finished, promote, abandon, started = puts
+    if (any(ast.unparse(c.args[0]) != ast.unparse(c.func.value) + ".name" for c in (finished, started))
+            or ast.unparse(promote.args[0]) != "SUCCESS" or not isinstance(abandon.args[0], ast.Name)):
+        return False
+    scratch = [ast.unparse(n.targets[0]) for n in put.body if isinstance(n, ast.Assign)
+               and ast.unparse(n.value) == "'.lr-' + secrets.token_hex(16) + '.tmp'"]
+    if len(scratch) != 1:
+        return False
+    tmp, = scratch
+    # Bind cleanup to the created temporary and the actual loop fields for
+    # (leaf, stat) leftovers and (sequence, leaf, row) expired attempts.
+    cleanup = {n: tmp for n in ast.walk(put) if isinstance(n, ast.Call) and ast.unparse(n.func) == "os.unlink"}
+    groups = {len(c.args[0].elts): ast.unparse(c.func.value) for c in calls
+              if isinstance(c.func, ast.Attribute) and c.func.attr == "append" and isinstance(c.args[0], ast.Tuple)}
+    for loop in ast.walk(store):
+        if not isinstance(loop, ast.For) or not isinstance(loop.target, ast.Tuple):
+            continue
+        fields = loop.target.elts
+        for n in ast.walk(loop):
+            if isinstance(n, ast.Call) and ast.unparse(n.func) == "os.unlink":
+                source = groups.get(2) if len(fields) == 2 else f"sorted({groups.get(3)})[:-19]"
+                if len(fields) not in (2, 3) or ast.unparse(loop.iter) != source:
+                    return False
+                cleanup[n] = ast.unparse(fields[-2])
+    seen = []
+    for call in calls:
+        op = ast.unparse(call.func)
+        if op == "os.open":
+            if not any(isinstance(f, ast.Attribute) and f.attr in
+                       {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"} for f in ast.walk(call.args[1])):
+                continue
+            flags = {f.attr for f in ast.walk(call.args[1]) if isinstance(f, ast.Attribute)}
+            if (ast.unparse(call.args[0]) != tmp
+                    or flags != {"O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW", "O_CLOEXEC"}
+                    or len(call.args) != 3 or ast.literal_eval(call.args[2]) != 0o600):
+                return False
+        elif op == "os.replace":
+            if [ast.unparse(a) for a in call.args] != [tmp, destination]:
+                return False
+        elif op == "os.unlink":
+            if len(call.args) != 1 or ast.unparse(call.args[0]) != cleanup.get(call):
+                return False
+        elif op not in {"os.mkdir", "os.remove", "os.rename", "os.link", "os.symlink"}:
+            continue
+        seen.append(op)
+        if op == "os.mkdir":
+            if len(call.args) != 2 or [k.arg for k in call.keywords] != ["dir_fd"]:
+                return False
+        else:
+            fields = {"src_dir_fd", "dst_dir_fd"} if op == "os.replace" else {"dir_fd"}
+            if fields != {k.arg for k in call.keywords if isinstance(k.value, ast.Attribute) and k.value.attr == "fd"}:
+                return False
+    return sorted(seen) == ["os.mkdir", "os.open", "os.replace", "os.unlink", "os.unlink", "os.unlink"]
+
+
 def first_call_line(function: ast.FunctionDef, name: str) -> int:
     matches = []
     for node in ast.walk(function):
@@ -1857,6 +1946,11 @@ def _source_bound_native_rename_calls(
     return result
 
 
+def _has_native_receipts(tree: ast.AST) -> bool:
+    return any(isinstance(n, ast.FunctionDef) and n.name == "_native_receipt_hint"
+               for n in getattr(tree, "body", ()))
+
+
 def _source_bound_load_report_path(
     load_tree: ast.AST, report_tree: ast.AST,
 ) -> dict[str, ast.AST]:
@@ -1866,6 +1960,19 @@ def _source_bound_load_report_path(
     source edit. This is a narrow path certificate, not WDISC completeness or
     a general permission to discharge unknown destinations in either module.
     """
+    # LR: certify the reviewed current pair directly. No extra inverse data,
+    # offsets or unbound changes; keep the previous NS2/NS3 route for old pairs.
+    if _has_native_receipts(load_tree):
+        # R039's reviewed pre-move reader is the only other positive.
+        load_pins = {
+            "570c47a49e0f161518f844ce5a049379a3cfb6dc68c9e9394fb6e7d405364b01",
+            "3ea01b6b476eb0b224ccba13b301c0ac9abeee148b88c43ecd3fdd5f6eb699de",
+        }
+        if (_reviewed_source_ast_sha256(load_tree) not in load_pins or
+                _reviewed_source_ast_sha256(report_tree) !=
+                "b01d4916296ccae5f1e2ae854c39e12cb27372f92bd90e0677abb31137fd9329"):
+            return {}
+        return _load_report_structural_path(load_tree, report_tree)
     # v3.1.6 NS2 (http dev 2026-11-26 03:4x, NS2 pending point 3): the two pins below are not re-pinned.
     # The exact generated NS2 DATA layer is restored on private copies first; a refused layer withdraws.
     # v3.1.6 NS3 (R-036/P054): its exact generated 11-load.py DATA layer precedes NS2.
@@ -1912,6 +2019,8 @@ def _load_report_structural_path(
     module's same function (main, or the report commit), so a proof never references a private copy.
     v3.1.6 NS3: the NS3 inverse of 11-load.py runs before the NS2 one (ns3_load_report_source_layer).
     """
+    if _has_native_receipts(load_tree):
+        return _reviewed_load_report_structural_path(load_tree, report_tree)
     restored = _restore_r039_load_report_trees(load_tree, report_tree)
     if restored is None:
         return {}
@@ -2001,9 +2110,8 @@ def _reviewed_load_report_structural_path(
                         if isinstance(node, ast.Assign) and len(node.targets) == 1
                         and isinstance(node.targets[0], ast.Name)
                         and node.targets[0].id == "report_candidate"]
-    if candidate_values != [
-        "None", "generation_report.prepare_generation_report(project, actual_key_report)",
-    ]:
+    policy = ", **native_key_policy" if _has_native_receipts(load_tree) else ""
+    if candidate_values != ["None", f"generation_report.prepare_generation_report(project, actual_key_report{policy})"]:
         return {}
     calls = [node for node in _walk_local_scope(main) if isinstance(node, ast.Call)]
     quiesce = [node for node in calls
@@ -6904,6 +7012,65 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                     self.assertRaisesRegex(AssertionError, "WDISC_UNRESOLVED"):
                 governed_external_sink_calls(ast.parse(changed), summaries)
 
+    def test_native_lr_receipt_write_registry_is_not_a_quiesce_exception(self) -> None:
+        """WP-14 OD-4(3): observe receipt-only writes; source or phase drift must not pass."""
+        store = (ROOT / "tools/load_record_store.py").read_text(encoding="utf-8")
+        load = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
+        self.assertTrue({"load-records", "current_success.json"}.isdisjoint(GOVERNED_AUTHORITY_NAMES))
+        self.assertEqual(set(), literal_governed_mutation_sinks(
+            ast.parse(store), "tools/load_record_store.py"))
+        self.assertTrue(_lr_receipt_writes_bound(ast.parse(store), ast.parse(load)))
+        # Local renaming does not redirect a write or alter the deployment lock.
+        renamed = ast.parse(store)
+        for node in ast.walk(renamed):
+            if isinstance(node, ast.Name) and node.id == "temp":
+                node.id = "scratch_leaf"
+        self.assertTrue(_lr_receipt_writes_bound(renamed, ast.parse(load)))
+        for op, index in (("os.replace", 1), ("put", 0)):
+            with self.subTest(wrong_leaf=op):
+                wrong = ast.parse(store)
+                method = "finish" if op == "put" else "put"
+                body = next(n for n in ast.walk(wrong) if isinstance(n, ast.FunctionDef) and n.name == method)
+                call = next(n for n in ast.walk(body) if isinstance(n, ast.Call) and (
+                    ast.unparse(n.func) == op or (isinstance(n.func, ast.Attribute) and n.func.attr == op)))
+                call.args[index] = ast.Constant("other.json")
+                self.assertFalse(_lr_receipt_writes_bound(wrong, ast.parse(load)))
+        for i in range(3):
+            with self.subTest(wrong_unlink=i):
+                wrong = ast.parse(store)
+                deletes = [n for n in ast.walk(wrong) if isinstance(n, ast.Call) and ast.unparse(n.func) == "os.unlink"]
+                deletes[i].args[0] = ast.Constant("other.json")
+                self.assertFalse(_lr_receipt_writes_bound(wrong, ast.parse(load)))
+        for label, text, old, new in (
+            ("outside directory", store, 'directory(a.out,"load-records",0o700)', 'directory(a.out,"other",0o700)'),
+            ("replace in parent", store, "dst_dir_fd=self.fd", "dst_dir_fd=self.out"),
+            ("unlink in parent", store, "os.unlink(name,dir_fd=a.fd)", "os.unlink(name,dir_fd=a.out)"),
+            ("permanent leaf", store, 'SUCCESS = "current_success.json"', 'SUCCESS = "current-release.json"'),
+            ("additional real release writer", store, "self.put(SUCCESS,record)",
+             'self.put(SUCCESS,record)\n            os.unlink("current-release.json",dir_fd=self.out)'),
+            ("missing started entry", load, "receipt_attempt = load_record_store.begin(",
+             "receipt_attempt = other_store.begin("),
+        ):
+            with self.subTest(label=label):
+                self.assertIn(old, text)
+                mutated = text.replace(old,new)
+                observed = _lr_receipt_writes_bound(ast.parse(mutated if text is store else store),
+                                                   ast.parse(mutated if text is load else load))
+                self.assertFalse(observed)
+        stop = "            stop_native_ztp_monitors(HTTP_ROOT)\n            native_monitor_quiesced = True"
+        begin = "                    receipt_attempt = load_record_store.begin("
+        self.assertEqual((1, 1), (load.count(stop), load.count(begin)))
+        inverted = load.replace(stop, "            native_monitor_quiesced = True").replace(
+            begin, "                    stop_native_ztp_monitors(HTTP_ROOT)\n" + begin)
+        self.assertFalse(_lr_receipt_writes_bound(ast.parse(store), ast.parse(inverted)))
+        # Guard the classifier itself: never bless an actual release overwrite just
+        # because the producing file is the new receipt store.
+        added = store.replace("self.put(SUCCESS,record)", 'self.put(SUCCESS,record)\n            os.unlink("current-release.json",dir_fd=self.out)')
+        found = literal_governed_mutation_sinks(ast.parse(added), "tools/load_record_store.py")
+        self.assertIn("finish", found)
+        with self.assertRaisesRegex(AssertionError, "unclassified governed mutation sink"):
+            _assert_governed_writer_is_classified("tools/load_record_store.py", found, set(), {})
+
     def test_governed_writers_are_derived_from_real_mutation_sinks(self) -> None:
         """W-1 walks from governed mutations, never from existing stop callers."""
         # Each row names a real production mutation sink and the supported
@@ -6975,6 +7142,10 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                 else:
                     repository_summaries[name] = (parameters, set(indices))
 
+        # A private receipt is not a fifth Monitor authority. Check it in W-1
+        # and STILL run the ordinary governed classification for every source.
+        self.assertTrue(_lr_receipt_writes_bound(
+            production_trees["tools/load_record_store.py"], production_trees["DAY0-Prepare/11-load.py"]))
         for relative, tree in production_trees.items():
             relative_path = Path(relative)
             discovered = literal_governed_mutation_sinks(tree, relative)
@@ -7578,6 +7749,30 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
              "_checked_splitter_sources(project.parent, selected)"),
             ("unchecked_final", "final_eth, _, _ = _checked_splitter_sources(selected_project, selected)",
              "final_eth, _, _ = _checked_splitter_sources(selected_project.parent, selected)"),
+        ):
+            with self.subTest(variant=label):
+                self.assertEqual(1, load.count(before))
+                self.assertEqual({}, _source_bound_load_report_path(ast.parse(load.replace(before, after)), report))
+
+    def test_lr_receipt_source_keeps_only_the_original_native_load_report_roles(self) -> None:
+        load = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
+        report = ast.parse((ROOT / "tools/generation_report.py").read_text(encoding="utf-8"))
+        self.assertEqual({"native_guard", "quiesce", "handoff", "mutation"},
+                         set(_source_bound_load_report_path(ast.parse(load), report)))
+        for label, before, after in (
+            ("wrong_p2p_origin", 'source="transfer_receipt" if receipt is not None else',
+             'source="flag" if receipt is not None else'),
+            ("wrong_mini_origin", '"source": "flag" if mini_source_file is not None else "auto_resolved"',
+             '"source": "auto_resolved" if mini_source_file is not None else "flag"'),
+            ("unbound_recovered_path", 'receipt_effective["p2p"]["value"] = parent_release["input_sources"]["p2p"]["path"]',
+             'receipt_effective["p2p"]["value"] = "p2p.xlsx"'),
+            ("wrong_import_batch", 'receipt_effective["import_source_timestamp"] = import_snapshot.source_name',
+             'receipt_effective["import_source_timestamp"] = import_output_timestamp'),
+            ("interactive_authority", 'return decided(False, "non_tty_default")', 'return decided(True, "answer")'),
+            ("wrong_generation", "expected_manifest_sha256=receipt_parent_sha,",
+             "expected_manifest_sha256=None,"),
+            ("workstation_pretends_to_be_management", 'if platform_name == "linux" and declared_role == "management-server":',
+             'if platform_name == "linux" and declared_role == "workstation":'),
         ):
             with self.subTest(variant=label):
                 self.assertEqual(1, load.count(before))

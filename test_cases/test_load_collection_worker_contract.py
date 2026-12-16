@@ -250,6 +250,9 @@ class SystemdLoadMainFixture:
         with ExitStack() as stack:
             for name, value in defaults.items():
                 stack.enter_context(mock.patch.object(load, name, value, create=(name == "input")))
+            # load_script releases its temporary import path when it returns;
+            # the installed CLI keeps its own tools/ available throughout main().
+            stack.enter_context(mock.patch.object(load.sys, "path", [str(ROOT / "tools"), *load.sys.path]))
             stack.enter_context(mock.patch.object(load.sys, "stdin", _FakeStdin(tty)))
             stack.enter_context(redirect_stdout(stdout))
             stack.enter_context(redirect_stderr(stderr))

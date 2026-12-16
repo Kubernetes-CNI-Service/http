@@ -38,7 +38,8 @@ HELP_EPILOG = """
      ztp、monitor 或 tools 源代码，因此下载到本地后不会覆盖本地代码。
   3. 项目包完整保留规划输入、99-output-*、ZTP 状态、历史监控、备份、
      大文件和历史结果内部软连接，不做文件大小过滤。README 文档、macOS 元数据、旧 old/staging、
-     已下载/上传的传输归档和管理服务器 key marker 不属于项目数据，会被排除。各 99-output-* 下
+     已下载/上传的传输归档和管理服务器 key marker 不属于项目数据，会被排除。
+     Native load 的调用回执（项目的 99-output-ztp/load-records/）只留在管理服务器，不包含在任何下载包中。各 99-output-* 下
      可重建的 latest 链接不打包，避免运行中切换造成归档断链；import 会在本地
      给出切换最新完整 ZTP 报告的命令。由 load 注入的
      管理服务器公钥例外：归档内只保留同名空占位文件。
@@ -194,14 +195,18 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
 
     def sanitize_project_archive(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
         name = info.name.removeprefix("./")
-        shared_reason = package_core.transfer_exclude_reason(PurePosixPath(name))
+        path = PurePosixPath(name)
+        if package_core.is_project_load_record(path):
+            omit("private native load records")
+            return None
+        shared_reason = package_core.transfer_exclude_reason(path)
         if shared_reason:
             omit(shared_reason)
             return None
         if name in managed_names:
             omit("management-server public key")
             return None
-        parts = PurePosixPath(name).parts
+        parts = path.parts
         if len(parts) >= 3 and parts[0] == "DAY0-Prepare":
             entry_class = package_core.classify_project_entry(
                 PurePosixPath(*parts[2:])
