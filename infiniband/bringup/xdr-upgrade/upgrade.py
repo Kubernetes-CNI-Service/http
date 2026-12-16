@@ -405,13 +405,14 @@ def parser(out=None):
     tune = p.add_argument_group("link and concurrency")
     tune.add_argument("--server-link", choices=("1G", "2G", "10G", "20G", "25G", "40G", "50G", "100G", "200G", "400G"),
                       help="override the detected ztp-server link speed")
-    tune.add_argument("--in-flight", type=int, default=32, help="switches between dispatch and verification (1-64)")
-    tune.add_argument("--check-workers", type=int, default=16,
-                      help="parallel prechecks and post-upgrade verifications (default: 16)")
-    tune.add_argument("--upgrade-workers", type=int, default=8,
-                      help="parallel upgrade dispatches, per component (default: 8)")
-    tune.add_argument("--probe-workers", type=int, default=16,
-                      help="parallel reboot probes: ping, TCP/22 and SSH status reads (default: 16)")
+    tune.add_argument("--in-flight", type=int, default=64,
+                      help="switches between dispatch and verification (1-128; default: %(default)s)")
+    tune.add_argument("--check-workers", type=int, default=32,
+                      help="parallel prechecks and post-upgrade verifications (1-64; default: %(default)s)")
+    tune.add_argument("--upgrade-workers", type=int, default=48,
+                      help="parallel upgrade dispatches, per component (1-64; default: %(default)s)")
+    tune.add_argument("--probe-workers", type=int, default=32,
+                      help="parallel reboot probes: ping, TCP/22 and SSH status reads (1-64; default: %(default)s)")
     tune.add_argument("--relay-fanout", type=int, default=4, help="switches one holder serves at a time")
     tune.add_argument("--relay-transfers", type=int, default=32, help="relay transfers at a time")
     tune.add_argument("--progress-seconds", type=float, default=30.0,
@@ -461,7 +462,7 @@ def _validate(args):
         problems.append("--method scp needs --mgmt-server, --mgmt-user and --scp-known-hosts; correct form: "
                         "--method scp --mgmt-server MGMT_SERVER --mgmt-user MGMT_USER "
                         "--scp-known-hosts SCP_KNOWN_HOSTS")
-    for name, low, high in (("in_flight", 1, 64), ("check_workers", 1, 32), ("upgrade_workers", 1, 32),
+    for name, low, high in (("in_flight", 1, 128), ("check_workers", 1, 64), ("upgrade_workers", 1, 64),
                             ("probe_workers", 1, 64), ("relay_fanout", 1, 8), ("relay_transfers", 1, 64)):
         if not low <= getattr(args, name) <= high:
             problems.append(f"--{name.replace('_', '-')} must be {low}..{high}")

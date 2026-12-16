@@ -90,7 +90,7 @@ HISTORICAL_PRODUCTION_PINS = {
 PRODUCTION_PINS = MappingProxyType({
     'infiniband/bringup/xdr-upgrade/upgrade-component.sh': (9702, '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
     'infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh': (594, 'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2'),
-    'infiniband/bringup/xdr-upgrade/upgrade.py': (76600, 'eb4ff1d4c4b8a5fdc2c39e2e6511bee8ec092045026da07b659660575e8004f6'),
+    'infiniband/bringup/xdr-upgrade/upgrade.py': (76693, 'b7b4cf8c374a1076a6428f6fd3dad0c012f345144edf08480e819b3240776488'),
     'infiniband/bringup/xdr-upgrade/upgrade.sh': (348, '0ddbbf01f920bb3f4d6dcd9406083c8ca407d8edba94aad49669b8bb36899e65'),
     'tools/ib_bringup_runtime_guard.py': (3480, 'f8f7815ec8438d21749d1a0bda3bf3ae47d485cf40e81e98ddcf594fc447f594'),
     'tools/ibsw_upgrade_access.py': (17034, 'eebf445a0fc4eec927bac159f88df888e66854fe1955cf9060dba73cc4918795'),

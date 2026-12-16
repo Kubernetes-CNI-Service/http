@@ -10,6 +10,7 @@ progress block showing every queue; and the single verification retry after a ti
 query (owner 2026-10-23); a switch refusing the password holds the prechecks (field 2026-10-24).
 """
 import hashlib
+import errno
 import io
 import json
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -346,7 +348,90 @@ class World:
         return [(t, host, detail) for t, k, host, detail in self.ops.log if k == kind]
 
 
+class DescriptorBudgetTest(unittest.TestCase):
+    """Q-136: fake the resource port; never change the test process or the host."""
+    def calls(self, soft, hard, errors=(), platform="linux"):
+        with mock.patch.object(engine, "resource", autospec=True) as port, mock.patch.object(engine.sys, "platform", platform):
+            port.RLIM_INFINITY = -1
+            port.RLIMIT_NOFILE = 8
+            port.getrlimit.return_value = (soft, hard)
+            port.setrlimit.side_effect = list(errors) + [None]
+            engine.Engine._raise_fd_limit(None)
+            port.getrlimit.assert_called_once_with(8)
+            return port.setrlimit.call_args_list
+
+    def test_targets_soft_limit_and_preserves_hard_limit(self):
+        for hard, target in ((-1, 16384), (8192, 8192), (65536, 16384)):
+            with self.subTest(hard=hard):
+                self.assertEqual([mock.call(8, (target, hard))], self.calls(1024, hard))
+
+    def test_never_lowers_unlimited_or_sufficient_soft_limit(self):
+        for soft in (-1, 16384, 32768):
+            with self.subTest(soft=soft):
+                self.assertEqual([], self.calls(soft, -1))
+
+    def test_darwin_unlimited_hard_retries_at_4096_once_without_lowering(self):
+        for error in (ValueError("above platform cap"), OSError(22, "invalid limit")):
+            with self.subTest(error=type(error).__name__):
+                self.assertEqual([mock.call(8, (16384, -1)), mock.call(8, (4096, -1))],
+                                 self.calls(256, -1, [error, error], "darwin"))
+        self.assertEqual([mock.call(8, (16384, -1))], self.calls(8192, -1, [ValueError()], "darwin"))
+
+    def test_failed_raise_is_nonfatal(self):
+        self.assertEqual([mock.call(8, (8192, 8192))], self.calls(256, 8192, [OSError()]))
+        self.assertEqual([mock.call(8, (16384, -1))],
+                         self.calls(256, -1, [OSError(errno.EPERM, "denied")], "darwin"))
+
+
 class EngineTest(unittest.TestCase):
+    def test_probe_progress_reports_pool_wait_separately_from_tracker_queues(self):
+        """WP-17: the two device queues are not the number of pending probe jobs."""
+        world = World(self, [f"s{i}" for i in range(40)], in_flight=64, check_workers=12)
+        fleet = world.engine
+        fleet.phase = "os"
+        fleet.clock = lambda: fleet.started + 1
+        for i, dev in enumerate(fleet.devs.values()):
+            dev.state, dev.state_since = "PROBING", fleet.started
+            enroll = fleet.tracker.add if i < 18 else fleet.tracker.requeue_rebooting
+            enroll(dev.host, now=fleet.started, dispatched_at=fleet.started, boot_before="b0")
+        actions, expired = fleet.tracker.due(fleet.clock())
+        self.assertEqual((40, []), (len(actions), expired))
+        # Simulated instantaneous pool samples; no threads, wall-clock waits or real upgrades.
+        for name, size, sample in (("check", 12, (12, 1, 4)), ("probe", 32, (29, 11, 7)),
+                                   ("os", 48, (0, 0, 0)), ("fw", 48, (0, 0, 0))):
+            fleet.pools[name] = mock.Mock(size=size)
+            fleet.pools[name].stats.return_value = sample
+        fleet._print_progress(force=True)
+        text = " ".join(world.out.getvalue().split())
+        self.assertIn("check busy 12/12 queued 1 longest-wait 4s", text)
+        self.assertIn("probe upgrading-Q 18 ", text)
+        self.assertIn("rebooting-Q 22 ", text)
+        self.assertIn("threads busy 29/32 queued 11 longest-wait 7s", text)
+
+    def test_status_and_ladder_timeline_record_each_probe_queue_wait(self):
+        """WP-17: record waiting for a thread, not elapsed time or action duration."""
+        fleet = World(self, ["s0"]).engine
+        fleet.clock = lambda: fleet.started + 1
+        fleet.tracker.add("s0", now=fleet.started, dispatched_at=fleet.started, boot_before="b0")
+        for expected, result, waited in (
+            ("status", {"kind": "ok", "boot_id": "b1"}, 0.125),
+            ("ping", "reply", 0.0),
+            ("tcp", True, 0.0),
+            ("ladder", {"kind": "nvued_down"}, 0.375),
+        ):
+            actions, expired = fleet.tracker.due(fleet.clock())
+            self.assertEqual([], expired)
+            (host, action, token), = actions
+            self.assertEqual(("s0", expected), (host, action))
+            fleet.outstanding += 1
+            fleet._handle(engine.Event("probe", host, result=result, info={"action": action, "token": token},
+                                       waited=waited, seconds=0.5))
+        timeline = fleet.evidence.directory("s0") / "timeline.jsonl"
+        rows = [json.loads(line) for line in timeline.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([("status", "ok", 0.125), ("ladder", "nvued_down", 0.375)],
+                         [(r["probe"], r["result"]["kind"], r.get("queued_seconds")) for r in rows
+                          if r.get("probe") in ("status", "ladder")])
+
     def test_canary_first_relay_inside_each_leaf_and_direct_small_packages(self):
         hosts = [f"a{i}" for i in range(5)] + [f"b{i}" for i in range(5)]
         groups = {host: ("leaf-a" if host.startswith("a") else "leaf-b") for host in hosts}
@@ -630,11 +715,11 @@ class VerifyRetryTest(unittest.TestCase):
         options = engine.Options(run_id="r1", selected=("os",), upgrade=True, link=None, groups={})
         self.assertEqual(options.verify_retry_seconds, 30.0)
 
-    def test_sixteen_check_workers_by_default_and_the_upgrade_blast_radius_unchanged(self):
-        """O2 2026-10-24: prechecks and verifications are read-only SSH (v1 preflights ran 16 wide on 192
-        switches); upgrade workers stay 8 and in-flight stays 32 (many spines rebooting at once is a fabric risk)."""
+    def test_fresh_project_worker_defaults(self):
+        """Q-136: direct Engine callers use the same defaults as the entry point."""
         options = engine.Options(run_id="r1", selected=("os",), upgrade=True, link=None, groups={})
-        self.assertEqual((options.check_workers, options.upgrade_workers, options.in_flight), (16, 8, 32))
+        self.assertEqual((options.check_workers, options.upgrade_workers, options.in_flight, options.probe_workers),
+                         (32, 48, 64, 32))
 
     def test_a_timed_out_verification_runs_once_more_after_the_pause_and_passes(self):
         for code in ("COMMAND_TIMEOUT", "CHANNEL_FAILED"):

@@ -114,7 +114,7 @@ python3 -B upgrade.py --project <项目目录> --devices 'sw01,sw02' --plan --cr
   另外列出停留过久的设备。
 - **防重复下发**：下发前在同一会话内复查。设备上还有升级步骤在跑记 BUSY；本次开机以来请求过安装记
   `PREVIOUS_INSTALL_PENDING`。两者都不下发，记 REVIEW_REQUIRED。发出启动命令前先写 `dispatch.json`（REQUESTED）。
-- **并发默认值**：检查 worker 16（只读），升级 worker 8，在途 32。
+- **新部署的并发默认值**：检查 32、升级 48、探测 32（各可设 1～64）；在途 64（可设 1～128）。显式指定的旧默认值仍然有效。
 - **汇总里的「MANAGEMENT KEY REJECTED」**：预检时管理公钥被拒的设备单独列出，只报告。不需要安装的设备公钥不会被改，
   带 `--upgrade` 重跑也补不上，汇总给出 `ssh-copy-id -i <管理公钥> admin@<地址>`；只读计划既没带 `--password` 也没带 `--credentials-fd` 时说明没有尝试密码。
 - **Ctrl-C**：第一次停止新的分发和下发，继续跟踪在途设备直到有结果；第二次立即退出，在途设备记 UNKNOWN。

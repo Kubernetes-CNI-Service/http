@@ -3196,11 +3196,11 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   - 管理密钥对、`~/.ssh/known_hosts` 里每台交换机的条目、P2P 文件。
 - 步骤与预期：
   1. `python3 -B infiniband/bringup/xdr-upgrade/upgrade.py --project <项目> --plan`：打印 `[LINK]`、`[GROUPS]`、`[PREFLIGHT PROGRESS]` 和汇总，不在任何交换机上留下 `.ibsw-*` 目录，也不改 authorized_keys（v3.1.9 指导 WP-4b；`upgrade.py::parser`）。
-  2. 选 2–3 台用 `--devices` 做小批量 `--upgrade -y`：金丝雀先完成全部跳数；其余设备的镜像在金丝雀运行期间分发；探测按 upgrading Q 30 秒 ping、2 分钟 SSH，rebooting Q 15 秒 ping → TCP/22 → SSH boot_id → nvued → `nv show system version` 推进；验证通过后记 UPGRADED。
-  3. 扩大到一个 OOB leaf 的全部交换机。
-  4. ztp-server 是 1G 时：每个 OOB leaf 只从服务器拉一次，其余由同组持有者用 scp + 密码接力；持有者在服务期间不重启。
+  2. 选 2–3 台用 `--devices` 做小批量 `--upgrade -y`：金丝雀先完成全部跳数；其余设备的镜像在金丝雀运行期间分发；探测按 upgrading Q 30 秒 ping、2 分钟 SSH，rebooting Q 15 秒 ping → TCP/22 → SSH boot_id → nvued → `nv show system version` 推进；验证通过后记 UPGRADED（同目录 `DESIGN.md` 设计 §3 流程、§6 探测）。
+  3. 扩大到一个 OOB leaf 的全部交换机（分组边界见同目录 `DESIGN.md` 设计 §7、`test_cases/test_fleet_distribution.py::OobGroupTest.test_management_links_in_p2p_group_switches_by_oob_leaf`）。
+  4. ztp-server 是 1G 时，在同组持有者可用的正常 OS 镜像批次，逐个 OOB leaf 核对：同一批镜像只从服务器拉一次，其余由同组持有者用 scp + 密码接力；持有者在服务期间不重启。BIOS/CPLD 一律直拉，无可用持有者时可回退服务器，不用上述“一次”判失败（同目录 `DESIGN.md` 设计 §3、§7；`test_cases/test_fleet_distribution.py::RelayTest.test_a_full_queue_of_48_needs_four_pulls_and_only_one_comes_from_the_server`、`test_cases/test_fleet_distribution.py::RelayTest.test_a_queue_without_a_usable_holder_falls_back_to_the_server`）。
   5. 密码输错（先确认账户锁定策略允许一次失败）：在 `--plan --password` 第一次故意输错一次，入口打印 `[AUTH] … Attempt 2/3`，
-     只有第一台响应 TCP/22 的设备的认证日志里有一次失败；再输入正确密码后继续。用以确认 NVOS sshd 的拒绝被识别为 PASSWORD_REJECTED。
+     只有第一台响应 TCP/22 的设备的认证日志里有一次失败；再输入正确密码后继续。用以确认 NVOS sshd 的拒绝被识别为 PASSWORD_REJECTED（同目录 `DESIGN.md` 设计 §4「密码校验与输错保护」；`upgrade.py::_check_password`）。
 - 需要现场确认的事项（设计文档 15.15）：
   - `/home/admin` 在 OS 重启后是否保留，以及 CPLD、BIOS 重启后是否保留；
   - NVOS sshd 用 password 还是 keyboard-interactive；交换机上的 `scp -O` 和 `/usr/bin/python3` 是否可用；
@@ -3222,7 +3222,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 ### v3.1.4 扩展（仍 OPEN / NOT RUN）
 
 - 前置：原维护窗口/设备回滚/证据条件不减，另绑定当前代码、测试、manifest、Python/平台及正式证明。ICMP 默认现场可 ping，owner 已取消额外最小实测，不将此前提写成新实测通过。
-- 步骤/预期：分别显式项目及活动指针运行，缺项目安全拒绝；运行目录都在项目下且起始打印 `[RUN] evidence:`。独立 ib.csv 与02不一致在凭据/设备/证据前以2拒绝，内部 `--inventory-checked` 不跳输入检查。
+- 步骤/预期：分别显式项目及活动指针运行，缺项目安全拒绝；运行目录都在项目下且起始打印 `[RUN] evidence:`（v3.1.4 指导 :1063–1064；`upgrade.py::_run`）。独立 ib.csv 与02不一致在凭据/设备/证据前以2拒绝，内部 `--inventory-checked` 不跳输入检查（R-016；`upgrade.py::_run`：该参数只略过重复清单比对，原输入仍解析）。
 - 核 root→操作员→固定 venv 至多一次 exec→guard 的真实顺序、完整参数和继承FD；裁剪v1布局依旧能用v2，缺选定模板拒绝不借别树。OS备选逐必经阶段校验，缺阶段仅受影响设备 REVIEW_REQUIRED，已选固件缺失整轮 HOLD。
 - CPLD烧录/OS重启的真实断开应回探测，认证/主机密钥失败不放宽；记录 REQUESTED 前后及实际 SDK/平台，确认不明不重发。配置修复上传失败不重发。
 - 在授权AIR维护窗口、仅操作员自有可丢弃 known_hosts 中新增/替换测试记录时，当前快照继续使用、每路径恰好一条英文 KNOWN_HOSTS 提示，不HOLD/重载。私钥/管理公钥/venv被改的HOLD反例只在隔离本机workflow做，不在现场升级中制造凭据故障。
@@ -3234,7 +3234,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 步骤/预期：每次真实重启后 rebooting Q 交回 READY，主进程固定再等 30 秒（主循环定时器，设备仍占在途名额）
   才提交验证；等待前和到点都按下发起的原设备期限判定，超期按原 `DEVICE_DEADLINE_EXCEEDED`（UNKNOWN），不重置
   下发时刻、不加预算（预期出处：需求 R-024、指导 8.12；控制路径 `tools/fleet_engine.py::Engine._on_handback`）。
-  不重启的作业（`COMPLETED_WITHOUT_REBOOT`）和同一次开机内的验证重试不再等；`--plan` 只读不等。
+  不重启的作业（`COMPLETED_WITHOUT_REBOOT`）和同一次开机内的验证重试不再等；`--plan` 只读不等（R-024，仅真实重启交回后的额外等待；`tools/fleet_engine.py::Engine._on_handback`、`tools/fleet_engine.py::Engine._retry_verify`）。
 - 执行人 owner 或授权现场人员，验证 AI 只读。证据：每台 `timeline.jsonl` 的 VERIFYING（boot_id）时刻与
   `verify-*.json` 写入时刻、`events.jsonl`、原始 health 输出。清理与风险同本卡；30 秒不保证健康可用。
 
@@ -3243,13 +3243,12 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 前置：同本卡；同版 `test_fleet_engine`、`test_ibsw_device`、`test_ibsw_entry`、`test_ibsw_workflow` 通过（模拟交换机，不代表现场；模块名按 v3.1.9 指导 WP-4b）。
   只在 prod（AIR 没有 IB-SW，owner 2026-11-20 第4条）；执行人 owner 或授权现场人员，验证 AI 只读。
 - 观察项（步骤/预期，现场出现才记，不为验证制造故障）：
-  1. 配置 `packages.ssd.version` 时汇总有 `SSD (informational): passed=N warnings=M` 一节，每台一行，逐台与
-     `nv show platform firmware` 的 SSD 行比对一致；不一致不改变结果和退出码（U8/G5）。
-  2. 每次下发前多一次只用密码的登录（只执行 `true`），在会话日志或 `report` 可见；被拒记 `FAILED PASSWORD_PREWRITE_REJECTED`（G6）。
-  3. 有组件判定问题时 OS 照升，该台 `REVIEW_REQUIRED <码> (partly upgraded: os)`（G1）。
-  4. 启动命令立即返回，`launch.record` 的 PID 是 runner，`dispatch.json` 后 `confirmed` 为 true（G8，对照 prod 11-24 的 `"confirmed": null`）。
-  5. 升级后健康 `status N/A` 时出现 `health-wait-<n>.json`，最多 2 分钟后有结论（G7）。
-  6. 上次中断（UNKNOWN）的设备重跑时记 `UPGRADED RECHECKED_AFTER_INTERRUPTION run=<编号>`，旧证据不被改写（G9）。
+  1. 配置 `packages.ssd.version` 时，`run-report.json` 的 `ssd` 每台一行，逐台与 `nv show platform firmware` 的 SSD 行比对；文本汇总有 `SSD (informational): passed=N warnings=M` 一节，PASS 计数，MISMATCH／UNAVAILABLE 必须逐台列出。不一致不改变结果和退出码（U8/G5；`guide-v3.1.6-approved-r929` 的 v3.1.6 指导 :2812；`tools/fleet_engine.py::render_summary`）。
+  2. 每次下发前多一次只用密码的登录（只执行 `true`），在会话日志或 `report` 可见；被拒记 `FAILED PASSWORD_PREWRITE_REJECTED`（G6；v3.1.6 指导 :2783、2878；`tools/ibsw_device.py::LiveOps.dispatch`）。
+  3. 有组件判定问题时 OS 照升，该台 `REVIEW_REQUIRED <码> (partly upgraded: os)`（G1；v3.1.6 指导 :2878：该观察项针对不阻断 OS 的组件判定问题）。
+  4. 启动命令立即返回，`launch.record` 的 PID 是 runner，`dispatch.json` 后 `confirmed` 为 true（G8，对照 prod 11-24 的 `"confirmed": null`；v3.1.6 指导 :2889；`tools/ibsw_device.py::launch_command`、`tools/ibsw_device.py::LiveOps.dispatch`）。
+  5. 升级后健康 `status N/A` 时出现 `health-wait-<n>.json`，最多 2 分钟后有结论（G7；v3.1.6 指导 :2897；`tools/fleet_engine.py::Engine._health_recheck`）。
+  6. 上次中断（UNKNOWN）的设备重跑时记 `UPGRADED RECHECKED_AFTER_INTERRUPTION run=<编号>`，旧证据不被改写（G9；v3.1.6 指导 :2910；`tools/fleet_engine.py::Engine._on_recheck` 的 VERIFIED 分支，非核对失败分支）。
 - 证据：汇总全文、`run-report.json` 的 `ssd`、各台 `precheck.json`、`dispatch.json`（含 `health`）、`verify-*.json`、
   `health-wait-*.json`、`verify-recheck.json`、`launch.record`。清理与风险同本卡；未执行前 OPEN / NOT RUN。
 
@@ -3263,13 +3262,19 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   不以 `queued_seconds` 或阶段汇总反推单项耗时，不为本项添加记录代码（I-073；v3.1.9 指导 WP-4 第 10 项）。
   每阶段记中位数和最大值，并核对没有只读查询因共享期限超时；如有，留失败或未定证据，不写 PASS（I-073；`upgrade.py::parser`）。
   同时记实际 `--in-flight`、`--check-workers`、`--upgrade-workers`、`--probe-workers` 值和该次源码身份：
-  .10 的 V2C 在 A6 后接入，Q-136 的最终默认顺序是 64 / 32 / 48 / 32，不能据此推定 A6 或该现场实际值。
+  .10 的 V2C 在 A6 后接入，04 第 136 项决定的最终默认顺序是 64 / 32 / 48 / 32，不能据此推定 A6 或该现场实际值（WP-17，R-981；v3.1.10 指导 §8.1）。
 - 步骤 2（UNKNOWN 名额）：每次自然出现 UNKNOWN，按 `events.jsonl` 辨别探测交回或验证阶段，再对照进度块
   `in-flight N/M` 记录前后在途数和后续是否继续下发（v3.1.9 指导 WP-4 第 10 项）。预期探测交回的 UNKNOWN 保留名额到本轮结束，
   验证阶段的 UNKNOWN 释放名额（I-015 的旧 V1 日志仅作对照；v3.1.9 指导 WP-4 第 10 项；
   `tools/fleet_engine.py::Engine._on_handback` 的 `keep_slot=True`、`Engine._on_verify` 的默认释放及 `Engine._in_flight`）。
 - 证据和清理：保存当前运行编号、执行人／核验人、上述事件及进度片段和参数，不保存凭据原值。未出现或证据缺项保持
   NOT RUN 或不足以判定；沿用本卡暂停、清理和风险约束，不凭观察结果清理旧目录或重新下发。
+
+### V2C 扩展步骤（OPEN / NOT RUN，仅生产现场）
+
+1. 沿用本卡前置，只有 owner 或经授权的现场人员可先按默认值运行 `--plan`，再于另经授权的维护窗口观察一次 `--upgrade -y`；记实际提交和参数，验证 AI 只读证据，本节不授予设备或升级权限（WP-17）。
+2. 保存进度块的 check busy/queued/longest-wait、probe threads busy/queued/longest-wait、upgrading-Q/rebooting-Q 和 `in-flight N/64`；probe 的两个状态队列不是 worker 池等待数，逐事件等待只认对应的 `queued_seconds`，未输出的量标未取证（WP-17；`fleet_engine.py::Engine._print_progress`）。
+3. 在该次运行记录本进程的 Max open files 和已打开描述符数，据实测等待判断 32 个检查、32 个探测 worker 是否足以服务 64 台在途；缺数据保留未取证，不据模拟或推断改值，结束沿用本卡暂停/清理边界（WP-17；`fleet_engine.py::Engine._raise_fd_limit`）。
 
 ## TC-REAL-IBSW-V2-HOSTKEY-PIN-001 — upgrade.py --pin-unknown-host-keys 首次登记未登记的交换机主机密钥
 

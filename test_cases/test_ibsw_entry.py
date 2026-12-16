@@ -99,17 +99,34 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(entry.run(["--method", "scp"], out=out), 2)
         self.assertIn("--method scp needs", out.getvalue())
 
-    def test_check_workers_default_to_sixteen_and_upgrade_limits_stay(self):
-        """O2 2026-10-24: 16 parallel prechecks/verifications (read-only SSH); upgrade workers 8, in-flight 32."""
+    def test_worker_defaults_and_help(self):
+        """Q-136 sets all four concurrency defaults for new deployments."""
         entry = load_entry()
         args = entry.parser().parse_args([])
-        self.assertEqual((args.check_workers, args.upgrade_workers, args.in_flight), (16, 8, 32))
-        self.assertRegex(" ".join(entry.parser().format_help().split()),
-                         r"--check-workers CHECK_WORKERS parallel prechecks and post-upgrade verifications "
-                         r"\(default: 16\)")
+        self.assertEqual((args.check_workers, args.upgrade_workers, args.in_flight, args.probe_workers), (32, 48, 64, 32))
+        help_text = " ".join(entry.parser().format_help().split())
+        for flag, maximum, default in (("check-workers",64,32),("upgrade-workers",64,48),
+                                       ("in-flight",128,64),("probe-workers",64,32)):
+            self.assertRegex(help_text, rf"--{flag} [A-Z_]+ [^()]+?\(1-{maximum}; default: {default}\)")
+        self.assertIn("--check-workers CHECK_WORKERS parallel prechecks and post-upgrade "
+                      "verifications (1-64; default: 32)", help_text)
         out = io.StringIO()
-        self.assertEqual(entry.run(["--check-workers", "33"], out=out), 2)
-        self.assertIn("--check-workers must be 1..32", out.getvalue())
+        self.assertEqual(entry.run(["--check-workers", "65"], out=out), 2)
+        self.assertIn("--check-workers must be 1..64", out.getvalue())
+
+    def test_worker_range_and_legacy_arguments(self):
+        entry = load_entry()
+        parser = entry.parser()
+        for flag, maximum in (("in-flight",128),("check-workers",64),("upgrade-workers",64),("probe-workers",64)):
+            with self.subTest(flag=flag):
+                for value in (1,maximum):
+                    self.assertEqual([], entry._validate(parser.parse_args(["--"+flag,str(value)])))
+                for invalid in (0,maximum+1):
+                    out = io.StringIO()
+                    self.assertEqual(2, entry.run(["--"+flag,str(invalid)], out=out))
+                    self.assertIn(f"--{flag} must be 1..{maximum}",out.getvalue())
+        self.assertEqual([], entry._validate(parser.parse_args(
+            ["--in-flight","32","--check-workers","16","--upgrade-workers","8","--probe-workers","16"])))
 
     # ------------------------------------------------------------ I-001 (v3.1.9 A5; 指导 WP-1)
     # 问题文档 I-001 期望结果: 「提示应该直接说明是参数错误，并给出正确写法，例如「升级需要 --upgrade --yes」

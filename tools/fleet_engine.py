@@ -48,6 +48,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import errno
 import hashlib
 import heapq
 import itertools
@@ -91,10 +92,10 @@ class Options:
     link: object                       # fleet_link.LinkDecision
     groups: dict                       # hostname -> OOB leaf
     skip_canary: bool = False
-    check_workers: int = 16           # read-only SSH (2026-10-24); upgrade workers and in-flight stay
-    upgrade_workers: int = 8
-    in_flight: int = 32
-    probe_workers: int = 16
+    check_workers: int = 32           # Q-136: fresh-deployment concurrency defaults
+    upgrade_workers: int = 48
+    in_flight: int = 64
+    probe_workers: int = 32
     relay_fanout: int = 4
     relay_transfers: int = 32
     method: str = "http"
@@ -619,9 +620,17 @@ class Engine:
     def _raise_fd_limit(self):
         try:
             soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            wanted = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
-            if soft < wanted:
+            unlimited = hard == resource.RLIM_INFINITY
+            wanted = 16384 if unlimited else min(hard, 16384)
+            if soft == resource.RLIM_INFINITY or soft >= wanted:
+                return
+            try:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            except (ValueError, OSError) as exc:
+                # Darwin can report an unlimited hard limit but enforce OPEN_MAX.
+                invalid_limit = isinstance(exc, ValueError) or exc.errno == errno.EINVAL
+                if sys.platform == "darwin" and unlimited and soft < 4096 and invalid_limit:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
         except (ValueError, OSError):
             pass
 
@@ -1201,6 +1210,7 @@ class Engine:
         handback = self.tracker.report(dev.host, token, action, result, self.clock())
         if action in (probe.STATUS, probe.LADDER):
             self.evidence.timeline(dev.host, dict(t=round(self.clock() - self.started, 3), probe=action,
+                                                  queued_seconds=round(event.waited, 3),
                                                   result={k: v for k, v in result.items() if k != "facts"}))
         if handback is not None:
             self._on_handback(dev, handback)
@@ -1450,11 +1460,12 @@ class Engine:
             parts.append(f"{component.upper()} busy {busy}/{self.pools[component].size} queued {queued}")
         lines.append("  upgrade  " + " · ".join(parts) + f"  in-flight {self._in_flight()}/{self.options.in_flight}")
         counts = self.tracker.snapshot(now)
-        busy, _queued, _wait = self.pools["probe"].stats(now)
+        busy, queued, wait = self.pools["probe"].stats(now)
         lines.append(f"  probe    upgrading-Q {counts['upgrading']} (ssh-check due {counts['ssh_due']}) · "
                      f"reboot-wait {counts['reboot_wait']}")
         lines.append(f"           rebooting-Q {counts['ping'] + counts['tcp'] + counts['ladder']} (ping {counts['ping']} · "
-                     f"tcp {counts['tcp']} · ssh {counts['ladder']})  threads busy {busy}/{self.pools['probe'].size}")
+                     f"tcp {counts['tcp']} · ssh {counts['ladder']})  threads busy {busy}/{self.pools['probe'].size}"
+                     f"  queued {queued}  longest-wait {int(wait)}s")
         for session in self.sessions:
             snap = (session.scheduler.snapshot() if session.relay else session.scheduler.snapshot(now))
             if session.relay:
