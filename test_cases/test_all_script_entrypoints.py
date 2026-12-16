@@ -130,7 +130,11 @@ class AllScriptEntrypointTests(unittest.TestCase):
             self.assertEqual(temporary, environment.get("TMPDIR"))
             self.assertEqual(15, kwargs["timeout"])
             if command[-2] == str(ROOT / TRACKER_HELP_ENTRYPOINT):
-                self.assertEqual([sys.executable, "-I", "-B"], command[:-2])
+                expected_python = sys.executable
+                d12_root = next((p for p in (Path(trusted), *Path(trusted).parents) if p.name.startswith("D12-tracker-")), None)
+                if sys.platform == "darwin" and d12_root is not None:
+                    expected_python = str(d12_root.parent / "venv/bin/python3")
+                self.assertEqual([expected_python, "-I", "-B"], command[:-2])
                 self.assertNotIn("PYTHONPATH", environment)
                 seen.append(command)
                 return subprocess.CompletedProcess(command, 0, "usage: PUBLIC fixture\n")
@@ -297,8 +301,24 @@ class AllScriptEntrypointTests(unittest.TestCase):
 
     def test_pinned_cabletracker_argparse_entrypoint_has_safe_help(self):
         script = ROOT / TRACKER_HELP_ENTRYPOINT
+        python = sys.executable
+        owned = Path(os.environ["HTTP_TEST_OWNED_ROOT"])
+        d12_root = next((p for p in (owned, *owned.parents) if p.name.startswith("D12-tracker-")), None)
+        if sys.platform == "darwin" and d12_root is not None:
+            # Only D12 creates this private scratch beside the preverified Tracker
+            # environment. Keep its launch path: resolving it loses the site prefix.
+            self.assertEqual(str(owned), os.environ["TMPDIR"])
+            self.assertEqual(owned, owned.resolve(strict=True))
+            for folder in (d12_root, d12_root.parent):
+                info = folder.stat()
+                self.assertEqual((os.getuid(), 0o700), (info.st_uid, info.st_mode & 0o777))
+            env_bin = d12_root.parent / "venv" / "bin"
+            self.assertEqual(env_bin, env_bin.resolve(strict=True))
+            child = env_bin / "python3"
+            self.assertTrue(child.samefile(sys.executable))
+            python = str(child)
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(script), "--help"], cwd=ROOT,
+            [python, "-I", "-B", str(script), "--help"], cwd=ROOT,
             env={"PATH": os.defpath, "LC_ALL": "C", "LANG": "C",
                  "TMPDIR": os.environ["TMPDIR"],
                  "HTTP_TEST_OWNED_ROOT": os.environ["HTTP_TEST_OWNED_ROOT"]},

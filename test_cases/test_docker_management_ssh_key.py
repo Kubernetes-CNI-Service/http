@@ -84,6 +84,33 @@ def _await_late_member_fixture_phase(read_fd: int, expected: bytes, deadline: fl
         raise AssertionError(f"late-member fixture phase {expected!r} got {actual!r}")
 
 
+def _await_owned_held_pipe_pid(marker: Path, leader: int, deadline: float) -> int:
+    """Wait for an atomic, test-owned PID witness, not a production timeout."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"held-pipe fixture {marker.name} was not ready")
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            time.sleep(min(0.01, remaining))
+            continue
+        if (marker.resolve(strict=True) != marker or not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid()
+                or info.st_nlink != 1):
+            raise AssertionError("held-pipe fixture PID witness is not a private regular file")
+        with marker.open("rb") as witness:
+            data = witness.read(13)
+        if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", data):
+            raise AssertionError("held-pipe fixture PID witness is not a positive PID")
+        pid = int(data)
+        if pid <= 1 or pid == leader or os.getpgid(pid) != leader or os.getsid(pid) != leader:
+            raise AssertionError("held-pipe fixture PID is outside its owned session")
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"held-pipe fixture {marker.name} exceeded its startup deadline")
+        return pid
+
+
 def install_nonlinux_held_link_test_oracle(module) -> None:
     """Exercise state semantics on Darwin without inventing a production fallback."""
     if sys.platform.startswith("linux"):
@@ -1186,31 +1213,84 @@ class DockerManagementSshKeyDirectTests(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(producer_pid, 0)
 
-        with tempfile.TemporaryDirectory(
-            prefix="http-key-held-pipe-", dir=self.root,
-        ) as temporary:
-            pid_file = Path(temporary) / "pid"
-            script = (
-                "import os,sys,time\n"
-                "child=os.fork()\n"
-                "if child == 0:\n"
-                "    time.sleep(30)\n"
-                "    os._exit(0)\n"
-                "open(sys.argv[1],'w').write(str(child))\n"
-            )
-            started = time.monotonic()
-            with self.assertRaisesRegex(helper.ManagementKeyError, "timeout|bounded"):
-                helper._run_bounded_command(
-                    ["/usr/bin/python3", "-c", script, os.fspath(pid_file)],
-                    pass_fds=(),
-                    timeout=0.3,
-                    max_stdout=1024,
-                    max_stderr=1024,
+        # Q-123 / Q-125, approved v3.1.10 WP-15 step 4 (OD-10): synchronize
+        # fixture startup before the real 0.3 s clock, without changing it.
+        for wait_for_pid in (False, True):
+            with self.subTest(wait_for_pid=wait_for_pid), tempfile.TemporaryDirectory(
+                prefix="http-key-held-pipe-", dir=self.root,
+            ) as temporary:
+                directory = Path(temporary)
+                waiting, release, pid_file = (directory / name for name in ("waiting", "release", "pid"))
+                script = (
+                    "import os,sys,time\n"
+                    "os.umask(0o077)\n"
+                    "if os.fork() != 0:\n"
+                    "    os._exit(0)\n"
+                    "def publish(path):\n"
+                    "    with open(path+'.pending','x',encoding='ascii') as stream:\n"
+                    "        stream.write(str(os.getpid())+'\\n')\n"
+                    "    os.replace(path+'.pending',path)\n"
+                    "publish(sys.argv[1])\n"
+                    "limit=time.monotonic()+8\n"
+                    "while not os.path.isfile(sys.argv[2]):\n"
+                    "    if time.monotonic() >= limit: os._exit(4)\n"
+                    "    time.sleep(0.01)\n"
+                    "publish(sys.argv[3])\n"
+                    "time.sleep(30)\n"
+                    "os._exit(0)\n"
                 )
-            self.assertLess(time.monotonic() - started, 2.5)
-            child_pid = int(pid_file.read_text(encoding="ascii"))
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+                real_popen, real_selector = helper.subprocess.Popen, helper.selectors.DefaultSelector
+                spawned = []
+                witnessed = []
+                started = None
+                startup_deadline = time.monotonic() + 5.0
+
+                def capture_fixture_launch(*args, **kwargs):
+                    self.assertTrue(kwargs["start_new_session"])
+                    process = real_popen(*args, **kwargs)
+                    spawned.append(process)
+                    return process
+
+                def real_selector_after_fixture_phase():
+                    nonlocal started
+                    self.assertEqual(1, len(spawned))
+                    self.assertIsNone(spawned[0].returncode, "fixture anchor must not be reaped early")
+                    child_pid = _await_owned_held_pipe_pid(waiting, spawned[0].pid, startup_deadline)
+                    self.assertFalse(pid_file.exists(), "fixture published PID before its test gate")
+                    if wait_for_pid:
+                        release.touch(exist_ok=False)
+                        self.assertEqual(child_pid, _await_owned_held_pipe_pid(
+                            pid_file, spawned[0].pid, startup_deadline,
+                        ))
+                    witnessed.append(child_pid)
+                    started = time.monotonic()
+                    return real_selector()
+
+                # This seam is before the real pipe registration and deadline.
+                # In the negative control the witnessed child cannot publish
+                # its ready PID; the original post-timeout read must fail.
+                with mock.patch.object(helper.subprocess, "Popen", new=capture_fixture_launch), \
+                     mock.patch.object(helper.selectors, "DefaultSelector", new=real_selector_after_fixture_phase), \
+                     self.assertRaisesRegex(helper.ManagementKeyError, r"\Abounded command timeout\Z"):
+                    helper._run_bounded_command(
+                        ["/usr/bin/python3", "-c", script, *map(os.fspath, (waiting, release, pid_file))],
+                        pass_fds=(),
+                        timeout=0.3,
+                        max_stdout=1024,
+                        max_stderr=1024,
+                    )
+                self.assertIsNotNone(started, "real selector must follow the controlled fixture phase")
+                self.assertLess(time.monotonic() - started, 2.5)
+                self.assertEqual(1, len(witnessed))
+                self.assertIsNotNone(spawned[0].returncode, "actual bounded helper must reap its anchor")
+                child_pid = witnessed[0]
+                if wait_for_pid:
+                    self.assertEqual(child_pid, int(pid_file.read_text(encoding="ascii")))
+                else:
+                    with self.assertRaises(FileNotFoundError):
+                        pid_file.read_text(encoding="ascii")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
 
     def test_cleanup_authority_is_checked_before_launch_and_never_changes_sigchld(self) -> None:
         helper = self.helper()
