@@ -6544,11 +6544,11 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             mock.patch.object(p2p, "_build_description_intent_document", return_value=description),
              mock.patch.object(
                  p2p, "_write_description_intent",
-                 side_effect=lambda *_a, **_k: events.append("description") or "intent.json",
+                 side_effect=lambda *_a, **_k: events.append("description") or b"{}\n",
              ),
             mock.patch.object(
                 p2p, "_write_splitter_profiles",
-                side_effect=lambda *_a, **_k: events.append("splitter-profiles") or "profiles.json",
+                side_effect=lambda *_a, **_k: events.append("splitter-profiles") or b"{}\n",
             ),
             mock.patch.object(p2p, "_complete_splitter_interface_inventory", return_value={}),
             mock.patch.object(p2p, "_configured_bond_member_inventory", return_value={}),

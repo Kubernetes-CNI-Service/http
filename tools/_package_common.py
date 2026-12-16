@@ -1385,7 +1385,10 @@ def deployment_archive_source_paths(source_root: Path) -> tuple[str, ...]:
         if not candidate.is_file() or candidate.is_symlink():
             continue
         relative = candidate.relative_to(root)
-        if transfer_exclude_reason(relative) is None and is_tools_deployable_file(relative):
+        if transfer_exclude_reason(relative) is None and (
+            is_tools_deployable_file(relative)
+            or relative.as_posix() == "tools/os-image-sources.json"
+        ):
             selected.add(relative.as_posix())
     return tuple(sorted(selected))
 
@@ -1562,7 +1565,10 @@ class PackageFilter:
                     return info
                 self.reject(info, "non-deployable analyzer content")
                 return None
-            if len(parts) == 2 and info.isfile() and is_tools_deployable_file(path):
+            if len(parts) == 2 and info.isfile() and (
+                is_tools_deployable_file(path)
+                or path.as_posix() == "tools/os-image-sources.json"
+            ):
                 return info
             self.reject(info, "non-deployable tools content")
             return None

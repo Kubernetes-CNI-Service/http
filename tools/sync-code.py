@@ -568,7 +568,10 @@ def build_jobs(
             tool_files = tuple(sorted(
                 path for path in source.iterdir()
                 if path.is_file()
-                and is_tools_deployable_file(PurePosixPath("tools", path.name))
+                and (
+                    is_tools_deployable_file(PurePosixPath("tools", path.name))
+                    or path.name == "os-image-sources.json"
+                )
             ))
             if tool_files:
                 jobs.append(SyncJob(

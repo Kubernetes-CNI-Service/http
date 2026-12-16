@@ -82,7 +82,8 @@
     "test_cases.test_docker_destructive_confirmation",
     "test_cases.test_docker_destructive_confirmation_workflow",
     "test_cases.test_documentation_catalog",
-    "test_cases.test_download_cli_contract"
+    "test_cases.test_download_cli_contract",
+    "test_cases.test_etc_hosts"
    ]
   },
   {
@@ -264,9 +265,12 @@
     "test_cases.test_load_collection_worker_contract",
     "test_cases.test_load_collection_worker_workflow",
     "test_cases.test_load_ib_cvt",
+    "test_cases.test_load_invocation_capture",
     "test_cases.test_load_operator_contract",
     "test_cases.test_load_operator_workflow",
     "test_cases.test_load_permission_repair_contract",
+    "test_cases.test_load_record_reader",
+    "test_cases.test_load_record_store",
     "test_cases.test_load_release_transaction",
     "test_cases.test_log_rotation",
     "test_cases.test_login_path",
@@ -283,6 +287,7 @@
     "test_cases.test_monitor_hostname_rules",
     "test_cases.test_monitor_imported_configs_parent_release",
     "test_cases.test_monitor_legacy_tracker_retirement",
+    "test_cases.test_monitor_switch_status_eth_dot_workflow",
     "test_cases.test_monitor_switch_status_view",
     "test_cases.test_monitor_switch_status_view_workflow",
     "test_cases.test_monitor_ufm_status",
@@ -307,11 +312,22 @@
     "test_cases.test_new_scanner_classifier_conflict_writer",
     "test_cases.test_new_uninstrumented_alias_finite_closure",
     "test_cases.test_new_unknown_formal_callee",
+    "test_cases.test_ntp_servers",
+    "test_cases.test_ntp_servers_parity",
+    "test_cases.test_ntpb_aaa",
+    "test_cases.test_ntpb_eth_merge",
+    "test_cases.test_ntpb_eth_render_entry",
+    "test_cases.test_ntpb_init_profile",
+    "test_cases.test_ntpb_minimal_render",
+    "test_cases.test_ntpb_nvos_full",
     "test_cases.test_nvue_normalizer",
     "test_cases.test_operator_identity",
     "test_cases.test_operator_peripheral_contract",
     "test_cases.test_ops_deployment_review",
     "test_cases.test_optimize_output_layout",
+    "test_cases.test_os_image_download",
+    "test_cases.test_p10_rdma_unchecked_workflow",
+    "test_cases.test_p10_unclassified_raw_links",
     "test_cases.test_p2p_selection_contract",
     "test_cases.test_p2p_selection_workflow",
     "test_cases.test_password_update",
@@ -397,8 +413,10 @@
     "test_cases.test_upload_package_contract",
     "test_cases.test_v2_generation_flow",
     "test_cases.test_v2_project_schema",
+    "test_cases.test_v5r_page_lock_workflow",
     "test_cases.test_vm_validation_runner",
     "test_cases.test_worker_status_publication",
+    "test_cases.test_wp7_three_profile_engine_workflow",
     "test_cases.test_writer_retention_workflow",
     "test_cases.test_xlsx_zero_row_fail_closed",
     "test_cases.test_xlsx_zero_row_workflow",
@@ -490,7 +508,8 @@
    "test_cases.test_ztp_applied_receipt::test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_before_stage_fsync_without_blocking",
    "test_cases.test_ztp_group_handoff_display",
    "test_cases.test_ztp_monitor_watch_resilience",
-   "test_cases.test_ztp_release_core_review"
+   "test_cases.test_ztp_release_core_review",
+   "test_cases.test_helper_info_collect_full"
   ]
  },
  "slices": {
@@ -561,7 +580,8 @@
   "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_phase_rejects_only_completed_endpoint_attributable_denial": "R611/WP3: real owned PhaseWorld PTY startup, 8 s peer handshake and reap; isolate scheduling without changing deadlines or assertions.",
   "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_phase_split_hostkey_warning_requires_both_active_reads": "R611/WP3: real owned ActiveReadWorld PTY startup, 8 s producer/read acknowledgement and reap; isolate scheduling without changing deadlines or assertions.",
   "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_readonly_expiry_cancels_before_pam_writes": "R611/WP3: real owned PhaseWorld PTY startup, 8 s peer handshake and reap; isolate scheduling without changing deadlines or assertions.",
-  "test_cases.test_ufm_partial_notice_workflow": "v3.1.6 C1-I065：A.6风险类型同R611：模块经test_ufm_monitor_cron_workflow的staged harness运行真实cron.sh与ufm-ibdiagnet.sh（fake SSH/SCP、fake docker），该模块本身已按R611整模块在quiet；同一harness的真实staged UFM cron/bash与fake remote collector进程不与之并行（agentC1-I065.report.md :165、:197第3项）。"
+  "test_cases.test_ufm_partial_notice_workflow": "v3.1.6 C1-I065：A.6风险类型同R611：模块经test_ufm_monitor_cron_workflow的staged harness运行真实cron.sh与ufm-ibdiagnet.sh（fake SSH/SCP、fake docker），该模块本身已按R611整模块在quiet；同一harness的真实staged UFM cron/bash与fake remote collector进程不与之并行（agentC1-I065.report.md :165、:197第3项）。",
+  "test_cases.test_helper_info_collect_full": "R1 WP20: 逐条真实计时（--commands 1s、两次 sleep 3 对 5s），含真实进程组回收与类夹具，整模块串行；不改原超时与断言。"
  },
  "runtime_skips": {
   "setUpClass (test_cases.test_private_documentation_contract.PrivateDocumentationContractTests)": "private documentation tier absent in public checkout"

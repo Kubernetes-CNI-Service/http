@@ -2651,11 +2651,13 @@ class UploadPackageContractTests(unittest.TestCase):
                         with mock.patch("sys.stdout", new_callable=io.StringIO):
                             self.assertEqual(0, download_tool.main([*arguments, "-o", str(output)]))
                         with tarfile.open(output, "r:gz") as archive:
-                            names = {name.rstrip("/") for name in archive.getnames()}
+                            raw_names = set(archive.getnames())
+                            names = {name.removeprefix("./").rstrip("/") for name in raw_names}
                             self.assertIn(prefix + "02-devices_config.csv", names)
                             for relative, expected in retained.items():
                                 self.assertIn(prefix + relative, names)
-                                with archive.extractfile(prefix + relative) as stream:
+                                member_name = prefix + relative if (prefix + relative) in raw_names else "./" + prefix + relative
+                                with archive.extractfile(member_name) as stream:
                                     self.assertEqual(expected, stream.read())
                             self.assertEqual([], sorted(
                                 name for name in names

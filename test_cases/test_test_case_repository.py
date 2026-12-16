@@ -914,6 +914,23 @@ class Version314RegistrationTests(unittest.TestCase):
         "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
         "tools/ibsw_v2_device.py": "tools/ibsw_device.py",
         "test_cases/ibsw_v2_switch_sim.py": "test_cases/ibsw_switch_sim.py",
+        # WP6: sixteen explicit moves from the pre-move source contract.
+        "ztp/config_sync_authority.py": "ztp/tools/config_sync_authority.py",
+        "ztp/dhcp_runtime_inventory.py": "ztp/tools/dhcp_runtime_inventory.py",
+        "ztp/dynamic_air_inventory.py": "ztp/tools/dynamic_air_inventory.py",
+        "ztp/environment_probe.py": "ztp/tools/environment_probe.py",
+        "ztp/nvue_normalizer.py": "ztp/tools/nvue_normalizer.py",
+        "ztp/config/topology_rules.py": "ztp/tools/topology_rules.py",
+        "ztp/config/ib_topology_provenance.py": "ztp/tools/ib_topology_provenance.py",
+        "ztp/backup/_bounded_process.py": "ztp/tools/_bounded_process.py",
+        "ztp/backup/_bounded_process_launcher.py": "ztp/tools/_bounded_process_launcher.py",
+        "ztp/optimize/sample_links.py": "ztp/tools/sample_links.py",
+        "monitor/collection_ufm_run_binding.py": "monitor/tools/collection_ufm_run_binding.py",
+        "monitor/collection_v2_emitter.py": "monitor/tools/collection_v2_emitter.py",
+        "monitor/dot_to_html.py": "monitor/tools/dot_to_html.py",
+        "monitor/issue_tracker_activity_source.py": "monitor/tools/issue_tracker_activity_source.py",
+        "monitor/switch_collection_gate.py": "monitor/tools/switch_collection_gate.py",
+        "monitor/issue_tracker_cycle_source.py": "monitor/tools/issue_tracker_cycle_source.py",
     }
     R1_RENAMED_MODULES = {
         "test_cases.test_ibsw_v2_device": "test_cases.test_ibsw_device",
@@ -1299,10 +1316,10 @@ class Version314RegistrationTests(unittest.TestCase):
             },
         ]
         historic_support = original["tracked_support"] + [support] + v316_ns_support
-        # WP-7 step 1 only: retained full AIR is a sixth seed; CVT is not yet present.
+        # WP-7 release registration: retain full AIR and add the shipped CVT seed in order.
         prefix = "DAY0-Prepare/template/p2p-rules/"
         seeds = ("01-inventory.log", "02-port-mapping.log", "03-splitter.log",
-                 "air-template-no-oob.json", "air-template.json", "lldpq-template.dot")
+                 "air-template-no-oob.json", "air-template.json", "cvt-template.xlsx", "lldpq-template.dot")
         def seed_rule(names, tests):
             return {"paths": [prefix + name for name in names], "tests": self.names(tests.split())}
         rules = [
@@ -1310,15 +1327,57 @@ class Version314RegistrationTests(unittest.TestCase):
                            "test_upload_package_contract test_deploy_upload_archive test_deployment_writer_lock "
                            "test_ztp_container_runtime test_image_context_safety"), complete_tracked_support=True),
             seed_rule(["01-inventory.log", "02-port-mapping.log", "03-splitter.log"],
-                      "test_ib_cvt_project_output test_load_ib_cvt test_p2p_selection_workflow"),
+                      "test_ib_cvt_project_output test_load_ib_cvt test_p2p_selection_workflow "
+                      "test_load_release_transaction"),
             seed_rule(["01-inventory.log", "02-port-mapping.log", "air-template-no-oob.json", "lldpq-template.dot"],
                       "test_xlsx_zero_row_fail_closed test_activate_project_air_contract "
                       "test_req14_active_provenance_workflow test_splitter_profile_breakout_workflow"),
             seed_rule(["02-port-mapping.log"], "test_collection_cycle_worker_contract test_collection_cycle_handoff_workflow"),
             seed_rule(["air-template-no-oob.json", "air-template.json"], "test_project_contracts test_air_retained_servers_contract"),
+            seed_rule(["cvt-template.xlsx"], "test_load_ib_cvt test_setup_link_reconcile_contract "
+                      "test_p10_unclassified_raw_links test_v5r_page_lock_workflow"),
+            seed_rule(["01-inventory.log"], "test_ztp_release_core_review test_topology_consistency "
+                      "test_air_retained_servers_contract"),
+            seed_rule(["03-splitter.log", "air-template.json"], "test_ztp_release_core_review"),
+            seed_rule(["air-template-no-oob.json"], "test_ztp_release_core_review test_topology_consistency "
+                      "test_generation_input_binding_workflow"),
+            seed_rule(["lldpq-template.dot"], "test_ztp_release_core_review test_generation_input_binding_workflow"),
+            # Initial project setup copies missing seed files; this is distinct from parsing each format.
+            seed_rule(seeds, "test_project_link_inputs_workflow test_activate_project_air_workflow "
+                      "test_activate_project_readers_workflow test_activate_project_services_workflow "
+                      "test_activate_project_status_workflow test_activate_project_unsetup_workflow "
+                      "test_independent_ib_csv_workflow"),
+            {"paths": ["test_cases/fixtures/nvos-25.02.8008-system-version.txt"],
+             "tests": ["test_cases.test_helper_info_collect_full"]},
         ]
-        self.assertEqual(self.r1_project_paths(historic_support) + sorted(self.R1_EXACT_SUPPORT) + [prefix + n for n in seeds],
+        img_catalog = "tools/os-image-sources.json"
+        page_guard = "test_cases/v5r_converter_launch_guard.py"
+        self.assertEqual(self.r1_project_paths(historic_support) + sorted(self.R1_EXACT_SUPPORT)
+                         + [prefix + n for n in seeds] + [img_catalog, page_guard],
                          self.manifest["tracked_support"])
+        # Q116: both workflows recreate this alias using the shipped link text.
+        rules.append({"paths": ["DAY0-Prepare/template/ib.csv"],
+                      "tests": ["test_cases.test_config_sync_authority_workflow",
+                                "test_cases.test_ztp_monitor_watch_resilience"]})
+        # NTPB: actual neutral-file readers not covered by the existing default globs.
+        rules.append({"paths": ["ztp/config/cumulus/default.yaml",
+                                "ztp/config/cumulus/default_5.16.5.yaml"],
+                      "tests": ["test_cases.test_ntpb_minimal_render",
+                                "test_cases.test_req8_template_refactor_contract"]})
+        rules.append({"paths": ["ztp/config/nvos/default.yaml"],
+                      "tests": ["test_cases.test_ntpb_minimal_render",
+                                "test_cases.test_flow_release_platform_matrix"]})
+        rules.append({"paths": [img_catalog], "tests": ["test_cases.test_os_image_download"]})
+        rules.append({"paths": [page_guard],
+                      "tests": ["test_cases.test_ib_post_collect",
+                                "test_cases.test_monitor_switch_status_eth_dot_workflow",
+                                "test_cases.test_monitor_switch_status_view",
+                                "test_cases.test_monitor_switch_status_view_workflow",
+                                "test_cases.test_v5r_page_lock_workflow"]})
+        # XDR: the catalogue reads the design, the migration check requires the unversioned path.
+        rules.append({"paths": ["infiniband/bringup/xdr-upgrade/DESIGN.md"],
+                      "tests": ["test_cases.test_documentation_catalog",
+                                "test_cases.test_ibsw_upgrade_unversioned_workflow"]})
         self.assertEqual(
             self.r1_project_path_rules(original["path_rules"] + [{"paths": [support], "tests": p050_consumers}]
                                        + v316_ns_rules) + rules,

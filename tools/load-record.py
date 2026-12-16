@@ -261,7 +261,7 @@ def _inspect(root):
 def main(argv=None, *, http_root=None):
     parser = argparse.ArgumentParser(description=__doc__)
     show = parser.add_subparsers(dest="command", required=True).add_parser("show")
-    show.add_argument("--json", action="store_true")
+    show.add_argument("--json", action="store_true", help="以 JSON 格式输出最近一次 Native load 回执")
     args = parser.parse_args(argv)
     root = Path(http_root) if http_root is not None else Path(__file__).resolve().parents[1]
     fields = {}

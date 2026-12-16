@@ -66,6 +66,7 @@ OLD_NAME_ALLOWED_FILES = frozenset({
     "test_cases/script_test_manifest.json",
     "test_cases/script_test_approved_hashes.json",
     "test_cases/full_shard_plan.json",
+    "test_cases/test_test_case_repository.py",
     "test_cases/test_ztp_monitor_shared_module_move.py",
     "test_cases/test_public_clean_clone_workflow.py",
     "test_cases/test_public_s_phase_contract.py",

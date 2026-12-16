@@ -4174,6 +4174,7 @@ def _best_template(template_hint, hostname):
 
 
 _ETH_RENDER_MINIMUM = object()  # Process-local; no YAML/JSON string can grant cache authority.
+_LAST_RENDERED_DOCUMENT = (None, None)
 
 
 def _eth_minimum_for_render(global_vars):
@@ -4187,6 +4188,7 @@ def _eth_minimum_for_render(global_vars):
 
 
 def render(env, global_vars, device_name, device_vars):
+    global _LAST_RENDERED_DOCUMENT
     source_b64 = device_vars.get("source_yaml_b64")
     if source_b64:
         return _decode_source_yaml(source_b64, device_vars.get("source_yaml_sha256"))
@@ -4213,7 +4215,10 @@ def render(env, global_vars, device_name, device_vars):
     full = _load_generated_yaml(tmpl.render(d=device_vars, global_=global_vars, g=global_vars))
     minimum = (global_vars[_ETH_RENDER_MINIMUM] if _ETH_RENDER_MINIMUM in global_vars
                else _eth_minimum_for_render(global_vars))
-    return _dump_generated_yaml(merge_minimal_system(full, minimum))
+    merged = merge_minimal_system(full, minimum)
+    dumped = _dump_generated_yaml(merged)
+    _LAST_RENDERED_DOCUMENT = (dumped, merged)
+    return dumped
 
 
 def _nvue_null_paths(value, path="$"):
@@ -5830,13 +5835,23 @@ def generate_all(
     if any(not device.get("source_yaml_b64") for device in devices.values()):
         # Only the local render context holds this snapshot. Do not serialize it
         # into 91-devices.yaml or accept a "cache" supplied by that file.
-        helper = _default_sync_module()
-        selected, _ = helper._effective_cumulus_default(
-            os.path.dirname(SCRIPT_DIR), version=helper._target_cumulus_version(_GLOBAL_FILE),
-        )
-        by_name = _refresh_cumulus_defaults_from_global()
         global_vars = dict(global_vars)
-        global_vars[_ETH_RENDER_MINIMUM] = _load_generated_yaml(by_name[os.path.basename(selected)])
+        if os.path.isfile(_GLOBAL_FILE):
+            helper = _default_sync_module()
+            selected, _ = helper._effective_cumulus_default(
+                os.path.dirname(SCRIPT_DIR), version=helper._target_cumulus_version(_GLOBAL_FILE),
+            )
+            by_name = _refresh_cumulus_defaults_from_global()
+            rendered_default = (
+                by_name.get(os.path.basename(selected))
+                if isinstance(by_name, dict) else None
+            )
+            if isinstance(rendered_default, str):
+                global_vars[_ETH_RENDER_MINIMUM] = _load_generated_yaml(rendered_default)
+            else:
+                global_vars[_ETH_RENDER_MINIMUM] = _eth_minimum_for_render(global_vars)
+        else:
+            global_vars[_ETH_RENDER_MINIMUM] = _eth_minimum_for_render(global_vars)
 
     staging_dir = OUTPUT_DIR + ".tmp"
     if not verify:
@@ -5861,7 +5876,8 @@ def generate_all(
             continue
 
         try:
-            rendered_doc = _load_generated_yaml(rendered)
+            cached_text, cached_doc = _LAST_RENDERED_DOCUMENT
+            rendered_doc = cached_doc if cached_text is rendered else _load_generated_yaml(rendered)
         except yaml.YAMLError as e:
             print(f"[ERROR] {name}: 生成的 YAML 语法无效: {e}")
             errors += 1

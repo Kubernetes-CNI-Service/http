@@ -1938,7 +1938,7 @@ class SyncDeploymentLockTests(unittest.TestCase):
             initial = load_module("h7_owned_initial_version_flag", initial_path)
             upgrade = load_module("h7_owned_upgrade_version_flag", upgrade_path)
             for pathname, module, entry, legacy in (
-                (initial_path, initial, initial._guarded_main, "http-v3.1.6"),
+                (initial_path, initial, initial._guarded_main, "http-v3.1.10"),
                 (upgrade_path, upgrade, upgrade.main, "ibsw-upgrade 2026-10-23"),
             ):
                 with self.subTest(entry=pathname.name), ExitStack() as isolated:

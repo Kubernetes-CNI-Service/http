@@ -1270,7 +1270,10 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/template/p2p-rules/03-splitter.log",
                 "DAY0-Prepare/template/p2p-rules/air-template-no-oob.json",
                 "DAY0-Prepare/template/p2p-rules/air-template.json",
+                "DAY0-Prepare/template/p2p-rules/cvt-template.xlsx",
                 "DAY0-Prepare/template/p2p-rules/lldpq-template.dot",
+                "tools/os-image-sources.json",
+                "test_cases/v5r_converter_launch_guard.py",
             ],
             manifest["tracked_support"],
         )
@@ -1278,6 +1281,36 @@ class ImpactManifestTests(unittest.TestCase):
             actual["infiniband/monitor/cron.sh"],
             "infiniband/monitor/cron.sh",
         )
+
+        image_test = "test_cases.test_os_image_download"
+        [direct] = [rule for rule in manifest["test_rules"] if rule["id"] == "os_image_download_direct"]
+        self.assertEqual(["tools/os-image-download.py", "tools/os_image_transfer.py"], direct["paths"])
+        self.assertEqual([image_test], direct["tests"])
+        [workflow] = [
+            rule for rule in manifest["workflows"] if rule["id"] == "os_image_prepare_load_and_v2_route"
+        ]
+        self.assertEqual(
+            [
+                "tools/os-image-download.py",
+                "tools/os_image_transfer.py",
+                "DAY0-Prepare/11-load.py",
+                "tools/deployment_lock.py",
+                "tools/deploy-shared-artifacts.py",
+                "infiniband/bringup/xdr-upgrade/upgrade.py",
+                "tools/ibsw_upgrade_contract.py",
+                "tools/ibsw_device.py",
+                "tools/fleet_engine.py",
+                "tools/project_contract.py",
+                "tools/project_pointer.py",
+            ],
+            workflow["members"],
+        )
+        self.assertEqual([image_test], workflow["tests"])
+        image_policy_selection = RUNNER.select_tests(
+            ROOT, manifest, ["tools/os-image-sources.json"], RUNNER.PendingChanges(),
+        )
+        self.assertFalse(image_policy_selection.full_suite)
+        self.assertIn(image_test, image_policy_selection.tests)
 
     def test_new_unmapped_script_fails_closed(self):
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -1512,7 +1545,7 @@ class ImpactManifestTests(unittest.TestCase):
     def test_p10_rule_seed_registration_is_exact_and_selects_its_consumers(self):
         prefix = "DAY0-Prepare/template/p2p-rules/"
         expected = {"01-inventory.log", "02-port-mapping.log", "03-splitter.log",
-                    "air-template-no-oob.json", "air-template.json", "lldpq-template.dot"}
+                    "air-template-no-oob.json", "air-template.json", "cvt-template.xlsx", "lldpq-template.dot"}
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(sorted(prefix + n for n in expected),
                          [p for p in manifest["tracked_support"] if p.startswith(prefix)])
@@ -1525,9 +1558,26 @@ class ImpactManifestTests(unittest.TestCase):
                 required = {"test_p2p_selection_contract", "test_upload_package_contract",
                             "test_ztp_container_runtime"}
                 if member.endswith(".log"):
-                    required.update(("test_ib_cvt_project_output", "test_load_ib_cvt"))
+                    required.update(("test_ib_cvt_project_output", "test_load_ib_cvt",
+                                     "test_p2p_selection_workflow", "test_load_release_transaction"))
                 if member == "02-port-mapping.log":
                     required.update(("test_collection_cycle_worker_contract", "test_collection_cycle_handoff_workflow"))
+                if member == "cvt-template.xlsx":
+                    required.update(("test_load_ib_cvt", "test_setup_link_reconcile_contract",
+                                     "test_p10_unclassified_raw_links", "test_v5r_page_lock_workflow"))
+                if member in ("01-inventory.log", "03-splitter.log", "air-template.json",
+                              "air-template-no-oob.json", "lldpq-template.dot"):
+                    required.add("test_ztp_release_core_review")
+                if member in ("01-inventory.log", "air-template-no-oob.json"):
+                    required.add("test_topology_consistency")
+                if member == "01-inventory.log":
+                    required.add("test_air_retained_servers_contract")
+                if member in ("lldpq-template.dot", "air-template-no-oob.json"):
+                    required.add("test_generation_input_binding_workflow")
+                required.update(("test_project_link_inputs_workflow", "test_activate_project_air_workflow",
+                                 "test_activate_project_readers_workflow", "test_activate_project_services_workflow",
+                                 "test_activate_project_status_workflow", "test_activate_project_unsetup_workflow",
+                                 "test_independent_ib_csv_workflow"))
                 if member in ("01-inventory.log", "02-port-mapping.log", "lldpq-template.dot", "air-template-no-oob.json"):
                     required.add("test_xlsx_zero_row_fail_closed")
                 if member.endswith(".json"):
@@ -3074,6 +3124,7 @@ FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
     "ztp_monitor_watch_resilience", "ztp_release_core_review",
     # v3.1.6 A.5 batch: quiet-lane modules of the batch.
     "ufm_partial_notice_workflow",
+    "helper_info_collect_full",
 ))
 FROZEN_QUIET_CASES = (
     "test_cases.test_bootstrap_config_fetch_workflow::"

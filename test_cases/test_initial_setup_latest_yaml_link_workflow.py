@@ -334,7 +334,7 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
         # defaults renderer an independently bounded explicit IB section.
         global_path = project / "01-global.yaml"
         document = yaml.safe_load(global_path.read_text())
-        document["switches"].append({"ib": {"system": {"hostname": "PUBLIC-NVOS"}}})
+        document["switches"].append({"ib": {"system": {"dns": {"server": ["192.0.2.53"]}}}})
         global_path.write_text(yaml.safe_dump(document, sort_keys=False))
         devices = {"public-ib01": {"hostname": "PUBLIC-IB01", "dev_type": "ib",
             "eth0_mac": "02:00:00:00:00:11", "eth0_ip_cidr": "203.0.113.11/24",

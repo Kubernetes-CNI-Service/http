@@ -131,9 +131,16 @@ class LocalManagementHostKeyWorkflowTests(unittest.TestCase):
         # r508 :736 / D34-O4: actual synthetic file and real two-module transaction.
         self.calls, self.records = [], []
         app = self.app
+        real_sleep, reap_poll = app.time.sleep, subprocess.Popen._wait.__code__
+
+        def sleep_only_to_reap_keygen(seconds):
+            if sys._getframe(1).f_code is reap_poll:
+                return real_sleep(seconds)
+            raise AssertionError("hostkey retry must not network-wait")
+
         with mock.patch.object(Path, "home", return_value=self.home), \
                 mock.patch.object(app, "interactive_run", side_effect=self.password_transport), \
-                mock.patch.object(app.time, "sleep", side_effect=AssertionError("hostkey retry must not network-wait")):
+                mock.patch.object(app.time, "sleep", new=sleep_only_to_reap_keygen):
             rows = app.run_management_direct_checks([readiness.target(app)], {"example-ib01": readiness.credential("current")},
                     "admin", 2, on_management_server=True, **self.options())
         self.assertEqual(["PASS"], [row["status"] for row in rows])
