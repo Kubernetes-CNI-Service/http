@@ -120,7 +120,8 @@ class Req10BServicesKeysContractTests(unittest.TestCase):
                    "nv set interface eth0-1 ipv4 gateway 192.0.2.1\n"
                    "nv set system hostname IB01\n"
                    "nv set system dns server 192.0.2.53\n"
-                   "nv set system ntp server time.example.test\n"
+                   "nv set system ntp server time.example.test iburst enabled\n"
+                   "nv set system ntp server time.example.test state enabled\n"
                    "nv set system date-time timezone Etc/UTC\n")
         def framed(config=current, auth=key + "\n", host="IB01", mac="02:00:00:00:00:01", rc="0"):
             return ("__HTTP_INITIAL_METHOD_V1_IDENTITY_BEGIN__\n" + host + "\n" + mac + "\n"

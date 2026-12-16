@@ -1461,9 +1461,8 @@ class TargetOutcomeSummaryMainWorkflowTests(unittest.TestCase):
             state02.write_text(json.dumps(second), encoding="ascii")
             state01.chmod(0o600)
             state02.chmod(0o600)
-            # U4 (v3.1.6 D1d, guide 8.11): the pinned two-target program is qualified first; the
-            # Linux-hostname read layer is added only to the written stub.
-            f["stub"].write_text(self.base.u4_peer_program(_summary_two_target_peer(self.caller)),
+            # Qualify both pinned targets before applying the U4 and WP-19 written-stub layers.
+            f["stub"].write_text(self.base.ntpb_peer_program(_summary_two_target_peer(self.caller)),
                                  encoding="utf-8")
             f["stub"].chmod(0o600)
             cache = self.no_keys_before_real_p1(f)
@@ -1495,8 +1494,10 @@ class TargetOutcomeSummaryMainWorkflowTests(unittest.TestCase):
                 "nv set system config auto-save state enabled",
                 "nv set system ztp config-save enabled",
                 "nv set system dns server 203.0.113.53",
-                "nv set system ntp server ntp.ubuntu.com",
-                "nv set system ntp server time.ib.example.test",
+                "nv set system ntp server ntp.ubuntu.com iburst enabled",
+                "nv set system ntp server ntp.ubuntu.com state enabled",
+                "nv set system ntp server time.ib.example.test iburst enabled",
+                "nv set system ntp server time.ib.example.test state enabled",
                 "nv set system date-time timezone Asia/Taipei",
             )
             @wraps(original_interface)

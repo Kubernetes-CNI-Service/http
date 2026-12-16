@@ -68,6 +68,7 @@ import tempfile
 import textwrap
 import time
 import weakref
+import warnings
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field, replace
@@ -2182,6 +2183,8 @@ def _global_yaml_subset(source: str, *, _password_policy: bool = False) -> dict:
                     return value[1:-1].replace("''", "'")
                 position += 1
             raise SetupError("project password global has an unterminated quoted scalar")
+        if value == "{}":
+            return {}
         if value.startswith("{"):
             raise SetupError("01-global.yaml flow mapping is unsupported")
         if value.startswith("["):
@@ -2256,8 +2259,15 @@ def _global_yaml_subset(source: str, *, _password_policy: bool = False) -> dict:
             index += 1
             if not body:
                 value, index = child(index, indent)
-            elif re.match(r"[^:]+:(?:\s|$)", body):
-                key, remainder = key_value(body)
+            elif (site_member := re.fullmatch(r"""(['"]?)([A-Za-z0-9_.:-]+)\1[ \t]*:(?:\s+(.*))?""", body)):
+                # Sequence mapping keys may be a quoted host or an IPv6 address.
+                # No YAML tags, arbitrary quoted scalars, or expanded flow syntax.
+                key, remainder = site_member.group(2, 3)
+                if ":" in key:
+                    try:
+                        ipaddress.IPv6Address(key)
+                    except ValueError:
+                        raise SetupError("01-global.yaml has an invalid IPv6 mapping key") from None
                 member, index = value_at(remainder, index, indent) if remainder else child(index, indent)
                 value = {key: member}
                 if index < len(lines) and lines[index][0] > indent:
@@ -2265,6 +2275,8 @@ def _global_yaml_subset(source: str, *, _password_policy: bool = False) -> dict:
                     if key in extra:
                         raise SetupError("01-global.yaml has a duplicate key")
                     value.update(extra)
+            elif re.match(r"[^:]+:(?:\s|$)", body):
+                raise SetupError("01-global.yaml has unsupported sequence mapping syntax")
             else:
                 value, index = value_at(body, index, indent)
             result.append(value)
@@ -2329,6 +2341,66 @@ def _neutral_services(tool: Path) -> dict[str, str]:
     return values
 
 
+def _ntp_identity(host):
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.rstrip(".").casefold()
+
+
+def _ntp_host_valid(host):
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}", host):
+        return True
+    if host.startswith("::") and "%" not in host:
+        try:
+            ipaddress.IPv6Address(host)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def _ntp_rows(entries):
+    """Standalone INIT copy of tools/ntp_servers (no import from an installed checkout)."""
+    path = "common.switch.system.ntp.server"
+    if type(entries) is not list or not entries:
+        raise SetupError(f"{path}: target cache has no NTP servers")
+    rows, seen = [], {}
+    for index, item in enumerate(entries):
+        location = f"{path}[{index}]"
+        if type(item) is str:
+            host, options = item, {}
+        elif type(item) is dict and len(item) == 1:
+            host, options = next(iter(item.items()))
+            if options is None:
+                options = {}
+            if type(options) is not dict:
+                raise SetupError(f"{location}: server parameters must be a mapping or empty")
+        else:
+            raise SetupError(f"{location}: expected a server name or a one-server mapping; fill in an empty entry")
+        if type(host) is not str or not _ntp_host_valid(host.strip()):
+            raise SetupError(f"{location}: invalid NTP server name or address")
+        host = host.strip()
+        effective = {"iburst": "enabled", "state": "enabled"}
+        for key, value in options.items():
+            if type(key) is not str or key not in effective:
+                raise SetupError(f"{location}: unknown NTP option; expected iburst or state")
+            if type(value) is not str or value not in ("enabled", "disabled"):
+                raise SetupError(f"{location}.{key}: expected the string enabled or disabled (not a YAML boolean)")
+            effective[key] = value
+        identity = _ntp_identity(host)
+        if identity in seen:
+            first, previous = seen[identity]
+            if effective != previous:
+                raise SetupError(f"{location}: conflicting NTP options for duplicate server first set at {first}")
+            warnings.warn(f"{location}: duplicate NTP server; keeping first entry at {first}", stacklevel=2)
+            continue
+        seen[identity] = location, effective
+        # Preserve valid v6 string/mapping representation in snapshots and input hashes.
+        rows.append((host, effective, host if type(item) is str else {host: dict(options)}))
+    return rows
+
+
 def _service_profile(tool: Path, *, neutral_dir: Optional[Path] = None) -> Optional[dict[str, object]]:
     """The cached services from <tool>/01-global.yaml; neutral_dir holds infra-neutral.conf (None: tool)."""
     global_path = tool / "01-global.yaml"
@@ -2356,7 +2428,9 @@ def _service_profile(tool: Path, *, neutral_dir: Optional[Path] = None) -> Optio
         value = group.get(field)
         if value is None or value == "" or value == []:
             value = neutral[fallback] if field == "timezone" else [neutral[fallback]]
-        if field == "server":
+        if key == "ntp":
+            output[key] = [entry for _, _, entry in _ntp_rows(value)]
+        elif field == "server":
             if not isinstance(value, list) or not value or any(
                 not isinstance(item, str) or not item.strip() for item in value
             ):
@@ -2513,6 +2587,9 @@ def _validate_cache_profile(payload: dict) -> None:
             raise SetupError("target cache has invalid service categories")
         for category in ("dns", "ntp"):
             values = services[category]
+            if category == "ntp":
+                _ntp_rows(values)
+                continue
             if not isinstance(values, list) or not values or any(
                 not isinstance(value, str) for value in values
             ):
@@ -2851,13 +2928,12 @@ def _cache_profile_snapshot(services, public_keys):
             or type(services["dns"]) is not list
             or type(services["ntp"]) is not list
             or any(type(value) is not str for value in services["dns"])
-            or any(type(value) is not str for value in services["ntp"])
             or type(services["timezone"]) is not str
         ):
             raise SetupError("invalid private cache admission profile")
         saved_services = {
             "dns": list(services["dns"]),
-            "ntp": list(services["ntp"]),
+            "ntp": [entry for _, _, entry in _ntp_rows(services["ntp"])],
             "timezone": services["timezone"],
         }
     if type(public_keys) is not list:
@@ -4435,6 +4511,11 @@ def ib_command_argv(argv: object) -> list[str]:
     ):
         # U4 (R-026): shape only; the caller and the strict helper bind it to this CSV full name.
         return command
+    if (len(command) in (6, 8) and command[:5] == ["nv", "set", "system", "ntp", "server"]
+            and _ntp_host_valid(command[5])
+            and (len(command) == 6 or
+                 (command[6] in ("iburst", "state") and command[7] in ("enabled", "disabled")))):
+        return command
     if len(command) == 6 and command[:3] == ["nv", "set", "system"]:
         category, field, value = command[3:]
         if (category, field) == ("dns", "server"):
@@ -4442,10 +4523,6 @@ def ib_command_argv(argv: object) -> list[str]:
                 ipaddress.ip_address(value)
             except ValueError as exc:
                 raise SetupError("invalid DNS server address") from exc
-            return command
-        if (category, field) == ("ntp", "server") and re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}", value
-        ):
             return command
         if (category, field) == ("date-time", "timezone") and re.fullmatch(
             r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", value
@@ -5803,15 +5880,9 @@ def desired_commands(device: Device) -> list[list[str]]:
     ])
     return commands
 
-def _ntp_server_is_configured(server: str, current: str) -> bool:
-    """Compare complete server identity without resetting existing properties."""
-    def identity(value: str) -> str:
-        try:
-            return str(ipaddress.ip_address(value))
-        except ValueError:
-            return value.casefold().rstrip(".")
-    expected = identity(server)
-    present = False
+def _ntp_readback(current):
+    """NVUE argv identities; unknown properties or bare membership cannot prove a parameter."""
+    observed = set()
     for line in current.splitlines():
         if not re.match(r"^\s*nv\s+set\s+system\s+ntp\s+server(?:\s|$)", line):
             continue
@@ -5821,9 +5892,9 @@ def _ntp_server_is_configured(server: str, current: str) -> bool:
             raise SetupError("invalid NTP configuration readback; server membership is UNKNOWN") from None
         if len(tokens) < 6:
             raise SetupError("NTP configuration readback has no server identity")
-        if tokens[:5] == ["nv", "set", "system", "ntp", "server"] and identity(tokens[5]) == expected:
-            present = True
-    return present
+        if tokens[:5] == ["nv", "set", "system", "ntp", "server"]:
+            observed.add((_ntp_identity(tokens[5]), *tokens[6:]))
+    return observed
 
 
 def initial_configuration_commands() -> list[list[str]]:
@@ -6191,9 +6262,12 @@ def _validate_owned_pending(device: Device, output: str, *, services=None) -> in
         if gateway:
             allowed.add(("nv", "set", "interface", port, "ipv4", "gateway", gateway))
     if services is not None:
-        for category in ("dns", "ntp"):
-            for value in services.get(category) or ():
-                allowed.add(("nv", "set", "system", category, "server", value))
+        for value in services.get("dns") or ():
+            allowed.add(("nv", "set", "system", "dns", "server", value))
+        for host, options, _ in _ntp_rows(services.get("ntp")):
+            prefix = ("nv", "set", "system", "ntp", "server", host)
+            allowed.add(prefix)
+            allowed.update((*prefix, key, value) for key, value in options.items())
         allowed.add(("nv", "set", "system", "date-time", "timezone", services.get("timezone")))
     count = unknown = 0
     for raw in output.splitlines():
@@ -6755,11 +6829,16 @@ def desired_service_commands(services: dict[str, object], current: str) -> list[
         values = services.get(category)
         if not isinstance(values, list) or not values:
             raise SetupError(f"target cache has invalid {category} profile")
+        if category == "ntp":
+            observed = _ntp_readback(current)
+            for host, options, _ in _ntp_rows(values):
+                for key, value in options.items():
+                    if (_ntp_identity(host), key, value) not in observed:
+                        commands.append(ib_command_argv(["nv", "set", "system", "ntp", "server", host, key, value]))
+            continue
         for value in values:
             command = ib_command_argv(["nv", "set", "system", category, "server", value])
-            present = (_ntp_server_is_configured(value, current) if category == "ntp"
-                       else shlex.join(command) in current.splitlines())
-            if not present:
+            if shlex.join(command) not in current.splitlines():
                 commands.append(command)
     timezone = services.get("timezone")
     command = ib_command_argv(["nv", "set", "system", "date-time", "timezone", timezone])
@@ -9731,6 +9810,7 @@ def _configuration_result_facts(device, state, services, current, *, strict=Fals
         if desired and not present:
             planned.append({"item": item, "value": desired})
     if services is not None:
+        ntp_hosts = {_ntp_identity(host) for host, _, _ in _ntp_rows(services["ntp"])}
         for line in current.splitlines():
             if not re.match(r"^\s*nv\s+set\s+system\s+(?:dns|ntp|date-time)\b", line):
                 continue
@@ -9747,14 +9827,14 @@ def _configuration_result_facts(device, state, services, current, *, strict=Fals
             if len(tokens) < 6 or tokens[4] != "server":
                 continue
             item, value = tokens[3], tokens[5]
-            same = (any(_ntp_server_is_configured(desired, line) for desired in services["ntp"])
+            same = (_ntp_identity(value) in ntp_hosts
                     if item == "ntp" else value in services["dns"])
             entry = {"item": item, "value": value, "relation": "same" if same else "extra"}
             if entry not in existing:
                 existing.append(entry)
         for command in desired_service_commands(services, current):
             item = "timezone" if command[3:5] == ["date-time", "timezone"] else command[3]
-            planned.append({"item": item, "value": command[-1]})
+            planned.append({"item": item, "value": " ".join(command[5:]) if item == "ntp" else command[-1]})
     return {"existing_configuration": existing, "planned_changes": planned}
 
 

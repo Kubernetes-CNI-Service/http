@@ -99,6 +99,16 @@ NVOS 镜像精确支持 `nvos-amd64-<A.B.C>.bin` 和
   vrf_default/vrr_ip/vrr_mac 列。
   公开模板中的 DNS/NTP、relay、VRL、MLAG 地址及 MAC 均为脱敏示例，必须按
   项目替换；`*` 表示锁定登录，不是可用的默认密码。
+  common.switch.system.ntp.server 是一个列表。简单项保留原写法；要覆盖交换机
+  的 iburst 或 state，可为该服务器单列参数。例如 server 的值可以写成：
+
+      - clock-a.example.test
+      - clock-b.example.test:
+          iburst: disabled
+          state: enabled
+
+  两个参数未写时均为 enabled；只接受字符串 enabled 或 disabled，不写 true、
+  false 或 on/off。等价的主机名或 IP 如有重复，同参只保留第一项，异参报错。
   load 前必须补充：
     common.mgmt.http.status/address/port/http_root
       address 是本机独立的 HTTP 服务 IPv4。status 为 enabled 时必须填写，setup 和

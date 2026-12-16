@@ -45,7 +45,9 @@ INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 AUTH_RE = re.compile(r"__HTTP_IB_AUTH_([0-9a-f]{32})_(auth-probe-readonly|password-change|post-change-read)__=BEGIN")
 FRAME_RE = re.compile(r"__HTTP_IB_BEGIN_([0-9a-f]{32})__")
 EXPIRY = "\nYou are required to change your password immediately (administrator enforced)\n"
-SERVICES = ("nv set system dns server 192.0.2.53", "nv set system ntp server 192.0.2.123",
+SERVICES = ("nv set system dns server 192.0.2.53",
+            "nv set system ntp server 192.0.2.123 iburst enabled",
+            "nv set system ntp server 192.0.2.123 state enabled",
             "nv set system date-time timezone Etc/UTC")
 INITIAL_SET = ("nv set system config auto-save state enabled", "nv set system ztp config-save enabled")
 INITIAL_ALL = (*INITIAL_SET, "nv config apply -y", "nv config save")
@@ -793,7 +795,8 @@ class InitialSetupStrictStageSkeletonTests(unittest.TestCase):
             self.assertEqual("NEEDS_CONFIGURATION", record["stage_status"]["day0"])
             self.assertEqual("PLANNED_NOT_APPLIED", record["stage_status"]["services"])
             self.assertEqual([{"item": "dns", "value": "192.0.2.53"},
-                              {"item": "ntp", "value": "192.0.2.123"},
+                              {"item": "ntp", "value": "192.0.2.123 iburst enabled"},
+                              {"item": "ntp", "value": "192.0.2.123 state enabled"},
                               {"item": "timezone", "value": "Etc/UTC"}],
                              [item for item in record["planned_changes"]
                               if item["item"] in {"dns", "ntp", "timezone"}])

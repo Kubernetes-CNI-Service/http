@@ -54,7 +54,8 @@ NETWORK_ROWS = ["nv set interface eth0 ipv4 address 192.0.2.10/24",
                 "nv set interface eth0-1 type eth",
                 "nv set system hostname " + NAME]
 SERVICE_ROWS = ["nv set system dns server 203.0.113.53",
-                "nv set system ntp server ntp.example.test",
+                "nv set system ntp server ntp.example.test iburst enabled",
+                "nv set system ntp server ntp.example.test state enabled",
                 "nv set system date-time timezone Etc/UTC"]
 READ = ("hostname",)
 SUDO = ("sudo", "-n", "hostnamectl", "hostname", NAME)

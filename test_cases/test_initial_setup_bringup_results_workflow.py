@@ -62,8 +62,16 @@ P2P = ('"EXAMPLE-IB001":"eth0" -- "EXAMPLE-JUMP01":"swp1";\n'
 HELD = ["nv set system config auto-save state enabled",
         "nv set system ztp config-save enabled",
         "nv set interface eth0-1 link state up", "nv set interface eth0-1 type eth"]
+_NTP_SETTERS = (
+    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com", "iburst", "enabled"),
+    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com", "state", "enabled"),
+    ("nv", "set", "system", "ntp", "server", "time.ib.example.test", "iburst", "enabled"),
+    ("nv", "set", "system", "ntp", "server", "time.ib.example.test", "state", "enabled"),
+)
 SERVICE_ROWS = ["nv set system dns server 203.0.113.53",
+                "nv set system ntp server ntp.ubuntu.com iburst enabled",
                 "nv set system ntp server ntp.ubuntu.com state enabled",
+                "nv set system ntp server time.ib.example.test iburst enabled",
                 "nv set system ntp server time.ib.example.test state enabled"]
 EXTRA_ROWS = ["nv set system dns server 198.51.100.53",
               "nv set system ntp server time.extra.example.test state enabled"]
@@ -246,8 +254,7 @@ class _FiveDevices:
             ("nv", "set", "interface", "eth0", "ipv4", "gateway", "203.0.113.1"),
             ("nv", "set", "system", "hostname", "EXAMPLE-IB001"),
             ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-            ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-            ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+            *_NTP_SETTERS,
             ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
         }
         if command in setters:
@@ -263,8 +270,6 @@ class _FiveDevices:
                 if setter[:4] == ("nv", "set", "system", "hostname"):
                     self.rows[name] = [old for old in self.rows[name]
                                        if not old.startswith("nv set system hostname ")]
-                if setter[:5] == ("nv", "set", "system", "ntp", "server"):
-                    row += " state enabled"
                 if row not in self.rows[name]:
                     self.rows[name].append(row)
             self.pending[name].clear()
@@ -574,9 +579,13 @@ class BringupResultsWorkflowTests(unittest.TestCase):
         factory_plan = records[NAMES[0].casefold()]["planned_changes"]
         for expected in (("hostname", "EXAMPLE-IB001"), ("eth0 address", "203.0.113.11/24"),
                          ("eth0 gateway", "203.0.113.1"), ("dns", "203.0.113.53"),
-                         ("ntp", "ntp.ubuntu.com"), ("ntp", "time.ib.example.test"),
                          ("timezone", "Asia/Taipei")):
             self.assertIn(expected, [(entry["item"], entry["value"]) for entry in factory_plan])
+        self.assertEqual(
+            ["ntp.ubuntu.com iburst enabled", "ntp.ubuntu.com state enabled",
+             "time.ib.example.test iburst enabled", "time.ib.example.test state enabled"],
+            [entry["value"] for entry in factory_plan if entry["item"] == "ntp"],
+        )
         self.assertIn(("public_keys", "append missing required public keys"),
                       [(entry["item"], entry["value"]) for entry in factory_plan])
         self.assertFalse(any(entry["item"] == "public_keys" for entry in records[NAMES[1].casefold()]["planned_changes"]))
@@ -785,8 +794,10 @@ STATE = (
     "nv set system config auto-save state enabled\n"
     "nv set system ztp config-save enabled\n"
     "nv set system dns server 203.0.113.53\n"
-    "nv set system ntp server ntp.ubuntu.com\n"
-    "nv set system ntp server time.ib.example.test\n"
+    "nv set system ntp server ntp.ubuntu.com iburst enabled\n"
+    "nv set system ntp server ntp.ubuntu.com state enabled\n"
+    "nv set system ntp server time.ib.example.test iburst enabled\n"
+    "nv set system ntp server time.ib.example.test state enabled\n"
     "nv set system date-time timezone Asia/Taipei\n"
 )
 # Independent original immutable observer command; never fetched from a SUT constant.
@@ -1072,10 +1083,9 @@ class ManagedSelectionWorkflowTests(unittest.TestCase):
 # device with unrelated pending in the same run is refused with zero detach and zero writes.
 _U3_DIFF = ("nv", "config", "diff", "-o", "commands")
 _U3_DETACH = ("nv", "config", "detach")
+_U3_TIMEZONE = ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei")
 _U3_SERVICES = (("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
-                ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"))
+                *_NTP_SETTERS, _U3_TIMEZONE)
 _U3_HINT = "用 `nv config diff -o commands` 核对，确认后在设备上手工 detach 或 apply，再重跑"
 
 
@@ -1091,7 +1101,7 @@ class _PendingFiveDevices(_FiveDevices):
         # EXAMPLE-IB005 (direct): only the timezone is missing and that row is pending.
         self.rows[NAMES[4]] = [row for row in self.rows[NAMES[4]]
                                if not row.startswith("nv set system date-time ")]
-        self.pending[NAMES[4]] = [_U3_SERVICES[3]]
+        self.pending[NAMES[4]] = [_U3_TIMEZONE]
         # EXAMPLE-IB001 (factory): one row that no profile or CSV value owns.
         self.pending[NAMES[0]] = [("nv", "set", "system", "dns", "server", "198.51.100.99")]
 
@@ -1156,9 +1166,13 @@ class OwnedPendingWorkflowTests(unittest.TestCase):
                 self.assertTrue(len(diffs) == 2 and diffs[0] < backup < detach < diffs[1] < setters[0], events)
                 self.assertLess(detach, events.index(("nv", "config", "apply", "-y")))
                 self.assertEqual([], world.pending[name])
+                self.assertEqual(list(_NTP_SETTERS) if name == NAMES[3] else [],
+                                 [cmd for cmd in events if cmd[:4] == ("nv", "set", "system", "ntp")])
                 rows = world.rows[name]
                 for row in ("nv set system dns server 203.0.113.53",
+                            "nv set system ntp server ntp.ubuntu.com iburst enabled",
                             "nv set system ntp server ntp.ubuntu.com state enabled",
+                            "nv set system ntp server time.ib.example.test iburst enabled",
                             "nv set system ntp server time.ib.example.test state enabled",
                             "nv set system date-time timezone Asia/Taipei"):
                     self.assertIn(row, rows)

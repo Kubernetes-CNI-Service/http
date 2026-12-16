@@ -1343,7 +1343,8 @@ class ReleaseTransactionTests(unittest.TestCase):
             self.assertEqual("$y$nvl", nvl_system["aaa"]["user"]["admin"]["password"])
             self.assertEqual("Asia/Tokyo", nvl_system["date-time"]["timezone"])
             self.assertEqual({"192.0.2.71": {}}, nvl_system["dns"]["server"])
-            self.assertEqual({"192.0.2.71": {}}, nvl_system["ntp"]["server"])
+            self.assertEqual({"192.0.2.71": {"iburst": "enabled", "state": "enabled"}},
+                             nvl_system["ntp"]["server"])
             self.assertNotIn("$y$ib", nvl)
             self.assertNotIn("null", ib.casefold())
             self.assertEqual(source_before, (service / "default.yaml").read_bytes())
@@ -2103,6 +2104,8 @@ class ReleaseTransactionTests(unittest.TestCase):
         shutil.copy2(ROOT / "tools/project_pointer.py", tools_dir)
         # v3.1.7 H10 WP-7: the generator and the publisher import M4 by package name (guide 2.2 #10).
         shutil.copy2(ROOT / "tools/device_identity.py", tools_dir)
+        for name in ("ntpb_eth_merge.py", "cumulus_aaa.py", "ntp_servers.py"):
+            shutil.copy2(ROOT / "tools" / name, tools_dir)
         (self.ztp / "tools").mkdir(exist_ok=True)   # R-039: the generator imports it from ztp/tools/
         shutil.copy2(ROOT / "ztp/tools/nvue_normalizer.py", self.ztp / "tools")
         shutil.copy2(

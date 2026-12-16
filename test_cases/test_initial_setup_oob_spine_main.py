@@ -496,6 +496,7 @@ class OobSpineMainTests(unittest.TestCase):
                     body += "\n".join(shlex.join(c) for c in app.initial_configuration_commands()
                                       if c[:2] == ["nv", "set"]) + "\n"
                     body += ("nv set system dns server 192.0.2.53\n"
+                             "nv set system ntp server 192.0.2.123 iburst enabled\n"
                              "nv set system ntp server 192.0.2.123 state enabled\n"
                              "nv set system date-time timezone Etc/UTC\n")
                     return body

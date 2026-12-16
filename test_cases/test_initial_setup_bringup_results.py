@@ -1460,7 +1460,8 @@ class GenuineReadonlyKeyResultTests(unittest.TestCase):
             # Explicit direct-API PUBLIC inputs, not a profile allegedly read
             # from the deliberately absent global or a SUT-produced oracle.
             services = {"dns": ["203.0.113.53"], "ntp": ["time.key.example.test"], "timezone": "Etc/UTC"}
-            body = (world.body + "nv set system ntp server time.key.example.test state enabled\n"
+            body = (world.body + "nv set system ntp server time.key.example.test iburst enabled\n"
+                    + "nv set system ntp server time.key.example.test state enabled\n"
                     + "nv set system date-time timezone Etc/UTC\n")
             if not missing_dns:
                 body += "nv set system dns server 203.0.113.53\n"

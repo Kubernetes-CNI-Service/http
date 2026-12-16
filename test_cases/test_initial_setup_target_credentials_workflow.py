@@ -596,6 +596,36 @@ def u4_peer_program(program):
     return program.replace(marker, U4_PEER_LAYER + "\n" + marker, 1)
 
 
+def ntpb_peer_program(program):
+    """Adapt the written U4 stub only, after any caller or two-target qualification."""
+    program = u4_peer_program(program)
+    # WP-19: both string hosts request iburst and state. Keep the original
+    # admission, pending-set completeness check and services-only readback gate.
+    old_commands = (
+        ' ["nv","set","system","ntp","server","ntp.ubuntu.com"],\n'
+        ' ["nv","set","system","ntp","server","time.ib.example.test"],\n'
+    )
+    commands = (
+        ' ["nv","set","system","ntp","server","ntp.ubuntu.com","iburst","enabled"],\n'
+        ' ["nv","set","system","ntp","server","ntp.ubuntu.com","state","enabled"],\n'
+        ' ["nv","set","system","ntp","server","time.ib.example.test","iburst","enabled"],\n'
+        ' ["nv","set","system","ntp","server","time.ib.example.test","state","enabled"],\n'
+    )
+    old_rows = (
+        '          "nv set system ntp server ntp.ubuntu.com",\n'
+        '          "nv set system ntp server time.ib.example.test",\n'
+    )
+    rows = (
+        '          "nv set system ntp server ntp.ubuntu.com iburst enabled",\n'
+        '          "nv set system ntp server ntp.ubuntu.com state enabled",\n'
+        '          "nv set system ntp server time.ib.example.test iburst enabled",\n'
+        '          "nv set system ntp server time.ib.example.test state enabled",\n'
+    )
+    if program.count(old_commands) != 1 or program.count(old_rows) != 1:
+        raise RuntimeError("FIXTURE HOLD: inherited NTP service commands or readback changed")
+    return program.replace(old_commands, commands, 1).replace(old_rows, rows, 1)
+
+
 _OWNED_TARGET_WITNESS_WIDTH = 32
 _OWNED_TARGET_WITNESS_CAP = 2 * _OWNED_TARGET_WITNESS_WIDTH
 _OWNED_TARGET_WITNESS_HOLD = "FIXTURE HOLD: invalid owned target witness"
@@ -1216,8 +1246,10 @@ def emit_public_failure_summary(result, secrets):
         ("NETWORK-TYPE", ["nv", "set", "interface", "eth0-1", "type", "eth"]),
         ("NETWORK-HOSTNAME", ["nv", "set", "system", "hostname", "EXAMPLE-IB01"]),
         ("SERVICE-DNS", ["nv", "set", "system", "dns", "server", "203.0.113.53"]),
-        ("SERVICE-NTP-1", ["nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"]),
-        ("SERVICE-NTP-2", ["nv", "set", "system", "ntp", "server", "time.ib.example.test"]),
+        ("SERVICE-NTP-1-IBURST", ["nv", "set", "system", "ntp", "server", "ntp.ubuntu.com", "iburst", "enabled"]),
+        ("SERVICE-NTP-1-STATE", ["nv", "set", "system", "ntp", "server", "ntp.ubuntu.com", "state", "enabled"]),
+        ("SERVICE-NTP-2-IBURST", ["nv", "set", "system", "ntp", "server", "time.ib.example.test", "iburst", "enabled"]),
+        ("SERVICE-NTP-2-STATE", ["nv", "set", "system", "ntp", "server", "time.ib.example.test", "state", "enabled"]),
         ("SERVICE-TIMEZONE", ["nv", "set", "system", "date-time", "timezone", "Asia/Taipei"]),
         ("OOB-HOSTNAME", ["hostname"]), ("OOB-NV-INTERFACE", ["nv", "show", "interface"]),
         ("OOB-CONFIG", ["nv", "config", "show"]), ("OOB-LINK", ["ip", "-d", "link", "show"]),
@@ -1431,7 +1463,7 @@ class InitialTargetCredentialsMainAutoWorkflowDraftTests(unittest.TestCase):
         control.write_bytes(b"PUBLIC foreign control\n")
         control.chmod(0o600)
         stub = root / "owned-ssh.py"
-        stub.write_text(u4_peer_program(SSH_PROGRAM), encoding="utf-8")
+        stub.write_text(ntpb_peer_program(SSH_PROGRAM), encoding="utf-8")
         stub.chmod(0o600)
         config = root / "transport-config.json"
         transport_config = {}

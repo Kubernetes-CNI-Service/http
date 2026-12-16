@@ -181,36 +181,6 @@ class PlatformReleaseFlowTests(unittest.TestCase):
                 },
             }}}
         }
-        fragment = CUMULUS_GENERATOR.build_env().get_template(
-            "_extra_aaa_users.yaml.j2"
-        ).render(g=global_config)
-        self.assertEqual(
-            '          "ops-reader":\n'
-            '            full-name: "Operations: read only #1"\n'
-            '            hashed-password: "$6$example"\n'
-            '            role: "nvue-monitor"\n',
-            fragment,
-            "the complete AAA fragment must be locked before publisher parsing",
-        )
-        document = (
-            "- set:\n"
-            "    system:\n"
-            "      aaa:\n"
-            "        user:\n"
-            + fragment
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "Prod-Leaf01.yaml"
-            output.write_text(document, encoding="utf-8")
-            # Consume the generated file through the real hostname publisher's
-            # strict canonical loader, not a test-only YAML parser.
-            canonical = PUBLISHER._canonical_yaml(str(output))
-        parsed = yaml.safe_load(canonical)
-        account = parsed[0]["set"]["system"]["aaa"]["user"]["ops-reader"]
-        self.assertEqual("Operations: read only #1", account["full-name"])
-        self.assertEqual("$6$example", account["hashed-password"])
-        self.assertEqual("nvue-monitor", account["role"])
-
         malicious = {
             "system": {"aaa": {"user": {
                 "cumulus": {"hashed-password": "'$6$existing'"},
@@ -220,10 +190,44 @@ class PlatformReleaseFlowTests(unittest.TestCase):
                 },
             }}}
         }
-        with self.assertRaisesRegex(ValueError, "AAA username"):
-            CUMULUS_GENERATOR.build_env().get_template(
-                "_extra_aaa_users.yaml.j2"
-            ).render(g=malicious)
+        with tempfile.TemporaryDirectory() as directory:
+            service = Path(directory)
+            templates = service / "template/03-templates-j2"
+            templates.mkdir(parents=True)
+            # This public role deliberately supplies no AAA users. Normal render
+            # must select its neutral file, decode the site, and merge the minimum.
+            (service / "default.yaml").write_text("- set: {system: {}}\n", encoding="utf-8")
+            (templates / "public.yaml.j2").write_text(
+                "- set:\n    system:\n      hostname: {{ d.hostname }}\n", encoding="utf-8")
+            output = service / "Prod-Leaf01.yaml"
+            device = {"hostname": PROD_HOST, "template": "public", "vrfs": []}
+            with mock.patch.multiple(CUMULUS_GENERATOR, SCRIPT_DIR=str(templates.parent),
+                                     TEMPLATES_DIR=str(templates)):
+                env = CUMULUS_GENERATOR.build_env()
+                document = CUMULUS_GENERATOR.render(env, global_config, PROD_HOST, device)
+                output.write_text(document, encoding="utf-8")
+                generated = output.read_bytes()
+                # Independent literal in the full generator's YAML representation,
+                # not a fragment reconstructed from the expected Python account.
+                self.assertEqual(1, generated.count(
+                    b"          ops-reader:\n"
+                    b"            full-name: 'Operations: read only #1'\n"
+                    b"            hashed-password: $6$example\n"
+                    b"            role: nvue-monitor\n"))
+                canonical = PUBLISHER._canonical_yaml(str(output))
+                parsed = yaml.safe_load(canonical)
+                system = parsed[0]["set"]["system"]
+                self.assertEqual(PROD_HOST, system["hostname"])
+                self.assertEqual({
+                    "cumulus": {"full-name": "cumulus,,,,", "hashed-password": "$6$existing"},
+                    "ops-reader": {"full-name": "Operations: read only #1", "hashed-password": "$6$example",
+                                   "role": "nvue-monitor"},
+                }, system["aaa"]["user"])
+
+                with self.assertRaisesRegex(ValueError, "AAA username"):
+                    output.write_text(CUMULUS_GENERATOR.render(env, malicious, PROD_HOST, device),
+                                      encoding="utf-8")
+                self.assertEqual(generated, output.read_bytes())
 
     def test_site_default_is_release_bound_without_mutating_neutral_source(self):
         self.assertEqual(

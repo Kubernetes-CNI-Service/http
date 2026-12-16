@@ -39,6 +39,24 @@ FEEDBACK = load_feedback()
 
 
 class FeedbackGlobalWritebackTests(unittest.TestCase):
+    def test_ntp_mapping_is_operator_owned_but_empty_entry_still_accepts_feedback(self):
+        path = ("common", "switch", "system", "ntp", "server")
+        prefix = b"common:\n  switch:\n    system:\n      ntp:\n        server:\n"
+        candidate = {"common": {"switch": {"system": {"ntp": {"server": ["192.0.2.123"]}}}}}
+        configured = b"          - clock.example.test: {iburst: disabled, state: enabled} # keep\n"
+        for entry in (configured, b"          - {} # fill\n"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                authority = self._authority(root, prefix + entry)
+                with self._transaction(authority, root) as txn:
+                    txn.stage(candidate, {path}, source_scope="prod", source_ref="public")
+                if entry == configured:
+                    self.assertEqual(authority.read_bytes(), prefix + configured)
+                    self.assertEqual(txn.commit_count, 0)
+                else:
+                    self.assertEqual(yaml.safe_load(authority.read_bytes()), candidate)
+                    self.assertEqual(txn.commit_count, 1)
+
     def _authority(self, root: Path, content: bytes) -> Path:
         authority = root / "01-global.yaml"
         authority.write_bytes(content)

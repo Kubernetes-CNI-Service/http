@@ -481,8 +481,6 @@ class V2MlagSetupPreflightTests(unittest.TestCase):
                 _GLOBAL_FILE=str(global_file),
                 DEVICES_FILE=str(intermediate),
                 TEMPLATES_DIR=str(TEMPLATES),
-            ), mock.patch.object(
-                GENERATOR, "_refresh_cumulus_defaults_from_global",
             ), redirect_stdout(output):
                 GENERATOR._generate_devices_yaml()
                 with mock.patch.object(
@@ -1441,8 +1439,6 @@ class V2GenerationWorkflowTests(unittest.TestCase):
                 _GLOBAL_FILE=str(global_file),
                 DEVICES_FILE=str(intermediate),
                 TEMPLATES_DIR=str(TEMPLATES),
-            ), mock.patch.object(
-                GENERATOR, "_refresh_cumulus_defaults_from_global",
             ):
                 GENERATOR._generate_devices_yaml()
                 with mock.patch.object(GENERATOR, "OUTPUT_DIR", str(generated)):
@@ -1679,7 +1675,7 @@ switches:
             _GLOBAL_FILE=str(cls.global_file),
             DEVICES_FILE=str(cls.intermediate),
             TEMPLATES_DIR=str(TEMPLATES),
-        ), mock.patch.object(GENERATOR, "_refresh_cumulus_defaults_from_global"):
+        ):
             GENERATOR._generate_devices_yaml()
             with mock.patch.object(GENERATOR, "OUTPUT_DIR", str(cls.output)):
                 GENERATOR.generate_all()
@@ -1822,8 +1818,6 @@ switches:
                 _GLOBAL_FILE=str(global_file),
                 DEVICES_FILE=str(intermediate),
                 TEMPLATES_DIR=str(TEMPLATES),
-            ), mock.patch.object(
-                GENERATOR, "_refresh_cumulus_defaults_from_global",
             ):
                 GENERATOR._generate_devices_yaml()
                 with mock.patch.object(GENERATOR, "OUTPUT_DIR", str(output)):
@@ -1972,8 +1966,6 @@ switches:
                 _GLOBAL_FILE=str(global_file),
                 DEVICES_FILE=str(intermediate),
                 TEMPLATES_DIR=str(TEMPLATES),
-            ), mock.patch.object(
-                GENERATOR, "_refresh_cumulus_defaults_from_global",
             ):
                 GENERATOR._generate_devices_yaml()
                 with mock.patch.object(GENERATOR, "OUTPUT_DIR", str(output)):
@@ -2178,8 +2170,6 @@ switches:
                 _GLOBAL_FILE=str(global_file),
                 DEVICES_FILE=str(intermediate),
                 TEMPLATES_DIR=str(TEMPLATES),
-            ), mock.patch.object(
-                GENERATOR, "_refresh_cumulus_defaults_from_global",
             ):
                 GENERATOR._generate_devices_yaml()
                 with mock.patch.object(GENERATOR, "OUTPUT_DIR", str(output)):
@@ -2228,8 +2218,6 @@ switches:
                     _GLOBAL_FILE=str(global_file),
                     DEVICES_FILE=str(intermediate),
                     TEMPLATES_DIR=str(TEMPLATES),
-                ), mock.patch.object(
-                    GENERATOR, "_refresh_cumulus_defaults_from_global",
                 ):
                     GENERATOR._generate_devices_yaml()
                     with mock.patch.object(

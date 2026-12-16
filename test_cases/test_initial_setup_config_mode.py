@@ -1480,7 +1480,8 @@ class ConfigModeTests(unittest.TestCase):
         disabled = "nv set system config auto-save state disabled\n"
         enabled = "nv set system config auto-save state enabled\n"
         present = (enabled + "nv set system dns server 203.0.113.53\n"
-                   "nv set system ntp server 203.0.113.54\n"
+                   "nv set system ntp server 203.0.113.54 iburst enabled\n"
+                   "nv set system ntp server 203.0.113.54 state enabled\n"
                    "nv set system date-time timezone Etc/UTC\n")
         profile = {"dns": ["203.0.113.53"], "ntp": ["203.0.113.54"], "timezone": "Etc/UTC"}
         restore_steps = [enable, apply_config, save_config, read_config]
@@ -1557,7 +1558,8 @@ class ConfigModeTests(unittest.TestCase):
         endpoint = app.DirectEndpoint("203.0.113.11")
         profile = {"dns": ["203.0.113.53"], "ntp": ["203.0.113.54"], "timezone": "Etc/UTC"}
         enable = ("nv", "set", "system", "config", "auto-save", "state", "enabled")
-        ntp = ("nv", "set", "system", "ntp", "server", "203.0.113.54")
+        ntp_iburst = ("nv", "set", "system", "ntp", "server", "203.0.113.54", "iburst", "enabled")
+        ntp_state = ("nv", "set", "system", "ntp", "server", "203.0.113.54", "state", "enabled")
         pending = ("nv", "config", "diff", "-o", "commands")
         apply_config = ("nv", "config", "apply", "-y")
         save_config = ("nv", "config", "save")
@@ -1566,10 +1568,11 @@ class ConfigModeTests(unittest.TestCase):
                         "nv set system date-time timezone Etc/UTC\n")
         missing = "nv set system config auto-save state disabled\n" + dns_timezone
         present = ("nv set system config auto-save state enabled\n"
-                   "nv set system ntp server 203.0.113.54\n" + dns_timezone)
+                   "nv set system ntp server 203.0.113.54 iburst enabled\n"
+                   "nv set system ntp server 203.0.113.54 state enabled\n" + dns_timezone)
         for label, rc, diff, configured, current, expected, result in (
                 ("missing-services", 0, "", profile, missing,
-                 [pending, enable, ntp, apply_config, save_config, read_config], (True, False)),
+                 [pending, enable, ntp_iburst, ntp_state, apply_config, save_config, read_config], (True, False)),
                 ("no-profile", 0, "", None, missing,
                  [pending, enable, apply_config, save_config, read_config], (True, False)),
                 ("already-complete", 0, "", profile, present, [pending], (True, True)),
@@ -1597,7 +1600,7 @@ class ConfigModeTests(unittest.TestCase):
                     self.assertIs(strict, False)
                     self.assertIsNone(policy)
                     argv = tuple(command)
-                    if argv not in (enable, ntp, apply_config, save_config, read_config):
+                    if argv not in (enable, ntp_iburst, ntp_state, apply_config, save_config, read_config):
                         return self.deny()
                     calls.append(argv)
                     return app.SessionResult(present if argv == read_config else "", 0)
@@ -2312,26 +2315,28 @@ class ConfigModeTests(unittest.TestCase):
                             "nv set system date-time timezone Etc/UTC\n")
         before = "nv set system config auto-save state disabled\n" + present_services
         after = ("nv set system config auto-save state enabled\n"
-                 "nv set system ntp server 203.0.113.54\n") + present_services
+                 "nv set system ntp server 203.0.113.54 iburst enabled\n"
+                 "nv set system ntp server 203.0.113.54 state enabled\n") + present_services
         pending = ("nv", "config", "diff", "-o", "commands")
         setter = ("nv", "set", "system", "config", "auto-save", "state", "enabled")
-        ntp = ("nv", "set", "system", "ntp", "server", "203.0.113.54")
+        ntp_iburst = ("nv", "set", "system", "ntp", "server", "203.0.113.54", "iburst", "enabled")
+        ntp_state = ("nv", "set", "system", "ntp", "server", "203.0.113.54", "state", "enabled")
         apply = ("nv", "config", "apply", "-y")
         save = ("nv", "config", "save")
         read = ("nv", "config", "show", "-o", "commands")
-        operations = (setter, ntp, apply, save, read)
+        operations = (setter, ntp_iburst, ntp_state, apply, save, read)
         uncertain = app.SessionResult("", 0)
         uncertain.cleanup_uncertain = True
         for case, fail_at, result, expected in (
-            ("verified", None, None, [pending, setter, ntp, apply, save, read]),
+            ("verified", None, None, [pending, setter, ntp_iburst, ntp_state, apply, save, read]),
             ("setter-nonzero", setter, app.SessionResult("", 7), [pending, setter]),
             ("apply-auth-rejected", apply, app.SessionResult("", 0, ib_authentication_rejected=True),
-             [pending, setter, ntp, apply]),
-            ("save-uncertain", save, uncertain, [pending, setter, ntp, apply, save]),
+             [pending, setter, ntp_iburst, ntp_state, apply]),
+            ("save-uncertain", save, uncertain, [pending, setter, ntp_iburst, ntp_state, apply, save]),
             ("readback-requires-password-change", read, app.SessionResult(after, 0, password_change_required=True),
-             [pending, setter, ntp, apply, save, read]),
+             [pending, setter, ntp_iburst, ntp_state, apply, save, read]),
             ("readback-bool-status", read, app.SessionResult(after, False),
-             [pending, setter, ntp, apply, save, read]),
+             [pending, setter, ntp_iburst, ntp_state, apply, save, read]),
         ):
             with self.subTest(case=case):
                 observed = []
@@ -2379,15 +2384,17 @@ class ConfigModeTests(unittest.TestCase):
                      "nv set system date-time timezone Etc/UTC\n")
         before = "nv set system config auto-save state disabled\n" + unchanged
         after = ("nv set system config auto-save state enabled\n"
-                 "nv set system ntp server 203.0.113.54\n") + unchanged
+                 "nv set system ntp server 203.0.113.54 iburst enabled\n"
+                 "nv set system ntp server 203.0.113.54 state enabled\n") + unchanged
         pending = ("nv", "config", "diff", "-o", "commands")
         auto = ("nv", "set", "system", "config", "auto-save", "state", "enabled")
-        ntp = ("nv", "set", "system", "ntp", "server", "203.0.113.54")
+        ntp_iburst = ("nv", "set", "system", "ntp", "server", "203.0.113.54", "iburst", "enabled")
+        ntp_state = ("nv", "set", "system", "ntp", "server", "203.0.113.54", "state", "enabled")
         apply = ("nv", "config", "apply", "-y")
         save = ("nv", "config", "save")
         read = ("nv", "config", "show", "-o", "commands")
         ztp = ("nv", "show", "system", "ztp")
-        restored = [pending, auto, ntp, apply, save, read]
+        restored = [pending, auto, ntp_iburst, ntp_state, apply, save, read]
         disabled = "service disabled\nstate disabled\n"
         fresh = app.SessionResult(disabled, 0)
         cases = (
@@ -2423,7 +2430,7 @@ class ConfigModeTests(unittest.TestCase):
                     self.assertEqual(context, args[:-1])
                     self.assertEqual({"local": False, "strict": False, "policy": None}, options)
                     argv = tuple(args[-1])
-                    self.assertIn(argv, (auto, ntp, apply, save, read, ztp))
+                    self.assertIn(argv, (auto, ntp_iburst, ntp_state, apply, save, read, ztp))
                     observed.append(argv)
                     if argv == ztp:
                         return status

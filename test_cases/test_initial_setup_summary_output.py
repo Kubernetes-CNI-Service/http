@@ -830,7 +830,9 @@ class SummaryOutputTests(unittest.TestCase):
         task = app.PreparedIBTask(t, n, OOB_PASSWORD, False)
         current = "\n".join(shlex.join(c) for c in app.desired_commands(t.ib) if c[:2] == ["nv", "set"]) + "\n"
         current += "\n".join(shlex.join(c) for c in app.initial_configuration_commands()[:2]) + "\n"
-        current += ("nv set system dns server 192.0.2.53\nnv set system ntp server 192.0.2.123 state enabled\n"
+        current += ("nv set system dns server 192.0.2.53\n"
+                    "nv set system ntp server 192.0.2.123 iburst enabled\n"
+                    "nv set system ntp server 192.0.2.123 state enabled\n"
                     "nv set system date-time timezone Etc/UTC\n")
         keys = [dict(name="key" + str(i) + ".pub", line=public(i), fingerprint=app._public_key_fingerprint(public(i)))
                 for i in (2, 3)]

@@ -931,7 +931,8 @@ class IdentityAndBackupTests(unittest.TestCase):
                 ("nv", "set", "interface", "eth0-1", "type", "eth"),
                 ("nv", "set", "system", "hostname", target.ib.hostname),
                 ("nv", "set", "system", "dns", "server", "192.0.2.53"),
-                ("nv", "set", "system", "ntp", "server", "192.0.2.123"),
+                ("nv", "set", "system", "ntp", "server", "192.0.2.123", "iburst", "enabled"),
+                ("nv", "set", "system", "ntp", "server", "192.0.2.123", "state", "enabled"),
                 ("nv", "set", "system", "date-time", "timezone", "UTC"),
             }
 
@@ -1071,6 +1072,10 @@ class IdentityAndBackupTests(unittest.TestCase):
             self.assertFalse(task.local)
             self.assertIsNone(task.target.ethernet)
             self.assertEqual("", task.ethernet_password)
+            if launch_status or rc_status or "rc=0\n" not in replies or fresh_mismatch:
+                self.assertFalse(any(event[0] == "command" and
+                                     event[1][:5] == ("nv", "set", "system", "ntp", "server")
+                                     for event in events), "failed readiness must not attempt any NTP write")
             return result, events, rc_reads
 
     def test_ipv4_base_launch_waits_for_real_rc_then_fresh_identity_before_services(self):
@@ -1094,6 +1099,15 @@ class IdentityAndBackupTests(unittest.TestCase):
         self.assertLess(fresh, commands.index(service))
         self.assertIn(("nv", "config", "apply", "-y"), commands[commands.index(service) + 1:],
                       "Services still use their original in-session apply, not the base deferred script")
+        expected_ntp = [
+            ("nv", "set", "system", "ntp", "server", "192.0.2.123", "iburst", "enabled"),
+            ("nv", "set", "system", "ntp", "server", "192.0.2.123", "state", "enabled"),
+        ]
+        self.assertCountEqual(expected_ntp, [cmd for cmd in commands
+                             if cmd[:5] == ("nv", "set", "system", "ntp", "server")])
+        apply_at = commands.index(("nv", "config", "apply", "-y"), commands.index(service) + 1)
+        for cmd in expected_ntp:
+            self.assertIn(cmd, commands[fresh + 1:apply_at])
 
     def test_launch_zero_and_empty_rc_never_mean_configuration_completed(self):
         result, events, reads = self._wp4_deferred_flow(replies=("rc=\n",))
@@ -2282,7 +2296,9 @@ class IdentityAndBackupTests(unittest.TestCase):
                 "nv set interface eth0 ipv4 gateway 192.0.2.1\n"
                 "nv set interface eth0-1 link state up\nnv set interface eth0-1 type eth\n"
                 "nv set system config auto-save state enabled\nnv set system ztp config-save enabled\n"
-                "nv set system dns server 192.0.2.53\nnv set system ntp server 192.0.2.123\n"
+                "nv set system dns server 192.0.2.53\n"
+                "nv set system ntp server 192.0.2.123 iburst enabled\n"
+                "nv set system ntp server 192.0.2.123 state enabled\n"
                 "nv set system date-time timezone UTC\n")
             native_command = [sys.executable, "-I", "-S", "-B", str(INITIAL.resolve()), "--_verify-password"]
             real_run = subprocess.run

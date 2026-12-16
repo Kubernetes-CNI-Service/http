@@ -47,8 +47,11 @@ PRE_REFACTOR_ROLE_RENDER_SHA256 = (
 # blocks were removed from the eight named J2 templates in that archive.
 # The same 14-role/eth1 framing below then produced this reference digest.
 # It was not captured from the edited worktree's rendered output.
+# Historical ISSUE-0007 digest: 0c49fc2c248dc479ba0575230d1a5927731c1b47b9c2cea7ac04c0a65f835003
+# WP19 / Q-180: the approved NTPB reference uses the same 28 frames after
+# independent semantic review of the f3d0730b and c43e94ea role matrices.
 POST_ISSUE0007_ROLE_RENDER_SHA256 = (
-    "0c49fc2c248dc479ba0575230d1a5927731c1b47b9c2cea7ac04c0a65f835003"
+    "cc96c4a76e0c9e650134347ece0d5327396e21a705875cf1c9e2fa79dd42295b"
 )
 PRE_PHASE_EXTRACTION_DEVICES_YAML_SHA256 = (
     "8cf33e6a978f37089f9022772fc0c6d7a856a08f19a443ab2a8e1feea336be6a"

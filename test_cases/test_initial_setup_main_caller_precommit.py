@@ -32,8 +32,10 @@ SAVE = ["nv", "config", "save"]
 ZTP_SHOW = ["nv", "show", "system", "ztp"]
 SERVICE = [
  ["nv","set","system","dns","server","203.0.113.53"],
- ["nv","set","system","ntp","server","ntp.ubuntu.com"],
- ["nv","set","system","ntp","server","time.ib.example.test"],
+ ["nv","set","system","ntp","server","ntp.ubuntu.com","iburst","enabled"],
+ ["nv","set","system","ntp","server","ntp.ubuntu.com","state","enabled"],
+ ["nv","set","system","ntp","server","time.ib.example.test","iburst","enabled"],
+ ["nv","set","system","ntp","server","time.ib.example.test","state","enabled"],
  ["nv","set","system","date-time","timezone","Asia/Taipei"],
 ]
 PUBLIC_BASE = "nv set system hostname nvos\nnv set service lldp state enabled\n"
@@ -48,8 +50,10 @@ PUBLIC_INITIAL_ROWS = (
  "nv set system ztp config-save enabled\n")
 PUBLIC_SERVICES = (
  "nv set system dns server 203.0.113.53\n"
- "nv set system ntp server ntp.ubuntu.com\n"
- "nv set system ntp server time.ib.example.test\n"
+ "nv set system ntp server ntp.ubuntu.com iburst enabled\n"
+ "nv set system ntp server ntp.ubuntu.com state enabled\n"
+ "nv set system ntp server time.ib.example.test iburst enabled\n"
+ "nv set system ntp server time.ib.example.test state enabled\n"
  "nv set system date-time timezone Asia/Taipei\n")
 
 # Closed PUBLIC fixture input; the default stays single-device.
@@ -321,9 +325,8 @@ class MainCallerPrecommitDraftTests(unittest.TestCase):
             born = error
         if born is not None:
             self.fixed_hold()
-        # U4 (v3.1.6 D1d, guide 8.11): the written stub also answers the Linux-hostname read;
-        # the pinned peer_program()/u3_peer_program() strings are unchanged.
-        peer_source = base.u4_peer_program((peer or peer_program)())
+        # Qualify the original caller/U3 program first; U4 and WP-19 adapt only the written stub.
+        peer_source = base.ntpb_peer_program((peer or peer_program)())
         if _cache_owned_role_witness:
             if case != "readonly-initial" or credential != "initial" or peer is not None:
                 self.fixed_hold()
@@ -641,7 +644,11 @@ class MainCallerPrecommitDraftTests(unittest.TestCase):
 
     def assert_no_later(self, events):
         self.assertTrue(not any(event["kind"] in ("key-shell", "ipv4-read") for event in events))
-        self.assertTrue(not any(event.get("command") in SERVICE for event in events))
+        forbidden_services = SERVICE + [
+            ["nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"],
+            ["nv", "set", "system", "ntp", "server", "time.ib.example.test"],
+        ]
+        self.assertTrue(not any(event.get("command") in forbidden_services for event in events))
 
     def test_actual_initial_prestate_and_single_consent(self):
         scenes = (
@@ -674,7 +681,7 @@ class MainCallerPrecommitDraftTests(unittest.TestCase):
                         # P3c map D32d :284 (E10, 04 Q-039; 06 D1a-B): the v15 stage skeleton asks
                         # for consent at the first write stage, after its empty-pending probe (T15).
                         self.assertEqual(["selector-return", "diff-entry", "diff-return", "consent-granted"]
-                                         + ["setter-entry"] * 4, w["timeline"],
+                                         + ["setter-entry"] * 6, w["timeline"],
                                          "actual consent and probe return must precede Services setters")
                         self.assertTrue(not any(event.get("command") in (AUTO,ZTP) for event in events))
                         self.assertTrue(not any(event["kind"] == "caller-show" and event["after_initial"] for event in events))

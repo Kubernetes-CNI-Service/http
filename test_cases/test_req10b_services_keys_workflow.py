@@ -689,6 +689,15 @@ EXPECTED_IB = {
     "ntp": ("ntp.ubuntu.com", "time.ib.example.test"),
     "timezone": "Asia/Taipei",
 }
+# Independent IB fixture: string-valued v6 inputs have two enabled options per host.
+EXPECTED_IB_NTP_LINES = (
+    "nv set system ntp server ntp.ubuntu.com iburst enabled",
+    "nv set system ntp server ntp.ubuntu.com state enabled",
+    "nv set system ntp server time.ib.example.test iburst enabled",
+    "nv set system ntp server time.ib.example.test state enabled",
+)
+EXPECTED_IB_NTP_ARGV = tuple(tuple(line.split()) for line in EXPECTED_IB_NTP_LINES)
+EXPECTED_IB_NTP_READBACK = "\n".join(EXPECTED_IB_NTP_LINES) + "\n"
 
 
 def public_key(seed: int, comment: str) -> str:
@@ -744,8 +753,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 "nv set interface eth0-1 ipv4 gateway 203.0.113.1\n"
                 "nv set system hostname EXAMPLE-IB01\n"
                 "nv set system dns server 203.0.113.53\n"
-                "nv set system ntp server ntp.ubuntu.com\n"
-                "nv set system ntp server time.ib.example.test\n"
+                + EXPECTED_IB_NTP_READBACK +
                 "nv set system date-time timezone Asia/Taipei\n")
             remote = root / "remote"
             (remote / ".ssh").mkdir(parents=True)
@@ -1020,8 +1028,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                      "nv set interface eth0-1 ipv4 gateway 203.0.113.1\n"
                      "nv set system hostname EXAMPLE-IB01\n"
                      "nv set system dns server 203.0.113.53\n"
-                     "nv set system ntp server ntp.ubuntu.com\n"
-                     "nv set system ntp server time.ib.example.test\n"
+                     + EXPECTED_IB_NTP_READBACK +
                      "nv set system date-time timezone Asia/Taipei\n")
             storage = root / "99-output-ztp/configuration-methods"
             basis = {"schema_version": 1, "type": "ib", "config_method": "initial-setup", "hostname": "EXAMPLE-IB01",
@@ -1505,8 +1512,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                     ("nv", "set", "interface", "eth0", "ipv4", "gateway", "203.0.113.1"),
                     ("nv", "set", "system", "hostname", "EXAMPLE-IB01"),
                     ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                    ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+                    *EXPECTED_IB_NTP_ARGV,
                     ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
                     ("nv", "config", "apply", "-y"), ("nv", "config", "save"),
                 }:
@@ -1831,14 +1837,17 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 "nv set interface eth0 ipv4 gateway 203.0.113.1",
                 "nv set system hostname EXAMPLE-IB01",
                 "nv set system dns server 203.0.113.53",
-                "nv set system ntp server ntp.ubuntu.com",
-                "nv set system ntp server time.ib.example.test",
                 "nv set system date-time timezone Asia/Taipei",
                 "nv config apply -y",
                 "nv config save",
             ):
                 with self.subTest(command=command):
                     self.assertIn(command, report)
+            self.assertEqual(
+                list(EXPECTED_IB_NTP_LINES),
+                [line.strip() for line in report.splitlines()
+                 if line.strip().startswith("nv set system ntp server ")],
+            )
             expected_public_payload = base64.b64encode(
                 (laptop + management).encode("utf-8")
             ).decode("ascii")
@@ -1858,8 +1867,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             )
             services = (
                 "nv set system dns server 203.0.113.53\n"
-                "nv set system ntp server ntp.ubuntu.com\n"
-                "nv set system ntp server time.ib.example.test\n"
+                + EXPECTED_IB_NTP_READBACK +
                 "nv set system date-time timezone Asia/Taipei\n"
             )
             key_payload = base64.b64encode((laptop + management).encode("ascii")).decode("ascii")
@@ -1881,8 +1889,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 if command in {
                     STRICT_DIFF,
                     ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                    ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+                    *EXPECTED_IB_NTP_ARGV,
                     ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
                     ("nv", "config", "apply", "-y"), ("nv", "config", "save"),
                 }:
@@ -1933,6 +1940,26 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             self.assertIn("day0-skipped=1", (cache.parent / "report.log").read_text(encoding="utf-8"))
             self.assertIn("services-skipped=0", (cache.parent / "report.log").read_text(encoding="utf-8"))
 
+            self.assertEqual(list(EXPECTED_IB_NTP_ARGV),
+                             [cmd for cmd in commands if cmd[:4] == ("nv", "set", "system", "ntp")])
+
+        with self.subTest(readback="bare hosts, matching DNS and timezone"):
+            bare = current + (
+                "nv set system dns server 203.0.113.53\n"
+                "nv set system ntp server ntp.ubuntu.com\n"
+                "nv set system ntp server time.ib.example.test\n"
+                "nv set system date-time timezone Asia/Taipei\n"
+            )
+            result, commands, report, _, _ = self.drive_one_device(bare, current + services)
+            self.assertEqual(0, result, report)
+            self.assertIn("day0-skipped=1", report)
+            self.assertIn("services-skipped=0", report)
+            self.assertEqual(
+                [*EXPECTED_IB_NTP_ARGV, ("nv", "config", "apply", "-y"), ("nv", "config", "save")],
+                [cmd for cmd in commands if cmd[:2] == ("nv", "set")
+                 or cmd[:3] in (("nv", "config", "apply"), ("nv", "config", "save"))],
+            )
+
     def _exercise_upgrade_rerun(self, missing_services: tuple[str, ...],
                                 *, suppress_service_stage: bool = False,
                                 wipe_day0: bool = False,
@@ -1950,8 +1977,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             day0_argv = [tuple(line.split()) for line in day0]
             service_argv = [
                 ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+                *EXPECTED_IB_NTP_ARGV,
                 ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
             ]
             service_lines = [" ".join(command) for command in service_argv]
@@ -2132,8 +2158,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
     def test_upgrade_wipe_then_rerun_restores_only_missing_services_and_keeps_keys(self) -> None:
         services = (
             "nv set system dns server 203.0.113.53",
-            "nv set system ntp server ntp.ubuntu.com",
-            "nv set system ntp server time.ib.example.test",
+            *EXPECTED_IB_NTP_LINES,
             "nv set system date-time timezone Asia/Taipei",
         )
         for missing in (services, (services[0], services[-1])):
@@ -2150,8 +2175,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
     def test_upgrade_full_day0_and_services_wipe_restores_two_transactions_then_is_idempotent(self) -> None:
         services = (
             "nv set system dns server 203.0.113.53",
-            "nv set system ntp server ntp.ubuntu.com",
-            "nv set system ntp server time.ib.example.test",
+            *EXPECTED_IB_NTP_LINES,
             "nv set system date-time timezone Asia/Taipei",
         )
         self._exercise_upgrade_rerun(services, wipe_day0=True)
@@ -2159,8 +2183,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
     def test_upgrade_full_wipe_oracle_rejects_skipping_day0_restoration(self) -> None:
         services = (
             "nv set system dns server 203.0.113.53",
-            "nv set system ntp server ntp.ubuntu.com",
-            "nv set system ntp server time.ib.example.test",
+            *EXPECTED_IB_NTP_LINES,
             "nv set system date-time timezone Asia/Taipei",
         )
         with self.assertRaisesRegex(AssertionError, "upgrade rerun did not restore Day-0 state"):
@@ -2176,8 +2199,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         # :754).  The second run's own exit check (0 expected) is what reports it.
         services = (
             "nv set system dns server 203.0.113.53",
-            "nv set system ntp server ntp.ubuntu.com",
-            "nv set system ntp server time.ib.example.test",
+            *EXPECTED_IB_NTP_LINES,
             "nv set system date-time timezone Asia/Taipei",
         )
         with self.assertRaisesRegex(AssertionError, r"^0 != 2$"):
@@ -2214,8 +2236,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             ]
             services = [
                 "nv set system dns server 203.0.113.53",
-                "nv set system ntp server ntp.ubuntu.com",
-                "nv set system ntp server time.ib.example.test",
+                *EXPECTED_IB_NTP_LINES,
                 "nv set system date-time timezone Asia/Taipei",
             ]
             desired = initial + network + services
@@ -2354,8 +2375,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         )
         services = (
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         result, commands, report, _, _ = self.drive_one_device(
@@ -2407,8 +2427,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         )
         services = (
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         result, commands, report, _, _ = self.drive_one_device(
@@ -2442,8 +2461,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         )
         services = (
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         with tempfile.TemporaryDirectory(prefix="req10b-selected-ib-") as directory:
@@ -2538,8 +2556,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 if command in {
                     STRICT_DIFF,
                     ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                    ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+                    *EXPECTED_IB_NTP_ARGV,
                     ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
                     ("nv", "config", "apply", "-y"), ("nv", "config", "save"),
                 }:
@@ -2674,8 +2691,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
     def test_force_fills_missing_day0_fields_without_rewriting_matching_fields(self) -> None:
         services = (
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         first = "nv set interface eth0 ipv4 address 203.0.113.2/24\n" + services
@@ -2695,8 +2711,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         # D67-O1: a nonempty address set without the CSV target is a conflict.
         services = (
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         first = (
@@ -2753,8 +2768,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             "nv set interface eth1 ipv4 gateway 198.51.100.21\n"
             "nv set system hostname EXAMPLE-IB01\n"
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         result, commands, report, _, _ = self.drive_one_device(state, state, "--force")
@@ -2768,8 +2782,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
     def test_force_refuses_real_gateway_or_hostname_conflict_without_day0_writes(self) -> None:
         services = (
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         cases = (
@@ -2799,8 +2812,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             "nv set interface eth0-1 ipv4 gateway 203.0.113.1\n"
             "nv set system hostname EXAMPLE-IB01\n"
             "nv set system dns server 203.0.113.53\n"
-            "nv set system ntp server ntp.ubuntu.com\n"
-            "nv set system ntp server time.ib.example.test\n"
+            + EXPECTED_IB_NTP_READBACK +
             "nv set system date-time timezone Asia/Taipei\n"
         )
         result, commands, report, laptop, management = self.drive_one_device(state, state)
@@ -2904,8 +2916,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 "nv set interface eth0-1 ipv4 gateway 203.0.113.1\n"
                 "nv set system hostname EXAMPLE-IB01\n"
                 "nv set system dns server 203.0.113.53\n"
-                "nv set system ntp server ntp.ubuntu.com\n"
-                "nv set system ntp server time.ib.example.test\n"
+                + EXPECTED_IB_NTP_READBACK +
                 "nv set system date-time timezone Asia/Taipei\n"
             )
 
@@ -3001,8 +3012,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             )
             services = (
                 "nv set system dns server 203.0.113.53\n"
-                "nv set system ntp server ntp.ubuntu.com\n"
-                "nv set system ntp server time.ib.example.test\n"
+                + EXPECTED_IB_NTP_READBACK +
                 "nv set system date-time timezone Asia/Taipei\n"
             )
 
@@ -3032,8 +3042,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 if command not in {
                     STRICT_READ,
                     ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                    ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+                    *EXPECTED_IB_NTP_ARGV,
                     ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
                     ("nv", "config", "apply", "-y"), ("nv", "config", "save"),
                 }:
@@ -3158,8 +3167,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             )
             services = (
                 "nv set system dns server 203.0.113.53\n"
-                "nv set system ntp server ntp.ubuntu.com\n"
-                "nv set system ntp server time.ib.example.test\n"
+                + EXPECTED_IB_NTP_READBACK +
                 "nv set system date-time timezone Asia/Taipei\n"
             )
 
@@ -3267,8 +3275,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                 if command not in {
                     STRICT_READ, STRICT_DIFF,
                     ("nv", "set", "system", "dns", "server", "203.0.113.53"),
-                    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com"),
-                    ("nv", "set", "system", "ntp", "server", "time.ib.example.test"),
+                    *EXPECTED_IB_NTP_ARGV,
                     ("nv", "set", "system", "date-time", "timezone", "Asia/Taipei"),
                     ("nv", "config", "apply", "-y"), ("nv", "config", "save"),
                 }:
@@ -3357,7 +3364,7 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
                     self.assertEqual(before, (cache.stat().st_ino, cache.read_bytes()))
 
     def test_ntp_properties_and_quoted_membership_skip_transaction_but_keep_key_stage(self) -> None:
-        state = (
+        partial = (
             "nv set interface eth0 ipv4 address 203.0.113.2/24\n"
             "nv set interface eth0-1 ipv4 gateway 203.0.113.1\n"
             "nv set system hostname EXAMPLE-IB01\n"
@@ -3366,6 +3373,10 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
             "nv set system ntp server 'TIME.IB.EXAMPLE.TEST.' iburst enabled\n"
             "nv set system ntp server time.ib.example.test association-type pool\n"
             "nv set system date-time timezone Asia/Taipei\n"
+        )
+        state = partial + (
+            "nv set system ntp server ntp.ubuntu.com iburst enabled\n"
+            "nv set system ntp server time.ib.example.test state enabled\n"
         )
         result, commands, report, laptop, management = self.drive_one_device(state, state)
         self.assertFalse(any(command[:5] == ("nv", "set", "system", "ntp", "server")
@@ -3380,6 +3391,27 @@ class Req10BServicesKeysWorkflowTests(unittest.TestCase):
         self.assertEqual("--", key_commands[0][3])
         self.assertEqual(laptop + management,
                          base64.b64decode(key_commands[0][4], validate=True).decode("ascii"))
+
+        with self.subTest(readback="one missing option per host"):
+            result, commands, report, laptop, management = self.drive_one_device(partial, state)
+            self.assertEqual(0, result, report)
+            self.assertIn("services-skipped=0", report)
+            self.assertEqual(
+                [
+                    ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com", "iburst", "enabled"),
+                    ("nv", "set", "system", "ntp", "server", "time.ib.example.test", "state", "enabled"),
+                    ("nv", "config", "apply", "-y"),
+                    ("nv", "config", "save"),
+                ],
+                [cmd for cmd in commands if cmd[:2] == ("nv", "set")
+                 or cmd[:3] in (("nv", "config", "apply"), ("nv", "config", "save"))],
+            )
+            key_commands = [cmd for cmd in commands if cmd[:2] == ("sh", "-c")]
+            self.assertEqual(1, len(key_commands), "repair must still enter the independent key stage")
+            self.assertEqual(5, len(key_commands[0]))
+            self.assertEqual("--", key_commands[0][3])
+            self.assertEqual(laptop + management,
+                             base64.b64decode(key_commands[0][4], validate=True).decode("ascii"))
 
 
 class StrictManagementBoundaryControlTests(unittest.TestCase):

@@ -38,7 +38,9 @@ INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
 JUMPS = (("EXAMPLE-JUMP01", "198.51.100.10"), ("EXAMPLE-JUMP02", "198.51.100.11"))
 IBS = (("example-ib01.example.test", "192.0.2.11", "02:00:00:00:00:10", "EXAMPLE-JUMP01"),
        ("example-ib02.example.test", "192.0.2.12", "02:00:00:00:00:12", "EXAMPLE-JUMP02"))
-SERVICE_LINES = ("nv set system dns server 192.0.2.53\nnv set system ntp server 192.0.2.123\n"
+SERVICE_LINES = ("nv set system dns server 192.0.2.53\n"
+                 "nv set system ntp server 192.0.2.123 iburst enabled\n"
+                 "nv set system ntp server 192.0.2.123 state enabled\n"
                  "nv set system date-time timezone Etc/UTC\n")
 
 

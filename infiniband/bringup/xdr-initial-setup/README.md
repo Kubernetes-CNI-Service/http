@@ -121,7 +121,9 @@ Initial、Network、Infra Services 三个写阶段在本阶段第一条写之前
   然后照常做本阶段。detach 是一次配置写，计入 `metrics.nvue_write_commands`，所以这台的结果类别是
   `CHECKED_AND_CONFIGURED`，不会是 `CHECKED_EXISTING_KEYS_*`。备份失败、detach 非零、复读不空或读不到，这台失败，
   不发后续写，`detached` 记 `false`。
-- 有任何一行不认识（profile 以外的值、`nv unset`、带别的属性的 ntp 行、其他行）：照旧拒绝，不 detach、不写；
+- NTP 只认本次 profile 内的服务器：既有六段 server 行，以及八段且参数和值与本次
+  profile 一致的 `iburst enabled|disabled` 或 `state enabled|disabled` 行。
+  有任何一行不认识（profile 以外的值、`nv unset`、其他 NTP 属性或取值）：照旧拒绝，不 detach、不写；
   原因里写出不认识的行数，并提示「用 `nv config diff -o commands` 核对，确认后在设备上手工 detach 或 apply，再重跑」。
 - 只读检查：在 `--apply` 第一次要写的位置读一次 diff，不 detach。全是自有的行时设备日志写
   「有 N 行自有待提交，`--apply` 时会 detach 后重做」，`planned_changes` 加 `{"item": "pending", "value": "<N> owned lines"}`，

@@ -395,6 +395,7 @@ class HostKeyRefreshWorkflowTests(unittest.TestCase):
                     "nv set interface eth0-1 ipv4 gateway 192.0.2.1\nnv set interface eth0-1 link state up\n"
                     "nv set interface eth0-1 type eth\nnv set system config auto-save state enabled\n"
                     "nv set system ztp config-save enabled\nnv set system dns server 192.0.2.53\n"
+                    "nv set system ntp server 192.0.2.123 iburst enabled\n"
                     "nv set system ntp server 192.0.2.123 state enabled\nnv set system date-time timezone Etc/UTC\n")
 
             def warning(path, address="192.0.2.10"):

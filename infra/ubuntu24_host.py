@@ -8,6 +8,7 @@ Nothing here opens connections, holds credentials or knows about a specific serv
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 import ipaddress
 import os
 import re
@@ -58,6 +59,54 @@ def parse_kv(text: str) -> dict:
 
 # ------------------------------------------------------------- global inputs
 
+def _standalone_ntp_hosts(entries, notices):
+    """Host-only projection of tools/ntp_servers; this module is uploaded on its own."""
+    path = "common.switch.system.ntp.server"
+    hosts, seen = [], {}
+    for index, entry in enumerate(entries):
+        location = f"{path}[{index}]"
+        if isinstance(entry, str):
+            host, options = entry, {}
+        elif isinstance(entry, Mapping) and len(entry) == 1:
+            host, options = next(iter(entry.items()))
+            if options is None:
+                options = {}
+            if not isinstance(options, Mapping):
+                raise HostConfigError(f"{location}: server parameters must be a mapping or empty")
+        else:
+            raise HostConfigError(f"{location}: expected a server name or a one-server mapping; fill in an empty entry")
+        if not isinstance(host, str):
+            raise HostConfigError(f"{location}: invalid NTP server name or address")
+        host = host.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}", host):
+            try:
+                if not host.startswith("::") or "%" in host:
+                    raise ValueError
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                raise HostConfigError(f"{location}: invalid NTP server name or address") from None
+        try:
+            identity = str(ipaddress.ip_address(host))
+        except ValueError:
+            identity = host.rstrip(".").casefold()
+        effective = {"iburst": "enabled", "state": "enabled"}
+        for key, value in options.items():
+            if key not in effective:
+                raise HostConfigError(f"{location}: unknown NTP option; expected iburst or state")
+            if not isinstance(value, str) or value not in ("enabled", "disabled"):
+                raise HostConfigError(f"{location}.{key}: expected the string enabled or disabled (not a YAML boolean)")
+            effective[key] = value
+        if identity in seen:
+            first, old = seen[identity]
+            if old != effective:
+                raise HostConfigError(f"{location}: conflicting NTP options for duplicate server first set at {first}")
+            notices.append(f"{location}: duplicate NTP server; keeping first entry at {first}")
+            continue
+        seen[identity] = location, effective
+        hosts.append(host)
+    return hosts
+
+
 def infra_settings(document: object) -> tuple:
     """(dns, ntp, timezone, errors, warnings) from common.switch.system, the source infra uses too."""
     dns, ntp, errors, warnings, timezone = [], [], [], [], ""
@@ -76,6 +125,12 @@ def infra_settings(document: object) -> tuple:
         if not isinstance(servers, list) or not servers:
             errors.append(f"common.switch.system.{key}.server 必须是非空列表")
             continue
+        if key == "ntp":
+            try:
+                ntp.extend(_standalone_ntp_hosts(servers, warnings))
+            except HostConfigError as exc:
+                errors.append(str(exc))
+            continue
         for value in servers:
             if not isinstance(value, str) or not value.strip():
                 errors.append(f"common.switch.system.{key}.server 中的 {value!r} 必须是非空字符串")
@@ -84,9 +139,8 @@ def infra_settings(document: object) -> tuple:
             try:
                 ipaddress.ip_address(value)
             except ValueError:
-                if key == "dns" or not valid_hostname(value):
-                    errors.append(f"common.switch.system.{key}.server 中的 {value!r} 无效")
-                    continue
+                errors.append(f"common.switch.system.{key}.server 中的 {value!r} 无效")
+                continue
             target.append(value)
     if "date-time" in system:
         date_time = system["date-time"]

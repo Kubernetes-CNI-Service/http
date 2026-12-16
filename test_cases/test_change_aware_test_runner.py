@@ -163,7 +163,6 @@ EXPECTED_TEMPLATE_AUTHORITY_NAMES = {
     "_bridge_l2vlans.yaml.j2",
     "_dhcp_relay.yaml.j2",
     "_direct_vlan_ports.yaml.j2",
-    "_extra_aaa_users.yaml.j2",
     "_global_evpn.yaml.j2",
     "_l2_svis.yaml.j2",
     "_management_eth0_dhcp.yaml.j2",
@@ -1137,7 +1136,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "ztp/config/cumulus/template/03-templates-j2/_bridge_l2vlans.yaml.j2",
                 "ztp/config/cumulus/template/03-templates-j2/_dhcp_relay.yaml.j2",
                 "ztp/config/cumulus/template/03-templates-j2/_direct_vlan_ports.yaml.j2",
-                "ztp/config/cumulus/template/03-templates-j2/_extra_aaa_users.yaml.j2",
                 "ztp/config/cumulus/template/03-templates-j2/_global_evpn.yaml.j2",
                 "ztp/config/cumulus/template/03-templates-j2/_l2_svis.yaml.j2",
                 "ztp/config/cumulus/template/03-templates-j2/_management_eth0_dhcp.yaml.j2",
@@ -1541,7 +1539,7 @@ class ImpactManifestTests(unittest.TestCase):
     def test_manifest_rejects_unbound_complete_member_with_proof_diagnostic(self):
         template_missing = (
             "_bridge_l2vlans.yaml.j2", "_dhcp_relay.yaml.j2",
-            "_extra_aaa_users.yaml.j2", "_global_evpn.yaml.j2",
+            "_direct_vlan_ports.yaml.j2", "_global_evpn.yaml.j2",
         )
         missing_paths = [
             "ztp/config/cumulus/template/03-templates-j2/" + name
@@ -1889,7 +1887,7 @@ class ImpactManifestTests(unittest.TestCase):
         manifest = RUNNER.load_and_validate_manifest(ROOT, MANIFEST_PATH)
         relatives = (
             "ztp/config/cumulus/template/03-templates-j2/"
-            "_extra_aaa_users.yaml.j2",
+            "_direct_vlan_ports.yaml.j2",
             "ztp/config/cumulus/template/03-templates-j2/tan-leaf.yaml.j2",
             "ztp/config/cumulus/default.yaml",
             "ztp/config/cumulus/default_5.16.5.yaml",
@@ -1962,7 +1960,7 @@ class ImpactManifestTests(unittest.TestCase):
             authority = root / "templates"
             authority.mkdir()
             (authority / "tan-new-role.yaml.j2").write_text(
-                "{% include '_partial.yaml.j2' %}\n", encoding="utf-8",
+                "- set: { {% include '_partial.yaml.j2' %} }\n", encoding="utf-8",
             )
             (authority / "_partial.yaml.j2").write_text(
                 "safe: true\n", encoding="utf-8",
@@ -1990,11 +1988,17 @@ class ImpactManifestTests(unittest.TestCase):
                 )
                 self.assertEqual("tan-new-role.yaml.j2", template_name)
                 self.assertTrue(is_exact)
+                env = CUMULUS_GENERATOR.build_env()
+                self.assertEqual("safe: true", env.get_template("_partial.yaml.j2").render().strip())
                 rendered = CUMULUS_GENERATOR.render(
-                    CUMULUS_GENERATOR.build_env(), {}, "Tan-New-Role-01",
+                    env, {}, "Tan-New-Role-01",
                     {"template": "tan-new-role"},
                 )
-            self.assertEqual("safe: true", rendered.strip())
+            import yaml
+            document = yaml.safe_load(rendered)
+            self.assertEqual(1, len(document))
+            self.assertIs(document[0]["set"]["safe"], True)
+            self.assertEqual("enabled", document[0]["set"]["system"]["ntp"]["state"])
 
     def test_former_reexport_closure_detects_a_borrower_without_its_definer(self):
         lifecycle = "test_cases.test_finished_project_lifecycle"

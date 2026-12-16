@@ -148,6 +148,10 @@ class BaseAndSubsetTests(unittest.TestCase):
                    "nv set system ntp server ntp.example.com state enabled\n"
                    "nv set system ntp server other.example.com state enabled\n"
                    "nv set system date-time timezone Etc/UTC\n")
+        self.assertEqual(app.desired_service_commands(services, current), [
+            ["nv", "set", "system", "ntp", "server", "ntp.example.com", "iburst", "enabled"],
+        ])
+        current += "nv set system ntp server ntp.example.com iburst enabled\n"
         self.assertEqual(app.desired_service_commands(services, current), [])
 
     # v15 DesiredConfigurationSubsetTests.test_unrelated_unapplied_pending_is_not_implicitly_authorized (test_desktop_initial_setup.py:507)
@@ -401,7 +405,8 @@ class BaseAndSubsetTests(unittest.TestCase):
         services = {"dns": ["192.0.2.53"], "ntp": ["192.0.2.123"], "timezone": "Etc/UTC"}
         current = ("nv set system dns server 192.0.2.53\n"
                    "nv set system date-time timezone Etc/UTC\n")
-        readback = current + "nv set system ntp server 192.0.2.123 state enabled\n"
+        readback = current + ("nv set system ntp server 192.0.2.123 iburst enabled\n"
+                              "nv set system ntp server 192.0.2.123 state enabled\n")
         calls = []
 
         def fake_run(*args, **kwargs):
@@ -411,10 +416,14 @@ class BaseAndSubsetTests(unittest.TestCase):
             authorized, skipped = app.run_service_stage(
                 t, n, "cumulus", OOB_PASSWORD, "admin", 5, services, current,
                 local=False, apply=True, authorized=True, ib_password=PASSWORD)
+            self.assertEqual((True, True), app.run_service_stage(
+                t, n, "cumulus", OOB_PASSWORD, "admin", 5, services, readback,
+                local=False, apply=True, authorized=True, ib_password=PASSWORD))
         self.assertTrue(authorized)
         self.assertFalse(skipped)
         self.assertEqual(calls, [
-            ["nv", "set", "system", "ntp", "server", "192.0.2.123"],
+            ["nv", "set", "system", "ntp", "server", "192.0.2.123", "iburst", "enabled"],
+            ["nv", "set", "system", "ntp", "server", "192.0.2.123", "state", "enabled"],
             ["nv", "config", "apply", "-y"],
             ["nv", "config", "save"],
             ["nv", "config", "show", "-o", "commands"],
@@ -427,7 +436,9 @@ class BaseAndSubsetTests(unittest.TestCase):
         task = app.PreparedIBTask(t, neighbor(), "", False)
         current = "\n".join(shlex.join(c) for c in app.desired_commands(t.ib) if c[:2] == ["nv", "set"]) + "\n"
         current += "\n".join(shlex.join(c) for c in app.initial_configuration_commands()[:2]) + "\n"
-        current += ("nv set system dns server 192.0.2.53\nnv set system ntp server 192.0.2.123 state enabled\n"
+        current += ("nv set system dns server 192.0.2.53\n"
+                    "nv set system ntp server 192.0.2.123 iburst enabled\n"
+                    "nv set system ntp server 192.0.2.123 state enabled\n"
                     "nv set system date-time timezone Etc/UTC\n")
         args = SimpleNamespace(apply=True, force=False, eth_user="cumulus", ib_user="admin",
                                connect_timeout=5, execution_mode="management")

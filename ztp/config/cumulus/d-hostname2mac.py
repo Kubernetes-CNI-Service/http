@@ -55,6 +55,9 @@ except ImportError:
     print("[ERROR] 缺少依赖：请先执行 pip install pyyaml")
     sys.exit(1)
 
+from tools.cumulus_aaa import normalized_eth_users
+from tools.ntp_servers import nvue_server_mapping, parse_ntp_servers
+
 
 class _StrictSafeLoader(yaml.SafeLoader):
     """SafeLoader that rejects duplicate mapping keys instead of overwriting them."""
@@ -322,42 +325,83 @@ def _global_system(global_data, section):
     return system
 
 
-def _normalize_default_system(base_system, global_system):
+def _normalize_default_system(base_system, global_system, *, section="eth"):
     """合并 system，并把全局 DNS/NTP server 列表转换为 NVUE mapping。"""
     result = _deep_merge(base_system, global_system)
+    aaa = result.get("aaa")
+    if section == "eth" and isinstance(aaa, dict) and "user" in aaa:
+        result["aaa"] = {**aaa, "user": normalized_eth_users(aaa["user"])}
 
-    global_dns = global_system.get("dns", {})
-    if isinstance(global_dns, dict) and isinstance(global_dns.get("server"), list):
-        vrf = global_dns.get("vrf")
-        result.setdefault("dns", {})["server"] = {
-            str(server): ({"vrf": vrf} if vrf else {})
-            for server in global_dns["server"]
-        }
-        # NVUE DNS 的 vrf 属于每个 server，而不是 dns 顶层。
-        result["dns"].pop("vrf", None)
+    dns = result.get("dns")
+    if isinstance(dns, dict) and "server" in dns:
+        servers = dns["server"]
+        if isinstance(servers, list):
+            servers = {str(host): {} for host in servers}
+        if isinstance(servers, dict):
+            # A global VRF (even an empty one) wins; otherwise preserve an
+            # inherited per-server VRF. NVUE has no DNS-level vrf field.
+            dns = dict(dns)
+            vrf = dns.pop("vrf", None)
+            has_vrf = "vrf" in result["dns"]
+            def dns_options(options):
+                value = vrf if has_vrf else options.get("vrf")
+                if value or section == "eth":
+                    return {**options, "vrf": value or "mgmt"}
+                return {key: item for key, item in options.items() if key != "vrf"}
 
-    global_ntp = global_system.get("ntp", {})
-    if isinstance(global_ntp, dict) and isinstance(global_ntp.get("server"), list):
-        result.setdefault("ntp", {})["server"] = {
-            str(server): {} for server in global_ntp["server"]
-        }
+            dns["server"] = {host: dns_options(options) for host, options in servers.items()}
+            result["dns"] = dns
+
+    ntp = result.get("ntp")
+    if isinstance(ntp, dict) and "server" in ntp:
+        site_ntp = global_system.get("ntp", {})
+        if isinstance(site_ntp, dict) and "server" in site_ntp:
+            servers = site_ntp["server"]  # The site contract requires a list.
+        else:
+            servers = ntp["server"]
+            if isinstance(servers, dict):  # The neutral NVUE document is already a host map.
+                servers = [{host: options} for host, options in servers.items()]
+        ntp = {**ntp, "server": nvue_server_mapping(parse_ntp_servers(servers))}
+        if section == "eth":
+            ntp["vrf"] = ntp.get("vrf") or "mgmt"
+        result["ntp"] = ntp
 
     return result
 
 
-def _default_document_with_global(default_data, global_system):
+def _default_document_with_global(default_data, global_system, *, section="eth"):
     """返回更新后的 default YAML 文档，不修改输入对象。"""
     if not isinstance(default_data, list):
         raise ValueError("default YAML 顶层必须是 list")
     updated = copy.deepcopy(default_data)
+    allowed = {"aaa", "config", "date-time", "dns", "ntp"}
+    if section in {"ib", "nvl"}:
+        allowed.update(("security", "ztp"))
     for doc in updated:
-        if not isinstance(doc, dict) or not isinstance(doc.get("set"), dict):
-            continue
-        system = doc["set"].get("system")
-        if isinstance(system, dict):
-            doc["set"]["system"] = _normalize_default_system(system, global_system)
-            return updated
-    raise ValueError("default YAML 缺少 set.system")
+        if not isinstance(doc, dict):
+            raise ValueError("default YAML 条目必须是 set 映射")
+        for key in doc:
+            if key != "set":
+                raise ValueError(f"default YAML 不允许路径 {key}")
+        block = doc.get("set")
+        if not isinstance(block, dict):
+            raise ValueError("default YAML 缺少 set.system")
+        for key in block:
+            if key != "system":
+                raise ValueError(f"default YAML 不允许路径 set.{key}")
+        if not isinstance(block.get("system"), dict):
+            raise ValueError("default YAML 缺少 set.system")
+        system = _normalize_default_system(block["system"], global_system, section=section)
+        for key in system:
+            if key not in allowed:
+                message = f"default YAML 不允许路径 set.system.{key}"
+                if isinstance(global_system, dict) and key in global_system:
+                    message += f"；请从 01-global.yaml 中适用于 {section} 的 system 配置移除该键后重新 load"
+                raise ValueError(message)
+        block["system"] = system
+    if len(updated) != 1:
+        raise ValueError("default YAML 必须恰有一个 set.system")
+    return updated
 
 
 def _render_service_defaults(service_dir, section, global_file=None):
@@ -379,7 +423,7 @@ def _render_service_defaults(service_dir, section, global_file=None):
     for default_file in defaults:
         with open(default_file, encoding="utf-8") as stream:
             default_data = _strict_yaml_load(stream)
-        updated = _default_document_with_global(default_data, global_system)
+        updated = _default_document_with_global(default_data, global_system, section=section)
         rendered[os.path.basename(default_file)] = yaml.safe_dump(
             updated, allow_unicode=True, sort_keys=False,
             default_flow_style=False, width=120,
@@ -863,10 +907,12 @@ def _target_cumulus_version(global_file):
     return str(eth.get("version") or "").strip()
 
 
-def _effective_cumulus_default(service_dir):
+def _effective_cumulus_default(service_dir, *, version=None):
     """Select exactly the same version/default fallback used by bootstrap."""
-    global_file = os.path.join(service_dir, "template", "01-global.yaml")
-    version = _target_cumulus_version(global_file)
+    if version is None:
+        global_file = os.path.join(service_dir, "template", "01-global.yaml")
+        version = _target_cumulus_version(global_file)
+    version = str(version or "").strip()
     version_path = os.path.join(service_dir, f"default_{version}.yaml")
     default_path = os.path.join(service_dir, "default.yaml")
     selected = version_path if version and os.path.isfile(version_path) else default_path

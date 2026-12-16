@@ -34,6 +34,8 @@ ownership，也不替换、停止 CE 或现有容器；只装了 `docker.io` 或
 `8.8.8.8`、`ntp.ubuntu.com`、`Etc/UTC`；`deploy_infra.py` 读取同一文件，并只在 global
 中的整个 `dns`、`ntp` 或 `date-time` 可选键缺席时逐键回退。键一旦存在，其列表或值会完整
 替换中性值，不做追加、并集或逐元素补齐；存在但为空或结构错误会 fail closed。
+主机侧 NTP 只消费服务器名或 IP，按身份去重并保留首次拼写。站点给交换机指定的
+`iburst`、`state` 会校验，但不会写成主机的 NTP 参数；未知参数也不会被静默忽略。
 零目标的普通部署和显式 `--host` 未匹配均失败。仅 `--prepare-only` 可不选设备，但此时必须
 给出 `--http-server-ip`，并仍会校验 global、写入且验证 `infra-runtime.conf`。
 

@@ -905,6 +905,7 @@ class Version314RegistrationTests(unittest.TestCase):
         "DAY0-Prepare/template/99-output-ib_nvl/bringup/xdr-upgrade-v2-logs/.gitkeep",
         "infiniband/bringup/xdr-upgrade/HANDOFF-CODEX-TEST.md",
         "infiniband/bringup/xdr-upgrade/requirements.txt",
+        "ztp/config/cumulus/template/03-templates-j2/_extra_aaa_users.yaml.j2",
         "tools/ibsw_upgrade_driver.py", "tools/ibsw_upgrade_inputs.py",
         "tools/ibsw_upgrade_pipeline.py", "tools/ibsw_upgrade_scp.py",
     }

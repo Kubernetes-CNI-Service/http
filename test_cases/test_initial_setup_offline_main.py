@@ -319,6 +319,7 @@ class OfflineMainTests(unittest.TestCase):
                         "nv set interface eth0-1 type eth\n"
                         f"nv set system hostname {host(last - 9)}\n"
                         "nv set system dns server 192.0.2.53\n"
+                        "nv set system ntp server 192.0.2.123 iburst enabled\n"
                         "nv set system ntp server 192.0.2.123 state enabled\n"
                         "nv set system date-time timezone Etc/UTC\n")
 

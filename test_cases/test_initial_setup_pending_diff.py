@@ -441,7 +441,8 @@ U3_NETWORK = ["nv set interface eth0 ipv4 address 192.0.2.10/24",
               "nv set interface eth0-1 type eth",
               "nv set system hostname ew-leaf001"]
 U3_SERVICES = ["nv set system dns server 203.0.113.53",
-               "nv set system ntp server ntp.example.test",
+               "nv set system ntp server ntp.example.test iburst enabled",
+               "nv set system ntp server ntp.example.test state enabled",
                "nv set system date-time timezone Etc/UTC"]
 # Guide 8.10 step 3 (:2135) and issue 11.4 item 5: the refusal hint, verbatim.
 U3_HINT = "用 `nv config diff -o commands` 核对，确认后在设备上手工 detach 或 apply，再重跑"
@@ -670,6 +671,9 @@ class OwnedPendingDetachTests(_PendingRoleInput, unittest.TestCase):
         owned += "".join(f"nv set system ntp server {value}\n" for value in profile["ntp"])
         owned += "nv set system date-time timezone Etc/UTC\n"
         self.assertEqual(5, app._validate_owned_pending(device, owned, services=profile))
+        options = ("nv set system ntp server ntp.example.test state enabled\n"
+                   "nv set system ntp server ntp.example.test iburst enabled\n")
+        self.assertEqual(2, app._validate_owned_pending(device, options, services=profile))
         self.assertEqual(7, app._validate_owned_pending(
             device, owned + U3_INITIAL[0] + "\n" + U3_NETWORK[-1] + "\n", services=profile))
         for body in ("nv set system dns server 203.0.113.53\n", "nv set system date-time timezone Etc/UTC\n"):
@@ -682,7 +686,7 @@ class OwnedPendingDetachTests(_PendingRoleInput, unittest.TestCase):
                 ("dns-outside-profile", "nv set system dns server 203.0.113.99\n"),
                 ("dns-substring", "nv set system dns server 203.0.113.530\n"),
                 ("ntp-extra-attribute", "nv set system ntp server ntp.example.test iburst on\n"),
-                ("ntp-state-attribute", "nv set system ntp server ntp.example.test state enabled\n"),
+                ("ntp-state-mismatch", "nv set system ntp server ntp.example.test state disabled\n"),
                 ("unset", "nv unset system dns server 203.0.113.53\n"),
                 ("timezone-other", "nv set system date-time timezone Asia/Taipei\n"),
                 ("dns-as-ntp", "nv set system ntp server 203.0.113.53\n"),

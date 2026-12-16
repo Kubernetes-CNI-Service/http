@@ -35,6 +35,7 @@ TOOLS_DIR = SCRIPT_DIR.parent / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 from infra_components import parse_load_components  # noqa: E402
+from ntp_servers import parse_ntp_servers, server_hosts  # noqa: E402
 from project_contract import (  # noqa: E402
     infra_log_pending_state_names,
     managed_infra_log_project,
@@ -249,9 +250,15 @@ def _load_common_with_http_port(
         dns = neutral_dns
     if "ntp" in system:
         try:
-            ntp = _required_list(system["ntp"]["server"], "common.switch.system.ntp.server")
+            entries = system["ntp"]["server"]
         except (KeyError, TypeError) as exc:
             raise DeployError("global 的 ntp 键存在但缺少有效 server 列表") from exc
+        if not isinstance(entries, list) or not entries:
+            raise DeployError("common.switch.system.ntp.server 必须是非空列表")
+        try:
+            ntp = server_hosts(parse_ntp_servers(entries))
+        except ValueError as exc:
+            raise DeployError(str(exc)) from exc
     else:
         ntp = neutral_ntp
     if "date-time" in system:

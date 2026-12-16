@@ -30,15 +30,17 @@ APP = roles.APP
 PUBLIC_INITIAL = "PUBLIC-INITIAL-Only-17!"
 PUBLIC_OOB = "PUBLIC-OOB-Only-91!"
 DNS = ("nv", "set", "system", "dns", "server", "192.0.2.53")
-NTP = ("nv", "set", "system", "ntp", "server", "192.0.2.123")
+NTP_IBURST = ("nv", "set", "system", "ntp", "server", "192.0.2.123", "iburst", "enabled")
+NTP_STATE = ("nv", "set", "system", "ntp", "server", "192.0.2.123", "state", "enabled")
 TZ = ("nv", "set", "system", "date-time", "timezone", "UTC")
 APPLY = ("nv", "config", "apply", "-y")
 SAVE = ("nv", "config", "save")
 READ = ("nv", "config", "show", "-o", "commands")
-SERVICE_ORDER = [DNS, NTP, TZ, APPLY, SAVE, READ]
+SERVICE_ORDER = [DNS, NTP_IBURST, NTP_STATE, TZ, APPLY, SAVE, READ]
 BASE = "nv set system hostname nvos\nnv set service lldp state enabled\n"
 SERVICE_BODY = (BASE + "nv set system dns server 192.0.2.53\n"
-                "nv set system ntp server 192.0.2.123\n"
+                "nv set system ntp server 192.0.2.123 iburst enabled\n"
+                "nv set system ntp server 192.0.2.123 state enabled\n"
                 "nv set system date-time timezone UTC\n")
 UPDATED = "IBSW_PUBLIC_KEYS_UPDATED\n"
 UNCHANGED = "IBSW_PUBLIC_KEYS_UNCHANGED\n"
@@ -525,7 +527,7 @@ class ExplicitConsumerContextDraftTests(unittest.TestCase):
     def test_changed_global_after_reached_prefix_stops_writes_or_readback(self):
         cases = (
             ("service", "after-dns", DNS, False, [DNS]),
-            ("service", "after-save", SAVE, False, [DNS, NTP, TZ, APPLY, SAVE]),
+            ("service", "after-save", SAVE, False, [DNS, NTP_IBURST, NTP_STATE, TZ, APPLY, SAVE]),
             ("key", "installer-return", None, True, ["KEY"]),
             ("ipv4", "interactive-return", None, True, ["IPV4_ADDR"]),
         )

@@ -46,10 +46,13 @@ MAC 链接一律命名为 `<12 位小写十六进制>.yaml`，DHCP 的 `hardware
 认不出的 MAC 按行报错。
 CSV 中没有专属 YAML 的设备会明确告警，并在 ZTP 时回退到默认配置。
 
-每次发布 Cumulus 配置前，`d-hostname2mac.py` 比较 `default*.yaml` 与
-`template/01-global.yaml` 的修改时间。默认配置不比全局配置新时，脚本会保留默认配置
-中的权限角色骨架，并同步合并后的 ETH `system` 设置；DNS/NTP server 列表会转换成
-NVUE mapping。更新采用同目录临时文件原子替换，任一文件解析或写入失败都会中止发布。
+发布器按项目选择有效的 `default*.yaml`，在内存中用站点配置渲染最小配置，不回写
+仓库里的中性默认文件。由模板生成的 ETH full 配置包含该最小配置的
+`set.system.{aaa,config,date-time,dns,ntp}`：映射递归合并，保留角色独有的配置
+（如 `ntp.listen`）；同一路径的标量或列表不一致时报错并指出路径，不静默覆盖。
+DNS/NTP 未指定 VRF 或 VRF 为空时使用 `mgmt`；每个交换机 NTP server 都带
+`iburst`、`state`。由 `source_yaml_b64` 回放的配置保留原始字节，不做合并，
+因此不能假设该类设备的 full 配置包含当前最小配置。
 
 同时间戳存在 `_with_desc` 时自动优先使用。脚本从统一 `02-devices_config.csv` 读取
 Production 与 `type=air` 记录，校验需要 full profile 的 AIR 记录都能唯一匹配同名

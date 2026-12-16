@@ -169,45 +169,18 @@
             class:
               nvapply: {}
               sudo: {}
-        user:
-          cumulus:
-            full-name: '{{ g.system.aaa.user.cumulus["full-name"] }}'
-            hashed-password: {{ g.system.aaa.user.cumulus['hashed-password'] }}
-            role: system-admin
-{% include '_extra_aaa_users.yaml.j2' %}
       api:
         state: enabled
-      config:
-        auto-save:
-          state: enabled
       control-plane:
         acl:
           acl-default-dos:
             inbound: {}
           acl-default-whitelist:
             inbound: {}
-      date-time:
-        timezone: {{ g.system['date-time'].timezone }}
-      dns:
-{% if g.system.dns.domain is defined %}
-        domain: {{ g.system.dns.domain }}
-{% endif %}
-        server:
-{% for srv in g.system.dns.server %}
-          {{ srv }}:
-            vrf: {{ g.system.dns.vrf|default('mgmt', true) }}
-{% endfor %}
       docker:
         state: enabled
         vrf: mgmt
       hostname: {{ d.hostname }}
-      ntp:
-        server:
-{% for srv in g.system.ntp.server %}
-          {{ srv }}:
-            iburst: enabled
-{% endfor %}
-        vrf: {{ g.system.ntp.vrf|default('mgmt', true) }}
       ssh-server:
         state: enabled
       wjh:

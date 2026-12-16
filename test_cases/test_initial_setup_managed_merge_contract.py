@@ -53,8 +53,10 @@ CONFIGURED_STATE = (
     "nv set interface eth0-1 ipv4 gateway 203.0.113.1\n"
     "nv set system hostname EXAMPLE-IB01\n"
     "nv set system dns server 203.0.113.53\n"
-    "nv set system ntp server ntp.ubuntu.com\n"
-    "nv set system ntp server time.ib.example.test\n"
+    "nv set system ntp server ntp.ubuntu.com iburst enabled\n"
+    "nv set system ntp server ntp.ubuntu.com state enabled\n"
+    "nv set system ntp server time.ib.example.test iburst enabled\n"
+    "nv set system ntp server time.ib.example.test state enabled\n"
     "nv set system date-time timezone Asia/Taipei\n"
 )
 READ_ONLY = (req10b.STRICT_READ, req10b.STRICT_DIFF)

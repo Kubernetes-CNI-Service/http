@@ -423,6 +423,8 @@ class TemplateContractTests(unittest.TestCase):
         self.assertNotIn("systemctl", guidance)
 
     def test_extra_aaa_users_are_generic_and_reject_unsafe_names(self):
+        from tools.cumulus_aaa import extra_aaa_users
+
         generator = load_module(
             "generic_aaa_user_contract",
             ROOT / "ztp/config/cumulus/template/90-c2-generate_configs.py",
@@ -448,7 +450,7 @@ class TemplateContractTests(unittest.TestCase):
                 "hashed_password": "$6$example",
                 "role": "nvue-monitor",
             }],
-            generator._extra_aaa_users(global_config),
+            extra_aaa_users(global_config),
         )
 
         malicious = {
@@ -461,19 +463,41 @@ class TemplateContractTests(unittest.TestCase):
             }}}
         }
         with self.assertRaisesRegex(ValueError, "AAA username"):
-            generator._extra_aaa_users(malicious)
+            extra_aaa_users(malicious)
 
         templates = ROOT / "ztp/config/cumulus/template/03-templates-j2"
         device_templates = sorted(
             path for path in templates.glob("*.yaml.j2")
             if not path.name.startswith("_")
         )
-        self.assertTrue(device_templates)
+        self.assertEqual(14, len(device_templates))
+        self.assertFalse(os.path.lexists(templates / "_extra_aaa_users.yaml.j2"))
+        env = generator.build_env()
+        self.assertNotIn("extra_aaa_users", env.globals)
+        with mock.patch.object(generator, "_GLOBAL_FILE", str(ROOT / "DAY0-Prepare/template/01-global.yaml")):
+            site = generator.load_global("eth")
+        site["system"]["aaa"]["user"] = global_config["system"]["aaa"]["user"]
+        minimum_users = generator._eth_minimum_for_render(site)[0]["set"]["system"]["aaa"]["user"]
+        self.assertEqual(minimum_users["ops-reader"], global_config["system"]["aaa"]["user"]["ops-reader"])
+        self.assertEqual(minimum_users["cumulus"]["hashed-password"], "$6$existing")
         for path in device_templates:
             source = path.read_text(encoding="utf-8")
             legacy_customer_user = "vision" + "bay"
             self.assertNotIn(legacy_customer_user, source.casefold(), path.name)
-            self.assertIn("_extra_aaa_users.yaml.j2", source, path.name)
+            self.assertNotIn("_extra_aaa_users.yaml.j2", source, path.name)
+            with self.subTest(role=path.name):
+                device = generator.preprocess_device({
+                    "hostname": "EXAMPLE-Leaf01", "template": path.name.removesuffix(".yaml.j2"),
+                    "_project_schema_version": 2, "vrfs": [], "has_eth1": False,
+                    "eth0_ip": "192.0.2.10/24", "eth0_gw": "192.0.2.1", "lo_ip": "192.0.2.10/32",
+                    "bgp_asn": 64512, "system_mac": "02:00:00:00:00:01",
+                    "mlag_backup": "192.0.2.11", "mlag_shared_address": "198.51.100.10",
+                    "mlag_mac_address": "02:00:00:00:00:02", "mlag_priority": 100,
+                })
+                # Inspect rendered output (including real Jinja includes) before the minimum is merged.
+                raw = env.get_template(path.name).render(d=device, global_=site, g=site)
+                system, = [op["set"]["system"] for op in generator._load_generated_yaml(raw) if "set" in op]
+                self.assertNotIn("user", system["aaa"])
 
     def test_public_canonical_templates_are_locked_and_use_safe_examples(self):
         global_config = yaml.safe_load(
@@ -485,9 +509,8 @@ class TemplateContractTests(unittest.TestCase):
             next(iter(entry)): next(iter(entry.values()))
             for entry in global_config["switches"]
         }
-        # Cumulus Jinja templates emit this scalar verbatim.  The outer YAML
-        # quotes therefore preserve inner quotes so the generated document
-        # contains a literal locked-password value, not a YAML alias.
+        # The source retains one level of YAML quoting. The minimum system
+        # must decode it once and serialize a literal locked password.
         self.assertEqual(
             "'*'",
             switch_configs["eth"]["system"]["aaa"]["user"]["cumulus"][
@@ -498,21 +521,10 @@ class TemplateContractTests(unittest.TestCase):
             "public_template_password_contract",
             ROOT / "ztp/config/cumulus/template/90-c2-generate_configs.py",
         )
-        source_template = (
-            ROOT
-            / "ztp/config/cumulus/template/03-templates-j2/oob-leaf.yaml.j2"
-        ).read_text(encoding="utf-8")
-        password_line = next(
-            line.strip()
-            for line in source_template.splitlines()
-            if "g.system.aaa.user.cumulus['hashed-password']" in line
-        )
-        rendered_password = generator.build_env().from_string(
-            password_line + "\n"
-        ).render(g=switch_configs["eth"])
-        self.assertEqual(
-            "*", yaml.safe_load(rendered_password)["hashed-password"]
-        )
+        minimum = generator._eth_minimum_for_render(switch_configs["eth"])
+        rendered_password = generator._dump_generated_yaml(minimum)
+        user = yaml.safe_load(rendered_password)[0]["set"]["system"]["aaa"]["user"]["cumulus"]
+        self.assertEqual("*", user["hashed-password"])
         for switch_type in ("ib", "nvl"):
             self.assertEqual(
                 "*",

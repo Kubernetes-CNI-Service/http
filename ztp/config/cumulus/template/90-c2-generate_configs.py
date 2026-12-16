@@ -67,7 +67,6 @@ _AUTO_YES = False  # 由 -y 参数设置
 _NO_EXECUTOR_CONFIG_TYPES = frozenset({"server_ufm"})
 _EXCLUDED_CONFIG_TYPES = frozenset({"air", "eth_jump"}) | _NO_EXECUTOR_CONFIG_TYPES
 _SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
-_SAFE_AAA_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _MAC_SCALAR_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 _EXPECTED_DEVICE_HEADER_PREFIX = (
     "hostname", "type", "template", "eth0_ip", "netmask", "eth0_gw",
@@ -88,6 +87,7 @@ REPOSITORY_ROOT = str(Path(SCRIPT_DIR).parents[3])
 if REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, REPOSITORY_ROOT)
 import tools.device_identity as device_identity
+from tools.ntpb_eth_merge import merge_minimal_system
 from project_contract import (
     AIR_OUTBOUND_ENDPOINT,
     AIR_UNCONNECTED_ENDPOINT,
@@ -4104,79 +4104,6 @@ def _vrr_gateway(vrr_ip: str) -> str:
     return f"{prefix}.{int(last) + 3}"
 
 
-def _legacy_yaml_scalar_string(value, field):
-    """Return the string represented by a legacy template scalar.
-
-    Existing project files may wrap password values in an extra YAML quote
-    pair because older templates emitted them verbatim.  Decode only that
-    explicit wrapper; ordinary strings are preserved exactly and are quoted
-    safely by ``_yaml_string`` at render time.
-    """
-    if not isinstance(value, str):
-        raise ValueError(f"AAA {field} 必须是字符串")
-    text = value.strip()
-    if not text:
-        raise ValueError(f"AAA {field} 不能为空")
-    if len(text) >= 2 and text[0] in {"'", '"'} and text[-1] == text[0]:
-        try:
-            decoded = _load_yaml_bounded_nesting(
-                text, Loader=_YamlSafeLoaderBase,
-            )
-        except yaml.YAMLError as exc:
-            raise ValueError(f"AAA {field} 引号格式无效") from exc
-        if not isinstance(decoded, str):
-            raise ValueError(f"AAA {field} 必须解析为字符串")
-        return decoded
-    return text
-
-
-def _extra_aaa_users(global_vars):
-    """Validate and normalize non-cumulus AAA users for Jinja templates.
-
-    Usernames are deliberately limited to portable Linux/NVUE account names.
-    This both catches configuration mistakes early and prevents a mapping key
-    from injecting additional YAML nodes into a generated switch config.
-    """
-    try:
-        users = global_vars["system"]["aaa"]["user"]
-    except (KeyError, TypeError):
-        return []
-    if not isinstance(users, dict):
-        raise ValueError("AAA user 必须是 mapping")
-
-    normalized = []
-    for username in sorted(users, key=lambda item: str(item)):
-        if username == "cumulus":
-            continue
-        if (not isinstance(username, str)
-                or not _SAFE_AAA_USERNAME_RE.fullmatch(username)):
-            raise ValueError(
-                f"AAA username 不安全或不受支持: {username!r}; "
-                "仅允许小写字母、数字、下划线和连字符，最长 32 字符"
-            )
-        account = users[username]
-        if not isinstance(account, dict):
-            raise ValueError(f"AAA user {username!r} 配置必须是 mapping")
-        if "hashed-password" not in account or "role" not in account:
-            raise ValueError(
-                f"AAA user {username!r} 必须同时配置 hashed-password 和 role"
-            )
-        full_name = account.get("full-name")
-        if full_name is not None and not isinstance(full_name, str):
-            raise ValueError(f"AAA user {username!r} full-name 必须是字符串")
-        normalized.append({
-            "username": username,
-            "full_name": full_name,
-            "hashed_password": _legacy_yaml_scalar_string(
-                account["hashed-password"], f"user {username!r} hashed-password"
-            ),
-            "role": _legacy_yaml_scalar_string(
-                account["role"], f"user {username!r} role"
-            ),
-        })
-    return normalized
-
-
 def _yaml_string(value):
     """Quote a validated string as a JSON scalar, which is valid YAML too."""
     if not isinstance(value, str):
@@ -4203,7 +4130,6 @@ def build_env():
     env.filters['vrr_gateway'] = _vrr_gateway
     env.filters['subnet_last_usable'] = _subnet_last_usable
     env.filters['yaml_string'] = _yaml_string
-    env.globals['extra_aaa_users'] = _extra_aaa_users
     return env
 
 
@@ -4247,6 +4173,19 @@ def _best_template(template_hint, hostname):
     return best_file, False
 
 
+_ETH_RENDER_MINIMUM = object()  # Process-local; no YAML/JSON string can grant cache authority.
+
+
+def _eth_minimum_for_render(global_vars):
+    helper = _default_sync_module()
+    selected, _ = helper._effective_cumulus_default(
+        os.path.dirname(SCRIPT_DIR), version=global_vars.get("version") or "",
+    )
+    with open(selected, encoding="utf-8") as stream:
+        neutral = helper._strict_yaml_load(stream)
+    return helper._default_document_with_global(neutral, global_vars.get("system", {}), section="eth")
+
+
 def render(env, global_vars, device_name, device_vars):
     source_b64 = device_vars.get("source_yaml_b64")
     if source_b64:
@@ -4271,7 +4210,10 @@ def render(env, global_vars, device_name, device_vars):
     except TemplateNotFound:
         raise FileNotFoundError(f"模板不存在: 03-templates-j2/{template_name}")
 
-    return tmpl.render(d=device_vars, global_=global_vars, g=global_vars)
+    full = _load_generated_yaml(tmpl.render(d=device_vars, global_=global_vars, g=global_vars))
+    minimum = (global_vars[_ETH_RENDER_MINIMUM] if _ETH_RENDER_MINIMUM in global_vars
+               else _eth_minimum_for_render(global_vars))
+    return _dump_generated_yaml(merge_minimal_system(full, minimum))
 
 
 def _nvue_null_paths(value, path="$"):
@@ -5884,6 +5826,17 @@ def generate_all(
         )
         print("[ABORT] bond intent 预检失败，未创建或发布输出目录")
         sys.exit(1)
+
+    if any(not device.get("source_yaml_b64") for device in devices.values()):
+        # Only the local render context holds this snapshot. Do not serialize it
+        # into 91-devices.yaml or accept a "cache" supplied by that file.
+        helper = _default_sync_module()
+        selected, _ = helper._effective_cumulus_default(
+            os.path.dirname(SCRIPT_DIR), version=helper._target_cumulus_version(_GLOBAL_FILE),
+        )
+        by_name = _refresh_cumulus_defaults_from_global()
+        global_vars = dict(global_vars)
+        global_vars[_ETH_RENDER_MINIMUM] = _load_generated_yaml(by_name[os.path.basename(selected)])
 
     staging_dir = OUTPUT_DIR + ".tmp"
     if not verify:
@@ -7857,17 +7810,29 @@ def _validate_fields_ib(devices):
     return errors
 
 
-def _build_system_ib(hostname, global_cfg):
-    sys_block = copy.deepcopy(global_cfg.get("system", {}))
-    for key in ("ntp", "dns"):
-        block = sys_block.get(key, {})
-        if isinstance(block.get("server"), list):
-            block["server"] = {s: {} for s in block["server"]}
+def _nvos_minimum_system(global_cfg, family):
+    """Use the publisher's neutral document and renderer, with the selected project family."""
+    if family not in {"ib", "nvl"}:
+        raise ValueError(f"未知 NVOS default family: {family}")
+    service = Path(SCRIPT_DIR).parent
+    if service.name == "cumulus":  # Direct use of the shared generator, not its NVOS entry link.
+        service = service.with_name("nvos")
+    helper = _default_sync_module()
+    with (service / "default.yaml").open(encoding="utf-8") as stream:
+        neutral = helper._strict_yaml_load(stream)
+    minimum = helper._default_document_with_global(neutral, global_cfg.get("system", {}), section=family)
+    return minimum[0]["set"]["system"]
+
+
+def _build_system_ib(hostname, global_cfg, *, minimum=None):
+    if minimum is None:  # Direct helper callers already pass a family-specific global.
+        minimum = _nvos_minimum_system(global_cfg, "ib")
+    sys_block = copy.deepcopy(minimum)
     sys_block["hostname"] = hostname
     return sys_block
 
 
-def _build_yaml_ib(dev, global_cfg):
+def _build_yaml_ib(dev, global_cfg, *, minimum=None):
     """根据设备参数和全局配置构建 YAML 数据结构。"""
     eth0_cidr = f"{dev['eth0_ip']}/{dev['eth0_pfx']}"
 
@@ -7904,7 +7869,7 @@ def _build_yaml_ib(dev, global_cfg):
     doc = {
         "set": {
             "interface": ifaces,
-            "system":    _build_system_ib(dev["hostname"], global_cfg),
+            "system":    _build_system_ib(dev["hostname"], global_cfg, minimum=minimum),
         }
     }
     return [doc]
@@ -7926,7 +7891,7 @@ def _write_yaml_ib(data, path):
     os.replace(tmp, path)
 
 
-def _generate_group_ib(devices, global_cfg, out_dir, target=None):
+def _generate_group_ib(devices, global_cfg, out_dir, target=None, *, family="ib"):
     """为一组同类型设备生成 YAML，写入 out_dir/<timestamp>/。
 
     返回 (generated, errors) 计数。out_dir 的最后一级即时间戳目录。
@@ -7936,6 +7901,7 @@ def _generate_group_ib(devices, global_cfg, out_dir, target=None):
     if not devices:
         return 0, 0
 
+    minimum = _nvos_minimum_system(global_cfg, family)
     staging_dir = out_dir + ".tmp"
     if os.path.exists(staging_dir):
         shutil.rmtree(staging_dir)
@@ -7948,7 +7914,7 @@ def _generate_group_ib(devices, global_cfg, out_dir, target=None):
         hostname = dev["hostname"]
         out_path = os.path.join(staging_dir, f"{hostname}.yaml")
         try:
-            data = _build_yaml_ib(dev, global_cfg)
+            data = _build_yaml_ib(dev, global_cfg, minimum=minimum)
             _write_yaml_ib(data, out_path)
             eth1_info = f"  eth1={dev['eth1_ip']}/{dev['eth1_pfx']}" if dev["has_eth1"] else ""
             print(f"[OK] {hostname}.yaml  (eth0={dev['eth0_ip']}/{dev['eth0_pfx']}{eth1_info})")
@@ -8021,14 +7987,14 @@ def _generate_all_ib(target=None, *, switch_scope="all"):
     if ib_devices and not ib_errors:
         global_ib = load_global("ib")
         print(f"\n── 生成 IB 配置（{len(ib_devices)} 台）" + "─" * 40)
-        gen, err = _generate_group_ib(ib_devices, global_ib, OUTPUT_IB_DIR, target)
+        gen, err = _generate_group_ib(ib_devices, global_ib, OUTPUT_IB_DIR, target, family="ib")
         total_gen += gen
         total_err += err
 
     if nvl_devices and not nvl_errors:
         global_nvl = load_global("nvl")
         print(f"\n── 生成 NVL 配置（{len(nvl_devices)} 台）" + "─" * 39)
-        gen, err = _generate_group_ib(nvl_devices, global_nvl, OUTPUT_NVL_DIR, target)
+        gen, err = _generate_group_ib(nvl_devices, global_nvl, OUTPUT_NVL_DIR, target, family="nvl")
         total_gen += gen
         total_err += err
 

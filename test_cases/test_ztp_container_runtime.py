@@ -6549,13 +6549,16 @@ class ActivationContractTests(QuietContractTest):
                 "infra/docker/runtime-contract.json",
                 "ztp/config/cumulus/default.yaml",
                 "ztp/config/nvos/default.yaml",
-                "ztp/config/cumulus/template/03-templates-j2/_extra_aaa_users.yaml.j2",
+                "ztp/config/cumulus/template/03-templates-j2/_direct_vlan_ports.yaml.j2",
                 "DAY0-Prepare/template/p2p-rules/air-template.json",
                 "DAY0-Prepare/template/02-dhcp-subnet_config.csv",
             },
             set(impact_manifest["tracked_support"]),
         )
         required = set(REQUIRED_ACTIVE_SOURCE_PATHS + REQUIRED_LIFECYCLE_SOURCE_PATHS)
+        retired = "ztp/config/cumulus/template/03-templates-j2/_extra_aaa_users.yaml.j2"
+        self.assertNotIn(retired, governed_sources)
+        self.assertNotIn(retired, selected)
         self.assertTrue(required <= selected, sorted(required - selected))
         self.assertNotIn("DAY0-Prepare/template/README.txt", selected)
         self.assertNotIn("DAY0-Prepare/template/p2p/README.txt", selected)

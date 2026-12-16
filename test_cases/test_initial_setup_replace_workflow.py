@@ -61,6 +61,8 @@ ZTP = ("nv", "show", "system", "ztp")
 AUTOSAVE = ("nv", "set", "system", "config", "auto-save", "state", "enabled")
 CONFIGSAVE = ("nv", "set", "system", "ztp", "config-save", "enabled")
 NTP = ("nv", "set", "system", "ntp", "server", "ntp.ubuntu.com")
+NTP_IBURST = NTP + ("iburst", "enabled")
+NTP_STATE = NTP + ("state", "enabled")
 SSH_OPTIONS = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
                "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR"]
 PASSWORD_ONLY = ["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]
@@ -143,7 +145,7 @@ class _ReplaceWorld:
                 "nv set system ztp config-save enabled",
                 "nv set system dns server 203.0.113.53", "nv set system date-time timezone Asia/Taipei"]
         if not after_replace:
-            rows += [shlex.join(AUTOSAVE), shlex.join(NTP) + " state enabled"]
+            rows += [shlex.join(AUTOSAVE), shlex.join(NTP_IBURST), shlex.join(NTP_STATE)]
         return rows
 
     def ethernet(self, device, user, password, command, timeout, **options):
@@ -312,9 +314,10 @@ class _ReplaceWorld:
             if self.failure == "restore-readback" and name == NAMES[0] and name in self.replaced:
                 observed = [event for owner, event in self.events if owner == name]
                 post = observed[observed.index("REPLACE") + 1:]
-                if NTP in post and post.count("SAVE") >= 2:
+                if NTP_STATE in post and post.count("SAVE") >= 2:
                     missing_line = "nv set system ntp server ntp.ubuntu.com state enabled"
-                    if self.rows[name].count(missing_line) != 1:
+                    if (self.rows[name].count(missing_line) != 1
+                            or self.rows[name].count("nv set system ntp server ntp.ubuntu.com iburst enabled") != 1):
                         return self.deny()
                     self.events.append((name, "RESTORE_READBACK_MISSING"))
                     return "\n".join(row for row in self.rows[name] if row != missing_line) + "\n", 0
@@ -417,7 +420,7 @@ class _ReplaceWorld:
                 self.events.append((name, "KEY"))
                 return "IBSW_PUBLIC_KEYS_UNCHANGED\n", 0
             return self.deny()
-        if command in (AUTOSAVE, CONFIGSAVE, NTP):
+        if command in (AUTOSAVE, CONFIGSAVE, NTP_IBURST, NTP_STATE):
             self.events.append((name, command))
             self.pending[name].append(command)
             return "", 0
@@ -450,7 +453,7 @@ class _ReplaceWorld:
             self.rows[name] = self.complete(name, after_replace=True)
             self.replace_pending.remove(name)
         for command in self.pending[name]:
-            row = shlex.join(command) + (" state enabled" if command == NTP else "")
+            row = shlex.join(command)
             if row not in self.rows[name]:
                 self.rows[name].append(row)
         self.pending[name].clear()
@@ -556,7 +559,9 @@ def d7_case(test, *, mode="replace", apply=False, plan=False, failure=None, dire
                           "aaa": {"user": {"admin": {"password": kat["YESCRYPT"]}}}}}
         generation_output = io.StringIO()
         with redirect_stdout(generation_output), redirect_stderr(generation_output):
-            counts = generator._generate_group_ib(devices, cfg, str(release))
+            # Generate and publish against the same synthetic NVOS default (no NTP).
+            with mock.patch.object(generator, "SCRIPT_DIR", str(service / "template")):
+                counts = generator._generate_group_ib(devices, cfg, str(release))
             inventory = publisher.load_csv(project / "02-devices_config.csv", switch_scope="ib")
             context = publisher._nvos_dir_context(str(service / "template/99-output-ib_nvl" / release.name))
             published = publisher._publish_single_nvos(context, inventory, switch_scope="ib")
@@ -834,7 +839,8 @@ class ReplaceWorkflowTests(unittest.TestCase):
             self.assertEqual(2, case.code)
             self.assertEqual([], case.world.permits)
             self.assertEqual({}, case.world.device_files)
-            self.assertFalse(any(event in {AUTOSAVE, CONFIGSAVE, NTP, "BACKUP", "REPLACE", "APPLY", "SAVE", "KEY", "DETACH"}
+            self.assertFalse(any(event in {AUTOSAVE, CONFIGSAVE, NTP, NTP_IBURST, NTP_STATE,
+                                           "BACKUP", "REPLACE", "APPLY", "SAVE", "KEY", "DETACH"}
                                  for _name, event in case.world.events))
             self.assertIn("load", case.text)
 
@@ -845,8 +851,8 @@ class ReplaceWorkflowTests(unittest.TestCase):
             # Independent complete side-effect order, with actual readonly
             # proofs retained between writes rather than filtered from logs.
             expected_writes = ["BACKUP", AUTOSAVE, CONFIGSAVE, "APPLY", "SAVE",
-                               "REPLACE", "APPLY", "SAVE", AUTOSAVE, NTP, "APPLY", "SAVE", "KEY"]
-            actual_writes = [event for event in events if event in expected_writes or event == "DETACH"]
+                               "REPLACE", "APPLY", "SAVE", AUTOSAVE, NTP_IBURST, NTP_STATE, "APPLY", "SAVE", "KEY"]
+            actual_writes = [event for event in events if event in expected_writes or event in (NTP, "DETACH")]
             self.assertEqual(expected_writes, actual_writes)
             self.assertLess(events.index("O5"), events.index("BACKUP"))
             replacement = events.index("REPLACE")
@@ -860,7 +866,8 @@ class ReplaceWorkflowTests(unittest.TestCase):
             self.assertEqual(2, metrics["config_backup_attempts"])
             self.assertEqual(2, metrics["public_key_install_attempts"])
             self.assertEqual(len([event for name, event in case.world.events
-                                  if event in {AUTOSAVE, CONFIGSAVE, NTP, "REPLACE", "APPLY", "SAVE", "DETACH"}]),
+                                  if event in {AUTOSAVE, CONFIGSAVE, NTP, NTP_IBURST, NTP_STATE,
+                                               "REPLACE", "APPLY", "SAVE", "DETACH"}]),
                              metrics["nvue_write_commands"])
 
     def test_one_bad_yaml_does_not_fallback_patch_or_stop_second_device(self):
@@ -904,7 +911,8 @@ class ReplaceWorkflowTests(unittest.TestCase):
             self.assertEqual(1, events.count("REPLACE_PREPARATION_FAILED"))
             self.assertNotIn("REPLACE", events)
             self.assertFalse(set(events[events.index("REPLACE_PREPARATION_FAILED") + 1:]) & {
-                "DETACH", "DEFER", "APPLY", "SAVE", "KEY", "D4", "READ", "ZTP", AUTOSAVE, NTP})
+                "DETACH", "DEFER", "APPLY", "SAVE", "KEY", "D4", "READ", "ZTP",
+                AUTOSAVE, NTP, NTP_IBURST, NTP_STATE})
             self.assertEqual("REPLACED", records[NAMES[1]]["replace"]["verdict"])
 
     def test_save_and_postapply_ztp_failure_remain_written_unverified(self):
@@ -928,11 +936,11 @@ class ReplaceWorkflowTests(unittest.TestCase):
                 self.assertEqual(1, events.count("REPLACE"))
                 self.assertIn("ZTP", events[:events.index("REPLACE")])
                 post = events[events.index("REPLACE") + 1:]
-                expected_writes = ["APPLY", "SAVE", AUTOSAVE, NTP, "APPLY", "SAVE"]
+                expected_writes = ["APPLY", "SAVE", AUTOSAVE, NTP_IBURST, NTP_STATE, "APPLY", "SAVE"]
                 if failure is None:
                     expected_writes.append("KEY")
                 self.assertEqual(expected_writes, [event for event in post if event in {
-                    "APPLY", "SAVE", AUTOSAVE, CONFIGSAVE, NTP, "KEY", "DETACH", "BACKUP"}])
+                    "APPLY", "SAVE", AUTOSAVE, CONFIGSAVE, NTP, NTP_IBURST, NTP_STATE, "KEY", "DETACH", "BACKUP"}])
                 saved = max(index for index, event in enumerate(post) if event == "SAVE")
                 readback = post.index("READ", saved + 1)
                 self.assertTrue(row["writes_attempted"])
@@ -1042,7 +1050,7 @@ class ReplaceWorkflowTests(unittest.TestCase):
                 if failure == "typed-contradiction":
                     self.assertNotEqual("REPLACED", row["replace"]["verdict"])
                 self.assertFalse(set(events[positions[0] + 1:]) & {
-                    AUTOSAVE, NTP, "APPLY", "SAVE", "KEY", "D4", "DIRECT_READY", "RC_READY"})
+                    AUTOSAVE, NTP, NTP_IBURST, NTP_STATE, "APPLY", "SAVE", "KEY", "D4", "DIRECT_READY", "RC_READY"})
 
     def test_plan_never_enters_device_pipeline_and_full_replace_confirm_is_once(self):
         with d7_case(self, plan=True) as case:

@@ -1142,23 +1142,10 @@ class PasswordUpdateGeneratorWorkflowTests(unittest.TestCase):
                 ib = GENERATOR.load_global("ib")
                 nvl = GENERATOR.load_global("nvl")
 
-            source = (
-                ROOT
-                / "ztp/config/cumulus/template/03-templates-j2/oob-leaf.yaml.j2"
-            ).read_text(encoding="utf-8")
-            password_line = next(
-                line.strip()
-                for line in source.splitlines()
-                if "g.system.aaa.user.cumulus['hashed-password']" in line
-            )
-            rendered = GENERATOR.build_env().from_string(
-                password_line + "\n"
-            ).render(g=eth)
-
-            self.assertEqual(
-                CUMULUS_HASH,
-                yaml.safe_load(rendered)["hashed-password"],
-            )
+            minimum = GENERATOR._eth_minimum_for_render(eth)
+            rendered = GENERATOR._dump_generated_yaml(minimum)
+            user = yaml.safe_load(rendered)[0]["set"]["system"]["aaa"]["user"]["cumulus"]
+            self.assertEqual(CUMULUS_HASH, user["hashed-password"])
             self.assertEqual(
                 IB_HASH,
                 GENERATOR._build_system_ib("ib-switch01", ib)["aaa"]["user"]
