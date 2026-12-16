@@ -451,6 +451,182 @@ class SelectedIbProjectTests(unittest.TestCase):
         for project in (self.a, self.b):
             self.assertEqual([], list((project / "99-output-p2p").iterdir()))
 
+    def test_q116_renewal_uses_selected_b_and_cannot_bypass_its_rule_admission(self):
+        # WP-7 selects B even though setup still points to A. Exercise the
+        # WP-8 regeneration helper itself, not just a second direct conversion.
+        from test_cases.test_project_contracts import load_module
+        post = load_module("q116_selected_project_post", ROOT / "infiniband/monitor/post-collect.py")
+        prov = load_module("q116_selected_project_prov", self.root / "ztp/tools/ib_topology_provenance.py")
+        active = self.root / "DAY0-Prepare/activate-project"
+        self.assertEqual(self.a, active.resolve(strict=True))
+        from openpyxl import load_workbook
+        from test_cases.test_ib_cvt_project_output import write_endpoint_sheets
+
+        rel = Path("p2p-rules/cvt-template.xlsx")
+        shipped = subprocess.check_output(["git", "show", f"HEAD:DAY0-Prepare/template/{rel}"], cwd=ROOT)
+        # Both fallbacks are valid public templates. Neither has B's project-specific mapping.
+        for fallback in (self.a / rel, self.b.parent / "template" / rel):
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            fallback.write_bytes(shipped)
+
+        def smc_ports(path):
+            wb = load_workbook(path, read_only=True)
+            try:
+                header, *rows = wb["Server Profile"].values
+                ports = {str(row[header.index("PhysicalPort")]): row[header.index("RDMAName")]
+                         for row in rows if row[header.index("ServerProfile")] == "SMC_B300_CX8"}
+                return ports["1"], ports["2"]
+            finally:
+                wb.close()
+
+        self.assertEqual(("mlx5_1", "mlx5_2"), smc_ports(fallback))
+        _, wires, _ = self.write_public_profile_fixture()
+        write_endpoint_sheets(self.book, wires, [])
+        selected = self.b / rel
+        book = load_workbook(selected)
+        try:
+            sheet = book["Server Profile"]
+            self.assertEqual(("mlx5_1", "mlx5_2"), (sheet["C2"].value, sheet["C3"].value))
+            sheet["C2"], sheet["C3"] = "mlx5_2", "mlx5_1"
+            book.save(selected)
+        finally:
+            book.close()
+        digest = hashlib.sha256(selected.read_bytes()).hexdigest()
+        self.assertNotEqual(digest, hashlib.sha256(shipped).hexdigest())
+        initial = self.run_selected()
+        self.assertEqual(0, initial.returncode, initial.stderr)
+        cvt = self.b / "99-output-p2p/second-fabric-cvt.xlsx"
+        sidecar = Path(str(cvt) + ".provenance.json")
+        cvt_bytes, original = cvt.read_bytes(), prov.read_cvt_provenance(cvt)
+        # Neither a six-role receipt nor six plus advisory devices establishes which
+        # template originally rendered these cells. Never mint the omitted identity.
+        signed = sidecar.read_bytes()
+        for include_devices in (False, True):
+            with self.subTest(old_six_with_devices=include_devices):
+                stale = json.loads(signed)
+                del stale["sources"]["cvt_template"]
+                if include_devices:
+                    stale["sources"]["devices"] = dict(stale["sources"]["inventory"])
+                unsigned_template = json.dumps(stale).encode()
+                sidecar.write_bytes(unsigned_template)
+                with self.assertRaisesRegex(prov.ProvenanceError, "重新 load"):
+                    prov.read_cvt_provenance(cvt)
+                with mock.patch.object(post.subprocess, "run", side_effect=AssertionError("old CVT must not renew")):
+                    post.renew_cvt_if_same(cvt, prov, self.root)
+                self.assertEqual(unsigned_template, sidecar.read_bytes())
+                self.assertEqual(cvt_bytes, cvt.read_bytes())
+        sidecar.write_bytes(signed)
+        # The normalized regeneration must also use B: either fallback would
+        # produce different cell values, so the real renewer could not issue the new receipt.
+        self.assertEqual(("mlx5_2", "mlx5_1"), smc_ports(cvt))
+        rule = self.b / "p2p-rules/01-inventory.log"
+        rule.write_bytes(rule.read_bytes() + b"\n# B, no matching rule changed\n")
+        post.renew_cvt_if_same(cvt, prov, self.root)
+        fresh = prov.read_cvt_provenance(cvt)
+        self.assertNotEqual(original["sources"]["inventory"]["sha256"], fresh["sources"]["inventory"]["sha256"])
+        self.assertEqual(digest, hashlib.sha256(selected.read_bytes()).hexdigest())
+        for stage, receipt in (("original", original), ("renewed", fresh)):
+            with self.subTest(stage=stage):
+                source = receipt["sources"]["cvt_template"]
+                self.assertEqual((str(selected.resolve(strict=True)), digest), (source["resolved_path"], source["sha256"]))
+        self.assertEqual(original["advisory"], fresh["advisory"])
+        for role in ("p2p", "inventory", "port_map", "splitter", "converter", "topology_rules"):
+            with self.subTest(role=role):
+                self.assertEqual(original["sources"][role]["resolved_path"],
+                                 fresh["sources"][role]["resolved_path"])
+        self.assertEqual(str(rule), fresh["sources"]["inventory"]["resolved_path"])
+        self.assertEqual(hashlib.sha256(rule.read_bytes()).hexdigest(),
+                         fresh["sources"]["inventory"]["sha256"])
+        self.assertEqual(cvt_bytes, cvt.read_bytes())
+
+        # Docker's /tmp is tmpfs, separate from the mounted HTTP tree. Keep the
+        # converter and comparison real; change only the default temp area's st_dev.
+        import stat
+        # Even if the old fallback exists, a different device must not redirect output.
+        (self.root / "monitor/status").mkdir(parents=True, exist_ok=True)
+        rule.write_bytes(rule.read_bytes() + b"# B, default temp on another device\n")
+        compared_in = []
+        real_stat, compare = os.stat, post.same_cvt_content
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp).resolve()
+            device = cvt.parent.stat().st_dev
+
+            def split_device(path, *args, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                # Keep lstat/fstat identity checks on the real directory.
+                if kwargs.get("follow_symlinks") is False:
+                    return info
+                if isinstance(path, (str, Path)) and Path(path).is_relative_to(other):
+                    fields = list(info)
+                    fields[stat.ST_DEV] = device + 1
+                    return os.stat_result(fields)
+                return info
+
+            def check_workspace(saved, rebuilt):
+                work = rebuilt.resolve(strict=True).parent
+                self.assertEqual(saved, cvt)
+                self.assertEqual(other, work.parent)
+                self.assertNotIn(self.b.parent, work.parents)
+                self.assertNotEqual(device, work.stat().st_dev)
+                self.assertEqual(0o700, stat.S_IMODE(work.stat().st_mode))
+                compared_in.append(work)
+                return compare(saved, rebuilt)
+
+            with mock.patch.object(tempfile, "tempdir", str(other)), mock.patch.object(
+                    Path, "stat", split_device), mock.patch.object(post, "same_cvt_content", check_workspace):
+                post.renew_cvt_if_same(cvt, prov, self.root)
+            self.assertEqual([], list(other.iterdir()))
+        self.assertEqual(1, len(compared_in))
+        self.assertFalse(compared_in[0].exists())
+        self.assertEqual(cvt_bytes, cvt.read_bytes())
+        self.assertEqual(hashlib.sha256(rule.read_bytes()).hexdigest(),
+                         prov.read_cvt_provenance(cvt)["sources"]["inventory"]["sha256"])
+        renewed_sidecar = sidecar.read_bytes()
+
+        # A comparison is not a new load. Remove B's exact SMC classifier for
+        # a host with eight real links; leave its operator-edited 01 as-is.
+        with self.subTest(comparison_of_unclassified_endpoint="fixture-smc"):
+            initial_rule = rule.read_bytes()
+            self.assertEqual(8, sum(row[0] == "fixture-smc" for row in wires))
+            self.assertEqual(1, initial_rule.count(b"\nfixture-smc\n"))
+            edited = initial_rule.replace(b"\nfixture-smc\n", b"\n", 1)
+            rule.write_bytes(edited)
+            try:
+                compare = post.same_cvt_content
+                with mock.patch.object(post, "same_cvt_content", wraps=compare) as compared:
+                    with self.assertRaisesRegex(ValueError, "工作表内容不同"):
+                        post.renew_cvt_if_same(cvt, prov, self.root)
+                # The real converter succeeded and its real temporary workbook
+                # reached the cell comparison. A subprocess or digest error is not enough.
+                compared.assert_called_once()
+                self.assertEqual(cvt, compared.call_args.args[0])
+                self.assertNotEqual(cvt, compared.call_args.args[1])
+                self.assertEqual(edited, rule.read_bytes())
+                self.assertEqual(cvt_bytes, cvt.read_bytes())
+                self.assertEqual(renewed_sidecar, sidecar.read_bytes())
+            finally:
+                rule.write_bytes(initial_rule)  # isolate the existing hard-link refusal below
+
+        # Same project path, still a nonsemantic content change, but B's rule
+        # now has a second link: the real explicit-project converter refuses it.
+        rule.write_bytes(rule.read_bytes() + b"# B, still no matching rule changed\n")
+        os.link(rule, self.root / "alias-of-B-rule.log")
+        control_path = self.root / "control.xlsx"
+        refusal = self.run_selected("--output", str(control_path))
+        self.assertNotEqual(0, refusal.returncode)
+        self.assertIn("not a single-link project rule file", refusal.stderr)
+        self.assertFalse(control_path.exists())
+        try:
+            post.renew_cvt_if_same(cvt, prov, self.root)
+        except (OSError, ValueError):
+            pass  # A refusal can propagate or leave the strict validator in charge.
+        self.assertEqual(renewed_sidecar, sidecar.read_bytes())
+        with self.assertRaises(prov.ProvenanceError):
+            prov.read_cvt_provenance(cvt)
+        self.assertEqual(cvt_bytes, cvt.read_bytes())
+        self.assertEqual(self.a, active.resolve(strict=True))
+        self.assertEqual([], list((self.a / "99-output-p2p").iterdir()))
+
     def test_explicit_output_cannot_overwrite_another_projects_cvt(self):
         target = self.a / "99-output-p2p/existing-cvt.xlsx"
         receipt = Path(f"{target}.provenance.json")

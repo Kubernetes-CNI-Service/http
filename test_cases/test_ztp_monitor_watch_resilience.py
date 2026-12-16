@@ -396,6 +396,7 @@ class MonitorWatchResilienceDirectTests(unittest.TestCase):
             for drift in (
                 "current-release", "global-yaml", "inventory-bytes", "p2p-air",
                 "setup-manifest", "active-inventory",
+                "ib.csv",
             )
         ):
             with self.subTest(air=air_fixture, drift=drift), tempfile.TemporaryDirectory() as directory:
@@ -430,6 +431,11 @@ class MonitorWatchResilienceDirectTests(unittest.TestCase):
                     "generated_at": "2026-09-12T12:00:00+08:00",
                     "validation": "passed",
                 }
+                if drift == "ib.csv":
+                    alias = project / "ib.csv"
+                    alias.symlink_to((ROOT / "DAY0-Prepare/template/ib.csv").readlink())
+                    self.assertTrue(alias.samefile(inventory))
+                    release_payload["inputs"]["devices"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
                 basis_keys = (
                     "project", "deployment_scope", "switch_scope", "inputs",
                     "input_sources", "components", "inventory",
@@ -494,6 +500,9 @@ class MonitorWatchResilienceDirectTests(unittest.TestCase):
                             inventory,
                             b"hostname,type\nswitch-a,eth\n",
                         )
+                    elif drift == "ib.csv":
+                        with alias.open("ab") as stream:
+                            stream.write(b"\n")  # Change release-bound bytes without replacing the link.
                     elif drift == "p2p-air":
                         atomic_replace(
                             project_air,
@@ -539,6 +548,27 @@ class MonitorWatchResilienceDirectTests(unittest.TestCase):
                 self.assertEqual(1, handoff.call_count)
                 state = self._state(output_root)
                 self.assertEqual("unhealthy", state["state"])
+                if drift == "ib.csv":
+                    self.assertEqual("permanent-cycle", state["category"])
+                    detail = state["message"]
+                    for text in ("02-devices_config.csv", "ib.csv", "eth.csv", "nvsw.csv",
+                                 "自 load 后已变", "重新 load"):
+                        self.assertIn(text, detail)
+                    self.assertNotIn("method-current-input-not-applied", detail)
+                elif drift == "global-yaml":
+                    # Q116 / WP8: keep the prior digest rejection and name the changed input.
+                    self.assertEqual("permanent-cycle", state["category"])
+                    for text in ("01-global.yaml", "自 load 后已变", "重新 load",
+                                 "current release global 输入 SHA-256 漂移"):
+                        self.assertIn(text, state["message"])
+                    self.assertNotIn("ib.csv", state["message"])
+                elif drift in ("setup-manifest", "current-release", "p2p-air"):
+                    # R-016: neither the setup prefix nor the release/AIR suffix
+                    # is an inventory edit. Preserve the original identity rejection.
+                    self.assertEqual("permanent-cycle", state["category"])
+                    self.assertIn("同一监控进程的 governed identity 已变化", state["message"])
+                    self.assertNotIn("02-devices_config.csv", state["message"])
+                    self.assertNotIn("ib.csv", state["message"])
 
     def test_one_shot_transient_does_not_retry_or_create_watch_state(self):
         with tempfile.TemporaryDirectory() as directory:

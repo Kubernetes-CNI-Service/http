@@ -2837,9 +2837,20 @@ def bind_monitor_method_configuration(
             "source_receipt_sha256": source["source_fingerprint"], "reason": ""}
 
 
+METHOD_INPUT_DRIFT = {
+    "01-global.yaml": "method current project input drift：01-global.yaml 自 load 后已变，需重新 load",
+    "02-devices_config.csv": "method current project input drift：02-devices_config.csv 自 load 后已变，需重新 load"
+                             "（ib.csv/eth.csv/nvsw.csv 默认链接到它）",
+}
+
+
+class _CurrentGlobalDigestDrift(ValueError):
+    """Current-release identity was valid but its bound global bytes changed."""
+
+
 def finish_monitor_method_cycle(
     device: dict[str, Any], result: dict[str, Any], root: Path,
-    ticket: dict[str, Any], expected_text: str,
+    ticket: dict[str, Any], expected_text: str, *, input_error: str = "",
 ) -> None:
     """Finish only the local boundary captured before this collector session.
 
@@ -2854,6 +2865,8 @@ def finish_monitor_method_cycle(
     compared = bind_monitor_method_configuration(device, result, expected_text)
     matched = False
     reason = compared["reason"]
+    if not compared["config_verified"] and input_error in METHOD_INPUT_DRIFT.values():
+        reason = input_error
     try:
         config_sync_authority.decode_method_journal(
             config_sync_authority.wire(ticket), ticket["source_identity"],
@@ -3038,11 +3051,15 @@ def capture_monitor_method_input(project: Path, device: dict[str, Any], release:
         return result
 
     parent = json.loads(parent_text, object_pairs_hook=unique_object)
-    if load_release_identity(project) != release or parent.get("release_id") != release["release_id"]:
+    try:
+        current_release = load_release_identity(project)
+    except _CurrentGlobalDigestDrift as exc:
+        raise ValueError(METHOD_INPUT_DRIFT["01-global.yaml"]) from exc
+    if current_release != release or parent.get("release_id") != release["release_id"]:
         raise ValueError("method current parent identity changed")
     for key, name in (("global", "01-global.yaml"), ("devices", "02-devices_config.csv")):
         if hashlib.sha256(_method_release_text(project, Path(name), operator_uid).encode()).hexdigest() != parent["inputs"].get(key):
-            raise ValueError("method current project input drift")
+            raise ValueError(METHOD_INPUT_DRIFT[name])
     component_name, output_name = (("nvos", "99-output-ib_nvl") if device.get("type") in {"ib", "nvl"}
                                    else ("cumulus", "99-output-eth"))
     component = parent["components"].get(component_name)
@@ -4101,7 +4118,12 @@ def finalize_device(device: dict[str, Any]) -> None:
             if name == "config_apply" and manual_apply_verified:
                 continue
             if device["stages"][name]["status"] != "failed":
-                set_stage(device, name, "warning", "当前 bootstrap 来源未验证，不能复用旧配置完成证据")
+                detail = "当前 bootstrap 来源未验证，不能复用旧配置完成证据"
+                method = device.get("configuration_method_authority")
+                if (name == "config_apply" and isinstance(method, dict) and method.get("state") == "failed"
+                        and method.get("reason") in METHOD_INPUT_DRIFT.values()):
+                    detail = "当前方法配置不可晋升：" + method["reason"]
+                set_stage(device, name, "warning", detail)
         device["issues"].append({
             "code": "APPLIED_CONFIG_SOURCE_NOT_VERIFIED", "severity": "warning",
             "message": "当前同会话 bootstrap 来源凭据缺失或无效；独立 live/健康采集不因此停止，配置完成不放行",
@@ -5539,7 +5561,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                 context["error"] = str(exc)
             if "ticket" in context:
                 finish_monitor_method_cycle(device, switch_results.get(device["hostname"], {"kind": "not-collected"}),
-                                            method_root, context["ticket"], expected_text)
+                                            method_root, context["ticket"], expected_text, input_error=context.get("error", ""))
             else:
                 device["configuration_method_authority"] = {"state": "veto", "reason": context.get("error", "boundary missing")}
         annotate_progress_stall(
@@ -6691,7 +6713,9 @@ def load_release_identity(project: Path) -> dict[str, str]:
         project / "01-global.yaml", label="current global YAML",
     )
     if inputs.get("global") != hashlib.sha256(global_text.encode("utf-8")).hexdigest():
-        raise ValueError(f"current release global 输入 SHA-256 漂移: {path}")
+        raise _CurrentGlobalDigestDrift(
+            f"{METHOD_INPUT_DRIFT['01-global.yaml']}（current release global 输入 SHA-256 漂移: {path}）"
+        )
     try:
         global_document = safe_load_global_yaml(global_text)
         actual_status = global_document["common"]["mgmt"]["dhcp-server"]["status"]
@@ -7073,6 +7097,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                         return 0
                     current_identity = _governed_watch_identity(args, project)
                     if current_identity != governed_identity:
+                        # Only the inventory digest changed: five identity fields, then
+                        # setup, global, inventory, release and the optional AIR digest.
+                        if (current_identity[:7] == governed_identity[:7]
+                                and current_identity[8:] == governed_identity[8:]):
+                            raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
                         raise ValueError("同一监控进程的 governed identity 已变化")
                 run_dir = monitor_once(args, project)
             except MonitorTransientCycleError as exc:

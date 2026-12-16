@@ -1545,6 +1545,29 @@ class MonitorMethodReleaseInputTests(unittest.TestCase):
         self.assertEqual(self.expected, MONITOR.capture_monitor_method_input(
             self.project, device, MONITOR.load_release_identity(self.project))["text"])
 
+    def test_q116_global_drift_before_collection_names_input_and_refuses_release(self):
+        with (self.project / "01-global.yaml").open("ab") as stream:
+            stream.write(b"\n# public pre-collection drift\n")
+        with self.assertRaises(ValueError) as raised:
+            MONITOR.load_release_identity(self.project)
+        reason = str(raised.exception)
+        self.assertIn("01-global.yaml", reason)
+        self.assertIn("重新 load", reason)
+
+    def test_q116_capture_names_only_the_changed_bound_input_and_reload(self):
+        for name in ("01-global.yaml", "02-devices_config.csv"):
+            path = self.project / name
+            original = path.read_bytes()
+            with self.subTest(name=name):
+                try:
+                    path.write_bytes(original + b"\n")
+                    with self.assertRaises(ValueError) as raised:
+                        MONITOR.capture_monitor_method_input(self.project, self.device, self.release)
+                    self.assertIn(name, str(raised.exception))
+                    self.assertIn("重新 load", str(raised.exception))
+                finally:
+                    path.write_bytes(original)
+
     def test_missing_drifted_foreign_or_unsafe_release_members_never_qualify(self):
         original = self.config.read_bytes()
         for label in ("drift", "symlink", "hardlink", "fifo", "writable", "missing"):

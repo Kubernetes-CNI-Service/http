@@ -1287,7 +1287,10 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
         if hint_project is not None and Path(current["resolved_path"]) != hint_project / "p2p-rules/01-inventory.log":
             raise ConversionError("selected inventory changed before adding suggestions")
         suggestion_csv = hint_project / "02-devices_config.csv" if hint_project is not None else devices_path
-        digest = record_unknown_inventory(unknown_devices, suggestion_csv, hint_project, inv, current["sha256"])
+        # Q116 compares a temporary CVT, not project inputs. Keep the exact B
+        # routing/checks above; only withhold the destination for comment writes.
+        hint_destination = None if getattr(args, "report_only_inventory_hints", False) else hint_project
+        digest = record_unknown_inventory(unknown_devices, suggestion_csv, hint_destination, inv, current["sha256"])
         expected_sources = dict(expected_sources, inventory=dict(current, sha256=digest))
         refreshed = RuleSet(inv, source_paths["port_map"], source_paths["splitter"])
         if (refreshed.inventory_sections != rules.inventory_sections
@@ -1354,6 +1357,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--project", help="DAY0 项目名或绝对路径；从该项目读取输入并发布 CVT")
     parser.add_argument("--inventory", help="设备清单日志路径")
+    parser.add_argument("--report-only-inventory-hints", action="store_true",
+                        help="report unknown endpoints without appending project rule comments (CVT comparison)")
     parser.add_argument("--expect-inventory-sha256", metavar="SHA256",
                         help="require the exact input rules read by this load's preceding conversion")
     parser.add_argument("--port-map", help="端口映射日志路径")

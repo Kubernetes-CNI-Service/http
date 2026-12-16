@@ -242,10 +242,11 @@ ib.csv
   作用：InfiniBand（含 UFM）的设备清单。infiniband/ib.csv 及其别名指向它：IB/UFM 采集
         （cron.sh、采集 worker）、监控页的 IB/UFM 清单、采集门禁里 ib 类型的设备，以及
         bringup 工具目录下的 ib.csv（xdr-initial-setup、xdr-upgrade、ufm-setup-upgrade）。
-        load 和配置生成不读它，只读 02-devices_config.csv。读它的 xdr-upgrade v1 升级库已于
+        load 和配置生成读取总清单 02-devices_config.csv。读它的 xdr-upgrade v1 升级库已于
         v3.1.9 退役。
   默认：模板里的 ib.csv 是指向同目录 02-devices_config.csv 的链接。项目里没有 ib.csv 时，
-        setup 和 load 补齐模板会复制这个默认链接，不拆清单的项目照旧使用总清单。
+        setup 和 load 补齐模板会复制这个默认链接。在默认链接下，修改 ib.csv 就是修改总清单，
+        需重新 load；使用独立 ib.csv 的项目不适用这条链接说明。
   换成自己的：IB 需要单独清单时（例如 ETH 走 ZTP、IB 走 bringup），把 ib.csv 换成自己的
         普通文件，或指向项目外文件的链接（见下文「用户链接输入」）。换过以后 setup 不再改动它。
         自己的 ib.csv 必须是 02-devices_config.csv 的子集：表头相同；每一行在总清单里都有同一

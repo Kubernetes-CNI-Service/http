@@ -78,6 +78,49 @@ def ibdiagnet_archive(directory: Path, name: str) -> Path:
 
 
 class IbPostCollectDirectTest(unittest.TestCase):
+    def test_q116_compares_sheet_values_and_yellow_not_archive_bytes(self):
+        import zipfile
+        from test_cases.test_ib_cvt_project_output import load_converter
+        module = load_module("q116_public_compare", POST_COLLECT)
+        writer = load_converter()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = root / "base.xlsx"
+            writer.write_cvt_workbook(original, [], [], [], [])
+            with zipfile.ZipFile(original) as src:
+                parts = {name: src.read(name) for name in src.namelist()}
+            def modified(name, key, old, new):
+                out = root / name
+                self.assertIn(old, parts[key])
+                with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+                    for path, raw in parts.items():
+                        z.writestr(zipfile.ZipInfo(path, (2002, 1, 2, 3, 4, 6)), raw.replace(old, new, 1) if path == key else raw)
+                return out
+            sheet = "xl/worksheets/sheet1.xml"
+            packed = modified("packed.xlsx", sheet, b"<sheetData>", b"<sheetData>")
+            self.assertNotEqual(original.read_bytes(), packed.read_bytes())
+            self.assertTrue(module.same_cvt_content(original, packed))
+            # Q116: the reader must also work before the analyzer environment is loaded.
+            probe = subprocess.run(
+                [sys.executable, "-ISB", "-c",
+                 "import runpy, sys; from pathlib import Path; "
+                 "same = runpy.run_path(sys.argv[1])['same_cvt_content']; "
+                 "sys.exit(0 if same(Path(sys.argv[2]), Path(sys.argv[3])) else 1)",
+                 str(POST_COLLECT), str(original), str(packed)],
+                capture_output=True, text=True, cwd=root)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            for label, key, old, new, equivalent in (
+                    ("position", sheet, b'r="L1"', b'r="M1"', False),
+                    ("fill-by-color", "xl/styles.xml", b'FF1F4E78', b'FFFFF2CC', False),
+                    ("other-color", "xl/styles.xml", b'FF1F4E78', b'FF227733', True),
+                    ("space", sheet, b"<t>", b"<t> ", False),
+                    ("yellow", sheet, b' s="1"', b' s="3"', False),
+                    ("other-style", sheet, b' s="1"', b' s="2"', True),
+                    ("blank-yellow", sheet, b"</row>", b'<c r="Z1" s="3" t="inlineStr"><is><t></t></is></c></row>', False),
+                    ("sheet-name", "xl/workbook.xml", b'name="Nodes"', b'name="Nodes X"', False)):
+                with self.subTest(label=label):
+                    self.assertEqual(module.same_cvt_content(original, modified(label + ".xlsx", key, old, new)), equivalent)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
@@ -440,14 +483,70 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
         # new CVT keeps the list's sha256 and that column as advisory fields; the note names the column.
         self.check_device_list_change(legacy=False, shown_column="「name」")
 
-    def check_device_list_change(self, *, legacy, shown_column):
+    def test_operator_can_renew_with_a_root_owned_0644_deployment_lock(self):
+        self.check_device_list_change(legacy=False, shown_column="「name」", operator_lock=True)
+
+    def test_pre_move_release_converter_receipt_requires_reload_after_template_binding(self):
+        # Original .9 release, before ZTP-MOVE. The converter must itself issue the
+        # six-role record. Do not remove a role from a record made by today's writer.
+        release = "8872744c50435143cee5541df7dc375fe1f755f7"
+        expected = {
+            "ztp/config/nvos/template/P2P/p2p-to-validation.py": ("100755", "ee18dfa38e5cae0848e72bd8b8c7414c3646471f"),
+            "ztp/config/ib_topology_provenance.py": ("100644", "a71d5f85693cbfb1e10e79aabb5d1c0b943136ce"),
+            "ztp/config/topology_rules.py": ("100644", "caa892607d9eda3b0e025c895a5aca51a2c49507"),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            prior = Path(temp)
+            env = dict(PATH=os.defpath, HOME=temp, LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
+                       GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1")
+            def git(*args):
+                result = subprocess.run(["git", "-C", str(ROOT), *args], env=env, capture_output=True)
+                self.assertEqual(0, result.returncode,
+                                 "Q116 fixture prerequisite: this local checkout must contain the .9 release objects")
+                return result.stdout
+            self.assertEqual(ROOT, Path(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n")))
+            objects = (ROOT / os.fsdecode(git("rev-parse", "--git-path", "objects")).rstrip("\n")).resolve()
+            self.assertIn(ROOT, objects.parents, "Q116 fixture requires a checkout-local object database")
+            self.assertFalse(os.path.lexists(objects / "info/alternates"), "no external Git fixture fallback")
+            listing = git("ls-tree", "-rz", release, "--", *expected)
+            self.assertEqual(sorted(f"{mode} blob {oid}\t{path}".encode() for path,(mode,oid) in expected.items()),
+                             sorted(listing.rstrip(b"\0").split(b"\0")))
+            for path,(mode,oid) in expected.items():
+                data = git("cat-file", "blob", oid)
+                self.assertEqual(oid, hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+                target = prior / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                target.chmod(int(mode, 8) & 0o777)
+            self.check_device_list_change(legacy=False, shown_column="「name」", prior_root=prior)
+
+    def check_device_list_change(self, *, legacy, shown_column, prior_root=None, operator_lock=False):
         with tempfile.TemporaryDirectory(prefix="ib-post-collect-devices-") as directory:
             root = Path(directory).resolve()
             monitor = root / "infiniband/monitor"
             monitor.mkdir(parents=True)
             shutil.copy2(POST_COLLECT, monitor / "post-collect.py")
+            # A real, isolated deployed converter/rules copy may itself drift without touching this checkout.
+            converter_rel = Path("ztp/config/nvos/template/P2P/p2p-to-validation.py")
+            local_converter = root / converter_rel
+            local_converter.parent.mkdir(parents=True)
+            installed_tools = root / "ztp/tools"
+            installed_tools.mkdir(parents=True)
+            members = ("topology_rules.py", "ib_topology_provenance.py")
+            def install_current():
+                shutil.copy2(ROOT / converter_rel, local_converter)
+                for member in members:
+                    shutil.copy2(ROOT / "ztp/tools" / member, installed_tools / member)
+            install_current()
+            if prior_root is not None:
+                shutil.copy2(prior_root / converter_rel, local_converter)
+                for member in members:
+                    shutil.copy2(prior_root / "ztp/config" / member, root / "ztp/config" / member)
             tool = root / "tools/ibdiagnet-analyze-tool"
             tool.mkdir(parents=True)
+            for tool_module in ("device_identity.py", "hostname_ranges.py"):
+                shutil.copy2(ROOT / "tools" / tool_module, root / "tools" / tool_module)
             (tool / "analyze.py").symlink_to(ROOT / "tools/ibdiagnet-analyze-tool/analyze.py")
             project = root / "DAY0-Prepare/fabric-a"
             output = project / "99-output-p2p"
@@ -474,7 +573,7 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
             (setup / "02-devices_config.csv").symlink_to(devices)   # setup's link beside the converter
             cvt = output / "fabric-blue-cvt.xlsx"
             converted = subprocess.run(
-                [sys.executable, "-B", str(ROOT / "ztp/config/nvos/template/P2P/p2p-to-validation.py"),
+                [sys.executable, "-B", str(local_converter),
                  "--output", str(cvt), "--devices", str(setup / "02-devices_config.csv"),
                  "--inventory", str(setup / "01-inventory.log"),
                  "--port-map", str(setup / "02-port-mapping.log"),
@@ -499,7 +598,28 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
                                   "devices_sha256": hashlib.sha256(devices.read_bytes()).hexdigest(),
                                   "name_column": "name", "verified": False}, record.get("advisory"))
             cvt_bytes, sidecar_bytes = cvt.read_bytes(), sidecar.read_bytes()
+            if operator_lock:
+                self.check_operator_renewal_on_root_0644_lock(root, cvt, local_converter, installed_tools)
+                return
             data = root / "infiniband/monitor/ufm-ibdiagnet"
+
+            if prior_root is not None:
+                # This helper's historical producer predates the project-template role.
+                # A path move and equal regenerated cells cannot prove that missing input.
+                self.assertEqual({"p2p", "inventory", "port_map", "splitter", "converter", "topology_rules"},
+                                 set(record["sources"]) - {"devices"})
+                self.assertEqual(str(root / "ztp/config/topology_rules.py"),
+                                 record["sources"]["topology_rules"]["path"])
+                for member in members:
+                    (root / "ztp/config" / member).unlink()
+                install_current()
+                refused, name = self.run_post_collect(monitor, data, "20261127-0300-prod-0123456789abcdef")
+                self.assertEqual(2, refused.returncode, refused.stdout + refused.stderr)
+                self.assertIn("重新 load", refused.stdout + refused.stderr)
+                self.assertNotIn("[CVT-RENEWED]", refused.stdout + refused.stderr)
+                self.assertFalse((output / name).exists())
+                self.assertEqual((cvt_bytes, sidecar_bytes), (cvt.read_bytes(), sidecar.read_bytes()))
+                return
 
             unchanged, _report = self.run_post_collect(monitor, data, "20261127-0300-prod-0123456789abcdef")
             self.assertEqual(0, unchanged.returncode, unchanged.stdout + unchanged.stderr)
@@ -526,15 +646,173 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
             self.assertEqual(f"Production: {report_name}", tab["source"])
             self.assertEqual("PASS", tab["result"])
 
-            # the seven required sources still stop the loop: here the inventory rules change
+            # A rule for a non-existent switch cannot change this CVT's cells.
             (setup / "01-inventory.log").write_text("[IB-SW]\n*leaf*\n*spine*\n\n[server]\n*server*\n",
                                                     encoding="utf-8")
+            old_cvt = cvt.read_bytes()
+            if legacy:
+                import fcntl
+                lock = root / ".deployment.lock"
+                with lock.open("xb") as handle:
+                    lock.chmod(0o444)
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    busy, _ = self.run_post_collect(monitor, data, "20261127-0312-prod-0123456789abcdef")
+                    self.assertEqual(busy.returncode, 2)
+                    self.assertIn("load 进行中，本轮跳过续签", busy.stdout)
+                    self.assertEqual(sidecar.read_bytes(), sidecar_bytes)
+            if not legacy:
+                previous = output.stat().st_mode & 0o777
+                try:
+                    output.chmod(0o500)
+                    refused_perm, _ = self.run_post_collect(monitor, data, "20261127-0313-prod-0123456789abcdef")
+                    self.assertEqual(refused_perm.returncode, 2)
+                    self.assertIn("请手工重跑", refused_perm.stdout)
+                    self.assertEqual(sidecar.read_bytes(), sidecar_bytes)
+                finally:
+                    output.chmod(previous)
+                converter_bytes = local_converter.read_bytes()
+                try:
+                    with local_converter.open("ab") as faulty:
+                        faulty.write(b"\nraise SyntaxError(\n")
+                    broken, _ = self.run_post_collect(monitor, data, "20261127-0314-prod-0123456789abcdef")
+                    self.assertEqual(broken.returncode, 2)
+                    self.assertIn("重生成失败", broken.stdout)
+                    self.assertIn("请手工重跑", broken.stdout)
+                    self.assertEqual(sidecar.read_bytes(), sidecar_bytes)
+                    self.assertEqual(cvt.read_bytes(), old_cvt)
+                finally:
+                    local_converter.write_bytes(converter_bytes)
+            renewed, renewed_report = self.run_post_collect(monitor, data, "20261127-0315-prod-0123456789abcdef")
+            self.assertEqual(renewed.returncode, 0, renewed.stdout + renewed.stderr)
+            roles = "inventory"
+            self.assertIn(f"[CVT-RENEWED] {roles} 内容未变", renewed.stdout)
+            self.assertTrue((output / renewed_report).is_file())
+            self.assertEqual(cvt.read_bytes(), old_cvt)
+            renewed_record = json.loads(sidecar.read_text())
+            self.assertEqual(renewed_record["cvt_sha256"], record["cvt_sha256"])
+            self.assertEqual(renewed_record.get("advisory"), record.get("advisory"))
+            if legacy:
+                # The CVT did not change: keep the original devices observation,
+                # not today's list and not a guessed name-column advisory.
+                self.assertNotIn("advisory", renewed_record)
+                self.assertEqual(record["sources"]["devices"], renewed_record["sources"].get("devices"))
+                renew_notes = [line for line in renewed.stdout.splitlines() if DEVICES_CHANGED_TAG in line]
+                self.assertEqual(1, len(renew_notes), renewed.stdout)
+                self.assertIn(DEVICES_CHANGED_TEXT, renew_notes[0])
+                self.assertIn("名称列沿用生成时的选择：旧 CVT 未记录；", renew_notes[0])
+            self.assertEqual(renewed_record["sources"]["topology_rules"]["path"], str(installed_tools/"topology_rules.py"))
+            self.assertEqual((root / ".deployment.lock").exists(), legacy, "do not create a missing deployment lock")
+            if not legacy:
+                for minute, role, asset in (("0316","converter",local_converter),
+                                            ("0317","topology_rules",installed_tools/"topology_rules.py")):
+                    with asset.open("a", encoding="utf-8") as handle:
+                        handle.write("\n# equivalent public rules\n")
+                    same, _ = self.run_post_collect(monitor, data, f"20261127-{minute}-prod-0123456789abcdef")
+                    self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+                    self.assertEqual(same.stdout.count("[CVT-RENEWED]"), 1)
+                    self.assertIn(f"[CVT-RENEWED] {role}", same.stdout)
+                    self.assertEqual(cvt.read_bytes(), old_cvt)
+            (setup / "01-inventory.log").write_text("[Eth-SW]\n*leaf*\n\n[server]\n*server*\n", encoding="utf-8")
+            refusal_snapshot = sidecar.read_bytes()
             refused, refused_report = self.run_post_collect(monitor, data, "20261127-0320-prod-0123456789abcdef")
             self.assertNotEqual(0, refused.returncode, refused.stdout)
             self.assertIn("inventory source bytes changed", refused.stdout)
             self.assertIn("[IB-CLOSED-LOOP] [stderr] [CVT-REMEDY] ", refused.stdout, "one remedy line (add-on A3)")
             self.assertIn("python3 p2p-to-validation.py", refused.stdout)
             self.assertFalse((output / refused_report).exists())
+            self.assertEqual(sidecar.read_bytes(), refusal_snapshot)
+            (setup / "01-inventory.log").write_text("[IB-SW]\n*leaf*\n*spine*\n\n[server]\n*server*\n", encoding="utf-8")
+            with p2p.open("ab") as changed_p2p:
+                changed_p2p.write(b"public p2p revision")
+            current_post = load_module("q116_fixed_post", monitor/"post-collect.py")
+            prov = load_module("q116_fixed_provenance", installed_tools/"ib_topology_provenance.py")
+            with mock.patch.object(current_post.subprocess, "run", side_effect=AssertionError("P2P must not regenerate")):
+                current_post.renew_cvt_if_same(cvt, prov, root)
+            rejected, no_report = self.run_post_collect(monitor, data, "20261127-0330-prod-0123456789abcdef")
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn("p2p source bytes changed", rejected.stdout)
+            self.assertIn("请重新 load", rejected.stdout)
+            self.assertNotIn("[CVT-RENEWED]", rejected.stdout)
+            self.assertFalse((output/no_report).exists())
+            self.assertEqual(sidecar.read_bytes(), refusal_snapshot)
+
+    def check_operator_renewal_on_root_0644_lock(self, root, cvt, converter, tools):
+        # Inject only the credential boundary. The fd, both flock probes, the
+        # converter child, the workbook comparison and the receipt write are real.
+        import fcntl
+        import stat
+        import zipfile
+        post = load_module("q116_operator_post", POST_COLLECT)
+        prov = load_module("q116_operator_provenance", tools / "ib_topology_provenance.py")
+        lock = root / ".deployment.lock"
+        lock.touch(exist_ok=False)
+        lock.chmod(0o644)
+        opened = []
+
+        class OperatorOS:
+            def __getattr__(self, key):
+                return getattr(os, key)
+
+            @staticmethod
+            def geteuid():
+                return 501
+
+            getuid = geteuid
+
+            def open(self, path, flags, *args, **kwargs):
+                if Path(path) == lock:
+                    owner_uid = 0
+                    mode = stat.S_IMODE(lock.stat().st_mode)
+                    permission = (mode >> 6 if self.geteuid() == owner_uid else mode) & 7
+                    if not permission & 4 or (flags & os.O_ACCMODE) != os.O_RDONLY and not permission & 2:
+                        raise PermissionError("operator cannot write this root-owned lock")
+                    opened.append(flags)
+                return os.open(path, flags, *args, **kwargs)
+
+        capture = prov.capture_sources
+        def check_lock_then_capture(sources):
+            with lock.open("rb") as reader:
+                # Shared access remains possible, but a second exclusive open cannot proceed.
+                fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(reader, fcntl.LOCK_UN)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return capture(sources)
+
+        # Bind a real, equivalent workbook that fresh regeneration cannot match byte for byte.
+        previous = prov.read_cvt_provenance(cvt)
+        marker = b"Q116 public original archive"
+        with zipfile.ZipFile(cvt, "a") as archive:
+            archive.comment = marker  # No workbook member is rewritten.
+        sources = {role: Path(item["path"]) for role, item in previous["sources"].items()}
+        prov.write_cvt_provenance(cvt, sources, expected_sources=previous["sources"],
+                                  advisory=previous["advisory"])
+        original = cvt.read_bytes()
+        self.assertEqual(hashlib.sha256(original).hexdigest(), prov.read_cvt_provenance(cvt)["cvt_sha256"])
+        compare = post.same_cvt_content
+
+        def compare_distinct_containers(saved, rebuilt):
+            with zipfile.ZipFile(saved) as left, zipfile.ZipFile(rebuilt) as right:
+                self.assertEqual(marker, left.comment)
+                self.assertNotEqual(marker, right.comment)
+            return compare(saved, rebuilt)  # Still require the real worksheet comparison.
+
+        with converter.open("ab") as f:
+            f.write(b"\n# public equivalent converter: operator renewal\n")
+        with mock.patch.object(post, "os", OperatorOS()), mock.patch.object(
+                prov, "capture_sources", side_effect=check_lock_then_capture) as checked, mock.patch.object(
+                post, "same_cvt_content", side_effect=compare_distinct_containers) as observed:
+            post.renew_cvt_if_same(cvt, prov, root)
+        self.assertTrue(observed.called, "the real comparison must see the byte-distinct containers")
+        self.assertTrue(checked.called)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0] & os.O_NOFOLLOW)
+        self.assertFalse(opened[0] & os.O_CREAT)
+        with lock.open("rb") as reader:
+            fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(prov.read_cvt_provenance(cvt)["sources"]["converter"]["sha256"],
+                         hashlib.sha256(converter.read_bytes()).hexdigest())
+        self.assertEqual(original, cvt.read_bytes())
 
 
 if __name__ == "__main__":

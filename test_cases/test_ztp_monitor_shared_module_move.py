@@ -76,6 +76,22 @@ BASE_SHA256 = {
     "ztp/nvue_normalizer.py": "df197b4025fcaeac452dd9a2fdefbf8e9007ba2c46a399e3f7f573c152da6d0e",
     "ztp/optimize/sample_links.py": "23d298729932260ad390cfbbb901e1b08c03f918030bf4e3bba9f15cc4df28af",
 }
+# WP8 Q116 only: independent donor da2ee1ff..338575c2, one-file full-index diff
+# SHA256 7bb75e605ef04f79c85a2347de8b91d2cd484397c85dfb113cb1f424db07d16b.
+WP8_REVERSE_BLOCKS = {
+    "ztp/tools/ib_topology_provenance.py": (
+        (29, 2, 'd70d5a6746acaaaac050465af353d3ffdd170d69f07ab1cb8b5fb82df945d09a', b'# - writers record exactly CVT_ROLES; `devices` is refused on write;\n'),
+        (493, 1, '865753f3a68d5902ad2e1e4993afc3d4c00070a116027a09984d4a795d334989', b''),
+        (495, 14, '6bba5468f35534d4c3af583ccf33e62793683c8394058944f9e906d9ff7b2214', b''),
+        (513, 3, '8b6866c8db1556791159275284b3102b12853f725e992f048eaebf312c0a0595', b''),
+        (518, 1, '84c8ac3606485953a806756fb14c5fd3996aa32e2478e5c7ca07eca68dc184b4', b'            "cvt": _identity(cvt),\n'),
+        (524, 2, '130cc4a3f692ed5be8956dbefc2e3ba4a46eff78bac47dd6d648c13ff639dcce', b''),
+        (530, 14, '6970d8e05079648e759d0c282cb48385c12d58529c094e14857b9b8890b4cf1c', b'def read_cvt_provenance(cvt: Path) -> dict[str, object]:\n'),
+        (561, 1, '563e6b02edb765acab1996911915ebd555310128cca84a1dd6d24f32e252df64', b''),
+        (565, 9, '3b86da6439f8ecf5104a7d66d3f61174e1c13269c88b881576424d5d855228a2', b''),
+        (576, 10, '25cf4ba26bbc39bd342ef2fa8169452b4ccd521f0426dc3fe1633561d8608c72', b'    return record\n'),
+    ),
+}
 # Q-172 approved WP7 delta. Independent WP7 donor 620ef815..2e986342, two-file
 # full-index diff SHA256 f1a3a99e023df057af825e7583d295c2058d263ba417557b72325c78b476643d.
 # (one-based post-change line, length, exact block digest, original bytes)
@@ -210,6 +226,9 @@ WP7_IMPORTS = frozenset({
     ("topology_rules", "from topology_rules", "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py"),
     ("topology_rules", "from topology_rules", "ztp/tools/ib_topology_provenance.py"),
 })
+WP8_IMPORTS = frozenset({
+    ("ib_topology_provenance", "from ztp.tools import", "infiniband/monitor/post-collect.py"),
+})
 IMPORT_PACKAGES = frozenset({
     "ztp", "ztp.config", "ztp.backup", "ztp.optimize", "ztp.tools", "monitor", "monitor.tools", "tools",
 })
@@ -314,21 +333,37 @@ class SharedModuleLocationTests(unittest.TestCase):
                 path = ROOT / new
                 self.assertTrue(path.is_file(), f"{new} is missing")
                 data = path.read_bytes()
-                if new in WP7_REVERSE_BLOCKS:
-                    chunks = data.splitlines(keepends=True)
-                    for start, count, digest, prior in reversed(WP7_REVERSE_BLOCKS[new]):
-                        region = slice(start - 1, start - 1 + count)
-                        self.assertEqual(digest, hashlib.sha256(b"".join(chunks[region])).hexdigest(),
-                                         f"{new}: unexpected WP7 block at {start}")
-                        chunks[region] = prior.splitlines(keepends=True)
-                    data = b"".join(chunks)
-                lines = data.decode("utf-8").split("\n")
-                for base_line, moved_line in PATH_LINE_EDITS.get(new, ()):
-                    self.assertEqual(1, lines.count(moved_line), f"reviewed line not found once: {moved_line}")
-                    self.assertEqual(0, lines.count(base_line), f"base line left in place: {base_line}")
-                    lines[lines.index(moved_line)] = base_line
-                restored = "\n".join(lines).encode("utf-8")
-                self.assertEqual(BASE_SHA256[old], hashlib.sha256(restored).hexdigest())
+                self._assert_moved_bytes(old, new, data)
+
+    def _assert_moved_bytes(self, old, new, data):
+        for layer, blocks in (("WP8", WP8_REVERSE_BLOCKS), ("WP7", WP7_REVERSE_BLOCKS)):
+            if new not in blocks:
+                continue
+            chunks = data.splitlines(keepends=True)
+            for start, count, digest, prior in reversed(blocks[new]):
+                region = slice(start - 1, start - 1 + count)
+                self.assertEqual(digest, hashlib.sha256(b"".join(chunks[region])).hexdigest(),
+                                 f"{new}: unexpected {layer} block at {start}")
+                chunks[region] = prior.splitlines(keepends=True)
+            data = b"".join(chunks)
+        lines = data.decode("utf-8").split("\n")
+        for base_line, moved_line in PATH_LINE_EDITS.get(new, ()):
+            self.assertEqual(1, lines.count(moved_line), f"reviewed line not found once: {moved_line}")
+            self.assertEqual(0, lines.count(base_line), f"base line left in place: {base_line}")
+            lines[lines.index(moved_line)] = base_line
+        restored = "\n".join(lines).encode("utf-8")
+        self.assertEqual(BASE_SHA256[old], hashlib.sha256(restored).hexdigest())
+
+    def test_wp8_rejects_changed_reviewed_block_and_unreviewed_bytes(self):
+        old = "ztp/config/ib_topology_provenance.py"
+        new = MOVES[old]
+        data = (ROOT / new).read_bytes()
+        marker = b"# - new CVTs record exactly CVT_ROLES;"
+        self.assertEqual(1, data.count(marker))
+        with self.assertRaisesRegex(AssertionError, "unexpected WP8 block at 29"):
+            self._assert_moved_bytes(old, new, data.replace(marker, marker + b" altered"))
+        with self.assertRaisesRegex(AssertionError, BASE_SHA256[old]):
+            self._assert_moved_bytes(old, new, data + b"# unapproved extra line\n")
 
     def test_command_line_help_is_the_frozen_base_help(self):
         # guide :528 "确认输出、退出…不变": the cron/worker/diagnostics command lines answer exactly as before.
@@ -389,6 +424,35 @@ class SharedModuleCallerTests(unittest.TestCase):
                     self.assertIs(left, vars(sys.modules[canonical])[key])
                 self.assertNotIn(legacy, sys.modules)
 
+    def _wp8_reviewed_lines(self, relative, text, *, bare=False):
+        # Match complete, unique contexts, never a file or a basename. Offsets are zero-based.
+        windows = []
+        if relative == "test_cases/test_ib_post_collect.py" and not bare:
+            windows = [
+                ("""        release = "8872744c50435143cee5541df7dc375fe1f755f7"
+        expected = {
+            "ztp/config/nvos/template/P2P/p2p-to-validation.py": ("100755", "ee18dfa38e5cae0848e72bd8b8c7414c3646471f"),
+            "ztp/config/ib_topology_provenance.py": ("100644", "a71d5f85693cbfb1e10e79aabb5d1c0b943136ce"),
+            "ztp/config/topology_rules.py": ("100644", "caa892607d9eda3b0e025c895a5aca51a2c49507"),
+        }""", (3, 4)),
+                ("""                self.assertEqual(str(root / "ztp/config/topology_rules.py"),
+                                 record["sources"]["topology_rules"]["path"])""", (0,)),
+            ]
+        if relative == "ztp/tools/ib_topology_provenance.py":
+            windows = [
+                ('''    previous = installed.parent / "config" / "topology_rules.py"
+    if (role == "topology_rules" and path == previous and old["resolved_path"] == str(previous)
+            and not os.path.lexists(previous)):
+        target = installed / "topology_rules.py"''', (0, 3) if bare else (0,)),
+            ]
+        allowed = set()
+        for context, offsets in windows:
+            needle = "\n" + context + "\n"
+            self.assertEqual(1, text.count(needle), relative)
+            start = text.count("\n", 0, text.index(needle)) + 2
+            allowed.update(start + i for i in offsets)
+        return allowed
+
     def test_no_tracked_file_names_an_old_location(self):
         # guide :518 (import, flat import, path/string calls, manifest/sync/package/image/HTTP), :528 (callers,
         # path pins, fixture lists such as test_cron_operator_identity_workflow.PAGE_FILES move together).
@@ -403,10 +467,21 @@ class SharedModuleCallerTests(unittest.TestCase):
             if b"\0" in data[:8192] or not any(stem in data for stem in stems):
                 continue
             text = data.decode("utf-8", errors="replace")
+            allowed = self._wp8_reviewed_lines(relative, text)
             for number, line in enumerate(text.split("\n"), 1):
-                if combined.search(line):
+                if combined.search(line) and number not in allowed:
                     hits.append(f"{relative}:{number}: {line.strip()[:160]}")
         self.assertEqual([], hits)
+
+    def test_wp8_old_path_must_not_be_duplicated_or_repurposed(self):
+        relative = "test_cases/test_ib_post_collect.py"
+        data = (ROOT / relative).read_bytes()
+        line, = [s for s in data.splitlines(keepends=True) if b'root / "ztp/config/topology_rules.py"' in s]
+        for altered in (data + line, data.replace(line, line.replace(b"assertEqual", b"assertNotEqual"))):
+            with mock.patch.dict(globals(), tracked_files=lambda: [relative]), \
+                    mock.patch.object(Path, "read_bytes", return_value=altered):
+                with self.assertRaises(AssertionError):
+                    self.test_no_tracked_file_names_an_old_location()
 
     def test_bare_name_joins_to_a_moved_module_go_through_a_tools_directory(self):
         # guide :518 "按路径/字符串调用": a path built as <directory> / "<module>.py" must name the new tools
@@ -415,15 +490,22 @@ class SharedModuleCallerTests(unittest.TestCase):
         join = re.compile(r"""/\s*["'](?:""" + names + r""")["']""")
         hits = []
         for relative in production_python_files():
-            for number, line in enumerate((ROOT / relative).read_text(encoding="utf-8").split("\n"), 1):
-                if join.search(line) and "tools" not in line.lower():
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            allowed = self._wp8_reviewed_lines(relative, text, bare=True)
+            for number, line in enumerate(text.split("\n"), 1):
+                if join.search(line) and "tools" not in line.lower() and number not in allowed:
                     hits.append(f"{relative}:{number}: {line.strip()[:160]}")
         self.assertEqual([], hits)
 
     def test_every_module_keeps_its_base_import_identities(self):
         # Guide :520: keep the frozen inventory except the shared gate's one
         # canonical identity across both real entrypoints, verified above.
-        self.assertEqual(sorted(EXPECTED_IMPORTS | WP7_IMPORTS), sorted(import_inventory(production_python_files())))
+        post = (ROOT / "infiniband/monitor/post-collect.py").read_text(encoding="utf-8")
+        aliases = [a.asname for node in ast.walk(ast.parse(post)) if isinstance(node, ast.ImportFrom)
+                   and not node.level and node.module == "ztp.tools" for a in node.names
+                   if a.name == "ib_topology_provenance"]
+        self.assertEqual(["provenance"], aliases)
+        self.assertEqual(sorted(EXPECTED_IMPORTS | WP7_IMPORTS | WP8_IMPORTS), sorted(import_inventory(production_python_files())))
 
     def test_no_moved_module_is_reachable_as_a_tools_namespace_member(self):
         # guide :520: scripts in ztp/ or monitor/ see both tools/ directories through the namespace; no file

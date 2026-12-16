@@ -380,6 +380,8 @@ sudo python3 DAY0-Prepare/11-load.py &lt;project&gt;</code></pre></div>
 
       <section id="v1-scenario-operate" data-chapter>
         <h2>7. 场景：运行、监控与设备操作</h2>
+        <p data-landing-note="Q116">默认链接下改 <code>ib.csv</code> 就是修改设备总清单。若监控提示清单或全局配置自 load 后已变，请重新 load。IB 采集后的 CVT 校验是另一道检查：仅对允许的非 P2P 来源变化重生成作比较；内容相同可更新来源回执，不重写 CVT。P2P 改变、内容不同或重生成失败时仍拒绝续签，按提示重新 load；部署锁忙时跳过本轮续签。</p>
+        <p data-landing-note="LC065">Switch Status 的 IB 规划端口若显示“—”，请看对应原因。已有 CVT 但来源校验模块不可用时，页面仍会显示其他信息；“—”是无法核实，不是端口数为零。</p>
         <p data-landing-note="HIC-FULL">人工采集时，先用 <code>--list</code> 查看采集组、条目和适用设备类型，再按 <a href="ethernet/monitor/README.md">监控采集说明</a>指定范围。<code>--full</code> 选择六组中的适用只读条目，不能同普通条目或 <code>--commands</code> 混用；只读检查失败时不登录设备。每条命令使用独立进程组，标准输入接到 <code>/dev/null</code>；未配置超时时 full 默认每条 60 秒，普通条目默认 120 秒。<code>eth_jump</code> 未指定用户时用 <code>cumulus</code>。原始输出和 <code>meta.json</code> 位于当前项目的 <code>99-output-info/full-…/</code>，原始样本可能含敏感材料，不要贴进文档或提交到仓库。</p>
         <p>在 <a href="monitor/monitor.html">Switch Status</a> 和 <a href="monitor/monitor.html#panel-ztp">ZTP Status</a> 查看现场；页面刷新不等于重新抓取设备。手工 ZTP/reset 前必须核对 hostname、MAC、当前项目和 release。</p>
         <ul><li>状态缺失：先查 worker 与项目输出，不删除 lock/PID。</li><li>设备失败：核对 lease、bootstrap URL、镜像 HTTP 和配置应用日志。</li><li>基础设施失败：先运行只读 check/diagnostic，再决定修复。</li></ul>
@@ -13327,7 +13329,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B ztp/config/nvos/template/P2P/p2p-to-validation.py [options]</dd>
-            <dt>主要参数：</dt><dd>-o, --output, --xlsx-output, --fabric-id, --project, --inventory, --expect-inventory-sha256, --port-map, --splitter, --devices, --expect-p2p-sha256</dd>
+            <dt>主要参数：</dt><dd>-o, --output, --xlsx-output, --fabric-id, --project, --inventory, --report-only-inventory-hints, --expect-inventory-sha256, --port-map, --splitter, --devices, --expect-p2p-sha256</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>

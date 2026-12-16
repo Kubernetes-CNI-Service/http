@@ -26,7 +26,8 @@ CVT_ROLES = _PRE_TEMPLATE_ROLES | {"cvt_template"}
 # Legacy-only roles. Owner 2026-10-22: 02-devices_config.csv decides which P2P column names the devices,
 # and converters before v3.1.6 recorded it as a seventh role. Owner 2026-11-27 (04 Q-115 (c)): the device
 # list has little to do with the expected topology (ib.csv is the same file and is edited in the field), so
-# - writers record exactly CVT_ROLES; `devices` is refused on write;
+# - new CVTs record exactly CVT_ROLES; only renewal can carry forward an existing
+#   legacy devices observation when there is no advisory. It never reattests the list;
 # - a template-bound sidecar may still carry a `devices` entry; check its shape but never re-read
 #   its bytes. The CVT and seven required roles stay byte-checked. Never infer a past template.
 # - devices_changed_since_cvt() tells a caller that the list moved on, for a one-line note.
@@ -489,24 +490,57 @@ def write_cvt_provenance(
     cvt: Path, sources: Mapping[str, Path],
     *, expected_sources: Mapping[str, dict[str, str]] | None = None,
     advisory: Mapping[str, object] | None = None,
+    expected_cvt: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
+    return _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, None)
+
+
+def renew_cvt_provenance(cvt, sources, expected_sources, previous, changed):
+    # Only an actual, still-current sidecar can carry this read-only advisory
+    # forward. Never ask the converter or the live list to recreate its value.
+    recorded, drift = cvt_renewal_inputs(cvt)
+    if not drift or (recorded, drift) != (previous, changed):
+        raise ProvenanceError("验证期间原 CVT 或来源记录已变化")
+    legacy = recorded["sources"].get("devices") if "advisory" not in recorded else None
+    return _write_cvt(cvt, sources, expected_sources, recorded.get("advisory"), recorded["cvt"], legacy)
+
+
+def _write_cvt(cvt, sources, expected_sources, advisory, expected_cvt, legacy):
     with _bound_parent(cvt) as parent_fd:
         captured = capture_sources(sources)
         if expected_sources is not None and captured != expected_sources:
             raise ProvenanceError("CVT sources changed during conversion")
+        cvt_identity = _identity(cvt)
+        if expected_cvt is not None and cvt_identity != expected_cvt:
+            raise ProvenanceError("CVT changed before renewal")
         record: dict[str, object] = {
             "schema": "ib-cvt-provenance-v1",
-            "cvt": _identity(cvt),
+            "cvt": cvt_identity,
             "sources": captured,
         }
         record["cvt_sha256"] = record["cvt"]["sha256"]
         if advisory is not None:
             record["advisory"] = _check_advisory(dict(advisory))
+        if legacy is not None:
+            captured["devices"] = legacy  # shape already checked, never re-hash the devices file
         _publish(sidecar_path(cvt), record, parent_fd)
         return record
 
 
-def read_cvt_provenance(cvt: Path) -> dict[str, object]:
+def cvt_regeneration_source(role, old):
+    """Only the exact in-place ZTP-MOVE path can transition; never search by basename."""
+    path = Path(old["path"])
+    installed = Path(__file__).resolve().parent
+    previous = installed.parent / "config" / "topology_rules.py"
+    if (role == "topology_rules" and path == previous and old["resolved_path"] == str(previous)
+            and not os.path.lexists(previous)):
+        target = installed / "topology_rules.py"
+        if target.resolve(strict=True) == target:
+            return target
+    return path
+
+
+def _read_cvt(cvt: Path, *, for_renewal=False):
     record = _load(sidecar_path(cvt))
     if set(record) - {"advisory"} != CVT_RECORD_KEYS or record["schema"] != "ib-cvt-provenance-v1":
         raise ProvenanceError("invalid CVT provenance schema")
@@ -524,12 +558,31 @@ def read_cvt_provenance(cvt: Path) -> dict[str, object]:
         raise ProvenanceError("旧 CVT 未记录所选项目的模板来源，使用前请重新 load")
     if not isinstance(sources, dict) or not _cvt_role_set_ok(sources):
         raise ProvenanceError("invalid CVT source roles")
+    changed = []
     for role in sorted(sources):
         if role in OPTIONAL_CVT_ROLES:
             _check_identity_shape(sources[role], role)   # legacy entry: shape only, bytes never re-read
+        elif for_renewal and role in {"inventory", "port_map", "splitter", "converter", "topology_rules"}:
+            old = sources[role]
+            _check_identity_shape(old, role)
+            source = cvt_regeneration_source(role, old)
+            actual = _identity(source)
+            if actual["resolved_path"] != old["resolved_path"] and source == Path(old["path"]):
+                raise ProvenanceError(f"{role} source path changed")
+            if actual != old:
+                changed.append(role)
         else:
             _same_file_identity(sources[role], role)
-    return record
+    return record, changed
+
+
+def read_cvt_provenance(cvt: Path) -> dict[str, object]:
+    return _read_cvt(cvt)[0]
+
+
+def cvt_renewal_inputs(cvt: Path):
+    """An inspected stale record, never an analyzer acceptance or renewal decision."""
+    return _read_cvt(cvt, for_renewal=True)
 
 
 def devices_changed_since_cvt(record: Mapping[str, object]) -> bool:

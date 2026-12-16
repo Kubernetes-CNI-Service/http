@@ -4714,18 +4714,24 @@ def load_planned_ports(directory: Path = P2P_OUTPUT_DIR,
     elif cvt is None or not cvt.is_file():
         result["ib"] = {"counts": None, "reason": "未找到当前 P2P 的 CVT（*-cvt.xlsx）"}
     else:
-        from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
-
         try:
-            record = read_cvt_provenance(cvt)
-            source = record["sources"]["p2p"]["resolved_path"]
-            if Path(source) != current_p2p:
-                raise ProvenanceError("CVT 来源记录属于另一份 P2P")
-            result["ib"] = {"counts": planned_port_counts(_cvt_endpoints(cvt), "ib"),
-                            "reason": f"CVT {cvt.name}"}
-        except (ProvenanceError, OSError, ValueError, KeyError, zipfile.BadZipFile,
-                ET.ParseError) as exc:
-            result["ib"] = {"counts": None, "reason": f"CVT 已过期或来源记录无效：{exc}"}
+            from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance
+        except ImportError as exc:
+            # Missing optional provenance prevents a verified IB count, not
+            # rendering the rest of the monitor page.
+            module = exc.name or "ztp.tools.ib_topology_provenance"
+            result["ib"] = {"counts": None, "reason": f"CVT 来源校验模块不可用：{module}"}
+        else:
+            try:
+                record = read_cvt_provenance(cvt)
+                source = record["sources"]["p2p"]["resolved_path"]
+                if Path(source) != current_p2p:
+                    raise ProvenanceError("CVT 来源记录属于另一份 P2P")
+                result["ib"] = {"counts": planned_port_counts(_cvt_endpoints(cvt), "ib"),
+                                "reason": f"CVT {cvt.name}"}
+            except (ProvenanceError, OSError, ValueError, KeyError, zipfile.BadZipFile,
+                    ET.ParseError) as exc:
+                result["ib"] = {"counts": None, "reason": f"CVT 已过期或来源记录无效：{exc}"}
 
     # ETH: the current stem's DOT; its splitter-profiles sidecar must name this DOT
     # and this p2p.xlsx by their own sha256 (the Ethernet converter writes both).

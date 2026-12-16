@@ -180,6 +180,15 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                 self.assertEqual("pending" if case == "positive" else "warning", device["stages"]["complete"]["status"])
 
     def test_monitor_once_mints_method_boundary_before_session_and_rechecks_current_release_input(self):
+        self._exercise_release_method_cycle()
+
+    def test_q116_report_names_master_changed_through_default_ib_link_before_collection(self):
+        self._exercise_release_method_cycle("ib.csv")
+
+    def test_q116_report_names_global_changed_during_collection(self):
+        self._exercise_release_method_cycle("01-global.yaml")
+
+    def _exercise_release_method_cycle(self, changed=None):
         from test_cases.module_loader import load_script
         from test_cases import test_load_release_transaction as fixture_module
         from test_cases.test_manual_applied_config import MonitorMethodConfigurationTests, protocol
@@ -207,8 +216,14 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
             args = monitor.parser().parse_args([str(project), "--output-dir", str(project / "reports"),
                                                "--apache-log", str(apache), "--dhcp-log", str(dhcp)])
             root = project / "99-output-ztp/configuration-methods"
+            if changed == "ib.csv":
+                alias = project / "ib.csv"
+                alias.symlink_to((ROOT / "DAY0-Prepare/template/ib.csv").readlink())
+                self.assertTrue(alias.samefile(project / "02-devices_config.csv"))
+                with alias.open("ab") as f:
+                    f.write(b"\n")  # valid same inventory, different release-bound bytes
             previous = []
-            for cycle in (1, 2, 3):
+            for cycle in ((1,) if changed else (1, 2, 3)):
                 live = expected if cycle != 2 else expected.replace("192.0.2.53", "192.0.2.54")
                 raw = ("__HOSTNAME_BEGIN__\nleaf01\n__HOSTNAME_END__\n"
                        "__ETH0_MAC_BEGIN__\n02:00:00:00:00:01\n__ETH0_MAC_END__\n"
@@ -222,6 +237,9 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                     self.assertEqual((cycle, "pending", True), tuple(boundary[k] for k in ("generation", "state", "veto")))
                     if cycle == 3:
                         config.write_text(expected.replace("Asia/Shanghai", "UTC"))
+                    if changed == "01-global.yaml":
+                        with (project / changed).open("a") as f:
+                            f.write("\n# public drift marker\n")
                     return {"returncode": 0, "stdout": raw, "stderr": ""}
                 with mock.patch.object(monitor, "service_runtime_backend", return_value=SimpleNamespace(name="systemd")), \
                         mock.patch.object(monitor, "service_state", return_value={"active": "fixture", "enabled": "fixture", "error": ""}), \
@@ -230,16 +248,44 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                     output = monitor.monitor_once(args, project)
                 device = json.loads((output / "report.json").read_text())["devices"][0]
                 current = monitor.config_sync_authority.read_method_current(root, "leaf01")
-                self.assertEqual((cycle, "success" if cycle == 1 else "failed", cycle != 1),
+                success = cycle == 1 and changed is None
+                self.assertEqual((cycle, "success" if success else "failed", not success),
                                  tuple(current[k] for k in ("generation", "state", "veto")))
-                self.assertEqual("success" if cycle == 1 else "failed", device["configuration_method_authority"]["state"])
-                self.assertEqual("success" if cycle == 1 else "warning", device["stages"]["config_apply"]["status"])
+                self.assertEqual("success" if success else "failed", device["configuration_method_authority"]["state"])
+                self.assertEqual("success" if success else "warning", device["stages"]["config_apply"]["status"])
                 self.assertNotEqual("success", device["overall"], "configuration never fabricates missing bootstrap stages")
-                if cycle == 1:
+                if changed:
+                    detail = device["stages"]["config_apply"]["detail"]
+                    self.assertIn("02-devices_config.csv" if changed == "ib.csv" else changed, detail)
+                    self.assertIn("重新 load", detail)
+                    self.assertNotIn("method-current-input-not-applied", detail)
+                    if changed == "ib.csv":
+                        for alias in ("ib.csv", "eth.csv", "nvsw.csv"):
+                            self.assertIn(alias, detail)
+                    # Q-116 / WP8: the reason must reach the operator's actual
+                    # configuration warning, not just report.json or a hidden search field.
+                    page = load_script("q116_release_drift_page", ROOT / "monitor/generate-monitor-html.py")
+                    rendered = page.render_ztp_status_rows({"available": True, "devices": [device]})
+                    marker = 'data-ztp-stage="config_apply"'
+                    self.assertEqual(1, rendered.count(marker))
+                    cell = rendered.split(marker, 1)[1].split("</td>", 1)[0]
+                    title_marker = 'class="ztp-stage-event" title="'
+                    self.assertEqual(1, cell.count(title_marker))
+                    tooltip = cell.split(title_marker, 1)[1].split('"', 1)[0]
+                    expected_file = "02-devices_config.csv" if changed == "ib.csv" else "01-global.yaml"
+                    for text in (expected_file, "自 load 后已变", "重新 load"):
+                        self.assertIn(text, tooltip)
+                    self.assertNotIn("method-current-input-not-applied", tooltip)
+                    if changed == "ib.csv":
+                        for link_name in ("ib.csv", "eth.csv", "nvsw.csv"):
+                            self.assertIn(link_name, tooltip)
+                    else:
+                        self.assertNotIn("ib.csv", tooltip)
+                if success:
                     previous = monitor.snapshot_device_state({"devices": [device]})
-                    changed = json.loads(json.dumps(device))
-                    changed["configuration_method_authority"]["generation"] += 1
-                    self.assertNotEqual(previous, monitor.snapshot_device_state({"devices": [changed]}),
+                    changed_device = json.loads(json.dumps(device))
+                    changed_device["configuration_method_authority"]["generation"] += 1
+                    self.assertNotEqual(previous, monitor.snapshot_device_state({"devices": [changed_device]}),
                                         "method generations must be audit-visible even when stages do not change")
         finally:
             fixture.tearDown()

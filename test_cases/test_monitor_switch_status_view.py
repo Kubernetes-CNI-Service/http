@@ -18,6 +18,8 @@ import os
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1172,6 +1174,84 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
         other.write_bytes(b"PUBLIC OTHER P2P\n")
         self.write_cvt(p2p=other)
         self.assertIsNone(self.load()["ib"]["counts"])
+
+    def test_staged_monitor_degrades_when_cvt_provenance_module_is_missing(self):
+        yaml_spec = importlib.util.find_spec("yaml")
+        self.assertIsNotNone(yaml_spec, "staged page requires the existing PyYAML dependency")
+        self.assertIsNotNone(yaml_spec.origin)
+        from test_cases.test_monitor_switch_status_view_workflow import write_archive, write_project
+
+        self.write_cvt(provenance=False)
+        self.write_dot()
+        stage = Path(self.folder.name) / "page-stage"
+        for relative in (
+            "monitor/generate-monitor-html.py",
+            "monitor/tools/dot_to_html.py",
+            "tools/device_identity.py",
+            "tools/log_rotation.py",
+            "tools/project_contract.py",
+            "tools/project_pointer.py",
+            "ztp/tools/config_sync_authority.py",
+            "ztp/tools/dynamic_air_inventory.py",
+        ):
+            target = stage / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, target)
+        shutil.copytree(Path(yaml_spec.origin).resolve().parent, stage / "yaml",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.so"))
+        monitor = stage / "monitor"
+        write_project(monitor, [("leaf01", "ib", "NA"), ("oob01", "eth", "oob-leaf")])
+        write_archive(monitor / "infiniband/ib-info", "20260102-0304",
+                      {"leaf01": info_text("IB", interfaces=ib_ports(1, 0))})
+        write_archive(monitor / "ethernet/eth-info", "20260102-0304",
+                      {"oob01": info_text("ETH", interfaces=eth_ports(2))})
+        published = monitor / "monitor.html"
+        self.assertFalse(published.exists())
+        child = '''
+from contextlib import redirect_stdout
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+stage, output, p2p = (Path(arg) for arg in sys.argv[1:4])
+sys.path.insert(0, str(stage))
+spec = importlib.util.spec_from_file_location("_staged_lc065_page", stage / "monitor/generate-monitor-html.py")
+page = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = page
+spec.loader.exec_module(page)
+if importlib.util.find_spec("ztp.tools.ib_topology_provenance") is not None:
+    raise RuntimeError("fixture found CVT provenance outside the staged tree")
+plans = page.load_planned_ports(output, p2p)
+device = page.parse_info_file("public-ib-leaf01.example.test", sys.argv[4], family="IB")
+page.IB_LOG = page.DEVICES_CSV  # The ordinary unsplit inventory, as in the page workflow.
+page.P2P_OUTPUT_DIR, page.P2P_INPUT_LINK = output, p2p
+with redirect_stdout(sys.stderr):
+    page.main("prod")
+print(json.dumps({"plans": plans, "row": page.render_sw_list_row(device, "ib", None, plans)}))
+'''
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", child, str(stage), str(self.output), str(self.p2p),
+             info_text("IB", interfaces=ib_ports(1, 0))],
+            cwd=stage, env={"MONITOR_TIMEZONE": "UTC", "TMPDIR": self.folder.name},
+            capture_output=True, encoding="utf-8", timeout=20, check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        outcome = json.loads(result.stdout)
+        plans = outcome["plans"]
+        self.assertIsNone(plans["ib"]["counts"])
+        self.assertTrue(plans["ib"]["reason"].startswith("CVT 来源校验模块不可用："), plans["ib"])
+        self.assertIn("ztp.tools.ib_topology_provenance", plans["ib"]["reason"])
+        self.assertEqual({"oob01": 2, "leaf01": 1, "host01": None}, plans["eth"]["counts"])
+        row = row_for(parse_html(outcome["row"]), "public-ib-leaf01.example.test")
+        cell = interface_cell(row)
+        self.assertEqual("1/—/1", interface_numbers(cell)[0])
+        self.assertIn(plans["ib"]["reason"], cell.attrs.get("title", ""))
+        document = parse_html(published.read_text(encoding="utf-8"))
+        ib_cell = interface_cell(row_for(document, "leaf01"))
+        self.assertEqual("1/—/1", interface_numbers(ib_cell)[0])
+        self.assertIn("CVT 来源校验模块不可用：ztp.tools.ib_topology_provenance", ib_cell.attrs["title"])
+        self.assertEqual("2/2/2", interface_numbers(interface_cell(row_for(document, "oob01")))[0])
 
     def test_a_changed_device_list_alone_keeps_the_planned_ib_count(self):
         # v3.1.6 DEVHASH (owner 2026-11-27, 04 Q-115 (c)): 02-devices_config.csv never binds a CVT, whether

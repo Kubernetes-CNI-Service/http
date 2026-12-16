@@ -62,6 +62,55 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def same_cvt_content(left: Path, right: Path) -> bool:
+    """Compare the converter's ordered sheets, literal cells and review highlights."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from itertools import zip_longest
+
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+    def content(book):
+        # write_cvt_workbook emits inline strings and explicit positions, including
+        # blank highlighted cells. Style IDs themselves do not define the color.
+        styles = ET.fromstring(book.read("xl/styles.xml"))
+        yellow = set()
+        for index, fill in enumerate(styles.find(ns + "fills")):
+            pattern = fill.find(ns + "patternFill")
+            if pattern is not None and pattern.get("patternType") == "solid":
+                color = pattern.find(ns + "fgColor")
+                if color is not None and color.get("rgb", "")[-6:].upper() == "FFF2CC":
+                    yellow.add(str(index))
+        marked = [xf.get("fillId") in yellow for xf in styles.find(ns + "cellXfs")]
+        targets = {rel.attrib["Id"]: rel.attrib["Target"]
+                   for rel in ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))}
+        sheets = ET.fromstring(book.read("xl/workbook.xml")).find(ns + "sheets")
+        for sheet in sheets:
+            yield sheet.attrib["name"]
+            with book.open("xl/" + targets[sheet.attrib[rid]]) as stream:
+                for _, row in ET.iterparse(stream):
+                    if row.tag != ns + "row":
+                        continue
+                    cells = []
+                    for cell in row.findall(ns + "c"):
+                        if cell.get("t") == "inlineStr":
+                            text = cell.find(ns + "is/" + ns + "t").text or ""
+                        elif not len(cell):
+                            text = ""
+                        else:
+                            raise ValueError("CVT 含转换器未生成的单元格格式")
+                        cells.append((cell.attrib["r"], text, marked[int(cell.get("s", "0"))]))
+                    yield row.attrib["r"], cells
+                    row.clear()
+
+    try:
+        with zipfile.ZipFile(left) as a, zipfile.ZipFile(right) as b:
+            return all(x == y for x, y in zip_longest(content(a), content(b), fillvalue=object()))
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError("无法核对 CVT 工作表内容") from exc
+
+
 def select_cvt(output_dir: Path) -> Path:
     """Select the CVT of the current P2P source, as analyze.py's batch mode does."""
     output_dir = output_dir.resolve()
@@ -78,6 +127,72 @@ def select_cvt(output_dir: Path) -> Path:
         names = ", ".join(path.name for path in candidates)
         raise ValueError(f"multiple *-cvt.xlsx files found in {output_dir}: {names}")
     return candidates[0]
+
+
+def renew_cvt_if_same(cvt, provenance, http_root):
+    """Regenerate under a shared deployment lock; publish only the original CVT's sidecar."""
+    import fcntl
+    import stat
+    from contextlib import ExitStack
+    changed_re = r"(inventory|port_map|splitter|converter|topology_rules) source bytes changed"
+    try:
+        provenance.read_cvt_provenance(cvt)
+        return
+    except provenance.ProvenanceError as exc:
+        if not re.fullmatch(changed_re, str(exc)):
+            return  # IBVAL remains the strict authority; it emits the original refusal and remedy.
+    with ExitStack() as resources:
+        lock = http_root / ".deployment.lock"
+        try:
+            fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            fd = None  # never create a missing deployment lock
+        if fd is not None:
+            resources.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, lock.lstat()):
+                raise ValueError("部署锁不是当前普通单链接文件")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("load 进行中，本轮跳过续签") from exc
+        record, changed = provenance.cvt_renewal_inputs(cvt)
+        if not changed:
+            return
+        project = cvt.parent.parent
+        sources = {name: provenance.cvt_regeneration_source(name, record["sources"][name]) for name in provenance.CVT_ROLES}
+        setup = sources["p2p"].parent
+        converter = (http_root / "ztp/config/nvos/template/P2P/p2p-to-validation.py").resolve(strict=True)
+        if (sources["p2p"].name != "p2p.xlsx" or sources["p2p"].resolve(strict=True) != (project/"p2p.xlsx").resolve(strict=True)
+                or sources["converter"].resolve(strict=True) != converter):
+            raise ValueError("重生成输入与当前项目或已安装的转换器不一致")
+        current = provenance.capture_sources(sources)
+        # Only the original sidecar is published. The comparison workbook is discarded.
+        parent = Path(tempfile.gettempdir()).resolve()
+        if parent.is_relative_to(project.resolve()):
+            raise ValueError("续签临时目录须在项目之外")
+        work = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cvt-renew-", dir=parent)))
+        if stat.S_IMODE(work.stat().st_mode) != 0o700:
+            raise ValueError("续签临时目录权限须为 0700")
+        rebuilt = work / cvt.name
+        cmd = [sys.executable, "-B", str(converter), "--output", str(rebuilt),
+               "--expect-p2p-sha256", record["sources"]["p2p"]["sha256"],
+               "--report-only-inventory-hints"]
+        # The recorded lexical entry distinguishes an explicit project from the
+        # active setup symlink, even if both currently resolve to the same book.
+        if sources["p2p"] == project / "p2p.xlsx":
+            cmd.extend(["--project", str(project)])
+        for role, opt in (("inventory", "--inventory"), ("port_map", "--port-map"), ("splitter", "--splitter")):
+            cmd.extend([opt, str(sources[role])])
+        done = subprocess.run(cmd, cwd=work, env={**os.environ, "XLSX_TO_CSV_BASE_DIR": str(setup)},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if done.returncode:
+            raise ValueError(f"重生成失败（退出码 {done.returncode}）")
+        fresh = provenance.read_cvt_provenance(rebuilt)
+        if fresh["sources"] != current or not same_cvt_content(cvt, rebuilt):
+            raise ValueError("重生成来源或工作表内容不同")
+        provenance.renew_cvt_provenance(cvt, sources, current, record, changed)
+        log(f"[CVT-RENEWED] {','.join(changed)} 内容未变，已续签")
 
 
 def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -207,6 +322,14 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     kind = "ibdiagnet" if named.group("file").startswith("ibdiagnet") else "iblinkinfo"
     report = OUTPUT_DIR.resolve() / f"{named.group('stem')}-{kind}-topology-validation.xlsx"
+    if Path(str(cvt) + ".provenance.json").is_file():
+        if str(HTTP_ROOT) not in sys.path:
+            sys.path.insert(0, str(HTTP_ROOT))
+        try:
+            from ztp.tools import ib_topology_provenance as provenance
+            renew_cvt_if_same(cvt, provenance, HTTP_ROOT)
+        except (OSError, ValueError, ImportError) as exc:
+            log(f"未续签：{exc}；请手工重跑 python3 p2p-to-validation.py 或重新 load")
     command = [sys.executable, str(ANALYZER), f"--{kind}", str(archive),
                "--p2p", str(cvt), "--output", str(report)]
     log(f"analyzing exact input ({kind}): {archive}")
