@@ -415,6 +415,7 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
         path.name == "__init__.py" or "/lib/" in f"/{relative}"
         or path.name in {
             "_package_common.py", "deployment_lock.py", "deployment_prewrite_guard.py",
+            "os_image_transfer.py",
             "project_contract.py", "ztp_service_runtime.py", "switch_collection_gate.py",
             "dhcp_runtime_inventory.py", "dynamic_air_inventory.py", "environment_probe.py",
             "nvue_normalizer.py", "config_sync_authority.py",
@@ -508,6 +509,18 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
         success = "上层备份流程完成原件与收尾检查；单个内部返回码不是备份完成或发布证明。"
         recovery = "保留原始失败和日志，由 collector 失败关闭；不单独执行 launcher 或按裸 PID 清理。"
         example = "python3 -B -m unittest -v test_cases.test_backup_bounded_process_workflow  # 仅本地开发验证"
+    elif relative == "tools/os-image-download.py":
+        direct = "是；只准备项目缺失的 OS 镜像，不执行 load 或升级。"
+        environment = "Native Ubuntu 管理端，检查与准备均需 root。"
+        scenario = "先离线核对缺包；确认来源和许可后，选择 HTTPS 获取或本地导入。"
+        prerequisite = "核对当前项目及站点清单；仅使用获准来源，登录或许可受限的包须先自行取得。"
+        syntax = "python3 -B tools/os-image-download.py --check --type eth [--project <项目>] [--catalog <站点清单>]"
+        parameters = "--check 不联网、不写入；去掉该项才允许下载。--import <本地原名文件> 与 --check 互斥。"
+        inputs = "激活项目或指定项目、01-global.yaml、设备 CSV、随附来源和站点覆盖。关闭的类型不准备镜像；IB 和 NVL 同时适用时，选其中一类仍核对两者是否共名。"
+        outputs = "检查发现缺包时返回非零。实际取得后记录大小和 SHA-256，不覆盖已有镜像。"
+        success = "检查返回 0 不等于所有类型均已启用，也不是厂商认证；核对目标版本、类型和结果记录。"
+        recovery = "部署占用时保留已校验暂存，锁空闲后重试。站点配置、代理和 CA 见 docs/operations/README.md。"
+        example = "python3 -B tools/os-image-download.py --check --type eth"
     elif relative == "tools/load-record.py":
         direct = "是；操作员只读核验当前 Native load 回执。"
         environment = "Native 安装目录，用已有读权限运行；不支持用它核验 Docker 部署。"

@@ -350,6 +350,7 @@
 
       <section id="v1-scenario-local" data-chapter>
         <h2>5. 场景：本机项目准备</h2>
+        <p data-landing-note="IMG"><strong>检查缺失的 OS 镜像。</strong>在管理端代码根目录，由管理员以 root 身份运行 <code>python3 -B tools/os-image-download.py --check --type eth</code>，不指定项目时检查当前活动项目。检查不联网、不下载；缺包时先核对项目声明的版本和文件名。随附来源仅覆盖 Cumulus Linux 5.18.1（ETH）和 NVOS 25.03.1015（IB），不替项目选择升级版本。其他版本请按<a href="docs/operations/README.md">操作说明</a>配置确切来源或使用本地导入。准备镜像不会执行 load、升级或部署。</p>
         <p data-landing-note="WP7">项目的 P2P 规则和 <code>cvt-template.xlsx</code> 在 <code>DAY0-Prepare/&lt;项目&gt;/p2p-rules/</code>。setup 和 load 只补缺项，不覆盖已有项目规则；显式选择 B 时读取 B，不借用活动项目 A。仅 <code>01-inventory.log</code> 的有效规则决定类型，未归类设备的提示是注释，不是自动授权。旧 CVT 缺模板来源时请重新 load，不要给旧回执补写摘要。</p>
         <div id="v1-local-prepare" data-nav-title="本机项目准备流程" class="scenario" data-scenario="local-prepare"><span id="v1-local-prepare-steps" class="manual-contract-anchor" data-manual-role="steps" aria-label="操作步骤"></span><span id="v1-local-prepare-risk" class="manual-contract-anchor" data-manual-role="risk" aria-label="风险"></span><span id="v1-local-prepare-rollback" class="manual-contract-anchor" data-manual-role="rollback" aria-label="回滚与恢复"></span><h3>Local prepare</h3><div class="scenario-grid">
           <div><h4>前置条件</h4><p>从 template 创建独立项目并填写 global、CSV、P2P 和受信镜像。</p></div>
@@ -467,7 +468,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>877</strong> 个受维护文件</span>
+          <span><strong>881</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -724,7 +725,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 528 个文件</summary>
+          <summary><code>test_cases/</code> — 529 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1139,6 +1140,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_operator_peripheral_contract.py"><td><code>test_cases/test_operator_peripheral_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Operator identity at the edges of load (v3.1.2 WP-12, M6): 12-ztp-monitor, deploy_infra, infra-setup,。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ops_deployment_review.py"><td><code>test_cases/test_ops_deployment_review.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Deployment, packaging, setup, unload, and infrastructure review cases。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_optimize_output_layout.py"><td><code>test_cases/test_optimize_output_layout.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Regression tests for optimize sample/comparison output placement。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_os_image_download.py"><td><code>test_cases/test_os_image_download.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-13 IMG-O6: independently specified UFM target planning, no device/network/files written。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_p10_rdma_unchecked_workflow.py"><td><code>test_cases/test_p10_rdma_unchecked_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-7 step 3 / §35.4: a public analyzer-to-page fixture, not a field deployment。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_p10_unclassified_raw_links.py"><td><code>test_cases/test_p10_unclassified_raw_links.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-7 / R-033 §32.4: classification suggestions and the original-link denominator。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_p2p_selection_contract.py"><td><code>test_cases/test_p2p_selection_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>REQ-15 direct contracts for selecting one project-root P2P workbook。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1257,7 +1259,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-tools" data-nav-title="tools/ 文件" class="catalog-group">
-          <summary><code>tools/</code> — 115 个文件</summary>
+          <summary><code>tools/</code> — 118 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="tools/_package_common.py"><td><code>tools/_package_common.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Internal shared archive implementation for tar-for-upload/download。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/collect-ztp-diagnostics.py"><td><code>tools/collect-ztp-diagnostics.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a bounded, redacted support bundle for the ZTP management stack。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1360,6 +1362,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/ntp_servers.py"><td><code>tools/ntp_servers.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Normalize global NTP server entries. No filesystem, DNS or clock access。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ntpb_eth_merge.py"><td><code>tools/ntpb_eth_merge.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Merge an ETH full config with the effective minimal config; never choose a side on conflict。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/operator_identity.py"><td><code>tools/operator_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Operator identity on the management server: who owns the project, who may run, how root re-runs as them (I-006)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/os-image-download.py"><td><code>tools/os-image-download.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Check, import or fetch operator-registered OS images; never run LOAD or upgrades。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/os-image-sources.json"><td><code>tools/os-image-sources.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>跨主机打包、同步、导入、诊断、制品与分析工具使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/os_image_transfer.py"><td><code>tools/os_image_transfer.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>HTTP response protocol for IMG. Callers supply preflight, GET and private staging。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/p2p_project_rules.py"><td><code>tools/p2p_project_rules.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Project-bound, read-only port-map snapshot for the P1-0 migration。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/package-project-image.py"><td><code>tools/package-project-image.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build or install one immutable, project-specific HTTP ZTP Docker image。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/package-shared-artifacts.py"><td><code>tools/package-shared-artifacts.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build one independent, project-derived shared-artifact transport bundle。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1521,7 +1526,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>691</strong> 个脚本型文件</span>
+          <span><strong>694</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -2684,7 +2689,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 498 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 499 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -9597,6 +9602,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_optimize_output_layout</code></pre></div>
         </details>
+        <details data-script-reference="test_cases/test_os_image_download.py" class="script-reference">
+          <summary><code>test_cases/test_os_image_download.py</code> — WP-13 IMG-O6: independently specified UFM target planning, no device/network/files written。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WP-13 IMG-O6: independently specified UFM target planning, no device/network/files written。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_os_image_download</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_os_image_download</code></pre></div>
+        </details>
         <details data-script-reference="test_cases/test_p10_rdma_unchecked_workflow.py" class="script-reference">
           <summary><code>test_cases/test_p10_rdma_unchecked_workflow.py</code> — WP-7 step 3 / §35.4: a public analyzer-to-page fixture, not a field deployment。</summary>
           <div class="script-body"><dl>
@@ -11649,7 +11672,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m test_cases.validation_unittest REPORT_PATH</code></pre></div>
         </details>
-        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 106 个脚本</h4>
+        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 108 个脚本</h4>
         <details data-script-reference="tools/_package_common.py" class="script-reference">
           <summary><code>tools/_package_common.py</code> — Internal shared archive implementation for tar-for-upload/download。</summary>
           <div class="script-body"><dl>
@@ -13305,6 +13328,42 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m py_compile tools/operator_identity.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="tools/os-image-download.py" class="script-reference">
+          <summary><code>tools/os-image-download.py</code> — Check, import or fetch operator-registered OS images; never run LOAD or upgrades。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Check, import or fetch operator-registered OS images; never run LOAD or upgrades。</dd>
+            <dt>是否直接运行：</dt><dd>是；只准备项目缺失的 OS 镜像，不执行 load 或升级。</dd>
+            <dt>运行环境：</dt><dd>Native Ubuntu 管理端，检查与准备均需 root。</dd>
+            <dt>使用场景：</dt><dd>先离线核对缺包；确认来源和许可后，选择 HTTPS 获取或本地导入。</dd>
+            <dt>前置条件：</dt><dd>核对当前项目及站点清单；仅使用获准来源，登录或许可受限的包须先自行取得。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B tools/os-image-download.py --check --type eth [--project &lt;项目&gt;] [--catalog &lt;站点清单&gt;]</dd>
+            <dt>主要参数：</dt><dd>--check 不联网、不写入；去掉该项才允许下载。--import &lt;本地原名文件&gt; 与 --check 互斥。</dd>
+            <dt>输入：</dt><dd>激活项目或指定项目、01-global.yaml、设备 CSV、随附来源和站点覆盖。关闭的类型不准备镜像；IB 和 NVL 同时适用时，选其中一类仍核对两者是否共名。</dd>
+            <dt>输出/状态：</dt><dd>检查发现缺包时返回非零。实际取得后记录大小和 SHA-256，不覆盖已有镜像。</dd>
+            <dt>成功判据：</dt><dd>检查返回 0 不等于所有类型均已启用，也不是厂商认证；核对目标版本、类型和结果记录。</dd>
+            <dt>失败恢复：</dt><dd>部署占用时保留已校验暂存，锁空闲后重试。站点配置、代理和 CA 见 docs/operations/README.md。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B tools/os-image-download.py --check --type eth</code></pre></div>
+        </details>
+        <details data-script-reference="tools/os_image_transfer.py" class="script-reference">
+          <summary><code>tools/os_image_transfer.py</code> — HTTP response protocol for IMG. Callers supply preflight, GET and private staging。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>HTTP response protocol for IMG. Callers supply preflight, GET and private staging。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/os_image_transfer.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;os_image_transfer&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/p2p_project_rules.py" class="script-reference">
           <summary><code>tools/p2p_project_rules.py</code> — Project-bound, read-only port-map snapshot for the P1-0 migration。</summary>

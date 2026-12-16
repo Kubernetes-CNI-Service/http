@@ -1,0 +1,19 @@
+{
+  "allowed_hosts": [
+    "networkingdownloads.nvidia.com"
+  ],
+  "public_dns": "8.8.8.8",
+  "eth": {
+    "5.18.1": {
+      "url": "https://networkingdownloads.nvidia.com/custhelp/Non_Monetized_Products/SwitchesandGateways/CumulusLinuxforMellanoxSwitches/cumulus-linux-5.18.1-mlx-amd64.bin"
+    }
+  },
+  "ib": {
+    "25.03.1015": {
+      "url": "https://networkingdownloads.nvidia.com/custhelp/Non_Monetized_Products/SwitchesandGateways/NVOSQM3/nvos-amd64-25.03.1015.bin"
+    }
+  },
+  "nvl": {},
+  "spx": {},
+  "ufm": {}
+}

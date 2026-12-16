@@ -814,6 +814,18 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         self.assertEqual((ROOT / "user-manual.html").read_text(encoding="utf-8"),
                          rendered, "generated manual must be current")
 
+    def test_img_download_is_the_operator_cli_and_transfer_is_import_only(self):
+        updater = load_path("manual_img_transfer_boundary", USER_MANUAL_SCRIPT)
+        entry = updater.script_profile(ROOT, "tools/os-image-download.py")
+        self.assertTrue(entry["direct"].startswith("是"))
+        self.assertIn("--check", entry["parameters"])
+        helper = "tools/os_image_transfer.py"
+        profile = updater.script_profile(ROOT, helper)
+        self.assertTrue(profile["direct"].startswith("否"))
+        self.assertIn("导入", profile["syntax"])
+        self.assertIn("无受支持的独立 CLI", profile["parameters"])
+        self.assertNotIn(f"python3 -B {helper}", profile["example"])
+
     def test_f02_generation_authority_is_a_library_not_an_operator_cli(self):
         updater = load_path("manual_f02_generation_library", USER_MANUAL_SCRIPT)
         profile = updater.script_profile(ROOT, "ztp/tools/config_sync_authority.py")
