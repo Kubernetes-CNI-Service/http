@@ -7,11 +7,12 @@
   "weights": "Historical v3.1.3 measured per-case weights only: SHA256 4542c77090046571d1c148800a837b033e5d9b075f05a807d5e335149466ef0f, 6707 entries; provisionally applied to current census d17f6af41409c0930028ddd10250fad1599615118352c6fe5001b7ead95f3abb (7126 occurrences). Missing cases use measured module mean, else median module mean, exactly as the unchanged deriver; defaulted share and predicted lanes are estimates, not current FP1/full measurement.",
   "default_seconds_per_unmeasured_test": "module measured mean, else median module mean 0.1443",
   "rerun": "re-derive from a timing log of the tree the plan is for before any timed comparison (B-6)",
-  "runtime_skips": "the suite's only class-level runtime skip site (static census of every test module: PrivateDocumentationContractTests.setUpClass raises SkipTest(PRIVATE_TIER_SKIP_REASON) when the ignored private tier is absent); per-test skipTest calls and decorator skips run as skipped cases and are not listed",
+  "runtime_skips": "WP-0 (v3.1.11) retired SEQ37 test_private_documentation_contract from canonical discovery; zero class/module runtime skips are permitted (runtime_skips == {}).",
   "dev_rederivation": "v3.1.4 RV31-141/142 canonical data re-derivation: actual clean HEAD 972eba15928cb21f62ba975d2de4bc164c8b55af, tree df3eeacf4c7ce2e011d6e8cbb997f80638fc6d10; census SHA256 d17f6af41409c0930028ddd10250fad1599615118352c6fe5001b7ead95f3abb, 442 modules/7126 occurrences. Policy retains 18 quiet modules and actual 18 expanded quiet cases; no current timing or full-proof conclusion.",
   "tlrt": "Historical policy retained: test_load_release_transaction has no dedicated lane; the earlier 2.9-second note is not this source's measurement.",
   "ufm": "Keep the original three contiguous nonquiet UFM slices, five free lanes and same-lane group; actual boundaries/row counts/predictions come only from this census and unchanged minmax_dp, not old 111/19/36 or FP-311b times.",
-  "eth_quiet_adjustment": "Owner-approved RV31-142 A.6 single-module scheduling adjustment after N full: move both ETH handoff tests from w0 into existing serial phase B. Prior dev_rederivation records the earlier 18 quiet modules; current policy has 19 whole quiet modules and the same 18 quiet cases. All other lane cuts, weights, slices, same-lane groups, deadlines and canonical methods are retained. No new minmax/reweight run or green full is claimed."
+  "eth_quiet_adjustment": "Owner-approved RV31-142 A.6 single-module scheduling adjustment after N full: move both ETH handoff tests from w0 into existing serial phase B. Prior dev_rederivation records the earlier 18 quiet modules; current policy has 19 whole quiet modules and the same 18 quiet cases. All other lane cuts, weights, slices, same-lane groups, deadlines and canonical methods are retained. No new minmax/reweight run or green full is claimed.",
+  "v3111_wp0_rederivation": "WP-0 (3111-TEST-SLIM) formal sync #1: canonical discovery 378 modules / 8189 rows (sha256 7dd6ccb146245f2a8f085a6fde7e17930fc017e46063b3a830a3dcb386a0d9b3); retired 7 historical public capsules, 6 source-inverse modules, SEQ37 private doc skip, and 36 static classifier microtests -> test_quiesce_static_classifier; test_ufm_setup_upgrade kept whole in phase_a after sleep elimination; slices == {}, same_lane == [], runtime_skips == {}."
  },
  "lane_deadline_seconds": 9000,
  "phase_a": [
@@ -73,7 +74,12 @@
     "test_cases.test_device_identity_workflow",
     "test_cases.test_device_selector_census",
     "test_cases.test_dhcp_deferred_candidate_contract",
-    "test_cases.test_dhcp_optional_contract",
+    "test_cases.test_dhcp_optional_contract"
+   ]
+  },
+  {
+   "lane": "w1",
+   "units": [
     "test_cases.test_dhcp_optional_workflow",
     "test_cases.test_dhcp_runtime_reassignment",
     "test_cases.test_dhcp_switch_scope_preservation",
@@ -83,12 +89,7 @@
     "test_cases.test_docker_destructive_confirmation_workflow",
     "test_cases.test_documentation_catalog",
     "test_cases.test_download_cli_contract",
-    "test_cases.test_etc_hosts"
-   ]
-  },
-  {
-   "lane": "w1",
-   "units": [
+    "test_cases.test_etc_hosts",
     "test_cases.test_eth_jump_duplicate_identity",
     "test_cases.test_eth_jump_transport_contract",
     "test_cases.test_eth_jump_transport_workflow",
@@ -118,30 +119,7 @@
     "test_cases.test_generation_input_binding_workflow",
     "test_cases.test_generation_report_contract",
     "test_cases.test_generation_report_workflow",
-    "test_cases.test_h_aliased_receiver_escape",
-    "test_cases.test_h_comprehension_receiver_dependency",
-    "test_cases.test_h_enter_formal_identity",
-    "test_cases.test_h_expression_container_wrappers",
     "test_cases.test_h_feedback_real_lock_recovery_workflow",
-    "test_cases.test_h_finite_receiver_attributes",
-    "test_cases.test_h_graph_local_scope_memo",
-    "test_cases.test_h_literal_container_update_forms",
-    "test_cases.test_h_nested_receiver_escape",
-    "test_cases.test_h_owned_attribute_destination",
-    "test_cases.test_h_owned_call_graph",
-    "test_cases.test_h_owned_collision_consumers",
-    "test_cases.test_h_owned_dispatch_boundaries",
-    "test_cases.test_h_owned_entry_projection",
-    "test_cases.test_h_owned_graph_definition_index",
-    "test_cases.test_h_owned_order_phases",
-    "test_cases.test_h_owned_receiver_proof_boundaries",
-    "test_cases.test_h_owned_scope_phase_boundaries",
-    "test_cases.test_h_owned_stop_provenance",
-    "test_cases.test_h_quiesce_census_sources",
-    "test_cases.test_h_same_interpreter_cache",
-    "test_cases.test_h_special_receiver_namespace",
-    "test_cases.test_h_static_receiver_scope",
-    "test_cases.test_h_two_hop_receiver_handoff",
     "test_cases.test_hostname_ranges",
     "test_cases.test_hostname_rules_ztp_inputs",
     "test_cases.test_http_port_contract",
@@ -155,15 +133,18 @@
     "test_cases.test_ibsw225_initializer_report_finally_direct",
     "test_cases.test_ibsw225_managed_outer_guard_workflow",
     "test_cases.test_ibsw225_runtime_guard_exception_priority",
-    "test_cases.test_ibsw225_runtime_source_manifest_contract",
     "test_cases.test_ibsw3_scp_component_data_protocol",
-    "test_cases.test_ibsw3_source_inverse_fixture_portability",
     "test_cases.test_ibsw_device",
     "test_cases.test_ibsw_device_scripts",
     "test_cases.test_ibsw_entry",
     "test_cases.test_ibsw_hostname_identity",
     "test_cases.test_ibsw_upgrade_canary_routes_workflow",
-    "test_cases.test_ibsw_upgrade_connection_drops",
+    "test_cases.test_ibsw_upgrade_connection_drops"
+   ]
+  },
+  {
+   "lane": "w2",
+   "units": [
     "test_cases.test_ibsw_upgrade_connection_drops_workflow",
     "test_cases.test_ibsw_upgrade_entry_runtime",
     "test_cases.test_ibsw_upgrade_layout_independence",
@@ -184,26 +165,21 @@
     "test_cases.test_infra_neutral_defaults",
     "test_cases.test_infra_neutral_parser",
     "test_cases.test_infra_neutral_producer",
-    "test_cases.test_infra_neutral_producer_workflow"
-   ]
-  },
-  {
-   "lane": "w2",
-   "units": [
+    "test_cases.test_infra_neutral_producer_workflow",
     "test_cases.test_infra_setup_py",
-    "test_cases.test_infra_setup_py_workflow",
-    "test_cases.test_initial_setup_authorized_key_quoted_options",
-    "test_cases.test_initial_setup_authorized_key_shell_workflow",
-    "test_cases.test_initial_setup_base_and_subset",
-    "test_cases.test_initial_setup_cache_admission_mode_auto_workflow"
+    "test_cases.test_infra_setup_py_workflow"
    ]
   },
   {
    "lane": "w3",
    "units": [
+    "test_cases.test_initial_setup_authorized_key_quoted_options",
+    "test_cases.test_initial_setup_authorized_key_shell_workflow",
+    "test_cases.test_initial_setup_base_and_subset",
     "test_cases.test_initial_setup_bringup_results",
     "test_cases.test_initial_setup_bringup_results_workflow",
     "test_cases.test_initial_setup_cable_check",
+    "test_cases.test_initial_setup_cache_admission_mode_auto_workflow",
     "test_cases.test_initial_setup_cache_admission_output",
     "test_cases.test_initial_setup_comma_interfaces",
     "test_cases.test_initial_setup_comma_interfaces_workflow",
@@ -245,7 +221,12 @@
     "test_cases.test_initial_setup_operator_reexec",
     "test_cases.test_initial_setup_operator_reexec_workflow",
     "test_cases.test_initial_setup_pending_diff",
-    "test_cases.test_initial_setup_project_names_workflow",
+    "test_cases.test_initial_setup_project_names_workflow"
+   ]
+  },
+  {
+   "lane": "w4",
+   "units": [
     "test_cases.test_initial_setup_replace_workflow",
     "test_cases.test_initial_setup_selfcontained_neutral",
     "test_cases.test_initial_setup_strict_stage_skeleton",
@@ -281,7 +262,12 @@
     "test_cases.test_module_loader_contract",
     "test_cases.test_monitor_authority_entrypoints",
     "test_cases.test_monitor_authority_source_guard",
-    "test_cases.test_monitor_c4_contract",
+    "test_cases.test_monitor_c4_contract"
+   ]
+  },
+  {
+   "lane": "w5",
+   "units": [
     "test_cases.test_monitor_c4_workflow",
     "test_cases.test_monitor_derived_parent_release",
     "test_cases.test_monitor_hostname_rules",
@@ -293,25 +279,8 @@
     "test_cases.test_monitor_ufm_status",
     "test_cases.test_monitor_writer_quiesce",
     "test_cases.test_monitor_writer_quiesce_workflow",
-    "test_cases.test_native_bios_os22_consumer_compatibility",
-    "test_cases.test_native_bios_shared_source_inverse",
     "test_cases.test_native_cpld_safe_image_fail_closed",
-    "test_cases.test_native_display_source_inverse",
     "test_cases.test_native_os_fixture_timeout",
-    "test_cases.test_native_os_source_inverse",
-    "test_cases.test_new_current679d_alias_fixedpoint",
-    "test_cases.test_new_owned_directive_boundaries",
-    "test_cases.test_new_owned_function_identity_consumer",
-    "test_cases.test_new_owned_nested_global_regression",
-    "test_cases.test_new_owned_parameter_flow_regression",
-    "test_cases.test_new_owned_return_boundaries",
-    "test_cases.test_new_owned_return_flow_regression",
-    "test_cases.test_new_owned_routing_use_and_chain_boundaries",
-    "test_cases.test_new_owned_scope_directive_regression",
-    "test_cases.test_new_owned_source_scope_boundaries",
-    "test_cases.test_new_scanner_classifier_conflict_writer",
-    "test_cases.test_new_uninstrumented_alias_finite_closure",
-    "test_cases.test_new_unknown_formal_callee",
     "test_cases.test_ntp_servers",
     "test_cases.test_ntp_servers_parity",
     "test_cases.test_ntpb_aaa",
@@ -332,7 +301,6 @@
     "test_cases.test_p2p_selection_workflow",
     "test_cases.test_password_update",
     "test_cases.test_predeploy_test_gate",
-    "test_cases.test_private_documentation_contract",
     "test_cases.test_private_public_fixture_input",
     "test_cases.test_project_contracts",
     "test_cases.test_project_image_bundle",
@@ -340,22 +308,16 @@
     "test_cases.test_project_link_inputs_workflow",
     "test_cases.test_project_pointer_contract",
     "test_cases.test_project_pointer_entry_workflow",
-    "test_cases.test_public_clean_clone_contract",
-    "test_cases.test_public_clean_clone_workflow",
     "test_cases.test_public_project_fixture_contract",
     "test_cases.test_public_project_fixture_workflow",
-    "test_cases.test_public_publication_contract",
-    "test_cases.test_public_publication_v3_overlap",
-    "test_cases.test_public_publication_workflow"
+    "test_cases.test_public_repository_contract"
    ]
   },
   {
-   "lane": "w4",
+   "lane": "w6",
    "units": [
-    "test_cases.test_public_repository_contract",
-    "test_cases.test_public_s_phase_contract",
-    "test_cases.test_public_s_phase_workflow",
     "test_cases.test_qos_evpn_uplink_generation",
+    "test_cases.test_quiesce_static_classifier",
     "test_cases.test_reference_only_path_disposition",
     "test_cases.test_reference_only_selector_workflow",
     "test_cases.test_req10b_global_link_contract",
@@ -402,10 +364,16 @@
     "test_cases.test_ufm_host_key_refresh",
     "test_cases.test_ufm_hostname_rules",
     "test_cases.test_ufm_jump_transport_workflow",
-    "test_cases.test_ufm_login_routes",
+    "test_cases.test_ufm_login_routes"
+   ]
+  },
+  {
+   "lane": "w7",
+   "units": [
     "test_cases.test_ufm_login_routes_workflow",
     "test_cases.test_ufm_monitor_scripts",
     "test_cases.test_ufm_node_selection",
+    "test_cases.test_ufm_setup_upgrade",
     "test_cases.test_ufm_setup_upgrade_workflow",
     "test_cases.test_unsetup_operator_crontab",
     "test_cases.test_upgrade_operator_reexec",
@@ -431,24 +399,6 @@
     "test_cases.test_ztp_prefix_runtime_boundary",
     "test_cases.test_ztp_service_runtime",
     "test_cases.test_ztp_sort_restore_headers"
-   ]
-  },
-  {
-   "lane": "w5",
-   "units": [
-    "test_cases.test_ufm_setup_upgrade#0/3"
-   ]
-  },
-  {
-   "lane": "w6",
-   "units": [
-    "test_cases.test_ufm_setup_upgrade#1/3"
-   ]
-  },
-  {
-   "lane": "w7",
-   "units": [
-    "test_cases.test_ufm_setup_upgrade#2/3"
    ]
   }
  ],
@@ -494,7 +444,6 @@
    "test_cases.test_monitor_authority_semantic_workflow",
    "test_cases.test_monitor_legacy_tracker_retirement_workflow",
    "test_cases.test_monitor_stack_review",
-   "test_cases.test_public_publication_workflow::test_cases.test_public_publication_workflow.PublicPublicationWorkflowTests.test_formal_children_share_one_isolated_dependency_capsule",
    "test_cases.test_req10b_services_keys_workflow",
    "test_cases.test_req10c_auto_workflow",
    "test_cases.test_runner_preflight",
@@ -512,20 +461,8 @@
    "test_cases.test_helper_info_collect_full"
   ]
  },
- "slices": {
-  "test_cases.test_ufm_setup_upgrade": [
-   "test_cases.test_ufm_setup_upgrade.SimulatedPhasesTest.test_config_upgrade_converges_fresh_and_manually_configured_nodes_in_one_pass",
-   "test_cases.test_ufm_setup_upgrade.SimulatedUpgradeAndHaTest.test_check_reports_config_version_trust_and_ha_without_changes"
-  ]
- },
- "same_lane": [
-  [
-   "test_cases.test_public_project_fixture_workflow",
-   "test_cases.test_public_publication_contract",
-   "test_cases.test_public_publication_v3_overlap",
-   "test_cases.test_public_publication_workflow"
-  ]
- ],
+ "slices": {},
+ "same_lane": [],
  "phase_b_reasons": {
   "test_cases.test_eth_activity_cycle_handoff_workflow": "RV31-142历史：原正式全量ETH workflow触发测试内10秒期限，owner选择whole quiet；该原失败/决定及L证明保留。R611后继继续whole且不重复，实际persisted内层测试等待改30另按批准包落地；非persisted/sigkill、生产及accepted/negative/marker/清理断言不变，30不冒同层三倍已证，缺phase实测仍UNKNOWN，不保证quiet必绿。",
   "test_cases.test_backup_bounded_process_workflow": "DEV 普查：真实 Python 子进程在 1.0 s 产品预算下运行，超时会改变预期退出码；另有 assertLess(elapsed, 1.5)（:409-421）",
@@ -538,7 +475,6 @@
   "test_cases.test_manual_applied_config::test_cases.test_manual_applied_config.MonitorLiveConfigTransportTests.test_actual_private_shell_monitor_and_manual_observe_same_raw_live_bytes": "MANUAL_LIVE：DEV 普查（推断）：三个新写出的桩（chmod 0700）经 /bin/sh 在真实 5 s 超时下运行（:1788-1803）",
   "test_cases.test_monitor_authority_semantic_workflow": "沿用 TEST（deadline 用例在 V2、V8a、PHB 失败）；DEV 更严：耗时窗口 0.70–1.5 s、0.20–2.0 s、<5.0 s，harness deadline 2.0 s（:169-181、:3631-3639、:3857-3977）",
   "test_cases.test_monitor_stack_review": "沿用 TEST（V8a 审计安静清单）；DEV 仍有 TERM→KILL 升级的耗时 <1.5 s（:7873-7882）和对新写出 cron.sh 的 8 s SIGTERM 等待（:7974-8015）",
-  "test_cases.test_public_publication_workflow::test_cases.test_public_publication_workflow.PublicPublicationWorkflowTests.test_formal_children_share_one_isolated_dependency_capsule": "CAPSULE：沿用 TEST（冻结历史回放内 3 s/8 s/keyscan -T 2，回放 1500 s；多次失败）；DEV 仍是 1500 s 回放（:4231）、ssh-keyscan -T 2（:2398）、端口先占后放再交给 sshd（:2282-2288）",
   "test_cases.test_req10b_services_keys_workflow": "共享主机锁（实测）：f02 用例第 4、5 轮经真实 managed_initial_main 拿同一把 /tmp 锁（:682），没有改路径；模块定义了类夹具，不能按用例拆，整模块进安静车道",
   "test_cases.test_req10c_auto_workflow": "沿用 TEST（DEV 与 TEST 同一份）：跨进程 crontab 串行化等待 8 s，V6 并发下失败（ISO-1:19）",
   "test_cases.test_ztp_applied_receipt::test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_at_receipt_stage_without_blocking": "RECEIPT_FIFO_1：DEV 普查（实测核对行号）：bash -x 运行新写出的 mktemp 桩，真实 communicate(timeout=10)（:454-499、:505-551、:559-600）；其中一个在串行全量里超过原 3 s 预算，eea8deb 放宽到 10 s",
@@ -583,8 +519,6 @@
   "test_cases.test_ufm_partial_notice_workflow": "v3.1.6 C1-I065：A.6风险类型同R611：模块经test_ufm_monitor_cron_workflow的staged harness运行真实cron.sh与ufm-ibdiagnet.sh（fake SSH/SCP、fake docker），该模块本身已按R611整模块在quiet；同一harness的真实staged UFM cron/bash与fake remote collector进程不与之并行（agentC1-I065.report.md :165、:197第3项）。",
   "test_cases.test_helper_info_collect_full": "R1 WP20: 逐条真实计时（--commands 1s、两次 sleep 3 对 5s），含真实进程组回收与类夹具，整模块串行；不改原超时与断言。"
  },
- "runtime_skips": {
-  "setUpClass (test_cases.test_private_documentation_contract.PrivateDocumentationContractTests)": "private documentation tier absent in public checkout"
- },
+ "runtime_skips": {},
  "leftover_allowlist": {}
 }

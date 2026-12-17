@@ -9,6 +9,7 @@ atomically record the exact source/test hashes that were verified.
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import fnmatch
@@ -96,25 +97,11 @@ P10_RUNTIME_RULE_BRIDGES = frozenset(
 # Keep this aligned with tools/project_contract.py.  These names describe
 # development/test data wherever they occur; they are not deployable scripts.
 
-# Exact historical test identities, not a stage-name or environment bypass.
-# Those unchanged modules keep their original staged-proof contracts. Any other
-# bytes select the ordinary V3 clean-candidate gate. Tests pin the historical
-# Git blobs independently; never refresh these hashes from current test output.
-PREFLIGHT_HISTORICAL_TESTS = {
-    "test_cases.test_public_publication_workflow":
-        "1bb652bb15f97e03e568270a57ee0a56515bc526cecd5034c6a99c031102358e",
-    "test_cases.test_public_publication_contract":
-        "3bc97396dd627830080b3bfcb0b3a340ce6cd9d19fdb377983edd26ca152db64",
-    "test_cases.test_public_project_fixture_workflow":
-        "aae51daa9f67eedd7701764289517c41defe6f264c48268e92faded9ee60849d",
-    "test_cases.test_public_s_phase_workflow":
-        "81c3a2606c66aa1b9cee320bfeb0366fb28ff2b865abd7c7e8f577f1e0766e4f",
-}
 PREFLIGHT_INET_TESTS = frozenset({
-    "test_cases.test_public_publication_workflow",
     "test_cases.test_ztp_release_core_review",
     "test_cases.test_runner_preflight",
 })
+PENDING_MANIFEST_SIDECAR_NAME = "pending_manifest_sidecar.json"
 
 
 class ImpactError(RuntimeError):
@@ -776,10 +763,150 @@ def _complete_support_snapshot(root: Path, manifest: Mapping) -> dict[str, str]:
     return complete
 
 
+def _is_internal_private_submodule_path(path: str) -> bool:
+    """Return True when *path* is a governed internal non-dunder _*.py module."""
+    parts = path.split("/")
+    if len(parts) < 2 or not path.endswith(".py"):
+        return False
+    basename = parts[-1]
+    if not basename.startswith("_") or basename.startswith("__"):
+        return False
+    if (
+        parts[0] in NON_SOURCE_ROOTS
+        or parts[0].startswith(".codex_tmp")
+        or any(part.startswith("99-output") for part in parts)
+        or path in GENERATED_RUNTIME_SCRIPTS
+    ):
+        return False
+    try:
+        return path_disposition(path) == "production"
+    except ValueError:
+        return False
+
+
+def _has_cli_main_entrypoint(path: Path) -> bool:
+    """Detect `if __name__ == '__main__':` CLI entrypoints via AST."""
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError, ValueError) as exc:
+        raise ImpactError(f"cannot parse private submodule {path}: {exc}") from exc
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            has_dunder_name = any(
+                isinstance(op, ast.Name) and op.id == "__name__"
+                for op in operands
+            )
+            has_main_literal = any(
+                isinstance(op, ast.Constant) and op.value == "__main__"
+                for op in operands
+            )
+            if has_dunder_name and has_main_literal:
+                return True
+    return False
+
+
+def _parse_private_submodule_consumers(
+    root: Path, manifest: Mapping,
+) -> dict[str, list[str]]:
+    raw = manifest.get("private_submodule_consumers", {})
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ImpactError("private_submodule_consumers must be an object")
+    parsed: dict[str, list[str]] = {}
+    for raw_key, raw_consumers in raw.items():
+        if not isinstance(raw_key, str) or not raw_key:
+            raise ImpactError(
+                "private_submodule_consumers keys must be non-empty strings"
+            )
+        normalized = normalize_relative(root, raw_key)
+        if normalized != raw_key or not _is_internal_private_submodule_path(normalized):
+            raise ImpactError(
+                "private_submodule_consumers key must be a canonical "
+                f"internal _*.py path: {raw_key}"
+            )
+        consumers = _string_list(
+            raw_consumers, f"private_submodule_consumers.{normalized}",
+        )
+        normalized_consumers = [normalize_relative(root, item) for item in consumers]
+        if normalized_consumers != consumers:
+            raise ImpactError(
+                f"private_submodule_consumers.{normalized} contains non-canonical consumer path"
+            )
+        parsed[normalized] = normalized_consumers
+    return parsed
+
+
+def _merge_optional_manifest_sidecar(manifest_path: Path, manifest: dict) -> dict:
+    sidecar_path = manifest_path.parent / PENDING_MANIFEST_SIDECAR_NAME
+    if not os.path.lexists(sidecar_path):
+        return manifest
+    sidecar = read_json_regular(sidecar_path)
+    allowed = {
+        "schema_version",
+        "private_submodule_consumers",
+        "scripts",
+        "test_suites",
+        "test_rules",
+        "workflows",
+        "tracked_support",
+        "path_rules",
+    }
+    unknown = sorted(set(sidecar) - allowed)
+    if unknown:
+        raise ImpactError(
+            f"{PENDING_MANIFEST_SIDECAR_NAME} has unknown keys: {', '.join(unknown)}"
+        )
+    if "schema_version" in sidecar and sidecar["schema_version"] != 1:
+        raise ImpactError(f"{PENDING_MANIFEST_SIDECAR_NAME} schema_version must be 1")
+    merged = dict(manifest)
+    for dict_key in ("scripts", "private_submodule_consumers"):
+        if dict_key not in sidecar:
+            continue
+        extra_map = sidecar[dict_key]
+        if not isinstance(extra_map, dict):
+            raise ImpactError(f"{PENDING_MANIFEST_SIDECAR_NAME}.{dict_key} must be an object")
+        base_map = dict(merged.get(dict_key) or {})
+        overlap = sorted(set(base_map) & set(extra_map))
+        if overlap:
+            raise ImpactError(
+                f"{PENDING_MANIFEST_SIDECAR_NAME}.{dict_key} duplicates keys: {', '.join(overlap)}"
+            )
+        base_map.update(extra_map)
+        merged[dict_key] = base_map
+    if "test_suites" in sidecar:
+        extra_suites = sidecar["test_suites"]
+        if not isinstance(extra_suites, dict):
+            raise ImpactError(
+                f"{PENDING_MANIFEST_SIDECAR_NAME}.test_suites must map suite_id -> test list"
+            )
+        suites_copy = [dict(item, tests=list(item.get("tests", ()))) for item in merged.get("test_suites", ())]
+        by_id = {item.get("id"): item for item in suites_copy}
+        for suite_id, extra_tests in extra_suites.items():
+            if suite_id not in by_id:
+                raise ImpactError(
+                    f"{PENDING_MANIFEST_SIDECAR_NAME}.test_suites names unknown suite: {suite_id}"
+                )
+            by_id[suite_id]["tests"].extend(
+                _string_list(extra_tests, f"{PENDING_MANIFEST_SIDECAR_NAME}.test_suites.{suite_id}")
+            )
+        merged["test_suites"] = suites_copy
+    for list_key in ("test_rules", "workflows", "tracked_support", "path_rules"):
+        if list_key not in sidecar:
+            continue
+        extra_list = sidecar[list_key]
+        if not isinstance(extra_list, list):
+            raise ImpactError(f"{PENDING_MANIFEST_SIDECAR_NAME}.{list_key} must be a list")
+        merged[list_key] = [*list(merged.get(list_key, ())), *extra_list]
+    return merged
+
+
 def load_and_validate_manifest(root: Path, manifest_path: Path) -> dict:
     manifest = read_json_regular(manifest_path)
     if manifest.get("schema_version") != 1:
         raise ImpactError("impact manifest schema_version must be 1")
+    manifest = _merge_optional_manifest_sidecar(manifest_path, manifest)
 
     # Invocation-local inventory only. Each reference is checked at use, and
     # the complete catalog is rediscovered below; never cache across cycles.
@@ -835,13 +962,17 @@ def load_and_validate_manifest(root: Path, manifest_path: Path) -> dict:
         raise ImpactError("scripts must be an object of path -> canonical path")
     if not all(isinstance(k, str) and isinstance(v, str) for k, v in recorded_scripts.items()):
         raise ImpactError("scripts entries must map strings to strings")
+    private_consumers = _parse_private_submodule_consumers(root, manifest)
+    effective_scripts = dict(recorded_scripts)
+    for private_path in private_consumers:
+        effective_scripts.setdefault(private_path, private_path)
     actual_scripts = discover_source_scripts(root)
-    if recorded_scripts != actual_scripts:
-        missing = sorted(set(actual_scripts) - set(recorded_scripts))
-        stale = sorted(set(recorded_scripts) - set(actual_scripts))
+    if effective_scripts != actual_scripts:
+        missing = sorted(set(actual_scripts) - set(effective_scripts))
+        stale = sorted(set(effective_scripts) - set(actual_scripts))
         wrong = sorted(
-            path for path in set(recorded_scripts) & set(actual_scripts)
-            if recorded_scripts[path] != actual_scripts[path]
+            path for path in set(effective_scripts) & set(actual_scripts)
+            if effective_scripts[path] != actual_scripts[path]
         )
         details = []
         if missing:
@@ -851,6 +982,27 @@ def load_and_validate_manifest(root: Path, manifest_path: Path) -> dict:
         if wrong:
             details.append("canonical-changed=" + ", ".join(wrong))
         raise ImpactError("source inventory differs from manifest: " + "; ".join(details))
+
+    for private_path, consumers in private_consumers.items():
+        if actual_scripts.get(private_path) != private_path or (root / private_path).is_symlink():
+            raise ImpactError(
+                f"private_submodule_consumers entry must be a regular non-symlink file: {private_path}"
+            )
+        if _has_cli_main_entrypoint(root / private_path):
+            raise ImpactError(
+                f"private_submodule_consumers cannot wrap a CLI __main__ entrypoint: {private_path}"
+            )
+        for consumer in consumers:
+            if consumer in private_consumers:
+                raise ImpactError(
+                    f"private_submodule_consumers.{private_path} must name "
+                    f"non-private consumer scripts: {consumer}"
+                )
+            if consumer not in recorded_scripts or consumer not in actual_scripts:
+                raise ImpactError(
+                    f"private_submodule_consumers.{private_path} references "
+                    f"unknown consumer script: {consumer}"
+                )
 
     rules = manifest.get("test_rules")
     if not isinstance(rules, list) or not rules:
@@ -897,9 +1049,13 @@ def load_and_validate_manifest(root: Path, manifest_path: Path) -> dict:
 
     no_direct_rule = [
         path for path in actual_scripts
-        if not any(path_matches(path, rule["paths"]) for rule in rules)
+        if path not in private_consumers
+        and not any(path_matches(path, rule["paths"]) for rule in rules)
     ]
-    no_workflow = [path for path, count in workflow_membership.items() if count == 0]
+    no_workflow = [
+        path for path, count in workflow_membership.items()
+        if path not in private_consumers and count == 0
+    ]
     if no_direct_rule:
         raise ImpactError("scripts without direct tests: " + ", ".join(no_direct_rule))
     if no_workflow:
@@ -940,7 +1096,7 @@ def load_and_validate_manifest(root: Path, manifest_path: Path) -> dict:
         normalized_support.append(normalized)
         if not any(path_matches(normalized, rule["paths"]) for rule in path_rules):
             raise ImpactError(f"tracked support lacks a path rule: {relative}")
-    governed = set(recorded_scripts) | set(normalized_support)
+    governed = set(effective_scripts) | set(normalized_support)
     ungoverned_deployment = sorted(deployment_authority_paths(root) - governed)
     if ungoverned_deployment:
         raise ImpactError(
@@ -953,6 +1109,11 @@ def load_and_validate_manifest(root: Path, manifest_path: Path) -> dict:
             sha256_support_path(root, normalized)
     if discover_tests(root) != available_tests:
         raise ImpactError("test module inventory changed during manifest validation")
+    if effective_scripts != recorded_scripts:
+        manifest = {
+            **manifest,
+            "scripts": dict(sorted(effective_scripts.items())),
+        }
     return manifest
 
 
@@ -971,8 +1132,14 @@ def make_snapshot(root: Path, manifest_path: Path, manifest: Mapping) -> Snapsho
         relative: complete_support.get(relative) or sha256_support_path(root, relative)
         for relative in manifest.get("tracked_support", [])
     }
+    manifest_digest = sha256_file(manifest_path)
+    sidecar_path = manifest_path.parent / PENDING_MANIFEST_SIDECAR_NAME
+    if os.path.lexists(sidecar_path):
+        manifest_digest = hashlib.sha256(
+            (manifest_digest + "\0" + sha256_file(sidecar_path)).encode("ascii")
+        ).hexdigest()
     return Snapshot(
-        manifest_sha256=sha256_file(manifest_path),
+        manifest_sha256=manifest_digest,
         scripts=script_state,
         tests=tests,
         support=support,
@@ -1048,16 +1215,61 @@ def _tests_for_source(manifest: Mapping, source: str) -> tuple[set[str], list[st
     return selected, reasons
 
 
+def _tests_for_private_submodule(
+    manifest: Mapping,
+    inventory: Mapping[str, str],
+    private_consumers: Mapping[str, Sequence[str]],
+    private_path: str,
+) -> tuple[set[str], list[str]]:
+    selected, reasons = _tests_for_source(manifest, private_path)
+    expanded_consumers: list[str] = []
+    seen_consumers: set[str] = set()
+    for consumer in private_consumers[private_path]:
+        if consumer in private_consumers:
+            raise ImpactError(
+                f"private_submodule_consumers.{private_path} must name "
+                f"non-private consumer scripts: {consumer}"
+            )
+        if consumer not in inventory:
+            raise ImpactError(
+                f"private_submodule_consumers.{private_path} references "
+                f"unknown consumer script: {consumer}"
+            )
+        canonical = inventory[consumer]
+        for candidate, target in sorted(inventory.items()):
+            if (
+                target == canonical
+                and candidate not in private_consumers
+                and candidate not in seen_consumers
+            ):
+                seen_consumers.add(candidate)
+                expanded_consumers.append(candidate)
+    for consumer_path in expanded_consumers:
+        inherited_tests, inherited_reasons = _tests_for_source(manifest, consumer_path)
+        selected.update(inherited_tests)
+        reasons.extend(
+            f"private submodule {private_path} -> {reason}"
+            for reason in inherited_reasons
+        )
+    return selected, reasons
+
+
 def select_tests(
     root: Path,
     manifest: Mapping,
     changed_paths: Iterable[str],
     pending: PendingChanges,
 ) -> Selection:
+    private_consumers = _parse_private_submodule_consumers(root, manifest)
     selection = Selection(tests=set(manifest["baseline_tests"]))
-    inventory: Mapping[str, str] = manifest["scripts"]
+    inventory: dict[str, str] = dict(manifest["scripts"])
+    for private_path in private_consumers:
+        inventory.setdefault(private_path, private_path)
     requested = {normalize_relative(root, path) for path in changed_paths}
-    requested.update(path for path in pending.scripts if path in inventory)
+    requested.update(
+        path for path in pending.scripts
+        if path in inventory or _is_internal_private_submodule_path(path)
+    )
     requested.update(pending.support)
     for test_id in pending.tests:
         if test_id in discover_tests(root):
@@ -1082,11 +1294,20 @@ def select_tests(
     known_tests = discover_tests(root)
     for path in sorted(expanded):
         selection.changed_paths.add(path)
+        if path in private_consumers:
+            tests, reasons = _tests_for_private_submodule(
+                manifest, inventory, private_consumers, path,
+            )
+            selection.tests.update(tests)
+            selection.reasons.extend(reasons)
+            continue
         if path in inventory:
             tests, reasons = _tests_for_source(manifest, path)
             selection.tests.update(tests)
             selection.reasons.extend(reasons)
             continue
+        if _is_internal_private_submodule_path(path):
+            raise ImpactError(f"unmapped internal private submodule: {path}")
         if path.startswith("test_cases/test_") and path.endswith(".py"):
             test_id = "test_cases." + Path(path).stem
             if test_id in known_tests:
@@ -1396,171 +1617,6 @@ def atomic_write_approvals(
             pass
 
 
-def _load_preflight_authority(root: Path):
-    """Import the existing authority predicate without executing its tests."""
-    path = root / "test_cases/test_public_publication_workflow.py"
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ImpactError("public clean-state authority is not a regular file")
-    name = "_impact_preflight_authority"
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImpactError("public clean-state authority cannot be imported")
-    module = importlib.util.module_from_spec(spec)
-    previous = sys.modules.get(name)
-    sys.modules[name] = module
-    try:
-        with _private_bytecode_namespace():
-            _exec_current_source(spec, module)
-    finally:
-        if previous is None:
-            sys.modules.pop(name, None)
-        else:
-            sys.modules[name] = previous
-    return module
-
-
-def _git_blob_oid(payload: bytes, oid_width: int) -> str:
-    framed = b"blob " + str(len(payload)).encode("ascii") + b"\0" + payload
-    if oid_width == 40:
-        return hashlib.sha1(framed).hexdigest()
-    if oid_width == 64:
-        return hashlib.sha256(framed).hexdigest()
-    raise ValueError("unsupported Git object identity width")
-
-
-def _worktree_differs_from_index(root: Path, authority) -> bool:
-    """Compare reported worktree candidates to index blobs without refreshing it."""
-    candidates = authority._git_run(
-        root, ["diff-files", "--name-only", "-z", "--"],
-    )
-    if candidates.returncode != 0:
-        raise ValueError("Git worktree candidate scan failed")
-    for encoded in filter(None, candidates.stdout.split(b"\0")):
-        relative = os.fsdecode(encoded)
-        staged = authority._git_run(
-            root, ["ls-files", "--stage", "-z", "--", relative],
-        )
-        records = [record for record in staged.stdout.split(b"\0") if record]
-        if staged.returncode != 0 or len(records) != 1 or b"\t" not in records[0]:
-            return True
-        header, listed = records[0].split(b"\t", 1)
-        fields = header.split()
-        if len(fields) != 3 or fields[2] != b"0" or listed != encoded:
-            return True
-        index_mode = fields[0].decode("ascii", "strict")
-        index_oid = fields[1].decode("ascii", "strict")
-        path = root / relative
-        try:
-            metadata = path.lstat()
-            if stat.S_ISLNK(metadata.st_mode):
-                worktree_mode = "120000"
-                payload = os.fsencode(os.readlink(path))
-            elif stat.S_ISREG(metadata.st_mode):
-                worktree_mode = "100755" if metadata.st_mode & 0o111 else "100644"
-                payload = path.read_bytes()
-            else:
-                return True
-        except OSError:
-            return True
-        if worktree_mode != index_mode:
-            return True
-        if _git_blob_oid(payload, len(index_oid)) != index_oid:
-            return True
-    return False
-
-
-def _preflight_clean_candidate(root: Path, selected: set[str]) -> None:
-    git_entry = root / ".git"
-    try:
-        git_mode = git_entry.lstat().st_mode
-    except OSError:
-        git_mode = 0
-    if stat.S_ISREG(git_mode):
-        raise ImpactError(
-            "EFF E-3: linked Git worktree cannot supply the public authority's "
-            ".git/index proof; run this proof from the repository's main checkout"
-        )
-    current_candidate = False
-    for test_id in sorted(selected):
-        path = root / (test_id.replace(".", "/") + ".py")
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise ImpactError(
-                "EFF E-3: selected public authority is unavailable; restore the "
-                f"regular authority module {test_id} and rerun this preflight"
-            )
-        if sha256_file(path) != PREFLIGHT_HISTORICAL_TESTS[test_id]:
-            current_candidate = True
-    if not current_candidate:
-        # This is only dispatch, not a successful staged-proof attestation.
-        # The unchanged historical tests still check their full contract.
-        return
-    try:
-        authority = _load_preflight_authority(root)
-        captured_head = authority._head(root)
-        ledger = (root / authority.P_LEDGER_PATH).read_bytes()
-    except Exception as exc:
-        raise ImpactError(
-            "EFF E-3: selected public authority or Git metadata is unavailable; "
-            "repair the main checkout's Git metadata and rerun this preflight; "
-            f"required Git/authority checks must succeed ({exc})"
-        ) from exc
-    try:
-        # The SAME predicate used by public/historical authority tests. In
-        # particular, ledger-only dirt is not a special preflight exception.
-        authority._assert_clean_and_ledger(root, ledger, captured_head)
-    except Exception as exc:
-        try:
-            index_path = root / ".git/index"
-            index_before = index_path.read_bytes()
-            index_metadata = index_path.lstat()
-            staged = authority._git_run(
-                root, ["diff-index", "--cached", "--quiet", captured_head, "--"],
-            )
-            unstaged = _worktree_differs_from_index(root, authority)
-            untracked = authority._git_run(
-                root, ["ls-files", "--others", "--exclude-standard", "-z"],
-            )
-            index_after = index_path.read_bytes()
-            after_metadata = index_path.lstat()
-        except Exception as probe_exc:
-            raise ImpactError(
-                "EFF E-3: selected public authority or Git metadata is unavailable; "
-                "repair the main checkout's Git metadata and rerun this preflight; "
-                f"required Git/authority checks must succeed ({probe_exc})"
-            ) from probe_exc
-        if (
-            staged.returncode not in (0, 1) or untracked.returncode != 0
-            or index_before != index_after
-            or (index_metadata.st_dev, index_metadata.st_ino, index_metadata.st_mode)
-            != (after_metadata.st_dev, after_metadata.st_ino, after_metadata.st_mode)
-            or authority._head(root) != captured_head
-        ):
-            raise ImpactError(
-                "EFF E-3: selected public authority or Git metadata is unavailable; "
-                "repair the main checkout's Git metadata and rerun this preflight; "
-                "required Git/authority checks must succeed"
-            ) from exc
-        if staged.returncode or unstaged or untracked.stdout:
-            raise ImpactError(
-                "EFF E-3: selected public authority found staged, unstaged, "
-                "untracked, or ledger changes; commit the reviewed source/test "
-                "candidate after review and rerun this preflight; "
-                f"required Git/authority checks must succeed ({exc})"
-            ) from exc
-        if str(exc) != "P clean checkout has changed or untracked content":
-            raise ImpactError(
-                "EFF E-3: selected public authority or Git metadata is unavailable; "
-                "repair the main checkout's Git metadata and rerun this preflight; "
-                f"required Git/authority checks must succeed ({exc})"
-            ) from exc
-        raise ImpactError(
-            "EFF E-3: selected public authority found content-identical stat dirt; "
-            "run `git status` to refresh the index, then rerun this preflight; "
-            "commit only if Git still reports reviewed source/test changes; "
-            f"required Git/authority checks must succeed ({exc})"
-        ) from exc
-
-
 def _preflight_loopback_bind() -> None:
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1579,9 +1635,6 @@ def _preflight_loopback_bind() -> None:
 def preflight_selection(root: Path, selection: Selection) -> None:
     """Read-only capability checks for the effective modules, never approval."""
     effective = set(discover_tests(root)) if selection.full_suite else selection.tests
-    public_authorities = set(effective).intersection(PREFLIGHT_HISTORICAL_TESTS)
-    if public_authorities:
-        _preflight_clean_candidate(root, public_authorities)
     if PREFLIGHT_INET_TESTS.intersection(effective):
         _preflight_loopback_bind()
 

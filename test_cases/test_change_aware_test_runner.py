@@ -92,7 +92,6 @@ RUNNER = load_runner()
 # module-alias borrower: that would add selections that never ran before.
 FORMER_REEXPORT_EDGES = (
     ("test_cases.test_p2p_selection_workflow", "test_cases.test_load_release_transaction"),
-    ("test_cases.test_private_documentation_contract", "test_cases.test_documentation_catalog"),
     ("test_cases.test_finished_project_lifecycle", "test_cases.test_finished_project_rehydrate"),
 )
 
@@ -158,7 +157,6 @@ DEFAULT_AUTHORITY_PATTERNS = (
     "ztp/config/cumulus/default*.yaml",
     "ztp/config/nvos/default*.yaml",
 )
-IBSW225_FIXTURE_SUPPORT_PATTERN = "test_cases/ibsw225_fixture_support/*.py"
 EXPECTED_TEMPLATE_AUTHORITY_NAMES = {
     "_bridge_l2vlans.yaml.j2",
     "_dhcp_relay.yaml.j2",
@@ -1161,32 +1159,9 @@ class ImpactManifestTests(unittest.TestCase):
                 "ztp/config/nvos/template/P2P/02-port-mapping.log",
                 "ztp/config/nvos/template/P2P/03-splitter.log",
                 "ztp/templates/ztp.json",
-                "test_cases/ibsw225_fixture_support/runtime_source_support.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_upgrade_cli.py",
                 "test_cases/fixtures/nvos-system-health.txt",
                 "test_cases/fixtures/nvos-25.02.8008-system-version.txt",
                 "test_cases/fixtures/nvos-six-cpld-firmware.txt",
-                "test_cases/ibsw225_fixture_support/_fixture_test_known_hosts.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_manual_execution.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_nvos_observations.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_three_component_workflow.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_access_recovery.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_grouped_summary.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_runtime_budgets.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_os_alternatives.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_input_isolation.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_health_upgrade_gate.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_compact_summary.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_os_download_telemetry.py",
-                "test_cases/ibsw225_fixture_support/_fixture_test_standalone_links.py",
-                "test_cases/ibsw225_fixture_support/fixed_fixture_registry.py",
-                "test_cases/ibsw225_fixture_support/legacy_shell_workflow.py",
-                "test_cases/ibsw3_scp_test_isolation.py",
-                "test_cases/ibsw3_scp_request_test_isolation.py",
-                "test_cases/ibsw3_scp_cpld_test_isolation.py",
-                "test_cases/fixtures/native-cpld-template-pre-os22.sh.txt",
-                "test_cases/fixtures/native-cpld-template-with-os22.sh.txt",
-                "test_cases/native_bios_flow.py",
                 "test_cases/native_bios_isolation.py",
                 "test_cases/native_bios_physical_io.py",
                 "test_cases/native_bios_safe_image.py",
@@ -1199,25 +1174,7 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases/native_os_safe_image.py",
                 "test_cases/native_os_stub_sources.py",
                 "test_cases/native_os_test_isolation.py",
-                "test_cases/scp_foreign_probe_fixture.py",
-                "test_cases/scp_main_selector_fixture.py",
-                "test_cases/scp_native_cli_fixture_v2.py",
-                "test_cases/scp_native_cpld_bridge_fixture.py",
                 "test_cases/scp_native_cpld_bridge_isolation.py",
-                "test_cases/scp_native_os_manager_fixture.py",
-                "test_cases/scp_native_source_preflight_fixture.py",
-                "test_cases/scp_source_cli_fixture.py",
-                "test_cases/scp_stdin_cpld_protocol_fixture.py",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/before/tools/ibsw_upgrade_driver.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/before/tools/ibsw_upgrade_executor.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/before/tools/ibsw_upgrade_component.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/before/infiniband/bringup/xdr-upgrade/upgrade-component.sh.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/display/before/infiniband/bringup/xdr-upgrade/upgrade.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/tools/ibsw_upgrade_driver.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/tools/ibsw_upgrade_executor.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/tools/ibsw_upgrade_component.py.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/os22/candidate/infiniband/bringup/xdr-upgrade/upgrade-component.sh.txt",
-                "test_cases/fixtures/ibsw3-source-inverse/display/candidate/infiniband/bringup/xdr-upgrade/upgrade.py.txt",
                 "test_cases/ibsw_switch_sim.py",
                 "monitor/issue-tracker/cabletracker/mapping_v4.json",
                 "test_cases/issue_tracker_template.py",
@@ -1249,22 +1206,9 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/template/ib.csv",
                 # v3.1.5 WP-9 P050: the exact shared initial-setup test helper.
                 "test_cases/initial_setup_jump_fixture.py",
-                # v3.1.6 A.5 batch: tracked_support of the batch.
-                "test_cases/ns1_monitor_stop_source_layer.py",
-                "test_cases/ns2_load_report_source_layer.py",
-                "test_cases/ns3_load_report_source_layer.py",
-                # R1 private rehearsal: exact reviewed inert fixtures and owned test helpers.
-                "test_cases/fixtures/ibsw-a6-historical-project-pointer.v1.txt",
-                "test_cases/fixtures/ibsw-a6-native34-provider-prefix.v1.txt",
-                "test_cases/fixtures/ibsw-a6-project-pointer-data.v1.txt",
-                "test_cases/fixtures/ibsw-a6-ready-display.spans.txt",
-                "test_cases/fixtures/ibsw-a6-source-inverse.spans.txt",
-                "test_cases/fixtures/ibsw-a6-u2-pipeline-history.v1.txt",
-                "test_cases/ibsw225_fixture_support/historical_project_pointer_data.py",
                 "test_cases/ibsw_linux_fixture_tools.py",
                 "test_cases/ibsw_upgrade_runtime_fixture.py",
                 "test_cases/initial_setup_public_workflow_vector.py",
-                "test_cases/native_v2_source_cohort.py",
                 "DAY0-Prepare/template/p2p-rules/01-inventory.log",
                 "DAY0-Prepare/template/p2p-rules/02-port-mapping.log",
                 "DAY0-Prepare/template/p2p-rules/03-splitter.log",
@@ -1400,9 +1344,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases.test_project_contracts",
                 "test_cases.test_upload_package_contract",
                 "test_cases.test_deployment_writer_lock",
-                "test_cases.test_public_publication_contract",
-                "test_cases.test_public_publication_workflow",
-                "test_cases.test_public_publication_v3_overlap",
             }),
             ("infra/dependencies.json", {
                 "test_cases.test_deps_table",
@@ -1503,12 +1444,11 @@ class ImpactManifestTests(unittest.TestCase):
             rule for rule in manifest["path_rules"]
             if rule.get("complete_tracked_support") is True
         ]
-        # The third rule, the IBSW 2.25 fixture support, came with codex 4693d8d (2026-10-19).
-        self.assertEqual(4, len(complete))
+        self.assertEqual(3, len(complete))
         by_paths = {tuple(rule["paths"]): rule for rule in complete}
         self.assertEqual(
             {TEMPLATE_AUTHORITY_PATTERN, *DEFAULT_AUTHORITY_PATTERNS,
-             IBSW225_FIXTURE_SUPPORT_PATTERN, "DAY0-Prepare/template/p2p-rules/*"},
+             "DAY0-Prepare/template/p2p-rules/*"},
             {path for paths in by_paths for path in paths},
         )
         template_rule = by_paths[(TEMPLATE_AUTHORITY_PATTERN,)]
@@ -2096,6 +2036,307 @@ class ImpactManifestTests(unittest.TestCase):
     def test_manifest_entries_naming_a_former_borrower_also_name_its_definer(self):
         manifest = RUNNER.load_and_validate_manifest(ROOT, MANIFEST_PATH)
         self.assertEqual([], former_reexport_manifest_gaps(manifest))
+
+
+class PrivateSubmoduleConsumersTests(unittest.TestCase):
+    """ARCH-A4: internal non-CLI _*.py submodules inherit consumer direct + workflow tests."""
+
+    BASE = "test_cases.test_baseline_probe"
+    DIRECT_A = "test_cases.test_consumer_a_direct"
+    WORKFLOW_A = "test_cases.test_consumer_a_workflow"
+    DIRECT_B = "test_cases.test_consumer_b_direct"
+    WORKFLOW_B = "test_cases.test_consumer_b_workflow"
+    ALIAS_DIRECT = "test_cases.test_consumer_alias_direct"
+    ALL_TESTS = (BASE, DIRECT_A, WORKFLOW_A, DIRECT_B, WORKFLOW_B, ALIAS_DIRECT)
+
+    def _build_fixture(
+        self,
+        root: Path,
+        *,
+        extra_files: dict[str, str] | None = None,
+        private_consumers: object = None,
+        include_private_in_scripts: bool = False,
+    ) -> tuple[Path, dict]:
+        for relative in (
+            "tools/sync-code.py",
+            "infra/docker/activate.py",
+            "tools/_package_common.py",
+        ):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+        (root / "tools/sync-code.py").write_text(
+            "ROOT_CODE_PATTERNS = ()\n"
+            "def matching_files(root, patterns): return ()\n",
+            encoding="utf-8",
+        )
+        (root / "infra/docker/activate.py").write_text(
+            "def image_source_paths(root): return ()\n",
+            encoding="utf-8",
+        )
+        (root / "tools/_package_common.py").write_text(
+            "def deployment_archive_source_paths(root): return ()\n",
+            encoding="utf-8",
+        )
+        (root / "tools/entry-a.py").write_text(
+            "def run_a():\n    return 'a'\n",
+            encoding="utf-8",
+        )
+        (root / "monitor/entry-b.py").parent.mkdir(parents=True, exist_ok=True)
+        (root / "monitor/entry-b.py").write_text(
+            "def run_b():\n    return 'b'\n",
+            encoding="utf-8",
+        )
+        (root / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
+        (root / "ethernet/monitor/entry-b.py").symlink_to("../../monitor/entry-b.py")
+        for relative, body in (extra_files or {}).items():
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+
+        (root / "test_cases").mkdir(parents=True, exist_ok=True)
+        for test_id in self.ALL_TESTS:
+            (root / (test_id.replace(".", "/") + ".py")).write_text(
+                '"""Fixture test."""\nimport unittest\n',
+                encoding="utf-8",
+            )
+        (root / "requirements-container-top-level.lock").write_text(
+            "# fixture lock\n",
+            encoding="utf-8",
+        )
+
+        scripts = {
+            "ethernet/monitor/entry-b.py": "monitor/entry-b.py",
+            "infra/docker/activate.py": "infra/docker/activate.py",
+            "monitor/entry-b.py": "monitor/entry-b.py",
+            "tools/_package_common.py": "tools/_package_common.py",
+            "tools/entry-a.py": "tools/entry-a.py",
+            "tools/sync-code.py": "tools/sync-code.py",
+        }
+        if include_private_in_scripts and isinstance(private_consumers, dict):
+            for key in private_consumers:
+                if isinstance(key, str):
+                    scripts[key] = key
+
+        manifest: dict[str, object] = {
+            "schema_version": 1,
+            "baseline_tests": [self.BASE],
+            "test_suites": [
+                {"id": "fixture-suite", "description": "fixture", "tests": list(self.ALL_TESTS)},
+            ],
+            "scripts": dict(sorted(scripts.items())),
+            "test_rules": [
+                {"id": "entry-a-direct", "paths": ["tools/entry-a.py"], "tests": [self.DIRECT_A]},
+                {"id": "entry-b-direct", "paths": ["monitor/entry-b.py"], "tests": [self.DIRECT_B]},
+                {"id": "entry-b-alias-direct", "paths": ["ethernet/monitor/entry-b.py"], "tests": [self.ALIAS_DIRECT]},
+                {
+                    "id": "selectors-direct",
+                    "paths": ["tools/sync-code.py", "infra/docker/activate.py", "tools/_package_common.py"],
+                    "tests": [self.BASE],
+                },
+            ],
+            "workflows": [
+                {
+                    "id": "entry-a-workflow",
+                    "members": ["tools/entry-a.py", "tools/sync-code.py"],
+                    "tests": [self.WORKFLOW_A],
+                },
+                {
+                    "id": "entry-b-workflow",
+                    "members": ["monitor/entry-b.py", "ethernet/monitor/entry-b.py", "infra/docker/activate.py", "tools/_package_common.py"],
+                    "tests": [self.WORKFLOW_B],
+                },
+            ],
+            "tracked_support": ["requirements-container-top-level.lock"],
+            "path_rules": [
+                {"paths": ["requirements-container-top-level.lock"], "full_suite": True},
+            ],
+        }
+        if private_consumers is not None:
+            manifest["private_submodule_consumers"] = private_consumers
+        manifest_path = root / "test_cases/script_test_manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        return manifest_path, manifest
+
+    def test_single_and_multi_consumer_private_submodules_inherit_union_tests(self):
+        for include_in_scripts in (False, True):
+            with self.subTest(include_in_scripts=include_in_scripts), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                manifest_path, _raw = self._build_fixture(
+                    root,
+                    extra_files={
+                        "tools/_single_helper.py": "def helper_a():\n    return 1\n",
+                        "ztp/tools/_shared_helper.py": "def helper_ab():\n    return 2\n",
+                        "monitor/tools/_monitor_helper.py": "def helper_b():\n    return 3\n",
+                    },
+                    private_consumers={
+                        "tools/_single_helper.py": ["tools/entry-a.py"],
+                        "ztp/tools/_shared_helper.py": ["tools/entry-a.py", "monitor/entry-b.py"],
+                        "monitor/tools/_monitor_helper.py": ["monitor/entry-b.py"],
+                    },
+                    include_private_in_scripts=include_in_scripts,
+                )
+                validated = RUNNER.load_and_validate_manifest(root, manifest_path)
+                snapshot = RUNNER.make_snapshot(root, manifest_path, validated)
+                self.assertIn("tools/_single_helper.py", snapshot.scripts)
+                self.assertIn("ztp/tools/_shared_helper.py", snapshot.scripts)
+                self.assertIn("monitor/tools/_monitor_helper.py", snapshot.scripts)
+
+                single = RUNNER.select_tests(
+                    root, validated, ["tools/_single_helper.py"], RUNNER.PendingChanges(),
+                )
+                self.assertFalse(single.full_suite, single.reasons)
+                self.assertEqual(
+                    {self.BASE, self.DIRECT_A, self.WORKFLOW_A},
+                    single.tests,
+                )
+
+                union = RUNNER.select_tests(
+                    root, validated, ["ztp/tools/_shared_helper.py"], RUNNER.PendingChanges(),
+                )
+                self.assertFalse(union.full_suite, union.reasons)
+                self.assertEqual(
+                    {
+                        self.BASE,
+                        self.DIRECT_A,
+                        self.WORKFLOW_A,
+                        self.DIRECT_B,
+                        self.ALIAS_DIRECT,
+                        self.WORKFLOW_B,
+                    },
+                    union.tests,
+                )
+
+                # Pending hash change without explicit --changed also selects inherited tests.
+                approvals = RUNNER.snapshot_as_json(snapshot)
+                (root / "monitor/tools/_monitor_helper.py").write_text(
+                    "def helper_b():\n    return 4\n",
+                    encoding="utf-8",
+                )
+                after = RUNNER.make_snapshot(root, manifest_path, validated)
+                pending = RUNNER.detect_pending(after, approvals)
+                self.assertEqual({"monitor/tools/_monitor_helper.py"}, pending.scripts)
+                from_pending = RUNNER.select_tests(root, validated, [], pending)
+                self.assertFalse(from_pending.full_suite, from_pending.reasons)
+                self.assertEqual(
+                    {self.BASE, self.DIRECT_B, self.ALIAS_DIRECT, self.WORKFLOW_B},
+                    from_pending.tests,
+                )
+
+    def test_unmapped_empty_or_invalid_private_submodule_fails_closed(self):
+        # 1. Unmapped internal _*.py module on disk fails closed in both manifest validation and select_tests.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest_path, manifest = self._build_fixture(
+                root,
+                extra_files={"tools/_orphan_internal.py": "VALUE = 1\n"},
+            )
+            with self.assertRaisesRegex(RUNNER.ImpactError, r"unmapped=tools/_orphan_internal\.py"):
+                RUNNER.load_and_validate_manifest(root, manifest_path)
+            with self.assertRaisesRegex(RUNNER.ImpactError, r"unmapped internal private submodule: tools/_orphan_internal\.py"):
+                RUNNER.select_tests(
+                    root, manifest, ["tools/_orphan_internal.py"], RUNNER.PendingChanges(),
+                )
+
+        # 2. Empty consumer list, unknown consumer, chained private consumer, CLI __main__, or non-private name fail closed.
+        bad_cases = (
+            (
+                "empty-consumers",
+                {"tools/_empty_helper.py": "VALUE = 1\n"},
+                {"tools/_empty_helper.py": []},
+                r"private_submodule_consumers\.tools/_empty_helper\.py cannot be empty",
+            ),
+            (
+                "unknown-consumer",
+                {"tools/_unknown_consumer.py": "VALUE = 1\n"},
+                {"tools/_unknown_consumer.py": ["tools/does-not-exist.py"]},
+                r"unknown consumer script: tools/does-not-exist\.py",
+            ),
+            (
+                "chained-private-consumer",
+                {
+                    "tools/_first.py": "VALUE = 1\n",
+                    "tools/_second.py": "VALUE = 2\n",
+                },
+                {
+                    "tools/_first.py": ["tools/_second.py"],
+                    "tools/_second.py": ["tools/entry-a.py"],
+                },
+                r"non-private consumer scripts: tools/_second\.py",
+            ),
+            (
+                "cli-main-guard",
+                {"tools/_cli_disguised.py": "if __name__ == '__main__':\n    pass\n"},
+                {"tools/_cli_disguised.py": ["tools/entry-a.py"]},
+                r"CLI __main__ entrypoint: tools/_cli_disguised\.py",
+            ),
+            (
+                "public-module-name",
+                {"tools/public_helper.py": "VALUE = 1\n"},
+                {"tools/public_helper.py": ["tools/entry-a.py"]},
+                r"internal _\*\.py path",
+            ),
+            (
+                "missing-on-disk",
+                {},
+                {"tools/_missing_on_disk.py": ["tools/entry-a.py"]},
+                r"removed=tools/_missing_on_disk\.py",
+            ),
+        )
+        for label, extra_files, private_consumers, expected_error in bad_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                manifest_path, manifest = self._build_fixture(
+                    root,
+                    extra_files=extra_files,
+                    private_consumers=private_consumers,
+                )
+                with self.assertRaisesRegex(RUNNER.ImpactError, expected_error):
+                    RUNNER.load_and_validate_manifest(root, manifest_path)
+                if label == "empty-consumers":
+                    with self.assertRaisesRegex(RUNNER.ImpactError, expected_error):
+                        RUNNER.select_tests(
+                            root, manifest, ["tools/_empty_helper.py"], RUNNER.PendingChanges(),
+                        )
+
+    def test_optional_pending_manifest_sidecar_registers_batch_tests_and_submodules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest_path, _raw = self._build_fixture(
+                root,
+                extra_files={
+                    "tools/_sidecar_helper.py": "VALUE = 7\n",
+                    "test_cases/test_sidecar_batch.py": '"""Sidecar test."""\nimport unittest\n',
+                },
+            )
+            sidecar_path = root / "test_cases/pending_manifest_sidecar.json"
+            sidecar_path.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "private_submodule_consumers": {
+                        "tools/_sidecar_helper.py": ["tools/entry-a.py"],
+                    },
+                    "test_suites": {
+                        "fixture-suite": ["test_cases.test_sidecar_batch"],
+                    },
+                    "test_rules": [
+                        {
+                            "id": "sidecar-entry-a",
+                            "paths": ["tools/entry-a.py"],
+                            "tests": ["test_cases.test_sidecar_batch"],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            validated = RUNNER.load_and_validate_manifest(root, manifest_path)
+            selected = RUNNER.select_tests(
+                root, validated, ["tools/_sidecar_helper.py"], RUNNER.PendingChanges(),
+            )
+            self.assertFalse(selected.full_suite, selected.reasons)
+            self.assertEqual(
+                {self.BASE, self.DIRECT_A, self.WORKFLOW_A, "test_cases.test_sidecar_batch"},
+                selected.tests,
+            )
 
 
 class InitialSetupJumpSupportContractsTests(unittest.TestCase):
@@ -3166,20 +3407,12 @@ FROZEN_QUIET_CASES = (
     "test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_pam_rechecks_changed_project_before_any_pam_input",
     "test_cases.test_manual_applied_config::"
     "test_cases.test_manual_applied_config.MonitorLiveConfigTransportTests.test_actual_private_shell_monitor_and_manual_observe_same_raw_live_bytes",
-    "test_cases.test_public_publication_workflow::"
-    "test_cases.test_public_publication_workflow.PublicPublicationWorkflowTests.test_formal_children_share_one_isolated_dependency_capsule",
     "test_cases.test_ztp_applied_receipt::"
     "test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_at_receipt_stage_without_blocking",
     "test_cases.test_ztp_applied_receipt::"
     "test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_at_yaml_stage_without_blocking",
     "test_cases.test_ztp_applied_receipt::"
     "test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_before_stage_fsync_without_blocking",
-)
-P_SHARED_GROUP = (
-    "test_cases.test_public_project_fixture_workflow",
-    "test_cases.test_public_publication_contract",
-    "test_cases.test_public_publication_v3_overlap",
-    "test_cases.test_public_publication_workflow",
 )
 
 
@@ -3303,16 +3536,6 @@ class FullShardDirectTests(unittest.TestCase):
         }
         self.assertFalse({option for option in options if "skip" in option or "force" in option})
 
-    def test_managed_loopback_argv_allowlist_never_names_sharded_mode(self):
-        # D13: the formal-child loopback fixture is keyed to exactly three runner argv;
-        # the sharded argv exists in the runner but is never one of them.
-        self.assertIn("--sharded", {
-            option for action in RUNNER.parser()._actions for option in action.option_strings
-        })
-        text = (ROOT / "test_cases/test_public_publication_workflow.py").read_text(encoding="utf-8")
-        self.assertIn('("-B", "test_cases/run_related_tests.py", "--all", "-v"),', text)
-        self.assertNotIn("--sharded", text)
-
     def test_real_plan_has_one_quiet_lane_with_the_frozen_g5_units(self):
         plan = RUNNER.load_full_shard_plan(ROOT)
         RUNNER.validate_full_shard_plan(plan)
@@ -3326,17 +3549,19 @@ class FullShardDirectTests(unittest.TestCase):
         self.assertGreaterEqual(plan["lane_deadline_seconds"], RUNNER.FULL_SHARD_MIN_LANE_DEADLINE_SECONDS)
         self.assertGreaterEqual(RUNNER.FULL_SHARD_MIN_LANE_DEADLINE_SECONDS, 7800)
 
-    def test_real_plan_keeps_p_group_whole_and_splits_only_fixture_free_units(self):
+    def test_real_plan_splits_only_fixture_free_units_and_keeps_ufm_whole(self):
         import ast as ast_module
         plan = RUNNER.load_full_shard_plan(ROOT)
-        self.assertIn(list(P_SHARED_GROUP), plan["same_lane"])
-        lanes = {
-            unit: lane["lane"]
-            for lane in [*plan["phase_a"], plan["phase_b"]] for unit in lane["units"]
-        }
-        self.assertEqual(1, len({lanes[module] for module in P_SHARED_GROUP}))
+        self.assertEqual([], plan["same_lane"])
+        self.assertEqual({}, plan["slices"])
+        phase_a_units = [
+            unit for lane in plan["phase_a"] for unit in lane["units"]
+        ]
+        self.assertIn("test_cases.test_ufm_setup_upgrade", phase_a_units)
+        self.assertFalse(
+            any(unit.startswith("test_cases.test_ufm_setup_upgrade#") for unit in phase_a_units),
+        )
         split_modules = set(plan["slices"]) | {unit.split("::", 1)[0] for unit in FROZEN_QUIET_CASES}
-        self.assertEqual({"test_cases.test_ufm_setup_upgrade"}, set(plan["slices"]))
         for module in sorted(split_modules):
             with self.subTest(module=module):
                 tree = ast_module.parse(
@@ -3344,22 +3569,6 @@ class FullShardDirectTests(unittest.TestCase):
                 )
                 names = {node.name for node in ast_module.walk(tree) if isinstance(node, ast_module.FunctionDef)}
                 self.assertFalse(names & {"setUpModule", "tearDownModule", "setUpClass", "tearDownClass"})
-
-    def test_real_plan_cuts_ufm_setup_upgrade_into_three_slices_in_lanes_of_their_own(self):
-        # v3.1.2 BF-3 (v3.1.0 makeup 310-H7; SPLAN f741269 left the third UFM slice, which "needs the slice
-        # pins changed first and one more lane"): three slices, each alone in a phase-A lane of its own.
-        # The boundary case ids follow the measured weights and are deliberately not pinned (BF-UFM-O2).
-        plan = RUNNER.load_full_shard_plan(ROOT)
-        module = "test_cases.test_ufm_setup_upgrade"
-        self.assertEqual(2, len(plan["slices"][module]))
-        slice_lanes = [
-            lane["units"] for lane in plan["phase_a"]
-            if any(unit.startswith(module + "#") for unit in lane["units"])
-        ]
-        self.assertEqual(
-            [[module + "#0/3"], [module + "#1/3"], [module + "#2/3"]],
-            slice_lanes,
-        )
 
     def test_plan_schema_rejects_concurrent_quiet_lanes_and_malformed_units(self):
         RUNNER.validate_full_shard_plan(shard_plan())
@@ -3840,28 +4049,11 @@ class FullShardReviewFixTests(unittest.TestCase):
                 with self.assertRaisesRegex(RUNNER.ImpactError, "full shard plan: runtime_skips"):
                     RUNNER.validate_full_shard_plan(shard_plan(runtime_skips=value))
 
-    def test_real_plan_allows_only_the_private_documentation_tier_holder_skip(self):
-        # M2: the only runtime skip site of the suite is the private documentation tier
-        # gate in PrivateDocumentationContractTests.setUpClass (test_public_clean_clone_contract
-        # pins it as the unique class-level gate); it skips in checkouts without the ignored
-        # private tier and runs where the tier is present.  The reason is read from that
-        # module's source, never from the runner.
-        import ast as ast_module
-        source = (ROOT / "test_cases/test_private_documentation_contract.py").read_text(encoding="utf-8")
-        reasons = [
-            ast_module.literal_eval(node.value) for node in ast_module.parse(source).body
-            if isinstance(node, ast_module.Assign)
-            and [getattr(target, "id", None) for target in node.targets] == ["PRIVATE_TIER_SKIP_REASON"]
-        ]
-        self.assertEqual(1, len(reasons))
+    def test_real_plan_allows_zero_runtime_skips_after_seq37_retirement(self):
         plan = RUNNER.load_full_shard_plan(ROOT)
-        self.assertEqual(
-            {
-                "setUpClass (test_cases.test_private_documentation_contract."
-                "PrivateDocumentationContractTests)": reasons[0],
-            },
-            plan.get("runtime_skips"),
-        )
+        self.assertEqual({}, plan.get("runtime_skips"))
+        self.assertFalse((ROOT / "test_cases/test_private_documentation_contract.py").exists())
+        self.assertFalse((ROOT / "test_cases/private_documentation_contract.py").exists())
 
     def test_runtime_skip_entries_must_name_canonical_tests_classes_or_modules(self):
         rows = shard_rows(SHARD_ROWS_SPEC)
