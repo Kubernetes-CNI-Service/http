@@ -134,15 +134,34 @@ P2P_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def project_p2p_candidates(project: Path) -> tuple[Path, ...]:
-    """Use only real, nonempty root workbooks in the frozen R15 candidate set."""
+    """Scan project root and optional 1-level p2p/ directory for real non-empty P2P XLSX files."""
     project = project.resolve()
-    return tuple(sorted(
-        path for path in project.iterdir()
-        if path.name.casefold() != "p2p.xlsx"
-        and not path.name.startswith(("~$", "._"))
-        and "p2p" in path.name.casefold()
-        and _p2p_regular_xlsx(path)
-    ))
+    nested = project / "p2p"
+    directories = [project]
+    if os.path.lexists(nested):
+        if not nested.is_dir():
+            raise P2PSelectionError(f"项目 p2p/ 不可读取或不是目录：{nested}")
+        try:
+            os.listdir(nested)
+        except OSError as exc:
+            raise P2PSelectionError(f"项目 p2p/ 不可读取或不是目录：{nested}") from exc
+        directories.append(nested)
+    candidates: list[Path] = []
+    for directory in directories:
+        try:
+            entries = list(directory.iterdir())
+        except OSError as exc:
+            raise P2PSelectionError(f"项目候选目录不可读取：{directory}") from exc
+        for path in entries:
+            if directory == project and path.name.casefold() == "p2p.xlsx":
+                continue
+            if (
+                not path.name.startswith(("~$", "._"))
+                and "p2p" in path.name.casefold()
+                and _p2p_regular_xlsx(path)
+            ):
+                candidates.append(path)
+    return tuple(sorted(candidates, key=lambda item: item.relative_to(project).as_posix()))
 
 
 def _p2p_rank(path: Path) -> tuple[tuple[int, ...], int, int]:
@@ -167,35 +186,64 @@ def _p2p_rank(path: Path) -> tuple[tuple[int, ...], int, int]:
 
 
 def newest_project_p2p(project: Path) -> Path:
+    project = project.resolve()
     candidates = project_p2p_candidates(project)
     if not candidates:
-        raise P2PSelectionError("项目根目录没有文件名含 P2P 的非空 XLSX")
+        raise P2PSelectionError("项目根目录或 p2p/ 没有文件名含 P2P 的非空 XLSX")
     if len(candidates) == 1:
         return candidates[0]
-    ranked = sorted((_p2p_rank(path), path) for path in candidates)
+    ranked = sorted(
+        ((_p2p_rank(path), path) for path in candidates),
+        key=lambda item: (item[0], item[1].relative_to(project).as_posix()),
+    )
     if ranked[-1][0] == ranked[-2][0]:
         raise P2PSelectionError(
             "P2P 版本、日期和 mtime 相同，无法裁决："
-            f"{ranked[-2][1].name}、{ranked[-1][1].name}"
+            f"{ranked[-2][1].relative_to(project).as_posix()}、"
+            f"{ranked[-1][1].relative_to(project).as_posix()}"
         )
     return ranked[-1][1]
 
 
 def select_project_p2p_source(project: Path, explicit: str | None = None) -> Path:
-    """Select a root-local regular XLSX; explicit pins may have another basename.
-
-    Without an explicit pin the user's own p2p.xlsx link wins (R-014 第 3 条);
-    explicit pins stay root-local basenames (REQ-15).
-    """
+    """Select P2P XLSX by strict 3-tier precedence: explicit -> user link -> unified newest."""
     project = project.resolve()
-    if explicit is None:
-        return project_p2p_user_link(project) or newest_project_p2p(project)
-    if not explicit or Path(explicit).name != explicit or explicit in {".", ".."}:
-        raise P2PSelectionError("--p2p-file 必须是项目根目录内的 XLSX 文件名")
-    path = project / explicit
-    if not _p2p_regular_xlsx(path):
-        raise P2PSelectionError(f"--p2p-file 必须是项目根目录内的非空普通 XLSX：{explicit}")
-    return path
+    if explicit is not None:
+        if (
+            not explicit
+            or "\x00" in explicit
+            or "\\" in explicit
+            or os.path.isabs(explicit)
+            or explicit.startswith(("/", "./", "../"))
+            or explicit.endswith("/")
+            or "//" in explicit
+        ):
+            raise P2PSelectionError("--p2p-file 必须是项目根目录或 p2p/ 下的 XLSX 文件名")
+        parts = PurePosixPath(explicit).parts
+        if any(part in {"", ".", ".."} for part in parts) or len(parts) not in {1, 2}:
+            raise P2PSelectionError("--p2p-file 必须是项目根目录或 p2p/ 下的 XLSX 文件名")
+        if len(parts) == 1:
+            if parts[0].casefold() == "p2p.xlsx":
+                raise P2PSelectionError("--p2p-file 不能指向 p2p.xlsx 本身")
+            path = project / parts[0]
+        else:
+            if parts[0] != "p2p":
+                raise P2PSelectionError("--p2p-file 子目录仅允许 p2p/<工作簿>.xlsx")
+            nested = project / "p2p"
+            if not nested.is_dir():
+                raise P2PSelectionError(f"项目 p2p/ 不可读取或不是目录：{nested}")
+            path = nested / parts[1]
+        if path.suffix.casefold() != ".xlsx":
+            raise P2PSelectionError("--p2p-file 必须是 .xlsx 文件")
+        if not _p2p_regular_xlsx(path):
+            raise P2PSelectionError(
+                f"--p2p-file 必须是项目根目录或 p2p/ 下的非空普通 XLSX：{explicit}"
+            )
+        return path
+    user_linked = project_p2p_user_link(project)
+    if user_linked is not None:
+        return user_linked
+    return newest_project_p2p(project)
 
 
 def p2p_receipt_bytes(basename: str, digest: str) -> bytes:
@@ -971,6 +1019,41 @@ def project_directories() -> list[Path]:
     return sorted(selected)
 
 
+ARCHIVAL_CORE_INPUTS: tuple[str, ...] = (
+    "01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv",
+)
+
+
+def archive_project_directories() -> list[Path]:
+    """Return eligible DAY0 project dirs for non-deployable archival download (including incomplete historical dirs)."""
+    selected: list[Path] = []
+    for item in DAY0.iterdir():
+        if (
+            not item.is_dir() or item.is_symlink()
+            or item.name in {"template", "tests", "test_cases", "dumps"}
+            or item.name.startswith(".")
+        ):
+            continue
+        require_project_eligible(item)
+        selected.append(item)
+    return sorted(selected)
+
+
+def missing_archive_project_core(project: Path) -> tuple[str, ...]:
+    """Return absent core filenames; raise ValueError if a present core entry is a symlink or non-regular."""
+    missing: list[str] = []
+    for name in ARCHIVAL_CORE_INPUTS:
+        source = project / name
+        try:
+            metadata = source.lstat()
+        except FileNotFoundError:
+            missing.append(name)
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"historical project core is not a regular file: {source}")
+    return tuple(missing)
+
+
 def setup_managed_links() -> set[str]:
     """Return the setup-managed link names packaging and sync exclude.
 
@@ -1101,25 +1184,39 @@ def read_project_input_links(
 def select_upload_p2p(project: Path) -> Path:
     """Bind the setup-selected workbook, never discover a fallback.
 
-    p2p.xlsx names a real root workbook, or is the user's own
-    ``p2p/<workbook>`` link (R-014 第 3 条); both are packaged as a root file.
+    p2p.xlsx names a real root or p2p/<workbook> workbook; both are packaged as a root file.
     """
     project = project.resolve()
     canonical = project / "p2p.xlsx"
     if not canonical.is_symlink():
         raise ValueError(f"upload requires setup-selected p2p.xlsx symlink: {canonical}")
     link_target = os.readlink(canonical)
-    if Path(link_target).name != link_target or link_target in {".", ".."}:
-        selected = project_p2p_user_link(project)
-    else:
-        selected = project / link_target
-    if not _p2p_regular_xlsx(selected):
-        raise ValueError(f"p2p.xlsx target is not a nonempty regular root XLSX: {selected}")
+    raw_parts = PurePosixPath(link_target).parts
+    normalized_target = (
+        f"p2p/{raw_parts[1]}"
+        if (
+            not os.path.isabs(link_target)
+            and "\\" not in link_target
+            and len(raw_parts) == 2
+            and raw_parts[0] == "p2p"
+            and raw_parts[1] not in {".", ".."}
+        )
+        else link_target
+    )
+    try:
+        selected = select_project_p2p_source(project, normalized_target)
+        snapshot = p2p_source_snapshot(project, selected)
+    except P2PSelectionError as exc:
+        raise ValueError(f"p2p.xlsx target is not a nonempty regular root XLSX: {link_target}: {exc}") from exc
     if selected.suffix.casefold() != ".xlsx" or not zipfile.is_zipfile(selected):
         raise ValueError(f"selected P2P input is not a valid XLSX: {selected}")
     with zipfile.ZipFile(selected) as archive:
         if archive.testzip() is not None or "xl/workbook.xml" not in archive.namelist():
             raise ValueError(f"selected P2P XLSX is corrupt or incomplete: {selected}")
+    try:
+        assert_p2p_source_snapshot(project, selected, snapshot)
+    except P2PSelectionError as exc:
+        raise ValueError(str(exc)) from exc
     return selected
 
 
@@ -1305,7 +1402,7 @@ def active_project() -> Path | None:
     return active_project_dir(ROOT)
 
 
-def resolve_project(value: str | None) -> Path:
+def resolve_project(value: str | None, *, archival: bool = False) -> Path:
     if value:
         project = Path(value).expanduser()
         if not project.is_absolute():
@@ -1316,7 +1413,9 @@ def resolve_project(value: str | None) -> Path:
     else:
         project = active_project()
         if project is None:
-            candidates = project_directories()
+            candidates = (
+                archive_project_directories() if archival else project_directories()
+            )
             if len(candidates) != 1:
                 names = ", ".join(item.name for item in candidates) or "none"
                 raise ValueError(
@@ -1430,7 +1529,10 @@ class PackageFilter:
         self.project_rule_upload_names = PROJECT_P2P_RULE_UPLOAD_NAMES
         if artifact_kind == "upload" and runtime == "native" and not day0_all:
             self.project_rule_upload_names = self.project_rule_upload_names | {"cvt-template.xlsx"}
-        projects = project_directories() if day0_all else [project]
+        projects = (
+            (archive_project_directories() if artifact_kind == "download" else project_directories())
+            if day0_all else [project]
+        )
         self.managed_pubkeys = {
             item.relative_to(ROOT).as_posix()
             for item in managed_pubkey_paths(projects)
@@ -1688,7 +1790,6 @@ class PackageFilter:
             return None
 
         large_sample_prefixes = (
-            "ztp/config/nvos/template/P2P/ib-tool-Jie/var/tmp/",
             "ztp/config/nvos/template/P2P/ibdiagnet-analyze-tool/test-results/",
         )
         if name.startswith(large_sample_prefixes):
@@ -2449,7 +2550,7 @@ def create_package(
 ) -> Path | tuple[Path, str, _ApprovedNativeUploadSnapshot]:
     if artifact_kind not in ARTIFACT_KINDS:
         raise ValueError(f"unsupported artifact kind: {artifact_kind!r}")
-    project = resolve_project(args.project)
+    project = resolve_project(args.project, archival=(artifact_kind == "download"))
     release = None
     if return_approved_publication and approved_native_release is None:
         raise ValueError("an approved archive digest requires explicit native release selection")
@@ -2462,6 +2563,13 @@ def create_package(
     packaged_projects = (
         sorted({project, *project_directories()}) if day0_all else [project]
     ) if artifact_kind != "download" else []
+    archive_projects = (
+        (sorted({project, *archive_project_directories()}) if day0_all else [project])
+        if artifact_kind == "download" else []
+    )
+    missing_core_by_project = {
+        item: missing_archive_project_core(item) for item in archive_projects
+    }
     selected_p2p_by_project = (
         {
             item.relative_to(ROOT).as_posix(): select_upload_p2p(item)
@@ -2513,7 +2621,7 @@ def create_package(
     _reject_selected_special_sources(package_filter)
     bound_inputs = _bind_package_project_inputs(
         packaged_projects,
-        maximum_size=(package_filter.max_file_size or None),
+        maximum_size=None,
     ) if artifact_kind != "download" else {}
     package_filter.bound_inputs_by_member = {
         item.member_name: item
@@ -2524,7 +2632,7 @@ def create_package(
     # 并在回执里记下来源。
     linked_inputs = tuple(
         item for item in read_project_input_links(
-            project, maximum_size=(package_filter.max_file_size or None),
+            project, maximum_size=None,
         )
         if f"{package_filter.project_rel}/{item.name}" not in package_filter.managed_pubkeys
     ) if artifact_kind != "download" and not day0_all else ()
@@ -2543,7 +2651,7 @@ def create_package(
     # v3.1.1 WP-12: R22 also binds the project's ib.csv, by bytes only.  The archive must carry exactly
     # them, and they may not drift before publication (_recheck_package_project_inputs).
     ib_inventory = _read_package_ib_inventory(
-        project, maximum_size=(package_filter.max_file_size or None),
+        project, maximum_size=None,
     ) if artifact_kind != "download" and not day0_all else None
     ib_inventories = {project: ib_inventory} if ib_inventory is not None else {}
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -2756,10 +2864,19 @@ def create_package(
                 "./ztp/tools/sample_links.py",
                 "./ztp/templates/ztp-bootstrap.sh",
                 "./ztp/templates/ztp.json",
-                f"./{package_filter.project_rel}/01-global.yaml",
-                f"./{package_filter.project_rel}/02-devices_config.csv",
-                f"./{package_filter.project_rel}/02-dhcp-subnet_config.csv",
             }
+            if artifact_kind == "download":
+                for item, absent in missing_core_by_project.items():
+                    rel = item.relative_to(ROOT).as_posix()
+                    for core_name in ARCHIVAL_CORE_INPUTS:
+                        if core_name not in absent:
+                            required.add(f"./{rel}/{core_name}")
+            else:
+                required.update({
+                    f"./{package_filter.project_rel}/01-global.yaml",
+                    f"./{package_filter.project_rel}/02-devices_config.csv",
+                    f"./{package_filter.project_rel}/02-dhcp-subnet_config.csv",
+                })
             if artifact_kind == "upload":
                 required.update(
                     f"./{relative.as_posix()}"
@@ -2877,6 +2994,9 @@ def create_package(
                     raise ValueError("--force can replace only a regular archive")
             _recheck_package_project_inputs(bound_inputs, ib_inventories)
             if artifact_kind == "download":
+                for item, absent in missing_core_by_project.items():
+                    if missing_archive_project_core(item) != absent:
+                        raise ValueError(f"historical project core changed before publication: {item}")
                 visible = output.parent.lstat()
                 if (not stat.S_ISDIR(visible.st_mode)
                         or (visible.st_dev, visible.st_ino) != (parent.st_dev, parent.st_ino)):
@@ -2886,6 +3006,9 @@ def create_package(
         else:
             _recheck_package_project_inputs(bound_inputs, ib_inventories)
             if artifact_kind == "download":
+                for item, absent in missing_core_by_project.items():
+                    if missing_archive_project_core(item) != absent:
+                        raise ValueError(f"historical project core changed before publication: {item}")
                 visible = output.parent.lstat()
                 if (not stat.S_ISDIR(visible.st_mode)
                         or (visible.st_dev, visible.st_ino) != (parent.st_dev, parent.st_ino)):
@@ -2935,5 +3058,10 @@ def create_package(
     for reason, count in sorted(package_filter.reasons.items()):
         print(f"     {reason:<32} {count}")
     print(f"[OK] SHA-256          : {archive_sha256}")
+    if artifact_kind == "download":
+        print("[NON-DEPLOYABLE] 历史下载归档不含部署授权文件；不可用作 upload/deploy。")
+        for item, absent in sorted(missing_core_by_project.items()):
+            if absent:
+                print(f"[NON-DEPLOYABLE] {item.name} 缺失核心文件：{', '.join(absent)}")
     # This digest came from the held staging FD, not the replaceable public name.
     return (output, archive_sha256, release) if return_approved_publication else output

@@ -1249,10 +1249,10 @@ class WP4StatusTests(unittest.TestCase):
         self.assert_status(1, "02-devices_config.csv")
 
     def test_rows_of_a_tool_this_host_lacks_are_not_applicable(self):
-        # Offline analyzers are not deployed (setup leaves their links alone where the tool is absent).
-        shutil.rmtree(self.root / "tools/ibdiagnet-analyze-tool")
+        # v3.1.11 §2 retired tools/*/99-output-* rows from SETUP_LINK_SPECS; absent tool dir remains clean.
+        shutil.rmtree(self.root / "tools/ibdiagnet-analyze-tool", ignore_errors=True)
         self.assert_status(0)
-        self.assertEqual("不适用", wp4_inspect(self.root)["links"]["tools/ibdiagnet-analyze-tool/99-output-p2p"])
+        self.assertNotIn("tools/ibdiagnet-analyze-tool/99-output-p2p", wp4_inspect(self.root)["links"])
 
 
 class WP4CheckTemplateTests(unittest.TestCase):
@@ -1271,7 +1271,8 @@ class WP4CheckTemplateTests(unittest.TestCase):
 
     def required_names(self) -> set[str]:
         return {row.target for row in wp4_table().SETUP_LINK_SPECS
-                if row.base == "project" and row.role == "required"}
+                if row.base == "project" and row.role == "required"
+                and row.target != "p2p.xlsx"}
 
     def test_the_real_template_passes_and_nothing_changes(self):
         # R-013 acceptance (WP-8): --check-template on the repository's template returns 0.
