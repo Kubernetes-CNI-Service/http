@@ -207,6 +207,7 @@ def load_csv(csv_file, *, switch_scope="all"):
     if allowed is None:
         raise ValueError(f"unsupported switch scope: {switch_scope!r}")
     devices = {}
+    seen_scoped = set()
     with open(csv_file, newline="", encoding="utf-8") as f:
         reader  = csv.reader(f)
         header  = next(reader, [])
@@ -247,9 +248,19 @@ def load_csv(csv_file, *, switch_scope="all"):
                 raise ValueError(
                     f"第 {lineno} 行 hostname 含不安全字符：{hostname!r}"
                 )
-            hostname_key = hostname.casefold()
-            if hostname_key in devices:
+            scoped_key = (
+                device_identity.device_network_from_type(dev_type),
+                device_identity.short_key(hostname),
+            )
+            if scoped_key in seen_scoped:
                 raise ValueError(f"第 {lineno} 行 hostname 重复：{hostname!r}")
+            seen_scoped.add(scoped_key)
+            hostname_key = hostname.casefold()
+            dict_key = (
+                hostname_key
+                if hostname_key not in devices
+                else f"{dev_type}:{hostname_key}"
+            )
             eth0_mac = _csv_mac(row[_COL_ETH0_MAC], lineno, "eth0_mac")
             identity_pending = not eth0_mac
             if identity_pending and dev_type not in {"eth", "eth_spx", "spx", "ib", "nvl"}:
@@ -264,7 +275,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                           and not _na(row[_COL_ETH1_PFX])
                           and not _na(row[_COL_ETH1_GW]))
             eth1_mac = _csv_mac(row[_COL_ETH1_MAC], lineno, "eth1_mac")
-            devices[hostname_key] = {
+            devices[dict_key] = {
                 "hostname":     hostname,
                 "dev_type":     dev_type,
                 "template":     row[2],
@@ -532,61 +543,85 @@ def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
     return "linked"
 
 
-def _effective_cumulus_type(dev, devices):
-    """Return eth/eth_spx/spx for production and AIR devices without hostname rules.
+def _match_air_production_device(air_hostname, devices, *, allow_missing=False):
+    """Match an AIR-* hostname to one unambiguous production Ethernet switch (1A).
 
-    AIR YAML names are derived from the original production hostname (for
-    example AIR-SITE01-TAN-Leaf01 ends with TAN-Leaf01).  Prefer the longest
-    matching original hostname so overlapping short names remain unambiguous.
+    Requires a case-insensitive ``AIR-`` prefix (excluding placeholder
+    ``AIR-host``), prioritizes an exact ``short_key`` match after stripping
+    ``AIR-``, and otherwise selects the longest ``-``-bounded suffix match on
+    ``short_key``. Raises ``ValueError`` when ambiguous, or when missing unless
+    ``allow_missing=True``.
     """
-    dev_type = dev.get("dev_type", "")
-    if dev_type != "air":
-        return dev_type
-    air_hostname = dev.get("hostname", "").casefold()
-    matches = []
-    for candidate in devices.values():
-        production_name = candidate.get("hostname", "").casefold()
-        if candidate.get("dev_type") not in {"eth", "eth_spx", "spx"}:
-            continue
-        if not production_name or not air_hostname.endswith(production_name):
-            continue
-        prefix = air_hostname[:-len(production_name)]
-        if prefix.startswith("air-") and prefix.endswith(("-", "_")):
-            matches.append(candidate)
-    if not matches:
-        return "air"
-    matches.sort(key=lambda item: len(item.get("hostname", "")), reverse=True)
-    longest = len(matches[0].get("hostname", ""))
-    best = [item for item in matches if len(item.get("hostname", "")) == longest]
-    types = {item.get("dev_type") for item in best}
-    return types.pop() if len(types) == 1 else "air"
+    raw_air = str(air_hostname or "").strip()
+    air_skey = (
+        device_identity.short_key(raw_air[4:])
+        if raw_air.casefold().startswith("air-")
+        and device_identity.short_key(raw_air) != "air-host"
+        else ""
+    )
+    if not air_skey:
+        if allow_missing:
+            return None
+        raise ValueError(
+            f"AIR 设备 {air_hostname} 找不到对应 production 设备"
+        )
 
-
-def _production_for_air_device(air_dev, devices):
-    """Return the one production device represented by an AIR CSV row.
-
-    AIR node names may be ``AIR-<production>`` or include a site prefix such
-    as ``AIR-SITE01-<production>``. Prefer the longest suffix match and reject
-    ambiguity instead of silently linking an AIR MAC to the wrong full YAML.
-    """
-    air_hostname = str(air_dev.get("hostname", "")).casefold()
-    matches = [
+    prod_candidates = [
         candidate for candidate in devices.values()
         if candidate.get("dev_type") in {"eth", "eth_spx", "spx"}
-        and air_hostname.endswith(candidate.get("hostname", "").casefold())
+        and str(candidate.get("hostname") or "").strip()
     ]
-    if not matches:
-        raise ValueError(
-            f"AIR 设备 {air_dev.get('hostname')} 找不到对应 production 设备"
+    exact = [
+        candidate for candidate in prod_candidates
+        if device_identity.short_key(candidate["hostname"]) == air_skey
+    ]
+    if exact:
+        best = exact
+    else:
+        suffix = [
+            candidate for candidate in prod_candidates
+            if (ps := device_identity.short_key(candidate["hostname"]))
+            and len(air_skey) > len(ps) + 1
+            and air_skey.endswith(f"-{ps}")
+        ]
+        if not suffix:
+            if allow_missing:
+                return None
+            raise ValueError(
+                f"AIR 设备 {air_hostname} 找不到对应 production 设备"
+            )
+        longest = max(
+            len(device_identity.short_key(item["hostname"]))
+            for item in suffix
         )
-    longest = max(len(item.get("hostname", "")) for item in matches)
-    best = [item for item in matches if len(item.get("hostname", "")) == longest]
+        best = [
+            item for item in suffix
+            if len(device_identity.short_key(item["hostname"])) == longest
+        ]
     if len(best) != 1:
         names = ", ".join(sorted(item.get("hostname", "") for item in best))
         raise ValueError(
-            f"AIR 设备 {air_dev.get('hostname')} 对应多个 production 设备：{names}"
+            f"AIR 设备 {air_hostname} 对应多个 production 设备：{names}"
         )
     return best[0]
+
+
+def _effective_cumulus_type(dev, devices):
+    """Return eth/eth_spx/spx for production and AIR devices via 1A pairing."""
+    dev_type = dev.get("dev_type", "")
+    if dev_type != "air":
+        return dev_type
+    matched = _match_air_production_device(
+        dev.get("hostname", ""), devices, allow_missing=True,
+    )
+    if matched is None:
+        return "air"
+    return matched.get("dev_type") or "air"
+
+
+def _production_for_air_device(air_dev, devices):
+    """Return the one production device represented by an AIR CSV row."""
+    return _match_air_production_device(air_dev.get("hostname", ""), devices)
 
 
 def _sync_spx_marker(yaml_dir, mac, host_name, effective_type):
@@ -1099,8 +1134,20 @@ def _validate_air_production_yaml_pairs(staging_dir, devices, profiles=None):
         if profile is not None and profile.get("profile") != "full":
             continue
         if profile and profile.get("source_hostname"):
-            production = devices.get(str(profile["source_hostname"]).casefold())
-            if production is None or production.get("dev_type") not in {"eth", "eth_spx", "spx"}:
+            source_name = str(profile["source_hostname"]).strip()
+            prod_matches = [
+                cand for cand in devices.values()
+                if cand.get("dev_type") in {"eth", "eth_spx", "spx"}
+                and cand.get("hostname", "").strip().casefold() == source_name.casefold()
+            ]
+            if len(prod_matches) != 1:
+                prod_matches = [
+                    cand for cand in devices.values()
+                    if cand.get("dev_type") in {"eth", "eth_spx", "spx"}
+                    and device_identity.same_device(cand.get("hostname", ""), source_name)
+                ]
+            production = prod_matches[0] if len(prod_matches) == 1 else None
+            if production is None:
                 raise ValueError(
                     f"AIR 设备 {air_dev['hostname']} 的 source_hostname 无效: "
                     f"{profile['source_hostname']}"
@@ -1237,6 +1284,7 @@ def _validate_publish_names(devices):
     for dev in devices.values():
         if dev["dev_type"] not in ("ib", "nvl"):
             continue
+        dev_id = (dev["dev_type"], dev["hostname"].casefold())
         names = [f"{dev['hostname']}.yaml"]
         if dev["eth0_mac"]:
             names.append(_mac_filename(dev["eth0_mac"]))
@@ -1245,13 +1293,29 @@ def _validate_publish_names(devices):
         for name in names:
             key = name.lower()
             owner = owners.get(key)
-            if owner and owner.lower() != dev["hostname"].lower():
+            if owner and owner[0] != dev_id:
                 errors.append(
-                    f"发布文件名冲突：{name} 同时属于 {owner} 和 {dev['hostname']}"
+                    f"发布文件名冲突：{name} 同时属于 {owner[1]} 和 {dev['hostname']}"
                 )
             else:
-                owners[key] = dev["hostname"]
+                owners[key] = (dev_id, dev["hostname"])
     return errors
+
+
+def _lookup_device_for_yaml(devices, host_name, allowed_types=None):
+    """Resolve one YAML stem against loaded inventory, preferring `allowed_types`."""
+    folded = str(host_name or "").casefold()
+    if allowed_types:
+        for dev in devices.values():
+            if dev.get("dev_type") in allowed_types and dev["hostname"].casefold() == folded:
+                return dev
+    direct = devices.get(folded)
+    if direct is not None:
+        return direct
+    for dev in devices.values():
+        if dev["hostname"].casefold() == folded:
+            return dev
+    return None
 
 
 def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
@@ -1268,7 +1332,7 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
     for yaml_path in hostname_yamls:
         basename = os.path.basename(yaml_path)
         host_name = os.path.splitext(basename)[0]
-        dev = devices.get(host_name.lower())
+        dev = _lookup_device_for_yaml(devices, host_name, allowed_types)
         if dev is None:
             print(f"[WARN] {basename} 在 CSV 中未找到对应记录")
             counters["warned"] += 1
@@ -1331,7 +1395,10 @@ def _write_cumulus_mode_sidecars(yaml_dir, devices, profiles):
     """Write one tiny, MAC-addressed apply-mode file beside every YAML link."""
     written = 0
     for hostname_key, profile in sorted(profiles.items()):
-        dev = devices.get(hostname_key)
+        dev = _lookup_device_for_yaml(
+            devices, profile.get("hostname") or hostname_key,
+            {"eth", "eth_spx", "spx", "air"},
+        )
         if dev is None:
             raise ValueError(f"apply mode 找不到设备: {profile.get('hostname')}")
         mode = profile.get("apply_mode")
@@ -1372,7 +1439,8 @@ def scope_cumulus_publish_inventory(
     else:
         raise ValueError(f"unsupported deployment scope: {deployment_scope!r}")
     scoped_devices = {
-        key: value for key, value in devices.items()
+        value["hostname"].casefold(): value
+        for value in devices.values()
         if value.get("dev_type") in allowed
     }
     scoped_profiles = {
@@ -1425,8 +1493,8 @@ def _write_nvos_release_manifest(
 ):
     release_devices = []
     for hostname_key in sorted(hosts):
-        dev = devices[hostname_key]
-        if dev.get("dev_type") not in kinds:
+        dev = _lookup_device_for_yaml(devices, hostname_key, kinds)
+        if dev is None or dev.get("dev_type") not in kinds:
             continue
         config_path = os.path.join(directory, f"{dev['hostname']}.yaml")
         release_devices.append({
@@ -1553,7 +1621,7 @@ def _publish_combined_nvos(
                     continue
                 basename = os.path.basename(src)
                 hostname = os.path.splitext(basename)[0]
-                dev = devices.get(hostname.lower())
+                dev = _lookup_device_for_yaml(devices, hostname, {ctx["kind"]})
                 if dev is None or dev["dev_type"] != ctx["kind"]:
                     print(f"[ERROR] {src} 在 CSV 中不存在或类型与目录不符")
                     return False
@@ -1626,14 +1694,14 @@ def _publish_production_cumulus(ctx, devices, *, switch_scope="all"):
     scoped_devices, profiles = scope_cumulus_publish_inventory(
         devices,
         {
-            key: {
+            dev["hostname"].casefold(): {
                 "hostname": dev["hostname"],
                 "environment": "production",
                 "profile": "full",
                 "apply_mode": "replace",
                 "source_hostname": dev["hostname"],
             }
-            for key, dev in devices.items()
+            for dev in devices.values()
             if dev.get("dev_type") in {"eth", "eth_spx", "spx"}
         },
         deployment_scope="prod",
@@ -1848,7 +1916,11 @@ def _publish_combined_cumulus(
         )
         return False
 
-    publish_devices = copy.deepcopy(devices)
+    publish_devices = {
+        dev["hostname"].casefold(): copy.deepcopy(dev)
+        for dev in devices.values()
+        if dev.get("dev_type") in {"eth", "eth_spx", "spx", "air"}
+    }
     profiles = {}
     for dev in publish_devices.values():
         if dev.get("dev_type") in {"eth", "eth_spx", "spx"}:
