@@ -33,13 +33,8 @@ MAX_BLOB_BYTES = 5 * 1024 * 1024
 
 ZERO_BYTE_PLACEHOLDERS = frozenset(
     {
-        "DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-amd64.bin",
-        "DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-vx.bin",
         "DAY0-Prepare/template/laptop.pub",
         "DAY0-Prepare/template/mgmt-server.pub",
-        "DAY0-Prepare/template/nvosv25-02-7002amd64.bin",
-        "DAY0-Prepare/template/nvosv25-02-8008amd64.bin",
-        "DAY0-Prepare/template/p2p.xlsx",
     }
 )
 
@@ -111,7 +106,6 @@ PUBLIC_DAY0_TEMPLATE_FILES = frozenset(
         # R-016 §10.2 (decision E, owner 2026-11-04; v3.1.1 WP-12): the default ib.csv -> 02-devices_config.csv.
         "DAY0-Prepare/template/ib.csv",
         "DAY0-Prepare/template/README.txt",
-        "DAY0-Prepare/template/p2p/README.txt",
         *ZERO_BYTE_PLACEHOLDERS,
         *EMPTY_DIRECTORY_SENTINELS,
     }
@@ -306,17 +300,6 @@ IPV4_RE = re.compile(
     rb"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])"
 )
 
-PRIVATE_IPV4_TEMPLATE_RE = re.compile(
-    rb"(?<![0-9])(?:"
-    rb"10\.(?:[0-9]{1,3}|\{[^}\r\n]+\})\."
-    rb"(?:[0-9]{1,3}|\{[^}\r\n]+\})\.(?:[0-9]{1,3}|\{[^}\r\n]+\})|"
-    rb"192\.168\.(?:[0-9]{1,3}|\{[^}\r\n]+\})\."
-    rb"(?:[0-9]{1,3}|\{[^}\r\n]+\})|"
-    rb"172\.(?:1[6-9]|2[0-9]|3[01])\."
-    rb"(?:[0-9]{1,3}|\{[^}\r\n]+\})\.(?:[0-9]{1,3}|\{[^}\r\n]+\})"
-    rb")(?![0-9])"
-)
-
 MAC_RE = re.compile(
     rb"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])"
 )
@@ -368,17 +351,6 @@ SAFE_CREDENTIAL_LITERALS = frozenset(
         b"sentinel",
     }
 )
-
-# These are deliberately narrow, path-bound protocol/test constants.  They do
-# not permit arbitrary private identities elsewhere in the same file.
-PRIVATE_IPV4_LITERAL_EXCEPTIONS = {
-    "ztp/config/cumulus/template/90-c2-generate_configs.py": frozenset(
-        {b"192.168.200.1"}
-    ),
-    "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py": frozenset(
-        {b"192.168.200.{mgmt_base}"}
-    ),
-}
 
 SYNTHETIC_MAC_LITERAL_EXCEPTIONS = {
     "ztp/optimize/feedback.py": frozenset({b"00:00:5e:00:01:06"}),
@@ -524,23 +496,6 @@ def validate_relative_path(raw: str) -> PurePosixPath:
     return path
 
 
-def private_ipv4_matches(data: bytes) -> list[re.Match[bytes]]:
-    matches: list[re.Match[bytes]] = []
-    private_networks = (
-        ipaddress.IPv4Network((0x0A000000, 8)),
-        ipaddress.IPv4Network((0xAC100000, 12)),
-        ipaddress.IPv4Network((0xC0A80000, 16)),
-    )
-    for match in IPV4_RE.finditer(data):
-        try:
-            address = ipaddress.IPv4Address(match.group(0).decode("ascii"))
-        except ipaddress.AddressValueError:
-            continue
-        if any(address in network for network in private_networks):
-            matches.append(match)
-    return matches
-
-
 def non_synthetic_mac_matches(data: bytes) -> list[re.Match[bytes]]:
     matches: list[re.Match[bytes]] = []
     for pattern in (MAC_RE, COMPACT_MAC_RE):
@@ -583,7 +538,6 @@ def sensitive_path_finding(relative: str) -> Finding | None:
         or basename.startswith(".env.")
         or basename.startswith("id_rsa")
         or basename.startswith("id_ed25519")
-        or private_ipv4_matches(encoded)
         or non_synthetic_mac_matches(encoded)
         or any(pattern.search(encoded) for pattern in PASSWORD_HASH_RES)
         or any(pattern.search(encoded) for pattern in TOKEN_RES)
@@ -862,27 +816,6 @@ def scan_content(relative: str, data: bytes) -> list[Finding]:
             PurePosixPath(relative).suffix.lower() not in DOCUMENTATION_SUFFIXES
             and relative != "test_cases/audit_public_tree.py"
         ):
-            private_matches = [
-                match
-                for match in private_ipv4_matches(line)
-                if match.group(0)
-                not in PRIVATE_IPV4_LITERAL_EXCEPTIONS.get(relative, frozenset())
-            ]
-            private_template_matches = [
-                match
-                for match in PRIVATE_IPV4_TEMPLATE_RE.finditer(line)
-                if match.group(0)
-                not in PRIVATE_IPV4_LITERAL_EXCEPTIONS.get(relative, frozenset())
-            ]
-            if private_matches or private_template_matches:
-                findings.append(
-                    Finding(
-                        "private-ipv4",
-                        relative,
-                        "private IPv4 identity is not allowed in public source/test text",
-                        line_number,
-                    )
-                )
             mac_matches = [
                 match
                 for match in non_synthetic_mac_matches(line)

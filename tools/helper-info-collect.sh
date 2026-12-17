@@ -54,7 +54,7 @@ nv show platform
 #@group version  版本与固件
 #@item  os  当前运行的系统版本
 #@family ib,nvl
-#@pick  ^\s*image\s+(\S+)
+#@pick  ^\s*image\s+(\S.*?\S|\S)(?:[ \t]{2,}|[ \t\r]*$)
 nv show system version
 
 #@item  image  两个分区装的版本、当前和下次启动分区
@@ -64,17 +64,17 @@ nv show system image
 
 #@item  firmware  ASIC/BIOS/CPLD/SSD 实际版本
 #@family ib,nvl
-#@pick  ^BIOS\s+(\S+)
+#@pick  ^BIOS\s+(\S.*?\S|\S)(?:[ \t]{2,}|[ \t\r]*$)
 nv show platform firmware
 
 #@item  ssd  SSD 固件版本
 #@family ib,nvl
-#@pick  ^SSD\s+(\S+)
+#@pick  ^SSD\s+(\S.*?\S|\S)(?:[ \t]{2,}|[ \t\r]*$)
 nv show platform firmware | awk 'NR<=2 || $1=="SSD"'
 
 #@item  bios  BIOS 版本
 #@family ib,nvl
-#@pick  ^BIOS\s+(\S+)
+#@pick  ^BIOS\s+(\S.*?\S|\S)(?:[ \t]{2,}|[ \t\r]*$)
 nv show platform firmware | awk 'NR<=2 || $1=="BIOS"'
 
 #@item  cumulus  Cumulus 系统版本
@@ -84,7 +84,7 @@ nv show system
 
 #@group health  健康与硬件
 #@item  system  交换机自己的健康检查
-#@pick  ^\s*status\s+(\S+)
+#@pick  ^\s*status\s+(\S.*?\S|\S)(?:[ \t]{2,}|[ \t\r]*$)
 nv show system health
 
 #@item  inventory  PSU/风扇等部件在位与状态

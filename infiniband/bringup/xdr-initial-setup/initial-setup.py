@@ -1290,13 +1290,21 @@ def usable(value: str) -> bool:
 
 def normalize_mac(value: str, *, field: str) -> str:
     """Return a lowercase colon-delimited MAC, or empty for an omitted value."""
-    raw = clean(value)
-    if not usable(raw):
-        return ""
-    compact = re.sub(r"[.:-]", "", raw)
-    if not re.fullmatch(r"[0-9a-fA-F]{12}", compact):
-        raise SetupError(f"invalid {field}: {raw!r}")
-    return ":".join(compact[index:index + 2] for index in range(0, 12, 2)).casefold()
+    raw = "" if value is None else str(value)
+    try:
+        device_identity = _import_tools("tools.device_identity")
+    except SetupError:
+        text = raw.strip()
+        if text.casefold() in NA_VALUES:
+            return ""
+        compact = re.sub(r"[.:-]", "", text)
+        if not re.fullmatch(r"[0-9a-fA-F]{12}", compact):
+            raise SetupError(f"invalid {field}: {text!r}")
+        return ":".join(compact[index:index + 2] for index in range(0, 12, 2)).lower()
+    try:
+        return device_identity.normalize_mac(raw)
+    except ValueError as exc:
+        raise SetupError(f"invalid {field}: {raw.strip()!r}") from exc
 
 
 def normalize_name(value: str) -> str:
@@ -5928,7 +5936,8 @@ def _management_selector_ports(selector: str) -> Optional[tuple[str, ...]]:
     """The reserved ports an interface selector names; () when unrelated, None when unqualified.
 
     This is a read-only disjointness proof, not a range expander: unknown aliases or groups
-    might include the reserved management ports.  `fnm<N>` is unrelated (I-005 O16).
+    might include the reserved management ports.  `fnm<N>`, NVOS `sw<N>p<M>(s<K>)`, `acp<N>`,
+    and VRF `mgmt` are unrelated (I-005 O16; v3.1.16 BUG-08).
     """
     if selector in {"eth0", "eth1"}:
         return (selector,)
@@ -5938,11 +5947,23 @@ def _management_selector_ports(selector: str) -> Optional[tuple[str, ...]]:
     if eth_range is not None:
         lower, upper = (int(value) for value in eth_range.groups())
         return () if 2 <= lower <= upper else None
+    sw_port = re.fullmatch(
+        r"sw[0-9]+p(?:([0-9]+)(?:-([0-9]+))?|[0-9]+s([0-9]+)(?:-([0-9]+))?)",
+        selector,
+    )
+    if sw_port is not None:
+        low = sw_port.group(1) if sw_port.group(1) is not None else sw_port.group(3)
+        high = sw_port.group(2) if sw_port.group(1) is not None else sw_port.group(4)
+        return () if high is None or int(low) <= int(high) else None
+    acp_port = re.fullmatch(r"acp([0-9]+)(?:-([0-9]+))?", selector)
+    if acp_port is not None:
+        low, high = acp_port.groups()
+        return () if high is None or int(low) <= int(high) else None
     if (re.fullmatch(r"eth(?:[2-9]|[1-9][0-9]+)", selector) is not None
             or re.fullmatch(r"(?:swp|ibp|bond|vlan)[0-9]+(?:s[0-9]+)?", selector) is not None
             or re.fullmatch(r"(?:swp|ibp|bond|vlan)[0-9]+-[0-9]+", selector) is not None
             or re.fullmatch(r"fnm[0-9]+", selector) is not None
-            or selector == "lo"):
+            or selector in {"lo", "mgmt"}):
         return ()
     return None
 
@@ -7615,6 +7636,58 @@ def log_management_direct_summary(rows: list[dict[str, str]], *, console=True) -
          f"not-tested={counts['not_tested']}; eth1-fallback={counts['fallback']}")
     emit("  READY confirms management-server SSH access only; upgrade packages/version gates are NOT checked.")
 
+
+def _compress_hostnames(hostnames) -> list[str]:
+    """R-002 human-readable hostname compression via tools.hostname_ranges, with an exact
+    self-contained fallback when initial-setup.py is copied standalone without tools/."""
+    items = list(hostnames)
+    try:
+        return _import_tools("tools.hostname_ranges").compress(items)
+    except SetupError:
+        names = list(dict.fromkeys(items))
+        segment_re = re.compile(r"[0-9]+|[A-Za-z]")
+        segments = {name: [match.span() for match in segment_re.finditer(name)] for name in names}
+
+        def key(name: str, start: int, end: int) -> tuple:
+            text = name[start:end]
+            shape = ("digits", len(text)) if text.isdigit() else ("letter", text.islower())
+            return name[:start].casefold(), shape, name[end:].casefold()
+
+        values: dict[tuple, set] = {}
+        for name in names:
+            for start, end in segments[name]:
+                values.setdefault(key(name, start, end), set()).add(name[start:end])
+
+        lines = []
+        groups: dict[tuple, dict] = {}
+        for name in names:
+            varying = [span for span in segments[name] if len(values[key(name, *span)]) > 1]
+            if not varying:
+                lines.append((name, name))
+                continue
+            start, end = varying[-1]
+            groups.setdefault(key(name, start, end), {}).setdefault(name[start:end], (name, start, end))
+
+        for members in groups.values():
+            number = int if next(iter(members)).isdigit() else ord
+            order = sorted(members, key=number)
+            runs = [[order[0]]]
+            for value in order[1:]:
+                if number(value) - number(runs[-1][-1]) == 1:
+                    runs[-1].append(value)
+                else:
+                    runs.append([value])
+            for run in runs:
+                name, start, end = members[run[0]]
+                lines.append((name, name if len(run) == 1 else f"{name[:start]}[{run[0]}-{run[-1]}]{name[end:]}"))
+
+        def natural(entry: tuple) -> tuple:
+            first = entry[0]
+            return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"([0-9]+)", first)], first
+
+        return [line for _, line in sorted(lines, key=natural)]
+
+
 def local_ethernet_keys(targets: list[Target], mode: str,
                         override: str) -> set[str]:
     # Physical location is based on original source facts, not a runtime route.
@@ -7657,7 +7730,7 @@ def local_ethernet_keys(targets: list[Target], mode: str,
     if len(matches) > 1:
         raise SetupError(
             "local hostname matches multiple Ethernet devices: "
-            + ", ".join(sorted(matches))
+            + ", ".join(_compress_hostnames(matches))
         )
     if mode == "ethernet" and not matches:
         raise SetupError(
@@ -12704,7 +12777,7 @@ def main(*, method_cycle=None) -> int:
         if candidate_private_key.is_file() and not candidate_private_key.is_symlink():
             management_private_key = candidate_private_key
     if physical_keys:
-        log("Local Ethernet execution: " + ", ".join(sorted(physical_keys)))
+        log("Local Ethernet execution: " + ", ".join(hostname_ranges.compress(physical_keys)))
     else:
         log("Execution location: management server (all Ethernet access uses SSH)")
     if method_cycle is not None:

@@ -63,9 +63,38 @@ from project_contract import (
     topology_qualified_runtime_air_device,
 )
 from ztp.tools.dynamic_air_inventory import dynamic_air_devices
-from device_identity import normalize_mac, same_device, short_key, short_name
+from device_identity import (
+    AmbiguousNameError,
+    normalize_mac,
+    read_device_aliases,
+    resolve_with_aliases,
+    same_device,
+    short_key,
+    short_name,
+)
 from ztp.tools.config_sync_authority import monitor_observation_allows_completion
 from tools.log_rotation import rotate as rotate_log_file
+
+try:
+    from ztp.tools.p2p_standardize import natural_location_sort_key
+except ImportError:
+    _FALLBACK_SU_POD_RE = re.compile(r"^(su|pod)[\s_-]*([0-9]+)$", re.IGNORECASE)
+
+    def natural_location_sort_key(
+        location: str, *, is_air: bool = False,
+    ) -> tuple[int, int, int, str]:
+        air_rank = 0 if is_air else 1
+        cleaned = str(location or "").strip()
+        match = _FALLBACK_SU_POD_RE.fullmatch(cleaned)
+        if match:
+            prefix = match.group(1).upper()
+            num = int(match.group(2))
+            if prefix == "SU":
+                return (air_rank, 0, num, f"su{num}")
+            return (air_rank, 1, num, f"pod{num}")
+        if not cleaned or cleaned.casefold() == "core":
+            return (air_rank, 2, 0, "core")
+        return (air_rank, 3, 0, cleaned.casefold())
 
 # ── 路径配置 ──────────────────────────────────────────────────────────────────
 BASE_DIR     = Path(os.path.dirname(os.path.abspath(__file__)))
@@ -392,6 +421,18 @@ def _declares_mini_inventory(csv_path: Path) -> bool:
     return False
 
 
+def _in_selected_air_targets(hostname: str, selected_inventory) -> bool:
+    if selected_inventory is None:
+        return True
+    folded = str(hostname or "").strip().casefold()
+    if folded in selected_inventory.air_targets:
+        return True
+    skey = short_key(hostname)
+    if not skey:
+        return False
+    return any(short_key(item) == skey for item in selected_inventory.air_targets)
+
+
 def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
     """Return current type/template metadata used to enrich older ZTP reports."""
     selected_inventory = committed_mini_inventory(path)
@@ -428,16 +469,17 @@ def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
                 if value.get("type") != "air":
                     continue
             # 与 setup 的 _is_matching_production_air_pair 同一规则（I-007，v3.1.7 H10a-O5 (a)）：
-            # 只配 air- 开头的行；去掉前缀后与生产名相等优先，否则取以 -<生产名> 结尾的最长者。
-            if not hostname.startswith("air-"):
+            # 只配 air- 开头的行；去掉前缀后按短名与生产名相等优先，否则取以 -<生产短名> 结尾的最长者。
+            air_short = short_key(hostname)
+            if not air_short.startswith("air-") or air_short == "air-host":
                 continue
-            air_base = hostname[4:]
+            air_base = air_short[4:]
             matches = [
-                (name, candidate) for name, candidate in production
-                if name == air_base
+                (short_key(name), candidate) for name, candidate in production
+                if short_key(name) and short_key(name) == air_base
             ] or [
-                (name, candidate) for name, candidate in production
-                if air_base.endswith("-" + name)
+                (short_key(name), candidate) for name, candidate in production
+                if short_key(name) and air_base.endswith("-" + short_key(name))
             ]
             if matches:
                 _name, source = max(matches, key=lambda item: len(item[0]))
@@ -445,8 +487,11 @@ def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
                 if not value.get("template") or "oobofoob" in source_template.casefold():
                     value["template"] = source_template
         if selected_inventory is not None:
-            result = {key: value for key, value in result.items()
-                      if value.get("type") != "air" or key in selected_inventory.air_targets}
+            result = {
+                key: value for key, value in result.items()
+                if value.get("type") != "air"
+                or _in_selected_air_targets(value.get("hostname") or key, selected_inventory)
+            }
             recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
         return result
     except (OSError, UnicodeError, csv.Error) as exc:
@@ -476,8 +521,10 @@ def load_dynamic_air_inventory(path: Path = DEVICES_CSV) -> list[dict[str, str]]
             air_json=active_source,
         )
         if selected_inventory is not None:
-            devices = [device for device in devices
-                       if device["hostname"].casefold() in selected_inventory.air_targets]
+            devices = [
+                device for device in devices
+                if _in_selected_air_targets(device["hostname"], selected_inventory)
+            ]
             recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
         return devices
     except (OSError, UnicodeError, csv.Error, ValueError) as exc:
@@ -1654,7 +1701,7 @@ def read_host_csv(path: Path, types: set) -> list:
             h = row[hc].strip()
             t = row[tc].strip().lower()
             if h and not h.startswith("#") and t in types:
-                if selected_inventory is None or t != "air" or h.casefold() in selected_inventory.air_targets:
+                if selected_inventory is None or t != "air" or _in_selected_air_targets(h, selected_inventory):
                     hosts.append(h)
     if selected_inventory is not None:
         recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
@@ -1727,11 +1774,160 @@ def host_matched(log_host: str, info_hostnames) -> bool:
     return any(hn.upper().endswith("-" + lh) for hn in names)
 
 
+def _load_optional_device_aliases(inventory_path: Path):
+    """Best-effort read of optional `04-device-aliases.csv` beside the project inventory."""
+    candidate_dirs: list[Path] = []
+    logical = Path(os.path.abspath(os.fspath(inventory_path)))
+    parent = logical.parent
+    if parent.name.startswith(".load-inventory-"):
+        candidate_dirs.append(parent.parent)
+    candidate_dirs.append(parent)
+    try:
+        resolved_parent = inventory_path.resolve(strict=False).parent
+    except OSError:
+        resolved_parent = None
+    if resolved_parent is not None:
+        if resolved_parent.name.startswith(".load-inventory-"):
+            candidate_dirs.append(resolved_parent.parent)
+        candidate_dirs.append(resolved_parent)
+    seen: set[Path] = set()
+    for directory in candidate_dirs:
+        alias_path = directory / "04-device-aliases.csv"
+        if alias_path in seen:
+            continue
+        seen.add(alias_path)
+        try:
+            snap = read_device_aliases(alias_path, allow_missing=True)
+        except (OSError, ValueError):
+            continue
+        if snap.state != "missing":
+            return snap
+    return None
+
+
+def _align_snapshots_to_expected(
+    devices: list[dict],
+    expected_hostnames: list[str],
+    *,
+    network: str,
+    label: str,
+    aliases=None,
+) -> tuple[list[dict], set[str]]:
+    """Pre-align archive snapshots to same-network/same-environment expected CSV hostnames.
+
+    - Exact `device_identity.short_key` (rule 4) first; >=2 inventory rows or >=2 snapshots
+      sharing a short name are never guessed (rule 5 / S3).
+    - Optional `04-device-aliases.csv` within `network` scope next.
+    - Rack-prefix `-<short_name>` fallback (`H10a-O1`) last when unambiguous.
+    - Matched snapshots retain CSV's exact `hostname` (preserving FQDN) for display;
+      snapshots absent from the expected inventory slice are logged and dropped.
+    """
+    dedup_expected: list[str] = []
+    seen_casefold: set[str] = set()
+    for raw_host in expected_hostnames:
+        cleaned = str(raw_host or "").strip()
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded in seen_casefold:
+            continue
+        seen_casefold.add(folded)
+        dedup_expected.append(cleaned)
+
+    claimed_indices: dict[int, str] = {}
+    matched_expected: set[str] = set()
+    snapshot_names = [str(device.get("hostname") or "").strip() for device in devices]
+    expected_short_keys = {short_key(h) for h in dedup_expected if short_key(h)}
+
+    for exp_host in dedup_expected:
+        exp_is_air = is_air_hostname(exp_host)
+        env_expected = [h for h in dedup_expected if is_air_hostname(h) == exp_is_air]
+        same_inv = short_name_matches(exp_host, env_expected, "设备清单")
+        if len(same_inv) > 1:
+            continue
+
+        env_snap_indices = [
+            idx for idx, name in enumerate(snapshot_names)
+            if name and is_air_hostname(name) == exp_is_air
+        ]
+        env_snap_names = [snapshot_names[idx] for idx in env_snap_indices]
+        same_snap = short_name_matches(exp_host, env_snap_names, "采集结果")
+        if len(same_snap) > 1:
+            continue
+
+        chosen_idx: Optional[int] = None
+        if len(same_snap) == 1:
+            target_name = same_snap[0]
+            matching_indices = [
+                idx for idx in env_snap_indices
+                if idx not in claimed_indices and snapshot_names[idx] == target_name
+            ]
+            if len(matching_indices) == 1:
+                chosen_idx = matching_indices[0]
+        elif aliases is not None and getattr(aliases, "state", "") == "loaded" and network:
+            unclaimed_candidates = [
+                (network, snapshot_names[idx])
+                for idx in env_snap_indices
+                if idx not in claimed_indices and short_key(snapshot_names[idx])
+            ]
+            try:
+                resolved = resolve_with_aliases(
+                    exp_host, unclaimed_candidates, aliases, network=network,
+                )
+            except (AmbiguousNameError, ValueError):
+                resolved = None
+            if resolved is not None:
+                _net, matched_snap_name = resolved
+                # Also verify no other unclaimed expected host resolves to the same snapshot.
+                try:
+                    rev = resolve_with_aliases(
+                        matched_snap_name,
+                        [(network, h) for h in env_expected if h not in matched_expected],
+                        aliases,
+                        network=network,
+                    )
+                except (AmbiguousNameError, ValueError):
+                    rev = None
+                if rev is not None and rev[1] == exp_host:
+                    matching_indices = [
+                        idx for idx in env_snap_indices
+                        if idx not in claimed_indices and snapshot_names[idx] == matched_snap_name
+                    ]
+                    if len(matching_indices) == 1:
+                        chosen_idx = matching_indices[0]
+
+        if chosen_idx is None:
+            # H10a-O1 rack-prefix fallback when snapshot's own short_key is not an inventory device.
+            fallback_indices = [
+                idx for idx in env_snap_indices
+                if idx not in claimed_indices
+                and short_key(snapshot_names[idx]) not in expected_short_keys
+                and host_matched(exp_host, [snapshot_names[idx]])
+            ]
+            if len(fallback_indices) == 1:
+                chosen_idx = fallback_indices[0]
+
+        if chosen_idx is not None:
+            claimed_indices[chosen_idx] = exp_host
+            matched_expected.add(exp_host)
+
+    kept: list[dict] = []
+    for idx, device in enumerate(devices):
+        canonical_host = claimed_indices.get(idx)
+        if canonical_host is None:
+            log(f"[{label}] 忽略不在当前清单中的旧归档设备: {device.get('hostname', '')}")
+            continue
+        aligned = dict(device)
+        aligned["hostname"] = canonical_host
+        kept.append(aligned)
+    return kept, matched_expected
+
+
 def align_with_inventory(
     devices: list[dict], inventory_path: Path, types: set, sw_type: str, label: str,
     attempt_time: str, *, device_kind: str = "",
 ) -> list[dict]:
-    """IB/NVL/UFM 按 Ethernet 的清单规则对齐一个已读取的归档（owner 2026-10-21）。
+    """IB/NVL/UFM 按 Ethernet 的清单规则对齐一个已读取的归档（owner 2026-10-21，H10NAME-9）。
 
     归档中已不在当前清单里的设备不显示；清单中有而本批次没有返回的设备显示为缺失。
     清单文件不存在时保持归档原样，不把所有设备当成旧设备。
@@ -1739,16 +1935,19 @@ def align_with_inventory(
     if not inventory_path.is_file():
         return devices
     expected = read_host_csv(inventory_path, types)
-    current = {hostname.casefold() for hostname in expected}
-    kept = []
-    for device in devices:
-        if str(device.get("hostname") or "").casefold() not in current:
-            log(f"[{label}] 忽略不在当前清单中的旧归档设备: {device.get('hostname', '')}")
-            continue
-        kept.append(device)
+    network = "nvl" if sw_type == "NVL" else "ib"
+    aliases = _load_optional_device_aliases(inventory_path)
+    kept, matched_expected = _align_snapshots_to_expected(
+        devices, expected, network=network, label=label, aliases=aliases,
+    )
     found = {device["hostname"] for device in kept}
+    seen_expected: set[str] = set()
     for hostname in expected:
-        if host_matched(hostname, found):
+        folded = hostname.casefold()
+        if folded in seen_expected:
+            continue
+        seen_expected.add(folded)
+        if hostname in matched_expected or host_matched(hostname, found):
             continue
         log(f"[{label}] 缺失设备: {hostname}")
         missing = make_missing_switch(hostname, sw_type)
@@ -2134,6 +2333,70 @@ def read_xlsx_tables(path: Path) -> dict[str, list[list[object]]]:
         return tables
 
 
+def _merge_topology_headers(header_lists: list[list[str]]) -> list[str]:
+    """Merge topology sheet header lists preserving column order without inventing absent columns."""
+    non_empty = [[str(col) for col in hdrs] for hdrs in header_lists if hdrs]
+    if not non_empty:
+        return []
+    primary = max(non_empty, key=len)
+    merged = list(primary)
+    for hdrs in non_empty:
+        for idx, col in enumerate(hdrs):
+            norm = col.strip().casefold()
+            if not norm or any(existing.strip().casefold() == norm for existing in merged):
+                continue
+            if norm == "su/pod":
+                merged.insert(0, col)
+                continue
+            inserted = False
+            if idx > 0:
+                prev_norm = hdrs[idx - 1].strip().casefold()
+                for pos, existing in enumerate(merged):
+                    if existing.strip().casefold() == prev_norm:
+                        merged.insert(pos + 1, col)
+                        inserted = True
+                        break
+            if not inserted and idx + 1 < len(hdrs):
+                next_norm = hdrs[idx + 1].strip().casefold()
+                for pos, existing in enumerate(merged):
+                    if existing.strip().casefold() == next_norm:
+                        merged.insert(pos, col)
+                        inserted = True
+                        break
+            if not inserted:
+                merged.append(col)
+    return merged
+
+
+def _align_topology_row(
+    row: list[object],
+    source_headers: list[str],
+    target_headers: list[str],
+) -> list[object]:
+    """Align a topology row to `target_headers` by column name; missing columns become `""`."""
+    if not target_headers:
+        return list(row)
+    src_norms = [str(h).strip().casefold() for h in source_headers]
+    tgt_norms = [str(h).strip().casefold() for h in target_headers]
+    if src_norms == tgt_norms:
+        return [row[i] if i < len(row) else "" for i in range(len(target_headers))]
+    buckets: dict[str, list[object]] = {}
+    for col_idx, norm in enumerate(src_norms):
+        val = row[col_idx] if col_idx < len(row) else ""
+        buckets.setdefault(norm, []).append(val)
+    used: dict[str, int] = {}
+    aligned: list[object] = []
+    for norm in tgt_norms:
+        vals = buckets.get(norm)
+        pos = used.get(norm, 0)
+        if vals is not None and pos < len(vals):
+            aligned.append(vals[pos])
+            used[norm] = pos + 1
+        else:
+            aligned.append("")
+    return aligned
+
+
 def load_topology_report(path: Path, *, network: str = "") -> dict:
     """读取单个拓扑验证工作簿。"""
     tables = read_xlsx_tables(path)
@@ -2151,7 +2414,8 @@ def load_topology_report(path: Path, *, network: str = "") -> dict:
         rows = tables.get(sheet_name, [])
         headers = [str(value) for value in rows[0]] if rows else []
         data_rows = sorted(
-            rows[1:] if rows else [], key=air_first_row_key,
+            rows[1:] if rows else [],
+            key=lambda row, hdrs=headers: air_first_row_key(row, hdrs),
         )
         counts[label] = len(data_rows)
         sections.append({
@@ -2251,11 +2515,7 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
     if any("Unchecked" in report["counts"] for report in selected.values()):
         sheets += (_IB_UNCHECKED_SHEET,)
     for label, sheet_name in sheets:
-        headers: list[str] = []
-        rows: list[list[object]] = []
-        environment_rows: dict[str, list[list[object]]] = {
-            "air": [], "production": [],
-        }
+        env_entries: list[tuple[str, list[str], list[list[object]]]] = []
         for environment in environments:
             report = selected.get(environment)
             if report is None:
@@ -2266,8 +2526,6 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
             )
             if section is None:
                 continue
-            if not headers:
-                headers = section["headers"]
             report_environments = topology_report_environments(report)
             selected_rows = [
                 row for row in section["rows"]
@@ -2276,9 +2534,21 @@ def load_topology_validation(directory: Path, network: str, scope: str = "all") 
                     or topology_row_environment(row) == environment
                 )
             ]
-            environment_rows[environment].extend(selected_rows)
-            rows.extend(selected_rows)
-        rows.sort(key=air_first_row_key)
+            env_entries.append((environment, list(section["headers"]), selected_rows))
+
+        headers = _merge_topology_headers([sec_hdrs for _, sec_hdrs, _ in env_entries])
+        rows: list[list[object]] = []
+        environment_rows: dict[str, list[list[object]]] = {
+            "air": [], "production": [],
+        }
+        for environment, sec_hdrs, selected_rows in env_entries:
+            aligned_rows = [
+                _align_topology_row(row, sec_hdrs, headers) for row in selected_rows
+            ]
+            aligned_rows.sort(key=lambda row, hdrs=headers: air_first_row_key(row, hdrs))
+            environment_rows[environment].extend(aligned_rows)
+            rows.extend(aligned_rows)
+        rows.sort(key=lambda row, hdrs=headers: air_first_row_key(row, hdrs))
         counts[label] = len(rows)
         sections.append({
             "label": label, "sheet": sheet_name,
@@ -2395,7 +2665,10 @@ def render_topology_tables(
             )
             continue
         headers = section["headers"]
-        rows = sorted(section["rows"], key=air_first_row_key)
+        rows = sorted(
+            section["rows"],
+            key=lambda row, hdrs=headers: air_first_row_key(row, hdrs),
+        )
         label = section["label"]
         visible_indices = [
             index for index, header in enumerate(headers)
@@ -2677,6 +2950,51 @@ def _fixed_width_value(
     return line[start:end].strip()
 
 
+def _parse_dash_columns(
+    lines: list[str] | tuple[str, ...] | str,
+) -> tuple[list[str], list[list[str]]]:
+    """Slice fixed-width CLI tables delimited by a `---` separator line.
+
+    Returns `(headers, rows)` where each column span starts at character `0` for
+    column 0 (or `dash_match.start()` for subsequent columns) and extends up to
+    the next column's `dash_match.start()` (with the final column extending to
+    end-of-line).  If no multi-column `---` separator follows a header line or
+    data rows cut mid-token across column boundaries (synthetic unaligned rows),
+    returns `([], [])` so callers can fall back cleanly.
+    """
+    seq = lines.splitlines() if isinstance(lines, str) else list(lines)
+    for idx in range(len(seq) - 1):
+        header_line = seq[idx]
+        sep_line = seq[idx + 1]
+        if not header_line.strip() or re.fullmatch(r"[-\s]+", header_line):
+            continue
+        if not re.fullmatch(r"\s*-+(?:\s+-+)+\s*", sep_line):
+            continue
+        dash_matches = list(re.finditer(r"-+", sep_line))
+        if len(dash_matches) < 2:
+            continue
+        spans: list[tuple[int, Optional[int]]] = [
+            (
+                0 if col_idx == 0 else dash_matches[col_idx].start(),
+                dash_matches[col_idx + 1].start() if col_idx + 1 < len(dash_matches) else None,
+            )
+            for col_idx in range(len(dash_matches))
+        ]
+        headers = [header_line[start:end].strip() for start, end in spans]
+        rows: list[list[str]] = []
+        for raw_line in seq[idx + 2:]:
+            if not raw_line.strip() or re.fullmatch(r"[-\s]+", raw_line):
+                continue
+            if any(
+                0 < start < len(raw_line) and not raw_line[start - 1].isspace()
+                for start, _ in spans[1:]
+            ):
+                return [], []
+            rows.append([raw_line[start:end].strip() for start, end in spans])
+        return headers, rows
+    return [], []
+
+
 def parse_evpn_multihoming_bonds(text: str) -> list[dict[str, object]]:
     """Parse local bond rows from ``nv show evpn multihoming esi``.
 
@@ -2812,42 +3130,71 @@ def parse_temp_table_details(text: str) -> list[dict]:
       -------------------------  -------------  ...
       Asic-Temp-Sensor           64.0           120.0      ...
     """
+    lines = text.splitlines()
+    header_index = next(
+        (
+            idx for idx, raw in enumerate(lines)
+            if "Cur Temp" in raw or ("Name" in raw and "State" in raw)
+        ),
+        None,
+    )
+    if header_index is None:
+        return []
+
+    def _cell_float(raw_cell: str) -> Optional[float]:
+        cleaned = raw_cell.strip()
+        if not cleaned or cleaned.casefold() in {"n/a", "na", "none", "-"}:
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+
+    dash_headers, dash_rows = _parse_dash_columns(lines[header_index:])
+    if len(dash_headers) >= 2 and dash_rows:
+        lower_hdrs = [h.casefold() for h in dash_headers]
+        cur_col = next((i for i, h in enumerate(lower_hdrs) if "cur" in h), 1)
+        crit_col = next((i for i, h in enumerate(lower_hdrs) if "crit" in h), 2 if len(dash_headers) > 2 else None)
+        max_col = next((i for i, h in enumerate(lower_hdrs) if "max" in h), 3 if len(dash_headers) > 3 else None)
+        min_col = next((i for i, h in enumerate(lower_hdrs) if "min" in h), 4 if len(dash_headers) > 4 else None)
+        state_col = next((i for i, h in enumerate(lower_hdrs) if "state" in h), 5 if len(dash_headers) > 5 else None)
+        dash_results: list[dict] = []
+        valid_dash = True
+        for cells in dash_rows:
+            if not cells[0]:
+                continue
+            cur_val = _cell_float(cells[cur_col]) if cur_col < len(cells) else None
+            if cur_val is None:
+                valid_dash = False
+                break
+            dash_results.append({
+                "name": cells[0],
+                "current": cur_val,
+                "critical": _cell_float(cells[crit_col]) if crit_col is not None and crit_col < len(cells) else None,
+                "maximum": _cell_float(cells[max_col]) if max_col is not None and max_col < len(cells) else None,
+                "minimum": _cell_float(cells[min_col]) if min_col is not None and min_col < len(cells) else None,
+                "state": cells[state_col].strip().casefold() if state_col is not None and state_col < len(cells) else "",
+            })
+        if valid_dash:
+            return dash_results
+
     results = []
-    in_data = False
-    for line in text.splitlines():
+    for line in lines[header_index + 1:]:
         s = line.strip()
-        if not s:
+        if not s or re.match(r"^[-\s]+$", s):
             continue
-        if "Cur Temp" in s or ("Name" in s and "State" in s):
-            in_data = True
-            continue
-        if re.match(r"^[-\s]+$", s):
-            continue                        # 分隔行
-        if not in_data:
-            continue
-        # 每行：SensorName   cur_temp   crit   max   min   state
         parts = re.split(r"\s{2,}", s)
         if len(parts) < 2:
             continue
-        try:
-            current = float(parts[1].strip())
-        except ValueError:
+        current = _cell_float(parts[1])
+        if current is None:
             continue
-
-        def optional_float(index: int) -> Optional[float]:
-            if index >= len(parts):
-                return None
-            try:
-                return float(parts[index].strip())
-            except ValueError:
-                return None
-
         results.append({
             "name": parts[0].strip(),
             "current": current,
-            "critical": optional_float(2),
-            "maximum": optional_float(3),
-            "minimum": optional_float(4),
+            "critical": _cell_float(parts[2]) if len(parts) > 2 else None,
+            "maximum": _cell_float(parts[3]) if len(parts) > 3 else None,
+            "minimum": _cell_float(parts[4]) if len(parts) > 4 else None,
             "state": parts[5].strip().casefold() if len(parts) > 5 else "",
         })
     return results
@@ -3243,22 +3590,60 @@ def parse_inventory(text: str) -> dict:
     components = []
     component_metadata = []
     if header_index is not None:
-        for line in lines[header_index + 1:]:
-            if not line.strip() or re.match(r"^[-\s]+$", line):
-                continue
-            fields = line.split()
-            if len(fields) < 6 or (header_kind == "unnamed" and len(fields) != 6):
-                continue
-            state_value = fields[-2].casefold()
-            type_value = fields[-1].casefold()
-            if type_value not in {"psu", "fan"} or not state_value:
-                continue
-            components.append({
-                "name": fields[0],
-                "type": type_value,
-                "state": state_value,
-            })
-            component_metadata.append((fields[-4].casefold(), fields[-3].casefold()))
+        dash_headers, dash_rows = _parse_dash_columns(lines[header_index:])
+        used_dash = False
+        if len(dash_headers) >= 5 and dash_rows:
+            lower_hdrs = [h.casefold() for h in dash_headers]
+            model_col = lower_hdrs.index("model") if "model" in lower_hdrs else len(dash_headers) - 4
+            serial_col = lower_hdrs.index("serial") if "serial" in lower_hdrs else len(dash_headers) - 3
+            state_col = lower_hdrs.index("state") if "state" in lower_hdrs else len(dash_headers) - 2
+            type_col = lower_hdrs.index("type") if "type" in lower_hdrs else len(dash_headers) - 1
+            if all(cells[state_col] and cells[type_col] for cells in dash_rows):
+                used_dash = True
+                for cells in dash_rows:
+                    name_val = cells[0]
+                    state_val = re.sub(r"\s+", " ", cells[state_col]).strip().casefold()
+                    type_val = cells[type_col].strip().casefold()
+                    if not name_val or type_val not in {"psu", "fan"} or not state_val:
+                        continue
+                    model_val = (cells[model_col].strip().casefold() if 0 <= model_col < len(cells) else "") or "n/a"
+                    serial_val = (cells[serial_col].strip().casefold() if 0 <= serial_col < len(cells) else "") or "n/a"
+                    components.append({
+                        "name": name_val,
+                        "type": type_val,
+                        "state": state_val,
+                    })
+                    component_metadata.append((model_val, serial_val))
+
+        if not used_dash:
+            for line in lines[header_index + 1:]:
+                if not line.strip() or re.match(r"^[-\s]+$", line):
+                    continue
+                fields = line.split()
+                if len(fields) < 6 or (header_kind == "unnamed" and len(fields) != 6):
+                    continue
+                type_value = fields[-1].casefold()
+                if (
+                    header_kind == "explicit"
+                    and len(fields) >= 7
+                    and fields[-3].casefold() == "not"
+                    and fields[-2].casefold() == "ok"
+                ):
+                    state_value = "not ok"
+                    model_value = fields[-5].casefold()
+                    serial_value = fields[-4].casefold()
+                else:
+                    state_value = fields[-2].casefold()
+                    model_value = fields[-4].casefold()
+                    serial_value = fields[-3].casefold()
+                if type_value not in {"psu", "fan"} or not state_value:
+                    continue
+                components.append({
+                    "name": fields[0],
+                    "type": type_value,
+                    "state": state_value,
+                })
+                component_metadata.append((model_value, serial_value))
 
     identified_psu = any(
         component["type"] == "psu" and (model != "n/a" or serial != "n/a")
@@ -3266,7 +3651,12 @@ def parse_inventory(text: str) -> dict:
     )
     if identified_psu:
         for component, (model, serial) in zip(components, component_metadata):
-            if component["type"] == "psu" and model == "n/a" and serial == "n/a":
+            if (
+                component["type"] == "psu"
+                and component["state"] == "ok"
+                and model == "n/a"
+                and serial == "n/a"
+            ):
                 component["state"] = "absent"
 
     counts = {"psu_ok": 0, "psu_fail": 0, "fan_ok": 0, "fan_fail": 0}
@@ -3515,22 +3905,49 @@ def parse_info_file(
     if info["sw_type"] == "ETH":
         # ── nv show vrf default router bgp neighbor ────────────────────────────
         # 格式：swp64s0  Border01  4200081001  established  8 days, ...
-        bgp_est = 0; bgp_total = 0
-        in_bgp_table = False
-        for line in secs.get("nv show vrf default router bgp neighbor", "").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if re.match(r"^Neighbor\s+Hostname\s+AS\b", s):
-                in_bgp_table = True
-                continue
-            if not in_bgp_table or re.match(r"^[-\s]+$", s):
-                continue
-            if re.match(r"^\S+\s+\S+\s+\d+\s+\w+", s):
-                bgp_total += 1
-                parts = re.split(r"\s+", s)
-                if len(parts) >= 4 and parts[3].lower() == "established":
-                    bgp_est += 1
+        bgp_est = 0
+        bgp_total = 0
+        bgp_lines = secs.get("nv show vrf default router bgp neighbor", "").splitlines()
+        bgp_header_idx = next(
+            (
+                idx for idx, raw in enumerate(bgp_lines)
+                if re.search(r"\bNeighbor\b", raw)
+                and re.search(r"\bAS\b", raw)
+                and re.search(r"\bState\b", raw)
+            ),
+            None,
+        )
+        if bgp_header_idx is not None:
+            dash_headers, dash_rows = _parse_dash_columns(bgp_lines[bgp_header_idx:])
+            lower_hdrs = [h.casefold() for h in dash_headers]
+            neighbor_col = next((i for i, h in enumerate(lower_hdrs) if h == "neighbor"), None)
+            as_col = next((i for i, h in enumerate(lower_hdrs) if h == "as"), None)
+            state_col = next((i for i, h in enumerate(lower_hdrs) if h == "state" or h.startswith("state/")), None)
+            if (
+                neighbor_col is not None
+                and as_col is not None
+                and state_col is not None
+                and dash_rows
+                and all(cells[neighbor_col] and cells[as_col] and cells[state_col] for cells in dash_rows)
+            ):
+                for cells in dash_rows:
+                    neighbor_val = cells[neighbor_col].strip()
+                    as_val = cells[as_col].strip()
+                    state_val = cells[state_col].strip().casefold()
+                    if neighbor_val and re.fullmatch(r"\d+(?:\.\d+)?", as_val) and state_val:
+                        bgp_total += 1
+                        if state_val == "established":
+                            bgp_est += 1
+            else:
+                for line in bgp_lines[bgp_header_idx + 1:]:
+                    s = line.strip()
+                    if not s or re.match(r"^[-\s]+$", s):
+                        continue
+                    if re.match(r"^\S+\s+\S+\s+\d+\s+\w+", s):
+                        bgp_total += 1
+                        parts = re.split(r"\s+", s)
+                        if len(parts) >= 4 and parts[3].lower() == "established":
+                            bgp_est += 1
         info["bgp_established"] = bgp_est
         info["bgp_total"]       = bgp_total
 
@@ -3807,9 +4224,12 @@ def parse_ufm_info_file(
     info["bios_version"] = _ufm_section(secs, "dmidecode -s bios-version")
     release = _ufm_section(secs, "cat /etc/ufm-release")
     info["ufm_release"] = release
-    release_kv = dict(
-        line.split("=", 1) for line in release.splitlines() if "=" in line
-    )
+    release_kv = {
+        key.strip(): val.strip().strip('"').strip("'")
+        for key, val in (
+            line.split("=", 1) for line in release.splitlines() if "=" in line
+        )
+    }
     info["version"] = release_kv.get("UFM_APPLIANCE") or release_kv.get("UFM_ENTERPRISE", "")
     # R-029 V4: only an UFM_APPLIANCE version takes part in the target comparison.
     info["version_source"] = (
@@ -3853,16 +4273,27 @@ def parse_ufm_info_file(
     if info["temperature"]:
         info["temp_max"] = max(value for _name, value in info["temperature"])
 
-    # entity 10.N 是第 N 个电源；Fan 只统计有转速读数的风扇（不含 Redundancy 汇总行）。
-    for name, status, entity, reading in _ufm_sdr_rows(
+    # entity 10.N 是第 N 个电源（Dell UFM 同一物理电源可能有多行 IPMI SDR 传感器，按 entity 去重聚合）；
+    # Fan 只统计有转速读数的风扇（不含 Redundancy 汇总行）。
+    psu_by_entity: dict[str, list[tuple[str, str]]] = {}
+    for _name, status, entity, reading in _ufm_sdr_rows(
             _ufm_section(secs, "ipmitool sdr type 'Power Supply'")):
         if not entity.startswith("10."):
             continue
-        failed = status != "ok" or re.search(r"fail|lost|error|absent", reading, re.IGNORECASE)
+        psu_by_entity.setdefault(entity, []).append((status, reading))
+    for entity, sensor_rows in psu_by_entity.items():
+        fault_reason = ""
+        failed = False
+        for status, reading in sensor_rows:
+            row_bad = status != "ok" or bool(re.search(r"fail|lost|error|absent", reading, re.IGNORECASE))
+            if row_bad:
+                failed = True
+                if not fault_reason or re.search(r"fail|lost|error|absent", reading, re.IGNORECASE):
+                    fault_reason = reading or status
         info["psu_fail" if failed else "psu_ok"] += 1
         info["inventory_components"].append({
             "type": "psu", "name": f'PSU{entity.split(".", 1)[1]}',
-            "state": "ok" if not failed else (reading or status),
+            "state": "ok" if not failed else fault_reason,
         })
     for name, status, _entity, reading in _ufm_sdr_rows(_ufm_section(secs, "ipmitool sdr type Fan")):
         if not reading.endswith("RPM"):
@@ -4045,8 +4476,12 @@ _SWITCH_UNCOUNTED_LABEL = "未绑定 / 未归类设备（不计入饼图）"
 
 
 def extract_nvlink_group(hostname: str) -> Optional[tuple[str, str]]:
-    """从 ``<组名>-nvswNN`` 主机名的短名（I-007 规则 8）提取稳定的 NVSwitch 组 key 和显示名。"""
-    match = re.match(r"^(.+?)[-_.]?nvsw\d+$", short_name(hostname), re.IGNORECASE)
+    """从 ``<组名>-nvswNN`` / ``<组名>-nvl-sw-NN`` 主机名的短名（I-007 规则 8）提取稳定的 NVSwitch 组 key 和显示名。"""
+    match = re.match(
+        r"^(.+?)[-_.]?(?:nvsw|nvl[-_]?sw)[-_]?\d+$",
+        short_name(hostname),
+        re.IGNORECASE,
+    )
     if not match:
         return None
     label = match.group(1).rstrip("-_.")
@@ -4361,10 +4796,35 @@ def air_first_hostname_key(value: object) -> tuple:
     return (0 if is_air_hostname(text) else 1, _nat_key(text))
 
 
-def air_first_row_key(row: list[object]) -> tuple:
+def air_first_row_key(
+    row: list[object],
+    headers: Optional[list[str]] = None,
+) -> tuple:
     values = [str(value or "") for value in row]
     is_air = any(is_air_hostname(value) for value in values)
-    return (0 if is_air else 1, tuple(value.casefold() for value in values))
+    col_keys = tuple(
+        tuple(
+            (0, int(part)) if part.isdigit() else (1, part.casefold())
+            for part in re.split(r"(\d+)", value)
+            if part != ""
+        )
+        for value in values
+    )
+    if headers is not None:
+        su_pod_idx = next(
+            (idx for idx, hdr in enumerate(headers) if str(hdr or "").strip().casefold() == "su/pod"),
+            None,
+        )
+        if su_pod_idx is None:
+            return ((0 if is_air else 1, 2, 0, ""), 0, col_keys)
+        loc_text = values[su_pod_idx] if su_pod_idx < len(values) else ""
+    else:
+        loc_text = values[0] if values else ""
+    return (
+        natural_location_sort_key(loc_text, is_air=is_air),
+        1 if not loc_text.strip() else 0,
+        col_keys,
+    )
 
 
 def format_temperature_values(values: list[float]) -> str:
@@ -4374,19 +4834,33 @@ def format_temperature_values(values: list[float]) -> str:
     return "/".join(f"{value:.0f}°C" for value in values)
 
 
+def _positive_temperature_threshold(value: object) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(str(value).strip()) if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0.0 else None
+
+
 def temperature_status_class(sensor: dict) -> str:
     """Color one sensor using the device-reported Max/Crit thresholds."""
     current = float(sensor.get("current", 0))
     state = str(sensor.get("state") or "").strip().casefold()
-    critical = sensor.get("critical")
-    maximum = sensor.get("maximum")
+    raw_critical = sensor.get("critical")
+    raw_maximum = sensor.get("maximum")
+    critical = _positive_temperature_threshold(raw_critical)
+    maximum = _positive_temperature_threshold(raw_maximum)
     if state and state not in {"ok", "normal"}:
         return "t-crit"
-    if critical is not None and current >= float(critical):
+    if critical is not None and current >= critical:
         return "t-crit"
-    if maximum is not None and current >= float(maximum):
+    if maximum is not None and current >= maximum:
         return "t-warn"
     if critical is not None or maximum is not None:
+        return "t-ok"
+    if state in {"ok", "normal"} and (raw_critical is not None or raw_maximum is not None):
         return "t-ok"
     # Compatibility for old archives that did not retain threshold columns.
     if current >= 85:
@@ -4398,10 +4872,12 @@ def temperature_status_class(sensor: dict) -> str:
 
 def temperature_sensor_title(sensor: dict) -> str:
     fields = [f'{sensor.get("name") or "Sensor"}: {float(sensor["current"]):.1f}°C']
-    if sensor.get("maximum") is not None:
-        fields.append(f'Max {float(sensor["maximum"]):.1f}°C')
-    if sensor.get("critical") is not None:
-        fields.append(f'Crit {float(sensor["critical"]):.1f}°C')
+    maximum = _positive_temperature_threshold(sensor.get("maximum"))
+    critical = _positive_temperature_threshold(sensor.get("critical"))
+    if maximum is not None:
+        fields.append(f"Max {maximum:.1f}°C")
+    if critical is not None:
+        fields.append(f"Crit {critical:.1f}°C")
     if sensor.get("state"):
         fields.append(f'State {sensor["state"]}')
     return " · ".join(fields)
@@ -7199,6 +7675,24 @@ let autoRefreshDeadline = 0;
 const ZTP_CONTROL_URL = '/monitor/control/ztp-monitor';
 const SWITCH_COLLECTION_URL = '/monitor/control/switch-collection';
 const MANUAL_ZTP_URL = '/monitor/control/manual-ztp';
+function formatControlError(error) {{
+  const detail = String(error?.message || error);
+  const hostname = String(window.location.hostname || '').toLowerCase();
+  const transportFailed = error instanceof TypeError;
+  const originDenied = /invalid Host header|same-origin POST is required|cross-site control request rejected/.test(detail);
+  const messages = [detail];
+  if (transportFailed) messages.push(
+    'HTTP 响应未完整到达，提交结果未知；先查看控制状态，确认没有进行中的请求后再决定是否重试。'
+  );
+  if (originDenied
+      && ['127.0.0.1', 'localhost', '[::1]'].includes(hostname)) messages.push(
+    '同源安全校验拒绝了这次请求。普通 SSH -L 支持字面 127.0.0.1 和任意合法本机端口，'
+    + '但 Host/Origin 必须是同一个本机地址/端口，后端服务端口和认证仍须有效。'
+    + 'localhost、IPv6 或其它 127 地址不在该入口范围；请检查实际访问地址，'
+    + '也可使用原受管本机代理或管理服务器服务 IPv4 入口。'
+  );
+  return messages.join(' ');
+}}
 const MANUAL_ZTP_INTENTS_KEY = 'monitor.manualZtpIntents.v1:'
   + {json.dumps(f"{ENVIRONMENT_SCOPE}|{ztp_status.get('project', '')}")};
 let ztpMonitorState = 'unknown';
@@ -7566,7 +8060,7 @@ async function toggleZtpMonitor() {{
     if (!response.ok) throw new Error(payload.error || `HTTP ${{response.status}}`);
     renderZtpMonitorControl(payload);
   }} catch (error) {{
-    window.alert(`ZTP 监控控制失败：${{error.message || error}}`);
+    window.alert(`ZTP 监控控制结果：${{formatControlError(error)}}`);
     await refreshZtpMonitorControl();
   }}
 }}
@@ -7594,7 +8088,7 @@ async function requestSwitchCollection() {{
     renderSwitchCollectionControl(payload);
     window.setTimeout(pollSwitchCollection, 1000);
   }} catch (error) {{
-    window.alert(`信息收集失败：${{error.message || error}}`);
+    window.alert(`信息收集请求结果：${{formatControlError(error)}}`);
     await refreshSwitchCollectionControl();
   }}
 }}
@@ -7749,7 +8243,7 @@ async function requestYamlBackup(password) {{
     renderYamlBackupControl(payload);
     window.setTimeout(pollYamlBackup, 1000);
   }} catch (error) {{
-    window.alert(`配置备份失败：${{error.message || error}}`);
+    window.alert(`配置备份请求结果：${{formatControlError(error)}}`);
     await refreshYamlBackupControl();
   }}
 }}
@@ -7944,7 +8438,7 @@ async function requestContinuousCollectionStart() {{
     renderContinuousCollectionControl(payload);
     window.setTimeout(pollContinuousCollection, 1000);
   }} catch (error) {{
-    window.alert(`持续收集启动失败：${{error.message || error}}`);
+    window.alert(`持续收集启动请求结果：${{formatControlError(error)}}`);
     await refreshContinuousCollectionControl();
   }}
 }}
@@ -7970,7 +8464,7 @@ async function requestContinuousBackupStart(password) {{
     renderContinuousBackupControl(payload);
     window.setTimeout(pollContinuousBackup, 1000);
   }} catch (error) {{
-    window.alert(`持续备份启动失败：${{error.message || error}}`);
+    window.alert(`持续备份启动请求结果：${{formatControlError(error)}}`);
     await refreshContinuousBackupControl();
   }}
 }}
@@ -7995,7 +8489,7 @@ async function toggleContinuousCollection() {{
     renderContinuousCollectionControl(payload);
     window.setTimeout(pollContinuousCollection, 1000);
   }} catch (error) {{
-    window.alert(`持续收集停止失败：${{error.message || error}}`);
+    window.alert(`持续收集停止请求结果：${{formatControlError(error)}}`);
   }}
 }}
 
@@ -8049,7 +8543,7 @@ async function toggleContinuousBackup() {{
     renderContinuousBackupControl(payload);
     window.setTimeout(pollContinuousBackup, 1000);
   }} catch (error) {{
-    window.alert(`持续备份停止失败：${{error.message || error}}`);
+    window.alert(`持续备份停止请求结果：${{formatControlError(error)}}`);
   }}
 }}
 
@@ -8513,7 +9007,7 @@ async function requestTimeSync(button) {{
     renderManualZtpControl(payload);
     scheduleManualZtpPoll(1000);
   }} catch (error) {{
-    window.alert(`时间同步提交失败：${{error.message || error}}`);
+    window.alert(`时间同步提交结果：${{formatControlError(error)}}`);
     await refreshManualZtpControl();
   }}
 }}
@@ -8595,7 +9089,7 @@ async function confirmManualPreview(button, suppliedDevice = null, force = false
       scheduleManualZtpPoll(500);
     }} catch (error) {{
       manualPreviewPromptKeys.delete(promptKey);
-      window.alert(`取消预检失败：${{error.message || error}}`);
+      window.alert(`取消预检提交结果：${{formatControlError(error)}}`);
       await refreshManualZtpControl();
     }}
     return;
@@ -8631,7 +9125,7 @@ async function confirmManualPreview(button, suppliedDevice = null, force = false
     scheduleManualZtpPoll(1000);
   }} catch (error) {{
     manualPreviewPromptKeys.delete(promptKey);
-    window.alert(`确认提交失败：${{error.message || error}}`);
+    window.alert(`确认提交结果：${{formatControlError(error)}}`);
     await refreshManualZtpControl();
   }}
 }}
@@ -8687,7 +9181,7 @@ async function requestManualOperation(button, action) {{
     renderManualZtpControl(payload);
     scheduleManualZtpPoll(1000);
   }} catch (error) {{
-    window.alert(`${{operationLabel}}预检提交失败：${{error.message || error}}`);
+    window.alert(`${{operationLabel}}预检提交结果：${{formatControlError(error)}}`);
     await refreshManualZtpControl();
   }}
 }}
@@ -9491,6 +9985,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         "unbound_air": [], "unbound_production": [], "unbound_unknown": [],
     }
     rendered_eth_names = {"air": set(), "production": set(), "unknown": set()}
+    rendered_eth_skeys = {"air": set(), "production": set(), "unknown": set()}
     eth_source = "（无数据）"
     eth_count  = 0
     eth_transceiver_temps: dict[
@@ -9583,46 +10078,79 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                 inventory = load_ztp_inventory(ETH_LOG)
                 for hostname, device in dynamic_air_metadata.items():
                     inventory.setdefault(hostname, {
+                        "hostname": str(device.get("hostname") or hostname),
                         "type": "air",
                         "template": str(device.get("template") or ""),
                     })
                 for hostname, device in runtime_cumulus_metadata.items():
                     inventory.setdefault(hostname, {
-                        "hostname": str(device.get("hostname") or ""),
+                        "hostname": str(device.get("hostname") or hostname),
                         "type": "pending_eth",
                         "template": str(device.get("template") or "default"),
                         "eth0_ip": str(device.get("ip") or ""),
                         "eth0_mac": str(device.get("mac") or ""),
                         "dynamic_dhcp": "true",
                     })
-                allowed_by_environment = {
+                env_inventory_by_environment = {
                     "air": {
-                        hostname for hostname, value in inventory.items()
-                        if value.get("type") in {"air", "pending_eth"}
+                        hostname: value for hostname, value in inventory.items()
+                        if str(value.get("type") or "").strip().casefold() in {"air", "pending_eth"}
                     },
                     "production": {
-                        hostname for hostname, value in inventory.items()
-                        if value.get("type") in {"eth", "eth_spx", "spx", "pending_eth"}
+                        hostname: value for hostname, value in inventory.items()
+                        if str(value.get("type") or "").strip().casefold()
+                        in {"eth", "eth_spx", "spx", "pending_eth"}
                     },
                 }
+                eth_aliases = _load_optional_device_aliases(ETH_LOG)
+                runtime_cumulus_by_skey = {
+                    short_key(name): device
+                    for name, device in runtime_cumulus_metadata.items()
+                    if short_key(name)
+                }
+                dynamic_air_by_skey = {
+                    short_key(name): device
+                    for name, device in dynamic_air_metadata.items()
+                    if short_key(name)
+                }
                 current_switch_infos = []
-                for switch in switch_infos:
-                    environment = switch_environment(switch)
-                    hostname_key = str(switch.get("hostname") or "").casefold()
-                    if hostname_key not in allowed_by_environment.get(environment, set()):
-                        log(
-                            f"[ETH-{environment.upper()}] 忽略不在当前清单中的旧归档设备: "
-                            f"{switch.get('hostname', '')}"
-                        )
+                for environment in ("air", "production"):
+                    env_switches = [
+                        sw for sw in switch_infos if switch_environment(sw) == environment
+                    ]
+                    if not env_switches:
                         continue
-                    current_switch_infos.append(switch)
+                    env_inv = env_inventory_by_environment[environment]
+                    env_expected_names = [
+                        str(val.get("hostname") or key)
+                        for key, val in env_inv.items()
+                    ]
+                    kept_env, _ = _align_snapshots_to_expected(
+                        env_switches,
+                        env_expected_names,
+                        network="eth",
+                        label=f"ETH-{environment.upper()}",
+                        aliases=eth_aliases,
+                    )
+                    current_switch_infos.extend(kept_env)
+                for sw in switch_infos:
+                    if switch_environment(sw) not in {"air", "production"}:
+                        log(
+                            f"[ETH-{switch_environment(sw).upper()}] 忽略不在当前清单中的旧归档设备: "
+                            f"{sw.get('hostname', '')}"
+                        )
                 switch_infos = current_switch_infos
                 for switch in switch_infos:
-                    current = match_inventory_metadata(switch["hostname"], inventory)
+                    environment = switch_environment(switch)
+                    env_inv = env_inventory_by_environment.get(environment, {})
+                    current = match_inventory_metadata(switch["hostname"], env_inv)
                     switch["template"] = current.get("template", "")
                     switch["csv_type"] = current.get("type", "")
-                    runtime_device = runtime_cumulus_metadata.get(
-                        str(switch.get("hostname") or "").casefold()
+                    hn_fold = str(switch.get("hostname") or "").casefold()
+                    hn_skey = short_key(str(switch.get("hostname") or ""))
+                    runtime_device = (
+                        runtime_cumulus_metadata.get(hn_fold)
+                        or runtime_cumulus_by_skey.get(hn_skey)
                     )
                     if runtime_device is not None:
                         switch["dynamic_dhcp"] = True
@@ -9659,19 +10187,23 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                         sw["hostname"] for sw in switch_infos
                         if switch_environment(sw) == environment
                     }
+                    env_inv = env_inventory_by_environment.get(environment, {})
                     seen_expected: set[str] = set()
                     for hostname in expected_hostnames:
                         hostname_key = hostname.casefold()
-                        if hostname_key in seen_expected:
+                        hostname_skey = short_key(hostname)
+                        dedup_token = hostname_skey or hostname_key
+                        if dedup_token in seen_expected:
                             continue
-                        seen_expected.add(hostname_key)
+                        seen_expected.add(dedup_token)
                         if host_matched(hostname, found_names):
                             continue
                         log(f"[ETH-{environment.upper()}] 缺失设备: {hostname}")
                         dynamic_device = (
-                            dynamic_air_metadata.get(hostname_key)
-                            if environment == "air" and hostname_key in dynamic_air_metadata
-                            else runtime_cumulus_metadata.get(hostname_key)
+                            (dynamic_air_metadata.get(hostname_key) or dynamic_air_by_skey.get(hostname_skey))
+                            if environment == "air"
+                            and (hostname_key in dynamic_air_metadata or hostname_skey in dynamic_air_by_skey)
+                            else (runtime_cumulus_metadata.get(hostname_key) or runtime_cumulus_by_skey.get(hostname_skey))
                         )
                         if archive_path is None and dynamic_device is not None:
                             # Another environment may already have an archive,
@@ -9682,7 +10214,10 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                             missing = runtime_switch_placeholder(
                                 dynamic_device, platform_group="cumulus",
                             )
-                            if environment == "air" and hostname_key in dynamic_air_metadata:
+                            if environment == "air" and (
+                                hostname_key in dynamic_air_metadata
+                                or hostname_skey in dynamic_air_by_skey
+                            ):
                                 missing["collection_error"] = (
                                     "AIR-only Cumulus 身份已由 AIR JSON/baseline 绑定；"
                                     "当前没有可用的 Switch Status 采集归档"
@@ -9694,10 +10229,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                             missing["collection_attempt_time"] = format_collection_batch_time(
                                 parse_archive_time_utc(archive_path)
                             )
-                        missing["template"] = inventory.get(
-                            hostname_key, {}
-                        ).get("template", "")
-                        missing["csv_type"] = inventory.get(hostname_key, {}).get("type", "")
+                        matched_meta = env_inv.get(hostname_key) or match_inventory_metadata(hostname, env_inv)
+                        missing["template"] = matched_meta.get("template", "")
+                        missing["csv_type"] = matched_meta.get("type", "")
                         if dynamic_device is not None:
                             missing["dynamic_dhcp"] = True
                             missing["management_ip"] = str(dynamic_device.get("ip") or "")
@@ -9721,6 +10255,11 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                 for environment, items in environment_switches.items():
                     rendered_eth_names[environment] = {
                         str(item.get("hostname") or "").casefold() for item in items
+                    }
+                    rendered_eth_skeys[environment] = {
+                        short_key(str(item.get("hostname") or ""))
+                        for item in items
+                        if short_key(str(item.get("hostname") or ""))
                     }
                     eth_devices[environment] = items
             except Exception as e:
@@ -9747,7 +10286,12 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                 continue
             hostname = str(device.get("hostname") or "").strip()
             hostname_key = hostname.casefold()
-            if not hostname or hostname_key in rendered_eth_names[environment]:
+            hostname_skey = short_key(hostname)
+            if (
+                not hostname
+                or hostname_key in rendered_eth_names[environment]
+                or (hostname_skey and hostname_skey in rendered_eth_skeys[environment])
+            ):
                 continue
             missing = runtime_switch_placeholder(device, platform_group="cumulus")
             if is_air_baseline:
@@ -9757,6 +10301,8 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                 )
             extra_switches.append(missing)
             rendered_eth_names[environment].add(hostname_key)
+            if hostname_skey:
+                rendered_eth_skeys[environment].add(hostname_skey)
             log(f"[ETH-{environment.upper()}] 无归档动态占位: {hostname}")
         if not extra_switches:
             continue

@@ -212,7 +212,7 @@ class ImageContextSafetyDirectTests(unittest.TestCase):
             "infra/.logs.lock", "infra/.logs-migration.json",
             "infra/.logs-migration.ABC123",
             "ztp/config/cumulus/template/.claude", "ztp/config/publickey", "ztp/image",
-            "tools/ib-tool-Jie", "tools/ibdiagnet-analyze-tool",
+            "tools/ibdiagnet-analyze-tool",
             # R-016 §7: the active project pointer and setup's temporary link for its replace.
             "DAY0-Prepare/activate-project", "DAY0-Prepare/.activate-project.4242.tmp",
         )

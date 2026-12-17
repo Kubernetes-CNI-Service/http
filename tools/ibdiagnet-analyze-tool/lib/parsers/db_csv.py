@@ -7,7 +7,9 @@ Each section is delimited by START_<NAME> / END_<NAME> lines.
 from __future__ import annotations
 
 import functools
+import os
 import re
+import sys
 from io import StringIO
 from pathlib import Path
 
@@ -18,9 +20,39 @@ _SECTION_RE = re.compile(r"^START_(.+)$", re.MULTILINE)
 
 
 @functools.lru_cache(maxsize=4)
+def _read_db_csv_cached(
+    resolved: str,
+    dev: int,
+    ino: int,
+    mtime_ns: int,
+    ctime_ns: int,
+    size: int,
+) -> str:
+    """Read and cache the full text of a db_csv file keyed by resolved path and inode/stat."""
+    with open(resolved, "rb") as handle:
+        fst = os.fstat(handle.fileno())
+        raw = handle.read()
+    if (fst.st_dev, fst.st_ino) != (dev, ino):
+        return Path(resolved).read_text(encoding="utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
 def _read_db_csv(path: Path) -> str:
-    """Read and cache the full text of a db_csv file (one read per unique path)."""
-    return path.read_text(encoding="utf-8", errors="replace")
+    """Read the full text of a db_csv file, invalidating cache when inode, mtime, ctime, or size changes."""
+    resolved = Path(path).resolve()
+    st = resolved.stat()
+    return _read_db_csv_cached(
+        os.fspath(resolved),
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+
+
+_read_db_csv.cache_clear = _read_db_csv_cached.cache_clear  # type: ignore[attr-defined]
+_read_db_csv.cache_info = _read_db_csv_cached.cache_info  # type: ignore[attr-defined]
 
 
 def extract_section(section_name: str, db_csv_path: Path) -> pd.DataFrame:
@@ -75,7 +107,11 @@ def extract_section(section_name: str, db_csv_path: Path) -> pd.DataFrame:
             dtype=str,
             keep_default_na=False,
         )
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[WARN] failed to parse db_csv section {section_name} in {db_csv_path}: {exc}",
+            file=sys.stderr,
+        )
         return pd.DataFrame()
 
     # Strip surrounding whitespace from column names and string values.

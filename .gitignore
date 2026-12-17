@@ -302,10 +302,6 @@ core.*
 /ztp/optimize/comparison/
 /ztp/optimize/reports/
 
-# Tool scratch space and real topology workbooks
-/tools/ib-tool-Jie/var/
-/tools/ib-tool-Jie/*.xlsx
-
 # Site-specific internal documentation.  These files aggregate field project
 # names, hostnames, private addressing and historical evidence.  Keep the
 # precise paths local while retaining generic module and test documentation.
@@ -337,13 +333,6 @@ core.*
 !/DAY0-Prepare/template/.management-pubkeys
 !/DAY0-Prepare/template/laptop.pub
 !/DAY0-Prepare/template/mgmt-server.pub
-!/DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-amd64.bin
-!/DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-vx.bin
-!/DAY0-Prepare/template/nvosv25-02-7002amd64.bin
-!/DAY0-Prepare/template/nvosv25-02-8008amd64.bin
-!/DAY0-Prepare/template/p2p.xlsx
-!/DAY0-Prepare/template/p2p/
-!/DAY0-Prepare/template/p2p/README.txt
 
 # Git cannot retain empty directories.  Only these zero-content sentinels are
 # public; files later written into the output trees still match **/99-output*.

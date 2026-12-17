@@ -53,9 +53,9 @@ SYSTEM_TYPE=$(nv show platform 2>/dev/null \
     | awk '/system-type/ { print $NF; exit }')
 
 case "${SYSTEM_TYPE}" in
-    SN*)  SW_TYPE="SPX" ;;
-    Q*)   SW_TYPE="IB"  ;;
-    MNV*|N*) SW_TYPE="NVLINK" ;;
+    MSN*|SN*) SW_TYPE="SPX" ;;
+    MQM*|Q*)  SW_TYPE="IB"  ;;
+    MNV*|N*)  SW_TYPE="NVLINK" ;;
     *)
         echo "${HOSTNAME}: unknown switch type '${SYSTEM_TYPE:-empty}', refusing to publish a link snapshot" >&2
         exit 1
@@ -64,21 +64,98 @@ esac
 
 mkdir -p "$BASEDIR"
 
-# ── SPX link collection (SN* switches) ───────────────────────────────────────
+# ── SPX link collection (MSN*/SN* switches) ──────────────────────────────────
 if [[ "$SW_TYPE" == "SPX" ]]; then
 
     echo "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Transitions,Date,Time,ECN-Marked,PFC-Receive,PFC-Send,Oper-Status,Peer,Peer-Interface" > "$OUT"
 
     # nv show interface columns are:
     # Interface, Admin Status, Oper Status, Speed, MTU, Type, Remote Host,
-    # Remote Port, Summary.  Use column 3 for the real link state; column 2 is
-    # only the configured/admin state and may remain up while the link is down.
+    # Remote Port, Summary.  Slice fixed-width columns from the header/separator
+    # so an empty Remote Host on a down port never shifts Summary left.
     nv show interface \
-        | grep "^swp.*s[0-7]" \
-        | awk -F "IPv[46]" '{print $1}' \
-        | awk '{print $1,$3,$7,$8}' > "$d"
+        | awk '
+            function trim(s) {
+                sub(/^[ \t\r]+/, "", s)
+                sub(/[ \t\r]+$/, "", s)
+                return s
+            }
+            function slice_col(s, idx,    st, en) {
+                if (idx <= 0 || idx > ncols) return ""
+                st = col_start[idx]
+                if (st > length(s)) return ""
+                if (idx < ncols) {
+                    en = col_start[idx + 1] - 1
+                    return trim(substr(s, st, en - st + 1))
+                }
+                return trim(substr(s, st))
+            }
+            function bind_headers(    k, name) {
+                c_iface = 0; c_oper = 0; c_rhost = 0; c_rport = 0
+                for (k = 1; k <= ncols; k++) {
+                    name = tolower(slice_col(hdr_line, k))
+                    gsub(/[ \t]+/, " ", name)
+                    if (name == "interface") c_iface = k
+                    else if (name == "oper status") c_oper = k
+                    else if (name == "remote host") c_rhost = k
+                    else if (name == "remote port") c_rport = k
+                }
+                return (c_iface > 0 && c_oper > 0 && c_rhost > 0 && c_rport > 0)
+            }
+            /^[ \t\r]*$/ { next }
+            index($0, "Interface") && index($0, "Oper Status") && index($0, "Remote Host") && index($0, "Remote Port") {
+                hdr_line = $0
+                mode = "fallback"
+                ncols = 0
+                if ($0 ~ /  /) {
+                    pos = 1
+                    rest = $0
+                    while (match(rest, /[^ \t\r]+( [^ \t\r]+)*/)) {
+                        ncols++
+                        col_start[ncols] = pos + RSTART - 1
+                        step = RSTART + RLENGTH - 1
+                        pos += step
+                        rest = substr(rest, step + 1)
+                    }
+                    if (bind_headers()) mode = "fixed"
+                }
+                next
+            }
+            hdr_line != "" && /^[ \t]*-[ \t\r-]*$/ {
+                pos = 1
+                ncols = 0
+                rest = $0
+                while (match(rest, /-+/)) {
+                    ncols++
+                    col_start[ncols] = pos + RSTART - 1
+                    step = RSTART + RLENGTH - 1
+                    pos += step
+                    rest = substr(rest, step + 1)
+                }
+                if (bind_headers()) mode = "fixed"
+                next
+            }
+            mode == "fixed" {
+                printf "%s\t%s\t%s\t%s\n",
+                    slice_col($0, c_iface),
+                    slice_col($0, c_oper),
+                    slice_col($0, c_rhost),
+                    slice_col($0, c_rport)
+                next
+            }
+            {
+                line = $0
+                sub(/IPv[46].*$/, "", line)
+                n = split(line, f, /[ \t\r]+/)
+                if (n >= 3 && f[1] != "") {
+                    printf "%s\t%s\t%s\t%s\n",
+                        f[1], f[3], (n >= 7 ? f[7] : ""), (n >= 8 ? f[8] : "")
+                }
+            }
+        ' \
+        | grep "^swp.*s[0-7]" > "$d"
 
-    for i in $(awk '{print $1}' "$d"); do
+    for i in $(awk -F '\t' '{print $1}' "$d"); do
         nv show interface "$i" link phy health > "$a"
         nv show interface "$i"                 > "$b"
         nv show interface "$i" counter         > "$c"
@@ -96,8 +173,12 @@ if [[ "$SW_TYPE" == "SPX" ]]; then
             awk '/Pause Frames/ {print $3, $4; exit}' "$c"
         )
         oper=; peer=; peer_interface=
-        read -r oper peer peer_interface < <(
-            awk -v iface="$i" '$1==iface {print $2, $3, $4; exit}' "$d"
+        {
+            IFS= read -r oper
+            IFS= read -r peer
+            IFS= read -r peer_interface
+        } < <(
+            awk -F '\t' -v iface="$i" '$1==iface {print $2; print $3; print $4; exit}' "$d"
         )
 
         printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
@@ -106,14 +187,14 @@ if [[ "$SW_TYPE" == "SPX" ]]; then
             "$oper" "$peer" "$peer_interface" >> "$OUT"
     done
 
-# ── IB link collection (Q* switches) ─────────────────────────────────────────
+# ── IB link collection (MQM*/Q* switches) ────────────────────────────────────
 elif [[ "$SW_TYPE" == "IB" ]]; then
 
     echo "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Down-Count,QP1-Drops-Receive,QP1-Drops-Transmit,State" > "$OUT"
 
     nv show interface \
-        | grep "^sw.*p[1-2]" \
-        | awk '{print $1,$2}' > "$d"
+        | grep -E "^sw[0-9]+p[1-4]" \
+        | awk '$1 ~ /^sw[0-9]+p[1-4]$/ {print $1,$2}' > "$d"
 
     for i in $(awk '{print $1}' "$d"); do
         nv show interface "$i" link phy health > "$a"
@@ -133,14 +214,69 @@ elif [[ "$SW_TYPE" == "IB" ]]; then
             "$qp1_receive" "$qp1_transmit" "$state" >> "$OUT"
     done
 
-# ── NV link collection (MNV* switches) ───────────────────────────────────────
+# ── NV link collection (MNV*/N* switches) ────────────────────────────────────
 elif [[ "$SW_TYPE" == "NVLINK" ]]; then
 
     echo "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State" > "$OUT"
 
     nv show interface \
-        | grep "nvl" \
-        | awk '{print $1,$2}' > "$d"
+        | awk '
+            function trim(s) {
+                sub(/^[ \t\r]+/, "", s)
+                sub(/[ \t\r]+$/, "", s)
+                return s
+            }
+            function slice_col(s, idx,    st, en) {
+                if (idx <= 0 || idx > ncols) return ""
+                st = col_start[idx]
+                if (st > length(s)) return ""
+                if (idx < ncols) {
+                    en = col_start[idx + 1] - 1
+                    return trim(substr(s, st, en - st + 1))
+                }
+                return trim(substr(s, st))
+            }
+            /^[ \t\r]*$/ { next }
+            $1 == "Interface" {
+                hdr_line = $0
+                mode = "ws"
+                next
+            }
+            hdr_line != "" && /^[ \t]*-[ \t\r-]*$/ {
+                pos = 1
+                ncols = 0
+                rest = $0
+                while (match(rest, /-+/)) {
+                    ncols++
+                    col_start[ncols] = pos + RSTART - 1
+                    step = RSTART + RLENGTH - 1
+                    pos += step
+                    rest = substr(rest, step + 1)
+                }
+                c_iface = 1; c_state = 2; c_type = 0
+                for (k = 1; k <= ncols; k++) {
+                    name = tolower(slice_col(hdr_line, k))
+                    gsub(/[ \t]+/, " ", name)
+                    if (name == "interface") c_iface = k
+                    else if (name == "state" || name == "oper status") c_state = k
+                    else if (name == "type") c_type = k
+                }
+                if (c_type > 0) mode = "fixed"
+                next
+            }
+            mode == "fixed" {
+                iface = slice_col($0, c_iface)
+                state = slice_col($0, c_state)
+                tp = tolower(slice_col($0, c_type))
+                if (iface ~ /^acp[0-9]+$/ || tp == "nvl") {
+                    print iface, state
+                }
+                next
+            }
+            $1 ~ /^acp[0-9]+$/ || ($1 !~ /^(eth|lo|mgmt|fnm|vlan|br|bond)/ && tolower($5) == "nvl") {
+                print $1, $2
+            }
+        ' > "$d"
 
     if [[ ! -s "$d" ]]; then
         echo "${HOSTNAME}: NVLink platform has no parseable nvl interfaces" >&2

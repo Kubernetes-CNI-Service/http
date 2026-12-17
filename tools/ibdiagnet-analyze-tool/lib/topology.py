@@ -1,21 +1,32 @@
-"""Topology-plan parsing, normalization, and comparison helpers.
+"""Topology-plan parsing, normalization, comparison, and CVT wire-payload helpers.
 
-The public API intentionally separates three concerns:
+The public API separates four concerns:
 
 * :func:`build_actual_links` parses an ibdiagnet2 snapshot.
 * :func:`parse_plan` accepts either the legacy P2P workbook schema or CVT.
 * :func:`compare_links` compares normalized endpoint keys while preserving
   original display values for the report.
+* :func:`build_cvt_payload_from_ibdiagnet` / :func:`build_cvt_payload_from_iblinkinfo`
+  and :func:`compare_cvt_payloads` produce and audit deterministic wire-format
+  ``ib-cvt.json`` records without invoking ``generate_report.py`` or re-reading XLSX.
 """
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import csv
-import re
-import unicodedata
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Callable
+from datetime import datetime
+from decimal import Decimal
+import hashlib
+import io
+import math
+import posixpath
+import re
+import tarfile
+from typing import Any, Callable, Iterable, Mapping, Sequence
+import unicodedata
+import zipfile
 
 import pandas as pd
 
@@ -27,9 +38,10 @@ from lib.inventory import (
     build_node_type_map,
     split_hca_desc,
 )
-from lib.parsers.db_csv import is_xdr
+from lib.parsers.db_csv import extract_section, is_xdr
+from lib.parsers.iblinkinfo import ib_port_to_switch_port, parse_iblinkinfo
 from lib.parsers.net_dump import parse_links
-from lib.parsers.iblinkinfo import parse_iblinkinfo
+from lib.parsers.net_dump_ext import parse_links_ext
 
 
 PLAN_COLUMNS = [
@@ -42,6 +54,90 @@ UNRESOLVED_COLUMNS = LINK_COLUMNS + [
     "NeighborGUID", "NeighborDescription", "Reason",
 ]
 
+MEDIA_UNPLUGGED_REMEDIATION = "Insert, Reseat or Replace Cable/Transceiver"
+MISWIRING_REMEDIATION = "Fix miswiring"
+BER_REMEDIATION = "Pre-staging: Link Bit Error Rate is high. Reseat the connector."
+
+_RUN_TIMESTAMP_RE = re.compile(
+    r"Running timestamp\s*:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}).*?([+-]\d{4})\s*$"
+)
+_IBLINK_SWITCH_HDR_RE = re.compile(
+    r"^Switch:\s+\S+\s+MF0;([^:]+):.*?/U(\d+):\s*$", re.IGNORECASE
+)
+_IBLINK_SWITCH_PLAIN_HDR_RE = re.compile(
+    r"^Switch:\s+\S+\s+(.+?):\s*$", re.IGNORECASE
+)
+_IBLINK_LINE_RE = re.compile(
+    r"^\s*\d+\s+(\S+)\[[^\]]*\]\s*==\(\s*(.*?)\s*\)==>", re.IGNORECASE
+)
+_IBLINK_REMOTE_PORT_RE = re.compile(r"\)==>\s*(?:\d+\s+)?([^\s\[]*)\s*\[[^\]]*\]")
+_QUOTED_RE = re.compile(r'"([^"]*)"')
+_CABLE_HEADER_RE = re.compile(r"^Port=\d+\s+.*?Port Name=(.+?)\s*$", re.IGNORECASE)
+_PM_HEADER_RE = re.compile(
+    r"^APort=\d+\s+Host=(.*?)\s+Label=(\S+)\s+Lid=", re.IGNORECASE
+)
+
+
+@dataclass
+class CvtNodeInfo:
+    fabric_id: str
+    rack: str
+    unit: Any
+    name: str
+    node_type: str
+    model: str
+    server_profile: str
+    managed: bool
+
+
+@dataclass
+class CvtRackInfo:
+    data_hall: str
+    scalable_unit: str
+
+
+@dataclass
+class CvtProfilePort:
+    physical_port: str
+    rdma_name: str
+    custom_nic_name: str
+    nic_os_name: str
+    pci_address: str
+
+    def aliases(self) -> list[str]:
+        return [
+            self.physical_port,
+            self.rdma_name,
+            self.custom_nic_name,
+            self.nic_os_name,
+        ]
+
+
+@dataclass
+class CvtPlannedLink:
+    protocol: str
+    a_node: str
+    a_port: str
+    a_module_pn: str
+    a_connector: str
+    a_mpo_connector: str
+    z_node: str
+    z_port: str
+    z_mpo_connector: str
+    source_ref: str
+    source_line_number: int
+    is_unchecked: bool = False
+    is_conflict: bool = False
+
+
+@dataclass
+class CvtPlanMetadata:
+    nodes: dict[str, CvtNodeInfo] = field(default_factory=dict)
+    racks: dict[str, CvtRackInfo] = field(default_factory=dict)
+    profiles: dict[str, list[CvtProfilePort]] = field(default_factory=dict)
+    links: list[CvtPlannedLink] = field(default_factory=list)
+    catalog: list[dict[str, str]] = field(default_factory=list)
+
 
 @dataclass
 class PlanResult:
@@ -53,6 +149,7 @@ class PlanResult:
     endpoint_conflicts: pd.DataFrame = field(default_factory=pd.DataFrame)
     raw_count: int = 0
     unclassified: pd.DataFrame = field(default_factory=pd.DataFrame)
+    cvt_data: CvtPlanMetadata | None = None
 
     def unchecked_links(self) -> pd.DataFrame:
         # Unclassified rows are removed before translation. A row with two
@@ -78,18 +175,75 @@ class CompareResult:
     actual_conflicts: pd.DataFrame
 
 
+@dataclass
+class _WireObservation:
+    plane: int
+    active: bool
+    remote_node: str
+    remote_port: str
+
+
+@dataclass
+class _WirePortRuntime:
+    plane: int
+    active: bool
+    speed_gbps: float | None
+    raw_ber: float | None
+    effective_ber: float | None
+    symbol_ber: float | None
+
+
+@dataclass
+class _WireCableInfo:
+    cable_pn: str | None = None
+    cable_sn: str | None = None
+    module_fw_version: str | None = None
+    module_temperature: float | None = None
+    temperature_low_th: float | None = None
+    temperature_high_th: float | None = None
+    rx_power_lane: list[float] = field(default_factory=list)
+    tx_power_lane: list[float] = field(default_factory=list)
+    rx_power_low_th: float | None = None
+    rx_power_high_th: float | None = None
+    tx_power_low_th: float | None = None
+    tx_power_high_th: float | None = None
+    member_name: str | None = None
+    member_timestamp: float | None = None
+
+    def score(self) -> int:
+        values = (
+            self.cable_pn,
+            self.cable_sn,
+            self.module_fw_version,
+            self.module_temperature,
+            self.rx_power_lane,
+            self.tx_power_lane,
+        )
+        return sum(value not in (None, [], "") for value in values)
+
+
+@dataclass
+class _WireThresholds:
+    raw_ber: float = 1e-6
+    effective_ber: float = 1e-15
+    symbol_ber: float = 1e-15
+
+
 def clean_text(value: object) -> str:
     """Return a whitespace-normalized string without pandas NA markers."""
-    if value is None or pd.isna(value):
+    if value is None:
         return ""
-    return " ".join(unicodedata.normalize("NFKC", str(value)).strip().split())
+    if not isinstance(value, (str, bytes)) and pd.isna(value):
+        return ""
+    return " ".join(unicodedata.normalize("NFKC", str(value)).replace("\u00a0", " ").strip().split())
 
 
 def device_key(value: object) -> str:
     return clean_text(value).casefold()
 
 
-_LOCATION_PREFIX_RE = re.compile(r"^[a-z]{2}\d{2}-(?=.)", re.IGNORECASE)
+# BUG-02 fix (v3.1.11 §2.4 / v3.1.12 §3.1): support 2..6 alpha + 1..3 digits + optional alpha site prefixes (e.g. SITE01-, DC002A-, PG21-).
+_LOCATION_PREFIX_RE = re.compile(r"^[a-z]{2,6}\d{1,3}[a-z]?-(?=.)", re.IGNORECASE)
 
 
 def _device_suffix_key(value: object) -> str:
@@ -109,20 +263,44 @@ def _device_label_key(value: object) -> str:
     return device_key(value).split(".", 1)[0]
 
 
-def _actual_device_key_resolver(planned: pd.DataFrame):
+def _alias_token(value: object) -> str:
+    return clean_text(value).rstrip(".").casefold()
+
+
+def _build_device_key_resolver_from_names(
+    planned_names: Iterable[object],
+    aliases: Any = None,
+) -> Callable[[object], str]:
     planned_keys: set[str] = set()
     suffix_candidates: dict[str, set[str]] = {}
     label_candidates: dict[str, set[str]] = {}
-    for column in ("SrcDevice", "DstDevice"):
-        if column not in planned.columns:
+    alias_candidates: dict[str, set[str]] = {}
+
+    alias_to_canonical = getattr(aliases, "alias_to_canonical", None) or {}
+    canonical_to_aliases = getattr(aliases, "canonical_to_aliases", None) or {}
+
+    for value in planned_names:
+        key = device_key(value)
+        if not key:
             continue
-        for value in planned[column]:
-            key = device_key(value)
-            if not key:
-                continue
-            planned_keys.add(key)
-            suffix_candidates.setdefault(_device_suffix_key(key), set()).add(key)
-            label_candidates.setdefault(_device_label_key(key), set()).add(key)
+        planned_keys.add(key)
+        suffix = _device_suffix_key(key)
+        suffix_candidates.setdefault(suffix, set()).add(key)
+        label = _device_label_key(key)
+        label_candidates.setdefault(label, set()).add(key)
+        label_suffix = _device_suffix_key(label)
+        suffix_candidates.setdefault(label_suffix, set()).add(key)
+
+        if aliases is not None:
+            for probe in {_alias_token(value), label, suffix, label_suffix}:
+                if not probe:
+                    continue
+                canon = alias_to_canonical.get(probe, probe)
+                equiv = {canon, *canonical_to_aliases.get(canon, ())}
+                if probe in canonical_to_aliases or probe in alias_to_canonical:
+                    for member in equiv:
+                        alias_candidates.setdefault(member, set()).add(key)
+                        alias_candidates.setdefault(member.split(".", 1)[0], set()).add(key)
 
     unique_suffixes = {
         suffix: next(iter(keys))
@@ -134,17 +312,52 @@ def _actual_device_key_resolver(planned: pd.DataFrame):
         for label, keys in label_candidates.items()
         if len(keys) == 1
     }
+    unique_aliases = {
+        tok: next(iter(keys))
+        for tok, keys in alias_candidates.items()
+        if len(keys) == 1
+    }
 
     def resolve(value: object) -> str:
         key = device_key(value)
-        if key in planned_keys:
+        if not key or key in planned_keys:
             return key
+        if aliases is not None:
+            for tok in (_alias_token(value), _device_label_key(key), _device_suffix_key(key)):
+                matched = unique_aliases.get(tok)
+                if matched is not None:
+                    return matched
+                canon = alias_to_canonical.get(tok)
+                if canon:
+                    if canon in planned_keys:
+                        return canon
+                    by_suf = unique_suffixes.get(_device_suffix_key(canon))
+                    if by_suf is not None:
+                        return by_suf
+                    by_lbl = unique_labels.get(_device_label_key(canon))
+                    if by_lbl is not None:
+                        return by_lbl
         suffix = unique_suffixes.get(_device_suffix_key(key))
         if suffix is not None:
             return suffix
-        return unique_labels.get(_device_label_key(key), key)
+        lbl = _device_label_key(key)
+        by_lbl = unique_labels.get(lbl)
+        if by_lbl is not None:
+            return by_lbl
+        lbl_suf = unique_suffixes.get(_device_suffix_key(lbl))
+        if lbl_suf is not None:
+            return lbl_suf
+        return key
 
     return resolve
+
+
+def _actual_device_key_resolver(planned: pd.DataFrame, aliases: Any = None):
+    names: list[object] = []
+    for column in ("SrcDevice", "DstDevice"):
+        if column in planned.columns:
+            names.extend(planned[column].tolist())
+    return _build_device_key_resolver_from_names(names, aliases=aliases)
 
 
 def port_alias(value: object) -> str:
@@ -232,10 +445,14 @@ def _find_endpoint_conflicts(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
     return valid.reset_index(drop=True), conflicts.reset_index(drop=True)
 
 
-def load_profile_catalog(path: Path | None) -> list[dict[str, str]]:
-    if path is None or not path.is_file():
+def load_profile_catalog(path: Any) -> list[dict[str, str]]:
+    if path is None:
         return []
-    with path.open(newline="", encoding="utf-8-sig") as handle:
+    from pathlib import Path as _Path
+    p = _Path(path)
+    if not p.is_file():
+        return []
+    with p.open(newline="", encoding="utf-8-sig") as handle:
         return [
             {clean_text(k): clean_text(v) for k, v in row.items()}
             for row in csv.DictReader(handle)
@@ -254,12 +471,61 @@ def detect_plan_format(sheets: dict[str, pd.DataFrame]) -> str:
     )
 
 
-def parse_plan(path: Path, profile_catalog: Path | None = None, *,
+def _extract_links_physical_line_numbers(raw_bytes: bytes | None) -> list[int] | None:
+    if not raw_bytes:
+        return None
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+    except Exception:
+        return None
+    try:
+        target = next((name for name in wb.sheetnames if clean_text(name).casefold() == "links"), None)
+        if target is None:
+            return None
+        ws = wb[target]
+        line_numbers: list[int] = []
+        header_seen = False
+        headers: list[str] = []
+        for row_num, values in enumerate(ws.iter_rows(values_only=True), start=1):
+            cleaned = [clean_text(v) for v in (values or ())]
+            if not header_seen:
+                headers = cleaned
+                header_seen = True
+                continue
+            # Match pandas read_excel row retention (rows up to len(headers) or non-empty)
+            line_numbers.append(row_num)
+        return line_numbers
+    finally:
+        wb.close()
+
+
+def parse_plan(path: Any, profile_catalog: Any = None, *,
                device_type_for: Callable[[str], str] | None = None) -> PlanResult:
-    sheets = pd.read_excel(path, sheet_name=None, engine="openpyxl", dtype=str)
+    raw_bytes: bytes | None = None
+    if hasattr(path, "read"):
+        pos = path.tell() if hasattr(path, "tell") else None
+        data = path.read()
+        if isinstance(data, bytes):
+            raw_bytes = data
+        if pos is not None and hasattr(path, "seek"):
+            path.seek(pos)
+        excel_input: Any = io.BytesIO(raw_bytes) if raw_bytes is not None else path
+    else:
+        from pathlib import Path as _Path
+        p = _Path(path)
+        raw_bytes = p.read_bytes()
+        excel_input = io.BytesIO(raw_bytes)
+
+    sheets = pd.read_excel(excel_input, sheet_name=None, engine="openpyxl", dtype=str)
     format_name = detect_plan_format(sheets)
     if format_name == "cvt":
-        return parse_cvt_plan(sheets, load_profile_catalog(profile_catalog), device_type_for=device_type_for)
+        return parse_cvt_plan(
+            sheets,
+            load_profile_catalog(profile_catalog),
+            device_type_for=device_type_for,
+            raw_bytes=raw_bytes,
+        )
     return parse_legacy_plan(sheets)
 
 
@@ -384,13 +650,30 @@ def _catalog_port_map(
     return result
 
 
+def _parse_optional_unit(value: object) -> Any:
+    text = clean_text(value)
+    if not text:
+        return None
+    try:
+        return int(text, 10)
+    except ValueError:
+        try:
+            num = float(text)
+        except ValueError:
+            return text
+        return int(num) if math.isfinite(num) and num.is_integer() else text
+
+
 def parse_cvt_plan(
     sheets: dict[str, pd.DataFrame], catalog: list[dict[str, str]], *,
     device_type_for: Callable[[str], str] | None = None,
+    raw_bytes: bytes | None = None,
 ) -> PlanResult:
-    nodes = _normalize_frame(sheets["Nodes"])
-    links_sheet = _normalize_frame(sheets["Links"])
-    profiles = _normalize_frame(sheets.get("Server Profile", pd.DataFrame()))
+    sheet_by_cf = {clean_text(k).casefold(): v for k, v in sheets.items()}
+    nodes = _normalize_frame(sheet_by_cf["nodes"])
+    links_sheet = _normalize_frame(sheet_by_cf["links"])
+    profiles = _normalize_frame(sheet_by_cf.get("server profile", pd.DataFrame()))
+    floor_layout = _normalize_frame(sheet_by_cf.get("dc floor layout", pd.DataFrame()))
     required_nodes = {"NodeName", "NodeType"}
     required_links = {"A-Node", "A-Port", "Z-Node", "Z-Port"}
     if not required_nodes.issubset(nodes.columns):
@@ -398,11 +681,93 @@ def parse_cvt_plan(
     if not required_links.issubset(links_sheet.columns):
         raise ValueError(f"CVT Links missing columns: {sorted(required_links - set(links_sheet.columns))}")
 
-    # Preserve the original row reference before filtering or deduplicating.
-    refs = links_sheet.get("Source-Ref", [""] * len(links_sheet))
-    links_sheet["Source-Ref"] = [clean_text(value) or f"Links!{row}"
-                                 for row, value in enumerate(refs, 2)]
+    phys_lines = _extract_links_physical_line_numbers(raw_bytes)
+    if phys_lines is not None and len(phys_lines) == len(links_sheet):
+        row_numbers = phys_lines
+    else:
+        row_numbers = list(range(2, len(links_sheet) + 2))
+    links_sheet = links_sheet.copy()
+    links_sheet["__line_no__"] = row_numbers
+
+    # Preserve original Source-Ref (both raw for wire JSON and fallback Links!<row> for XLSX).
+    raw_refs = (
+        [clean_text(v) for v in links_sheet["Source-Ref"].tolist()]
+        if "Source-Ref" in links_sheet.columns
+        else [""] * len(links_sheet)
+    )
+    links_sheet["_raw_source_ref"] = raw_refs
+    links_sheet["Source-Ref"] = [
+        ref or f"Links!{line_no}" for line_no, ref in zip(row_numbers, raw_refs)
+    ]
+
+    # Build CVT metadata structures (`Nodes`, `DC Floor Layout`, `Server Profile`)
+    has_managed_col = "Managed" in nodes.columns
+    cvt_nodes: dict[str, CvtNodeInfo] = {}
+    node_info: dict[str, dict[str, str]] = {}
+    for row in nodes.to_dict("records"):
+        name = clean_text(row.get("NodeName"))
+        if not name:
+            continue
+        ntype_raw = clean_text(row.get("NodeType"))
+        ntype_cf = ntype_raw.casefold()
+        managed_flag = (
+            clean_text(row.get("Managed")).casefold() in {"yes", "true", "1", "managed"}
+            if has_managed_col
+            else is_switch_type(ntype_cf)
+        )
+        nkey = device_key(name)
+        node_info[nkey] = {
+            "name": name,
+            "type": ntype_cf,
+            "model": clean_text(row.get("NodeModel")),
+            "profile": clean_text(row.get("ServerProfile")),
+        }
+        cvt_nodes[nkey] = CvtNodeInfo(
+            fabric_id=clean_text(row.get("FabricId")),
+            rack=clean_text(row.get("Rack")),
+            unit=_parse_optional_unit(row.get("Unit")),
+            name=name,
+            node_type=ntype_raw,
+            model=clean_text(row.get("NodeModel")),
+            server_profile=clean_text(row.get("ServerProfile")),
+            managed=managed_flag,
+        )
+
+    cvt_racks: dict[str, CvtRackInfo] = {}
+    if not floor_layout.empty and "Rack" in floor_layout.columns:
+        for row in floor_layout.to_dict("records"):
+            rack = clean_text(row.get("Rack"))
+            if rack:
+                cvt_racks[rack.casefold()] = CvtRackInfo(
+                    data_hall=clean_text(row.get("DataHall")),
+                    scalable_unit=clean_text(row.get("ScalableUnit")),
+                )
+
+    cvt_profiles: dict[str, list[CvtProfilePort]] = defaultdict(list)
+    workbook_profiles: dict[str, dict[str, str]] = {}
+    if not profiles.empty and "ServerProfile" in profiles.columns:
+        for row in profiles.to_dict("records"):
+            profile = clean_text(row.get("ServerProfile"))
+            if not profile:
+                continue
+            p_port = CvtProfilePort(
+                physical_port=clean_text(row.get("PhysicalPort")),
+                rdma_name=clean_text(row.get("RDMAName")),
+                custom_nic_name=clean_text(row.get("CustomNICName")),
+                nic_os_name=clean_text(row.get("NICOSName")),
+                pci_address=clean_text(row.get("PCIAddress")),
+            )
+            cvt_profiles[profile.casefold()].append(p_port)
+            rdma = p_port.rdma_name
+            if not rdma:
+                continue
+            for alias in p_port.aliases():
+                if alias:
+                    workbook_profiles.setdefault(profile.casefold(), {})[port_key(alias)] = rdma
+
+    all_links_before_filter = links_sheet.copy()
     unclassified = []
+    unclassified_line_nos: set[int] = set()
     if device_type_for is not None:
         keep = []
         for row in links_sheet.to_dict("records"):
@@ -410,49 +775,30 @@ def parse_cvt_plan(
             missing = [n for n in dict.fromkeys(ends) if n and device_type_for(n) == "unknown"]
             keep.append(not missing)
             if missing:
-                unclassified.append({"SrcDevice": ends[0], "SrcPort_Alias": row["A-Port"],
-                                     "DstDevice": ends[1], "DstPort_Alias": row["Z-Port"],
-                                     "Source-Ref": row["Source-Ref"], "Reason": "未归类：" + "、".join(missing)})
+                unclassified_line_nos.add(int(row["__line_no__"]))
+                unclassified.append({
+                    "SrcDevice": ends[0], "SrcPort_Alias": row["A-Port"],
+                    "DstDevice": ends[1], "DstPort_Alias": row["Z-Port"],
+                    "Source-Ref": row["Source-Ref"], "Reason": "未归类：" + "、".join(missing),
+                })
         links_sheet = links_sheet.loc[keep].copy()
+
     if "Protocol" in links_sheet.columns:
         links_sheet = links_sheet[links_sheet["Protocol"].str.casefold() == "ib"].copy()
-    node_info: dict[str, dict[str, str]] = {}
-    for row in nodes.to_dict("records"):
-        name = clean_text(row.get("NodeName"))
-        if name:
-            node_info[device_key(name)] = {
-                "name": name,
-                "type": clean_text(row.get("NodeType")).casefold(),
-                "model": clean_text(row.get("NodeModel")),
-                "profile": clean_text(row.get("ServerProfile")),
-            }
-
-    workbook_profiles: dict[str, dict[str, str]] = {}
-    if not profiles.empty and "ServerProfile" in profiles.columns:
-        for row in profiles.to_dict("records"):
-            profile = clean_text(row.get("ServerProfile"))
-            rdma = clean_text(row.get("RDMAName"))
-            if not profile or not rdma:
-                continue
-            aliases = {
-                clean_text(row.get("PhysicalPort")), rdma,
-                clean_text(row.get("NICOSName")), clean_text(row.get("CustomNICName")),
-            }
-            target = rdma
-            for alias in aliases:
-                if alias:
-                    workbook_profiles.setdefault(profile.casefold(), {})[port_key(alias)] = target
 
     required = ["A-Node", "A-Port", "Z-Node", "Z-Port"]
     raw_count = len(links_sheet) + len(unclassified)
     incomplete_mask = links_sheet[required].apply(
         lambda row: any(not clean_text(value) for value in row), axis=1
     )
-    incomplete = links_sheet.loc[incomplete_mask].copy()
+    drop_aux = ["__line_no__", "_raw_source_ref"]
+    incomplete = links_sheet.loc[incomplete_mask].drop(columns=drop_aux, errors="ignore").copy()
     complete = links_sheet.loc[~incomplete_mask].copy()
-    complete, duplicates = _separate_duplicates(
+    complete_dedup, duplicates_raw = _separate_duplicates(
         complete, ("A-Node", "A-Port", "Z-Node", "Z-Port")
     )
+    duplicate_line_nos = set(int(v) for v in duplicates_raw["__line_no__"].tolist()) if not duplicates_raw.empty else set()
+    duplicates = duplicates_raw.drop(columns=drop_aux, errors="ignore").copy()
 
     def translate(node: str, raw_port: str) -> tuple[str, str, str]:
         info = node_info.get(device_key(node))
@@ -475,7 +821,10 @@ def parse_cvt_plan(
 
     output = []
     failures = []
-    for _, row in complete.iterrows():
+    mapping_failed_line_nos: set[int] = set()
+    line_to_output_idx: dict[int, int] = {}
+    for _, row in complete_dedup.iterrows():
+        line_no = int(row["__line_no__"])
         a_node, z_node = row["A-Node"], row["Z-Node"]
         a_alias, z_alias = port_alias(row["A-Port"]), port_alias(row["Z-Port"])
         a_port, a_type, a_error = translate(a_node, a_alias)
@@ -491,21 +840,90 @@ def parse_cvt_plan(
             "SrcDevice": a_node, "SrcPort_Alias": a_alias, "SrcPort": a_port,
             "DstDevice": z_node, "DstPort_Alias": z_alias, "DstPort": z_port,
             "SrcType": a_type, "DstType": z_type, "Source-Ref": source_ref,
+            "_line_no": line_no,
         }
         errors = [message for message in (a_error, z_error) if message]
         if errors:
-            record["Reason"] = "; ".join(errors)
-            failures.append(record)
+            mapping_failed_line_nos.add(line_no)
+            fail_rec = {k: v for k, v in record.items() if k != "_line_no"}
+            fail_rec["Reason"] = "; ".join(errors)
+            failures.append(fail_rec)
         else:
+            line_to_output_idx[line_no] = len(output)
             output.append(record)
 
-    links, conflicts = _find_endpoint_conflicts(pd.DataFrame(output, columns=PLAN_COLUMNS))
+    output_df = pd.DataFrame(output, columns=PLAN_COLUMNS + ["_line_no"]) if output else pd.DataFrame(columns=PLAN_COLUMNS + ["_line_no"])
+    links_with_line, conflicts_with_line = _find_endpoint_conflicts(output_df)
+    conflict_line_nos = (
+        set(int(v) for v in conflicts_with_line["_line_no"].tolist())
+        if not conflicts_with_line.empty and "_line_no" in conflicts_with_line.columns
+        else set()
+    )
+    links = links_with_line.drop(columns=["_line_no"], errors="ignore")
+    conflicts = conflicts_with_line.drop(columns=["_line_no"], errors="ignore")
+
+    # Assemble original-direction CvtPlannedLink records for wire `ib-cvt.json`
+    planned_wire_links: list[CvtPlannedLink] = []
+    seen_circuit_ids: set[str] = set()
+    has_protocol_col = "Protocol" in all_links_before_filter.columns
+    for row in all_links_before_filter.to_dict("records"):
+        line_no = int(row["__line_no__"])
+        if line_no in duplicate_line_nos:
+            continue
+        proto_raw = clean_text(row.get("Protocol")) if has_protocol_col else "ib"
+        proto_cf = proto_raw.casefold()
+        if has_protocol_col and proto_cf not in {"ib", "unknown", ""}:
+            continue
+        a_n = clean_text(row.get("A-Node"))
+        a_p = clean_text(row.get("A-Port"))
+        z_n = clean_text(row.get("Z-Node"))
+        z_p = clean_text(row.get("Z-Port"))
+        if not all((a_n, a_p, z_n, z_p)):
+            continue
+        wire_proto = proto_raw if proto_cf == "ib" else "ib"
+        cid = circuit_identifier_values(wire_proto, a_n, a_p, z_n, z_p)
+        if cid in seen_circuit_ids:
+            continue
+        seen_circuit_ids.add(cid)
+        raw_ref = clean_text(row.get("_raw_source_ref"))
+        is_unchk = (line_no in unclassified_line_nos) or (line_no in mapping_failed_line_nos)
+        is_conf = line_no in conflict_line_nos
+        planned_wire_links.append(
+            CvtPlannedLink(
+                protocol=wire_proto,
+                a_node=a_n,
+                a_port=a_p,
+                a_module_pn=clean_text(row.get("A-Module-PN")),
+                a_connector=clean_text(row.get("A-Connector")),
+                a_mpo_connector=clean_text(row.get("A-MPO-Connector")),
+                z_node=z_n,
+                z_port=z_p,
+                z_mpo_connector=clean_text(row.get("Z-MPO-Connector")),
+                source_ref=raw_ref,
+                source_line_number=line_no,
+                is_unchecked=is_unchk,
+                is_conflict=is_conf,
+            )
+        )
+
+    cvt_meta = CvtPlanMetadata(
+        nodes=cvt_nodes,
+        racks=cvt_racks,
+        profiles=dict(cvt_profiles),
+        links=planned_wire_links,
+        catalog=list(catalog),
+    )
+
     return PlanResult(
-        format_name="cvt", links=links, incomplete=incomplete,
+        format_name="cvt",
+        links=links,
+        incomplete=incomplete,
         duplicates=duplicates,
         mapping_failed=pd.DataFrame(failures, columns=PLAN_COLUMNS + ["Reason"]),
-        endpoint_conflicts=conflicts, raw_count=raw_count,
+        endpoint_conflicts=conflicts,
+        raw_count=raw_count,
         unclassified=pd.DataFrame(unclassified, columns=PLAN_COLUMNS + ["Reason"]),
+        cvt_data=cvt_meta,
     )
 
 
@@ -530,9 +948,18 @@ def _collapse_xdr_groups(df: pd.DataFrame) -> pd.DataFrame:
     return best.drop(columns=["_sta_ord"]).reset_index()
 
 
-def build_actual_links(ibdiagnet_dir: Path) -> ActualResult:
+def build_actual_links(ibdiagnet_dir: Any) -> ActualResult:
+    from pathlib import Path as _Path
+    ibdiagnet_dir = _Path(ibdiagnet_dir)
     raw = parse_links(ibdiagnet_dir / "ibdiagnet2.net_dump")
     if raw.empty:
+        iblink_fallback = ibdiagnet_dir / "ibdiagnet2.iblinkinfo"
+        if iblink_fallback.is_file():
+            try:
+                res, _ = build_actual_links_from_iblinkinfo(iblink_fallback)
+                return res
+            except ValueError:
+                return ActualResult()
         return ActualResult()
     ntmap = build_node_type_map(ibdiagnet_dir)
     raw = raw[~raw["phys_port"].str.upper().str.startswith("FNMA")].copy()
@@ -595,7 +1022,7 @@ def build_actual_links(ibdiagnet_dir: Path) -> ActualResult:
     return ActualResult(links=valid, plane_faulty=faulty, unresolved=unresolved)
 
 
-def build_actual_links_from_iblinkinfo(path: Path) -> tuple[ActualResult, pd.DataFrame]:
+def build_actual_links_from_iblinkinfo(path: Any) -> tuple[ActualResult, pd.DataFrame]:
     """Build the normalized actual topology from an ``iblinkinfo`` text log."""
     ports = parse_iblinkinfo(path)
     external = ports[~ports["InternalLink"] & ~ports["AggregationNode"]].copy()
@@ -665,14 +1092,15 @@ def build_actual_links_from_iblinkinfo(path: Path) -> tuple[ActualResult, pd.Dat
 
 
 def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
-                  mapping_failed: pd.DataFrame | None = None) -> CompareResult:
-    result = _compare_mapped_links(actual, planned)
+                  mapping_failed: pd.DataFrame | None = None,
+                  aliases: Any = None) -> CompareResult:
+    result = _compare_mapped_links(actual, planned, aliases=aliases)
     if mapping_failed is None or mapping_failed.empty or result.undefined.empty:
         return result
 
     # CVT rows with a known switch port and host but no RDMA mapping
     # already count as unchecked. They can never establish a match.
-    peers = {}
+    peers: dict[tuple[str, str], list[str]] = {}
     for row in mapping_failed.itertuples():
         if (is_switch_type(row.SrcType) and row.SrcPort
                 and is_host_type(row.DstType) and not row.DstPort):
@@ -681,7 +1109,10 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
     if not peers:
         return result
 
-    resolve = _actual_device_key_resolver(pd.concat([planned, mapping_failed], ignore_index=True))
+    resolve = _actual_device_key_resolver(
+        pd.concat([planned, mapping_failed], ignore_index=True),
+        aliases=aliases,
+    )
     keep = []
     for row in result.undefined.itertuples():
         source = (resolve(row.SrcDevice), port_key(row.SrcPort))
@@ -690,17 +1121,32 @@ def compare_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
     return result
 
 
-def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame) -> CompareResult:
+def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
+                          aliases: Any = None) -> CompareResult:
     actual_valid, actual_conflicts = _find_endpoint_conflicts(actual)
     if planned.empty or actual_valid.empty:
+        missing_empty = planned.copy()
+        if not missing_empty.empty or set(PLAN_COLUMNS).issubset(missing_empty.columns):
+            missing_empty = missing_empty.rename(columns={
+                "DstDevice": "Expected_DstDevice",
+                "DstPort_Alias": "Expected_DstPort_Alias",
+                "DstPort": "Expected_DstPort",
+            })
         return CompareResult(
-            matching=pd.DataFrame(), missing=planned.copy(), undefined=actual_valid.copy(),
-            miswired=pd.DataFrame(), actual_conflicts=actual_conflicts,
+            matching=pd.DataFrame(columns=PLAN_COLUMNS),
+            missing=missing_empty,
+            undefined=actual_valid.drop(columns=["_dst_is_sw"], errors="ignore").copy(),
+            miswired=pd.DataFrame(columns=[
+                "SrcDevice", "SrcPort_Alias", "SrcPort",
+                "Expected_DstDevice", "Expected_DstPort_Alias", "Expected_DstPort",
+                "SrcType", "DstType", "Source-Ref", "Actual_DstDevice", "Actual_DstPort",
+            ]),
+            actual_conflicts=actual_conflicts,
         )
 
     left = planned.copy()
     right = actual_valid.drop(columns=["_dst_is_sw"], errors="ignore").copy()
-    resolve_actual_device = _actual_device_key_resolver(left)
+    resolve_actual_device = _actual_device_key_resolver(left, aliases=aliases)
     left["_SrcDeviceKey"] = left["SrcDevice"].map(device_key)
     left["_SrcPortKey"] = left["SrcPort"].map(port_key)
     left["_DstDeviceKey"] = left["DstDevice"].map(device_key)
@@ -790,3 +1236,1298 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame) -> Compar
         undefined=undefined.reset_index(drop=True), miswired=miswired.reset_index(drop=True),
         actual_conflicts=actual_conflicts.reset_index(drop=True),
     )
+
+
+# ─── Wire-Format `ib-cvt.json` Payload Builder & Q-IB-COMPARE Audit ─────────
+
+
+def _json_text(value: Any) -> str | None:
+    text = clean_text(value)
+    return text if text else None
+
+
+def _output_node_name(value: Any) -> str | None:
+    text = clean_text(value)
+    return text.lower() if text else None
+
+
+def _output_port_name(value: Any) -> str | None:
+    text = clean_text(value)
+    return text if text else None
+
+
+def _rack_display_name(value: Any) -> str | None:
+    rack = clean_text(value)
+    if not rack:
+        return None
+    if "-" in rack:
+        suffix = rack.rsplit("-", 1)[1]
+        return suffix or rack
+    return rack
+
+
+def _parse_finite_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    text = clean_text(value)
+    if not text or text.upper() in {"NA", "N/A", "NONE", "NULL", "NAN", "-"}:
+        return None
+    try:
+        fval = float(text)
+    except ValueError:
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _parse_counter_int(value: Any) -> int | None:
+    text = clean_text(value)
+    if not text or text.upper() in {"NA", "N/A", "NONE", "NULL", "NAN", "-"}:
+        return None
+    try:
+        return int(text, 0)
+    except ValueError:
+        try:
+            fval = float(text)
+        except ValueError:
+            return None
+        return int(fval) if math.isfinite(fval) else None
+
+
+def _threshold_to_dbm(value: Any) -> float | None:
+    numeric = _parse_finite_float(value)
+    if numeric is None or numeric <= 0:
+        return None
+    return round(10.0 * math.log10(numeric / 1000.0), 2)
+
+
+def _scientific_ber_string(value: float | None) -> str | None:
+    if value is None or not math.isfinite(value):
+        return None
+    return format(Decimal(str(value)).normalize(), "E")
+
+
+def _speed_name(records: Sequence[_WirePortRuntime]) -> str | None:
+    values = sorted({r.speed_gbps for r in records if r.speed_gbps is not None and math.isfinite(r.speed_gbps)})
+    if not values:
+        return None
+    if len(values) != 1:
+        return "/".join("%gG" % v for v in values)
+    known = {
+        200.0: "XDR",
+        100.0: "NDR",
+        50.0: "HDR",
+        25.0: "EDR",
+        14.0: "FDR",
+        10.0: "QDR",
+        5.0: "DDR",
+        2.5: "SDR",
+    }
+    return known.get(values[0], "%gG" % values[0])
+
+
+def circuit_identifier_values(protocol: str, a_node: str, a_port: str, z_node: str, z_port: str) -> str:
+    material = "|".join(
+        clean_text(v).casefold() for v in (protocol, a_node, a_port, z_node, z_port)
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def circuit_identifier(link: CvtPlannedLink) -> str:
+    return circuit_identifier_values(link.protocol, link.a_node, link.a_port, link.z_node, link.z_port)
+
+
+def _extract_run_timestamp_from_lines(lines: Iterable[str]) -> float | None:
+    for line in lines:
+        match = _RUN_TIMESTAMP_RE.search(line)
+        if not match:
+            continue
+        try:
+            parsed = datetime.strptime(f"{match.group(1)} {match.group(2)}", "%Y-%m-%d %H:%M:%S %z")
+        except ValueError:
+            continue
+        return parsed.timestamp()
+    return None
+
+
+def _archive_cables_member_info(actual_input: Any) -> tuple[str | None, float | None]:
+    from pathlib import Path as _Path
+    if actual_input is None:
+        return None, None
+    p = _Path(actual_input)
+    if not p.is_file():
+        return None, None
+    try:
+        if tarfile.is_tarfile(p):
+            with tarfile.open(p, mode="r:*") as archive:
+                for member in archive:
+                    if member.isfile() and posixpath.basename(member.name) == "ibdiagnet2.cables":
+                        return member.name, float(member.mtime)
+        elif zipfile.is_zipfile(p):
+            with zipfile.ZipFile(p) as archive:
+                for info in archive.infolist():
+                    if not info.is_dir() and posixpath.basename(info.filename) == "ibdiagnet2.cables":
+                        dt = datetime(*info.date_time)
+                        return info.filename, float(dt.timestamp())
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _endpoint_key(node: Any, port: Any) -> str:
+    return f"{device_key(node)}|{port_key(port)}"
+
+
+def _port_lookup_keys(resolve_dev: Callable[[object], str], node: str, port: str,
+                      ib_to_phys: Mapping[tuple[str, str], str] | None = None) -> list[str]:
+    resolved_node = resolve_dev(node)
+    raw_node = device_key(node)
+    candidates: list[str] = []
+    p_raw = port_key(port)
+    p_norm = port_key(normalize_switch_port(port))
+    port_variants = [p_raw]
+    if p_norm and p_norm not in port_variants:
+        port_variants.append(p_norm)
+    if ib_to_phys is not None:
+        for nk in (resolved_node, raw_node):
+            mapped_phys = ib_to_phys.get((nk, p_raw))
+            if mapped_phys and port_key(mapped_phys) not in port_variants:
+                port_variants.append(port_key(mapped_phys))
+    if p_raw.isdigit():
+        sw_port = port_key(ib_port_to_switch_port(p_raw))
+        if sw_port and sw_port not in port_variants:
+            port_variants.append(sw_port)
+
+    for nk in (resolved_node, raw_node):
+        if not nk:
+            continue
+        for pv in port_variants:
+            if not pv:
+                continue
+            ek = f"{nk}|{pv}"
+            if ek not in candidates:
+                candidates.append(ek)
+    return candidates
+
+
+def _lookup_first(mapping: Mapping[str, Any], keys: Sequence[str], default: Any = None) -> Any:
+    for k in keys:
+        if k in mapping:
+            return mapping[k]
+    return default
+
+
+def _parse_iblinkinfo_observations(
+    lines: Iterable[str],
+    resolve_dev: Callable[[object], str],
+) -> tuple[dict[str, list[_WireObservation]], set[int], float | None]:
+    topology: dict[str, list[_WireObservation]] = defaultdict(list)
+    planes_seen: set[int] = set()
+    run_ts: float | None = None
+    current_node = ""
+    current_plane = 1
+
+    for line in lines:
+        if run_ts is None:
+            m_ts = _RUN_TIMESTAMP_RE.search(line)
+            if m_ts:
+                try:
+                    run_ts = datetime.strptime(f"{m_ts.group(1)} {m_ts.group(2)}", "%Y-%m-%d %H:%M:%S %z").timestamp()
+                except ValueError:
+                    pass
+        stripped_nl = line.rstrip("\r\n")
+        hdr = _IBLINK_SWITCH_HDR_RE.match(stripped_nl)
+        if hdr:
+            current_node = clean_text(hdr.group(1))
+            current_plane = int(hdr.group(2))
+            planes_seen.add(current_plane)
+            continue
+        plain_hdr = _IBLINK_SWITCH_PLAIN_HDR_RE.match(stripped_nl)
+        if plain_hdr:
+            sw_desc = clean_text(plain_hdr.group(1))
+            sw_name, asic = _parse_switch_name_asic(sw_desc)
+            current_node = clean_text(sw_name)
+            current_plane = int(asic[1:]) if asic.upper().startswith("U") and asic[1:].isdigit() else 1
+            planes_seen.add(current_plane)
+            continue
+        if line.startswith(("CA:", "Router:")):
+            current_node = ""
+            continue
+        if not current_node:
+            continue
+        local = _IBLINK_LINE_RE.match(line)
+        if not local:
+            continue
+        local_port_token = clean_text(local.group(1))
+        state = clean_text(local.group(2))
+        rem_port_m = _IBLINK_REMOTE_PORT_RE.search(line)
+        desc_m = _QUOTED_RE.search(line)
+        desc = clean_text(desc_m.group(1)) if desc_m else ""
+        if SHARP_AN in desc:
+            continue
+        raw_rem_port = clean_text(rem_port_m.group(1)) if rem_port_m else ""
+        if desc:
+            sw_m = re.match(r"^MF0;([^:]+):", desc, re.IGNORECASE)
+            if sw_m:
+                remote_node = clean_text(sw_m.group(1))
+                remote_port = raw_rem_port
+                if remote_port.isdigit():
+                    # Keep raw port if numeric, also handled by port equivalence
+                    remote_port = raw_rem_port
+            else:
+                h_node, h_port = split_hca_desc(desc)
+                remote_node = clean_text(h_node)
+                remote_port = clean_text(h_port) if h_port else raw_rem_port
+        else:
+            remote_node, remote_port = "", ""
+
+        # Skip internal ASIC-to-ASIC switch links
+        if remote_node and resolve_dev(remote_node) == resolve_dev(current_node) and desc.upper().startswith("MF0;"):
+            continue
+        if local_port_token.upper().startswith("FNMA"):
+            continue
+
+        obs = _WireObservation(
+            plane=current_plane,
+            active=("active" in state.casefold() and "linkup" in state.replace(" ", "").casefold()),
+            remote_node=remote_node,
+            remote_port=remote_port,
+        )
+        rnode = resolve_dev(current_node)
+        keys_to_store = {_endpoint_key(rnode, local_port_token), _endpoint_key(current_node, local_port_token)}
+        if local_port_token.isdigit():
+            swp = ib_port_to_switch_port(local_port_token)
+            if swp:
+                keys_to_store.add(_endpoint_key(rnode, swp))
+                keys_to_store.add(_endpoint_key(current_node, swp))
+        else:
+            norm_lp = normalize_switch_port(local_port_token)
+            keys_to_store.add(_endpoint_key(rnode, norm_lp))
+            keys_to_store.add(_endpoint_key(current_node, norm_lp))
+        for k in keys_to_store:
+            topology[k].append(obs)
+
+    return topology, planes_seen, run_ts
+
+
+def _parse_cables_file(
+    cables_path: Any,
+    resolve_dev: Callable[[object], str],
+    member_name: str | None,
+    member_timestamp: float | None,
+) -> tuple[dict[str, _WireCableInfo], float | None]:
+    from pathlib import Path as _Path
+    p = _Path(cables_path)
+    if not p.is_file():
+        return {}, None
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    run_ts = _extract_run_timestamp_from_lines(lines)
+    eff_member_name = member_name if member_name is not None else p.name
+    cables: dict[str, _WireCableInfo] = {}
+    current_name = ""
+    current = _WireCableInfo(member_name=eff_member_name, member_timestamp=member_timestamp)
+
+    def save_current() -> None:
+        if not current_name:
+            return
+        sw_m = re.match(r"^(.+?)/U\d+/(.+)$", clean_text(current_name), re.IGNORECASE)
+        if sw_m:
+            node, port = clean_text(sw_m.group(1)), clean_text(sw_m.group(2))
+        else:
+            parts = clean_text(current_name).split("/")
+            if len(parts) >= 2:
+                node, port = parts[0], parts[1]
+            else:
+                return
+        if not node or not port:
+            return
+        current.rx_power_lane = current.rx_power_lane[:4]
+        current.tx_power_lane = current.tx_power_lane[:4]
+        for nk in {resolve_dev(node), device_key(node)}:
+            if not nk:
+                continue
+            for pk in {port_key(port), port_key(normalize_switch_port(port))}:
+                if not pk:
+                    continue
+                ek = f"{nk}|{pk}"
+                existing = cables.get(ek)
+                if existing is None or current.score() > existing.score():
+                    cables[ek] = current
+
+    for line in lines:
+        hdr = _CABLE_HEADER_RE.match(line.rstrip("\r\n"))
+        if hdr:
+            save_current()
+            current_name = clean_text(hdr.group(1))
+            current = _WireCableInfo(member_name=eff_member_name, member_timestamp=member_timestamp)
+            continue
+        if not current_name:
+            continue
+        stripped = line.strip()
+        if stripped.startswith("PN:"):
+            current.cable_pn = _json_text(stripped.split(":", 1)[1])
+        elif stripped.startswith("SN:"):
+            current.cable_sn = _json_text(stripped.split(":", 1)[1])
+        elif stripped.startswith("FW Version:"):
+            current.module_fw_version = _json_text(stripped.split(":", 1)[1])
+        elif stripped.startswith("Temperature:"):
+            current.module_temperature = _parse_finite_float(stripped.split(":", 1)[1].rstrip("C"))
+        elif stripped.startswith("AlarmTemperatureHighThresh:"):
+            current.temperature_high_th = _parse_finite_float(stripped.split(":", 1)[1].rstrip("C"))
+        elif stripped.startswith("AlarmTemperatureLowThresh:"):
+            current.temperature_low_th = _parse_finite_float(stripped.split(":", 1)[1].rstrip("C"))
+        elif stripped.startswith("RXPowerHighThresh:"):
+            current.rx_power_high_th = _threshold_to_dbm(stripped.split(":", 1)[1])
+        elif stripped.startswith("RXPowerLowThresh:"):
+            current.rx_power_low_th = _threshold_to_dbm(stripped.split(":", 1)[1])
+        elif stripped.startswith("TXPowerHighThresh:"):
+            current.tx_power_high_th = _threshold_to_dbm(stripped.split(":", 1)[1])
+        elif stripped.startswith("TXPowerLowThresh:"):
+            current.tx_power_low_th = _threshold_to_dbm(stripped.split(":", 1)[1])
+        else:
+            rx_m = re.match(r"RX(\d+)\s+Power:\s*[-+0-9.eE]+\s+mW,\s*([-+0-9.eE]+)\s+dBm", stripped)
+            tx_m = re.match(r"TX(\d+)\s+Power:\s*[-+0-9.eE]+\s+mW,\s*([-+0-9.eE]+)\s+dBm", stripped)
+            if rx_m:
+                val = _parse_finite_float(rx_m.group(2))
+                if val is not None:
+                    current.rx_power_lane.append(val)
+            elif tx_m:
+                val = _parse_finite_float(tx_m.group(2))
+                if val is not None:
+                    current.tx_power_lane.append(val)
+    save_current()
+    return cables, run_ts
+
+
+def _parse_pm_agg_file(pm_path: Any, resolve_dev: Callable[[object], str]) -> tuple[dict[str, dict[str, int]], float | None]:
+    from pathlib import Path as _Path
+    p = _Path(pm_path)
+    if not p.is_file():
+        return {}, None
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    run_ts = _extract_run_timestamp_from_lines(lines)
+    counters: dict[str, dict[str, int]] = {}
+    current_keys: list[str] = []
+    current: dict[str, int] = {}
+
+    def save_current() -> None:
+        for k in current_keys:
+            counters[k] = dict(current)
+
+    for line in lines:
+        hdr = _PM_HEADER_RE.match(line.rstrip("\r\n"))
+        if hdr:
+            save_current()
+            host, label = clean_text(hdr.group(1)), clean_text(hdr.group(2))
+            current_keys = []
+            for nk in {resolve_dev(host), device_key(host)}:
+                if not nk:
+                    continue
+                for pk in {port_key(label), port_key(normalize_switch_port(label))}:
+                    if pk:
+                        ek = f"{nk}|{pk}"
+                        if ek not in current_keys:
+                            current_keys.append(ek)
+            current = {}
+            continue
+        if not current_keys or "=" not in line or line.lstrip().startswith("#"):
+            continue
+        name, raw_val = line.strip().split("=", 1)
+        parsed_val = _parse_counter_int(raw_val)
+        if parsed_val is not None:
+            current[name.strip()] = parsed_val
+    save_current()
+    return counters, run_ts
+
+
+def _series_sum(counters: Mapping[str, int], prefix: str) -> int | None:
+    values = [v for name, v in counters.items() if re.fullmatch(re.escape(prefix) + r"\d+", name)]
+    return sum(values) if values else None
+
+
+def _counter_stats(counters: Mapping[str, int]) -> dict[str, Any]:
+    linkdown = _series_sum(counters, "link_downed_counter_extended")
+    if linkdown is None:
+        linkdown = _series_sum(counters, "link_down_counter")
+    if linkdown is None and "LinkDownedCounterExt" in counters:
+        linkdown = counters["LinkDownedCounterExt"]
+    in_data = _series_sum(counters, "port_rcv_data_extended")
+    out_data = _series_sum(counters, "port_xmit_data_extended")
+    in_err = _series_sum(counters, "port_rcv_errors_extended")
+    if in_err is None and "PortRcvErrorsExt" in counters:
+        in_err = counters["PortRcvErrorsExt"]
+    out_drops = _series_sum(counters, "port_xmit_discards_extended")
+    if out_drops is None and "PortXmitDiscardsExt" in counters:
+        out_drops = counters["PortXmitDiscardsExt"]
+    out_wait = _series_sum(counters, "port_xmit_wait_extended")
+    if out_wait is None and "PortXmitWaitExt" in counters:
+        out_wait = counters["PortXmitWaitExt"]
+    return {
+        "linkdown_counter": str(linkdown) if linkdown is not None else None,
+        "traffic_stats": {
+            "in_bytes": in_data * 4 if in_data is not None else None,
+            "in_drops": None,
+            "in_errors": in_err,
+            "out_bytes": out_data * 4 if out_data is not None else None,
+            "out_drops": out_drops,
+            "out_errors": None,
+            "out_wait": out_wait,
+        },
+    }
+
+
+def _resolve_cvt_profile_port(
+    cvt_meta: CvtPlanMetadata, node_name: str, planned_port: str
+) -> tuple[CvtProfilePort | None, str]:
+    node = cvt_meta.nodes.get(device_key(node_name))
+    if node is None:
+        return None, clean_text(planned_port)
+    if is_switch_type(node.node_type):
+        return None, clean_text(planned_port)
+    candidates = cvt_meta.profiles.get(node.server_profile.casefold(), [])
+    planned_key = port_key(planned_port)
+    for candidate in candidates:
+        if planned_key in {port_key(alias) for alias in candidate.aliases() if clean_text(alias)}:
+            return candidate, candidate.rdma_name or clean_text(planned_port)
+    # Fallback catalog check
+    cat_map = _catalog_port_map(cvt_meta.catalog, node_name, node.node_type, node.server_profile)
+    if planned_key in cat_map:
+        return None, cat_map[planned_key]
+    return None, clean_text(planned_port)
+
+
+def _unique_by_plane(records: Iterable[Any]) -> dict[int, Any]:
+    return {int(r.plane): r for r in records}
+
+
+def _records_are_up(records: Sequence[_WirePortRuntime], expected_planes: int) -> bool:
+    by_plane = _unique_by_plane(records)
+    return len(by_plane) == expected_planes and all(r.active for r in by_plane.values())
+
+
+def _topology_is_up(records: Sequence[_WireObservation], expected_planes: int) -> bool:
+    by_plane = _unique_by_plane(records)
+    return len(by_plane) == expected_planes and all(r.active for r in by_plane.values())
+
+
+def _ber_good(
+    records: Sequence[_WirePortRuntime], expected_planes: int, thresholds: _WireThresholds
+) -> bool | None:
+    by_plane = _unique_by_plane(records)
+    if len(by_plane) != expected_planes:
+        return None
+    has_sample = False
+    for r in by_plane.values():
+        vals = (r.raw_ber, r.effective_ber, r.symbol_ber)
+        if any(v is not None for v in vals):
+            has_sample = True
+        if r.raw_ber is not None and r.raw_ber > thresholds.raw_ber:
+            return False
+        if r.effective_ber is not None and r.effective_ber > thresholds.effective_ber:
+            return False
+        if r.symbol_ber is not None and r.symbol_ber > thresholds.symbol_ber:
+            return False
+    return True if has_sample else None
+
+
+def _max_ber_metric(records: Sequence[_WirePortRuntime], attr: str) -> float | None:
+    vals = [getattr(r, attr) for r in records]
+    avail = [v for v in vals if v is not None and math.isfinite(v)]
+    return max(avail) if avail else None
+
+
+def _ports_match_equivalent(observed_port: str, expected_port: str, *, peer_is_switch: bool) -> bool:
+    obs_k = port_key(observed_port)
+    exp_k = port_key(expected_port)
+    if not obs_k or not exp_k:
+        return False
+    if obs_k == exp_k:
+        return True
+    if peer_is_switch:
+        obs_norm = port_key(normalize_switch_port(observed_port))
+        exp_norm = port_key(normalize_switch_port(expected_port))
+        if obs_norm == exp_norm:
+            return True
+        if obs_k.isdigit() and port_key(ib_port_to_switch_port(obs_k)) == exp_norm:
+            return True
+        if exp_k.isdigit() and obs_norm == port_key(ib_port_to_switch_port(exp_k)):
+            return True
+    return False
+
+
+def _topology_matches(
+    observations: Sequence[_WireObservation],
+    remote_node: str,
+    remote_port: str,
+    expected_planes: int,
+    resolve_dev: Callable[[object], str],
+    *,
+    peer_is_switch: bool,
+) -> tuple[bool, bool]:
+    by_plane = _unique_by_plane(observations)
+    if len(by_plane) != expected_planes:
+        return False, False
+    exp_node_k = resolve_dev(remote_node)
+    node_match = all(
+        obs.active and resolve_dev(obs.remote_node) == exp_node_k
+        for obs in by_plane.values()
+    )
+    port_match = all(
+        obs.active and _ports_match_equivalent(obs.remote_port, remote_port, peer_is_switch=peer_is_switch)
+        for obs in by_plane.values()
+    )
+    return node_match, port_match
+
+
+def _endpoint_report(
+    node: CvtNodeInfo | None,
+    observations: Sequence[_WireObservation],
+    runtime_records: Sequence[_WirePortRuntime],
+    node_match: bool,
+    port_match: bool,
+    port_up: bool,
+    ber_result: bool | None,
+    expected_planes: int,
+    *,
+    suppress_ok_or_port_fault: bool = False,
+) -> tuple[str | None, str]:
+    if node is None or not node.managed:
+        return None, ""
+    topology_available = bool(observations)
+    runtime_available = bool(runtime_records)
+    if not topology_available and not runtime_available:
+        return None, ""
+
+    if (topology_available and not _topology_is_up(observations, expected_planes)) or (
+        runtime_available and not port_up
+    ):
+        return "Media Unplugged", MEDIA_UNPLUGGED_REMEDIATION
+
+    if suppress_ok_or_port_fault:
+        # Unchecked / conflicted planned link: may still flag Wrong-neighbor if connected to a
+        # completely different classified device, or stay No Report; NEVER emit "Ok" / "Pass"!
+        if topology_available and not node_match:
+            return None, ""
+        return None, ""
+
+    if topology_available and not node_match:
+        return "Wrong-neighbor", MISWIRING_REMEDIATION
+    if topology_available and not port_match:
+        return "Wrong-port", MISWIRING_REMEDIATION
+
+    if ber_result is False:
+        return "Anomalous-port (Signal, Temperature)", BER_REMEDIATION
+    if topology_available and port_up and ber_result is True:
+        return "Ok", ""
+    return None, ""
+
+
+def _circuit_status_from_reports(a_report: str | None, z_report: str | None) -> tuple[str | None, bool | None]:
+    available = [r for r in (a_report, z_report) if clean_text(r)]
+    if not available:
+        return None, None
+    if all(r == "Ok" for r in available):
+        return "Pass", True
+    return "Fail", False
+
+
+def _evaluate_cvt_circuits(
+    cvt_meta: CvtPlanMetadata,
+    *,
+    topology_obs: Mapping[str, list[_WireObservation]],
+    runtime_map: Mapping[str, list[_WirePortRuntime]],
+    cables_map: Mapping[str, _WireCableInfo],
+    counters_map: Mapping[str, dict[str, int]],
+    ib_to_phys: Mapping[tuple[str, str], str],
+    resolve_dev: Callable[[object], str],
+    expected_planes: int,
+    run_timestamp: float | None,
+    degraded_iblinkinfo: bool = False,
+) -> list[dict[str, Any]]:
+    thresholds = _WireThresholds()
+    circuits: list[dict[str, Any]] = []
+
+    for link in cvt_meta.links:
+        a_node_info = cvt_meta.nodes.get(device_key(link.a_node))
+        z_node_info = cvt_meta.nodes.get(device_key(link.z_node))
+        a_rack = cvt_meta.racks.get(a_node_info.rack.casefold()) if a_node_info and a_node_info.rack else None
+        z_rack = cvt_meta.racks.get(z_node_info.rack.casefold()) if z_node_info and z_node_info.rack else None
+        a_prof_port, a_runtime_port = _resolve_cvt_profile_port(cvt_meta, link.a_node, link.a_port)
+        z_prof_port, z_runtime_port = _resolve_cvt_profile_port(cvt_meta, link.z_node, link.z_port)
+
+        a_keys = _port_lookup_keys(resolve_dev, link.a_node, a_runtime_port, ib_to_phys)
+        z_keys = _port_lookup_keys(resolve_dev, link.z_node, z_runtime_port, ib_to_phys)
+
+        a_observations = _lookup_first(topology_obs, a_keys, [])
+        z_observations = _lookup_first(topology_obs, z_keys, [])
+
+        remote_nodes = sorted(
+            {clean_text(o.remote_node) for o in a_observations if clean_text(o.remote_node)},
+            key=str.casefold,
+        )
+        remote_ports = sorted(
+            {clean_text(o.remote_port) for o in a_observations if clean_text(o.remote_port)},
+            key=str.casefold,
+        )
+        actual_z_node = ", ".join(remote_nodes) if remote_nodes else None
+        actual_z_port = ", ".join(remote_ports) if remote_ports else None
+        actual_a_node = link.a_node if a_observations else None
+        actual_a_port = link.a_port if a_observations else None
+
+        z_is_sw = bool(z_node_info and is_switch_type(z_node_info.node_type))
+        a_is_sw = bool(a_node_info and is_switch_type(a_node_info.node_type))
+
+        node_match, port_match = _topology_matches(
+            a_observations, link.z_node, z_runtime_port, expected_planes, resolve_dev, peer_is_switch=z_is_sw
+        )
+        z_node_match, z_port_match = _topology_matches(
+            z_observations, link.a_node, a_runtime_port, expected_planes, resolve_dev, peer_is_switch=a_is_sw
+        )
+        forward_up = _topology_is_up(a_observations, expected_planes)
+
+        suppress = link.is_unchecked or link.is_conflict
+
+        def build_side(
+            expected_node: str,
+            planned_port: str,
+            node_obj: CvtNodeInfo | None,
+            rack_obj: CvtRackInfo | None,
+            prof_port: CvtProfilePort | None,
+            lookup_keys: list[str],
+            actual_n: str | None,
+            actual_p: str | None,
+            module_pn: str,
+            connector: str,
+            mpo_connector: str,
+            obs_list: list[_WireObservation],
+            n_match: bool,
+            p_match: bool,
+            peer_forward_up: bool,
+        ) -> dict[str, Any]:
+            rt_records: list[_WirePortRuntime] = _lookup_first(runtime_map, lookup_keys, [])
+            if rt_records:
+                p_up = _records_are_up(rt_records, expected_planes)
+            elif degraded_iblinkinfo:
+                if obs_list:
+                    p_up = _topology_is_up(obs_list, expected_planes)
+                else:
+                    p_up = bool(peer_forward_up and node_match and port_match)
+            else:
+                p_up = False
+
+            ber_res = None if degraded_iblinkinfo else _ber_good(rt_records, expected_planes, thresholds)
+            cable: _WireCableInfo | None = None if degraded_iblinkinfo else _lookup_first(cables_map, lookup_keys, None)
+            cnt_raw: dict[str, int] = {} if degraded_iblinkinfo else _lookup_first(counters_map, lookup_keys, {})
+            cnt_vals = _counter_stats(cnt_raw)
+            powers_avail = bool(cable and (cable.rx_power_lane or cable.tx_power_lane))
+
+            advanced_stats = {
+                "custom_amber_fields": {"Advanced_Status_Opcode": None},
+                "metadata": {
+                    "read_time": run_timestamp,
+                    "file_name": cable.member_name if cable else None,
+                    "file_timestamp": cable.member_timestamp if cable else None,
+                },
+                "time_stamp": run_timestamp,
+                "time_since_last_clear": None,
+                "module_fw_version": cable.module_fw_version if cable else None,
+                "cable_sn": cable.cable_sn if cable else None,
+                "cable_pn": cable.cable_pn if cable else None,
+                "protocol": "InfiniBand",
+                "link_speed_active": _speed_name(rt_records),
+                "transceiver_swap": None,
+                "module_oper_status": (
+                    "plugged_enable" if cable and p_up else "plugged_disable" if cable else None
+                ),
+                "phy_manager_state": "Active" if p_up else "Down" if rt_records else None,
+                "transceiver_reinsert_cnt": None,
+                "transceiver_swap_cnt": None,
+                "last_valid_sn": cable.cable_sn if cable else None,
+                "power_stats": {
+                    "rx_power_lane": cable.rx_power_lane if cable and cable.rx_power_lane else None,
+                    "rx_power_high_th": cable.rx_power_high_th if cable else None,
+                    "rx_power_low_th": cable.rx_power_low_th if cable else None,
+                    "tx_power_lane": cable.tx_power_lane if cable and cable.tx_power_lane else None,
+                    "tx_power_high_th": cable.tx_power_high_th if cable else None,
+                    "tx_power_low_th": cable.tx_power_low_th if cable else None,
+                    "power_data_stale": False if powers_avail else None,
+                },
+                "temp_stats": {
+                    "module_temperature": cable.module_temperature if cable is not None else None,
+                    "temperature_low_th": cable.temperature_low_th if cable is not None else None,
+                    "temperature_high_th": cable.temperature_high_th if cable is not None else None,
+                },
+                "ber_stats": {
+                    "effective_ber": _scientific_ber_string(_max_ber_metric(rt_records, "effective_ber")),
+                    "raw_ber": _scientific_ber_string(_max_ber_metric(rt_records, "raw_ber")),
+                    "symbol_ber": _scientific_ber_string(_max_ber_metric(rt_records, "symbol_ber")),
+                    "e2ber": None,
+                    "ber_status": "Good" if ber_res is True else "Bad" if ber_res is False else None,
+                    "ber_performance": None,
+                },
+                "linkdown_counter": cnt_vals["linkdown_counter"],
+                "traffic_stats": cnt_vals["traffic_stats"],
+            }
+
+            rep, rem_action = _endpoint_report(
+                node_obj,
+                obs_list,
+                rt_records,
+                n_match,
+                p_match,
+                p_up,
+                ber_res,
+                expected_planes,
+                suppress_ok_or_port_fault=suppress,
+            )
+            return {
+                "node": _output_node_name(expected_node),
+                "node_type": clean_text(node_obj.node_type).title() if node_obj and clean_text(node_obj.node_type) else None,
+                "port": _json_text(planned_port),
+                "display_port": _json_text(planned_port),
+                "custom_nic_name": _json_text(prof_port.custom_nic_name) if prof_port else None,
+                "nic_os_name": _json_text(prof_port.nic_os_name) if prof_port else None,
+                "rdma_name": _json_text(prof_port.rdma_name) if prof_port else None,
+                "physical_port": _json_text(prof_port.physical_port) if prof_port else None,
+                "pci_address": _json_text(prof_port.pci_address) if prof_port else None,
+                "shuffle_cable_connector": _json_text(connector),
+                "shuffle_cable_mpo_connector": _json_text(mpo_connector),
+                "module_pn": _json_text(module_pn),
+                "is_internal": False,
+                "rack": _rack_display_name(node_obj.rack) if node_obj else None,
+                "unit": node_obj.unit if node_obj else None,
+                "su_number": _json_text(rack_obj.scalable_unit) if rack_obj else None,
+                "data_hall": (
+                    _json_text(rack_obj.data_hall)
+                    if rack_obj and _json_text(rack_obj.data_hall)
+                    else _json_text(node_obj.fabric_id) if node_obj else None
+                ),
+                "is_managed": bool(node_obj.managed) if node_obj else False,
+                "actual_node": _output_node_name(actual_n),
+                "actual_port": _output_port_name(actual_p),
+                "display_actual_port": _output_port_name(actual_p),
+                "port_status": "up" if p_up else "down",
+                "plugged": bool(cable and (cable.cable_sn or cable.cable_pn)),
+                "advanced_stats": advanced_stats,
+                "remediation_action": rem_action,
+                "report": rep,
+                "last_update": run_timestamp,
+                "simulated": False,
+                "report_status": "Latest Report" if rep is not None else "No Report",
+            }
+
+        a_ep = build_side(
+            link.a_node, link.a_port, a_node_info, a_rack, a_prof_port, a_keys,
+            actual_a_node, actual_a_port, link.a_module_pn, link.a_connector, link.a_mpo_connector,
+            a_observations, node_match, port_match, forward_up,
+        )
+        z_ep = build_side(
+            link.z_node, link.z_port, z_node_info, z_rack, z_prof_port, z_keys,
+            actual_z_node, actual_z_port, "", "", link.z_mpo_connector,
+            z_observations, z_node_match, z_port_match, forward_up,
+        )
+
+        status, healthy = _circuit_status_from_reports(a_ep["report"], z_ep["report"])
+        if suppress and status == "Pass":
+            status, healthy = None, None
+        circuits.append({
+            "circuit_id": circuit_identifier(link),
+            "a_endpoint": a_ep,
+            "z_endpoint": z_ep,
+            "healthy": healthy,
+            "status": status,
+            "protocol": clean_text(link.protocol).casefold() or "ib",
+            "shuffle_cable_id": _json_text(link.source_ref),
+            "source_line_number": link.source_line_number,
+        })
+
+    return circuits
+
+
+def build_cvt_payload_from_ibdiagnet(
+    plan: PlanResult,
+    ibdiagnet_dir: Any,
+    *,
+    actual_input: Any = None,
+    collected_epoch: float | None = None,
+    aliases: Any = None,
+) -> list[dict[str, Any]]:
+    from pathlib import Path as _Path
+    if plan.format_name != "cvt" or plan.cvt_data is None:
+        raise ValueError("--payload-json requires a CVT workbook (Nodes + Links)")
+    ibdir = _Path(ibdiagnet_dir)
+    cvt_meta = plan.cvt_data
+    resolve_dev = _build_device_key_resolver_from_names(
+        [n.name for n in cvt_meta.nodes.values()], aliases=aliases
+    )
+
+    ntmap = build_node_type_map(ibdir) if (ibdir / "ibdiagnet2.db_csv").is_file() else {}
+    ib_to_phys: dict[tuple[str, str], str] = {}
+    guid_port_to_node_phys: dict[tuple[str, str], tuple[str, str]] = {}
+    planes_seen: set[int] = set()
+    run_timestamps: list[float] = []
+
+    # 1) Topology observations (prefer ibdiagnet2.iblinkinfo when present for exact port parity, augmented by net_dump)
+    topology_obs: dict[str, list[_WireObservation]] = defaultdict(list)
+    net_dump_path = ibdir / "ibdiagnet2.net_dump"
+    if net_dump_path.is_file():
+        nd_lines = net_dump_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        nd_ts = _extract_run_timestamp_from_lines(nd_lines)
+        if nd_ts is not None:
+            run_timestamps.append(nd_ts)
+        nd_df = parse_links(net_dump_path)
+        if not nd_df.empty:
+            for _, r in nd_df.iterrows():
+                phys_p = clean_text(r.get("phys_port"))
+                if phys_p.upper().startswith("FNMA"):
+                    continue
+                desc = clean_text(r.get("neighbor_desc"))
+                if SHARP_AN in desc:
+                    continue
+                host = clean_text(r.get("hostname"))
+                rhost = resolve_dev(host)
+                plane_num = int(r.get("plane") or 0) or 1
+                planes_seen.add(plane_num)
+                ib_p = str(int(r.get("ib_port") or 0))
+                sw_g = _normalize_guid(clean_text(r.get("sw_guid")))
+                if ib_p != "0" and phys_p:
+                    ib_to_phys[(rhost, ib_p)] = phys_p
+                    ib_to_phys[(device_key(host), ib_p)] = phys_p
+                    if sw_g:
+                        guid_port_to_node_phys[(sw_g, ib_p)] = (rhost, phys_p)
+
+    iblink_path = ibdir / "ibdiagnet2.iblinkinfo"
+    if iblink_path.is_file():
+        ibl_lines = iblink_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        ibl_obs, ibl_planes, ibl_ts = _parse_iblinkinfo_observations(ibl_lines, resolve_dev)
+        topology_obs.update(ibl_obs)
+        planes_seen.update(ibl_planes)
+        if ibl_ts is not None:
+            run_timestamps.append(ibl_ts)
+
+    if not topology_obs and net_dump_path.is_file():
+        nd_df = parse_links(net_dump_path)
+        if not nd_df.empty:
+            for _, r in nd_df.iterrows():
+                phys_p = clean_text(r.get("phys_port"))
+                if phys_p.upper().startswith("FNMA"):
+                    continue
+                desc = clean_text(r.get("neighbor_desc"))
+                if SHARP_AN in desc:
+                    continue
+                host = clean_text(r.get("hostname"))
+                plane_num = int(r.get("plane") or 0) or 1
+                sta = clean_text(r.get("sta")).upper()
+                psta = clean_text(r.get("phys_sta")).replace("_", "").replace(" ", "").upper()
+                active = (sta == "ACT") and (psta == "LINKUP")
+                nguid = _normalize_guid(clean_text(r.get("neighbor_guid")))
+                nbr_is_sw = ntmap.get(nguid, "") == NODE_TYPE_SWITCH or desc.upper().startswith("MF0;")
+                if desc:
+                    if nbr_is_sw:
+                        rem_node = _parse_switch_name_asic(desc)[0]
+                        rem_port = clean_text(r.get("neighbor_phys_port"))
+                    else:
+                        rem_node, hp = split_hca_desc(desc)
+                        rem_port = clean_text(hp)
+                else:
+                    rem_node, rem_port = "", ""
+                obs = _WireObservation(plane=plane_num, active=active, remote_node=rem_node, remote_port=rem_port)
+                rhost = resolve_dev(host)
+                for nk in {rhost, device_key(host)}:
+                    if not nk:
+                        continue
+                    for pk in {port_key(phys_p), port_key(normalize_switch_port(phys_p))}:
+                        if pk:
+                            topology_obs[f"{nk}|{pk}"].append(obs)
+
+    # 2) Runtime / BER from net_dump_ext
+    runtime_map: dict[str, list[_WirePortRuntime]] = defaultdict(list)
+    ext_path = ibdir / "ibdiagnet2.net_dump_ext"
+    if ext_path.is_file():
+        ext_lines = ext_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        ext_ts = _extract_run_timestamp_from_lines(ext_lines)
+        if ext_ts is not None:
+            run_timestamps.append(ext_ts)
+        ext_df = parse_links_ext(ext_path)
+        if not ext_df.empty:
+            for _, r in ext_df.iterrows():
+                ty = clean_text(r.get("ty")).upper()
+                if ty not in {"SW", "CA"}:
+                    continue
+                sta = clean_text(r.get("sta")).casefold()
+                psta = clean_text(r.get("phys_sta")).replace("_", "").replace(" ", "").casefold()
+                active = (sta == "act") and (psta == "linkup")
+                ndesc = clean_text(r.get("node_desc"))
+                if ty == "SW":
+                    sw_m = re.match(r"^MF0;([^:]+):.*?/U(\d+)$", ndesc, re.IGNORECASE)
+                    if sw_m:
+                        node = clean_text(sw_m.group(1))
+                        plane_val: int | None = int(sw_m.group(2))
+                    else:
+                        node, asic = _parse_switch_name_asic(ndesc)
+                        plane_val = int(asic[1:]) if asic.upper().startswith("U") and asic[1:].isdigit() else 1
+                    port = clean_text(r.get("phys_port"))
+                else:
+                    h_node, h_port = split_hca_desc(ndesc)
+                    node = clean_text(h_node)
+                    port = clean_text(h_port)
+                    ib_num = int(r.get("ib_port") or 0)
+                    plane_val = ib_num if ib_num > 0 else None
+                if not node or not port or plane_val is None:
+                    continue
+                planes_seen.add(plane_val)
+                rt = _WirePortRuntime(
+                    plane=plane_val,
+                    active=active,
+                    speed_gbps=_parse_finite_float(r.get("lsa")),
+                    raw_ber=_parse_finite_float(r.get("raw_ber")),
+                    effective_ber=_parse_finite_float(r.get("eff_ber")),
+                    symbol_ber=_parse_finite_float(r.get("sym_ber")),
+                )
+                rnode = resolve_dev(node)
+                for nk in {rnode, device_key(node)}:
+                    if not nk:
+                        continue
+                    p_candidates = {port_key(port)}
+                    if ty == "SW":
+                        p_candidates.add(port_key(normalize_switch_port(port)))
+                    for pk in p_candidates:
+                        if pk:
+                            runtime_map[f"{nk}|{pk}"].append(rt)
+
+    # 3) Cables from ibdiagnet2.cables (fallback to db_csv CABLE_INFO when .cables is absent)
+    member_name, member_mtime = _archive_cables_member_info(actual_input)
+    cables_map, cab_ts = _parse_cables_file(
+        ibdir / "ibdiagnet2.cables", resolve_dev, member_name, member_mtime
+    )
+    if cab_ts is not None:
+        run_timestamps.append(cab_ts)
+    if not cables_map and (ibdir / "ibdiagnet2.db_csv").is_file():
+        cab_df = extract_section("CABLE_INFO", ibdir / "ibdiagnet2.db_csv")
+        if not cab_df.empty:
+            for _, r in cab_df.iterrows():
+                ng = _normalize_guid(clean_text(r.get("NodeGuid") or r.get("NodeGUID")))
+                pn_num = clean_text(r.get("PortNum"))
+                loc = guid_port_to_node_phys.get((ng, pn_num))
+                if not loc:
+                    continue
+                rhost, phys_p = loc
+                c_info = _WireCableInfo(
+                    cable_pn=_json_text(r.get("PN")) if clean_text(r.get("PN")).upper() not in {"NA", "N/A"} else None,
+                    cable_sn=_json_text(r.get("SN")) if clean_text(r.get("SN")).upper() not in {"NA", "N/A"} else None,
+                    module_fw_version=_json_text(r.get("FWVersion")) if clean_text(r.get("FWVersion")).upper() not in {"NA", "N/A"} else None,
+                    module_temperature=_parse_finite_float(clean_text(r.get("Temperature")).rstrip("C")),
+                )
+                ek = f"{rhost}|{port_key(phys_p)}"
+                if ek not in cables_map or c_info.score() > cables_map[ek].score():
+                    cables_map[ek] = c_info
+
+    # 4) Counters from ibdiagnet2.pm_agg (fallback to db_csv PM_INFO when .pm_agg is absent)
+    counters_map, pm_ts = _parse_pm_agg_file(ibdir / "ibdiagnet2.pm_agg", resolve_dev)
+    if pm_ts is not None:
+        run_timestamps.append(pm_ts)
+    if not counters_map and (ibdir / "ibdiagnet2.db_csv").is_file():
+        pm_df = extract_section("PM_INFO", ibdir / "ibdiagnet2.db_csv")
+        if not pm_df.empty:
+            for _, r in pm_df.iterrows():
+                ng = _normalize_guid(clean_text(r.get("NodeGUID") or r.get("NodeGuid")))
+                pnum = clean_text(r.get("PortNumber") or r.get("PortNum"))
+                loc = guid_port_to_node_phys.get((ng, pnum))
+                if not loc:
+                    continue
+                rhost, phys_p = loc
+                row_cnt: dict[str, int] = {}
+                for k_col in ("LinkDownedCounterExt", "PortRcvErrorsExt", "PortXmitDiscardsExt", "PortXmitWaitExt"):
+                    val = _parse_counter_int(r.get(k_col))
+                    if val is not None:
+                        row_cnt[k_col] = val
+                if row_cnt:
+                    counters_map.setdefault(f"{rhost}|{port_key(phys_p)}", row_cnt)
+
+    # Adaptive expected_planes: XDR (`ibdiagnet2.aports` or multi-plane /U2..U4) -> 4; NDR single-plane -> 1
+    expected_planes = 4 if (is_xdr(ibdir) or any(p >= 2 for p in planes_seen)) else 1
+    eff_timestamp = (
+        float(collected_epoch)
+        if collected_epoch is not None
+        else (run_timestamps[0] if run_timestamps else None)
+    )
+
+    return _evaluate_cvt_circuits(
+        cvt_meta,
+        topology_obs=topology_obs,
+        runtime_map=runtime_map,
+        cables_map=cables_map,
+        counters_map=counters_map,
+        ib_to_phys=ib_to_phys,
+        resolve_dev=resolve_dev,
+        expected_planes=expected_planes,
+        run_timestamp=eff_timestamp,
+        degraded_iblinkinfo=False,
+    )
+
+
+def build_cvt_payload_from_iblinkinfo(
+    plan: PlanResult,
+    iblinkinfo_path: Any,
+    *,
+    collected_epoch: float | None = None,
+    aliases: Any = None,
+) -> list[dict[str, Any]]:
+    from pathlib import Path as _Path
+    if plan.format_name != "cvt" or plan.cvt_data is None:
+        raise ValueError("--payload-json requires a CVT workbook (Nodes + Links)")
+    cvt_meta = plan.cvt_data
+    resolve_dev = _build_device_key_resolver_from_names(
+        [n.name for n in cvt_meta.nodes.values()], aliases=aliases
+    )
+    lines = _Path(iblinkinfo_path).read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    topology_obs, planes_seen, ibl_ts = _parse_iblinkinfo_observations(lines, resolve_dev)
+    expected_planes = 4 if any(p >= 2 for p in planes_seen) else 1
+    eff_timestamp = float(collected_epoch) if collected_epoch is not None else ibl_ts
+
+    return _evaluate_cvt_circuits(
+        cvt_meta,
+        topology_obs=topology_obs,
+        runtime_map={},
+        cables_map={},
+        counters_map={},
+        ib_to_phys={},
+        resolve_dev=resolve_dev,
+        expected_planes=expected_planes,
+        run_timestamp=eff_timestamp,
+        degraded_iblinkinfo=True,
+    )
+
+
+def summarize_cvt_payload(circuits: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    counts = Counter(c.get("status") for c in circuits)
+    return {
+        "records": len(circuits),
+        "pass": counts.get("Pass", 0),
+        "fail": counts.get("Fail", 0),
+        "no_report": counts.get(None, 0),
+    }
+
+
+def _nested_get(obj: Any, dotted: str) -> Any:
+    cur = obj
+    for part in dotted.split("."):
+        if not isinstance(cur, Mapping):
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+_STATUS_FIELDS = (
+    "status",
+    "healthy",
+    "a_endpoint.report",
+    "z_endpoint.report",
+    "a_endpoint.remediation_action",
+    "z_endpoint.remediation_action",
+    "a_endpoint.port_status",
+    "z_endpoint.port_status",
+    "a_endpoint.actual_node",
+    "a_endpoint.actual_port",
+    "z_endpoint.actual_node",
+    "z_endpoint.actual_port",
+)
+
+_TELEMETRY_FIELDS = (
+    "shuffle_cable_id",
+    "source_line_number",
+    "a_endpoint.su_number",
+    "a_endpoint.rack",
+    "a_endpoint.unit",
+    "a_endpoint.node_type",
+    "a_endpoint.custom_nic_name",
+    "a_endpoint.rdma_name",
+    "a_endpoint.last_update",
+    "a_endpoint.advanced_stats.linkdown_counter",
+    "a_endpoint.advanced_stats.cable_sn",
+    "a_endpoint.advanced_stats.cable_pn",
+    "a_endpoint.advanced_stats.temp_stats.module_temperature",
+    "a_endpoint.advanced_stats.ber_stats.raw_ber",
+    "a_endpoint.advanced_stats.ber_stats.effective_ber",
+    "a_endpoint.advanced_stats.ber_stats.symbol_ber",
+    "a_endpoint.advanced_stats.ber_stats.ber_status",
+    "a_endpoint.advanced_stats.power_stats.rx_power_lane",
+    "a_endpoint.advanced_stats.power_stats.tx_power_lane",
+    "a_endpoint.advanced_stats.power_stats.rx_power_low_th",
+    "a_endpoint.advanced_stats.power_stats.rx_power_high_th",
+    "a_endpoint.advanced_stats.power_stats.tx_power_low_th",
+    "a_endpoint.advanced_stats.power_stats.tx_power_high_th",
+    "a_endpoint.advanced_stats.power_stats.power_data_stale",
+    "z_endpoint.su_number",
+    "z_endpoint.rack",
+    "z_endpoint.unit",
+    "z_endpoint.node_type",
+    "z_endpoint.custom_nic_name",
+    "z_endpoint.rdma_name",
+    "z_endpoint.last_update",
+    "z_endpoint.advanced_stats.linkdown_counter",
+    "z_endpoint.advanced_stats.cable_sn",
+    "z_endpoint.advanced_stats.cable_pn",
+    "z_endpoint.advanced_stats.temp_stats.module_temperature",
+    "z_endpoint.advanced_stats.ber_stats.raw_ber",
+    "z_endpoint.advanced_stats.ber_stats.effective_ber",
+    "z_endpoint.advanced_stats.ber_stats.symbol_ber",
+    "z_endpoint.advanced_stats.ber_stats.ber_status",
+    "z_endpoint.advanced_stats.power_stats.rx_power_lane",
+    "z_endpoint.advanced_stats.power_stats.tx_power_lane",
+    "z_endpoint.advanced_stats.power_stats.rx_power_low_th",
+    "z_endpoint.advanced_stats.power_stats.rx_power_high_th",
+    "z_endpoint.advanced_stats.power_stats.tx_power_low_th",
+    "z_endpoint.advanced_stats.power_stats.tx_power_high_th",
+    "z_endpoint.advanced_stats.power_stats.power_data_stale",
+)
+
+
+def compare_cvt_payloads(
+    old_records: Sequence[Mapping[str, Any]],
+    new_records: Sequence[Mapping[str, Any]],
+    *,
+    degraded_iblinkinfo: bool = False,
+    expected_planes_override: bool = False,
+    collected_epoch_override: bool = False,
+) -> dict[str, Any]:
+    """Audit per-circuit parity between locked ``generate_report.py`` and ``analyze.py --payload-json`` (`Q-IB-COMPARE`)."""
+    if degraded_iblinkinfo:
+        return {
+            "mode": "iblinkinfo_only_not_applicable",
+            "new_count": len(new_records),
+            "duplicate_circuit_id": [],
+            "direction_swapped": [],
+            "old_only": [],
+            "new_only": [],
+            "status_or_report_diff": [],
+            "telemetry_field_diff": [],
+            "attributed_improvements": ["iblinkinfo_only_degraded_mode"],
+            "unexplained_diffs": [],
+        }
+
+    duplicate_circuit_id: list[dict[str, Any]] = []
+    direction_swapped: list[dict[str, Any]] = []
+    old_only: list[str] = []
+    new_only: list[str] = []
+    status_or_report_diff: list[dict[str, Any]] = []
+    telemetry_field_diff: list[dict[str, Any]] = []
+    attributed_improvements: list[dict[str, Any]] = []
+    unexplained_diffs: list[dict[str, Any]] = []
+
+    def index_records(records: Sequence[Mapping[str, Any]], side: str) -> dict[str, Mapping[str, Any]]:
+        grouped: dict[str, list[tuple[int, Mapping[str, Any]]]] = defaultdict(list)
+        for idx, rec in enumerate(records):
+            cid = str(rec.get("circuit_id") or "")
+            grouped[cid].append((idx, rec))
+        first_map: dict[str, Mapping[str, Any]] = {}
+        for cid, items in grouped.items():
+            first_map[cid] = items[0][1]
+            if len(items) > 1:
+                entry = {
+                    "side": side,
+                    "circuit_id": cid,
+                    "count": len(items),
+                    "indices": [i for i, _ in items],
+                }
+                duplicate_circuit_id.append(entry)
+                unexplained_diffs.append({"category": "duplicate_circuit_id", **entry})
+        return first_map
+
+    old_by_id = index_records(old_records, "old")
+    new_by_id = index_records(new_records, "new")
+
+    unmatched_old = [cid for cid in old_by_id if cid not in new_by_id]
+    unmatched_new = [cid for cid in new_by_id if cid not in old_by_id]
+
+    def ep_pair(rec: Mapping[str, Any]) -> tuple[tuple[str, str], tuple[str, str]]:
+        a = (
+            clean_text(_nested_get(rec, "a_endpoint.node")).casefold(),
+            clean_text(_nested_get(rec, "a_endpoint.port")).casefold(),
+        )
+        z = (
+            clean_text(_nested_get(rec, "z_endpoint.node")).casefold(),
+            clean_text(_nested_get(rec, "z_endpoint.port")).casefold(),
+        )
+        return a, z
+
+    swapped_old: set[str] = set()
+    swapped_new: set[str] = set()
+    for ocid in unmatched_old:
+        oa, oz = ep_pair(old_by_id[ocid])
+        for ncid in unmatched_new:
+            if ncid in swapped_new:
+                continue
+            na, nz = ep_pair(new_by_id[ncid])
+            if oa == nz and oz == na:
+                swap_entry = {
+                    "old_circuit_id": ocid,
+                    "new_circuit_id": ncid,
+                    "old_endpoints": [oa, oz],
+                    "new_endpoints": [na, nz],
+                }
+                direction_swapped.append(swap_entry)
+                unexplained_diffs.append({"category": "direction_swapped", **swap_entry})
+                swapped_old.add(ocid)
+                swapped_new.add(ncid)
+                break
+
+    for ocid in unmatched_old:
+        if ocid not in swapped_old:
+            old_only.append(ocid)
+            unexplained_diffs.append({"category": "old_only", "circuit_id": ocid})
+    for ncid in unmatched_new:
+        if ncid not in swapped_new:
+            new_only.append(ncid)
+            unexplained_diffs.append({"category": "new_only", "circuit_id": ncid})
+
+    for cid in sorted(set(old_by_id) & set(new_by_id)):
+        orec = old_by_id[cid]
+        nrec = new_by_id[cid]
+
+        s_diffs = {}
+        for f in _STATUS_FIELDS:
+            ov, nv = _nested_get(orec, f), _nested_get(nrec, f)
+            if ov != nv:
+                s_diffs[f] = {"old": ov, "new": nv}
+        if s_diffs:
+            item = {"circuit_id": cid, "fields": s_diffs}
+            status_or_report_diff.append(item)
+            if expected_planes_override and _nested_get(orec, "a_endpoint.report") == "Media Unplugged":
+                attributed_improvements.append({"reason": "adaptive_expected_planes", **item})
+            else:
+                unexplained_diffs.append({"category": "status_or_report_diff", **item})
+
+        t_diffs = {}
+        for f in _TELEMETRY_FIELDS:
+            ov, nv = _nested_get(orec, f), _nested_get(nrec, f)
+            if ov != nv:
+                t_diffs[f] = {"old": ov, "new": nv}
+        if t_diffs:
+            item = {"circuit_id": cid, "fields": t_diffs}
+            telemetry_field_diff.append(item)
+            only_ts_or_ber = set(t_diffs).issubset({
+                "a_endpoint.last_update", "z_endpoint.last_update",
+                "a_endpoint.advanced_stats.ber_stats.ber_status",
+                "z_endpoint.advanced_stats.ber_stats.ber_status",
+            })
+            if (collected_epoch_override or expected_planes_override) and only_ts_or_ber:
+                attributed_improvements.append({"reason": "collected_epoch_or_planes", **item})
+            else:
+                unexplained_diffs.append({"category": "telemetry_field_diff", **item})
+
+    return {
+        "mode": "dual_side_circuit_audit",
+        "old_count": len(old_records),
+        "new_count": len(new_records),
+        "duplicate_circuit_id": duplicate_circuit_id,
+        "direction_swapped": direction_swapped,
+        "old_only": old_only,
+        "new_only": new_only,
+        "status_or_report_diff": status_or_report_diff,
+        "telemetry_field_diff": telemetry_field_diff,
+        "attributed_improvements": attributed_improvements,
+        "unexplained_diffs": unexplained_diffs,
+    }

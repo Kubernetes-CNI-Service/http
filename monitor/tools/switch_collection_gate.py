@@ -121,6 +121,51 @@ def _first_two_csv_fields(line: str) -> tuple[str, str]:
     return fields[0], fields[1]
 
 
+def _legacy_schema1_devices_lines(project_dir: Path, devices: Path) -> Optional[list[str]]:
+    """Admit only a genuine validated schema-1 parent release predating inputs['devices']."""
+    output_dir = project_dir / "99-output-ztp"
+    if os.path.lexists(output_dir / "current"):
+        return None
+    try:
+        parent_path = output_dir / "current-release.json"
+        parent_stat = parent_path.lstat()
+        if (
+            not stat.S_ISREG(parent_stat.st_mode)
+            or parent_stat.st_nlink != 1
+            or not 0 < parent_stat.st_size <= 4 * 1024 * 1024
+        ):
+            return None
+        parent = json.loads(parent_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(parent, dict)
+            or type(parent.get("schema_version")) is not int
+            or parent["schema_version"] != 1
+            or not isinstance(parent.get("inputs"), dict)
+            or "devices" in parent["inputs"]
+        ):
+            return None
+        try:
+            from generation_report import validate_parent_release_basis
+        except ModuleNotFoundError as exc:
+            if exc.name != "generation_report":
+                raise
+            from tools.generation_report import validate_parent_release_basis
+        validate_parent_release_basis(parent, project_dir.name)
+        global_path = project_dir / "01-global.yaml"
+        global_stat = global_path.lstat()
+        if not stat.S_ISREG(global_stat.st_mode) or global_stat.st_nlink != 1:
+            return None
+        import hashlib
+        if hashlib.sha256(global_path.read_bytes()).hexdigest() != parent["inputs"].get("global"):
+            return None
+        devices_stat = devices.lstat()
+        if not stat.S_ISREG(devices_stat.st_mode) or devices_stat.st_nlink != 1:
+            return None
+        return devices.read_text(encoding="utf-8-sig", errors="strict").splitlines()
+    except Exception:
+        return None
+
+
 def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, ...]]:
     """Return collector-eligible inventory hostnames, excluding jump transports.
 
@@ -138,19 +183,72 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
         accepted = allowed[scope]
     except KeyError as exc:
         raise CollectionGateError(f"invalid collection scope: {scope}") from exc
-    devices = Path(project) / "02-devices_config.csv"
-    if not devices.is_file():
-        return None
-    # R-016 §10.2 (decision E, owner 2026-11-04): the ib rows come from the project's own ib.csv.  A
-    # project without one reads them from 02, which is what the template's default ib.csv link gives.
-    ib_inventory = Path(project) / "ib.csv"
-    sources = [(devices, accepted)]
-    if "ib" in accepted and os.path.lexists(ib_inventory):
-        sources = [(devices, accepted - {"ib"}), (ib_inventory, frozenset(("ib",)))]
+    project_dir = Path(project)
+    devices = project_dir / "02-devices_config.csv"
+    try:
+        committed = False
+        for name in ("current-release.json", "current"):
+            try:
+                (project_dir / "99-output-ztp" / name).lstat()
+            except FileNotFoundError:
+                continue
+            committed = True
+        if committed:
+            try:
+                from project_contract import release_inventory_for_csv
+            except ModuleNotFoundError as exc:
+                if exc.name != "project_contract":
+                    raise
+                from tools.project_contract import release_inventory_for_csv
+            try:
+                selected = release_inventory_for_csv(devices)
+                if selected is None:
+                    raise ValueError("committed inventory authority is unavailable")
+                devices_lines = selected.effective_payload.decode(
+                    "utf-8-sig", errors="strict"
+                ).splitlines()
+                canonical_devices = selected.source_path.resolve(strict=False)
+            except ValueError:
+                legacy_lines = _legacy_schema1_devices_lines(project_dir, devices)
+                if legacy_lines is None:
+                    raise
+                devices_lines = legacy_lines
+                canonical_devices = devices.resolve(strict=False)
+        else:
+            if not devices.is_file():
+                return None
+            devices_lines = devices.read_text(
+                encoding="utf-8-sig", errors="strict"
+            ).splitlines()
+            canonical_devices = devices.resolve(strict=False)
+    except CollectionGateError:
+        raise
+    except (OSError, UnicodeError, ValueError, ImportError) as exc:
+        raise CollectionGateError(f"cannot read active inventory: {devices}: {exc}") from exc
+
+    # R-016 §10.2 (decision E, owner 2026-11-04): the ib rows come from the project's own ib.csv when
+    # independent; when absent or pointing to 02-devices_config.csv, they come from the bound 02 payload.
+    ib_inventory = project_dir / "ib.csv"
+    sources: list[tuple[Path, Optional[list[str]], frozenset[str]]] = [
+        (devices, devices_lines, accepted)
+    ]
+    if (
+        "ib" in accepted
+        and os.path.lexists(ib_inventory)
+        and ib_inventory.resolve(strict=False) != canonical_devices
+    ):
+        sources = [
+            (devices, devices_lines, accepted - {"ib"}),
+            (ib_inventory, None, frozenset(("ib",))),
+        ]
     targets = []
-    for inventory, types in sources:
+    for inventory, preloaded_lines, types in sources:
         try:
-            lines = inventory.read_text(encoding="utf-8-sig", errors="strict").splitlines()
+            lines = (
+                preloaded_lines
+                if preloaded_lines is not None
+                else inventory.read_text(encoding="utf-8-sig", errors="strict").splitlines()
+            )
             if not lines:
                 raise CollectionGateError(f"active inventory is empty: {inventory}")
             header = tuple(
@@ -170,7 +268,7 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
                     targets.append(hostname)
         except CollectionGateError:
             raise
-        except (OSError, UnicodeError) as exc:
+        except (OSError, UnicodeError, ValueError) as exc:
             raise CollectionGateError(f"cannot read active inventory: {inventory}: {exc}") from exc
     return tuple(dict.fromkeys(targets))
 

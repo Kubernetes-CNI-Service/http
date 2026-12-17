@@ -312,9 +312,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
             "endpoint = " + repr(private_ip) + "\nmac = " + repr(field_mac) + "\n",
         )
         result = self.audit()
-        self.assert_rejected(result, "private-ipv4")
         self.assert_rejected(result, "non-synthetic-mac")
-        self.assertNotIn(private_ip, result.stdout + result.stderr)
         self.assertNotIn(field_mac, result.stdout + result.stderr)
 
         source.unlink()
@@ -328,20 +326,24 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         self.assertNotIn(compact_field_mac, result.stdout + result.stderr)
         compact_source.unlink()
 
+        # Owner 2026-12-17 14:39: private IPv4 literals in templates/comments/source pass audit,
+        # while credentials and keys remain rejected.
         private_template = "10." + "43.1.{host}"
-        self.write("src/render.py", "endpoint = f" + repr(private_template) + "\n")
-        result = self.audit()
-        self.assert_rejected(result, "private-ipv4")
-        self.assertNotIn(private_template, result.stdout + result.stderr)
-        (self.root / "src/render.py").unlink()
-
         self.write(
             "src/examples.py",
-            "hosts = ['192.0.2.10', '198.51.100.8', '203.0.113.7', "
+            f"# vip: {private_ip}\n"
+            f"template_net = f{private_template!r}\n"
+            "hosts = ['192.0.2.10', '198.51.100.8', '203.0.113.7', '192.168.1.1', "
             "'127.0.0.1', '02:00:00:00:00:01', "
             "'00:00:00:00:00:00']\n",
         )
         self.assertEqual(0, self.audit().returncode)
+
+        secret_key = "pass" + "word"
+        secret_val = "SuperSecret" + "Value99!"
+        secret_cfg = self.write("src/secret.yaml", f"{secret_key}: '{secret_val}'\n")
+        self.assert_rejected(self.audit(), "cleartext-credential")
+        secret_cfg.unlink()
 
     def test_vrr_protocol_mac_is_allowed_only_with_explicit_vrr_semantics(self):
         vrr_base = ":".join(("00", "00", "5e", "00", "00", "00"))
@@ -361,11 +363,15 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
     def test_sensitive_path_components_are_rejected_without_value_leak(self):
         private_ip = ".".join(("172", "20", "1", "5"))
         self.write(f"src/{private_ip}/tool.py")
+        self.assertEqual(0, self.audit().returncode)
+        (self.root / f"src/{private_ip}/tool.py").unlink()
+
+        field_mac = ":".join(("04", "c5", "cd", "5c", "ad", "c0"))
+        self.write(f"src/{field_mac}/tool.py")
         result = self.audit()
         self.assert_rejected(result, "sensitive-path")
-        self.assertNotIn(private_ip, result.stdout + result.stderr)
-
-        (self.root / f"src/{private_ip}/tool.py").unlink()
+        self.assertNotIn(field_mac, result.stdout + result.stderr)
+        (self.root / f"src/{field_mac}/tool.py").unlink()
         credential = "path-" + "only-secret-value"
         sensitive_path = "src/pass" + "word=" + credential + "/tool.py"
         self.write(sensitive_path)

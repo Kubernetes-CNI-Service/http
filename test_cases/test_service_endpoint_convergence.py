@@ -389,6 +389,7 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
         )
         mgmt = document["common"]["mgmt"]
         mgmt["http"]["address"] = "198.51.100.5"
+        mgmt["http"]["port"] = 80
         mgmt["dhcp-server"]["status"] = "disabled"
         mgmt["ztp"]["status"] = "disabled"
         with tempfile.TemporaryDirectory() as directory:
@@ -503,7 +504,18 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
             ("192.0.2.10", "198.51.100.5"),
             merge(("198.51.100.5", "192.0.2.10"), None),
         )
-        for address in STRICT_INVALID_SERVICE_VALUES:
+        self.assertEqual(
+            ("192.0.2.10", "198.51.100.80", "203.0.113.80"),
+            merge(("192.0.2.10",), ["203.0.113.80", "198.51.100.80"]),
+        )
+        invalid_http_addresses = tuple(
+            item for item in STRICT_INVALID_SERVICE_VALUES if not isinstance(item, list)
+        ) + (
+            [],
+            ["192.0.2.10", "192.0.2.10"],
+            ["192.0.2.10", "127.0.0.1"],
+        )
+        for address in invalid_http_addresses:
             with self.subTest(http_address=address):
                 with self.assertRaisesRegex(ValueError, "common.mgmt.http.address"):
                     merge(("192.0.2.10",), address)
@@ -522,7 +534,8 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
             for address in (
                 "not-ip", "", "0.0.0.0", "127.0.0.1", "169.254.23.8",
                 "224.0.0.1", "255.255.255.255", "192.0.2.010",
-                "2001:db8::10", ["198.51.100.5"], True, 3325256709,
+                "2001:db8::10", [], ["198.51.100.5", "198.51.100.5"],
+                ["198.51.100.5", "127.0.0.1"], True, 3325256709,
             ):
                 document["common"]["mgmt"]["http"]["address"] = address
                 global_yaml.write_text(
@@ -538,13 +551,15 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
                     with self.assertRaises(LOAD.LoadError):
                         LOAD.load_global(global_yaml)
 
-            document["common"]["mgmt"]["http"]["address"] = "198.51.100.5"
-            global_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
-            errors, _warnings = SETUP._validate_global_yaml(global_yaml)
-            self.assertEqual([], errors)
-            settings = LOAD.load_global(global_yaml)
-            self.assertEqual(8080, settings.http_port)
-            self.assertEqual((), settings.service_ips)
+            for valid_address in ("198.51.100.5", ["198.51.100.5", "203.0.113.5"]):
+                document["common"]["mgmt"]["http"]["address"] = valid_address
+                global_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
+                errors, _warnings = SETUP._validate_global_yaml(global_yaml)
+                self.assertEqual([], errors)
+                settings = LOAD.load_global(global_yaml)
+                self.assertEqual("198.51.100.5", settings.http_address)
+                self.assertEqual(8080, settings.http_port)
+                self.assertEqual((), settings.service_ips)
 
     def test_http_only_declared_address_is_checked_locally_without_ztp(self):
         document = yaml.safe_load(

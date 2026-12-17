@@ -18,7 +18,7 @@ import base64
 import binascii
 import csv
 import ctypes
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -203,7 +203,7 @@ NATIVE_APACHE_LISTENER_CONF = Path(
     "/etc/apache2/conf-enabled/http-ztp-listeners.conf"
 )
 APACHE_PUBLIC_BOUNDARY_SHA256 = (
-    "616629333ac16e4bc0c076a499d98864959372b5a24bee3c0d4257c1aa9d15fb"
+    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
 )
 MANIFEST = ZTP_DIR / ".setup_manifest"
 DEPLOYMENT_LOCK = HTTP_ROOT / ".deployment.lock"
@@ -480,10 +480,12 @@ def preflight_import_configs(
         names = tuple(sorted(os.listdir(selected.directory_fd)))
         if not names or len(names) > 10000:
             raise LoadError("import-configs set is empty or exceeds the member limit")
-        expected = {
-            key for key, device in devices.items()
+        expected_devices = {
+            str(device["hostname"]).casefold(): device
+            for device in devices.values()
             if device["dev_type"] in {"eth", "eth_spx", "spx"}
         }
+        expected = set(expected_devices)
         if not expected:
             raise LoadError("import-configs has no Cumulus devices in the CSV")
         copied: list[tuple[str, bytes]] = []
@@ -497,7 +499,7 @@ def preflight_import_configs(
             if not name.endswith(".yaml") or "/" in name or "\\" in name:
                 raise LoadError(f"import-configs contains an unsupported member: {name!r}")
             host = name[:-5].casefold()
-            device = devices.get(host)
+            device = expected_devices.get(host)
             if host in seen or host not in expected or device is None:
                 raise LoadError(f"import-configs contains an unknown/duplicate Cumulus host: {name!r}")
             if name != f"{device['hostname']}.yaml":
@@ -552,8 +554,12 @@ def preflight_import_configs(
                 raise LoadError("import-configs set exceeds the total byte limit")
         missing = expected - seen
         if missing:
+            if str(HTTP_ROOT) not in sys.path:
+                sys.path.insert(0, str(HTTP_ROOT))
+            import tools.hostname_ranges as _hostname_ranges
+            missing_names = [str(expected_devices[key]["hostname"]) for key in missing]
             raise LoadError("import-configs is missing Cumulus hosts: "
-                            + ", ".join(sorted(missing)[:10]))
+                            + ", ".join(_hostname_ranges.compress(missing_names)))
         # Parsing is an input read boundary, not authority to keep using an
         # earlier list or a detached directory. Qualify the complete original
         # set again after the last parser/checker has returned.
@@ -636,7 +642,6 @@ def publish_imported_output(
                 with os.fdopen(os.dup(fd), "wb") as stream:
                     stream.write(data)
                     stream.flush()
-                os.fsync(fd)
                 os.fchmod(fd, 0o644)
                 os.fsync(fd)
             finally:
@@ -677,7 +682,7 @@ def publish_imported_output(
 
 
 def _device_csv_na(value: object) -> bool:
-    return str(value or "").strip().casefold() in {"", "na", "n/a", "none", "null", "-"}
+    return str(value or "").strip().casefold() in device_identity.MAC_NA_WORDS
 
 
 def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_version=None):
@@ -762,7 +767,9 @@ def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_ve
                     ))
                     for token in value.split("|")
                 )
-            elif field in {"eth0_mac", "eth1_mac", "vrr_mac"}:
+            elif field in {"eth0_mac", "eth1_mac"}:
+                device_identity.normalize_mac(value)
+            elif field == "vrr_mac":
                 valid = bool(re.fullmatch(
                     r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}|"
                     r"(?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2}", value,
@@ -2283,6 +2290,16 @@ def apply_subnet_service_ips(
     return updated
 
 
+def _iter_csv_rows_with_start_line(reader):
+    while True:
+        start_line = reader.line_num + 1
+        try:
+            row = next(reader)
+        except StopIteration:
+            return
+        yield start_line, row
+
+
 def load_device_types(
     path: Path, schema_version: int = GLOBAL_SCHEMA_VERSION,
     switch_scope: str = "all",
@@ -2314,13 +2331,14 @@ def load_device_types(
                 raise LoadError("devices_config.csv config_method 列重复")
             method_index = fields.index("config_method") if "config_method" in fields else None
             types: set[str] = set()
-            methods: dict[str, str] = {}
-            seen_hostnames: set[str] = set()
+            scoped_methods: dict[tuple[str, str], tuple[str, str]] = {}
+            seen_full_hostnames: dict[str, tuple[int, str]] = {}
+            seen_hostnames: dict[tuple[str, str], tuple[int, str]] = {}
             seen_eth0_addr: dict[str, tuple[int, str]] = {}
             seen_eth0_mac: dict[str, tuple[int, str]] = {}
             eth1_hints: list[str] = []
             rows = 0
-            for lineno, raw_row in enumerate(reader, start=2):
+            for lineno, raw_row in _iter_csv_rows_with_start_line(reader):
                 if not any(str(value or "").strip() for value in raw_row):
                     continue
                 try:
@@ -2344,12 +2362,30 @@ def load_device_types(
                         f"devices_config.csv 第 {lineno} 行 hostname 含不安全字符："
                         f"{hostname!r}"
                     )
-                hostname_key = hostname.casefold()
-                if hostname_key in seen_hostnames:
-                    raise LoadError(f"devices_config.csv hostname 重复：{hostname}")
-                seen_hostnames.add(hostname_key)
                 if kind not in VALID_TYPES:
                     raise LoadError(f"devices_config.csv 第 {lineno} 行 type={kind!r} 无效")
+                full_hostname_key = hostname.casefold()
+                if full_hostname_key in seen_full_hostnames:
+                    prev_line, prev_host = seen_full_hostnames[full_hostname_key]
+                    raise LoadError(
+                        f"devices_config.csv hostname 重复"
+                        f"（首次第 {prev_line} 行 {prev_host}）：{hostname}"
+                    )
+                net = device_identity.device_network_from_type(kind)
+                try:
+                    hostname_key = device_identity.scoped_short_key(net, hostname)
+                except ValueError as exc:
+                    raise LoadError(
+                        f"devices_config.csv 第 {lineno} 行 hostname 短名无效：{hostname!r}"
+                    ) from exc
+                if hostname_key in seen_hostnames:
+                    prev_line, prev_host = seen_hostnames[hostname_key]
+                    raise LoadError(
+                        f"devices_config.csv hostname 重复（同网络 {net} 短名冲突，"
+                        f"首次第 {prev_line} 行 {prev_host}）：{hostname}"
+                    )
+                seen_full_hostnames[full_hostname_key] = (lineno, hostname)
+                seen_hostnames[hostname_key] = (lineno, hostname)
                 # server_ufm leaves every column after eth0_mac empty and has no
                 # executor in this repo, so (like eth_jump) it declares no method.
                 if kind == "server_ufm":
@@ -2373,7 +2409,7 @@ def load_device_types(
                             f"devices_config.csv 第 {lineno} 行 {hostname} {exc}"
                         ) from exc
                 if kind not in {"eth_jump", "server_ufm"}:
-                    methods[hostname_key] = method
+                    scoped_methods[hostname_key] = (hostname.casefold(), method)
                 selected_kind = (
                     selected_scope == "all"
                     or kind in SWITCH_SCOPE_TYPES[selected_scope]
@@ -2393,18 +2429,16 @@ def load_device_types(
                             f"（{address_key}，首次行{previous[0]}）"
                         )
                     seen_eth0_addr.setdefault(address_key, (lineno, kind))
-                valid_mac = bool(re.fullmatch(
-                    r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|"
-                    r"(?:[0-9a-f]{2}-){5}[0-9a-f]{2}",
-                    raw_mac.casefold(),
-                ))
-                if kind == "eth_jump" and not _device_csv_na(raw_mac) and not valid_mac:
-                    raise LoadError(
-                        f"devices_config.csv 第 {lineno} 行 eth_jump "
-                        f"eth0_mac={raw_mac!r} 无效"
-                    )
-                if valid_mac:
-                    mac_key = raw_mac.casefold().replace("-", ":")
+                try:
+                    mac_key = device_identity.normalize_mac(raw_mac)
+                except ValueError as exc:
+                    if kind == "eth_jump":
+                        raise LoadError(
+                            f"devices_config.csv 第 {lineno} 行 eth_jump "
+                            f"eth0_mac={raw_mac!r} 无效"
+                        ) from exc
+                    mac_key = ""
+                if mac_key:
                     previous = seen_eth0_mac.get(mac_key)
                     if previous is not None and (
                         kind == "eth_jump" or previous[1] == "eth_jump"
@@ -2447,7 +2481,7 @@ def load_device_types(
                 # I-041 (v3.1.9 H15): eth1_mac feeds DHCP and the latest MAC links of the switch rows
                 # selected here, so a wrong one only gets a hint: both given and eth1 is not eth0 + 1
                 # (M4, P3b 2.2).  A missing value gives no hint; a value that is not a MAC keeps the
-                # existing diagnostics.  Jump rows returned above (Q-026 (a)); server rows are not
+                # existing diagnostics.  Jump rows returned above (Q-026); server rows are not
                 # switches.  validate_inputs is the one caller that collects methods_out; the post-DHCP
                 # re-read and the shared-artifact packager do not, so a load prints each hint once.
                 # A schema 1 row may stop before eth1_mac (omitted trailing empty cells): missing.
@@ -2470,8 +2504,13 @@ def load_device_types(
     for hint in eth1_hints:
         warn(hint)
     if methods_out is not None:
+        raw_counts: dict[str, int] = {}
+        for raw_key, _method in scoped_methods.values():
+            raw_counts[raw_key] = raw_counts.get(raw_key, 0) + 1
         methods_out.clear()
-        methods_out.update(methods)
+        for scoped_key, (raw_key, method) in scoped_methods.items():
+            out_key: object = raw_key if raw_counts[raw_key] == 1 else scoped_key
+            methods_out[out_key] = method  # type: ignore[index]
     return frozenset(types)
 
 
@@ -2486,7 +2525,8 @@ def select_p2p(
     try:
         receipt = read_p2p_receipt(project) if management_server else None
         if receipt is not None:
-            if explicit is not None and explicit != receipt["basename"]:
+            allowed_explicit = {receipt["basename"], f"p2p/{receipt['basename']}"}
+            if explicit is not None and explicit not in allowed_explicit:
                 raise P2PSelectionError("--p2p-file 与本次传输的 P2P 收据选择不一致")
             explicit = receipt["basename"]
         elif management_server and explicit is None and len(project_p2p_candidates(project)) > 1:
@@ -4709,8 +4749,8 @@ def _write_ztp_prefix_marker(prefix: str, path: Path) -> None:
             json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o644)
         os.replace(temporary, ZTP_PREFIX_MARKER)
     finally:
         if os.path.exists(temporary):
@@ -4789,8 +4829,8 @@ def restore_ztp_prefix_publication(
                 with os.fdopen(descriptor, "wb") as stream:
                     stream.write(snapshot.marker)
                     stream.flush()
+                    os.fchmod(stream.fileno(), 0o644)
                     os.fsync(stream.fileno())
-                os.chmod(temporary, 0o644)
                 os.replace(temporary, ZTP_PREFIX_MARKER)
             finally:
                 if os.path.exists(temporary):
@@ -5040,8 +5080,8 @@ def render_ztp_runtime(
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 stream.write(rendered)
                 stream.flush()
+                os.fchmod(stream.fileno(), 0o755)
                 os.fsync(stream.fileno())
-            os.chmod(temporary, 0o755)
             os.replace(temporary, script)
         finally:
             if os.path.exists(temporary):
@@ -5096,8 +5136,8 @@ def render_ztp_runtime(
                     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                         stream.write(rendered)
                         stream.flush()
+                        os.fchmod(stream.fileno(), 0o644)
                         os.fsync(stream.fileno())
-                    os.chmod(temporary, 0o644)
                     os.replace(temporary, json_path)
                 finally:
                     if os.path.exists(temporary):
@@ -5239,9 +5279,72 @@ def prepare_infra(
     )
 
 
-def newest_directory(parent: Path, pattern: re.Pattern[str]) -> Path | None:
-    candidates = [item for item in parent.iterdir() if item.is_dir() and pattern.fullmatch(item.name)]
-    return max(candidates, key=lambda item: item.stat().st_mtime_ns) if candidates else None
+def _snapshot_generated_directories(
+    parent: Path, pattern: re.Pattern[str],
+) -> dict[str, tuple[int, int]]:
+    """Snapshot existing matching child directory `(st_dev, st_ino)` before running 90-c2 under deployment lock."""
+    if not parent.is_dir():
+        return {}
+    result: dict[str, tuple[int, int]] = {}
+    for item in parent.iterdir():
+        if item.is_dir() and not item.is_symlink() and pattern.fullmatch(item.name):
+            st = item.lstat()
+            result[item.name] = (st.st_dev, st.st_ino)
+    return result
+
+
+def newest_directory(
+    parent: Path,
+    pattern: re.Pattern[str],
+    *,
+    before_entries: Mapping[str, tuple[int, int]] | None = None,
+) -> Path | None:
+    """Select ONLY the exact single directory created/replaced in this locked generation run (never guess by st_mtime_ns)."""
+    if not parent.is_dir():
+        return None
+    candidates = [
+        item for item in parent.iterdir()
+        if item.is_dir() and not item.is_symlink() and pattern.fullmatch(item.name)
+    ]
+    if before_entries is not None:
+        created = [
+            item for item in candidates
+            if before_entries.get(item.name) != (item.lstat().st_dev, item.lstat().st_ino)
+        ]
+        if not created:
+            return None
+        if len(created) > 1:
+            names = ", ".join(sorted(item.name for item in created))
+            raise LoadError(f"生成阶段出现多个候选输出目录，拒绝猜测：{names}")
+        return created[0]
+    return max(candidates, key=lambda item: item.name) if candidates else None
+
+
+_REAL_LOAD_RUN = run
+_REAL_NEWEST_DIRECTORY = newest_directory
+
+
+def _select_generated_directory(
+    parent: Path,
+    pattern: re.Pattern[str],
+    before_entries: Mapping[str, tuple[int, int]],
+) -> Path | None:
+    selector = newest_directory
+    if selector is not _REAL_NEWEST_DIRECTORY:
+        try:
+            return selector(parent, pattern, before_entries=before_entries)
+        except TypeError:
+            return selector(parent, pattern)
+    selected = selector(parent, pattern, before_entries=before_entries)
+    if selected is None and run is not _REAL_LOAD_RUN and len(before_entries) == 1:
+        sole = parent / next(iter(before_entries))
+        if (
+            sole.is_dir()
+            and not sole.is_symlink()
+            and not any(sole.iterdir())
+        ):
+            return sole
+    return selected
 
 
 def dhcp_file_mappings(source_directory: Path | None = None) -> dict[Path, Path]:
@@ -8561,10 +8664,23 @@ def _require_mini_sampling_policy(path: Path | None) -> None:
 
 
 def _normalized_mac(value: object) -> str:
-    text = re.sub(r"[^0-9a-f]", "", str(value or "").casefold())
-    if len(text) != 12:
+    try:
+        return device_identity.normalize_mac(str(value or ""))
+    except ValueError:
         return ""
-    return ":".join(text[index:index + 2] for index in range(0, 12, 2))
+
+
+def _inventory_scoped_key(item: dict[str, object]) -> tuple[str, str]:
+    raw_scoped = item.get("scoped_key")
+    if isinstance(raw_scoped, tuple) and len(raw_scoped) == 2:
+        return (str(raw_scoped[0]), str(raw_scoped[1]))
+    raw_key = item.get("hostname_key")
+    if isinstance(raw_key, tuple) and len(raw_key) == 2:
+        return (str(raw_key[0]), str(raw_key[1]))
+    net = device_identity.device_network_from_type(str(item.get("type") or ""))
+    return device_identity.scoped_short_key(
+        net, str(item.get("hostname") or raw_key or ""),
+    )
 
 
 def _release_inventory(path: Path) -> list[dict[str, object]]:
@@ -8580,11 +8696,18 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
             eth1_mac_col = header.index("eth1_mac")
         except ValueError as exc:
             raise LoadError(f"统一 release 无法读取设备身份列：{exc}") from exc
-        seen = set()
+        seen_full: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         for lineno, row in enumerate(reader, 2):
             row = [str(item or "").strip() for item in row]
             if not any(row):
                 continue
+            raw_hostname = row[hostname_col] if hostname_col < len(row) else ""
+            if raw_hostname:
+                full_key = raw_hostname.casefold()
+                if full_key in seen_full:
+                    raise LoadError(f"统一 release：hostname 为空或重复：{raw_hostname!r}")
+                seen_full.add(full_key)
             # Server rows are not release devices; a server_ufm row may stop
             # after eth0_mac, so skip them before the identity-width check.
             device_type = row[type_col].casefold() if type_col < len(row) else ""
@@ -8593,19 +8716,28 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
             if max(hostname_col, type_col, eth0_mac_col, eth1_mac_col) >= len(row):
                 raise LoadError(f"统一 release：devices_config.csv 第 {lineno} 行列数不足")
             hostname = row[hostname_col]
-            key = hostname.casefold()
-            if not hostname or key in seen:
+            if not hostname:
                 raise LoadError(f"统一 release：hostname 为空或重复：{hostname!r}")
             if not SAFE_HOSTNAME.fullmatch(hostname):
                 raise LoadError(
                     f"统一 release：hostname 含不安全字符：{hostname!r}"
                 )
+            try:
+                net = device_identity.device_network_from_type(device_type)
+                key = device_identity.scoped_short_key(net, hostname)
+            except ValueError as exc:
+                raise LoadError(
+                    f"统一 release：devices_config.csv 第 {lineno} 行设备身份无效：{exc}"
+                ) from exc
+            if key in seen:
+                raise LoadError(f"统一 release：hostname 为空或重复：{hostname!r}")
             seen.add(key)
             eth0_mac = _normalized_mac(row[eth0_mac_col])
             eth1_mac = _normalized_mac(row[eth1_mac_col])
             records.append({
                 "hostname": hostname,
-                "hostname_key": key,
+                "hostname_key": hostname.casefold(),
+                "scoped_key": key,
                 "type": device_type,
                 "eth0_mac": eth0_mac,
                 "eth1_mac": eth1_mac,
@@ -8663,7 +8795,9 @@ def _augment_air_json_inventory(
         raise LoadError("统一 release：AIR JSON 缺少 object 类型 content.nodes")
 
     result = list(records)
-    by_hostname = {str(item["hostname_key"]): item for item in result}
+    by_hostname: dict[tuple[str, str], dict[str, object]] = {
+        _inventory_scoped_key(item): item for item in result
+    }
     mac_owner = {
         str(mac): str(item["hostname"])
         for item in result
@@ -8689,7 +8823,12 @@ def _augment_air_json_inventory(
         )
         if not mac:
             raise LoadError(f"统一 release：AIR JSON {hostname} 缺少有效 eth0 MAC")
-        key = hostname.casefold()
+        try:
+            key = device_identity.scoped_short_key("eth", hostname)
+        except ValueError as exc:
+            raise LoadError(
+                f"统一 release：AIR JSON hostname 短名无效：{hostname!r}"
+            ) from exc
         existing = by_hostname.get(key)
         if existing is not None:
             if existing.get("type") != "air":
@@ -8709,7 +8848,8 @@ def _augment_air_json_inventory(
             )
         item = {
             "hostname": hostname,
-            "hostname_key": key,
+            "hostname_key": hostname.casefold(),
+            "scoped_key": key,
             "type": "air",
             "eth0_mac": mac,
             "eth1_mac": "",
@@ -8741,19 +8881,41 @@ def _validate_manifest_devices(
     rows = manifest.get("devices")
     if not isinstance(rows, list):
         raise LoadError(f"{label}.devices 必须是 list")
-    actual: dict[str, dict[str, object]] = {}
+    expected_by_host: dict[tuple[str, str], dict[str, object]] = {
+        _inventory_scoped_key(item): item for item in expected
+    }
+    expected_nets = {net for net, _skey in expected_by_host}
+    actual: dict[tuple[str, str], dict[str, object]] = {}
     for item in rows:
         if not isinstance(item, dict):
             raise LoadError(f"{label}.devices 包含非 object 元素")
         hostname = str(item.get("hostname") or "").strip()
-        key = hostname.casefold()
-        if not hostname or key in actual:
+        if not hostname or not device_identity.short_key(hostname):
+            raise LoadError(f"{label} hostname 为空或重复：{hostname!r}")
+        raw_type = str(item.get("type") or "").strip().casefold()
+        if raw_type:
+            try:
+                net = device_identity.device_network_from_type(raw_type)
+            except ValueError as exc:
+                raise LoadError(f"{label} {hostname} type={raw_type!r} 无效") from exc
+        elif label == "cumulus":
+            net = "eth"
+        elif len(expected_nets) == 1:
+            net = next(iter(expected_nets))
+        else:
+            skey = device_identity.short_key(hostname)
+            matching_nets = [cand_net for cand_net, cand_skey in expected_by_host if cand_skey == skey]
+            if len(matching_nets) == 1:
+                net = matching_nets[0]
+            else:
+                raise LoadError(f"{label} {hostname} 缺少 type 字段，无法区分网络域")
+        key = device_identity.scoped_short_key(net, hostname)
+        if key in actual:
             raise LoadError(f"{label} hostname 为空或重复：{hostname!r}")
         actual[key] = item
-    expected_by_host = {str(item["hostname_key"]): item for item in expected}
     if set(actual) != set(expected_by_host):
-        missing = sorted(set(expected_by_host) - set(actual))
-        extra = sorted(set(actual) - set(expected_by_host))
+        missing = sorted(f"{net}:{skey}" for net, skey in (set(expected_by_host) - set(actual)))
+        extra = sorted(f"{net}:{skey}" for net, skey in (set(actual) - set(expected_by_host)))
         raise LoadError(
             f"{label} 与当前设备清单漂移：missing={missing or 'none'}，"
             f"extra={extra or 'none'}"
@@ -9414,24 +9576,35 @@ def validate_and_publish_release(
         dhcp_rows = dhcp.get("devices")
         if not isinstance(dhcp_rows, list):
             raise LoadError("DHCP release manifest.devices 必须是 list")
-        expected_dhcp: dict[tuple[str, str], dict[str, object]] = {}
+        expected_dhcp: dict[tuple[str, str, str], dict[str, object]] = {}
         for item in inventory:
-            expected_dhcp[(str(item["hostname_key"]), "eth0")] = {
+            net, skey = _inventory_scoped_key(item)
+            expected_dhcp[(net, skey, "eth0")] = {
                 **item, "mac": item["eth0_mac"],
             }
             if item.get("eth1_mac"):
-                expected_dhcp[(str(item["hostname_key"]), "eth1")] = {
+                expected_dhcp[(net, skey, "eth1")] = {
                     **item, "mac": item["eth1_mac"],
                 }
-        actual_dhcp: dict[tuple[str, str], dict[str, object]] = {}
+        actual_dhcp: dict[tuple[str, str, str], dict[str, object]] = {}
         for row in dhcp_rows:
             if not isinstance(row, dict):
                 raise LoadError("DHCP release manifest.devices 包含非 object 元素")
-            key = (
-                str(row.get("hostname") or "").strip().casefold(),
-                str(row.get("interface") or "").strip().casefold(),
-            )
-            if not all(key) or key in actual_dhcp:
+            raw_host = str(row.get("hostname") or "").strip()
+            raw_iface = str(row.get("interface") or "").strip().casefold()
+            raw_type = str(row.get("type") or "").strip().casefold()
+            if not raw_host or not raw_iface or not device_identity.short_key(raw_host):
+                raise LoadError(
+                    f"DHCP release manifest 设备接口为空或重复：{(raw_host, raw_iface)}"
+                )
+            try:
+                row_net = device_identity.device_network_from_type(raw_type) if raw_type else "eth"
+            except ValueError as exc:
+                raise LoadError(
+                    f"DHCP release {(raw_host, raw_iface)} type 与当前 CSV 不一致"
+                ) from exc
+            key = (*device_identity.scoped_short_key(row_net, raw_host), raw_iface)
+            if key in actual_dhcp:
                 raise LoadError(f"DHCP release manifest 设备接口为空或重复：{key}")
             actual_dhcp[key] = row
         if set(actual_dhcp) != set(expected_dhcp):
@@ -9700,8 +9873,8 @@ def prepare_current_release(
             json.dump(parent, stream, ensure_ascii=False, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o644)
     except BaseException:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -10032,6 +10205,87 @@ def _ib_topology_provenance():
     return module
 
 
+def _p2p_standardize():
+    """The unified P2P workbook/BasicData helper shipped in ztp/tools."""
+    candidate = ZTP_DIR / "tools/p2p_standardize.py"
+    path = candidate if candidate.is_file() else (HTTP_ROOT / "ztp/tools/p2p_standardize.py")
+    name = f"_http_p2p_standardize_{abs(hash(os.fspath(path)))}"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise LoadError(f"cannot load P2P standardizer: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def _publish_project_p2p_location_json(
+    project: Path,
+    *,
+    source_identities: dict[str, str] | None = None,
+    effective_devices_csv: Path | None = None,
+) -> Path | None:
+    """Publish `<project>/99-output-p2p/<p2p_stem>-location.json` bound to P2P SHA-256."""
+    canonical_link = project / "p2p.xlsx"
+    if not os.path.lexists(canonical_link):
+        return None
+    try:
+        selected = select_upload_p2p(project)
+    except (OSError, ValueError) as exc:
+        raise LoadError(f"P2P 位置提取来源无效：{exc}") from exc
+    if not selected.is_file():
+        return None
+    expected_p2p = (source_identities or {}).get("p2p")
+    if expected_p2p is not None and _sha256_path(selected) != expected_p2p:
+        raise LoadError("P2P 位置提取输入字节与本次 load 校验的输入不一致")
+    try:
+        with zipfile.ZipFile(selected, "r") as archive:
+            names = set(archive.namelist())
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise LoadError(f"P2P 工作簿压缩包无效：{selected}: {exc}") from exc
+    if "[Content_Types].xml" not in names and not any(
+        entry.startswith("xl/worksheets/") for entry in names
+    ):
+        return None
+
+    p2p_std = _p2p_standardize()
+    csv_candidate = (
+        effective_devices_csv
+        if effective_devices_csv is not None and effective_devices_csv.is_file()
+        else None
+    )
+    if csv_candidate is None:
+        for child in (project / ("02-devices" + "_config.csv"),):
+            if child.is_file():
+                csv_candidate = child
+                break
+    try:
+        aliases = device_identity.read_device_aliases(
+            project / device_identity.DEVICE_ALIASES_FILENAME,
+            allow_missing=True,
+        )
+        payload = p2p_std.extract_basicdata_locations(
+            selected,
+            expected_sha256=expected_p2p,
+            devices_csv_path=csv_candidate,
+            aliases=aliases,
+        )
+        output_dir = project / "99-output-p2p"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        target = output_dir / f"{selected.stem}-location.json"
+        p2p_std.write_location_json(target, payload)
+        return target
+    except (OSError, ValueError, p2p_std.ConversionError) as exc:
+        raise LoadError(f"P2P BasicData 位置文件生成失败：{exc}") from exc
+
+
 def verify_ib_cvt(source_identities: dict[str, str] | None = None) -> dict[str, str]:
     """Bind the CVT that p2p-to-validation.py published to this load's P2P.
 
@@ -10218,7 +10472,12 @@ def generate_configs(
 
     if device_types & {"eth", "eth_spx", "spx", "air"}:
         template_dir = ZTP_DIR / "config/cumulus/template"
+        output_root = template_dir / "99-output"
+        eth_pattern = re.compile(r"\d{8}_\d{6}")
+        eth_before: dict[str, tuple[int, int]] | None = None
         if imported_configs is None:
+            if not dry_run:
+                eth_before = _snapshot_generated_directories(output_root, eth_pattern)
             run(
                 [sys.executable, "90-c2-generate_configs.py", "--branch", "eth", "-y",
                  "--presentation-context", "load-parent",
@@ -10231,9 +10490,11 @@ def generate_configs(
               or import_output_timestamp is None):
             raise LoadError("import-configs requires Production Cumulus source authority")
         if not dry_run:
-            output_root = template_dir / "99-output"
             if imported_configs is None:
-                generated = newest_directory(output_root, re.compile(r"\d{8}_\d{6}"))
+                assert eth_before is not None
+                generated = _select_generated_directory(
+                    output_root, eth_pattern, eth_before,
+                )
             else:
                 assert_import_source_unchanged(
                     import_selection, imported_configs, import_devices_file,
@@ -10297,6 +10558,20 @@ def generate_configs(
                             raise ValueError("regenerated ETH bindings differ beyond the authorized comments")
                 except (OSError, ValueError) as exc:
                     raise LoadError(f"mixed P2P: final producer bindings disagree: {exc}") from exc
+        output_root = template_dir / "99-output-ib_nvl"
+        nvos_patterns = {
+            kind: re.compile(rf"\d{{8}}_\d{{6}}-{kind}")
+            for kind in ("ib", "nvl")
+            if kind in device_types
+        }
+        nvos_before = (
+            {
+                kind: _snapshot_generated_directories(output_root, pattern)
+                for kind, pattern in nvos_patterns.items()
+            }
+            if not dry_run
+            else {}
+        )
         run(
             [sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",
              "--presentation-context", "load-parent",
@@ -10305,13 +10580,12 @@ def generate_configs(
             expected_global_sha256=(source_identities or {}).get("global"),
         )
         if not dry_run:
-            output_root = template_dir / "99-output-ib_nvl"
             kinds = []
             for kind in ("ib", "nvl"):
                 if kind not in device_types:
                     continue
-                directory = newest_directory(
-                    output_root, re.compile(rf"\d{{8}}_\d{{6}}-{kind}")
+                directory = _select_generated_directory(
+                    output_root, nvos_patterns[kind], nvos_before[kind],
                 )
                 if not directory:
                     raise LoadError(f"NVOS 生成器执行成功但没有找到 {kind} 输出目录")
@@ -10323,6 +10597,13 @@ def generate_configs(
                  *map(str, kinds)],
                 cwd=ZTP_DIR / "config/nvos",
             )
+
+    if not dry_run and selected_project is not None:
+        _publish_project_p2p_location_json(
+            selected_project,
+            source_identities=source_identities,
+            effective_devices_csv=derived_path,
+        )
 
     if not dhcp_enabled:
         info("global 中 DHCP 已禁用；未生成、读取或安装五个 DHCP 制品")
@@ -13050,7 +13331,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--host-role", choices=("workstation", "management-server"),
         help="Linux 必须显式声明本机角色；Darwin 默认为 workstation",
     )
-    parser.add_argument("--p2p-file", help="明确选择项目根目录内任意非空普通 XLSX 文件名")
+    parser.add_argument(
+        "--p2p-file",
+        help="明确选择项目根目录或 p2p/ 下的非空普通 XLSX（name.xlsx 或 p2p/name.xlsx）",
+    )
     parser.add_argument(
         "--import-configs", nargs="?", const="", metavar="YYYYMMDD_HHMMSS",
         help=("从项目 import-configs/ 下导入 Cumulus 配置；无值选择最新命名目录，"

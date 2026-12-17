@@ -18,7 +18,8 @@ DAY0 项目完整目录模板说明
 
 公开仓库中的本目录只包含不可直接上线的脱敏骨架：192.0.2.0/24、
 198.51.100.0/24 和 203.0.113.0/24 是文档地址，02:00 开头的 MAC 是本地管理
-示例；仓库模板中的 laptop.pub、mgmt-server.pub、镜像和 p2p.xlsx 都是空骨架，
+示例；仓库模板中的 laptop.pub、mgmt-server.pub 都是空骨架（模板不再携带空
+.bin 镜像占位、空 p2p.xlsx 或 p2p/README.txt），
 setup 不从模板复制 laptop.pub。所有密码值
 均为锁定值 `*`。其中 Cumulus global 输入写成 `"'*'"` 是有意的：Jinja 渲染
 后生成 YAML 才会得到安全的 `hashed-password: '*'`，不能简化成裸星号。
@@ -66,13 +67,12 @@ setup 激活项目分 6 步，每一步都能重复执行；不回滚、不加�
 --csv-dir 已经退役：清单放在项目外时，在项目里建 02-devices_config.csv -> 外部文件 的链接
 （见下文「用户链接输入」）。
 
-本目录中的空 `.bin` 文件是镜像名称占位符，setup/load 会像其他模板文件一样把它们
-复制到真实项目，用来提醒用户应准备哪些版本。真实 Cumulus/NVOS 镜像是所有项目
+模板不再携带空 `.bin` 占位文件。真实 Cumulus/NVOS 镜像是所有项目
 共用的制品，统一放在：
 
   http/image/
 
-setup 会把它们链接到 ztp/image/cumulus/ 和 ztp/image/nvos/。这些共享链接与项目无关：
+setup 会把它们链接到 ztp/image/cumulus/ 和 ztp/image/nvos/（空文件会告警跳过）。这些共享链接与项目无关：
 可能创建的连接：
   ztp/image/cumulus/<Cumulus镜像名>.bin -----> http/image/<Cumulus镜像名>.bin
   ztp/image/nvos/<NVOS镜像名>.bin       -----> http/image/<NVOS镜像名>.bin
@@ -111,7 +111,8 @@ NVOS 镜像精确支持 `nvos-amd64-<A.B.C>.bin` 和
   false 或 on/off。等价的主机名或 IP 如有重复，同参只保留第一项，异参报错。
   load 前必须补充：
     common.mgmt.http.status/address/port/http_root
-      address 是本机独立的 HTTP 服务 IPv4。status 为 enabled 时必须填写，setup 和
+      address 是本机独立的 HTTP 服务 IPv4（支持写单个 IPv4 字符串，或多管理网
+      出口下写非空去重的 IPv4 列表）。status 为 enabled 时必须填写，setup 和
       load 都会拒绝缺少 address 的 global。DHCP 下发给设备的 URL（Cumulus 的
       provision URL、NVOS 的 ztp.json）由 address、port 和 ztp_url_prefix 拼成，
       bootstrap 里的 ZTP_SERVER 也取 address 和 port；都不从 DHCP subnet 的
@@ -294,20 +295,19 @@ ib.csv
 
 p2p.xlsx
   作用：P2P 拓扑 Excel 的固定入口，供 AIR、LLDPq 和 CVT 相关流程使用。
-        客户版本只放项目根目录。自动选择候选须为非空普通 XLSX，文件名含 p2p
-        （忽略大小写）；显式 --p2p-file 可钉选项目根目录内任意非空普通 XLSX，
+        模板不再携带空 p2p.xlsx 或 p2p/README.txt。客户工作簿可放在项目根目录或
+        项目下的 p2p/ 一层子目录（p2p/ 本身也可链向外部只读资料目录，不递归）。
+        自动选择候选须为非空普通 XLSX，文件名含 p2p（忽略大小写）；显式 --p2p-file
+        可钉选项目根目录或 p2p/ 内任意非空普通 XLSX（<文件名>.xlsx 或 p2p/<文件名>.xlsx），
         文件名无需包含 p2p。
         p2p.xlsx 是上次选定版本的相对软链接，不是参与比较的候选。
         唯一候选无需版本号；多候选各须有恰好一个 vX.Y 类版本号，再按数字版本、
         可选有效日期、最后 mtime 排序；平局拒绝猜测。
-        无 --p2p-file 时调和到最新；--p2p-file=<根目录文件名> 可刻意钉选旧版，
-        命令会提示最新文件和改名建议。IP Assignment 不参与自动选择。
+        无 --p2p-file 时：若用户已建 p2p.xlsx -> p2p/<工作簿>.xlsx 链接则优先保留
+        （见下文「用户链接输入」），否则在项目根目录与 p2p/ 统一候选池自动调和到最新；
+        --p2p-file 可刻意钉选旧版，命令会提示最新文件和改名建议。IP Assignment 不参与自动选择。
         原有非空普通 p2p.xlsx 会先无覆盖归档为 p2p-original-时间戳[-N].xlsx；
         无原子无覆盖移动能力时停止，绝不覆盖客户字节。
-        项目下的 p2p/ 子目录不是 P2P 候选位置：自动选择和 --p2p-file 都只看项目根目录
-        （见 p2p/README.txt）；p2p/ 可以用来存放 P2P 相关资料。
-        例外：用户自己建的 p2p.xlsx -> p2p/<工作簿>.xlsx 链接优先，setup 不改写它
-        （见下文「用户链接输入」）。
         升级后旧版 current-release 即使 schema_version=1 也缺少真实来源绑定；
         须对当前项目重新正式 load，生成同时绑定真实文件名与摘要的新记录后才能手工部署。
   可能创建的连接：
@@ -482,8 +482,6 @@ README.txt
     ethernet/monitor/99-output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p
     infiniband/monitor/99-output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p（IB 链路校验读 CVT、写报告）
     nvlink/monitor/99-output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p
-    tools/lldp-analyze-tool/99-output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p
-    tools/ibdiagnet-analyze-tool/99-output-p2p -----> DAY0-Prepare/<项目>/99-output-p2p
   90-c2-generate_configs.py 直接扫描上述 output-p2p 目录，不再创建单文件 DOT 软链接。
 
 99-output-monitor/
@@ -542,10 +540,10 @@ README.txt
     monitor/nvlink -----> DAY0-Prepare/<项目>/99-output-monitor/nvlink
 
     monitor/99-output-monitor -----> DAY0-Prepare/<项目>/99-output-monitor（issue tracker 的准备数据和日志）
-    tools/lldp-analyze-tool/99-output-monitor -----> DAY0-Prepare/<项目>/99-output-monitor
 
   各网络目录下的 monitor 链接供采集脚本写入当前项目；http/monitor/ 下的三个
-  类型目录链接供 HTML 汇总页面读取相同数据。设备清单不再复制或链接到上述项目
+  类型目录链接供 HTML 汇总页面读取相同数据；以太网与 InfiniBand 拓扑分析统一由
+  ethernet/monitor/analyze-tool 与 infiniband/monitor/analyze-tool 受管入口执行。设备清单不再复制或链接到上述项目
   输出子目录，而是统一使用 monitor/02-devices_config.csv（见 02-devices_config.csv）。
 
 99-output-ztp/
@@ -570,9 +568,11 @@ README.txt
   可能创建的连接：
     infiniband/bringup/99-output-bringup -----> DAY0-Prepare/<项目>/99-output-bringup
 
-已不再使用的输出目录：
+已不再使用的输出目录与链接：
   99-output-ufm/ 原来对应已退役的 D-70 UFM 采集链。v3.1.1 起 setup 不再建这个目录和
-  monitor/99-output-ufm 链接（R-013）；旧版留下的 monitor/99-output-ufm 链接由 setup 和
+  monitor/99-output-ufm 链接（R-013）；v3.1.16 起同时退役直接挂在 tools/ 下的
+  tools/lldp-analyze-tool/99-output-p2p、tools/lldp-analyze-tool/99-output-monitor、
+  tools/ibdiagnet-analyze-tool/99-output-p2p 三条旧链接；旧版留下的这些链接由 setup 和
   unsetup 删除；那个位置是真实文件或目录时不删（setup 只提示，unsetup 报错并以 1 退出）。UFM 数据写在
   99-output-monitor/infiniband/ufm-info/、ufm-ibdiagnet/。已有项目里的旧 99-output-ufm/ 不会被改动。
 
@@ -584,7 +584,7 @@ README.txt
 2. 修改 template 不会覆盖既有项目的同名文件，只会补齐缺失项。
 3. 严格校验会拒绝未准备的 P2P 工作簿和所需镜像；公钥按本机 setup 与 Linux load
    的双身份流程准备、校验，不能把模板空公钥发布为运行时身份。
-4. template 和项目根目录只保留空 `.bin` 名称占位符；真实镜像只放在 http/image/ 中。
+4. template 不携带空 `.bin` 或空 `p2p.xlsx` 占位符；真实镜像只放在 http/image/ 中。
 5. 新增模板文件时，应在本 README 中补充用途、维护责任和可能的软链接。
 6. 本 README 的「可能创建的连接」与 tools/project_contract.py 的链接规格表逐条一致，
    由 test_cases/test_setup_link_spec_contract.py 核对；规格表增删行时同步修改本文件。

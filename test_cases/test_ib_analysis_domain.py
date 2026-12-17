@@ -1,4 +1,4 @@
-"""Domain fixtures for both bundled InfiniBand analysis tool trees."""
+"""Domain fixtures for the bundled InfiniBand analysis tool tree."""
 
 from __future__ import annotations
 
@@ -20,11 +20,10 @@ import xlsxwriter
 
 
 ROOT = Path(__file__).resolve().parents[1]
+IBDIAGNET_ROOT = ROOT / "tools/ibdiagnet-analyze-tool"
 TOOL_ROOTS = (
-    ROOT / "tools/ib-tool-Jie/ib_tool_box",
-    ROOT / "tools/ibdiagnet-analyze-tool",
+    IBDIAGNET_ROOT,
 )
-IBDIAGNET_ROOT = TOOL_ROOTS[1]
 
 SHARED_MODULES = (
     "lib.connection",
@@ -113,7 +112,7 @@ def write_ibdiagnet_fixture(directory: Path) -> None:
     )
     (directory / "ibdiagnet2.net_dump").write_text(
         '"MF0;leaf01:MQM9700/U1", Mellanox, 0x1, LID 10\n'
-        "# : IB# : Sta : PhysSta : MTU : LWA : LSA : FEC : RTR : "
+        "# : IB# : Sta : PhysSta : MTU : LWA : LSA : FEC mode : Retran : "
         "Neighbor Guid : N# : NLID : Neighbor Description\n"
         'sw1p1 : 1 : ACT : LINK_UP : 5 : 4x : 200 : RS : NO-RTR : '
         '0x2 : 1 : 20 : "server01 mlx5_0"\n',
@@ -289,7 +288,7 @@ class FqdnDeviceNameTests(unittest.TestCase):
 class SharedIbLibraryDomainTests(unittest.TestCase):
     def test_domain_inventory_accounts_for_every_python_module(self):
         shared = {"lib", "lib.parsers", *SHARED_MODULES, *SCRIPT_MODULES}
-        self.assertEqual(shared, python_module_names(TOOL_ROOTS[0]))
+        self.assertFalse((ROOT / "tools/ib-tool-Jie").exists())
         self.assertEqual(
             shared | {
                 "analyze", "lib.parsers.iblinkinfo", "lib.snapshot", "lib.topology",
@@ -604,31 +603,14 @@ class IbCliModuleDomainTests(unittest.TestCase):
                     self.assertEqual("ArgumentTypeError", type(raised.exception).__name__)
 
                     topology_module = modules["scripts.validate_ib_topology"]
-                    if tool_root == IBDIAGNET_ROOT:
-                        actual_type = topology_module.ActualResult(
-                            links=pd.DataFrame([{
-                                "SrcDevice": "leaf", "SrcPort": "sw1p1",
-                                "DstDevice": "host", "DstPort": "mlx5_0",
-                                "_dst_is_sw": False,
-                            }])
-                        )
-                        self.assertEqual((1, 1, 0), topology_module._logical_actual_counts(actual_type))
-                    else:
-                        actual = pd.DataFrame([{
+                    actual_type = topology_module.ActualResult(
+                        links=pd.DataFrame([{
                             "SrcDevice": "leaf", "SrcPort": "sw1p1",
                             "DstDevice": "host", "DstPort": "mlx5_0",
+                            "_dst_is_sw": False,
                         }])
-                        plan = pd.DataFrame([{
-                            "SrcDevice": "leaf", "SrcPort": "sw1p1",
-                            "DstDevice": "host", "DstPort": "mlx5_0",
-                            "DstPort_Alias": "mlx5_0",
-                        }])
-                        matching, missing, undefined, miswired = topology_module.compare_links(
-                            actual, plan
-                        )
-                        self.assertEqual((1, 0, 0, 0), tuple(map(
-                            len, (matching, missing, undefined, miswired)
-                        )))
+                    )
+                    self.assertEqual((1, 1, 0), topology_module._logical_actual_counts(actual_type))
 
     def test_real_cli_main_has_success_and_failure_contract_in_both_copies(self):
         environment = {

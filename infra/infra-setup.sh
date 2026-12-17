@@ -849,6 +849,7 @@ ScriptAliasMatch "^/monitor/control/manual-ztp$" "/usr/lib/cgi-bin/manual-ztp-co
         Require user nvis cumulus
         SetEnv CONTROL_REQUIRE_AUTH 1
         AcceptPathInfo Off
+        Header always set Cache-Control "no-store"
     </FilesMatch>
 </Directory>
 
@@ -862,6 +863,7 @@ ScriptAliasMatch "^/monitor/control/manual-ztp$" "/usr/lib/cgi-bin/manual-ztp-co
     Require user nvis cumulus
     SetEnv CONTROL_REQUIRE_AUTH 1
     AcceptPathInfo Off
+    Header always set Cache-Control "no-store"
 </LocationMatch>
 
 # Protect the real filesystem targets even when another URL maps to them.
@@ -1090,6 +1092,7 @@ ztp_dependency_packages=(
   python3-xlsxwriter
   openssh-client
   curl
+  whois
 )
 optional_service_packages=(apache2 apache2-utils ssl-cert isc-dhcp-server)
 apache_auth_modules=(

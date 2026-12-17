@@ -11,6 +11,7 @@ runtime entrypoints are protected.
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import binascii
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -91,7 +93,6 @@ CODE_RUNTIME_EXCLUDES = (
     "/config/cumulus/template/99-output/",
     "/config/nvos/template/99-output-ib_nvl/",
     "/config/cumulus/template/P2P/lldp-analyze-tool",
-    "/config/nvos/template/P2P/ib-tool-Jie",
     "/config/nvos/template/P2P/ibdiagnet-analyze-tool",
 )
 ZTP_RENDERED_RUNTIME_EXCLUDES = (
@@ -109,6 +110,10 @@ PROJECT_RUNTIME_EXCLUDES = (
     "/99-backup-all/",
     "/old/",
     "/staging/",
+    "/p2p",
+    "/p2p.xlsx",
+    "/*.xlsx",
+    "/03-selected-p2p.json",
 )
 PROJECT_PROTECTED_FILES = (
     "/01-global.yaml",
@@ -126,6 +131,174 @@ PASSWORD_SECTIONS = ("eth", "ib", "nvl")
 PASSWORD_UPDATE_RELATIVE = "tools/password-update.py"
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
+# This exact local source is sent over SSH.  It does not execute an older
+# destination checkout's helper while its code tree is being replaced.
+P2P_REMOTE_SCRIPT = r'''
+import hashlib, json, os, pathlib, re, stat, sys
+action, project_text, stage_name, basename, expected = sys.argv[1:]
+project = pathlib.Path(project_text)
+receipt_name = "03-selected-p2p.json"
+if (action not in ("probe", "commit", "cleanup") or not re.fullmatch(r"[0-9a-f]{64}", expected)
+        or pathlib.Path(basename).name != basename or basename == "p2p.xlsx"
+        or not basename.lower().endswith(".xlsx")
+        or not re.fullmatch(r"\.p2p-stage-[0-9a-f]{16}\.xlsx", stage_name)):
+    raise SystemExit("P2P transfer arguments are unsafe")
+target = project / basename
+stage = project / stage_name
+receipt = project / receipt_name
+def digest(path):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise RuntimeError("P2P path is not a single regular file: " + str(path))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+            raise RuntimeError("P2P file identity changed: " + str(path))
+        h = hashlib.sha256()
+        while True:
+            block = os.read(fd, 1024 * 1024)
+            if not block: break
+            h.update(block)
+        after = os.fstat(fd)
+        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+            raise RuntimeError("P2P file changed while hashing: " + str(path))
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+def receipt_data():
+    return (json.dumps({"schema_version":1,"basename":basename,"sha256":expected}, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+def existing_state():
+    if not os.path.lexists(target): return False
+    if digest(target) != expected:
+        raise RuntimeError("P2P same-name target has different SHA-256; refusing overwrite: " + str(target))
+    return True
+try:
+    if action == "cleanup":
+        if os.path.lexists(stage):
+            meta = stage.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise RuntimeError("P2P stage is unsafe to clean")
+            stage.unlink()
+        print("P2P_CLEANED")
+    elif action == "probe":
+        present = existing_state() if project.is_dir() else False
+        current = False
+        if present and os.path.lexists(receipt):
+            if receipt.lstat().st_size > 4096:
+                raise RuntimeError("P2P existing receipt is oversized")
+            current = digest(receipt) == hashlib.sha256(receipt_data()).hexdigest()
+        print("CURRENT" if current else "NEEDS_TRANSFER")
+    else:
+        if not project.is_dir() or project.is_symlink():
+            raise RuntimeError("P2P project directory is unsafe")
+        created = False
+        temp_receipt = project / (".p2p-receipt-" + stage_name.split("-")[-1] + ".json")
+        try:
+            if digest(stage) != expected:
+                raise RuntimeError("P2P staged file digest differs from selected source")
+            present = existing_state()
+            if not present:
+                try:
+                    os.link(stage, target, follow_symlinks=False)
+                    created = True
+                except FileExistsError:
+                    existing_state()
+            if os.path.lexists(receipt):
+                meta = receipt.lstat()
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                    raise RuntimeError("P2P existing receipt is unsafe")
+            fd = os.open(temp_receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            try:
+                payload = receipt_data()
+                while payload:
+                    payload = payload[os.write(fd, payload):]
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temp_receipt, receipt)
+            dirfd = os.open(project, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try: os.fsync(dirfd)
+            finally: os.close(dirfd)
+            print("P2P_COMMITTED")
+        except BaseException:
+            if created and os.path.lexists(target) and digest(target) == expected:
+                target.unlink()
+            raise
+        finally:
+            if os.path.lexists(temp_receipt): temp_receipt.unlink()
+            if os.path.lexists(stage): stage.unlink()
+except Exception as exc:
+    raise SystemExit("P2P transfer failed: " + str(exc))
+'''
+
+
+def stage_selected_p2p(project: Path, stage_root: Path) -> tuple[Path, Path, str]:
+    """Copy only setup's selected workbook, preserving sync's original bytes."""
+    selected = project_contract.select_upload_p2p(project)
+    identity = project_contract.p2p_source_snapshot(project, selected)
+    staged = stage_root / f".p2p-stage-{secrets.token_hex(8)}.xlsx"
+    shutil.copyfile(selected, staged, follow_symlinks=False)
+    project_contract.assert_p2p_source_snapshot(project, selected, identity)
+    digest = project_contract.sha256(staged)
+    if digest != project_contract.sha256(selected):
+        raise RuntimeError("P2P source changed while staging for sync")
+    return selected, staged, digest
+
+
+def remote_p2p_command(
+    args: argparse.Namespace, action: str, project: Path,
+    stage_name: str, basename: str, digest: str,
+) -> list[str]:
+    remote_project = f"{args.remote_root.rstrip('/')}/DAY0-Prepare/{project.name}"
+    invocation = (["sudo", "-n"] if args.sudo else []) + [
+        "python3", "-c", P2P_REMOTE_SCRIPT,
+        action, remote_project, stage_name, basename, digest,
+    ]
+    return ssh_command_base(args) + [args.host, shlex.join(invocation)]
+
+
+def remote_p2p_action(
+    args: argparse.Namespace, action: str, project: Path,
+    stage_name: str, basename: str, digest: str,
+) -> str:
+    completed = subprocess.run(
+        remote_p2p_command(args, action, project, stage_name, basename, digest),
+        check=False, capture_output=True, text=True,
+    )
+    output = completed.stdout.strip()
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"远端 P2P {action} 失败：" +
+            (completed.stderr.strip() or f"exit={completed.returncode}")
+        )
+    return output
+
+
+def sync_selected_p2p_stage(
+    args: argparse.Namespace, project: Path, staged: Path, basename: str, digest: str,
+) -> None:
+    remote_project = f"{args.remote_root.rstrip('/')}/DAY0-Prepare/{project.name}"
+    job = SyncJob("project:selected-p2p", (staged,), remote_project, (), transfer_owner=False)
+    try:
+        run_job(job, args)
+        result = remote_p2p_action(
+            args, "commit", project, staged.name,
+            basename, digest,
+        )
+        if result != "P2P_COMMITTED":
+            raise RuntimeError(f"远端 P2P 提交未确认：{result!r}")
+    except BaseException:
+        try:
+            remote_p2p_action(
+                args, "cleanup", project, staged.name,
+                basename, digest,
+            )
+        except (OSError, RuntimeError) as cleanup_error:
+            print(f"[WARN] 远端 P2P stage 清理未确认：{cleanup_error}", file=sys.stderr)
+        raise
+
 
 HELP_EPILOG = """
 操作步骤：
@@ -137,6 +310,11 @@ HELP_EPILOG = """
      备份和 ZTP 运行状态不会从本地反向写回管理服务器。
      当前本机 setup 创建的动态链接也不传输，由远端 setup 维护自己的链接目标。
   3. rsync 只发送有差异的内容，默认不会删除远端多余文件。
+     项目根目录与可链接外部目录的 p2p/ 共同参加本地选择；只把本次 p2p.xlsx
+     选中的实体 XLSX 原字节传到远端项目根目录，不同步 p2p/、p2p.xlsx 链接或
+     旁支 XLSX。03-selected-p2p.json 记录所选文件名和传输后 SHA-256，远端
+     load/Docker 会重新核对；同名不同摘要时拒绝覆盖客户文件，旧的异名文件保留。
+     Native 后续 load 命令带本次 --p2p-file；远端无收据且有多候选时停止。
   4. 项目中的 mgmt-server.pub 和 .management-pubkeys 不同步，防止本地空
      占位文件覆盖管理服务器 load 已注入的公钥。首次同步到全新服务器时，
      如果远端两者都不存在，脚本会安全创建空 mgmt-server.pub 供 load 注入。
@@ -212,6 +390,7 @@ class SyncJob:
     # False for the project's jobs (I-058, owner Q-021 (b)): they send no owner/group,
     # so the workstation's owner never reaches the server's project.
     transfer_owner: bool = True
+    checksum: bool = False
 
 
 @dataclass
@@ -687,12 +866,14 @@ def build_jobs(
         + tuple(f"/{name}" for name in sorted(excluded_links))
         + runtime_link_excludes(f"DAY0-Prepare/{project.name}"),
         transfer_owner=False,
+        checksum=True,
     ))
     if linked:
         jobs.append(SyncJob(
             f"project-links:{project.name}",
             tuple(project / item.name for item in linked),
-            remote_project, COMMON_EXCLUDES, copy_links=True, transfer_owner=False,
+            remote_project, COMMON_EXCLUDES, copy_links=True,
+            transfer_owner=False, checksum=True,
         ))
     return jobs
 
@@ -1446,6 +1627,39 @@ def release_remote_deployment_lock(lock: RemoteDeploymentLock | None) -> None:
     print(f"[UNLOCK] 已释放远端部署锁：{lock.path}")
 
 
+_DARWIN_COPY_LINKS_STAGE: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _stage_darwin_checksum_links(sources: tuple[Path, ...]) -> tuple[Path, ...]:
+    """Dereference symlink sources into regular files for macOS openrsync -c.
+
+    macOS openrsync opens source paths with O_NOFOLLOW inside hash_file_by_path
+    even when --copy-links is enabled, failing with ELOOP (exit 23) whenever
+    --checksum and --copy-links are combined on a symlink.
+    """
+    global _DARWIN_COPY_LINKS_STAGE
+    if (
+        _DARWIN_COPY_LINKS_STAGE is None
+        or not Path(_DARWIN_COPY_LINKS_STAGE.name).is_dir()
+    ):
+        _DARWIN_COPY_LINKS_STAGE = tempfile.TemporaryDirectory(
+            prefix="http-sync-copy-links-",
+        )
+        atexit.register(_DARWIN_COPY_LINKS_STAGE.cleanup)
+    batch = Path(
+        tempfile.mkdtemp(prefix="job-", dir=_DARWIN_COPY_LINKS_STAGE.name)
+    )
+    staged: list[Path] = []
+    for source in sources:
+        if source.is_symlink():
+            target = batch / source.name
+            shutil.copy2(source, target, follow_symlinks=True)
+            staged.append(target)
+        else:
+            staged.append(source)
+    return tuple(staged)
+
+
 def rsync_command(job: SyncJob, args: argparse.Namespace) -> list[str]:
     # macOS ships an old openrsync sender.  GNU ownership mapping options are
     # not part of that protocol boundary: putting --chown into --rsync-path is
@@ -1461,6 +1675,17 @@ def rsync_command(job: SyncJob, args: argparse.Namespace) -> list[str]:
     # not add it to the separate first-project-directory ownership/chown policy.
     selected_manifest = (job.label == "code:deployment-source-manifest" and getattr(args, "native_carrier_sha256", ""))
     transfer_flags = "-rlptDz" if args.runtime == "docker" or not job.transfer_owner or selected_manifest else "-az"
+    darwin_staged_links = (
+        sys.platform == "darwin"
+        and job.checksum
+        and job.copy_links
+        and any(source.is_symlink() for source in job.sources)
+    )
+    effective_sources = (
+        _stage_darwin_checksum_links(job.sources)
+        if darwin_staged_links
+        else job.sources
+    )
     command = [
         "rsync", transfer_flags,
         "--itemize-changes", "--human-readable", "--stats",
@@ -1468,7 +1693,9 @@ def rsync_command(job: SyncJob, args: argparse.Namespace) -> list[str]:
     ]
     if args.dry_run:
         command.append("--dry-run")
-    if job.copy_links:
+    if job.checksum:
+        command.append("--checksum")
+    if job.copy_links and not darwin_staged_links:
         command.append("--copy-links")
     if args.runtime == "docker":
         remote_rsync = "sudo -n /usr/bin/rsync" if args.sudo else "/usr/bin/rsync"
@@ -1478,7 +1705,7 @@ def rsync_command(job: SyncJob, args: argparse.Namespace) -> list[str]:
         command.append(f"--rsync-path={remote_rsync}")
     for pattern in job.excludes:
         command += ["--exclude", pattern]
-    for source in job.sources:
+    for source in effective_sources:
         command.append(str(source) + ("/" if source.is_dir() else ""))
     command.append(f"{args.host}:{job.remote_dir.rstrip('/')}/")
     return command
@@ -1687,6 +1914,7 @@ def sync_jobs_have_changes(
 
 def main(argv: list[str] | None = None, *, approved_native_release: Callable | None = None) -> int:
     manifest_stage = None
+    p2p_stage_root = None
     try:
         args = parse_args(argv)
         validate_args(args)
@@ -1696,6 +1924,9 @@ def main(argv: list[str] | None = None, *, approved_native_release: Callable | N
         jobs = build_jobs(
             project, args.remote_root.rstrip("/"),
             include_ztp_runtime=args.include_ztp_runtime,
+        )
+        has_project_sync = any(
+            job.label == f"project:{project.name}" for job in jobs
         )
         print(f"[INFO] 项目：{project}")
         print(f"[INFO] 主机：{args.host}:{args.port}")
@@ -1754,6 +1985,20 @@ def main(argv: list[str] | None = None, *, approved_native_release: Callable | N
                 # the payload itself is sent only to that same holder at COMMIT.
                 args.native_carrier = carrier
                 args.native_carrier_sha256 = hashlib.sha256(carrier).hexdigest()
+        selected_p2p: Path | None = None
+        staged_p2p: Path | None = None
+        selected_p2p_sha = ""
+        if has_project_sync:
+            p2p_stage_root = tempfile.TemporaryDirectory(
+                prefix="http-selected-p2p-sync-",
+            )
+            selected_p2p, staged_p2p, selected_p2p_sha = stage_selected_p2p(
+                project, Path(p2p_stage_root.name),
+            )
+            print(
+                f"[P2P] 本次选择：{project_contract.p2p_source_relative(project, selected_p2p)} "
+                f"→ {selected_p2p.name} sha256={selected_p2p_sha}"
+            )
         # Publish the authority receipt last.  A partial rsync therefore
         # cannot authorize a mixed old/new source tree at image build time.
         jobs.append(deployment_source_manifest_job(
@@ -1766,9 +2011,21 @@ def main(argv: list[str] | None = None, *, approved_native_release: Callable | N
             assert_remote_deployment_lock(remote_lock)
             global_plan = prepare_global_sync(project, args)
             assert_remote_deployment_lock(remote_lock)
+            p2p_needs_commit = False
+            if selected_p2p is not None and staged_p2p is not None:
+                p2p_probe = remote_p2p_action(
+                    args, "probe", project, staged_p2p.name,
+                    selected_p2p.name, selected_p2p_sha,
+                )
+                if p2p_probe not in {"CURRENT", "NEEDS_TRANSFER"}:
+                    raise RuntimeError(f"远端 P2P 预检返回意外状态：{p2p_probe!r}")
+                p2p_needs_commit = p2p_probe == "NEEDS_TRANSFER"
             changed_jobs = sync_jobs_have_changes(jobs, args)
             placeholder_needed = remote_management_placeholder_needed(project, args)
-            if not (changed_jobs or placeholder_needed or global_plan.changed or getattr(args, "native_carrier", None)):
+            if not (
+                changed_jobs or placeholder_needed or global_plan.changed
+                or p2p_needs_commit or getattr(args, "native_carrier", None)
+            ):
                 print("[OK] 远端代码/输入已一致，密码哈希已保留；本次同步零写入")
                 return 0
             assert_remote_deployment_lock(remote_lock)
@@ -1790,6 +2047,14 @@ def main(argv: list[str] | None = None, *, approved_native_release: Callable | N
             for job in changed_jobs:
                 assert_remote_deployment_lock(remote_lock)
                 run_job(job, args)
+            if p2p_needs_commit and selected_p2p is not None and staged_p2p is not None:
+                assert_remote_deployment_lock(remote_lock)
+                if args.dry_run:
+                    print(f"[DRY] 将原字节传输所选 P2P：{selected_p2p.name}")
+                else:
+                    sync_selected_p2p_stage(
+                        args, project, staged_p2p, selected_p2p.name, selected_p2p_sha,
+                    )
             assert_remote_deployment_lock(remote_lock)
             ensure_remote_management_placeholder(project, args)
             assert_remote_deployment_lock(remote_lock)
@@ -1837,11 +2102,14 @@ def main(argv: list[str] | None = None, *, approved_native_release: Callable | N
                     "monitor.html；必须由 load 重启/重建"
                 )
                 print("[NEXT] 远端同步门禁已清除；登录管理服务器并必须重新执行：")
-                print(
+                next_command = (
                     f"       cd {args.remote_root}/DAY0-Prepare && "
                     f"sudo python3 11-load.py {project.name} "
                     "--host-role=management-server"
                 )
+                if selected_p2p is not None:
+                    next_command += " " + shlex.quote(f"--p2p-file={selected_p2p.name}")
+                print(next_command)
         return 0
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
@@ -1849,6 +2117,8 @@ def main(argv: list[str] | None = None, *, approved_native_release: Callable | N
     finally:
         if manifest_stage is not None:
             manifest_stage.cleanup()
+        if p2p_stage_root is not None:
+            p2p_stage_root.cleanup()
 
 
 if __name__ == "__main__":

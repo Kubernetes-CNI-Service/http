@@ -5,8 +5,8 @@
   - ztp/.setup_manifest；
   - 4 个公钥目录里逐把公钥的链接（只删链接，目录里的普通文件不动）；
   - ztp/optimize/*-sample/* 的链接；
-  - 旧版 setup 留下的 5 条旧名：99-output-ib、99-output-nvl、99-output-published、AIR/output-p2p，
-    以及 monitor/99-output-ufm（它的位置上是真实文件或目录时报错、保留，其余照常进行，以 1 退出）。
+  - 旧版 setup 留下的 4 条 ztp 旧名：99-output-ib、99-output-nvl、99-output-published、AIR/output-p2p，
+    以及 RETIRED_SETUP_LINKS（monitor/99-output-ufm 与已退役的 tools/*/99-output-*；位置上是真实文件或目录时报错、保留，其余照常进行，以 1 退出）。
 撤销配置权威按指针所指的项目做；REQ10C 的 crontab 清理照旧。
 操作员是指针所指项目目录的属主（I-006）：开头打印一行身份说明；以 root 运行、项目属于普通用户时，
 清理的是该操作员的 crontab（crontab -u <操作员>）。以 root 运行而身份核对不通过时（别的用户经 sudo、sudo 发起人无效、
@@ -92,7 +92,7 @@ def _known_ztp_project_links():
 
 
 def _known_workspace_links():
-    """ztp/ 之外要删除的链接（O14）：规格表动态一节的逐把公钥链接，以及已退役的 monitor/99-output-ufm。"""
+    """ztp/ 之外要删除的链接（O14）：规格表动态一节的逐把公钥链接，以及已退役的 RETIRED_SETUP_LINKS。"""
     paths = [os.path.join(HTTP_BASE, name) for name in RETIRED_SETUP_LINKS]
     for pattern in setup_dynamic_link_patterns():
         if not pattern.startswith("ztp/"):

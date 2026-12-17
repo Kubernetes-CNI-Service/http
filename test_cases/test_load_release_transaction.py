@@ -14732,7 +14732,7 @@ _NS3_CE_SATISFIED = "docker.io 由已安装的 Docker CE 满足（docker-ce、do
 _NS3_CE_HOST = {"containerd.io": "1.7.0-1", "docker-ce": "5:27.0.0-1", "docker-ce-cli": "5:27.0.0-1"}
 _NS3_CACHE = ["wget", "lldpd", "tzdata", "ipmitool", "sshpass", "docker.io", "unzip", "nfs-common",
               "arping", "jq", "python3", "python3-yaml", "python3-jinja2", "python3-openpyxl",
-              "python3-pandas", "python3-xlsxwriter", "openssh-client", "curl", "apache2",
+              "python3-pandas", "python3-xlsxwriter", "openssh-client", "curl", "whois", "apache2",
               "apache2-utils", "ssl-cert", "isc-dhcp-server"]
 _NS3_COMMON_WITHOUT_DOCKER = ["ipmitool", "sshpass", "unzip", "nfs-common", "arping", "jq"]
 _NS3_DOCKER_COMPONENTS = ("load-core", "http", "render-ib", "validate-xlsx", "docker",

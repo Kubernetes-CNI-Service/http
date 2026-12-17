@@ -623,50 +623,60 @@ def _bundled_pre_stop_inventory(bundle_path: Path) -> dict[str, dict[str, Any]]:
     """Derive source identity from the actual nested bytes, not bundle metadata."""
     result: dict[str, dict[str, Any]] = {}
     names: set[str] = set()
-    with tarfile.open(bundle_path, "r:gz") as outer:
-        component = outer.extractfile(f"{BUNDLE_ROOT}/pre-stop/project.tar.gz")
-        if component is None:
-            raise FinishProjectError("finished bundle has no pre-stop project archive")
-        with component, tarfile.open(fileobj=component, mode="r:gz") as inner:
-            for member in inner:
-                path = PurePosixPath(member.name)
-                if (
-                    path.as_posix() != member.name or not path.parts
-                    or path.parts[0] != "project" or ".." in path.parts
-                    or member.name in names
-                ):
-                    raise FinishProjectError("finished bundle pre-stop path is unsafe")
-                names.add(member.name)
-                if member.name == "project":
-                    if not member.isdir():
-                        raise FinishProjectError("finished bundle pre-stop root is unsafe")
-                    continue
-                relative = PurePosixPath(*path.parts[1:]).as_posix()
-                mode = stat.S_IMODE(member.mode)
-                if member.isdir():
-                    result[relative] = {"type": "directory", "mode": mode}
-                elif member.issym():
-                    result[relative] = {
-                        "type": "symlink", "mode": mode, "target": member.linkname,
-                    }
-                elif member.isfile():
-                    stream = inner.extractfile(member)
-                    if stream is None:
-                        raise FinishProjectError("finished bundle pre-stop file is unreadable")
-                    digest = hashlib.sha256()
-                    size = 0
-                    with stream:
-                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                            size += len(chunk)
-                            digest.update(chunk)
-                    if size != member.size:
-                        raise FinishProjectError("finished bundle pre-stop file size changed")
-                    result[relative] = {
-                        "type": "file", "mode": mode, "size": size,
-                        "sha256": digest.hexdigest(),
-                    }
-                else:
-                    raise FinishProjectError("finished bundle pre-stop entry is unsafe")
+    try:
+        with tarfile.open(bundle_path, "r:gz") as outer:
+            try:
+                component = outer.extractfile(f"{BUNDLE_ROOT}/pre-stop/project.tar.gz")
+            except KeyError:
+                component = None
+            if component is None:
+                raise FinishProjectError("finished bundle has no pre-stop project archive")
+            with component, tarfile.open(fileobj=component, mode="r:gz") as inner:
+                for member in inner:
+                    path = PurePosixPath(member.name)
+                    if (
+                        path.as_posix() != member.name or not path.parts
+                        or path.parts[0] != "project" or ".." in path.parts
+                        or member.name in names
+                    ):
+                        raise FinishProjectError("finished bundle pre-stop path is unsafe")
+                    names.add(member.name)
+                    if member.name == "project":
+                        if not member.isdir():
+                            raise FinishProjectError("finished bundle pre-stop root is unsafe")
+                        continue
+                    relative = PurePosixPath(*path.parts[1:]).as_posix()
+                    mode = stat.S_IMODE(member.mode)
+                    if member.isdir():
+                        result[relative] = {"type": "directory", "mode": mode}
+                    elif member.issym():
+                        result[relative] = {
+                            "type": "symlink", "mode": mode, "target": member.linkname,
+                        }
+                    elif member.isfile():
+                        stream = inner.extractfile(member)
+                        if stream is None:
+                            raise FinishProjectError("finished bundle pre-stop file is unreadable")
+                        digest = hashlib.sha256()
+                        size = 0
+                        with stream:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                size += len(chunk)
+                                digest.update(chunk)
+                        if size != member.size:
+                            raise FinishProjectError("finished bundle pre-stop file size changed")
+                        result[relative] = {
+                            "type": "file", "mode": mode, "size": size,
+                            "sha256": digest.hexdigest(),
+                        }
+                    else:
+                        raise FinishProjectError("finished bundle pre-stop entry is unsafe")
+    except FinishProjectError:
+        raise
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise FinishProjectError(
+            "finished bundle archive is unreadable or truncated"
+        ) from exc
     if "project" not in names:
         raise FinishProjectError("finished bundle pre-stop root is missing")
     return result

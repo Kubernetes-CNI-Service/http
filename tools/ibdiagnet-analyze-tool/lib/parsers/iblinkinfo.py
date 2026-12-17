@@ -21,9 +21,9 @@ _SWITCH_HEADER_RE = re.compile(
     r"^Switch:\s+(?P<guid>0x[0-9a-fA-F]+)\s+(?P<description>.+):\s*$"
 )
 _PORT_RE = re.compile(
-    r'^\s*(?P<src_lid>\d+)\s+(?P<src_port>\d+)\[\s*\]\s*'
+    r'^\s*(?P<src_lid>\d+)\s+(?P<src_port>\d+)\[[^\]]*\]\s*'
     r'==\(\s*(?P<link>.*?)\s*\)==>\s*'
-    r'(?:(?P<dst_lid>\d+)\s+(?P<dst_port>\d+))?\[\s*\]\s*'
+    r'(?:(?P<dst_lid>\d+)\s+(?P<dst_port>\d+))?\[[^\]]*\]\s*'
     r'"(?P<description>[^"]*)"'
 )
 _LINK_STATE_RE = re.compile(
@@ -62,17 +62,35 @@ def parse_iblinkinfo(path: Path) -> pd.DataFrame:
     """Return one row for every switch-port record in an iblinkinfo log."""
     path = Path(path)
     text = path.read_text(encoding="utf-8-sig", errors="replace")
+    lines = text.splitlines()
+
+    switch_lids: set[int] = set()
+    in_switch_block = False
+    for line in lines:
+        if _SWITCH_HEADER_RE.match(line):
+            in_switch_block = True
+            continue
+        if line.startswith(("CA:", "Router:")):
+            in_switch_block = False
+            continue
+        if in_switch_block:
+            port_match = _PORT_RE.match(line)
+            if port_match:
+                src_lid_val = int(port_match.group("src_lid"))
+                if src_lid_val > 0:
+                    switch_lids.add(src_lid_val)
+
     rows: list[dict[str, object]] = []
     source_guid = source_description = source_device = ""
 
-    for line_number, line in enumerate(text.splitlines(), 1):
+    for line_number, line in enumerate(lines, 1):
         header = _SWITCH_HEADER_RE.match(line)
         if header:
             source_guid = header.group("guid").casefold()
             source_description = header.group("description").strip()
             source_device = _parse_switch_name_asic(source_description)[0]
             continue
-        if line.startswith("CA:"):
+        if line.startswith(("CA:", "Router:")):
             source_guid = source_description = source_device = ""
             continue
         if not source_device:
@@ -82,9 +100,12 @@ def parse_iblinkinfo(path: Path) -> pd.DataFrame:
             continue
 
         src_ib_port = int(match.group("src_port"))
+        dst_lid = int(match.group("dst_lid")) if match.group("dst_lid") else 0
         dst_ib_port = int(match.group("dst_port")) if match.group("dst_port") else 0
         destination_description = match.group("description").strip()
-        destination_is_switch = destination_description.startswith("MF0;")
+        destination_is_switch = destination_description.startswith("MF0;") or (
+            dst_lid > 0 and dst_lid in switch_lids
+        )
         if destination_is_switch:
             destination_device = _parse_switch_name_asic(destination_description)[0]
             destination_port = ib_port_to_switch_port(dst_ib_port)
@@ -112,7 +133,7 @@ def parse_iblinkinfo(path: Path) -> pd.DataFrame:
             "Speed": speed,
             "LogicalState": logical_state,
             "PhysicalState": physical_state,
-            "DstLID": int(match.group("dst_lid")) if match.group("dst_lid") else 0,
+            "DstLID": dst_lid,
             "DstIBPort": dst_ib_port,
             "DstDescription": destination_description,
             "DstDevice": destination_device,

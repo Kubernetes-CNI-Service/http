@@ -2006,38 +2006,42 @@ def import_finished_archive(
     max_bytes = int(args.max_expanded_gib * 1024 ** 3)
     metadata = validate_finished_bundle(archive, members, max_bytes)
     review = unique_review_dir(review_root, archive_path)
-    safe_extract(archive, metadata["chosen"], review)
-    reconstructed = reconstruct_finished_project(
-        review, metadata["payloads"], max_bytes,
-    )
-    manifest = metadata["manifest"]
-    comparison = compare_finished_project(
-        reconstructed, manifest["project"], manifest["record_id"],
-    )
-    _write_private(
-        review / "project-comparison-report.json",
-        (json.dumps(comparison, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode(),
-    )
-    _write_private(
-        review / "project-comparison-report.md", _comparison_markdown(comparison),
-    )
-    review_report = {
-        "schema_version": 1,
-        "status": "verified-review-only" if not args.finish else "verified-for-finish",
-        "archive": str(archive_path),
-        "archive_sha256": archive_sha256,
-        "project": manifest["project"],
-        "record_id": manifest["record_id"],
-        "content_sha256": manifest["content_sha256"],
-        "finished_target": str(
-            FINISHED_ROOT / manifest["project"] / manifest["record_id"]
-        ),
-        "project_consistency": comparison["status"],
-    }
-    _write_private(
-        review / "finished-import-report.json",
-        (json.dumps(review_report, ensure_ascii=False, indent=2) + "\n").encode(),
-    )
+    try:
+        safe_extract(archive, metadata["chosen"], review)
+        reconstructed = reconstruct_finished_project(
+            review, metadata["payloads"], max_bytes,
+        )
+        manifest = metadata["manifest"]
+        comparison = compare_finished_project(
+            reconstructed, manifest["project"], manifest["record_id"],
+        )
+        _write_private(
+            review / "project-comparison-report.json",
+            (json.dumps(comparison, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode(),
+        )
+        _write_private(
+            review / "project-comparison-report.md", _comparison_markdown(comparison),
+        )
+        review_report = {
+            "schema_version": 1,
+            "status": "verified-review-only" if not args.finish else "verified-for-finish",
+            "archive": str(archive_path),
+            "archive_sha256": archive_sha256,
+            "project": manifest["project"],
+            "record_id": manifest["record_id"],
+            "content_sha256": manifest["content_sha256"],
+            "finished_target": str(
+                FINISHED_ROOT / manifest["project"] / manifest["record_id"]
+            ),
+            "project_consistency": comparison["status"],
+        }
+        _write_private(
+            review / "finished-import-report.json",
+            (json.dumps(review_report, ensure_ascii=False, indent=2) + "\n").encode(),
+        )
+    except BaseException:
+        shutil.rmtree(review, ignore_errors=True)
+        raise
     print(
         f"[OK] verified finished bundle review: {review} "
         f"(record={manifest['record_id']})"
@@ -2108,7 +2112,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             member_modes = archive_member_modes(chosen)
             review = unique_review_dir(review_root, archive_path)
-            safe_extract(archive, chosen, review)
+            try:
+                safe_extract(archive, chosen, review)
+            except BaseException:
+                shutil.rmtree(review, ignore_errors=True)
+                review = None
+                raise
         report: dict[str, Any] = {
             "schema_version": 5,
             "archive": str(archive_path),
@@ -2215,7 +2224,7 @@ def main(argv: list[str] | None = None) -> int:
             if error_total:
                 print(f"错误：{error_total} 个，请查看导入报告。")
         return 0
-    except (OSError, ImportErrorSafe, tarfile.TarError) as exc:
+    except (OSError, EOFError, ImportErrorSafe, tarfile.TarError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         if review is not None:
             print(f"[INFO] 未完成的审核目录保留用于排查：{review}", file=sys.stderr)

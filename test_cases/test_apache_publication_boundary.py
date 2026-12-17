@@ -29,7 +29,7 @@ MANUAL_ZTP_PATH = ROOT / "ztp/manual-ztp.py"
 CONTRACT_PATH = ROOT / "tools/project_contract.py"
 APACHE_CONFIG = ROOT / "infra/docker/apache-ztp.conf"
 APACHE_CONFIG_SHA256 = (
-    "616629333ac16e4bc0c076a499d98864959372b5a24bee3c0d4257c1aa9d15fb"
+    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
 )
 CONTROL_AUTH_SOURCE = ROOT / "tools/control-auth.py"
 CONTROL_AUTH_SHA256 = (
@@ -254,7 +254,8 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
             [CONTROL_USERS] * 3,
             re.findall(r"^\s*Require user (.+)$", config, re.MULTILINE),
         )
-        self.assertEqual(1, config.count('Header always set Cache-Control "no-store"'))
+        # Three independently protected scopes, NOT three wire headers.
+        self.assertEqual(3, config.count('Header always set Cache-Control "no-store"'))
 
         page = re.search(
             r'<Directory "/var/www/html/monitor">\n(.*?)^</Directory>$',
@@ -286,6 +287,7 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
         self.assertIn(f"Require user {CONTROL_USERS}", cgi_files.group(1))
         self.assertIn("SetEnv CONTROL_REQUIRE_AUTH 1", cgi_files.group(1))
         self.assertIn("AcceptPathInfo Off", cgi_files.group(1))
+        self.assertEqual(1, cgi_files.group(1).count('Header always set Cache-Control "no-store"'))
 
         for endpoint, target in CONTROL_ENDPOINTS.items():
             self.assertIn(
@@ -309,6 +311,7 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
         self.assertIn(f'AuthName "{CONTROL_REALM}"', authenticated_urls.group(2))
         self.assertIn(f"Require user {CONTROL_USERS}", authenticated_urls.group(2))
         self.assertIn("SetEnv CONTROL_REQUIRE_AUTH 1", authenticated_urls.group(2))
+        self.assertEqual(1, authenticated_urls.group(2).count('Header always set Cache-Control "no-store"'))
 
     def test_filesystem_and_filename_rules_survive_url_aliases(self) -> None:
         config = rendered_boundary()

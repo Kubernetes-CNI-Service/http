@@ -65,6 +65,8 @@ from ztp.tools.nvue_normalizer import (
     normalize_nvue_selectors as _normalize_nvue_selectors,
 )
 from ztp.tools import config_sync_authority
+import tools.device_identity as device_identity
+import tools.hostname_ranges as hostname_ranges
 
 DAY0_ROOT = HTTP_ROOT / "DAY0-Prepare"
 DEPLOYMENT_LOCK = HTTP_ROOT / ".deployment.lock"
@@ -310,8 +312,18 @@ def validate_derived_inventory(project: Path, generated: object) -> tuple[Path, 
         raise ManualZtpError(f"derived inventory authority invalid: {exc}") from exc
 
 
+def _network_domain(device_type: str) -> str:
+    cleaned = str(device_type or "").strip().casefold()
+    if cleaned == "air":
+        return "air"
+    return device_identity.device_network_from_type(cleaned)
+
+
 def normalize_mac(value: str) -> str:
-    return re.sub(r"[^0-9a-f]", "", str(value or "").casefold())
+    try:
+        return device_identity.normalize_mac(str(value or "")).replace(":", "")
+    except ValueError:
+        return ""
 
 
 def resolve_project(value: str | None) -> Path:
@@ -359,7 +371,8 @@ def read_devices(
                 "02-devices_config.csv 中 eth0_ip 后必须紧跟 netmask 列"
             )
         rows = []
-        seen_hostnames: dict[str, int] = {}
+        seen_full_hostnames: dict[str, tuple[int, str]] = {}
+        seen_hostnames: dict[tuple[str, str], tuple[int, str]] = {}
         for lineno, values in enumerate(reader, start=2):
             padded = values + [""] * max(0, len(headers) - len(values))
             row = dict(zip(headers, padded))
@@ -367,6 +380,15 @@ def read_devices(
             device_type = str(row.get("type") or "").strip().casefold()
             if not any(str(value or "").strip() for value in values):
                 continue
+            if hostname:
+                full_key = hostname.casefold()
+                if full_key in seen_full_hostnames:
+                    prev_lineno, prev_hostname = seen_full_hostnames[full_key]
+                    raise ManualZtpError(
+                        f"02-devices_config.csv 第 {lineno} 行 hostname 与第 "
+                        f"{prev_lineno} 行重复 ({prev_hostname!r}): {hostname!r}"
+                    )
+                seen_full_hostnames[full_key] = (lineno, hostname)
             if device_type in NON_SWITCH_TYPES:
                 continue
             if not hostname:
@@ -377,22 +399,30 @@ def read_devices(
                 )
             if not SAFE_HOSTNAME.fullmatch(hostname):
                 raise ManualZtpError(f"设备 hostname 含不安全字符: {hostname!r}")
-            hostname_key = hostname.casefold()
+            short = device_identity.short_key(hostname)
+            if not short:
+                raise ManualZtpError(
+                    f"02-devices_config.csv 第 {lineno} 行 hostname 无效: {hostname!r}"
+                )
+            hostname_key = (_network_domain(device_type), short)
             if hostname_key in seen_hostnames:
+                prev_lineno, prev_hostname = seen_hostnames[hostname_key]
                 raise ManualZtpError(
                     f"02-devices_config.csv 第 {lineno} 行 hostname 与第 "
-                    f"{seen_hostnames[hostname_key]} 行重复: {hostname!r}"
+                    f"{prev_lineno} 行重复 ({prev_hostname!r}): {hostname!r}"
                 )
-            seen_hostnames[hostname_key] = lineno
+            seen_hostnames[hostname_key] = (lineno, hostname)
             ip = str(row.get("eth0_ip") or "").strip()
             try:
                 ipaddress.ip_address(ip)
             except ValueError as exc:
                 raise ManualZtpError(f"{hostname} 的 eth0_ip 无效: {ip!r}") from exc
             candidates = [(ip, "eth0")]
-            eth0_mac_plain = normalize_mac(row.get("eth0_mac") or "")
-            if str(row.get("eth0_mac") or "").strip() and len(eth0_mac_plain) != 12:
-                raise ManualZtpError(f"{hostname} 的 eth0_mac 无效")
+            eth0_mac_raw = str(row.get("eth0_mac") or "").strip()
+            try:
+                eth0_mac_plain = device_identity.normalize_mac(eth0_mac_raw).replace(":", "")
+            except ValueError as exc:
+                raise ManualZtpError(f"{hostname} 的 eth0_mac 无效") from exc
             identity_macs = {"eth0": eth0_mac_plain} if eth0_mac_plain else {}
             candidate_identity = {
                 f"{ip}|eth0": ("eth0", eth0_mac_plain),
@@ -401,10 +431,10 @@ def read_devices(
             if device_type in {"ib", "nvl"}:
                 eth1_ip = str(row.get("eth1_ip") or "").strip()
                 eth1_mac_raw = str(row.get("eth1_mac") or "").strip()
-                eth1_mac_plain = normalize_mac(eth1_mac_raw)
-                if (eth1_mac_raw and eth1_mac_raw.casefold() not in {"na", "none"}
-                        and len(eth1_mac_plain) != 12):
-                    raise ManualZtpError(f"{hostname} 的 eth1_mac 无效")
+                try:
+                    eth1_mac_plain = device_identity.normalize_mac(eth1_mac_raw).replace(":", "")
+                except ValueError as exc:
+                    raise ManualZtpError(f"{hostname} 的 eth1_mac 无效") from exc
                 if eth1_mac_plain:
                     identity_macs["eth1"] = eth1_mac_plain
                 try:
@@ -544,25 +574,46 @@ def type_matches(device_type: str, requested: str) -> bool:
 
 
 def select_devices(devices: list[dict], selectors: list[str], requested_type: str) -> list[dict]:
-    selected = {}
-    unmatched = []
-    for selector in selectors:
-        matches = [
-            device for device in devices
-            if type_matches(device["type"], requested_type)
-            and fnmatch.fnmatchcase(device["hostname"].casefold(), selector.casefold())
-        ]
-        if not matches:
-            unmatched.append(selector)
-        for device in matches:
-            selected[device["hostname"].casefold()] = device
+    scoped_devices = [
+        device for device in devices
+        if type_matches(device["type"], requested_type)
+    ]
+    scoped_names = [device["hostname"] for device in scoped_devices]
+    matched_names: set[str] = set()
+    unmatched: list[str] = []
+    for raw_selector in selectors:
+        try:
+            hostname_ranges.parse_selector(raw_selector, option="DEVICE_OR_PATTERN")
+        except hostname_ranges.SelectorError as exc:
+            raise ManualZtpError(str(exc)) from exc
+        for item_text in (part.strip() for part in raw_selector.split(",")):
+            item_selector = hostname_ranges.parse_selector(
+                item_text, option="DEVICE_OR_PATTERN",
+            )
+            try:
+                hits = hostname_ranges.select(item_selector, scoped_names)
+            except hostname_ranges.SelectorError:
+                unmatched.append(item_text)
+            else:
+                matched_names.update(hits)
     if unmatched:
         raise ManualZtpError(
             "以下设备名/通配符没有匹配当前类型的交换机: " + ", ".join(unmatched)
         )
+    selected: dict[tuple[str, str], dict] = {}
+    for device in scoped_devices:
+        if device["hostname"] in matched_names:
+            key = (
+                _network_domain(device["type"]),
+                device_identity.short_key(device["hostname"]),
+            )
+            selected[key] = device
     if not selected:
         raise ManualZtpError("没有选择任何交换机")
-    return sorted(selected.values(), key=lambda item: item["hostname"].casefold())
+    return sorted(
+        selected.values(),
+        key=lambda item: (item["hostname"].casefold(), item["type"]),
+    )
 
 
 def choose_one_device(devices: list[dict], *, non_interactive: bool) -> list[dict]:
@@ -570,7 +621,9 @@ def choose_one_device(devices: list[dict], *, non_interactive: bool) -> list[dic
     if len(devices) <= 1:
         return devices
     if non_interactive:
-        names = ", ".join(device["hostname"] for device in devices)
+        names = ", ".join(
+            hostname_ranges.compress(device["hostname"] for device in devices)
+        )
         raise ManualZtpError(
             "非交互模式要求位置参数唯一匹配一台设备；当前匹配: " + names
         )
@@ -1189,6 +1242,84 @@ def _changed_config_paths(current, expected, path=""):
     return [] if current == expected else [path or "<root>"]
 
 
+_RUNTIME_DRIFT_CATEGORIES = (
+    "acl", "bridge", "interface", "router", "service", "system", "vrf", "other",
+)
+_RUNTIME_DRIFT_REPORT_LIMIT = 100
+
+
+def _bounded_config_change_count(current, prior, limit):
+    """Count changed nodes without retaining config paths, keys, or values."""
+    if current == prior:
+        return 0
+    if isinstance(current, dict) and isinstance(prior, dict):
+        count = 0
+        for key in sorted(set(current) | set(prior), key=str):
+            if key not in current or key not in prior:
+                count += 1
+            else:
+                count += _bounded_config_change_count(
+                    current[key], prior[key], limit - count,
+                )
+            if count >= limit:
+                return limit
+        return count
+    if isinstance(current, list) and isinstance(prior, list):
+        count = 0
+        for index in range(max(len(current), len(prior))):
+            if index >= len(current) or index >= len(prior):
+                count += 1
+            else:
+                count += _bounded_config_change_count(
+                    current[index], prior[index], limit - count,
+                )
+            if count >= limit:
+                return limit
+        return count
+    return 1
+
+
+def _runtime_drift_summary(current, prior):
+    """Expose only a bounded count grouped by fixed, non-dynamic root labels."""
+    limit = _RUNTIME_DRIFT_REPORT_LIMIT
+    root_change = object()
+    grouped = {category: [] for category in _RUNTIME_DRIFT_CATEGORIES}
+    if isinstance(current, dict) and isinstance(prior, dict):
+        for key in sorted(set(current) | set(prior), key=str):
+            category = key if key in grouped else "other"
+            grouped[category].append(key)
+    else:
+        grouped["other"].append(root_change)
+    observed = 0
+    categories = {}
+    for category in _RUNTIME_DRIFT_CATEGORIES:
+        for key in grouped[category]:
+            if key is root_change:
+                changed = _bounded_config_change_count(
+                    current, prior, limit + 1 - observed,
+                )
+            elif key not in current or key not in prior:
+                changed = 1
+            else:
+                changed = _bounded_config_change_count(
+                    current[key], prior[key], limit + 1 - observed,
+                )
+            if changed:
+                visible = min(changed, limit - observed)
+                if visible:
+                    categories[category] = categories.get(category, 0) + visible
+                observed += changed
+            if observed > limit:
+                break
+        if observed > limit:
+            break
+    return {
+        "difference_count": min(observed, limit),
+        "capped": observed > limit,
+        "categories": categories,
+    }
+
+
 def _config_value(config, path):
     value = config
     for key in path:
@@ -1272,6 +1403,9 @@ def evaluate_replace_config_guard(
     result["runtime_matches_prior"] = current_runtime == prior_runtime
     if not result["runtime_matches_prior"]:
         result["reason_code"] = "runtime-drift"
+        result["runtime_drift_summary"] = _runtime_drift_summary(
+            current_runtime, prior_runtime,
+        )
         return result
 
     protected = _protected_subtree_changes(current_runtime, expected_runtime)
@@ -1423,6 +1557,16 @@ def preflight_one(
                 replace_guard.get("protected_changed_paths") or []
             )
             suffix = f" ({paths})" if paths else ""
+            drift_summary = replace_guard.get("runtime_drift_summary")
+            if drift_summary is not None:
+                count = drift_summary["difference_count"]
+                comparator = ">" if drift_summary["capped"] else "="
+                categories = ",".join(
+                    f"{category}:{amount}"
+                    for category, amount in drift_summary["categories"].items()
+                )
+                label = "类别(前100)" if drift_summary["capped"] else "类别"
+                suffix = f" [差异节点{comparator}{count}; {label}={categories}]"
             raise ManualZtpError(
                 "配置同步安全门禁拒绝执行: "
                 f"{replace_guard['reason_code']}{suffix}"
@@ -3067,16 +3211,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.non_interactive and args.url:
             raise ManualZtpError("非交互/GUI 模式不允许调用者指定 URL")
-        effective_by_name = {
-            device["hostname"]: (
-                "ztp" if args.url else effective_operation(args.operation, device)
+        plans_without_url = [
+            (
+                device,
+                "ztp" if args.url else effective_operation(args.operation, device),
             )
             for device in devices
-        }
+        ]
         needs_cumulus_url = any(
-            effective_by_name[device["hostname"]] == "ztp"
-            and device["type"] in ETHERNET_TYPES
-            for device in devices
+            actual == "ztp" and device["type"] in ETHERNET_TYPES
+            for device, actual in plans_without_url
         )
         urls = (
             provision_urls(
@@ -3086,8 +3230,7 @@ def main(argv: list[str] | None = None) -> int:
             if needs_cumulus_url and not args.url else []
         )
         plans = []
-        for device in devices:
-            actual = effective_by_name[device["hostname"]]
+        for device, actual in plans_without_url:
             url = (
                 args.url or bootstrap_url(device, urls)
                 if actual == "ztp" and device["type"] in ETHERNET_TYPES

@@ -31,7 +31,7 @@ REQUIRED_APT_PACKAGES = {
     "wget", "lldpd", "tzdata", "ipmitool", "sshpass", "docker.io",
     "unzip", "nfs-common", "arping", "python3", "python3-yaml",
     "python3-jinja2", "python3-openpyxl", "python3-pandas",
-    "python3-xlsxwriter", "openssh-client", "curl", "apache2",
+    "python3-xlsxwriter", "openssh-client", "curl", "whois", "apache2",
     "ssl-cert", "isc-dhcp-server", "jq",
 }
 

@@ -171,28 +171,32 @@ class MacEntryPointsWorkflowTests(unittest.TestCase):
                         self.assertEqual([], errors)
 
     def test_jump_rows_keep_the_load_spelling(self):
-        # H10b-O9 (a), 04 Q-026: eth_jump rows still accept only colon or dash, in setup as in 11-load
-        # (DAY0-Prepare/11-load.py::load_device_types, ::_eth_jump_inventory_errors).
-        accepted = ("02:00:00:00:00:10", "02-00-00-00-00-10")
-        refused = ("0200.0000.0010", "020000000010")
+        # v3.1.16 WP-4 Q-026: eth_jump rows now follow the unified M4 spelling contract in both
+        # 01-a-setup.py (_validate_eth_csv, _eth_jump_inventory_errors) and 11-load.py
+        # (load_device_types, _eth_jump_inventory_errors), pinned against mac_spellings.tsv.
         for field in ("eth0_mac", "eth1_mac"):
-            for value in (*accepted, *refused):
-                with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as directory:
+            for value, expected in fixture_rows():
+                with self.subTest(field=field, value=value, expected=expected), \
+                        tempfile.TemporaryDirectory() as directory:
                     row = (v1_row("EXAMPLE-JUMP01", "eth_jump", "192.0.2.10", eth0_mac=value)
                            if field == "eth0_mac" else
                            v1_row("EXAMPLE-JUMP01", "eth_jump", "192.0.2.10", eth1_mac=value))
                     errors = [error for error in setup_errors(Path(directory), [row]) if field in error]
-                    if value in accepted:
-                        self.assertEqual([], errors)
-                    else:
-                        self.assertTrue(any("无效" in error for error in errors), errors)
-                    if field == "eth0_mac":
-                        path = Path(directory) / "02-devices_config.csv"
-                        if value in accepted:
-                            self.assertEqual({"eth_jump"}, set(LOAD.load_device_types(path)))
-                        else:
+                    path = Path(directory) / "02-devices_config.csv"
+                    if expected == "INVALID":
+                        if field == "eth0_mac":
+                            self.assertTrue(
+                                any(f"eth0_mac 无效：'{value.strip()}'" in error for error in errors), errors,
+                            )
                             with self.assertRaisesRegex(LOAD.LoadError, "eth_jump eth0_mac="):
                                 LOAD.load_device_types(path)
+                        else:
+                            self.assertTrue(any("无效" in error for error in errors), errors)
+                            with self.assertRaisesRegex(LOAD.LoadError, "type=eth_jump .*eth1_mac="):
+                                LOAD.load_device_types(path)
+                    else:
+                        self.assertEqual([], errors)
+                        self.assertEqual({"eth_jump"}, set(LOAD.load_device_types(path)))
 
     def test_generated_artifacts_use_one_spelling(self):
         # 问题文档 :1106; 开发计划 §3 H10「MAC（6 套口径收成一套）」; P3b :53: c1, d-hostname2mac and the 90-c2 IB

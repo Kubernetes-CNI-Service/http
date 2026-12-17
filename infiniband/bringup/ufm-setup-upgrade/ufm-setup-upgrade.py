@@ -1660,6 +1660,24 @@ def upgrade_block_lines(since: str) -> str:
             "block=$(printf '%s\\n' \"$facts\" | sed -n 's/^block=//p')\n")
 
 
+_READ_UFM_APPLIANCE_SH = (
+    r"""grep -E '^[[:space:]]*UFM_APPLIANCE[[:space:]]*=' /etc/ufm-release 2>/dev/null """
+    r"""| head -n 1 | cut -d= -f2- | sed -e 's/^[[:space:]"'\'']*//; s/[[:space:]"'\'']*$//'"""
+)
+
+
+def strip_release_quotes(value: object) -> str:
+    return str(value if value is not None else "").strip().strip('"').strip("'").strip()
+
+
+def parse_ufm_kv(text: str) -> dict:
+    facts = host.parse_kv(text)
+    for key in ("appliance", "before"):
+        if key in facts:
+            facts[key] = strip_release_quotes(facts[key])
+    return facts
+
+
 def upgrade_status_script(since: str, unit: str = "", diagnose: bool = False) -> str:
     """Read-only, one per probe while waiting: version, this run's block of the status log (from the STARTED
     line stamped at or after `since`, the start script's started_at), the state of the unit the start script
@@ -1670,8 +1688,8 @@ def upgrade_status_script(since: str, unit: str = "", diagnose: bool = False) ->
     if unit and not SELECTOR_RE.fullmatch(unit):
         raise UfmError(f"升级单元名无效: {unit!r}")
     text = ("set -u\n"
-            "printf 'appliance=%s\\n' \"$(grep -E '^UFM_APPLIANCE=' /etc/ufm-release 2>/dev/null "
-            "| head -n 1 | cut -d= -f2)\"\n"
+            f"appliance=$({_READ_UFM_APPLIANCE_SH} || true)\n"
+            "printf 'appliance=%s\\n' \"$appliance\"\n"
             + upgrade_block_lines(since)
             + (f"printf 'unit_state=%s\\n' \"$(systemctl is-active {shlex.quote(unit)} 2>/dev/null || true)\"\n"
                if unit else "printf 'unit_state=\\n'\n")
@@ -1707,7 +1725,7 @@ def upgrade_start_script(version: str, url: str) -> str:
     in_progress = (f'units={UPGRADE_UNITS}\n'
                    'if [ -n "$units" ]; then printf "units=%s\\n" "$units"; echo "result=in_progress"; exit 0; fi\n')
     return ("set -eu\n"
-            "before=$(grep -E '^UFM_APPLIANCE=' /etc/ufm-release 2>/dev/null | head -n 1 | cut -d= -f2 || true)\n"
+            f"before=$({_READ_UFM_APPLIANCE_SH} || true)\n"
             'printf "before=%s\\n" "$before"\n'
             + in_progress
             + f'if [ "$before" = {shlex.quote(version)} ]; then\n'
@@ -1780,8 +1798,8 @@ def upgrade_probe_script(url: str) -> str:
     # Same reuse rule as upgrade_start_script, so the confirmation names the action that will run:
     # a left-over file is reused only when its size equals the server's Content-Length.
     return ("set -u\n"
-            "printf 'before=%s\\n' \"$(grep -E '^UFM_APPLIANCE=' /etc/ufm-release 2>/dev/null "
-            "| head -n 1 | cut -d= -f2)\"\n"
+            f"before=$({_READ_UFM_APPLIANCE_SH} || true)\n"
+            "printf 'before=%s\\n' \"$before\"\n"
             "printf 'ufm_enterprise=%s\\n' \"$(systemctl is-active ufm-enterprise 2>/dev/null || true)\"\n"
             f"headers=$(wget -q --spider -S {shlex.quote(url)} 2>&1); rc=$?\n"
             'if [ "$rc" = 0 ]; then echo image_remote=yes; else echo image_remote=no; fi\n'
@@ -1886,8 +1904,8 @@ def ha_check_script(mgmt_device: str, peer_mgmt: str, ha_device: str, peer_ha: s
             "if command -v ibstat >/dev/null 2>&1; then\n"
             "  printf 'ib_linkup=%s\\n' \"$(ibstat 2>/dev/null | grep -c 'Physical state: LinkUp' || true)\"\n"
             "else echo ib_linkup=missing; fi\n"
-            "printf 'appliance=%s\\n' \"$(grep -E '^UFM_APPLIANCE=' /etc/ufm-release 2>/dev/null "
-            "| head -n 1 | cut -d= -f2)\"\n")
+            f"appliance=$({_READ_UFM_APPLIANCE_SH} || true)\n"
+            "printf 'appliance=%s\\n' \"$appliance\"\n")
 
 
 RUNNING_STATES = {"active", "activating", "reloading"}
@@ -1918,8 +1936,9 @@ def ha_problems(facts: dict, peer: str, vip: str, version: str, *, ignore_servic
         problems.append("设备上没有 ibstat，无法判断 IB 口状态")
     elif not linkup.isdigit() or int(linkup) < 1:
         problems.append("ibstat 中没有 Physical state: LinkUp 的 IB 口")
-    if facts.get("appliance") != version:
-        problems.append(f"UFM_APPLIANCE 为 {facts.get('appliance') or '未读到'}，应为 {version}"
+    appliance = strip_release_quotes(facts.get("appliance", ""))
+    if appliance != version:
+        problems.append(f"UFM_APPLIANCE 为 {appliance or '未读到'}，应为 {version}"
                         "（先运行 config-upgrade --apply）")
     return problems
 
@@ -2018,10 +2037,10 @@ def ha_cluster_kind(status: dict, nodes: list, vip: str) -> tuple:
     problems = []
     strangers = [name for name in members if ha_member(name, nodes) is None]
     if strangers:
-        problems.append("集群中有不在本次输入中的节点: " + ", ".join(strangers))
+        problems.append("集群中有不在本次输入中的节点: " + ", ".join(hostname_ranges.compress(strangers)))
     missing = [node.hostname for node in nodes if not any(ha_member(name, [node]) for name in members)]
     if missing:
-        problems.append("集群中没有: " + ", ".join(missing))
+        problems.append("集群中没有: " + ", ".join(hostname_ranges.compress(missing)))
     current = status["drbd"].get("VIRTUAL_IP", "")
     if current and current != vip:
         problems.append(f"集群的 VIRTUAL_IP 为 {current}，global 为 {vip}")
@@ -2045,7 +2064,7 @@ def ha_status_problems(status: dict, nodes: list, vip: str, master: Optional[Ufm
     problems = []
     offline = [node.hostname for node in nodes if not any(ha_member(name, [node]) for name in status["online"])]
     if offline:
-        problems.append("不在线: " + ", ".join(offline))
+        problems.append("不在线: " + ", ".join(hostname_ranges.compress(offline)))
     if status["quorum"] is False:
         problems.append("集群没有 quorum")
     promoted = [ha_member(name, nodes) for name in status["masters"]]
@@ -4405,7 +4424,7 @@ class Session:
             raise UfmError("global 缺少 common.mgmt.http，无法确定镜像下载地址")
         version, url = self.plan.version, f"{self.plan.image_server}/image/{image_name(self.plan.version)}"
         self.say(f"  {node.hostname}: 升级检查（目标 UFM_APPLIANCE={version}）")
-        probe = host.parse_kv(self.run_script(node, result, "upgrade-check", upgrade_probe_script(url)))
+        probe = parse_ufm_kv(self.run_script(node, result, "upgrade-check", upgrade_probe_script(url)))
         result.facts["upgrade_before"] = probe.get("before", "")
         # I-008 expectation 2 (v3.1.6 WP-2 table, first match wins): an active upgrade unit, then the target
         # version with the last block complete or no status log (B2-O2), FAILED, unfinished; below the target
@@ -4442,8 +4461,8 @@ class Session:
             return self.would("upgrade", action)
         self.authorize(node, action)
         self.say(f"    升级到 {version}；镜像 {url}")
-        facts = host.parse_kv(self.run_script(node, result, "upgrade-start",
-                                              upgrade_start_script(version, url), session_timeout=1800))
+        facts = parse_ufm_kv(self.run_script(node, result, "upgrade-start",
+                                             upgrade_start_script(version, url), session_timeout=1800))
         if facts.get("result") == "already":
             if self.upgrade_attention(result, facts):
                 self.say(f"    注意: 升级状态日志里其它步骤 FAILED（不改变升级结论）: {facts['attention']}")
@@ -4495,7 +4514,7 @@ class Session:
             try:
                 body = self.run_script(node, result, f"upgrade-status-{probe}", diagnose if due else script)
                 head, *diagnostics = body.split(UPGRADE_DIAG_MARK)
-                facts = host.parse_kv(head)
+                facts = parse_ufm_kv(head)
                 failed = facts.get("failed", "") and self.upgrade_failed_text(facts)
                 attention = facts.get("attention", "")   # 04 Q-111 (a): shown, never a failure
                 note = f"；注意: 其它步骤 FAILED（不改变升级结论）: {attention}" if attention else ""
@@ -4542,7 +4561,7 @@ class Session:
         """Read-only facts for the owner's five HA preconditions on one node."""
         device = self.plan.logical["eth1"]
         peer_ha = str(ipaddress.IPv4Interface(self.plan.addresses[self.plan.role_of(peer)][device]).ip)
-        facts = host.parse_kv(self.run_script(node, result, step, ha_check_script(
+        facts = parse_ufm_kv(self.run_script(node, result, step, ha_check_script(
             self.plan.mgmt_device, peer.address, device, peer_ha, self.plan.vip)))
         result.facts["ha_check"] = facts
         return facts
@@ -5047,7 +5066,8 @@ class Session:
             self.ha_step(results, holder, "post_ha_root", "SKIPPED")
             return []
         if roots.unknown:
-            notes.append("ib.csv 里认不出角色的主机名形状（不当 root）：" + ", ".join(roots.unknown))
+            notes.append("ib.csv 里认不出角色的主机名形状（不当 root）："
+                         + ", ".join(hostname_ranges.compress(roots.unknown)))
         found = root_ibswitches_check(parse_ibswitches(parts.get("ibswitches", "")), roots)
         if not found["readable"]:
             notes.append("ibswitches 读不到：跳过写入前核对，root 规则照常写入")
@@ -5055,7 +5075,8 @@ class Session:
             notes.append("ibswitches 里缺这些 root（未上线，或主机名还没生效）："
                          + ", ".join(hostname_ranges.compress(found["missing"])))
         if found["extra"]:
-            notes.append(f"ibswitches 里有 ib.csv 没有、但符合 root 规则的：{', '.join(found['extra'])}")
+            notes.append("ibswitches 里有 ib.csv 没有、但符合 root 规则的："
+                         + ", ".join(hostname_ranges.compress(found["extra"])))
         summary = (f"{len(roots.roots)} 台 {roots.kind}，规则 {roots.rule}"
                    + (f"；root 规则匹配 {found['devices']} 台 / {found['asics']} 个 ASIC" if found["readable"] else ""))
         pending = [item for item in files if item[3] != item[2]]
@@ -5375,7 +5396,7 @@ class Session:
         post = self.open_node(node, allow_change=False)
         if post.status != "VERIFIED":
             return self.stop(result, "POST_UPGRADE_ACCESS_FAILED", f"升级后无法登录: {post.detail}")
-        probe = host.parse_kv(self.run_script(node, post, "post-upgrade-version", upgrade_probe_script(
+        probe = parse_ufm_kv(self.run_script(node, post, "post-upgrade-version", upgrade_probe_script(
             f"{self.plan.image_server}/image/{image_name(self.plan.version)}")))
         if probe.get("before") != self.plan.version:
             return self.stop(result, "STEP_FAILED_UPGRADE", f"升级后 UFM_APPLIANCE 为 {probe.get('before')!r}，"
@@ -5991,8 +6012,7 @@ def cmd_nodes(args: argparse.Namespace) -> int:
         say(f"运行目录: {run_dir}")
         say.note(mode_line(args))   # already printed before the password prompts
         print_plan(plan, say.note)
-        say("Spine 库存（仅在 Leaf 的 SVI 缺失或无 IPv4 时经 LLDP 选用）: "
-            + (", ".join(spine.hostname for spine in spines) or "无"))
+        say(spine_inventory_summary_line(spines))
         print_routes(plan, routes, say.note)
         def ask_interactive_eth_password():
             return read_secret(f"OOB Leaf/Spine ({args.eth_user}) 公钥登录被拒，请输入密码"
@@ -6090,6 +6110,11 @@ def node_phases(item: NodeResult, command: str) -> dict:
     return {"config": config, "upgrade": phase}
 
 
+def spine_inventory_summary_line(spines) -> str:
+    return ("Spine 库存（仅在 Leaf 的 SVI 缺失或无 IPv4 时经 LLDP 选用）: "
+            + (", ".join(hostname_ranges.compress(spine.hostname for spine in spines)) or "无"))
+
+
 def finish_run(args: argparse.Namespace, plan: Plan, routes: dict, results: list) -> int:
     """Every selected UFM was skipped for its inputs: the run directory, report and result.json only."""
     run_dir = prepare_run_dir(args.input_dir, args.command)
@@ -6137,7 +6162,7 @@ def summarize(args: argparse.Namespace, results: list, run_dir: Path, say: Calla
         if item.status == "JUMP_UNREACHABLE":
             unreachable.setdefault(item.login_route.get("jump") or "?", []).append(first_label(item.hostname))
     for jump, names in unreachable.items():
-        say(f"跳板不可达: {jump}（{', '.join(names)}）")
+        say(f"跳板不可达: {jump}（{', '.join(hostname_ranges.compress(names))}）")
     # Owner 2026-10-22: notes (a failed ufm_enterprise_sanity.sh) come last and change no exit code.
     for item in results:
         for note in item.facts.get("notes", []):

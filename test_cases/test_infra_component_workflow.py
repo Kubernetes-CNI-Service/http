@@ -40,7 +40,7 @@ SETUP_FLAGS = ("--mgmt", "--defer-services", "--install-apache", "--skip-doca")
 BASE = ["wget", "lldpd", "tzdata"]
 FULL_COMMON = ["ipmitool", "sshpass", "docker.io", "unzip", "nfs-common", "arping", "jq"]
 FULL_ZTP = ["python3", "python3-yaml", "python3-jinja2", "python3-openpyxl", "python3-pandas",
-            "python3-xlsxwriter", "openssh-client", "curl"]
+            "python3-xlsxwriter", "openssh-client", "curl", "whois"]
 OPTIONAL = ["apache2", "apache2-utils", "ssl-cert", "isc-dhcp-server"]
 SELECTED_ZTP = ["python3", "python3-yaml", "openssh-client", "curl", "python3-openpyxl"]
 STEP_UNIVERSE = frozenset(FULL_COMMON + FULL_ZTP + ["whois"])

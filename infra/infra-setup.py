@@ -149,7 +149,7 @@ DOCA_RELEASE = "3.3.0-088000-26.01"
 BASE_PACKAGES = ("wget", "lldpd", "tzdata")
 COMMON_PACKAGES = ("ipmitool", "sshpass", "docker.io", "unzip", "nfs-common", "arping", "jq")
 ZTP_DEPENDENCY_PACKAGES = ("python3", "python3-yaml", "python3-jinja2", "python3-openpyxl",
-                           "python3-pandas", "python3-xlsxwriter", "openssh-client", "curl")
+                           "python3-pandas", "python3-xlsxwriter", "openssh-client", "curl", "whois")
 OPTIONAL_SERVICE_PACKAGES = ("apache2", "apache2-utils", "ssl-cert", "isc-dhcp-server")
 APACHE_PACKAGES = ("apache2", "apache2-utils", "ssl-cert")
 APACHE_AUTH_MODULES = ("auth_basic", "authn_file", "authn_core", "authz_user", "authz_core", "env",
@@ -249,6 +249,7 @@ ScriptAliasMatch "^/monitor/control/manual-ztp$" "/usr/lib/cgi-bin/manual-ztp-co
         Require user nvis cumulus
         SetEnv CONTROL_REQUIRE_AUTH 1
         AcceptPathInfo Off
+        Header always set Cache-Control "no-store"
     </FilesMatch>
 </Directory>
 
@@ -262,6 +263,7 @@ ScriptAliasMatch "^/monitor/control/manual-ztp$" "/usr/lib/cgi-bin/manual-ztp-co
     Require user nvis cumulus
     SetEnv CONTROL_REQUIRE_AUTH 1
     AcceptPathInfo Off
+    Header always set Cache-Control "no-store"
 </LocationMatch>
 
 # Protect the real filesystem targets even when another URL maps to them.

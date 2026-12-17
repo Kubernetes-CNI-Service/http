@@ -29,6 +29,8 @@ Port resolution pipeline per device+port:
   4. Fallback: return original port label unchanged
 """
 
+from __future__ import annotations
+
 import csv
 import hashlib
 import io
@@ -106,124 +108,129 @@ def _timed_input(prompt, timeout=10, default=""):
     return default
 
 
-# ── xlsx extraction config ────────────────────────────────────────────────────
+# ── xlsx extraction config (delegated to ztp.tools.p2p_standardize) ──────────
 
-SHEET_PREFIXES       = ("TAN", "OOB")
-FALLBACK_COLS        = [6, 7, 12, 13]
-SECTION_SRC_KEYWORDS = ("source", "src")
-SECTION_DST_KEYWORDS = ("dest", "dst")
-NAME_KEYWORDS        = ("name",)
-PORT_KEYWORDS        = ("port",)
-
-
-def cell_str(row, idx):
-    if idx >= len(row):
-        return ""
-    v = row[idx]
-    if v is None:
-        return ""
-    if isinstance(v, float) and v == int(v):
-        return str(int(v))
-    return str(v)
+SHEET_PREFIXES        = ("TAN", "OOB")
+FALLBACK_COLS         = [6, 7, 12, 13]
+AUXILIARY_SHEET_NAMES = frozenset({"tan fabric", "oob fabric", "oob plan"})
+METADATA_SHEET_NAMES  = frozenset({
+    "basicdata", "dc floor layout", "nodes", "server profile", "summary", "readme", "cover",
+})
 
 
-def detect_field_cols(row1, row2):
-    def val(cell):
-        return str(cell).strip().lower() if cell is not None else ""
+def _get_p2p_standardize():
+    try:
+        from ztp.tools import p2p_standardize
+        return p2p_standardize
+    except ImportError:
+        try:
+            import p2p_standardize  # type: ignore[no-redef]
+            return p2p_standardize
+        except ImportError:
+            return None
 
-    r1 = [val(c) for c in row1]
-    r2 = [val(c) for c in row2]
-    n  = max(len(r1), len(r2))
 
-    src_start = next((i for i, v in enumerate(r1) if any(k in v for k in SECTION_SRC_KEYWORDS)), None)
-    dst_start = next((i for i, v in enumerate(r1) if any(k in v for k in SECTION_DST_KEYWORDS)), None)
+def _fallback_extract_xlsx_rows(xlsx_path, *, legacy_columns=False):
+    """Minimal fallback used only in partial-copy isolated test sandboxes without p2p_standardize."""
+    def _cell(row, idx):
+        if idx >= len(row) or row[idx] is None:
+            return ""
+        v = row[idx]
+        return str(int(v)) if isinstance(v, float) and v == int(v) else str(v)
 
-    if src_start is None or dst_start is None or src_start >= dst_start:
-        return None
-
-    def find_col(r, lo, hi, keywords):
-        return next(
-            (i for i in range(lo, min(hi, len(r)))
-             if any(k == r[i] or k in r[i] for k in keywords)),
-            None,
-        )
-
-    src_name = find_col(r2, src_start, dst_start, NAME_KEYWORDS)
-    src_port = find_col(r2, src_start, dst_start, PORT_KEYWORDS)
-    dst_name = find_col(r2, dst_start, n,         NAME_KEYWORDS)
-    dst_port = find_col(r2, dst_start, n,         PORT_KEYWORDS)
-
-    if None in (src_name, src_port, dst_name, dst_port):
-        return None
-    return [src_name, src_port, dst_name, dst_port]
+    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+    try:
+        sheets = [
+            s for s in wb.sheetnames
+            if s.strip().upper().startswith(SHEET_PREFIXES)
+            and s.strip().casefold() not in METADATA_SHEET_NAMES
+        ]
+        if not sheets:
+            print("WARNING: no TAN/OOB sheets found in xlsx", file=sys.stderr)
+        records = []
+        for sheet_name in sheets:
+            ws = wb[sheet_name]
+            rows = ws.iter_rows(values_only=True)
+            try:
+                r1 = [str(c).strip().lower() if c is not None else "" for c in next(rows)]
+                r2 = [str(c).strip().lower() if c is not None else "" for c in next(rows)]
+            except StopIteration:
+                continue
+            src_s = next((i for i, v in enumerate(r1) if "source" in v or "src" in v), None)
+            dst_s = next((i for i, v in enumerate(r1) if "dest" in v or "dst" in v), None)
+            field_cols = None
+            header_row_1b = 2
+            if src_s is not None and dst_s is not None and src_s < dst_s:
+                sn = next((i for i in range(src_s, min(dst_s, len(r2))) if "name" in r2[i] and "port" not in r2[i]), None)
+                sp = next((i for i in range(src_s, min(dst_s, len(r2))) if "port" in r2[i]), None)
+                dn = next((i for i in range(dst_s, len(r2)) if "name" in r2[i] and "port" not in r2[i]), None)
+                dp = next((i for i in range(dst_s, len(r2)) if "port" in r2[i]), None)
+                if None not in (sn, sp, dn, dp):
+                    field_cols = [sn, sp, dn, dp]
+            if field_cols is None:
+                # Single-row adjacent (Name, Port, Name, Port) check on row 1
+                sides = [i for i, v in enumerate(r1) if "port" in v and i > 0 and "name" in r1[i - 1]]
+                if len(sides) >= 2:
+                    field_cols = [sides[0] - 1, sides[0], sides[1] - 1, sides[1]]
+                    header_row_1b = 1
+                    rows = ws.iter_rows(values_only=True)
+                    next(rows, None)
+            detected_columns = field_cols is not None
+            if not detected_columns:
+                if sheet_name.strip().casefold() in AUXILIARY_SHEET_NAMES:
+                    print(f"INFO: 跳过辅助工作表 {sheet_name}（无 Source/Dest 链路表头）", file=sys.stderr)
+                    continue
+                if not legacy_columns:
+                    raise ValueError(
+                        f"sheet {sheet_name}: 表头自动检测失败；仅兼容旧工作簿时显式使用 --legacy-columns"
+                    )
+                print(f"  WARNING: --legacy-columns 使用固定列 {FALLBACK_COLS}（sheet: {sheet_name}）", file=sys.stderr)
+                field_cols = FALLBACK_COLS
+            count = 0
+            for row_number, row in enumerate(rows, start=header_row_1b + 1):
+                if all(v is None for v in row) or (len(row) > 1 and row[1] == "#N/A"):
+                    continue
+                fields = tuple(_cell(row, i).strip() for i in field_cols)
+                if not detected_columns and not all(fields):
+                    continue
+                s_st = _classify_p2p_endpoint(fields[0], fields[1], context=f"{sheet_name} 第 {row_number} 行 source")
+                d_st = _classify_p2p_endpoint(fields[2], fields[3], context=f"{sheet_name} 第 {row_number} 行 destination")
+                if s_st == d_st == "empty":
+                    continue
+                records.append({"sheet": sheet_name, "row": row_number, "fields": fields})
+                count += 1
+            print(f"  {sheet_name:30s}  {count:4d} rows")
+        return records
+    finally:
+        wb.close()
 
 
 def _extract_xlsx_rows(xlsx_path, *, legacy_columns=False):
-    """Return validated P2P rows with their workbook source locations."""
-    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
-    sheets = [s for s in wb.sheetnames if s.upper().startswith(SHEET_PREFIXES)]
-    if not sheets:
-        print("WARNING: no TAN/OOB sheets found in xlsx", file=sys.stderr)
-
-    records = []
-    for sheet_name in sheets:
-        ws   = wb[sheet_name]
-        rows = ws.iter_rows(values_only=True)
-        try:
-            row1 = next(rows)
-            row2 = next(rows)
-        except StopIteration:
-            continue
-
-        field_cols = detect_field_cols(row1, row2)
-        detected_columns = field_cols is not None
-        if not detected_columns:
-            if not legacy_columns:
-                wb.close()
-                raise ValueError(
-                    f"sheet {sheet_name}: 表头自动检测失败；"
-                    "仅兼容旧工作簿时显式使用 --legacy-columns"
-                )
-            print(
-                f"  WARNING: --legacy-columns 使用固定列 {FALLBACK_COLS}"
-                f"（sheet: {sheet_name}）",
-                file=sys.stderr,
-            )
-            field_cols = FALLBACK_COLS
-
-        count = 0
-        for row_number, row in enumerate(rows, start=3):
-            if all(v is None for v in row):
-                continue
-            if len(row) > 1 and row[1] == "#N/A":
-                continue
-            fields = tuple(cell_str(row, i).strip() for i in field_cols)
-            # Legacy non-link worksheets can match the TAN/OOB prefix and rely
-            # on fallback columns. Preserve their old contract: fallback
-            # worksheets contribute only complete four-field physical links;
-            # one-sided intent is accepted only under detected link headers.
-            if not detected_columns and not all(fields):
-                continue
-            source_state = _classify_p2p_endpoint(
-                fields[0], fields[1],
-                context=f"{sheet_name} 第 {row_number} 行 source",
-            )
-            destination_state = _classify_p2p_endpoint(
-                fields[2], fields[3],
-                context=f"{sheet_name} 第 {row_number} 行 destination",
-            )
-            if source_state == destination_state == "empty":
-                continue
-            records.append({
-                "sheet": sheet_name,
-                "row": row_number,
-                "fields": fields,
-            })
-            count += 1
-        print(f"  {sheet_name:30s}  {count:4d} rows")
-
-    wb.close()
-    return records
+    """Return validated P2P rows via ztp.tools.p2p_standardize.standardize_p2p_workbook."""
+    p2p_std = _get_p2p_standardize()
+    if p2p_std is None:
+        return _fallback_extract_xlsx_rows(xlsx_path, legacy_columns=legacy_columns)
+    model = p2p_std.standardize_p2p_workbook(
+        Path(xlsx_path),
+        sheet_scope="eth",
+        legacy_columns=legacy_columns,
+    )
+    for summary in model.sheets:
+        if summary.status == "parsed":
+            print(f"  {summary.sheet:30s}  {summary.row_count:4d} rows")
+    return [
+        {
+            "sheet": link.sheet,
+            "row": link.row,
+            "fields": (
+                link.src_raw.raw_device,
+                link.src_raw.raw_port,
+                link.dst_raw.raw_device,
+                link.dst_raw.raw_port,
+            ),
+        }
+        for link in model.links
+    ]
 
 
 def extract_xlsx(xlsx_path):
@@ -237,7 +244,8 @@ def _scanned_xlsx_sheets(xlsx_path):
     try:
         return [
             name for name in workbook.sheetnames
-            if name.upper().startswith(SHEET_PREFIXES)
+            if name.strip().upper().startswith(SHEET_PREFIXES)
+            and name.strip().casefold() not in METADATA_SHEET_NAMES
         ]
     finally:
         workbook.close()
@@ -280,7 +288,11 @@ def get_device_type(dev, inv_patterns, type_order):
     return resolve_inventory_device_type(dev, inv_patterns, type_order)
 
 
-_PLACEHOLDER_DEVICES = {"", "-", "na", "n/a", "#n/a", "none", "null", "empty"}
+_PLACEHOLDER_DEVICES = {
+    "", "-", "na", "n/a", "#n/a", "#ref!", "#value!", "#name?",
+    "#div/0!", "#num!", "#null!", "#error!", "#getting_data",
+    "none", "null", "empty",
+}
 
 
 def _placeholder_device(name):
@@ -449,10 +461,10 @@ def _resolved_physical_links(
             port_direct, port_switch, splitter_profiles,
         )
         if (_air_is_retained_server(src_dev)
-                and str(src_port).strip().casefold().startswith("bmc")):
+                and "bmc" in str(src_port).strip().casefold()):
             ztp_bmc_endpoints.add((str(src_dev).casefold(), src_os.casefold()))
         if (_air_is_retained_server(dst_dev)
-                and str(dst_port).strip().casefold().startswith("bmc")):
+                and "bmc" in str(dst_port).strip().casefold()):
             ztp_bmc_endpoints.add((str(dst_dev).casefold(), dst_os.casefold()))
         resolved.append((src_dev, src_os, dst_dev, dst_os))
     return resolved, ztp_bmc_endpoints
@@ -2195,9 +2207,10 @@ _AIR_ZTP_SERVER_CPUS = 8
 _AIR_ZTP_SERVER_MEMORY_MB = 8192
 _AIR_ZTP_SERVER_STORAGE_GB = 80
 _AIR_HOSTNAME_PREFIX = "AIR-"
+_AIR_TOR_RE = re.compile(r'(?:^|[-_.])tor(?:[-_.\d]|$)', re.I)
 _AIR_MODEL_RULES = [
     (re.compile(r'\bfw\b|^fw|-fw\d',               re.I), "SN2201"),
-    (re.compile(r'tor',                              re.I), "SN2201"),
+    (_AIR_TOR_RE,                                         "SN2201"),
     (re.compile(r'tan.*spine',                      re.I), "SN5610"),
     (re.compile(r'tan.*leaf',                       re.I), "SN5610"),
     (re.compile(r'border',                           re.I), "SN4700"),
@@ -2253,7 +2266,7 @@ def _air_drop_server_port(name, interface):
     """Apply management-link filtering, preserving retained-server links."""
     value = str(interface).strip().casefold()
     if _air_is_retained_server(name):
-        return value.startswith("bmc")
+        return "bmc" in value
     return _air_management_port(interface)
 
 
@@ -2742,6 +2755,60 @@ def _air_ztp_server_interfaces(ztp_links):
     return result
 
 
+def _air_retained_server_interfaces(retained_links):
+    """Map each BCM/UFM server's retained links independently to eth0..N.
+
+    BCM and UFM are ordinary Ubuntu VMs in AIR, so physical endpoint labels
+    such as P1, mgmt0, or enp9s0 are topology-source metadata rather than AIR
+    interface names.  The caller supplies links in a stable sort order; each
+    server receives its own zero-based interface sequence.
+    """
+    next_index = {}
+    result = []
+    for link in retained_links:
+        server = str(link[2]).casefold()
+        index = next_index.get(server, 0)
+        result.append((link, f"eth{index}"))
+        next_index[server] = index + 1
+    return result
+
+
+_AIR_MGMT_SUBNET_BASE = 0xC0A8C800  # /22 base starting at .200.0
+_AIR_MGMT_MAX_NODES = 1010
+
+
+def _allocate_air_mgmt_ips(count: int) -> list[str]:
+    """Allocate deterministic AIR OOB management IPv4 addresses.
+
+    For count <= 244, preserves the original /24 sequence (offsets 11..254).
+    For 245 <= count <= 1010, expands into the aligned /22 subnet while
+    skipping network (.0) and broadcast (.255) octets and gateway (.1).
+    """
+    if count < 0:
+        raise ValueError("AIR management node count cannot be negative")
+    if count > _AIR_MGMT_MAX_NODES:
+        raise ValueError(
+            "AIR management node count exceeds /22 OOB subnet capacity (max 1010)"
+        )
+    if count <= 244:
+        return [
+            str(ipaddress.IPv4Address(_AIR_MGMT_SUBNET_BASE + 11 + idx))
+            for idx in range(count)
+        ]
+    ips: list[str] = []
+    for offset in range(11, 1023):
+        if (offset & 0xFF) in (0, 255):
+            continue
+        ips.append(str(ipaddress.IPv4Address(_AIR_MGMT_SUBNET_BASE + offset)))
+        if len(ips) == count:
+            return ips
+    for offset in range(2, 11):
+        ips.append(str(ipaddress.IPv4Address(_AIR_MGMT_SUBNET_BASE + offset)))
+        if len(ips) == count:
+            return ips
+    return ips
+
+
 def _air_template_role(name):
     """Map a generated node name to a reference node in the AIR template."""
     lowered = str(name).casefold()
@@ -2765,7 +2832,7 @@ def _air_template_role(name):
         return "OOB-Core"
     if "oob" in lowered and "spine" in lowered:
         return "OOB-Spine"
-    if "oob" in lowered and ("leaf" in lowered or "tor" in lowered):
+    if "oob" in lowered and ("leaf" in lowered or _AIR_TOR_RE.search(lowered)):
         return "OOB-Leaf"
     return "TAN-Leaf"
 
@@ -3113,8 +3180,17 @@ def generate_air_dot(
     # Build output lines
     out = ["graph network {", ""]
 
+    total_mgmt_nodes = (
+        len(net_devs_ordered)
+        + (1 if ztp_links else 0)
+        + len(retained_source_names)
+    )
+    mgmt_ip_iter = (
+        iter(_allocate_air_mgmt_ips(total_mgmt_nodes))
+        if assign_management_ips else iter(())
+    )
+
     # Node declarations — Eth-SW devices
-    mgmt_base = 11
     for dev in net_devs_ordered:
         template_name, prototype = _air_template_node(template_nodes, dev)
         labels = prototype.get("labels") or {}
@@ -3130,8 +3206,7 @@ def generate_air_dot(
         air_dev = _air_hostname(dev)
         mgmt_attr = ""
         if assign_management_ips:
-            mgmt_attr = f' mgmt_ip="192.168.200.{mgmt_base}"'
-            mgmt_base += 1
+            mgmt_attr = f' mgmt_ip="{next(mgmt_ip_iter)}"'
         preserved_attr = ""
         preserved = sorted(
             preserved_switch_ports.get(dev.casefold(), set()), key=_natural_key
@@ -3159,7 +3234,7 @@ def generate_air_dot(
         ztp_oob = str(bool(ztp_prototype.get("oob", False))).lower()
         ztp_mgmt_attr = ""
         if assign_management_ips:
-            ztp_mgmt_attr = f' mgmt_ip="192.168.200.{mgmt_base}"'
+            ztp_mgmt_attr = f' mgmt_ip="{next(mgmt_ip_iter)}"'
         out.append(
             f'"ztp-server" [ memory="{_AIR_ZTP_SERVER_MEMORY_MB}" '
             f'model="{ztp_model}" os="{ztp_os}" '
@@ -3167,23 +3242,19 @@ def generate_air_dot(
             f'storage="{_AIR_ZTP_SERVER_STORAGE_GB}" oob="{ztp_oob}" '
             f'template_node="{ztp_template_name}"{ztp_mgmt_attr} ]'
         )
-        if assign_management_ips:
-            mgmt_base += 1
     for server in sorted(retained_source_names.values(), key=_natural_key):
-        template_name, prototype = _air_retained_server_prototype(
+        template_name, _prototype = _air_retained_server_prototype(
             template_nodes, server,
         )
-        model = (prototype.get("labels") or {}).get("model") or "SERVERTEST"
-        node_os = str(prototype.get("os", "generic/ubuntu2204"))
-        oob = str(bool(prototype.get("oob", False))).lower()
         mgmt_attr = ""
         if assign_management_ips:
-            mgmt_attr = f' mgmt_ip="192.168.200.{mgmt_base}"'
-            mgmt_base += 1
+            mgmt_attr = f' mgmt_ip="{next(mgmt_ip_iter)}"'
         out.append(
-            f'"{_air_hostname(server)}" [ memory="{prototype.get("memory", 4096)}" '
-            f'model="{model}" os="{node_os}" '
-            f'cpus="{prototype.get("cpu", 1)}" oob="{oob}" '
+            f'"{_air_hostname(server)}" [ '
+            f'memory="{_AIR_ZTP_SERVER_MEMORY_MB}" '
+            f'os="generic/ubuntu2404" '
+            f'cpus="{_AIR_ZTP_SERVER_CPUS}" '
+            f'storage="{_AIR_ZTP_SERVER_STORAGE_GB}" oob="false" '
             f'template_node="{template_name}"{mgmt_attr} ]'
         )
     out.append("")
@@ -3207,10 +3278,11 @@ def generate_air_dot(
             f'"ztp-server":"{server_interface}"'
         )
 
-    for dev, sw_port, server, server_port in retained_links:
+    for (dev, sw_port, server, _server_port), server_interface in \
+            _air_retained_server_interfaces(retained_links):
         out.append(
             f'"{_air_hostname(dev)}":"{sw_port}" -- '
-            f'"{_air_hostname(server)}":"{server_port}"'
+            f'"{_air_hostname(server)}":"{server_interface}"'
         )
 
     out.append("")
@@ -3292,6 +3364,25 @@ def _air_json_links_from_lldpq(
             elif right_node == ztp_node and left_node != ztp_node:
                 ztp_interfaces[(left_node.casefold(), left_port.casefold())] = right_port
 
+    retained_interfaces = {}
+    for left_node, left_port, right_node, right_port in air_links:
+        left_retained = (
+            _air_is_retained_server(left_node)
+            and not _air_is_ztp_server(left_node)
+        )
+        right_retained = (
+            _air_is_retained_server(right_node)
+            and not _air_is_ztp_server(right_node)
+        )
+        if left_retained and not right_retained:
+            retained_interfaces[
+                (left_node.casefold(), right_node.casefold(), right_port.casefold())
+            ] = left_port
+        elif right_retained and not left_retained:
+            retained_interfaces[
+                (right_node.casefold(), left_node.casefold(), left_port.casefold())
+            ] = right_port
+
     with open(lldpq_file, encoding="utf-8") as stream:
         source_links = [
             match.groups() for match in _DOT_EDGE_RE.finditer(stream.read())
@@ -3323,18 +3414,33 @@ def _air_json_links_from_lldpq(
                 )
             seen_source_endpoints.add(endpoint)
 
-        if any(
-            _air_is_retained_server(source_name)
-            and not _air_is_ztp_server(source_name)
-            and _air_drop_server_port(source_name, interface)
-            for source_name, interface in (
-                (left_source, left_port), (right_source, right_port)
-            )
-        ):
-            continue
-
         left_node = selected_name(left_source)
         right_node = selected_name(right_source)
+        left_dropped_srv = (
+            _air_is_retained_server(left_source)
+            and _air_drop_server_port(left_source, left_port)
+        )
+        right_dropped_srv = (
+            _air_is_retained_server(right_source)
+            and _air_drop_server_port(right_source, right_port)
+        )
+        if left_dropped_srv or right_dropped_srv:
+            if (
+                left_dropped_srv
+                and not right_dropped_srv
+                and right_node
+                and not _air_is_retained_server(right_node)
+            ):
+                unconnected.append((right_node, right_port))
+            elif (
+                right_dropped_srv
+                and not left_dropped_srv
+                and left_node
+                and not _air_is_retained_server(left_node)
+            ):
+                unconnected.append((left_node, left_port))
+            continue
+
         if left_node and right_node:
             if left_node == ztp_node or right_node == ztp_node:
                 if left_node == ztp_node:
@@ -3354,10 +3460,36 @@ def _air_json_links_from_lldpq(
                 else:
                     connected.append((switch_node, switch_port, ztp_node, ztp_port))
             else:
-                connected.append((left_node, left_port, right_node, right_port))
-        elif left_node and left_node != ztp_node:
+                mapped_left = left_port
+                mapped_right = right_port
+                left_retained = (
+                    _air_is_retained_server(left_node)
+                    and not _air_is_ztp_server(left_node)
+                )
+                right_retained = (
+                    _air_is_retained_server(right_node)
+                    and not _air_is_ztp_server(right_node)
+                )
+                if left_retained:
+                    mapped_left = retained_interfaces.get(
+                        (left_node.casefold(), right_node.casefold(), right_port.casefold())
+                    )
+                if right_retained:
+                    mapped_right = retained_interfaces.get(
+                        (right_node.casefold(), left_node.casefold(), left_port.casefold())
+                    )
+                if mapped_left is None or mapped_right is None:
+                    switch_node, switch_port = (
+                        (right_node, right_port) if left_retained
+                        else (left_node, left_port)
+                    )
+                    if not _air_is_retained_server(switch_node):
+                        unconnected.append((switch_node, switch_port))
+                    continue
+                connected.append((left_node, mapped_left, right_node, mapped_right))
+        elif left_node and not _air_is_retained_server(left_node):
             unconnected.append((left_node, left_port))
-        elif right_node and right_node != ztp_node:
+        elif right_node and not _air_is_retained_server(right_node):
             unconnected.append((right_node, right_port))
 
     connected.sort(key=_edge_sort_key)
@@ -3403,7 +3535,7 @@ def _air_layout_role(name):
         return "border"
     if "spine" in lowered or "core" in lowered:
         return "spine"
-    if "leaf" in lowered or "tor" in lowered:
+    if "leaf" in lowered or _AIR_TOR_RE.search(lowered):
         return "leaf"
     return "server"
 
@@ -3689,7 +3821,15 @@ def _air_oob_config(template_oob, management_ips):
         raise ValueError("AIR JSON currently supports IPv4 management addresses only")
     network = ipaddress.ip_network(f"{addresses[0]}/24", strict=False)
     if any(value not in network for value in addresses):
-        raise ValueError("AIR management IP addresses must be in one /24 subnet")
+        network = ipaddress.ip_network(f"{addresses[0]}/22", strict=False)
+        if any(
+            value not in network
+            or value in (network.network_address, network.broadcast_address)
+            for value in addresses
+        ):
+            raise ValueError(
+                "AIR management IP addresses must be in one /24 or /22 subnet"
+            )
     gateway = network.network_address + 1
     oob["subnets"] = {str(network): {"gateway_ip": str(gateway)}}
     return oob
@@ -3880,6 +4020,9 @@ def generate_air_json(
             explicit_name=attrs.get("template_node"),
         )
         inherit_oob_leaf = "oobofoob" in name.casefold()
+        retained_non_ztp = (
+            _air_is_retained_server(name) and not _air_is_ztp_server(name)
+        )
         if _air_is_retained_server(name):
             node["cpu"] = _AIR_ZTP_SERVER_CPUS
             node["memory"] = _AIR_ZTP_SERVER_MEMORY_MB
@@ -3894,6 +4037,10 @@ def generate_air_json(
         # project --os-version selected by load and must win for every
         # generated Cumulus node.
         node["os"] = attrs.get("os", node.get("os", "")).strip()
+        if retained_non_ztp:
+            node["os"] = "generic/ubuntu2404"
+            node["oob"] = False
+            node.pop("labels", None)
         # The ZTP server template deliberately carries a fixed eth0 MAC so
         # AIR can expose its outbound management connection predictably.
         # Other nodes keep their deterministic per-host management MAC.
