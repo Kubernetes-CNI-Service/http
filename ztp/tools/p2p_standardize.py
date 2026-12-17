@@ -126,6 +126,17 @@ _FALLBACK_COLS = (6, 7, 12, 13)
 _SECTION_SRC_KEYWORDS = ("source", "src")
 _SECTION_DST_KEYWORDS = ("dest", "dst")
 _NAME_HEADER_KEYS = frozenset({"name", "hostname"})
+_PRIMARY_NAME_HEADER_KEYS = frozenset({"name", "hostname", "devicename", "switchname"})
+_ALIAS_NAME_HEADER_KEYS = frozenset({"aliasname"})
+_EXTENDED_NAME_HEADER_KEYS = _PRIMARY_NAME_HEADER_KEYS | _ALIAS_NAME_HEADER_KEYS
+_HEADER_PARENS_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+_HEADER_SIDE_PREFIX_RE = re.compile(
+    r"^(?:source|src|destination|dest|dst)(?=(?:name|hostname|aliasname|devicename|switchname)$)"
+)
+_SUBROW_END_DEVICE_RE = re.compile(
+    r"^(?:device|switch|host|node|peer)[12]?\s*\(\s*[az](?:[\s_-]*end)?\s*\)$",
+    re.IGNORECASE,
+)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SU_POD_EXPLICIT_RE = re.compile(r"^(su|pod)[\s_-]*([0-9]+)$", re.IGNORECASE)
 _DIGITS_ONLY_RE = re.compile(r"^[0-9]+$")
@@ -1202,6 +1213,66 @@ def strip_location_prefixes(
     return tuple(results)
 
 
+from functools import lru_cache as _lru_cache
+
+
+@dataclass(frozen=True)
+class _CsvCandidateIndex:
+    by_skey: Mapping[str, tuple[tuple[str, str], ...]]
+    by_net_skey: Mapping[tuple[str, str], tuple[tuple[str, str], ...]]
+    by_stem: Mapping[str, tuple[tuple[str, str, int], ...]]
+    by_net_stem: Mapping[tuple[str, str], tuple[tuple[str, str, int], ...]]
+    by_alias_tok: Mapping[str, tuple[tuple[int, str, str], ...]]
+    by_net_alias_tok: Mapping[tuple[str, str], tuple[tuple[int, str, str], ...]]
+
+
+@_lru_cache(maxsize=16)
+def _build_csv_candidate_index(
+    candidates_key: tuple[tuple[str, str], ...],
+) -> _CsvCandidateIndex:
+    by_skey_mut: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    by_net_skey_mut: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    by_stem_best: dict[str, dict[tuple[str, str], int]] = defaultdict(dict)
+    by_net_stem_best: dict[tuple[str, str], dict[tuple[str, str], int]] = defaultdict(dict)
+    by_alias_mut: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
+    by_net_alias_mut: dict[tuple[str, str], list[tuple[int, str, str]]] = defaultdict(list)
+
+    for idx, (cand_net_raw, cand_host) in enumerate(candidates_key):
+        cand_net, cand_skey = device_identity.scoped_short_key(cand_net_raw, cand_host)
+        pair = (cand_net, cand_host)
+        by_skey_mut[cand_skey].append(pair)
+        by_net_skey_mut[(cand_net, cand_skey)].append(pair)
+
+        cand_norm = device_identity.normalize_alias_token(cand_host)
+        indexed_row = (idx, cand_net, cand_host)
+        by_alias_mut[cand_skey].append(indexed_row)
+        by_net_alias_mut[(cand_net, cand_skey)].append(indexed_row)
+        if cand_norm and cand_norm != cand_skey:
+            by_alias_mut[cand_norm].append(indexed_row)
+            by_net_alias_mut[(cand_net, cand_norm)].append(indexed_row)
+
+        for cand_steps, cand_stem in strip_location_prefixes(cand_host):
+            stem_bucket = by_stem_best[cand_stem]
+            stem_bucket[pair] = min(stem_bucket.get(pair, 99), cand_steps)
+            net_stem_bucket = by_net_stem_best[(cand_net, cand_stem)]
+            net_stem_bucket[pair] = min(net_stem_bucket.get(pair, 99), cand_steps)
+
+    return _CsvCandidateIndex(
+        by_skey={k: tuple(v) for k, v in by_skey_mut.items()},
+        by_net_skey={k: tuple(v) for k, v in by_net_skey_mut.items()},
+        by_stem={
+            stem: tuple((n, h, s) for (n, h), s in bucket.items())
+            for stem, bucket in by_stem_best.items()
+        },
+        by_net_stem={
+            key: tuple((n, h, s) for (n, h), s in bucket.items())
+            for key, bucket in by_net_stem_best.items()
+        },
+        by_alias_tok={k: tuple(v) for k, v in by_alias_mut.items()},
+        by_net_alias_tok={k: tuple(v) for k, v in by_net_alias_mut.items()},
+    )
+
+
 def match_endpoint_device(
     raw_device: str,
     *,
@@ -1223,57 +1294,83 @@ def match_endpoint_device(
         if preferred_network and preferred_network.strip().casefold() in {"eth", "ib", "nvl", "server"}
         else None
     )
+    candidates_tuple = (
+        csv_candidates
+        if isinstance(csv_candidates, tuple)
+        else tuple(csv_candidates)
+    )
+    cand_index = _build_csv_candidate_index(candidates_tuple) if candidates_tuple else None
+    scopes: tuple[Optional[str], ...] = (pref_net, None) if pref_net is not None else (None,)
 
     # 1) Exact match against 02-devices_config.csv
-    if csv_candidates:
-        scopes = [pref_net] if pref_net is not None else [None]
-        if pref_net is not None:
-            scopes.append(None)
+    if cand_index is not None:
         for scope_net in scopes:
-            try:
-                exact_hit = device_identity.resolve_scoped(
-                    cleaned, csv_candidates, network=scope_net
-                )
-            except AmbiguousNameError as exc:
+            exact_hits = (
+                cand_index.by_net_skey.get((scope_net, skey), ())
+                if scope_net is not None
+                else cand_index.by_skey.get(skey, ())
+            )
+            if len(exact_hits) > 1:
                 where = f"in network {scope_net}" if scope_net is not None else "across networks"
+                formatted = ", ".join(f"{n}:{h}" for n, h in exact_hits)
+                exc_msg = f"{cleaned!r} matches {len(exact_hits)} candidates: {formatted}"
                 return (
                     cleaned,
                     "unknown",
                     "raw_unmatched",
                     0.0,
-                    f"ambiguous exact match {where} for {cleaned!r}: {exc}",
+                    f"ambiguous exact match {where} for {cleaned!r}: {exc_msg}",
                 )
-            if exact_hit is not None:
-                hit_net, hit_host = exact_hit
+            if len(exact_hits) == 1:
+                hit_net, hit_host = exact_hits[0]
                 out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
                 return (hit_host, out_net, "exact", 1.0, None)
 
     # 2) Explicit alias match via 04-device-aliases.csv
     if aliases is not None:
-        if csv_candidates:
-            scopes = [pref_net] if pref_net is not None else [None]
-            if pref_net is not None:
-                scopes.append(None)
-            for scope_net in scopes:
-                try:
-                    alias_hit = device_identity.resolve_with_aliases(
-                        cleaned, csv_candidates, aliases, network=scope_net
-                    )
-                except AmbiguousNameError as exc:
-                    where = f"in network {scope_net}" if scope_net is not None else "across networks"
-                    return (
-                        cleaned,
-                        "unknown",
-                        "raw_unmatched",
-                        0.0,
-                        f"ambiguous alias match {where} for {cleaned!r}: {exc}",
-                    )
-                if alias_hit is not None:
-                    hit_net, hit_host = alias_hit
-                    out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
-                    return (hit_host, out_net, "alias", 1.0, None)
-
         norm_tok = device_identity.normalize_alias_token(cleaned)
+        if cand_index is not None:
+            matched_canonicals: set[str] = set()
+            for tok in (norm_tok, skey):
+                if not tok:
+                    continue
+                owner = aliases.alias_to_canonical.get(tok)
+                if owner is not None:
+                    matched_canonicals.add(owner)
+                if tok in aliases.canonical_to_aliases:
+                    matched_canonicals.add(tok)
+            if matched_canonicals:
+                equiv_group: set[str] = set()
+                for canon in matched_canonicals:
+                    equiv_group.add(canon)
+                    equiv_group.update(aliases.canonical_to_aliases.get(canon, ()))
+                for scope_net in scopes:
+                    hits_by_idx: dict[int, tuple[str, str]] = {}
+                    for eq_tok in equiv_group:
+                        rows_hit = (
+                            cand_index.by_net_alias_tok.get((scope_net, eq_tok), ())
+                            if scope_net is not None
+                            else cand_index.by_alias_tok.get(eq_tok, ())
+                        )
+                        for r_idx, c_net, c_host in rows_hit:
+                            hits_by_idx[r_idx] = (c_net, c_host)
+                    if len(hits_by_idx) > 1:
+                        alias_matches = [hits_by_idx[i] for i in sorted(hits_by_idx)]
+                        where = f"in network {scope_net}" if scope_net is not None else "across networks"
+                        formatted = ", ".join(f"{n}:{h}" for n, h in alias_matches)
+                        exc_msg = f"{cleaned!r} matches {len(alias_matches)} candidates via aliases: {formatted}"
+                        return (
+                            cleaned,
+                            "unknown",
+                            "raw_unmatched",
+                            0.0,
+                            f"ambiguous alias match {where} for {cleaned!r}: {exc_msg}",
+                        )
+                    if len(hits_by_idx) == 1:
+                        hit_net, hit_host = next(iter(hits_by_idx.values()))
+                        out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
+                        return (hit_host, out_net, "alias", 1.0, None)
+
         for tok in (norm_tok, skey):
             if tok and tok in aliases.alias_to_canonical:
                 canon_norm = aliases.alias_to_canonical[tok]
@@ -1283,33 +1380,34 @@ def match_endpoint_device(
                 return (aliases.display_canonical[tok], pref_net or "unknown", "exact", 1.0, None)
 
     # 3) Controlled 1..3-segment location_prefix match (strictly unambiguous only)
-    if csv_candidates:
+    if cand_index is not None:
         raw_stems: dict[str, int] = {}
         for stripped_count, stem in strip_location_prefixes(cleaned):
             raw_stems.setdefault(stem, stripped_count)
 
-        def _prefix_matches_in_pool(pool: Sequence[tuple[str, str]]) -> list[tuple[str, str, int]]:
+        def _prefix_matches_for_scope(scope_net: Optional[str]) -> list[tuple[str, str, int]]:
             hits: dict[tuple[str, str], int] = {}
-            for cand_net, cand_host in pool:
-                cand_skey = device_identity.short_key(cand_host)
-                if cand_skey in raw_stems:
-                    steps = raw_stems[cand_skey]
-                    hits[(cand_net, cand_host)] = min(hits.get((cand_net, cand_host), 99), steps)
-                for cand_steps, cand_stem in strip_location_prefixes(cand_host):
-                    if cand_stem == skey:
-                        hits[(cand_net, cand_host)] = min(
-                            hits.get((cand_net, cand_host), 99), cand_steps
-                        )
+            for stem, steps in raw_stems.items():
+                stem_cands = (
+                    cand_index.by_net_skey.get((scope_net, stem), ())
+                    if scope_net is not None
+                    else cand_index.by_skey.get(stem, ())
+                )
+                for cand_pair in stem_cands:
+                    hits[cand_pair] = min(hits.get(cand_pair, 99), steps)
+            cand_stem_hits = (
+                cand_index.by_net_stem.get((scope_net, skey), ())
+                if scope_net is not None
+                else cand_index.by_stem.get(skey, ())
+            )
+            for c_net, c_host, c_steps in cand_stem_hits:
+                cand_pair = (c_net, c_host)
+                hits[cand_pair] = min(hits.get(cand_pair, 99), c_steps)
             return [(n, h, s) for (n, h), s in hits.items()]
 
-        scoped_pool = (
-            [(n, h) for n, h in csv_candidates if n == pref_net]
-            if pref_net is not None
-            else list(csv_candidates)
-        )
-        prefix_hits = _prefix_matches_in_pool(scoped_pool)
+        prefix_hits = _prefix_matches_for_scope(pref_net)
         if not prefix_hits and pref_net is not None:
-            prefix_hits = _prefix_matches_in_pool(csv_candidates)
+            prefix_hits = _prefix_matches_for_scope(None)
 
         if len(prefix_hits) == 1:
             hit_net, hit_host, steps = prefix_hits[0]
@@ -1332,13 +1430,87 @@ def match_endpoint_device(
 # ── Worksheet header & column detection ──────────────────────────────────────
 
 
+def _canonical_name_header_key(value: object) -> str:
+    cleaned = _clean_cell(value)
+    if not cleaned or _is_port_header(cleaned):
+        return ""
+    no_parens = _HEADER_PARENS_RE.sub(" ", cleaned)
+    compact = re.sub(r"[\s_-]+", "", no_parens).casefold()
+    compact = re.sub(r"(name)[12]$", r"\1", compact)
+    compact = _HEADER_SIDE_PREFIX_RE.sub("", compact)
+    return compact if compact in _EXTENDED_NAME_HEADER_KEYS else ""
+
+
+def _select_preferred_side_names(
+    cols: Sequence[int],
+    row_vals: Mapping[int, str],
+) -> tuple[int, ...]:
+    primary = [
+        col
+        for col in cols
+        if _canonical_name_header_key(row_vals.get(col, "")) in _PRIMARY_NAME_HEADER_KEYS
+    ]
+    return tuple(primary if primary else cols)
+
+
+def _canonicalize_side_header_values(
+    values: Mapping[int, str],
+    src_side: _EndpointSide,
+    dst_side: _EndpointSide,
+) -> dict[int, str]:
+    normalized = dict(values)
+    for col in (*src_side.names, *dst_side.names):
+        canon = _canonical_name_header_key(values.get(col, ""))
+        if canon and _name_header_key(values.get(col, "")) != canon:
+            normalized[col] = canon
+    return normalized
+
+
+def _is_subrow_device_header(value: object) -> bool:
+    cleaned = _clean_cell(value)
+    if not cleaned or _is_port_header(cleaned):
+        return False
+    return bool(_canonical_name_header_key(cleaned) or _SUBROW_END_DEVICE_RE.fullmatch(cleaned))
+
+
+def _advance_dual_header_subrow(
+    rows: Sequence[tuple[int, Mapping[int, str]]],
+    layout: _DetectedSheetLayout,
+) -> _DetectedSheetLayout:
+    next_row_num = layout.header_row_1based + 1
+    next_vals = next((vals for rno, vals in rows[:26] if rno == next_row_num), None)
+    if next_vals is None:
+        return layout
+    if not (
+        _is_port_header(next_vals.get(layout.src_side.port, ""))
+        and _is_port_header(next_vals.get(layout.dst_side.port, ""))
+    ):
+        return layout
+    for side in (layout.src_side, layout.dst_side):
+        non_empty = [next_vals.get(col, "") for col in side.names if _clean_cell(next_vals.get(col, ""))]
+        if not non_empty or not all(_is_subrow_device_header(cell) for cell in non_empty):
+            return layout
+    merged_headers = dict(next_vals)
+    merged_headers.update(layout.header_values)
+    return _DetectedSheetLayout(
+        header_row_1based=next_row_num,
+        header_values=merged_headers,
+        src_side=layout.src_side,
+        dst_side=layout.dst_side,
+        detected_columns=layout.detected_columns,
+    )
+
+
 def _location_columns(
     header: Mapping[int, str],
     first_name_col: int,
 ) -> tuple[Optional[int], Optional[int], Optional[int]]:
-    floor_col = first_name_col - 3
-    rack_col = first_name_col - 2
-    unit_col = first_name_col - 1
+    anchor = first_name_col
+    while _canonical_name_header_key(header.get(anchor - 1, "")) in _ALIAS_NAME_HEADER_KEYS:
+        anchor -= 1
+    floor_col = anchor - 3
+    rack_col = anchor - 2
+    unit_col = anchor - 1
     if _normalize_header(header.get(floor_col, "")) != "floor":
         floor_col = None
     if _normalize_header(header.get(rack_col, "")) != "rack":
@@ -1358,17 +1530,19 @@ def _detect_adjacent_sides(
                 continue
             names: list[int] = []
             candidate = column - 1
-            while _name_header_key(values.get(candidate, "")) in _NAME_HEADER_KEYS:
+            while _canonical_name_header_key(values.get(candidate, "")):
                 names.insert(0, candidate)
                 candidate -= 1
             if names:
-                sides.append(_EndpointSide(tuple(names), column))
+                preferred = _select_preferred_side_names(names, values)
+                sides.append(_EndpointSide(preferred, column))
         if len(sides) >= 2:
+            src_side, dst_side = sides[0], sides[1]
             return _DetectedSheetLayout(
                 header_row_1based=row_number,
-                header_values=values,
-                src_side=sides[0],
-                dst_side=sides[1],
+                header_values=_canonicalize_side_header_values(values, src_side, dst_side),
+                src_side=src_side,
+                dst_side=dst_side,
                 detected_columns=True,
             )
     return None
@@ -1411,7 +1585,7 @@ def _detect_section_two_row_sides(
                 col
                 for col in range(lo, hi)
                 if (
-                    _name_header_key(r2_vals.get(col, "")) in _NAME_HEADER_KEYS
+                    bool(_canonical_name_header_key(r2_vals.get(col, "")))
                     or "name" in _normalize_header(r2_vals.get(col, ""))
                 )
                 and not _is_port_header(r2_vals.get(col, ""))
@@ -1426,14 +1600,14 @@ def _detect_section_two_row_sides(
                 port_cols = [col for col in range(lo, hi) if _is_port_header(r2_vals.get(col, ""))]
             if not name_cols or not port_cols:
                 return None
-            return _EndpointSide(tuple(name_cols), port_cols[0])
+            return _EndpointSide(_select_preferred_side_names(name_cols, r2_vals), port_cols[0])
 
         src_side = _side_in_span(src_start, dst_start)
         dst_side = _side_in_span(dst_start, max_col)
         if src_side is not None and dst_side is not None:
             return _DetectedSheetLayout(
                 header_row_1based=r2_num,
-                header_values=r2_vals,
+                header_values=_canonicalize_side_header_values(r2_vals, src_side, dst_side),
                 src_side=src_side,
                 dst_side=dst_side,
                 detected_columns=True,
@@ -1446,8 +1620,11 @@ def _detect_sheet_layout(
 ) -> Optional[_DetectedSheetLayout]:
     adjacent = _detect_adjacent_sides(rows)
     if adjacent is not None:
-        return adjacent
-    return _detect_section_two_row_sides(rows)
+        return _advance_dual_header_subrow(rows, adjacent)
+    section_layout = _detect_section_two_row_sides(rows)
+    if section_layout is not None:
+        return _advance_dual_header_subrow(rows, section_layout)
+    return None
 
 
 def _choose_multi_name_label(

@@ -938,8 +938,13 @@ def build_cable_inventory(ibdiagnet_dir: Path) -> pd.DataFrame:
     disc = _build_disconnected_cable_rows(
         ibdiagnet_dir, cable, matched_keys, matched_sns, ntmap,
     )
-    if not disc.empty:
-        result = pd.concat([result, disc], ignore_index=True)
+    if not disc.empty and not disc.isna().all(axis=None):
+        if result.empty or result.isna().all(axis=None):
+            result = disc.reindex(columns=result.columns).copy()
+        else:
+            left = result.dropna(axis=1, how="all")
+            right = disc.dropna(axis=1, how="all")
+            result = pd.concat([left, right], ignore_index=True).reindex(columns=result.columns)
         result = result.sort_values(["Src Device", "Src Port"]).reset_index(drop=True)
 
     return result if not result.empty else pd.DataFrame()
