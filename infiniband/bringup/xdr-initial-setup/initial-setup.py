@@ -1290,13 +1290,21 @@ def usable(value: str) -> bool:
 
 def normalize_mac(value: str, *, field: str) -> str:
     """Return a lowercase colon-delimited MAC, or empty for an omitted value."""
-    raw = clean(value)
-    if not usable(raw):
-        return ""
-    compact = re.sub(r"[.:-]", "", raw)
-    if not re.fullmatch(r"[0-9a-fA-F]{12}", compact):
-        raise SetupError(f"invalid {field}: {raw!r}")
-    return ":".join(compact[index:index + 2] for index in range(0, 12, 2)).casefold()
+    raw = "" if value is None else str(value)
+    try:
+        device_identity = _import_tools("tools.device_identity")
+    except SetupError:
+        text = raw.strip()
+        if text.casefold() in NA_VALUES:
+            return ""
+        compact = re.sub(r"[.:-]", "", text)
+        if not re.fullmatch(r"[0-9a-fA-F]{12}", compact):
+            raise SetupError(f"invalid {field}: {text!r}")
+        return ":".join(compact[index:index + 2] for index in range(0, 12, 2)).lower()
+    try:
+        return device_identity.normalize_mac(raw)
+    except ValueError as exc:
+        raise SetupError(f"invalid {field}: {raw.strip()!r}") from exc
 
 
 def normalize_name(value: str) -> str:
