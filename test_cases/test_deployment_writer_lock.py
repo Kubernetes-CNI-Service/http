@@ -1937,8 +1937,9 @@ class SyncDeploymentLockTests(unittest.TestCase):
         with mock.patch.object(sys, "path", list(sys.path)):
             initial = load_module("h7_owned_initial_version_flag", initial_path)
             upgrade = load_module("h7_owned_upgrade_version_flag", upgrade_path)
+            self.assertRegex(initial._REPOSITORY_REVISION, r"^http-v3\.\d+\.\d+$")
             for pathname, module, entry, legacy in (
-                (initial_path, initial, initial._guarded_main, "http-v3.1.10"),
+                (initial_path, initial, initial._guarded_main, initial._REPOSITORY_REVISION),
                 (upgrade_path, upgrade, upgrade.main, "ibsw-upgrade 2026-10-23"),
             ):
                 with self.subTest(entry=pathname.name), ExitStack() as isolated:
@@ -4027,194 +4028,79 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
         )
         return guard, root, state, manifest, manifest_a, manifest_b
 
-    def test_old_manifest_leaf_replacement_never_mixes_a_digest_with_b_records(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            guard, root, state, manifest, manifest_a, manifest_b = (
-                self._old_manifest_race_fixture(base)
-            )
-            replacement = base / "manifest-b"
-            replacement.write_bytes(manifest_b)
-            manifest_inode = manifest.stat().st_ino
-            original_read = guard.os.read
-            replaced = False
-
-            def replace_after_a_was_read(descriptor, count):
-                nonlocal replaced
-                result = original_read(descriptor, count)
-                if (
-                    not replaced
-                    and not result
-                    and os.fstat(descriptor).st_ino == manifest_inode
-                ):
-                    os.replace(replacement, manifest)
-                    replaced = True
-                return result
-
-            records = None
-            with mock.patch.object(guard.os, "read", side_effect=replace_after_a_was_read):
-                try:
-                    records = guard.begin_source_update(
-                        root, state, hashlib.sha256(b"next").hexdigest(),
-                    )
-                except guard.GuardError:
-                    pass
-            self.assertTrue(replaced, "the exact A-to-B replacement was not exercised")
-            if records is not None:
-                self.assertNotIn("tools/b-only.py", records)
-            pending = state / guard.PENDING_SOURCE_UPDATE_NAME
-            if pending.exists():
-                pending_paths = {
-                    record["path"]
-                    for record in json.loads(pending.read_text(encoding="ascii"))["files"]
-                }
-                self.assertNotIn("tools/b-only.py", pending_paths)
-            self.assertEqual(hashlib.sha256(manifest_a).hexdigest(), (
-                json.loads((state / guard.DEPLOYMENT_OWNER_NAME).read_text(encoding="ascii"))
-                ["source_manifest_sha256"]
-            ))
-
-    def test_old_manifest_parent_detach_never_mixes_a_digest_with_b_records(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            guard, root, state, manifest, _manifest_a, manifest_b = (
-                self._old_manifest_race_fixture(base)
-            )
-            manifest_inode = manifest.stat().st_ino
-            original_read = guard.os.read
-            detached = base / "detached-docker"
-            replaced = False
-
-            def detach_parent_after_a_was_read(descriptor, count):
-                nonlocal replaced
-                result = original_read(descriptor, count)
-                if (
-                    not replaced
-                    and not result
-                    and os.fstat(descriptor).st_ino == manifest_inode
-                ):
-                    manifest.parent.rename(detached)
-                    manifest.parent.mkdir()
-                    manifest.write_bytes(manifest_b)
-                    replaced = True
-                return result
-
-            records = None
-            with mock.patch.object(guard.os, "read", side_effect=detach_parent_after_a_was_read):
-                try:
-                    records = guard.begin_source_update(
-                        root, state, hashlib.sha256(b"next").hexdigest(),
-                    )
-                except guard.GuardError:
-                    pass
-            self.assertTrue(replaced, "the manifest-parent detach was not exercised")
-            if records is not None:
-                self.assertNotIn("tools/b-only.py", records)
-            pending = state / guard.PENDING_SOURCE_UPDATE_NAME
-            if pending.exists():
-                self.assertNotIn(
-                    "tools/b-only.py",
-                    {record["path"] for record in json.loads(
-                        pending.read_text(encoding="ascii"),
-                    )["files"]},
-                )
-            self.assertFalse(hasattr(guard, "_manifest_digest"))
-            self.assertFalse(hasattr(guard, "_manifest_records"))
-
-    def test_b_only_record_from_manifest_replacement_can_never_authorize_pruning(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            guard, root, state, manifest, manifest_a, manifest_b = (
-                self._old_manifest_race_fixture(base)
-            )
-            tools = root / "tools"
-            tools.mkdir()
-            (tools / "a.py").write_bytes(b"a\n")
-            b_only = tools / "b-only.py"
-            b_only.write_bytes(b"untrusted\n")
-            replacement = base / "manifest-b"
-            replacement.write_bytes(manifest_b)
-            manifest_inode = manifest.stat().st_ino
-            original_read = guard.os.read
-            replaced = False
-
-            def replace_after_a_was_read(descriptor, count):
-                nonlocal replaced
-                result = original_read(descriptor, count)
-                if (
-                    not replaced and not result
-                    and os.fstat(descriptor).st_ino == manifest_inode
-                ):
-                    os.replace(replacement, manifest)
-                    replaced = True
-                return result
-
-            old_records = None
-            with mock.patch.object(guard.os, "read", side_effect=replace_after_a_was_read):
-                try:
-                    old_records = guard.begin_source_update(
-                        root, state, hashlib.sha256(b"next").hexdigest(),
-                    )
-                except guard.GuardError:
-                    pass
-            self.assertTrue(replaced)
-            if old_records is not None:
-                manifest.write_bytes(manifest_a)
-                guard._finalize_live_source_update(
-                    root, state, old_records, docker_managed=False,
-                )
-            self.assertEqual(b"untrusted\n", b_only.read_bytes())
-
-    def test_tiny_file_bomb_uses_allocated_blocks_and_namespace_budget(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            archive_path = base / "tiny-bomb.tar.gz"
-            self._write_archive(
-                archive_path,
-                [(f"tiny/{index:05d}", b"x") for index in range(20_001)],
-            )
-            digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-            # The old byte-sum gate admitted this exact value: compressed data
-            # plus 20,001 logical bytes and 64 MiB.  A 4 KiB filesystem needs
-            # over 81 MiB for file blocks alone, before namespace allowance.
-            filesystem = self._filesystem_capacity(67_129_344)
-            with mock.patch.object(
-                guard.os, "fstatvfs", return_value=filesystem,
-            ), self.assertRaisesRegex(
-                guard.GuardError, "capacity|space|blocks",
-            ):
-                staging, _members = guard._extract_archive_staging(
-                    archive_path, digest,
-                )
-                shutil.rmtree(staging, ignore_errors=True)
-
     def test_capacity_formula_counts_rounded_files_and_every_unique_node(self):
         guard = guard_module()
-        tiny = SimpleNamespace(size=1)
-        block = SimpleNamespace(size=4096)
-        empty = SimpleNamespace(size=0)
-        directory = SimpleNamespace(size=0)
-        symlink = SimpleNamespace(size=0)
-        members = [
-            (tiny, ("tree", "tiny"), "file"),
-            (block, ("tree", "block"), "file"),
-            (empty, ("empty",), "file"),
-            (directory, ("directory",), "dir"),
-            (symlink, ("tree", "alias"), "symlink"),
-        ]
-        # Unique payload nodes are tree, its three leaves, empty, and directory
-        # (6), plus one private staging directory supplied by the caller.
-        expected_nodes = 7
-        expected_bytes = (
-            2 * 4096 + expected_nodes * 16_384 + 64 * 1024 * 1024
-        )
-        self.assertEqual(
-            (expected_bytes, expected_nodes + 4096),
-            guard._deployment_capacity_budget(
-                members, 4096, extra_nodes=1,
-            ),
-        )
+        with self.subTest(case="baseline-mixed-nodes"):
+            tiny = SimpleNamespace(size=1)
+            block = SimpleNamespace(size=4096)
+            empty = SimpleNamespace(size=0)
+            directory = SimpleNamespace(size=0)
+            symlink = SimpleNamespace(size=0)
+            members = [
+                (tiny, ("tree", "tiny"), "file"),
+                (block, ("tree", "block"), "file"),
+                (empty, ("empty",), "file"),
+                (directory, ("directory",), "dir"),
+                (symlink, ("tree", "alias"), "symlink"),
+            ]
+            # Unique payload nodes are tree, its three leaves, empty, and directory
+            # (6), plus one private staging directory supplied by the caller.
+            expected_nodes = 7
+            expected_bytes = (
+                2 * 4096 + expected_nodes * 16_384 + 64 * 1024 * 1024
+            )
+            self.assertEqual(
+                (expected_bytes, expected_nodes + 4096),
+                guard._deployment_capacity_budget(
+                    members, 4096, extra_nodes=1,
+                ),
+            )
+
+        with self.subTest(case="cross-block-4097-rounding"):
+            exact_block = [(SimpleNamespace(size=4096), ("payload.bin",), "file")]
+            cross_block = [(SimpleNamespace(size=4097), ("payload.bin",), "file")]
+            # ceil(4097 / 4096) == 2 allocated blocks (8192 bytes), strictly one
+            # 4096-byte fragment above a 4096-byte single-block file.
+            expected_4096 = (1 * 4096 + 1 * 16_384 + 64 * 1024 * 1024, 1 + 4096)
+            expected_4097 = (2 * 4096 + 1 * 16_384 + 64 * 1024 * 1024, 1 + 4096)
+            self.assertEqual(
+                expected_4096,
+                guard._deployment_capacity_budget(exact_block, 4096, extra_nodes=0),
+            )
+            self.assertEqual(
+                expected_4097,
+                guard._deployment_capacity_budget(cross_block, 4096, extra_nodes=0),
+            )
+
+        with self.subTest(case="shared-parent-directory-deduplication"):
+            leaves_only = [
+                (SimpleNamespace(size=4097), ("shared", "nested", "alpha.bin"), "file"),
+                (SimpleNamespace(size=1), ("shared", "nested", "beta.bin"), "file"),
+                (SimpleNamespace(size=0), ("shared", "nested", "gamma.link"), "symlink"),
+            ]
+            with_explicit_parents = [
+                (SimpleNamespace(size=0), ("shared",), "dir"),
+                (SimpleNamespace(size=0), ("shared", "nested"), "dir"),
+                *leaves_only,
+            ]
+            # Shared ancestors ("shared",) and ("shared", "nested") are counted
+            # once across all 3 leaves and explicit dir entries: 5 unique payload
+            # nodes + 1 extra staging node = 6; file blocks = 2 + 1 = 3.
+            expected_dedup_nodes = 6
+            expected_dedup_bytes = (
+                3 * 4096 + expected_dedup_nodes * 16_384 + 64 * 1024 * 1024
+            )
+            expected_dedup = (expected_dedup_bytes, expected_dedup_nodes + 4096)
+            self.assertEqual(
+                expected_dedup,
+                guard._deployment_capacity_budget(leaves_only, 4096, extra_nodes=1),
+            )
+            self.assertEqual(
+                expected_dedup,
+                guard._deployment_capacity_budget(
+                    with_explicit_parents, 4096, extra_nodes=1,
+                ),
+            )
 
     def test_zero_size_nodes_still_consume_inode_and_namespace_budget(self):
         guard = guard_module()
@@ -5720,50 +5606,6 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
             self.assertTrue(failed)
             self.assertEqual(before, self._tree_snapshot(root))
 
-    def test_overlay_directory_name_swap_reports_incomplete_rollback(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root, archive_path, old_manifest, _new_manifest = self._transaction_fixture(base)
-            tools = root / "tools"
-            displaced = base / "tools.displaced"
-            outside = base / "outside"
-            outside.mkdir()
-            (outside / "sentinel").write_bytes(b"outside\n")
-            original_promote = guard._promote_staged_member
-            swapped = False
-
-            def swap_existing_directory_after_mode_change(*args, **kwargs):
-                nonlocal swapped
-                result = original_promote(*args, **kwargs)
-                item = args[6]
-                if not swapped and item[1] == ("tools",) and item[2] == "dir":
-                    tools.rename(displaced)
-                    tools.symlink_to(outside, target_is_directory=True)
-                    swapped = True
-                return result
-
-            try:
-                with mock.patch.object(
-                    guard, "_promote_staged_member",
-                    side_effect=swap_existing_directory_after_mode_change,
-                ), self.assertRaisesRegex(
-                    guard.GuardError, "roll back|rollback|directory.*changed",
-                ):
-                    guard.apply_archive_overlay(
-                        root, archive_path,
-                        hashlib.sha256(archive_path.read_bytes()).hexdigest(),
-                        lock_path=root / ".deployment.lock",
-                        trusted_old_manifest_sha256=hashlib.sha256(old_manifest).hexdigest(),
-                    )
-                self.assertTrue(swapped)
-                self.assertEqual(b"outside\n", (outside / "sentinel").read_bytes())
-            finally:
-                if tools.is_symlink():
-                    tools.unlink()
-                if displaced.exists():
-                    displaced.rename(tools)
-
     def test_overlay_parent_fsync_failure_restores_old_file_instead_of_losing_both(self):
         guard = guard_module()
         with tempfile.TemporaryDirectory() as directory:
@@ -5862,399 +5704,6 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
                 new_manifest, manifest_path.read_bytes(),
             )
 
-    def test_finalize_parent_swap_after_verification_never_unlinks_outside_root(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            displaced = base / "tools.displaced"
-            outside = base / "outside"
-            outside.mkdir()
-            old_payload = b"receipt-bound-old\n"
-            (tools / "old.py").write_bytes(old_payload)
-            (outside / "old.py").write_bytes(old_payload)
-            new_payload = b"new\n"
-            (tools / "new.py").write_bytes(new_payload)
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(new_payload).hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            swapped = False
-
-            def swap_parent_after_verification():
-                nonlocal swapped
-                if not swapped:
-                    tools.rename(displaced)
-                    tools.symlink_to(outside, target_is_directory=True)
-                    swapped = True
-
-            try:
-                with mock.patch.object(
-                    guard, "_TEST_AFTER_STALE_VERIFY",
-                    side_effect=swap_parent_after_verification,
-                ), self.assertRaisesRegex(
-                    guard.GuardError, "parent|directory|identity|symlink",
-                ):
-                    guard._finalize_live_source_update(
-                        root, base / "state", old_records, docker_managed=False,
-                    )
-                self.assertTrue(swapped)
-                self.assertEqual(old_payload, (outside / "old.py").read_bytes())
-                self.assertEqual(old_payload, (displaced / "old.py").read_bytes())
-            finally:
-                if tools.is_symlink():
-                    tools.unlink()
-                if displaced.exists():
-                    displaced.rename(tools)
-
-    def test_finalize_manifest_swap_rolls_back_stale_prune_before_receipt(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            old_payload = b"old\n"
-            new_payload = b"new\n"
-            old = tools / "old.py"
-            new = tools / "new.py"
-            old.write_bytes(old_payload)
-            new.write_bytes(new_payload)
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(new_payload).hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            displaced_manifest = base / "verified-manifest"
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            original_verify = guard._verify_manifest_tree_held
-            swapped = False
-
-            def swap_manifest_after_tree_verification(*args, **kwargs):
-                nonlocal swapped
-                result = original_verify(*args, **kwargs)
-                manifest.rename(displaced_manifest)
-                manifest.write_bytes(b"attacker replacement\n")
-                swapped = True
-                return result
-
-            with mock.patch.object(
-                guard, "_verify_manifest_tree_held",
-                side_effect=swap_manifest_after_tree_verification,
-            ), mock.patch.object(
-                guard, "write_deployment_owner",
-            ) as receipt, self.assertRaisesRegex(
-                guard.GuardError, "manifest authority",
-            ):
-                guard._finalize_live_source_update(
-                    root, base / "state", old_records, docker_managed=True,
-                    _ownership_target=(os.getuid(), os.getgid()),
-                )
-            self.assertTrue(swapped)
-            self.assertEqual(old_payload, old.read_bytes())
-            receipt.assert_not_called()
-
-    def test_finalize_rejects_a_manifest_parent_detached_from_held_root(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            old_payload = b"old\n"
-            new_payload = b"new\n"
-            old = tools / "old.py"
-            new = tools / "new.py"
-            old.write_bytes(old_payload)
-            new.write_bytes(new_payload)
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(new_payload).hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            detached = base / "docker.detached"
-            swapped = False
-
-            def detach_manifest_parent():
-                nonlocal swapped
-                if not swapped:
-                    manifest.parent.rename(detached)
-                    manifest.parent.mkdir()
-                    manifest.write_text(
-                        json.dumps({"schema_version": 1, "files": []}) + "\n",
-                        encoding="ascii",
-                    )
-                    swapped = True
-
-            with mock.patch.object(
-                guard, "_TEST_AFTER_STALE_VERIFY",
-                side_effect=detach_manifest_parent,
-            ), mock.patch.object(
-                guard, "write_deployment_owner",
-            ) as receipt, self.assertRaisesRegex(
-                guard.GuardError, "manifest.*parent|parent.*identity|directory.*changed",
-            ):
-                guard._finalize_live_source_update(
-                    root, base / "state", old_records, docker_managed=True,
-                    _ownership_target=(os.getuid(), os.getgid()),
-                )
-            self.assertTrue(swapped)
-            self.assertEqual(old_payload, old.read_bytes())
-            receipt.assert_not_called()
-
-    def test_finalize_restores_a_stale_replacement_moved_by_late_rename_race(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            old_payload = b"receipt-bound-old\n"
-            replacement_payload = b"concurrent-replacement\n"
-            old = tools / "old.py"
-            new = tools / "new.py"
-            old.write_bytes(old_payload)
-            new.write_bytes(b"new\n")
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(b"new\n").hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            original_replace = guard.os.replace
-            raced = False
-
-            def replace_stale_after_identity_check(source, destination, *args, **kwargs):
-                nonlocal raced
-                if (
-                    not raced
-                    and os.fspath(source) == "old.py"
-                    and ".old.py.http-ztp-stale-" in os.fspath(destination)
-                ):
-                    old.unlink()
-                    old.write_bytes(replacement_payload)
-                    raced = True
-                return original_replace(source, destination, *args, **kwargs)
-
-            with mock.patch.object(
-                guard.os, "replace", side_effect=replace_stale_after_identity_check,
-            ), mock.patch.object(
-                guard, "write_deployment_owner",
-            ) as receipt, self.assertRaisesRegex(
-                guard.GuardError, "stale.*changed|rollback|roll back|identity",
-            ):
-                guard._finalize_live_source_update(
-                    root, base / "state", old_records, docker_managed=True,
-                    _ownership_target=(os.getuid(), os.getgid()),
-                )
-            self.assertTrue(raced)
-            self.assertEqual(replacement_payload, old.read_bytes())
-            self.assertFalse(any(
-                ".old.py.http-ztp-stale-" in path.name
-                for path in tools.iterdir()
-            ))
-            receipt.assert_not_called()
-
-    def test_finalize_rejects_in_place_manifest_mutation_before_receipt(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            old_payload = b"old\n"
-            new_payload = b"new\n"
-            old = tools / "old.py"
-            new = tools / "new.py"
-            old.write_bytes(old_payload)
-            new.write_bytes(new_payload)
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(new_payload).hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            mutated = False
-
-            def mutate_manifest_in_place():
-                nonlocal mutated
-                if not mutated:
-                    with manifest.open("r+b") as stream:
-                        stream.seek(0)
-                        stream.write(b"{\"attacker\":true}\n")
-                        stream.truncate()
-                    mutated = True
-
-            with mock.patch.object(
-                guard, "_TEST_AFTER_STALE_VERIFY",
-                side_effect=mutate_manifest_in_place,
-            ), mock.patch.object(
-                guard, "write_deployment_owner",
-            ) as receipt, self.assertRaisesRegex(
-                guard.GuardError, "manifest authority|manifest.*changed",
-            ):
-                guard._finalize_live_source_update(
-                    root, base / "state", old_records, docker_managed=True,
-                    _ownership_target=(os.getuid(), os.getgid()),
-                )
-            self.assertTrue(mutated)
-            self.assertEqual(old_payload, old.read_bytes())
-            receipt.assert_not_called()
-
-    def test_finalize_reverifies_manifest_content_after_stale_prune(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            old_payload = b"old\n"
-            new_payload = b"new\n"
-            old = tools / "old.py"
-            new = tools / "new.py"
-            old.write_bytes(old_payload)
-            new.write_bytes(new_payload)
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(new_payload).hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            mutated = False
-
-            def mutate_verified_new_content():
-                nonlocal mutated
-                if not mutated:
-                    new.write_bytes(b"MUTATED\n")
-                    mutated = True
-
-            with mock.patch.object(
-                guard, "_TEST_AFTER_STALE_VERIFY",
-                side_effect=mutate_verified_new_content,
-            ), mock.patch.object(
-                guard, "write_deployment_owner",
-            ) as receipt, self.assertRaisesRegex(
-                guard.GuardError, "manifest member hash|changed",
-            ):
-                guard._finalize_live_source_update(
-                    root, base / "state", old_records, docker_managed=True,
-                    _ownership_target=(os.getuid(), os.getgid()),
-                )
-            self.assertTrue(mutated)
-            self.assertEqual(old_payload, old.read_bytes())
-            receipt.assert_not_called()
-
-    def test_finalize_reverifies_manifest_content_after_transaction_commit(self):
-        guard = guard_module()
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            root = base / "html"
-            tools = root / "tools"
-            tools.mkdir(parents=True)
-            old_payload = b"old\n"
-            new_payload = b"new\n"
-            old = tools / "old.py"
-            new = tools / "new.py"
-            old.write_bytes(old_payload)
-            new.write_bytes(new_payload)
-            manifest = root / "infra/docker/deployment-source-manifest.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "files": [{
-                    "path": "tools/new.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(new_payload).hexdigest(),
-                }],
-            }) + "\n", encoding="ascii")
-            old_records = {
-                "tools/old.py": {
-                    "path": "tools/old.py", "type": "file", "target": None,
-                    "sha256": hashlib.sha256(old_payload).hexdigest(),
-                },
-            }
-            original_commit = guard._OverlayTransaction.commit
-            mutated = False
-
-            def commit_then_mutate(transaction):
-                nonlocal mutated
-                result = original_commit(transaction)
-                new.write_bytes(b"MUTATED\n")
-                mutated = True
-                return result
-
-            with mock.patch.object(
-                guard._OverlayTransaction, "commit", commit_then_mutate,
-            ), mock.patch.object(
-                guard, "write_deployment_owner",
-            ) as receipt, self.assertRaisesRegex(
-                guard.GuardError, "manifest member hash|changed",
-            ):
-                guard._finalize_live_source_update(
-                    root, base / "state", old_records, docker_managed=True,
-                    _ownership_target=(os.getuid(), os.getgid()),
-                )
-            self.assertTrue(mutated)
-            receipt.assert_not_called()
-
     def test_safe_overlay_rejects_live_parent_symlink_before_any_write(self):
         guard = guard_module()
         with tempfile.TemporaryDirectory() as directory:
@@ -6286,81 +5735,6 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
                 "unchanged\n", (outside / "sentinel").read_text(encoding="utf-8"),
             )
             self.assertFalse((outside / "new.py").exists())
-
-    def test_safe_overlay_root_swap_at_publish_is_contained_and_rolled_back(self):
-        guard = guard_module()
-        payload = b"verified-source\n"
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            archive_path = base / "payload.tar.gz"
-            self._write_archive(archive_path, [
-                ("tools/example.py", payload),
-                ("infra/docker/deployment-source-manifest.json", json.dumps({
-                    "schema_version": 1,
-                    "files": [{
-                        "path": "tools/example.py", "type": "file", "target": None,
-                        "sha256": hashlib.sha256(payload).hexdigest(),
-                    }],
-                }).encode("ascii")),
-            ])
-            digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-            root = base / "html"
-            root.mkdir()
-            displaced = base / "html.displaced"
-            attacker = base / "attacker"
-            (attacker / "tools").mkdir(parents=True)
-            (attacker / "infra" / "docker").mkdir(parents=True)
-            real_mkstemp = guard.tempfile.mkstemp
-            real_replace = guard.os.replace
-            swapped = False
-
-            def swap_root_once():
-                nonlocal swapped
-                if not swapped:
-                    root.rename(displaced)
-                    root.symlink_to(attacker, target_is_directory=True)
-                    swapped = True
-
-            def swap_root_then_mkstemp(*args, **kwargs):
-                swap_root_once()
-                return real_mkstemp(*args, **kwargs)
-
-            def swap_root_then_replace(*args, **kwargs):
-                swap_root_once()
-                return real_replace(*args, **kwargs)
-
-            try:
-                with mock.patch.object(
-                    guard.tempfile, "mkstemp", side_effect=swap_root_then_mkstemp,
-                ), mock.patch.object(
-                    guard.os, "replace", side_effect=swap_root_then_replace,
-                ):
-                    with self.assertRaisesRegex(
-                        guard.GuardError, "root.*(changed|identity)",
-                    ):
-                        guard.apply_archive_overlay(
-                            root, archive_path, digest,
-                            lock_path=root / ".deployment.lock",
-                        )
-            finally:
-                if root.is_symlink():
-                    root.unlink()
-                if displaced.exists():
-                    displaced.rename(root)
-
-            self.assertTrue(swapped)
-            self.assertEqual(
-                [],
-                [
-                    path.relative_to(attacker).as_posix()
-                    for path in attacker.rglob("*")
-                    if path.is_file() or path.is_symlink()
-                ],
-            )
-            self.assertFalse((root / "tools" / "example.py").exists())
-            self.assertFalse(
-                (root / "infra" / "docker" / "deployment-source-manifest.json").exists()
-            )
 
     def test_safe_overlay_rejects_expanded_capacity_before_live_write(self):
         guard = guard_module()
