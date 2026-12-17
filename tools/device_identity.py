@@ -309,6 +309,29 @@ def _read_single_csv_record(lines: list[str], start_idx: int) -> tuple[list[str]
     return record, max(consumed, 1)
 
 
+_MAX_CONFLICT_OWNER_EXAMPLES = 5
+
+
+def _bounded_conflict_owners_summary(
+    group: list[_ParsedAliasRow],
+    *,
+    tier_label: str,
+    limit: int = _MAX_CONFLICT_OWNER_EXAMPLES,
+) -> Optional[str]:
+    owners_by_norm: dict[str, str] = {}
+    for item in group:
+        owners_by_norm.setdefault(item.norm_p2p, item.raw_p2p)
+    if len(owners_by_norm) <= 1:
+        return None
+    ordered = [owners_by_norm[norm] for norm in sorted(owners_by_norm)]
+    total = len(ordered)
+    shown = ", ".join(repr(name) for name in ordered[:limit])
+    remaining = total - len(ordered[:limit])
+    if remaining > 0:
+        return f"claimed by {total} {tier_label} devices: {shown}, ... (+{remaining} more)"
+    return f"claimed by {total} {tier_label} devices: {shown}"
+
+
 def parse_device_aliases_bytes(
     data: bytes,
     *,
@@ -503,19 +526,23 @@ def parse_device_aliases_bytes(
     for r in manual_dedup:
         manual_by_alias.setdefault(r.norm_alias, []).append(r)
 
+    manual_conflict_summaries: dict[str, str] = {}
+    for alias_key, group in manual_by_alias.items():
+        summary = _bounded_conflict_owners_summary(group, tier_label="manual")
+        if summary is not None:
+            manual_conflict_summaries[alias_key] = summary
+
     accepted_manual: list[_ParsedAliasRow] = []
     manual_alias_owner: dict[str, str] = {}
-    manual_conflicted_aliases: set[str] = set()
+    manual_conflicted_aliases: set[str] = set(manual_conflict_summaries)
     for r in manual_dedup:
-        group = manual_by_alias[r.norm_alias]
-        if len({item.norm_p2p for item in group}) > 1:
-            manual_conflicted_aliases.add(r.norm_alias)
-            owners = ", ".join(item.raw_p2p for item in group)
+        conflict_summary = manual_conflict_summaries.get(r.norm_alias)
+        if conflict_summary is not None:
             _add_diag(
                 r.lineno,
                 r.raw_row,
                 "alias_conflicts_owner",
-                f"alias {r.raw_alias!r} is claimed by multiple manual devices: {owners}",
+                f"alias {r.raw_alias!r} is {conflict_summary}",
             )
         else:
             accepted_manual.append(r)
@@ -576,16 +603,21 @@ def parse_device_aliases_bytes(
     for r in auto_dedup:
         auto_by_alias.setdefault(r.norm_alias, []).append(r)
 
+    auto_conflict_summaries: dict[str, str] = {}
+    for alias_key, group in auto_by_alias.items():
+        summary = _bounded_conflict_owners_summary(group, tier_label="auto")
+        if summary is not None:
+            auto_conflict_summaries[alias_key] = summary
+
     accepted_auto: list[_ParsedAliasRow] = []
     for r in auto_dedup:
-        group = auto_by_alias[r.norm_alias]
-        if len({item.norm_p2p for item in group}) > 1:
-            owners = ", ".join(item.raw_p2p for item in group)
+        conflict_summary = auto_conflict_summaries.get(r.norm_alias)
+        if conflict_summary is not None:
             _add_diag(
                 r.lineno,
                 r.raw_row,
                 "alias_conflicts_owner",
-                f"alias {r.raw_alias!r} is claimed by multiple auto devices: {owners}",
+                f"alias {r.raw_alias!r} is {conflict_summary}",
             )
         else:
             accepted_auto.append(r)
