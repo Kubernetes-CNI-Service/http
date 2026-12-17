@@ -47,7 +47,7 @@ PRIVATE_DOCUMENT_PATHS = (
 )
 PRIVATE_TIER_SKIP_REASON = "private documentation tier absent in public checkout"
 PRIVATE_INVENTORY_REPAIR = (
-    "test_cases.test_private_documentation_contract:PRIVATE_DOCUMENT_PATHS"
+    "test_cases.private_documentation_contract:PRIVATE_DOCUMENT_PATHS"
 )
 
 

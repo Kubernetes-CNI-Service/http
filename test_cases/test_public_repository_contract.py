@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
 import struct
 import subprocess
@@ -1178,6 +1179,72 @@ class PublicRepositoryWorkflowContractTest(unittest.TestCase):
         self.assertIn("旧项目 A 的 87 条错位链接", normalized)
         self.assertIn("旧项目 B 的 3008 条 `#ERROR!`", normalized)
         self.assertIn("不是“legacy 成功”证据", normalized)
+
+    def test_real_owned_git_clone_and_detach_create_public_modes_not_parent_umask(self):
+        git = shutil.which("git", path=os.confstr("CS_PATH") or os.defpath) or "git"
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        environment.update(
+            GIT_CONFIG=os.devnull,
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_NO_REPLACE_OBJECTS="1",
+        )
+
+        def run_git(cwd: Path, *arguments: str) -> str:
+            result = subprocess.run(
+                [git, "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
+                 "-C", str(cwd), *arguments],
+                env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, check=False, timeout=10,
+                umask=0o022,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            return result.stdout
+
+        previous = os.umask(0o077)
+        try:
+            with tempfile.TemporaryDirectory(prefix="http-public-mode-fixture-") as directory:
+                base = Path(directory)
+                self.assertEqual(0o700, stat.S_IMODE(base.stat().st_mode))
+                source = base / "source"
+                source.mkdir(mode=0o700)
+                regular = source / "plain.txt"
+                executable = source / "program.sh"
+                run_git(source, "init", "--quiet")
+                anchor = ""
+                for label in (b"first\n", b"second\n"):
+                    regular.write_bytes(label)
+                    regular.chmod(0o644)
+                    executable.write_bytes(b"#!/bin/sh\n# " + label)
+                    executable.chmod(0o755)
+                    run_git(source, "add", "--", "plain.txt", "program.sh")
+                    run_git(
+                        source, "-c", "user.name=Public Mode Fixture",
+                        "-c", "user.email=public-mode@example.invalid",
+                        "commit", "--quiet", "-m", label.decode("ascii").strip(),
+                    )
+                    if label == b"first\n":
+                        anchor = run_git(source, "rev-parse", "HEAD").strip()
+                checkout = base / "repository"
+                run_git(source, "clone", "--quiet", "--no-local", str(source), str(checkout))
+                self.assertEqual(b"second\n", (checkout / "plain.txt").read_bytes())
+                self.assertEqual(0o644, stat.S_IMODE((checkout / "plain.txt").stat().st_mode))
+                self.assertEqual(0o755, stat.S_IMODE((checkout / "program.sh").stat().st_mode))
+                self.assertEqual(0o755, stat.S_IMODE(checkout.stat().st_mode))
+                run_git(checkout, "checkout", "--quiet", "--detach", anchor)
+                self.assertEqual(b"first\n", (checkout / "plain.txt").read_bytes())
+                self.assertEqual(b"#!/bin/sh\n# first\n", (checkout / "program.sh").read_bytes())
+                self.assertEqual(0o644, stat.S_IMODE((checkout / "plain.txt").stat().st_mode))
+                self.assertEqual(0o755, stat.S_IMODE((checkout / "program.sh").stat().st_mode))
+                self.assertEqual(0o700, stat.S_IMODE(base.stat().st_mode))
+                current = os.umask(0o077)
+                os.umask(current)
+                self.assertEqual(0o077, current)
+        finally:
+            os.umask(previous)
+        restored = os.umask(previous)
+        os.umask(restored)
+        self.assertEqual(previous, restored)
 
 
 if __name__ == "__main__":

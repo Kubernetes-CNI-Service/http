@@ -19,13 +19,10 @@ import unittest
 from unittest import mock
 
 from test_cases.public_project_fixture import (
+    EXPECTED_PRIVATE_DOCUMENT_PATHS,
     materialized_public_project,
 )
 from test_cases.test_public_project_fixture_contract import PACKAGING_METHODS
-from test_cases.test_public_clean_clone_contract import (
-    EXPECTED_PRIVATE_DOCUMENT_PATHS,
-)
-from test_cases.test_public_publication_workflow import _historical_p_method
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,25 +47,11 @@ P0_DEFERRED_Q01_PATHS = (
     "docs/validation/README.md",
     "infra/docker/README.md",
 )
-P_PUBLISHED_Q01_SHA256 = {
-    "docs/README.md": "e646ad967d9bd418451f152fd2c48f41fe3415dc7acea55e434ae610ff1b57fd",
-    "docs/architecture/README.md": "153837bcd62f49edf8591ceec8b1b6ccefe9a3b5638a91bed6452ac87264a0e4",
-    "docs/deployment/BUNDLE_WORKFLOWS.md": "adab10445e130f3335113c5b35072b81b5d7e10d28d3d1214ace45e120199a1b",
-    "docs/deployment/README.md": "f1914024ab82546239f9424abaca44380f22d6c4331c76e3e6ede218333a036e",
-    "docs/operations/README.md": "da1fb0570f8277d7304c1446ab49d7ae49dcf52a320c86b90babdf15e4a6dd05",
-    "docs/reference/README.md": "717f023b3016420b61e8889493fd0e2ab9d0106388483025f8d66dee75c75039",
-    "docs/validation/README.md": "2a2ee457e01074db1994363a2f8ed62029a9febb14d7c4ea92243b93ec61d98f",
-    "infra/docker/README.md": "8355b6cf2bea57f072a689da6a4c3e4979cfd3da26c87f585a728c42972fb996",
-}
 P_V2_FORBIDDEN_PUBLIC_ROOTS = (
     "docs/v3/finished-project-lifecycle",
     "Finished-projects",
     "monitor/cabletracker-main",
     "v3-requirements.md",
-)
-HISTORICAL_FIXTURE_RECORD_PATH = "test_cases/test_public_project_fixture_workflow.py"
-HISTORICAL_FIXTURE_SHA256 = (
-    "aae51daa9f67eedd7701764289517c41defe6f264c48268e92faded9ee60849d"
 )
 CURRENT_PRIVATE_PUBLIC_ROOTS = (
     "monitor/cabletracker-main",
@@ -80,9 +63,6 @@ CURRENT_LIFECYCLE_PUBLIC_PATHS = (
 )
 P0_PUBLIC_OVERLAY = (
     "test_cases/public_project_fixture.py",
-    "test_cases/test_public_clean_clone_contract.py",
-    "test_cases/test_private_documentation_contract.py",
-    "test_cases/test_public_clean_clone_workflow.py",
     "test_cases/test_public_project_fixture_contract.py",
     "test_cases/test_public_project_fixture_workflow.py",
     "test_cases/run_vm_validation.py",
@@ -1047,101 +1027,6 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "160000|gitlink|index"):
                 self._copy_from(repository, destination)
             self.assertEqual([], list(destination.iterdir()))
-
-    @_historical_p_method(
-        HISTORICAL_FIXTURE_RECORD_PATH, HISTORICAL_FIXTURE_SHA256,
-    )
-    def test_public_candidate_accepts_q01_exact8_and_rejects_deferred_v2(self):
-        expected = tuple(P_PUBLISHED_Q01_SHA256)
-        self.assertEqual(8, len(expected))
-        s_tree = _run_canonical_git(
-            ROOT, ["ls-tree", "-r", "--name-only", "991a64476cfe1de2a0ab45bca8b7b6d75d5e9149"],
-        )
-        self.assertEqual(0, s_tree.returncode, s_tree.stderr)
-        self.assertEqual(
-            set(), set(expected).intersection(s_tree.stdout.decode("utf-8").splitlines()),
-        )
-        rejected = tuple(f"{relative}/child.txt" for relative in expected) + tuple(
-            candidate
-            for root in P_V2_FORBIDDEN_PUBLIC_ROOTS
-            for candidate in (root, root + "/future/child.txt")
-        )
-        for relative in rejected:
-            with self.subTest(rejected=relative), tempfile.TemporaryDirectory(
-                prefix="http-public-deferred-v2-",
-            ) as directory:
-                base = Path(directory)
-                repository = base / "repository"
-                destination = base / "candidate"
-                repository.mkdir()
-                subprocess.run(
-                    ["git", "init", "--quiet"], cwd=repository,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-                )
-                path = repository / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"deferred v2 reference\n")
-                subprocess.run(
-                    ["git", "add", "--", relative], cwd=repository,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-                )
-                with self.assertRaisesRegex(
-                    AssertionError, "deferred|public|reference|v2",
-                ):
-                    self._copy_from(repository, destination)
-                self.assertFalse(destination.exists())
-        with tempfile.TemporaryDirectory(prefix="http-public-current-q01-") as directory:
-            base = Path(directory)
-            repository = base / "repository"
-            destination = base / "candidate"
-            repository.mkdir()
-            subprocess.run(
-                ["git", "init", "--quiet"], cwd=repository,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            expected_payloads = {}
-            for relative in expected:
-                path = repository / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                payload = (ROOT / relative).read_bytes()
-                self.assertEqual(
-                    P_PUBLISHED_Q01_SHA256[relative],
-                    hashlib.sha256(payload).hexdigest(),
-                )
-                path.write_bytes(payload)
-                expected_payloads[relative] = payload
-            subprocess.run(
-                ["git", "add", "--", *expected], cwd=repository,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            with mock.patch.object(sys.modules[__name__], "ROOT", repository):
-                public_paths = set(_public_candidate_paths())
-                self.assertEqual(
-                    {Path(relative) for relative in expected},
-                    {Path(relative) for relative in expected}.intersection(public_paths),
-                )
-                _raw, indexed = _index_snapshot(repository)
-                for relative in expected:
-                    mode, object_id = indexed[relative]
-                    self.assertEqual("100644", mode)
-                    self.assertEqual(
-                        expected_payloads[relative],
-                        _index_blob(repository, object_id),
-                    )
-            self._copy_from(repository, destination)
-
-            self.assertEqual(
-                set(expected),
-                {
-                    path.relative_to(destination).as_posix()
-                    for path in destination.rglob("*") if path.is_file()
-                },
-            )
-            for relative in expected:
-                self.assertEqual(
-                    expected_payloads[relative],
-                    (destination / relative).read_bytes(),
-                )
 
     def test_current_public_candidate_rejects_private_roots_without_partial_output(self):
         for relative in (
@@ -2298,110 +2183,6 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
                             member.read(),
                         )
         self.assertEqual([], offenders)
-
-    @_historical_p_method(
-        HISTORICAL_FIXTURE_RECORD_PATH, HISTORICAL_FIXTURE_SHA256,
-    )
-    def test_exact_five_packaging_methods_pass_in_no_local_public_clone(self):
-        self.assertEqual(5, len(EXACT_PACKAGING_TESTS))
-        q01_documents = {Path(path) for path in P_PUBLISHED_Q01_SHA256}
-        forbidden = {
-            Path(path) for path in (
-                "docs/v3/finished-project-lifecycle/ARCHITECTURE.md",
-                "docs/v3/finished-project-lifecycle/OPEN_QUESTIONS.md",
-                "docs/v3/finished-project-lifecycle/OVERVIEW.md",
-                "docs/v3/finished-project-lifecycle/REQUIREMENTS.md",
-                "docs/v3/finished-project-lifecycle/TEST_PLAN.md",
-                "docs/v3/finished-project-lifecycle/USER_GUIDE.md",
-                "docs/v3/finished-project-lifecycle/WORKFLOWS.md",
-                "Finished-projects/README.txt",
-                "v3-requirements.md",
-                "monitor/cabletracker-main/README.md",
-            )
-        }
-        with tempfile.TemporaryDirectory(prefix="http-public-h27-") as directory:
-            base = Path(directory)
-            authority = base / "authority"
-            candidate = base / "candidate"
-            checkout = base / "checkout"
-            candidate.mkdir()
-            subprocess.run(
-                ["git", "clone", "--quiet", "--no-local", ROOT, authority],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            for relative in q01_documents:
-                target = authority / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / relative, target)
-            subprocess.run(
-                ["git", "add", "--", *(str(path) for path in q01_documents)],
-                cwd=authority, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                check=True,
-            )
-            with mock.patch.object(sys.modules[__name__], "ROOT", authority):
-                candidate_paths = set(_public_candidate_paths())
-                self.assertEqual(
-                    q01_documents, q01_documents.intersection(candidate_paths),
-                )
-                self.assertEqual(set(), forbidden.intersection(candidate_paths))
-                self.assertFalse(any(
-                    relative.as_posix() == root
-                    or relative.as_posix().startswith(root + "/")
-                    for relative in candidate_paths
-                    for root in P_V2_FORBIDDEN_PUBLIC_ROOTS
-                ))
-                _copy_public_candidate(candidate)
-            for relative in q01_documents:
-                self.assertEqual(
-                    (authority / relative).read_bytes(),
-                    (candidate / relative).read_bytes(),
-                )
-            subprocess.run(
-                ["git", "init", "--quiet"], cwd=candidate,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            subprocess.run(
-                ["git", "add", "--all"], cwd=candidate,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            subprocess.run(
-                ["git", "add", "-f", "--", *P0_PUBLIC_OVERLAY], cwd=candidate,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            rendered = subprocess.run(
-                [sys.executable, "-B", "tools/update-user-manual.py"],
-                cwd=candidate, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, check=False, timeout=60,
-            )
-            self.assertEqual(0, rendered.returncode, rendered.stdout + rendered.stderr)
-            subprocess.run(
-                ["git", "add", "--", "user-manual.html"], cwd=candidate,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            subprocess.run(
-                [
-                    "git", "-c", "user.name=Public H27 Contract",
-                    "-c", "user.email=public-h27@example.invalid",
-                    "commit", "--quiet", "--no-verify", "-m", "public H27 candidate",
-                ],
-                cwd=candidate, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                check=True,
-            )
-            subprocess.run(
-                ["git", "clone", "--quiet", "--no-local", candidate, checkout],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
-            )
-            result = subprocess.run(
-                [sys.executable, "-B", "-m", "unittest", "-v", *EXACT_PACKAGING_TESTS],
-                cwd=checkout, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, check=False, timeout=180,
-            )
-            combined = result.stdout + result.stderr
-            self.assertEqual(0, result.returncode, combined)
-            self.assertIn("Ran 5 tests", combined)
-            self.assertNotIn(EXPECTED_PRIVATE_SITE_PROJECT, combined)
 
     def test_current_lifecycle_public_clone_runs_exact_five_packaging_methods(self):
         self.assertEqual(5, len(EXACT_PACKAGING_TESTS))

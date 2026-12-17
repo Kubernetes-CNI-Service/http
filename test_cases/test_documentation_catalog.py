@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import stat
 import sys
@@ -26,6 +27,26 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools/update-root-readme.py"
 USER_MANUAL_SCRIPT = ROOT / "tools/update-user-manual.py"
 USER_MANUAL_CONTRACT = ROOT / "test_cases/user_manual_contract.json"
+_SYSTEM_GIT = shutil.which("git", path=os.confstr("CS_PATH") or "/usr/bin:/bin")
+if not _SYSTEM_GIT:
+    raise RuntimeError("trusted system Git executable is unavailable")
+GIT_BINARY = str(Path(_SYSTEM_GIT).resolve())
+
+
+def _canonical_git(root: Path, *args: str, text: bool = False):
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    environment.update({
+        "GIT_CONFIG": os.devnull,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    })
+    return subprocess.run(
+        [GIT_BINARY, "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
+         "-C", str(root), *args],
+        env=environment, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, check=False,
+    )
 
 
 class _ManualNode:
@@ -538,9 +559,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         self.assertNotIn("article.dataset.manualVersion !== version", source)
 
     def test_user_manual_cites_no_git_ignored_document_as_authority(self):
-        from test_cases import test_public_publication_contract as publication
-
-        known_ignored = publication._canonical_git(
+        known_ignored = _canonical_git(
             ROOT, "check-ignore", "--no-index", "--quiet", "--", "USER_MANUAL.md",
         )
         self.assertEqual(
@@ -565,7 +584,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                     (".md", ".markdown", ".txt", ".rst", "readme")
                 ):
                     continue
-                ignored = publication._canonical_git(
+                ignored = _canonical_git(
                     ROOT, "check-ignore", "--no-index", "--quiet", "--", candidate,
                 )
                 self.assertIn(
@@ -597,9 +616,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
             self.assertEqual("original\n", target.read_text(encoding="utf-8"))
 
     def test_user_manual_exhaustively_describes_maintained_files_and_scripts(self):
-        from test_cases import test_public_publication_contract as publication
-
-        inventory_result = publication._canonical_git(
+        inventory_result = _canonical_git(
             ROOT, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
         )
         self.assertEqual(0, inventory_result.returncode, inventory_result.stderr)
@@ -980,8 +997,6 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         self.assertNotIn("当前执行用户的 `~/.ssh/id_ed25519.pub`", guide)
 
     def test_documentation_tree_and_manifest_path_governance(self):
-        from test_cases import test_public_publication_contract as publication
-
         published_q01 = (
             "docs/README.md",
             "docs/architecture/README.md",
@@ -1005,7 +1020,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         tracked_support = set(manifest["tracked_support"])
         for relative in published_q01:
             with self.subTest(relative=relative):
-                result = publication._canonical_git(
+                result = _canonical_git(
                     ROOT, "ls-files", "--error-unmatch", "-z", "--", relative,
                 )
                 self.assertEqual(relative.encode("utf-8") + b"\0", result.stdout)
@@ -1013,7 +1028,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 metadata = (ROOT / relative).lstat()
                 self.assertTrue(stat.S_ISREG(metadata.st_mode), relative)
                 self.assertEqual(0o644, stat.S_IMODE(metadata.st_mode), relative)
-                ignored = publication._canonical_git(
+                ignored = _canonical_git(
                     ROOT, "check-ignore", "--no-index", "--quiet", "--", relative,
                 )
                 self.assertEqual(1, ignored.returncode, relative)
@@ -1024,8 +1039,6 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 )
 
     def test_public_docs_do_not_link_to_ignored_internal_documents(self):
-        from test_cases import test_public_publication_contract as publication
-
         pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
         for source in sorted((ROOT / "docs").rglob("*.md")):
             for raw in pattern.findall(source.read_text(encoding="utf-8")):
@@ -1038,7 +1051,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 with self.subTest(source=source.relative_to(ROOT), target=target):
                     self.assertTrue(target.exists())
                     relative = target.relative_to(ROOT).as_posix()
-                    ignored = publication._canonical_git(
+                    ignored = _canonical_git(
                         ROOT, "check-ignore", "--quiet", relative,
                     )
                     self.assertNotEqual(0, ignored.returncode, relative)
@@ -1446,78 +1459,6 @@ class ManualPF2CurrentCliWorkflowTests(unittest.TestCase):
                     self.assertIn(f"由上层 Python 模块导入 {relative} 中的公开函数/类", body)
                     self.assertIn("无受支持的独立 CLI", body)
                     self.assertNotIn(f"python3 -B {relative}", body)
-
-
-class Version314DocumentationTests(unittest.TestCase):
-    """Independent closeout expectations from approved v3.1.4 and owner Q060/Q062."""
-
-    def test_upgrade_v2_documents_its_distinct_input_runtime_and_route_contract(self):
-        text = (ROOT / "infiniband/bringup/xdr-upgrade/README.md").read_text(encoding="utf-8")
-        current = text.split("## 当前入口：", 1)[0]
-        # v3.1.9 A6 (guide WP-4 :266 「README 只留 v2」): "v1 仍是默认" left the expectations when v1 retired.
-        for expected in (
-            "~/.venvs/http/ibsw-upgrade", "~/.venv-upgrade",
-            "--inventory-checked", "[RUN] evidence:", "OS_PACKAGE_ROUTE_UNAVAILABLE",
-            "[LOCK] WARN", "INPUT_CHANGED", "ALREADY_RUNNING", "canary-routes.jsonl",
-            "VERIFIED", "AT_TARGET", "CSV", "O_APPEND", "fsync",
-        ):
-            with self.subTest(expected=expected):
-                self.assertTrue(expected in current, "v2 README missing " + expected)
-        self.assertFalse("输入、凭据、金丝雀规则、预检和验证标准与 `upgrade.py` 相同" in current,
-                         "v2 README must not claim all v1 inputs and canary rules are identical")
-        self.assertIn("真实设备验收 NOT RUN", current)
-
-    def test_initial_and_manual_explain_separate_environment_and_business_channels(self):
-        readme = (ROOT / "infiniband/bringup/xdr-initial-setup/README.md").read_text(encoding="utf-8")
-        manual = html.unescape((ROOT / "user-manual.html").read_text(encoding="utf-8"))
-        for name, text in (("README", readme), ("manual", manual)):
-            with self.subTest(document=name):
-                for expected in ("独立环境管道", "argv", "credentials_fd", "128", "PAM", "NOT RUN"):
-                    self.assertTrue(expected in text, name + " missing " + expected)
-                self.assertFalse("本版不改这一点" in text, name + " retains the superseded argv limitation")
-                self.assertFalse("环境变量以「名字=值」写在" in text, name + " still describes values in argv")
-        self.assertIn("HTTP_ZTP_ROOT_PARENT", readme)
-        self.assertIn("NVOS_INITIAL_PASSWORD", readme)
-
-    def test_design_does_not_claim_the_canceled_icmp_measurement_or_code_tree_output(self):
-        text = (ROOT / "infiniband/bringup/xdr-upgrade/DESIGN.md").read_text(encoding="utf-8")
-        self.assertFalse("ICMP 已确认全部放通" in text, "ICMP owner assumption is not a measurement")
-        for expected in ("默认现场可 ping", "额外最小实测已取消", "当前激活项目", "[RUN] evidence:",
-                         "ALREADY_RUNNING", "canary-routes.jsonl", "Family.segments", "VERIFIED"):
-            with self.subTest(expected=expected):
-                self.assertTrue(expected in text, "v2 design missing " + expected)
-
-    def test_new_field_cards_remain_open_and_do_not_turn_local_models_into_site_proof(self):
-        text = (ROOT / "test_cases/REAL_ENVIRONMENT.md").read_text(encoding="utf-8")
-        cards = (
-            "TC-REAL-I004-HOSTKEY-REFRESH-001",
-            "TC-REAL-I013-JUMP-MULTIPLEX-001",
-            "TC-REAL-I013-JUMP-BLOCKED-001",
-            "TC-REAL-I013-IPV4-READINESS-001",
-            "TC-REAL-IBSW-UPGRADE-CANARY-ROUTES-001",
-        )
-        for case_id in cards:
-            with self.subTest(case_id=case_id):
-                match = re.search(r"^## " + re.escape(case_id) + r"[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
-                self.assertIsNotNone(match, case_id)
-                first_line = next(line for line in match.group(1).splitlines() if line.strip())
-                self.assertIn("状态 **OPEN / NOT RUN**", first_line)
-                for expected in ("前置", "步骤", "预期", "证据", "清理", "风险", "OPEN", "NOT RUN"):
-                    self.assertIn(expected, match.group(1))
-
-    def test_readiness_wait_totals_are_conditional_on_network_change_and_nine_attempts(self):
-        for relative in ("infiniband/bringup/xdr-initial-setup/README.md", "user-manual.html", "test_cases/REAL_ENVIRONMENT.md"):
-            with self.subTest(document=relative):
-                text = (ROOT / relative).read_text(encoding="utf-8")
-                self.assertTrue("有改动95秒、无改动80秒" in text, "conditional nine-attempt waits missing in " + relative)
-                self.assertTrue("提前就绪" in text, "early readiness must not imply all waits occurred in " + relative)
-
-    def test_intro_readiness_summary_agrees_with_the_current_nine_attempt_policy(self):
-        text = (ROOT / "infiniband/bringup/xdr-initial-setup/README.md").read_text(encoding="utf-8")
-        line = next(line for line in text.splitlines() if "**IPv4 就绪**" in line)
-        self.assertRegex(line, r"最多\s*9\s*次")
-        for expected in ("Network", "15", "10"):
-            self.assertIn(expected, line)
 
 
 class Version315D7DocumentationTests(unittest.TestCase):

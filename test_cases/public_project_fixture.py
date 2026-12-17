@@ -18,13 +18,37 @@ PUBLIC_INPUTS = {
     "02-dhcp-subnet_config.csv.example": "02-dhcp-subnet_config.csv",
 }
 PRIVATE_SITE_PROJECT = "2026-12-vb-gb300"
+EXPECTED_PRIVATE_DOCUMENT_PATHS = (
+    "README.md",
+    "USER_MANUAL.md",
+    "DAY0-Prepare/README.md",
+    "infra/README.md",
+    "monitor/README.md",
+    "tools/README.md",
+    "tools/ibdiagnet-analyze-tool/README.md",
+    "tools/lldp-analyze-tool/README.md",
+    "ztp/README.md",
+    "ztp/config/cumulus/template/README.md",
+    "ztp/config/cumulus/template/P2P/README.md",
+    "ztp/config/nvos/template/P2P/README.md",
+    "ztp/config/isc-dhcp-server/README.md",
+    "ztp/optimize/issue-tracker/README.md",
+    "ztp/optimize/issue-tracker/OPT-001-ethernet-scope-filter/README.md",
+    "ztp/optimize/issue-tracker/OPT-002-dhcp-device-identity/README.md",
+    "ztp/optimize/issue-tracker/OPT-003-vrf-bond-semantic-compare/README.md",
+    "ztp/optimize/issue-tracker/OPT-004-multi-member-bond-roundtrip/README.md",
+    "ztp/optimize/issue-tracker/OPT-005-report-sort-order/README.md",
+    "ztp/optimize/issue-tracker/OPT-006-global-placeholder-backfill/README.md",
+    "ztp/optimize/issue-tracker/OPT-007-mixed-bond-profile-alignment/README.md",
+    "ztp/optimize/issue-tracker/OPT-008-oobofoob-dhcp-vs-static/README.md",
+    "ztp/optimize/issue-tracker/OPT-009-script-rename-feedback/README.md",
+)
 
 
 @contextmanager
 def public_committed_workspace(repository_root):
     """Check out the full committed public tree under a private temporary root."""
     from test_cases.audit_public_tree import field_path_finding, sensitive_path_finding
-    from test_cases.test_public_clean_clone_contract import EXPECTED_PRIVATE_DOCUMENT_PATHS
 
     # The packager walks its own root and needs the real activation/guard bytes.
     # Use an owned index, not checkout-index or a worktree registration in the
