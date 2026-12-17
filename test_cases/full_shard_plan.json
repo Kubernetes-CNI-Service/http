@@ -12,7 +12,8 @@
   "tlrt": "Historical policy retained: test_load_release_transaction has no dedicated lane; the earlier 2.9-second note is not this source's measurement.",
   "ufm": "Keep the original three contiguous nonquiet UFM slices, five free lanes and same-lane group; actual boundaries/row counts/predictions come only from this census and unchanged minmax_dp, not old 111/19/36 or FP-311b times.",
   "eth_quiet_adjustment": "Owner-approved RV31-142 A.6 single-module scheduling adjustment after N full: move both ETH handoff tests from w0 into existing serial phase B. Prior dev_rederivation records the earlier 18 quiet modules; current policy has 19 whole quiet modules and the same 18 quiet cases. All other lane cuts, weights, slices, same-lane groups, deadlines and canonical methods are retained. No new minmax/reweight run or green full is claimed.",
-  "v3111_wp0_rederivation": "WP-0 (3111-TEST-SLIM) formal sync #1: canonical discovery 378 modules / 8189 rows (sha256 7dd6ccb146245f2a8f085a6fde7e17930fc017e46063b3a830a3dcb386a0d9b3); retired 7 historical public capsules, 6 source-inverse modules, SEQ37 private doc skip, and 36 static classifier microtests -> test_quiesce_static_classifier; test_ufm_setup_upgrade kept whole in phase_a after sleep elimination; slices == {}, same_lane == [], runtime_skips == {}."
+  "v3111_wp0_rederivation": "WP-0 (3111-TEST-SLIM) formal sync #1: canonical discovery 378 modules / 8189 rows (sha256 7dd6ccb146245f2a8f085a6fde7e17930fc017e46063b3a830a3dcb386a0d9b3); retired 7 historical public capsules, 6 source-inverse modules, SEQ37 private doc skip, and 36 static classifier microtests -> test_quiesce_static_classifier; test_ufm_setup_upgrade kept whole in phase_a after sleep elimination; slices == {}, same_lane == [], runtime_skips == {}.",
+  "v3116_wp6_rederivation": "WP-6 (3.1.6R2 close) formal sync #2: canonical discovery 399 modules / 8465 rows (sha256 d48a93ef7865b5396e2450236066e53cc39345b946925d1da6daa2934acb13c6); added 21 v3.1.16 lane modules across phase_a w0..w7; slices == {}, same_lane == [], runtime_skips == {}."
  },
  "lane_deadline_seconds": 9000,
  "phase_a": [
@@ -74,7 +75,9 @@
     "test_cases.test_device_identity_workflow",
     "test_cases.test_device_selector_census",
     "test_cases.test_dhcp_deferred_candidate_contract",
-    "test_cases.test_dhcp_optional_contract"
+    "test_cases.test_dhcp_optional_contract",
+    "test_cases.test_v3116_fb2_identity_cache_dup_hostname",
+    "test_cases.test_v3116_mk1_identity"
    ]
   },
   {
@@ -139,7 +142,9 @@
     "test_cases.test_ibsw_entry",
     "test_cases.test_ibsw_hostname_identity",
     "test_cases.test_ibsw_upgrade_canary_routes_workflow",
-    "test_cases.test_ibsw_upgrade_connection_drops"
+    "test_cases.test_ibsw_upgrade_connection_drops",
+    "test_cases.test_v3116_mk2_p2p_std",
+    "test_cases.test_v3116_wt1a2_day0_identity"
    ]
   },
   {
@@ -167,7 +172,12 @@
     "test_cases.test_infra_neutral_producer",
     "test_cases.test_infra_neutral_producer_workflow",
     "test_cases.test_infra_setup_py",
-    "test_cases.test_infra_setup_py_workflow"
+    "test_cases.test_infra_setup_py_workflow",
+    "test_cases.test_v3116_wt1b_names_air",
+    "test_cases.test_v3116_wt1c_runtime_mac_bug08",
+    "test_cases.test_v3116_wt1d_httpctl",
+    "test_cases.test_v3116_wt1e_parsers_probes_jie",
+    "test_cases.test_v3116_wt1f_init_mac"
    ]
   },
   {
@@ -221,7 +231,9 @@
     "test_cases.test_initial_setup_operator_reexec",
     "test_cases.test_initial_setup_operator_reexec_workflow",
     "test_cases.test_initial_setup_pending_diff",
-    "test_cases.test_initial_setup_project_names_workflow"
+    "test_cases.test_initial_setup_project_names_workflow",
+    "test_cases.test_v3116_wt2a2_dual_render_air_bug03",
+    "test_cases.test_v3116_wt2b1_day0_pkg"
    ]
   },
   {
@@ -262,7 +274,10 @@
     "test_cases.test_module_loader_contract",
     "test_cases.test_monitor_authority_entrypoints",
     "test_cases.test_monitor_authority_source_guard",
-    "test_cases.test_monitor_c4_contract"
+    "test_cases.test_monitor_c4_contract",
+    "test_cases.test_v3116_wt2b2_load_sync_air",
+    "test_cases.test_v3116_wt2c_cfg_k16_bug07",
+    "test_cases.test_v3116_wt2d_ops_bug06"
    ]
   },
   {
@@ -310,7 +325,9 @@
     "test_cases.test_project_pointer_entry_workflow",
     "test_cases.test_public_project_fixture_contract",
     "test_cases.test_public_project_fixture_workflow",
-    "test_cases.test_public_repository_contract"
+    "test_cases.test_public_repository_contract",
+    "test_cases.test_v3116_wt2e_format_bug08",
+    "test_cases.test_v3116_wt3a_eth_analyzer"
    ]
   },
   {
@@ -364,7 +381,9 @@
     "test_cases.test_ufm_host_key_refresh",
     "test_cases.test_ufm_hostname_rules",
     "test_cases.test_ufm_jump_transport_workflow",
-    "test_cases.test_ufm_login_routes"
+    "test_cases.test_ufm_login_routes",
+    "test_cases.test_v3116_wt3b_ib_sync",
+    "test_cases.test_v3116_wt3c1_collect_point_a"
    ]
   },
   {
@@ -398,7 +417,10 @@
     "test_cases.test_ztp_monitor_watch_runtime_workflow",
     "test_cases.test_ztp_prefix_runtime_boundary",
     "test_cases.test_ztp_service_runtime",
-    "test_cases.test_ztp_sort_restore_headers"
+    "test_cases.test_ztp_sort_restore_headers",
+    "test_cases.test_v3116_wt3c2_post_collect_autoalias",
+    "test_cases.test_v3116_wt3d1_switch_status_history",
+    "test_cases.test_v3116_wt3d2_monitor_html"
    ]
   }
  ],

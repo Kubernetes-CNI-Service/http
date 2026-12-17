@@ -134,6 +134,7 @@ OPERATOR_EXAMPLES = {
     "tools/package-project-image.py": "python3 -B tools/package-project-image.py build <upload.tar.gz> --base-image <image-id> --output <dir>",
     "tools/package-shared-artifacts.py": "python3 -B tools/package-shared-artifacts.py <project> --switch eth --output <dir>",
     "tools/deploy-shared-artifacts.py": "sudo python3 -B tools/deploy-shared-artifacts.py <bundle.tar> --verify-only",
+    "tools/monitor-loopback-proxy.py": "python3 -B tools/monitor-loopback-proxy.py --service-ip 192.0.2.40 --bastion operator@bastion.example",
     "infra/check_infra.py": "python3 -B infra/check_infra.py --host <management-server>",
     "infra/deploy_infra.py": "python3 -B infra/deploy_infra.py --help",
     "infra/infra-setup.py": "sudo python3 -B infra/infra-setup.py --help",
@@ -421,6 +422,8 @@ def script_profile(root: Path, relative: str, *, _facts: _InvocationSources | No
             "nvue_normalizer.py", "config_sync_authority.py",
             "login_path.py", "project_pointer.py", "etc_hosts.py", "h4_host_role.py",
             "p2p_project_rules.py", "load_invocation.py", "load_record_store.py",
+            "p2p_standardize.py", "alias_extractor.py",
+            "device_identity.py", "hostname_ranges.py",
         }
     )
     is_cgi = path.suffix.lower() == ".cgi"

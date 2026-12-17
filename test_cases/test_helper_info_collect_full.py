@@ -958,8 +958,9 @@ class EthJumpUserTests(unittest.TestCase):
 class PortabilityTests(unittest.TestCase):
     """指导 WP-20 第 12 步与测试 15：只用标准库和 tools.hostname_ranges（及其 tools.device_identity）。"""
 
-    ALLOWED = {"__future__", "argparse", "concurrent.futures", "csv", "dataclasses", "datetime", "getpass", "os",
-               "pathlib", "re", "secrets", "stat", "subprocess", "sys", "tempfile", "time", "typing",
+    ALLOWED = {"__future__", "argparse", "concurrent.futures", "csv", "dataclasses", "datetime", "errno",
+               "getpass", "os", "pathlib", "re", "secrets", "stat", "subprocess", "sys", "tempfile", "time",
+               "types", "typing",
                # new in HIC-FULL: meta.json, hashes, quoting the item bodies, the collector's host name
                "json", "hashlib", "shlex", "socket",
                "tools.hostname_ranges", "tools.device_identity"}

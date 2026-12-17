@@ -1,4 +1,4 @@
-"""Behavioral and multi-script workflow tests for WT-2A2 (v3.1.16 / 3.1.6R2).
+r"""Behavioral and multi-script workflow tests for WT-2A2 (v3.1.16 / 3.1.6R2).
 
 Covers:
 1. Dual-render integration with `ztp.tools.p2p_standardize.standardize_p2p_workbook`:

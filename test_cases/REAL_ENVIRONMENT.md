@@ -2992,7 +2992,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   7. （只读）VIP 所在主机上 `post-ha/ufm-root-switches.py` 权限 0700，文件头有 ib.csv sha256 和规则（指导 :2360；`ufm-setup-upgrade.py::root_script_text`）；默认模式执行只读，符合且证据齐全退出 0，否则 3（指导 :2362）。
   8. （只读）在另一台（非 primary）执行脚本：只提示、零写、退出 3（指导 :2361；脚本 `main` 先判 `DRBD_ROLE`）。
   9. （可选，owner 定）脚本 `--apply` 在已符合时零改动零 failover、退出 3（指导 :2362）。
-  10. 记 `port-regexp` 是整段还是部分匹配、长度限制的观察，做得到时（问题文档 :1347）；记 `opensm.log` 是否在 `/opt/ufm/files/log/opensm.log`、smdb 两段是否有表头行（本仓库按 `ufm-setup-upgrade.py::smdb_switches` 的格式读，格式取自 `tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py`，现场未核）。
+  10. 记 `port-regexp` 是整段还是部分匹配、长度限制的观察，做得到时（问题文档 :1347）；记 `opensm.log` 是否在 `/opt/ufm/files/log/opensm.log`、smdb 两段是否有表头行（本仓库按 `ufm-setup-upgrade.py::smdb_switches` 的格式读，格式取自 `tools/ibdiagnet-analyze-tool/lib/parsers/smdb.py`，现场未核）。
 - 不允许的副作用：第二次 failover；改到三文件以外的 OpenSM 配置；在非 primary 上写任何文件；建新的认证、密钥或信任（需求文档 :1464）。
 - 证据：`report.log`、`result.json`；备份目录里三文件改前副本；改后三文件全文（脱敏）；smdb 修改时间、Rank 汇总、`opensm.log` 那一行；脚本头和两台上的执行输出。
 - 故障注入与清理：
@@ -5103,3 +5103,24 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 离线自动化映射：`test_cases.test_os_image_download` 中的 `ImageTransferProtocolTests`、
 `LocalStagingTests`、`ProjectImageLoadCopyTests`。合成 TLS/HTTP、临时目录和 LOAD dry-run
 不代替本卡的实际授权、网络和人工核对。
+
+## TC-REAL-V3116-R2-SUMMARY-001 — v3.1.11～v3.1.16（3.1.6R2）采集收口、本地转发、P2P 选源与在线同步现场核验
+
+**NOT RUN / REAL_ENV REQUIRED**。出处：v3.1.11～v3.1.16（`3.1.6R2`）合并发布说明与现场授权边界（5A）。仅在环境负责人确认维护窗口、目标项目与既有访问权限后，由被授权现场人员在获准的 AIR Linux 管理机或合格生产环境执行，验证方只读核对脱敏结果；未执行前保持 NOT RUN，不得以本机单测或替身结果代签 PASS。
+
+### 前置条件
+
+1. 已取得绑定当前 `v3.1.16` 精确源码树的正式全量证明（`--check --require-full` 返回 0），并记录部署提交号、角色与所选项目标识。
+2. 涉及 AIR ETH、本机 SSH `-L` / `monitor-loopback-proxy.py`、`p2p/` 子目录选源、采集收口点 A/B 及在线 Issue Tracker 同步的各子项，仅在对应依赖与既有凭据已就绪的环境中分别核验；任一子项无合格环境时保留 NOT RUN。
+
+### 步骤与预期
+
+1. **本机字面 `127.0.0.1` 浏览器转发与可选受管代理（C210 / C218）**：在操作员本机通过 `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8088:192.0.2.40:80 operator@bastion.example`（替换为实际服务 IPv4 与跳板）或 `tools/monitor-loopback-proxy.py` 打开 `monitor.html` 完成 Apache Basic 登录；核对三个 `/monitor/control/*` 响应含 `Cache-Control: no-store`，字面 `127.0.0.1` 同源控制请求可正常受理，`localhost` 或跨端口 Origin 被服务端拒绝。
+2. **`p2p/` 候选池选源与选定工作簿收据（I-021 / F12 / Risk D）**：在隔离项目中放置 `p2p/<workbook>.xlsx`，执行 `01-a-setup.py`、`sync-code.py` 或 `tar-for-upload.py` 及管理端 `11-load.py`；核对 `03-selected-p2p.json` 收据摘要一致、`99-output-p2p/<stem>-location.json` 生成且 Cumulus 描述补丁与 `d-hostname2mac.py` 严格绑定本轮输出目录。
+3. **三网络采集完成点 A/B、`04-device-aliases.csv` 与在线同步（.11 / .12）**：在获准采集窗口观察一轮 `cron.sh` → `post-collect.py`（ETH / IB / NVL），确认 `cron.lock` 在进入 `post-collect.py` 前释放、`<network>-status/latest-b.json` 与 `switch-status.py` 物理身份历史原子落盘、`04-device-aliases.csv` 手工段原字节不变；开启在线同步的隔离表仅消费 `latest-b.json` 与状态 JSON 且不重跑底层分析脚本。
+
+### 证据、清理与风险
+
+- 证据：脱敏后的响应头摘录、`03-selected-p2p.json` 与 `latest-b.json` 摘要、采集与同步日志时间戳及退出码；严禁留存真实凭据、`cre.json`、私网拓扑原表或客户敏感信息。
+- 清理与风险：本机转发进程验证后 Ctrl-C 退出；隔离项目试验结束后按既有 `02-unsetup.py` / 快照流程清理，不自动回滚已提交生产项目或交换机运行配置。
+

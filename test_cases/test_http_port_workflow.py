@@ -114,7 +114,7 @@ class HttpPortWorkflowTests(unittest.TestCase):
                         )
                     self.assertIs(selected, observed)
                     self.assertEqual(
-                        tuple(f"Listen {ip}:80" for ip in expected),
+                        tuple(f"Listen {ip}:8080" for ip in expected),
                         tuple(
                             line for line in apache.splitlines()
                             if line.startswith("Listen ")

@@ -327,7 +327,11 @@ def discover_source_scripts(root: Path) -> dict[str, str]:
         subdirs[:] = kept
         for name in files:
             path = parent / name
-            if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
+            if not path.is_file():
+                continue
+            if path.suffix not in SOURCE_SUFFIXES and not (
+                path.is_symlink() and Path(os.readlink(path)).suffix in SOURCE_SUFFIXES
+            ):
                 continue
             relative = path.relative_to(root)
             if (
@@ -342,6 +346,8 @@ def discover_source_scripts(root: Path) -> dict[str, str]:
                 canonical = path.resolve(strict=True).relative_to(root.resolve())
             except (FileNotFoundError, ValueError) as exc:
                 raise ImpactError(f"unsafe or broken source path: {relative}") from exc
+            if path.suffix not in SOURCE_SUFFIXES and canonical.suffix not in SOURCE_SUFFIXES:
+                continue
             found[relative.as_posix()] = canonical.as_posix()
     return dict(sorted(found.items()))
 

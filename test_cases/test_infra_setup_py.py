@@ -114,7 +114,7 @@ EXPECTED_PORTS = ("# Managed by http/infra/infra-setup.py.\n"
 SH_BASE = ["wget", "lldpd", "tzdata"]
 SH_COMMON = ["ipmitool", "sshpass", "docker.io", "unzip", "nfs-common", "arping", "jq"]
 SH_ZTP = ["python3", "python3-yaml", "python3-jinja2", "python3-openpyxl", "python3-pandas",
-          "python3-xlsxwriter", "openssh-client", "curl"]
+          "python3-xlsxwriter", "openssh-client", "curl", "whois"]
 SH_OPTIONAL = ["apache2", "apache2-utils", "ssl-cert", "isc-dhcp-server"]
 SH_MODULES = ["auth_basic", "authn_file", "authn_core", "authz_user", "authz_core", "env", "alias", "cgid",
               "headers"]
@@ -1841,9 +1841,9 @@ class InfraSetupPyDockerEngine(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
         downloads = [call["args"][call["args"].index("-y") + 1:] for call in calls
                      if call["tool"] == "apt-get" and "--download-only" in call["args"]]
-        # The 22-package offline client cache keeps docker.io (guide :831, :870, :887).
+        # The 23-package offline client cache keeps docker.io and whois (guide :831, :870, :887; C179).
         self.assertEqual([SH_BASE + SH_COMMON + SH_ZTP + SH_OPTIONAL], downloads)
-        self.assertEqual(22, len(downloads[0]))
+        self.assertEqual(23, len(downloads[0]))
         return box, result, calls
 
     def test_management_legacy_and_component_entries_share_the_rule(self):

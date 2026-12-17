@@ -59,7 +59,9 @@
         "test_cases.test_reference_only_selector_workflow",
         "test_cases.test_initial_setup_latest_yaml_link_workflow",
         "test_cases.test_finish_whitelist_workflow",
-        "test_cases.test_os_image_download"
+        "test_cases.test_os_image_download",
+        "test_cases.test_v3116_wt2b1_day0_pkg",
+        "test_cases.test_v3116_wt2b2_load_sync_air"
       ]
     },
     {
@@ -223,7 +225,10 @@
         "test_cases.test_ntpb_init_profile",
         "test_cases.test_load_invocation_capture",
         "test_cases.test_load_record_store",
-        "test_cases.test_load_record_reader"
+        "test_cases.test_load_record_reader",
+        "test_cases.test_v3116_wt1d_httpctl",
+        "test_cases.test_v3116_wt1f_init_mac",
+        "test_cases.test_v3116_wt2e_format_bug08"
       ]
     },
     {
@@ -281,7 +286,14 @@
         "test_cases.test_ntpb_eth_merge",
         "test_cases.test_ntpb_eth_render_entry",
         "test_cases.test_ntpb_minimal_render",
-        "test_cases.test_ntpb_nvos_full"
+        "test_cases.test_ntpb_nvos_full",
+        "test_cases.test_v3116_fb2_identity_cache_dup_hostname",
+        "test_cases.test_v3116_mk1_identity",
+        "test_cases.test_v3116_mk2_p2p_std",
+        "test_cases.test_v3116_wt1a2_day0_identity",
+        "test_cases.test_v3116_wt1b_names_air",
+        "test_cases.test_v3116_wt2a2_dual_render_air_bug03",
+        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
       ]
     },
     {
@@ -352,7 +364,13 @@
         "test_cases.test_p10_rdma_unchecked_workflow",
         "test_cases.test_helper_info_collect_full",
         "test_cases.test_monitor_switch_status_eth_dot_workflow",
-        "test_cases.test_v5r_page_lock_workflow"
+        "test_cases.test_v5r_page_lock_workflow",
+        "test_cases.test_v3116_wt1e_parsers_probes_jie",
+        "test_cases.test_v3116_wt2d_ops_bug06",
+        "test_cases.test_v3116_wt3a_eth_analyzer",
+        "test_cases.test_v3116_wt3c1_collect_point_a",
+        "test_cases.test_v3116_wt3c2_post_collect_autoalias",
+        "test_cases.test_v3116_wt3d2_monitor_html"
       ]
     },
     {
@@ -371,7 +389,8 @@
         "test_cases.test_ztp_http_identity_binding",
         "test_cases.test_ztp_prefix_runtime_boundary",
         "test_cases.test_ztp_release_core_review",
-        "test_cases.test_ztp_monitor_shared_module_move"
+        "test_cases.test_ztp_monitor_shared_module_move",
+        "test_cases.test_v3116_wt1c_runtime_mac_bug08"
       ]
     },
     {
@@ -462,7 +481,9 @@
         "test_cases.test_switch_status",
         "test_cases.test_switch_status_workflow",
         "test_cases.test_switch_status_hostname_workflow",
-        "test_cases.test_wp7_three_profile_engine_workflow"
+        "test_cases.test_wp7_three_profile_engine_workflow",
+        "test_cases.test_v3116_wt3b_ib_sync",
+        "test_cases.test_v3116_wt3d1_switch_status_history"
       ]
     }
   ],
@@ -523,13 +544,8 @@
     "DAY0-Prepare/template/99-output-monitor/.gitkeep",
     "DAY0-Prepare/template/99-output-p2p/.gitkeep",
     "DAY0-Prepare/template/99-output-ztp/.gitkeep",
-    "DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-amd64.bin",
-    "DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-vx.bin",
     "DAY0-Prepare/template/laptop.pub",
     "DAY0-Prepare/template/mgmt-server.pub",
-    "DAY0-Prepare/template/nvosv25-02-7002amd64.bin",
-    "DAY0-Prepare/template/nvosv25-02-8008amd64.bin",
-    "DAY0-Prepare/template/p2p.xlsx",
     "infra/docker/.dockerignore",
     "infra/docker/.gitignore",
     "infra/docker/Dockerfile",
@@ -636,6 +652,7 @@
     "DAY0-Prepare/11-load.py": "DAY0-Prepare/11-load.py",
     "DAY0-Prepare/12-ztp-monitor.py": "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py": "DAY0-Prepare/13-unload.py",
+    "ethernet/monitor/analyze-tool": "tools/lldp-analyze-tool/analyze_lldp.py",
     "ethernet/monitor/cron.sh": "ethernet/monitor/cron.sh",
     "ethernet/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
     "ethernet/monitor/post-collect.py": "ethernet/monitor/post-collect.py",
@@ -651,6 +668,7 @@
     "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh": "infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh",
     "infiniband/bringup/xdr-upgrade/upgrade.py": "infiniband/bringup/xdr-upgrade/upgrade.py",
     "infiniband/bringup/xdr-upgrade/upgrade.sh": "infiniband/bringup/xdr-upgrade/upgrade.sh",
+    "infiniband/monitor/analyze-tool": "tools/ibdiagnet-analyze-tool/analyze.py",
     "infiniband/monitor/cron.sh": "ethernet/monitor/cron.sh",
     "infiniband/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
     "infiniband/monitor/post-collect.py": "infiniband/monitor/post-collect.py",
@@ -672,6 +690,7 @@
     "infra/infra-setup.sh": "infra/infra-setup.sh",
     "infra/infra-teardown.sh": "infra/infra-teardown.sh",
     "infra/ubuntu24_host.py": "infra/ubuntu24_host.py",
+    "monitor/tools/alias_extractor.py": "monitor/tools/alias_extractor.py",
     "monitor/tools/collection_ufm_run_binding.py": "monitor/tools/collection_ufm_run_binding.py",
     "monitor/tools/collection_v2_emitter.py": "monitor/tools/collection_v2_emitter.py",
     "monitor/tools/dot_to_html.py": "monitor/tools/dot_to_html.py",
@@ -693,6 +712,7 @@
     "monitor/ztp-monitor-control.cgi": "monitor/ztp-monitor-control.cgi",
     "nvlink/monitor/cron.sh": "ethernet/monitor/cron.sh",
     "nvlink/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
+    "nvlink/monitor/post-collect.py": "nvlink/monitor/post-collect.py",
     "nvlink/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "nvlink/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
     "tools/_package_common.py": "tools/_package_common.py",
@@ -718,26 +738,6 @@
     "tools/helper-info-collect.py": "tools/helper-info-collect.py",
     "tools/helper-info-collect.sh": "tools/helper-info-collect.sh",
     "tools/hostname_ranges.py": "tools/hostname_ranges.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/__init__.py": "tools/ib-tool-Jie/ib_tool_box/lib/__init__.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/connection.py": "tools/ib-tool-Jie/ib_tool_box/lib/connection.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/excel.py": "tools/ib-tool-Jie/ib_tool_box/lib/excel.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/inventory.py": "tools/ib-tool-Jie/ib_tool_box/lib/inventory.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py": "tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py": "tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py": "tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py": "tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py": "tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py": "tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py": "tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py",
-    "tools/ib-tool-Jie/ib_tool_box/lib/reporting.py": "tools/ib-tool-Jie/ib_tool_box/lib/reporting.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py": "tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py": "tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py": "tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py": "tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py": "tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py": "tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py": "tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py",
-    "tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py": "tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py",
     "tools/ib_bringup_runtime_guard.py": "tools/ib_bringup_runtime_guard.py",
     "tools/ibdiagnet-analyze-tool/analyze.py": "tools/ibdiagnet-analyze-tool/analyze.py",
     "tools/ibdiagnet-analyze-tool/lib/__init__.py": "tools/ibdiagnet-analyze-tool/lib/__init__.py",
@@ -778,6 +778,7 @@
     "tools/log_rotation.py": "tools/log_rotation.py",
     "tools/login_path.py": "tools/login_path.py",
     "tools/mini_inventory_scope.py": "tools/mini_inventory_scope.py",
+    "tools/monitor-loopback-proxy.py": "tools/monitor-loopback-proxy.py",
     "tools/operator_identity.py": "tools/operator_identity.py",
     "tools/package-project-image.py": "tools/package-project-image.py",
     "tools/package-shared-artifacts.py": "tools/package-shared-artifacts.py",
@@ -812,6 +813,7 @@
     "ztp/manual-reset.py": "ztp/manual-reset.py",
     "ztp/manual-ztp.py": "ztp/manual-ztp.py",
     "ztp/tools/nvue_normalizer.py": "ztp/tools/nvue_normalizer.py",
+    "ztp/tools/p2p_standardize.py": "ztp/tools/p2p_standardize.py",
     "ztp/optimize/feedback.py": "ztp/optimize/feedback.py",
     "ztp/tools/sample_links.py": "ztp/tools/sample_links.py",
     "ztp/templates/ztp-bootstrap.sh": "ztp/templates/ztp-bootstrap.sh",
@@ -1350,7 +1352,6 @@
     {
       "id": "network_analysis_tools",
       "paths": [
-        "tools/ib-tool-Jie/*",
         "tools/ibdiagnet-analyze-tool/*",
         "tools/lldp-analyze-tool/*"
       ],
@@ -2047,7 +2048,8 @@
         "tools/device_identity.py"
       ],
       "tests": [
-        "test_cases.test_device_identity"
+        "test_cases.test_device_identity",
+        "test_cases.test_v3116_mk1_identity"
       ]
     },
     {
@@ -2650,6 +2652,279 @@
       ],
       "tests": [
         "test_cases.test_os_image_download"
+      ]
+    },
+    {
+      "id": "v3116_mk2_p2p_std_direct",
+      "paths": [
+        "ztp/tools/p2p_standardize.py",
+        "ztp/tools/topology_rules.py",
+        "tools/device_identity.py",
+        "tools/p2p_project_rules.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_mk2_p2p_std"
+      ]
+    },
+    {
+      "id": "v3116_wt1a2_day0_identity_direct",
+      "paths": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/project_contract.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1a2_day0_identity"
+      ]
+    },
+    {
+      "id": "v3116_wt1b_names_air_direct",
+      "paths": [
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/nvos/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1b_names_air"
+      ]
+    },
+    {
+      "id": "v3116_wt1c_runtime_mac_bug08_direct",
+      "paths": [
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "ztp/manual-ztp.py",
+        "ztp/tools/dhcp_runtime_inventory.py",
+        "tools/helper-info-collect.sh",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1c_runtime_mac_bug08"
+      ]
+    },
+    {
+      "id": "monitor_loopback_proxy_direct",
+      "paths": [
+        "tools/monitor-loopback-proxy.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1d_httpctl"
+      ]
+    },
+    {
+      "id": "v3116_wt1d_httpctl_direct",
+      "paths": [
+        "DAY0-Prepare/11-load.py",
+        "infra/infra-setup.py",
+        "infra/infra-setup.sh",
+        "infra/infra-teardown.sh",
+        "monitor/manual-ztp-control.cgi",
+        "monitor/switch-collection-control.cgi",
+        "monitor/ztp-monitor-control.cgi"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1d_httpctl"
+      ]
+    },
+    {
+      "id": "v3116_wt1e_parsers_probes_jie_direct",
+      "paths": [
+        "tools/ibdiagnet-analyze-tool/lib/parsers/net_dump.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/net_dump_ext.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/iblinkinfo.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py",
+        "ethernet/monitor/sw-link.sh",
+        "infiniband/monitor/sw-link.sh",
+        "nvlink/monitor/sw-link.sh",
+        "ztp/templates/ztp-bootstrap.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1e_parsers_probes_jie"
+      ]
+    },
+    {
+      "id": "v3116_wt1f_init_mac_direct",
+      "paths": [
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1f_init_mac"
+      ]
+    },
+    {
+      "id": "v3116_wt2a2_dual_render_air_bug03_direct",
+      "paths": [
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py",
+        "ztp/tools/p2p_standardize.py",
+        "ztp/tools/ib_topology_provenance.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2a2_dual_render_air_bug03"
+      ]
+    },
+    {
+      "id": "v3116_wt2b1_day0_pkg_direct",
+      "paths": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "ethernet/monitor/analyze-tool",
+        "infiniband/monitor/analyze-tool",
+        "tools/_package_common.py",
+        "tools/project_contract.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2b1_day0_pkg"
+      ]
+    },
+    {
+      "id": "v3116_wt2b2_load_sync_air_direct",
+      "paths": [
+        "DAY0-Prepare/11-load.py",
+        "tools/sync-code.py",
+        "tools/tar-for-upload.py",
+        "tools/package-shared-artifacts.py",
+        "tools/deploy-shared-artifacts.py",
+        "infra/infra-setup.py",
+        "infra/infra-setup.sh",
+        "tools/ssh_key_preparation.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2b2_load_sync_air"
+      ]
+    },
+    {
+      "id": "v3116_wt2c_cfg_k16_bug07_direct",
+      "paths": [
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/nvos/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py",
+        "ztp/templates/ztp-bootstrap.sh",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
+      ]
+    },
+    {
+      "id": "v3116_wt2d_ops_bug06_direct",
+      "paths": [
+        "ztp/backup/yaml-collect.py",
+        "ztp/optimize/feedback.py",
+        "tools/import-from-download.py",
+        "tools/finish-project.py",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2d_ops_bug06"
+      ]
+    },
+    {
+      "id": "v3116_wt2e_format_bug08_direct",
+      "paths": [
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "tools/hostname_ranges.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2e_format_bug08"
+      ]
+    },
+    {
+      "id": "v3116_fb2_identity_cache_dup_hostname_direct",
+      "paths": [
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "ztp/manual-ztp.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "tools/device_identity.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_fb2_identity_cache_dup_hostname"
+      ]
+    },
+    {
+      "id": "v3116_wt3a_eth_analyzer_direct",
+      "paths": [
+        "ethernet/monitor/analyze-tool",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/device_identity.py",
+        "ztp/tools/p2p_standardize.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3a_eth_analyzer"
+      ]
+    },
+    {
+      "id": "v3116_wt3b_ib_sync_direct",
+      "paths": [
+        "infiniband/monitor/analyze-tool",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/reporting.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "monitor/issue-tracker/issue-tracker-sync.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3b_ib_sync"
+      ]
+    },
+    {
+      "id": "v3116_wt3c1_collect_point_a_direct",
+      "paths": [
+        "ethernet/monitor/cron.sh",
+        "infiniband/monitor/cron.sh",
+        "nvlink/monitor/cron.sh",
+        "monitor/switch-collection-worker.py",
+        "monitor/tools/switch_collection_gate.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3c1_collect_point_a"
+      ]
+    },
+    {
+      "id": "v3116_wt3c2_post_collect_autoalias_direct",
+      "paths": [
+        "monitor/tools/alias_extractor.py",
+        "ethernet/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3c2_post_collect_autoalias"
+      ]
+    },
+    {
+      "id": "v3116_wt3d1_switch_status_history_direct",
+      "paths": [
+        "monitor/issue-tracker/switch-status.py",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3d1_switch_status_history"
+      ]
+    },
+    {
+      "id": "v3116_wt3d2_monitor_html_direct",
+      "paths": [
+        "monitor/generate-monitor-html.py",
+        "tools/device_identity.py",
+        "ztp/tools/p2p_standardize.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3d2_monitor_html"
       ]
     }
   ],
@@ -3386,7 +3661,6 @@
     {
       "id": "offline_network_analysis",
       "members": [
-        "tools/ib-tool-Jie/*",
         "tools/ibdiagnet-analyze-tool/*",
         "tools/lldp-analyze-tool/*"
       ],
@@ -3978,7 +4252,8 @@
         "tools/device_identity.py"
       ],
       "tests": [
-        "test_cases.test_device_identity_workflow"
+        "test_cases.test_device_identity_workflow",
+        "test_cases.test_v3116_mk1_identity"
       ]
     },
     {
@@ -4906,6 +5181,297 @@
       "tests": [
         "test_cases.test_os_image_download"
       ]
+    },
+    {
+      "id": "v3116_mk2_p2p_std_workflow",
+      "members": [
+        "ztp/tools/p2p_standardize.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_mk2_p2p_std"
+      ]
+    },
+    {
+      "id": "v3116_wt1a2_day0_identity_workflow",
+      "members": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/project_contract.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1a2_day0_identity"
+      ]
+    },
+    {
+      "id": "v3116_wt1b_names_air_workflow",
+      "members": [
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1b_names_air"
+      ]
+    },
+    {
+      "id": "v3116_wt1c_runtime_mac_bug08_workflow",
+      "members": [
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "ztp/manual-ztp.py",
+        "ztp/tools/dhcp_runtime_inventory.py",
+        "tools/helper-info-collect.py",
+        "tools/helper-info-collect.sh",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1c_runtime_mac_bug08"
+      ]
+    },
+    {
+      "id": "monitor_loopback_proxy_server_guards",
+      "members": [
+        "tools/monitor-loopback-proxy.py",
+        "monitor/ztp-monitor-control.cgi",
+        "monitor/switch-collection-control.cgi",
+        "monitor/manual-ztp-control.cgi",
+        "monitor/generate-monitor-html.py",
+        "tools/project_contract.py",
+        "tools/_package_common.py",
+        "tools/sync-code.py",
+        "infra/docker/activate.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1d_httpctl"
+      ]
+    },
+    {
+      "id": "native_control_no_store_render_load_docker_policy",
+      "members": [
+        "infra/infra-setup.py",
+        "infra/infra-setup.sh",
+        "infra/infra-teardown.sh",
+        "DAY0-Prepare/11-load.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1d_httpctl"
+      ]
+    },
+    {
+      "id": "v3116_wt1e_parsers_probes_jie_workflow",
+      "members": [
+        "tools/ibdiagnet-analyze-tool/lib/parsers/net_dump.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/net_dump_ext.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/iblinkinfo.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py",
+        "ethernet/monitor/sw-link.sh",
+        "ztp/templates/ztp-bootstrap.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1e_parsers_probes_jie"
+      ]
+    },
+    {
+      "id": "v3116_wt1f_init_mac_workflow",
+      "members": [
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1f_init_mac"
+      ]
+    },
+    {
+      "id": "v3116_wt2a2_dual_render_air_bug03_workflow",
+      "members": [
+        "ztp/tools/p2p_standardize.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "DAY0-Prepare/11-load.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2a2_dual_render_air_bug03"
+      ]
+    },
+    {
+      "id": "v3116_wt2b1_day0_pkg_workflow",
+      "members": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "ethernet/monitor/analyze-tool",
+        "infiniband/monitor/analyze-tool",
+        "tools/_package_common.py",
+        "tools/project_contract.py",
+        "tools/tar-for-download.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2b1_day0_pkg"
+      ]
+    },
+    {
+      "id": "v3116_wt2b2_load_sync_air_workflow",
+      "members": [
+        "DAY0-Prepare/11-load.py",
+        "tools/sync-code.py",
+        "tools/tar-for-upload.py",
+        "tools/package-shared-artifacts.py",
+        "tools/deploy-shared-artifacts.py",
+        "infra/deps.py",
+        "infra/infra-setup.py",
+        "infra/infra-setup.sh",
+        "tools/ssh_key_preparation.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2b2_load_sync_air"
+      ]
+    },
+    {
+      "id": "v3116_wt2c_cfg_k16_bug07_workflow",
+      "members": [
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/templates/ztp-bootstrap.sh",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
+      ]
+    },
+    {
+      "id": "v3116_wt2d_ops_bug06_workflow",
+      "members": [
+        "ztp/backup/yaml-collect.py",
+        "ztp/optimize/feedback.py",
+        "tools/import-from-download.py",
+        "tools/finish-project.py",
+        "tools/finished_bundle.py",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2d_ops_bug06"
+      ]
+    },
+    {
+      "id": "v3116_wt2e_format_bug08_workflow",
+      "members": [
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "tools/hostname_ranges.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2e_format_bug08"
+      ]
+    },
+    {
+      "id": "v3116_fb2_identity_cache_dup_hostname_workflow",
+      "members": [
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "ztp/manual-ztp.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "tools/device_identity.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_fb2_identity_cache_dup_hostname"
+      ]
+    },
+    {
+      "id": "v3116_wt3a_eth_analyzer_workflow",
+      "members": [
+        "ethernet/monitor/analyze-tool",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/device_identity.py",
+        "ztp/tools/p2p_standardize.py",
+        "monitor/issue-tracker/cabletracker/cabletracker_runner.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3a_eth_analyzer"
+      ]
+    },
+    {
+      "id": "v3116_wt3b_ib_sync_workflow",
+      "members": [
+        "infiniband/monitor/analyze-tool",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/reporting.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
+        "monitor/issue-tracker/cabletracker/ibdiagnet/generate_report.py",
+        "ztp/tools/p2p_standardize.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3b_ib_sync"
+      ]
+    },
+    {
+      "id": "v3116_wt3c1_collect_point_a_workflow",
+      "members": [
+        "ethernet/monitor/cron.sh",
+        "infiniband/monitor/cron.sh",
+        "nvlink/monitor/cron.sh",
+        "monitor/switch-collection-worker.py",
+        "monitor/tools/switch_collection_gate.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/project_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3c1_collect_point_a"
+      ]
+    },
+    {
+      "id": "v3116_wt3c2_post_collect_autoalias_workflow",
+      "members": [
+        "monitor/tools/alias_extractor.py",
+        "ethernet/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py",
+        "ethernet/monitor/analyze-tool",
+        "infiniband/monitor/analyze-tool",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/generate-monitor-html.py",
+        "ztp/tools/p2p_standardize.py",
+        "tools/device_identity.py",
+        "tools/collection_archive.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3c2_post_collect_autoalias"
+      ]
+    },
+    {
+      "id": "v3116_wt3d1_switch_status_history_workflow",
+      "members": [
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/generate-monitor-html.py",
+        "tools/collection_archive.py",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3d1_switch_status_history"
+      ]
+    },
+    {
+      "id": "v3116_wt3d2_monitor_html_workflow",
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "tools/project_contract.py",
+        "tools/device_identity.py",
+        "ztp/tools/p2p_standardize.py"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt3d2_monitor_html"
+      ]
     }
   ],
   "path_rules": [
@@ -5456,7 +6022,9 @@
         "test_cases.test_cron_inventory_identity",
         "test_cases.test_cron_mac_rule_workflow",
         "test_cases.test_ibsw_upgrade_unversioned_workflow",
-        "test_cases.test_mac_entry_points_workflow"
+        "test_cases.test_mac_entry_points_workflow",
+        "test_cases.test_v3116_wt1a2_day0_identity",
+        "test_cases.test_v3116_wt1f_init_mac"
       ]
     },
     {
@@ -5762,6 +6330,40 @@
       "tests": [
         "test_cases.test_documentation_catalog",
         "test_cases.test_ibsw_upgrade_unversioned_workflow"
+      ]
+    },
+    {
+      "paths": [
+        "infra/docker/apache-ztp.conf"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt1d_httpctl"
+      ]
+    },
+    {
+      "paths": [
+        "infra/docker/rsyslog-dhcp.conf"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
+      ]
+    },
+    {
+      "paths": [
+        "DAY0-Prepare/template/01-global.yaml",
+        "DAY0-Prepare/template/README.txt",
+        ".gitignore"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2b1_day0_pkg"
+      ]
+    },
+    {
+      "paths": [
+        "infra/dependencies.json"
+      ],
+      "tests": [
+        "test_cases.test_v3116_wt2b2_load_sync_air"
       ]
     }
   ]

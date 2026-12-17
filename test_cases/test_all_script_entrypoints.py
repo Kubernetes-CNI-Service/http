@@ -282,7 +282,9 @@ class AllScriptEntrypointTests(unittest.TestCase):
     def argparse_help_partition(self):
         candidates = []
         for path in source_scripts():
-            if path.suffix not in {".py", ".cgi"}:
+            if path.suffix not in {".py", ".cgi"} and not (
+                path.is_symlink() and Path(os.readlink(path)).suffix in {".py", ".cgi"}
+            ):
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             if (

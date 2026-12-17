@@ -299,14 +299,6 @@ REQUIRED_PUBLISHED_LINKS = {
         "../../DAY0-Prepare/activate-project/99-output-monitor/nvlink/cronjob.log",
         "99-output-monitor/nvlink/cronjob.log", "file",
     ),
-    "tools/lldp-analyze-tool/99-output-p2p": (
-        "../../DAY0-Prepare/activate-project/99-output-p2p",
-        "99-output-p2p", "dir",
-    ),
-    "tools/lldp-analyze-tool/99-output-monitor": (
-        "../../DAY0-Prepare/activate-project/99-output-monitor",
-        "99-output-monitor", "dir",
-    ),
 }
 
 # The P2P input goes through the project's p2p.xlsx (R-016 §3.3); the AIR json has the fixed name
@@ -452,7 +444,6 @@ class ContainerArtifactContractTests(QuietContractTest):
             ("ztp/image/**", "!ztp/**"),
             ("ztp/backup/**", "!ztp/**"),
             ("ztp/config/publickey/**", "!ztp/**"),
-            ("tools/ib-tool-Jie/**", "!tools/**"),
             ("tools/ibdiagnet-analyze-tool/**", "!tools/**"),
         ):
             with self.subTest(exclusion=exclusion):
@@ -4391,7 +4382,7 @@ def monitor_authority_recovery_decision(_payload, _diagnostics):
         patterns = re.findall(r're_match\(\$msg, "([^"]+)"\)', source)
         self.assertEqual(7, len(patterns))
         compiled = [
-            re.compile(pattern.replace(r"\\", "\\")) for pattern in patterns
+            re.compile(pattern.replace(r"\\", "\\").replace(r"\$", "$")) for pattern in patterns
         ]
 
         banner_corpus = (

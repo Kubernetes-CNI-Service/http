@@ -205,7 +205,7 @@ CONTROL_AUTH_HELPER_SHA256 = hashlib.sha256(
     (Path(__file__).resolve().parents[1] / "tools/control-auth.py").read_bytes()
 ).hexdigest()
 APACHE_PUBLIC_BOUNDARY_SHA256 = (
-    "616629333ac16e4bc0c076a499d98864959372b5a24bee3c0d4257c1aa9d15fb"
+    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
 )
 
 # These are copied by descriptor into the root-owned one-component PATH.  The

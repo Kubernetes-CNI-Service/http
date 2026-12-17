@@ -468,7 +468,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>本目录由 <code>tools/update-user-manual.py</code> 从 Git tracked 与非忽略文件生成；每个受维护文件必须有独立说明。大量项目数据、镜像、缓存与运行输出按路径模式说明，不把二进制内容嵌入网页。</p>
         <!-- BEGIN GENERATED USER MANUAL FILE CATALOG -->
         <div class="catalog-summary">
-          <span><strong>780</strong> 个受维护文件</span>
+          <span><strong>775</strong> 个受维护文件</span>
           <span><strong>24</strong> 个根级分组</span>
           <span>清单范围：Git tracked + untracked/nonignored</span>
         </div>
@@ -500,7 +500,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-day0-prepare" data-nav-title="DAY0-Prepare/ 文件" class="catalog-group">
-          <summary><code>DAY0-Prepare/</code> — 43 个文件</summary>
+          <summary><code>DAY0-Prepare/</code> — 37 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="DAY0-Prepare/01-a-setup.py"><td><code>DAY0-Prepare/01-a-setup.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>激活一个 DAY0 项目：让 DAY0-Prepare/activate-project 指向它，并核对树里经这个指针的固定链接。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="DAY0-Prepare/02-unsetup.py"><td><code>DAY0-Prepare/02-unsetup.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>撤销当前激活的项目：删除指针 DAY0-Prepare/activate-project；树里的链接保留，悬空表示没有激活的项目，再 setup 一次就恢复。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
@@ -529,13 +529,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="DAY0-Prepare/template/99-output-p2p/.gitkeep"><td><code>DAY0-Prepare/template/99-output-p2p/.gitkeep</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>保留 DAY0-Prepare/template/99-output-p2p 空目录结构；不代表运行数据或发布成功。 <strong>维护/生成责任：</strong>目录骨架文件；保留为空，不写运行数据。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/99-output-ztp/.gitkeep"><td><code>DAY0-Prepare/template/99-output-ztp/.gitkeep</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>保留 DAY0-Prepare/template/99-output-ztp 空目录结构；不代表运行数据或发布成功。 <strong>维护/生成责任：</strong>目录骨架文件；保留为空，不写运行数据。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/README.txt"><td><code>DAY0-Prepare/template/README.txt</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：DAY0 项目完整目录模板说明。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-amd64.bin"><td><code>DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-amd64.bin</code></td><td><strong>类别：</strong>制品/占位；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的二进制制品或受控空占位；不能仅凭文件名判断为可部署 payload。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-vx.bin"><td><code>DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-vx.bin</code></td><td><strong>类别：</strong>制品/占位；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的二进制制品或受控空占位；不能仅凭文件名判断为可部署 payload。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/ib.csv"><td><code>DAY0-Prepare/template/ib.csv</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>InfiniBand（含 UFM）设备清单的默认值：指向同目录 02-devices_config.csv 的链接，不拆清单的项目照旧使用总清单。项目可换成自己的文件或链接，内容必须是 02-devices_config.csv 的子集（只允许以太网设备的 type 改成 eth_jump）；打包和同步把它作为普通文件带走。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/laptop.pub"><td><code>DAY0-Prepare/template/laptop.pub</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>属于“项目创建、输入校验、统一 load、监控与 unload 生命周期”的 laptop.pub；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/mgmt-server.pub"><td><code>DAY0-Prepare/template/mgmt-server.pub</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>属于“项目创建、输入校验、统一 load、监控与 unload 生命周期”的 mgmt-server.pub；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="DAY0-Prepare/template/nvosv25-02-7002amd64.bin"><td><code>DAY0-Prepare/template/nvosv25-02-7002amd64.bin</code></td><td><strong>类别：</strong>制品/占位；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的二进制制品或受控空占位；不能仅凭文件名判断为可部署 payload。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="DAY0-Prepare/template/nvosv25-02-8008amd64.bin"><td><code>DAY0-Prepare/template/nvosv25-02-8008amd64.bin</code></td><td><strong>类别：</strong>制品/占位；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的二进制制品或受控空占位；不能仅凭文件名判断为可部署 payload。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/p2p-rules/01-inventory.log"><td><code>DAY0-Prepare/template/p2p-rules/01-inventory.log</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的受管日志/输入夹具；是否可编辑取决于所属 README 与生成流程。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/p2p-rules/02-port-mapping.log"><td><code>DAY0-Prepare/template/p2p-rules/02-port-mapping.log</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的受管日志/输入夹具；是否可编辑取决于所属 README 与生成流程。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/p2p-rules/03-splitter.log"><td><code>DAY0-Prepare/template/p2p-rules/03-splitter.log</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的受管日志/输入夹具；是否可编辑取决于所属 README 与生成流程。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
@@ -543,8 +539,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="DAY0-Prepare/template/p2p-rules/air-template.json"><td><code>DAY0-Prepare/template/p2p-rules/air-template.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/p2p-rules/cvt-template.xlsx"><td><code>DAY0-Prepare/template/p2p-rules/cvt-template.xlsx</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的 Excel 输入或空模板；正式项目源需要经过 parser、图片剥离和摘要校验。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="DAY0-Prepare/template/p2p-rules/lldpq-template.dot"><td><code>DAY0-Prepare/template/p2p-rules/lldpq-template.dot</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>属于“项目创建、输入校验、统一 load、监控与 unload 生命周期”的 lldpq-template.dot；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="DAY0-Prepare/template/p2p.xlsx"><td><code>DAY0-Prepare/template/p2p.xlsx</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>项目创建、输入校验、统一 load、监控与 unload 生命周期使用的 Excel 输入或空模板；正式项目源需要经过 parser、图片剥离和摘要校验。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="DAY0-Prepare/template/p2p/README.txt"><td><code>DAY0-Prepare/template/p2p/README.txt</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：此子目录不参与 P2P 工作簿的自动选择；请将候选 XLSX 直接放在项目根目录。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-docs" data-nav-title="docs/ 文件" class="catalog-group">
@@ -560,12 +554,13 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-ethernet" data-nav-title="ethernet/ 文件" class="catalog-group">
-          <summary><code>ethernet/</code> — 6 个文件</summary>
+          <summary><code>ethernet/</code> — 7 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="ethernet/monitor/README.md"><td><code>ethernet/monitor/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：交换机监控采集。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
+            <tr data-file-path="ethernet/monitor/analyze-tool"><td><code>ethernet/monitor/analyze-tool</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../tools/lldp-analyze-tool/analyze_lldp.py。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="ethernet/monitor/cron.sh"><td><code>ethernet/monitor/cron.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Switch info collection: verify key-based SSH access → collect one device type selected by CSV filename。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="ethernet/monitor/helper-info-collect.py"><td><code>ethernet/monitor/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../tools/helper-info-collect.py。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="ethernet/monitor/post-collect.py"><td><code>ethernet/monitor/post-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Turn one Ethernet collection archive into a validation report and HTML。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="ethernet/monitor/post-collect.py"><td><code>ethernet/monitor/post-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Turn one Ethernet collection archive into Completion Point B artifacts, report, and HTML。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="ethernet/monitor/sw-info.sh"><td><code>ethernet/monitor/sw-info.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Unified switch info collector — auto-detects ETH (SN*) vs IB (Q*) via nv show platform。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="ethernet/monitor/sw-link.sh"><td><code>ethernet/monitor/sw-link.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Unified switch link collector — auto-detects SPX (SN56**/SN*) vs IB (Q*)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
           </tbody></table></div>
@@ -593,7 +588,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-infiniband" data-nav-title="infiniband/ 文件" class="catalog-group">
-          <summary><code>infiniband/</code> — 29 个文件</summary>
+          <summary><code>infiniband/</code> — 30 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="infiniband/bringup/ndr/OS-CPLD-upgrade.sh"><td><code>infiniband/bringup/ndr/OS-CPLD-upgrade.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Guarded MLNX-OS image/CPLD upgrade for an explicit, validated switch list。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/bringup/ndr/README.md"><td><code>infiniband/bringup/ndr/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：NDR bringup 工具。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
@@ -617,9 +612,10 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="infiniband/bringup/xdr-upgrade/upgrade.sh"><td><code>infiniband/bringup/xdr-upgrade/upgrade.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Compatibility entry only: the fixed sibling Python entry owns orchestration。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/monitor/README.md"><td><code>infiniband/monitor/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/README.md。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="infiniband/monitor/UFM-MONITOR.md"><td><code>infiniband/monitor/UFM-MONITOR.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：UFM（server_ufm）运行态监控采集：需求与流程。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
+            <tr data-file-path="infiniband/monitor/analyze-tool"><td><code>infiniband/monitor/analyze-tool</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../tools/ibdiagnet-analyze-tool/analyze.py。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/monitor/cron.sh"><td><code>infiniband/monitor/cron.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/cron.sh。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/monitor/helper-info-collect.py"><td><code>infiniband/monitor/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../tools/helper-info-collect.py。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="infiniband/monitor/post-collect.py"><td><code>infiniband/monitor/post-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Turn one UFM fabric snapshot (ibdiagnet archive or iblinkinfo log) into the IB topology validation report。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="infiniband/monitor/post-collect.py"><td><code>infiniband/monitor/post-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Turn one UFM fabric snapshot (ibdiagnet archive or iblinkinfo log) into Completion Point B artifacts。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/monitor/sw-info.sh"><td><code>infiniband/monitor/sw-info.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/sw-info.sh。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/monitor/sw-link.sh"><td><code>infiniband/monitor/sw-link.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/sw-link.sh。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="infiniband/monitor/ufm-ibdiagnet.sh"><td><code>infiniband/monitor/ufm-ibdiagnet.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>UFM fabric collector: ibdiagnet (default) or iblinkinfo. cron.sh copies it to the UFM that holds the。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -664,7 +660,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-monitor" data-nav-title="monitor/ 文件" class="catalog-group">
-          <summary><code>monitor/</code> — 22 个文件</summary>
+          <summary><code>monitor/</code> — 23 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="monitor/generate-monitor-html.py"><td><code>monitor/generate-monitor-html.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>generate-monitor-html.py — 以太网监控仪表板。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/README.md"><td><code>monitor/issue-tracker/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：在线 Issue Tracker 同步（REQ7）。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
@@ -674,13 +670,14 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="monitor/issue-tracker/cabletracker/mapping_v4.json"><td><code>monitor/issue-tracker/cabletracker/mapping_v4.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>Switch/Link/ZTP 网页、CGI、worker 与状态发布使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/engine.lock.json"><td><code>monitor/issue-tracker/engine.lock.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>Switch/Link/ZTP 网页、CGI、worker 与状态发布使用的机器可读合同、状态或夹具；字段身份由生产脚本或测试严格验证。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/format_precheck.py"><td><code>monitor/issue-tracker/format_precheck.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Read-only gate: would this CableTracker run change the online Issue Tracker&#x27;s format?。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/issue-tracker/issue-tracker-sync.py"><td><code>monitor/issue-tracker/issue-tracker-sync.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Sync the newest collected IB and ETH link results into the project&#x27;s online Issue Tracker。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
-            <tr data-file-path="monitor/issue-tracker/switch-status.py"><td><code>monitor/issue-tracker/switch-status.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/issue-tracker/issue-tracker-sync.py"><td><code>monitor/issue-tracker/issue-tracker-sync.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Sync validated IB and ETH Completion Point B link payloads into the project&#x27;s online Issue Tracker。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/issue-tracker/switch-status.py"><td><code>monitor/issue-tracker/switch-status.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet,。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/issue-tracker/update-engine.py"><td><code>monitor/issue-tracker/update-engine.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Take a new CableTracker version&#x27;s sync engine into monitor/issue-tracker/cabletracker/, byte for byte。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/manual-ztp-control.cgi"><td><code>monitor/manual-ztp-control.cgi</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Restricted CGI endpoint for independent exact-hostname ZTP requests。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/manual-ztp-worker.py"><td><code>monitor/manual-ztp-worker.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Root worker executing independent per-device manual ZTP GUI requests。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/switch-collection-control.cgi"><td><code>monitor/switch-collection-control.cgi</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Restricted CGI endpoint for the independent Switch Status collector。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/switch-collection-worker.py"><td><code>monitor/switch-collection-worker.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Independent root worker for fixed Switch Status collection requests。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="monitor/tools/alias_extractor.py"><td><code>monitor/tools/alias_extractor.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Deterministic real-collection device alias extractor (v3.1.11 §12 AUTOALIAS, Owner Y2)。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/tools/collection_ufm_run_binding.py"><td><code>monitor/tools/collection_ufm_run_binding.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/tools/collection_v2_emitter.py"><td><code>monitor/tools/collection_v2_emitter.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Publish one worker-bound Switch collection child from exact run artifacts。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="monitor/tools/dot_to_html.py"><td><code>monitor/tools/dot_to_html.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Convert LLDP-style Graphviz DOT links into an interactive HTML topology。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
@@ -691,11 +688,12 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-nvlink" data-nav-title="nvlink/ 文件" class="catalog-group">
-          <summary><code>nvlink/</code> — 5 个文件</summary>
+          <summary><code>nvlink/</code> — 6 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="nvlink/monitor/README.md"><td><code>nvlink/monitor/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/README.md。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="nvlink/monitor/cron.sh"><td><code>nvlink/monitor/cron.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/cron.sh。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="nvlink/monitor/helper-info-collect.py"><td><code>nvlink/monitor/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../tools/helper-info-collect.py。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="nvlink/monitor/post-collect.py"><td><code>nvlink/monitor/post-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Turn one NVLink switch collection archive into Completion Point B artifacts and HTML。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="nvlink/monitor/sw-info.sh"><td><code>nvlink/monitor/sw-info.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/sw-info.sh。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="nvlink/monitor/sw-link.sh"><td><code>nvlink/monitor/sw-link.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../ethernet/monitor/sw-link.sh。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
           </tbody></table></div>
@@ -725,7 +723,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-test-cases" data-nav-title="test_cases/ 文件" class="catalog-group">
-          <summary><code>test_cases/</code> — 428 个文件</summary>
+          <summary><code>test_cases/</code> — 449 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="test_cases/CASE_TEMPLATE.md"><td><code>test_cases/CASE_TEMPLATE.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>新增真机/破坏性验证案例时必须填写的证据模板。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/CHANGE_AWARE_TESTING.md"><td><code>test_cases/CHANGE_AWARE_TESTING.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：脚本变更影响测试。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -783,7 +781,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_activate_project_unsetup_workflow.py"><td><code>test_cases/test_activate_project_unsetup_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>R-016 §4.4 workflow (v3.1.1 WP-6): setup, unsetup, the reader, and setup again, with real scripts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_activate_project_workflow.py"><td><code>test_cases/test_activate_project_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>R-016 AP-a workflow (v3.1.1 WP-3): DAY0-Prepare/activate-project across the real setup and load scripts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_air_link_endpoint_contract.py"><td><code>test_cases/test_air_link_endpoint_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>AIR&#x27;s producer sentinels remain valid through real Cumulus YAML generation。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_air_retained_servers_contract.py"><td><code>test_cases/test_air_retained_servers_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>AIR retained-server contract from ISSUE-0013 and CODEX-0455 section 3。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_air_retained_servers_contract.py"><td><code>test_cases/test_air_retained_servers_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>AIR retained-server contract from ISSUE-0013, F02 (77c76e6), and C224 (2d4fab4)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_all_script_entrypoints.py"><td><code>test_cases/test_all_script_entrypoints.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Repository-wide source-script syntax and non-mutating entrypoint contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_apache_publication_boundary.py"><td><code>test_cases/test_apache_publication_boundary.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Apache static publication boundary and load activation contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_backup_auth_transport_workflow.py"><td><code>test_cases/test_backup_auth_transport_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Hermetic real-script workflow contracts for BACKUP-AUTH-R1。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -883,7 +881,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_hostname_rules_ztp_inputs.py"><td><code>test_cases/test_hostname_rules_ztp_inputs.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Host-name rules of the ZTP inputs N6 added to I-007 (v3.1.7 H10 WP-6)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_http_port_contract.py"><td><code>test_cases/test_http_port_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for the optional project HTTP service port。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_http_port_workflow.py"><td><code>test_cases/test_http_port_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Cross-script HTTP-port agreement from project YAML to switch handout。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_ib_analysis_domain.py"><td><code>test_cases/test_ib_analysis_domain.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Domain fixtures for both bundled InfiniBand analysis tool trees。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_ib_analysis_domain.py"><td><code>test_cases/test_ib_analysis_domain.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Domain fixtures for the bundled InfiniBand analysis tool tree。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ib_cvt_project_output.py"><td><code>test_cases/test_ib_cvt_project_output.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>The CVT lives in the project&#x27;s 99-output-p2p (owner 2026-10-21: &quot;放项目的 99-output-p2p，和历史用法以及。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ib_post_collect.py"><td><code>test_cases/test_ib_post_collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>IB closed loop, modelled on Ethernet&#x27;s post-collect.py (owner 2026-10-21: &quot;参考 eth 来做 ib&quot;)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_ibdiagnet_analyzer_shipping_workflow.py"><td><code>test_cases/test_ibdiagnet_analyzer_shipping_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>I-034: the IB analyzer ships with the upload package and with sync, and runs from either tree。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1049,7 +1047,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_os_image_download.py"><td><code>test_cases/test_os_image_download.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-13 IMG-O6: independently specified UFM target planning, no device/network/files written。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_p10_rdma_unchecked_workflow.py"><td><code>test_cases/test_p10_rdma_unchecked_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-7 step 3 / §35.4: a public analyzer-to-page fixture, not a field deployment。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_p10_unclassified_raw_links.py"><td><code>test_cases/test_p10_unclassified_raw_links.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WP-7 / R-033 §32.4: classification suggestions and the original-link denominator。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
-            <tr data-file-path="test_cases/test_p2p_selection_contract.py"><td><code>test_cases/test_p2p_selection_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>REQ-15 direct contracts for selecting one project-root P2P workbook。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_p2p_selection_contract.py"><td><code>test_cases/test_p2p_selection_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for selecting one project-root or linked-directory P2P workbook。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_p2p_selection_workflow.py"><td><code>test_cases/test_p2p_selection_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>REQ-15 flow from setup&#x27;s selection record to load and upload transport。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_password_update.py"><td><code>test_cases/test_password_update.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct and generator-workflow contracts for project password rotation。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_predeploy_test_gate.py"><td><code>test_cases/test_predeploy_test_gate.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Fail-closed, pre-connection test gates for the two deployment entrypoints。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1131,6 +1129,27 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="test_cases/test_upload_package_contract.py"><td><code>test_cases/test_upload_package_contract.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Upload archive deployment-input and image-free XLSX contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_v2_generation_flow.py"><td><code>test_cases/test_v2_generation_flow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Schema-v2 workflow across setup, load, DHCP, generators, and Jinja output。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_v2_project_schema.py"><td><code>test_cases/test_v2_project_schema.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct contracts for project schema v2, VRR, native VLANs, and bonds。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_fb2_identity_cache_dup_hostname.py"><td><code>test_cases/test_v3116_fb2_identity_cache_dup_hostname.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 WT-FB2 tests: [t196u] global duplicate hostname rejection, FB2-04 O(N) alias conflict diagnostics, and FB2-05 db_csv inode/ctime cache key。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_mk1_identity.py"><td><code>test_cases/test_v3116_mk1_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct and contract tests for MK-1 (`tools/device_identity.py`: v3.1.11 §3 ALIASES + §6 P1-1 KEY)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_mk2_p2p_std.py"><td><code>test_cases/test_v3116_mk2_p2p_std.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct and contract tests for MK-2 (`ztp/tools/p2p_standardize.py`: v3.1.11 §5 LOCATION + §7 PARSER + v3.1.13 F01)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt1a2_day0_identity.py"><td><code>test_cases/test_v3116_wt1a2_day0_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Direct and workflow tests for WT-1A2 (DAY0 setup/load/project_contract identity &amp; Q-026 M4 MACs)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt1b_names_air.py"><td><code>test_cases/test_v3116_wt1b_names_air.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 WT-1B (WP-3 NAMES + 1A/2A AIR pairing + DHCP host-label collision) tests。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt1c_runtime_mac_bug08.py"><td><code>test_cases/test_v3116_wt1c_runtime_mac_bug08.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-1C regressions: WP-3 scoped short_key/ranges, WP-4 M4 vs runtime DHCP MAC, WP-5 compress, BUG-08 (#1/#2/#5), and .15 F17/F19。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt1d_httpctl.py"><td><code>test_cases/test_v3116_wt1d_httpctl.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-1D regressions: C210 control no-store, C232 HTTP-only reverse stop/disable, and C218 loopback control。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt1e_parsers_probes_jie.py"><td><code>test_cases/test_v3116_wt1e_parsers_probes_jie.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Tests for v3.1.16 WT-1E: BUG-01/BUG-02 IB parsers, BUG-05 sw-link.sh, BUG-07 ztp-bootstrap.sh, and H3 ib-tool-Jie retirement。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt1f_init_mac.py"><td><code>test_cases/test_v3116_wt1f_init_mac.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 WT-1F (.16 §4.2 H4/3A): initial-setup.py::normalize_mac M4 &amp; Q-168 contract。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt2a2_dual_render_air_bug03.py"><td><code>test_cases/test_v3116_wt2a2_dual_render_air_bug03.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Behavioral and multi-script workflow tests for WT-2A2 (v3.1.16 / 3.1.6R2)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt2b1_day0_pkg.py"><td><code>test_cases/test_v3116_wt2b1_day0_pkg.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Tests for DAG-Batch 2 :: WT-2B1 (v3.1.11/v3.1.13/v3.1.14 + Owner 2026-12-17 directives)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt2b2_load_sync_air.py"><td><code>test_cases/test_v3116_wt2b2_load_sync_air.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 WT-2B2 direct and workflow contracts。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt2c_cfg_k16_bug07.py"><td><code>test_cases/test_v3116_wt2c_cfg_k16_bug07.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 WT-2C (.15 CFG/HYG + .16 K1-6 Risk E + BUG-07 + WP-5 FORMAT) tests。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt2d_ops_bug06.py"><td><code>test_cases/test_v3116_wt2d_ops_bug06.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-2D contracts and workflows:。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt2e_format_bug08.py"><td><code>test_cases/test_v3116_wt2e_format_bug08.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 WT-2E (.16 §5.2 WP-5 FORMAT + .16 §5.3 BUG-08 #3 &amp; #4):。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt3a_eth_analyzer.py"><td><code>test_cases/test_v3116_wt3a_eth_analyzer.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-3A (v3.1.11 §2, §3, §4, §5, §10): Ethernet LLDP analyzer &amp; XLSX/wire dual-output tests。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt3b_ib_sync.py"><td><code>test_cases/test_v3116_wt3b_ib_sync.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 DAG-Batch 3 :: WT-3B independent test suite。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt3c1_collect_point_a.py"><td><code>test_cases/test_v3116_wt3c1_collect_point_a.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-3C1 tests: Completion Point A lock handoff, cb40cfa frozen inventory, C185 timeout streams, BUG-05 cron。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt3c2_post_collect_autoalias.py"><td><code>test_cases/test_v3116_wt3c2_post_collect_autoalias.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-3C2 Direct, Workflow &amp; Scenario Tests (v3.1.11 §5.2/§9.2/§10/§12, v3.1.12 §1.3, v3.1.15 BUG-05)。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt3d1_switch_status_history.py"><td><code>test_cases/test_v3116_wt3d1_switch_status_history.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>v3.1.16 DAG-Batch 3 WT-3D1: S8 per-physical-device history &amp; WP-5 terminal range compression。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
+            <tr data-file-path="test_cases/test_v3116_wt3d2_monitor_html.py"><td><code>test_cases/test_v3116_wt3d2_monitor_html.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>WT-3D2 independent direct &amp; workflow contracts for `monitor/generate-monitor-html.py`。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_v5r_page_lock_workflow.py"><td><code>test_cases/test_v5r_page_lock_workflow.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>W4. Real, unprivileged deployment exclusion; no valid LOAD target or services。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_vm_validation_runner.py"><td><code>test_cases/test_vm_validation_runner.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Contracts for the read-only Ubuntu management-VM acceptance runner。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
             <tr data-file-path="test_cases/test_worker_status_publication.py"><td><code>test_cases/test_worker_status_publication.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Manual worker status publication: held stage identity and worker/CGI status。 <strong>维护/生成责任：</strong>开发者维护；测试断言必须独立评审，批准 ledger 仅由正式 runner 成功后更新。</td></tr>
@@ -1158,7 +1177,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-tools" data-nav-title="tools/ 文件" class="catalog-group">
-          <summary><code>tools/</code> — 118 个文件</summary>
+          <summary><code>tools/</code> — 96 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="tools/_package_common.py"><td><code>tools/_package_common.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Internal shared archive implementation for tar-for-upload/download。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/collect-ztp-diagnostics.py"><td><code>tools/collect-ztp-diagnostics.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a bounded, redacted support bundle for the ZTP management stack。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1170,7 +1189,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/deploy-upload-archive.py"><td><code>tools/deploy-upload-archive.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Verify and safely apply one relayed HTTP ZTP upload archive on a server。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/deployment_lock.py"><td><code>tools/deployment_lock.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared fail-fast deployment lock with safe parent-to-child inheritance。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/deployment_prewrite_guard.py"><td><code>tools/deployment_prewrite_guard.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Safely serialize a remote source-tree writer with the ZTP container。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/device_identity.py"><td><code>tools/device_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device identity shared by every script: short host names and MAC addresses (P3b; I-007, I-018, I-041)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/device_identity.py"><td><code>tools/device_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device identity shared by every script: short host names, network-scoped keys, aliases, and MAC addresses。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/etc_hosts.py"><td><code>tools/etc_hosts.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Manage one project&#x27;s verified device entries in an explicit hosts file。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finish-project.py"><td><code>tools/finish-project.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create a resumable, fail-closed finished-project bundle。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/finished_bundle.py"><td><code>tools/finished_bundle.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Deterministic, fail-closed finished-project bundle construction。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1186,31 +1205,8 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/helper-info-collect.py"><td><code>tools/helper-info-collect.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collect read-only information from switches and servers with the items in the .sh file of the same name。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/helper-info-collect.sh"><td><code>tools/helper-info-collect.sh</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Collection items for the .py of the same name in this directory (read-only by convention)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/hostname_ranges.py"><td><code>tools/hostname_ranges.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Device-name ranges shared by every script that lists or selects devices (R-002, R-003; P3b)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/README.md"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：IB Tool Box 共享库。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/__init__.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/__init__.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/connection.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/connection.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared connection table builders — reusable by all scripts。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/excel.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/excel.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared xlsxwriter helpers for IB health check scripts。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/inventory.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build inventory DataFrames from ibdiagnet2 dump files。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Build link-error DataFrames from ibdiagnet2 dump files。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/README.md"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：IB Tool Box 解析器。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Parser for ibdiagnet2.db_csv — a multi-section CSV database file。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Parsers for ibdiagnet2.net_dump — unified for NDR and XDR。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Parser for ibdiagnet2.net_dump_ext — unified for NDR and XDR。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Parser for OpenSM `partitions.conf`。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Parser for OpenSM smdb files (`opensm-smdb.dump`)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/lib/reporting.py"><td><code>tools/ib-tool-Jie/ib_tool_box/lib/reporting.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared CLI-summary and Excel-writing helpers used by all scripts。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/README.md"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：IB Tool Box 命令。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>check_hca_ooo_sl_mask.py — Audit IB ports for OOOSLMask / AdaptiveTimeoutSLMask。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>check_ib_link_errors.py — Analyse IB link errors from ibdiagnet2 dumps。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>parse_ib_partition_config.py — Audit HCA partition membership from OpenSM。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>parse_ib_smdb.py — Parse OpenSM smdb files for SM / switch / HCA / link inventory。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>parse_m_keys.py — Per-port M_Key inventory from OpenSM config snapshots。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>show_ib_inventory.py — Extract IB hardware/firmware inventory from ibdiagnet2 dumps。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>trace_ib_path.py — Trace a hop-by-hop InfiniBand path given a source HCA GUID。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py"><td><code>tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>validate_ib_topology.py — Compare actual IB fabric links against a designed P2P cabling plan。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ib_bringup_runtime_guard.py"><td><code>tools/ib_bringup_runtime_guard.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Host-local IB initialization/upgrade guard; frozen2.25 algorithm source proposal。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ibdiagnet-analyze-tool/analyze.py"><td><code>tools/ibdiagnet-analyze-tool/analyze.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>User-facing entry point for single and directory-batch analysis。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/ibdiagnet-analyze-tool/analyze.py"><td><code>tools/ibdiagnet-analyze-tool/analyze.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>User-facing and managed entry point for single and directory-batch IB topology analysis。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/config/port_profiles.csv"><td><code>tools/ibdiagnet-analyze-tool/config/port_profiles.csv</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>跨主机打包、同步、导入、诊断、制品与分析工具使用的表格输入、映射或测试夹具；保留表头、类型和来源语义。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/README.md"><td><code>tools/ibdiagnet-analyze-tool/lib/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：ibdiagnet 分析库。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/__init__.py"><td><code>tools/ibdiagnet-analyze-tool/lib/__init__.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1228,7 +1224,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/parsers/smdb.py"><td><code>tools/ibdiagnet-analyze-tool/lib/parsers/smdb.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Parser for OpenSM smdb files (`opensm-smdb.dump`)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/reporting.py"><td><code>tools/ibdiagnet-analyze-tool/lib/reporting.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared CLI-summary and Excel-writing helpers used by all scripts。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/snapshot.py"><td><code>tools/ibdiagnet-analyze-tool/lib/snapshot.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Safe access to ibdiagnet snapshots stored in a directory or archive。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/topology.py"><td><code>tools/ibdiagnet-analyze-tool/lib/topology.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Topology-plan parsing, normalization, and comparison helpers。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/ibdiagnet-analyze-tool/lib/topology.py"><td><code>tools/ibdiagnet-analyze-tool/lib/topology.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Topology-plan parsing, normalization, comparison, and CVT wire-payload helpers。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/requirements.txt"><td><code>tools/ibdiagnet-analyze-tool/requirements.txt</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>文档：pandas&gt;=2.0。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/README.md"><td><code>tools/ibdiagnet-analyze-tool/scripts/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：独立 InfiniBand 诊断命令。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/check_hca_ooo_sl_mask.py"><td><code>tools/ibdiagnet-analyze-tool/scripts/check_hca_ooo_sl_mask.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>check_hca_ooo_sl_mask.py — Audit IB ports for OOOSLMask / AdaptiveTimeoutSLMask。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1238,7 +1234,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/parse_m_keys.py"><td><code>tools/ibdiagnet-analyze-tool/scripts/parse_m_keys.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>parse_m_keys.py — Per-port M_Key inventory from OpenSM config snapshots。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/show_ib_inventory.py"><td><code>tools/ibdiagnet-analyze-tool/scripts/show_ib_inventory.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>show_ib_inventory.py — Extract IB hardware/firmware inventory from ibdiagnet2 dumps。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/trace_ib_path.py"><td><code>tools/ibdiagnet-analyze-tool/scripts/trace_ib_path.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>trace_ib_path.py — Trace a hop-by-hop InfiniBand path given a source HCA GUID。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
-            <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py"><td><code>tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Compare an ibdiagnet2 snapshot with a legacy P2P or CVT workbook。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py"><td><code>tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Compare an ibdiagnet2 snapshot with a legacy P2P or CVT workbook and optionally emit wire `ib-cvt.json`。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibsw_device.py"><td><code>tools/ibsw_device.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>IB switch (NVOS ib-sw) adapter for the fleet engine: upgrade v2 (owner 2026-10-23; review 15.1-15.13)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibsw_upgrade_access.py"><td><code>tools/ibsw_upgrade_access.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Private SSH authorization backup and missing-only post-reboot recovery。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ibsw_upgrade_component.py"><td><code>tools/ibsw_upgrade_component.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Render one existing-project IB NVOS component; never execute or authorize it。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1258,6 +1254,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="tools/log_rotation.py"><td><code>tools/log_rotation.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Size-based log rotation shared by every script that writes a log (owner 2026-10-22: whoever writes a。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/login_path.py"><td><code>tools/login_path.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Pure SSH host-key change facts; callers own transport and any later edits。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/mini_inventory_scope.py"><td><code>tools/mini_inventory_scope.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Which committed projects the Monitor and HTML readers bind to their mini inventory。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
+            <tr data-file-path="tools/monitor-loopback-proxy.py"><td><code>tools/monitor-loopback-proxy.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Local-only monitor browser proxy over authenticated SSH stdio forwarding。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ntp_servers.py"><td><code>tools/ntp_servers.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Normalize global NTP server entries. No filesystem, DNS or clock access。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/ntpb_eth_merge.py"><td><code>tools/ntpb_eth_merge.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Merge an ETH full config with the effective minimal config; never choose a side on conflict。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
             <tr data-file-path="tools/operator_identity.py"><td><code>tools/operator_identity.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Operator identity on the management server: who owns the project, who may run, how root re-runs as them (I-006)。 <strong>维护/生成责任：</strong>代码维护者按 tests-first 修改；生产操作员只通过本文标记为可直接运行的入口调用。</td></tr>
@@ -1287,7 +1284,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </tbody></table></div>
         </details>
         <details id="v2-file-group-ztp" data-nav-title="ztp/ 文件" class="catalog-group">
-          <summary><code>ztp/</code> — 70 个文件</summary>
+          <summary><code>ztp/</code> — 68 个文件</summary>
           <div><table class="file-catalog"><thead><tr><th>文件</th><th>说明</th></tr></thead><tbody>
             <tr data-file-path="ztp/backup/README.md"><td><code>ztp/backup/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：交换机配置备份。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="ztp/backup/permission-sweep.py"><td><code>ztp/backup/permission-sweep.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Inventory and narrowly tighten an existing managed backup tree。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
@@ -1326,7 +1323,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="ztp/config/cumulus/template/P2P/air-template-no-oob.json"><td><code>ztp/config/cumulus/template/P2P/air-template-no-oob.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../DAY0-Prepare/activate-project/p2p-rules/air-template-no-oob.json。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/cumulus/template/P2P/air-template.json"><td><code>ztp/config/cumulus/template/P2P/air-template.json</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../DAY0-Prepare/activate-project/p2p-rules/air-template.json。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"><td><code>ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Usage: python3 b-xlsx_to_dot.py [-y] [--project ABSOLUTE_PROJECT_DIR] [--deployment-scope all|prod|air]。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="ztp/config/cumulus/template/P2P/lldp-analyze-tool"><td><code>ztp/config/cumulus/template/P2P/lldp-analyze-tool</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../tools/lldp-analyze-tool。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/cumulus/template/P2P/lldpq-template.dot"><td><code>ztp/config/cumulus/template/P2P/lldpq-template.dot</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../DAY0-Prepare/activate-project/p2p-rules/lldpq-template.dot。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/isc-dhcp-server/c1-generate_dhcp.py"><td><code>ztp/config/isc-dhcp-server/c1-generate_dhcp.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>读取当前目录下的 CSV 文件，生成 dhcpd.conf、dhcpd_eth.hosts、。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/config/nvos/README.md"><td><code>ztp/config/nvos/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：NVOS 配置发布。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
@@ -1337,8 +1333,6 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="ztp/config/nvos/template/P2P/01-inventory.log"><td><code>ztp/config/nvos/template/P2P/01-inventory.log</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../DAY0-Prepare/activate-project/p2p-rules/01-inventory.log。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/nvos/template/P2P/02-port-mapping.log"><td><code>ztp/config/nvos/template/P2P/02-port-mapping.log</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../DAY0-Prepare/activate-project/p2p-rules/02-port-mapping.log。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/nvos/template/P2P/03-splitter.log"><td><code>ztp/config/nvos/template/P2P/03-splitter.log</code></td><td><strong>类别：</strong>数据/合同；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../DAY0-Prepare/activate-project/p2p-rules/03-splitter.log。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="ztp/config/nvos/template/P2P/ib-tool-Jie"><td><code>ztp/config/nvos/template/P2P/ib-tool-Jie</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../tools/ib-tool-Jie。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
-            <tr data-file-path="ztp/config/nvos/template/P2P/ibdiagnet-analyze-tool"><td><code>ztp/config/nvos/template/P2P/ibdiagnet-analyze-tool</code></td><td><strong>类别：</strong>仓库支持文件；<strong>作用：</strong>相对软链接入口，canonical target 为 ../../../../../tools/ibdiagnet-analyze-tool。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/nvos/template/P2P/p2p-to-validation.py"><td><code>ztp/config/nvos/template/P2P/p2p-to-validation.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Convert CL/CS link sheets in an XLSX workbook to a CVT workbook。 <strong>维护/生成责任：</strong>模板/示例维护者修改；真实项目和生成输出不得反向覆盖模板。</td></tr>
             <tr data-file-path="ztp/config/nvos/template/README.md"><td><code>ztp/config/nvos/template/README.md</code></td><td><strong>类别：</strong>文档；<strong>作用：</strong>文档：NVOS 配置生成工作目录。 <strong>维护/生成责任：</strong>文档维护者随行为变更同步更新；生成索引不得手工改写生成块。</td></tr>
             <tr data-file-path="ztp/manual-reset.py"><td><code>ztp/manual-reset.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Recover selected switches with a fixed family-specific NVUE action。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
@@ -1357,6 +1351,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <tr data-file-path="ztp/tools/environment_probe.py"><td><code>ztp/tools/environment_probe.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Determine whether this collector currently reaches Production or AIR。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/tools/ib_topology_provenance.py"><td><code>ztp/tools/ib_topology_provenance.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Byte-bound IB CVT and validation-report provenance。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/tools/nvue_normalizer.py"><td><code>ztp/tools/nvue_normalizer.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared normalization for compact selectors emitted by ``nv config show``。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
+            <tr data-file-path="ztp/tools/p2p_standardize.py"><td><code>ztp/tools/p2p_standardize.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Unified P2P workbook parser, endpoint standardizer, and BasicData location extractor (MK-2)。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/tools/sample_links.py"><td><code>ztp/tools/sample_links.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Create the per-project inputs consumed by feedback.py comparisons。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
             <tr data-file-path="ztp/tools/topology_rules.py"><td><code>ztp/tools/topology_rules.py</code></td><td><strong>类别：</strong>脚本/程序；<strong>作用：</strong>Shared, dependency-free inventory classification rules。 <strong>维护/生成责任：</strong>项目输入由项目维护者编辑；发布链接、receipt、状态和输出只允许对应事务/worker 生成。</td></tr>
           </tbody></table></div>
@@ -1425,7 +1420,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
         <p>以下参考覆盖当前工作树中的每个 Python、Shell 与 CGI 文件，包括操作入口、内部库、worker、设备端脚本和开发测试。先看“是否直接运行”，再复制示例；内部组件不得脱离所属事务单独执行。</p>
         <!-- BEGIN GENERATED USER MANUAL SCRIPT REFERENCE -->
         <div class="catalog-summary">
-          <span><strong>611</strong> 个脚本型文件</span>
+          <span><strong>616</strong> 个脚本型文件</span>
           <span><strong>9</strong> 个功能分组</span>
           <span>每项均含运行、输入输出、示例与恢复合同</span>
         </div>
@@ -1494,7 +1489,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“项目创建、输入校验、统一 load、监控与 unload 生命周期”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B DAY0-Prepare/12-ztp-monitor.py [options]</dd>
-            <dt>主要参数：</dt><dd>--since, --watch, --stall-warning-minutes, --output-dir, --offline, --apache-log, --dhcp-log, --dhcp-leases, --air-json, --no-ssh, --ssh-timeout, --jobs, --scope, --type, --air, --prod, --identity, --initial-target-cache, --initial-device-csv, --initial-p2p, --initial-tool-inputs, --known-hosts, --generate-html, --html-script, --collect-on-complete, --exit-on-complete, --request-collection-on-complete, --collector-timeout</dd>
+            <dt>主要参数：</dt><dd>--since, --watch, --stall-warning-minutes, --output-dir, --offline, --apache-log, --dhcp-log, --dhcp-leases, --air-json, --no-ssh, --ssh-timeout, --jobs, --scope, --type, --air, --prod, --devices, --identity, --initial-target-cache, --initial-device-csv, --initial-p2p, --initial-tool-inputs, --known-hosts, --generate-html, --html-script, --collect-on-complete, --exit-on-complete, --request-collection-on-complete, --collector-timeout</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -1559,15 +1554,15 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>readlink ethernet/monitor/helper-info-collect.py  # 预期解析到 ../../tools/helper-info-collect.py</code></pre></div>
         </details>
         <details data-script-reference="ethernet/monitor/post-collect.py" class="script-reference">
-          <summary><code>ethernet/monitor/post-collect.py</code> — Turn one Ethernet collection archive into a validation report and HTML。</summary>
+          <summary><code>ethernet/monitor/post-collect.py</code> — Turn one Ethernet collection archive into Completion Point B artifacts, report, and HTML。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Turn one Ethernet collection archive into a validation report and HTML。</dd>
+            <dt>作用：</dt><dd>Turn one Ethernet collection archive into Completion Point B artifacts, report, and HTML。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>管理服务器的 Ethernet 采集/分析环境。</dd>
             <dt>使用场景：</dt><dd>执行“Ethernet 拓扑数据、交换机信息与链路采集”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B ethernet/monitor/post-collect.py [options]</dd>
-            <dt>主要参数：</dt><dd>--archive, --environment, --worker-context-fd, --no-p2p-convert</dd>
+            <dt>主要参数：</dt><dd>--archive, --environment, --worker-context-fd, --no-p2p-convert, --planned, --project-dir, --status-dir, --enqueue, --async, --drain</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -1830,15 +1825,15 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>readlink infiniband/monitor/helper-info-collect.py  # 预期解析到 ../../tools/helper-info-collect.py</code></pre></div>
         </details>
         <details data-script-reference="infiniband/monitor/post-collect.py" class="script-reference">
-          <summary><code>infiniband/monitor/post-collect.py</code> — Turn one UFM fabric snapshot (ibdiagnet archive or iblinkinfo log) into the IB topology validation report。</summary>
+          <summary><code>infiniband/monitor/post-collect.py</code> — Turn one UFM fabric snapshot (ibdiagnet archive or iblinkinfo log) into Completion Point B artifacts。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Turn one UFM fabric snapshot (ibdiagnet archive or iblinkinfo log) into the IB topology validation report。</dd>
+            <dt>作用：</dt><dd>Turn one UFM fabric snapshot (ibdiagnet archive or iblinkinfo log) into Completion Point B artifacts。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>具备对应 NVIDIA/Mellanox 工具和设备访问的受控 bring-up 主机。</dd>
             <dt>使用场景：</dt><dd>执行“InfiniBand 采集、分析、初始化与升级”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B infiniband/monitor/post-collect.py [options]</dd>
-            <dt>主要参数：</dt><dd>--archive</dd>
+            <dt>主要参数：</dt><dd>--archive, --project-dir, --status-dir, --enqueue, --async, --drain</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -2172,7 +2167,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m py_compile infra/ubuntu24_host.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
-        <h4 id="v2-script-group-monitor" data-nav-title="monitor/ 脚本">monitor/ — 19 个脚本</h4>
+        <h4 id="v2-script-group-monitor" data-nav-title="monitor/ 脚本">monitor/ — 20 个脚本</h4>
         <details data-script-reference="monitor/generate-monitor-html.py" class="script-reference">
           <summary><code>monitor/generate-monitor-html.py</code> — generate-monitor-html.py — 以太网监控仪表板。</summary>
           <div class="script-body"><dl>
@@ -2264,9 +2259,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>python3 -B monitor/issue-tracker/format_precheck.py --help</code></pre></div>
         </details>
         <details data-script-reference="monitor/issue-tracker/issue-tracker-sync.py" class="script-reference">
-          <summary><code>monitor/issue-tracker/issue-tracker-sync.py</code> — Sync the newest collected IB and ETH link results into the project&#x27;s online Issue Tracker。</summary>
+          <summary><code>monitor/issue-tracker/issue-tracker-sync.py</code> — Sync validated IB and ETH Completion Point B link payloads into the project&#x27;s online Issue Tracker。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Sync the newest collected IB and ETH link results into the project&#x27;s online Issue Tracker。</dd>
+            <dt>作用：</dt><dd>Sync validated IB and ETH Completion Point B link payloads into the project&#x27;s online Issue Tracker。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
             <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
@@ -2282,15 +2277,15 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>python3 -B monitor/issue-tracker/issue-tracker-sync.py --help</code></pre></div>
         </details>
         <details data-script-reference="monitor/issue-tracker/switch-status.py" class="script-reference">
-          <summary><code>monitor/issue-tracker/switch-status.py</code> — Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet。</summary>
+          <summary><code>monitor/issue-tracker/switch-status.py</code> — Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet,。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet。</dd>
+            <dt>作用：</dt><dd>Prepare the devices with a problem in one collection as rows of the online Issue Tracker&#x27;s ETH&amp;IB Switch sheet,。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>管理服务器/容器的受管 monitor 根；生成器可在开发工作树验证。</dd>
             <dt>使用场景：</dt><dd>执行“Switch/Link/ZTP 网页、CGI、worker 与状态发布”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B monitor/issue-tracker/switch-status.py [options]</dd>
-            <dt>主要参数：</dt><dd>--project-dir, --type, --archive, --no-archive, --planned</dd>
+            <dt>主要参数：</dt><dd>--project-dir, --type, --archive, --no-archive, --planned, --environment</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -2388,6 +2383,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B DAY0-Prepare/11-load.py DAY0-Prepare/&lt;project&gt; --host-role=management-server --prod</code></pre></div>
+        </details>
+        <details data-script-reference="monitor/tools/alias_extractor.py" class="script-reference">
+          <summary><code>monitor/tools/alias_extractor.py</code> — Deterministic real-collection device alias extractor (v3.1.11 §12 AUTOALIAS, Owner Y2)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Deterministic real-collection device alias extractor (v3.1.11 §12 AUTOALIAS, Owner Y2)。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 monitor/tools/alias_extractor.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;alias_extractor&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="monitor/tools/collection_ufm_run_binding.py" class="script-reference">
           <summary><code>monitor/tools/collection_ufm_run_binding.py</code> — Bind one worker cycle&#x27;s UFM IB analysis (the cron.sh UFM lane) into the IB slot evidence。</summary>
@@ -2515,7 +2528,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m unittest -v test_cases.test_monitor_stack_review  # 验证 monitor/ztp-monitor-control.cgi 的 CGI 合同</code></pre></div>
         </details>
-        <h4 id="v2-script-group-nvlink" data-nav-title="nvlink/ 脚本">nvlink/ — 4 个脚本</h4>
+        <h4 id="v2-script-group-nvlink" data-nav-title="nvlink/ 脚本">nvlink/ — 5 个脚本</h4>
         <details data-script-reference="nvlink/monitor/cron.sh" class="script-reference">
           <summary><code>nvlink/monitor/cron.sh</code> — 相对软链接入口，canonical target 为 ../../ethernet/monitor/cron.sh。</summary>
           <div class="script-body"><dl>
@@ -2551,6 +2564,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/helper-info-collect.py  # 预期解析到 ../../tools/helper-info-collect.py</code></pre></div>
+        </details>
+        <details data-script-reference="nvlink/monitor/post-collect.py" class="script-reference">
+          <summary><code>nvlink/monitor/post-collect.py</code> — Turn one NVLink switch collection archive into Completion Point B artifacts and HTML。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Turn one NVLink switch collection archive into Completion Point B artifacts and HTML。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>具备 NVOS/NVLink 设备访问的受控 bring-up 主机。</dd>
+            <dt>使用场景：</dt><dd>执行“NVLink/NVOS 采集和 bring-up 数据”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B nvlink/monitor/post-collect.py [options]</dd>
+            <dt>主要参数：</dt><dd>--archive, --link-csv, --environment, --no-p2p-convert, --planned, --project-dir, --status-dir, --enqueue, --async, --drain</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B nvlink/monitor/post-collect.py --help</code></pre></div>
         </details>
         <details data-script-reference="nvlink/monitor/sw-info.sh" class="script-reference">
           <summary><code>nvlink/monitor/sw-info.sh</code> — 相对软链接入口，canonical target 为 ../../ethernet/monitor/sw-info.sh。</summary>
@@ -2588,7 +2619,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>readlink nvlink/monitor/sw-link.sh  # 预期解析到 ../../ethernet/monitor/sw-link.sh</code></pre></div>
         </details>
-        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 416 个脚本</h4>
+        <h4 id="v2-script-group-test-cases" data-nav-title="test_cases/ 脚本">test_cases/ — 437 个脚本</h4>
         <details data-script-reference="test_cases/__init__.py" class="script-reference">
           <summary><code>test_cases/__init__.py</code> — Canonical executable regression and integration test case package。</summary>
           <div class="script-body"><dl>
@@ -3400,9 +3431,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_air_link_endpoint_contract</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_air_retained_servers_contract.py" class="script-reference">
-          <summary><code>test_cases/test_air_retained_servers_contract.py</code> — AIR retained-server contract from ISSUE-0013 and CODEX-0455 section 3。</summary>
+          <summary><code>test_cases/test_air_retained_servers_contract.py</code> — AIR retained-server contract from ISSUE-0013, F02 (77c76e6), and C224 (2d4fab4)。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>AIR retained-server contract from ISSUE-0013 and CODEX-0455 section 3。</dd>
+            <dt>作用：</dt><dd>AIR retained-server contract from ISSUE-0013, F02 (77c76e6), and C224 (2d4fab4)。</dd>
             <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
             <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
             <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
@@ -5200,9 +5231,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_http_port_workflow</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_ib_analysis_domain.py" class="script-reference">
-          <summary><code>test_cases/test_ib_analysis_domain.py</code> — Domain fixtures for both bundled InfiniBand analysis tool trees。</summary>
+          <summary><code>test_cases/test_ib_analysis_domain.py</code> — Domain fixtures for the bundled InfiniBand analysis tool tree。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Domain fixtures for both bundled InfiniBand analysis tool trees。</dd>
+            <dt>作用：</dt><dd>Domain fixtures for the bundled InfiniBand analysis tool tree。</dd>
             <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
             <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
             <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
@@ -8188,9 +8219,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_p10_unclassified_raw_links</code></pre></div>
         </details>
         <details data-script-reference="test_cases/test_p2p_selection_contract.py" class="script-reference">
-          <summary><code>test_cases/test_p2p_selection_contract.py</code> — REQ-15 direct contracts for selecting one project-root P2P workbook。</summary>
+          <summary><code>test_cases/test_p2p_selection_contract.py</code> — Direct contracts for selecting one project-root or linked-directory P2P workbook。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>REQ-15 direct contracts for selecting one project-root P2P workbook。</dd>
+            <dt>作用：</dt><dd>Direct contracts for selecting one project-root or linked-directory P2P workbook。</dd>
             <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
             <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
             <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
@@ -9663,6 +9694,384 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v2_project_schema</code></pre></div>
         </details>
+        <details data-script-reference="test_cases/test_v3116_fb2_identity_cache_dup_hostname.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_fb2_identity_cache_dup_hostname.py</code> — v3.1.16 WT-FB2 tests: [t196u] global duplicate hostname rejection, FB2-04 O(N) alias conflict diagnostics, and FB2-05 db_csv inode/ctime cache key。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 WT-FB2 tests: [t196u] global duplicate hostname rejection, FB2-04 O(N) alias conflict diagnostics, and FB2-05 db_csv inode/ctime cache key。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_fb2_identity_cache_dup_hostname</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_fb2_identity_cache_dup_hostname</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_mk1_identity.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_mk1_identity.py</code> — Direct and contract tests for MK-1 (`tools/device_identity.py`: v3.1.11 §3 ALIASES + §6 P1-1 KEY)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Direct and contract tests for MK-1 (`tools/device_identity.py`: v3.1.11 §3 ALIASES + §6 P1-1 KEY)。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_mk1_identity</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_mk1_identity</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_mk2_p2p_std.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_mk2_p2p_std.py</code> — Direct and contract tests for MK-2 (`ztp/tools/p2p_standardize.py`: v3.1.11 §5 LOCATION + §7 PARSER + v3.1.13 F01)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Direct and contract tests for MK-2 (`ztp/tools/p2p_standardize.py`: v3.1.11 §5 LOCATION + §7 PARSER + v3.1.13 F01)。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_mk2_p2p_std</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_mk2_p2p_std</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt1a2_day0_identity.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt1a2_day0_identity.py</code> — Direct and workflow tests for WT-1A2 (DAY0 setup/load/project_contract identity &amp; Q-026 M4 MACs)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Direct and workflow tests for WT-1A2 (DAY0 setup/load/project_contract identity &amp; Q-026 M4 MACs)。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt1a2_day0_identity</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt1a2_day0_identity</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt1b_names_air.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt1b_names_air.py</code> — v3.1.16 WT-1B (WP-3 NAMES + 1A/2A AIR pairing + DHCP host-label collision) tests。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 WT-1B (WP-3 NAMES + 1A/2A AIR pairing + DHCP host-label collision) tests。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt1b_names_air</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt1b_names_air</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt1c_runtime_mac_bug08.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt1c_runtime_mac_bug08.py</code> — WT-1C regressions: WP-3 scoped short_key/ranges, WP-4 M4 vs runtime DHCP MAC, WP-5 compress, BUG-08 (#1/#2/#5), and .15 F17/F19。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-1C regressions: WP-3 scoped short_key/ranges, WP-4 M4 vs runtime DHCP MAC, WP-5 compress, BUG-08 (#1/#2/#5), and .15 F17/F19。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt1c_runtime_mac_bug08</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt1c_runtime_mac_bug08</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt1d_httpctl.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt1d_httpctl.py</code> — WT-1D regressions: C210 control no-store, C232 HTTP-only reverse stop/disable, and C218 loopback control。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-1D regressions: C210 control no-store, C232 HTTP-only reverse stop/disable, and C218 loopback control。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt1d_httpctl</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt1d_httpctl</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt1e_parsers_probes_jie.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt1e_parsers_probes_jie.py</code> — Tests for v3.1.16 WT-1E: BUG-01/BUG-02 IB parsers, BUG-05 sw-link.sh, BUG-07 ztp-bootstrap.sh, and H3 ib-tool-Jie retirement。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Tests for v3.1.16 WT-1E: BUG-01/BUG-02 IB parsers, BUG-05 sw-link.sh, BUG-07 ztp-bootstrap.sh, and H3 ib-tool-Jie retirement。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt1e_parsers_probes_jie</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt1e_parsers_probes_jie</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt1f_init_mac.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt1f_init_mac.py</code> — v3.1.16 WT-1F (.16 §4.2 H4/3A): initial-setup.py::normalize_mac M4 &amp; Q-168 contract。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 WT-1F (.16 §4.2 H4/3A): initial-setup.py::normalize_mac M4 &amp; Q-168 contract。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt1f_init_mac</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt1f_init_mac</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt2a2_dual_render_air_bug03.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt2a2_dual_render_air_bug03.py</code> — Behavioral and multi-script workflow tests for WT-2A2 (v3.1.16 / 3.1.6R2)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Behavioral and multi-script workflow tests for WT-2A2 (v3.1.16 / 3.1.6R2)。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt2a2_dual_render_air_bug03</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt2a2_dual_render_air_bug03</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt2b1_day0_pkg.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt2b1_day0_pkg.py</code> — Tests for DAG-Batch 2 :: WT-2B1 (v3.1.11/v3.1.13/v3.1.14 + Owner 2026-12-17 directives)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Tests for DAG-Batch 2 :: WT-2B1 (v3.1.11/v3.1.13/v3.1.14 + Owner 2026-12-17 directives)。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt2b1_day0_pkg</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt2b1_day0_pkg</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt2b2_load_sync_air.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt2b2_load_sync_air.py</code> — v3.1.16 WT-2B2 direct and workflow contracts。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 WT-2B2 direct and workflow contracts。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt2b2_load_sync_air</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt2b2_load_sync_air</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt2c_cfg_k16_bug07.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt2c_cfg_k16_bug07.py</code> — v3.1.16 WT-2C (.15 CFG/HYG + .16 K1-6 Risk E + BUG-07 + WP-5 FORMAT) tests。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 WT-2C (.15 CFG/HYG + .16 K1-6 Risk E + BUG-07 + WP-5 FORMAT) tests。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt2c_cfg_k16_bug07</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt2c_cfg_k16_bug07</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt2d_ops_bug06.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt2d_ops_bug06.py</code> — WT-2D contracts and workflows:。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-2D contracts and workflows:。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt2d_ops_bug06</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt2d_ops_bug06</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt2e_format_bug08.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt2e_format_bug08.py</code> — v3.1.16 WT-2E (.16 §5.2 WP-5 FORMAT + .16 §5.3 BUG-08 #3 &amp; #4):。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 WT-2E (.16 §5.2 WP-5 FORMAT + .16 §5.3 BUG-08 #3 &amp; #4):。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt2e_format_bug08</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt2e_format_bug08</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt3a_eth_analyzer.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt3a_eth_analyzer.py</code> — WT-3A (v3.1.11 §2, §3, §4, §5, §10): Ethernet LLDP analyzer &amp; XLSX/wire dual-output tests。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-3A (v3.1.11 §2, §3, §4, §5, §10): Ethernet LLDP analyzer &amp; XLSX/wire dual-output tests。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt3a_eth_analyzer</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt3a_eth_analyzer</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt3b_ib_sync.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt3b_ib_sync.py</code> — v3.1.16 DAG-Batch 3 :: WT-3B independent test suite。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 DAG-Batch 3 :: WT-3B independent test suite。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt3b_ib_sync</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt3b_ib_sync</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt3c1_collect_point_a.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt3c1_collect_point_a.py</code> — WT-3C1 tests: Completion Point A lock handoff, cb40cfa frozen inventory, C185 timeout streams, BUG-05 cron。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-3C1 tests: Completion Point A lock handoff, cb40cfa frozen inventory, C185 timeout streams, BUG-05 cron。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt3c1_collect_point_a</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt3c1_collect_point_a</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt3c2_post_collect_autoalias.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt3c2_post_collect_autoalias.py</code> — WT-3C2 Direct, Workflow &amp; Scenario Tests (v3.1.11 §5.2/§9.2/§10/§12, v3.1.12 §1.3, v3.1.15 BUG-05)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-3C2 Direct, Workflow &amp; Scenario Tests (v3.1.11 §5.2/§9.2/§10/§12, v3.1.12 §1.3, v3.1.15 BUG-05)。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt3c2_post_collect_autoalias</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt3c2_post_collect_autoalias</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt3d1_switch_status_history.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt3d1_switch_status_history.py</code> — v3.1.16 DAG-Batch 3 WT-3D1: S8 per-physical-device history &amp; WP-5 terminal range compression。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>v3.1.16 DAG-Batch 3 WT-3D1: S8 per-physical-device history &amp; WP-5 terminal range compression。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt3d1_switch_status_history</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt3d1_switch_status_history</code></pre></div>
+        </details>
+        <details data-script-reference="test_cases/test_v3116_wt3d2_monitor_html.py" class="script-reference">
+          <summary><code>test_cases/test_v3116_wt3d2_monitor_html.py</code> — WT-3D2 independent direct &amp; workflow contracts for `monitor/generate-monitor-html.py`。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>WT-3D2 independent direct &amp; workflow contracts for `monitor/generate-monitor-html.py`。</dd>
+            <dt>是否直接运行：</dt><dd>是，仅在开发/验证工作树运行；不得把 test_cases 作为生产服务依赖。</dd>
+            <dt>运行环境：</dt><dd>canonical 开发工作树；使用仓库 Python 和 /tmp 下的 pycache。</dd>
+            <dt>使用场景：</dt><dd>修改相关生产行为后运行 direct/workflow 回归，或由 change-aware/full runner 选择。</dd>
+            <dt>前置条件：</dt><dd>测试夹具完整、当前工作树已冻结；需要外部环境的案例只能使用 mock 或 REAL_ENVIRONMENT 计划。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B -m unittest -v test_cases.test_v3116_wt3d2_monitor_html</dd>
+            <dt>主要参数：</dt><dd>unittest 的模块、类或方法选择；正式治理另使用 run_related_tests.py。</dd>
+            <dt>输入：</dt><dd>被测源码、独立固定夹具、manifest 以及必要的临时目录；预期值不得从实现生成。</dd>
+            <dt>输出/状态：</dt><dd>测试进度与退出码；普通 unittest 不签发批准证明，也不应修改生产数据。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，testsRun 与选择一致，零 failure/error；跳过项必须有明确理由。</dd>
+            <dt>失败恢复：</dt><dd>保留第一个失败和最小复现，判断实现/测试/夹具/平台原因；禁止弱化断言或手改 ledger。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m unittest -v test_cases.test_v3116_wt3d2_monitor_html</code></pre></div>
+        </details>
         <details data-script-reference="test_cases/test_v5r_page_lock_workflow.py" class="script-reference">
           <summary><code>test_cases/test_v5r_page_lock_workflow.py</code> — W4. Real, unprivileged deployment exclusion; no valid LOAD target or services。</summary>
           <div class="script-body"><dl>
@@ -10077,7 +10486,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B -m test_cases.validation_unittest REPORT_PATH</code></pre></div>
         </details>
-        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 108 个脚本</h4>
+        <h4 id="v2-script-group-tools" data-nav-title="tools/ 脚本">tools/ — 89 个脚本</h4>
         <details data-script-reference="tools/_package_common.py" class="script-reference">
           <summary><code>tools/_package_common.py</code> — Internal shared archive implementation for tar-for-upload/download。</summary>
           <div class="script-body"><dl>
@@ -10259,22 +10668,22 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>rg -n &quot;deployment_prewrite_guard&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/device_identity.py" class="script-reference">
-          <summary><code>tools/device_identity.py</code> — Device identity shared by every script: short host names and MAC addresses (P3b; I-007, I-018, I-041)。</summary>
+          <summary><code>tools/device_identity.py</code> — Device identity shared by every script: short host names, network-scoped keys, aliases, and MAC addresses。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Device identity shared by every script: short host names and MAC addresses (P3b; I-007, I-018, I-041)。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/device_identity.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+            <dt>作用：</dt><dd>Device identity shared by every script: short host names, network-scoped keys, aliases, and MAC addresses。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/device_identity.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
           </dl>
           <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/device_identity.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+          <pre><code>rg -n &quot;device_identity&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/etc_hosts.py" class="script-reference">
           <summary><code>tools/etc_hosts.py</code> — Manage one project&#x27;s verified device entries in an explicit hosts file。</summary>
@@ -10532,29 +10941,11 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <summary><code>tools/hostname_ranges.py</code> — Device-name ranges shared by every script that lists or selects devices (R-002, R-003; P3b)。</summary>
           <div class="script-body"><dl>
             <dt>作用：</dt><dd>Device-name ranges shared by every script that lists or selects devices (R-002, R-003; P3b)。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/hostname_ranges.py [options]</dd>
-            <dt>主要参数：</dt><dd>该入口没有可静态提取的长选项；以文件头、所属 README 和实际 --help 为准。</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B -m py_compile tools/hostname_ranges.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/__init__.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/__init__.py</code> — 属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。</dd>
             <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
             <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
             <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
             <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/__init__.py 中的公开函数/类</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/hostname_ranges.py 中的公开函数/类</dd>
             <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
             <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
             <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
@@ -10562,349 +10953,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
           </dl>
           <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;__init__&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/connection.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/connection.py</code> — Shared connection table builders — reusable by all scripts。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Shared connection table builders — reusable by all scripts。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/connection.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;connection&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/excel.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/excel.py</code> — Shared xlsxwriter helpers for IB health check scripts。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Shared xlsxwriter helpers for IB health check scripts。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/excel.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;excel&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/inventory.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/inventory.py</code> — Build inventory DataFrames from ibdiagnet2 dump files。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Build inventory DataFrames from ibdiagnet2 dump files。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/inventory.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;inventory&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py</code> — Build link-error DataFrames from ibdiagnet2 dump files。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Build link-error DataFrames from ibdiagnet2 dump files。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/link_errors.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;link_errors&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py</code> — 属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>属于“跨主机打包、同步、导入、诊断、制品与分析工具”的 __init__.py；具体边界由当前文件、已跟踪的上层入口和测试合同共同约束。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/parsers/__init__.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;__init__&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py</code> — Parser for ibdiagnet2.db_csv — a multi-section CSV database file。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Parser for ibdiagnet2.db_csv — a multi-section CSV database file。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/parsers/db_csv.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;db_csv&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py</code> — Parsers for ibdiagnet2.net_dump — unified for NDR and XDR。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Parsers for ibdiagnet2.net_dump — unified for NDR and XDR。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;net_dump&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py</code> — Parser for ibdiagnet2.net_dump_ext — unified for NDR and XDR。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Parser for ibdiagnet2.net_dump_ext — unified for NDR and XDR。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/parsers/net_dump_ext.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;net_dump_ext&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py</code> — Parser for OpenSM `partitions.conf`。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Parser for OpenSM `partitions.conf`。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/parsers/partitions_conf.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;partitions_conf&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py</code> — Parser for OpenSM smdb files (`opensm-smdb.dump`)。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Parser for OpenSM smdb files (`opensm-smdb.dump`)。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/parsers/smdb.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;smdb&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/lib/reporting.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/lib/reporting.py</code> — Shared CLI-summary and Excel-writing helpers used by all scripts。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Shared CLI-summary and Excel-writing helpers used by all scripts。</dd>
-            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
-            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
-            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
-            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
-            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 tools/ib-tool-Jie/ib_tool_box/lib/reporting.py 中的公开函数/类</dd>
-            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
-            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
-            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
-            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
-            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>rg -n &quot;reporting&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py</code> — check_hca_ooo_sl_mask.py — Audit IB ports for OOOSLMask / AdaptiveTimeoutSLMask。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>check_hca_ooo_sl_mask.py — Audit IB ports for OOOSLMask / AdaptiveTimeoutSLMask。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py [options]</dd>
-            <dt>主要参数：</dt><dd>-i, --ibdiagnet, -o, --output</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/check_hca_ooo_sl_mask.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py</code> — check_ib_link_errors.py — Analyse IB link errors from ibdiagnet2 dumps。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>check_ib_link_errors.py — Analyse IB link errors from ibdiagnet2 dumps。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py [options]</dd>
-            <dt>主要参数：</dt><dd>-i, --ibdiagnet, -o, --output, -p, --compare, -v, --verbose, --sym-ber, --eff-ber, --temp</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/check_ib_link_errors.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py</code> — parse_ib_partition_config.py — Audit HCA partition membership from OpenSM。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>parse_ib_partition_config.py — Audit HCA partition membership from OpenSM。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py [options]</dd>
-            <dt>主要参数：</dt><dd>-c, --opensm-config, -l, --opensm-logs, -o, --output, --compare-config, --compare-logs, --verbose, -v</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_partition_config.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py</code> — parse_ib_smdb.py — Parse OpenSM smdb files for SM / switch / HCA / link inventory。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>parse_ib_smdb.py — Parse OpenSM smdb files for SM / switch / HCA / link inventory。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py [options]</dd>
-            <dt>主要参数：</dt><dd>-l, --opensm-logs, -o, --output, --compare-logs, -v, --verbose</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/parse_ib_smdb.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py</code> — parse_m_keys.py — Per-port M_Key inventory from OpenSM config snapshots。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>parse_m_keys.py — Per-port M_Key inventory from OpenSM config snapshots。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py [options]</dd>
-            <dt>主要参数：</dt><dd>-c, --opensm-config, -l, --opensm-logs, -o, --output, --compare-config, --compare-logs, -v, --verbose</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/parse_m_keys.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py</code> — show_ib_inventory.py — Extract IB hardware/firmware inventory from ibdiagnet2 dumps。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>show_ib_inventory.py — Extract IB hardware/firmware inventory from ibdiagnet2 dumps。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py [options]</dd>
-            <dt>主要参数：</dt><dd>-i, --ibdiagnet, -o, --output, -p, --compare, -v, --verbose</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/show_ib_inventory.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py</code> — trace_ib_path.py — Trace a hop-by-hop InfiniBand path given a source HCA GUID。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>trace_ib_path.py — Trace a hop-by-hop InfiniBand path given a source HCA GUID。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py [options]</dd>
-            <dt>主要参数：</dt><dd>-s, --src-guid, -p, --path, -i, --ibdiagnet</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/trace_ib_path.py --help</code></pre></div>
-        </details>
-        <details data-script-reference="tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py" class="script-reference">
-          <summary><code>tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py</code> — validate_ib_topology.py — Compare actual IB fabric links against a designed P2P cabling plan。</summary>
-          <div class="script-body"><dl>
-            <dt>作用：</dt><dd>validate_ib_topology.py — Compare actual IB fabric links against a designed P2P cabling plan。</dd>
-            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
-            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
-            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
-            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
-            <dt>语法/调用方式：</dt><dd>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py [options]</dd>
-            <dt>主要参数：</dt><dd>-i, --ibdiagnet, -p, --p2p, -o, --output</dd>
-            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
-            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
-            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
-            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
-          </dl>
-          <p><strong>示例：</strong></p>
-          <pre><code>python3 -B tools/ib-tool-Jie/ib_tool_box/scripts/validate_ib_topology.py --help</code></pre></div>
+          <pre><code>rg -n &quot;hostname_ranges&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/ib_bringup_runtime_guard.py" class="script-reference">
           <summary><code>tools/ib_bringup_runtime_guard.py</code> — Host-local IB initialization/upgrade guard; frozen2.25 algorithm source proposal。</summary>
@@ -10925,15 +10974,15 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>python3 -B -m py_compile tools/ib_bringup_runtime_guard.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
         </details>
         <details data-script-reference="tools/ibdiagnet-analyze-tool/analyze.py" class="script-reference">
-          <summary><code>tools/ibdiagnet-analyze-tool/analyze.py</code> — User-facing entry point for single and directory-batch analysis。</summary>
+          <summary><code>tools/ibdiagnet-analyze-tool/analyze.py</code> — User-facing and managed entry point for single and directory-batch IB topology analysis。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>User-facing entry point for single and directory-batch analysis。</dd>
+            <dt>作用：</dt><dd>User-facing and managed entry point for single and directory-batch IB topology analysis。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
             <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B tools/ibdiagnet-analyze-tool/analyze.py [options]</dd>
-            <dt>主要参数：</dt><dd>-i, --ibdiagnet, --iblinkinfo, -p, --p2p, -o, --output, --port-profiles</dd>
+            <dt>主要参数：</dt><dd>-i, --ibdiagnet, --iblinkinfo, -p, --p2p, -o, --output, --port-profiles, --payload-json, --collected-epoch, --device-aliases, --location-json</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -11195,9 +11244,9 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>rg -n &quot;snapshot&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="tools/ibdiagnet-analyze-tool/lib/topology.py" class="script-reference">
-          <summary><code>tools/ibdiagnet-analyze-tool/lib/topology.py</code> — Topology-plan parsing, normalization, and comparison helpers。</summary>
+          <summary><code>tools/ibdiagnet-analyze-tool/lib/topology.py</code> — Topology-plan parsing, normalization, comparison, and CVT wire-payload helpers。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Topology-plan parsing, normalization, and comparison helpers。</dd>
+            <dt>作用：</dt><dd>Topology-plan parsing, normalization, comparison, and CVT wire-payload helpers。</dd>
             <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
             <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
             <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
@@ -11339,15 +11388,15 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <pre><code>python3 -B tools/ibdiagnet-analyze-tool/scripts/trace_ib_path.py --help</code></pre></div>
         </details>
         <details data-script-reference="tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py" class="script-reference">
-          <summary><code>tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py</code> — Compare an ibdiagnet2 snapshot with a legacy P2P or CVT workbook。</summary>
+          <summary><code>tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py</code> — Compare an ibdiagnet2 snapshot with a legacy P2P or CVT workbook and optionally emit wire `ib-cvt.json`。</summary>
           <div class="script-body"><dl>
-            <dt>作用：</dt><dd>Compare an ibdiagnet2 snapshot with a legacy P2P or CVT workbook。</dd>
+            <dt>作用：</dt><dd>Compare an ibdiagnet2 snapshot with a legacy P2P or CVT workbook and optionally emit wire `ib-cvt.json`。</dd>
             <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
             <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
             <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py [options]</dd>
-            <dt>主要参数：</dt><dd>-i, --ibdiagnet, --iblinkinfo, -p, --p2p, -o, --output, --port-profiles</dd>
+            <dt>主要参数：</dt><dd>-i, --ibdiagnet, --iblinkinfo, -p, --p2p, -o, --output, --port-profiles, --payload-json, --collected-epoch, --device-aliases, --location-json</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -11545,7 +11594,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B tools/lldp-analyze-tool/analyze_lldp.py [options]</dd>
-            <dt>主要参数：</dt><dd>--dot, --archive, --archive-dir, --eth-info, --inventory, --device-aliases, --output-dir, --strict-lldp, --activity-evidence-output, --worker-context-fd, --payload-json</dd>
+            <dt>主要参数：</dt><dd>--dot, --archive, --archive-dir, --eth-info, --environment, --inventory, --device-aliases, --location-json, --output-dir, --strict-lldp, --activity-evidence-output, --worker-context-fd, --payload-json, --collected-epoch</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -11679,6 +11728,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>python3 -B -m py_compile tools/mini_inventory_scope.py  # 仅语法验证；实际运行由上层流程负责</code></pre></div>
+        </details>
+        <details data-script-reference="tools/monitor-loopback-proxy.py" class="script-reference">
+          <summary><code>tools/monitor-loopback-proxy.py</code> — Local-only monitor browser proxy over authenticated SSH stdio forwarding。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Local-only monitor browser proxy over authenticated SSH stdio forwarding。</dd>
+            <dt>是否直接运行：</dt><dd>是，但仅在本节场景和权限边界内；先运行 --help、dry-run、verify-only、doctor 或 status（若提供）。</dd>
+            <dt>运行环境：</dt><dd>通常在 canonical 项目电脑；deploy/import/diagnostic 类按说明在目标服务器运行。</dd>
+            <dt>使用场景：</dt><dd>执行“跨主机打包、同步、导入、诊断、制品与分析工具”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
+            <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
+            <dt>语法/调用方式：</dt><dd>python3 -B tools/monitor-loopback-proxy.py [options]</dd>
+            <dt>主要参数：</dt><dd>--service-ip, --bastion, --ssh-port, --service-port, --listen-host, --listen-port</dd>
+            <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
+            <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
+            <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
+            <dt>失败恢复：</dt><dd>在第一个失败处停止，保留原日志和 marker；按脚本给出的 NEXT/README 修复后从完整受支持入口重试。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>python3 -B tools/monitor-loopback-proxy.py --service-ip 192.0.2.40 --bastion operator@bastion.example</code></pre></div>
         </details>
         <details data-script-reference="tools/ntp_servers.py" class="script-reference">
           <summary><code>tools/ntp_servers.py</code> — Normalize global NTP server entries. No filesystem, DNS or clock access。</summary>
@@ -12022,7 +12089,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           <p><strong>示例：</strong></p>
           <pre><code>rg -n &quot;ztp_service_runtime&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
-        <h4 id="v2-script-group-ztp" data-nav-title="ztp/ 脚本">ztp/ — 23 个脚本</h4>
+        <h4 id="v2-script-group-ztp" data-nav-title="ztp/ 脚本">ztp/ — 24 个脚本</h4>
         <details data-script-reference="ztp/backup/permission-sweep.py" class="script-reference">
           <summary><code>ztp/backup/permission-sweep.py</code> — Inventory and narrowly tighten an existing managed backup tree。</summary>
           <div class="script-body"><dl>
@@ -12086,7 +12153,7 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
             <dt>使用场景：</dt><dd>执行“设备 bootstrap、配置生成、DHCP、手工 ZTP、备份和运行态辅助”中的明确操作步骤；不要把一次子步骤当作完整发布。</dd>
             <dt>前置条件：</dt><dd>项目、设备范围、运行后端、权限和输入身份已确认；任何 destructive/remote 动作先完成本地 proof 和只读检查。</dd>
             <dt>语法/调用方式：</dt><dd>python3 -B ztp/config/cumulus/template/90-c2-generate_configs.py [options]</dd>
-            <dt>主要参数：</dt><dd>-y, --deployment-scope, --switch, --presentation-context, --csv, --verify, --fail-on-diff, --ref-dir, --skip-descriptions</dd>
+            <dt>主要参数：</dt><dd>-y, --verbose, --deployment-scope, --switch, --presentation-context, --csv, --verify, --fail-on-diff, --ref-dir, --skip-descriptions, --require-descriptions</dd>
             <dt>输入：</dt><dd>所属场景的项目输入、设备清单、受信 archive/制品或运行日志；正式写入前必须完成 preflight。</dd>
             <dt>输出/状态：</dt><dd>命令日志、退出码以及该脚本声明的配置、报告、归档或运行状态；输出需按 receipt/SHA/health 复核。</dd>
             <dt>成功判据：</dt><dd>退出码 0，并且脚本打印的后置检查、receipt、状态或生成清单全部通过；仅生成文件不等于部署完成。</dd>
@@ -12400,6 +12467,24 @@ python3 -B test_cases/run_related_tests.py --check</code></pre>
           </dl>
           <p><strong>示例：</strong></p>
           <pre><code>rg -n &quot;nvue_normalizer&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
+        </details>
+        <details data-script-reference="ztp/tools/p2p_standardize.py" class="script-reference">
+          <summary><code>ztp/tools/p2p_standardize.py</code> — Unified P2P workbook parser, endpoint standardizer, and BasicData location extractor (MK-2)。</summary>
+          <div class="script-body"><dl>
+            <dt>作用：</dt><dd>Unified P2P workbook parser, endpoint standardizer, and BasicData location extractor (MK-2)。</dd>
+            <dt>是否直接运行：</dt><dd>否；这是共享库/安全边界，由其列出的生产入口导入。</dd>
+            <dt>运行环境：</dt><dd>随所属 Native、Docker、打包、监控或分析流程运行，不单独取得运行权限。</dd>
+            <dt>使用场景：</dt><dd>上层入口需要路径校验、锁、解析、事务、状态投影或分析算法时调用。</dd>
+            <dt>前置条件：</dt><dd>调用者已建立正确 root、权限、锁、输入身份和失败处理；不得绕过上层 preflight。</dd>
+            <dt>语法/调用方式：</dt><dd>由上层 Python 模块导入 ztp/tools/p2p_standardize.py 中的公开函数/类</dd>
+            <dt>主要参数：</dt><dd>无受支持的独立 CLI。</dd>
+            <dt>输入：</dt><dd>调用者已验证的数据结构、文件描述符或路径；具体 schema 由模块 direct 测试锁定。</dd>
+            <dt>输出/状态：</dt><dd>返回值、受控异常或调用者事务内的状态变化；库自身不构成完整部署。</dd>
+            <dt>成功判据：</dt><dd>调用者完成后置校验且整个上层事务提交；单个函数返回不等于部署成功。</dd>
+            <dt>失败恢复：</dt><dd>让异常向上层 fail closed；保留锁、marker 和原始输入证据，不在库外手工补写。</dd>
+          </dl>
+          <p><strong>示例：</strong></p>
+          <pre><code>rg -n &quot;p2p_standardize&quot; DAY0-Prepare infra monitor tools ztp  # 查找受支持调用者</code></pre></div>
         </details>
         <details data-script-reference="ztp/tools/sample_links.py" class="script-reference">
           <summary><code>ztp/tools/sample_links.py</code> — Create the per-project inputs consumed by feedback.py comparisons。</summary>

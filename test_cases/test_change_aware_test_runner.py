@@ -1022,6 +1022,8 @@ class ImpactManifestTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("pass\n", encoding="utf-8")
             (root / "alias.py").symlink_to("infra/entry.py")
+            (root / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
+            (root / "ethernet/monitor/analyze-tool").symlink_to("../../infra/entry.py")
             with mock.patch.object(public, "ROOT", root), mock.patch.object(
                 Path, "rglob", side_effect=AssertionError(
                     "public entrypoint gate must share pruned discovery"
@@ -1034,8 +1036,9 @@ class ImpactManifestTests(unittest.TestCase):
             governed = RUNNER.discover_source_scripts(root)
         self.assertEqual(set(governed), public_paths)
         self.assertEqual("infra/entry.py", governed["alias.py"])
+        self.assertEqual("infra/entry.py", governed["ethernet/monitor/analyze-tool"])
         self.assertEqual(
-            {".private/entry.py", "alias.py", "infra/entry.py"},
+            {".private/entry.py", "alias.py", "ethernet/monitor/analyze-tool", "infra/entry.py"},
             public_paths,
         )
 
@@ -1103,13 +1106,8 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/template/99-output-monitor/.gitkeep",
                 "DAY0-Prepare/template/99-output-p2p/.gitkeep",
                 "DAY0-Prepare/template/99-output-ztp/.gitkeep",
-                "DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-amd64.bin",
-                "DAY0-Prepare/template/cumulus-linux-5.16.4-mlx-vx.bin",
                 "DAY0-Prepare/template/laptop.pub",
                 "DAY0-Prepare/template/mgmt-server.pub",
-                "DAY0-Prepare/template/nvosv25-02-7002amd64.bin",
-                "DAY0-Prepare/template/nvosv25-02-8008amd64.bin",
-                "DAY0-Prepare/template/p2p.xlsx",
                 "infra/docker/.dockerignore",
                 "infra/docker/.gitignore",
                 "infra/docker/Dockerfile",
