@@ -70,6 +70,7 @@ from tools.project_contract import (
     safe_load_yaml_preserving_mac,
 )
 from tools.deployment_lock import DeploymentLockError, deployment_lock
+import tools.device_identity as device_identity
 from tools.ztp_service_runtime import (
     RuntimeContractError,
     stop_native_ztp_monitors,
@@ -450,14 +451,35 @@ def extract_info_metadata(path):
     return metadata
 
 
+def _iter_backup_paths(root):
+    """Enumerate without suppressing source permissions or following sublinks.
+
+    A root alias retains the original is_dir admission and lexical paths.
+    Directory enumeration is not a concurrent path/identity transaction.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return
+    with os.scandir(root) as iterator:
+        entries = list(iterator)
+    for entry in entries:
+        yield root / entry.name
+    for entry in entries:
+        if entry.is_dir(follow_symlinks=False):
+            yield from _iter_backup_paths(root / entry.name)
+
+
 def discover_info_metadata(root, single_info=None):
     if single_info is not None:
         candidates = [Path(single_info)]
     else:
-        candidates = sorted(
-            path for path in Path(root).rglob("*.info")
-            if path.is_file() and not path.is_symlink()
-        )
+        try:
+            candidates = sorted(
+                path for path in _iter_backup_paths(root)
+                if path.match("*.info") and path.is_file() and not path.is_symlink()
+            )
+        except PermissionError:
+            raise _backup_identity_mismatch() from None
     return {path.stem: extract_info_metadata(path) for path in candidates}
 
 
@@ -482,12 +504,15 @@ def discover_yaml_files(
             candidates = []
     else:
         root = Path(root)
-        candidates = [
-            path for path in root.rglob("*")
-            if path.is_file() and not path.is_symlink()
-            and path.suffix.casefold() in {".yaml", ".yml"}
-            and (allowed_hostnames is None or path.stem in allowed_hostnames)
-        ]
+        try:
+            candidates = [
+                path for path in _iter_backup_paths(root)
+                if path.is_file() and not path.is_symlink()
+                and path.suffix.casefold() in {".yaml", ".yml"}
+                and (allowed_hostnames is None or path.stem in allowed_hostnames)
+            ]
+        except PermissionError:
+            raise _backup_identity_mismatch() from None
 
     def priority(path):
         folded = [part.casefold() for part in path.parts]
@@ -515,11 +540,14 @@ def discover_yaml_files(
                 and info_candidates[0].stem not in allowed_hostnames):
             info_candidates = []
     else:
-        info_candidates = sorted(
-            path for path in Path(root).rglob("*.info")
-            if path.is_file() and not path.is_symlink()
-            and (allowed_hostnames is None or path.stem in allowed_hostnames)
-        )
+        try:
+            info_candidates = sorted(
+                path for path in _iter_backup_paths(root)
+                if path.match("*.info") and path.is_file() and not path.is_symlink()
+                and (allowed_hostnames is None or path.stem in allowed_hostnames)
+            )
+        except PermissionError:
+            raise _backup_identity_mismatch() from None
     if info_candidates:
         if info_output_dir is None:
             raise ValueError("发现 .info 文件但没有提供临时 YAML 输出目录")
@@ -4104,8 +4132,11 @@ def read_comparison_csv(path):
 
 def _device_aliases(hostname, fields):
     aliases = [("hostname", hostname.casefold())]
-    mac = str(fields.get("eth0_mac", NA)).strip().casefold()
-    if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+    try:
+        mac = device_identity.normalize_mac(str(fields.get("eth0_mac", NA)))
+    except ValueError:
+        mac = ""
+    if mac:
         aliases.insert(0, ("eth0_mac", mac))
 
     # DHCP is an address-acquisition mode, not a device identity.  Treating
