@@ -1,27 +1,39 @@
 #!/usr/bin/env python3
-"""User-facing entry point for single and directory-batch analysis."""
+"""User-facing and managed entry point for single and directory-batch IB topology analysis."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+from pathlib import Path
+import re
 import secrets
 import stat
 import sys
-from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROJECT))
-sys.path.insert(0, str(PROJECT.parents[1] / "ztp/tools"))
+HTTP_ROOT = PROJECT.parents[1]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+if str(HTTP_ROOT / "ztp/tools") not in sys.path:
+    sys.path.insert(0, str(HTTP_ROOT / "ztp/tools"))
+if str(HTTP_ROOT) not in sys.path:
+    sys.path.insert(0, str(HTTP_ROOT))
 
-from lib.snapshot import default_report_path, is_supported_archive
-from scripts.validate_ib_topology import (
-    DEFAULT_PROFILE_CATALOG, main as validate_main,
+from ib_topology_provenance import ProvenanceError, read_report_provenance  # noqa: E402
+from lib.snapshot import archive_stem, default_report_path, is_supported_archive  # noqa: E402
+from scripts.validate_ib_topology import (  # noqa: E402
+    DEFAULT_PROFILE_CATALOG,
+    main as validate_main,
 )
-from ib_topology_provenance import ProvenanceError, read_report_provenance
 
 
 REPORT_SUFFIX = "-topology-validation.xlsx"
+UFM_SNAPSHOT_RE = re.compile(
+    r"^(?P<stem>(?P<run_id>(?P<minute>\d{8}-\d{4})-(?P<env>prod|air)-[0-9a-f]{16})"
+    r"_(?P<node>[A-Za-z0-9][A-Za-z0-9_-]*))_(?P<file>ibdiagnet2\.tgz|iblinkinfo\.log)$"
+)
 
 
 def is_snapshot_directory(path: Path) -> bool:
@@ -34,6 +46,54 @@ def is_iblinkinfo_file(path: Path) -> bool:
         and "iblinkinfo" in path.name.casefold()
         and path.suffix.casefold() in {".log", ".txt", ".out"}
     )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _qualified_ufm_snapshot(path: Path) -> bool:
+    matched = UFM_SNAPSHOT_RE.fullmatch(path.name)
+    if matched is None or not path.is_file():
+        return False
+    done_path = path.with_name(path.name.rsplit(".", 1)[0] + ".done")
+    if not done_path.is_file():
+        return True
+    try:
+        lines = done_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    fields = dict(line.split("=", 1) for line in lines if "=" in line)
+    if "result" in fields:
+        if fields["result"].strip() != "ok":
+            return False
+    elif fields.get("rc", "0").strip() not in {"0", "1", "124", "137"}:
+        return False
+    if fields.get("run_id") and fields["run_id"].strip() != matched.group("run_id"):
+        return False
+    if fields.get("hostname", "").strip():
+        from tools.device_identity import short_key
+        if short_key(fields["hostname"]) != short_key(matched.group("node")):
+            return False
+    if fields.get("sha256") and fields["sha256"].strip() != _sha256_file(path):
+        return False
+    return True
+
+
+def newest_qualified_ufm_snapshot(ufm_directory: Path) -> Path | None:
+    if not ufm_directory.is_dir():
+        return None
+    candidates: list[tuple[str, int, str, Path]] = []
+    for path in ufm_directory.iterdir():
+        matched = UFM_SNAPSHOT_RE.fullmatch(path.name)
+        if matched is None or not _qualified_ufm_snapshot(path):
+            continue
+        candidates.append((matched.group("minute"), path.stat().st_mtime_ns, path.name, path))
+    return max(candidates)[3] if candidates else None
 
 
 def ib_info_directories(output_directory: Path) -> list[Path]:
@@ -199,9 +259,14 @@ def discover_batch_inputs(directory: Path) -> tuple[Path, list[Path]]:
     if not directory.is_dir():
         raise ValueError(f"batch input directory not found: {directory}")
 
-    linked_inputs = link_ib_info_inputs(directory)
-    if linked_inputs:
-        print(f"ib-info inputs linked into batch directory: {len(linked_inputs)}")
+    ufm_latest = newest_qualified_ufm_snapshot(
+        directory.parent / "99-output-monitor" / "infiniband" / "ufm-ibdiagnet"
+    )
+
+    if ufm_latest is None:
+        linked_inputs = link_ib_info_inputs(directory)
+        if linked_inputs:
+            print(f"ib-info inputs linked into batch directory: {len(linked_inputs)}")
 
     workbooks = sorted(
         path for path in directory.iterdir()
@@ -240,9 +305,12 @@ def discover_batch_inputs(directory: Path) -> tuple[Path, list[Path]]:
                 )
                 or is_iblinkinfo_file(path)
             )
+            and (UFM_SNAPSHOT_RE.fullmatch(path.name) is None or _qualified_ufm_snapshot(path))
         ),
         key=lambda path: path.name.casefold(),
     )
+    if ufm_latest is not None and all(s.resolve() != ufm_latest.resolve() for s in snapshots):
+        snapshots.append(ufm_latest)
     if not snapshots:
         raise ValueError(
             f"no ibdiagnet snapshots or iblinkinfo logs found in {directory}; "
@@ -252,13 +320,27 @@ def discover_batch_inputs(directory: Path) -> tuple[Path, list[Path]]:
     return workbook, snapshots
 
 
+def _resolve_managed_output_directory(invoked: Path) -> Path | None:
+    monitor_dir = invoked.parent
+    setup_link = monitor_dir / "99-output-p2p"
+    if setup_link.is_dir():
+        return setup_link.resolve()
+    try:
+        from tools.project_contract import active_project_dir
+        project = active_project_dir(monitor_dir.parent.parent)
+    except Exception:
+        project = None
+    if project is not None and (project / "99-output-p2p").is_dir():
+        return (project / "99-output-p2p").resolve()
+    return None
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Analyze an ibdiagnet snapshot or iblinkinfo log against a CVT workbook, "
-            "or batch-analyze all supported inputs in a directory. With no arguments, "
-            "use output-p2p/99-output-p2p in or below the current directory, "
-            "or the setup-managed 99-output-p2p link beside this script."
+            "or batch-analyze all supported inputs in a directory. With no arguments "
+            "via infiniband/monitor/analyze-tool, use the active project's 99-output-p2p."
         )
     )
     parser.add_argument(
@@ -288,31 +370,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--port-profiles", metavar="CSV",
         help="fallback port profile catalog for link normalization",
     )
+    parser.add_argument(
+        "--payload-json", metavar="FILE", default=None,
+        help="write the wire-format CVT sync JSON payload to this file (or directory in batch mode)",
+    )
+    parser.add_argument(
+        "--collected-epoch", type=float, metavar="FLOAT_UTC_EPOCH", default=None,
+        help="authoritative UTC epoch timestamp of snapshot collection",
+    )
+    parser.add_argument(
+        "--device-aliases", metavar="CSV", default=None,
+        help="optional 04-device-aliases.csv for device resolution and Expected_DstDevice_Alias",
+    )
+    parser.add_argument(
+        "--location-json", metavar="JSON", default=None,
+        help="optional BasicData location.json for SU/POD column",
+    )
     args = parser.parse_args(argv)
     args.batch_dir = None
+    args.managed_entry = False
     positional_mode = bool(args.inputs)
     option_mode = bool(args.ibdiagnet or args.iblinkinfo or args.p2p)
     if not positional_mode and not option_mode:
-        current = Path.cwd()
-        candidates = []
-        if current.name.casefold() in {"output-p2p", "99-output-p2p"}:
-            candidates.append(current)
-        candidates.extend((
-            current / "99-output-p2p",
-            current / "output-p2p",
-            PROJECT / "99-output-p2p",
-            PROJECT / "output-p2p",
-        ))
-        batch_directory = next(
-            (candidate for candidate in candidates if candidate.is_dir()), None
+        invoked = Path(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else Path("")
+        is_managed = (
+            invoked.name == "analyze-tool"
+            and invoked.parent.name == "monitor"
         )
+        if not is_managed:
+            parser.error(
+                "no arguments supplied; run infiniband/monitor/analyze-tool for the active "
+                "project, or pass explicit inputs / --ibdiagnet / --p2p"
+            )
+        batch_directory = _resolve_managed_output_directory(invoked)
         if batch_directory is None:
             parser.error(
-                "no arguments supplied and no output directory was found; run DAY0 "
-                "setup to create tools/ibdiagnet-analyze-tool/99-output-p2p, or "
-                "provide a 99-output-p2p directory explicitly"
+                "no active project 99-output-p2p directory was found; run DAY0-Prepare/01-a-setup.py "
+                "or provide explicit inputs"
             )
-        args.batch_dir = str(batch_directory.resolve())
+        args.batch_dir = str(batch_directory)
+        args.managed_entry = True
         args.ibdiagnet = None
         args.iblinkinfo = None
         args.p2p = None
@@ -342,9 +439,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def forwarded_args(snapshot: Path, workbook: Path, output: Path | None,
-                   port_profiles: str | None,
-                   iblinkinfo: bool | None = None) -> list[str]:
+def forwarded_args(
+    snapshot: Path,
+    workbook: Path,
+    output: Path | None,
+    port_profiles: str | None,
+    iblinkinfo: bool | None = None,
+    *,
+    payload_json: Path | str | None = None,
+    collected_epoch: float | None = None,
+    device_aliases: Path | str | None = None,
+    location_json: Path | str | None = None,
+) -> list[str]:
     if iblinkinfo is None:
         iblinkinfo = is_iblinkinfo_file(snapshot)
     actual_option = "--iblinkinfo" if iblinkinfo else "--ibdiagnet"
@@ -353,18 +459,51 @@ def forwarded_args(snapshot: Path, workbook: Path, output: Path | None,
         forwarded.extend(["--output", str(output)])
     if port_profiles:
         forwarded.extend(["--port-profiles", port_profiles])
+    if payload_json is not None:
+        forwarded.extend(["--payload-json", str(payload_json)])
+    if collected_epoch is not None:
+        forwarded.extend(["--collected-epoch", str(collected_epoch)])
+    if device_aliases is not None:
+        forwarded.extend(["--device-aliases", str(device_aliases)])
+    if location_json is not None:
+        forwarded.extend(["--location-json", str(location_json)])
     return forwarded
 
 
 def run_batch(args: argparse.Namespace) -> None:
+    batch_root = Path(args.batch_dir)
     try:
-        workbook, snapshots = discover_batch_inputs(Path(args.batch_dir))
+        workbook, snapshots = discover_batch_inputs(batch_root)
     except ValueError as exc:
         raise SystemExit(f"ERROR: {exc}") from exc
 
-    output_dir = Path(args.output).expanduser().resolve() if args.output else None
+    output_dir = Path(args.output).expanduser().resolve() if args.output else (
+        batch_root.resolve() if getattr(args, "managed_entry", False) else None
+    )
     if output_dir is not None and output_dir.suffix.casefold() == ".xlsx":
         raise SystemExit("ERROR: --output must be a directory in batch mode")
+
+    eff_aliases = args.device_aliases
+    eff_location = args.location_json
+    if getattr(args, "managed_entry", False) and batch_root.resolve().name == "99-output-p2p":
+        proj_dir = batch_root.resolve().parent
+        if eff_aliases is None and (proj_dir / "04-device-aliases.csv").is_file():
+            eff_aliases = str((proj_dir / "04-device-aliases.csv").resolve())
+        if eff_location is None:
+            p2p_link = proj_dir / "p2p.xlsx"
+            stem = None
+            if p2p_link.is_file():
+                stem = p2p_link.resolve().stem
+            elif workbook.name.endswith("-cvt.xlsx"):
+                stem = workbook.name[:-len("-cvt.xlsx")]
+            if stem and (batch_root.resolve() / f"{stem}-location.json").is_file():
+                eff_location = str((batch_root.resolve() / f"{stem}-location.json").resolve())
+
+    payload_dir: Path | None = None
+    if args.payload_json:
+        payload_dir = Path(args.payload_json).expanduser().resolve()
+        if payload_dir.suffix.casefold() == ".json":
+            raise SystemExit("ERROR: --payload-json must be a directory in batch mode")
 
     print(f"Batch directory: {args.batch_dir}")
     print(f"CVT workbook:    {workbook}")
@@ -374,13 +513,28 @@ def run_batch(args: argparse.Namespace) -> None:
     failures: list[tuple[Path, str]] = []
     reserved_outputs: set[Path] = set()
     for index, snapshot in enumerate(snapshots, 1):
-        default_output = default_report_path(snapshot)
-        output = (output_dir / default_output.name) if output_dir else default_output
+        ufm_match = UFM_SNAPSHOT_RE.fullmatch(snapshot.name)
+        if ufm_match is not None:
+            ufm_kind = "ibdiagnet" if ufm_match.group("file").startswith("ibdiagnet") else "iblinkinfo"
+            report_filename = f"{ufm_match.group('stem')}-{ufm_kind}-topology-validation.xlsx"
+        else:
+            report_filename = default_report_path(snapshot).name
+        if output_dir is not None:
+            output = output_dir / report_filename
+        elif snapshot.parent.resolve() != batch_root.resolve() or ufm_match is not None:
+            output = batch_root.resolve() / report_filename
+        else:
+            output = default_report_path(snapshot)
+        payload_target = (
+            payload_dir / f"{archive_stem(snapshot)}-ib-cvt.json"
+            if payload_dir is not None
+            else None
+        )
         if output in reserved_outputs:
             failures.append((snapshot, f"output name collision: {output.name}"))
             continue
         reserved_outputs.add(output)
-        if output.is_file():
+        if output.is_file() and (payload_target is None or payload_target.is_file()):
             try:
                 existing = read_report_provenance(output)
                 wanted_profile = Path(args.port_profiles or DEFAULT_PROFILE_CATALOG).resolve()
@@ -401,7 +555,18 @@ def run_batch(args: argparse.Namespace) -> None:
         else:
             print(f"\n[{index}/{len(snapshots)}] Analyzing: {snapshot.name}")
         try:
-            validate_main(forwarded_args(snapshot, workbook, output, args.port_profiles))
+            validate_main(
+                forwarded_args(
+                    snapshot,
+                    workbook,
+                    output,
+                    args.port_profiles,
+                    payload_json=payload_target,
+                    collected_epoch=args.collected_epoch,
+                    device_aliases=eff_aliases,
+                    location_json=eff_location,
+                )
+            )
         except SystemExit as exc:
             if exc.code not in (None, 0):
                 failures.append((snapshot, str(exc.code)))
@@ -429,11 +594,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.batch_dir:
         run_batch(args)
         return
-    validate_main(forwarded_args(
-        Path(args.iblinkinfo or args.ibdiagnet), Path(args.p2p),
-        Path(args.output) if args.output else None, args.port_profiles,
-        iblinkinfo=bool(args.iblinkinfo),
-    ))
+    validate_main(
+        forwarded_args(
+            Path(args.iblinkinfo or args.ibdiagnet),
+            Path(args.p2p),
+            Path(args.output) if args.output else None,
+            args.port_profiles,
+            iblinkinfo=bool(args.iblinkinfo),
+            payload_json=args.payload_json,
+            collected_epoch=args.collected_epoch,
+            device_aliases=args.device_aliases,
+            location_json=args.location_json,
+        )
+    )
 
 
 if __name__ == "__main__":
