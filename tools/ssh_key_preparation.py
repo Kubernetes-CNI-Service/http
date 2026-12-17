@@ -107,7 +107,7 @@ def _fingerprint(identity: tuple[bytes, bytes]) -> str:
 
 
 def _read_public(path: Path) -> tuple[bytes, os.stat_result]:
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     fd = -1
     try:
         before = os.lstat(path)
@@ -401,7 +401,11 @@ def _read_project_leaf(directory_fd: int, name: str) -> tuple[bytes, tuple[int, 
         raise SshKeyPreparationError("project public key must be a single-link regular file")
     fd = -1
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=directory_fd,
+        )
         held = os.fstat(fd)
 
         def stable(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -410,7 +414,7 @@ def _read_project_leaf(directory_fd: int, name: str) -> tuple[bytes, tuple[int, 
                 info.st_mtime_ns, info.st_ctime_ns,
             )
 
-        if stable(held) != stable(metadata):
+        if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or stable(held) != stable(metadata):
             raise SshKeyPreparationError("project public key changed while opening")
         data = bytearray()
         while len(data) <= PUBLIC_KEY_LIMIT:
@@ -475,7 +479,46 @@ def prepare_project_public_key(
         old_data = old[0] if old else b""
         old_identity = _identity(old_data) if old_data else None
         if old_identity == new_identity:
-            print(f"[SKIP] project public key already matches: {destination_name}")
+            assert old is not None
+            leaf_fd = -1
+            try:
+                leaf_flags = (
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                leaf_fd = os.open(destination_name, leaf_flags, dir_fd=directory_fd)
+                st = os.fstat(leaf_fd)
+                mode = stat.S_IMODE(st.st_mode)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                    or st.st_uid != os.geteuid()
+                    or (st.st_dev, st.st_ino) != old[1]
+                    or st.st_size != len(old_data)
+                    or mode not in (0o600, 0o644)
+                ):
+                    raise SshKeyPreparationError(
+                        "matching project public key must be an owned single-link 0600/0644 regular file"
+                    )
+                if mode == 0o600:
+                    os.fchmod(leaf_fd, 0o644)
+                    os.fsync(leaf_fd)
+                    os.fsync(directory_fd)
+                    updated = os.fstat(leaf_fd)
+                    if (
+                        not stat.S_ISREG(updated.st_mode)
+                        or updated.st_nlink != 1
+                        or stat.S_IMODE(updated.st_mode) != 0o644
+                    ):
+                        raise SshKeyPreparationError(
+                            "matching project public key failed 0644 convergence"
+                        )
+                    print(f"[CHANGE] project public key mode 0600->0644: {destination_name}")
+                else:
+                    print(f"[SKIP] project public key already matches: {destination_name}")
+            finally:
+                if leaf_fd >= 0:
+                    os.close(leaf_fd)
             return project / destination_name
         if old_identity is not None and on_mismatch == "reject":
             raise SshKeyPreparationError(

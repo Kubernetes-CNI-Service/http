@@ -46,7 +46,7 @@ BAD_PACKETS = (
 SETUP_FLAGS = ("--mgmt", "--defer-services", "--install-apache", "--skip-doca")
 FULL_COMMON = ["ipmitool", "sshpass", "docker.io", "unzip", "nfs-common", "arping", "jq"]
 FULL_ZTP = ["python3", "python3-yaml", "python3-jinja2", "python3-openpyxl", "python3-pandas",
-            "python3-xlsxwriter", "openssh-client", "curl"]
+            "python3-xlsxwriter", "openssh-client", "curl", "whois"]
 SELECTED_ZTP = ["python3", "python3-yaml", "openssh-client", "curl", "python3-openpyxl"]
 INVALID = "ERROR: invalid LOAD component packet\n"
 POLICY = "ERROR: LOAD components require default management deferred policy\n"
@@ -179,7 +179,7 @@ class InfraSetupPacketCommandLine(unittest.TestCase):
         self.assertEqual([line for line in legacy if line not in narrowed],
                          [line for line in selected if line != "WOULD APPLY: install " + " ".join(SELECTED_ZTP)])
         self.assertTrue(any(line.startswith("WOULD APPLY: refresh APT indexes and cache the offline package "
-                                            "closure (22 packages)") for line in selected), selected)
+                                            "closure (23 packages)") for line in selected), selected)
 
 
 class DeployInfraPacketCommandLine(unittest.TestCase):
