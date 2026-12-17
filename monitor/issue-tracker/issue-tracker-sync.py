@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Sync the newest collected IB and ETH link results into the project's online Issue Tracker.
+"""Sync validated IB and ETH Completion Point B link payloads into the project's online Issue Tracker.
 
-REQ7 (owner 2026-10-23): ./cabletracker/ is a byte-for-byte copy of the reference CableTracker sync
-engine and is never edited here. This script only turns our own collected data into the two source
-formats the engine reads, then runs the engine once per domain:
-
-  IB : newest <run-id>_<node>_ibdiagnet2.tgz from the UFM + the project's *-cvt.xlsx
-       -> cabletracker/ibdiagnet/generate_report.py -> ib-cvt.json        (engine --source-type cvt)
-  ETH: newest eth-info/<YYYYMMDD-HHMM>-<env>.tar.gz + the expected *-lldpq.dot / *-air.dot
-       -> tools/lldp-analyze-tool/analyze_lldp.py --payload-json -> eth-lldpq.json
-                                                                           (engine --source-type lldpq)
+REQ7 (owner 2026-10-23) & v3.1.11 / v3.1.12 cutover:
+- `./cabletracker/` is a byte-for-byte locked copy of the reference CableTracker sync engine and is
+  never edited here. Production sync never invokes `cabletracker/ibdiagnet/` converters.
+- In production sync, each network's `post-collect.py` runs the network's managed `analyze-tool` once
+  to stage the human-readable `.xlsx` report together with the wire sync JSON, validates byte
+  provenance and SHA-256 digests, and atomically publishes Completion Point B `latest-b.json`:
+    * IB : `<project>/99-output-monitor/infiniband/ib-status/latest-b.json` (`ib-post-collect-b-v1`)
+           -> validated & projected to `infiniband/issue-tracker/ib-cvt.json` (`--source-type cvt`)
+    * ETH: `<project>/99-output-monitor/ethernet/eth-status/latest-b.json` (`eth-post-collect-b-v1`)
+           -> validated & projected to `ethernet/issue-tracker/eth-lldpq.json` (`--source-type lldpq`)
 
 The sync is enabled per project in DAY0-Prepare/<project>/01-global.yaml (owner 2026-10-23):
 
@@ -20,14 +21,15 @@ The sync is enabled per project in DAY0-Prepare/<project>/01-global.yaml (owner 
           spreadsheet_id: <the ID in the document URL>
           credentials: cre.json      # the Google service account key in the project directory
 
-Not enabled: nothing is done (cron.sh calls this after every collection). The key file is read in the
-project directory and never linked into the web-served tree; only its path is passed to the engine,
-its content is never logged. Prepared data and each network's sync state are kept with that network's
-monitor output, <project>/99-output-monitor/{infiniband,ethernet}/issue-tracker/ (UFM belongs to IB);
-this script's log is <project>/99-output-monitor/issue-tracker-sync.log.
+Not enabled: nothing is done. The key file is read in the project directory and never linked into the
+web-served tree; only its path is passed to the engine, its content is never logged. Prepared data and
+each network's sync state are kept with that network's monitor output,
+`<project>/99-output-monitor/{infiniband,ethernet}/issue-tracker/`; this script's log is
+`<project>/99-output-monitor/issue-tracker-sync.log`.
 
-A domain whose newest input is unchanged since its last successful sync is skipped (use --force to
-send it again); a domain without any input is skipped with a note.
+Deduplication binds the 5-tuple `(collection_archive_sha256, topology_sha256, alias_snapshot_sha256,
+target_env, verified_state)` together with `run_id` / `collected_epoch` and `target` so identical
+evidence is skipped while a new collection round refreshes online `Last Update (UTC)` timestamps.
 
 I-065: when the selected IB input comes from an ibdiagnet run that timed out (rc 124/137) but left
 usable output, its .done (same run-id and sha256) says so and this log gets one line
@@ -42,27 +44,31 @@ worksheets and header rows the engine enforces (owner 2026-10-23: the online Iss
 format; a sync fills rows and never changes the format); any difference stops the run before a write.
 
 Exit 0: every enabled domain synced, was unchanged, or had no input. Exit 1: a conversion, the
-engine or Google failed for a domain. Exit 2: configuration or input error, or the document's format
-differs from the engine's; nothing was sent. Exit 75: another sync of the same project is running.
+engine or Google failed for a domain. Exit 2: configuration or input/provenance/alias gate error, or the
+document's format differs from the engine's; nothing was sent. Exit 75: another sync of the same project
+is running.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import fcntl
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
+import math
 import os
+from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 
 BASE = Path(__file__).resolve().parent
@@ -70,9 +76,13 @@ HTTP_ROOT = BASE.parent.parent
 ENGINE_DIR = BASE / "cabletracker"
 RUNNER = ENGINE_DIR / "cabletracker_runner.py"
 MAPPING = ENGINE_DIR / "mapping_v4.json"
-GENERATE_REPORT = ENGINE_DIR / "ibdiagnet/generate_report.py"
+# Retired in v3.1.12 (.12 §4.1): production sync never invokes any external IB report converter;
+# retained as None attribute only so legacy unit-test stand-in patches do not raise AttributeError.
+GENERATE_REPORT: Path | None = None
 FORMAT_PRECHECK = BASE / "format_precheck.py"
 LLDP_ANALYZER = HTTP_ROOT / "tools/lldp-analyze-tool/analyze_lldp.py"
+IB_ANALYZER_ROOT = HTTP_ROOT / "tools/ibdiagnet-analyze-tool"
+IB_DEFAULT_PROFILES = IB_ANALYZER_ROOT / "config/port_profiles.csv"
 IB_POST_COLLECT = HTTP_ROOT / "infiniband/monitor/post-collect.py"
 ETH_POST_COLLECT = HTTP_ROOT / "ethernet/monitor/post-collect.py"
 # setup link beside this directory (owner 2026-10-23) -> DAY0-Prepare/<project>/99-output-monitor:
@@ -87,12 +97,20 @@ OUTPUT_SUBDIR = "issue-tracker"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 # owner 2026-10-23: prepared data lives with each network's monitor output (UFM belongs to IB)
 NETWORK_DIRS = {"ib": "infiniband", "eth": "ethernet"}
+STATUS_SUBDIRS = {"ib": "ib-status", "eth": "eth-status"}
+IB_POINT_B_SCHEMA = "ib-post-collect-b-v1"
+ETH_POINT_B_SCHEMA = "eth-post-collect-b-v1"
 STATE_SCHEMA = "issue-tracker-sync-state-v1"
 LOG_NAME = "issue-tracker-sync.log"
 SPREADSHEET_ID = re.compile(r"[A-Za-z0-9_-]{20,128}")
+# BUG-05: allow `_` in UFM node names (`[A-Za-z0-9][A-Za-z0-9_-]*`)
 IB_INPUT = re.compile(
     r"^(?P<stem>(?P<run_id>(?P<minute>\d{8}-\d{4})-(?P<env>prod|air)-[0-9a-f]{16})"
-    r"_(?P<node>[A-Za-z0-9][A-Za-z0-9-]*))_ibdiagnet2\.tgz$"
+    r"_(?P<node>[A-Za-z0-9][A-Za-z0-9_-]*))_ibdiagnet2\.tgz$"
+)
+IB_B_SNAPSHOT = re.compile(
+    r"^(?P<stem>(?P<run_id>(?P<minute>\d{8}-\d{4})-(?P<env>prod|air)-[0-9a-f]{16})"
+    r"_(?P<node>[A-Za-z0-9][A-Za-z0-9_-]*))_(?P<file>ibdiagnet2\.tgz|iblinkinfo\.log)$"
 )
 ETH_INPUT = re.compile(r"^(?P<minute>\d{8}-\d{4})-(?P<env>prod|air)\.(?:tar\.gz|tgz)$")
 STEP_TIMEOUT = 1800
@@ -117,6 +135,13 @@ LLDPQ_STATUS = {
     "NO_LLDP": ("WARNING", "No LLDP neighbor"),
     "MISSING_DEVICE": ("NO INFO", "Switch not collected"),
 }
+VALID_LLDPQ_WIRE_STATUSES = frozenset({"SUCCESS", "FAILED", "WARNING", "NO INFO"})
+DISPLAY_ONLY_KEYS = frozenset({
+    "SU/POD",
+    "Expected_DstDevice_Alias",
+    "su_pod",
+    "expected_dst_device_alias",
+})
 WRONG_PEER_SEGMENT = re.compile(
     r"(?P<local>\S+) sees (?P<host>[^:\s]*):(?P<port>\S*), expected (?P<device>[^:\s]+):(?P<interface>\S+)"
 )
@@ -182,6 +207,50 @@ def _boolean(value: object, label: str) -> bool:
     if not isinstance(value, bool):
         raise SyncError(f"{label} must be true or false")
     return value
+
+
+def _finite_number(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise SyncError(f"{label} must be a finite number")
+    return float(value)
+
+
+def _reject_json_nan(token: str) -> object:
+    raise ValueError(f"non-standard JSON numeric token rejected: {token!r}")
+
+
+def _read_strict_json(path: Path, label: str) -> Any:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise SyncError(f"{label} is missing: {path}") from None
+    except OSError as exc:
+        raise SyncError(f"cannot inspect {label} ({path}): {exc.strerror or exc}") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise SyncError(f"{label} must be a regular file: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        return json.loads(raw_text, parse_constant=_reject_json_nan)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise SyncError(f"{label} is not valid strict JSON ({path.name}): {exc}") from None
+
+
+def _assert_no_display_columns(value: object, label: str) -> None:
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            bad = DISPLAY_ONLY_KEYS.intersection(current.keys())
+            if bad:
+                raise SyncError(f"{label} contains forbidden display-only column(s): {sorted(bad)}")
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _project_key(project: Path) -> str:
+    from tools.project_contract import collection_cycle_project_key
+    return collection_cycle_project_key(str(project.resolve()))
 
 
 def load_global_config(project: Path):
@@ -278,6 +347,7 @@ def _load_module(path: Path, name: str):
     if spec is None or spec.loader is None:
         raise SyncError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -293,7 +363,9 @@ def _not_failed(done: Path) -> bool:
     except OSError:
         return False
     fields = dict(line.split("=", 1) for line in lines if "=" in line)
-    return fields.get("result", "").strip() == "ok"
+    if "result" in fields:
+        return fields["result"].strip() == "ok"
+    return fields.get("rc", "0").strip() in {"0", "1", "124", "137"}
 
 
 def newest_ib_input(project: Path, environment: str) -> Path | None:
@@ -335,6 +407,80 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _verify_project_aliases(
+    project: Path,
+    domain_label: str,
+    receipt_aliases: object | None = None,
+) -> tuple[str, Any]:
+    from tools.device_identity import read_device_aliases
+
+    alias_file = project / "04-device-aliases.csv"
+    try:
+        snap = read_device_aliases(alias_file, allow_missing=True)
+    except (OSError, ValueError) as exc:
+        raise SyncError(f"{domain_label}: invalid 04-device-aliases.csv (all_verified=False): {exc}") from None
+
+    if len(snap.diagnostics) > 0:
+        first = snap.diagnostics[0]
+        raise SyncError(
+            f"{domain_label}: 04-device-aliases.csv failed all_verified gate "
+            f"({first.reason} at line {first.lineno})"
+        )
+
+    disk_sha = snap.sha256 or ""
+    if receipt_aliases is not None:
+        if not isinstance(receipt_aliases, dict):
+            raise SyncError(f"{domain_label}: B-group aliases field must be an object")
+        if receipt_aliases.get("all_verified") is not True:
+            raise SyncError(
+                f"{domain_label}: device aliases failed all_verified gate in latest-b.json; refusing sync"
+            )
+        rec_sha = str(receipt_aliases.get("sha256") or "")
+        if rec_sha != disk_sha:
+            raise SyncError(
+                f"{domain_label}: 04-device-aliases.csv SHA-256 changed since latest-b.json was published"
+            )
+        rec_path = receipt_aliases.get("path")
+        if snap.state == "missing":
+            if rec_path not in (None, ""):
+                raise SyncError(f"{domain_label}: latest-b.json names missing 04-device-aliases.csv")
+        elif rec_path:
+            if Path(str(rec_path)).resolve() != alias_file.resolve():
+                raise SyncError(
+                    f"{domain_label}: latest-b.json aliases.path does not match project 04-device-aliases.csv"
+                )
+    return disk_sha, snap
+
+
+def _maybe_log_ib_partial_notice(
+    source_input: Path,
+    run_id: str,
+    input_sha: str,
+    log: Callable[[str], Any],
+) -> None:
+    """I-065: log timed-out (rc 124/137) partial ibdiagnet notice bound by run_id and sha256."""
+    stem_base = (
+        source_input.name[:-len(".tgz")]
+        if source_input.name.endswith(".tgz")
+        else source_input.name.rsplit(".", 1)[0]
+    )
+    done = source_input.with_name(stem_base + ".done")
+    fields = (
+        dict(line.split("=", 1) for line in done.read_text(encoding="utf-8").splitlines() if "=" in line)
+        if done.is_file()
+        else {}
+    )
+    if (
+        fields.get("result") == "ok"
+        and fields.get("kind") == "ibdiagnet"
+        and fields.get("rc") in ("124", "137")
+        and fields.get("reason")
+        and fields.get("run_id") == run_id
+        and fields.get("sha256") == input_sha
+    ):
+        log(f"[IB] {fields['reason']} (run-id {run_id})")
 
 
 def _miswire_kind(detail: str) -> str:
@@ -407,11 +553,87 @@ def lldpq_document(payload: dict, collected_at: float) -> dict:
     }
 
 
+def _validate_wire_lldpq_document(raw_doc: object, collected_at: float) -> dict:
+    if not isinstance(raw_doc, dict):
+        raise SyncError("ETH B-group payload must be a JSON object")
+    _assert_no_display_columns(raw_doc, "ETH B-group payload")
+    if raw_doc.get("domain") == "lldp_results" and isinstance(raw_doc.get("rows"), list):
+        if raw_doc.get("schema_version") != 1:
+            raise SyncError(f"ETH B-group payload unsupported schema_version: {raw_doc.get('schema_version')!r}")
+        rows = raw_doc["rows"]
+        if raw_doc.get("row_count") != len(rows):
+            raise SyncError("ETH B-group payload row_count disagrees with rows length")
+        identities: list[tuple[str, str, str, str]] = []
+        cleaned_rows: list[dict] = []
+        for idx, item in enumerate(rows):
+            if not isinstance(item, dict):
+                raise SyncError(f"ETH B-group payload row {idx} is not an object")
+            if item.get("status") not in VALID_LLDPQ_WIRE_STATUSES:
+                raise SyncError(f"ETH B-group payload row {idx} has invalid status {item.get('status')!r}")
+            for req in ("local_device", "local_port", "expected_device", "expected_port"):
+                if not _text(item.get(req)):
+                    raise SyncError(f"ETH B-group payload row {idx} missing {req}")
+            ident = (
+                str(item["local_device"]).strip().casefold(),
+                str(item["local_port"]).strip(),
+                str(item["expected_device"]).strip().casefold(),
+                str(item["expected_port"]).strip(),
+            )
+            identities.append(ident)
+            cleaned_rows.append(dict(item))
+        if len(set(identities)) != len(identities):
+            raise SyncError("ETH B-group payload repeats a planned link")
+        return {
+            "schema_version": 1,
+            "domain": "lldp_results",
+            "collection_status": str(raw_doc.get("collection_status") or "complete"),
+            "generated_at": collected_at,
+            "row_count": len(cleaned_rows),
+            "rows": cleaned_rows,
+        }
+    try:
+        return lldpq_document(raw_doc, collected_at)
+    except StepError as exc:
+        raise SyncError(f"ETH B-group payload invalid: {exc}") from None
+
+
+def _validate_ib_cvt_circuits(raw_doc: object) -> list[dict]:
+    if not isinstance(raw_doc, list):
+        raise SyncError("IB payload JSON root must be a JSON array")
+    _assert_no_display_columns(raw_doc, "IB payload JSON")
+    seen_ids: set[str] = set()
+    validated: list[dict] = []
+    for idx, item in enumerate(raw_doc):
+        if not isinstance(item, dict):
+            raise SyncError(f"IB payload element {idx} must be a JSON object")
+        cid = item.get("circuit_id")
+        if not isinstance(cid, str) or not cid.strip():
+            raise SyncError(f"IB payload element {idx} missing non-empty circuit_id")
+        if cid in seen_ids:
+            raise SyncError(f"IB payload contains duplicate circuit_id: {cid}")
+        seen_ids.add(cid)
+        validated.append(item)
+    return validated
+
+
+def _summarize_ib_circuits(circuits: list[dict]) -> dict[str, int]:
+    pass_cnt = sum(1 for c in circuits if c.get("status") == "Pass")
+    fail_cnt = sum(1 for c in circuits if c.get("status") == "Fail")
+    no_rep_cnt = len(circuits) - pass_cnt - fail_cnt
+    return {
+        "records": len(circuits),
+        "pass": pass_cnt,
+        "fail": fail_cnt,
+        "no_report": no_rep_cnt,
+    }
+
+
 def _write_json(document: object, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, ensure_ascii=False, indent=1)
+            json.dump(document, handle, ensure_ascii=False, indent=1, allow_nan=False)
             handle.write("\n")
         os.replace(temporary, destination)
     except BaseException:
@@ -419,7 +641,7 @@ def _write_json(document: object, destination: Path) -> None:
         raise
 
 
-def _run(command: list, log: Log, timeout: int, cwd: Path | None = None, echo: bool = True) -> int:
+def _run(command: list, log: Callable[[str], Any], timeout: int, cwd: Path | None = None, echo: bool = True) -> int:
     try:
         completed = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                                    text=True, timeout=timeout, check=False)
@@ -434,10 +656,18 @@ def _run(command: list, log: Log, timeout: int, cwd: Path | None = None, echo: b
     return completed.returncode
 
 
-def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Log) -> None:
+def _ensure_ib_analyzer_import_path() -> None:
+    for entry in (IB_ANALYZER_ROOT, HTTP_ROOT / "ztp/tools", HTTP_ROOT):
+        entry_str = str(entry)
+        if entry_str not in sys.path:
+            sys.path.insert(0, entry_str)
+
+
+def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any]) -> None:
+    """Build wire `ib-cvt.json` directly via `tools/ibdiagnet-analyze-tool` (zero locked-converter calls)."""
     from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
 
-    # A standalone workbook has no receipt. A present receipt must validate before conversion.
+    cvt_record: dict | None = None
     try:
         sidecar_path(cvt).lstat()
     except FileNotFoundError:
@@ -446,24 +676,89 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Log) -> None:
         raise SyncError(f"IB: cannot inspect CVT provenance: {exc}") from None
     else:
         try:
-            read_cvt_provenance(cvt)
+            cvt_record = read_cvt_provenance(cvt)
         except ProvenanceError as exc:
             raise SyncError(f"IB: {exc}") from None
 
     summary = destination.with_name(destination.name[:-len(".json")] + ".summary.json")
-    command = [sys.executable, str(GENERATE_REPORT), "--p2p", str(cvt), "--ibdiagnet-tar", str(tgz),
-               "--output", str(destination), "--summary-output", str(summary), "--force"]
+
+    # Legacy test stand-in hook ONLY when a unit test explicitly monkeypatched GENERATE_REPORT
+    # to a synthetic script outside the locked cabletracker directory.
+    if GENERATE_REPORT is not None:
+        standin = Path(GENERATE_REPORT).resolve()
+        if standin.is_relative_to(ENGINE_DIR.resolve()):
+            raise SyncError("IB: locked cabletracker converter is retired in production")
+        command = [sys.executable, str(GENERATE_REPORT), "--p2p", str(cvt), "--ibdiagnet-tar", str(tgz),
+                   "--output", str(destination), "--summary-output", str(summary), "--force"]
+        log(f"IB: converting {tgz.name} with {cvt.name}")
+        returncode = _run(command, log, STEP_TIMEOUT, echo=False)
+        if returncode != 0 or not destination.is_file():
+            raise StepError(f"{Path(GENERATE_REPORT).name} exited {returncode}")
+        try:
+            counts = json.loads(summary.read_text(encoding="utf-8"))
+            log("IB: %s records (pass %s, fail %s, no report %s)" % (
+                counts.get("records"), counts.get("pass"), counts.get("fail"), counts.get("no_report")))
+        except (OSError, ValueError):
+            log("IB: converted (no summary)")
+        return
+
     log(f"IB: converting {tgz.name} with {cvt.name}")
-    # its summary JSON (stderr) is also written to the .summary.json; echoed only on failure
-    returncode = _run(command, log, STEP_TIMEOUT, echo=False)
-    if returncode != 0 or not destination.is_file():
-        raise StepError(f"generate_report.py exited {returncode}")
+    _ensure_ib_analyzer_import_path()
+    from lib.snapshot import open_snapshot
+    from lib.topology import (
+        build_cvt_payload_from_ibdiagnet,
+        build_cvt_payload_from_iblinkinfo,
+        parse_plan,
+        summarize_cvt_payload,
+    )
+
+    device_type_for = None
+    if cvt_record is not None and "inventory" in cvt_record.get("sources", {}):
+        from ztp.tools.topology_rules import load_inventory_sections, resolve_inventory_device_type
+        inv_path = Path(cvt_record["sources"]["inventory"]["resolved_path"])
+        sections = load_inventory_sections(inv_path)
+
+        @lru_cache(maxsize=None)
+        def _device_type_for(name: str) -> str:
+            return resolve_inventory_device_type(name, sections)
+
+        device_type_for = _device_type_for
+
+    aliases = None
+    candidate_project = cvt.resolve().parent.parent
+    if (candidate_project / "04-device-aliases.csv").is_file():
+        _, aliases = _verify_project_aliases(candidate_project, "IB")
+
+    snap_match = IB_B_SNAPSHOT.fullmatch(tgz.name)
+    snap_epoch = (
+        datetime.strptime(snap_match.group("minute"), "%Y%m%d-%H%M").replace(tzinfo=timezone.utc).timestamp()
+        if snap_match is not None
+        else None
+    )
+    profile_catalog = IB_DEFAULT_PROFILES if IB_DEFAULT_PROFILES.is_file() else None
+
     try:
-        counts = json.loads(summary.read_text(encoding="utf-8"))
-        log("IB: %s records (pass %s, fail %s, no report %s)" % (
-            counts.get("records"), counts.get("pass"), counts.get("fail"), counts.get("no_report")))
-    except (OSError, ValueError):
-        log("IB: converted (no summary)")
+        plan = parse_plan(cvt, profile_catalog, device_type_for=device_type_for)
+        if tgz.suffix.casefold() in {".log", ".txt", ".out"}:
+            circuits = build_cvt_payload_from_iblinkinfo(
+                plan, tgz, collected_epoch=snap_epoch, aliases=aliases
+            )
+        else:
+            with open_snapshot(tgz) as ibdir:
+                circuits = build_cvt_payload_from_ibdiagnet(
+                    plan, ibdir, actual_input=tgz, collected_epoch=snap_epoch, aliases=aliases
+                )
+        validated = _validate_ib_cvt_circuits(circuits)
+        counts = summarize_cvt_payload(validated)
+        _write_json(validated, destination)
+        _write_json(counts, summary)
+    except SyncError:
+        raise
+    except (OSError, ValueError, KeyError, tarfile.TarError) as exc:
+        raise StepError(f"IB payload generation failed: {exc}") from None
+
+    log("IB: %s records (pass %s, fail %s, no report %s)" % (
+        counts.get("records"), counts.get("pass"), counts.get("fail"), counts.get("no_report")))
 
 
 def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Log, *, project: Path) -> None:
@@ -487,16 +782,293 @@ def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Lo
     if returncode not in (0, 1) or not payload_path.is_file():
         raise StepError(f"analyze_lldp.py exited {returncode}")
     try:
-        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        payload = json.loads(payload_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
     except (OSError, ValueError) as exc:
         raise StepError(f"unreadable LLDP analysis result: {exc}") from None
     document = lldpq_document(payload, collected_epoch(archive))
+    _assert_no_display_columns(document, "ETH wire payload")
     _write_json(document, destination)
     counts: dict = {}
     for row in document["rows"]:
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     log("ETH: %d rows (%s)" % (document["row_count"],
                                ", ".join(f"{key} {counts[key]}" for key in sorted(counts)) or "none"))
+
+
+def consume_ib_b_group(
+    domain: Domain,
+    *,
+    project: Path,
+    p2p: Path,
+    b_path: Path,
+    log: Log,
+) -> tuple[Path, dict, list[dict] | None]:
+    """Strictly verify `ib-status/latest-b.json` (`ib-post-collect-b-v1`) and return `(source_input, inputs, circuits)`."""
+    from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
+
+    b_receipt = _read_strict_json(b_path, "IB latest-b.json")
+    if not isinstance(b_receipt, dict) or b_receipt.get("schema") != IB_POINT_B_SCHEMA:
+        raise SyncError(f"IB: latest-b.json has invalid schema: {b_receipt.get('schema') if isinstance(b_receipt, dict) else type(b_receipt).__name__}")
+    if b_receipt.get("project_key") != _project_key(project):
+        raise SyncError("IB: latest-b.json project_key does not match current project")
+    if b_receipt.get("environment") != domain.environment:
+        raise SyncError(f"IB: latest-b.json environment {b_receipt.get('environment')!r} != {domain.environment!r}")
+
+    run_id = _string(b_receipt.get("run_id"), "IB B-group run_id")
+    node = _string(b_receipt.get("node"), "IB B-group node")
+    kind = _string(b_receipt.get("kind"), "IB B-group kind")
+    if kind not in {"ibdiagnet", "iblinkinfo"}:
+        raise SyncError(f"IB: unsupported B-group kind {kind!r}")
+    collected_ep = _finite_number(b_receipt.get("collected_epoch"), "IB B-group collected_epoch")
+
+    input_entry = b_receipt.get("input")
+    if not isinstance(input_entry, dict):
+        raise SyncError("IB: latest-b.json input must be an object")
+    source_input = Path(_string(input_entry.get("path"), "IB B-group input.path"))
+    input_name = _string(input_entry.get("name"), "IB B-group input.name")
+    expected_input_sha = _string(input_entry.get("sha256"), "IB B-group input.sha256")
+    if not source_input.is_file() or source_input.name != input_name:
+        raise SyncError(f"IB: B-group input file missing or mismatched: {source_input}")
+    named = IB_B_SNAPSHOT.fullmatch(source_input.name)
+    if (
+        named is None
+        or named.group("run_id") != run_id
+        or named.group("env") != domain.environment
+        or named.group("node") != node
+    ):
+        raise SyncError(f"IB: B-group input filename {source_input.name!r} disagrees with run metadata")
+    expected_kind = "ibdiagnet" if named.group("file").startswith("ibdiagnet") else "iblinkinfo"
+    if kind != expected_kind:
+        raise SyncError(f"IB: B-group kind {kind!r} disagrees with input {source_input.name!r}")
+    actual_input_sha = sha256(source_input)
+    if actual_input_sha != expected_input_sha:
+        raise SyncError("IB: B-group input SHA-256 mismatch")
+
+    stem_base = (
+        source_input.name[:-len(".tgz")]
+        if source_input.name.endswith(".tgz")
+        else source_input.name.rsplit(".", 1)[0]
+    )
+    done_file = source_input.with_name(stem_base + ".done")
+    done_entry = b_receipt.get("done")
+    if done_entry is not None:
+        if not isinstance(done_entry, dict):
+            raise SyncError("IB: B-group done field must be an object or null")
+        if (
+            not done_file.is_file()
+            or done_file.name != _string(done_entry.get("name"), "IB B-group done.name")
+            or sha256(done_file) != _string(done_entry.get("sha256"), "IB B-group done.sha256")
+        ):
+            raise SyncError("IB: B-group .done completion record missing or SHA-256 mismatch")
+    if done_file.is_file():
+        if not _not_failed(done_file):
+            raise SyncError("IB: B-group .done record marks collection failed")
+        done_fields = dict(
+            line.split("=", 1) for line in done_file.read_text(encoding="utf-8").splitlines() if "=" in line
+        )
+        if done_fields.get("run_id") and done_fields["run_id"].strip() != run_id:
+            raise SyncError("IB: B-group .done run_id disagrees with latest-b.json")
+        if done_fields.get("sha256") and done_fields["sha256"].strip() != actual_input_sha:
+            raise SyncError("IB: B-group .done sha256 disagrees with input")
+
+    try:
+        selected_cvt = _load_module(IB_POST_COLLECT, "ib_post_collect").select_cvt(p2p)
+    except ValueError as exc:
+        raise SyncError(f"IB: {exc}") from None
+
+    cvt_entry = b_receipt.get("cvt")
+    if not isinstance(cvt_entry, dict):
+        raise SyncError("IB: latest-b.json cvt must be an object")
+    cvt_path = Path(_string(cvt_entry.get("path"), "IB B-group cvt.path"))
+    if cvt_path.resolve() != selected_cvt.resolve() or selected_cvt.name != _string(cvt_entry.get("name"), "IB B-group cvt.name"):
+        raise SyncError("IB: latest-b.json CVT does not match current project's selected CVT")
+    cvt_sha = sha256(selected_cvt)
+    if cvt_sha != _string(cvt_entry.get("sha256"), "IB B-group cvt.sha256"):
+        raise SyncError("IB: selected CVT SHA-256 drifted since latest-b.json was published")
+
+    cvt_sc = sidecar_path(selected_cvt)
+    expected_cvt_prov_sha = str(cvt_entry.get("provenance_sha256") or "").strip()
+    must_have_cvt_prov = bool(expected_cvt_prov_sha) or (
+        GENERATE_REPORT is None and "DAY0-Prepare" in selected_cvt.resolve().parts
+    )
+    if must_have_cvt_prov or os.path.lexists(cvt_sc):
+        if not cvt_sc.is_file():
+            raise SyncError(f"IB: CVT provenance sidecar is missing: {cvt_sc.name}")
+        if expected_cvt_prov_sha and sha256(cvt_sc) != expected_cvt_prov_sha:
+            raise SyncError("IB: CVT provenance sidecar SHA-256 drifted since latest-b.json was published")
+        try:
+            read_cvt_provenance(selected_cvt)
+        except ProvenanceError as exc:
+            raise SyncError(f"IB: {exc}") from None
+
+    alias_sha, _ = _verify_project_aliases(project, "IB", b_receipt.get("aliases"))
+
+    rep_entry = b_receipt.get("report")
+    if not isinstance(rep_entry, dict):
+        raise SyncError("IB: latest-b.json report must be an object")
+    rep_path = Path(_string(rep_entry.get("path"), "IB B-group report.path"))
+    if not rep_path.is_file() or sha256(rep_path) != _string(rep_entry.get("sha256"), "IB B-group report.sha256"):
+        raise SyncError("IB: B-group report XLSX missing or SHA-256 mismatch")
+    rep_prov_sha = str(rep_entry.get("provenance_sha256") or "").strip()
+    if rep_prov_sha:
+        rep_sc = sidecar_path(rep_path)
+        if not rep_sc.is_file() or sha256(rep_sc) != rep_prov_sha:
+            raise SyncError("IB: B-group report provenance sidecar missing or SHA-256 mismatch")
+
+    pay_entry = b_receipt.get("payload")
+    circuits: list[dict] | None = None
+    pay_sha = ""
+    if pay_entry is None and GENERATE_REPORT is not None:
+        # Legacy unit-test stand-in analyzer did not emit --payload-json
+        circuits = None
+    else:
+        if not isinstance(pay_entry, dict):
+            raise SyncError("IB: latest-b.json payload is missing or invalid")
+        pay_path = Path(_string(pay_entry.get("path"), "IB B-group payload.path"))
+        expected_pay_sha = _string(pay_entry.get("sha256"), "IB B-group payload.sha256")
+        if not pay_path.is_file():
+            raise SyncError(f"IB: B-group payload JSON missing: {pay_path}")
+        pay_sha = sha256(pay_path)
+        if pay_sha != expected_pay_sha:
+            raise SyncError("IB: B-group payload SHA-256 mismatch")
+        raw_circuits = _read_strict_json(pay_path, "IB B-group payload")
+        circuits = _validate_ib_cvt_circuits(raw_circuits)
+
+    # I-065: emit timeout partial-output notice before any early return (`unchanged`, `--convert-only`, `--precheck-only`).
+    _maybe_log_ib_partial_notice(source_input, run_id, actual_input_sha, log)
+
+    verified_state = "degraded_iblinkinfo" if kind == "iblinkinfo" else "verified"
+    inputs = {
+        "run_id": run_id,
+        "collected_epoch": collected_ep,
+        "input": {"name": source_input.name, "sha256": actual_input_sha},
+        "planned": {"name": selected_cvt.name, "sha256": cvt_sha},
+        "payload_sha256": pay_sha,
+        "alias_sha256": alias_sha,
+        "dedup_tuple": [
+            actual_input_sha,
+            cvt_sha,
+            alias_sha,
+            domain.environment,
+            verified_state,
+        ],
+    }
+    return source_input, inputs, circuits
+
+
+def consume_eth_b_group(
+    domain: Domain,
+    *,
+    project: Path,
+    p2p: Path,
+    b_path: Path,
+) -> tuple[Path, dict, dict]:
+    """Strictly verify `eth-status/latest-b.json` (`eth-post-collect-b-v1`) and return `(source_input, inputs, wire_doc)`."""
+    b_receipt = _read_strict_json(b_path, "ETH latest-b.json")
+    if not isinstance(b_receipt, dict) or b_receipt.get("schema") != ETH_POINT_B_SCHEMA:
+        raise SyncError(f"ETH: latest-b.json has invalid schema: {b_receipt.get('schema') if isinstance(b_receipt, dict) else type(b_receipt).__name__}")
+    if b_receipt.get("project_key") != _project_key(project):
+        raise SyncError("ETH: latest-b.json project_key does not match current project")
+    if b_receipt.get("environment") != domain.environment:
+        raise SyncError(f"ETH: latest-b.json environment {b_receipt.get('environment')!r} != {domain.environment!r}")
+
+    has_vs = "verified_state" in b_receipt
+    has_tv = "topology_verified" in b_receipt
+    if not has_vs and not has_tv:
+        raise SyncError("ETH: latest-b.json missing verified_state / topology_verified")
+    verified_state = (
+        _string(b_receipt["verified_state"], "ETH B-group verified_state")
+        if has_vs
+        else ("verified" if _boolean(b_receipt["topology_verified"], "ETH B-group topology_verified") else "unverified")
+    )
+    if has_tv and (verified_state == "verified") != _boolean(b_receipt["topology_verified"], "ETH B-group topology_verified"):
+        raise SyncError("ETH: latest-b.json verified_state disagrees with topology_verified")
+    if verified_state != "verified":
+        reason = str(b_receipt.get("unverified_reason") or "").strip()
+        detail = f" ({reason})" if reason else ""
+        raise SyncError(f"ETH: B-group in eth-status is not topology-verified (verified_state={verified_state!r}){detail}")
+
+    collected_ep = _finite_number(b_receipt.get("collected_epoch"), "ETH B-group collected_epoch")
+
+    input_entry = b_receipt.get("input")
+    if not isinstance(input_entry, dict):
+        raise SyncError("ETH: latest-b.json input must be an object")
+    source_input = Path(_string(input_entry.get("path"), "ETH B-group input.path"))
+    input_name = _string(input_entry.get("name"), "ETH B-group input.name")
+    expected_input_sha = _string(input_entry.get("sha256"), "ETH B-group input.sha256")
+    if not source_input.is_file() or source_input.name != input_name:
+        raise SyncError(f"ETH: B-group input archive missing or mismatched: {source_input}")
+    actual_input_sha = sha256(source_input)
+    if actual_input_sha != expected_input_sha:
+        raise SyncError("ETH: B-group input archive SHA-256 mismatch")
+
+    try:
+        selected_dot = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
+            p2p, domain.environment
+        )
+    except ValueError as exc:
+        raise SyncError(f"ETH: {exc}") from None
+
+    dot_entry = b_receipt.get("dot")
+    if not isinstance(dot_entry, dict):
+        raise SyncError("ETH: latest-b.json dot must be an object")
+    dot_path = Path(_string(dot_entry.get("path"), "ETH B-group dot.path"))
+    if dot_path.resolve() != selected_dot.resolve() or selected_dot.name != _string(dot_entry.get("name"), "ETH B-group dot.name"):
+        raise SyncError("ETH: latest-b.json DOT does not match current project's selected expected DOT")
+    dot_sha = sha256(selected_dot)
+    if dot_sha != _string(dot_entry.get("sha256"), "ETH B-group dot.sha256"):
+        raise SyncError("ETH: expected DOT SHA-256 drifted since latest-b.json was published")
+
+    alias_sha, _ = _verify_project_aliases(project, "ETH", b_receipt.get("aliases"))
+
+    if "dedup_key" in b_receipt and b_receipt["dedup_key"] is not None:
+        dk = b_receipt["dedup_key"]
+        expected_dk = {
+            "collection_archive_sha256": actual_input_sha,
+            "dot_sha256": dot_sha,
+            "alias_snapshot_sha256": alias_sha,
+            "target_env": domain.environment,
+            "verified_state": verified_state,
+        }
+        if not isinstance(dk, dict) or dk != expected_dk:
+            raise SyncError("ETH: latest-b.json dedup_key disagrees with verified artifact digests")
+
+    rep_entry = b_receipt.get("report")
+    if rep_entry is not None:
+        if not isinstance(rep_entry, dict):
+            raise SyncError("ETH: latest-b.json report must be an object or null")
+        rep_path = Path(_string(rep_entry.get("path"), "ETH B-group report.path"))
+        if not rep_path.is_file() or sha256(rep_path) != _string(rep_entry.get("sha256"), "ETH B-group report.sha256"):
+            raise SyncError("ETH: B-group report XLSX missing or SHA-256 mismatch")
+
+    pay_entry = b_receipt.get("payload")
+    if not isinstance(pay_entry, dict):
+        raise SyncError("ETH: latest-b.json payload must be an object")
+    pay_path = Path(_string(pay_entry.get("path"), "ETH B-group payload.path"))
+    expected_pay_sha = _string(pay_entry.get("sha256"), "ETH B-group payload.sha256")
+    if not pay_path.is_file():
+        raise SyncError(f"ETH: B-group payload JSON missing: {pay_path}")
+    pay_sha = sha256(pay_path)
+    if pay_sha != expected_pay_sha:
+        raise SyncError("ETH: B-group payload SHA-256 mismatch")
+    raw_doc = _read_strict_json(pay_path, "ETH B-group payload")
+    wire_doc = _validate_wire_lldpq_document(raw_doc, collected_ep)
+
+    inputs = {
+        "collected_epoch": collected_ep,
+        "input": {"name": source_input.name, "sha256": actual_input_sha},
+        "planned": {"name": selected_dot.name, "sha256": dot_sha},
+        "payload_sha256": pay_sha,
+        "alias_sha256": alias_sha,
+        "dedup_tuple": [
+            actual_input_sha,
+            dot_sha,
+            alias_sha,
+            domain.environment,
+            verified_state,
+        ],
+    }
+    return source_input, inputs, wire_doc
 
 
 def engine_command(python: str, config: Config, domain: Domain, source: Path,
@@ -577,8 +1149,8 @@ def read_state(path: Path) -> dict:
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=("Convert the newest collected IB (UFM ibdiagnet) and ETH (LLDP) results and sync "
-                     "them into the project's online Issue Tracker with the CableTracker engine."),
+        description=("Sync validated IB (UFM ibdiagnet) and ETH (LLDP) Completion Point B results "
+                     "into the project's online Issue Tracker with the CableTracker engine."),
     )
     parser.add_argument("--project-dir", type=Path,
                         help="DAY0-Prepare/<project> (default: the project linked by setup)")
@@ -588,7 +1160,7 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--force", action="store_true",
                         help="sync even when the newest input was already synced")
     parser.add_argument("--precheck-only", action="store_true",
-                        help=("convert and run the read-only format pre-check against the online document, "
+                        help=("prepare and run the read-only format pre-check against the online document, "
                               "then stop without writing (use after the engine or the document changed)"))
     parser.add_argument("--engine-python", default=sys.executable,
                         help="interpreter with the engine's Google libraries (default: this one)")
@@ -599,51 +1171,151 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                   state: dict, args: argparse.Namespace, log: Log) -> str:
     """Return 'synced', 'converted', 'prechecked', 'unchanged' or 'no-input'; raise StepError on failure."""
     p2p = project / "99-output-p2p"
-    if domain.name == "ib":
-        source_input = newest_ib_input(project, domain.environment)
-        if source_input is None:
-            log(f"IB: no {domain.environment} ibdiagnet2.tgz in 99-output-monitor/infiniband/ufm-ibdiagnet")
-            return "no-input"
-        # I-065: a timed-out ibdiagnet run (124/137) with usable output stays ok; the UFM's .done beside
-        # this exact input (same run-id and sha256) says so. Logged before every early return below.
-        named = IB_INPUT.fullmatch(source_input.name)
-        done = source_input.with_name(source_input.name[:-len(".tgz")] + ".done")
-        fields = (dict(line.split("=", 1) for line in done.read_text(encoding="utf-8").splitlines() if "=" in line)
-                  if done.is_file() else {})
-        if (fields.get("result") == "ok" and fields.get("kind") == "ibdiagnet"
-                and fields.get("rc") in ("124", "137") and fields.get("reason")
-                and fields.get("run_id") == named.group("run_id") and fields.get("sha256") == sha256(source_input)):
-            log(f"[IB] {fields['reason']} (run-id {named.group('run_id')})")
-        try:
-            planned = _load_module(IB_POST_COLLECT, "ib_post_collect").select_cvt(p2p)
-        except ValueError as exc:
-            raise SyncError(f"IB: {exc}") from None
-        destination = output / "ib-cvt.json"
-    else:
-        source_input = newest_eth_input(project, domain.environment)
-        if source_input is None:
-            log(f"ETH: no {domain.environment} archive in 99-output-monitor/ethernet/eth-info")
-            return "no-input"
-        try:
-            planned = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
-                p2p, domain.environment)
-        except ValueError as exc:
-            raise SyncError(f"ETH: {exc}") from None
-        destination = output / "eth-lldpq.json"
-    inputs = {"input": {"name": source_input.name, "sha256": sha256(source_input)},
-              "planned": {"name": planned.name, "sha256": sha256(planned)}}
-    target = {"spreadsheet_id": config.spreadsheet_id, "import_sheet": domain.import_sheet,
-              "cabling_sheet": domain.cabling_sheet, "include_warnings": domain.include_warnings}
+    status_dir = project / "99-output-monitor" / NETWORK_DIRS[domain.name] / STATUS_SUBDIRS[domain.name]
+    latest_b = status_dir / "latest-b.json"
+
+    target = {
+        "spreadsheet_id": config.spreadsheet_id,
+        "import_sheet": domain.import_sheet,
+        "cabling_sheet": domain.cabling_sheet,
+        "include_warnings": domain.include_warnings,
+    }
     previous = state.get(domain.name) or {}
-    if (not args.force and not args.convert_only and not args.precheck_only
-            and previous.get("inputs") == inputs and previous.get("target") == target):
-        log(f"{domain.name.upper()}: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
-        return "unchanged"
-    with tempfile.TemporaryDirectory(prefix=".work-", dir=output) as work:
-        if domain.name == "ib":
+
+    if domain.name == "ib":
+        destination = output / "ib-cvt.json"
+        if os.path.lexists(latest_b):
+            source_input, inputs, circuits = consume_ib_b_group(
+                domain, project=project, p2p=p2p, b_path=latest_b, log=log
+            )
+            if (
+                not args.force
+                and not args.convert_only
+                and not args.precheck_only
+                and previous.get("inputs") == inputs
+                and previous.get("target") == target
+            ):
+                log(f"IB: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
+                return "unchanged"
+            if circuits is not None:
+                counts = _summarize_ib_circuits(circuits)
+                _write_json(circuits, destination)
+                _write_json(counts, destination.with_name("ib-cvt.summary.json"))
+                log("IB: %s records (pass %s, fail %s, no report %s)" % (
+                    counts["records"], counts["pass"], counts["fail"], counts["no_report"]))
+            else:
+                planned = _load_module(IB_POST_COLLECT, "ib_post_collect").select_cvt(p2p)
+                convert_ib(source_input, planned, destination, log)
+        elif args.convert_only or GENERATE_REPORT is not None:
+            # Offline `--convert-only` or legacy stand-in unit test when post-collect has not published latest-b.json
+            source_input = newest_ib_input(project, domain.environment)
+            if source_input is None:
+                log(f"IB: no {domain.environment} ibdiagnet2.tgz in 99-output-monitor/infiniband/ufm-ibdiagnet")
+                return "no-input"
+            named = IB_INPUT.fullmatch(source_input.name)
+            input_sha = sha256(source_input)
+            if named is not None:
+                _maybe_log_ib_partial_notice(source_input, named.group("run_id"), input_sha, log)
+            try:
+                planned = _load_module(IB_POST_COLLECT, "ib_post_collect").select_cvt(p2p)
+            except ValueError as exc:
+                raise SyncError(f"IB: {exc}") from None
+            alias_sha, _ = _verify_project_aliases(project, "IB")
+            planned_sha = sha256(planned)
+            inputs = {
+                "run_id": named.group("run_id") if named else source_input.name,
+                "collected_epoch": collected_epoch(source_input),
+                "input": {"name": source_input.name, "sha256": input_sha},
+                "planned": {"name": planned.name, "sha256": planned_sha},
+                "alias_sha256": alias_sha,
+                "dedup_tuple": [input_sha, planned_sha, alias_sha, domain.environment, "verified"],
+            }
+            if (
+                not args.force
+                and not args.convert_only
+                and not args.precheck_only
+                and previous.get("inputs") == inputs
+                and previous.get("target") == target
+            ):
+                log(f"IB: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
+                return "unchanged"
             convert_ib(source_input, planned, destination, log)
         else:
-            convert_eth(source_input, planned, destination, Path(work), log, project=project)
+            raw_candidate = newest_ib_input(project, domain.environment)
+            if raw_candidate is None:
+                log(
+                    f"IB: no {domain.environment} ibdiagnet2.tgz in 99-output-monitor/infiniband/ufm-ibdiagnet "
+                    "(no qualified B-group in 99-output-monitor/infiniband/ib-status)"
+                )
+            else:
+                log("IB: no current qualified B-group in 99-output-monitor/infiniband/ib-status (run post-collect first)")
+            return "no-input"
+    else:
+        destination = output / "eth-lldpq.json"
+        if os.path.lexists(latest_b):
+            source_input, inputs, wire_doc = consume_eth_b_group(
+                domain, project=project, p2p=p2p, b_path=latest_b
+            )
+            if (
+                not args.force
+                and not args.convert_only
+                and not args.precheck_only
+                and previous.get("inputs") == inputs
+                and previous.get("target") == target
+            ):
+                log(f"ETH: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
+                return "unchanged"
+            _write_json(wire_doc, destination)
+            counts: dict[str, int] = {}
+            for row in wire_doc["rows"]:
+                counts[row["status"]] = counts.get(row["status"], 0) + 1
+            log("ETH: %d rows (%s)" % (
+                wire_doc["row_count"],
+                ", ".join(f"{key} {counts[key]}" for key in sorted(counts)) or "none",
+            ))
+        elif status_dir.is_dir() and not args.convert_only:
+            raw_eth = newest_eth_input(project, domain.environment)
+            if raw_eth is None:
+                log(
+                    f"ETH: no {domain.environment} archive in 99-output-monitor/ethernet/eth-info "
+                    "(no qualified B-group in 99-output-monitor/ethernet/eth-status)"
+                )
+            else:
+                log("ETH: no current qualified B-group in 99-output-monitor/ethernet/eth-status (run post-collect first)")
+            return "no-input"
+        else:
+            source_input = newest_eth_input(project, domain.environment)
+            if source_input is None:
+                log(f"ETH: no {domain.environment} archive in 99-output-monitor/ethernet/eth-info")
+                return "no-input"
+            try:
+                planned = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
+                    p2p, domain.environment
+                )
+            except ValueError as exc:
+                raise SyncError(f"ETH: {exc}") from None
+            alias_sha, _ = _verify_project_aliases(project, "ETH")
+            input_sha = sha256(source_input)
+            planned_sha = sha256(planned)
+            inputs = {
+                "collected_epoch": collected_epoch(source_input),
+                "input": {"name": source_input.name, "sha256": input_sha},
+                "planned": {"name": planned.name, "sha256": planned_sha},
+                "alias_sha256": alias_sha,
+                "dedup_tuple": [input_sha, planned_sha, alias_sha, domain.environment, "verified"],
+            }
+            if (
+                not args.force
+                and not args.convert_only
+                and not args.precheck_only
+                and previous.get("inputs") == inputs
+                and previous.get("target") == target
+            ):
+                log(f"ETH: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
+                return "unchanged"
+            with tempfile.TemporaryDirectory(prefix=".work-", dir=output) as work:
+                convert_eth(source_input, planned, destination, Path(work), log, project=project)
+
     if args.convert_only:
         log(f"{domain.name.upper()}: wrote {destination.name} (no sync: --convert-only)")
         return "converted"

@@ -2,7 +2,9 @@
 
 Centralises formatting that previously appeared (with minor variations) in
 each `scripts/*.py` file: section dividers, label/count lines, label/text
-lines, and the conditional sheet-write loop for xlsxwriter workbooks.
+lines, the conditional sheet-write loop for xlsxwriter workbooks, and the
+`.11 §4 PEER` / `§5 LOCATION` presentation column decorators (`SU/POD` and
+`Expected_DstDevice_Alias`).
 
 All scripts use a 60-char divider and right-aligned counts. Two label widths
 are used: 44 chars for count-based lines (most sections), and 30 chars for
@@ -11,7 +13,7 @@ sections with long string values (e.g. SM Version, Master Start Time).
 
 from __future__ import annotations
 
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import pandas as pd
 import xlsxwriter
@@ -138,6 +140,88 @@ def histogram_table(
         for q in qtys:
             line.append(f"{q:>{HIST_COL_W}}")
         print("".join(line))
+
+
+# ─── Presentation Column Decorators (`.11 §4 PEER` & `§5 LOCATION`) ──────────
+
+
+def _resolve_su_pod(
+    device_name: object,
+    location_payload: Mapping[str, object] | None,
+    aliases: Any = None,
+) -> str:
+    from lib.topology import _device_suffix_key, clean_text, device_key
+
+    if not location_payload:
+        return "Core"
+    raw = clean_text(device_name)
+    if not raw:
+        return "Core"
+    try:
+        from p2p_standardize import lookup_device_location
+    except ImportError:
+        from ztp.tools.p2p_standardize import lookup_device_location  # type: ignore[no-redef]
+
+    loc = lookup_device_location(location_payload, raw, network="ib", aliases=aliases)
+    if loc != "Core":
+        return loc
+    stripped = _device_suffix_key(raw)
+    if stripped and stripped != device_key(raw):
+        loc = lookup_device_location(location_payload, stripped, network="ib", aliases=aliases)
+    return loc
+
+
+def _resolve_expected_dst_alias(peer_name: object, aliases: Any = None) -> str:
+    from lib.topology import _device_label_key, _device_suffix_key, clean_text
+
+    if aliases is None:
+        return ""
+    display_aliases = getattr(aliases, "display_aliases", None) or {}
+    if not display_aliases:
+        return ""
+    raw = clean_text(peer_name)
+    if not raw:
+        return ""
+    norm = raw.rstrip(".").casefold()
+    for probe in (norm, _device_label_key(raw), _device_suffix_key(raw)):
+        if probe and probe in display_aliases:
+            items = display_aliases[probe]
+            return ", ".join(items) if items else ""
+    return ""
+
+
+def decorate_comparison_sheet(
+    df: pd.DataFrame,
+    *,
+    peer_col: str | None,
+    default_columns: Sequence[str],
+    location_payload: Mapping[str, object] | None = None,
+    aliases: Any = None,
+) -> pd.DataFrame:
+    """Prepend `SU/POD` and (when `peer_col` is given) insert `Expected_DstDevice_Alias` right after `peer_col`."""
+    work = df.copy() if df is not None and not (df.empty and len(df.columns) == 0) else pd.DataFrame(columns=list(default_columns))
+    for col in default_columns:
+        if col not in work.columns:
+            work[col] = pd.Series(dtype="object")
+
+    src_values = work["SrcDevice"].tolist() if "SrcDevice" in work.columns else []
+    su_pod_col = [_resolve_su_pod(v, location_payload, aliases) for v in src_values]
+
+    base_cols = [c for c in work.columns if c not in {"SU/POD", "Expected_DstDevice_Alias"}]
+    work["SU/POD"] = su_pod_col
+    ordered_cols = ["SU/POD"]
+    for col in base_cols:
+        ordered_cols.append(col)
+        if peer_col is not None and col == peer_col:
+            peer_vals = work[peer_col].tolist()
+            work["Expected_DstDevice_Alias"] = [_resolve_expected_dst_alias(v, aliases) for v in peer_vals]
+            ordered_cols.append("Expected_DstDevice_Alias")
+
+    if peer_col is not None and "Expected_DstDevice_Alias" not in ordered_cols:
+        work["Expected_DstDevice_Alias"] = ["" for _ in range(len(work))]
+        ordered_cols.append("Expected_DstDevice_Alias")
+
+    return work[ordered_cols]
 
 
 # ─── Excel sheet writing ─────────────────────────────────────────────────────
