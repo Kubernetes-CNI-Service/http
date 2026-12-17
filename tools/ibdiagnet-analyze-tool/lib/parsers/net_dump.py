@@ -61,9 +61,41 @@ def _extract_plane(full_name: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+_REQUIRED_COLS = frozenset({
+    "#",
+    "ib#",
+    "sta",
+    "physsta",
+    "mtu",
+    "lwa",
+    "lsa",
+    "fec mode",
+    "retran",
+    "neighbor guid",
+    "n#",
+    "nlid",
+    "neighbor description",
+})
+
+
 def _is_col_header(fields: list[str]) -> bool:
     """Detect column header row — first field is '#' after strip."""
     return len(fields) >= 2 and fields[0] == "#"
+
+
+def _parse_col_header(fields: list[str]) -> dict[str, int]:
+    """Map normalized lowercase column names to 0-based indices and validate required columns."""
+    col_map: dict[str, int] = {}
+    for idx, raw in enumerate(fields):
+        key = " ".join(raw.lower().split())
+        if key and key not in col_map:
+            col_map[key] = idx
+    missing = sorted(_REQUIRED_COLS - set(col_map))
+    if missing:
+        raise ValueError(
+            f"missing required net_dump column(s): {', '.join(missing)}"
+        )
+    return col_map
 
 
 def _clean_desc(desc: str) -> str:
@@ -91,7 +123,9 @@ def parse_links(net_dump_path: Path) -> pd.DataFrame:
     sw_guid = sw_name = hostname = ""
     sw_lid = 0
     plane = 0
-    skip_next_header = False
+    expect_col_header = False
+    col_map: dict[str, int] | None = None
+    min_fields = 0
 
     for line in lines:
         # Try block header
@@ -100,35 +134,37 @@ def parse_links(net_dump_path: Path) -> pd.DataFrame:
             sw_name, sw_guid, sw_lid = hdr
             hostname = _extract_hostname(sw_name)
             plane = _extract_plane(sw_name)
-            skip_next_header = True
+            expect_col_header = True
+            col_map = None
+            min_fields = 0
             continue
 
-        # Skip column header line
         stripped = line.strip()
         if not stripped:
             continue
 
         fields = [f.strip() for f in line.split(":")]
-        if skip_next_header and _is_col_header(fields):
-            skip_next_header = False
+        if expect_col_header or _is_col_header(fields):
+            col_map = _parse_col_header(fields)
+            min_fields = max(col_map[c] for c in _REQUIRED_COLS) + 1
+            expect_col_header = False
             continue
-        skip_next_header = False
 
-        # Port data row — expect at least 13 colon-separated fields.
-        # Neighbor Description (field 12+) may contain ':' for switch names
-        # (e.g. "MF0;hostname:MQM9700/U1"), so rejoin fields[12:].
-        if len(fields) < 13:
+        if col_map is None or len(fields) < min_fields:
             continue
 
         # Parse neighbor_lid safely (may be empty for DOWN ports)
-        nlid_str = fields[11]
+        nlid_str = fields[col_map["nlid"]]
         try:
             nlid = int(nlid_str) if nlid_str else 0
         except ValueError:
             nlid = 0
 
-        # Rejoin fields[12:] to handle ':' inside neighbor description
-        raw_desc = ":".join(fields[12:]) if len(fields) > 12 else ""
+        # Rejoin trailing fields from Neighbor Description to preserve ':' inside descriptions
+        desc_idx = col_map["neighbor description"]
+        raw_desc = ":".join(fields[desc_idx:]).strip() if len(fields) > desc_idx else ""
+        ib_port_str = fields[col_map["ib#"]]
+        nguid_str = fields[col_map["neighbor guid"]]
 
         rows.append({
             "sw_guid": sw_guid,
@@ -136,17 +172,17 @@ def parse_links(net_dump_path: Path) -> pd.DataFrame:
             "hostname": hostname,
             "sw_lid": sw_lid,
             "plane": plane,
-            "phys_port": fields[0],
-            "ib_port": int(fields[1]) if fields[1].isdigit() else 0,
-            "sta": fields[2],
-            "phys_sta": fields[3],
-            "mtu": fields[4],
-            "lwa": fields[5],
-            "lsa": fields[6],
-            "fec_mode": fields[7],
-            "retran": fields[8],
-            "neighbor_guid": fields[9].lower() if fields[9] else "",
-            "neighbor_phys_port": fields[10],
+            "phys_port": fields[col_map["#"]],
+            "ib_port": int(ib_port_str) if ib_port_str.isdigit() else 0,
+            "sta": fields[col_map["sta"]],
+            "phys_sta": fields[col_map["physsta"]],
+            "mtu": fields[col_map["mtu"]],
+            "lwa": fields[col_map["lwa"]],
+            "lsa": fields[col_map["lsa"]],
+            "fec_mode": fields[col_map["fec mode"]],
+            "retran": fields[col_map["retran"]],
+            "neighbor_guid": nguid_str.lower() if nguid_str else "",
+            "neighbor_phys_port": fields[col_map["n#"]],
             "neighbor_lid": nlid,
             "neighbor_desc": _clean_desc(raw_desc),
         })

@@ -197,8 +197,6 @@ tools/cabletracker
 tools/cabletracker/**
 tools/cabletracker.zip
 tools/cabletracker.zip/**
-tools/ib-tool-Jie
-tools/ib-tool-Jie/**
 tools/ibdiagnet-analyze-tool
 tools/ibdiagnet-analyze-tool/**
 tools/ibdiagnet-analyze-tool/99-output-p2p

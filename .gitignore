@@ -302,10 +302,6 @@ core.*
 /ztp/optimize/comparison/
 /ztp/optimize/reports/
 
-# Tool scratch space and real topology workbooks
-/tools/ib-tool-Jie/var/
-/tools/ib-tool-Jie/*.xlsx
-
 # Site-specific internal documentation.  These files aggregate field project
 # names, hostnames, private addressing and historical evidence.  Keep the
 # precise paths local while retaining generic module and test documentation.

@@ -51,6 +51,48 @@ def _clean_desc(desc: str) -> str:
     return d.strip()
 
 
+_REQUIRED_EXT_COLS = frozenset({
+    "ty",
+    "#",
+    "#ib",
+    "guid",
+    "lid",
+    "sta",
+    "physsta",
+    "lwa",
+    "lsa",
+    "fec mode",
+    "rtr",
+    "raw ber",
+    "effective ber",
+    "symbol ber",
+    "symbol err",
+    "effective err",
+    "node desc",
+})
+_CONN_LID_ALIASES = ("conn lid (#)", "conn lid")
+
+
+def _parse_ext_header(fields: list[str]) -> tuple[dict[str, int], str]:
+    """Map normalized lowercase column names to indices and validate required columns."""
+    col_map: dict[str, int] = {}
+    for idx, raw in enumerate(fields):
+        key = " ".join(raw.lower().split())
+        if key and key not in col_map:
+            col_map[key] = idx
+    missing = sorted(_REQUIRED_EXT_COLS - set(col_map))
+    conn_lid_col = next((alias for alias in _CONN_LID_ALIASES if alias in col_map), None)
+    if conn_lid_col is None:
+        missing.append("conn lid (#)")
+        missing.sort()
+    if missing:
+        raise ValueError(
+            f"missing required net_dump_ext column(s): {', '.join(missing)}"
+        )
+    assert conn_lid_col is not None
+    return col_map, conn_lid_col
+
+
 def parse_links_ext(net_dump_ext_path: Path) -> pd.DataFrame:
     """Parse ibdiagnet2.net_dump_ext into a BER/FEC DataFrame (NDR and XDR).
 
@@ -64,48 +106,60 @@ def parse_links_ext(net_dump_ext_path: Path) -> pd.DataFrame:
     text = Path(net_dump_ext_path).read_text(encoding="utf-8", errors="replace")
 
     rows: list[dict] = []
-    header_seen = False
+    col_map: dict[str, int] | None = None
+    conn_lid_col = ""
+    min_fields = 0
 
     for line in text.splitlines():
         stripped = line.strip()
-
-        # Skip comments and blank lines
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
 
         fields = [f.strip() for f in line.split(":")]
 
-        # Skip column header row (first non-comment line, starts with 'Ty')
-        if not header_seen:
-            if fields[0].upper() == "TY":
-                header_seen = True
+        # Skip comment lines, except a malformed header line whose first column is '#'
+        if stripped.startswith("#") and not (
+            col_map is None and len(fields) >= 3 and fields[0] == "#"
+        ):
+            continue
+
+        if col_map is None:
+            if len(fields) < 2:
                 continue
+            col_map, conn_lid_col = _parse_ext_header(fields)
+            min_fields = max(
+                *(col_map[c] for c in _REQUIRED_EXT_COLS),
+                col_map[conn_lid_col],
+            ) + 1
             continue
 
-        if len(fields) < 18:
+        if len(fields) < min_fields:
             continue
 
-        # Node Desc may contain ':' — rejoin fields[17:]
-        node_desc = _clean_desc(":".join(fields[17:]))
+        # Node Desc may contain ':' — rejoin trailing fields from node_desc_idx
+        node_desc_idx = col_map["node desc"]
+        node_desc = _clean_desc(":".join(fields[node_desc_idx:]).strip())
+        ib_port_str = fields[col_map["#ib"]]
+        guid_str = fields[col_map["guid"]]
 
         rows.append({
-            "ty": fields[0],
-            "phys_port": fields[1],
-            "ib_port": int(fields[2]) if fields[2].isdigit() else 0,
-            "guid": fields[3].lower() if fields[3] else "",
-            "lid": _parse_lid(fields[4]),
-            "sta": fields[5],
-            "phys_sta": fields[6],
-            "lwa": fields[7],
-            "lsa": fields[8],
-            "conn_lid": _parse_lid(fields[9]),
-            "fec_mode": fields[10],
-            "rtr": fields[11],
-            "raw_ber": _parse_ber(fields[12]),
-            "eff_ber": _parse_ber(fields[13]),
-            "sym_ber": _parse_ber(fields[14]),
-            "sym_err": _parse_ber(fields[15]),
-            "eff_err": _parse_ber(fields[16]),
+            "ty": fields[col_map["ty"]],
+            "phys_port": fields[col_map["#"]],
+            "ib_port": int(ib_port_str) if ib_port_str.isdigit() else 0,
+            "guid": guid_str.lower() if guid_str else "",
+            "lid": _parse_lid(fields[col_map["lid"]]),
+            "sta": fields[col_map["sta"]],
+            "phys_sta": fields[col_map["physsta"]],
+            "lwa": fields[col_map["lwa"]],
+            "lsa": fields[col_map["lsa"]],
+            "conn_lid": _parse_lid(fields[col_map[conn_lid_col]]),
+            "fec_mode": fields[col_map["fec mode"]],
+            "rtr": fields[col_map["rtr"]],
+            "raw_ber": _parse_ber(fields[col_map["raw ber"]]),
+            "eff_ber": _parse_ber(fields[col_map["effective ber"]]),
+            "sym_ber": _parse_ber(fields[col_map["symbol ber"]]),
+            "sym_err": _parse_ber(fields[col_map["symbol err"]]),
+            "eff_err": _parse_ber(fields[col_map["effective err"]]),
             "node_desc": node_desc,
         })
 

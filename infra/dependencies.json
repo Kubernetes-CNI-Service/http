@@ -495,7 +495,7 @@
       "import_names": [
         "pandas"
       ],
-      "used_by": "analysis tools (ibdiagnet-analyze-tool, ib-tool-Jie)",
+      "used_by": "analysis tools (ibdiagnet-analyze-tool)",
       "version": "2.3.3"
     },
     "paramiko": {

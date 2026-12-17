@@ -74,6 +74,10 @@ EthSW="SN*"
 IBSW="Q*"
 NVLSW="N*"
 PROD_NAME=$(decode-syseeprom 2>/dev/null | grep '^Product Name' | awk '{print $NF}' || echo "unknown")
+if [[ -z "${PROD_NAME}" || "${PROD_NAME}" == "unknown" ]]; then
+    PROD_NAME=$(nv show platform 2>/dev/null | awk '/system-type/ {print $NF; exit}' || true)
+    PROD_NAME="${PROD_NAME:-unknown}"
+fi
 #==================== 全局公共配置 ====================
 
 
@@ -1835,9 +1839,9 @@ prefetch_ssh_pubkeys
 
 # 根据设备型号不同执行不同的ztp流程
 # Product-family variables intentionally contain shell globs
-# (SN*/VX*/Q*/N*) across this complete if/elif command.
+# (SN*/MSN*/VX*/Q*/MQM*/N*/MNV*) across this complete if/elif command.
 # shellcheck disable=SC2053
-if [[ "${PROD_NAME}" == ${EthSW} || "${PROD_NAME}" == ${EthVX} ]]; then
+if [[ "${PROD_NAME}" == ${EthSW} || "${PROD_NAME}" == MSN* || "${PROD_NAME}" == ${EthVX} ]]; then
 
     USER_NAME="cumulus"
     USER_HOME=/home/${USER_NAME}
@@ -2074,7 +2078,7 @@ if [[ "${PROD_NAME}" == ${EthSW} || "${PROD_NAME}" == ${EthVX} ]]; then
         exit 0
     fi
 
-elif [[ "${PROD_NAME}" == ${IBSW} || "${PROD_NAME}" == ${NVLSW} ]]; then
+elif [[ "${PROD_NAME}" == ${IBSW} || "${PROD_NAME}" == MQM* || "${PROD_NAME}" == ${NVLSW} || "${PROD_NAME}" == MNV* ]]; then
     USER_NAME="admin"
     USER_HOME=/home/${USER_NAME}
     log "[ZTP] Detected Product Name: ${PROD_NAME}"
@@ -2091,7 +2095,8 @@ elif [[ "${PROD_NAME}" == ${IBSW} || "${PROD_NAME}" == ${NVLSW} ]]; then
     MAC_LOCAL="${TMP_DIR}/${MAC_CFG##*/}"
 
     ## Release-bound family default; tracked neutral defaults must never reach a device.
-    if [[ "${PROD_NAME}" == ${IBSW} ]]; then
+    # shellcheck disable=SC2053
+    if [[ "${PROD_NAME}" == ${IBSW} || "${PROD_NAME}" == MQM* ]]; then
         GLOBAL_BASE_CFG="${CFG_BASE_URL}/latest_yaml/default_ib.yaml"
     else
         GLOBAL_BASE_CFG="${CFG_BASE_URL}/latest_yaml/default_nvl.yaml"
