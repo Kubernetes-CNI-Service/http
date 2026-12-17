@@ -793,6 +793,37 @@ def _csv_expand_prefixed(
             items.append(group)
     return items
 
+def _normalize_redundancy_mac_m4(value, *, label="bond_mac"):
+    """Accept M4 MAC spellings and enforce the non-zero unicast redundancy contract."""
+    raw = str(value or "").strip()
+    try:
+        mac = device_identity.normalize_mac(raw)
+    except ValueError as exc:
+        raise ValueError(f"{label} 必须是合法 48-bit MAC") from exc
+    if not mac:
+        raise ValueError(f"{label} 必须是合法 48-bit MAC")
+    return normalize_redundancy_mac(mac, label=label)
+
+
+def _csv_normalize_redundancy_mac_field(val, *, label="vrr_mac"):
+    """Normalize optional CSV vrr_mac/bond_mac via M4; keep invalid strings for error reporting."""
+    raw = str(val or "").strip()
+    if not raw or raw.casefold() in device_identity.MAC_NA_WORDS:
+        return ""
+    try:
+        return _normalize_redundancy_mac_m4(raw, label=label)
+    except ValueError:
+        return raw
+
+
+def _csv_valid_redundancy_mac(val):
+    try:
+        _normalize_redundancy_mac_m4(val)
+        return True
+    except ValueError:
+        return False
+
+
 def _csv_expand_ports(spec, context="", errors=None):
     return _csv_expand_prefixed(spec, "swp", context, errors)
 
@@ -948,7 +979,7 @@ def _csv_parse_bond_groups(
                 seen_members.update(members)
             if btype in {"mlag", "evpn_multihoming"}:
                 try:
-                    normalized_mac = normalize_redundancy_mac(mac)
+                    normalized_mac = _normalize_redundancy_mac_m4(mac, label="bond_mac")
                 except ValueError as exc:
                     label = "MLAG" if btype == "mlag" else "EVPN multihoming"
                     raise ValueError(
@@ -964,7 +995,7 @@ def _csv_parse_bond_groups(
         if normalized_profile_mac is not None:
             bi["mac-address"] = normalized_profile_mac
         elif schema_version == 1 and not _csv_na(mac):
-            bi["mac-address"] = mac
+            bi["mac-address"] = _csv_normalize_redundancy_mac_field(mac, label="bond_mac")
         groups.append(bi)
     _validate_device_bond_types(
         {group["type"] for group in groups}, context=context,
@@ -1105,7 +1136,7 @@ def _csv_parse_evpn_group(cols, *, schema_version=1):
         "vrr_ip":     (_csv_combine_ip(cols[vrr_idx], svi_nm)
                        if vrr_idx is not None and len(cols) > vrr_idx
                        and not _csv_na(cols[vrr_idx]) else ""),
-        "vrr_mac":    (cols[vrr_mac_idx].strip()
+        "vrr_mac":    (_csv_normalize_redundancy_mac_field(cols[vrr_mac_idx], label="vrr_mac")
                        if vrr_mac_idx is not None and len(cols) > vrr_mac_idx
                        and not _csv_na(cols[vrr_mac_idx]) else ""),
         "vlan_ports": cols[ports_idx].strip() if len(cols) > ports_idx else "",
@@ -2749,6 +2780,8 @@ def _collect_device_field_errors(devices_data, schema_version, source_lines):
         if dev.get("mlag_shared_address"):
             _chk(_csv_valid_ip(dev["mlag_shared_address"]), hostname, "mlag_shared_address",
                  dev["mlag_shared_address"])
+        if dev.get("vrr_mac"):
+            _chk(_csv_valid_redundancy_mac(dev["vrr_mac"]), hostname, "vrr_mac", dev["vrr_mac"])
         for vrf in dev.get("vrfs", []):
             for l2 in vrf.get("l2vlans", []):
                 if l2.get("svi_ip"):
@@ -2756,10 +2789,10 @@ def _collect_device_field_errors(devices_data, schema_version, source_lines):
                 if l2.get("vrr_ip"):
                     _chk(_csv_valid_ip(l2["vrr_ip"]),  hostname, f"vlan{l2['vlan_id']}.vrr_ip",  l2["vrr_ip"])
                 if l2.get("vrr_mac"):
-                    _chk(_csv_valid_mac(l2["vrr_mac"]), hostname, f"vlan{l2['vlan_id']}.vrr_mac", l2["vrr_mac"])
+                    _chk(_csv_valid_redundancy_mac(l2["vrr_mac"]), hostname, f"vlan{l2['vlan_id']}.vrr_mac", l2["vrr_mac"])
         for bg in dev.get("bond_groups", []):
             if bg.get("mac-address"):
-                _chk(_csv_valid_mac(bg["mac-address"]), hostname, "bond_mac", bg["mac-address"])
+                _chk(_csv_valid_redundancy_mac(bg["mac-address"]), hostname, "bond_mac", bg["mac-address"])
         for vlan_id in dev.get("vlan_ids", ([dev["vlan_id"]]
                               if dev.get("vlan_id") is not None else [])):
             _chk(1 <= vlan_id <= 4094, hostname, "vlan_id", vlan_id)
@@ -2923,7 +2956,7 @@ def _triage_device_csv_row(
             f"  hostname 含不安全字符，不能作为 YAML 文件名: {hostname!r}"
         )
         return None
-    hostname_key = hostname.casefold()
+    hostname_key = device_identity.short_key(hostname)
     if hostname_key in hostname_owners:
         errors.append(f"  重复 hostname: {hostname!r}")
         return None
@@ -3035,7 +3068,10 @@ def _apply_v1_simple_vlan_fields(row, hostname, dev, errors, port_errors):
         dev["vlan_ids"] = vlan_ids
     dev["svi_ip"] = _csv_combine_ip(row[14], row[15]) if not _csv_na(row[14]) else ""
     dev["vrr_ip"] = _csv_combine_ip(row[16], row[15]) if not _csv_na(row[16]) else ""
-    dev["vrr_mac"] = row[17].strip() if not _csv_na(row[17]) else ""
+    dev["vrr_mac"] = (
+        _csv_normalize_redundancy_mac_field(row[17], label="vrr_mac")
+        if not _csv_na(row[17]) else ""
+    )
     if len(dev.get("vlan_ids", [])) > 1 and any((
             dev["svi_ip"], dev["vrr_ip"], dev["vrr_mac"])):
         errors.append(
@@ -4005,6 +4041,90 @@ def _expected_active_bond_descriptors(device):
     return tuple(descriptors)
 
 
+def _load_eth_device_aliases(*, dot_file=None):
+    """Locate and parse optional `04-device-aliases.csv` for ETH P2P/DOT resolution."""
+    repo_root = Path(REPOSITORY_ROOT).resolve()
+    candidate_dirs = []
+    if _CSV_FILE:
+        csv_path = Path(os.path.abspath(_CSV_FILE))
+        parent = csv_path.parent
+        if parent.name.startswith(".load-inventory-"):
+            candidate_dirs.append(parent.parent)
+        candidate_dirs.append(parent)
+        try:
+            resolved_parent = csv_path.resolve().parent
+        except OSError:
+            resolved_parent = None
+        if resolved_parent is not None:
+            candidate_dirs.append(resolved_parent)
+    if dot_file:
+        dot_parent = Path(os.path.abspath(dot_file)).parent
+        candidate_dirs.append(dot_parent)
+        if dot_parent.name in {"output-p2p", "99-output-p2p"}:
+            candidate_dirs.append(dot_parent.parent)
+    for p2p_dir in (P2P_OUTPUT_DIR, P2P_INPUT_DIR):
+        if not p2p_dir:
+            continue
+        abs_p2p = Path(os.path.abspath(p2p_dir))
+        candidate_dirs.append(abs_p2p)
+        if abs_p2p.name in {"output-p2p", "99-output-p2p", "P2P", "p2p-rules"}:
+            candidate_dirs.append(abs_p2p.parent)
+        try:
+            real_p2p = abs_p2p.resolve()
+        except OSError:
+            real_p2p = None
+        if real_p2p is not None:
+            candidate_dirs.append(real_p2p)
+            if real_p2p.name in {"output-p2p", "99-output-p2p", "P2P", "p2p-rules"}:
+                candidate_dirs.append(real_p2p.parent)
+    try:
+        in_repo = Path(os.path.abspath(_CSV_FILE)).resolve().is_relative_to(repo_root)
+    except (OSError, ValueError):
+        in_repo = False
+    if in_repo:
+        candidate_dirs.append(repo_root / "ethernet" / "monitor")
+
+    seen_paths = set()
+    for directory in candidate_dirs:
+        alias_path = directory / device_identity.DEVICE_ALIASES_FILENAME
+        key = os.fspath(alias_path)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        if os.path.lexists(alias_path):
+            snap = device_identity.read_device_aliases(alias_path, allow_missing=True)
+            if snap.state != "missing":
+                return snap
+    return None
+
+
+def _eth_alias_short_keys(hostname, aliases=None):
+    """Return `{short_key(hostname)}` plus any equivalence-group short_keys from `aliases`."""
+    skey = device_identity.short_key(hostname)
+    keys = {skey} if skey else set()
+    if aliases is None:
+        return keys
+    norm_name = device_identity.normalize_alias_token(hostname)
+    matched_canonicals = set()
+    for tok in (norm_name, skey):
+        if not tok:
+            continue
+        owner = aliases.alias_to_canonical.get(tok)
+        if owner is not None:
+            matched_canonicals.add(owner)
+        if tok in aliases.canonical_to_aliases:
+            matched_canonicals.add(tok)
+    for canon in matched_canonicals:
+        cs = device_identity.short_key(canon)
+        if cs:
+            keys.add(cs)
+        for alias_tok in aliases.canonical_to_aliases.get(canon, ()):
+            als = device_identity.short_key(alias_tok)
+            if als:
+                keys.add(als)
+    return keys
+
+
 def _load_splitter_profiles():
     """Read only the active workbook's exact, source-bound profile sidecar."""
     workbook = Path(os.path.realpath(os.path.join(P2P_INPUT_DIR, "p2p.xlsx")))
@@ -4049,7 +4169,7 @@ def _load_splitter_profiles():
                     or not re.fullmatch(r"swp[0-9]+", entry["parent"])
                     or entry["profile"] not in {"1to2", "1to4", "1to8"}):
                 raise ValueError("invalid splitter profile entry")
-            host = entry["device"].casefold()
+            host = device_identity.short_key(entry["device"])
             parent = entry["parent"]
             host_profiles = profiles.setdefault(host, {})
             if parent in host_profiles:
@@ -4077,9 +4197,15 @@ def _attach_splitter_profiles(devices):
     if not required:
         return
     profiles = _load_splitter_profiles()
+    aliases = _load_eth_device_aliases()
     for name, device in required.items():
-        matches = [host for host in profiles
-                   if host == name.casefold() or host.endswith("-" + name.casefold())]
+        equiv_skeys = _eth_alias_short_keys(name, aliases)
+        name_skey = device_identity.short_key(name)
+        matches = [
+            host for host in profiles
+            if host in equiv_skeys
+            or (name_skey and len(host) > len(name_skey) + 1 and host.endswith("-" + name_skey))
+        ]
         if len(matches) > 1:
             raise ValueError(f"ambiguous P2P splitter profile device ownership for {name}: {matches}")
         device["splitter_profiles"] = dict(profiles[matches[0]]) if matches else {}
@@ -4525,12 +4651,12 @@ def _redundancy_mode_errors(
                 expected_mac = str(descriptor.get("mac_address") or "").strip()
                 if expected_mac:
                     try:
-                        actual_mac = normalize_redundancy_mac(
+                        actual_mac = _normalize_redundancy_mac_m4(
                             segment.get("mac-address")
                         )
                     except ValueError:
                         actual_mac = None
-                    if actual_mac != normalize_redundancy_mac(expected_mac):
+                    if actual_mac != _normalize_redundancy_mac_m4(expected_mac):
                         errors.append(
                             f"$.set.interface.{name}.evpn.multihoming.segment."
                             f"mac-address: 实际={segment.get('mac-address')!r}，"
@@ -5748,6 +5874,17 @@ def select_cumulus_generation_devices(
     }
 
 
+def _matches_cli_target(candidate_hostname, target):
+    """Match CLI `target`: short selector via `same_device`, dotted FQDN via exact casefold."""
+    raw_target = str(target or "").strip().rstrip(".")
+    raw_candidate = str(candidate_hostname or "").strip().rstrip(".")
+    if not raw_target or not raw_candidate:
+        return False
+    if "." in raw_target:
+        return raw_candidate.casefold() == raw_target.casefold()
+    return device_identity.same_device(candidate_hostname, target)
+
+
 def _air_source_hostnames_for_devices(devices):
     """Derive exact Production sources represented by the active AIR JSON."""
     air_files = _topology_air_json_files()
@@ -5771,9 +5908,10 @@ def _air_source_hostnames_for_devices(devices):
             or str(node.get("os") or "").strip().casefold() == "oob-mgmt-switch"
         )
     }
+    prod_names = list(devices)
     selected = set()
-    for name in devices:
-        if _lookup_air_device(air_info, name) is not None:
+    for name in prod_names:
+        if _lookup_air_device(air_info, name, production_hostnames=prod_names) is not None:
             selected.add(name)
     return selected
 
@@ -5796,7 +5934,12 @@ def generate_all(
     )
 
     if target:
-        match = next((k for k in devices if k.lower() == target.lower()), None)
+        matches = [k for k in devices if _matches_cli_target(k, target)]
+        if len(matches) > 1:
+            raise ValueError(
+                f"设备 '{target}' 在 91-devices.yaml 中匹配多台设备：{', '.join(matches)}"
+            )
+        match = matches[0] if matches else None
         if match is None:
             print(f"[ERROR] 设备 '{target}' 不在 91-devices.yaml 中")
             sys.exit(1)
@@ -6151,17 +6294,40 @@ def _load_dot_devices(dot_lines):
     for line in dot_lines:
         m = _DOT_LINE_RE.match(line.strip())
         if m:
-            devs.add(m.group(1).lower())
-            devs.add(m.group(3).lower())
+            for raw_dev in (m.group(1), m.group(3)):
+                skey = device_identity.short_key(raw_dev)
+                if skey:
+                    devs.add(skey)
     return devs
 
 
-def _grep_dot_descriptions(dot_lines, hostname):
-    host_lower = hostname.lower()
+def _dot_endpoint_matches_host(dot_dev, host, *, aliases=None, known_eth_skeys=None):
+    """Match one DOT/intent endpoint against an ETH switch via short_key, aliases, or `-` prefix."""
+    dot_skey = device_identity.short_key(dot_dev)
+    if not dot_skey:
+        return False
+    equiv_skeys = _eth_alias_short_keys(host, aliases)
+    if not equiv_skeys:
+        return False
+    if dot_skey in equiv_skeys:
+        return True
+    if known_eth_skeys and dot_skey in known_eth_skeys:
+        return False
+    return any(
+        len(dot_skey) > len(sk) + 1 and dot_skey.endswith(f"-{sk}")
+        for sk in equiv_skeys
+    )
+
+
+def _grep_dot_descriptions(dot_lines, hostname, *, aliases=None, known_eth_skeys=None):
+    equiv_skeys = _eth_alias_short_keys(hostname, aliases)
+    if not equiv_skeys:
+        return {}
     desc      = {}
     conflicts = set()
     for lineno, line in enumerate(dot_lines, 1):
-        if host_lower not in line.lower():
+        line_folded = line.casefold()
+        if not any(sk in line_folded for sk in equiv_skeys):
             continue
         m = _DOT_LINE_RE.match(line.strip())
         if not m:
@@ -6171,12 +6337,9 @@ def _grep_dot_descriptions(dot_lines, hostname):
             ((src_dev, src_port), (dst_dev, dst_port)),
             ((dst_dev, dst_port), (src_dev, src_port)),
         ]:
-            dev_lower = dev.lower()
-            # A site prefix is allowed (for example SITE01-OOB-Leaf01), but a
-            # bare suffix match is unsafe: OOBofOOB-Leaf01 also ends with
-            # OOB-Leaf01.  Require either the exact hostname or a real
-            # hyphen-delimited prefix boundary.
-            if dev_lower != host_lower and not dev_lower.endswith(f"-{host_lower}"):
+            if not _dot_endpoint_matches_host(
+                dev, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+            ):
                 continue
             val = f"To:----{peer_dev}-----{peer_port}"
             if port in desc and desc[port] != val:
@@ -6258,7 +6421,7 @@ def _load_description_intent(dot_file):
             raise ValueError(
                 f"unsafe description intent endpoint #{index}: {path}"
             )
-        key = (endpoint["device"].casefold(), endpoint["port"].casefold())
+        key = (device_identity.short_key(endpoint["device"]), endpoint["port"].casefold())
         if key in seen:
             raise ValueError(f"duplicate description intent endpoint: {path}")
         seen.add(key)
@@ -6266,12 +6429,13 @@ def _load_description_intent(dot_file):
     return validated
 
 
-def _empty_intent_descriptions(endpoints, hostname):
-    host_lower = hostname.casefold()
+def _empty_intent_descriptions(endpoints, hostname, *, aliases=None, known_eth_skeys=None):
     descriptions = {}
     for endpoint in endpoints:
-        device = endpoint["device"].casefold()
-        if device != host_lower and not device.endswith(f"-{host_lower}"):
+        if not _dot_endpoint_matches_host(
+            endpoint["device"], hostname,
+            aliases=aliases, known_eth_skeys=known_eth_skeys,
+        ):
             continue
         port = endpoint["port"]
         if port in descriptions:
@@ -6289,12 +6453,18 @@ def _load_csv_hostnames():
     hosts = set()
     with open(csv_path, encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
-            # AIR rows deliberately reuse the production device's complete
-            # YAML and therefore are not expected to appear in the production
-            # LLDP dot used to add interface descriptions.
-            if (row.get("type") or "").strip().lower() == "air":
+            # Only production ETH switches participate in Cumulus LLDP DOT
+            # description checks; AIR rows reuse production YAML, and IB/NVL/
+            # server/jump rows belong to other domains or have no switch YAML.
+            raw_host = (row.get("hostname") or "").strip()
+            if not raw_host:
                 continue
-            h = (row.get("hostname") or "").strip().lower()
+            row_type = (row.get("type") or "").strip().lower()
+            if not row_type:
+                row_type = "ib" if raw_host.lower().startswith("ib") else "eth"
+            if row_type not in ("eth", "eth_spx", "spx"):
+                continue
+            h = device_identity.short_key(raw_host)
             if h:
                 hosts.add(h)
     return hosts
@@ -6483,12 +6653,23 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
     dot_lines   = _load_dot_lines(dot_file)
     dot_devices = _load_dot_devices(dot_lines)
     csv_hosts   = _load_csv_hostnames()
+    aliases     = _load_eth_device_aliases(dot_file=dot_file)
+    yaml_files  = [fname for fname in sorted(os.listdir(dest_dir)) if fname.endswith(".yaml")]
+    known_eth_skeys = set(csv_hosts) | {
+        sk for fname in yaml_files
+        if (sk := device_identity.short_key(fname[:-5]))
+    }
     print(f"Loaded dot file: {dot_file}")
 
     if csv_hosts:
         absent = sorted(
             h for h in csv_hosts
-            if not any(d.endswith(h) for d in dot_devices)
+            if not any(
+                _dot_endpoint_matches_host(
+                    d, h, aliases=aliases, known_eth_skeys=known_eth_skeys,
+                )
+                for d in dot_devices
+            )
         )
         if absent:
             print(f"\n[INFO] 以下 {len(absent)} 台设备在 CSV 中有配置，但在 dot 文件中无任何连接记录：")
@@ -6505,13 +6686,15 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
     yaml_swp_ports   = {}
     host_dot_ports   = {}
 
-    for fname in sorted(os.listdir(dest_dir)):
-        if not fname.endswith(".yaml"):
-            continue
+    for fname in yaml_files:
         hostname     = fname[:-5]
         fpath        = os.path.join(dest_dir, fname)
-        physical_descs = _grep_dot_descriptions(dot_lines, hostname)
-        empty_descs = _empty_intent_descriptions(empty_intents, hostname)
+        physical_descs = _grep_dot_descriptions(
+            dot_lines, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+        )
+        empty_descs = _empty_intent_descriptions(
+            empty_intents, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+        )
         overlap = sorted(set(physical_descs) & set(empty_descs), key=_port_sort_key)
         if overlap:
             raise ValueError(
@@ -6564,12 +6747,14 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
     # Report an empty-peer intent even when no YAML file exists for its
     # device.  Per-file checks above already cover a matching device whose
     # individual port is absent.
-    yaml_hostnames = set(yaml_swp_ports)
+    yaml_host_list = [fname[:-5] for fname in yaml_files]
     for endpoint in empty_intents:
-        device = endpoint["device"].casefold()
         if any(
-            device == hostname or device.endswith(f"-{hostname}")
-            for hostname in yaml_hostnames
+            _dot_endpoint_matches_host(
+                endpoint["device"], yh,
+                aliases=aliases, known_eth_skeys=known_eth_skeys,
+            )
+            for yh in yaml_host_list
         ):
             continue
         hostname = endpoint["device"]
@@ -6607,7 +6792,12 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
     if no_desc:
         print("\n[WARNING] yaml 中有此接口但 dot 中无连接记录，未添加 description：")
         for hostname, ports in sorted(no_desc.items()):
-            if not any(d.endswith(hostname.lower()) for d in dot_devices):
+            if not any(
+                _dot_endpoint_matches_host(
+                    d, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+                )
+                for d in dot_devices
+            ):
                 print(f"  {hostname}: （设备在 dot 文件中无任何连接记录）")
                 continue
             compressed = _compress_ports(sorted(ports, key=_port_sort_key))
@@ -6741,36 +6931,92 @@ def _air_hostname(hostname):
     return f"{_AIR_HOST_PREFIX}{hostname}"
 
 
-def _lookup_air_device(air_info, hostname):
-    """Match a production hostname to one unambiguous AIR DOT node.
+def _match_air_production_device(air_hostname, production_hostnames):
+    """1A: Match an AIR-* node name to one unambiguous production Ethernet switch hostname."""
+    raw_air = str(air_hostname or "").strip()
+    if (
+        not raw_air.casefold().startswith(_AIR_HOST_PREFIX.casefold())
+        or device_identity.short_key(raw_air) == "air-host"
+    ):
+        return None
+    air_skey = device_identity.short_key(raw_air[len(_AIR_HOST_PREFIX):])
+    if not air_skey:
+        return None
 
-    AIR nodes may add both the ``AIR-`` prefix and a site prefix (for example,
-    ``AIR-SITE01-OOB-Leaf01``). Prefer an exact name after removing ``AIR-``;
-    only then fall back to a site-prefix suffix match.  A plain first-match
-    suffix lookup is unsafe because ``OOBofOOB-Leaf01`` also ends with
-    ``OOB-Leaf01``.
+    prod_candidates = [
+        str(item).strip() for item in production_hostnames
+        if str(item).strip()
+    ]
+    exact = [
+        item for item in prod_candidates
+        if device_identity.short_key(item) == air_skey
+    ]
+    if exact:
+        best = exact
+    else:
+        suffix = [
+            item for item in prod_candidates
+            if (ps := device_identity.short_key(item))
+            and len(air_skey) > len(ps) + 1
+            and air_skey.endswith(f"-{ps}")
+        ]
+        if not suffix:
+            return None
+        longest = max(len(device_identity.short_key(item)) for item in suffix)
+        best = [
+            item for item in suffix
+            if len(device_identity.short_key(item)) == longest
+        ]
+    if len(best) > 1:
+        names = ", ".join(sorted(best))
+        raise ValueError(
+            f"AIR 设备 {raw_air} 匹配到多个 production 设备：{names}"
+        )
+    return best[0]
+
+
+def _lookup_air_device(air_info, hostname, *, production_hostnames=None):
+    """Match a production hostname to one unambiguous AIR DOT/JSON node (1A).
+
+    Only ``AIR-*`` nodes (excluding placeholder ``AIR-host``) participate.
+    Exact ``short_key`` match after removing ``AIR-`` takes priority over the
+    longest ``-``-bounded site-prefix suffix match; equal-length ties raise
+    ``ValueError``.
     """
-    host_key = hostname.casefold()
-    prefix = _AIR_HOST_PREFIX.casefold()
-
-    direct = air_info.get(host_key)
-    if direct is not None:
-        return direct
+    target = str(hostname or "").strip()
+    target_skey = device_identity.short_key(target)
+    if not target_skey:
+        return None
+    if production_hostnames is not None:
+        prod_universe = [str(h).strip() for h in production_hostnames if str(h).strip()]
+        if not any(h == target for h in prod_universe):
+            prod_universe.append(target)
+    else:
+        prod_universe = [target]
 
     exact = []
     suffix = []
     for key, value in air_info.items():
-        normalized = key[len(prefix):] if key.startswith(prefix) else key
-        if normalized == host_key:
+        air_name = str(value.get("hostname") or key or "").strip()
+        matched_prod = _match_air_production_device(air_name, prod_universe)
+        if matched_prod is None:
+            continue
+        if production_hostnames is not None:
+            if matched_prod != target:
+                continue
+        elif device_identity.short_key(matched_prod) != target_skey:
+            continue
+        air_skey = device_identity.short_key(air_name[len(_AIR_HOST_PREFIX):])
+        if air_skey == target_skey:
             exact.append(value)
-        elif normalized.endswith(f"-{host_key}"):
+        else:
             suffix.append(value)
 
     candidates = exact or suffix
     if not candidates:
         return None
     if len(candidates) > 1:
-        names = ", ".join(sorted(item["hostname"] for item in candidates))
+        names = ", ".join(sorted(str(item.get("hostname") or "") for item in candidates))
         raise ValueError(
             f"AIR 设备名匹配不唯一：{hostname} 可匹配 {names}；"
             "请调整 *-air.dot 中的设备名"
@@ -7192,9 +7438,6 @@ def prompt_air_configs(output_dir):
     air_info = _load_air_info(air_file)
     print(f"已加载 {len(air_info)} 台设备的信息（来自 {os.path.basename(air_file)}）")
 
-    def _air_lookup(hostname):
-        return _lookup_air_device(air_info, hostname)
-
     # AIR is a strict derivative of production YAML: it may rename the host,
     # rewrite management addressing and remove interfaces/dependencies that do
     # not exist in AIR, but it must never synthesize a port missing from the
@@ -7204,6 +7447,12 @@ def prompt_air_configs(output_dir):
     source_yaml_files = sorted(
         fname for fname in os.listdir(output_dir) if fname.endswith(".yaml")
     )
+    source_hostnames = [fname[:-5] for fname in source_yaml_files]
+
+    def _air_lookup(hostname):
+        return _lookup_air_device(
+            air_info, hostname, production_hostnames=source_hostnames,
+        )
     for fname in source_yaml_files:
         hostname = fname[:-5]
         dev_info = _air_lookup(hostname)
@@ -7505,11 +7754,21 @@ def generate_air_hostname_configs(source_dir, output_dir):
         artifact = Path(temporary, AIR_EFFECTIVE_DEFAULT_ARTIFACT)
         artifact.write_text(default_text, encoding="utf-8")
         shutil.copymode(default_file, artifact)
-        for source in sorted(glob.glob(os.path.join(source_dir, "*.yaml"))):
-            if os.path.islink(source):
-                continue
+        source_files = [
+            source for source in sorted(glob.glob(os.path.join(source_dir, "*.yaml")))
+            if not os.path.islink(source)
+        ]
+        source_hostnames = [
+            os.path.splitext(os.path.basename(source))[0]
+            for source in source_files
+        ]
+        for source in source_files:
             production_hostname = os.path.splitext(os.path.basename(source))[0]
-            device = _lookup_air_device(air_info, production_hostname)
+            device = _lookup_air_device(
+                air_info,
+                production_hostname,
+                production_hostnames=source_hostnames,
+            )
             if device is None:
                 continue
             air_hostname = device["hostname"]
@@ -7782,7 +8041,12 @@ def _check_duplicates_ib(devices):
             val = dev[field]
             if _na_ib(val):
                 continue
-            identity = val.casefold() if field in {"hostname", "eth0_mac", "eth1_mac"} else val
+            if field == "hostname":
+                identity = device_identity.short_key(val)
+            elif field in {"eth0_mac", "eth1_mac"}:
+                identity = val.casefold()
+            else:
+                identity = val
             seen[field].setdefault(identity, []).append(dev["hostname"])
 
     for field, val_map in seen.items():
@@ -7913,7 +8177,7 @@ def _generate_group_ib(devices, global_cfg, out_dir, target=None, *, family="ib"
     返回 (generated, errors) 计数。out_dir 的最后一级即时间戳目录。
     """
     if target:
-        devices = [d for d in devices if d["hostname"].lower() == target.lower()]
+        devices = [d for d in devices if _matches_cli_target(d["hostname"], target)]
     if not devices:
         return 0, 0
 
@@ -7991,7 +8255,7 @@ def _generate_all_ib(target=None, *, switch_scope="all"):
             print(e)
     if target:
         all_devices = ib_devices + nvl_devices
-        matched = [d for d in all_devices if d["hostname"].lower() == target.lower()]
+        matched = [d for d in all_devices if _matches_cli_target(d["hostname"], target)]
         if not matched:
             print(f"[ERROR] 设备 '{target}' 不在 CSV 中")
             sys.exit(1)

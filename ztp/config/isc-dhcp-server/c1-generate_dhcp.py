@@ -398,20 +398,33 @@ def load_p2p_air_json(path):
     return records
 
 
+def _network_domain(device_type):
+    """Map CSV/record `type` to authoritative network domain (`eth`, `ib`, `nvl`, `server`)."""
+    return device_identity.device_network_from_type(str(device_type or "eth"))
+
+
 def merge_air_records(existing_records, air_records):
-    """合并 AIR 记录；完全相同的 hostname/eth0 记录只保留一份。
+    """合并 AIR 记录；同网络规范短名 + 接口且 IP/MAC 完全相同的记录只保留一份。
 
     如果同名接口的 IP 或 MAC 不同，则保留 AIR 记录交由统一验证逻辑报告
     冲突，避免悄悄使用错误数据。
     """
     merged = list(existing_records)
     existing = {
-        (r["hostname"].strip().casefold(), r["iface"].strip().casefold()): r
+        (
+            _network_domain(r.get("type", "eth")),
+            device_identity.short_key(r["hostname"]),
+            r["iface"].strip().casefold(),
+        ): r
         for r in existing_records
     }
     skipped = []
     for rec in air_records:
-        key = (rec["hostname"].strip().casefold(), rec["iface"].strip().casefold())
+        key = (
+            _network_domain(rec.get("type", "air")),
+            device_identity.short_key(rec["hostname"]),
+            rec["iface"].strip().casefold(),
+        )
         previous = existing.get(key)
         if previous is not None:
             same_ip = previous["ip"].strip() == rec["ip"].strip()
@@ -424,14 +437,55 @@ def merge_air_records(existing_records, air_records):
     return merged, skipped
 
 
+def _match_air_production_device(air_hostname, production_items):
+    """1A: Match an AIR-* node name against `(prod_hostname, item)` pairs."""
+    raw_air = str(air_hostname or "").strip()
+    if (
+        not raw_air.casefold().startswith("air-")
+        or device_identity.short_key(raw_air) == "air-host"
+    ):
+        return None
+    air_skey = device_identity.short_key(raw_air[4:])
+    if not air_skey:
+        return None
+    exact = [
+        item for item in production_items
+        if device_identity.short_key(item[0]) == air_skey
+    ]
+    if exact:
+        candidates = exact
+    else:
+        suffix_candidates = [
+            item for item in production_items
+            if (ps := device_identity.short_key(item[0]))
+            and len(air_skey) > len(ps) + 1
+            and air_skey.endswith(f"-{ps}")
+        ]
+        if not suffix_candidates:
+            return None
+        most_specific_length = max(
+            len(device_identity.short_key(item[0]))
+            for item in suffix_candidates
+        )
+        candidates = [
+            item for item in suffix_candidates
+            if len(device_identity.short_key(item[0])) == most_specific_length
+        ]
+    if len(candidates) > 1:
+        names = ", ".join(sorted(item[0] for item in candidates))
+        raise ValueError(f"AIR 设备 {raw_air} 匹配到多个 production 设备：{names}")
+    return candidates[0]
+
+
 def inherit_air_records_from_production(path, air_records, *, skip_missing=False):
     """Fill AIR management fields from the corresponding production CSV row.
 
-    ``AIR-<hostname>`` first matches production ``<hostname>`` exactly.  A
-    one-way suffix match is accepted for site-prefixed AIR names only when the
-    production hostname starts immediately after a ``-`` separator; when
-    several production names are suffixes, the longest (most specific) one
-    wins.  AIR rows are never used as their own production source.
+    ``AIR-<hostname>`` first matches production ``short_key(<hostname>)``
+    exactly.  A one-way suffix match is accepted for site-prefixed AIR names
+    only when the production ``short_key`` starts immediately after a ``-``
+    separator; when several production names are suffixes, the longest (most
+    specific) ``short_key`` wins.  AIR rows are never used as their own
+    production source.
     """
     target = os.path.realpath(path)
     with open(target, newline="", encoding="utf-8-sig") as f:
@@ -461,30 +515,8 @@ def inherit_air_records_from_production(path, air_records, *, skip_missing=False
     resolved = []
     for rec in air_records:
         air_hostname = rec["hostname"].strip()
-        base = re.sub(r"^air-", "", air_hostname, flags=re.IGNORECASE)
-        # AIR-host is a legacy topology placeholder, never a production device.
-        # Do not let a coincidental CSV row named "host" turn it into a static
-        # reservation.
-        placeholder = air_hostname.casefold() == "air-host"
-        exact = [] if placeholder else [
-            item for item in production if item[0].casefold() == base.casefold()
-        ]
-        candidates = exact
-        if not candidates and not placeholder:
-            base_key = base.casefold()
-            suffix_candidates = [
-                item for item in production
-                if base_key.endswith(f"-{item[0].casefold()}")
-            ]
-            if suffix_candidates:
-                most_specific_length = max(
-                    len(item[0].casefold()) for item in suffix_candidates
-                )
-                candidates = [
-                    item for item in suffix_candidates
-                    if len(item[0].casefold()) == most_specific_length
-                ]
-        if not candidates:
+        matched = _match_air_production_device(air_hostname, production)
+        if matched is None:
             if skip_missing:
                 rec["production_missing"] = True
                 print(
@@ -495,11 +527,8 @@ def inherit_air_records_from_production(path, air_records, *, skip_missing=False
                 )
                 continue
             raise ValueError(f"AIR 设备 {air_hostname} 找不到同名 production 设备")
-        if len(candidates) > 1:
-            names = ", ".join(sorted(item[0] for item in candidates))
-            raise ValueError(f"AIR 设备 {air_hostname} 匹配到多个 production 设备：{names}")
 
-        production_hostname, row = candidates[0]
+        production_hostname, row = matched
         values = {
             column: row[indexes[column]].strip()
             for column in ("template", "eth0_ip", "netmask", "eth0_gw")
@@ -531,24 +560,51 @@ def exclude_all_air_records(existing_records):
     return filtered, removed
 
 
-def _production_air_pair(left, right):
-    """True when two records are AIR/prod variants of the same hostname."""
-    left_air = left.get("type", "").strip().casefold() == "air"
-    right_air = right.get("type", "").strip().casefold() == "air"
+def _production_air_pair(left, right, *, production_records=None):
+    """True when two records are AIR/prod variants of the same Ethernet switch."""
+    left_type = str(left.get("type") or "").strip().casefold()
+    right_type = str(right.get("type") or "").strip().casefold()
+    left_air = left_type == "air"
+    right_air = right_type == "air"
     if left_air == right_air:
         return False
 
     air_record, production_record = (left, right) if left_air else (right, left)
+    prod_type = str(production_record.get("type") or "eth").strip().casefold()
+    if prod_type not in {"eth", "eth_spx", "spx"}:
+        return False
+    prod_host = str(production_record.get("hostname") or "").strip()
+    if not prod_host:
+        return False
     # inherit_air_records_from_production() has already resolved exact and
     # site-prefixed AIR names to one unambiguous Production row. Reuse that
-    # identity here; repeating a simple AIR- prefix strip rejects valid names
-    # such as AIR-SITE01-Staging-Border01 -> Staging-Border01.
+    # identity here; when absent (for example direct CSV validation), apply
+    # the identical 1A pairing rule against known production Ethernet switches.
     production_name = str(air_record.get("production_hostname") or "").strip()
-    if not production_name:
-        production_name = re.sub(
-            r"^air-", "", air_record["hostname"].strip(), flags=re.IGNORECASE
+    if production_name:
+        return device_identity.same_device(production_name, prod_host)
+
+    if production_records is not None:
+        seen_prod = set()
+        prod_items = []
+        for candidate in production_records:
+            cand_type = str(candidate.get("type") or "eth").strip().casefold()
+            cand_host = str(candidate.get("hostname") or "").strip()
+            if cand_type not in {"eth", "eth_spx", "spx"} or not cand_host:
+                continue
+            skey = device_identity.short_key(cand_host)
+            if skey and skey not in seen_prod:
+                seen_prod.add(skey)
+                prod_items.append((cand_host, candidate))
+    else:
+        prod_items = [(prod_host, production_record)]
+    try:
+        matched = _match_air_production_device(
+            air_record.get("hostname", ""), prod_items,
         )
-    return production_name.casefold() == production_record["hostname"].strip().casefold()
+    except ValueError:
+        return False
+    return matched is not None and device_identity.same_device(matched[0], prod_host)
 
 
 def _prefix_length_for_ip(ip, subnets, fallback_prefix=""):
@@ -639,7 +695,7 @@ def _updated_air_inventory_rows(rows, air_records, production):
         row_type = row[indexes["type"]].strip().casefold()
         if row_type == "air":
             if hostname:
-                previous_air[hostname.casefold()] = row
+                previous_air[device_identity.short_key(hostname)] = row
             continue
         non_air_rows.append(original)
 
@@ -647,7 +703,7 @@ def _updated_air_inventory_rows(rows, air_records, production):
     added = updated = already_exists = 0
     for rec in air_records:
         hostname = rec["hostname"].strip()
-        key = hostname.casefold()
+        key = device_identity.short_key(hostname)
         production_values = rec["production_values"]
         row = [""] * column_count
         row[indexes["hostname"]] = hostname
@@ -767,6 +823,11 @@ def validate(all_records):
     seen_ips      = {}
     seen_macs     = {}
     valid         = []
+    eth_prod_records = [
+        r for r in all_records
+        if str(r.get("type") or "eth").strip().casefold() in {"eth", "eth_spx", "spx"}
+        and r.get("hostname")
+    ]
 
     for rec in all_records:
         src, hostname, ip, mac_raw = rec["src"], rec["hostname"], rec["ip"], rec["mac"]
@@ -780,7 +841,11 @@ def validate(all_records):
                 f"  {src}：hostname 含不安全字符，不能写入 DHCP 配置：{hostname!r}"
             )
             continue
-        hn_key = f"{hostname.lower()}|{iface}"
+        hn_key = (
+            f"{_network_domain(rec.get('type', 'eth'))}|"
+            f"{device_identity.short_key(hostname)}|"
+            f"{iface.strip().casefold()}"
+        )
         if hn_key in seen_hn_iface:
             errors.append(f"  {src} [{hostname}/{iface}]：与 {seen_hn_iface[hn_key]} 重复")
             continue
@@ -796,7 +861,9 @@ def validate(all_records):
             ip_key = ip.strip()
             if ip_key in seen_ips:
                 previous = seen_ips[ip_key]
-                if not _production_air_pair(previous, rec):
+                if not _production_air_pair(
+                    previous, rec, production_records=eth_prod_records,
+                ):
                     errors.append(
                         f"  {src} [{hostname}]：IP {ip_key} 与 {previous['src']} 重复"
                     )
@@ -987,9 +1054,108 @@ def _text_output(path, *, directory_fd=None):
         os.fsync(stream.fileno())
 
 
+def _default_dhcp_label(rec):
+    """Return the single-family ISC DHCP host declaration label for `rec`."""
+    hostname = str(rec.get("hostname") or "").strip()
+    iface = str(rec.get("iface") or "eth0").strip()
+    if rec.get("type") in ("ib", "nvl"):
+        return f"{hostname}-{iface}"
+    return hostname
+
+
+def _resolve_dhcp_host_labels(declarations, *, peer_declarations=(), reserved_labels=()):
+    """Disambiguate global ISC DHCP `host <label>` collisions across families.
+
+    Single-family non-colliding records keep their exact historical label
+    (`<hostname>` for eth/air, `<hostname>-<iface>` for ib/nvl).  When two or
+    more declarations across `dhcpd_eth.hosts`, `dhcpd_ib.hosts`, and
+    `dhcpd_nvl.hosts` (or preserved host files) would emit the same global
+    `host <label>`, colliding declarations are prefixed with their network
+    domain (`ib-...` / `nvl-...` / `eth-...`) while `option host-name` retains
+    the raw CSV hostname unchanged.
+    """
+    all_decls = list(declarations) + list(peer_declarations)
+    reserved_folded = {str(lbl).strip().casefold() for lbl in (reserved_labels or ()) if str(lbl).strip()}
+    base_counts = {}
+    for rec in all_decls:
+        folded = _default_dhcp_label(rec).casefold()
+        base_counts[folded] = base_counts.get(folded, 0) + 1
+
+    used_folded = set(reserved_folded)
+    for rec in all_decls:
+        base = _default_dhcp_label(rec)
+        if base_counts[base.casefold()] == 1 and base.casefold() not in reserved_folded:
+            used_folded.add(base.casefold())
+
+    sort_key = lambda rec: (
+        _network_domain(rec.get("type", "eth")),
+        str(rec.get("hostname") or "").casefold(),
+        str(rec.get("iface") or "").casefold(),
+        str(rec.get("mac_norm") or ""),
+    )
+    label_by_id = {}
+    for rec in sorted(all_decls, key=sort_key):
+        preassigned = rec.get("_dhcp_label")
+        if preassigned:
+            label_by_id[id(rec)] = preassigned
+            used_folded.add(preassigned.casefold())
+            continue
+        base = _default_dhcp_label(rec)
+        if base_counts[base.casefold()] == 1 and base.casefold() not in reserved_folded:
+            label_by_id[id(rec)] = base
+            continue
+        net = _network_domain(rec.get("type", "eth"))
+        hostname = str(rec.get("hostname") or "").strip()
+        iface = str(rec.get("iface") or "eth0").strip()
+        if rec.get("type") in ("ib", "nvl"):
+            candidate = f"{net}-{hostname}-{iface}"
+        else:
+            iface_candidate = f"{hostname}-{iface}"
+            candidate = (
+                iface_candidate
+                if iface_candidate.casefold() not in used_folded
+                and iface_candidate.casefold() not in base_counts
+                else f"{net}-{base}"
+            )
+        final_label = candidate
+        suffix_idx = 2
+        while final_label.casefold() in used_folded:
+            final_label = f"{candidate}-{suffix_idx}"
+            suffix_idx += 1
+        used_folded.add(final_label.casefold())
+        label_by_id[id(rec)] = final_label
+    return label_by_id
+
+
+def _assign_dhcp_host_labels(family_records, *, owned_families, reserved_labels=()):
+    """Return shallow-copied `family_records` with cross-family `_dhcp_label` bound."""
+    owned_decls = [
+        rec
+        for family in ("eth", "ib", "nvl")
+        if family in owned_families
+        for rec in family_records.get(family, ())
+        if not rec.get("identity_pending")
+    ]
+    label_map = _resolve_dhcp_host_labels(
+        owned_decls, reserved_labels=reserved_labels,
+    )
+    assigned = {}
+    for family, recs in family_records.items():
+        if family not in owned_families:
+            assigned[family] = list(recs)
+            continue
+        assigned[family] = [
+            rec if rec.get("identity_pending")
+            else {**rec, "_dhcp_label": label_map[id(rec)]}
+            for rec in recs
+        ]
+    return assigned
+
+
 def write_hosts(path, records, *, directory_fd=None):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     declarations = [r for r in records if not r.get("identity_pending")]
+    label_map = _resolve_dhcp_host_labels(declarations)
     order_key = lambda r: (
         str(r.get("hostname") or "").casefold(),
         str(r.get("iface") or "").casefold(),
@@ -1010,8 +1176,7 @@ def write_hosts(path, records, *, directory_fd=None):
                 continue
             f.write(f"##### {label} reservations\n\n")
             for r in grouped:
-                dhcp_label = (f"{r['hostname']}-{r['iface']}"
-                              if r["type"] in ("ib", "nvl") else r["hostname"])
+                dhcp_label = label_map[id(r)]
                 f.write(f"host {dhcp_label} {{\n")
                 f.write(f"        hardware ethernet {r['mac_norm']};\n")
                 if r.get("dhcp_assignment") == "fixed":
@@ -1191,12 +1356,12 @@ def write_release_manifest(
 
 
 _HOST_DECLARATION_RE = re.compile(
-    r"(?m)^\s*host\s+[A-Za-z0-9][A-Za-z0-9._-]*\s*\{\s*$"
+    r"(?m)^\s*host\s+([A-Za-z0-9][A-Za-z0-9._-]*)\s*\{\s*$"
 )
 
 
-def _count_preserved_host_declarations(path):
-    """Count declarations in a host file owned by another switch family."""
+def _read_preserved_host_labels(path):
+    """Return all declared `host <label>` identifiers in a preserved host file."""
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         raise OSError("platform cannot bind scoped DHCP preserved host file")
@@ -1232,7 +1397,17 @@ def _count_preserved_host_declarations(path):
         if (identity(after) != identity(opened)
                 or identity(visible) != identity(after)):
             raise OSError(f"scoped DHCP preserved host file changed: {path}")
-    return len(_HOST_DECLARATION_RE.findall(text))
+    return _HOST_DECLARATION_RE.findall(text)
+
+
+_LAST_PRESERVED_HOST_LABELS = []
+
+
+def _count_preserved_host_declarations(path):
+    """Count declarations in a host file owned by another switch family."""
+    labels = _read_preserved_host_labels(path)
+    _LAST_PRESERVED_HOST_LABELS.extend(labels)
+    return len(labels)
 
 
 def _candidate_mode(candidate, target, default=0o644):
@@ -1411,6 +1586,7 @@ def _prepare_dhcp_output_transaction(*, family_records, switch_scope):
         {"eth", "ib", "nvl"} if switch_scope == "all" else {switch_scope}
     )
     declaration_counts = {}
+    _LAST_PRESERVED_HOST_LABELS.clear()
     for family in ("eth", "ib", "nvl"):
         if family in owned_families:
             declaration_counts[family] = sum(
@@ -1420,6 +1596,7 @@ def _prepare_dhcp_output_transaction(*, family_records, switch_scope):
             declaration_counts[family] = _count_preserved_host_declarations(
                 targets[family]
             )
+    preserved_labels = tuple(_LAST_PRESERVED_HOST_LABELS)
 
     parent_fd = os.open(
         parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -1485,6 +1662,7 @@ def _prepare_dhcp_output_transaction(*, family_records, switch_scope):
         "stage": stage,
         "owned_families": owned_families,
         "declaration_counts": declaration_counts,
+        "preserved_labels": preserved_labels,
         "manifest_outputs": manifest_outputs,
         "publish": publish,
     }
@@ -1690,6 +1868,7 @@ def _prepare_private_dhcp_candidate(
             owned = ({"eth", "ib", "nvl"} if switch_scope == "all"
                      else {switch_scope})
             preserved = {}
+            preserved_labels = []
             counts = {}
             for family in ("eth", "ib", "nvl"):
                 if family in owned:
@@ -1701,9 +1880,16 @@ def _prepare_private_dhcp_candidate(
                     filename = f"dhcpd_{family}.hosts"
                     content = _prior_output_bytes(output_fd, filename)
                     preserved[family] = content
-                    counts[family] = len(_HOST_DECLARATION_RE.findall(
+                    prior_labels = _HOST_DECLARATION_RE.findall(
                         content.decode("utf-8")
-                    ))
+                    )
+                    preserved_labels.extend(prior_labels)
+                    counts[family] = len(prior_labels)
+            labeled_family_records = _assign_dhcp_host_labels(
+                family_records,
+                owned_families=owned,
+                reserved_labels=preserved_labels,
+            )
             write_dhcpd_conf(
                 os.path.join(candidate_path, "dhcpd.conf"), subnets,
                 directory_fd=candidate_fd,
@@ -1712,7 +1898,7 @@ def _prepare_private_dhcp_candidate(
                 filename = f"dhcpd_{family}.hosts"
                 path = os.path.join(candidate_path, filename)
                 if family in owned:
-                    write_hosts(path, family_records[family],
+                    write_hosts(path, labeled_family_records[family],
                                 directory_fd=candidate_fd)
                 else:
                     _write_candidate_bytes(candidate_fd, filename,
@@ -2404,11 +2590,15 @@ def main():
                 targets = transaction["targets"]
                 write_dhcpd_conf(stage["conf"], subnets)
                 _candidate_mode(stage["conf"], targets["conf"])
-                family_records = {
-                    "eth": eth_records,
-                    "ib": ib_records,
-                    "nvl": nvl_records,
-                }
+                family_records = _assign_dhcp_host_labels(
+                    {
+                        "eth": eth_records,
+                        "ib": ib_records,
+                        "nvl": nvl_records,
+                    },
+                    owned_families=transaction["owned_families"],
+                    reserved_labels=transaction.get("preserved_labels", ()),
+                )
                 for family in ("eth", "ib", "nvl"):
                     if family in transaction["owned_families"]:
                         write_hosts(stage[family], family_records[family])
