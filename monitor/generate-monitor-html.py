@@ -2055,9 +2055,9 @@ def infer_device_role(hostname: str) -> str:
         return "Leaf"
 
     # 常见角色缩写需要位于分隔符之后，降低普通单词误匹配概率。
-    if re.search(r"(?:^|[-_.])SP(?:[-_.]?\d+)?$", name):
+    if re.search(r"(?:^|[-_.])SP(?:[-_.]?\d+)*$", name):
         return "Spine"
-    if re.search(r"(?:^|[-_.])LF(?:[-_.]?\d+)?$", name):
+    if re.search(r"(?:^|[-_.])LF(?:[-_.]?\d+)*$", name):
         return "Leaf"
 
     # TOR（Top of Rack）在当前网络设计中属于 Leaf 层。
@@ -2924,7 +2924,13 @@ def split_sections(content: str) -> dict[str, str]:
     parts = re.split(r"#{4,}\n# Execute Command: (.+?)\n#{4,}", content)
     i = 1
     while i + 1 < len(parts):
-        sections[parts[i].strip()] = parts[i + 1]
+        body = re.sub(
+            r"(?:^|\r?\n)={10,}\s*\r?\n#\s*Collect complete\b[\s\S]*$|\r?\n={20,}\s*$",
+            "",
+            parts[i + 1],
+            flags=re.IGNORECASE,
+        )
+        sections[parts[i].strip()] = body
         i += 2
     return sections
 
@@ -2983,7 +2989,10 @@ def _parse_dash_columns(
         headers = [header_line[start:end].strip() for start, end in spans]
         rows: list[list[str]] = []
         for raw_line in seq[idx + 2:]:
-            if not raw_line.strip() or re.fullmatch(r"[-\s]+", raw_line):
+            stripped = raw_line.strip()
+            if re.fullmatch(r"={10,}", stripped) or re.match(r"^#\s*Collect complete\b", stripped, re.IGNORECASE):
+                break
+            if not stripped or re.fullmatch(r"[-\s]+", raw_line):
                 continue
             if any(
                 0 < start < len(raw_line) and not raw_line[start - 1].isspace()
@@ -3923,14 +3932,19 @@ def parse_info_file(
             neighbor_col = next((i for i, h in enumerate(lower_hdrs) if h == "neighbor"), None)
             as_col = next((i for i, h in enumerate(lower_hdrs) if h == "as"), None)
             state_col = next((i for i, h in enumerate(lower_hdrs) if h == "state" or h.startswith("state/")), None)
+            primary_rows = (
+                [cells for cells in dash_rows if cells[neighbor_col].strip()]
+                if neighbor_col is not None
+                else []
+            )
             if (
                 neighbor_col is not None
                 and as_col is not None
                 and state_col is not None
-                and dash_rows
-                and all(cells[neighbor_col] and cells[as_col] and cells[state_col] for cells in dash_rows)
+                and primary_rows
+                and all(cells[as_col].strip() and cells[state_col].strip() for cells in primary_rows)
             ):
-                for cells in dash_rows:
+                for cells in primary_rows:
                     neighbor_val = cells[neighbor_col].strip()
                     as_val = cells[as_col].strip()
                     state_val = cells[state_col].strip().casefold()
@@ -4476,15 +4490,22 @@ _SWITCH_UNCOUNTED_LABEL = "未绑定 / 未归类设备（不计入饼图）"
 
 
 def extract_nvlink_group(hostname: str) -> Optional[tuple[str, str]]:
-    """从 ``<组名>-nvswNN`` / ``<组名>-nvl-sw-NN`` 主机名的短名（I-007 规则 8）提取稳定的 NVSwitch 组 key 和显示名。"""
+    """从 ``<组名>-nvswNN`` / ``<组名>-nvl-sw-NN`` / ``nvlsw-<组名>-swNN`` 主机名的短名（I-007 规则 8）提取稳定的 NVSwitch 组 key 和显示名。"""
+    sname = short_name(hostname)
     match = re.match(
         r"^(.+?)[-_.]?(?:nvsw|nvl[-_]?sw)[-_]?\d+$",
-        short_name(hostname),
+        sname,
         re.IGNORECASE,
     )
     if not match:
+        match = re.match(
+            r"^(?:nvsw|nvl[-_]?sw)[-_.]?(.+?)(?:[-_.](?:sw[-_]?)?\d+|sw[-_]?\d+)$",
+            sname,
+            re.IGNORECASE,
+        )
+    if not match:
         return None
-    label = match.group(1).rstrip("-_.")
+    label = match.group(1).strip("-_.")
     if not label:
         return None
     normalized = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
@@ -5895,10 +5916,13 @@ def normalize_link_row(headers: list[str], row: list[str]) -> Optional[list[str]
     if not valid_link_interface(row[1]):
         return None
 
+    header_keys = [h.casefold() for h in headers]
+    header_set = set(header_keys)
+
     # SPX数据包含日期、时间和peer，字段缺失后无法可靠判断错位位置；
     # 新旧有效快照本身均为完整13列，因此只接受精确列数。
-    if "Oper-Status" in headers:
-        status_index = headers.index("Oper-Status")
+    if "oper-status" in header_set:
+        status_index = header_keys.index("oper-status")
         return row if (
             len(row) == len(headers)
             and row[status_index].lower() in {"up", "down"}
@@ -5910,7 +5934,7 @@ def normalize_link_row(headers: list[str], row: list[str]) -> Optional[list[str]
 
     middle = row[2:-1]
 
-    if "Carrier-Down-Count" in headers:  # InfiniBand
+    if "carrier-down-count" in header_set:  # InfiniBand
         values = ["", "", "", "", ""]
         if middle and _looks_like_ber(middle[0]):
             values[0] = middle.pop(0)
@@ -5932,7 +5956,7 @@ def normalize_link_row(headers: list[str], row: list[str]) -> Optional[list[str]
             return None
         return row[:2] + values + [row[-1]]
 
-    if "Link-Downed" in headers:  # NVLink
+    if "link-downed" in header_set:  # NVLink
         values = ["", "", "", ""]
         if middle and _looks_like_ber(middle[0]):
             values[0] = middle.pop(0)

@@ -3229,6 +3229,16 @@ _P2P_EMPTY_DEVICE_TOKENS = frozenset({
     "", "-", "na", "n/a", "#n/a", "none", "null", "empty", "unconnected", "outbound",
 })
 _P2P_NAME_HEADER_KEYS = frozenset({"name", "hostname", "devicename", "switchname"})
+_P2P_ALIAS_HEADER_KEYS = frozenset({"aliasname"})
+_P2P_EXTENDED_NAME_KEYS = _P2P_NAME_HEADER_KEYS | _P2P_ALIAS_HEADER_KEYS
+_P2P_HEADER_PARENS_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+_P2P_SIDE_PREFIX_RE = re.compile(
+    r"^(?:source|src|destination|dest|dst)(?=(?:name|hostname|aliasname|devicename|switchname)$)"
+)
+_P2P_SUBROW_END_DEVICE_RE = re.compile(
+    r"^(?:device|switch|host|node|peer)[12]?\s*\(\s*[az](?:[\s_-]*end)?\s*\)$",
+    re.IGNORECASE,
+)
 _P2P_ROLE_TO_NETWORK = {
     "eth-sw": "eth",
     "ib-sw": "ib",
@@ -3254,8 +3264,72 @@ def _p2p_is_port_header(value):
     return bool(text) and any(tok in text for tok in ("port", "hca", "nic", "iface", "interface"))
 
 
+def _p2p_canonical_name_key(value):
+    cleaned = _p2p_cell_text(value)
+    if not cleaned or _p2p_is_port_header(cleaned):
+        return ""
+    no_parens = _P2P_HEADER_PARENS_RE.sub(" ", cleaned)
+    compact = re.sub(r"[\s_-]+", "", no_parens).casefold()
+    compact = re.sub(r"(name)[12]$", r"\1", compact)
+    compact = _P2P_SIDE_PREFIX_RE.sub("", compact)
+    return compact if compact in _P2P_EXTENDED_NAME_KEYS else ""
+
+
+def _p2p_prefer_side_names(cols, row):
+    primary = [
+        c for c in cols
+        if c < len(row) and _p2p_canonical_name_key(row[c]) in _P2P_NAME_HEADER_KEYS
+    ]
+    return tuple(primary if primary else cols)
+
+
+def _p2p_is_subrow_device_header(value):
+    cleaned = _p2p_cell_text(value)
+    if not cleaned or _p2p_is_port_header(cleaned):
+        return False
+    return bool(_p2p_canonical_name_key(cleaned) or _P2P_SUBROW_END_DEVICE_RE.fullmatch(cleaned))
+
+
+def _advance_p2p_dual_header_subrow(preview_rows, detected):
+    data_start, header_row, (src_names, src_port), (dst_names, dst_port) = detected
+    if data_start < len(preview_rows):
+        sub_row = preview_rows[data_start]
+        if (
+            src_port < len(sub_row)
+            and dst_port < len(sub_row)
+            and _p2p_is_port_header(sub_row[src_port])
+            and _p2p_is_port_header(sub_row[dst_port])
+        ):
+            sub_ok = True
+            for side_cols in (src_names, dst_names):
+                vals = [_p2p_cell_text(sub_row[c]) for c in side_cols if c < len(sub_row) and _p2p_cell_text(sub_row[c])]
+                if not vals or not all(_p2p_is_subrow_device_header(v) for v in vals):
+                    sub_ok = False
+                    break
+            if sub_ok:
+                return data_start + 1, header_row, (src_names, src_port), (dst_names, dst_port)
+    return detected
+
+
 def _detect_p2p_sheet_endpoint_sides(preview_rows):
     """Detect (data_start_index, header_row, (src_name_cols, src_port), (dst_name_cols, dst_port))."""
+    for idx, row in enumerate(preview_rows):
+        sides = []
+        for col_idx, cell in enumerate(row):
+            if not _p2p_is_port_header(cell):
+                continue
+            names = []
+            cand = col_idx - 1
+            while cand >= 0 and _p2p_canonical_name_key(row[cand]):
+                names.insert(0, cand)
+                cand -= 1
+            if names:
+                sides.append((_p2p_prefer_side_names(names, row), col_idx))
+        if len(sides) >= 2:
+            return _advance_p2p_dual_header_subrow(
+                preview_rows, (idx + 1, row, sides[0], sides[1])
+            )
+
     for idx in range(len(preview_rows) - 1):
         r1 = [_p2p_cell_text(c).casefold() for c in preview_rows[idx]]
         r2 = preview_rows[idx + 1]
@@ -3274,31 +3348,24 @@ def _detect_p2p_sheet_endpoint_sides(preview_rows):
             if src_port is not None and dst_port is not None:
                 src_names = [
                     i for i in range(src_start, src_port)
-                    if _p2p_norm_header_key(r2[i]) in _P2P_NAME_HEADER_KEYS
-                    or "name" in _p2p_cell_text(r2[i]).casefold()
+                    if (bool(_p2p_canonical_name_key(r2[i])) or "name" in _p2p_cell_text(r2[i]).casefold())
+                    and not _p2p_is_port_header(r2[i])
                 ]
                 dst_names = [
                     i for i in range(dst_start, dst_port)
-                    if _p2p_norm_header_key(r2[i]) in _P2P_NAME_HEADER_KEYS
-                    or "name" in _p2p_cell_text(r2[i]).casefold()
+                    if (bool(_p2p_canonical_name_key(r2[i])) or "name" in _p2p_cell_text(r2[i]).casefold())
+                    and not _p2p_is_port_header(r2[i])
                 ]
                 if src_names and dst_names:
-                    return idx + 2, r2, (tuple(src_names), src_port), (tuple(dst_names), dst_port)
-
-    for idx, row in enumerate(preview_rows):
-        sides = []
-        for col_idx, cell in enumerate(row):
-            if not _p2p_is_port_header(cell):
-                continue
-            names = []
-            cand = col_idx - 1
-            while cand >= 0 and _p2p_norm_header_key(row[cand]) in _P2P_NAME_HEADER_KEYS:
-                names.insert(0, cand)
-                cand -= 1
-            if names:
-                sides.append((tuple(names), col_idx))
-        if len(sides) >= 2:
-            return idx + 1, row, sides[0], sides[1]
+                    return _advance_p2p_dual_header_subrow(
+                        preview_rows,
+                        (
+                            idx + 2,
+                            r2,
+                            (_p2p_prefer_side_names(src_names, r2), src_port),
+                            (_p2p_prefer_side_names(dst_names, r2), dst_port),
+                        ),
+                    )
     return None
 
 
@@ -3410,11 +3477,18 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
     except Exception:
         inv_sections = ()
 
+    role_cache = {}
+
     def _classify_role(dev_name):
+        cached = role_cache.get(dev_name)
+        if cached is not None:
+            return cached
         if not inv_sections:
+            role_cache[dev_name] = "unknown"
             return "unknown"
         role = _topology_rules.resolve_inventory_device_type(dev_name, inv_sections)
         if role != "unknown" or aliases is None:
+            role_cache[dev_name] = role
             return role
         for tok in (device_identity.normalize_alias_token(dev_name), device_identity.short_key(dev_name)):
             if not tok:
@@ -3423,17 +3497,73 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
             if canon:
                 cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
                 if cand_role != "unknown":
+                    role_cache[dev_name] = cand_role
                     return cand_role
             for mapped in aliases.canonical_to_aliases.get(tok, ()):
                 cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
                 if cand_role != "unknown":
+                    role_cache[dev_name] = cand_role
                     return cand_role
+        role_cache[dev_name] = "unknown"
         return "unknown"
 
     csv_unclassified_nets = set()
     for net, sw_map in csv_switches_by_net.items():
         if any(_classify_role(raw_hn) == "unknown" for raw_hn in sw_map.values()):
             csv_unclassified_nets.add(net)
+
+    csv_by_net_skey = {}
+    csv_by_net_alias_tok = {}
+    for c_idx, (c_net_raw, c_host) in enumerate(csv_candidates):
+        c_net, c_skey = device_identity.scoped_short_key(c_net_raw, c_host)
+        csv_by_net_skey.setdefault((c_net, c_skey), []).append((c_net, c_host))
+        c_norm = device_identity.normalize_alias_token(c_host)
+        csv_by_net_alias_tok.setdefault((c_net, c_skey), []).append((c_idx, c_net, c_host))
+        if c_norm and c_norm != c_skey:
+            csv_by_net_alias_tok.setdefault((c_net, c_norm), []).append((c_idx, c_net, c_host))
+
+    def _resolve_in_net(dev_name, target_net):
+        skey = device_identity.short_key(dev_name)
+        if skey:
+            direct_hits = csv_by_net_skey.get((target_net, skey), ())
+            if len(direct_hits) > 1:
+                formatted = ", ".join(f"{n}:{h}" for n, h in direct_hits)
+                raise device_identity.AmbiguousNameError(
+                    f"{dev_name!r} matches {len(direct_hits)} candidates: {formatted}"
+                )
+            if len(direct_hits) == 1:
+                return direct_hits[0]
+        if aliases is None:
+            return None
+        norm_name = device_identity.normalize_alias_token(dev_name)
+        matched_canonicals = set()
+        for tok in (norm_name, skey):
+            if not tok:
+                continue
+            owner = aliases.alias_to_canonical.get(tok)
+            if owner is not None:
+                matched_canonicals.add(owner)
+            if tok in aliases.canonical_to_aliases:
+                matched_canonicals.add(tok)
+        if not matched_canonicals:
+            return None
+        equiv_group = set()
+        for canon in matched_canonicals:
+            equiv_group.add(canon)
+            equiv_group.update(aliases.canonical_to_aliases.get(canon, ()))
+        hits_by_idx = {}
+        for eq_tok in equiv_group:
+            for c_idx, c_net, c_host in csv_by_net_alias_tok.get((target_net, eq_tok), ()):
+                hits_by_idx[c_idx] = (c_net, c_host)
+        if not hits_by_idx:
+            return None
+        if len(hits_by_idx) > 1:
+            ordered = [hits_by_idx[i] for i in sorted(hits_by_idx)]
+            formatted = ", ".join(f"{n}:{h}" for n, h in ordered)
+            raise device_identity.AmbiguousNameError(
+                f"{dev_name!r} matches {len(ordered)} candidates via aliases: {formatted}"
+            )
+        return next(iter(hits_by_idx.values()))
 
     known_tokens = {device_identity.short_key(hn) for _net, hn in csv_candidates}
     known_tokens.update(device_identity.normalize_alias_token(hn) for _net, hn in csv_candidates)
@@ -3454,7 +3584,7 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
         all_rows = list(ws.iter_rows(values_only=True))
         if not all_rows:
             continue
-        detected = _detect_p2p_sheet_endpoint_sides(all_rows[:15])
+        detected = _detect_p2p_sheet_endpoint_sides(all_rows[:25])
         if detected is None:
             continue
         data_start, header_row, (src_names, src_port), (dst_names, dst_port) = detected
@@ -3492,9 +3622,7 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
                     continue
                 elif sheet_net is not None:
                     try:
-                        probe = device_identity.resolve_with_aliases(
-                            dev, csv_candidates, aliases, network=sheet_net,
-                        )
+                        probe = _resolve_in_net(dev, sheet_net)
                     except device_identity.AmbiguousNameError:
                         ep_net = sheet_net
                     else:
@@ -3509,9 +3637,7 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
                     continue
                 parsed_nets.add(ep_net)
                 try:
-                    matched = device_identity.resolve_with_aliases(
-                        dev, csv_candidates, aliases, network=ep_net,
-                    )
+                    matched = _resolve_in_net(dev, ep_net)
                 except device_identity.AmbiguousNameError as exc:
                     warnings.append(
                         f"  P2P 设备 {dev!r} ({ep_net}) 与 02-devices_config.csv 匹配存在歧义：{exc}"
