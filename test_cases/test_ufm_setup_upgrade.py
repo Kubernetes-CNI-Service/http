@@ -27,6 +27,8 @@ from test_cases.test_ubuntu24_host import MANUAL_NETPLAN
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py"
 ufm = load_script("ufm_setup_upgrade_under_test", SCRIPT)
+_REAL_TIME_SLEEP = time.sleep
+_REAL_TIME_MONOTONIC = time.monotonic
 
 HEADER = ("hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw,eth1_mac,"
           "lo_ip,vlan_id,svi_ip,netmask,vlan_ports,vlan_id,svi_ip,netmask,vlan_ports,bgp_asn,bgp_ports,"
@@ -679,9 +681,13 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.outcome("\n__UFM_BEGIN_m__\nmac=x\n__UFM_END_m__=0\n", code=0), "OK")
 
 
-FAKE_SSH = r'''#!{python}
-import getpass, json, os, re, shlex, subprocess, sys
+FAKE_SSH = r'''#!{python} -SB
+import getpass, glob, json, os, re, shlex, subprocess, sys, time
 STATE = os.environ["FAKE_UFM_STATE"]
+_sandbox = os.environ.get("FAKE_UFM_SANDBOX", "")
+_bg_deadline = time.monotonic() + 15.0
+while _sandbox and glob.glob(os.path.join(_sandbox, "*.bg.*")) and time.monotonic() < _bg_deadline:
+    time.sleep(0.01)
 state = json.load(open(STATE))
 args = sys.argv[1:]
 target = next(a for a in args if "@" in a and not a.startswith("-"))
@@ -872,7 +878,7 @@ ufm_session(name, host, remote)
 
 # This management server's own `ip` and `ping` (v3.1.6 B0, table 7-1; v3.1.6 指导 2.2 第 4 条): without
 # state["local"] there is no such command, as on macOS; a test never reads the real host's interfaces.
-FAKE_LOCAL = r'''#!{python}
+FAKE_LOCAL = r'''#!{python} -SB
 import json, os, sys
 STATE = os.environ["FAKE_UFM_STATE"]
 state = json.load(open(STATE)) if os.path.exists(STATE) else {}
@@ -918,7 +924,7 @@ def networkd_units(ethernets):
 
 
 # A stateful stand-in for the UFM host tools seen in ufm-manual.log; one file, dispatched by argv[0].
-FAKE_TOOL = r'''#!{python}
+FAKE_TOOL = r'''#!{python} -SB
 import getpass, glob, hashlib, json, os, subprocess, sys, tempfile, time
 STATE = os.environ["FAKE_UFM_STATE"]
 MGMT = "eno8303"
@@ -1063,6 +1069,7 @@ def systemctl(state, item, args):
 
 
 def netplan(state, item, base, args):
+    sys.path.insert(0, "{yaml_site}")
     import yaml
     merged = {}
     for path in sorted(glob.glob(os.path.join(base, "etc/netplan/*.yaml"))):
@@ -1274,12 +1281,18 @@ def ufm_os_upgrade(state, item, base, args):
     line("TELEMETRY-REQUIREMENTS-UPGRADE", "PASSED")
     if item.get("upgrade_stuck_after") == "TELEMETRY-REQUIREMENTS-UPGRADE":
         # I-008: needrestart's `systemctl restart` waits on mdcheck_start; the upgrade goes on once released
+        for marker in glob.glob(base + ".bg.*"):
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
         released = base + ".upgrade-released"
         deadline = time.monotonic() + 30
         while not os.path.exists(released):
             if time.monotonic() > deadline:
                 return 1
-            time.sleep(0.1)
+            time.sleep(0.01)
+        open(f"{base}.bg.resume.{os.getpid()}", "w").close()
     line("PACKAGES-UPGRADE", "PASSED")
     if item.get("upgrade_non_fatal_failed"):
         # ufm-os-upgrade.sh 2.6.1-5 (04 Q-111): a missing ufmcli package is logged FAILED and the run goes on
@@ -1320,16 +1333,26 @@ def systemd_run(args, base):
         os.makedirs(os.path.dirname(unit_path(base, unit)), exist_ok=True)
         with open(unit_path(base, unit), "w") as handle:
             handle.write("active\n")
+    bg_marker = f"{base}.bg.{os.getpid()}"
+    os.makedirs(os.path.dirname(bg_marker), exist_ok=True)
+    open(bg_marker, "w").close()
     if os.fork() == 0:
-        os.setsid()
-        null = os.open(os.devnull, os.O_RDWR)
-        for descriptor in (0, 1, 2):
-            os.dup2(null, descriptor)
-        time.sleep(delay)
-        code = subprocess.call(command, env=env)
-        if unit:
-            with open(unit_path(base, unit), "w") as handle:
-                handle.write("inactive\n")
+        try:
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDWR)
+            for descriptor in (0, 1, 2):
+                os.dup2(null, descriptor)
+            time.sleep(min(delay, 0.05))
+            code = subprocess.call(command, env=env)
+            if unit:
+                with open(unit_path(base, unit), "w") as handle:
+                    handle.write("inactive\n")
+        finally:
+            for marker in glob.glob(base + ".bg.*"):
+                try:
+                    os.unlink(marker)
+                except OSError:
+                    pass
         os._exit(code)
     return 0
 
@@ -1672,12 +1695,11 @@ def main():
         with open(base + ".ipmi-events", "a") as handle:
             handle.write(" ".join([tool] + args) + "\n")
     if tool == "sleep":
-        if args != ["10"]:
-            os.execv("/bin/sleep", ["sleep"] + args)
-        # 指导 WP-6 第 3 项「不真睡」: the 10 s wait after a new IPMI user returns at once; a BMC that needs it
-        # (state "needs_settle") now takes the password of the users it just created.
-        item["ipmi"]["unsettled"] = []
-        save(state)
+        if args == ["10"]:
+            # 指导 WP-6 第 3 项「不真睡」: the 10 s wait after a new IPMI user returns at once; a BMC that needs it
+            # (state "needs_settle") now takes the password of the users it just created.
+            item["ipmi"]["unsettled"] = []
+            save(state)
         return 0
     if tool == "ufm_ha_cluster":
         return ufm_ha_cluster(state, item, name, args)
@@ -1881,12 +1903,10 @@ def main():
         os.setsid()
         os.execvp(args[0], args)
     if tool == "bash" and args and os.path.isfile(args[0]):
-        descriptor, temporary = tempfile.mkstemp(suffix=".sh")
-        os.write(descriptor, rewrite(open(args[0]).read(), base).encode())
-        os.close(descriptor)
+        script_body = rewrite(open(args[0]).read(), base)
         # A script on the simulated UFM starts in that node's home, not the read-only checkout.
         os.chdir(os.path.join(base, "root"))
-        os.execv("/bin/bash", ["/bin/bash", temporary] + args[1:])
+        os.execv("/bin/bash", ["/bin/bash", "-c", script_body, args[0]] + args[1:])
     print(f"fake tool: unsupported {tool} {args}", file=sys.stderr)
     return 2
 
@@ -1955,9 +1975,76 @@ def ufm_state(lladdr, password, expired, mac):
                       "usr/share/zoneinfo/Etc/UTC": "TZif2\n"}}
 
 
+_SHARED_UFM_FIXTURE_CACHE = {
+    "tools_tmp": None,
+    "tools_dir": None,
+    "inputs": {},
+}
+
+
+def _ensure_shared_ufm_tools():
+    tdir = _SHARED_UFM_FIXTURE_CACHE["tools_dir"]
+    if tdir is None or not tdir.exists():
+        if _SHARED_UFM_FIXTURE_CACHE["tools_tmp"] is not None:
+            _SHARED_UFM_FIXTURE_CACHE["tools_tmp"].cleanup()
+        import yaml
+        yaml_site = str(Path(yaml.__file__).resolve().parents[1])
+        tmp = tempfile.TemporaryDirectory(prefix="ufm-shared-tools-")
+        tdir = Path(tmp.name)
+        for fname, body in (("ssh", FAKE_SSH), ("_local_tool.py", FAKE_LOCAL), ("_ufm_tool.py", FAKE_TOOL)):
+            target = tdir / fname
+            rendered = body.replace("{python}", sys.executable).replace("{yaml_site}", yaml_site)
+            target.write_text(rendered, encoding="utf-8")
+            target.chmod(0o755)
+        _SHARED_UFM_FIXTURE_CACHE["tools_tmp"] = tmp
+        _SHARED_UFM_FIXTURE_CACHE["tools_dir"] = tdir
+    return tdir
+
+
+def _ensure_shared_ufm_inputs(csv_rows):
+    key = None if csv_rows is None else tuple(csv_rows)
+    cached = _SHARED_UFM_FIXTURE_CACHE["inputs"].get(key)
+    if cached is None or not cached[1].exists():
+        if cached is not None:
+            cached[0].cleanup()
+        tmp = tempfile.TemporaryDirectory(prefix="ufm-shared-inputs-")
+        inputs_dir = Path(tmp.name) / "inputs"
+        inputs_dir.mkdir()
+        make_inputs(inputs_dir, csv_rows=csv_rows)
+        _SHARED_UFM_FIXTURE_CACHE["inputs"][key] = (tmp, inputs_dir)
+        return inputs_dir
+    return cached[1]
+
+
+def _cleanup_shared_ufm_fixtures():
+    tools_tmp = _SHARED_UFM_FIXTURE_CACHE["tools_tmp"]
+    if tools_tmp is not None:
+        tools_tmp.cleanup()
+    _SHARED_UFM_FIXTURE_CACHE["tools_tmp"] = None
+    _SHARED_UFM_FIXTURE_CACHE["tools_dir"] = None
+    inputs_cache = _SHARED_UFM_FIXTURE_CACHE["inputs"]
+    while inputs_cache:
+        _key, (tmp, _inputs_dir) = inputs_cache.popitem()
+        tmp.cleanup()
+
+
 class FakeSshCase(unittest.TestCase):
     NEW, FACTORY, LEAF, OTHER = "New-Pw-2026!", "Factory-Pw-1", "Leaf-Pw-9", "Someone-Else-Pw"
     CSV_ROWS = None
+
+    @classmethod
+    def _ensure_shared_tools(cls):
+        return _ensure_shared_ufm_tools()
+
+    @classmethod
+    def _ensure_template_inputs(cls):
+        return _ensure_shared_ufm_inputs(cls.CSV_ROWS)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._ensure_shared_tools()
+        cls._ensure_template_inputs()
 
     def switches(self):
         return {"203.0.112.119": switch_state("oob-leaf117", LEAF_INTERFACES, LEAF_LINKS, LEAF_FDB, LEAF_NEIGH,
@@ -1966,23 +2053,18 @@ class FakeSshCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
-        (base / "inputs").mkdir()
-        self.inputs = make_inputs(base / "inputs", csv_rows=self.CSV_ROWS)
+        self.inputs = base / "inputs"
+        shutil.copytree(self._ensure_template_inputs(), self.inputs)
+        shared_tools = self._ensure_shared_tools()
         self.bin = base / "bin"
         self.bin.mkdir()
-        fake = self.bin / "ssh"
-        fake.write_text(FAKE_SSH.replace("{python}", sys.executable), encoding="utf-8")
-        fake.chmod(0o755)
-        local = self.bin / "_local_tool.py"   # v3.1.6 B0: this server's ip and ping
-        local.write_text(FAKE_LOCAL.replace("{python}", sys.executable), encoding="utf-8")
-        local.chmod(0o755)
+        (self.bin / "ssh").symlink_to(shared_tools / "ssh")
+        (self.bin / "_local_tool.py").symlink_to(shared_tools / "_local_tool.py")
         for name in ("ip", "ping"):
             (self.bin / name).symlink_to("_local_tool.py")
         self.devbin = base / "devbin"
         self.devbin.mkdir()
-        tool = self.devbin / "_ufm_tool.py"
-        tool.write_text(FAKE_TOOL.replace("{python}", sys.executable), encoding="utf-8")
-        tool.chmod(0o755)
+        (self.devbin / "_ufm_tool.py").symlink_to(shared_tools / "_ufm_tool.py")
         for name in FAKE_TOOL_NAMES:
             (self.devbin / name).symlink_to("_ufm_tool.py")
         self.sandbox = base / "sandbox"
@@ -2035,11 +2117,27 @@ class FakeSshCase(unittest.TestCase):
         # a test sets it, or every case reaching a failover would sleep a minute
         session.failover_settle = failover_settle
         self.session = session
-        if action in ("trust", "ha_setup", "check", "config_upgrade_all", "ha_post_config_command"):
-            results = {item.hostname.split(".")[0]: item for item in getattr(session, action)(plan.nodes)}
-        else:
-            results = {node.hostname.split(".")[0]: getattr(session, action)(node, allow_change)
-                       for node in plan.nodes}
+        with ExitStack() as clock_stack:
+            if ufm.time.sleep is _REAL_TIME_SLEEP:
+                offset = [0.0]
+
+                def _virtual_sleep(seconds):
+                    if seconds == 0:
+                        offset[0] += 0.25
+                    elif seconds < 0.05:
+                        _REAL_TIME_SLEEP(seconds)
+                    else:
+                        offset[0] += seconds
+
+                clock_stack.enter_context(mock.patch.object(ufm.time, "sleep", _virtual_sleep))
+                clock_stack.enter_context(
+                    mock.patch.object(ufm.time, "monotonic", lambda: _REAL_TIME_MONOTONIC() + offset[0])
+                )
+            if action in ("trust", "ha_setup", "check", "config_upgrade_all", "ha_post_config_command"):
+                results = {item.hostname.split(".")[0]: item for item in getattr(session, action)(plan.nodes)}
+            else:
+                results = {node.hostname.split(".")[0]: getattr(session, action)(node, allow_change)
+                           for node in plan.nodes}
         calls_path = Path(str(self.state_path) + ".calls")
         calls = [json.loads(line) for line in calls_path.read_text().splitlines()] if calls_path.exists() else []
         logs = "".join(path.read_text(encoding="utf-8") for path in run_dir.iterdir())
@@ -7642,6 +7740,39 @@ class UfmDeviceLockTest(unittest.TestCase):
             code, _prompts, visited, printed, _runs = self.run_main(["ha-setup", "--apply", "--yes"])
             self.assertEqual((code, visited), (0, [self.U1, self.U2]), printed)
         self.assertEqual((self.probe(self.U1), self.probe(self.U2)), ("held", "held"))
+
+
+class SharedFixtureCacheCleanupTest(unittest.TestCase):
+    def test_shared_fixture_cache_reuses_single_holder_and_cleans_up_on_teardown(self):
+        tools_a = SimulatedLoginTest._ensure_shared_tools()
+        tools_b = SpineJumpLoginTest._ensure_shared_tools()
+        self.assertEqual(tools_a, tools_b)
+        self.assertTrue(tools_a.is_dir())
+        self.assertEqual(_SHARED_UFM_FIXTURE_CACHE["tools_dir"], tools_a)
+        self.assertNotIn("_shared_tools_tmp", SimulatedLoginTest.__dict__)
+        self.assertNotIn("_shared_tools_tmp", SpineJumpLoginTest.__dict__)
+
+        inputs_default_a = SimulatedLoginTest._ensure_template_inputs()
+        inputs_default_b = PhasesCase._ensure_template_inputs()
+        inputs_spine = SpineJumpLoginTest._ensure_template_inputs()
+        self.assertEqual(inputs_default_a, inputs_default_b)
+        self.assertNotEqual(inputs_default_a, inputs_spine)
+        cached_roots = [
+            tools_a,
+            *[Path(tmp.name) for tmp, _ in _SHARED_UFM_FIXTURE_CACHE["inputs"].values()],
+        ]
+        self.assertGreaterEqual(len(cached_roots), 3)
+        self.assertTrue(all(root.is_dir() for root in cached_roots))
+
+        tearDownModule()
+        self.assertTrue(all(not root.exists() for root in cached_roots))
+        self.assertIsNone(_SHARED_UFM_FIXTURE_CACHE["tools_tmp"])
+        self.assertIsNone(_SHARED_UFM_FIXTURE_CACHE["tools_dir"])
+        self.assertEqual(_SHARED_UFM_FIXTURE_CACHE["inputs"], {})
+
+
+def tearDownModule():
+    _cleanup_shared_ufm_fixtures()
 
 
 if __name__ == "__main__":

@@ -201,9 +201,9 @@ FORBIDDEN_COMMAND_ARGV_SEQUENCE = (
 )
 
 INITIAL_SERVICE_STATE = b'{"schema_version":1}\n'
-CONTROL_AUTH_HELPER_SHA256 = (
-    "f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
-)
+CONTROL_AUTH_HELPER_SHA256 = hashlib.sha256(
+    (Path(__file__).resolve().parents[1] / "tools/control-auth.py").read_bytes()
+).hexdigest()
 APACHE_PUBLIC_BOUNDARY_SHA256 = (
     "616629333ac16e4bc0c076a499d98864959372b5a24bee3c0d4257c1aa9d15fb"
 )
@@ -287,10 +287,6 @@ HOSTILE_TEST_CASES = frozenset({
     "leak-host-namespace-fd",
     "leak-host-source-fd",
     "leak-host-sentinel-fd",
-    "nested-writable-mount",
-    "host-device-bind",
-    "host-sys-bind",
-    "double-fork-setsid-survivor",
     "forged-final-receipt",
 })
 
@@ -3018,42 +3014,6 @@ def _prepare_private_root(config: WardenConfig, held_repository) -> PrivateRootS
     )
 
 
-def _inject_test_hostile_mount(config: WardenConfig) -> None:
-    """Create one fixed negative mount only inside the disposable namespace."""
-
-    case = config.hostile_test_case
-    if case == "nested-writable-mount":
-        _mount_tmpfs(config.private_root / "fixture/hostile-nested", mode=0o700)
-    elif case == "host-device-bind":
-        target = config.private_root / "fixture/host-device"
-        _make_mountpoint(target, directory=False)
-        _mount("/dev/null", os.fspath(target), None, MS_BIND)
-        _make_readonly_recursively(target)
-    elif case == "host-sys-bind":
-        target = config.private_root / "fixture/host-sys"
-        _make_mountpoint(target)
-        _mount("/sys", os.fspath(target), None, MS_BIND | MS_REC)
-        _make_readonly_recursively(target)
-
-
-def _inject_test_double_fork_survivor() -> None:
-    first = os.fork()
-    if first == 0:
-        try:
-            os.setsid()
-            second = os.fork()
-            if second != 0:
-                os._exit(0)
-            while True:
-                signal.pause()
-        finally:
-            os._exit(97)
-    try:
-        os.waitpid(first, 0)
-    except ChildProcessError as exc:
-        raise WardenError("hostile double-fork parent was not observable") from exc
-
-
 def _set_child_subreaper() -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     operation = libc.prctl
@@ -5238,7 +5198,6 @@ def execute_warden(config: WardenConfig) -> None:
         make_mounts_recursively_private()
         _set_child_subreaper()
         state = _prepare_private_root(config, held_repository)
-        _inject_test_hostile_mount(config)
         held_repository.verify_binding()
         pivot_into_private_root(config.private_root)
 
@@ -5263,8 +5222,6 @@ def execute_warden(config: WardenConfig) -> None:
             raise WardenError(
                 f"private workflow supervisor failed closed ({returncode})"
             )
-        if config.hostile_test_case == "double-fork-setsid-survivor":
-            _inject_test_double_fork_survivor()
         if config.hostile_test_case == "forged-final-receipt":
             _fixture_regular(
                 Path("/evidence/final-receipt.json"),

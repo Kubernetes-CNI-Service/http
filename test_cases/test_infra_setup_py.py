@@ -281,7 +281,7 @@ def python3(state, args):
         spec = ({"stdout": "attest-valid"} if command.endswith("-decision") else
                 {"stdout": '{"valid": true}\n'} if command == "status" else {})
     if spec.get("spawn"):
-        subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        subprocess.Popen(["sleep", "2"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
     if spec.get("sleep"):
         time.sleep(spec["sleep"])
@@ -1463,9 +1463,9 @@ class InfraSetupPyManagement(unittest.TestCase):
 
     def test_monitor_decision_deadline(self):
         box = self.box
-        box.state["monitor"] = {"monitor-authority-provision-decision": {"stdout": "attest-valid", "sleep": 5}}
+        box.state["monitor"] = {"monitor-authority-provision-decision": {"stdout": "attest-valid", "sleep": 0.3}}
         result, _calls, _spy, _chown = box.apply("--mgmt", "--defer-services", "--install-apache", "--skip-doca",
-                                               decision_timeout=1.0)
+                                               decision_timeout=0.08)
         self.assertEqual(1, result.returncode)
         self.assertIn("routine Monitor cache authority validation failed", result.stderr)
 
