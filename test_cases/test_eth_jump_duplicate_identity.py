@@ -404,22 +404,24 @@ class Eth1MacHintDirectTests(unittest.TestCase):
                 self.assertEqual([], lines)
 
     def test_jump_and_server_rows_keep_their_behaviour(self):
-        # Q-026 (a): jump-row MACs keep load's own colon/dash rule until K2, and neither jump nor server
-        # rows reach DHCP or the MAC links (the reason I-041 gives for the load hint): no hint for them.
+        # Q-026 (v3.1.16 WP-4): jump-row MACs follow M4 (colon, dash, dot or bare 12-hex), and neither
+        # jump nor server rows reach DHCP or the MAC links (the reason I-041 gives for the load hint):
+        # no hint for them.
         rows = (
             mac_row("EXAMPLE-JUMP01", "eth_jump", "192.0.2.21", "02:00:00:00:00:10", "02:00:00:00:00:13"),
+            mac_row("EXAMPLE-JUMP01", "eth_jump", "192.0.2.21", "020000000010", "0200.0000.0011"),
             mac_row("EXAMPLE-SERVER01", "server_mgmt", "192.0.2.22", "02:00:00:00:00:20", "02:00:00:00:00:29"),
         )
         for item in rows:
-            with self.subTest(kind=item[1]), tempfile.TemporaryDirectory() as name:
+            with self.subTest(kind=item[1], eth0_mac=item[6]), tempfile.TemporaryDirectory() as name:
                 path = Path(name) / "02-devices_config.csv"
                 write_rows(path, [item])
                 types, _methods, lines = input_check(path)
                 self.assertEqual(frozenset({item[1]}), types)
                 self.assertEqual([], lines)
         refused = (
-            ("020000000010", "02:00:00:00:00:11", "eth0_mac="),
-            ("02:00:00:00:00:10", "0200.0000.0011", "eth1_mac="),
+            ("2:0:0:0:0:10", "02:00:00:00:00:11", "eth0_mac="),
+            ("02:00:00:00:00:10", "02 00 00 00 00 11", "eth1_mac="),
         )
         for eth0_mac, eth1_mac, field in refused:
             with self.subTest(jump_refused=field), tempfile.TemporaryDirectory() as name:

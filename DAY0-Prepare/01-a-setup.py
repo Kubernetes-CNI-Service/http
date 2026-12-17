@@ -1109,7 +1109,9 @@ def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_ve
                     ))
                     for token in value.split("|")
                 )
-            elif field in {"eth0_mac", "eth1_mac", "vrr_mac"}:
+            elif field in {"eth0_mac", "eth1_mac"}:
+                valid = _eth_mac(value) is not None
+            elif field == "vrr_mac":
                 valid = bool(re.fullmatch(
                     r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}|"
                     r"(?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2}", value,
@@ -1226,7 +1228,7 @@ def _valid_mask(s):
 
 
 def _eth_mac(s):
-    """非跳板行的 eth0_mac、eth1_mac 按 M4 规整（I-018；P3b 第 5～7 点）：小写冒号写法，缺（空或 NA 词）返回 ""，认不出返回 None。"""
+    """各行的 eth0_mac、eth1_mac 按 M4 规整（I-018；P3b 第 5～7 点；Q-026）：小写冒号写法，缺（空或 NA 词）返回 ""，认不出返回 None。"""
     try:
         return device_identity.normalize_mac(s)
     except ValueError:
@@ -1234,7 +1236,7 @@ def _eth_mac(s):
 
 
 def _valid_mac(s):
-    """校验 MAC 地址（xx:xx:xx:xx:xx:xx 或 xx-xx-xx-xx-xx-xx）；跳板行、vrr_mac、bond_mac、evpn_vrm 仍用它（H10b-O6、H10b-O9）。"""
+    """校验 MAC 地址（xx:xx:xx:xx:xx:xx 或 xx-xx-xx-xx-xx-xx）；vrr_mac、bond_mac、evpn_vrm 仍用它（H10b-O6）。"""
     s = s.strip().lower()
     return bool(re.fullmatch(r'[0-9a-f]{2}([:][0-9a-f]{2}){5}', s)
                 or re.fullmatch(r'[0-9a-f]{2}([-][0-9a-f]{2}){5}', s))
@@ -2056,15 +2058,18 @@ def _is_matching_production_air_pair(left_hostname, left_type,
         return False
 
     air_hostname = left_hostname if left_air else right_hostname
-    if not str(air_hostname).strip().casefold().startswith("air-"):
+    air_raw = str(air_hostname).strip()
+    if not air_raw.casefold().startswith("air-") or air_raw.casefold() == "air-host":
         return False
 
-    air_base = str(air_hostname).strip()[4:].casefold()
+    air_base = device_identity.short_key(air_raw[4:])
     production_hostname = right_hostname if left_air else left_hostname
-    production_key = str(production_hostname).strip().casefold()
+    production_key = device_identity.short_key(str(production_hostname))
+    if not air_base or not production_key:
+        return False
     candidates = [
-        str(name).strip().casefold() for name in (production_hostnames or [])
-        if str(name).strip()
+        device_identity.short_key(str(name)) for name in (production_hostnames or [])
+        if device_identity.short_key(str(name))
     ]
     if not candidates:
         return air_base == production_key
@@ -2234,7 +2239,7 @@ def _validate_eth_csv(path):
                 if candidate_type in _ETH_TYPES and candidate[_COL_HOSTNAME].strip():
                     production_hostnames.append(candidate[_COL_HOSTNAME].strip())
 
-            # 大小写不敏感的 hostname 重复检测
+            # 按网络域分网短名去重（I-007 / v3.1.11 §6 P1-1 KEY）
             seen_hosts, seen_eth0_mac = {}, {}
             # IP -> [(row, hostname, type)]. One matching production/AIR pair
             # may intentionally share an address; every other duplicate stays
@@ -2258,19 +2263,24 @@ def _validate_eth_csv(path):
                     e(row_n, "?", "hostname 为空")
                     continue
 
-                # 大小写不敏感重复检测
-                hn_key = hn.lower()
-                if hn_key in seen_hosts:
-                    e(row_n, hn, f"hostname 重复（首次在行{seen_hosts[hn_key]}，大小写不敏感）")
-                else:
-                    seen_hosts[hn_key] = row_n
-
-                # 确定设备类型
+                # 确定设备类型（先于分网短名去重）
                 row_type = row[type_col].strip().lower() if (type_col is not None and len(row) > type_col) else "eth"
                 if row_type not in _SUPPORTED_TYPES:
                     e(row_n, hn, f"type 无效：'{row_type}'（仅支持 eth/eth_spx/spx/ib/nvl/server/"
                                  f"server_mgmt/server_ufm/air/eth_jump）")
                     continue
+
+                net = device_identity.device_network_from_type(row_type)
+                try:
+                    hn_key = device_identity.scoped_short_key(net, hn)
+                except ValueError:
+                    e(row_n, hn, "hostname 短名为空或无效")
+                    continue
+                if hn_key in seen_hosts:
+                    prev_row, prev_hn = seen_hosts[hn_key]
+                    e(row_n, hn, f"同网络({net})主机短名重复（首次在行{prev_row} [{prev_hn}]）")
+                else:
+                    seen_hosts[hn_key] = (row_n, hn)
                 is_nvos  = row_type in _NVOS_TYPES
                 is_server = row_type in _SERVER_TYPES
                 is_ufm = row_type in _UFM_TYPES
@@ -2328,15 +2338,14 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"netmask[1] 无效：'{eth0_nm}'")
                     if not _vna(eth0_gw) and not _valid_ip(eth0_gw):
                         e(row_n, hn, f"eth0_gw 无效：'{eth0_gw}'")
-                    if not _vna(eth0_mac):
-                        if not _valid_mac(eth0_mac):
-                            e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                    key = _eth_mac(eth0_mac)
+                    if key is None:
+                        e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                    elif key:
+                        if key in seen_eth0_mac:
+                            e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
-                            key = eth0_mac.lower().replace("-", ":")
-                            if key in seen_eth0_mac:
-                                e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
-                            else:
-                                seen_eth0_mac[key] = row_n
+                            seen_eth0_mac[key] = row_n
                     continue
 
                 if is_ufm:
@@ -3124,15 +3133,338 @@ def _validate_pubkey(path):
     return errors, warnings
 
 
-def _validate_xlsx(path):
-    """检查 xlsx 文件能否被正常打开（需要 openpyxl）。"""
+_P2P_AUXILIARY_SHEETS = frozenset({"tan fabric", "oob fabric", "oob plan", "basicdata"})
+_P2P_EMPTY_DEVICE_TOKENS = frozenset({
+    "", "-", "na", "n/a", "#n/a", "none", "null", "empty", "unconnected", "outbound",
+})
+_P2P_NAME_HEADER_KEYS = frozenset({"name", "hostname", "devicename", "switchname"})
+_P2P_ROLE_TO_NETWORK = {
+    "eth-sw": "eth",
+    "ib-sw": "ib",
+    "ufm": "ib",
+    "nvl-sw": "nvl",
+}
+
+
+def _p2p_cell_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, float) and value == int(value):
+        return str(int(value)).strip()
+    return str(value).strip()
+
+
+def _p2p_norm_header_key(value):
+    return re.sub(r"[\s_-]+", "", _p2p_cell_text(value)).casefold()
+
+
+def _p2p_is_port_header(value):
+    text = _p2p_cell_text(value).casefold()
+    return bool(text) and any(tok in text for tok in ("port", "hca", "nic", "iface", "interface"))
+
+
+def _detect_p2p_sheet_endpoint_sides(preview_rows):
+    """Detect (data_start_index, header_row, (src_name_cols, src_port), (dst_name_cols, dst_port))."""
+    for idx in range(len(preview_rows) - 1):
+        r1 = [_p2p_cell_text(c).casefold() for c in preview_rows[idx]]
+        r2 = preview_rows[idx + 1]
+        src_start = next((i for i, v in enumerate(r1) if any(k in v for k in ("source", "src"))), None)
+        dst_start = next((i for i, v in enumerate(r1) if any(k in v for k in ("dest", "dst"))), None)
+        if src_start is not None and dst_start is not None and src_start < dst_start:
+            width = max(len(r1), len(r2))
+            src_port = next(
+                (i for i in range(src_start, min(dst_start, len(r2))) if _p2p_is_port_header(r2[i])),
+                None,
+            )
+            dst_port = next(
+                (i for i in range(dst_start, min(width, len(r2))) if _p2p_is_port_header(r2[i])),
+                None,
+            )
+            if src_port is not None and dst_port is not None:
+                src_names = [
+                    i for i in range(src_start, src_port)
+                    if _p2p_norm_header_key(r2[i]) in _P2P_NAME_HEADER_KEYS
+                    or "name" in _p2p_cell_text(r2[i]).casefold()
+                ]
+                dst_names = [
+                    i for i in range(dst_start, dst_port)
+                    if _p2p_norm_header_key(r2[i]) in _P2P_NAME_HEADER_KEYS
+                    or "name" in _p2p_cell_text(r2[i]).casefold()
+                ]
+                if src_names and dst_names:
+                    return idx + 2, r2, (tuple(src_names), src_port), (tuple(dst_names), dst_port)
+
+    for idx, row in enumerate(preview_rows):
+        sides = []
+        for col_idx, cell in enumerate(row):
+            if not _p2p_is_port_header(cell):
+                continue
+            names = []
+            cand = col_idx - 1
+            while cand >= 0 and _p2p_norm_header_key(row[cand]) in _P2P_NAME_HEADER_KEYS:
+                names.insert(0, cand)
+                cand -= 1
+            if names:
+                sides.append((tuple(names), col_idx))
+        if len(sides) >= 2:
+            return idx + 1, row, sides[0], sides[1]
+    return None
+
+
+def _choose_p2p_side_name_col(name_cols, header_row, sample_rows, known_tokens):
+    if len(name_cols) == 1 or not known_tokens:
+        return name_cols[-1]
+    best_col = name_cols[-1]
+    best_score = -1
+    for col in name_cols:
+        score = 0
+        for row in sample_rows:
+            if col >= len(row):
+                continue
+            raw = _p2p_cell_text(row[col])
+            if not raw or raw.casefold() in _P2P_EMPTY_DEVICE_TOKENS:
+                continue
+            skey = device_identity.short_key(raw)
+            norm = device_identity.normalize_alias_token(raw)
+            if skey in known_tokens or norm in known_tokens:
+                score += 1
+        if score > best_score or (score == best_score and col == name_cols[-1]):
+            best_score = score
+            best_col = col
+    return best_col
+
+
+def _compress_host_list(names):
+    try:
+        import tools.hostname_ranges as _setup_ranges
+        return _setup_ranges.compress(names)
+    except Exception:
+        return sorted(names)
+
+
+def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
+    """按网络域 short_key + 04-device-aliases.csv 交叉核对 P2P XLSX 与 02-devices_config.csv。"""
+    warnings = []
+    if not proj_dir:
+        return warnings
+    project_path = Path(proj_dir)
+    csv_path = project_path / "02-devices_config.csv"
+    try:
+        if not csv_path.is_file() or csv_path.stat().st_size == 0:
+            return warnings
+    except OSError:
+        return warnings
+
+    csv_candidates = []
+    csv_switches_by_net = {"eth": {}, "ib": {}, "nvl": {}}
+    switch_types_to_net = {
+        "eth": "eth", "eth_spx": "eth", "spx": "eth",
+        "ib": "ib",
+        "nvl": "nvl",
+    }
+    try:
+        with open(csv_path, newline="", encoding="utf-8-sig") as stream:
+            reader = csv.reader(stream)
+            header = [str(c or "").strip().casefold() for c in next(reader, [])]
+            if not header:
+                return warnings
+            hn_col = header.index("hostname") if "hostname" in header else _COL_HOSTNAME
+            type_col = header.index("type") if "type" in header else None
+            for row in reader:
+                if not row or all(_vna(c) for c in row):
+                    continue
+                hn = row[hn_col].strip() if len(row) > hn_col else ""
+                if not hn:
+                    continue
+                row_type = (
+                    row[type_col].strip().casefold()
+                    if type_col is not None and len(row) > type_col else "eth"
+                )
+                if row_type not in _SUPPORTED_TYPES:
+                    continue
+                net = device_identity.device_network_from_type(row_type)
+                skey = device_identity.short_key(hn)
+                if not skey:
+                    continue
+                csv_candidates.append((net, hn))
+                sw_net = switch_types_to_net.get(row_type)
+                if sw_net is not None:
+                    csv_switches_by_net[sw_net].setdefault(skey, hn)
+    except Exception:
+        return warnings
+
+    if not csv_candidates:
+        return warnings
+
+    alias_file = project_path / device_identity.DEVICE_ALIASES_FILENAME
+    try:
+        aliases = device_identity.read_device_aliases(alias_file, allow_missing=True)
+    except (OSError, ValueError) as exc:
+        warnings.append(f"  {device_identity.DEVICE_ALIASES_FILENAME} 读取失败：{exc}")
+        aliases = None
+    else:
+        for diag in aliases.diagnostics:
+            warnings.append(
+                f"  {device_identity.DEVICE_ALIASES_FILENAME} 第 {diag.lineno} 行忽略：{diag.message}"
+            )
+
+    inv_sections = ()
+    try:
+        import ztp.tools.topology_rules as _topology_rules
+        proj_inv = project_path / "p2p-rules" / "01-inventory.log"
+        tmpl_inv = Path(TEMPLATE_DIR) / "p2p-rules" / "01-inventory.log"
+        inv_source = proj_inv if proj_inv.is_file() else (tmpl_inv if tmpl_inv.is_file() else None)
+        if inv_source is not None:
+            inv_sections = _topology_rules.load_inventory_sections(inv_source)
+    except Exception:
+        inv_sections = ()
+
+    def _classify_role(dev_name):
+        if not inv_sections:
+            return "unknown"
+        role = _topology_rules.resolve_inventory_device_type(dev_name, inv_sections)
+        if role != "unknown" or aliases is None:
+            return role
+        for tok in (device_identity.normalize_alias_token(dev_name), device_identity.short_key(dev_name)):
+            if not tok:
+                continue
+            canon = aliases.alias_to_canonical.get(tok)
+            if canon:
+                cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
+                if cand_role != "unknown":
+                    return cand_role
+            for mapped in aliases.canonical_to_aliases.get(tok, ()):
+                cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
+                if cand_role != "unknown":
+                    return cand_role
+        return "unknown"
+
+    csv_unclassified_nets = set()
+    for net, sw_map in csv_switches_by_net.items():
+        if any(_classify_role(raw_hn) == "unknown" for raw_hn in sw_map.values()):
+            csv_unclassified_nets.add(net)
+
+    known_tokens = {device_identity.short_key(hn) for _net, hn in csv_candidates}
+    known_tokens.update(device_identity.normalize_alias_token(hn) for _net, hn in csv_candidates)
+    if aliases is not None:
+        known_tokens.update(aliases.alias_to_canonical.keys())
+        known_tokens.update(aliases.canonical_to_aliases.keys())
+    known_tokens.discard("")
+
+    active_csv_nets = [net for net, sw_map in csv_switches_by_net.items() if sw_map]
+    parsed_nets = set()
+    matched_csv_skeys = set()
+    p2p_missing_by_net = {}
+
+    for sheet_name in wb.sheetnames:
+        if sheet_name.strip().casefold() in _P2P_AUXILIARY_SHEETS:
+            continue
+        ws = wb[sheet_name]
+        all_rows = list(ws.iter_rows(values_only=True))
+        if not all_rows:
+            continue
+        detected = _detect_p2p_sheet_endpoint_sides(all_rows[:15])
+        if detected is None:
+            continue
+        data_start, header_row, (src_names, src_port), (dst_names, dst_port) = detected
+        data_rows = all_rows[data_start:]
+        src_col = _choose_p2p_side_name_col(src_names, header_row, data_rows[:200], known_tokens)
+        dst_col = _choose_p2p_side_name_col(dst_names, header_row, data_rows[:200], known_tokens)
+
+        s_upper = sheet_name.strip().upper()
+        if s_upper.startswith(("TAN", "OOB")):
+            sheet_net = "eth"
+        elif "NVL" in s_upper:
+            sheet_net = "nvl"
+        elif any(tok in s_upper for tok in ("IB", "CL", "CS")):
+            sheet_net = "ib"
+        else:
+            sheet_net = active_csv_nets[0] if len(active_csv_nets) == 1 else None
+
+        for row in data_rows:
+            if not row or all(cell is None for cell in row):
+                continue
+            if len(row) > 1 and _p2p_cell_text(row[1]).casefold() == "#n/a":
+                continue
+            for dev_col, port_col in ((src_col, src_port), (dst_col, dst_port)):
+                dev = _p2p_cell_text(row[dev_col]) if dev_col < len(row) else ""
+                port = _p2p_cell_text(row[port_col]) if port_col < len(row) else ""
+                if dev.casefold() in _P2P_EMPTY_DEVICE_TOKENS or port.casefold() in _P2P_EMPTY_DEVICE_TOKENS:
+                    continue
+                if not device_identity.short_key(dev):
+                    continue
+                role = _classify_role(dev)
+                role_key = role.casefold()
+                if role_key in _P2P_ROLE_TO_NETWORK:
+                    ep_net = _P2P_ROLE_TO_NETWORK[role_key]
+                elif role != "unknown":
+                    continue
+                elif sheet_net is not None:
+                    try:
+                        probe = device_identity.resolve_with_aliases(
+                            dev, csv_candidates, aliases, network=sheet_net,
+                        )
+                    except device_identity.AmbiguousNameError:
+                        ep_net = sheet_net
+                    else:
+                        if probe is not None or sheet_net in csv_unclassified_nets:
+                            ep_net = sheet_net
+                        else:
+                            continue
+                else:
+                    continue
+
+                if _SWITCH_SCOPE is not None and ep_net not in _SWITCH_SCOPE:
+                    continue
+                parsed_nets.add(ep_net)
+                try:
+                    matched = device_identity.resolve_with_aliases(
+                        dev, csv_candidates, aliases, network=ep_net,
+                    )
+                except device_identity.AmbiguousNameError as exc:
+                    warnings.append(
+                        f"  P2P 设备 {dev!r} ({ep_net}) 与 02-devices_config.csv 匹配存在歧义：{exc}"
+                    )
+                    continue
+                if matched is not None:
+                    matched_csv_skeys.add((ep_net, device_identity.short_key(matched[1])))
+                else:
+                    p2p_missing_by_net.setdefault(ep_net, set()).add(dev)
+
+    for net in ("eth", "ib", "nvl"):
+        missing_p2p = p2p_missing_by_net.get(net)
+        if missing_p2p:
+            shown = ", ".join(_compress_host_list(missing_p2p))
+            warnings.append(
+                f"  P2P 拓扑({net})设备未在 02-devices_config.csv 登记：{shown}"
+            )
+        if net in parsed_nets and csv_switches_by_net.get(net):
+            unseen_csv = [
+                raw_hn for skey, raw_hn in csv_switches_by_net[net].items()
+                if (net, skey) not in matched_csv_skeys
+            ]
+            if unseen_csv:
+                shown = ", ".join(_compress_host_list(unseen_csv))
+                warnings.append(
+                    f"  02-devices_config.csv({net})设备未出现在 P2P 拓扑：{shown}"
+                )
+    return warnings
+
+
+def _validate_xlsx(path, proj_dir=None):
+    """检查 xlsx 文件能否被正常打开，并按分网 short_key + 04-device-aliases.csv 交叉核对 CSV。"""
     errors, warnings = [], []
     try:
         import openpyxl
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        if not wb.sheetnames:
-            warnings.append("  xlsx 无工作表")
-        wb.close()
+        try:
+            if not wb.sheetnames:
+                warnings.append("  xlsx 无工作表")
+            else:
+                effective_proj = proj_dir or os.path.dirname(os.path.abspath(path))
+                warnings.extend(_cross_check_p2p_workbook_against_csv(wb, effective_proj))
+        finally:
+            wb.close()
     except ImportError:
         warnings.append("  openpyxl 未安装，跳过 xlsx 检查（pip install openpyxl）")
     except Exception as ex:
@@ -3278,7 +3610,7 @@ def _validate_project(proj_dir, *, expected_r22_source=None):
         if os.path.getsize(_P2P_SOURCE) == 0:
             _empty_artifact(label)
         else:
-            _run(label, _P2P_SOURCE, _validate_xlsx)
+            _run(label, _P2P_SOURCE, lambda p: _validate_xlsx(p, proj_dir=proj_dir))
 
     # 共享系统镜像：http/image/ 是唯一来源，不再读取项目目录中的旧 .bin 文件。
     # --no-upgrade has no image dependency, including on empty legacy files.
