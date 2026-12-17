@@ -1043,5 +1043,320 @@ class Wt2cBug07FormatAndHygTests(unittest.TestCase):
                 PUBLISHER._preferred_cumulus_contexts([ctx], require_descriptions=True)
 
 
+class Wt2cFb2SplitterDotOwnershipAndDupHostnameTests(unittest.TestCase):
+    """FB2-02 (codex-feedback2 N2) 1-to-1 splitter/DOT ownership & [t196u] global duplicate hostname."""
+
+    @staticmethod
+    def _setup_n2_case(
+        root: Path,
+        csv_hosts: list[str],
+        source_device: str,
+        *,
+        alias_rows: list[tuple[str, str]] | None = None,
+        include_dot_link: bool = True,
+        include_empty_intent: bool = True,
+    ) -> dict[str, Path]:
+        p2p_in = root / "P2P"
+        p2p_out = p2p_in / "output-p2p"
+        p2p_out.mkdir(parents=True)
+
+        csv_file = root / "02-devices_config.csv"
+        csv_file.write_text(
+            "hostname,type\n" + "".join(f"{host},eth\n" for host in csv_hosts),
+            encoding="utf-8",
+        )
+        if alias_rows is not None:
+            alias_file = root / "04-device-aliases.csv"
+            with alias_file.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("P2P Device Name", "Alias"))
+                writer.writerows(alias_rows)
+
+        src_dir = root / "20261217_170000"
+        src_dir.mkdir()
+        for host in csv_hosts:
+            (src_dir / f"{host}.yaml").write_text(
+                "- set:\n"
+                "    interface:\n"
+                "      swp1:\n"
+                "        type: swp\n"
+                "      swp2:\n"
+                "        type: swp\n"
+                "    system:\n"
+                f"      hostname: {host}\n",
+                encoding="utf-8",
+            )
+
+        workbook = p2p_in / "topo.xlsx"
+        workbook.write_bytes(b"synthetic-n2-workbook")
+        (p2p_in / "p2p.xlsx").symlink_to("topo.xlsx")
+        inv_log = p2p_in / "01-inventory.log"
+        map_log = p2p_in / "02-port-mapping.log"
+        inv_log.write_bytes(b"inventory-bytes\n")
+        map_log.write_bytes(b"port-mapping-bytes\n")
+
+        dot_file = p2p_out / "topo-lldpq.dot"
+        dot_body = 'graph "topo" {\n'
+        if include_dot_link:
+            dot_body += f'"{source_device}":"swp1" -- "spine01":"swp3"\n'
+        dot_body += "}\n"
+        dot_bytes = dot_body.encode("utf-8")
+        dot_file.write_bytes(dot_bytes)
+
+        if include_empty_intent:
+            intent_file = p2p_out / "topo-description-intent.json"
+            intent_file.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "source_workbook": "topo.xlsx",
+                    "lldpq_sha256": hashlib.sha256(dot_bytes).hexdigest(),
+                    "empty_endpoints": [{
+                        "device": source_device,
+                        "port": "swp2",
+                        "source_port": "2/1",
+                        "sheet": "Links",
+                        "row": 3,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+
+        sidecar = p2p_out / "topo-splitter-profiles.json"
+        sidecar.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "source_workbook": "topo.xlsx",
+                "workbook_sha256": hashlib.sha256(workbook.read_bytes()).hexdigest(),
+                "inventory_sha256": hashlib.sha256(inv_log.read_bytes()).hexdigest(),
+                "port_mapping_sha256": hashlib.sha256(map_log.read_bytes()).hexdigest(),
+                "lldpq_sha256": hashlib.sha256(dot_bytes).hexdigest(),
+                "profiles": [{
+                    "device": source_device,
+                    "parent": "swp9",
+                    "profile": "1to8",
+                }],
+            }),
+            encoding="utf-8",
+        )
+        return {
+            "csv_file": csv_file,
+            "p2p_in": p2p_in,
+            "p2p_out": p2p_out,
+            "src_dir": src_dir,
+            "dot_file": dot_file,
+        }
+
+    def test_fb2_02_n2_five_row_matrix_across_patch_descriptions_and_splitter_profiles(self) -> None:
+        # Rows 1, 2, 3, and 5 resolve cleanly with at most ONE owner switch
+        deterministic_rows = (
+            ("row1_non_hyphen_xleaf01_unmatched", ["leaf01"], "xleaf01", None, None),
+            ("row2_single_leaf01_unambiguous_suffix", ["leaf01"], "site-leaf01", None, "leaf01"),
+            (
+                "row3_case_a_exact_site_leaf01_preempts_leaf01_suffix",
+                ["leaf01", "site-leaf01"],
+                "site-leaf01",
+                None,
+                "site-leaf01",
+            ),
+            (
+                "row5_explicit_alias_xyz_to_leaf01",
+                ["leaf01"],
+                "xyz",
+                [("xyz", "leaf01")],
+                "leaf01",
+            ),
+        )
+        for label, csv_hosts, source_dev, aliases, expected_winner in deterministic_rows:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="wt2c-n2-") as tmp:
+                paths = self._setup_n2_case(
+                    Path(tmp), csv_hosts, source_dev, alias_rows=aliases,
+                )
+                models = {host: {"bgp_neighbors": ["swp9s0"]} for host in csv_hosts}
+                with mock.patch.multiple(
+                    C2,
+                    _CSV_FILE=str(paths["csv_file"]),
+                    P2P_INPUT_DIR=str(paths["p2p_in"]),
+                    P2P_OUTPUT_DIR=str(paths["p2p_out"]),
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    C2._run_patch_descriptions(str(paths["dot_file"]), str(paths["src_dir"]))
+                    C2._attach_splitter_profiles(models)
+
+                patched_dir = Path(f"{paths['src_dir']}_with_desc")
+                for host in csv_hosts:
+                    doc = yaml.safe_load((patched_dir / f"{host}.yaml").read_text(encoding="utf-8"))
+                    ifaces = doc[0]["set"]["interface"]
+                    if host == expected_winner:
+                        self.assertEqual("To:----spine01-----swp3", ifaces["swp1"].get("description"))
+                        self.assertEqual("P2P:----UNUSED-----NO-PEER", ifaces["swp2"].get("description"))
+                        self.assertEqual({"swp9": "1to8"}, models[host]["splitter_profiles"])
+                    else:
+                        self.assertNotIn("description", ifaces["swp1"])
+                        self.assertNotIn("description", ifaces["swp2"])
+                        self.assertEqual({}, models[host]["splitter_profiles"])
+
+        # Row 3 single-target guard: even if _attach_splitter_profiles receives ONLY {"leaf01": ...},
+        # CSV device `site-leaf01` still preempts `site-leaf01` and blocks `leaf01` from claiming it!
+        with self.subTest(case="row3_single_target_csv_preemption"), \
+                tempfile.TemporaryDirectory(prefix="wt2c-n2-single-") as tmp:
+            paths = self._setup_n2_case(Path(tmp), ["leaf01", "site-leaf01"], "site-leaf01")
+            only_leaf01 = {"leaf01": {"bgp_neighbors": ["swp9s0"]}}
+            with mock.patch.multiple(
+                C2,
+                _CSV_FILE=str(paths["csv_file"]),
+                P2P_INPUT_DIR=str(paths["p2p_in"]),
+                P2P_OUTPUT_DIR=str(paths["p2p_out"]),
+            ):
+                C2._attach_splitter_profiles(only_leaf01)
+            self.assertEqual({}, only_leaf01["leaf01"]["splitter_profiles"])
+
+        # Row 4 (Case B): CSV has {leaf01, site-leaf01} and source is `dc-site-leaf01` ->
+        # MUST raise ValueError in BOTH _attach_splitter_profiles AND _run_patch_descriptions!
+        with self.subTest(case="row4_case_b_ambiguous_dc_site_leaf01_dot_and_splitter"), \
+                tempfile.TemporaryDirectory(prefix="wt2c-n2-row4-dot-") as tmp:
+            paths = self._setup_n2_case(
+                Path(tmp), ["leaf01", "site-leaf01"], "dc-site-leaf01",
+                include_dot_link=True, include_empty_intent=False,
+            )
+            models = {
+                "leaf01": {"bgp_neighbors": ["swp9s0"]},
+                "site-leaf01": {"bgp_neighbors": ["swp9s0"]},
+            }
+            with mock.patch.multiple(
+                C2,
+                _CSV_FILE=str(paths["csv_file"]),
+                P2P_INPUT_DIR=str(paths["p2p_in"]),
+                P2P_OUTPUT_DIR=str(paths["p2p_out"]),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "dc-site-leaf01"):
+                    C2._attach_splitter_profiles(models)
+                with self.assertRaisesRegex(ValueError, "dc-site-leaf01"):
+                    C2._run_patch_descriptions(str(paths["dot_file"]), str(paths["src_dir"]))
+            self.assertFalse(Path(f"{paths['src_dir']}_with_desc").exists())
+
+        # Row 4 empty-intent variant: ambiguous `dc-site-leaf01` in *-description-intent.json also raises ValueError
+        with self.subTest(case="row4_case_b_ambiguous_dc_site_leaf01_empty_intent"), \
+                tempfile.TemporaryDirectory(prefix="wt2c-n2-row4-intent-") as tmp:
+            paths = self._setup_n2_case(
+                Path(tmp), ["leaf01", "site-leaf01"], "dc-site-leaf01",
+                include_dot_link=False, include_empty_intent=True,
+            )
+            with mock.patch.multiple(
+                C2,
+                _CSV_FILE=str(paths["csv_file"]),
+                P2P_INPUT_DIR=str(paths["p2p_in"]),
+                P2P_OUTPUT_DIR=str(paths["p2p_out"]),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "dc-site-leaf01"):
+                    C2._run_patch_descriptions(str(paths["dot_file"]), str(paths["src_dir"]))
+            self.assertFalse(Path(f"{paths['src_dir']}_with_desc").exists())
+
+    def test_fb2_02_explicit_alias_preempts_other_switch_suffix_and_preserves_air_1a(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wt2c-n2-alias-preempt-") as tmp:
+            paths = self._setup_n2_case(
+                Path(tmp),
+                ["leaf01", "other01"],
+                "site-leaf01",
+                alias_rows=[("site-leaf01", "other01")],
+            )
+            models = {
+                "leaf01": {"bgp_neighbors": ["swp9s0"]},
+                "other01": {"bgp_neighbors": ["swp9s0"]},
+            }
+            with mock.patch.multiple(
+                C2,
+                _CSV_FILE=str(paths["csv_file"]),
+                P2P_INPUT_DIR=str(paths["p2p_in"]),
+                P2P_OUTPUT_DIR=str(paths["p2p_out"]),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                C2._run_patch_descriptions(str(paths["dot_file"]), str(paths["src_dir"]))
+                C2._attach_splitter_profiles(models)
+
+            patched_dir = Path(f"{paths['src_dir']}_with_desc")
+            other_doc = yaml.safe_load((patched_dir / "other01.yaml").read_text(encoding="utf-8"))
+            leaf_doc = yaml.safe_load((patched_dir / "leaf01.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(
+                "To:----spine01-----swp3",
+                other_doc[0]["set"]["interface"]["swp1"].get("description"),
+            )
+            self.assertNotIn("description", leaf_doc[0]["set"]["interface"]["swp1"])
+            self.assertEqual({"swp9": "1to8"}, models["other01"]["splitter_profiles"])
+            self.assertEqual({}, models["leaf01"]["splitter_profiles"])
+
+        # AIR-* nodes in _lookup_air_device preserve 1A longest `-`-suffix matching untouched
+        air_info = {"air-dc-site-leaf01": {"hostname": "AIR-dc-site-leaf01"}}
+        prod_hosts = ["leaf01", "site-leaf01"]
+        self.assertEqual(
+            {"hostname": "AIR-dc-site-leaf01"},
+            C2._lookup_air_device(air_info, "site-leaf01", production_hostnames=prod_hosts),
+        )
+        self.assertIsNone(
+            C2._lookup_air_device(air_info, "leaf01", production_hostnames=prod_hosts),
+        )
+
+    def test_t196u_d_hostname2mac_load_csv_rejects_global_duplicate_hostname_across_types(self) -> None:
+        header = (
+            "hostname", "type", "template", "eth0_ip", "netmask",
+            "eth0_gw", "eth0_mac", "eth1_ip", "netmask", "eth1_gw", "eth1_mac",
+        )
+        duplicate_vectors = (
+            (
+                "eth_and_ib_same_sw01",
+                [
+                    ("sw01", "eth", "leaf", "192.0.2.11", "24", "192.0.2.1", "02:00:00:00:00:11", "NA", "NA", "NA", "NA"),
+                    ("sw01", "ib", "NA", "198.51.100.11", "24", "198.51.100.1", "02:00:00:00:01:11", "NA", "NA", "NA", "NA"),
+                ],
+            ),
+            (
+                "casefolded_and_padded_eth_and_nvl",
+                [
+                    ("SW01", "eth", "leaf", "192.0.2.11", "24", "192.0.2.1", "02:00:00:00:00:11", "NA", "NA", "NA", "NA"),
+                    (" sw01 ", "nvl", "NA", "203.0.113.11", "24", "203.0.113.1", "02:00:00:00:02:11", "NA", "NA", "NA", "NA"),
+                ],
+            ),
+            (
+                "ib_and_nvl_same_fqdn",
+                [
+                    ("sw01.fabric.example", "ib", "NA", "198.51.100.11", "24", "198.51.100.1", "02:00:00:00:01:11", "NA", "NA", "NA", "NA"),
+                    ("SW01.FABRIC.EXAMPLE", "nvl", "NA", "203.0.113.11", "24", "203.0.113.1", "02:00:00:00:02:11", "NA", "NA", "NA", "NA"),
+                ],
+            ),
+        )
+        for label, rows in duplicate_vectors:
+            with self.subTest(vector=label), tempfile.TemporaryDirectory(prefix="wt2c-t196u-dup-") as tmp:
+                csv_path = Path(tmp) / "02-devices_config.csv"
+                with csv_path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(header)
+                    writer.writerows(rows)
+                for scope in ("all", "eth", "ib", "nvl"):
+                    with self.assertRaisesRegex(ValueError, "hostname 重复"):
+                        PUBLISHER.load_csv(str(csv_path), switch_scope=scope)
+
+        # Distinct FQDNs across networks remain valid
+        with tempfile.TemporaryDirectory(prefix="wt2c-t196u-fqdn-") as tmp:
+            fqdn_csv = Path(tmp) / "02-devices_config.csv"
+            with fqdn_csv.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(header)
+                writer.writerows([
+                    ("sw01.eth.example", "eth", "leaf", "192.0.2.11", "24", "192.0.2.1", "02:00:00:00:00:11", "NA", "NA", "NA", "NA"),
+                    ("sw01.ib.example", "ib", "NA", "198.51.100.11", "24", "198.51.100.1", "02:00:00:00:01:11", "NA", "NA", "NA", "NA"),
+                    ("sw01.nvl.example", "nvl", "NA", "203.0.113.11", "24", "203.0.113.1", "02:00:00:00:02:11", "NA", "NA", "NA", "NA"),
+                ])
+            loaded_all = PUBLISHER.load_csv(str(fqdn_csv))
+            self.assertEqual(
+                {"sw01.eth.example", "sw01.ib.example", "sw01.nvl.example"},
+                set(loaded_all),
+            )
+            self.assertEqual(
+                ["sw01.eth.example"],
+                [d["hostname"] for d in PUBLISHER.load_csv(str(fqdn_csv), switch_scope="eth").values()],
+            )
+            self.assertEqual(
+                ["sw01.ib.example"],
+                [d["hostname"] for d in PUBLISHER.load_csv(str(fqdn_csv), switch_scope="ib").values()],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

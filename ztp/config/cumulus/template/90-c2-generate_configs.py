@@ -4177,6 +4177,76 @@ def _eth_alias_short_keys(hostname, aliases=None):
     return keys
 
 
+def _build_eth_source_owner_index(hostnames, *, aliases=None):
+    """Build exact/alias short_key preemption and suffix-candidate sets across ETH switches."""
+    owner_raw_names = {}
+    for raw in hostnames:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        owner_skey = device_identity.short_key(text)
+        if not owner_skey:
+            continue
+        bucket = owner_raw_names.setdefault(owner_skey, set())
+        bucket.add(text)
+        bucket.add(owner_skey)
+
+    owner_equiv_skeys = {}
+    exact_owners = {}
+    for owner_skey in sorted(owner_raw_names):
+        equiv = set()
+        for raw_name in owner_raw_names[owner_skey]:
+            equiv.update(_eth_alias_short_keys(raw_name, aliases))
+        owner_equiv_skeys[owner_skey] = equiv
+        for skey in equiv:
+            exact_owners.setdefault(skey, set()).add(owner_skey)
+
+    return {
+        "exact_owners": exact_owners,
+        "owner_equiv_skeys": owner_equiv_skeys,
+    }
+
+
+def _resolve_eth_source_owner(source_dev, owner_index, *, context="ETH topology"):
+    """Resolve one splitter/DOT/intent source to at most one ETH switch owner."""
+    src_skey = device_identity.short_key(source_dev)
+    if not src_skey:
+        return None
+    exact_matches = sorted(owner_index["exact_owners"].get(src_skey, ()))
+    if exact_matches:
+        if len(exact_matches) > 1:
+            raise ValueError(
+                f"ambiguous {context} source ownership for {source_dev!r}: {exact_matches}"
+            )
+        return exact_matches[0]
+
+    suffix_matches = sorted(
+        owner_skey
+        for owner_skey, equiv_skeys in owner_index["owner_equiv_skeys"].items()
+        if any(
+            len(src_skey) > len(sk) + 1 and src_skey.endswith(f"-{sk}")
+            for sk in equiv_skeys
+        )
+    )
+    if len(suffix_matches) > 1:
+        raise ValueError(
+            f"ambiguous {context} source ownership for {source_dev!r}: {suffix_matches}"
+        )
+    return suffix_matches[0] if suffix_matches else None
+
+
+def _splitter_should_include_csv_hosts():
+    if not _CSV_FILE or not os.path.isfile(_CSV_FILE):
+        return False
+    default_csv = os.path.abspath(os.path.join(SCRIPT_DIR, "02-devices_config.csv"))
+    abs_csv = os.path.abspath(_CSV_FILE)
+    if abs_csv != default_csv:
+        return True
+    if not P2P_INPUT_DIR:
+        return False
+    return os.path.dirname(os.path.abspath(P2P_INPUT_DIR)) == os.path.dirname(abs_csv)
+
+
 def _load_splitter_profiles():
     """Read only the active workbook's exact, source-bound profile sidecar."""
     workbook = Path(os.path.realpath(os.path.join(P2P_INPUT_DIR, "p2p.xlsx")))
@@ -4232,7 +4302,7 @@ def _load_splitter_profiles():
         raise ValueError(f"P2P splitter profiles unavailable/invalid ({sidecar}): {exc}; rerun P2P") from exc
 
 
-def _attach_splitter_profiles(devices):
+def _attach_splitter_profiles(devices, *, known_hostnames=None):
     """Refresh cached model authority, but do not alter source-YAML receipts."""
     def has_breakout(value):
         if isinstance(value, str):
@@ -4250,14 +4320,24 @@ def _attach_splitter_profiles(devices):
         return
     profiles = _load_splitter_profiles()
     aliases = _load_eth_device_aliases()
+    universe = list(devices)
+    if known_hostnames:
+        universe.extend(known_hostnames)
+    if _splitter_should_include_csv_hosts():
+        universe.extend(_load_csv_hostnames())
+    owner_index = _build_eth_source_owner_index(universe, aliases=aliases)
+
+    owner_to_hosts = {}
+    for host in profiles:
+        owner_skey = _resolve_eth_source_owner(
+            host, owner_index, context="P2P splitter profile",
+        )
+        if owner_skey is not None:
+            owner_to_hosts.setdefault(owner_skey, []).append(host)
+
     for name, device in required.items():
-        equiv_skeys = _eth_alias_short_keys(name, aliases)
         name_skey = device_identity.short_key(name)
-        matches = [
-            host for host in profiles
-            if host in equiv_skeys
-            or (name_skey and len(host) > len(name_skey) + 1 and host.endswith("-" + name_skey))
-        ]
+        matches = owner_to_hosts.get(name_skey, []) if name_skey else []
         if len(matches) > 1:
             raise ValueError(f"ambiguous P2P splitter profile device ownership for {name}: {matches}")
         device["splitter_profiles"] = dict(profiles[matches[0]]) if matches else {}
@@ -6037,15 +6117,15 @@ def generate_all(
     target=None, verify=False, ref_dir=None, fail_on_diff=False,
     deployment_scope="all", verbose=False,
 ):
-    global_vars, devices = load_devices()
+    global_vars, all_devices = load_devices()
     env = build_env()
 
     air_sources = (
-        _air_source_hostnames_for_devices(devices)
+        _air_source_hostnames_for_devices(all_devices)
         if deployment_scope == "air" else set()
     )
     devices = select_cumulus_generation_devices(
-        devices,
+        all_devices,
         deployment_scope=deployment_scope,
         air_source_hostnames=air_sources,
     )
@@ -6062,7 +6142,10 @@ def generate_all(
             sys.exit(1)
         devices = {match: devices[match]}
 
-    _attach_splitter_profiles(devices)
+    if len(devices) < len(all_devices):
+        _attach_splitter_profiles(devices, known_hostnames=tuple(all_devices))
+    else:
+        _attach_splitter_profiles(devices)
     ref_index = _build_ref_index(ref_dir) if ref_dir else {}
 
     # Prove all generated bond intent before creating the staging directory.
@@ -6467,26 +6550,37 @@ def _load_dot_devices(dot_lines):
     return devs
 
 
-def _dot_endpoint_matches_host(dot_dev, host, *, aliases=None, known_eth_skeys=None):
-    """Match one DOT/intent endpoint against an ETH switch via short_key, aliases, or `-` prefix."""
-    dot_skey = device_identity.short_key(dot_dev)
-    if not dot_skey:
+def _dot_endpoint_matches_host(
+    dot_dev, host, *, aliases=None, known_eth_skeys=None, owner_index=None,
+):
+    """Match one DOT/intent endpoint against its unique ETH switch owner."""
+    host_skey = device_identity.short_key(host)
+    if not host_skey:
         return False
-    equiv_skeys = _eth_alias_short_keys(host, aliases)
-    if not equiv_skeys:
-        return False
-    if dot_skey in equiv_skeys:
-        return True
-    if known_eth_skeys and dot_skey in known_eth_skeys:
-        return False
-    return any(
-        len(dot_skey) > len(sk) + 1 and dot_skey.endswith(f"-{sk}")
-        for sk in equiv_skeys
+    if owner_index is None:
+        universe = list(known_eth_skeys or ())
+        universe.append(host)
+        owner_index = _build_eth_source_owner_index(universe, aliases=aliases)
+    matched_owner = _resolve_eth_source_owner(
+        dot_dev, owner_index, context="LLDPQ DOT",
     )
+    return matched_owner == host_skey
 
 
-def _grep_dot_descriptions(dot_lines, hostname, *, aliases=None, known_eth_skeys=None):
-    equiv_skeys = _eth_alias_short_keys(hostname, aliases)
+def _grep_dot_descriptions(
+    dot_lines, hostname, *, aliases=None, known_eth_skeys=None, owner_index=None,
+):
+    host_skey = device_identity.short_key(hostname)
+    if not host_skey:
+        return {}
+    if owner_index is None:
+        universe = list(known_eth_skeys or ())
+        universe.append(hostname)
+        owner_index = _build_eth_source_owner_index(universe, aliases=aliases)
+    equiv_skeys = (
+        owner_index["owner_equiv_skeys"].get(host_skey)
+        or _eth_alias_short_keys(hostname, aliases)
+    )
     if not equiv_skeys:
         return {}
     desc      = {}
@@ -6504,7 +6598,10 @@ def _grep_dot_descriptions(dot_lines, hostname, *, aliases=None, known_eth_skeys
             ((dst_dev, dst_port), (src_dev, src_port)),
         ]:
             if not _dot_endpoint_matches_host(
-                dev, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+                dev, hostname,
+                aliases=aliases,
+                known_eth_skeys=known_eth_skeys,
+                owner_index=owner_index,
             ):
                 continue
             val = f"To:----{peer_dev}-----{peer_port}"
@@ -6595,12 +6692,16 @@ def _load_description_intent(dot_file):
     return validated
 
 
-def _empty_intent_descriptions(endpoints, hostname, *, aliases=None, known_eth_skeys=None):
+def _empty_intent_descriptions(
+    endpoints, hostname, *, aliases=None, known_eth_skeys=None, owner_index=None,
+):
     descriptions = {}
     for endpoint in endpoints:
         if not _dot_endpoint_matches_host(
             endpoint["device"], hostname,
-            aliases=aliases, known_eth_skeys=known_eth_skeys,
+            aliases=aliases,
+            known_eth_skeys=known_eth_skeys,
+            owner_index=owner_index,
         ):
             continue
         port = endpoint["port"]
@@ -6821,10 +6922,21 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
     csv_hosts   = _load_csv_hostnames()
     aliases     = _load_eth_device_aliases(dot_file=dot_file)
     yaml_files  = [fname for fname in sorted(os.listdir(dest_dir)) if fname.endswith(".yaml")]
+    yaml_host_list = [fname[:-5] for fname in yaml_files]
     known_eth_skeys = set(csv_hosts) | {
-        sk for fname in yaml_files
-        if (sk := device_identity.short_key(fname[:-5]))
+        sk for yh in yaml_host_list
+        if (sk := device_identity.short_key(yh))
     }
+    owner_index = _build_eth_source_owner_index(
+        [*csv_hosts, *yaml_host_list], aliases=aliases,
+    )
+    for dot_dev in sorted(dot_devices):
+        _resolve_eth_source_owner(dot_dev, owner_index, context="LLDPQ DOT")
+    for endpoint in empty_intents:
+        if isinstance(endpoint, dict) and "device" in endpoint:
+            _resolve_eth_source_owner(
+                endpoint["device"], owner_index, context="P2P description intent",
+            )
     print(f"Loaded dot file: {dot_file}")
 
     if csv_hosts:
@@ -6832,7 +6944,10 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
             h for h in csv_hosts
             if not any(
                 _dot_endpoint_matches_host(
-                    d, h, aliases=aliases, known_eth_skeys=known_eth_skeys,
+                    d, h,
+                    aliases=aliases,
+                    known_eth_skeys=known_eth_skeys,
+                    owner_index=owner_index,
                 )
                 for d in dot_devices
             )
@@ -6858,10 +6973,16 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
         hostname     = fname[:-5]
         fpath        = os.path.join(dest_dir, fname)
         physical_descs = _grep_dot_descriptions(
-            dot_lines, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+            dot_lines, hostname,
+            aliases=aliases,
+            known_eth_skeys=known_eth_skeys,
+            owner_index=owner_index,
         )
         empty_descs = _empty_intent_descriptions(
-            empty_intents, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+            empty_intents, hostname,
+            aliases=aliases,
+            known_eth_skeys=known_eth_skeys,
+            owner_index=owner_index,
         )
         overlap = sorted(set(physical_descs) & set(empty_descs), key=_port_sort_key)
         if overlap:
@@ -6915,12 +7036,13 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
     # Report an empty-peer intent even when no YAML file exists for its
     # device.  Per-file checks above already cover a matching device whose
     # individual port is absent.
-    yaml_host_list = [fname[:-5] for fname in yaml_files]
     for endpoint in empty_intents:
         if any(
             _dot_endpoint_matches_host(
                 endpoint["device"], yh,
-                aliases=aliases, known_eth_skeys=known_eth_skeys,
+                aliases=aliases,
+                known_eth_skeys=known_eth_skeys,
+                owner_index=owner_index,
             )
             for yh in yaml_host_list
         ):
@@ -6962,7 +7084,10 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
         for hostname, ports in sorted(no_desc.items()):
             if not any(
                 _dot_endpoint_matches_host(
-                    d, hostname, aliases=aliases, known_eth_skeys=known_eth_skeys,
+                    d, hostname,
+                    aliases=aliases,
+                    known_eth_skeys=known_eth_skeys,
+                    owner_index=owner_index,
                 )
                 for d in dot_devices
             ):

@@ -218,6 +218,7 @@ def load_csv(csv_file, *, switch_scope="all"):
     if allowed is None:
         raise ValueError(f"unsupported switch scope: {switch_scope!r}")
     devices = {}
+    seen_full_hostnames = {}
     seen_scoped = set()
     with open(csv_file, newline="", encoding="utf-8") as f:
         reader  = csv.reader(f)
@@ -234,6 +235,16 @@ def load_csv(csv_file, *, switch_scope="all"):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
+            raw_hostname = row[_COL_HOSTNAME]
+            if raw_hostname:
+                full_hostname_key = raw_hostname.casefold()
+                if full_hostname_key in seen_full_hostnames:
+                    prev_lineno, prev_hostname = seen_full_hostnames[full_hostname_key]
+                    raise ValueError(
+                        f"第 {lineno} 行 hostname 重复"
+                        f"（与第 {prev_lineno} 行 {prev_hostname!r} 冲突）：{raw_hostname!r}"
+                    )
+                seen_full_hostnames[full_hostname_key] = (lineno, raw_hostname)
             dev_type = _row_type(row, type_col)
             # 服务器行（server_ufm 可能只到 eth0_mac）先跳过，再检查交换机行的列数。
             if dev_type in _SERVER_TYPES:
@@ -248,7 +259,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                 raise ValueError(f"第 {lineno} 行 type={dev_type!r} 无效")
             if dev_type not in allowed:
                 continue
-            hostname = row[_COL_HOSTNAME]
+            hostname = raw_hostname
             eth0_ip  = row[_COL_ETH0_IP]
             eth0_pfx = row[_COL_ETH0_PFX]
             if not hostname or _na(eth0_ip) or _na(eth0_pfx):
@@ -267,11 +278,6 @@ def load_csv(csv_file, *, switch_scope="all"):
                 raise ValueError(f"第 {lineno} 行 hostname 重复：{hostname!r}")
             seen_scoped.add(scoped_key)
             hostname_key = hostname.casefold()
-            dict_key = (
-                hostname_key
-                if hostname_key not in devices
-                else f"{dev_type}:{hostname_key}"
-            )
             eth0_mac = _csv_mac(row[_COL_ETH0_MAC], lineno, "eth0_mac")
             identity_pending = not eth0_mac
             if identity_pending and dev_type not in {"eth", "eth_spx", "spx", "ib", "nvl"}:
@@ -286,7 +292,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                           and not _na(row[_COL_ETH1_PFX])
                           and not _na(row[_COL_ETH1_GW]))
             eth1_mac = _csv_mac(row[_COL_ETH1_MAC], lineno, "eth1_mac")
-            devices[dict_key] = {
+            devices[hostname_key] = {
                 "hostname":     hostname,
                 "dev_type":     dev_type,
                 "template":     row[2],
