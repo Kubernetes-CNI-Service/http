@@ -1,0 +1,2572 @@
+"""Unified P2P workbook parser, endpoint standardizer, and BasicData location extractor (MK-2).
+
+Architecture & boundary notes:
+- Pure shared library module under `ztp/tools/` (R-039 unidirectional boundary: may import `tools.*`
+  and `ztp.tools.*`, NEVER `monitor.*`; no CLI parser or standalone execution guard).
+- Single workbook parsing kernel for both Ethernet DOT/AIR (`b-xlsx_to_dot.py`) and InfiniBand/NVLink
+  CVT (`p2p-to-validation.py`) renderers (v3.1.11 §5.1 / §7 PARSER, Owner Y1 direct cutover without
+  per-project shadow hash state machines).
+- `.13 F01` auxiliary sheet rule: header detection ALWAYS runs first on every candidate worksheet;
+  ONLY when header detection fails AND `sheet.strip().casefold() in AUXILIARY_SHEET_NAMES`
+  (`{"tan fabric", "oob fabric", "oob plan"}`), the sheet is recorded as `status="skipped_auxiliary"`
+  with an informational stderr notice. Auxiliary-named sheets WITH valid link headers are parsed normally.
+- Disambiguation note (`p2p.xlsx::BasicData` vs `Tracker_template_v3.xlsx::BasicData`):
+  Offline project `p2p.xlsx` optional `BasicData` worksheet maps switch/device `Device -> SU/POD`
+  locations (`R-021`, extracted here into `<p2p_stem>-location.json`); online Issue Tracker template
+  `Tracker_template_v3.xlsx` contains a distinct `BasicData` sheet holding ticket dropdown enumerations
+  (`Cable - NV Status`, `Category`, `Fabric`, `Instance`). The two belong to separate workbooks and
+  never read or write each other.
+- `write_all_links_report_csv` emits a human-readable `<p2p_stem>-all-links.csv` inspection report ONLY;
+  ZERO production scripts may read or depend on that CSV.
+"""
+from __future__ import annotations
+
+from collections import Counter, OrderedDict, defaultdict
+import csv
+from dataclasses import dataclass
+import errno
+import hashlib
+from io import BytesIO
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import stat
+import sys
+from types import MappingProxyType
+from typing import Iterable, Mapping, Optional, Sequence, Union
+from xml.etree import ElementTree as ET
+import zipfile
+
+import openpyxl
+
+_REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPOSITORY_ROOT not in sys.path:
+    sys.path.insert(0, _REPOSITORY_ROOT)
+
+from tools import device_identity  # noqa: E402
+from tools.device_identity import AmbiguousNameError, DeviceAliasSnapshot  # noqa: E402
+from tools import p2p_project_rules  # noqa: E402
+from ztp.tools import topology_rules  # noqa: E402
+
+
+# ── Archive & payload safety bounds ──────────────────────────────────────────
+
+MAX_XLSX_ENTRIES: int = 20_000
+MAX_XLSX_UNCOMPRESSED_BYTES: int = 512 * 1024 * 1024
+MAX_XLSX_XML_BYTES: int = 128 * 1024 * 1024
+MAX_LOCATION_JSON_BYTES: int = 16 * 1024 * 1024
+
+LOCATION_JSON_SCHEMA: str = "p2p-device-locations-v1"
+LOCATION_JSON_SCHEMA_VERSION: int = 1
+
+# ── Frozen `.11 §5.1` constants ──────────────────────────────────────────────
+
+AUXILIARY_SHEET_NAMES: frozenset[str] = frozenset({"tan fabric", "oob fabric", "oob plan"})
+INTENTIONAL_EMPTY_TOKENS: frozenset[str] = frozenset({"-", "na", "n/a", "none", "null", "empty"})
+BLANK_OR_ERROR_TOKENS: frozenset[str] = frozenset({"", "#n/a"})
+
+EXCEL_ERROR_TOKENS: frozenset[str] = frozenset({
+    "#n/a",
+    "#ref!",
+    "#value!",
+    "#name?",
+    "#div/0!",
+    "#num!",
+    "#null!",
+    "#error!",
+    "#getting_data",
+})
+
+METADATA_SHEET_NAMES: frozenset[str] = frozenset({
+    "basicdata",
+    "dc floor layout",
+    "nodes",
+    "server profile",
+    "summary",
+    "readme",
+    "cover",
+})
+
+ALL_LINKS_CSV_HEADERS: tuple[str, ...] = (
+    "sheet",
+    "row",
+    "protocol",
+    "is_two_sided_physical",
+    "src_raw_device",
+    "src_raw_port",
+    "src_state",
+    "src_canonical_device",
+    "src_network",
+    "src_short_key",
+    "src_device_type",
+    "src_resolved_port",
+    "src_match_method",
+    "src_confidence",
+    "dst_raw_device",
+    "dst_raw_port",
+    "dst_state",
+    "dst_canonical_device",
+    "dst_network",
+    "dst_short_key",
+    "dst_device_type",
+    "dst_resolved_port",
+    "dst_match_method",
+    "dst_confidence",
+    "diagnostics",
+)
+
+_ETH_SHEET_PREFIXES = ("TAN", "OOB")
+_CL_CS_RE = re.compile(r"CL|CS", re.IGNORECASE)
+_HEADER_PORT_RE = re.compile(r"(?:^|[/ _-])port(?:$|[/ _-])", re.IGNORECASE)
+_BAD_QUOTES = str.maketrans("", "", "‘’“”")
+_FALLBACK_COLS = (6, 7, 12, 13)
+_SECTION_SRC_KEYWORDS = ("source", "src")
+_SECTION_DST_KEYWORDS = ("dest", "dst")
+_NAME_HEADER_KEYS = frozenset({"name", "hostname"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SU_POD_EXPLICIT_RE = re.compile(r"^(su|pod)[\s_-]*([0-9]+)$", re.IGNORECASE)
+_DIGITS_ONLY_RE = re.compile(r"^[0-9]+$")
+_PCI_ADDR_RE = re.compile(r"^(?:[0-9a-fA-F]{4,8}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+_PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+_SERVER_PROFILE_BY_DEVICE_TYPE: Mapping[str, str] = MappingProxyType({
+    "smc-b300": "SMC_B300_CX8",
+    "gigabyte-b300": "GIGABYTE_B300_CX8",
+    "gb300-gpu": "GB300_CX8",
+})
+_CVT_REQUIRED_COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "Nodes": (
+        "FabricId", "Rack", "Unit", "TrayIndex", "NodeName", "NodeType",
+        "NodeOs", "NodeModel", "ServerProfile", "Managed", "CredentialProfile", "IP",
+    ),
+    "DC Floor Layout": (
+        "FabricId", "DataHall", "ScalableUnit", "Rack", "RackType", "RackGroup",
+    ),
+    "Links": (
+        "Protocol", "A-Node", "A-Port", "A-Module-PN", "A-Connector",
+        "A-MPO-Connector", "Z-Node", "Z-Port", "Z-MPO-Connector", "Source-Ref",
+    ),
+    "Server Profile": (
+        "ServerProfile", "PhysicalPort", "RDMAName", "CustomNICName", "NICOSName", "PCIAddress",
+    ),
+})
+_GENERIC_BARE_ROLES = frozenset({
+    "sw", "switch", "leaf", "spine", "core", "border", "fw", "firewall",
+    "tor", "oob", "tan", "ib", "nvl", "node", "host", "srv", "server", "gpu", "ufm",
+})
+
+
+class ConversionError(ValueError, RuntimeError):
+    """Raised when an XLSX archive, worksheet header, or location binding fails validation."""
+
+
+# ── Frozen `.11 §5.1` dataclasses ────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class RawEndpoint:
+    raw_device: str
+    raw_port: str
+    state: str                    # "real" | "intentional_empty" | "blank_or_na_error"
+    floor: str = ""
+    rack: str = ""
+    unit: str = ""
+
+
+@dataclass(frozen=True)
+class StandardizedEndpoint:
+    raw_device: str
+    raw_port: str
+    canonical_device: str         # matched CSV/alias/prefix target, or raw_device when standalone/unmatched
+    network: str                  # "eth" | "ib" | "nvl" | "unknown"
+    short_key: str
+    device_type: str              # resolved via ztp.tools.topology_rules.resolve_inventory_device_type
+    resolved_port: str            # OS/logical port via 02-port-mapping.log / splitter / Server Profile
+    match_method: str             # "exact" | "alias" | "location_prefix" | "raw_unmatched" | "empty"
+    confidence: float             # 1.0 exact/alias, <1.0 prefix, 0.0 unmatched
+
+
+@dataclass(frozen=True)
+class StandardizedLinkRow:
+    sheet: str
+    row: int
+    protocol: str                 # "eth" | "ib" | "nvl" | "unknown"
+    src_raw: RawEndpoint
+    dst_raw: RawEndpoint
+    src: StandardizedEndpoint
+    dst: StandardizedEndpoint
+    is_two_sided_physical: bool
+    diagnostics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SheetParseSummary:
+    sheet: str
+    status: str                   # "parsed" | "skipped_auxiliary" | "skipped_unmatched" | "low_confidence"
+    header_row: Optional[int]
+    selected_name_label: str
+    row_count: int
+    confidence: float
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class LocationRecord:
+    device_key: str               # normalized short_key
+    network: str                  # "eth" | "ib" | "nvl" | "any"
+    location: str                 # "SU<N>" | "POD<N>" | "Core"
+    raw_values: tuple[str, ...]
+    conflict: bool = False
+
+
+@dataclass(frozen=True)
+class P2PStandardizedModel:
+    workbook_path: Path
+    workbook_sha256: str
+    sheets: tuple[SheetParseSummary, ...]
+    links: tuple[StandardizedLinkRow, ...]
+    splitter_profiles: Mapping[tuple[str, str], str]
+    splitter_warnings: tuple[str, ...]
+    unknown_devices: frozenset[str]
+    unchecked_link_count: int     # deduplicated raw physical wire count where either end is unknown/unmapped
+    locations: Mapping[str, LocationRecord]
+    location_payload: Mapping[str, object]
+    diagnostics: tuple[str, ...]
+
+
+# Compatibility type aliases for downstream callers
+DeviceLocationEntry = LocationRecord
+LocationMap = Mapping[str, LocationRecord]
+StandardizedWorkbook = P2PStandardizedModel
+
+
+@dataclass(frozen=True)
+class _EndpointSide:
+    names: tuple[int, ...]
+    port: int
+
+
+@dataclass(frozen=True)
+class _DetectedSheetLayout:
+    header_row_1based: int
+    header_values: Mapping[int, str]
+    src_side: _EndpointSide
+    dst_side: _EndpointSide
+    detected_columns: bool
+
+
+# ── Safe ZIP/XLSX archive pre-validation ─────────────────────────────────────
+
+
+def _validate_zip_member_path(filename: str) -> None:
+    if (
+        not filename
+        or "\x00" in filename
+        or "\\" in filename
+        or filename.startswith("/")
+        or any(ord(ch) < 32 for ch in filename)
+    ):
+        raise ConversionError(f"unsafe XLSX archive member path: {filename!r}")
+    parts = PurePosixPath(filename).parts
+    if not parts or ".." in parts or "." in parts or any(":" in part for part in parts):
+        raise ConversionError(f"unsafe XLSX archive member path: {filename!r}")
+
+
+def _validate_zip_handle(archive: zipfile.ZipFile) -> None:
+    members = archive.infolist()
+    if len(members) > MAX_XLSX_ENTRIES:
+        raise ConversionError(f"XLSX contains too many ZIP entries (>{MAX_XLSX_ENTRIES})")
+
+    names = [member.filename for member in members]
+    if len(names) != len(set(names)):
+        raise ConversionError("XLSX contains duplicate ZIP member names")
+
+    declared_total = 0
+    for member in members:
+        _validate_zip_member_path(member.filename)
+        unix_filetype = (member.external_attr >> 16) & 0o170000
+        if unix_filetype == stat.S_IFLNK:
+            raise ConversionError(f"unsafe symlink entry in XLSX archive: {member.filename!r}")
+        if member.file_size < 0:
+            raise ConversionError(f"invalid negative ZIP entry size in XLSX: {member.filename!r}")
+        declared_total += member.file_size
+        if declared_total > MAX_XLSX_UNCOMPRESSED_BYTES:
+            raise ConversionError(
+                f"XLSX uncompressed content exceeds {MAX_XLSX_UNCOMPRESSED_BYTES} bytes"
+            )
+        if member.filename.casefold().endswith((".xml", ".rels")) and member.file_size > MAX_XLSX_XML_BYTES:
+            raise ConversionError(f"XLSX XML part is too large: {member.filename!r}")
+
+    name_set = set(names)
+    if "[Content_Types].xml" not in name_set or "xl/workbook.xml" not in name_set:
+        raise ConversionError("invalid XLSX archive: missing [Content_Types].xml or xl/workbook.xml")
+
+    actual_total = 0
+    workbook_rels_bytes: Optional[bytes] = None
+    for member in members:
+        is_xml = member.filename.casefold().endswith((".xml", ".rels"))
+        member_bytes = 0
+        xml_chunks: list[bytes] = [] if is_xml else []
+        try:
+            with archive.open(member, "r") as entry_stream:
+                while True:
+                    chunk = entry_stream.read(65536)
+                    if not chunk:
+                        break
+                    chunk_len = len(chunk)
+                    member_bytes += chunk_len
+                    actual_total += chunk_len
+                    if actual_total > MAX_XLSX_UNCOMPRESSED_BYTES:
+                        raise ConversionError(
+                            f"XLSX uncompressed content exceeds {MAX_XLSX_UNCOMPRESSED_BYTES} bytes"
+                        )
+                    if is_xml:
+                        if member_bytes > MAX_XLSX_XML_BYTES:
+                            raise ConversionError(f"XLSX XML part is too large: {member.filename!r}")
+                        xml_chunks.append(chunk)
+        except ConversionError:
+            raise
+        except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile, EOFError) as exc:
+            raise ConversionError(f"corrupt XLSX ZIP stream in {member.filename!r}: {exc}") from exc
+
+        if is_xml:
+            xml_data = b"".join(xml_chunks)
+            lowered_head = xml_data[:65536].lower()
+            if b"<!doctype" in lowered_head or b"<!entity" in lowered_head:
+                raise ConversionError(
+                    f"unsafe XML DOCTYPE/ENTITY declaration in XLSX part: {member.filename!r}"
+                )
+            if member.filename == "xl/_rels/workbook.xml.rels":
+                workbook_rels_bytes = xml_data
+
+    if workbook_rels_bytes is not None:
+        try:
+            rel_root = ET.fromstring(workbook_rels_bytes)
+        except ET.ParseError as exc:
+            raise ConversionError(f"invalid workbook relationships XML: {exc}") from exc
+        for item in rel_root.findall(f"{{{_PACKAGE_REL_NS}}}Relationship"):
+            rel_type = item.attrib.get("Type", "")
+            if not rel_type.endswith("/worksheet"):
+                continue
+            target = item.attrib.get("Target", "")
+            if not target or "\\" in target:
+                raise ConversionError(f"unsafe XLSX worksheet relationship: {target!r}")
+            if target.startswith("/"):
+                part = target.lstrip("/")
+            else:
+                target_path = PurePosixPath(target)
+                if ".." in target_path.parts:
+                    raise ConversionError(f"unsafe XLSX worksheet relationship: {target!r}")
+                part = str(PurePosixPath("xl") / target_path)
+            part_path = PurePosixPath(part)
+            if ".." in part_path.parts or not part.startswith("xl/") or part not in name_set:
+                raise ConversionError(f"invalid XLSX worksheet part: {part!r}")
+
+
+def validate_xlsx_archive(archive: Union[zipfile.ZipFile, Path, str, bytes]) -> None:
+    """Bound ZIP/XML resource use and verify member path safety before parsing an XLSX workbook."""
+    if isinstance(archive, zipfile.ZipFile):
+        _validate_zip_handle(archive)
+        return
+    try:
+        if isinstance(archive, (bytes, bytearray, memoryview)):
+            with zipfile.ZipFile(BytesIO(bytes(archive)), "r") as zf:
+                _validate_zip_handle(zf)
+        else:
+            path = Path(archive)
+            if not path.is_file():
+                raise ConversionError(f"XLSX file not found: {path}")
+            if path.stat().st_size > MAX_XLSX_UNCOMPRESSED_BYTES:
+                raise ConversionError(f"XLSX archive exceeds size bound: {path}")
+            with zipfile.ZipFile(path, "r") as zf:
+                _validate_zip_handle(zf)
+    except ConversionError:
+        raise
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError) as exc:
+        raise ConversionError(f"invalid or corrupt XLSX archive: {exc}") from exc
+
+
+def _read_verified_xlsx_bytes(
+    workbook_path: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+) -> tuple[Path, bytes, str]:
+    path = Path(workbook_path)
+    try:
+        if not path.is_file():
+            raise ConversionError(f"input XLSX not found: {path}")
+        size = path.stat().st_size
+        if size > MAX_XLSX_UNCOMPRESSED_BYTES:
+            raise ConversionError(f"input XLSX exceeds size bound: {path}")
+        raw_bytes = path.read_bytes()
+    except ConversionError:
+        raise
+    except OSError as exc:
+        raise ConversionError(f"cannot read input XLSX {path}: {exc}") from exc
+
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 is not None:
+        norm_expected = expected_sha256.strip().casefold()
+        if not _SHA256_RE.fullmatch(norm_expected):
+            raise ConversionError(f"invalid expected_sha256 digest: {expected_sha256!r}")
+        if digest != norm_expected:
+            raise ConversionError(
+                f"P2P input {path} sha256 mismatch (actual {digest}, expected {norm_expected})"
+            )
+    validate_xlsx_archive(raw_bytes)
+    return path, raw_bytes, digest
+
+
+# ── Cell & text helpers ──────────────────────────────────────────────────────
+
+
+def _clean_cell(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    return str(value).translate(_BAD_QUOTES).strip()
+
+
+def _normalize_header(value: object) -> str:
+    return re.sub(r"\s+", " ", _clean_cell(value)).casefold()
+
+
+def _name_header_key(value: object) -> str:
+    return re.sub(r"[\s_-]+", "", _clean_cell(value)).casefold()
+
+
+def _is_port_header(value: object) -> bool:
+    header = _normalize_header(value)
+    return bool(header) and ("port" in header or bool(_HEADER_PORT_RE.search(header)))
+
+
+def _natural_sort_parts(value: str) -> list[tuple[int, object]]:
+    return [
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", value)
+    ]
+
+
+def classify_cell_token(value: object) -> str:
+    """Classify a single cell into `'real' | 'intentional_empty' | 'blank_or_na_error'`."""
+    cleaned = _clean_cell(value)
+    norm = cleaned.casefold()
+    if norm in INTENTIONAL_EMPTY_TOKENS:
+        return "intentional_empty"
+    if norm in BLANK_OR_ERROR_TOKENS or norm in EXCEL_ERROR_TOKENS:
+        return "blank_or_na_error"
+    return "real"
+
+
+def classify_raw_endpoint(
+    raw_device: object,
+    raw_port: object,
+    *,
+    floor: object = "",
+    rack: object = "",
+    unit: object = "",
+) -> tuple[RawEndpoint, Optional[str]]:
+    """Classify one `(device, port)` endpoint and report partial-endpoint errors if any."""
+    dev_str = _clean_cell(raw_device)
+    port_str = _clean_cell(raw_port)
+    floor_str = _clean_cell(floor)
+    rack_str = _clean_cell(rack)
+    unit_str = _clean_cell(unit)
+
+    dev_kind = classify_cell_token(dev_str)
+    port_kind = classify_cell_token(port_str)
+
+    if dev_kind == "real" and port_kind == "real":
+        return RawEndpoint(dev_str, port_str, "real", floor_str, rack_str, unit_str), None
+
+    if dev_kind != "real" and port_kind != "real":
+        has_error_token = (
+            dev_str.casefold() in EXCEL_ERROR_TOKENS
+            or port_str.casefold() in EXCEL_ERROR_TOKENS
+        )
+        if not has_error_token and (dev_kind == "intentional_empty" or port_kind == "intentional_empty"):
+            return (
+                RawEndpoint(dev_str, port_str, "intentional_empty", floor_str, rack_str, unit_str),
+                None,
+            )
+        reason = None
+        if dev_str or port_str:
+            reason = f"blank_or_na_error endpoint (device={dev_str!r}, port={port_str!r})"
+        return (
+            RawEndpoint(dev_str, port_str, "blank_or_na_error", floor_str, rack_str, unit_str),
+            reason,
+        )
+
+    partial_msg = f"端点只填写了一部分 (partial endpoint): device={dev_str!r}, port={port_str!r}"
+    return (
+        RawEndpoint(dev_str, port_str, "blank_or_na_error", floor_str, rack_str, unit_str),
+        partial_msg,
+    )
+
+
+# ── `R-021 LOCATION`: BasicData `SU/POD` normalization, extraction & JSON I/O ─
+
+
+def _header_default_prefix(header_label: str) -> str:
+    norm = re.sub(r"\s*/\s*", "/", re.sub(r"\s+", " ", str(header_label or "").strip())).casefold()
+    if norm in {"pod", "pod/su"}:
+        return "POD"
+    return "SU"
+
+
+def normalize_su_pod(raw_value: object, header_label: str) -> tuple[str, Optional[str]]:
+    """Normalize integer/SU/POD token stripping leading zeros ('SU02'->'SU2', '010' under SU->'SU10', '02' under POD->'POD2').
+    Reject booleans, fractional floats, formulas, blanks -> return ('Core', reason).
+    """
+    if raw_value is None:
+        return ("Core", "blank")
+    if isinstance(raw_value, bool):
+        return ("Core", "boolean")
+
+    prefix_default = _header_default_prefix(header_label)
+    if isinstance(raw_value, int):
+        if raw_value < 0:
+            return ("Core", f"negative_integer:{raw_value}")
+        return (f"{prefix_default}{raw_value}", None)
+
+    if isinstance(raw_value, float):
+        if not math.isfinite(raw_value):
+            return ("Core", "non_finite_float")
+        if not raw_value.is_integer():
+            return ("Core", f"fractional_float:{raw_value}")
+        int_val = int(raw_value)
+        if int_val < 0:
+            return ("Core", f"negative_integer:{int_val}")
+        return (f"{prefix_default}{int_val}", None)
+
+    if not isinstance(raw_value, str):
+        return ("Core", f"unsupported_type:{type(raw_value).__name__}")
+
+    text = raw_value.translate(_BAD_QUOTES).strip()
+    if not text:
+        return ("Core", "blank")
+    if text.startswith("="):
+        return ("Core", f"formula:{text!r}")
+    lowered = text.casefold()
+    if lowered in {"true", "false"}:
+        return ("Core", f"boolean:{text!r}")
+    if lowered in EXCEL_ERROR_TOKENS:
+        return ("Core", f"excel_error:{text!r}")
+    if lowered == "core":
+        return ("Core", None)
+
+    explicit = _SU_POD_EXPLICIT_RE.fullmatch(text)
+    if explicit:
+        kind = explicit.group(1).upper()
+        number = int(explicit.group(2))
+        return (f"{kind}{number}", None)
+
+    if _DIGITS_ONLY_RE.fullmatch(text):
+        number = int(text)
+        return (f"{prefix_default}{number}", None)
+
+    return ("Core", f"unrecognized_location:{text!r}")
+
+
+def natural_location_sort_key(location: str, *, is_air: bool = False) -> tuple[int, int, int, str]:
+    """Sort order: AIR partition -> SU numeric (SU2 < SU10) -> POD numeric (POD1 < POD10) -> Core -> lexical tie."""
+    air_rank = 0 if is_air else 1
+    cleaned = str(location or "").strip()
+    match = _SU_POD_EXPLICIT_RE.fullmatch(cleaned)
+    if match:
+        prefix = match.group(1).upper()
+        num = int(match.group(2))
+        if prefix == "SU":
+            return (air_rank, 0, num, f"su{num}")
+        return (air_rank, 1, num, f"pod{num}")
+    if not cleaned or cleaned.casefold() == "core":
+        return (air_rank, 2, 0, "core")
+    return (air_rank, 3, 0, cleaned.casefold())
+
+
+def _is_basicdata_location_header(raw_cell: object) -> Optional[str]:
+    if not isinstance(raw_cell, str):
+        return None
+    text = raw_cell.translate(_BAD_QUOTES).strip()
+    if not text or text.startswith("="):
+        return None
+    norm = re.sub(r"\s*/\s*", "/", re.sub(r"\s+", " ", text)).casefold()
+    if norm in {"su", "pod", "su/pod", "pod/su"}:
+        return norm
+    return None
+
+
+def _is_basicdata_device_header(raw_cell: object) -> bool:
+    if not isinstance(raw_cell, str):
+        return False
+    text = raw_cell.translate(_BAD_QUOTES).strip()
+    if not text or text.startswith("="):
+        return False
+    norm_words = re.sub(r"[\s_-]+", " ", text).strip().casefold()
+    if norm_words in {"port name", "cable name", "model name", "rack name", "floor name"}:
+        return False
+    if "name" in norm_words:
+        return True
+    compact = norm_words.replace(" ", "")
+    return compact in {"device", "devices", "switch", "switches", "host", "node"}
+
+
+def _load_csv_device_candidates(devices_csv_path: Optional[Path]) -> list[tuple[str, str]]:
+    if devices_csv_path is None:
+        return []
+    path = Path(devices_csv_path)
+    if not path.is_file():
+        return []
+    candidates: list[tuple[str, str]] = []
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames:
+                return []
+            field_map = {name.strip().casefold(): name for name in reader.fieldnames if name}
+            host_col = field_map.get("hostname")
+            type_col = field_map.get("type")
+            if host_col is None:
+                raise ConversionError(f"{path} has no hostname column")
+            for row in reader:
+                raw_host = _clean_cell(row.get(host_col, ""))
+                if not raw_host or raw_host.startswith("#"):
+                    continue
+                raw_type = _clean_cell(row.get(type_col, "")) if type_col is not None else ""
+                try:
+                    net = device_identity.device_network_from_type(raw_type)
+                except ValueError:
+                    continue
+                if device_identity.short_key(raw_host):
+                    candidates.append((net, raw_host))
+    except ConversionError:
+        raise
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        raise ConversionError(f"invalid devices CSV {path}: {exc}") from exc
+    return candidates
+
+
+def _resolve_basicdata_identity(
+    raw_device: str,
+    csv_candidates: Sequence[tuple[str, str]],
+    aliases: Optional[DeviceAliasSnapshot],
+) -> tuple[str, str, Optional[str]]:
+    """Return `(network_or_any, canonical_short_key, diagnostic)` for a BasicData device cell."""
+    raw_skey = device_identity.short_key(raw_device)
+    if not raw_skey:
+        return ("any", "", None)
+
+    if csv_candidates:
+        per_net_matches: list[tuple[str, str]] = []
+        for net in ("eth", "ib", "nvl", "server"):
+            try:
+                matched = device_identity.resolve_with_aliases(
+                    raw_device, csv_candidates, aliases, network=net
+                )
+            except AmbiguousNameError as exc:
+                raise ConversionError(
+                    f"BasicData device {raw_device!r} is ambiguous within network {net}: {exc}"
+                ) from exc
+            if matched is not None:
+                per_net_matches.append(matched)
+
+        if len(per_net_matches) == 1:
+            matched_net, matched_host = per_net_matches[0]
+            out_net = matched_net if matched_net in {"eth", "ib", "nvl"} else "any"
+            return (out_net, device_identity.short_key(matched_host), None)
+
+        if len(per_net_matches) > 1:
+            exact_nets = [
+                (m_net, m_host)
+                for m_net, m_host in per_net_matches
+                if device_identity.short_key(m_host) == raw_skey
+            ]
+            if len(exact_nets) > 1:
+                return ("any", raw_skey, None)
+            formatted = ", ".join(f"{n}:{h}" for n, h in per_net_matches)
+            raise ConversionError(
+                f"BasicData alias {raw_device!r} is ambiguous across networks: {formatted}"
+            )
+
+    if aliases is not None:
+        for tok in (device_identity.normalize_alias_token(raw_device), raw_skey):
+            if tok and tok in aliases.alias_to_canonical:
+                canon_norm = aliases.alias_to_canonical[tok]
+                canon_display = aliases.display_canonical.get(canon_norm, canon_norm)
+                return ("any", device_identity.short_key(canon_display), None)
+
+    return ("any", raw_skey, None)
+
+
+def _extract_basicdata_from_bytes(
+    workbook_path: Path,
+    raw_bytes: bytes,
+    workbook_sha256: str,
+    *,
+    csv_candidates: Sequence[tuple[str, str]],
+    aliases: Optional[DeviceAliasSnapshot],
+) -> tuple[dict[str, object], Mapping[str, LocationRecord]]:
+    """Internal BasicData extractor operating on pre-validated workbook bytes.
+
+    Offline `p2p.xlsx::BasicData` maps `Device -> SU/POD` (R-021), distinct from
+    online `Tracker_template_v3.xlsx::BasicData` ticket dropdown enumerations.
+    """
+    source_meta = {
+        "path": os.fspath(workbook_path),
+        "name": workbook_path.name,
+        "sha256": workbook_sha256,
+    }
+    diagnostics: list[str] = []
+
+    try:
+        wb = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=False)
+    except Exception as exc:
+        raise ConversionError(f"failed to open workbook {workbook_path} for BasicData: {exc}") from exc
+
+    try:
+        matched_sheets = [
+            name for name in wb.sheetnames if name.strip().casefold() == "basicdata"
+        ]
+        if not matched_sheets:
+            payload: dict[str, object] = {
+                "schema": LOCATION_JSON_SCHEMA,
+                "schema_version": LOCATION_JSON_SCHEMA_VERSION,
+                "source_p2p": source_meta,
+                "sheet_name": None,
+                "status": "missing_sheet",
+                "locations": {},
+                "scoped_locations": {},
+                "diagnostics": ["BasicData worksheet not found in workbook; defaulting to Core"],
+            }
+            return payload, MappingProxyType({})
+
+        if len(matched_sheets) > 1:
+            raise ConversionError(
+                f"multiple BasicData worksheets in {workbook_path}: {matched_sheets!r}"
+            )
+
+        sheet_name = matched_sheets[0]
+        ws = wb[sheet_name]
+
+        active_loc_col: Optional[int] = None
+        active_loc_header: str = ""
+        active_name_cols: tuple[int, ...] = ()
+        subtable_count = 0
+
+        # key -> list of (normalized_loc, raw_loc_str, reason, row_number, net)
+        observations: dict[str, list[tuple[str, str, Optional[str], int, str]]] = defaultdict(list)
+        scoped_observations: dict[tuple[str, str], list[tuple[str, str, Optional[str], int]]] = defaultdict(list)
+
+        for row_number, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
+            if not row_vals or all(v is None or str(v).strip() == "" for v in row_vals):
+                continue
+
+            loc_headers: list[tuple[int, str]] = []
+            dev_cols: list[int] = []
+            for col_idx, cell_val in enumerate(row_vals):
+                loc_hdr = _is_basicdata_location_header(cell_val)
+                if loc_hdr is not None:
+                    loc_headers.append((col_idx, loc_hdr))
+                if _is_basicdata_device_header(cell_val):
+                    dev_cols.append(col_idx)
+
+            if loc_headers:
+                chosen_loc_col, chosen_loc_hdr = loc_headers[0]
+                chosen_dev_cols = tuple(c for c in dev_cols if c != chosen_loc_col)
+                if chosen_dev_cols:
+                    active_loc_col = chosen_loc_col
+                    active_loc_header = chosen_loc_hdr
+                    active_name_cols = chosen_dev_cols
+                    subtable_count += 1
+                    continue
+
+            if active_loc_col is None:
+                continue
+
+            raw_loc_val = row_vals[active_loc_col] if active_loc_col < len(row_vals) else None
+            raw_loc_repr = "" if raw_loc_val is None else str(raw_loc_val).strip()
+
+            for name_col in active_name_cols:
+                if name_col >= len(row_vals):
+                    continue
+                raw_dev_cell = row_vals[name_col]
+                if raw_dev_cell is None:
+                    continue
+                if isinstance(raw_dev_cell, str) and raw_dev_cell.strip().startswith("="):
+                    diagnostics.append(
+                        f"BasicData row {row_number} col {name_col + 1}: formula in device column ignored"
+                    )
+                    continue
+                dev_text = _clean_cell(raw_dev_cell)
+                if classify_cell_token(dev_text) != "real":
+                    continue
+
+                norm_loc, loc_reason = normalize_su_pod(raw_loc_val, active_loc_header)
+                net, skey, id_diag = _resolve_basicdata_identity(dev_text, csv_candidates, aliases)
+                if id_diag:
+                    diagnostics.append(id_diag)
+                if not skey:
+                    continue
+
+                observations[skey].append((norm_loc, raw_loc_repr, loc_reason, row_number, net))
+                if net in {"eth", "ib", "nvl"}:
+                    scoped_observations[(net, skey)].append((norm_loc, raw_loc_repr, loc_reason, row_number))
+    finally:
+        wb.close()
+
+    if subtable_count == 0:
+        diagnostics.append(
+            f"BasicData sheet {sheet_name!r} contains no valid SU/POD + Name/Hostname header row"
+        )
+        payload = {
+            "schema": LOCATION_JSON_SCHEMA,
+            "schema_version": LOCATION_JSON_SCHEMA_VERSION,
+            "source_p2p": source_meta,
+            "sheet_name": sheet_name,
+            "status": "no_location_table",
+            "locations": {},
+            "scoped_locations": {},
+            "diagnostics": diagnostics,
+        }
+        return payload, MappingProxyType({})
+
+    locations_dict: dict[str, str] = {}
+    records_dict: dict[str, LocationRecord] = {}
+
+    for skey in sorted(observations):
+        obs_list = observations[skey]
+        valid_set = {item[0] for item in obs_list if item[0] != "Core"}
+        valid_sorted = sorted(valid_set, key=lambda loc: natural_location_sort_key(loc))
+        raw_vals = tuple(item[1] for item in obs_list if item[1])
+        nets = {item[4] for item in obs_list if item[4] != "any"}
+        rec_net = next(iter(nets)) if len(nets) == 1 else "any"
+
+        for norm_loc, raw_str, reason, rno, _net in obs_list:
+            if reason is not None and reason != "blank":
+                diagnostics.append(
+                    f"BasicData row {rno}: device {skey!r} invalid location {raw_str!r} ({reason}) -> Core"
+                )
+
+        if len(valid_sorted) == 1:
+            final_loc = valid_sorted[0]
+            conflict = False
+        elif len(valid_sorted) > 1:
+            final_loc = "Core"
+            conflict = True
+            diagnostics.append(
+                f"BasicData location conflict for device {skey!r}: {', '.join(valid_sorted)} -> Core"
+            )
+        else:
+            final_loc = "Core"
+            conflict = False
+
+        locations_dict[skey] = final_loc
+        records_dict[skey] = LocationRecord(
+            device_key=skey,
+            network=rec_net,
+            location=final_loc,
+            raw_values=raw_vals,
+            conflict=conflict,
+        )
+
+    scoped_dict: dict[str, str] = {}
+    for (net, skey) in sorted(scoped_observations):
+        sobs = scoped_observations[(net, skey)]
+        svalid = sorted(
+            {item[0] for item in sobs if item[0] != "Core"},
+            key=lambda loc: natural_location_sort_key(loc),
+        )
+        if len(svalid) == 1:
+            scoped_dict[f"{net}:{skey}"] = svalid[0]
+        elif len(svalid) > 1:
+            scoped_dict[f"{net}:{skey}"] = "Core"
+            if not records_dict[skey].conflict:
+                diagnostics.append(
+                    f"BasicData scoped location conflict for {net}:{skey}: {', '.join(svalid)} -> Core"
+                )
+        else:
+            scoped_dict[f"{net}:{skey}"] = "Core"
+
+    payload = {
+        "schema": LOCATION_JSON_SCHEMA,
+        "schema_version": LOCATION_JSON_SCHEMA_VERSION,
+        "source_p2p": source_meta,
+        "sheet_name": sheet_name,
+        "status": "loaded",
+        "locations": locations_dict,
+        "scoped_locations": scoped_dict,
+        "diagnostics": diagnostics,
+    }
+    return payload, MappingProxyType(records_dict)
+
+
+def extract_basicdata_locations(
+    workbook_path: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+    devices_csv_path: Optional[Path] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+) -> dict[str, object]:
+    """Select unique stripped/casefolded `BasicData` sheet (0 -> status='missing_sheet', >1 -> ConversionError).
+    Re-detect header row (`SU/POD`/`SU`/`POD`/`POD/SU` + `Name`/`Hostname`) for EVERY stacked sub-table; never carry column indices across sub-tables!
+    Conflicting valid locations for the same device resolve to 'Core' with diagnostic entry.
+    Returns JSON-serializable dict (`schema_version=1`, `source_p2p={'path', 'sha256'}`, `sheet_name`, `status`, `locations`, `scoped_locations`, `diagnostics`).
+    """
+    path, raw_bytes, digest = _read_verified_xlsx_bytes(
+        workbook_path, expected_sha256=expected_sha256
+    )
+    csv_candidates = _load_csv_device_candidates(devices_csv_path)
+    payload, _records = _extract_basicdata_from_bytes(
+        path,
+        raw_bytes,
+        digest,
+        csv_candidates=csv_candidates,
+        aliases=aliases,
+    )
+    return payload
+
+
+def _atomic_write_regular_bytes(output_path: Path, data: bytes, *, mode: int = 0o644) -> None:
+    target = Path(output_path)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing = target.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)):
+        raise ConversionError(f"refusing to overwrite non-regular path: {target}")
+
+    tmp_name = f".{target.name}.{secrets.token_hex(12)}.tmp"
+    tmp_path = parent / tmp_name
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(tmp_path, open_flags, 0o600)
+    replaced = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, target)
+        replaced = True
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dir_fd = os.open(parent, dir_flags)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    finally:
+        if not replaced:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def write_location_json(output_path: Path, payload: Mapping[str, object]) -> None:
+    """Atomically write `<p2p_stem>-location.json` (0644 before fsync + os.replace)."""
+    doc = dict(payload)
+    doc.setdefault("schema", LOCATION_JSON_SCHEMA)
+    doc.setdefault("schema_version", LOCATION_JSON_SCHEMA_VERSION)
+    serialized = (
+        json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    _atomic_write_regular_bytes(Path(output_path), serialized, mode=0o644)
+
+
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, val in pairs:
+        if key in result:
+            raise ConversionError(f"duplicate JSON key in location file: {key!r}")
+        result[key] = val
+    return result
+
+
+def _reject_json_nan_constant(token: str) -> object:
+    raise ConversionError(f"non-standard JSON numeric token rejected: {token!r}")
+
+
+def _is_valid_normalized_location(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value == "Core":
+        return True
+    m = re.fullmatch(r"(SU|POD)([0-9]+)", value)
+    if not m:
+        return False
+    digits = m.group(2)
+    return digits == str(int(digits))
+
+
+def read_location_json(
+    input_path: Path,
+    *,
+    expected_p2p_sha256: Optional[str] = None,
+    allow_missing: bool = False,
+) -> dict[str, object]:
+    """Safely load and validate `<p2p_stem>-location.json`, enforcing `expected_p2p_sha256` when given."""
+    path = Path(input_path)
+    try:
+        outer = path.lstat()
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return {
+                "schema": LOCATION_JSON_SCHEMA,
+                "schema_version": LOCATION_JSON_SCHEMA_VERSION,
+                "source_p2p": None,
+                "sheet_name": None,
+                "status": "missing_file",
+                "locations": {},
+                "scoped_locations": {},
+                "diagnostics": ["location JSON not found; defaulting to Core"],
+            }
+        raise ConversionError(f"location JSON not found: {path}") from exc
+
+    if stat.S_ISLNK(outer.st_mode) or not stat.S_ISREG(outer.st_mode):
+        raise ConversionError(f"location JSON must be a regular non-symlink file: {path}")
+    if outer.st_size > MAX_LOCATION_JSON_BYTES:
+        raise ConversionError(f"location JSON exceeds size limit: {path}")
+
+    open_flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ConversionError(f"location JSON symlink rejected: {path}") from exc
+        raise ConversionError(f"cannot open location JSON {path}: {exc}") from exc
+
+    try:
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode) or held.st_size > MAX_LOCATION_JSON_BYTES:
+            raise ConversionError(f"unsafe location JSON descriptor: {path}")
+        raw = os.read(fd, MAX_LOCATION_JSON_BYTES + 1)
+        if len(raw) > MAX_LOCATION_JSON_BYTES:
+            raise ConversionError(f"location JSON exceeds size limit: {path}")
+    finally:
+        os.close(fd)
+
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_json_nan_constant,
+        )
+    except ConversionError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ConversionError(f"invalid location JSON {path}: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ConversionError(f"location JSON root must be an object: {path}")
+    schema = parsed.get("schema")
+    schema_version = parsed.get("schema_version")
+    if schema is not None and schema != LOCATION_JSON_SCHEMA:
+        raise ConversionError(f"unsupported location JSON schema {schema!r} in {path}")
+    if schema_version != LOCATION_JSON_SCHEMA_VERSION:
+        raise ConversionError(f"unsupported location JSON schema_version {schema_version!r} in {path}")
+
+    source_p2p = parsed.get("source_p2p")
+    if not isinstance(source_p2p, dict):
+        raise ConversionError(f"location JSON missing source_p2p object: {path}")
+    actual_sha = source_p2p.get("sha256")
+    if not isinstance(actual_sha, str) or not _SHA256_RE.fullmatch(actual_sha):
+        raise ConversionError(f"location JSON has invalid source_p2p.sha256: {path}")
+    if expected_p2p_sha256 is not None:
+        norm_expected = expected_p2p_sha256.strip().casefold()
+        if not _SHA256_RE.fullmatch(norm_expected) or actual_sha != norm_expected:
+            raise ConversionError(
+                f"stale or mismatched location JSON {path}: source_p2p.sha256={actual_sha} != expected {norm_expected}"
+            )
+
+    for map_key in ("locations", "scoped_locations"):
+        mapping = parsed.get(map_key)
+        if not isinstance(mapping, dict):
+            raise ConversionError(f"location JSON {map_key} must be an object: {path}")
+        for dev_k, loc_v in mapping.items():
+            if not isinstance(dev_k, str) or not _is_valid_normalized_location(loc_v):
+                raise ConversionError(
+                    f"invalid entry in location JSON {map_key}: {dev_k!r} -> {loc_v!r}"
+                )
+
+    diagnostics = parsed.get("diagnostics", [])
+    if not isinstance(diagnostics, list) or not all(isinstance(d, str) for d in diagnostics):
+        raise ConversionError(f"location JSON diagnostics must be list[str]: {path}")
+
+    parsed.setdefault("schema", LOCATION_JSON_SCHEMA)
+    return parsed
+
+
+def lookup_device_location(
+    location_payload: Mapping[str, object],
+    device_name: str,
+    *,
+    network: Optional[str] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+) -> str:
+    """Resolve `device_name` to `'SU<N>' | 'POD<N>' | 'Core'` from a loaded location payload."""
+    skey = device_identity.short_key(device_name or "")
+    if not skey:
+        return "Core"
+    scoped = location_payload.get("scoped_locations")
+    locations = location_payload.get("locations")
+    scoped_map = scoped if isinstance(scoped, Mapping) else {}
+    loc_map = locations if isinstance(locations, Mapping) else {}
+
+    candidate_keys = [skey]
+    if aliases is not None:
+        for tok in (device_identity.normalize_alias_token(device_name), skey):
+            owner = aliases.alias_to_canonical.get(tok)
+            if owner:
+                owner_skey = device_identity.short_key(owner)
+                if owner_skey and owner_skey not in candidate_keys:
+                    candidate_keys.append(owner_skey)
+
+    if network is not None:
+        net = network.strip().casefold()
+        for ck in candidate_keys:
+            val = scoped_map.get(f"{net}:{ck}")
+            if isinstance(val, str) and val:
+                return val
+
+    for ck in candidate_keys:
+        val = loc_map.get(ck)
+        if isinstance(val, str) and val:
+            return val
+    return "Core"
+
+
+# ── Endpoint device matching (`exact` -> `alias` -> `location_prefix` -> `raw_unmatched`) ─
+
+
+def _is_meaningful_device_stem(stem: str) -> bool:
+    if len(stem) < 4:
+        return False
+    if not any(ch.isalpha() for ch in stem):
+        return False
+    if stem in _GENERIC_BARE_ROLES:
+        return False
+    has_digit = any(ch.isdigit() for ch in stem)
+    if has_digit:
+        return True
+    parts = [p for p in stem.split("-") if p]
+    return len(parts) >= 2 and any(p not in _GENERIC_BARE_ROLES for p in parts)
+
+
+def strip_location_prefixes(
+    hostname: str,
+    *,
+    max_segments: int = 3,
+) -> tuple[tuple[int, str], ...]:
+    """Return `(segments_stripped, remainder_short_key)` for 1..max_segments leading `-` segments.
+
+    Enforces anti-false-match guardrails: remainder must retain >=4 chars, alphabetic role text,
+    and an instance/device qualifier (never bare digits or a generic single role word).
+    """
+    skey = device_identity.short_key(hostname or "")
+    if not skey or "-" not in skey:
+        return ()
+    parts = skey.split("-")
+    results: list[tuple[int, str]] = []
+    limit = min(max_segments, len(parts) - 1)
+    for count in range(1, limit + 1):
+        prefix_parts = parts[:count]
+        if any(not p for p in prefix_parts):
+            continue
+        remainder = "-".join(parts[count:])
+        if _is_meaningful_device_stem(remainder):
+            results.append((count, remainder))
+    return tuple(results)
+
+
+def match_endpoint_device(
+    raw_device: str,
+    *,
+    csv_candidates: Sequence[tuple[str, str]] = (),
+    aliases: Optional[DeviceAliasSnapshot] = None,
+    preferred_network: Optional[str] = None,
+) -> tuple[str, str, str, float, Optional[str]]:
+    """Match `raw_device` via `exact -> alias -> location_prefix -> raw_unmatched`.
+
+    Returns `(canonical_device, matched_network_or_unknown, match_method, confidence, diagnostic)`.
+    """
+    cleaned = _clean_cell(raw_device)
+    skey = device_identity.short_key(cleaned)
+    if not skey:
+        return (cleaned, "unknown", "raw_unmatched", 0.0, None)
+
+    pref_net = (
+        preferred_network.strip().casefold()
+        if preferred_network and preferred_network.strip().casefold() in {"eth", "ib", "nvl", "server"}
+        else None
+    )
+
+    # 1) Exact match against 02-devices_config.csv
+    if csv_candidates:
+        scopes = [pref_net] if pref_net is not None else [None]
+        if pref_net is not None:
+            scopes.append(None)
+        for scope_net in scopes:
+            try:
+                exact_hit = device_identity.resolve_scoped(
+                    cleaned, csv_candidates, network=scope_net
+                )
+            except AmbiguousNameError as exc:
+                if scope_net is not None:
+                    return (
+                        cleaned,
+                        "unknown",
+                        "raw_unmatched",
+                        0.0,
+                        f"ambiguous exact match in network {scope_net} for {cleaned!r}: {exc}",
+                    )
+                continue
+            if exact_hit is not None:
+                hit_net, hit_host = exact_hit
+                out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
+                return (hit_host, out_net, "exact", 1.0, None)
+
+    # 2) Explicit alias match via 04-device-aliases.csv
+    if aliases is not None:
+        if csv_candidates:
+            scopes = [pref_net] if pref_net is not None else [None]
+            if pref_net is not None:
+                scopes.append(None)
+            for scope_net in scopes:
+                try:
+                    alias_hit = device_identity.resolve_with_aliases(
+                        cleaned, csv_candidates, aliases, network=scope_net
+                    )
+                except AmbiguousNameError as exc:
+                    if scope_net is not None:
+                        return (
+                            cleaned,
+                            "unknown",
+                            "raw_unmatched",
+                            0.0,
+                            f"ambiguous alias match in network {scope_net} for {cleaned!r}: {exc}",
+                        )
+                    continue
+                if alias_hit is not None:
+                    hit_net, hit_host = alias_hit
+                    out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
+                    return (hit_host, out_net, "alias", 1.0, None)
+
+        norm_tok = device_identity.normalize_alias_token(cleaned)
+        for tok in (norm_tok, skey):
+            if tok and tok in aliases.alias_to_canonical:
+                canon_norm = aliases.alias_to_canonical[tok]
+                canon_disp = aliases.display_canonical.get(canon_norm, canon_norm)
+                return (canon_disp, pref_net or "unknown", "alias", 1.0, None)
+            if tok and tok in aliases.display_canonical:
+                return (aliases.display_canonical[tok], pref_net or "unknown", "exact", 1.0, None)
+
+    # 3) Controlled 1..3-segment location_prefix match (strictly unambiguous only)
+    if csv_candidates:
+        raw_stems: dict[str, int] = {}
+        for stripped_count, stem in strip_location_prefixes(cleaned):
+            raw_stems.setdefault(stem, stripped_count)
+
+        def _prefix_matches_in_pool(pool: Sequence[tuple[str, str]]) -> list[tuple[str, str, int]]:
+            hits: dict[tuple[str, str], int] = {}
+            for cand_net, cand_host in pool:
+                cand_skey = device_identity.short_key(cand_host)
+                if cand_skey in raw_stems:
+                    steps = raw_stems[cand_skey]
+                    hits[(cand_net, cand_host)] = min(hits.get((cand_net, cand_host), 99), steps)
+                for cand_steps, cand_stem in strip_location_prefixes(cand_host):
+                    if cand_stem == skey:
+                        hits[(cand_net, cand_host)] = min(
+                            hits.get((cand_net, cand_host), 99), cand_steps
+                        )
+            return [(n, h, s) for (n, h), s in hits.items()]
+
+        scoped_pool = (
+            [(n, h) for n, h in csv_candidates if n == pref_net]
+            if pref_net is not None
+            else list(csv_candidates)
+        )
+        prefix_hits = _prefix_matches_in_pool(scoped_pool)
+        if not prefix_hits and pref_net is not None:
+            prefix_hits = _prefix_matches_in_pool(csv_candidates)
+
+        if len(prefix_hits) == 1:
+            hit_net, hit_host, steps = prefix_hits[0]
+            out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
+            confidence = round(max(0.55, 0.90 - 0.05 * (steps - 1)), 2)
+            return (hit_host, out_net, "location_prefix", confidence, None)
+        if len(prefix_hits) > 1:
+            formatted = ", ".join(f"{n}:{h}" for n, h, _ in sorted(prefix_hits))
+            return (
+                cleaned,
+                "unknown",
+                "raw_unmatched",
+                0.0,
+                f"ambiguous location_prefix match for {cleaned!r}: {formatted}",
+            )
+
+    return (cleaned, "unknown", "raw_unmatched", 0.0, None)
+
+
+# ── Worksheet header & column detection ──────────────────────────────────────
+
+
+def _location_columns(
+    header: Mapping[int, str],
+    first_name_col: int,
+) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    floor_col = first_name_col - 3
+    rack_col = first_name_col - 2
+    unit_col = first_name_col - 1
+    if _normalize_header(header.get(floor_col, "")) != "floor":
+        floor_col = None
+    if _normalize_header(header.get(rack_col, "")) != "rack":
+        rack_col = None
+    if _normalize_header(header.get(unit_col, "")) not in {"u", "unit"}:
+        unit_col = None
+    return floor_col, rack_col, unit_col
+
+
+def _detect_adjacent_sides(
+    rows: Sequence[tuple[int, Mapping[int, str]]],
+) -> Optional[_DetectedSheetLayout]:
+    for row_number, values in rows[:25]:
+        sides: list[_EndpointSide] = []
+        for column in sorted(values):
+            if not _is_port_header(values[column]):
+                continue
+            names: list[int] = []
+            candidate = column - 1
+            while _name_header_key(values.get(candidate, "")) in _NAME_HEADER_KEYS:
+                names.insert(0, candidate)
+                candidate -= 1
+            if names:
+                sides.append(_EndpointSide(tuple(names), column))
+        if len(sides) >= 2:
+            return _DetectedSheetLayout(
+                header_row_1based=row_number,
+                header_values=values,
+                src_side=sides[0],
+                dst_side=sides[1],
+                detected_columns=True,
+            )
+    return None
+
+
+def _detect_section_two_row_sides(
+    rows: Sequence[tuple[int, Mapping[int, str]]],
+) -> Optional[_DetectedSheetLayout]:
+    limit = min(len(rows) - 1, 20)
+    for idx in range(max(0, limit)):
+        _r1_num, r1_vals = rows[idx]
+        r2_num, r2_vals = rows[idx + 1]
+        if r2_num != _r1_num + 1:
+            continue
+        max_col = max([*r1_vals.keys(), *r2_vals.keys(), -1]) + 1
+        if max_col <= 0:
+            continue
+
+        src_start = next(
+            (
+                col
+                for col in sorted(r1_vals)
+                if any(k in _normalize_header(r1_vals[col]) for k in _SECTION_SRC_KEYWORDS)
+            ),
+            None,
+        )
+        dst_start = next(
+            (
+                col
+                for col in sorted(r1_vals)
+                if any(k in _normalize_header(r1_vals[col]) for k in _SECTION_DST_KEYWORDS)
+            ),
+            None,
+        )
+        if src_start is None or dst_start is None or src_start >= dst_start:
+            continue
+
+        def _side_in_span(lo: int, hi: int) -> Optional[_EndpointSide]:
+            name_cols = [
+                col
+                for col in range(lo, hi)
+                if (
+                    _name_header_key(r2_vals.get(col, "")) in _NAME_HEADER_KEYS
+                    or "name" in _normalize_header(r2_vals.get(col, ""))
+                )
+                and not _is_port_header(r2_vals.get(col, ""))
+            ]
+            port_cols = [
+                col
+                for col in range(lo, hi)
+                if _is_port_header(r2_vals.get(col, ""))
+                and _normalize_header(r2_vals.get(col, "")) not in {"port speed", "port type"}
+            ]
+            if not port_cols:
+                port_cols = [col for col in range(lo, hi) if _is_port_header(r2_vals.get(col, ""))]
+            if not name_cols or not port_cols:
+                return None
+            return _EndpointSide(tuple(name_cols), port_cols[0])
+
+        src_side = _side_in_span(src_start, dst_start)
+        dst_side = _side_in_span(dst_start, max_col)
+        if src_side is not None and dst_side is not None:
+            return _DetectedSheetLayout(
+                header_row_1based=r2_num,
+                header_values=r2_vals,
+                src_side=src_side,
+                dst_side=dst_side,
+                detected_columns=True,
+            )
+    return None
+
+
+def _detect_sheet_layout(
+    rows: Sequence[tuple[int, Mapping[int, str]]],
+) -> Optional[_DetectedSheetLayout]:
+    adjacent = _detect_adjacent_sides(rows)
+    if adjacent is not None:
+        return adjacent
+    return _detect_section_two_row_sides(rows)
+
+
+def _choose_multi_name_label(
+    parsed_sheets: Sequence[tuple[str, Sequence[tuple[int, Mapping[int, str]]], _DetectedSheetLayout]],
+    known_short_keys: set[str],
+) -> dict[str, str]:
+    """Select the device-name column key for sheets with multiple candidate name columns per side."""
+    multi_sheets = [
+        (sheet_name, rows, layout)
+        for sheet_name, rows, layout in parsed_sheets
+        if len(layout.src_side.names) > 1 or len(layout.dst_side.names) > 1
+    ]
+    chosen_by_sheet: dict[str, str] = {}
+    if not multi_sheets or not known_short_keys:
+        for sheet_name, _rows, layout in parsed_sheets:
+            if layout.detected_columns:
+                default_col = layout.src_side.names[-1]
+                chosen_by_sheet[sheet_name] = _name_header_key(layout.header_values.get(default_col, ""))
+            else:
+                chosen_by_sheet[sheet_name] = "legacy_fixed"
+        return chosen_by_sheet
+
+    global_scores: Counter[str] = Counter()
+    per_sheet_scores: dict[str, Counter[str]] = {}
+    for sheet_name, rows, layout in multi_sheets:
+        scores: Counter[str] = Counter()
+        for side in (layout.src_side, layout.dst_side):
+            if len(side.names) <= 1:
+                continue
+            for col in side.names:
+                key = _name_header_key(layout.header_values.get(col, ""))
+                if not key:
+                    continue
+                matches = sum(
+                    device_identity.short_key(vals.get(col, "")) in known_short_keys
+                    for rno, vals in rows
+                    if rno > layout.header_row_1based
+                )
+                scores[key] += matches
+                global_scores[key] += matches
+        per_sheet_scores[sheet_name] = scores
+
+    global_winner = ""
+    if global_scores and max(global_scores.values()) > 0:
+        best_global = max(global_scores.values())
+        global_winners = sorted(k for k, v in global_scores.items() if v == best_global)
+        if len(global_winners) > 1:
+            raise ConversionError(
+                f"02-devices_config.csv names match several P2P columns equally: {global_winners}"
+            )
+        global_winner = global_winners[0]
+
+    for sheet_name, _rows, layout in parsed_sheets:
+        if not layout.detected_columns:
+            chosen_by_sheet[sheet_name] = "legacy_fixed"
+            continue
+        if len(layout.src_side.names) <= 1 and len(layout.dst_side.names) <= 1:
+            chosen_by_sheet[sheet_name] = _name_header_key(
+                layout.header_values.get(layout.src_side.names[-1], "")
+            )
+            continue
+        s_scores = per_sheet_scores.get(sheet_name, Counter())
+        if s_scores and max(s_scores.values()) > 0:
+            best = max(s_scores.values())
+            winners = sorted(k for k, v in s_scores.items() if v == best)
+            if len(winners) > 1:
+                raise ConversionError(
+                    f"02-devices_config.csv names match several P2P columns equally in {sheet_name!r}: {winners}"
+                )
+            chosen_by_sheet[sheet_name] = winners[0]
+        elif global_winner:
+            chosen_by_sheet[sheet_name] = global_winner
+        else:
+            chosen_by_sheet[sheet_name] = _name_header_key(
+                layout.header_values.get(layout.src_side.names[-1], "")
+            )
+    return chosen_by_sheet
+
+
+def _side_name_column(side: _EndpointSide, header: Mapping[int, str], label: str) -> int:
+    if label:
+        for col in side.names:
+            if _name_header_key(header.get(col, "")) == label:
+                return col
+    return side.names[-1]
+
+
+# ── Port mapping, splitter inference, and CVT Server Profile helpers ─────────
+
+
+def _parse_port_map_text(text: str) -> tuple[dict[tuple[str, str], str], OrderedDict[tuple[str, str], str]]:
+    direct: dict[tuple[str, str], str] = {}
+    switch: OrderedDict[tuple[str, str], str] = OrderedDict()
+    section = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if not section or "," not in raw_line:
+            continue
+        pattern, output = (part.strip() for part in raw_line.split(",", 1))
+        key = (section.casefold(), pattern.casefold())
+        if "#" in pattern:
+            switch[key] = output
+        else:
+            direct[key] = output
+    return direct, switch
+
+
+def _load_port_map(
+    port_map_bytes: Optional[bytes],
+    port_map_path: Optional[Path],
+) -> tuple[dict[tuple[str, str], str], OrderedDict[tuple[str, str], str]]:
+    raw: Optional[bytes] = None
+    if port_map_bytes is not None:
+        raw = bytes(port_map_bytes)
+        if port_map_path is not None and Path(port_map_path).is_file():
+            disk_bytes = Path(port_map_path).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != hashlib.sha256(disk_bytes).hexdigest():
+                raise ConversionError("port_map_bytes differs from port_map_path on disk")
+    elif port_map_path is not None and Path(port_map_path).is_file():
+        raw = Path(port_map_path).read_bytes()
+
+    if raw is None:
+        return {}, OrderedDict()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ConversionError(f"port mapping is not valid UTF-8: {exc}") from exc
+    return _parse_port_map_text(text)
+
+
+def _load_explicit_splitters(
+    splitter_path: Optional[Path],
+) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+    exact: dict[tuple[str, str], str] = {}
+    defaults: dict[str, str] = {}
+    if splitter_path is None or not Path(splitter_path).is_file():
+        return exact, defaults
+    with Path(splitter_path).open(encoding="utf-8-sig", newline="") as stream:
+        for raw_line in stream:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = next(csv.reader([raw_line]))
+            if len(parts) < 3:
+                continue
+            device, port, splitter = (part.strip() for part in parts[:3])
+            if not device:
+                continue
+            for dev_k in {device.casefold(), device_identity.short_key(device)}:
+                if not dev_k:
+                    continue
+                if port == "*":
+                    defaults[dev_k] = splitter
+                else:
+                    exact[(dev_k, port.casefold())] = splitter
+    return exact, defaults
+
+
+def _infer_splitter_profiles(
+    endpoints: Iterable[tuple[str, str, str]],
+    port_direct: Mapping[tuple[str, str], str],
+    port_switch: Mapping[tuple[str, str], str],
+    explicit_exact: Mapping[tuple[str, str], str],
+    explicit_default: Mapping[str, str],
+) -> tuple[dict[tuple[str, str], str], tuple[str, ...]]:
+    """Infer breakout profiles (`1to2` / `1to4` / `1to8`) globally across switch ports."""
+    grouped: dict[tuple[str, str], set[tuple[str, ...]]] = {}
+    unsplit: set[tuple[str, str]] = set()
+    display_names: dict[tuple[str, str], str] = {}
+    dev_types: dict[tuple[str, str], str] = {}
+    warnings: list[str] = []
+    switch_types = {sec for sec, _pat in port_switch}
+
+    for dev_name, raw_port, dev_type in endpoints:
+        dtype_cf = dev_type.casefold()
+        if dtype_cf not in switch_types or (dtype_cf, raw_port.casefold()) in port_direct:
+            continue
+        dev_cf = dev_name.casefold()
+        skey = device_identity.short_key(dev_name)
+        parts = [p.strip() for p in raw_port.split("/")]
+        base = parts[0]
+        if (
+            (dev_cf, base.casefold()) in explicit_exact
+            or (skey, base.casefold()) in explicit_exact
+            or dev_cf in explicit_default
+            or skey in explicit_default
+        ):
+            continue
+        key = (dev_cf, base)
+        display_names.setdefault(key, dev_name)
+        dev_types[key] = dtype_cf
+        if len(parts) == 1:
+            unsplit.add(key)
+        else:
+            grouped.setdefault(key, set()).add(tuple(parts[1:]))
+
+    profiles: dict[tuple[str, str], str] = {}
+    for key, suffixes in sorted(
+        grouped.items(),
+        key=lambda item: (_natural_sort_parts(item[0][0]), _natural_sort_parts(item[0][1])),
+    ):
+        dev_disp, base = display_names[key], key[1]
+        dtype_cf = dev_types[key]
+        if key in unsplit:
+            warnings.append(f"{dev_disp}:{base} 同时出现未拆分端口和拆分支路；保留原始端口名")
+            continue
+        depths = {len(sfx) for sfx in suffixes}
+        if len(depths) != 1 or next(iter(depths)) not in {1, 2}:
+            pretty = ", ".join("/".join(v) for v in sorted(suffixes))
+            warnings.append(f"{dev_disp}:{base} 拆分编号层级冲突或不受支持：{pretty}；保留原始端口名")
+            continue
+        depth = next(iter(depths))
+        try:
+            numeric = [tuple(int(part) for part in sfx) for sfx in suffixes]
+        except ValueError:
+            pretty = ", ".join("/".join(v) for v in sorted(suffixes))
+            warnings.append(f"{dev_disp}:{base} 包含非数字拆分编号：{pretty}；保留原始端口名")
+            continue
+
+        if depth == 1:
+            splitter_type = "1to2"
+            valid = all(1 <= v[0] <= 2 for v in numeric)
+        else:
+            valid = all(1 <= v[0] <= 2 and 1 <= v[1] <= 4 for v in numeric)
+            splitter_type = "1to8" if any(v[1] > 2 for v in numeric) else "1to4"
+
+        if not valid:
+            pretty = ", ".join("/".join(v) for v in sorted(suffixes))
+            warnings.append(f"{dev_disp}:{base} 拆分编号超出支持范围：{pretty}；保留原始端口名")
+            continue
+
+        profiles[key] = splitter_type
+        unsupported = [
+            f"{base}/{'/'.join(sfx)}"
+            for sfx in sorted(suffixes)
+            if (dtype_cf, f"{splitter_type}#/{'/'.join(sfx)}".casefold()) not in port_switch
+        ]
+        if unsupported:
+            warnings.append(
+                f"{dev_disp}:{base} 的 {splitter_type} 缺少端口映射：" + ", ".join(unsupported)
+            )
+    return profiles, tuple(warnings)
+
+
+def _read_cvt_server_profiles(cvt_template_path: Optional[Path]) -> list[list[str]]:
+    if cvt_template_path is None:
+        return []
+    _path, raw_bytes, _sha = _read_verified_xlsx_bytes(cvt_template_path)
+    wb = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=False)
+    try:
+        if set(wb.sheetnames) != set(_CVT_REQUIRED_COLUMNS):
+            raise ConversionError(
+                "CVT template requires Nodes, DC Floor Layout, Links and Server Profile"
+            )
+        ws = wb["Server Profile"]
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            raise ConversionError("missing Server Profile header in CVT template")
+        header_map = {
+            _clean_cell(val): idx
+            for idx, val in enumerate(rows[0])
+            if _clean_cell(val)
+        }
+        expected_fields = _CVT_REQUIRED_COLUMNS["Server Profile"]
+        if len(header_map) != len(expected_fields) or set(header_map) != set(expected_fields):
+            raise ConversionError("invalid CVT template header: Server Profile")
+        profiles: list[list[str]] = []
+        for r_vals in rows[1:]:
+            if not r_vals or all(_clean_cell(v) == "" for v in r_vals):
+                continue
+            if any(isinstance(v, str) and v.strip().startswith("=") for v in r_vals if v is not None):
+                raise ConversionError("CVT template cells must be literal values, not formulas")
+            profiles.append([
+                _clean_cell(r_vals[header_map[field]]) if header_map[field] < len(r_vals) else ""
+                for field in expected_fields
+            ])
+    finally:
+        wb.close()
+    if not profiles:
+        raise ConversionError("missing Server Profile rows in CVT template")
+    return profiles
+
+
+def _resolve_cvt_server_ib_ports(
+    ib_host_ports: Mapping[tuple[str, str], set[str]],
+    profile_rows: Sequence[Sequence[str]],
+    *,
+    strict: bool,
+) -> tuple[dict[tuple[str, str], str], list[str]]:
+    if not profile_rows or not ib_host_ports:
+        return {}, []
+    profiles: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
+    aliases_map: dict[str, dict[str, str]] = defaultdict(dict)
+    spelling: dict[str, str] = {}
+    diagnostics: list[str] = []
+
+    for profile, physical, rdma, custom, nic, pci in profile_rows:
+        if not all((profile, physical, rdma, nic, pci)) or not _PCI_ADDR_RE.fullmatch(pci):
+            raise ConversionError("incomplete Server Profile row or invalid PCIAddress")
+        if spelling.setdefault(profile.casefold(), profile) != profile:
+            raise ConversionError(f"ambiguous Server Profile name: {profile}")
+        mapping = profiles[profile]
+        if physical.casefold() in mapping:
+            raise ConversionError(f"duplicate physical port in profile {profile}: {physical}")
+        mapping[physical.casefold()] = (physical, rdma)
+        for alias in (physical, rdma, custom, nic):
+            if alias and aliases_map[profile].setdefault(alias.casefold(), physical) != physical:
+                raise ConversionError(f"ambiguous port alias in profile {profile}: {alias}")
+
+    resolved: dict[tuple[str, str], str] = {}
+    for (host_cf, profile), ports in sorted(ib_host_ports.items()):
+        if profile not in profiles:
+            if strict:
+                raise ConversionError(f"missing server profile {profile} for {host_cf}")
+            diagnostics.append(f"missing server profile {profile} for {host_cf}")
+            continue
+        expected = profiles[profile]
+        alias_lookup = aliases_map[profile]
+
+        if len(ports) != len(expected):
+            msg = f"port count mismatch for {host_cf}/{profile}: {len(ports)} vs {len(expected)}"
+            if strict:
+                raise ConversionError(msg)
+            diagnostics.append(msg)
+            for port in ports:
+                hit = alias_lookup.get(port.casefold())
+                if hit is not None:
+                    resolved[(host_cf, port)] = hit
+            continue
+
+        logical_ports = {pair[0] for pair in expected.values()}
+        matched = {p for p in ports if p in logical_ports}
+        for port in matched:
+            resolved[(host_cf, port)] = port
+
+        remaining_ports = set(ports - matched)
+        remaining_targets = set(logical_ports - matched)
+        alias_matched: set[str] = set()
+        for port in sorted(remaining_ports, key=_natural_sort_parts):
+            target = alias_lookup.get(port.casefold())
+            if target is not None and target in remaining_targets:
+                resolved[(host_cf, port)] = target
+                alias_matched.add(port)
+                remaining_targets.remove(target)
+        remaining_ports -= alias_matched
+
+        pending = sorted(remaining_ports, key=_natural_sort_parts)
+        targets = sorted(remaining_targets, key=_natural_sort_parts)
+        if any(
+            _natural_sort_parts(a) == _natural_sort_parts(b)
+            for group in (pending, targets)
+            for a, b in zip(group, group[1:])
+        ):
+            raise ConversionError(f"ambiguous natural port order in {host_cf}/{profile}")
+        for port, logical in zip(pending, targets):
+            resolved[(host_cf, port)] = logical
+
+    return resolved, diagnostics
+
+
+def _protocol_from_device_type(device_type: str) -> str:
+    val = device_type.casefold()
+    if "nvl" in val:
+        return "nvl"
+    if "ib" in val:
+        return "ib"
+    if "eth" in val or "spx" in val or val in {"fw", "firewall"}:
+        return "eth"
+    return "unknown"
+
+
+def _sheet_network_hint(sheet_name: str) -> Optional[str]:
+    upper = sheet_name.strip().upper()
+    if upper.startswith(_ETH_SHEET_PREFIXES):
+        return "eth"
+    if "NVL" in upper:
+        return "nvl"
+    if _CL_CS_RE.search(sheet_name):
+        return "ib"
+    return None
+
+
+def _resolve_endpoint_port(
+    *,
+    raw_device: str,
+    canonical_device: str,
+    raw_port: str,
+    device_type: str,
+    protocol: str,
+    port_direct: Mapping[tuple[str, str], str],
+    port_switch: OrderedDict[tuple[str, str], str],
+    explicit_exact: Mapping[tuple[str, str], str],
+    explicit_default: Mapping[str, str],
+    inferred_splitters: Mapping[tuple[str, str], str],
+    server_ib_resolved: Mapping[tuple[str, str], str],
+    has_explicit_splitter_file: bool,
+) -> str:
+    if protocol == "ib":
+        for dev_k in (canonical_device.casefold(), raw_device.casefold()):
+            if (dev_k, raw_port) in server_ib_resolved:
+                return server_ib_resolved[(dev_k, raw_port)]
+
+    dtype_cf = device_type.casefold()
+    direct_key = (dtype_cf, raw_port.casefold())
+    if direct_key in port_direct:
+        return port_direct[direct_key]
+
+    base_port, sep, suffix = raw_port.partition("/")
+    base_cf = base_port.casefold()
+    dev_keys = (
+        canonical_device.casefold(),
+        raw_device.casefold(),
+        device_identity.short_key(canonical_device),
+        device_identity.short_key(raw_device),
+    )
+
+    splitter: Optional[str] = None
+    for dk in dev_keys:
+        if dk and (dk, base_cf) in explicit_exact:
+            splitter = explicit_exact[(dk, base_cf)]
+            break
+    if splitter is None:
+        for dk in dev_keys:
+            if dk and dk in explicit_default:
+                splitter = explicit_default[dk]
+                break
+    if splitter is None:
+        for dk in (canonical_device.casefold(), raw_device.casefold()):
+            if (dk, base_port) in inferred_splitters:
+                splitter = inferred_splitters[(dk, base_port)]
+                break
+
+    if splitter is None:
+        if sep and not has_explicit_splitter_file:
+            return raw_port
+        splitter = "1to1"
+
+    pattern = f"{splitter}#/{suffix}" if sep else f"{splitter}#"
+    switch_key = (dtype_cf, pattern.casefold())
+    if switch_key in port_switch:
+        return port_switch[switch_key].replace("#", base_port)
+
+    if has_explicit_splitter_file and protocol in {"ib", "nvl"}:
+        wanted_suffix = f"/{suffix}".casefold() if sep else ""
+        for (rule_type, rule_pattern), output in reversed(port_switch.items()):
+            if rule_type != dtype_cf:
+                continue
+            rule_suffix = rule_pattern.split("#", 1)[1] if "#" in rule_pattern else ""
+            if rule_suffix == wanted_suffix:
+                return output.replace("#", base_port)
+
+    return raw_port
+
+
+# ── Unified workbook parser (`standardize_p2p_workbook` & CSV report writer) ─
+
+
+def standardize_p2p_workbook(
+    workbook_path: Path,
+    *,
+    sheet_scope: str = "all",     # "all" | "eth" (TAN/OOB) | "ib" (CL/CS)
+    inventory_path: Optional[Path] = None,
+    port_map_bytes: Optional[bytes] = None,
+    port_map_path: Optional[Path] = None,
+    splitter_path: Optional[Path] = None,
+    cvt_template_path: Optional[Path] = None,
+    devices_csv_path: Optional[Path] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+    legacy_columns: bool = False,
+    expected_sha256: Optional[str] = None,
+) -> P2PStandardizedModel:
+    """Single workbook parser for both ETH DOT/AIR and IB CVT renderers.
+    - F01 rule: ALWAYS run header detection first on every candidate sheet; ONLY when header detection fails and `sheet.strip().casefold() in AUXILIARY_SHEET_NAMES`, record `status='skipped_auxiliary'` and emit `INFO: 跳过辅助工作表 <sheet>（无 Source/Dest 链路表头）` to stderr. A `tan fabric` sheet WITH valid Source/Dest headers MUST be parsed!
+    - Separate intentional empty tokens (`EMPTY`/`NA`/`N/A`/`-`) from blank/`#N/A` diagnostics; partial one-sided endpoints fail closed on ETH (`_classify_p2p_endpoint`) and count/warn per CVT contract.
+    """
+    scope = str(sheet_scope or "").strip().casefold()
+    if scope not in {"all", "eth", "ib"}:
+        raise ConversionError(f"unsupported sheet_scope: {sheet_scope!r}")
+
+    path, raw_bytes, workbook_sha256 = _read_verified_xlsx_bytes(
+        workbook_path, expected_sha256=expected_sha256
+    )
+
+    csv_candidates = _load_csv_device_candidates(devices_csv_path)
+    known_short_keys: set[str] = {device_identity.short_key(h) for _n, h in csv_candidates}
+    if aliases is not None:
+        for canon in aliases.canonical_to_aliases:
+            skey = device_identity.short_key(canon)
+            if skey:
+                known_short_keys.add(skey)
+        for alias_tok in aliases.alias_to_canonical:
+            skey = device_identity.short_key(alias_tok)
+            if skey:
+                known_short_keys.add(skey)
+
+    location_payload, location_records = _extract_basicdata_from_bytes(
+        path,
+        raw_bytes,
+        workbook_sha256,
+        csv_candidates=csv_candidates,
+        aliases=aliases,
+    )
+
+    inventory_sections: tuple[topology_rules.InventorySection, ...] = (
+        topology_rules.load_inventory_sections(inventory_path)
+        if inventory_path is not None and Path(inventory_path).is_file()
+        else ()
+    )
+    port_direct, port_switch = _load_port_map(port_map_bytes, port_map_path)
+    explicit_exact, explicit_default = _load_explicit_splitters(splitter_path)
+    has_explicit_splitter_file = splitter_path is not None and Path(splitter_path).is_file()
+    cvt_profiles = _read_cvt_server_profiles(cvt_template_path)
+
+    diagnostics: list[str] = list(location_payload.get("diagnostics", []))  # type: ignore[arg-type]
+    sheet_summaries_by_index: dict[int, SheetParseSummary] = {}
+    parsed_sheet_entries: list[tuple[int, str, list[tuple[int, dict[int, str]]], _DetectedSheetLayout]] = []
+
+    wb = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        if scope == "eth" and not any(
+            s.strip().upper().startswith(_ETH_SHEET_PREFIXES)
+            and s.strip().casefold() not in METADATA_SHEET_NAMES
+            for s in wb.sheetnames
+        ):
+            print("WARNING: no TAN/OOB sheets found in xlsx", file=sys.stderr)
+
+        for idx, sheet_name in enumerate(wb.sheetnames):
+            stripped_cf = sheet_name.strip().casefold()
+            if stripped_cf in METADATA_SHEET_NAMES:
+                sheet_summaries_by_index[idx] = SheetParseSummary(
+                    sheet=sheet_name,
+                    status="skipped_unmatched",
+                    header_row=None,
+                    selected_name_label="",
+                    row_count=0,
+                    confidence=0.0,
+                    reason="non-link metadata worksheet",
+                )
+                continue
+
+            if scope == "eth" and not sheet_name.strip().upper().startswith(_ETH_SHEET_PREFIXES):
+                sheet_summaries_by_index[idx] = SheetParseSummary(
+                    sheet=sheet_name,
+                    status="skipped_unmatched",
+                    header_row=None,
+                    selected_name_label="",
+                    row_count=0,
+                    confidence=0.0,
+                    reason="sheet outside eth (TAN/OOB) scope",
+                )
+                continue
+
+            if scope == "ib" and not _CL_CS_RE.search(sheet_name):
+                sheet_summaries_by_index[idx] = SheetParseSummary(
+                    sheet=sheet_name,
+                    status="skipped_unmatched",
+                    header_row=None,
+                    selected_name_label="",
+                    row_count=0,
+                    confidence=0.0,
+                    reason="sheet outside ib (CL/CS) scope",
+                )
+                continue
+
+            ws = wb[sheet_name]
+            sheet_rows: list[tuple[int, dict[int, str]]] = []
+            for row_number, raw_row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if not raw_row:
+                    continue
+                vals: dict[int, str] = {}
+                for col_idx, cell_val in enumerate(raw_row):
+                    cleaned = _clean_cell(cell_val)
+                    if cleaned:
+                        vals[col_idx] = cleaned
+                if vals:
+                    sheet_rows.append((row_number, vals))
+
+            layout = _detect_sheet_layout(sheet_rows)
+            if layout is None:
+                if stripped_cf in AUXILIARY_SHEET_NAMES:
+                    print(
+                        f"INFO: 跳过辅助工作表 {sheet_name}（无 Source/Dest 链路表头）",
+                        file=sys.stderr,
+                    )
+                    sheet_summaries_by_index[idx] = SheetParseSummary(
+                        sheet=sheet_name,
+                        status="skipped_auxiliary",
+                        header_row=None,
+                        selected_name_label="",
+                        row_count=0,
+                        confidence=0.0,
+                        reason="auxiliary worksheet without Source/Dest link headers",
+                    )
+                    continue
+
+                if legacy_columns and sheet_name.strip().upper().startswith(_ETH_SHEET_PREFIXES):
+                    print(
+                        f"  WARNING: --legacy-columns 使用固定列 {list(_FALLBACK_COLS)}（sheet: {sheet_name}）",
+                        file=sys.stderr,
+                    )
+                    fallback_layout = _DetectedSheetLayout(
+                        header_row_1based=2,
+                        header_values={},
+                        src_side=_EndpointSide((_FALLBACK_COLS[0],), _FALLBACK_COLS[1]),
+                        dst_side=_EndpointSide((_FALLBACK_COLS[2],), _FALLBACK_COLS[3]),
+                        detected_columns=False,
+                    )
+                    parsed_sheet_entries.append((idx, sheet_name, sheet_rows, fallback_layout))
+                    continue
+
+                if scope == "eth":
+                    raise ConversionError(
+                        f"sheet {sheet_name}: 表头自动检测失败；仅兼容旧工作簿时显式使用 --legacy-columns"
+                    )
+
+                reason = "could not find two name/port column pairs"
+                print(f"WARNING: sheet {sheet_name!r} skipped: {reason}", file=sys.stderr)
+                diagnostics.append(f"sheet {sheet_name!r} skipped ({reason})")
+                sheet_summaries_by_index[idx] = SheetParseSummary(
+                    sheet=sheet_name,
+                    status="low_confidence",
+                    header_row=None,
+                    selected_name_label="",
+                    row_count=0,
+                    confidence=0.0,
+                    reason=reason,
+                )
+                continue
+
+            parsed_sheet_entries.append((idx, sheet_name, sheet_rows, layout))
+    finally:
+        wb.close()
+
+    if scope == "ib" and not parsed_sheet_entries:
+        raise ConversionError("no CL/CS sheet with two name/port header pairs was found")
+
+    chosen_labels = _choose_multi_name_label(
+        [(s_name, s_rows, s_layout) for _i, s_name, s_rows, s_layout in parsed_sheet_entries],
+        known_short_keys,
+    )
+
+    # First pass over extracted rows: classify raw endpoints & match devices
+    staged_rows: list[tuple[str, int, RawEndpoint, RawEndpoint, tuple[str, str, str, float], tuple[str, str, str, float], str, str, list[str]]] = []
+    splitter_input_endpoints: list[tuple[str, str, str]] = []
+    ib_host_ports: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+    for sheet_idx, sheet_name, sheet_rows, layout in parsed_sheet_entries:
+        label = chosen_labels.get(sheet_name, "")
+        if layout.detected_columns:
+            src_name_col = _side_name_column(layout.src_side, layout.header_values, label)
+            dst_name_col = _side_name_column(layout.dst_side, layout.header_values, label)
+            src_floor_col, src_rack_col, src_unit_col = _location_columns(
+                layout.header_values, layout.src_side.names[0]
+            )
+            dst_floor_col, dst_rack_col, dst_unit_col = _location_columns(
+                layout.header_values, layout.dst_side.names[0]
+            )
+        else:
+            src_name_col, dst_name_col = _FALLBACK_COLS[0], _FALLBACK_COLS[2]
+            src_floor_col = src_rack_col = src_unit_col = None
+            dst_floor_col = dst_rack_col = dst_unit_col = None
+
+        src_port_col = layout.src_side.port
+        dst_port_col = layout.dst_side.port
+        net_hint = _sheet_network_hint(sheet_name)
+
+        sheet_row_count = 0
+        sheet_conf_accum: list[float] = []
+
+        for row_number, vals in sheet_rows:
+            if row_number <= layout.header_row_1based:
+                continue
+
+            raw_s_dev = vals.get(src_name_col, "")
+            raw_s_port = vals.get(src_port_col, "")
+            raw_d_dev = vals.get(dst_name_col, "")
+            raw_d_port = vals.get(dst_port_col, "")
+
+            if not layout.detected_columns and not all((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
+                continue
+
+            if not any((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
+                continue
+
+            if vals.get(1, "").casefold() == "#n/a" and not any(
+                classify_cell_token(x) == "real" for x in (raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)
+            ):
+                diagnostics.append(f"{sheet_name}!{row_number}: skipped #N/A formula row")
+                continue
+
+            src_raw, src_err = classify_raw_endpoint(
+                raw_s_dev,
+                raw_s_port,
+                floor=vals.get(src_floor_col, "") if src_floor_col is not None else "",
+                rack=vals.get(src_rack_col, "") if src_rack_col is not None else "",
+                unit=vals.get(src_unit_col, "") if src_unit_col is not None else "",
+            )
+            dst_raw, dst_err = classify_raw_endpoint(
+                raw_d_dev,
+                raw_d_port,
+                floor=vals.get(dst_floor_col, "") if dst_floor_col is not None else "",
+                rack=vals.get(dst_rack_col, "") if dst_rack_col is not None else "",
+                unit=vals.get(dst_unit_col, "") if dst_unit_col is not None else "",
+            )
+
+            if scope == "eth":
+                for side_label, ep_err, d_val, p_val in (
+                    ("source", src_err, raw_s_dev, raw_s_port),
+                    ("destination", dst_err, raw_d_dev, raw_d_port),
+                ):
+                    if ep_err and "partial endpoint" in ep_err:
+                        raise ConversionError(
+                            f"{sheet_name} 第 {row_number} 行 {side_label} 端点只填写了一部分: "
+                            f"device={d_val!r}, port={p_val!r}"
+                        )
+
+            if src_raw.state != "real" and dst_raw.state != "real":
+                for ep_err in (src_err, dst_err):
+                    if ep_err:
+                        diagnostics.append(f"{sheet_name}!{row_number}: {ep_err}")
+                continue
+
+            row_diags: list[str] = []
+            if src_err:
+                msg = f"{sheet_name}!{row_number} source: {src_err}"
+                row_diags.append(msg)
+                diagnostics.append(msg)
+            if dst_err:
+                msg = f"{sheet_name}!{row_number} destination: {dst_err}"
+                row_diags.append(msg)
+                diagnostics.append(msg)
+
+            if src_raw.state == "real":
+                s_canon, s_net, s_method, s_conf, s_diag = match_endpoint_device(
+                    src_raw.raw_device,
+                    csv_candidates=csv_candidates,
+                    aliases=aliases,
+                    preferred_network=net_hint,
+                )
+                if s_diag:
+                    row_diags.append(f"{sheet_name}!{row_number} source: {s_diag}")
+                    diagnostics.append(f"{sheet_name}!{row_number} source: {s_diag}")
+                s_dtype = (
+                    topology_rules.resolve_inventory_device_type(s_canon, inventory_sections)
+                    if inventory_sections
+                    else "unknown"
+                )
+                if s_dtype == "unknown" and inventory_sections and s_canon != src_raw.raw_device:
+                    s_dtype = topology_rules.resolve_inventory_device_type(
+                        src_raw.raw_device, inventory_sections
+                    )
+                splitter_input_endpoints.append((s_canon, src_raw.raw_port, s_dtype))
+                if s_canon != src_raw.raw_device:
+                    splitter_input_endpoints.append((src_raw.raw_device, src_raw.raw_port, s_dtype))
+                sheet_conf_accum.append(s_conf if csv_candidates or aliases else 1.0)
+            else:
+                s_canon, s_net, s_method, s_conf = (
+                    "",
+                    "unknown",
+                    "empty",
+                    1.0 if src_raw.state == "intentional_empty" else 0.0,
+                )
+                s_dtype = "unknown"
+
+            if dst_raw.state == "real":
+                d_canon, d_net, d_method, d_conf, d_diag = match_endpoint_device(
+                    dst_raw.raw_device,
+                    csv_candidates=csv_candidates,
+                    aliases=aliases,
+                    preferred_network=net_hint,
+                )
+                if d_diag:
+                    row_diags.append(f"{sheet_name}!{row_number} destination: {d_diag}")
+                    diagnostics.append(f"{sheet_name}!{row_number} destination: {d_diag}")
+                d_dtype = (
+                    topology_rules.resolve_inventory_device_type(d_canon, inventory_sections)
+                    if inventory_sections
+                    else "unknown"
+                )
+                if d_dtype == "unknown" and inventory_sections and d_canon != dst_raw.raw_device:
+                    d_dtype = topology_rules.resolve_inventory_device_type(
+                        dst_raw.raw_device, inventory_sections
+                    )
+                splitter_input_endpoints.append((d_canon, dst_raw.raw_port, d_dtype))
+                if d_canon != dst_raw.raw_device:
+                    splitter_input_endpoints.append((dst_raw.raw_device, dst_raw.raw_port, d_dtype))
+                sheet_conf_accum.append(d_conf if csv_candidates or aliases else 1.0)
+            else:
+                d_canon, d_net, d_method, d_conf = (
+                    "",
+                    "unknown",
+                    "empty",
+                    1.0 if dst_raw.state == "intentional_empty" else 0.0,
+                )
+                d_dtype = "unknown"
+
+            # Determine row protocol for Server Profile registration
+            proto = _protocol_from_device_type(s_dtype)
+            if proto == "unknown":
+                proto = _protocol_from_device_type(d_dtype)
+            if proto == "unknown" and not inventory_sections:
+                if s_net in {"eth", "ib", "nvl"}:
+                    proto = s_net
+                elif d_net in {"eth", "ib", "nvl"}:
+                    proto = d_net
+                elif net_hint in {"eth", "ib", "nvl"}:
+                    proto = net_hint
+            elif (
+                proto == "unknown"
+                and net_hint == "eth"
+                and (s_dtype != "unknown" or src_raw.state != "real")
+                and (d_dtype != "unknown" or dst_raw.state != "real")
+            ):
+                proto = "eth"
+
+            if proto == "ib" and src_raw.state == "real" and dst_raw.state == "real":
+                for canon_dev, raw_ep, dtype in (
+                    (s_canon, src_raw, s_dtype),
+                    (d_canon, dst_raw, d_dtype),
+                ):
+                    prof = _SERVER_PROFILE_BY_DEVICE_TYPE.get(dtype.casefold(), "")
+                    if prof:
+                        ib_host_ports[(canon_dev.casefold(), prof)].add(raw_ep.raw_port)
+
+            staged_rows.append((
+                sheet_name,
+                row_number,
+                src_raw,
+                dst_raw,
+                (s_canon, s_net, s_method, s_conf),
+                (d_canon, d_net, d_method, d_conf),
+                s_dtype,
+                d_dtype,
+                row_diags,
+            ))
+            sheet_row_count += 1
+
+        if not layout.detected_columns:
+            sheet_conf = 0.5
+        elif sheet_conf_accum:
+            sheet_conf = round(sum(sheet_conf_accum) / len(sheet_conf_accum), 4)
+        else:
+            sheet_conf = 1.0
+
+        sheet_summaries_by_index[sheet_idx] = SheetParseSummary(
+            sheet=sheet_name,
+            status="parsed",
+            header_row=layout.header_row_1based,
+            selected_name_label=label,
+            row_count=sheet_row_count,
+            confidence=sheet_conf,
+            reason="" if layout.detected_columns else "parsed via --legacy-columns fixed indices",
+        )
+
+    inferred_splitters, splitter_warnings = _infer_splitter_profiles(
+        splitter_input_endpoints,
+        port_direct,
+        port_switch,
+        explicit_exact,
+        explicit_default,
+    )
+    server_ib_resolved, cvt_diags = _resolve_cvt_server_ib_ports(
+        ib_host_ports, cvt_profiles, strict=(scope == "ib")
+    )
+    diagnostics.extend(cvt_diags)
+
+    links: list[StandardizedLinkRow] = []
+    unknown_devs_mut: set[str] = set()
+    unchecked_wires: set[frozenset[tuple[str, str]]] = set()
+
+    for (
+        sheet_name,
+        row_number,
+        src_raw,
+        dst_raw,
+        (s_canon, s_net, s_method, s_conf),
+        (d_canon, d_net, d_method, d_conf),
+        s_dtype,
+        d_dtype,
+        row_diags,
+    ) in staged_rows:
+        net_hint = _sheet_network_hint(sheet_name)
+        proto = _protocol_from_device_type(s_dtype)
+        if proto == "unknown":
+            proto = _protocol_from_device_type(d_dtype)
+        if proto == "unknown" and not inventory_sections:
+            if s_net in {"eth", "ib", "nvl"}:
+                proto = s_net
+            elif d_net in {"eth", "ib", "nvl"}:
+                proto = d_net
+            elif net_hint in {"eth", "ib", "nvl"}:
+                proto = net_hint
+        elif (
+            proto == "unknown"
+            and net_hint == "eth"
+            and (s_dtype != "unknown" or src_raw.state != "real")
+            and (d_dtype != "unknown" or dst_raw.state != "real")
+        ):
+            proto = "eth"
+
+        def _endpoint_net(ep_state: str, matched_net: str, dtype: str) -> str:
+            if ep_state != "real":
+                return "unknown"
+            if matched_net in {"eth", "ib", "nvl"}:
+                return matched_net
+            from_dtype = _protocol_from_device_type(dtype)
+            if from_dtype in {"eth", "ib", "nvl"}:
+                return from_dtype
+            if proto in {"eth", "ib", "nvl"} and dtype != "unknown":
+                return proto
+            return "unknown"
+
+        src_final_net = _endpoint_net(src_raw.state, s_net, s_dtype)
+        dst_final_net = _endpoint_net(dst_raw.state, d_net, d_dtype)
+
+        if src_raw.state == "real":
+            src_resolved_port = _resolve_endpoint_port(
+                raw_device=src_raw.raw_device,
+                canonical_device=s_canon,
+                raw_port=src_raw.raw_port,
+                device_type=s_dtype,
+                protocol=proto,
+                port_direct=port_direct,
+                port_switch=port_switch,
+                explicit_exact=explicit_exact,
+                explicit_default=explicit_default,
+                inferred_splitters=inferred_splitters,
+                server_ib_resolved=server_ib_resolved,
+                has_explicit_splitter_file=has_explicit_splitter_file,
+            )
+            src_ep = StandardizedEndpoint(
+                raw_device=src_raw.raw_device,
+                raw_port=src_raw.raw_port,
+                canonical_device=s_canon,
+                network=src_final_net,
+                short_key=device_identity.short_key(s_canon),
+                device_type=s_dtype,
+                resolved_port=src_resolved_port,
+                match_method=s_method,
+                confidence=s_conf,
+            )
+        else:
+            src_ep = StandardizedEndpoint(
+                raw_device=src_raw.raw_device,
+                raw_port=src_raw.raw_port,
+                canonical_device="",
+                network="unknown",
+                short_key="",
+                device_type="unknown",
+                resolved_port="",
+                match_method="empty",
+                confidence=s_conf,
+            )
+
+        if dst_raw.state == "real":
+            dst_resolved_port = _resolve_endpoint_port(
+                raw_device=dst_raw.raw_device,
+                canonical_device=d_canon,
+                raw_port=dst_raw.raw_port,
+                device_type=d_dtype,
+                protocol=proto,
+                port_direct=port_direct,
+                port_switch=port_switch,
+                explicit_exact=explicit_exact,
+                explicit_default=explicit_default,
+                inferred_splitters=inferred_splitters,
+                server_ib_resolved=server_ib_resolved,
+                has_explicit_splitter_file=has_explicit_splitter_file,
+            )
+            dst_ep = StandardizedEndpoint(
+                raw_device=dst_raw.raw_device,
+                raw_port=dst_raw.raw_port,
+                canonical_device=d_canon,
+                network=dst_final_net,
+                short_key=device_identity.short_key(d_canon),
+                device_type=d_dtype,
+                resolved_port=dst_resolved_port,
+                match_method=d_method,
+                confidence=d_conf,
+            )
+        else:
+            dst_ep = StandardizedEndpoint(
+                raw_device=dst_raw.raw_device,
+                raw_port=dst_raw.raw_port,
+                canonical_device="",
+                network="unknown",
+                short_key="",
+                device_type="unknown",
+                resolved_port="",
+                match_method="empty",
+                confidence=d_conf,
+            )
+
+        is_two_sided = src_raw.state == "real" and dst_raw.state == "real"
+
+        if inventory_sections:
+            if src_raw.state == "real" and src_ep.device_type == "unknown":
+                unknown_devs_mut.add(src_raw.raw_device)
+            if dst_raw.state == "real" and dst_ep.device_type == "unknown":
+                unknown_devs_mut.add(dst_raw.raw_device)
+            if is_two_sided and (src_ep.device_type == "unknown" or dst_ep.device_type == "unknown"):
+                wire_key = frozenset({
+                    (src_ep.short_key or src_raw.raw_device.casefold(), src_raw.raw_port.casefold()),
+                    (dst_ep.short_key or dst_raw.raw_device.casefold(), dst_raw.raw_port.casefold()),
+                })
+                unchecked_wires.add(wire_key)
+
+        links.append(
+            StandardizedLinkRow(
+                sheet=sheet_name,
+                row=row_number,
+                protocol=proto,
+                src_raw=src_raw,
+                dst_raw=dst_raw,
+                src=src_ep,
+                dst=dst_ep,
+                is_two_sided_physical=is_two_sided,
+                diagnostics=tuple(row_diags),
+            )
+        )
+
+    ordered_summaries = tuple(
+        sheet_summaries_by_index[i] for i in sorted(sheet_summaries_by_index)
+    )
+
+    return P2PStandardizedModel(
+        workbook_path=path,
+        workbook_sha256=workbook_sha256,
+        sheets=ordered_summaries,
+        links=tuple(links),
+        splitter_profiles=MappingProxyType(dict(inferred_splitters)),
+        splitter_warnings=splitter_warnings,
+        unknown_devices=frozenset(unknown_devs_mut),
+        unchecked_link_count=len(unchecked_wires),
+        locations=location_records,
+        location_payload=MappingProxyType(dict(location_payload)),
+        diagnostics=tuple(diagnostics),
+    )
+
+
+def write_all_links_report_csv(model: P2PStandardizedModel, output_path: Path) -> None:
+    """Write human-readable `<p2p_stem>-all-links.csv` only; ZERO production scripts may read this file!"""
+    import io as _io
+
+    buf = _io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(ALL_LINKS_CSV_HEADERS)
+    for row in model.links:
+        writer.writerow([
+            row.sheet,
+            row.row,
+            row.protocol,
+            "true" if row.is_two_sided_physical else "false",
+            row.src_raw.raw_device,
+            row.src_raw.raw_port,
+            row.src_raw.state,
+            row.src.canonical_device,
+            row.src.network,
+            row.src.short_key,
+            row.src.device_type,
+            row.src.resolved_port,
+            row.src.match_method,
+            f"{row.src.confidence:.2f}",
+            row.dst_raw.raw_device,
+            row.dst_raw.raw_port,
+            row.dst_raw.state,
+            row.dst.canonical_device,
+            row.dst.network,
+            row.dst.short_key,
+            row.dst.device_type,
+            row.dst.resolved_port,
+            row.dst.match_method,
+            f"{row.dst.confidence:.2f}",
+            "; ".join(row.diagnostics),
+        ])
+    _atomic_write_regular_bytes(Path(output_path), buf.getvalue().encode("utf-8"), mode=0o644)
+
+
+__all__ = [
+    "ALL_LINKS_CSV_HEADERS",
+    "AUXILIARY_SHEET_NAMES",
+    "BLANK_OR_ERROR_TOKENS",
+    "ConversionError",
+    "DeviceLocationEntry",
+    "EXCEL_ERROR_TOKENS",
+    "INTENTIONAL_EMPTY_TOKENS",
+    "LOCATION_JSON_SCHEMA",
+    "LOCATION_JSON_SCHEMA_VERSION",
+    "LocationMap",
+    "LocationRecord",
+    "MAX_LOCATION_JSON_BYTES",
+    "MAX_XLSX_ENTRIES",
+    "MAX_XLSX_UNCOMPRESSED_BYTES",
+    "MAX_XLSX_XML_BYTES",
+    "METADATA_SHEET_NAMES",
+    "P2PStandardizedModel",
+    "RawEndpoint",
+    "SheetParseSummary",
+    "StandardizedEndpoint",
+    "StandardizedLinkRow",
+    "StandardizedWorkbook",
+    "classify_cell_token",
+    "classify_raw_endpoint",
+    "extract_basicdata_locations",
+    "lookup_device_location",
+    "match_endpoint_device",
+    "natural_location_sort_key",
+    "normalize_su_pod",
+    "read_location_json",
+    "standardize_p2p_workbook",
+    "strip_location_prefixes",
+    "validate_xlsx_archive",
+    "write_all_links_report_csv",
+    "write_location_json",
+]
