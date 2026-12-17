@@ -1824,8 +1824,15 @@ def normalize_v2_vrr_policy(eth_config: object) -> dict[str, object]:
 
 def normalize_redundancy_mac(value: object, *, label: str = "bond_mac") -> str:
     """Return one canonical non-zero unicast redundancy MAC."""
-    mac = str(value or "").strip().lower()
-    if not _MAC_ADDRESS.fullmatch(mac):
+    if __package__:
+        from . import device_identity as _identity
+    else:
+        import device_identity as _identity
+    try:
+        mac = _identity.normalize_mac(str(value or ""))
+    except ValueError as exc:
+        raise ValueError(f"{label} 必须是合法 48-bit MAC") from exc
+    if not mac:
         raise ValueError(f"{label} 必须是合法 48-bit MAC")
     numeric = int(mac.replace(":", ""), 16)
     if numeric == 0 or int(mac[:2], 16) & 0x01:
@@ -3026,15 +3033,37 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
         inventory = parent.get("inventory")
         if not isinstance(inventory, list):
             raise ValueError("inventory parent target list is invalid")
+        if __package__:
+            from . import device_identity as _identity
+        else:
+            import device_identity as _identity
         targets = {}
+        seen_scoped = set()
         for record in inventory:
             if not isinstance(record, dict) or not isinstance(record.get("hostname"), str):
                 raise ValueError("inventory parent target identity is invalid")
+            skey = _identity.short_key(record["hostname"])
+            if not skey:
+                raise ValueError("inventory parent target identity is invalid")
+            raw_type = record.get("type")
+            if raw_type is not None:
+                if not isinstance(raw_type, str):
+                    raise ValueError("inventory parent target identity is invalid")
+                try:
+                    scoped = _identity.scoped_short_key(
+                        _identity.device_network_from_type(raw_type), record["hostname"],
+                    )
+                except ValueError as exc:
+                    raise ValueError("inventory parent target identity is invalid") from exc
+                if scoped in seen_scoped:
+                    if raw_type.strip().casefold() == "air" or skey in targets:
+                        raise ValueError("inventory parent has duplicate AIR target names")
+                    raise ValueError(f"inventory parent has duplicate {scoped[0]} target names")
+                seen_scoped.add(scoped)
             if record.get("type") == "air":
-                key = record["hostname"].casefold()
-                if key in targets:
+                if skey in targets:
                     raise ValueError("inventory parent has duplicate AIR target names")
-                targets[key] = MappingProxyType(dict(record))
+                targets[skey] = MappingProxyType(dict(record))
         for held_fd, parent_fd, name, held_path, identity, sealed, outer in held:
             named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             metadata = os.fstat(held_fd)
