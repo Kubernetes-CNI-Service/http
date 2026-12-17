@@ -1537,7 +1537,7 @@ def control_request_guard():
 
 
 def post_control_guard():
-    """Bind POST to the exact Apache HTTP service-IPv4 authority."""
+    """Bind POST to the backend and exact service or literal tunnel origin."""
     server_addr = os.environ.get("SERVER_ADDR", "")
     try:
         address = ipaddress.IPv4Address(server_addr)
@@ -1572,8 +1572,6 @@ def post_control_guard():
         {canonical, f"{canonical}:80"}
         if expected_port == "80" else {f"{canonical}:{expected_port}"}
     )
-    if host not in allowed_hosts:
-        return False, "invalid Host header"
     origin = os.environ.get("HTTP_ORIGIN", "")
     fetch_site = os.environ.get("HTTP_SEC_FETCH_SITE", "").strip().casefold()
     allowed_origins = (
@@ -1581,6 +1579,17 @@ def post_control_guard():
         if expected_port == "80"
         else {f"http://{canonical}:{expected_port}"}
     )
+    if host not in allowed_hosts:
+        # A plain SSH -L carries the browser's client authority unchanged.
+        # Only literal 127.0.0.1 is supported; its local port is independent
+        # of the already validated Apache port, and forwarded headers never
+        # grant authority. Basic/route/XHR/Fetch-Site checks remain in force.
+        local = re.fullmatch(r"127\.0\.0\.1(?::([1-9][0-9]{0,4}))?", host)
+        if local is None or int(local.group(1) or "80") > 65535:
+            return False, "invalid Host header"
+        local_port = local.group(1) or "80"
+        allowed_origins = ({"http://127.0.0.1", "http://127.0.0.1:80"}
+                           if local_port == "80" else {f"http://127.0.0.1:{local_port}"})
     if origin not in allowed_origins:
         return False, "same-origin POST is required"
     if fetch_site and fetch_site != "same-origin":

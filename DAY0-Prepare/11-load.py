@@ -203,7 +203,7 @@ NATIVE_APACHE_LISTENER_CONF = Path(
     "/etc/apache2/conf-enabled/http-ztp-listeners.conf"
 )
 APACHE_PUBLIC_BOUNDARY_SHA256 = (
-    "616629333ac16e4bc0c076a499d98864959372b5a24bee3c0d4257c1aa9d15fb"
+    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
 )
 MANIFEST = ZTP_DIR / ".setup_manifest"
 DEPLOYMENT_LOCK = HTTP_ROOT / ".deployment.lock"
