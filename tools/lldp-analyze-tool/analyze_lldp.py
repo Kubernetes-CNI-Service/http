@@ -5,28 +5,40 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
+from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-from dataclasses import asdict, dataclass
-from datetime import datetime
-from pathlib import Path
-from typing import Iterable
+from types import MappingProxyType
+from typing import Iterable, Mapping
+from xml.etree import ElementTree as ET
+import zipfile
 
 
 TOOL_DIR = Path(__file__).resolve().parent
 WORKSPACE = TOOL_DIR.parent.parent
+MANAGED_ENTRYPOINT = WORKSPACE / "ethernet" / "monitor" / "analyze-tool"
 CUMULUS_P2P_DIR = WORKSPACE / "ztp" / "config" / "cumulus" / "template" / "P2P"
 ZTP_TOOLS_DIR = WORKSPACE / "ztp" / "tools"
-if str(ZTP_TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(ZTP_TOOLS_DIR))
+for _sys_dir in (WORKSPACE, ZTP_TOOLS_DIR):
+    if str(_sys_dir) not in sys.path:
+        sys.path.insert(0, str(_sys_dir))
 
+from tools.device_identity import (  # noqa: E402
+    DeviceAliasSnapshot,
+    normalize_alias_token,
+    parse_device_aliases_bytes,
+    read_device_aliases,
+)
 from topology_rules import (  # noqa: E402
     load_inventory as _shared_load_inventory,
     resolve_inventory_device_type,
@@ -43,6 +55,56 @@ ARCHIVE_TIMESTAMP_RE = re.compile(
     r"^(?P<timestamp>\d{8}[-_]\d{4})(?:[^/]*)\.(?:tar\.gz|tgz)$",
     re.IGNORECASE,
 )
+DAILY_ROLLUP_ARCHIVE_RE = re.compile(r"^\d{8}\.(?:tar\.gz|tgz)$", re.IGNORECASE)
+ARCHIVE_MINUTE_PREFIX_RE = re.compile(r"^(\d{8})[-_](\d{4})")
+_SU_POD_SORT_RE = re.compile(r"^(su|pod)([0-9]+)$", re.IGNORECASE)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+LLDPQ_WIRE_STATUS = {
+    "CONFIRMED_BOTH_SIDE": ("SUCCESS", ""),
+    "CONFIRMED_SW_SIDE": ("SUCCESS", ""),
+    "DOWN": ("FAILED", "Link Down"),
+    "MISSING_INTERFACE": ("FAILED", "Interface missing"),
+    "SW_LLDP_PRESENT": ("WARNING", "LLDP neighbor not confirmed"),
+    "NO_LLDP": ("WARNING", "No LLDP neighbor"),
+    "MISSING_DEVICE": ("NO INFO", "Switch not collected"),
+}
+WRONG_PEER_SEGMENT_RE = re.compile(
+    r"(?P<local>\S+) sees (?P<host>[^:\s]*):(?P<port>\S*), expected (?P<device>[^:\s]+):(?P<interface>\S+)"
+)
+FORBIDDEN_WIRE_KEYS = frozenset({
+    "SU/POD",
+    "su_pod",
+    "Expected_DstDevice_Alias",
+    "expected_dst_device_alias",
+})
+
+REPORT_PROVENANCE_SCHEMA = "eth-report-provenance-v1"
+REQUIRED_REPORT_SHEETS = frozenset({
+    "Summary",
+    "Interface_Status",
+    "P2P_Link_Table",
+    "Matching_Links",
+    "Miswired_Links",
+    "Missing_Links",
+    "Undefined_Links",
+})
+_WORKBOOK_NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+_CUSTOM_PROPS_NS = {
+    "cp": "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties",
+}
+
+
+class _ExplicitTrackAction(argparse.Action):
+    """Record explicitly supplied CLI options while keeping standard defaults."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        explicit = getattr(namespace, "_explicit_options", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_options", explicit)
+        explicit.add(self.dest)
+        setattr(namespace, self.dest, values)
 
 
 @dataclass(frozen=True)
@@ -90,6 +152,25 @@ class UnexpectedLink:
     detail: str
 
 
+def is_managed_entrypoint(invoked_path: str | Path | None = None) -> bool:
+    """Return True iff invoked via the canonical `ethernet/monitor/analyze-tool` symlink."""
+    raw = sys.argv[0] if invoked_path is None else os.fspath(invoked_path)
+    if not raw:
+        return False
+    candidate = Path(os.path.abspath(os.path.expanduser(raw)))
+    if candidate.name != "analyze-tool":
+        return False
+    try:
+        if not candidate.is_symlink():
+            return False
+        expected_parent = (WORKSPACE / "ethernet" / "monitor").resolve(strict=True)
+        if candidate.parent.resolve(strict=True) != expected_parent:
+            return False
+        return candidate.resolve(strict=True) == Path(__file__).resolve(strict=True)
+    except OSError:
+        return False
+
+
 def normalize_device(value: str) -> str:
     return normalize_lldp_identity(value)
 
@@ -102,7 +183,7 @@ def normalize_lldp_identity(value: str) -> str:
 def matching_snapshot_key(
     snapshots: dict[str, dict[str, InterfaceState]],
     expected: str,
-    aliases: dict[str, frozenset[str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> str | None:
     """Resolve collected actual identity to one planned expected identity."""
     candidates = [
@@ -121,9 +202,21 @@ def normalize_interface(value: str) -> str:
     return value.strip().casefold()
 
 
-def _alias_owner(name: str, aliases: dict[str, frozenset[str]]) -> str | None:
+def _alias_owner(name: str, aliases: Mapping[str, frozenset[str]]) -> str | None:
     for canonical, alternate_names in aliases.items():
         if name == canonical or name in alternate_names:
+            return canonical
+    return None
+
+
+def _short_alias_owner_for_fqdn_actual(
+    actual_short: str,
+    aliases: Mapping[str, frozenset[str]],
+) -> str | None:
+    for canonical, alternate_names in aliases.items():
+        if "." not in canonical and actual_short == canonical:
+            return canonical
+        if any("." not in alt and actual_short == alt for alt in alternate_names):
             return canonical
     return None
 
@@ -131,7 +224,7 @@ def _alias_owner(name: str, aliases: dict[str, frozenset[str]]) -> str | None:
 def device_names_match(
     actual: str,
     expected: str,
-    aliases: dict[str, frozenset[str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> bool:
     """Apply exact LLDP identity rules plus explicit alias equivalence."""
     actual_name = normalize_lldp_identity(actual)
@@ -148,6 +241,10 @@ def device_names_match(
             return True
     alias_map = aliases or {}
     actual_owner = _alias_owner(actual_name, alias_map)
+    if actual_owner is None and "." in actual_name:
+        actual_owner = _short_alias_owner_for_fqdn_actual(
+            actual_name.split(".", 1)[0], alias_map,
+        )
     expected_owner = _alias_owner(expected_name, alias_map)
     return bool(actual_owner and actual_owner == expected_owner)
 
@@ -159,6 +256,22 @@ def natural_key(value: str) -> tuple[tuple[int, object], ...]:
         for part in re.split(r"(\d+)", value)
         if part
     )
+
+
+def _natural_location_sort_key(location: str, *, is_air: bool = False) -> tuple[int, int, int, str]:
+    """Sort order: AIR partition -> SU numeric (SU2 < SU10) -> POD numeric (POD1 < POD10) -> Core -> lexical."""
+    air_rank = 0 if is_air else 1
+    cleaned = str(location or "").strip()
+    match = _SU_POD_SORT_RE.fullmatch(cleaned)
+    if match:
+        prefix = match.group(1).upper()
+        num = int(match.group(2))
+        if prefix == "SU":
+            return (air_rank, 0, num, f"su{num}")
+        return (air_rank, 1, num, f"pod{num}")
+    if not cleaned or cleaned.casefold() == "core":
+        return (air_rank, 2, 0, "core")
+    return (air_rank, 3, 0, cleaned.casefold())
 
 
 def endpoint_key(endpoint: Endpoint) -> tuple[str, str]:
@@ -216,7 +329,7 @@ def _reject_json_constant(value: str):
     raise ValueError(f"non-standard JSON constant: {value}")
 
 
-def _read_alias_authority(path: Path) -> bytes:
+def _read_alias_authority(path: Path, *, allow_empty: bool = False) -> bytes:
     """Freeze one bounded, single-link regular alias authority."""
     try:
         named = path.lstat()
@@ -231,12 +344,13 @@ def _read_alias_authority(path: Path) -> bytes:
         raise ValueError(f"LLDP alias authority cannot be opened safely: {exc}") from exc
     try:
         before = os.fstat(descriptor)
+        min_ok = before.st_size >= 0 if allow_empty else before.st_size > 0
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_nlink != 1
             or (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino)
-            or before.st_size <= 0
-            or before.st_size > 1024 * 1024
+            or not min_ok
+            or before.st_size > 4 * 1024 * 1024
         ):
             raise ValueError("LLDP alias authority must be one bounded regular file")
         remaining = before.st_size
@@ -261,10 +375,24 @@ def _read_alias_authority(path: Path) -> bytes:
         os.close(descriptor)
 
 
-def load_device_aliases(path: Path) -> dict[str, frozenset[str]]:
-    """Load schema-1 canonical-to-alias mappings, rejecting ambiguity."""
+def _empty_alias_snapshot(source_path: Path | None = None) -> DeviceAliasSnapshot:
+    return DeviceAliasSnapshot(
+        path=source_path,
+        state="missing",
+        sha256=None,
+        manual_sha256=None,
+        canonical_to_aliases=MappingProxyType({}),
+        alias_to_canonical=MappingProxyType({}),
+        display_canonical=MappingProxyType({}),
+        display_aliases=MappingProxyType({}),
+        auto_entries=MappingProxyType({}),
+        diagnostics=(),
+    )
+
+
+def _parse_legacy_json_alias_bytes(raw_bytes: bytes, *, source_path: Path) -> DeviceAliasSnapshot:
     try:
-        text = _read_alias_authority(Path(path)).decode("utf-8")
+        text = raw_bytes.decode("utf-8")
         payload = json.loads(
             text,
             object_pairs_hook=_reject_duplicate_json_keys,
@@ -284,7 +412,10 @@ def load_device_aliases(path: Path) -> dict[str, frozenset[str]]:
         raise ValueError("invalid LLDP alias authority: canonical_to_aliases must be an object")
 
     owners: dict[str, str] = {}
-    result: dict[str, frozenset[str]] = {}
+    canon_to_aliases: dict[str, frozenset[str]] = {}
+    alias_to_canon: dict[str, str] = {}
+    display_canon: dict[str, str] = {}
+    display_aliases: dict[str, tuple[str, ...]] = {}
     for raw_canonical, raw_aliases in raw_mapping.items():
         if not isinstance(raw_canonical, str):
             raise ValueError("invalid LLDP alias authority: canonical name must be a string")
@@ -293,7 +424,8 @@ def load_device_aliases(path: Path) -> dict[str, frozenset[str]]:
             raise ValueError("invalid LLDP alias authority: canonical name must not be empty")
         if not isinstance(raw_aliases, list) or not raw_aliases:
             raise ValueError("invalid LLDP alias authority: aliases must be a non-empty list")
-        normalized_aliases = []
+        normalized_aliases: list[str] = []
+        raw_alias_list: list[str] = []
         for raw_alias in raw_aliases:
             if not isinstance(raw_alias, str):
                 raise ValueError("invalid LLDP alias authority: alias must be a string")
@@ -301,6 +433,7 @@ def load_device_aliases(path: Path) -> dict[str, frozenset[str]]:
             if not alias:
                 raise ValueError("invalid LLDP alias authority: alias must not be empty")
             normalized_aliases.append(alias)
+            raw_alias_list.append(raw_alias.strip())
         for identity in (canonical, *normalized_aliases):
             if identity in owners:
                 raise ValueError(
@@ -308,8 +441,134 @@ def load_device_aliases(path: Path) -> dict[str, frozenset[str]]:
                     f"for {identity!r}"
                 )
             owners[identity] = canonical
-        result[canonical] = frozenset(normalized_aliases)
-    return result
+        canon_to_aliases[canonical] = frozenset(normalized_aliases)
+        for norm_a in normalized_aliases:
+            alias_to_canon[norm_a] = canonical
+        display_canon[canonical] = raw_canonical.strip()
+        display_aliases[canonical] = tuple(raw_alias_list)
+
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return DeviceAliasSnapshot(
+        path=source_path,
+        state="loaded" if canon_to_aliases else "empty",
+        sha256=digest,
+        manual_sha256=digest,
+        canonical_to_aliases=MappingProxyType(canon_to_aliases),
+        alias_to_canonical=MappingProxyType(alias_to_canon),
+        display_canonical=MappingProxyType(display_canon),
+        display_aliases=MappingProxyType(display_aliases),
+        auto_entries=MappingProxyType({}),
+        diagnostics=(),
+    )
+
+
+def load_alias_snapshot(
+    path: Path,
+    *,
+    allow_missing_csv: bool = True,
+    known_canonicals: Iterable[str] | None = None,
+    from_worker_context: bool = False,
+) -> DeviceAliasSnapshot:
+    """Load unified `04-device-aliases.csv` or legacy `.json` alias file into `DeviceAliasSnapshot`."""
+    file_path = Path(path)
+    suffix = file_path.suffix.casefold()
+    if suffix == ".csv":
+        try:
+            return read_device_aliases(
+                file_path,
+                allow_missing=allow_missing_csv,
+                known_canonicals=known_canonicals,
+            )
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"invalid LLDP alias authority: {exc}") from exc
+
+    if from_worker_context and suffix == ".json":
+        raw = _read_alias_authority(file_path, allow_empty=True)
+        stripped = raw.lstrip(b"\xef\xbb\xbf").lstrip()
+        if not stripped or stripped.startswith(b"#") or stripped[:20].lower().startswith(b"p2p device name"):
+            try:
+                return parse_device_aliases_bytes(
+                    raw,
+                    source_path=file_path,
+                    known_canonicals=known_canonicals,
+                )
+            except ValueError as exc:
+                raise ValueError(f"invalid LLDP alias authority: {exc}") from exc
+        return _parse_legacy_json_alias_bytes(raw, source_path=file_path)
+
+    if suffix == ".json":
+        raw = _read_alias_authority(file_path, allow_empty=False)
+        return _parse_legacy_json_alias_bytes(raw, source_path=file_path)
+
+    raise ValueError(
+        f"invalid LLDP alias authority: unsupported extension for {file_path} (expected .csv or .json)"
+    )
+
+
+def load_device_aliases(path: Path) -> dict[str, frozenset[str]]:
+    """Load canonical-to-alias mappings from `04-device-aliases.csv` or schema-1 `.json`."""
+    snapshot = load_alias_snapshot(Path(path), allow_missing_csv=True)
+    return dict(snapshot.canonical_to_aliases)
+
+
+def format_expected_peer_aliases(
+    peer_device: str,
+    alias_snapshot: DeviceAliasSnapshot | None,
+) -> str:
+    """Return comma-joined raw `Alias` spellings for `Expected Device B` in read order."""
+    if alias_snapshot is None:
+        return ""
+    norm_peer = normalize_alias_token(peer_device)
+    if not norm_peer:
+        return ""
+    raw_aliases = alias_snapshot.display_aliases.get(norm_peer, ())
+    return ", ".join(raw_aliases) if raw_aliases else ""
+
+
+def _load_location_payload(
+    location_path: Path,
+    *,
+    expected_p2p_sha256: str | None = None,
+) -> dict[str, object]:
+    """Validate and load `<p2p_stem>-location.json` via `ztp.tools.p2p_standardize`."""
+    try:
+        from ztp.tools.p2p_standardize import read_location_json
+    except ImportError as exc:
+        raise ValueError(f"location JSON support module unavailable: {exc}") from exc
+    return read_location_json(
+        location_path,
+        expected_p2p_sha256=expected_p2p_sha256,
+        allow_missing=False,
+    )
+
+
+def resolve_eth_device_location(
+    location_payload: Mapping[str, object] | None,
+    device_name: str,
+    alias_snapshot: DeviceAliasSnapshot | None = None,
+) -> str:
+    """Resolve Ethernet source device `SU/POD` location, defaulting to `'Core'`."""
+    if location_payload is None:
+        return "Core"
+    from ztp.tools.p2p_standardize import lookup_device_location
+
+    return lookup_device_location(
+        location_payload,
+        device_name,
+        network="eth",
+        aliases=alias_snapshot,
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def command_output(text: str, command: str) -> str:
@@ -325,8 +584,10 @@ def parse_interface_table(text: str) -> dict[str, InterfaceState]:
     section = command_output(text, "nv show interface")
     lines = section.splitlines()
     header_index = next(
-        (i for i, line in enumerate(lines)
-         if "Interface" in line and "Admin Status" in line and "Oper Status" in line),
+        (
+            i for i, line in enumerate(lines)
+            if "Interface" in line and "Admin Status" in line and "Oper Status" in line
+        ),
         None,
     )
     if header_index is None or header_index + 1 >= len(lines):
@@ -367,6 +628,172 @@ def parse_interface_table(text: str) -> dict[str, InterfaceState]:
     return states
 
 
+def _parse_done_sidecar(archive_path: Path) -> dict[str, str] | None:
+    stem = re.sub(r"\.(?:tar\.gz|tgz)$", "", archive_path.name, flags=re.IGNORECASE)
+    for candidate in (
+        archive_path.with_name(f"{stem}.done"),
+        archive_path.with_name(f"{archive_path.name}.done"),
+    ):
+        try:
+            st = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            return {"_invalid_done": f"unsafe .done sidecar: {candidate}"}
+        text = candidate.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            return {"_invalid_done": f"empty .done sidecar: {candidate}"}
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                return {"_invalid_done": f"malformed JSON in {candidate}: {exc}"}
+            if not isinstance(parsed, dict):
+                return {"_invalid_done": f"non-object JSON in {candidate}"}
+            return {str(k): str(v) for k, v in parsed.items() if v is not None}
+        fields: dict[str, str] = {}
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "=" not in stripped:
+                return {"_invalid_done": f"malformed line in {candidate}: {stripped!r}"}
+            k, v = stripped.split("=", 1)
+            fields[k.strip()] = v.strip()
+        return fields
+    return None
+
+
+def inspect_archive_qualification(
+    path: Path,
+    *,
+    expected_environment: str | None = None,
+    project_dir: Path | None = None,
+    require_collection_json: bool = False,
+) -> tuple[bool, str, dict[str, object] | None]:
+    """Verify `.done` sidecar, archive integrity, and internal `collection.json` attribution."""
+    if not path.is_file() or path.is_symlink():
+        return (False, "not a regular file", None)
+    if path.name.startswith((".", "._")) or path.name.casefold().endswith(".part"):
+        return (False, "hidden or incomplete .part file", None)
+    if DAILY_ROLLUP_ARCHIVE_RE.match(path.name):
+        return (False, "daily rollup archive without collection minute", None)
+
+    expected_proj_resolved = str(project_dir.resolve()) if project_dir is not None else None
+    expected_proj_name = project_dir.name if project_dir is not None else None
+    expected_proj_key = (
+        hashlib.sha256(expected_proj_resolved.encode("utf-8")).hexdigest()
+        if expected_proj_resolved is not None
+        else None
+    )
+
+    done_fields = _parse_done_sidecar(path)
+    if done_fields is not None:
+        if "_invalid_done" in done_fields:
+            return (False, done_fields["_invalid_done"], None)
+        done_result = (
+            done_fields.get("result")
+            or done_fields.get("state")
+            or done_fields.get("status")
+        )
+        if done_result is not None and done_result.strip().casefold() != "ok":
+            return (False, f".done status is {done_result!r}", None)
+        done_sha = done_fields.get("sha256")
+        if done_sha is not None:
+            norm_sha = done_sha.strip().casefold()
+            if not _SHA256_HEX_RE.fullmatch(norm_sha) or norm_sha != _file_sha256(path):
+                return (False, ".done sha256 mismatch", None)
+        if expected_proj_key is not None and "project_key" in done_fields:
+            if done_fields["project_key"].strip().casefold() != expected_proj_key:
+                return (False, ".done project_key mismatch", None)
+        if expected_proj_name is not None and "project" in done_fields:
+            if done_fields["project"].strip() != expected_proj_name:
+                return (False, ".done project mismatch", None)
+
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            members = archive.getmembers()
+            info_members = [
+                m for m in members
+                if m.isfile() and m.name.casefold().endswith(".info")
+            ]
+            if not info_members:
+                return (False, "archive contains no .info files", None)
+
+            coll_members = [
+                m for m in members
+                if m.isfile() and Path(m.name).name == "collection.json"
+            ]
+            if len(coll_members) > 1:
+                return (False, "multiple collection.json members in archive", None)
+
+            if not coll_members:
+                if require_collection_json:
+                    return (False, "missing collection.json inside archive", None)
+                return (True, "ok_legacy", None)
+
+            stream = archive.extractfile(coll_members[0])
+            if stream is None:
+                return (False, "unreadable collection.json inside archive", None)
+            raw_meta = stream.read()
+    except (OSError, tarfile.TarError, EOFError) as exc:
+        return (False, f"unreadable tar.gz archive: {exc}", None)
+
+    try:
+        meta = json.loads(
+            raw_meta.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return (False, f"invalid collection.json: {exc}", None)
+
+    if not isinstance(meta, dict):
+        return (False, "collection.json root must be an object", None)
+    schema_ver = meta.get("schema_version")
+    if schema_ver is not None and (isinstance(schema_ver, bool) or schema_ver != 1):
+        return (False, f"unsupported collection.json schema_version={schema_ver!r}", None)
+
+    meta_state = meta.get("result") or meta.get("status") or meta.get("state")
+    if isinstance(meta_state, str) and meta_state.strip().casefold() in {"failed", "skipped", "error"}:
+        return (False, f"collection.json reports {meta_state!r}", None)
+
+    meta_env_raw = meta.get("environment")
+    if meta_env_raw is not None:
+        if not isinstance(meta_env_raw, str) or meta_env_raw.strip().casefold() not in {"prod", "air"}:
+            return (False, f"invalid collection.json environment={meta_env_raw!r}", None)
+        meta_env = meta_env_raw.strip().casefold()
+        if expected_environment is not None and meta_env != expected_environment.casefold():
+            return (
+                False,
+                f"collection.json environment={meta_env!r} disagrees with expected {expected_environment!r}",
+                None,
+            )
+    elif expected_environment is not None and require_collection_json:
+        return (False, "collection.json missing environment", None)
+
+    if expected_proj_key is not None and "project_key" in meta:
+        if str(meta["project_key"]).strip().casefold() != expected_proj_key:
+            return (False, "collection.json project_key belongs to another project", None)
+    if expected_proj_name is not None and "project" in meta:
+        if str(meta["project"]).strip() != expected_proj_name:
+            return (False, "collection.json project belongs to another project", None)
+    if expected_proj_resolved is not None and "project_dir" in meta:
+        if str(meta["project_dir"]).strip() != expected_proj_resolved:
+            return (False, "collection.json project_dir belongs to another project", None)
+
+    dev_count = meta.get("device_count")
+    if dev_count is not None:
+        if isinstance(dev_count, bool) or not isinstance(dev_count, int) or dev_count != len(info_members):
+            return (
+                False,
+                f"collection.json device_count={dev_count!r} != {len(info_members)} .info files",
+                None,
+            )
+
+    return (True, "ok", meta)
+
+
 def archive_snapshots(
     path: Path,
 ) -> tuple[dict[str, dict[str, InterfaceState]], dict[str, str], list[str]]:
@@ -375,8 +802,10 @@ def archive_snapshots(
     warnings: list[str] = []
     with tarfile.open(path, "r:gz") as archive:
         members = sorted(
-            (member for member in archive.getmembers()
-             if member.isfile() and member.name.casefold().endswith(".info")),
+            (
+                member for member in archive.getmembers()
+                if member.isfile() and member.name.casefold().endswith(".info")
+            ),
             key=lambda member: member.name.casefold(),
         )
         if not members:
@@ -433,35 +862,91 @@ def freeze_evidence_input(source: Path, directory: Path) -> tuple[Path, str]:
             item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns,
             item.st_ctime_ns,
         )
-        if copied != before.st_size or identity(before) != identity(after) \
-                or identity(after) != identity(named_after):
+        if (
+            copied != before.st_size
+            or identity(before) != identity(after)
+            or identity(after) != identity(named_after)
+        ):
             raise ValueError(f"evidence input changed during snapshot: {source}")
         return destination, digest.hexdigest()
     finally:
         os.close(descriptor)
 
 
-def discover_latest_archive(directory: Path) -> Path:
-    candidates = [
-        path for pattern in ("*.tar.gz", "*.tgz")
-        for path in directory.glob(pattern)
-        if path.is_file() and not path.name.startswith("._")
-    ]
-    if not candidates:
+def _archive_timestamp_sort_token(path: Path, meta: Mapping[str, object] | None) -> tuple[int, str]:
+    match = ARCHIVE_TIMESTAMP_RE.match(path.name)
+    if match is not None:
+        return (1, match.group("timestamp").replace("_", "-"))
+    if meta is not None and isinstance(meta.get("collected_at"), str):
+        try:
+            dt = datetime.fromisoformat(str(meta["collected_at"]))
+            return (1, dt.astimezone(timezone.utc).strftime("%Y%m%d-%H%M"))
+        except ValueError:
+            pass
+    return (0, "")
+
+
+def discover_latest_archive(
+    directory: Path,
+    *,
+    environment: str | None = None,
+    project_dir: Path | None = None,
+    require_collection_json: bool = False,
+) -> Path:
+    raw_candidates = sorted(
+        {
+            path
+            for pattern in ("*.tar.gz", "*.tgz")
+            for path in directory.glob(pattern)
+            if path.is_file()
+            and not path.is_symlink()
+            and not path.name.startswith((".", "._"))
+            and not path.name.casefold().endswith(".part")
+        },
+        key=lambda item: item.name,
+    )
+    if not raw_candidates:
         raise ValueError(
             f"no tar.gz/tgz archive found in {directory}. Collect Ethernet "
             f"switch data first with `bash {WORKSPACE / 'ethernet' / 'monitor' / 'cron.sh'} "
             "--type eth`, then rerun this command; or specify an existing archive "
             "with --archive"
         )
-    timestamped = [
-        (match.group("timestamp").replace("_", "-"), path)
-        for path in candidates
-        if (match := ARCHIVE_TIMESTAMP_RE.match(path.name)) is not None
-    ]
-    if timestamped:
-        return max(timestamped, key=lambda item: (item[0], item[1].name))[1]
-    return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+    qualified_attested: list[tuple[tuple[int, str, int, str], Path]] = []
+    qualified_legacy: list[tuple[tuple[int, str, int, str], Path]] = []
+    saw_any_collection_json = False
+    rejections: list[str] = []
+
+    for candidate in raw_candidates:
+        if DAILY_ROLLUP_ARCHIVE_RE.match(candidate.name):
+            rejections.append(f"{candidate.name}: daily rollup archive without collection minute")
+            continue
+        ok, reason, meta = inspect_archive_qualification(
+            candidate,
+            expected_environment=environment,
+            project_dir=project_dir,
+            require_collection_json=require_collection_json,
+        )
+        if meta is not None or "collection.json" in reason:
+            saw_any_collection_json = True
+        if not ok:
+            rejections.append(f"{candidate.name}: {reason}")
+            continue
+        ts_flag, ts_val = _archive_timestamp_sort_token(candidate, meta)
+        sort_key = (ts_flag, ts_val, candidate.stat().st_mtime_ns, candidate.name)
+        if meta is not None:
+            qualified_attested.append((sort_key, candidate))
+        else:
+            qualified_legacy.append((sort_key, candidate))
+
+    pool = qualified_attested if (qualified_attested or saw_any_collection_json or require_collection_json) else qualified_legacy
+    if not pool:
+        detail = "; ".join(rejections[:5]) if rejections else "none qualified"
+        raise ValueError(
+            f"no qualified Ethernet archive found in {directory} ({detail})"
+        )
+    return max(pool, key=lambda item: item[0])[1]
 
 
 def link_archive_input(source: Path, output_dir: Path) -> Path:
@@ -503,25 +988,26 @@ def link_archive_input(source: Path, output_dir: Path) -> Path:
     return destination
 
 
-def discover_dot(directory: Path) -> Path:
-    candidates = [path for path in directory.glob("*-lldpq.dot") if path.is_file()]
+def discover_dot(directory: Path, *, environment: str | None = None) -> Path:
+    suffix = "-air.dot" if environment == "air" else "-lldpq.dot"
+    candidates = [path for path in directory.glob(f"*{suffix}") if path.is_file()]
     if not candidates:
-        raise ValueError(f"no *-lldpq.dot found in {directory}")
+        raise ValueError(f"no *{suffix} found in {directory}")
     for input_file in (directory.parent / "p2p.xlsx", CUMULUS_P2P_DIR / "p2p.xlsx"):
         if input_file.is_file():
-            expected = directory / f"{input_file.resolve().stem}-lldpq.dot"
+            expected = directory / f"{input_file.resolve().stem}{suffix}"
             if expected.is_file():
                 return expected
     if len(candidates) > 1:
         names = ", ".join(sorted(path.name for path in candidates))
-        raise ValueError(f"multiple *-lldpq.dot files found; use --dot: {names}")
+        raise ValueError(f"multiple *{suffix} files found; use --dot: {names}")
     return candidates[0]
 
 
 def expected_peer_matches(
     state: InterfaceState,
     peer: Endpoint,
-    aliases: dict[str, frozenset[str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> bool:
     if not state.remote_host:
         return False
@@ -535,7 +1021,7 @@ def analyze_link(
     link: ExpectedLink,
     snapshots: dict[str, dict[str, InterfaceState]],
     eth_names: set[str],
-    aliases: dict[str, frozenset[str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> LinkResult | None:
     def is_switch(endpoint: Endpoint) -> bool:
         return any(
@@ -592,8 +1078,6 @@ def analyze_link(
         status = next(name for name in priority if any(p[0] == name for p in problems))
         detail = "; ".join(message for _, message in problems)
     elif link_type == "SW-SW":
-        # Both switch endpoints reached this branch, therefore both interfaces
-        # are Up and both LLDP records exactly match the opposite DOT endpoint.
         status = "CONFIRMED_BOTH_SIDE"
         detail = "; ".join(
             f"{local.device}:{local.interface} sees "
@@ -601,9 +1085,6 @@ def analyze_link(
             for local, _peer, state in checks
         )
     else:
-        # Only the switch-side observation exists for servers, BMCs, firewalls,
-        # and similar peers.  An exact advertised identity confirms the switch
-        # side; complete but different LLDP data is retained as a mismatch.
         local, peer, state = checks[0]
         status = (
             "CONFIRMED_SW_SIDE"
@@ -625,7 +1106,7 @@ def unexpected_lldp(
     snapshots: dict[str, dict[str, InterfaceState]],
     expected: set[tuple[tuple[str, str], tuple[str, str]]],
     display_names: dict[str, str] | None = None,
-    aliases: dict[str, frozenset[str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> list[UnexpectedLink]:
     expected_local_endpoints = {
         endpoint for link in expected for endpoint in link
@@ -636,9 +1117,6 @@ def unexpected_lldp(
             local = Endpoint(device, state.name)
             if state.oper.casefold() != "up":
                 continue
-            # A planned local switch port connected to a server/BMC may report
-            # aliases or MAC-based remote ports that cannot equal the P2P label.
-            # It is still a planned physical port, not an unexpected link.
             planned = any(
                 normalize_interface(local.interface) == expected_interface
                 and device_names_match(device, expected_device, aliases)
@@ -663,6 +1141,152 @@ def unexpected_lldp(
     )
 
 
+def _wire_text(value: object) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def _miswire_kind(
+    detail: str,
+    aliases: Mapping[str, frozenset[str]] | None = None,
+) -> str:
+    """Classify `WRONG_PEER` using alias-aware peer identity equivalence."""
+    for segment in WRONG_PEER_SEGMENT_RE.finditer(detail or ""):
+        if not device_names_match(segment.group("host"), segment.group("device"), aliases):
+            return "wrong device"
+    return "port mismatch" if WRONG_PEER_SEGMENT_RE.search(detail or "") else "wrong device"
+
+
+def _lldpq_wire_row(
+    record: Mapping[str, object],
+    aliases: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, object]:
+    status = str(record.get("status") or "")
+    detail = str(record.get("detail") or "").strip()
+    if status == "WRONG_PEER":
+        lldpq_status = "FAILED"
+        health = f"{_miswire_kind(detail, aliases)}: {detail}"
+    elif status in LLDPQ_WIRE_STATUS:
+        lldpq_status, label = LLDPQ_WIRE_STATUS[status]
+        health = "" if status in SUCCESS_STATUSES else f"{label}: {detail}"
+    else:
+        raise ValueError(f"unknown LLDP link status {status!r}")
+    observed = record.get("observation_a")
+    obs_map = observed if isinstance(observed, Mapping) else {}
+    for key in ("device_a", "interface_a", "device_b", "interface_b"):
+        if not _wire_text(record.get(key)):
+            raise ValueError(f"LLDP link result without {key}")
+    return {
+        "status": lldpq_status,
+        "local_device": _wire_text(record["device_a"]),
+        "local_port": _wire_text(record["interface_a"]),
+        "expected_device": _wire_text(record["device_b"]),
+        "expected_port": _wire_text(record["interface_b"]),
+        "actual_device": _wire_text(obs_map.get("remote_host")),
+        "actual_port": _wire_text(obs_map.get("remote_port")),
+        "port_status": _wire_text(obs_map.get("oper")),
+        "connection_health": health,
+        "lldp_status": status,
+    }
+
+
+def resolve_collection_epoch(
+    archive: Path,
+    *,
+    explicit_epoch: float | None = None,
+    collection_meta: Mapping[str, object] | None = None,
+) -> float:
+    """Resolve deterministic UTC collection epoch for `eth-lldpq.json` wire output."""
+    if explicit_epoch is not None:
+        if isinstance(explicit_epoch, bool) or not math.isfinite(float(explicit_epoch)):
+            raise ValueError(f"invalid --collected-epoch: {explicit_epoch!r}")
+        return float(explicit_epoch)
+    minute = ARCHIVE_MINUTE_PREFIX_RE.match(archive.name)
+    if minute is not None:
+        return datetime.strptime(
+            f"{minute.group(1)}-{minute.group(2)}", "%Y%m%d-%H%M"
+        ).replace(tzinfo=timezone.utc).timestamp()
+    if collection_meta is not None and isinstance(collection_meta.get("collected_at"), str):
+        try:
+            return datetime.fromisoformat(str(collection_meta["collected_at"])).timestamp()
+        except ValueError:
+            pass
+    return float(archive.stat().st_mtime)
+
+
+def _build_report_provenance(
+    *,
+    archive_sha256: str,
+    dot_sha256: str,
+    inventory_sha256: str,
+    aliases_sha256: str,
+    location_sha256: str,
+) -> dict[str, str]:
+    return {
+        "lldp_prov_schema": REPORT_PROVENANCE_SCHEMA,
+        "lldp_prov_archive_sha256": archive_sha256,
+        "lldp_prov_dot_sha256": dot_sha256,
+        "lldp_prov_inventory_sha256": inventory_sha256,
+        "lldp_prov_aliases_sha256": aliases_sha256,
+        "lldp_prov_location_sha256": location_sha256,
+    }
+
+
+def read_eth_report_provenance(report_path: Path) -> dict[str, str] | None:
+    """Read custom-property provenance from an existing XLSX report without mutating it."""
+    try:
+        st = report_path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return None
+        with zipfile.ZipFile(report_path, "r") as archive:
+            wb_root = ET.fromstring(archive.read("xl/workbook.xml"))
+            sheets = {
+                el.attrib.get("name", "")
+                for el in wb_root.findall("x:sheets/x:sheet", _WORKBOOK_NS)
+            }
+            if not REQUIRED_REPORT_SHEETS.issubset(sheets):
+                return None
+            if "docProps/custom.xml" not in archive.namelist():
+                return None
+            custom_root = ET.fromstring(archive.read("docProps/custom.xml"))
+            props: dict[str, str] = {}
+            for prop in custom_root.findall("cp:property", _CUSTOM_PROPS_NS):
+                name = prop.attrib.get("name")
+                if not name or len(prop) == 0:
+                    continue
+                props[name] = prop[0].text or ""
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError):
+        return None
+
+    expected_keys = {
+        "lldp_prov_schema",
+        "lldp_prov_archive_sha256",
+        "lldp_prov_dot_sha256",
+        "lldp_prov_inventory_sha256",
+        "lldp_prov_aliases_sha256",
+        "lldp_prov_location_sha256",
+    }
+    if not expected_keys.issubset(props):
+        return None
+    if props["lldp_prov_schema"] != REPORT_PROVENANCE_SCHEMA:
+        return None
+    return {k: props[k] for k in expected_keys}
+
+
+def _assert_no_display_columns_in_wire(obj: object) -> None:
+    if isinstance(obj, dict):
+        illegal = set(obj.keys()) & FORBIDDEN_WIRE_KEYS
+        if illegal:
+            raise ValueError(f"display-only column leaked into wire JSON: {sorted(illegal)}")
+        for val in obj.values():
+            _assert_no_display_columns_in_wire(val)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_no_display_columns_in_wire(item)
+
+
 def write_report(
     output_dir: Path,
     archive: Path,
@@ -674,8 +1298,12 @@ def write_report(
     snapshots: dict[str, dict[str, InterfaceState]],
     display_names: dict[str, str],
     eth_names: set[str],
-    aliases: dict[str, frozenset[str]] | None = None,
+    aliases: Mapping[str, frozenset[str]] | None = None,
     *,
+    alias_snapshot: DeviceAliasSnapshot | None = None,
+    location_payload: Mapping[str, object] | None = None,
+    report_provenance: dict[str, str] | None = None,
+    collected_at: float | None = None,
     display_archive: Path | None = None,
     display_dot: Path | None = None,
     activity_evidence_output: Path | None = None,
@@ -717,6 +1345,9 @@ def write_report(
             return right, left
         return left, right
 
+    def is_known_eth_switch(device_name: str) -> bool:
+        return any(device_names_match(actual, device_name, aliases) for actual in eth_names)
+
     def state_fields(endpoint: Endpoint) -> dict[str, str]:
         snapshot_key = matching_snapshot_key(snapshots, endpoint.device, aliases)
         state = (
@@ -739,16 +1370,17 @@ def write_report(
         natural_key(item["right"]["device"]), natural_key(item["right"]["interface"]),
     ))
 
-    result_records = []
+    wire_records: list[dict[str, object]] = []
+    xlsx_records: list[dict[str, object]] = []
     for result in results:
         left = Endpoint(result.device_a, result.interface_a)
         right = Endpoint(result.device_b, result.interface_b)
         if result.link_type == "SW-OTHER":
-            if normalize_device(right.device) in eth_names:
+            if not is_known_eth_switch(left.device) and is_known_eth_switch(right.device):
                 left, right = right, left
         else:
             left, right = ordered_pair(left, right)
-        result_records.append({
+        base_record = {
             **asdict(result),
             "device_a": left.device,
             "interface_a": left.interface,
@@ -756,63 +1388,161 @@ def write_report(
             "interface_b": right.interface,
             "observation_a": state_fields(left),
             "observation_b": state_fields(right),
+        }
+        wire_records.append(base_record)
+        xlsx_records.append({
+            **base_record,
+            "su_pod": resolve_eth_device_location(location_payload, left.device, alias_snapshot),
+            "expected_dst_device_alias": format_expected_peer_aliases(right.device, alias_snapshot),
         })
-    result_records.sort(key=lambda item: (
-        natural_key(item["device_a"]), natural_key(item["interface_a"]),
-        natural_key(item["device_b"]), natural_key(item["interface_b"]),
+
+    wire_records.sort(key=lambda item: (
+        natural_key(str(item["device_a"])), natural_key(str(item["interface_a"])),
+        natural_key(str(item["device_b"])), natural_key(str(item["interface_b"])),
     ))
-    payload = {
-        "metadata": {
-            "generated_local": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "expected_dot": str(display_dot or dot),
-            "collection_archive": str(display_archive or archive),
-            "output": str(output_path),
-            "collected_ethernet_switches": len(snapshots),
-        },
-        "p2p_links": p2p_links,
-        "interface_status": interface_status,
-        "matching_links": [
-            item for item in result_records if item["status"] in SUCCESS_STATUSES
-        ],
-        "miswired_links": [
-            item for item in result_records
-            if item["status"] in {"WRONG_PEER", "SW_LLDP_PRESENT", "NO_LLDP"}
-        ],
-        "missing_links": [
-            item for item in result_records
-            if item["status"] in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}
-        ],
-        "undefined_links": [asdict(item) for item in unexpected],
-        "warnings": warnings,
+    xlsx_records.sort(key=lambda item: (
+        _natural_location_sort_key(
+            str(item["su_pod"]),
+            is_air=str(item["device_a"]).upper().startswith("AIR-"),
+        ),
+        natural_key(str(item["device_a"])), natural_key(str(item["interface_a"])),
+        natural_key(str(item["device_b"])), natural_key(str(item["interface_b"])),
+    ))
+
+    wire_undefined = [asdict(item) for item in unexpected]
+    xlsx_undefined = [
+        {
+            **asdict(item),
+            "su_pod": resolve_eth_device_location(location_payload, item.device_a, alias_snapshot),
+        }
+        for item in unexpected
+    ]
+    xlsx_undefined.sort(key=lambda item: (
+        _natural_location_sort_key(
+            str(item["su_pod"]),
+            is_air=str(item["device_a"]).upper().startswith("AIR-"),
+        ),
+        natural_key(str(item["device_a"])), natural_key(str(item["interface_a"])),
+        natural_key(str(item["device_b"])), natural_key(str(item["interface_b"])),
+    ))
+
+    metadata = {
+        "generated_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "expected_dot": str(display_dot or dot),
+        "collection_archive": str(display_archive or archive),
+        "output": str(output_path),
+        "collected_ethernet_switches": len(snapshots),
     }
-    builder = Path(__file__).with_name("build_report.py")
-    if not builder.is_file():
-        raise ValueError(f"XLSX report builder not found: {builder}")
-    temp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".json", delete=False
-        ) as stream:
-            json.dump(payload, stream, ensure_ascii=False)
-            temp_path = Path(stream.name)
-        completed = subprocess.run(
-            [sys.executable, str(builder), str(temp_path), str(output_path)],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip()
-        raise ValueError(f"XLSX generation failed: {detail}")
-    if not output_path.is_file():
-        raise ValueError(f"XLSX builder did not create: {output_path}")
+
+    reuse_existing_report = (
+        report_provenance is not None
+        and output_path.is_file()
+        and read_eth_report_provenance(output_path) == report_provenance
+    )
+
+    if reuse_existing_report:
+        print(f"[SKIPPED] Result byte provenance is current: {output_path}")
+    else:
+        xlsx_payload: dict[str, object] = {
+            "metadata": metadata,
+            "p2p_links": p2p_links,
+            "interface_status": interface_status,
+            "matching_links": [
+                item for item in xlsx_records if item["status"] in SUCCESS_STATUSES
+            ],
+            "miswired_links": [
+                item for item in xlsx_records
+                if item["status"] in {"WRONG_PEER", "SW_LLDP_PRESENT", "NO_LLDP"}
+            ],
+            "missing_links": [
+                item for item in xlsx_records
+                if item["status"] in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}
+            ],
+            "undefined_links": xlsx_undefined,
+            "warnings": warnings,
+        }
+        if report_provenance is not None:
+            xlsx_payload["provenance"] = report_provenance
+
+        builder = TOOL_DIR / "build_report.py"
+        if not builder.is_file():
+            raise ValueError(f"XLSX report builder not found: {builder}")
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".json", delete=False
+            ) as stream:
+                json.dump(xlsx_payload, stream, ensure_ascii=False, allow_nan=False)
+                temp_path = Path(stream.name)
+            completed = subprocess.run(
+                [sys.executable, str(builder), str(temp_path), str(output_path)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()
+            raise ValueError(f"XLSX generation failed: {detail}")
+        if not output_path.is_file():
+            raise ValueError(f"XLSX builder did not create: {output_path}")
+
     if payload_output is not None:
-        # The machine-readable result of this analysis (same payload the XLSX was
-        # built from), kept for consumers such as the Issue Tracker sync.
-        write_payload_json(payload, payload_output)
+        epoch = (
+            collected_at
+            if collected_at is not None
+            else resolve_collection_epoch(display_archive or archive)
+        )
+        lldpq_rows = sorted(
+            (_lldpq_wire_row(record, aliases) for record in wire_records),
+            key=lambda row: (
+                str(row["local_device"]).casefold(),
+                str(row["local_port"]),
+                str(row["expected_device"]).casefold(),
+                str(row["expected_port"]),
+            ),
+        )
+        seen_identities = [
+            (
+                str(row["local_device"]).casefold(),
+                str(row["local_port"]),
+                str(row["expected_device"]).casefold(),
+                str(row["expected_port"]),
+            )
+            for row in lldpq_rows
+        ]
+        if len(set(seen_identities)) != len(seen_identities):
+            raise ValueError("LLDP analysis result repeats a planned link")
+
+        wire_payload = {
+            "schema_version": 1,
+            "domain": "lldp_results",
+            "collection_status": "complete",
+            "generated_at": epoch,
+            "row_count": len(lldpq_rows),
+            "rows": lldpq_rows,
+            "metadata": metadata,
+            "p2p_links": p2p_links,
+            "interface_status": interface_status,
+            "matching_links": [
+                item for item in wire_records if item["status"] in SUCCESS_STATUSES
+            ],
+            "miswired_links": [
+                item for item in wire_records
+                if item["status"] in {"WRONG_PEER", "SW_LLDP_PRESENT", "NO_LLDP"}
+            ],
+            "missing_links": [
+                item for item in wire_records
+                if item["status"] in {"DOWN", "MISSING_DEVICE", "MISSING_INTERFACE"}
+            ],
+            "undefined_links": wire_undefined,
+            "warnings": warnings,
+        }
+        _assert_no_display_columns_in_wire(wire_payload)
+        write_payload_json(wire_payload, payload_output)
+
     if activity_evidence_output is not None:
         if activity_sources is None or activity_source_sha256 is None:
             raise ValueError("activity evidence source snapshots are missing")
@@ -826,21 +1556,26 @@ def write_report(
             sources=activity_sources,
             source_sha256=activity_source_sha256,
             report_path=output_path,
-            result_records=result_records,
+            result_records=wire_records,
             cycle_binding=activity_cycle_binding,
         )
     return output_path
 
 
 def write_payload_json(payload: dict, destination: Path) -> None:
+    _assert_no_display_columns_in_wire(payload)
     destination = destination.expanduser().absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".payload.", suffix=".json",
-                                             dir=destination.parent)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=".payload.", suffix=".json", dir=destination.parent,
+    )
     try:
+        os.fchmod(descriptor, 0o644)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=1)
+            json.dump(payload, stream, ensure_ascii=False, indent=1, allow_nan=False)
             stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, destination)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -849,6 +1584,9 @@ def write_payload_json(payload: dict, destination: Path) -> None:
 
 def default_output_directory() -> Path:
     """Return the setup-managed project output link, with legacy fallback."""
+    managed = WORKSPACE / "ethernet" / "monitor" / "99-output-p2p"
+    if is_managed_entrypoint() and managed.is_dir():
+        return managed
     primary = TOOL_DIR / "99-output-p2p"
     legacy = TOOL_DIR / "output-p2p"
     return primary if primary.is_dir() or not legacy.is_dir() else legacy
@@ -859,6 +1597,7 @@ def associated_archive_directory(output_directory: Path) -> Path:
     output_directory = output_directory.expanduser().resolve()
     candidates = (
         output_directory.parent / "99-output-monitor" / "ethernet" / "eth-info",
+        WORKSPACE / "ethernet" / "monitor" / "eth-info",
         TOOL_DIR / "99-output-monitor" / "ethernet" / "eth-info",
         CUMULUS_P2P_DIR / "eth-info",
         TOOL_DIR / "eth-info",
@@ -866,54 +1605,171 @@ def associated_archive_directory(output_directory: Path) -> Path:
     return next((candidate for candidate in candidates if candidate.is_dir()), candidates[0])
 
 
-def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
+def _default_alias_path() -> Path:
+    legacy_json = TOOL_DIR / "04-lldp-device-aliases.json"
+    if legacy_json.exists():
+        return legacy_json
+    return WORKSPACE / "ethernet" / "monitor" / "04-device-aliases.csv"
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
     output_directory = default_output_directory()
     parser = argparse.ArgumentParser(
         description="Compare an expected *-lldpq.dot with nv show interface data.",
     )
-    parser.add_argument("--dot", type=Path,
-                        help="expected LLDPq DOT (default: unique output-p2p/*-lldpq.dot)")
-    parser.add_argument("--archive", type=Path,
-                        help="collection tar.gz (default: latest file in eth-info)")
     parser.add_argument(
-        "--archive-dir", "--eth-info", dest="archive_dir", type=Path,
-        default=None,
-        help=("directory containing Ethernet tar.gz snapshots "
-              "(default: current project's setup-managed eth-info)"),
+        "--dot",
+        type=Path,
+        action=_ExplicitTrackAction,
+        help="expected LLDPq DOT (default: unique 99-output-p2p/*-lldpq.dot)",
     )
-    parser.add_argument("--inventory", type=Path, default=CUMULUS_P2P_DIR / "01-inventory.log",
-                        help="inventory rules used to identify Eth-SW devices")
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        action=_ExplicitTrackAction,
+        help="collection tar.gz (default: latest qualified archive in eth-info)",
+    )
+    parser.add_argument(
+        "--archive-dir",
+        "--eth-info",
+        dest="archive_dir",
+        type=Path,
+        default=None,
+        action=_ExplicitTrackAction,
+        help=(
+            "directory containing Ethernet tar.gz snapshots "
+            "(default: current project's setup-managed eth-info)"
+        ),
+    )
+    parser.add_argument(
+        "--environment",
+        choices=("air", "prod"),
+        default=None,
+        action=_ExplicitTrackAction,
+        help="collection environment filter/check (prod or air)",
+    )
+    parser.add_argument(
+        "--inventory",
+        type=Path,
+        default=CUMULUS_P2P_DIR / "01-inventory.log",
+        action=_ExplicitTrackAction,
+        help="inventory rules used to identify Eth-SW devices",
+    )
     parser.add_argument(
         "--device-aliases",
         type=Path,
-        default=TOOL_DIR / "04-lldp-device-aliases.json",
-        help="strict schema-1 LLDP canonical-to-alias authority",
-    )
-    parser.add_argument("--output-dir", type=Path,
-                        default=output_directory,
-                        help="report directory")
-    parser.add_argument("--strict-lldp", action="store_true",
-                        help=("deprecated compatibility option; SW-SW and SW-Other "
-                              "validation now always require LLDP"))
-    parser.add_argument(
-        "--activity-evidence-output", type=Path,
-        help=("write a local four-input Ethernet observation sidecar; "
-              "not a qualified collection cycle"),
+        default=_default_alias_path(),
+        action=_ExplicitTrackAction,
+        help="project 04-device-aliases.csv (or legacy schema-1 .json alias file)",
     )
     parser.add_argument(
-        "--worker-context-fd", type=int,
+        "--location-json",
+        type=Path,
+        default=None,
+        action=_ExplicitTrackAction,
+        help="BasicData <p2p_stem>-location.json mapping devices to SU/POD/Core",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=output_directory,
+        action=_ExplicitTrackAction,
+        help="report directory",
+    )
+    parser.add_argument(
+        "--strict-lldp",
+        action="store_true",
+        help=(
+            "deprecated compatibility option; SW-SW and SW-Other "
+            "validation now always require LLDP"
+        ),
+    )
+    parser.add_argument(
+        "--activity-evidence-output",
+        type=Path,
+        action=_ExplicitTrackAction,
+        help=(
+            "write a local four-input Ethernet observation sidecar; "
+            "not a qualified collection cycle"
+        ),
+    )
+    parser.add_argument(
+        "--worker-context-fd",
+        type=int,
+        action=_ExplicitTrackAction,
         help="inherited worker context FD for an ETH cycle-bound observation",
     )
     parser.add_argument(
-        "--payload-json", type=Path,
-        help=("also write the analysis result (the JSON the XLSX is built from) "
-              "to this file"),
+        "--payload-json",
+        type=Path,
+        action=_ExplicitTrackAction,
+        help=(
+            "write atomic wire-format LLDPQ sync JSON (eth-lldpq.json) from the "
+            "same single analysis pass"
+        ),
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--collected-epoch",
+        type=float,
+        default=None,
+        action=_ExplicitTrackAction,
+        help="explicit UTC collection timestamp (seconds) for --payload-json",
+    )
+    return parser
+
+
+def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
+    parser = _build_arg_parser()
+    ns = parser.parse_args(argv)
+    if not hasattr(ns, "_explicit_options"):
+        ns._explicit_options = set()
+    return ns
+
+
+def _discover_project_location_json(
+    output_dir: Path,
+    dot: Path,
+    project_dir: Path | None,
+) -> tuple[Path | None, str | None]:
+    expected_p2p_sha: str | None = None
+    p2p_stem: str | None = None
+    if project_dir is not None and (project_dir / "p2p.xlsx").is_file():
+        real_p2p = (project_dir / "p2p.xlsx").resolve(strict=True)
+        p2p_stem = real_p2p.stem
+        expected_p2p_sha = _file_sha256(real_p2p)
+    elif dot.name.casefold().endswith("-lldpq.dot"):
+        p2p_stem = dot.name[:-len("-lldpq.dot")]
+    elif dot.name.casefold().endswith("-air.dot"):
+        p2p_stem = dot.name[:-len("-air.dot")]
+
+    if not p2p_stem:
+        return (None, None)
+    candidate = output_dir / f"{p2p_stem}-location.json"
+    if os.path.lexists(candidate):
+        return (candidate, expected_p2p_sha)
+    return (None, None)
 
 
 def main(argv: Iterable[str] | None = None) -> int:
-    args = parse_args(argv)
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    explicit: set[str] = getattr(args, "_explicit_options", set())
+    managed = is_managed_entrypoint()
+
+    if (
+        not managed
+        and args.worker_context_fd is None
+        and not (explicit & {"dot", "archive", "archive_dir", "output_dir"})
+    ):
+        print(parser.format_usage().strip(), file=sys.stderr)
+        print(
+            "ERROR: refusing to assume active project authority when invoked directly "
+            f"via {Path(__file__).name}; run `{WORKSPACE / 'ethernet/monitor/analyze-tool'}` "
+            "for the active setup project, or supply explicit --dot/--archive/--output-dir.",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         cycle_binding = None
         activity_context = None
@@ -931,53 +1787,221 @@ def main(argv: Iterable[str] | None = None) -> int:
             args.activity_evidence_output = Path(
                 activity_context["activity"]["sidecar_path"]
             )
-        output_dir = args.output_dir.resolve()
-        dot = (Path(activity_context["activity"]["sources"]["dot"]["path"])
-               if activity_context is not None else
-               args.dot.resolve() if args.dot else discover_dot(output_dir).resolve())
-        if args.archive:
-            archive = args.archive.resolve()
+
+        if "output_dir" in explicit:
+            output_dir = args.output_dir.expanduser().resolve()
+        elif managed:
+            managed_out = WORKSPACE / "ethernet" / "monitor" / "99-output-p2p"
+            if not managed_out.is_dir():
+                raise ValueError(
+                    f"setup-managed 99-output-p2p directory is missing: {managed_out}; "
+                    "rerun DAY0-Prepare/01-a-setup.py"
+                )
+            output_dir = managed_out.resolve(strict=True)
         else:
-            archive_dir = (
-                args.archive_dir.resolve() if args.archive_dir
-                else associated_archive_directory(output_dir)
+            output_dir = args.output_dir.expanduser().resolve()
+
+        project_dir = (
+            output_dir.parent
+            if output_dir.name == "99-output-p2p" and (output_dir.parent / "p2p-rules").is_dir()
+            else None
+        )
+
+        dot = (
+            Path(activity_context["activity"]["sources"]["dot"]["path"])
+            if activity_context is not None
+            else args.dot.expanduser().resolve()
+            if ("dot" in explicit and args.dot is not None)
+            else discover_dot(output_dir, environment=args.environment).resolve()
+        )
+        if not dot.is_file():
+            raise ValueError(f"DOT file not found: {dot}")
+
+        target_env = (
+            args.environment
+            if args.environment is not None
+            else "air"
+            if dot.name.casefold().endswith("-air.dot")
+            else "prod"
+            if dot.name.casefold().endswith("-lldpq.dot")
+            else None
+        )
+
+        dot_project_dir = (
+            dot.parent.parent
+            if dot.parent.name == "99-output-p2p" and (dot.parent.parent / "p2p-rules").is_dir()
+            else None
+        )
+        alias_project_dir = project_dir or dot_project_dir
+
+        if activity_context is not None:
+            alias_authority: Path | None = Path(
+                activity_context["activity"]["sources"]["device_aliases"]["path"]
             )
-            archive = discover_latest_archive(archive_dir)
-        inventory = (Path(activity_context["activity"]["sources"]["inventory"]["path"])
-                     if activity_context is not None else args.inventory.resolve())
-        alias_authority = (Path(activity_context["activity"]["sources"]["device_aliases"]["path"])
-                           if activity_context is not None else args.device_aliases.absolute())
-        for label, path in (
-            ("DOT", dot), ("archive", archive), ("inventory", inventory),
-            ("LLDP alias authority", alias_authority),
-        ):
-            if not path.is_file():
-                raise ValueError(f"{label} file not found: {path}")
-        if args.archive is None:
-            # Linking is an output write; a missing project inventory must leave no artifacts.
+            alias_explicit = True
+        elif "device_aliases" in explicit:
+            alias_authority = args.device_aliases.expanduser().absolute()
+            alias_explicit = True
+        elif managed:
+            alias_authority = WORKSPACE / "ethernet" / "monitor" / "04-device-aliases.csv"
+            alias_explicit = False
+        elif alias_project_dir is not None and os.path.lexists(alias_project_dir / "04-device-aliases.csv"):
+            alias_authority = alias_project_dir / "04-device-aliases.csv"
+            alias_explicit = False
+        elif (TOOL_DIR / "04-lldp-device-aliases.json").is_file():
+            alias_authority = (TOOL_DIR / "04-lldp-device-aliases.json").resolve()
+            alias_explicit = False
+        else:
+            alias_authority = None
+            alias_explicit = False
+
+        # Pre-validate explicit alias authority early (before archive/dot body reads).
+        if alias_explicit and alias_authority is not None and args.activity_evidence_output is None:
+            if alias_authority.suffix.casefold() != ".csv" and not alias_authority.is_file():
+                raise ValueError(f"LLDP alias authority file not found: {alias_authority}")
+            load_alias_snapshot(
+                alias_authority,
+                allow_missing_csv=True,
+                from_worker_context=(activity_context is not None),
+            )
+
+        if activity_context is not None:
+            inventory = Path(activity_context["activity"]["sources"]["inventory"]["path"])
+        elif "inventory" in explicit:
+            inventory = args.inventory.expanduser().resolve()
+        elif managed and project_dir is not None and (project_dir / "p2p-rules" / "01-inventory.log").is_file():
+            inventory = (project_dir / "p2p-rules" / "01-inventory.log").resolve()
+        else:
+            inventory = args.inventory.expanduser().resolve()
+        if not inventory.is_file():
+            raise ValueError(f"inventory file not found: {inventory}")
+
+        collection_meta: dict[str, object] | None = None
+        if "archive" in explicit and args.archive is not None:
+            archive = args.archive.expanduser().resolve()
+            if not archive.is_file():
+                raise ValueError(f"archive file not found: {archive}")
+            if args.environment is not None or _parse_done_sidecar(archive) is not None:
+                ok, reason, collection_meta = inspect_archive_qualification(
+                    archive,
+                    expected_environment=target_env if args.environment is not None else None,
+                    project_dir=project_dir if managed else None,
+                    require_collection_json=(args.environment is not None),
+                )
+                if not ok:
+                    raise ValueError(f"unqualified Ethernet archive {archive}: {reason}")
+        else:
+            if "archive_dir" in explicit and args.archive_dir is not None:
+                archive_dir = args.archive_dir.expanduser().resolve()
+            elif managed and (WORKSPACE / "ethernet" / "monitor" / "eth-info").is_dir():
+                archive_dir = (WORKSPACE / "ethernet" / "monitor" / "eth-info").resolve()
+            else:
+                archive_dir = associated_archive_directory(output_dir)
+            archive = discover_latest_archive(
+                archive_dir,
+                environment=target_env,
+                project_dir=project_dir,
+                require_collection_json=(args.environment is not None),
+            )
+            _ok, _reason, collection_meta = inspect_archive_qualification(
+                archive,
+                expected_environment=target_env,
+                project_dir=project_dir,
+                require_collection_json=False,
+            )
+
+        expected_p2p_sha: str | None = None
+        if "location_json" in explicit and args.location_json is not None:
+            location_path: Path | None = args.location_json.expanduser().absolute()
+        elif activity_context is None:
+            location_path, expected_p2p_sha = _discover_project_location_json(
+                output_dir, dot, project_dir,
+            )
+        else:
+            location_path = None
+
+        location_payload: dict[str, object] | None = None
+        location_sha256 = "missing"
+        if location_path is not None:
+            location_payload = _load_location_payload(
+                location_path, expected_p2p_sha256=expected_p2p_sha,
+            )
+            location_sha256 = _file_sha256(location_path)
+
+        if args.activity_evidence_output is not None:
+            if alias_authority is None or not alias_authority.is_file():
+                raise ValueError(f"LLDP alias authority file not found: {alias_authority}")
+
+        if "archive" not in explicit or args.archive is None:
+            # Linking is an output write; missing inputs above must leave zero artifacts.
             archive = link_archive_input(archive, output_dir)
-        source_paths = {
-            "dot": dot, "archive": archive,
-            "inventory": inventory, "device_aliases": alias_authority,
-        }
+
         with ExitStack() as stack:
-            consumed = dict(source_paths)
+            source_paths: dict[str, Path] | None = None
             source_sha256: dict[str, str] | None = None
+            consumed_dot = dot
+            consumed_archive = archive
+            consumed_inventory = inventory
+            consumed_aliases = alias_authority
+
             if args.activity_evidence_output is not None:
+                assert alias_authority is not None
+                source_paths = {
+                    "dot": dot,
+                    "archive": archive,
+                    "inventory": inventory,
+                    "device_aliases": alias_authority,
+                }
                 directory = Path(stack.enter_context(
                     tempfile.TemporaryDirectory(prefix="lldp-evidence-inputs-"),
                 ))
                 source_sha256 = {}
+                consumed_map: dict[str, Path] = {}
                 for role, source in source_paths.items():
                     private_role = directory / role
                     private_role.mkdir(mode=0o700)
-                    consumed[role], source_sha256[role] = freeze_evidence_input(
+                    consumed_map[role], source_sha256[role] = freeze_evidence_input(
                         source, private_role,
                     )
-            aliases = load_device_aliases(consumed["device_aliases"])
-            links = parse_dot(consumed["dot"])
-            snapshots, display_names, warnings = archive_snapshots(consumed["archive"])
-            patterns, order = load_inventory(consumed["inventory"])
+                consumed_dot = consumed_map["dot"]
+                consumed_archive = consumed_map["archive"]
+                consumed_inventory = consumed_map["inventory"]
+                consumed_aliases = consumed_map["device_aliases"]
+
+            initial_alias_snapshot = (
+                load_alias_snapshot(
+                    consumed_aliases,
+                    allow_missing_csv=True,
+                    from_worker_context=(activity_context is not None),
+                )
+                if consumed_aliases is not None
+                else _empty_alias_snapshot()
+            )
+
+            links = parse_dot(consumed_dot)
+            dot_canonicals = {
+                ep.device for link in links for ep in (link.left, link.right)
+            }
+            if (
+                consumed_aliases is not None
+                and consumed_aliases.suffix.casefold() == ".csv"
+                and initial_alias_snapshot.state == "loaded"
+            ):
+                alias_snapshot = load_alias_snapshot(
+                    consumed_aliases,
+                    allow_missing_csv=True,
+                    known_canonicals=dot_canonicals,
+                )
+            else:
+                alias_snapshot = initial_alias_snapshot
+
+            aliases = dict(alias_snapshot.canonical_to_aliases)
+            snapshots, display_names, warnings = archive_snapshots(consumed_archive)
+            for diag in alias_snapshot.diagnostics:
+                alias_label = consumed_aliases.name if consumed_aliases is not None else "04-device-aliases.csv"
+                warnings.append(f"{alias_label}:{diag.lineno} [{diag.reason}] {diag.message}")
+
+            patterns, order = load_inventory(consumed_inventory)
             eth_names = {
                 normalize_device(endpoint.device)
                 for link in links for endpoint in (link.left, link.right)
@@ -994,11 +2018,49 @@ def main(argv: Iterable[str] | None = None) -> int:
             unexpected = unexpected_lldp(
                 snapshots, expected, display_names, aliases,
             )
+
+            report_provenance = _build_report_provenance(
+                archive_sha256=(
+                    source_sha256["archive"]
+                    if source_sha256 is not None
+                    else _file_sha256(consumed_archive)
+                ),
+                dot_sha256=(
+                    source_sha256["dot"]
+                    if source_sha256 is not None
+                    else _file_sha256(consumed_dot)
+                ),
+                inventory_sha256=(
+                    source_sha256["inventory"]
+                    if source_sha256 is not None
+                    else _file_sha256(consumed_inventory)
+                ),
+                aliases_sha256=alias_snapshot.sha256 or "missing",
+                location_sha256=location_sha256,
+            )
+            collected_epoch = resolve_collection_epoch(
+                archive,
+                explicit_epoch=args.collected_epoch,
+                collection_meta=collection_meta,
+            )
             report_path = write_report(
-                output_dir, consumed["archive"], consumed["dot"],
-                results, unexpected, warnings, links, snapshots,
-                display_names, eth_names, aliases,
-                display_archive=archive, display_dot=dot,
+                output_dir,
+                consumed_archive,
+                consumed_dot,
+                results,
+                unexpected,
+                warnings,
+                links,
+                snapshots,
+                display_names,
+                eth_names,
+                aliases,
+                alias_snapshot=alias_snapshot,
+                location_payload=location_payload,
+                report_provenance=report_provenance,
+                collected_at=collected_epoch,
+                display_archive=archive,
+                display_dot=dot,
                 activity_evidence_output=args.activity_evidence_output,
                 activity_sources=source_paths if source_sha256 is not None else None,
                 activity_source_sha256=source_sha256,
