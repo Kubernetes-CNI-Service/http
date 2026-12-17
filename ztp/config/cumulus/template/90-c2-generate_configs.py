@@ -88,6 +88,12 @@ if REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, REPOSITORY_ROOT)
 import tools.device_identity as device_identity
 from tools.ntpb_eth_merge import merge_minimal_system
+
+
+def _compress_hostnames(names):
+    """Compress human-readable host lists via R-002 helper (lazy for isolated preflight copies)."""
+    from tools.hostname_ranges import compress
+    return compress(names)
 from project_contract import (
     AIR_OUTBOUND_ENDPOINT,
     AIR_UNCONNECTED_ENDPOINT,
@@ -160,6 +166,10 @@ def generation_parser(branch):
     )
     parser.add_argument("-y", action="store_true", dest="auto_yes", help="自动确认受支持的交互提示")
     parser.add_argument(
+        "--verbose", action="store_true",
+        help="输出逐设备成功明细；默认仅显示有界进度与汇总",
+    )
+    parser.add_argument(
         "--deployment-scope", choices=("all", "prod", "air"), default="all",
         help="生成范围；all=Production+AIR，prod=Production，air=AIR",
     )
@@ -184,6 +194,10 @@ def generation_parser(branch):
         parser.add_argument(
             "--skip-descriptions", action="store_true",
             help="显式跳过 LLDP 描述 patch 交互；不改变完整发布门禁",
+        )
+        parser.add_argument(
+            "--require-descriptions", action="store_true",
+            help="强制要求完成 LLDP 描述 patch（生成 *_with_desc），缺失或失败直接终止",
         )
     parser.add_argument("hostname", nargs="?")
     return parser
@@ -217,6 +231,10 @@ def parse_generation_args(argv, *, branch):
     if args.deployment_scope == "air" and selected not in {None, "eth"}:
         parser.error("AIR environment requires --switch eth")
     if branch == "eth":
+        if args.require_descriptions and args.skip_descriptions:
+            parser.error("--require-descriptions cannot be combined with --skip-descriptions")
+        if args.require_descriptions and args.verify:
+            parser.error("--require-descriptions cannot be combined with --verify")
         references = args.ref_dirs or []
         if len(references) > 1:
             parser.error("--ref-dir may be specified only once")
@@ -227,7 +245,41 @@ def parse_generation_args(argv, *, branch):
 
 def should_prompt_descriptions(args):
     """Keep prompting explicit and independently testable."""
-    return not bool(args.verify) and not bool(args.skip_descriptions)
+    return not bool(args.verify) and (
+        bool(getattr(args, "require_descriptions", False))
+        or not bool(args.skip_descriptions)
+    )
+
+
+class _BoundedProgress:
+    """Report completed checks at a bounded cadence, never per device."""
+
+    def __init__(self, total, label):
+        self.total = total
+        self.label = label
+        self.completed = 0
+        self.interval = max(10, (total + 9) // 10)
+
+    def advance(self):
+        self.completed += 1
+        if self.completed < self.total and self.completed % self.interval == 0:
+            print(f"[PROGRESS] {self.label} 已检查 {self.completed}/{self.total} 台")
+
+
+def _atomic_replace_directory(candidate_dir, dest_dir, stage_root):
+    """Atomically publish candidate_dir onto dest_dir within the same parent filesystem."""
+    previous = os.path.join(stage_root, "previous")
+    had_previous = os.path.lexists(dest_dir)
+    if had_previous:
+        if os.path.islink(dest_dir) or not os.path.isdir(dest_dir):
+            raise ValueError(f"目标输出路径不是实际目录，拒绝覆盖：{dest_dir}")
+        os.replace(dest_dir, previous)
+    try:
+        os.replace(candidate_dir, dest_dir)
+    except BaseException:
+        if had_previous and os.path.lexists(previous) and not os.path.lexists(dest_dir):
+            os.replace(previous, dest_dir)
+        raise
 
 
 _BRANCH, _SCRIPT_ARGS = _parse_branch(sys.argv[1:])
@@ -5698,6 +5750,68 @@ def _inject_dhcp_relay_support(document, device_vars):
     return True
 
 
+def _inject_generated_vrr_global_state(document):
+    """Complete generated active SVI VRR, without overriding declared state.
+
+    The caller excludes imported receipts. Multiple operations are left alone
+    unless this addition is needed: guessing which set owns a new router is
+    not safe, and an existing enabled/disabled global state is operator input.
+    """
+    blocks = _nvue_set_operations(document)
+    active = False
+    for selector, configs in _interface_fragments(document).items():
+        expanded = expand_nvue_selector(selector)
+        vlan_selector = bool(expanded) and all(
+            re.fullmatch(r"vlan\d+", name) for name in expanded
+        )
+        for config in configs:
+            if not (config.get("type") == "svi" or ("type" not in config and vlan_selector)):
+                continue
+            ipv4 = config.get("ipv4")
+            if ipv4 is None:
+                continue
+            if not isinstance(ipv4, dict):
+                raise ValueError(f"VRR interface.{selector}.ipv4 必须是 mapping")
+            vrr = ipv4.get("vrr")
+            if vrr is None or vrr == {}:
+                continue
+            if not isinstance(vrr, dict):
+                raise ValueError(f"VRR interface.{selector}.ipv4.vrr 必须是 mapping")
+            if "state" in vrr and vrr["state"] not in ("enabled", "disabled"):
+                raise ValueError(
+                    f"VRR interface.{selector}.ipv4.vrr.state 必须是 enabled/disabled"
+                )
+            if vrr.get("state") != "disabled":
+                active = True
+    if not active:
+        return False
+
+    declared = False
+    for block in blocks:
+        if "router" not in block:
+            continue
+        router = block["router"]
+        if not isinstance(router, dict):
+            raise ValueError("VRR router 必须是 mapping")
+        if "vrr" not in router:
+            continue
+        vrr = router["vrr"]
+        if not isinstance(vrr, dict):
+            raise ValueError("VRR router.vrr 必须是 mapping")
+        if "state" in vrr:
+            if vrr["state"] not in ("enabled", "disabled"):
+                raise ValueError("VRR router.vrr.state 必须是 enabled/disabled")
+            declared = True
+    if declared:
+        return False
+    if len(blocks) != 1:
+        raise ValueError(
+            f"VRR 自动补全必须且只能包含一个 set，实际为 {len(blocks)} 个"
+        )
+    blocks[0].setdefault("router", {}).setdefault("vrr", {})["state"] = "enabled"
+    return True
+
+
 def _inject_vrl_into_document(document, device_vars, global_vars):
     """Merge route-leaking into the document's existing, single ``set``.
 
@@ -5772,14 +5886,14 @@ def _inject_vrl_into_document(document, device_vars, global_vars):
 
 
 def _normalize_management_docker_config(document, *, cumulus_version):
-    """Remove the Docker state leaf for Cumulus 5.17.x and 5.18.x."""
+    """Remove the Docker state leaf for Cumulus 5.17+ (>= 5.17)."""
     version_match = re.fullmatch(
         r"\s*(\d+)\.(\d+)(?:\.\d+)?(?:[-+_][0-9A-Za-z][0-9A-Za-z._-]*)?\s*",
         str(cumulus_version or ""),
     )
     if not version_match or (
         int(version_match.group(1)), int(version_match.group(2))
-    ) not in {(5, 17), (5, 18)}:
+    ) < (5, 17):
         return False
     changed = False
     operations = document if isinstance(document, list) else []
@@ -5862,15 +5976,18 @@ def select_cumulus_generation_devices(
         return devices
     if deployment_scope != "air":
         raise ValueError(f"unsupported deployment scope: {deployment_scope!r}")
-    requested = {str(item).casefold() for item in air_source_hostnames}
+    requested_map = {}
+    for item in air_source_hostnames:
+        raw = str(item)
+        requested_map.setdefault(raw.casefold(), raw)
     available = {str(name).casefold(): name for name in devices}
-    missing = sorted(requested - set(available))
+    missing = [requested_map[key] for key in sorted(set(requested_map) - set(available))]
     if missing:
         raise ValueError(
-            "AIR 配置来源设备不存在: " + ", ".join(missing)
+            "AIR 配置来源设备不存在: " + ", ".join(_compress_hostnames(missing))
         )
     return {
-        available[key]: devices[available[key]] for key in sorted(requested)
+        available[key]: devices[available[key]] for key in sorted(requested_map)
     }
 
 
@@ -5918,7 +6035,7 @@ def _air_source_hostnames_for_devices(devices):
 
 def generate_all(
     target=None, verify=False, ref_dir=None, fail_on_diff=False,
-    deployment_scope="all",
+    deployment_scope="all", verbose=False,
 ):
     global_vars, devices = load_devices()
     env = build_env()
@@ -5969,10 +6086,9 @@ def generate_all(
             preflight_errors += 1
     if preflight_errors:
         print(
-            "\n完成：生成 0 台，跳过 0 台，差异 0 台，"
-            f"错误 {preflight_errors} 台"
+            f"[ABORT] bond intent 预检失败：错误 {preflight_errors} 台；"
+            "未创建或发布输出目录"
         )
-        print("[ABORT] bond intent 预检失败，未创建或发布输出目录")
         sys.exit(1)
 
     if any(not device.get("source_yaml_b64") for device in devices.values()):
@@ -5996,243 +6112,293 @@ def generate_all(
         else:
             global_vars[_ETH_RENDER_MINIMUM] = _eth_minimum_for_render(global_vars)
 
-    staging_dir = OUTPUT_DIR + ".tmp"
+    stage_ctx = None
+    staging_dir = None
     if not verify:
-        if os.path.exists(staging_dir):
-            shutil.rmtree(staging_dir)
+        parent_dir = os.path.dirname(os.path.abspath(OUTPUT_DIR))
+        os.makedirs(parent_dir, exist_ok=True)
+        stage_ctx = tempfile.TemporaryDirectory(
+            prefix=f".{os.path.basename(os.path.abspath(OUTPUT_DIR))}.stage-",
+            dir=parent_dir,
+        )
+        staging_dir = os.path.join(stage_ctx.name, "candidate")
         os.makedirs(staging_dir, exist_ok=True)
 
-    ok = skipped = errors = diffs = 0
-    validated_outputs = {}
+    try:
+        ok = skipped = errors = diffs = 0
+        validated_outputs = {}
+        progress = _BoundedProgress(len(devices), "ETH")
+        action_labels = (
+            "CLEAN", "VRL", "DOCKER", "SVI/VRR", "VRR", "STP", "QOS", "EVPN-MH", "BOND",
+        )
+        action_counts = {label: 0 for label in action_labels}
+        removed_null_total = 0
 
-    for name, device_vars in devices.items():
-        source_yaml_receipt = bool(device_vars.get("source_yaml_b64"))
-        project_schema_version = device_vars.get("_project_schema_version", 1)
-        device_template = device_vars.get("template")
-        bgp_neighbors = device_vars.get("bgp_neighbors", ())
-        expected_bonds = expected_bonds_by_name.get(name)
-        try:
-            rendered = render(env, global_vars, name, device_vars)
-        except Exception as e:
-            print(f"[ERROR] {name}: {e}")
-            errors += 1
-            continue
+        for index, (name, device_vars) in enumerate(devices.items()):
+            if index:
+                progress.advance()  # The previous device has finished all checks.
+            source_yaml_receipt = bool(device_vars.get("source_yaml_b64"))
+            project_schema_version = device_vars.get("_project_schema_version", 1)
+            device_template = device_vars.get("template")
+            bgp_neighbors = device_vars.get("bgp_neighbors", ())
+            expected_bonds = expected_bonds_by_name.get(name)
+            try:
+                rendered = render(env, global_vars, name, device_vars)
+            except Exception as e:
+                print(f"[ERROR] {name}: {e}")
+                errors += 1
+                continue
 
-        try:
-            cached_text, cached_doc = _LAST_RENDERED_DOCUMENT
-            rendered_doc = cached_doc if cached_text is rendered else _load_generated_yaml(rendered)
-        except yaml.YAMLError as e:
-            print(f"[ERROR] {name}: 生成的 YAML 语法无效: {e}")
-            errors += 1
-            continue
-        try:
-            dhcp_relay_injected = _inject_dhcp_relay_support(
-                rendered_doc, device_vars,
-            )
-            vrl_injected = _inject_vrl_into_document(
-                rendered_doc, device_vars, global_vars,
-            )
-            docker_config_normalized = False
-            terminal_l2_stp_injected = False
-            qos_injected = False
-            evpn_uplink_injected = False
-            redundancy_policy_normalized = False
-            if not source_yaml_receipt:
-                docker_config_normalized = _normalize_management_docker_config(
-                    rendered_doc,
-                    cumulus_version=global_vars.get("version"),
+            try:
+                cached_text, cached_doc = _LAST_RENDERED_DOCUMENT
+                rendered_doc = cached_doc if cached_text is rendered else _load_generated_yaml(rendered)
+            except yaml.YAMLError as e:
+                print(f"[ERROR] {name}: 生成的 YAML 语法无效: {e}")
+                errors += 1
+                continue
+            try:
+                dhcp_relay_injected = _inject_dhcp_relay_support(
+                    rendered_doc, device_vars,
                 )
-                if project_schema_version == 2:
-                    terminal_l2_stp_injected = _inject_terminal_l2_stp(
-                        rendered_doc, device_template, bgp_neighbors,
-                        schema_version=project_schema_version,
+                vrl_injected = _inject_vrl_into_document(
+                    rendered_doc, device_vars, global_vars,
+                )
+                docker_config_normalized = False
+                terminal_l2_stp_injected = False
+                qos_injected = False
+                evpn_uplink_injected = False
+                redundancy_policy_normalized = False
+                vrr_global_injected = False
+                if not source_yaml_receipt:
+                    vrr_global_injected = _inject_generated_vrr_global_state(rendered_doc)
+                    docker_config_normalized = _normalize_management_docker_config(
+                        rendered_doc,
                         cumulus_version=global_vars.get("version"),
                     )
-                qos_injected = _inject_qos_policy(
-                    rendered_doc, device_template,
-                )
-                if project_schema_version == 2:
-                    redundancy_policy_normalized = (
-                        _normalize_generated_redundancy_policy(
-                            rendered_doc,
-                            expected_evpn_mh=any(
-                                item.get("type") == "evpn_multihoming"
-                                for item in expected_bonds
-                            ),
+                    if project_schema_version == 2:
+                        terminal_l2_stp_injected = _inject_terminal_l2_stp(
+                            rendered_doc, device_template, bgp_neighbors,
+                            schema_version=project_schema_version,
+                            cumulus_version=global_vars.get("version"),
                         )
+                    qos_injected = _inject_qos_policy(
+                        rendered_doc, device_template,
                     )
-                evpn_uplink_injected = _inject_evpn_mh_uplinks(
-                    rendered_doc,
-                    bgp_neighbors,
-                    "evpn_multihoming" in _device_bond_types(device_vars),
+                    if project_schema_version == 2:
+                        redundancy_policy_normalized = (
+                            _normalize_generated_redundancy_policy(
+                                rendered_doc,
+                                expected_evpn_mh=any(
+                                    item.get("type") == "evpn_multihoming"
+                                    for item in expected_bonds
+                                ),
+                            )
+                        )
+                    evpn_uplink_injected = _inject_evpn_mh_uplinks(
+                        rendered_doc,
+                        bgp_neighbors,
+                        "evpn_multihoming" in _device_bond_types(device_vars),
+                    )
+            except ValueError as e:
+                print(f"[ERROR] {name}: {e}")
+                errors += 1
+                continue
+            redundancy_errors = _redundancy_mode_errors(
+                rendered_doc,
+                expected_bond_types=_device_bond_types(device_vars),
+                expected_bonds=expected_bonds,
+            )
+            if redundancy_errors:
+                print(
+                    f"[ERROR] {name}: 生成的 NVUE YAML 冗余模式冲突："
+                    + ", ".join(redundancy_errors[:8])
                 )
-        except ValueError as e:
-            print(f"[ERROR] {name}: {e}")
-            errors += 1
-            continue
-        redundancy_errors = _redundancy_mode_errors(
-            rendered_doc,
-            expected_bond_types=_device_bond_types(device_vars),
-            expected_bonds=expected_bonds,
-        )
-        if redundancy_errors:
-            print(
-                f"[ERROR] {name}: 生成的 NVUE YAML 冗余模式冲突："
-                + ", ".join(redundancy_errors[:8])
+                errors += 1
+                continue
+            terminal_l2_stp_errors = (
+                [] if (source_yaml_receipt or project_schema_version != 2)
+                else _terminal_l2_stp_errors(
+                    rendered_doc, device_template, bgp_neighbors,
+                    schema_version=project_schema_version,
+                    cumulus_version=global_vars.get("version"),
+                )
             )
-            errors += 1
-            continue
-        terminal_l2_stp_errors = (
-            [] if (source_yaml_receipt or project_schema_version != 2)
-            else _terminal_l2_stp_errors(
-                rendered_doc, device_template, bgp_neighbors,
-                schema_version=project_schema_version,
-                cumulus_version=global_vars.get("version"),
+            if terminal_l2_stp_errors:
+                print(
+                    f"[ERROR] {name}: 终端二层接口 STP 配置无效："
+                    + ", ".join(terminal_l2_stp_errors[:8])
+                )
+                errors += 1
+                continue
+            qos_errors = _qos_policy_errors(
+                rendered_doc, device_vars.get("template"),
             )
-        )
-        if terminal_l2_stp_errors:
-            print(
-                f"[ERROR] {name}: 终端二层接口 STP 配置无效："
-                + ", ".join(terminal_l2_stp_errors[:8])
+            if qos_errors:
+                print(
+                    f"[ERROR] {name}: QoS 配置无效："
+                    + ", ".join(qos_errors[:8])
+                )
+                errors += 1
+                continue
+            expected_evpn_mh = (
+                _document_evpn_mh_enabled(rendered_doc)
+                if device_vars.get("source_yaml_b64")
+                else "evpn_multihoming" in _device_bond_types(device_vars)
             )
-            errors += 1
-            continue
-        qos_errors = _qos_policy_errors(
-            rendered_doc, device_vars.get("template"),
-        )
-        if qos_errors:
-            print(
-                f"[ERROR] {name}: QoS 配置无效："
-                + ", ".join(qos_errors[:8])
+            evpn_uplink_errors = _evpn_mh_uplink_errors(
+                rendered_doc,
+                device_vars.get("bgp_neighbors", ()),
+                expected_evpn_mh,
             )
-            errors += 1
-            continue
-        expected_evpn_mh = (
-            _document_evpn_mh_enabled(rendered_doc)
-            if device_vars.get("source_yaml_b64")
-            else "evpn_multihoming" in _device_bond_types(device_vars)
-        )
-        evpn_uplink_errors = _evpn_mh_uplink_errors(
-            rendered_doc,
-            device_vars.get("bgp_neighbors", ()),
-            expected_evpn_mh,
-        )
-        if evpn_uplink_errors:
-            print(
-                f"[ERROR] {name}: EVPN-MH BGP uplink 配置无效："
-                + ", ".join(evpn_uplink_errors[:8])
-            )
-            errors += 1
-            continue
-        rendered_doc, removed_nulls = _prune_nvue_nulls(rendered_doc)
-        if rendered_doc is _DROP_NVUE_NODE:
-            print(f"[ERROR] {name}: 删除 null 占位后配置为空")
-            errors += 1
-            continue
-        if removed_nulls:
-            print(f"  [CLEAN] {name}: 已省略 {removed_nulls} 个 null NVUE 空操作")
-        if vrl_injected:
-            print(f"  [VRL] {name}: 已合并到原有单一 set 操作")
-        if docker_config_normalized:
-            print(
-                f"  [DOCKER] {name}: Cumulus {global_vars.get('version')} "
-                "已省略 docker.state"
-            )
-        if dhcp_relay_injected:
-            print(f"  [SVI/VRR] {name}: 已合并 VRF loopback/版本化 SVI MAC 配置")
-        if terminal_l2_stp_injected:
-            print(f"  [STP] {name}: 已为独立二层 swp/bond 启用 Edge + BPDU Guard")
-        if qos_injected:
-            print(f"  [QOS] {name}: 已生成全局 lossless RoCE 与物理端口 PFC watchdog")
-        if evpn_uplink_injected:
-            print(f"  [EVPN-MH] {name}: 已为全部 BGP 物理接口启用 uplink tracking")
-        if redundancy_policy_normalized:
-            print(f"  [BOND] {name}: 已移除无 active EVPN-MH bond 的全局 multihoming")
-        if (removed_nulls or vrl_injected or docker_config_normalized
-                or dhcp_relay_injected
-                or terminal_l2_stp_injected or qos_injected
-                or evpn_uplink_injected or redundancy_policy_normalized):
-            rendered = _dump_generated_yaml(rendered_doc)
-        null_paths = _nvue_null_paths(rendered_doc)
-        if null_paths:
-            print(
-                f"[ERROR] {name}: 生成的 NVUE YAML 包含 null："
-                + ", ".join(null_paths[:8])
-            )
-            errors += 1
-            continue
-        reference_errors = _interface_vrf_errors(rendered_doc)
-        if reference_errors:
-            print(
-                f"[ERROR] {name}: 生成的接口引用无效："
-                + ", ".join(reference_errors[:8])
-            )
-            errors += 1
-            continue
-        route_errors = _vrf_default_route_errors(rendered_doc)
-        if route_errors:
-            print(
-                f"[ERROR] {name}: 生成的 VRF 默认路由无效："
-                + ", ".join(route_errors[:8])
-            )
-            errors += 1
-            continue
+            if evpn_uplink_errors:
+                print(
+                    f"[ERROR] {name}: EVPN-MH BGP uplink 配置无效："
+                    + ", ".join(evpn_uplink_errors[:8])
+                )
+                errors += 1
+                continue
+            rendered_doc, removed_nulls = _prune_nvue_nulls(rendered_doc)
+            if rendered_doc is _DROP_NVUE_NODE:
+                print(f"[ERROR] {name}: 删除 null 占位后配置为空")
+                errors += 1
+                continue
+            if (removed_nulls or vrl_injected or docker_config_normalized
+                    or dhcp_relay_injected or vrr_global_injected
+                    or terminal_l2_stp_injected or qos_injected
+                    or evpn_uplink_injected or redundancy_policy_normalized):
+                rendered = _dump_generated_yaml(rendered_doc)
+            null_paths = _nvue_null_paths(rendered_doc)
+            if null_paths:
+                print(
+                    f"[ERROR] {name}: 生成的 NVUE YAML 包含 null："
+                    + ", ".join(null_paths[:8])
+                )
+                errors += 1
+                continue
+            reference_errors = _interface_vrf_errors(rendered_doc)
+            if reference_errors:
+                print(
+                    f"[ERROR] {name}: 生成的接口引用无效："
+                    + ", ".join(reference_errors[:8])
+                )
+                errors += 1
+                continue
+            route_errors = _vrf_default_route_errors(rendered_doc)
+            if route_errors:
+                print(
+                    f"[ERROR] {name}: 生成的 VRF 默认路由无效："
+                    + ", ".join(route_errors[:8])
+                )
+                errors += 1
+                continue
 
-        if verify:
-            ref_path = ref_index.get(name.casefold())
-            if ref_path:
-                with open(ref_path, encoding="utf-8") as f:
-                    ref = f.read()
-                diff = list(difflib.unified_diff(
-                    ref.splitlines(keepends=True),
-                    rendered.splitlines(keepends=True),
-                    fromfile=f"reference/{name}.yaml",
-                    tofile=f"generated/{name}.yaml",
-                ))
-                if diff:
-                    diffs += 1
-                    print(f"[DIFF] {name}:")
-                    print("".join(diff[:40]))
-                    if len(diff) > 40:
-                        print(f"  ... (共 {len(diff)} 行差异)")
+            actions = (
+                ("CLEAN", removed_nulls,
+                 f"已省略 {removed_nulls} 个 null NVUE 空操作"),
+                ("VRL", vrl_injected, "已合并到原有单一 set 操作"),
+                ("DOCKER", docker_config_normalized,
+                 f"Cumulus {global_vars.get('version')} 已省略 docker.state"),
+                ("SVI/VRR", dhcp_relay_injected,
+                 "已合并 VRF loopback/版本化 SVI MAC 配置"),
+                ("VRR", vrr_global_injected, "已补全 router.vrr.state=enabled"),
+                ("STP", terminal_l2_stp_injected,
+                 "已为独立二层 swp/bond 启用 Edge + BPDU Guard"),
+                ("QOS", qos_injected,
+                 "已生成全局 lossless RoCE 与物理端口 PFC watchdog"),
+                ("EVPN-MH", evpn_uplink_injected,
+                 "已为全部 BGP 物理接口启用 uplink tracking"),
+                ("BOND", redundancy_policy_normalized,
+                 "已移除无 active EVPN-MH bond 的全局 multihoming"),
+            )
+            for label, applied, detail in actions:
+                if applied:
+                    action_counts[label] += 1
+                    if verbose:
+                        print(f"  [{label}] {name}: {detail}")
+            removed_null_total += removed_nulls
+
+            if verify:
+                ref_path = ref_index.get(name.casefold())
+                if ref_path:
+                    with open(ref_path, encoding="utf-8") as f:
+                        ref = f.read()
+                    diff = list(difflib.unified_diff(
+                        ref.splitlines(keepends=True),
+                        rendered.splitlines(keepends=True),
+                        fromfile=f"reference/{name}.yaml",
+                        tofile=f"generated/{name}.yaml",
+                    ))
+                    if diff:
+                        diffs += 1
+                        print(f"[DIFF] {name}:")
+                        print("".join(diff[:40]))
+                        if len(diff) > 40:
+                            print(f"  ... (共 {len(diff)} 行差异)")
+                    else:
+                        if verbose:
+                            print(f"[MATCH] {name}: 与参考文件一致")
                 else:
-                    print(f"[MATCH] {name}: 与参考文件一致")
+                    print(f"[SKIP] {name}: 无参考文件可比对")
+                    skipped += 1
+                ok += 1
             else:
-                print(f"[SKIP] {name}: 无参考文件可比对")
-                skipped += 1
-            ok += 1
-        else:
-            out_file = os.path.join(staging_dir, f"{name}.yaml")
-            with open(out_file, "w", encoding="utf-8") as f:
-                f.write(rendered)
-            validated_outputs[os.path.basename(out_file)] = (
-                rendered, rendered_doc,
-            )
-            ok += 1
+                out_file = os.path.join(staging_dir, f"{name}.yaml")
+                with open(out_file, "w", encoding="utf-8") as f:
+                    f.write(rendered)
+                validated_outputs[os.path.basename(out_file)] = (
+                    rendered, rendered_doc,
+                )
+                ok += 1
 
-    print(f"\n完成：生成 {ok} 台，跳过 {skipped} 台，差异 {diffs} 台，错误 {errors} 台")
+        if devices:
+            progress.advance()
 
-    if not verify:
-        if errors == 0:
-            directory_errors = _validate_cached_yaml_directory(
-                staging_dir, validated_outputs,
-            )
-            if directory_errors:
-                errors += len(directory_errors)
-                for detail in directory_errors:
-                    print(f"[ERROR] 生成的 YAML 校验失败：{detail}")
-        if errors == 0:
-            if os.path.exists(OUTPUT_DIR):
-                shutil.rmtree(OUTPUT_DIR)
-            os.rename(staging_dir, OUTPUT_DIR)
-            print(f"输出目录：{OUTPUT_DIR}")
+        if not verify:
+            if errors == 0:
+                directory_errors = _validate_cached_yaml_directory(
+                    staging_dir, validated_outputs,
+                )
+                if directory_errors:
+                    errors += len(directory_errors)
+                    for detail in directory_errors:
+                        print(f"[ERROR] 生成的 YAML 校验失败：{detail}")
+            if errors == 0:
+                _atomic_replace_directory(staging_dir, OUTPUT_DIR, stage_ctx.name)
+                print(f"输出目录：{OUTPUT_DIR}")
+            else:
+                print(
+                    f"[ABORT] 已检查 {len(devices)} 台，候选通过 {ok} 台，"
+                    f"错误 {errors} 项；未写入输出目录"
+                )
+                sys.exit(1)
         else:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            print(f"[ABORT] 存在错误，未写入输出目录")
-            sys.exit(1)
+            if errors > 0 or (fail_on_diff and (diffs > 0 or skipped > 0)):
+                print(
+                    f"[ABORT] 核对未通过：已检查 {len(devices)} 台，"
+                    f"差异 {diffs} 台，缺少参考 {skipped} 台，错误 {errors} 项"
+                )
+                sys.exit(1)
+    finally:
+        if stage_ctx is not None:
+            stage_ctx.cleanup()
+
+    if any(action_counts.values()):
+        print("[SUMMARY] 已校验配置动作：")
+        for label in action_labels:
+            count = action_counts[label]
+            if count:
+                suffix = (
+                    f"，共省略 {removed_null_total} 个 null"
+                    if label == "CLEAN" else ""
+                )
+                print(f"  [{label}] {count} 台{suffix}")
+    if verify:
+        print(
+            f"核对完成：匹配 {ok - diffs - skipped} 台，差异 {diffs} 台，"
+            f"缺少参考 {skipped} 台，错误 {errors} 项"
+        )
     else:
-        if errors > 0 or (fail_on_diff and (diffs > 0 or skipped > 0)):
-            sys.exit(1)
+        print(f"\n完成：生成 {ok} 台，跳过 {skipped} 台，差异 {diffs} 台，错误 {errors} 台")
 
 
 # ── ETH: patch_descriptions ───────────────────────────────────────────────────
@@ -6673,7 +6839,9 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
         )
         if absent:
             print(f"\n[INFO] 以下 {len(absent)} 台设备在 CSV 中有配置，但在 dot 文件中无任何连接记录：")
-            for h in absent:
+            # Keep <=2 hosts plain (matching _compress_ports :6277 and WT-1B 2-host fixture).
+            shown_absent = _compress_hostnames(absent) if len(absent) > 2 else absent
+            for h in shown_absent:
                 print(f"  {h}")
 
     patched_count    = 0
@@ -6767,7 +6935,7 @@ def _build_patch_descriptions(dot_file, output_dir, dest_dir, published_dir):
 
     if no_desc_skipped:
         print(f"\n[已忽略] swp1-48（1G 接入口）有部分未在 dot 文件中出现（端口未使用），已跳过（共 {len(no_desc_skipped)} 台）：")
-        for h in sorted(no_desc_skipped):
+        for h in _compress_hostnames(sorted(no_desc_skipped)):
             print(f"  {h}")
 
     if p2p_empty_patched or unused_breakout:
@@ -6829,18 +6997,31 @@ def _topology_air_json_files():
     return [expected] if os.path.isfile(expected) else []
 
 
-def prompt_patch_descriptions(output_dir):
+def prompt_patch_descriptions(output_dir, *, require_descriptions=False):
     """Ask whether to patch swp descriptions using DOT files in P2P/output-p2p."""
+    def _refuse(message):
+        print(f"[ERROR] {message}")
+        sys.exit(1)
+
     try:
         answer = _timed_input("\n是否要 patch swp 接口 description？[Y/n] ", default="y").strip().lower()
     except EOFError:
+        if require_descriptions:
+            _refuse("标准输入已关闭，无法确认 LLDP 描述补丁；--require-descriptions 拒绝退回基础配置")
         return
     if answer not in ("y", "yes"):
+        if require_descriptions:
+            _refuse("已指定 --require-descriptions，不能跳过 LLDP 描述补丁")
         return
 
     dot_files = _topology_dot_files("lldpq")
 
     if not dot_files:
+        if require_descriptions:
+            _refuse(
+                f"P2P 输出目录 {P2P_OUTPUT_DIR} 下未找到 *-lldpq.dot 文件；"
+                "--require-descriptions 拒绝退回未打描述补丁的基础配置"
+            )
         print(f"[WARN] P2P 输出目录 {P2P_OUTPUT_DIR} 下未找到 *-lldpq.dot 文件，跳过 patch")
         return
 
@@ -6848,6 +7029,8 @@ def prompt_patch_descriptions(output_dir):
         dot_file = dot_files[0]
         confirm = _timed_input(f"使用 dot 文件：{dot_file}\n确认？[Y/n] ", default="y").strip().lower()
         if confirm in ("n", "no"):
+            if require_descriptions:
+                _refuse("已指定 --require-descriptions，不能取消 LLDP 描述补丁")
             print("已取消。")
             return
     else:
@@ -6856,6 +7039,8 @@ def prompt_patch_descriptions(output_dir):
             print(f"  [{i}] {os.path.basename(f)}")
         choice = _timed_input(f"请选择 [1-{len(dot_files)}]，或回车取消：", default="1").strip()
         if not choice:
+            if require_descriptions:
+                _refuse("已指定 --require-descriptions，必须选择有效的 lldpq dot 文件")
             print("已取消。")
             return
         try:
@@ -6863,6 +7048,8 @@ def prompt_patch_descriptions(output_dir):
             if not (0 <= idx < len(dot_files)):
                 raise ValueError
         except ValueError:
+            if require_descriptions:
+                _refuse("无效的 lldpq dot 选择；--require-descriptions 拒绝跳过描述补丁")
             print("[WARN] 无效选择，跳过 patch")
             return
         dot_file = dot_files[idx]
@@ -6883,10 +7070,16 @@ def prompt_patch_descriptions(output_dir):
             print(f"  建议先重新运行 P2P/b-xlsx_to_dot.py 生成新的 dot 文件。")
             cont = _timed_input("是否仍然使用此 dot 文件继续 patch？[Y/n] ", default="y").strip().lower()
             if cont not in ("y", "yes"):
+                if require_descriptions:
+                    _refuse("dot 文件过期且未确认继续；--require-descriptions 拒绝跳过描述补丁")
                 print("已取消。")
                 return
 
-    _run_patch_descriptions(dot_file, output_dir)
+    try:
+        _run_patch_descriptions(dot_file, output_dir)
+    except (OSError, ValueError) as exc:
+        print(f"[ABORT] LLDP 描述补丁生成失败：{exc}")
+        sys.exit(1)
 
 
 # ── ETH: air_configs ──────────────────────────────────────────────────────────
@@ -7485,11 +7678,8 @@ def prompt_air_configs(output_dir):
         )
 
     dest_dir = output_dir + "_air"
-    if os.path.exists(dest_dir):
-        shutil.rmtree(dest_dir)
-    shutil.copytree(output_dir, dest_dir)
-    print(f"已拷贝配置文件夹：{dest_dir}")
-
+    parent_dir = os.path.dirname(os.path.abspath(dest_dir))
+    os.makedirs(parent_dir, exist_ok=True)
     modified = 0
     unchanged = 0
     renamed = 0
@@ -7511,39 +7701,49 @@ def prompt_air_configs(output_dir):
             )
         rename_targets[target_key] = fname
 
-    for fname in yaml_files:
-        hostname = fname[:-5]
-        fpath = os.path.join(dest_dir, fname)
-        dev_info = _air_lookup(hostname)
-        if dev_info is None:
-            not_in_dot.append(hostname)
-            os.remove(fpath)
-            continue
-        # Use the complete node name from *-air.dot (for example
-        # AIR-SITE01-OOB-Leaf01), rather than merely adding AIR- locally.
-        air_hostname = dev_info["hostname"]
-        air_ports = dev_info["ports"]
-        mgmt_ip = dev_info["mgmt_ip"]
+    with tempfile.TemporaryDirectory(
+        prefix=f".{os.path.basename(os.path.abspath(dest_dir))}.stage-",
+        dir=parent_dir,
+    ) as stage_root:
+        candidate = os.path.join(stage_root, "candidate")
+        shutil.copytree(output_dir, candidate)
+        print(f"已拷贝配置文件夹：{dest_dir}")
 
-        if _filter_air_yaml(fpath, air_ports, mgmt_ip=mgmt_ip,
-                            hostname=air_hostname):
-            modified += 1
-        else:
-            unchanged += 1
+        for fname in yaml_files:
+            hostname = fname[:-5]
+            fpath = os.path.join(candidate, fname)
+            dev_info = _air_lookup(hostname)
+            if dev_info is None:
+                not_in_dot.append(hostname)
+                os.remove(fpath)
+                continue
+            # Use the complete node name from *-air.dot (for example
+            # AIR-SITE01-OOB-Leaf01), rather than merely adding AIR- locally.
+            air_hostname = dev_info["hostname"]
+            air_ports = dev_info["ports"]
+            mgmt_ip = dev_info["mgmt_ip"]
 
-        target_path = os.path.join(dest_dir, f"{air_hostname}.yaml")
-        if os.path.normcase(fpath) != os.path.normcase(target_path):
-            if os.path.exists(target_path):
-                raise ValueError(f"AIR 配置文件已存在，无法重命名：{target_path}")
-            os.rename(fpath, target_path)
-            renamed += 1
+            if _filter_air_yaml(fpath, air_ports, mgmt_ip=mgmt_ip,
+                                hostname=air_hostname):
+                modified += 1
+            else:
+                unchanged += 1
+
+            target_path = os.path.join(candidate, f"{air_hostname}.yaml")
+            if os.path.normcase(fpath) != os.path.normcase(target_path):
+                if os.path.exists(target_path):
+                    raise ValueError(f"AIR 配置文件已存在，无法重命名：{target_path}")
+                os.rename(fpath, target_path)
+                renamed += 1
+
+        _atomic_replace_directory(candidate, dest_dir, stage_root)
 
     print(f"\nAIR 配置完成：{modified} 台修改，{unchanged} 台无变化，"
           f"{renamed} 个文件改用 AIR DOT 节点名")
     if not_in_dot:
         print(f"[INFO] 以下 {len(not_in_dot)} 台设备不在 air dot 中，"
               "已从 AIR 输出中删除：")
-        for h in sorted(not_in_dot):
+        for h in _compress_hostnames(sorted(not_in_dot)):
             print(f"  {h}")
     print(f"输出目录：{dest_dir}")
 
@@ -7585,6 +7785,7 @@ def generate_air_hostname_configs(source_dir, output_dir):
 
     inventory_path = _CSV_FILE
     inventory_templates = {}
+    inventory_raw_names = {}
     if os.path.isfile(inventory_path):
         with open(inventory_path, newline="", encoding="utf-8-sig") as stream:
             reader = csv.DictReader(stream)
@@ -7598,6 +7799,7 @@ def generate_air_hostname_configs(source_dir, output_dir):
                     if previous is not None and previous.casefold() != template.casefold():
                         raise ValueError(f"AIR inventory template 冲突: {hostname}")
                     inventory_templates[key] = template
+                    inventory_raw_names.setdefault(key, hostname)
 
     inventory_hosts = set(inventory_templates)
 
@@ -7684,11 +7886,14 @@ def generate_air_hostname_configs(source_dir, output_dir):
     )
 
     json_hosts = set(air_info)
-    missing_inventory = sorted(inventory_hosts - json_hosts)
+    missing_inventory = [
+        inventory_raw_names.get(key, key)
+        for key in sorted(inventory_hosts - json_hosts)
+    ]
     if missing_inventory:
         raise ValueError(
             "02-devices_config.csv 中的 AIR 设备不在 AIR JSON: "
-            + ", ".join(missing_inventory)
+            + ", ".join(_compress_hostnames(missing_inventory))
         )
 
     eth_global = load_global("eth")
@@ -8171,7 +8376,10 @@ def _write_yaml_ib(data, path):
     os.replace(tmp, path)
 
 
-def _generate_group_ib(devices, global_cfg, out_dir, target=None, *, family="ib"):
+def _generate_group_ib(
+    devices, global_cfg, out_dir, target=None, *,
+    family="ib", progress=None, verbose=False,
+):
     """为一组同类型设备生成 YAML，写入 out_dir/<timestamp>/。
 
     返回 (generated, errors) 计数。out_dir 的最后一级即时间戳目录。
@@ -8182,47 +8390,56 @@ def _generate_group_ib(devices, global_cfg, out_dir, target=None, *, family="ib"
         return 0, 0
 
     minimum = _nvos_minimum_system(global_cfg, family)
-    staging_dir = out_dir + ".tmp"
-    if os.path.exists(staging_dir):
-        shutil.rmtree(staging_dir)
     # 99-output-ib_nvl 可能是 setup 创建的软链接目录。
-    os.makedirs(os.path.dirname(out_dir), exist_ok=True)
-    os.makedirs(staging_dir, exist_ok=True)
+    parent_dir = os.path.dirname(os.path.abspath(out_dir))
+    os.makedirs(parent_dir, exist_ok=True)
 
     generated = errors = 0
-    for dev in devices:
-        hostname = dev["hostname"]
-        out_path = os.path.join(staging_dir, f"{hostname}.yaml")
-        try:
-            data = _build_yaml_ib(dev, global_cfg, minimum=minimum)
-            _write_yaml_ib(data, out_path)
-            eth1_info = f"  eth1={dev['eth1_ip']}/{dev['eth1_pfx']}" if dev["has_eth1"] else ""
-            print(f"[OK] {hostname}.yaml  (eth0={dev['eth0_ip']}/{dev['eth0_pfx']}{eth1_info})")
-            generated += 1
-        except Exception as e:
-            print(f"[ERROR] {hostname}：{e}")
-            errors += 1
+    with tempfile.TemporaryDirectory(
+        prefix=f".{os.path.basename(os.path.abspath(out_dir))}.stage-",
+        dir=parent_dir,
+    ) as stage_root:
+        staging_dir = os.path.join(stage_root, "candidate")
+        os.makedirs(staging_dir, exist_ok=True)
+        for dev in devices:
+            hostname = dev["hostname"]
+            out_path = os.path.join(staging_dir, f"{hostname}.yaml")
+            try:
+                data = _build_yaml_ib(dev, global_cfg, minimum=minimum)
+                _write_yaml_ib(data, out_path)
+                if verbose:
+                    eth1_info = (
+                        f"  eth1={dev['eth1_ip']}/{dev['eth1_pfx']}"
+                        if dev["has_eth1"] else ""
+                    )
+                    print(
+                        f"[OK] {hostname}.yaml  "
+                        f"(eth0={dev['eth0_ip']}/{dev['eth0_pfx']}{eth1_info})"
+                    )
+                generated += 1
+            except Exception as e:
+                print(f"[ERROR] {hostname}：{e}")
+                errors += 1
+            if progress is not None:
+                progress.advance()
 
-    if errors == 0:
-        directory_errors = _validate_yaml_directory(staging_dir)
-        if directory_errors:
-            errors += len(directory_errors)
-            for detail in directory_errors:
-                print(f"[ERROR] 生成的 YAML 校验失败：{detail}")
-    if errors == 0:
-        if os.path.exists(out_dir):
-            shutil.rmtree(out_dir)
-        os.rename(staging_dir, out_dir)
-        print(f"输出目录：{out_dir}")
-    else:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        dir_label = os.path.basename(os.path.dirname(out_dir))
-        print(f"[ABORT] {dir_label} 存在 {errors} 个错误，未写入输出目录")
+        if errors == 0:
+            directory_errors = _validate_yaml_directory(staging_dir)
+            if directory_errors:
+                errors += len(directory_errors)
+                for detail in directory_errors:
+                    print(f"[ERROR] 生成的 YAML 校验失败：{detail}")
+        if errors == 0:
+            _atomic_replace_directory(staging_dir, out_dir, stage_root)
+            print(f"输出目录：{out_dir}")
+        else:
+            dir_label = os.path.basename(os.path.dirname(out_dir))
+            print(f"[ABORT] {dir_label} 存在 {errors} 个错误，未写入输出目录")
 
     return generated, errors
 
 
-def _generate_all_ib(target=None, *, switch_scope="all"):
+def _generate_all_ib(target=None, *, switch_scope="all", verbose=False):
     devices, parse_errors = _load_csv_ib()
 
     if parse_errors:
@@ -8263,28 +8480,43 @@ def _generate_all_ib(target=None, *, switch_scope="all"):
         nvl_devices = [d for d in matched if d["type"] == "nvl"]
 
     total_gen = total_err = 0
+    progress = _BoundedProgress(
+        (len(ib_devices) if not ib_errors else 0)
+        + (len(nvl_devices) if not nvl_errors else 0),
+        "NVOS",
+    )
 
     if ib_devices and not ib_errors:
         global_ib = load_global("ib")
         print(f"\n── 生成 IB 配置（{len(ib_devices)} 台）" + "─" * 40)
-        gen, err = _generate_group_ib(ib_devices, global_ib, OUTPUT_IB_DIR, target, family="ib")
+        gen, err = _generate_group_ib(
+            ib_devices, global_ib, OUTPUT_IB_DIR, target,
+            family="ib", progress=progress, verbose=verbose,
+        )
         total_gen += gen
         total_err += err
 
     if nvl_devices and not nvl_errors:
         global_nvl = load_global("nvl")
         print(f"\n── 生成 NVL 配置（{len(nvl_devices)} 台）" + "─" * 39)
-        gen, err = _generate_group_ib(nvl_devices, global_nvl, OUTPUT_NVL_DIR, target, family="nvl")
+        gen, err = _generate_group_ib(
+            nvl_devices, global_nvl, OUTPUT_NVL_DIR, target,
+            family="nvl", progress=progress, verbose=verbose,
+        )
         total_gen += gen
         total_err += err
 
-    print(f"\n完成：共生成 {total_gen} 台")
     if total_err:
         print(f"[WARN] 共 {total_err} 台生成失败")
     if ib_errors or nvl_errors:
         print("[WARN] 部分设备因 CSV 校验失败而未生成")
     if total_err or ib_errors or nvl_errors:
+        print(
+            f"[ABORT] NVOS 生成未全部通过：已生成候选 {total_gen} 台，"
+            f"设备错误 {total_err} 台，输入错误 {len(ib_errors) + len(nvl_errors)} 项"
+        )
         sys.exit(1)
+    print(f"\n完成：共生成 {total_gen} 台")
     return total_gen
 
 
@@ -8436,16 +8668,31 @@ if __name__ == "__main__":
             target=target, verify=parsed.verify, ref_dir=parsed.ref_dir,
             fail_on_diff=parsed.fail_on_diff,
             deployment_scope=parsed.deployment_scope,
+            verbose=parsed.verbose,
         )
         if not parsed.verify:
             if should_prompt_descriptions(parsed):
-                prompt_patch_descriptions(OUTPUT_DIR)
+                prompt_patch_descriptions(
+                    OUTPUT_DIR,
+                    require_descriptions=parsed.require_descriptions,
+                )
             else:
                 print("[INFO] --skip-descriptions：已显式跳过 LLDP 描述 patch")
 
             ts            = os.path.basename(OUTPUT_DIR)
             with_desc_dir = OUTPUT_DIR + "_with_desc"
-            has_patch     = os.path.isdir(with_desc_dir)
+            if os.path.lexists(with_desc_dir) and (
+                os.path.islink(with_desc_dir) or not os.path.isdir(with_desc_dir)
+            ):
+                print(f"[ABORT] 描述补丁输出路径不是真实目录：{with_desc_dir}")
+                sys.exit(1)
+            has_patch     = os.path.isdir(with_desc_dir) and not os.path.islink(with_desc_dir)
+            if parsed.require_descriptions and not has_patch:
+                print(
+                    f"[ABORT] 已要求描述补丁（--require-descriptions），"
+                    f"但未生成有效目录：{with_desc_dir}"
+                )
+                sys.exit(1)
             try:
                 _validate_final_yaml_outputs(
                     OUTPUT_DIR, with_desc_dir if has_patch else None,
@@ -8471,6 +8718,7 @@ if __name__ == "__main__":
         target = parsed.hostname
         n = _generate_all_ib(
             target=target, switch_scope=parsed.switch_scope or "all",
+            verbose=parsed.verbose,
         )
         if n > 0:
             _print_info_block_ib(presentation_context=parsed.presentation_context)

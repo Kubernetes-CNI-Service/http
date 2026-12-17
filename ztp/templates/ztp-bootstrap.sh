@@ -517,8 +517,9 @@ fetch_date() {
 }
 
 list_routes() {
-    printf '%s\n' direct
+    printf '%s\n' direct default
     ip vrf show 2>/dev/null | awk '
+        BEGIN { seen["default"] = 1 }
         \$1 == "Name" || \$1 ~ /^-+\$/ { next }
         NF >= 2 && \$2 ~ /^[0-9]+\$/ &&
         length(\$1) <= 15 && \$1 ~ /^[A-Za-z0-9_.-]+\$/ &&
