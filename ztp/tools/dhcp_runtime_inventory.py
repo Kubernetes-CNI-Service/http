@@ -10,6 +10,7 @@ planned hostname; that binding requires an operator's physical/topology check.
 from __future__ import annotations
 
 import argparse
+import calendar
 from collections import namedtuple
 import csv
 import datetime as dt
@@ -57,11 +58,31 @@ def normalize_mac(value: str) -> Optional[str]:
     return ":".join(raw[index:index + 2] for index in range(0, 12, 2))
 
 
+_SYSLOG_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+
+def _most_recent_leap_year(year: int) -> int:
+    while not calendar.isleap(year):
+        year -= 1
+    return year
+
+
 def _parse_timestamp(prefix: str, now: Optional[dt.datetime] = None) -> Optional[dt.datetime]:
     now = now or dt.datetime.now().astimezone()
     iso = re.search(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)", prefix)
     if iso:
-        value = iso.group(1).replace(" ", "T", 1).replace("Z", "+00:00")
+        value = iso.group(1).replace(" ", "T", 1)
+        if value.endswith(("Z", "z")):
+            value = value[:-1] + "+00:00"
+        value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
+        value = re.sub(
+            r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)",
+            lambda m: "." + (m.group(1)[:6]).ljust(6, "0"),
+            value,
+        )
         try:
             parsed = dt.datetime.fromisoformat(value)
             if parsed.tzinfo is None:
@@ -74,14 +95,24 @@ def _parse_timestamp(prefix: str, now: Optional[dt.datetime] = None) -> Optional
         r"(\d{1,2})\s+(\d\d:\d\d:\d\d)", prefix,
     )
     if traditional:
+        mon_str, day_str, hms_str = traditional.groups()
+        month = _SYSLOG_MONTHS[mon_str]
+        day = int(day_str)
         try:
-            parsed = dt.datetime.strptime(
-                f"{now.year} {' '.join(traditional.groups())}",
-                "%Y %b %d %H:%M:%S",
-            ).replace(tzinfo=now.tzinfo)
-            # A December log parsed during early January belongs to last year.
+            hour, minute, second = (int(part) for part in hms_str.split(":"))
+            year = _most_recent_leap_year(now.year) if (month, day) == (2, 29) else now.year
+            parsed = dt.datetime(
+                year, month, day, hour, minute, second, tzinfo=now.tzinfo,
+            )
+            # A December log parsed during early January (or a prior leap-year Feb 29
+            # parsed in early Jan/Feb of the next leap year) belongs to the previous occurrence.
             if parsed - now > dt.timedelta(days=2):
-                parsed = parsed.replace(year=parsed.year - 1)
+                rollback_year = (
+                    _most_recent_leap_year(parsed.year - 1)
+                    if (month, day) == (2, 29)
+                    else parsed.year - 1
+                )
+                parsed = parsed.replace(year=rollback_year)
             return parsed
         except ValueError:
             pass
@@ -468,7 +499,13 @@ def _journal_text(since: str):
         "journalctl", "--no-pager", "-o", "short-iso-precise",
         "-u", "isc-dhcp-server", "--since", since,
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[WARN] journalctl 读取超时或失败：{exc}", file=sys.stderr)
+        return ""
     if result.returncode != 0:
         print(f"[WARN] journalctl 读取失败：{result.stderr.strip()}", file=sys.stderr)
         return ""

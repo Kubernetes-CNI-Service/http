@@ -67,6 +67,8 @@ from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
 from ztp.tools.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
 from ztp.tools import config_sync_authority
 import operator_identity  # noqa: E402
+import tools.device_identity as device_identity  # noqa: E402
+import tools.hostname_ranges as hostname_ranges  # noqa: E402
 
 
 ZTP_STATUS_DIR = HTTP_ROOT / "ztp" / "status"
@@ -124,6 +126,9 @@ _ZTP_LOG_LINE_RE = re.compile(
     r"^\[\d{4}-\d{2}-\d{2}(?:T|\s)[^\]\r\n]+\]\s.*$"
 )
 MAX_RUNTIME_METADATA_BYTES = 4 * 1024 * 1024
+# AIR topology is a generated input, not small runtime metadata.  Keep a
+# separate operational I/O budget; this is not a topology-validity limit.
+MAX_ACTIVE_AIR_JSON_BYTES = 64 * 1024 * 1024
 DEFAULT_STALL_WARNING_MINUTES = 60
 WATCH_STATE_NAME = ".ztp-monitor-watch-state.json"
 WATCH_STATE_SCHEMA = 1
@@ -139,6 +144,7 @@ COLLECTION_ATTRIBUTION_RELATIONSHIPS = frozenset({
     "unknown", "local", "external", "mixed",
 })
 MAX_COLLECTION_ATTRIBUTION_BYTES = 4 * 1024 * 1024
+MAX_CROSS_SCOPE_ATTRIBUTION_PROBES = 32
 
 RUNTIME_REPUBLISH_GUIDANCE = (
     "若修复会更新项目清单、配置或 release 输入，则属于 source write："
@@ -377,8 +383,40 @@ def log(message: str = "", *, file=None) -> None:
         print(f"[{stamp}] {line}", file=stream, flush=True)
 
 
+def _network_domain(device_type: str) -> str:
+    cleaned = str(device_type or "").strip().casefold()
+    if cleaned == "air":
+        return "air"
+    try:
+        return device_identity.device_network_from_type(cleaned)
+    except ValueError:
+        return cleaned
+
+
 def normalize_mac(value: str) -> str:
-    return re.sub(r"[^0-9a-f]", "", (value or "").lower())
+    try:
+        return device_identity.normalize_mac(str(value or "")).replace(":", "")
+    except ValueError:
+        return ""
+
+
+def select_monitored_devices(
+    devices: list[dict[str, Any]], selector_text: str,
+    *, option: str = "--devices",
+) -> list[dict[str, Any]]:
+    try:
+        parsed = hostname_ranges.parse_selector(selector_text, option=option)
+        matched_names = set(
+            hostname_ranges.select(
+                parsed, [str(device.get("hostname") or "") for device in devices],
+            )
+        )
+    except hostname_ranges.SelectorError as exc:
+        raise ValueError(str(exc)) from exc
+    return [
+        device for device in devices
+        if str(device.get("hostname") or "") in matched_names
+    ]
 
 
 def stage(
@@ -397,6 +435,7 @@ def read_devices(
     *,
     air_json: Optional[Path] = None,
     dhcp_leases: Optional[Path] = Path("/var/lib/dhcp/dhcpd.leases"),
+    devices_selector: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     selected_inventory = committed_mini_inventory(csv_path)
     if selected_inventory is not None:
@@ -404,8 +443,9 @@ def read_devices(
     # csv.DictReader cannot preserve repeated column names.  This inventory has
     # repeated SVI/EVPN field groups, so retain the positional row as well as the
     # conventional last-value mapping.
-    merged_rows: dict[str, tuple[dict[str, str], list[str], list[str]]] = {}
-    configuration_methods: dict[str, str] = {}
+    merged_rows: dict[tuple[str, str], tuple[dict[str, str], list[str], list[str]]] = {}
+    configuration_methods: dict[tuple[str, str], str] = {}
+    seen_scoped_rows: dict[tuple[str, str], tuple[int, str]] = {}
     with csv_path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
         headers = next(reader, [])
@@ -419,35 +459,61 @@ def read_devices(
         for lineno, values in enumerate(reader, 2):
             padded = values + [""] * max(0, len(headers) - len(values))
             row = dict(zip(headers, padded))
-            key = (row.get("hostname") or "").strip().casefold()
-            if key:
+            raw_hostname = (row.get("hostname") or "").strip()
+            if raw_hostname:
                 kind = (row.get("type") or "").strip().casefold()
+                domain = _network_domain(kind)
+                skey = device_identity.short_key(raw_hostname)
+                if not skey:
+                    raise ValueError(
+                        f"devices_config.csv 第 {lineno} 行 hostname={raw_hostname!r} 无效"
+                    )
+                scoped_key = (domain, skey)
+                if scoped_key in seen_scoped_rows:
+                    prev_lineno, prev_hostname = seen_scoped_rows[scoped_key]
+                    raise ValueError(
+                        f"devices_config.csv 第 {lineno} 行 hostname {raw_hostname!r} "
+                        f"与第 {prev_lineno} 行 {prev_hostname!r} 在 {domain} 网络域短名冲突"
+                    )
+                seen_scoped_rows[scoped_key] = (lineno, raw_hostname)
                 # server_ufm (like eth_jump) has no configuration executor here.
                 if kind not in {"eth_jump", "server_ufm"}:
                     declared = padded[method_index] if method_index is not None else None
                     try:
-                        configuration_methods[key] = resolve_device_config_method(kind, declared)
+                        configuration_methods[scoped_key] = resolve_device_config_method(kind, declared)
                     except ValueError as exc:
                         raise ValueError(
                             f"devices_config.csv 第 {lineno} 行 {row.get('hostname')!s} {exc}"
                         ) from exc
-                merged_rows[key] = (row, headers, padded)
+                merged_rows[scoped_key] = (row, headers, padded)
 
     devices: list[dict[str, Any]] = []
-    for row, headers, values in merged_rows.values():
+    for scoped_key, (row, headers, values) in merged_rows.items():
         hostname = (row.get("hostname") or "").strip()
         device_type = (row.get("type") or "").strip().lower()
+        if not hostname or device_type in SERVER_TYPES or device_type == "eth_jump":
+            continue
         ip = (row.get("eth0_ip") or "").strip()
         eth1_ip = (row.get("eth1_ip") or "").strip()
-        mac_display = (row.get("eth0_mac") or "").strip().lower()
-        eth1_mac_display = (row.get("eth1_mac") or "").strip().lower()
-        eth0_mac_plain = normalize_mac(mac_display)
-        eth1_mac_plain = normalize_mac(eth1_mac_display)
+        raw_eth0_mac = (row.get("eth0_mac") or "").strip()
+        raw_eth1_mac = (row.get("eth1_mac") or "").strip()
+        try:
+            mac_display = device_identity.normalize_mac(raw_eth0_mac)
+        except ValueError as exc:
+            raise ValueError(
+                f"devices_config.csv {hostname} eth0_mac={raw_eth0_mac!r} 无效"
+            ) from exc
+        try:
+            eth1_mac_display = device_identity.normalize_mac(raw_eth1_mac)
+        except ValueError as exc:
+            raise ValueError(
+                f"devices_config.csv {hostname} eth1_mac={raw_eth1_mac!r} 无效"
+            ) from exc
+        eth0_mac_plain = mac_display.replace(":", "")
+        eth1_mac_plain = eth1_mac_display.replace(":", "")
         identity_macs = ({"eth0": eth0_mac_plain} if eth0_mac_plain else {})
         if device_type in {"ib", "nvl"} and eth1_mac_plain:
             identity_macs["eth1"] = eth1_mac_plain
-        if not hostname or device_type in SERVER_TYPES or device_type == "eth_jump":
-            continue
         alternate_ssh_ips: list[str] = []
         alternate_ssh_interfaces: dict[str, str] = {}
         template = (row.get("template") or "").strip()
@@ -507,7 +573,7 @@ def read_devices(
             "hostname": hostname,
             "type": device_type,
             # Input declaration only, never an executed configuration receipt.
-            "config_method": configuration_methods[hostname.casefold()],
+            "config_method": configuration_methods[scoped_key],
             "template": template,
             "ip": ip,
             "ssh_ips": ssh_ips,
@@ -555,7 +621,7 @@ def read_devices(
     # alias only.  The canonical hostname/template/IP continue to come from
     # the static row, and identity verification still uses the AIR MAC.
     static_by_name = {
-        str(device.get("hostname") or "").casefold(): device
+        device_identity.short_key(str(device.get("hostname") or "")): device
         for device in devices if device.get("type") == "air"
     }
     static_by_mac = {
@@ -567,7 +633,9 @@ def read_devices(
         csv_path, air_json=air_json, leases=dhcp_leases,
     ):
         device = (
-            static_by_name.get(str(transition.get("hostname") or "").casefold())
+            static_by_name.get(
+                device_identity.short_key(str(transition.get("hostname") or ""))
+            )
             or static_by_mac.get(str(transition.get("mac_plain") or ""))
         )
         lease_ip = str(transition.get("ip") or "").strip()
@@ -615,13 +683,23 @@ def read_devices(
         })
 
     if selected_inventory is not None:
-        devices = [device for device in devices if device["type"] != "air"
-                   or device["hostname"].casefold() in selected_inventory.air_targets]
+        air_target_short_keys = {
+            device_identity.short_key(item)
+            for item in selected_inventory.air_targets
+        }
+        devices = [
+            device for device in devices
+            if device["type"] != "air"
+            or device["hostname"].casefold() in selected_inventory.air_targets
+            or device_identity.short_key(device["hostname"]) in air_target_short_keys
+        ]
         recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
     if scope == "air":
-        return [device for device in devices if device["type"] == "air"]
-    if scope == "prod":
-        return [device for device in devices if device["type"] != "air"]
+        devices = [device for device in devices if device["type"] == "air"]
+    elif scope == "prod":
+        devices = [device for device in devices if device["type"] != "air"]
+    if devices_selector:
+        devices = select_monitored_devices(devices, devices_selector)
     return devices
 
 
@@ -673,23 +751,40 @@ def service_state(
     }
 
 
+def _normalize_iso_timestamp_text(raw: str) -> str:
+    normalized = re.sub(r"^(\d{4}-\d{2}-\d{2})\s+", r"\1T", raw, count=1)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    normalized = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", normalized)
+    normalized = re.sub(
+        r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)",
+        lambda match: "." + (match.group(1)[:6]).ljust(6, "0"),
+        normalized,
+    )
+    return normalized
+
+
 def parse_time(value: str) -> str:
-    value = value.strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S"):
-        try:
-            parsed = dt.datetime.strptime(value[:25 if "T" in value else 19], fmt)
-            if parsed.tzinfo is None:
-                parsed = parsed.astimezone()
-            return parsed.isoformat(timespec="seconds")
-        except ValueError:
-            pass
-    return value
+    raw = str(value or "").strip()
+    if not raw:
+        return raw
+    try:
+        parsed = dt.datetime.fromisoformat(_normalize_iso_timestamp_text(raw))
+    except ValueError:
+        return raw
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.isoformat(timespec="seconds")
 
 
 DHCP_EVENT_RE = re.compile(r"\b(DHCPDISCOVER|DHCPOFFER|DHCPREQUEST|DHCPACK|DHCPNAK)\b", re.I)
 MAC_RE = re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I)
 IP_RE = re.compile(r"\b(?:on|for|to|from)\s+(\d{1,3}(?:\.\d{1,3}){3})\b", re.I)
 RUNTIME_DHCP_MARKER = "ZTP_DHCP_EVENT_V1 "
+_DHCP_LINE_TIMESTAMP_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)",
+    re.I,
+)
 
 
 def normalize_runtime_dhcp_mac(value: str) -> str:
@@ -720,13 +815,9 @@ def parse_dhcp(text: str) -> list[dict[str, str]]:
             }.get(str(fields.get("event") or "").casefold())
             if runtime_kind:
                 timestamp = ""
-                iso = re.match(
-                    r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?"
-                    r"(?:Z|[+-]\d\d:?\d\d)?)",
-                    line,
-                )
+                iso = _DHCP_LINE_TIMESTAMP_RE.match(line)
                 if iso:
-                    timestamp = parse_time(iso.group(1).replace("Z", "+00:00"))
+                    timestamp = parse_time(iso.group(1))
                 raw_mac = str(fields.get("mac") or "")
                 raw_ip = str(fields.get("ip") or "")
                 events.append({
@@ -744,7 +835,7 @@ def parse_dhcp(text: str) -> list[dict[str, str]]:
         mac_match = MAC_RE.search(line)
         ip_match = IP_RE.search(line)
         timestamp = ""
-        iso = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[+-]\d\d:?\d\d)?)", line)
+        iso = _DHCP_LINE_TIMESTAMP_RE.match(line)
         if iso:
             timestamp = parse_time(iso.group(1))
         events.append({
@@ -1708,17 +1799,32 @@ def validate_collection_attribution_record(record: Any) -> dict[str, Any]:
 
 
 def collection_attribution_input_digests(
-    paths: dict[str, Path],
+    paths: dict[str, Path], *, project: Path | None = None,
 ) -> dict[str, str]:
     """Hash every authoritative input by content; mtime is deliberately absent."""
     digests: dict[str, str] = {}
     for label, path in sorted(paths.items()):
         if not isinstance(label, str) or not label or not isinstance(path, Path):
             raise ValueError("collection attribution input mapping is invalid")
-        content = _read_bounded_regular_text(
-            path, label=f"归属输入 {label}", max_bytes=64 * 1024 * 1024,
-        ).encode("utf-8")
-        digests[label] = hashlib.sha256(content).hexdigest()
+        if (
+            label == "air_json"
+            and project is not None
+            and (
+                path == ACTIVE_AIR_JSON
+                or (
+                    ACTIVE_AIR_JSON.is_symlink()
+                    and path == active_air_json(ACTIVE_AIR_JSON)
+                )
+            )
+        ):
+            digests[label] = _active_air_json_digest(project)
+        else:
+            content = _read_bounded_regular_text(
+                path,
+                label=f"归属输入 {label}",
+                max_bytes=MAX_ACTIVE_AIR_JSON_BYTES if label == "air_json" else 64 * 1024 * 1024,
+            ).encode("utf-8")
+            digests[label] = hashlib.sha256(content).hexdigest()
     return digests
 
 
@@ -2218,14 +2324,75 @@ def _match_shared_address_observation(
 
 def resolve_shared_address_attributions(
     devices: list[dict[str, Any]], selected: list[dict[str, Any]], probe: Any,
+    *, identity_devices: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Probe each unresolved shared address once and bind only an exact row."""
+    """Probe shared addresses against all identity rows, admitting only scope rows."""
+    def address_verdict(device: dict[str, Any], address: str) -> Optional[dict[str, Any]]:
+        admission = device.get("collection_admission")
+        if not isinstance(admission, dict):
+            return None
+        return next((
+            verdict for verdict in admission.get("addresses", [])
+            if isinstance(verdict, dict) and verdict.get("address") == address
+        ), None)
+
+    scoped_ids = {id(device) for device in devices}
     selected_ids = {id(device) for device in selected}
-    grouped = _devices_by_ip(devices)
+    grouped = _devices_by_ip(
+        identity_devices if identity_devices is not None else devices
+    )
     records: list[dict[str, Any]] = []
     attempts: dict[str, dict[str, Any]] = {}
+    pending: list[tuple[str, list[dict[str, Any]], bool]] = []
     for address, candidates in sorted(grouped.items()):
-        if len(candidates) < 2 or any(id(candidate) in selected_ids for candidate in candidates):
+        scoped_candidates = [
+            candidate for candidate in candidates if id(candidate) in scoped_ids
+        ]
+        crosses_scope = len(scoped_candidates) != len(candidates)
+        prior_binding_needs_verification = any(
+            str(candidate.get("ip") or "") != address
+            and (
+                (address_verdict(candidate, address) or {}).get("paths") or {}
+            ).get("posthoc_identity", {}).get("status") == "verification_required"
+            for candidate in scoped_candidates
+        )
+        if (
+            len(candidates) < 2
+            or (crosses_scope and not any(
+                id(candidate) in selected_ids for candidate in scoped_candidates
+            ) and not prior_binding_needs_verification)
+            or not any(
+                candidate.get("ssh_collect_enabled") is not False
+                and address_verdict(candidate, address) is not None
+                for candidate in scoped_candidates
+            )
+            or any(
+                (address_verdict(candidate, address) or {}).get("eligible") is True
+                for candidate in scoped_candidates
+            )
+        ):
+            continue
+        pending.append((address, candidates, crosses_scope))
+
+    cross_pending = [address for address, _, cross in pending if cross]
+    cross_allowed = set(cross_pending)
+    if len(cross_pending) > MAX_CROSS_SCOPE_ATTRIBUTION_PROBES:
+        first = (
+            int(now_local().timestamp() // 60)
+            * MAX_CROSS_SCOPE_ATTRIBUTION_PROBES
+        ) % len(cross_pending)
+        cross_allowed = {
+            cross_pending[(first + index) % len(cross_pending)]
+            for index in range(MAX_CROSS_SCOPE_ATTRIBUTION_PROBES)
+        }
+    for address, candidates, crosses_scope in pending:
+        if crosses_scope and address not in cross_allowed:
+            attempts[address] = {
+                "status": "probe_budget_deferred",
+                "source": "posthoc_identity_budget",
+                "source_kind": "local_observation",
+                "observation_time": now_local().isoformat(timespec="seconds"),
+            }
             continue
         raw_observation = probe(address, candidates)
         if not isinstance(raw_observation, dict):
@@ -2244,8 +2411,19 @@ def resolve_shared_address_attributions(
             _match_shared_address_observation(address, candidates, raw_observation)
             if probe_status == "success" else None
         )
-        terminal_status = "matched" if matched is not None else (
-            "identity_mismatch" if probe_status == "success" else probe_status
+        matched_authorized = bool(
+            matched is not None
+            and id(matched) in scoped_ids
+            and matched.get("ssh_collect_enabled") is not False
+            and address_verdict(matched, address) is not None
+        )
+        terminal_status = (
+            "matched" if matched_authorized
+            else "out_of_scope_identity" if matched is not None
+            and id(matched) not in scoped_ids
+            else "not_admitted" if matched is not None
+            else "identity_mismatch" if probe_status == "success"
+            else probe_status
         )
         attempts[address] = {
             "status": terminal_status,
@@ -2254,7 +2432,7 @@ def resolve_shared_address_attributions(
             "observation_time": observation_time,
         }
         record = None
-        if matched is not None:
+        if matched_authorized:
             record = validate_collection_attribution_record({
                 "schema_version": COLLECTION_ATTRIBUTION_STATE_SCHEMA,
                 "address": address,
@@ -2272,6 +2450,8 @@ def resolve_shared_address_attributions(
                 selected.append(matched)
                 selected_ids.add(id(matched))
         for candidate in candidates:
+            if candidate.get("ssh_collect_enabled") is False:
+                continue
             admission = candidate.get("collection_admission")
             if not isinstance(admission, dict):
                 continue
@@ -2300,6 +2480,36 @@ def resolve_shared_address_attributions(
                     ]
                     admission["eligible"] = True
     return selected, records, attempts
+
+
+def current_collection_attributions(
+    devices: list[dict[str, Any]], prior_records: list[dict[str, Any]],
+    new_records: list[dict[str, Any]], attempts: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Retain only current proofs and budget-deferred prior bindings."""
+    current_addresses = {
+        str(verdict.get("address") or "")
+        for device in devices
+        for verdict in (
+            device.get("collection_admission", {}).get("addresses", [])
+            if isinstance(device.get("collection_admission"), dict) else []
+        )
+        if isinstance(verdict, dict)
+        and isinstance(verdict.get("paths"), dict)
+        and verdict["paths"].get("posthoc_identity", {}).get("status")
+        == "matched"
+    }
+    deferred_addresses = {
+        address for address, result in attempts.items()
+        if result.get("status") == "probe_budget_deferred"
+    }
+    by_address = {
+        record["address"]: record for record in prior_records
+        if record["address"] in current_addresses | deferred_addresses
+    }
+    for record in new_records:
+        by_address[record["address"]] = record
+    return list(by_address.values())
 
 
 def correlate_server_events(devices: list[dict[str, Any]], dhcp_events: list[dict[str, str]],
@@ -3511,17 +3721,18 @@ def yaml_null_paths(text: str) -> list[str]:
 
 _ZTP_LOG_TIMESTAMP_PATTERN = (
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
-    r"(?:Z|[+-]\d{2}:\d{2})?"
+    r"(?:\.\d+)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})?"
 )
 
 
 def _parse_ztp_log_timestamp(value: str, legacy_timezone: dt.tzinfo) -> str:
     """Normalize RFC3339 UTC and legacy offset-less bootstrap timestamps."""
-    normalized = str(value or "").strip()
-    if normalized.endswith("Z"):
-        normalized = f"{normalized[:-1]}+00:00"
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
     try:
-        parsed = dt.datetime.fromisoformat(normalized)
+        parsed = dt.datetime.fromisoformat(_normalize_iso_timestamp_text(raw))
     except ValueError:
         return ""
     if parsed.tzinfo is None:
@@ -5187,7 +5398,7 @@ def write_report(report: dict[str, Any], output_root: Path,
             })
     for hostname, result in switch_results.items():
         device_dir = raw_dir / re.sub(r"[^A-Za-z0-9_.-]", "_", hostname)
-        device_dir.mkdir()
+        device_dir.mkdir(exist_ok=True)
         for key in ("ztp_log", "ifreload_log", "failed_yaml", "stderr"):
             (device_dir / f"{key}.log").write_text(result.get(key, "") + "\n", encoding="utf-8")
     if operator is not None:
@@ -5265,6 +5476,17 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
     previous_report = _previous_report(output_root)
     switch_timezone = project_timezone(project)
     air_json = args.air_json if offline else active_air_json(ACTIVE_AIR_JSON)
+    managed_air = (
+        not offline
+        and os.path.lexists(ACTIVE_AIR_JSON)
+        and (
+            (air_json is not None and ACTIVE_AIR_JSON.is_symlink())
+            or os.path.lexists(project / "99-output-p2p/p2p-air.json")
+        )
+    )
+    initial_air_digest = (
+        _active_air_json_digest(project) if managed_air else None
+    )
     dhcp_leases = args.dhcp_leases if dhcp_enabled else None
     identity_devices = read_devices(
         project / "02-devices_config.csv",
@@ -5277,12 +5499,17 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                         else project / "02-devices_config.csv"),
     }
     if air_json is not None:
-        attribution_inputs["air_json"] = air_json
+        attribution_inputs["air_json"] = ACTIVE_AIR_JSON if managed_air else air_json
     if dhcp_leases is not None:
         attribution_inputs["dhcp_leases"] = dhcp_leases
     attribution_digests = collection_attribution_input_digests(
-        attribution_inputs,
+        attribution_inputs, project=project if managed_air else None,
     )
+    if initial_air_digest is not None:
+        if attribution_digests.get("air_json") != initial_air_digest:
+            raise ValueError("活动 AIR JSON 在本轮设备读取期间发生变化")
+    elif not offline and air_json is None and active_air_json(ACTIVE_AIR_JSON) is not None:
+        raise ValueError("活动 AIR JSON 在本轮设备读取期间发生变化")
     attribution_state_path = output_root / COLLECTION_ATTRIBUTION_STATE_NAME
     attribution_state_status: dict[str, Any] = {}
     attribution_records = load_collection_attribution(
@@ -5331,6 +5558,9 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         ]
     else:
         devices = identity_devices
+    raw_devices_selector = getattr(args, "devices", None)
+    if raw_devices_selector:
+        devices = select_monitored_devices(devices, raw_devices_selector)
     if not devices:
         raise ValueError(f"监控范围 --scope {scope} 没有匹配任何设备")
     previous_report = merge_previous_unbound_identities(previous_report, devices)
@@ -5401,28 +5631,32 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         devices, dhcp_events, recent_apache, identity_devices=identity_devices,
         http_identity_claims=http_identity_claims,
     )
+    switch_results_by_id: dict[int, dict[str, Any]] = {}
     switch_results: dict[str, dict[str, Any]] = {}
     config_sync_root = project / "99-output-ztp/manual-config-sync"
-    config_sync_contexts: dict[str, Optional[dict[str, Any]]] = {}
+    config_sync_contexts: dict[int, Optional[dict[str, Any]]] = {}
     method_root = project / "99-output-ztp/configuration-methods"
-    method_contexts: dict[str, dict[str, Any]] = {}
-    initial_contexts: dict[str, dict[str, Any]] = {}
+    method_contexts: dict[int, dict[str, Any]] = {}
+    initial_contexts: dict[int, dict[str, Any]] = {}
+    hostname_counts: dict[str, int] = {}
     for device in devices:
+        raw_name = str(device.get("hostname") or "")
+        hostname_counts[raw_name] = hostname_counts.get(raw_name, 0) + 1
         try:
-            config_sync_contexts[device["hostname"]] = config_sync_authority.read_current(
+            config_sync_contexts[id(device)] = config_sync_authority.read_current(
                 config_sync_root, device["hostname"],
             )
         except (OSError, ValueError) as exc:
             # Retain the failure so a subsequent read cannot silently turn an
             # unknown pre-collection boundary into a positive current era.
-            config_sync_contexts[device["hostname"]] = {"authority_error": str(exc)}
+            config_sync_contexts[id(device)] = {"authority_error": str(exc)}
     if not args.no_ssh:
         collection_devices = devices_for_switch_collection(
             devices, active_owners, identity_devices=identity_devices,
             http_identity_claims=http_identity_claims,
             attribution_records=attribution_records,
         )
-        collection_devices, new_attributions, _attribution_attempts = (
+        collection_devices, new_attributions, attribution_attempts = (
             resolve_shared_address_attributions(
                 devices,
                 collection_devices,
@@ -5430,30 +5664,16 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                     address, candidates, args.ssh_timeout,
                     args.identity, args.known_hosts,
                 ),
+                identity_devices=identity_devices,
             )
         )
-        active_attribution_addresses = {
-            str(verdict.get("address") or "")
-            for device in devices
-            for verdict in (
-                device.get("collection_admission", {}).get("addresses", [])
-                if isinstance(device.get("collection_admission"), dict) else []
-            )
-            if isinstance(verdict, dict)
-            and isinstance(verdict.get("paths"), dict)
-            and verdict["paths"].get("posthoc_identity", {}).get("status")
-            == "matched"
-        }
-        attribution_by_address = {
-            record["address"]: record for record in attribution_records
-            if record["address"] in active_attribution_addresses
-        }
-        for record in new_attributions:
-            # Exact, newer post-hoc verification outranks older ownership.
-            attribution_by_address[record["address"]] = record
         persist_collection_attribution(
             attribution_state_path, attribution_digests,
-            list(attribution_by_address.values()), operator=handoff,
+            current_collection_attributions(
+                devices, attribution_records, new_attributions,
+                attribution_attempts,
+            ),
+            operator=handoff,
         )
         initial_reader = None
         initial_error = ""
@@ -5461,7 +5681,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             if device.get("config_method") != "initial-setup":
                 continue
             context = {}
-            initial_contexts[device["hostname"]] = context
+            initial_contexts[id(device)] = context
             try:
                 # Latch the existing local writer BEFORE any collector/session.
                 context["current"] = config_sync_authority.read_method_current(method_root, device["hostname"])
@@ -5482,7 +5702,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             if device.get("config_method") != "ztp" or device.get("type") not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
                 continue
             context: dict[str, Any] = {}
-            method_contexts[device["hostname"]] = context
+            method_contexts[id(device)] = context
             try:
                 operation_id = "monitor-" + uuid.uuid4().hex
                 context["ticket"] = config_sync_authority.begin_method(
@@ -5508,10 +5728,17 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                 except Exception as exc:  # defensive: keep the whole report usable
                     result = {"kind": "collector_error", "stderr": str(exc), "ztp_log": "",
                               "ifreload_log": "", "failed_yaml": "", "host_key_commands": []}
-                switch_results[device["hostname"]] = result
+                switch_results_by_id[id(device)] = result
+                raw_name = str(device.get("hostname") or "")
+                result_key = (
+                    f"{_network_domain(str(device.get('type') or ''))}__{raw_name}"
+                    if hostname_counts.get(raw_name, 0) > 1
+                    else raw_name
+                )
+                switch_results[result_key] = result
                 analyze_switch(device, result, switch_timezone)
     for device in devices:
-        if device["hostname"] not in switch_results:
+        if id(device) not in switch_results_by_id:
             # No current collector session is evidence too: make the veto
             # explicit before old stages are carried into this report. Never
             # borrow a preceding cycle's identity or mint a writer generation.
@@ -5525,10 +5752,10 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
     assign_stage_success_indices(devices, previous_report)
     for device in devices:
         apply_current_config_sync_authority(
-            device, switch_results.get(device["hostname"], {"kind": "not-collected"}),
-            config_sync_root, config_sync_contexts.get(device["hostname"]),
+            device, switch_results_by_id.get(id(device), {"kind": "not-collected"}),
+            config_sync_root, config_sync_contexts.get(id(device)),
         )
-        initial_context = initial_contexts.get(device["hostname"])
+        initial_context = initial_contexts.get(id(device))
         if initial_context is not None:
             initial_observation, initial_input = {}, ""
             try:
@@ -5546,7 +5773,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                 except (OSError, ValueError, TypeError, KeyError, UnicodeError, RuntimeError) as exc:
                     apply_current_initial_method_authority(device, method_root, initial_context.get("current"),
                                                            {"reason": str(exc)}, "")
-        context = method_contexts.get(device["hostname"])
+        context = method_contexts.get(id(device))
         if context is not None:
             expected_text = ""
             try:
@@ -5560,7 +5787,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             except (OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
                 context["error"] = str(exc)
             if "ticket" in context:
-                finish_monitor_method_cycle(device, switch_results.get(device["hostname"], {"kind": "not-collected"}),
+                finish_monitor_method_cycle(device, switch_results_by_id.get(id(device), {"kind": "not-collected"}),
                                             method_root, context["ticket"], expected_text, input_error=context.get("error", ""))
             else:
                 device["configuration_method_authority"] = {"state": "veto", "reason": context.get("error", "boundary missing")}
@@ -6466,6 +6693,98 @@ def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _active_air_json_digest(project: Path) -> str:
+    """Hash setup's fixed I-031 AIR JSON publication without detours or races."""
+    link = ACTIVE_AIR_JSON
+    target_parent = project / "99-output-p2p"
+    target = target_parent / "p2p-air.json"
+    directory_fd = descriptor = -1
+    try:
+        parent_before = target_parent.lstat()
+        if not stat.S_ISDIR(parent_before.st_mode):
+            raise ValueError(f"活动 AIR 输出目录无效: {target_parent}")
+        link_parent_before = link.parent.lstat()
+        if not stat.S_ISDIR(link_parent_before.st_mode):
+            raise ValueError(f"活动 AIR 发布目录无效: {link.parent}")
+        link_before = link.lstat()
+        if not stat.S_ISLNK(link_before.st_mode) or link_before.st_nlink != 1:
+            raise ValueError(f"活动 AIR 发布链接必须是单链接符号链接: {link}")
+        raw_target = os.readlink(link)
+        allowed_raw_targets = {
+            os.path.relpath(target, link.parent),
+            os.path.relpath(
+                target.resolve(strict=False), link.parent.resolve(strict=False),
+            ),
+        }
+        try:
+            allowed_raw_targets.add(
+                pointer_link_target(
+                    link.relative_to(HERE.parent).as_posix(),
+                    "99-output-p2p/p2p-air.json",
+                )
+            )
+        except ValueError:
+            pass
+        resolved_link = link.resolve(strict=True)
+        resolved_target = target.resolve(strict=True)
+        if raw_target not in allowed_raw_targets or resolved_link != resolved_target:
+            raise ValueError(
+                f"活动 AIR 发布链接无效: actual={raw_target}, target={target}: {link}"
+            )
+        target_before = target.lstat()
+        if (
+            not stat.S_ISREG(target_before.st_mode)
+            or target_before.st_nlink != 1
+            or target_before.st_size > MAX_ACTIVE_AIR_JSON_BYTES
+        ):
+            raise ValueError(
+                f"活动 AIR JSON 必须是单链接普通文件且不超过 "
+                f"{MAX_ACTIVE_AIR_JSON_BYTES} 字节: {target}"
+            )
+        directory_fd = os.open(
+            target_parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        if _file_identity(os.fstat(directory_fd)) != _file_identity(parent_before):
+            raise ValueError(f"活动 AIR 输出目录在读取前发生变化: {target_parent}")
+        descriptor = os.open(
+            target.name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=directory_fd,
+        )
+        before = os.fstat(descriptor)
+        if _file_identity(before) != _file_identity(target_before):
+            raise ValueError(f"活动 AIR JSON 在读取前发生变化: {target}")
+        digest = hashlib.sha256()
+        remaining = before.st_size
+        while remaining:
+            chunk = os.read(descriptor, min(65536, remaining))
+            if not chunk:
+                raise ValueError(f"活动 AIR JSON 在读取期间缩短: {target}")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if (
+            _file_identity(os.fstat(descriptor)) != _file_identity(before)
+            or _file_identity(target.lstat()) != _file_identity(before)
+            or _file_identity(target_parent.lstat()) != _file_identity(parent_before)
+            or _file_identity(link.parent.lstat()) != _file_identity(link_parent_before)
+            or _file_identity(link.lstat()) != _file_identity(link_before)
+            or os.readlink(link) != raw_target
+            or link.resolve(strict=True) != resolved_target
+        ):
+            raise ValueError(f"活动 AIR JSON 在读取期间发生变化: {link}")
+        return digest.hexdigest()
+    except OSError as exc:
+        raise ValueError(f"无法安全读取活动 AIR JSON: {link}: {exc}") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if directory_fd >= 0:
+            os.close(directory_fd)
+
+
 def active_air_json(link: Path) -> Path | None:
     """I-030: setup's AIR json link (ACTIVE_AIR_JSON) resolved to its real file; None when there is none.
 
@@ -6755,12 +7074,29 @@ def _governed_watch_identity(
         project / "99-output-ztp/current-release.json",
     )
     air_json = active_air_json(ACTIVE_AIR_JSON)
-    digests = tuple(
-        hashlib.sha256(
-            _read_bounded_regular_text(path, label=f"monitor identity {path.name}")
-            .encode("utf-8")
-        ).hexdigest()
-        for path in (*paths, *(() if air_json is None else (air_json,)))
+    digests = (
+        tuple(
+            hashlib.sha256(
+                _read_bounded_regular_text(path, label=f"monitor identity {path.name}")
+                .encode("utf-8")
+            ).hexdigest()
+            for path in paths
+        )
+        + (
+            ()
+            if air_json is None
+            else (
+                _active_air_json_digest(project)
+                if ACTIVE_AIR_JSON.is_symlink()
+                else hashlib.sha256(
+                    _read_bounded_regular_text(
+                        air_json,
+                        label=f"monitor identity {air_json.name}",
+                        max_bytes=MAX_ACTIVE_AIR_JSON_BYTES,
+                    ).encode("utf-8")
+                ).hexdigest(),
+            )
+        )
     )
     try:
         active_link = os.readlink(ACTIVE_INVENTORY)
@@ -6785,6 +7121,8 @@ def validate_monitor_mode(args: argparse.Namespace, project: Path) -> None:
     """Separate active live observation from explicit, inert offline analysis."""
     if getattr(args, "collect_on_complete", False) and getattr(args, "request_collection_on_complete", False):
         raise ValueError("--collect-on-complete 与 --request-collection-on-complete 只能选一个")
+    if getattr(args, "devices", None) and (args.watch or completion_handoff_requested(args)):
+        raise ValueError("--devices 仅允许一次性筛选分析，不可与 --watch 或完成交接同用")
     if not args.offline:
         if args.dhcp_log is not None or args.air_json is not None:
             raise ValueError("自定义 DHCP/AIR 证据必须使用 --offline")
@@ -6913,6 +7251,10 @@ def parser() -> argparse.ArgumentParser:
         help="仅监控 Production；等价于 --type prod",
     )
     result.set_defaults(scope="all")
+    result.add_argument(
+        "--devices", metavar="SELECTOR",
+        help="按设备名、短名、通配符或范围筛选本次监控设备（如 leaf[01-04]）",
+    )
     result.add_argument("--identity", type=Path, help="SSH 私钥路径")
     result.add_argument("--initial-target-cache", type=Path, help="initial-setup 本轮输入 cache；需同时指定其余三项输入")
     result.add_argument("--initial-device-csv", type=Path, help="initial-setup 原始设备 CSV")
