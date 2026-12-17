@@ -46,6 +46,12 @@ if _REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, _REPOSITORY_ROOT)
 import tools.device_identity as device_identity
 
+
+def _compress_hostnames(names):
+    """Compress human-readable host lists via R-002 helper (lazy for isolated preflight copies)."""
+    from tools.hostname_ranges import compress
+    return compress(names)
+
 AIR_EFFECTIVE_DEFAULT_ARTIFACT = "effective-default.runtime"
 MAX_EFFECTIVE_DEFAULT_BYTES = 1024 * 1024
 
@@ -61,6 +67,10 @@ from tools.ntp_servers import nvue_server_mapping, parse_ntp_servers
 
 class _StrictSafeLoader(yaml.SafeLoader):
     """SafeLoader that rejects duplicate mapping keys instead of overwriting them."""
+
+
+class _CumulusSelectionError(ValueError):
+    """Known selection refusal; only the CLI boundary formats this error."""
 
 
 def _construct_strict_mapping(loader, node, deep=False):
@@ -116,6 +126,7 @@ _EXPECTED_HEADER_PREFIX = (
 )
 
 _AUTO_YES  = False
+_VERBOSE = False  # Opt-in per-device successful-link diagnostics.
 _CONFIRM_TIMEOUT = 15
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))  # 保留通过软链接调用时的逻辑位置
 _HTTP_ROOT = Path(_SCRIPT_DIR).resolve().parents[2]
@@ -207,6 +218,7 @@ def load_csv(csv_file, *, switch_scope="all"):
     if allowed is None:
         raise ValueError(f"unsupported switch scope: {switch_scope!r}")
     devices = {}
+    seen_full_hostnames = {}
     seen_scoped = set()
     with open(csv_file, newline="", encoding="utf-8") as f:
         reader  = csv.reader(f)
@@ -223,6 +235,16 @@ def load_csv(csv_file, *, switch_scope="all"):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
+            raw_hostname = row[_COL_HOSTNAME]
+            if raw_hostname:
+                full_hostname_key = raw_hostname.casefold()
+                if full_hostname_key in seen_full_hostnames:
+                    prev_lineno, prev_hostname = seen_full_hostnames[full_hostname_key]
+                    raise ValueError(
+                        f"第 {lineno} 行 hostname 重复"
+                        f"（与第 {prev_lineno} 行 {prev_hostname!r} 冲突）：{raw_hostname!r}"
+                    )
+                seen_full_hostnames[full_hostname_key] = (lineno, raw_hostname)
             dev_type = _row_type(row, type_col)
             # 服务器行（server_ufm 可能只到 eth0_mac）先跳过，再检查交换机行的列数。
             if dev_type in _SERVER_TYPES:
@@ -237,7 +259,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                 raise ValueError(f"第 {lineno} 行 type={dev_type!r} 无效")
             if dev_type not in allowed:
                 continue
-            hostname = row[_COL_HOSTNAME]
+            hostname = raw_hostname
             eth0_ip  = row[_COL_ETH0_IP]
             eth0_pfx = row[_COL_ETH0_PFX]
             if not hostname or _na(eth0_ip) or _na(eth0_pfx):
@@ -256,11 +278,6 @@ def load_csv(csv_file, *, switch_scope="all"):
                 raise ValueError(f"第 {lineno} 行 hostname 重复：{hostname!r}")
             seen_scoped.add(scoped_key)
             hostname_key = hostname.casefold()
-            dict_key = (
-                hostname_key
-                if hostname_key not in devices
-                else f"{dev_type}:{hostname_key}"
-            )
             eth0_mac = _csv_mac(row[_COL_ETH0_MAC], lineno, "eth0_mac")
             identity_pending = not eth0_mac
             if identity_pending and dev_type not in {"eth", "eth_spx", "spx", "ib", "nvl"}:
@@ -275,7 +292,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                           and not _na(row[_COL_ETH1_PFX])
                           and not _na(row[_COL_ETH1_GW]))
             eth1_mac = _csv_mac(row[_COL_ETH1_MAC], lineno, "eth1_mac")
-            devices[dict_key] = {
+            devices[hostname_key] = {
                 "hostname":     hostname,
                 "dev_type":     dev_type,
                 "template":     row[2],
@@ -530,7 +547,8 @@ def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
     if os.path.islink(link):
         existing_target = os.readlink(link)
         if existing_target == expected_target:
-            print(f"[SKIP] {os.path.basename(link)} 已存在（→ {existing_target}）")
+            if _VERBOSE:
+                print(f"[SKIP] {os.path.basename(link)} 已存在（→ {existing_target}）")
             return "skipped"
         print(f"[WARN] {os.path.basename(link)} 已存在但目标不符："
               f" 当前={existing_target}  期望={expected_target}")
@@ -539,7 +557,11 @@ def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
         print(f"[WARN] {os.path.basename(link)} 已存在且不是软链接，无法创建 MAC 链接")
         return "warned"
     os.symlink(expected_target, link)
-    print(f"[LINK] {os.path.basename(link)} -> {expected_target}  ({iface} {ip_cidr.replace(' ','')})")
+    if _VERBOSE:
+        print(
+            f"[LINK] {os.path.basename(link)} -> {expected_target}  "
+            f"({iface} {ip_cidr.replace(' ','')})"
+        )
     return "linked"
 
 
@@ -637,10 +659,15 @@ def _sync_spx_marker(yaml_dir, mac, host_name, effective_type):
         if current != expected:
             with open(marker, "w", encoding="utf-8") as stream:
                 stream.write(expected)
-            print(f"[SPX] {os.path.basename(marker)} -> {host_name}")
+            if _VERBOSE:
+                print(f"[SPX] {os.path.basename(marker)} -> {host_name}")
+            return "spx_written"
     elif os.path.lexists(marker):
         os.unlink(marker)
-        print(f"[CLEAN] 删除非 SPX 设备的旧标记：{os.path.basename(marker)}")
+        if _VERBOSE:
+            print(f"[CLEAN] 删除非 SPX 设备的旧标记：{os.path.basename(marker)}")
+        return "spx_removed"
+    return None
 
 
 def _atomic_symlink(link_path, target, label):
@@ -816,27 +843,62 @@ def _cumulus_dir_context(yaml_dir):
     }
 
 
-def _preferred_cumulus_contexts(contexts):
+def _preferred_cumulus_contexts(contexts, *, require_descriptions=False):
     """Return the effective Cumulus publish inputs for one timestamp.
 
     A confirmed description patch takes precedence over the plain production
-    directory. Include the matching AIR hostname-only directory when present.
+    directory. When ``require_descriptions`` is True, when an explicit
+    ``*_with_desc`` path is passed, or when ``*_with_desc`` exists on disk as a
+    symlink or non-directory, refuse immediately rather than silently falling
+    back to ``base_path``.
     """
     valid = [ctx for ctx in contexts if ctx is not None]
     if not valid:
         return contexts
+    for ctx in valid:
+        if os.path.basename(ctx["path"]).lower().endswith("_with_desc"):
+            if not os.path.lexists(ctx["path"]) or not stat.S_ISDIR(os.lstat(ctx["path"]).st_mode):
+                raise ValueError(f"要求的描述补丁配置目录不存在或无效：{ctx['path']}")
     timestamps = {ctx["timestamp"] for ctx in valid}
     roots = {ctx["published_root"] for ctx in valid}
     if len(timestamps) != 1 or len(roots) != 1:
+        if require_descriptions:
+            raise ValueError("Cumulus 描述补丁选择要求同一时间戳与输出根目录")
         return contexts
 
     timestamp = valid[0]["timestamp"]
     output_root = valid[0]["published_root"]
+    pointer_path = os.path.join(output_root, f"{timestamp}_with_desc_current")
+    if os.path.lexists(pointer_path):
+        if not stat.S_ISLNK(os.lstat(pointer_path).st_mode):
+            raise ValueError(f"Cumulus description pointer is not a symlink: {pointer_path}")
+        resolved_pointer = os.path.realpath(pointer_path)
+        if (
+            not os.path.isdir(resolved_pointer)
+            or os.path.dirname(resolved_pointer) != os.path.realpath(output_root)
+        ):
+            raise ValueError(f"Cumulus description pointer is invalid: {pointer_path}")
+
     base_path = os.path.join(output_root, timestamp)
     patched_path = os.path.join(output_root, f"{timestamp}_with_desc")
-    production_path = patched_path if os.path.isdir(patched_path) else base_path
+    explicit_patched = any(
+        os.path.basename(ctx["path"]).lower().endswith("_with_desc")
+        for ctx in valid
+    )
+    patched_exists = os.path.lexists(patched_path)
+    if patched_exists:
+        if not stat.S_ISDIR(os.lstat(patched_path).st_mode):
+            raise ValueError(f"要求的描述补丁配置目录不存在或无效：{patched_path}")
+    elif require_descriptions or explicit_patched:
+        raise ValueError(f"要求的描述补丁配置目录不存在或无效：{patched_path}")
+    elif os.path.lexists(base_path) and not stat.S_ISDIR(os.lstat(base_path).st_mode):
+        raise ValueError(f"Cumulus 基础配置目录不存在或无效：{base_path}")
+
+    production_path = patched_path if patched_exists else base_path
 
     air_path = os.path.join(output_root, f"{timestamp}_air")
+    if os.path.lexists(air_path) and not stat.S_ISDIR(os.lstat(air_path).st_mode):
+        raise ValueError(f"Cumulus AIR 配置目录不存在或无效：{air_path}")
     if os.path.isdir(production_path):
         selected = _cumulus_dir_context(production_path)
         if valid[0]["path"] != selected["path"]:
@@ -1323,6 +1385,7 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
     counters = {
         "linked": 0, "skipped": 0, "pending": 0,
         "warned": 0, "yaml_error": 0,
+        "spx_written": 0, "spx_removed": 0,
     }
     hosts = set()
     hostname_yamls = [
@@ -1383,10 +1446,12 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
             result = _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr)
             counters[result] += 1
             if result in {"linked", "skipped"}:
-                _sync_spx_marker(
+                marker_result = _sync_spx_marker(
                     yaml_dir, mac, host_name,
                     _effective_cumulus_type(dev, devices),
                 )
+                if marker_result is not None:
+                    counters[marker_result] += 1
     ok = counters["warned"] == 0 and counters["yaml_error"] == 0
     return ok, counters, hosts
 
@@ -1449,18 +1514,21 @@ def scope_cumulus_publish_inventory(
     return scoped_devices, scoped_profiles
 
 
-def missing_expected_hosts_text(missing, *, limit=10):
+def missing_expected_hosts_text(missing, *, limit=None):
     """Explain a closed completeness gate without flooding the terminal."""
     ordered = sorted(str(hostname) for hostname in missing)
-    shown = ordered[:max(0, limit)]
     lines = [
         f"[ERROR] 以下 {len(ordered)} 台 Cumulus/AIR 设备缺少 hostname YAML；"
         "即使 identity_pending 也必须先生成可审核配置，拒绝切换 latest：",
     ]
-    lines.extend(f"  {hostname}.yaml" for hostname in shown)
-    remaining = len(ordered) - len(shown)
-    if remaining:
-        lines.append(f"  (+{remaining} more)")
+    if limit is None:
+        lines.extend(f"  {item}.yaml" for item in _compress_hostnames(ordered))
+    else:
+        shown = ordered[:max(0, limit)]
+        lines.extend(f"  {hostname}.yaml" for hostname in shown)
+        remaining = len(ordered) - len(shown)
+        if remaining:
+            lines.append(f"  (+{remaining} more)")
     lines.append(
         "[NEXT] 先不带 HOSTNAME 重新运行 90-c2-generate_configs.py，"
         "完整生成全部配置后再运行 d-hostname2mac.py。"
@@ -1468,7 +1536,7 @@ def missing_expected_hosts_text(missing, *, limit=10):
     return "\n".join(lines)
 
 
-def print_missing_expected_hosts(missing, *, limit=10):
+def print_missing_expected_hosts(missing, *, limit=None):
     print(missing_expected_hosts_text(missing, limit=limit))
 
 
@@ -2175,9 +2243,11 @@ def _publish_combined_cumulus(
 
 def _print_process_summary(counters):
     print(
-        f"\n完成：创建 {counters['linked']} 个链接，跳过 {counters['skipped']} 个，"
+        f"\n候选链接检查：创建 {counters['linked']} 个链接，跳过 {counters['skipped']} 个，"
         f"identity pending {counters.get('pending', 0)} 台，"
-        f"yaml 错误 {counters['yaml_error']} 个，其他警告 {counters['warned']} 个"
+        f"yaml 错误 {counters['yaml_error']} 个，其他警告 {counters['warned']} 个，"
+        f"SPX 标记创建/更新 {counters.get('spx_written', 0)} 个，"
+        f"过期标记清理 {counters.get('spx_removed', 0)} 个"
     )
 
 
@@ -2333,8 +2403,14 @@ def _resolve_yaml_dir():
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 
 def main():
-    global _AUTO_YES
+    global _AUTO_YES, _VERBOSE
     args = sys.argv[1:]
+    _VERBOSE = "--verbose" in args
+    if _VERBOSE:
+        args = [a for a in args if a != "--verbose"]
+    require_descriptions = "--require-descriptions" in args
+    if require_descriptions:
+        args = [a for a in args if a != "--require-descriptions"]
     if "-y" in args:
         _AUTO_YES = True
         args = [a for a in args if a != "-y"]
@@ -2388,7 +2464,7 @@ def main():
         sys.exit(2)
 
     if "-h" in args or "--help" in args:
-        print("""usage: d-hostname2mac.py [-y] [--csv PATH] [--deployment-scope all|prod|air] [--switch eth|ib|nvl] [--presentation-context standalone|load-parent] YAML_DIR [YAML_DIR]
+        print("""usage: d-hostname2mac.py [-y] [--verbose] [--require-descriptions] [--csv PATH] [--deployment-scope all|prod|air] [--switch eth|ib|nvl] [--presentation-context standalone|load-parent] YAML_DIR [YAML_DIR]
 
 一个 Cumulus 目录：自动补齐同时间戳 Production 与 _air 两个目录后发布。
           两套 YAML 除 set.system.hostname 外必须完全一致，各自 MAC 链接只指向
@@ -2409,7 +2485,12 @@ Cumulus 发布成功后归档并删除生成源目录。""")
         print("[ERROR] 最多接受两个 YAML 输入目录")
         sys.exit(2)
     for yaml_dir in yaml_dirs:
-        if not os.path.isdir(yaml_dir):
+        if os.path.basename(yaml_dir).lower().endswith("_with_desc"):
+            if not os.path.lexists(yaml_dir) or not stat.S_ISDIR(os.lstat(yaml_dir).st_mode):
+                raise _CumulusSelectionError(
+                    f"要求的描述补丁配置目录不存在或无效：{os.path.abspath(yaml_dir)}"
+                )
+        elif not os.path.isdir(yaml_dir):
             print(f"[ERROR] 目录不存在：{yaml_dir}")
             sys.exit(1)
 
@@ -2436,6 +2517,9 @@ Cumulus 发布成功后归档并删除生成源目录。""")
 
     nvos_contexts = [_nvos_dir_context(path) for path in yaml_dirs]
     cumulus_contexts = [_cumulus_dir_context(path) for path in yaml_dirs]
+    if require_descriptions and any(ctx is not None for ctx in nvos_contexts):
+        print("[ERROR] --require-descriptions 仅适用于 Cumulus 发布", file=sys.stderr)
+        sys.exit(2)
     if any(ctx is not None for ctx in cumulus_contexts) and switch_scope not in {
         "all", "eth",
     }:
@@ -2445,8 +2529,25 @@ Cumulus 发布成功后归档并删除生成源目录。""")
         print("[ERROR] NVOS 发布只接受 --switch ib 或 --switch nvl", file=sys.stderr)
         sys.exit(2)
     if any(ctx is not None for ctx in cumulus_contexts):
-        cumulus_contexts = _preferred_cumulus_contexts(cumulus_contexts)
+        try:
+            cumulus_contexts = _preferred_cumulus_contexts(
+                cumulus_contexts, require_descriptions=require_descriptions,
+            )
+        except (OSError, ValueError) as exc:
+            raise _CumulusSelectionError(str(exc)) from exc
         yaml_dirs = [ctx["path"] for ctx in cumulus_contexts]
+    elif require_descriptions and all(ctx is None for ctx in nvos_contexts):
+        first_dir = yaml_dirs[0]
+        patched_dir = (
+            first_dir
+            if os.path.basename(first_dir).lower().endswith("_with_desc")
+            else f"{first_dir}_with_desc"
+        )
+        if not os.path.lexists(patched_dir) or not stat.S_ISDIR(os.lstat(patched_dir).st_mode):
+            raise _CumulusSelectionError(
+                f"要求的描述补丁配置目录不存在或无效：{os.path.abspath(patched_dir)}"
+            )
+        yaml_dirs = [patched_dir, *yaml_dirs[1:]]
     if deployment_scope == "air" and any(
         ctx is not None for ctx in nvos_contexts
     ):
@@ -2539,4 +2640,8 @@ Cumulus 发布成功后归档并删除生成源目录。""")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except _CumulusSelectionError as exc:
+        print(f"[ERROR] Cumulus 发布输入无法安全选择：{exc}", file=sys.stderr)
+        sys.exit(1)

@@ -806,7 +806,7 @@ common:
 
 class ManagementDockerVersionContractTests(unittest.TestCase):
     def test_cumulus_517_and_518_remove_only_docker_state(self):
-        for version in ("5.17.0", "5.17.3", "5.18.0", "5.18.1"):
+        for version in ("5.17.0", "5.17.3", "5.18.0", "5.18.1", "5.19.0"):
             with self.subTest(version=version):
                 document = [{"set": {
                     "system": {
@@ -831,7 +831,7 @@ class ManagementDockerVersionContractTests(unittest.TestCase):
                 )
 
     def test_versions_outside_517_and_518_keep_existing_docker_state(self):
-        for version in ("5.16.4", "5.19.0"):
+        for version in ("5.15.0", "5.16.4"):
             with self.subTest(version=version):
                 document = [{"set": {"system": {
                     "docker": {"state": "enabled", "vrf": "mgmt"},

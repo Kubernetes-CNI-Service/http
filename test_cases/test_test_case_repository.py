@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import ast
 import collections
+import fnmatch
 import importlib
 import importlib.util
+import inspect
+import json
 import os
 from pathlib import Path
 import sys
@@ -183,16 +186,64 @@ def uncollected_definitions(rows, module_files, package):
     return sorted(missing)
 
 
+GOVERNED_TREE_EXCLUDED_ROOTS = frozenset({".git", ".codex", ".agents", "outputs"})
+GOVERNED_TREE_EXCLUDED_PREFIX = ".codex_tmp"
+
+
+def governed_tree_excluded(top_level_name: str) -> bool:
+    return (
+        top_level_name in GOVERNED_TREE_EXCLUDED_ROOTS
+        or top_level_name.startswith(GOVERNED_TREE_EXCLUDED_PREFIX)
+    )
+
+
+def governed_tree_key(root: Path = ROOT):
+    """Cache key for anything derived from governed_tree_paths(..., root=root)."""
+    return (os.fspath(Path(root)), GOVERNED_TREE_EXCLUDED_ROOTS, GOVERNED_TREE_EXCLUDED_PREFIX)
+
+
+def governed_tree_paths(pattern: str, root: Path = ROOT, *, prune=()):
+    """Entries matching one path-component glob, like ``Path(root).rglob(pattern)``.
+
+    Differences from rglob: no entry whose first component below ``root`` is a
+    runner non-source root is returned or entered, and directories named in
+    ``prune`` are not entered at any depth.  Symlinked directories are listed but
+    never entered (as rglob and os.walk(followlinks=False) do); matching is
+    case-sensitive (fnmatchcase).  Order is os.walk top-down order.
+    """
+    root = Path(root)
+    for current, directories, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        top = current_path == root
+        if top:
+            directories[:] = [name for name in directories if not governed_tree_excluded(name)]
+        for name in [*directories, *files]:
+            if fnmatch.fnmatchcase(name, pattern) and not (top and governed_tree_excluded(name)):
+                yield current_path / name
+        directories[:] = [name for name in directories if name not in prune]
+
+
+def diagnostics_dir(root: Path = ROOT) -> Path:
+    """<root>/outputs/test-diagnostics, created first (with its parents) when absent."""
+    path = Path(root) / "outputs" / "test-diagnostics"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def repository_test_paths(root: Path) -> list[Path]:
-    """Find tests in this checkout, never in an embedded Git checkout."""
+    """Find tests in this checkout, never in an embedded Git checkout or runtime root."""
+    pruned = {
+        ".git", "__pycache__", "99-output-eth",
+        "99-output-ib_nvl", "99-output-p2p", "99-output-ztp",
+    }
     discovered = []
     for current, directories, files in os.walk(root, followlinks=False):
         current_path = Path(current)
+        top = current_path == root
         directories[:] = [
             name for name in directories
-            if name not in {".git", "__pycache__", "99-output-eth",
-                            "99-output-ib_nvl", "99-output-p2p",
-                            "99-output-ztp"}
+            if name not in pruned
+            and not (top and governed_tree_excluded(name))
             and not os.path.lexists(current_path / name / ".git")
         ]
         for name in files:
@@ -493,6 +544,408 @@ class TestCaseRepositoryTests(unittest.TestCase):
     @staticmethod
     def _forget_path(declared):
         sys.path[:] = [entry for entry in sys.path if entry != declared]
+
+
+# The formal full proof runs on the bound macOS CLT CPython 3.9 interpreter
+# (test_cases/README.md P phase "绑定的 macOS CPython 3.9 环境"; the approved
+# full_suite_attestation records python_version 3.9.6).  unittest APIs that
+# CPython added after 3.9 raise AttributeError there, so a test that relies on
+# them can pass on a newer development interpreter and still ERROR in the formal
+# full.  The introduction versions below come from the CPython 3.10/3.11 "What's
+# New" unittest sections, not from any repository implementation.
+FORMAL_PYTHON_FLOOR = (3, 9)
+UNITTEST_API_INTRODUCED = {
+    "enterContext": (3, 11),
+    "enterClassContext": (3, 11),
+    "enterModuleContext": (3, 11),
+    "assertNoLogs": (3, 10),
+}
+
+
+def newer_unittest_api_uses(paths, floor=FORMAL_PYTHON_FLOOR):
+    """Return sorted ``name:line:attr`` for every attribute use of a listed
+    unittest API that is newer than ``floor`` (AST only; nothing is imported)."""
+    findings = []
+    for path in paths:
+        path = Path(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute)
+                    and UNITTEST_API_INTRODUCED.get(node.attr, (0, 0)) > floor):
+                findings.append(f"{path.name}:{node.lineno}:{node.attr}")
+    return sorted(findings)
+
+
+class FormalInterpreterUnittestApiFloorTests(unittest.TestCase):
+    """Test code must run on the formal full interpreter, not only on newer ones."""
+
+    def test_api_introduction_table_matches_running_interpreter(self):
+        for name, introduced in UNITTEST_API_INTRODUCED.items():
+            owner = unittest if name == "enterModuleContext" else unittest.TestCase
+            with self.subTest(api=name):
+                self.assertEqual(sys.version_info[:2] >= introduced, hasattr(owner, name))
+
+    def test_scanner_detects_known_newer_api_use_and_ignores_strings(self):
+        with tempfile.TemporaryDirectory(prefix="formal-api-floor-") as directory:
+            positive = Path(directory) / "positive_case.py"
+            positive.write_text(
+                "class Case:\n"
+                "    def setUp(self):\n"
+                "        self.enterContext(object())\n"
+                "        self.assertNoLogs()\n",
+                encoding="utf-8",
+            )
+            negative = Path(directory) / "negative_case.py"
+            negative.write_text(
+                "NAMES = ('enterContext', 'assertNoLogs')\n"
+                "class Case:\n"
+                "    def setUp(self):\n"
+                "        self.addCleanup(print)\n"
+                "        self.assertLogs()\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                ["positive_case.py:3:enterContext", "positive_case.py:4:assertNoLogs"],
+                newer_unittest_api_uses([positive, negative]),
+            )
+
+    def test_test_code_uses_no_unittest_api_newer_than_formal_interpreter(self):
+        self.assertEqual([], newer_unittest_api_uses(sorted(CASES.glob("*.py"))))
+
+
+# A literal source string that a test hands to ast.parse() or compile() is
+# parsed by the interpreter running the test.  The formal full proof runs on the
+# bound macOS CLT CPython 3.9 interpreter, so a literal written in 3.10+ grammar
+# such as `match` raises SyntaxError there even if it passes on a newer
+# interpreter.  A version-specific literal must sit, within the call's own
+# function (and not deferred inside a generator expression), either on the
+# branch that runs only beyond the formal grammar -- the body of an `if` or
+# conditional expression testing `sys.version_info >= (3, N)` with
+# (3, N) >= (3, 10), or `hasattr(ast, <node class added in 3.10+>)`; or the else
+# of `sys.version_info < (3, N)` -- or inside `with self.assertRaises(SyntaxError)`.
+FORMAL_SOURCE_FEATURE_VERSION = (3, 9)
+NEWER_GRAMMAR_AST_NODES = frozenset({
+    "Match", "match_case", "pattern", "MatchValue", "MatchSingleton",
+    "MatchSequence", "MatchMapping", "MatchClass", "MatchStar", "MatchAs",
+    "MatchOr", "TryStar", "TypeAlias", "type_param", "TypeVar", "ParamSpec",
+    "TypeVarTuple",
+})
+
+
+def _source_parse_call_mode(node):
+    """Return the parse mode of an ast.parse()/compile() call, else None."""
+    if not isinstance(node, ast.Call):
+        return None
+    function = node.func
+    if (isinstance(function, ast.Attribute) and function.attr == "parse"
+            and isinstance(function.value, ast.Name) and function.value.id == "ast"):
+        position = 2
+    elif isinstance(function, ast.Name) and function.id == "compile":
+        position = 2
+    else:
+        return None
+    mode = node.args[position] if len(node.args) > position else next(
+        (keyword.value for keyword in node.keywords if keyword.arg == "mode"), None)
+    if (isinstance(mode, ast.Constant) and isinstance(mode.value, str)
+            and mode.value in ("exec", "eval", "single")):
+        return mode.value
+    return "exec"
+
+
+def _newer_grammar_branch(test):
+    """Return 'body'/'orelse' for the branch of `test` that runs only beyond 3.9."""
+    if (isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1
+            and isinstance(test.left, ast.Attribute) and test.left.attr == "version_info"
+            and isinstance(test.left.value, ast.Name) and test.left.value.id == "sys"
+            and isinstance(test.comparators[0], ast.Tuple) and test.comparators[0].elts
+            and all(isinstance(item, ast.Constant) and type(item.value) is int
+                    for item in test.comparators[0].elts)):
+        version = tuple(item.value for item in test.comparators[0].elts)
+        if version >= (3, 10):
+            if isinstance(test.ops[0], ast.GtE):
+                return "body"
+            if isinstance(test.ops[0], ast.Lt):
+                return "orelse"
+        return None
+    if (isinstance(test, ast.Call) and isinstance(test.func, ast.Name)
+            and test.func.id == "hasattr" and len(test.args) == 2 and not test.keywords
+            and isinstance(test.args[0], ast.Name) and test.args[0].id == "ast"
+            and isinstance(test.args[1], ast.Constant)
+            and test.args[1].value in NEWER_GRAMMAR_AST_NODES):
+        return "body"
+    return None
+
+
+def _asserts_syntax_error(expression):
+    return (isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute)
+            and expression.func.attr == "assertRaises"
+            and isinstance(expression.func.value, ast.Name) and expression.func.value.id == "self"
+            and len(expression.args) == 1 and not expression.keywords
+            and isinstance(expression.args[0], ast.Name)
+            and expression.args[0].id == "SyntaxError")
+
+
+def _behind_formal_grammar_gate(node, parents):
+    child = node
+    while child in parents:
+        parent = parents[child]
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
+                               ast.GeneratorExp)):
+            # A deferred body (including a lazily consumed generator) may run
+            # outside any gate seen here.
+            return False
+        if (isinstance(parent, (ast.With, ast.AsyncWith))
+                and any(child is statement for statement in parent.body)
+                and any(_asserts_syntax_error(item.context_expr) for item in parent.items)):
+            return True
+        if isinstance(parent, (ast.If, ast.IfExp)):
+            branch = _newer_grammar_branch(parent.test)
+            body = parent.body if isinstance(parent, ast.If) else [parent.body]
+            orelse = parent.orelse if isinstance(parent, ast.If) else [parent.orelse]
+            if ((branch == "body" and any(child is part for part in body))
+                    or (branch == "orelse" and any(child is part for part in orelse))):
+                return True
+        child = parent
+    return False
+
+
+def ungated_literal_sources_beyond_formal_grammar(paths, floor=FORMAL_SOURCE_FEATURE_VERSION):
+    """Return sorted ``name:line`` of ungated literal parse sources the floor rejects.
+
+    AST only: the scanned files are never imported or executed.
+    """
+    findings = []
+    for path in paths:
+        path = Path(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        parents = {child: node for node in ast.walk(tree)
+                   for child in ast.iter_child_nodes(node)}
+        bound = collections.defaultdict(list)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)):
+                bound[node.targets[0].id].append(node.value)
+        for node in ast.walk(tree):
+            mode = _source_parse_call_mode(node)
+            if mode is None or not node.args:
+                continue
+            argument = node.args[0]
+            if isinstance(argument, ast.Name) and len(bound[argument.id]) == 1:
+                argument = bound[argument.id][0]
+            if not (isinstance(argument, ast.Constant) and isinstance(argument.value, str)):
+                continue
+            if _behind_formal_grammar_gate(node, parents):
+                continue
+            try:
+                ast.parse(argument.value, filename="<literal>", mode=mode,
+                          feature_version=floor)
+            except SyntaxError:
+                findings.append(f"{path.name}:{node.lineno}")
+    return sorted(findings)
+
+
+class FormalInterpreterLiteralSourceSyntaxTests(unittest.TestCase):
+    """Literal sources parsed by tests must parse on the formal full interpreter."""
+
+    def test_detector_flags_only_an_ungated_newer_grammar_literal(self):
+        with tempfile.TemporaryDirectory(prefix="formal-literal-source-") as directory:
+            sample = Path(directory) / "sample_case.py"
+            sample.write_text(
+                "import ast, sys\n"
+                "NEWER = 'match value:\\n    case other:\\n        pass\\n'\n"
+                "OLDER = 'value = 1\\n'\n"
+                "def ungated():\n"
+                "    ast.parse(NEWER)\n"
+                "def gated_by_version():\n"
+                "    if sys.version_info >= (3, 10):\n"
+                "        ast.parse(NEWER)\n"
+                "def gated_by_feature():\n"
+                "    return ast.parse(NEWER) if hasattr(ast, 'Match') else None\n"
+                "def older_grammar():\n"
+                "    compile(OLDER, '<sample>', 'exec')\n"
+                "def computed(text):\n"
+                "    ast.parse(text)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                ["sample_case.py:5"],
+                ungated_literal_sources_beyond_formal_grammar([sample]),
+            )
+
+    def test_detector_gate_needs_newer_branch_or_a_syntax_error_assertion(self):
+        source = (
+            "import ast, sys, unittest\n"
+            "NEWER = 'match value:\\n    case other:\\n        pass\\n'\n"
+            "def reversed_gate():\n"
+            "    if sys.version_info < (3, 10):\n"
+            "        ast.parse(NEWER)  # FLAGGED\n"
+            "def else_of_newer_gate():\n"
+            "    if sys.version_info >= (3, 10):\n"
+            "        pass\n"
+            "    else:\n"
+            "        ast.parse(NEWER)  # FLAGGED\n"
+            "def unrelated_probe():\n"
+            "    if hasattr(ast, 'Constant'):\n"
+            "        ast.parse(NEWER)  # FLAGGED\n"
+            "def else_of_older_gate():\n"
+            "    if sys.version_info < (3, 10):\n"
+            "        pass\n"
+            "    else:\n"
+            "        ast.parse(NEWER)\n"
+            "def newer_node_probe():\n"
+            "    if hasattr(ast, 'TryStar'):\n"
+            "        ast.parse(NEWER)\n"
+            "class SampleCase(unittest.TestCase):\n"
+            "    def test_rejected(self):\n"
+            "        with self.assertRaises(SyntaxError):\n"
+            "            ast.parse(NEWER)\n"
+            "    def test_other_exception(self):\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            ast.parse(NEWER)  # FLAGGED\n"
+            "    def test_escapes_the_assertion(self):\n"
+            "        with self.assertRaises(SyntaxError):\n"
+            "            def later():\n"
+            "                ast.parse(NEWER)  # FLAGGED\n"
+            "        later()\n"
+        )
+        expected = [
+            f"sample_case.py:{number}"
+            for number, line in enumerate(source.splitlines(), 1)
+            if line.endswith("# FLAGGED")
+        ]
+        self.assertEqual(5, len(expected))
+        with tempfile.TemporaryDirectory(prefix="formal-literal-gate-") as directory:
+            sample = Path(directory) / "sample_case.py"
+            sample.write_text(source, encoding="utf-8")
+            self.assertEqual(
+                sorted(expected),
+                ungated_literal_sources_beyond_formal_grammar([sample]),
+            )
+
+    def test_detector_gate_does_not_follow_a_deferred_generator(self):
+        # f90fb25 / dee0237: a generator expression runs its parse only when
+        # consumed, which can happen after the SyntaxError assertion has exited;
+        # so a gate seen from inside a generator expression does not hold.
+        source = (
+            "import ast, unittest\n"
+            "NEWER = 'match value:\\n    case other:\\n        pass\\n'\n"
+            "class SampleCase(unittest.TestCase):\n"
+            "    def test_escapes_through_a_generator(self):\n"
+            "        with self.assertRaises(SyntaxError):\n"
+            "            pending = (ast.parse(NEWER) for _ in range(1))  # FLAGGED\n"
+            "        list(pending)\n"
+            "    def test_list_is_consumed_inside(self):\n"
+            "        with self.assertRaises(SyntaxError):\n"
+            "            [ast.parse(NEWER) for _ in range(1)]\n"
+        )
+        expected = [
+            f"sample_case.py:{number}"
+            for number, line in enumerate(source.splitlines(), 1)
+            if line.endswith("# FLAGGED")
+        ]
+        self.assertEqual(1, len(expected))
+        with tempfile.TemporaryDirectory(prefix="formal-literal-generator-") as directory:
+            sample = Path(directory) / "sample_case.py"
+            sample.write_text(source, encoding="utf-8")
+            self.assertEqual(expected, ungated_literal_sources_beyond_formal_grammar([sample]))
+
+    def test_literal_parse_sources_fit_the_formal_interpreter_grammar(self):
+        self.assertEqual(
+            [], ungated_literal_sources_beyond_formal_grammar(sorted(CASES.glob("*.py"))),
+        )
+
+
+class GovernedRepositoryTreeTests(unittest.TestCase):
+    """governed_tree_paths is Path.rglob without the runner's non-source roots."""
+
+    RUNTIME_ROOTS = {".git", ".codex", ".agents", "outputs"}
+
+    def runtime(self, relative: str) -> bool:
+        first = relative.split("/", 1)[0]
+        return first in self.RUNTIME_ROOTS or first.startswith(".codex_tmp")
+
+    def test_runtime_roots_match_the_change_aware_runner_definition(self):
+        runner = ast.parse((CASES / "run_related_tests.py").read_text(encoding="utf-8"))
+        assigned = [
+            node.value for node in runner.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "NON_SOURCE_ROOTS"
+                    for target in node.targets)
+        ]
+        self.assertEqual(1, len(assigned))
+        self.assertEqual("frozenset", ast.unparse(assigned[0].func))
+        runner_roots = frozenset(ast.literal_eval(assigned[0].args[0]))
+        self.assertEqual(self.RUNTIME_ROOTS, set(runner_roots))
+        self.assertEqual(runner_roots, GOVERNED_TREE_EXCLUDED_ROOTS)
+
+    def test_governed_tree_skips_only_runtime_roots_and_matches_rglob_otherwise(self):
+        sources = {
+            "top.py": "VALUE = 0\n",
+            "DAY0-Prepare/13-unload.py": "VALUE = 1\n",
+            "tools/helper.py": "VALUE = 2\n",
+            "tools/outputs/nested.py": "VALUE = 3\n",
+            "test_cases/test_example.py": "VALUE = 4\n",
+        }
+        runtime = {
+            "outputs/test-diagnostics/download-parent-red-x/http/DAY0-Prepare/13-unload.py":
+                "NONSECRET fixture for DAY0-Prepare/13-unload.py\n",
+            ".codex/state.py": "not python\n",
+            ".agents/agent.py": "not python\n",
+            ".codex_tmp-1234/scratch.py": "not python\n",
+            ".git/objects/scratch.py": "not python\n",
+        }
+        with tempfile.TemporaryDirectory(prefix="governed-tree-") as directory:
+            root = Path(directory).resolve()
+            for relative, text in {**sources, **runtime}.items():
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(text, encoding="utf-8")
+            (root / "linked-tools").symlink_to(root / "tools", target_is_directory=True)
+            (root / "alias.py").symlink_to(root / "tools/helper.py")
+            governed = list(governed_tree_paths("*.py", root=root))
+            relative = [path.relative_to(root).as_posix() for path in governed]
+            self.assertEqual(len(relative), len(set(relative)))
+            self.assertEqual(sorted([*sources, "alias.py"]), sorted(relative))
+            self.assertEqual(
+                sorted(path.relative_to(root).as_posix() for path in root.rglob("*.py")
+                       if not self.runtime(path.relative_to(root).as_posix())),
+                sorted(relative),
+            )
+
+    def test_cache_key_follows_the_root_and_the_exclusions(self):
+        key = governed_tree_key(ROOT)
+        self.assertEqual(key, governed_tree_key(Path(str(ROOT))))
+        self.assertNotEqual(key, governed_tree_key(ROOT / "tools"))
+        self.assertIn(GOVERNED_TREE_EXCLUDED_ROOTS, key)
+        self.assertIn(GOVERNED_TREE_EXCLUDED_PREFIX, key)
+
+
+class DiagnosticsDirectoryTests(unittest.TestCase):
+    """diagnostics_dir() creates <root>/outputs/test-diagnostics and changes nothing else."""
+
+    def test_creates_the_runtime_parent_in_a_clean_checkout_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory(prefix="diagnostics-dir-") as directory:
+            root = Path(directory).resolve()
+            self.assertFalse(os.path.lexists(root / "outputs"))
+            created = diagnostics_dir(root)
+            self.assertEqual(root / "outputs" / "test-diagnostics", created)
+            self.assertTrue(created.is_dir())
+            sentinel = created / "retained-sentinel"
+            sentinel.write_bytes(b"independent bytes\n")
+            self.assertEqual(created, diagnostics_dir(root))
+            self.assertEqual(b"independent bytes\n", sentinel.read_bytes())
+
+    def test_refuses_a_non_directory_without_replacing_it(self):
+        with tempfile.TemporaryDirectory(prefix="diagnostics-dir-file-") as directory:
+            root = Path(directory).resolve()
+            (root / "outputs").mkdir()
+            blocker = root / "outputs" / "test-diagnostics"
+            blocker.write_bytes(b"not a directory\n")
+            with self.assertRaises(FileExistsError):
+                diagnostics_dir(root)
+            self.assertEqual(b"not a directory\n", blocker.read_bytes())
+
+    def test_default_root_is_this_repository_and_outputs_stays_a_non_source_root(self):
+        self.assertEqual(ROOT, inspect.signature(diagnostics_dir).parameters["root"].default)
+        self.assertTrue(governed_tree_excluded("outputs"))
 
 
 if __name__ == "__main__":
