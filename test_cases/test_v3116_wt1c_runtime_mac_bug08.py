@@ -725,6 +725,33 @@ class F17AndF19CompletionTests(unittest.TestCase):
         self.assertNotIn("drifted-secret-host", serialized)
         self.assertNotIn("internal-only-value", serialized)
 
+    def test_fb3_04_monitor_devices_mode_rejects_empty_watch0_html_and_live_output_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "demo"
+            project.mkdir()
+            (project / "02-devices_config.csv").write_text("hostname,type,eth0_ip,eth0_mac\nleaf01,eth,192.0.2.10,02:00:00:00:00:01\n", encoding="utf-8")
+            isolated_out = root / "diag-out"
+
+            with mock.patch.object(MONITOR, "require_active_project", return_value=project):
+                for bad_argv in (
+                    [str(project), "--devices", ""],
+                    [str(project), "--devices", "   "],
+                    [str(project), "--devices", "leaf[03-01]"],
+                    [str(project), "--devices", "leaf01", "--watch", "0", "--output-dir", str(isolated_out)],
+                    [str(project), "--devices", "leaf01", "--generate-html", "--output-dir", str(isolated_out)],
+                    [str(project), "--devices", "leaf01"],
+                    [str(project), "--devices", "leaf01", "--output-dir", str(project / "99-output-ztp")],
+                    [str(project), "--devices", "leaf01", "--output-dir", str(project / "99-output-ztp/sub")],
+                ):
+                    parsed = MONITOR.parser().parse_args(bad_argv)
+                    with self.assertRaises(ValueError, msg=f"expected rejection for {bad_argv}"):
+                        MONITOR.validate_monitor_mode(parsed, project)
+
+                good_parsed = MONITOR.parser().parse_args([str(project), "--devices", "leaf01", "--output-dir", str(isolated_out)])
+                MONITOR.validate_monitor_mode(good_parsed, project)
+                self.assertEqual(isolated_out, good_parsed.output_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7130,8 +7130,20 @@ def validate_monitor_mode(args: argparse.Namespace, project: Path) -> None:
     """Separate active live observation from explicit, inert offline analysis."""
     if getattr(args, "collect_on_complete", False) and getattr(args, "request_collection_on_complete", False):
         raise ValueError("--collect-on-complete 与 --request-collection-on-complete 只能选一个")
-    if getattr(args, "devices", None) and (args.watch or completion_handoff_requested(args)):
-        raise ValueError("--devices 仅允许一次性筛选分析，不可与 --watch 或完成交接同用")
+    raw_devices = getattr(args, "devices", None)
+    if raw_devices is not None:
+        cleaned_devices = str(raw_devices).strip()
+        if not cleaned_devices:
+            raise ValueError("--devices 不能为空")
+        hostname_ranges.parse_selector(cleaned_devices)
+        if args.watch is not None or getattr(args, "generate_html", False) or completion_handoff_requested(args):
+            raise ValueError("--devices 仅允许一次性筛选分析，不可与 --watch、--generate-html 或完成交接同用")
+        if args.output_dir is None:
+            raise ValueError("--devices 局部查看必须显式指定独立的 --output-dir，禁止覆盖在线状态目录")
+        live_proj_out = (project / "99-output-ztp").resolve(strict=False)
+        out_resolved = args.output_dir.expanduser().resolve(strict=False)
+        if _path_within(out_resolved, live_proj_out) or _path_within(out_resolved, ZTP_STATUS_DIR.resolve(strict=False)):
+            raise ValueError("--devices 输出目录不得位于在线发布目录或项目 99-output-ztp 内")
     if not args.offline:
         if args.dhcp_log is not None or args.air_json is not None:
             raise ValueError("自定义 DHCP/AIR 证据必须使用 --offline")
