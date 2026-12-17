@@ -293,7 +293,9 @@
         "test_cases.test_v3116_wt1a2_day0_identity",
         "test_cases.test_v3116_wt1b_names_air",
         "test_cases.test_v3116_wt2a2_dual_render_air_bug03",
-        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
+        "test_cases.test_v3116_wt2c_cfg_k16_bug07",
+        "test_cases.test_v3116_realdata_hardening",
+        "test_cases.test_v3116_realdata_day0_hardening"
       ]
     },
     {
@@ -5190,7 +5192,9 @@
         "ztp/config/nvos/template/P2P/p2p-to-validation.py"
       ],
       "tests": [
-        "test_cases.test_v3116_mk2_p2p_std"
+        "test_cases.test_v3116_mk2_p2p_std",
+        "test_cases.test_v3116_realdata_hardening",
+        "test_cases.test_v3116_realdata_day0_hardening"
       ]
     },
     {
