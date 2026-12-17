@@ -316,6 +316,10 @@ DEVICE_FAILURES=$(mktemp)  # hostname<TAB>operation<TAB>bounded reason
 CONTEXT_FILE=""
 UNQUALIFIED_CONTEXT_FILE=""
 RESULT_FILE=""
+OWNED_LOCK_FD=""
+STATIC_INVENTORY_MODE=""
+STATIC_INVENTORY_FILE=""
+STATIC_INVENTORY_BINDING=""
 INFO_ARCHIVE=""
 IB_INFO_ARCHIVE=""      # this run's exact IB / NV info archives (INFO_ARCHIVE keeps the last one)
 NV_INFO_ARCHIVE=""
@@ -369,8 +373,9 @@ else
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] 上一轮采集仍在运行（采集锁 $LOCK_FILE 被占用${LOCK_WAIT:+，已等待 ${LOCK_WAIT}s}），本轮跳过" >&2
         exit 1
     fi
+    OWNED_LOCK_FD=200
 fi
-trap 'rm -f "$ETH" "$SPX" "$IB" "$NV" "$UFM" "$INVENTORY_MACS" ${UFM_CANDIDATES:+"$UFM_CANDIDATES"} "$DYNAMIC_AIR_IDENTITIES" "$PLANNED_DEVICES" "$DEVICE_FAILURES" ${CONTEXT_FILE:+"$CONTEXT_FILE"} ${UNQUALIFIED_CONTEXT_FILE:+"$UNQUALIFIED_CONTEXT_FILE"} ${RESULT_FILE:+"$RESULT_FILE"} ${ASKPASS_FILE:+"$ASKPASS_FILE"}' EXIT
+trap '_collector_exit=$?; rm -f "$ETH" "$SPX" "$IB" "$NV" "$UFM" "$INVENTORY_MACS" ${UFM_CANDIDATES:+"$UFM_CANDIDATES"} "$DYNAMIC_AIR_IDENTITIES" "$PLANNED_DEVICES" "$DEVICE_FAILURES" ${CONTEXT_FILE:+"$CONTEXT_FILE"} ${UNQUALIFIED_CONTEXT_FILE:+"$UNQUALIFIED_CONTEXT_FILE"} ${RESULT_FILE:+"$RESULT_FILE"} ${ASKPASS_FILE:+"$ASKPASS_FILE"}; if [[ -n "${STATIC_INVENTORY_BINDING:-}" ]]; then static_inventory_action cleanup || { (( _collector_exit != 0 )) || _collector_exit=1; }; fi; exit "$_collector_exit"' EXIT
 if [[ -n "$WORKER_CONTEXT_FD" ]]; then
     CONTEXT_FILE=$(mktemp) || exit 1
     if ! cat <&"$WORKER_CONTEXT_FD" > "$CONTEXT_FILE"; then
@@ -566,6 +571,10 @@ PY
 detect_eth_environment() {
     local prod_csv="${BASE}/eth.csv" result=""
     [[ -f "$prod_csv" ]] || return 0
+    if [[ -n "${STATIC_INVENTORY_BINDING:-}" ]]; then
+        static_inventory_action check || return 1
+        prod_csv="$STATIC_INVENTORY_FILE"
+    fi
     case "$TYPE_FILTER" in
         air) COLLECTION_ENV="air"; return 0 ;;
         prod) TYPE_FILTER="ethernet"; COLLECTION_ENV="prod"; return 0 ;;
@@ -590,6 +599,315 @@ detect_eth_environment() {
         log "[ENV] auto-detected reachable environment: $COLLECTION_ENV"
     fi
 }
+
+run_selected_static_python() {
+    python3 - "$@" <<'SELECTED_STATIC_PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+NAMESPACE = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid")
+LIMIT = 64 * 1024 * 1024
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def identity(metadata, fields=FIELDS):
+    return [getattr(metadata, field) for field in fields]
+
+
+def directory_binding(directory):
+    result = []
+    for path in (*reversed(directory.parents), directory):
+        metadata = path.lstat()
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError("selected inventory directory is not canonical")
+        result.append({"path": str(path), "identity": identity(metadata, NAMESPACE)})
+    return result
+
+
+def directory_guard(directory, descriptor, expected):
+    if (directory_binding(directory) != expected
+            or identity(os.fstat(descriptor), NAMESPACE) != expected[-1]["identity"]):
+        raise ValueError("selected inventory directory binding changed")
+
+
+def stage_guard(record, outer_fd, stage_dir_fd, descriptor):
+    stage_dir = Path(record["stage_dir"])
+    path = Path(record["path"])
+    directory_guard(stage_dir.parent, outer_fd, record["directories"])
+    stage_stat = os.fstat(stage_dir_fd)
+    named_dir = os.stat(stage_dir.name, dir_fd=outer_fd, follow_symlinks=False)
+    if (identity(stage_stat, NAMESPACE) != record["stage_dir_identity"]
+            or identity(named_dir, NAMESPACE) != record["stage_dir_identity"]
+            or not stat.S_ISDIR(stage_stat.st_mode)
+            or stage_stat.st_uid != os.geteuid()
+            or stat.S_IMODE(stage_stat.st_mode) != 0o700):
+        raise ValueError("selected inventory stage directory binding changed")
+    held = os.fstat(descriptor)
+    named = os.stat(path.name, dir_fd=stage_dir_fd, follow_symlinks=False)
+    if (identity(held) != record["identity"]
+            or identity(named) != record["identity"]
+            or not stat.S_ISREG(held.st_mode)
+            or held.st_nlink != 1
+            or held.st_uid != os.geteuid()
+            or stat.S_IMODE(held.st_mode) != 0o600
+            or not 0 < held.st_size <= LIMIT):
+        raise ValueError("selected inventory stage binding changed")
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    digest, count = hashlib.sha256(), 0
+    while count <= held.st_size:
+        piece = os.read(descriptor, min(65536, held.st_size + 1 - count))
+        if not piece:
+            break
+        count += len(piece)
+        digest.update(piece)
+    if (count != held.st_size
+            or digest.hexdigest() != record["sha256"]
+            or identity(os.fstat(descriptor)) != record["identity"]
+            or identity(os.stat(path.name, dir_fd=stage_dir_fd, follow_symlinks=False)) != record["identity"]):
+        raise ValueError("selected inventory stage content changed")
+    directory_guard(stage_dir.parent, outer_fd, record["directories"])
+
+
+if sys.argv[1] in {"check", "cleanup"}:
+    action, record = sys.argv[1], json.loads(sys.argv[2])
+    if record["mode"] == "managed":
+        if action == "check":
+            path = Path(record["path"])
+            if (path.is_symlink() or not path.is_file()
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]):
+                raise SystemExit("frozen input inventory digest mismatch")
+    elif record["mode"] == "selected":
+        stage_dir = Path(record["stage_dir"])
+        path = Path(record["path"])
+        outer_fd = os.open(stage_dir.parent, DIR_FLAGS)
+        stage_dir_fd = None
+        descriptor = None
+        try:
+            directory_guard(stage_dir.parent, outer_fd, record["directories"])
+            stage_dir_fd = os.open(stage_dir.name, DIR_FLAGS, dir_fd=outer_fd)
+            named = os.stat(path.name, dir_fd=stage_dir_fd, follow_symlinks=False)
+            if identity(named) != record["identity"]:
+                raise ValueError("selected inventory named stage changed")
+            descriptor = os.open(
+                path.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=stage_dir_fd,
+            )
+            stage_guard(record, outer_fd, stage_dir_fd, descriptor)
+            if action == "cleanup":
+                os.unlink(path.name, dir_fd=stage_dir_fd)
+                os.close(descriptor)
+                descriptor = None
+                os.close(stage_dir_fd)
+                stage_dir_fd = None
+                os.rmdir(stage_dir.name, dir_fd=outer_fd)
+        except (OSError, ValueError):
+            print("[CSV] HOLD: selected inventory stage retained; binding unknown", file=sys.stderr)
+            raise
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if stage_dir_fd is not None:
+                os.close(stage_dir_fd)
+            os.close(outer_fd)
+    elif record["mode"] != "legacy":
+        raise ValueError("invalid static inventory mode")
+    raise SystemExit(0)
+
+inventory_raw, context_file, repository_raw, area = sys.argv[1:5]
+repository = Path(repository_raw)
+if context_file:
+    context = json.loads(Path(context_file).read_text(encoding="utf-8"))
+    artifacts = context.get("artifacts")
+    if not isinstance(artifacts, dict) or not isinstance(artifacts.get("input_inventory"), str):
+        raise SystemExit("frozen input inventory path is missing")
+    expected_sha = context.get("input_inventory_sha256")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        raise SystemExit("frozen input inventory digest is invalid")
+    path = Path(artifacts["input_inventory"])
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit("frozen input inventory is not a regular file")
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected_sha:
+        raise SystemExit("frozen input inventory digest mismatch")
+    record = {"mode": "managed", "path": str(path), "sha256": expected_sha}
+    print(f"managed\n{path}\n{json.dumps(record, separators=(',', ':'))}")
+    raise SystemExit(0)
+
+inventory = Path(inventory_raw)
+logical = Path(os.path.abspath(inventory))
+resolved = logical.resolve(strict=False)
+
+
+def committed(candidate):
+    project = candidate.parent.parent if candidate.parent.name.startswith(".load-inventory-") else candidate.parent
+    for name in ("current-release.json", "current"):
+        try:
+            (project / "99-output-ztp" / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+if not (committed(logical) or committed(resolved)):
+    record = {"mode": "legacy", "path": str(inventory)}
+    print(f"legacy\n{inventory}\n{json.dumps(record, separators=(',', ':'))}")
+    raise SystemExit(0)
+
+sys.path.insert(0, str(repository.resolve() / "tools"))
+from project_contract import active_project_dir, release_inventory_for_csv, recheck_release_inventory
+
+try:
+    selected = release_inventory_for_csv(inventory)
+except ValueError as exc:
+    if area == "infiniband" and str(exc) == "inventory alias is not the committed source/effective CSV":
+        active = active_project_dir(repository.resolve())
+        if active is not None and os.path.lexists(active / "ib.csv"):
+            if (inventory.resolve(strict=True) == (active / "ib.csv").resolve(strict=True)
+                    and (active / "ib.csv").resolve(strict=True) != (active / "02-devices_config.csv").resolve(strict=True)):
+                record = {"mode": "legacy", "path": str(inventory)}
+                print(f"legacy\n{inventory}\n{json.dumps(record, separators=(',', ':'))}")
+                raise SystemExit(0)
+    raise
+if selected is None:
+    raise SystemExit("committed inventory authority is unavailable")
+
+outer_dir = Path(tempfile.gettempdir()).resolve(strict=True)
+outer_meta = outer_dir.lstat()
+if (outer_meta.st_uid not in {0, os.geteuid()}
+        or (outer_meta.st_mode & 0o022 and not outer_meta.st_mode & stat.S_ISVTX)):
+    raise ValueError("selected inventory temporary directory is not protected")
+directories = directory_binding(outer_dir)
+outer_fd = os.open(outer_dir, DIR_FLAGS)
+stage_dir = None
+stage_dir_fd = None
+descriptor = None
+record = None
+published = False
+leaf_name = inventory.name if inventory.name.endswith(".csv") else "selected-inventory.csv"
+try:
+    directory_guard(outer_dir, outer_fd, directories)
+    stage_dir = Path(tempfile.mkdtemp(prefix="selected-inventory-", dir=outer_dir))
+    os.chmod(stage_dir, 0o700)
+    stage_dir_fd = os.open(stage_dir.name, DIR_FLAGS, dir_fd=outer_fd)
+    stage_meta = os.fstat(stage_dir_fd)
+    if (not stat.S_ISDIR(stage_meta.st_mode)
+            or stage_meta.st_uid != os.geteuid()
+            or stat.S_IMODE(stage_meta.st_mode) != 0o700):
+        raise ValueError("selected inventory stage directory is invalid")
+    descriptor = os.open(
+        leaf_name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+        dir_fd=stage_dir_fd,
+    )
+    os.fchmod(descriptor, 0o600)
+    created = os.fstat(descriptor)
+    if (not stat.S_ISREG(created.st_mode)
+            or created.st_uid != os.geteuid()
+            or created.st_nlink != 1
+            or created.st_size != 0):
+        raise ValueError("selected inventory creation descriptor is invalid")
+    path = stage_dir / leaf_name
+    with os.fdopen(descriptor, "w+b", closefd=False) as output:
+        output.write(selected.effective_payload)
+        output.flush()
+        written = os.fstat(descriptor)
+        if identity(written)[:6] != identity(created)[:6]:
+            raise ValueError("selected inventory creation metadata changed")
+        os.fsync(descriptor)
+        os.fsync(stage_dir_fd)
+        record = {
+            "mode": "selected",
+            "stage_dir": str(stage_dir),
+            "path": str(path),
+            "directories": directories,
+            "stage_dir_identity": identity(os.fstat(stage_dir_fd), NAMESPACE),
+            "identity": identity(written),
+            "sha256": hashlib.sha256(selected.effective_payload).hexdigest(),
+        }
+        recheck_release_inventory(selected.source_path.parent, selected.binding)
+        stage_guard(record, outer_fd, stage_dir_fd, descriptor)
+    print(f"selected\n{path}\n{json.dumps(record, separators=(',', ':'))}")
+    published = True
+finally:
+    if descriptor is not None:
+        if not published and record is not None and stage_dir_fd is not None:
+            try:
+                stage_guard(record, outer_fd, stage_dir_fd, descriptor)
+                os.unlink(Path(record["path"]).name, dir_fd=stage_dir_fd)
+            except (OSError, ValueError):
+                print("[CSV] HOLD: unqualified selected stage retained; binding unknown", file=sys.stderr)
+        os.close(descriptor)
+    if stage_dir_fd is not None:
+        os.close(stage_dir_fd)
+        if not published and record is not None and stage_dir is not None:
+            try:
+                os.rmdir(stage_dir.name, dir_fd=outer_fd)
+            except OSError:
+                pass
+    os.close(outer_fd)
+SELECTED_STATIC_PY
+}
+
+static_inventory_action() {
+    case "${STATIC_INVENTORY_MODE:-}" in
+        legacy|"") return 0 ;;
+        managed)
+            [[ "$1" == "cleanup" ]] && return 0
+            ;;
+    esac
+    run_selected_static_python "$1" "$STATIC_INVENTORY_BINDING"
+}
+
+prepare_static_inventory() {
+    local _inv="" _expected_csv="" _name="" _out=""
+    case "${_collector_area:-}" in
+        ethernet)   _expected_csv="${BASE}/eth.csv" ;;
+        infiniband) _expected_csv="${BASE}/ib.csv" ;;
+        nvlink)     _expected_csv="${BASE}/nvsw.csv" ;;
+    esac
+    if [[ -n "$_expected_csv" && -f "$_expected_csv" ]]; then
+        _inv="$_expected_csv"
+    else
+        for _name in eth.csv ib.csv nvsw.csv; do
+            [[ -f "${BASE}/${_name}" ]] && { _inv="${BASE}/${_name}"; break; }
+        done
+    fi
+    if [[ -z "$_inv" && -z "${CONTEXT_FILE:-}" ]]; then
+        STATIC_INVENTORY_MODE=""
+        STATIC_INVENTORY_BINDING=""
+        STATIC_INVENTORY_FILE=""
+        return 0
+    fi
+    _out=$(run_selected_static_python "$_inv" "${CONTEXT_FILE:-}" "${BASE}/../.." "${_collector_area:-}") || return 1
+    {
+        IFS= read -r STATIC_INVENTORY_MODE
+        IFS= read -r STATIC_INVENTORY_FILE
+        IFS= read -r STATIC_INVENTORY_BINDING
+    } <<< "$_out"
+    [[ -n "$STATIC_INVENTORY_MODE" && -n "$STATIC_INVENTORY_BINDING" ]] || return 1
+}
+
+without_collection_lock() (
+    if [[ -n "${OWNED_LOCK_FD:-}" ]]; then
+        eval "exec ${OWNED_LOCK_FD}>&-" 2>/dev/null || true
+    fi
+    if [[ -n "${PREHELD_LOCK_FD:-}" ]]; then
+        eval "exec ${PREHELD_LOCK_FD}<&- ${PREHELD_LOCK_FD}>&-" 2>/dev/null || true
+    fi
+    if [[ -n "${WORKER_CONTEXT_FD:-}" && "${WORKER_CONTEXT_FD}" != "0" ]]; then
+        eval "exec ${WORKER_CONTEXT_FD}<&- ${WORKER_CONTEXT_FD}>&-" 2>/dev/null || true
+    fi
+    "$@"
+)
 
 # hosts_file_has_entries <file>  — true if file exists and has ≥1 non-blank non-comment line
 hosts_file_has_entries() {
@@ -1233,6 +1551,13 @@ parse_csv_hosts() {
             ;;
     esac
 
+    # Preserve the entry filename's eth/ib/nvl classification while reading
+    # the same selected first image that auto environment probing consumed.
+    if [[ -n "${STATIC_INVENTORY_BINDING:-}" ]]; then
+        static_inventory_action check || return 1
+        csv="$STATIC_INVENTORY_FILE"
+    fi
+
     # A managed cycle reads the worker's immutable input copy, never a second
     # live CSV revision. Dynamic runtime additions remain visible to the
     # collector, but the v2 emitter rejects any unbound target-count delta.
@@ -1270,14 +1595,33 @@ A4_CSV_PY
     fi
 
     if awk -F',' '
-        function ipnum(value, parts) {
+        function ipnum(value, parts, i) {
             if (split(value, parts, ".") != 4) return -1
+            for (i = 1; i <= 4; i++) {
+                if (parts[i] !~ /^[0-9]+$/ || parts[i] + 0 < 0 || parts[i] + 0 > 255) return -1
+            }
             return (((parts[1] * 256 + parts[2]) * 256 + parts[3]) * 256 + parts[4])
         }
-        function same_network(left, right, prefix, block) {
-            if (prefix !~ /^[0-9]+$/ || prefix < 0 || prefix > 32) return 0
-            block = 2 ^ (32 - prefix)
-            return int(ipnum(left) / block) == int(ipnum(right) / block)
+        function mask_prefix(mask, m, plen, expected) {
+            if (mask ~ /^[0-9]+$/) {
+                return (mask + 0 >= 0 && mask + 0 <= 32) ? (mask + 0) : -1
+            }
+            m = ipnum(mask)
+            if (m < 0) return -1
+            for (plen = 0; plen <= 32; plen++) {
+                expected = 4294967296 - (2 ^ (32 - plen))
+                if (m == expected) return plen
+            }
+            return -1
+        }
+        function same_network(left, right, prefix, plen, left_ip, right_ip, block) {
+            plen = mask_prefix(prefix)
+            if (plen < 0) return 0
+            left_ip = ipnum(left)
+            right_ip = ipnum(right)
+            if (left_ip < 0 || right_ip < 0) return 0
+            block = 2 ^ (32 - plen)
+            return int(left_ip / block) == int(right_ip / block)
         }
         NR==1 {
             for (i=1; i<=NF; i++) {
@@ -2580,7 +2924,7 @@ ufm_ibdiag_fetch() {
     node=${UFM_IBDIAG_NODE%%.*}
     # Codex review 2026-10-22: a failed run is recorded too, never mistaken for "no fault": the UFM's
     # own .done is kept beside the data whatever it says (named like the data it would have described).
-    if [[ "$node" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ && "$run_id" == "$UFM_IBDIAG_RUN_ID" ]]; then
+    if [[ "$node" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ && "$run_id" == "$UFM_IBDIAG_RUN_ID" ]]; then
         UFM_IBDIAG_DONE_FILE="${BASE}/ufm-ibdiagnet/${UFM_IBDIAG_RUN_ID}_${node}_${suffix%.*}.done"
         printf '%s\n' "$done_text" > "${UFM_IBDIAG_DONE_FILE}.part" \
             && mv -f "${UFM_IBDIAG_DONE_FILE}.part" "$UFM_IBDIAG_DONE_FILE" || UFM_IBDIAG_DONE_FILE=""
@@ -2601,7 +2945,7 @@ ufm_ibdiag_fetch() {
         return 1
     fi
     mac=$(inventory_mac "$UFM_IBDIAG_NODE")
-    if [[ ! "$node" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || ! printf '%s' "$node_text" | grep -qiF -- "$mac"; then
+    if [[ ! "$node" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || ! printf '%s' "$node_text" | grep -qiF -- "$mac"; then
         ufm_ibdiag_error "${host} 上的执行记录不是 ${UFM_IBDIAG_NODE} 的（管理口 MAC 不符），不收录"
         return 1
     fi
@@ -2747,17 +3091,23 @@ report_lock_file() {   # report_lock_file <99-output-p2p path>
     printf '%s/.report-writer.lock\n' "$real"
 }
 
-with_report_writer() {   # with_report_writer <99-output-p2p path> <command> [args...]
-    local lock
-    if ! lock=$(report_lock_file "$1"); then
-        shift
-        "$@"   # no such directory: the post-collect reports it
-        return
-    fi
+_with_report_writer_locked() {
+    local lock=$1
     shift
     ( flock -s -w "$REPORT_LOCK_WAIT" 9 || {
           log "[CLN] ERROR: 99-output-p2p 的清理在 ${REPORT_LOCK_WAIT}s 内没有结束，本轮不写报告"; exit 1; }
       "$@" ) 9>>"$lock"
+}
+
+with_report_writer() {   # with_report_writer <99-output-p2p path> <command> [args...]
+    local lock
+    if ! lock=$(report_lock_file "$1"); then
+        shift
+        without_collection_lock "$@"   # no such directory: the post-collect reports it
+        return
+    fi
+    shift
+    without_collection_lock _with_report_writer_locked "$lock" "$@"
 }
 
 cleanup_shared_reports() {   # cleanup_shared_reports <99-output-p2p path>
@@ -2790,6 +3140,11 @@ cleanup_data_dirs() {
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 log "========== cron start =========="
+
+if ! prepare_static_inventory; then
+    log "[CSV] ERROR: committed static inventory selection failed, aborting"
+    exit 1
+fi
 
 if ! detect_eth_environment; then
     log "[ENV] ERROR: environment selection failed, aborting"
@@ -2838,6 +3193,8 @@ from pathlib import Path
 import sys
 context = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 path = Path(context["artifacts"]["input_inventory"])
+if path.is_symlink() or not path.is_file():
+    raise SystemExit("frozen input inventory is not a regular file")
 if hashlib.sha256(path.read_bytes()).hexdigest() != context["input_inventory_sha256"]:
     raise SystemExit("frozen input inventory digest mismatch")
 print(path)
@@ -2846,7 +3203,8 @@ A4_MACS_PY
         INVENTORY_CSV="$frozen_csv"
         load_inventory_macs "$frozen_csv"
     else
-        log "[A4] WARN: frozen inventory unavailable for MAC identity; hostname identity is used"
+        log "[A4] ERROR: frozen inventory unavailable or tampered"
+        exit 1
     fi
 else
     if [[ -n "$CONTEXT_FILE" && -z "$EMIT_TARGET_PLAN_FD" ]] && \
@@ -3062,7 +3420,7 @@ ROOT_STEP_PY
     printf -v shown '%q ' "${command[@]}"
     shown="sudo ${shown% }"
     log "[ROOT-STEP] ${label}：普通账号运行，经 sudo 执行：${shown}"
-    { err=$(sudo -n -- "${command[@]}" 2>&1 1>&3 3>&-); rc=$?; } 3>&1
+    { err=$( { without_collection_lock sudo -n -- "${command[@]}"; } 2>&1 1>&3 3>&- ); rc=$?; } 3>&1
     [[ -n "$err" ]] && printf '%s\n' "$err" >&2
     if (( rc == 1 )) && [[ $err == sudo:* ]]; then
         if [[ ! -t 0 && ! -t 1 && ! -t 2 ]]; then
@@ -3073,7 +3431,7 @@ ROOT_STEP_PY
             log "[ROOT-STEP] ${label}：monitor.html 未刷新（sudo 未通过）；请执行：${shown}"
             return 3
         fi
-        { err=$(sudo -n -- "${command[@]}" 2>&1 1>&3 3>&-); rc=$?; } 3>&1
+        { err=$( { without_collection_lock sudo -n -- "${command[@]}"; } 2>&1 1>&3 3>&- ); rc=$?; } 3>&1
         [[ -n "$err" ]] && printf '%s\n' "$err" >&2
         if (( rc == 1 )) && [[ $err == sudo:* ]]; then
             log "[ROOT-STEP] ${label}：monitor.html 未刷新（sudo 未通过）；请执行：${shown}"
@@ -3087,8 +3445,9 @@ ROOT_STEP_PY
 # Never discover "latest" here: AIR and Production archives can coexist and
 # another collector may publish a newer file while this process is running.
 if [[ -n "$ETH_ARCHIVE" ]]; then
-    # its report goes into the shared 99-output-p2p (through the lldp tool's setup link)
-    eth_reports="${BASE}/../../tools/lldp-analyze-tool/99-output-p2p"
+    # its report goes into the shared 99-output-p2p (through setup's link, with legacy fallback)
+    eth_reports="${BASE}/99-output-p2p"
+    [[ -d "$eth_reports" ]] || eth_reports="${BASE}/../../tools/lldp-analyze-tool/99-output-p2p"
     if (( CRON_COLLECT_ONLY )); then
         # O14: post-collect also refreshes monitor.html, which belongs to the root side before K4; R-038: so the
         # operator run hands it to sudo, still under the shared report lock
@@ -3150,6 +3509,9 @@ elif [[ -n "$INFO_ARCHIVE$LINK_ARCHIVE" ]] || (( UFM_COLLECTED )); then
         else
             UFM_IB_ANALYSIS=ok
         fi
+    elif [[ "${_collector_area:-}" == "nvlink" && -n "$NV_INFO_ARCHIVE" && -f "$POST_COLLECT" ]]; then
+        without_collection_lock python3 "$POST_COLLECT" --archive "$NV_INFO_ARCHIVE" \
+            || log "[NVL-CLOSED-LOOP] WARN: NVLink post-collection handoff failed"
     fi
     if (( CRON_COLLECT_ONLY )); then
         # O14: monitor.html belongs to the root side before K4; R-038: the operator run refreshes it through sudo
