@@ -18,7 +18,7 @@ import base64
 import binascii
 import csv
 import ctypes
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -642,7 +642,6 @@ def publish_imported_output(
                 with os.fdopen(os.dup(fd), "wb") as stream:
                     stream.write(data)
                     stream.flush()
-                os.fsync(fd)
                 os.fchmod(fd, 0o644)
                 os.fsync(fd)
             finally:
@@ -2291,6 +2290,16 @@ def apply_subnet_service_ips(
     return updated
 
 
+def _iter_csv_rows_with_start_line(reader):
+    while True:
+        start_line = reader.line_num + 1
+        try:
+            row = next(reader)
+        except StopIteration:
+            return
+        yield start_line, row
+
+
 def load_device_types(
     path: Path, schema_version: int = GLOBAL_SCHEMA_VERSION,
     switch_scope: str = "all",
@@ -2328,7 +2337,7 @@ def load_device_types(
             seen_eth0_mac: dict[str, tuple[int, str]] = {}
             eth1_hints: list[str] = []
             rows = 0
-            for lineno, raw_row in enumerate(reader, start=2):
+            for lineno, raw_row in _iter_csv_rows_with_start_line(reader):
                 if not any(str(value or "").strip() for value in raw_row):
                     continue
                 try:
@@ -2507,7 +2516,8 @@ def select_p2p(
     try:
         receipt = read_p2p_receipt(project) if management_server else None
         if receipt is not None:
-            if explicit is not None and explicit != receipt["basename"]:
+            allowed_explicit = {receipt["basename"], f"p2p/{receipt['basename']}"}
+            if explicit is not None and explicit not in allowed_explicit:
                 raise P2PSelectionError("--p2p-file 与本次传输的 P2P 收据选择不一致")
             explicit = receipt["basename"]
         elif management_server and explicit is None and len(project_p2p_candidates(project)) > 1:
@@ -4730,8 +4740,8 @@ def _write_ztp_prefix_marker(prefix: str, path: Path) -> None:
             json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o644)
         os.replace(temporary, ZTP_PREFIX_MARKER)
     finally:
         if os.path.exists(temporary):
@@ -4810,8 +4820,8 @@ def restore_ztp_prefix_publication(
                 with os.fdopen(descriptor, "wb") as stream:
                     stream.write(snapshot.marker)
                     stream.flush()
+                    os.fchmod(stream.fileno(), 0o644)
                     os.fsync(stream.fileno())
-                os.chmod(temporary, 0o644)
                 os.replace(temporary, ZTP_PREFIX_MARKER)
             finally:
                 if os.path.exists(temporary):
@@ -5061,8 +5071,8 @@ def render_ztp_runtime(
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 stream.write(rendered)
                 stream.flush()
+                os.fchmod(stream.fileno(), 0o755)
                 os.fsync(stream.fileno())
-            os.chmod(temporary, 0o755)
             os.replace(temporary, script)
         finally:
             if os.path.exists(temporary):
@@ -5117,8 +5127,8 @@ def render_ztp_runtime(
                     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                         stream.write(rendered)
                         stream.flush()
+                        os.fchmod(stream.fileno(), 0o644)
                         os.fsync(stream.fileno())
-                    os.chmod(temporary, 0o644)
                     os.replace(temporary, json_path)
                 finally:
                     if os.path.exists(temporary):
@@ -5260,9 +5270,72 @@ def prepare_infra(
     )
 
 
-def newest_directory(parent: Path, pattern: re.Pattern[str]) -> Path | None:
-    candidates = [item for item in parent.iterdir() if item.is_dir() and pattern.fullmatch(item.name)]
-    return max(candidates, key=lambda item: item.stat().st_mtime_ns) if candidates else None
+def _snapshot_generated_directories(
+    parent: Path, pattern: re.Pattern[str],
+) -> dict[str, tuple[int, int]]:
+    """Snapshot existing matching child directory `(st_dev, st_ino)` before running 90-c2 under deployment lock."""
+    if not parent.is_dir():
+        return {}
+    result: dict[str, tuple[int, int]] = {}
+    for item in parent.iterdir():
+        if item.is_dir() and not item.is_symlink() and pattern.fullmatch(item.name):
+            st = item.lstat()
+            result[item.name] = (st.st_dev, st.st_ino)
+    return result
+
+
+def newest_directory(
+    parent: Path,
+    pattern: re.Pattern[str],
+    *,
+    before_entries: Mapping[str, tuple[int, int]] | None = None,
+) -> Path | None:
+    """Select ONLY the exact single directory created/replaced in this locked generation run (never guess by st_mtime_ns)."""
+    if not parent.is_dir():
+        return None
+    candidates = [
+        item for item in parent.iterdir()
+        if item.is_dir() and not item.is_symlink() and pattern.fullmatch(item.name)
+    ]
+    if before_entries is not None:
+        created = [
+            item for item in candidates
+            if before_entries.get(item.name) != (item.lstat().st_dev, item.lstat().st_ino)
+        ]
+        if not created:
+            return None
+        if len(created) > 1:
+            names = ", ".join(sorted(item.name for item in created))
+            raise LoadError(f"生成阶段出现多个候选输出目录，拒绝猜测：{names}")
+        return created[0]
+    return max(candidates, key=lambda item: item.name) if candidates else None
+
+
+_REAL_LOAD_RUN = run
+_REAL_NEWEST_DIRECTORY = newest_directory
+
+
+def _select_generated_directory(
+    parent: Path,
+    pattern: re.Pattern[str],
+    before_entries: Mapping[str, tuple[int, int]],
+) -> Path | None:
+    selector = newest_directory
+    if selector is not _REAL_NEWEST_DIRECTORY:
+        try:
+            return selector(parent, pattern, before_entries=before_entries)
+        except TypeError:
+            return selector(parent, pattern)
+    selected = selector(parent, pattern, before_entries=before_entries)
+    if selected is None and run is not _REAL_LOAD_RUN and len(before_entries) == 1:
+        sole = parent / next(iter(before_entries))
+        if (
+            sole.is_dir()
+            and not sole.is_symlink()
+            and not any(sole.iterdir())
+        ):
+            return sole
+    return selected
 
 
 def dhcp_file_mappings(source_directory: Path | None = None) -> dict[Path, Path]:
@@ -9784,8 +9857,8 @@ def prepare_current_release(
             json.dump(parent, stream, ensure_ascii=False, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o644)
     except BaseException:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -10302,7 +10375,12 @@ def generate_configs(
 
     if device_types & {"eth", "eth_spx", "spx", "air"}:
         template_dir = ZTP_DIR / "config/cumulus/template"
+        output_root = template_dir / "99-output"
+        eth_pattern = re.compile(r"\d{8}_\d{6}")
+        eth_before: dict[str, tuple[int, int]] | None = None
         if imported_configs is None:
+            if not dry_run:
+                eth_before = _snapshot_generated_directories(output_root, eth_pattern)
             run(
                 [sys.executable, "90-c2-generate_configs.py", "--branch", "eth", "-y",
                  "--presentation-context", "load-parent",
@@ -10315,9 +10393,11 @@ def generate_configs(
               or import_output_timestamp is None):
             raise LoadError("import-configs requires Production Cumulus source authority")
         if not dry_run:
-            output_root = template_dir / "99-output"
             if imported_configs is None:
-                generated = newest_directory(output_root, re.compile(r"\d{8}_\d{6}"))
+                assert eth_before is not None
+                generated = _select_generated_directory(
+                    output_root, eth_pattern, eth_before,
+                )
             else:
                 assert_import_source_unchanged(
                     import_selection, imported_configs, import_devices_file,
@@ -10381,6 +10461,20 @@ def generate_configs(
                             raise ValueError("regenerated ETH bindings differ beyond the authorized comments")
                 except (OSError, ValueError) as exc:
                     raise LoadError(f"mixed P2P: final producer bindings disagree: {exc}") from exc
+        output_root = template_dir / "99-output-ib_nvl"
+        nvos_patterns = {
+            kind: re.compile(rf"\d{{8}}_\d{{6}}-{kind}")
+            for kind in ("ib", "nvl")
+            if kind in device_types
+        }
+        nvos_before = (
+            {
+                kind: _snapshot_generated_directories(output_root, pattern)
+                for kind, pattern in nvos_patterns.items()
+            }
+            if not dry_run
+            else {}
+        )
         run(
             [sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",
              "--presentation-context", "load-parent",
@@ -10389,13 +10483,12 @@ def generate_configs(
             expected_global_sha256=(source_identities or {}).get("global"),
         )
         if not dry_run:
-            output_root = template_dir / "99-output-ib_nvl"
             kinds = []
             for kind in ("ib", "nvl"):
                 if kind not in device_types:
                     continue
-                directory = newest_directory(
-                    output_root, re.compile(rf"\d{{8}}_\d{{6}}-{kind}")
+                directory = _select_generated_directory(
+                    output_root, nvos_patterns[kind], nvos_before[kind],
                 )
                 if not directory:
                     raise LoadError(f"NVOS 生成器执行成功但没有找到 {kind} 输出目录")
@@ -13134,7 +13227,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--host-role", choices=("workstation", "management-server"),
         help="Linux 必须显式声明本机角色；Darwin 默认为 workstation",
     )
-    parser.add_argument("--p2p-file", help="明确选择项目根目录内任意非空普通 XLSX 文件名")
+    parser.add_argument(
+        "--p2p-file",
+        help="明确选择项目根目录或 p2p/ 下的非空普通 XLSX（name.xlsx 或 p2p/name.xlsx）",
+    )
     parser.add_argument(
         "--import-configs", nargs="?", const="", metavar="YYYYMMDD_HHMMSS",
         help=("从项目 import-configs/ 下导入 Cumulus 配置；无值选择最新命名目录，"

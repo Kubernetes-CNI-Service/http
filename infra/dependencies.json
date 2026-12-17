@@ -58,10 +58,9 @@
     "native-additions": {
       "packages": [
         "python3-venv",
-        "rsync",
-        "whois"
+        "rsync"
       ],
-      "reason": "needed natively (python3 -m venv for the two venvs, rsync for sync-code, mkpasswd from whois) but not yet installed by infra-setup.py; phase 2 adds them to infra-setup"
+      "reason": "needed natively (python3 -m venv for the two venvs, rsync for sync-code) but not yet installed by infra-setup.py; phase 2 adds them to infra-setup"
     },
     "optional-services": {
       "packages": [
@@ -81,9 +80,10 @@
         "python3-pandas",
         "python3-xlsxwriter",
         "openssh-client",
-        "curl"
+        "curl",
+        "whois"
       ],
-      "reason": "infra-setup.py ZTP_DEPENDENCY_PACKAGES: system python3 modules of cron.sh, workers, pages, load and CGI"
+      "reason": "infra-setup.py ZTP_DEPENDENCY_PACKAGES: system python3 modules of cron.sh, workers, pages, load and CGI, plus mkpasswd from whois"
     }
   },
   "code_copies": [
