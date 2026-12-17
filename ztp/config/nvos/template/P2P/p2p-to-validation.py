@@ -90,7 +90,7 @@ def runtime_dir() -> Path:
     return Path(override).expanduser().resolve() if override else Path(__file__).resolve().parent
 
 
-class ConversionError(RuntimeError):
+class ConversionError(ValueError, RuntimeError):
     """Raised for an invalid workbook or an unusable input layout."""
 
 
@@ -272,8 +272,18 @@ def read_sheet_rows(
     return rows
 
 
-# Headers that may hold an endpoint's device name: `Name`, `Hostname`, `Host name` (owner 2026-10-22:
-# the B300 P2P has a rack label under `name` and the device name under `Hostname`).
+def _get_p2p_standardize():
+    try:
+        from ztp.tools import p2p_standardize
+        return p2p_standardize
+    except ImportError:
+        try:
+            import p2p_standardize  # type: ignore[no-redef]
+            return p2p_standardize
+        except ImportError:
+            return None
+
+
 NAME_HEADER_KEYS = frozenset({"name", "hostname"})
 
 
@@ -286,42 +296,8 @@ def is_port_header(value: object) -> bool:
     return bool(header) and ("port" in header or bool(HEADER_PORT_RE.search(header)))
 
 
-@dataclass(frozen=True)
-class EndpointSide:
-    """The name-like columns directly before one endpoint's port column (left to right)."""
-    names: tuple
-    port: int
-
-
-def find_endpoint_sides(rows: list[tuple[int, dict[int, str]]]) -> tuple[int, tuple[EndpointSide, EndpointSide]]:
-    """Return the header-list index and the source and destination sides."""
-    for row_index, (_number, values) in enumerate(rows):
-        sides: list[EndpointSide] = []
-        for column in sorted(values):
-            if not is_port_header(values[column]):
-                continue
-            names: list[int] = []
-            candidate = column - 1
-            while name_header_key(values.get(candidate, "")) in NAME_HEADER_KEYS:
-                names.insert(0, candidate)
-                candidate -= 1
-            if names:
-                sides.append(EndpointSide(tuple(names), column))
-        if len(sides) >= 2:
-            return row_index, (sides[0], sides[1])
-    raise ConversionError("could not find two name/port column pairs")
-
-
-def find_endpoint_columns(rows: list[tuple[int, dict[int, str]]]) -> tuple[int, tuple[int, int, int, int]]:
-    """Return the header-list index and source/destination name/port columns, the name column being
-    the one next to each port column (the rule without 02-devices_config.csv)."""
-    row_index, (source, destination) = find_endpoint_sides(rows)
-    return row_index, (source.names[-1], source.port, destination.names[-1], destination.port)
-
-
 def device_name_key(value: object) -> str:
-    """Names compare by their first DNS label, case-insensitively: a P2P may write `ew-leaf001` for the
-    inventory's `ew-leaf001.site...`."""
+    """Names compare by their first DNS label, case-insensitively."""
     return short_key(clean(value))   # I-007 rule 6: M4's short name
 
 
@@ -336,32 +312,206 @@ def load_device_names(path: Path) -> set[str]:
                 if clean(row.get(column)) and not clean(row.get(column)).startswith("#")}
 
 
-def choose_name_label(sheets: list[tuple[str, list, int, tuple]], device_names: set[str]) -> tuple[str, int]:
-    """Owner 2026-10-22: the name column is the one whose values are the devices of 02-devices_config.csv;
-    every endpoint then takes its name from that column. Returns (header key, matches); ("", 0) when
-    no candidate column holds an inventory name."""
-    scores: Counter[str] = Counter()
-    for _sheet, rows, header_index, sides in sheets:
-        header = rows[header_index][1]
-        for side in sides:
-            for column in side.names:
-                key = name_header_key(header.get(column, ""))
-                scores[key] += sum(device_name_key(values.get(column, "")) in device_names
-                                   for _number, values in rows[header_index + 1:])
-    if not scores or max(scores.values()) == 0:
-        return "", 0
-    best = max(scores.values())
-    winners = sorted(key for key, score in scores.items() if score == best)
-    if len(winners) > 1:
-        raise ConversionError(f"02-devices_config.csv names match several P2P columns equally: {winners}")
-    return winners[0], best
+def _sheet_header_display_pair(archive: zipfile.ZipFile, part_by_sheet: dict[str, str],
+                               shared_strings: list[str], sheet_name: str,
+                               header_row_1based: Optional[int], label: str) -> tuple[str, str]:
+    part = part_by_sheet.get(sheet_name)
+    if part is None or header_row_1based is None:
+        return label, label
+    rows = read_sheet_rows(archive, part, shared_strings)
+    header_vals = next((vals for rno, vals in rows if rno == header_row_1based), {})
+    matched = [val for _col, val in sorted(header_vals.items()) if name_header_key(val) == label]
+    if len(matched) >= 2:
+        return matched[0], matched[1]
+    if len(matched) == 1:
+        return matched[0], matched[0]
+    return label, label
 
 
-def side_name_column(side: EndpointSide, header: dict[int, str], label: str) -> int:
-    for column in side.names:
-        if label and name_header_key(header.get(column, "")) == label:
-            return column
-    return side.names[-1]
+def _extract_ib_links_stdlib(
+    input_path: Path, devices_path: Path, device_names: Optional[set[str]]
+) -> tuple[list[ExtractedLink], int, list[tuple[str, int]], str]:
+    """Stdlib XML fallback used only when openpyxl / p2p_standardize is unavailable."""
+    sheets: list[tuple[str, list[tuple[int, dict[int, str]]], int, tuple[tuple[tuple[int, ...], int], tuple[tuple[int, ...], int]]]] = []
+    try:
+        with zipfile.ZipFile(input_path) as archive:
+            validate_xlsx_archive(archive)
+            shared_strings = load_shared_strings(archive)
+            for sheet_name, part in workbook_sheets(archive):
+                if not CL_CS_RE.search(sheet_name):
+                    continue
+                rows = read_sheet_rows(archive, part, shared_strings)
+                found = None
+                for row_index, (_num, vals) in enumerate(rows):
+                    sides: list[tuple[tuple[int, ...], int]] = []
+                    for col in sorted(vals):
+                        if not is_port_header(vals[col]):
+                            continue
+                        names: list[int] = []
+                        cand = col - 1
+                        while name_header_key(vals.get(cand, "")) in NAME_HEADER_KEYS:
+                            names.insert(0, cand)
+                            cand -= 1
+                        if names:
+                            sides.append((tuple(names), col))
+                    if len(sides) >= 2:
+                        found = (row_index, (sides[0], sides[1]))
+                        break
+                if found is None:
+                    print(f"WARNING: sheet {sheet_name!r} skipped: could not find two name/port column pairs",
+                          file=sys.stderr)
+                    continue
+                sheets.append((sheet_name, rows, found[0], found[1]))
+    except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
+        raise ConversionError(f"invalid or unsupported XLSX structure: {exc}") from exc
+
+    if not sheets:
+        raise ConversionError("no CL/CS sheet with two name/port header pairs was found")
+
+    label, matches = "", 0
+    if device_names:
+        scores: Counter[str] = Counter()
+        for _sheet, rows, h_idx, sides in sheets:
+            hdr = rows[h_idx][1]
+            for s_names, _port in sides:
+                for col in s_names:
+                    key = name_header_key(hdr.get(col, ""))
+                    scores[key] += sum(device_name_key(v.get(col, "")) in device_names
+                                       for _n, v in rows[h_idx + 1:])
+        if scores and max(scores.values()) > 0:
+            best = max(scores.values())
+            winners = sorted(k for k, sc in scores.items() if sc == best)
+            if len(winners) > 1:
+                raise ConversionError(f"02-devices_config.csv names match several P2P columns equally: {winners}")
+            label, matches = winners[0], best
+
+    if device_names is None:
+        print(f"Device-name column: next to the port ({devices_path.name} not found)")
+    elif not label:
+        print(f"Device-name column: next to the port (no P2P name is in {devices_path.name})")
+
+    extracted_links: list[ExtractedLink] = []
+    malformed = 0
+    matched_sheets: list[tuple[str, int]] = []
+    for sheet_name, rows, h_idx, sides in sheets:
+        hdr = rows[h_idx][1]
+        cols: list[int] = []
+        for s_names, s_port in sides:
+            chosen = next((c for c in s_names if label and name_header_key(hdr.get(c, "")) == label), s_names[-1])
+            cols.extend((chosen, s_port))
+        if label:
+            print(f"Device-name column: {hdr[cols[0]]!r} / {hdr[cols[2]]!r} in "
+                  f"{sheet_name!r} ({matches} name(s) found in {devices_path.name})")
+        sf, sr, su = location_columns(hdr, sides[0][0][0])
+        df, dr, du = location_columns(hdr, sides[1][0][0])
+        sheet_count = 0
+        for row_number, vals in rows[h_idx + 1:]:
+            ep = [clean(vals.get(c, "")) for c in cols]
+            if not any(ep):
+                continue
+            if not all(ep):
+                malformed += 1
+                continue
+            extracted_links.append(ExtractedLink(
+                sheet=sheet_name, row=row_number,
+                source_device=ep[0], source_port=ep[1],
+                source_floor=clean(vals.get(sf, "")) if sf is not None else "",
+                source_rack=clean(vals.get(sr, "")) if sr is not None else "",
+                source_unit=clean(vals.get(su, "")) if su is not None else "",
+                destination_device=ep[2], destination_port=ep[3],
+                destination_floor=clean(vals.get(df, "")) if df is not None else "",
+                destination_rack=clean(vals.get(dr, "")) if dr is not None else "",
+                destination_unit=clean(vals.get(du, "")) if du is not None else "",
+            ))
+            sheet_count += 1
+        matched_sheets.append((sheet_name, sheet_count))
+    return extracted_links, malformed, matched_sheets, label
+
+
+def _extract_ib_links(
+    input_path: Path, devices_path: Path, device_names: Optional[set[str]]
+) -> tuple[list[ExtractedLink], int, list[tuple[str, int]], str]:
+    p2p_std = _get_p2p_standardize()
+    if p2p_std is None:
+        return _extract_ib_links_stdlib(input_path, devices_path, device_names)
+
+    try:
+        model = p2p_std.standardize_p2p_workbook(
+            input_path,
+            sheet_scope="ib",
+            devices_csv_path=devices_path if device_names is not None else None,
+        )
+    except p2p_std.ConversionError as exc:
+        raise ConversionError(str(exc)) from exc
+
+    parsed_summaries = [s for s in model.sheets if s.status == "parsed"]
+    if not parsed_summaries:
+        raise ConversionError("no CL/CS sheet with two name/port header pairs was found")
+
+    matches = (
+        sum(
+            device_name_key(raw_dev) in device_names
+            for link in model.links
+            for raw_dev in (link.src_raw.raw_device, link.dst_raw.raw_device)
+            if raw_dev
+        )
+        if device_names
+        else 0
+    )
+    label = parsed_summaries[0].selected_name_label if (device_names and matches > 0) else ""
+
+    if device_names is None:
+        print(f"Device-name column: next to the port ({devices_path.name} not found)")
+    elif not label:
+        print(f"Device-name column: next to the port (no P2P name is in {devices_path.name})")
+    else:
+        with zipfile.ZipFile(input_path) as archive:
+            part_by_sheet = dict(workbook_sheets(archive))
+            shared_strings = load_shared_strings(archive)
+            for summary in parsed_summaries:
+                h_src, h_dst = _sheet_header_display_pair(
+                    archive, part_by_sheet, shared_strings,
+                    summary.sheet, summary.header_row, label,
+                )
+                print(
+                    f"Device-name column: {h_src!r} / {h_dst!r} in "
+                    f"{summary.sheet!r} ({matches} name(s) found in {devices_path.name})"
+                )
+
+    links_by_sheet: dict[str, list[ExtractedLink]] = defaultdict(list)
+    extracted_links: list[ExtractedLink] = []
+    malformed = 0
+    for link in model.links:
+        if link.is_two_sided_physical:
+            item = ExtractedLink(
+                sheet=link.sheet,
+                row=link.row,
+                source_device=link.src_raw.raw_device,
+                source_port=link.src_raw.raw_port,
+                source_floor=link.src_raw.floor,
+                source_rack=link.src_raw.rack,
+                source_unit=link.src_raw.unit,
+                destination_device=link.dst_raw.raw_device,
+                destination_port=link.dst_raw.raw_port,
+                destination_floor=link.dst_raw.floor,
+                destination_rack=link.dst_raw.rack,
+                destination_unit=link.dst_raw.unit,
+            )
+            extracted_links.append(item)
+            links_by_sheet[link.sheet].append(item)
+        elif link.src_raw.state == "blank_or_na_error" or link.dst_raw.state == "blank_or_na_error":
+            malformed += 1
+
+    parsed_sheet_names = {s.sheet for s in parsed_summaries}
+    for diag in model.diagnostics:
+        sheet_prefix = diag.split("!", 1)[0] if "!" in diag else ""
+        if sheet_prefix in parsed_sheet_names and (
+            "partial endpoint" in diag or "blank_or_na_error endpoint" in diag
+        ) and "source:" not in diag and "destination:" not in diag:
+            malformed += 1
+
+    matched_sheets = [(s.sheet, len(links_by_sheet[s.sheet])) for s in parsed_summaries]
+    return extracted_links, malformed, matched_sheets, label
 
 
 def parse_inventory(path: Path) -> tuple[list[str], list[tuple[str, str]]]:
@@ -610,7 +760,7 @@ def server_ib_ports(links: list[ExtractedLink], rules: RuleSet,
     spelling = {}
     for profile, physical, rdma, custom, nic, pci in rows:
         if not all((profile, physical, rdma, nic, pci)) or not re.fullmatch(
-                r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", pci):
+                r"(?:[0-9a-fA-F]{4,8}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", pci):
             raise ConversionError("incomplete Server Profile row or invalid PCIAddress")
         if spelling.setdefault(profile.casefold(), profile) != profile:
             raise ConversionError(f"ambiguous Server Profile name: {profile}")
@@ -1234,75 +1384,9 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
     profile_rows = read_profile_template(source_paths["cvt_template"], expected_sources["cvt_template"])
     rules = RuleSet(source_paths["inventory"], source_paths["port_map"], source_paths["splitter"])
 
-    extracted_links: list[ExtractedLink] = []
-    malformed = 0
-    matched_sheets: list[tuple[str, int]] = []
-    sheets: list[tuple[str, list, int, tuple]] = []
-    try:
-        with zipfile.ZipFile(input_path) as archive:
-            validate_xlsx_archive(archive)
-            shared_strings = load_shared_strings(archive)
-            for sheet_name, part in workbook_sheets(archive):
-                if not CL_CS_RE.search(sheet_name):
-                    continue
-                rows = read_sheet_rows(archive, part, shared_strings)
-                try:
-                    header_index, sides = find_endpoint_sides(rows)
-                except ConversionError as exc:
-                    print(f"WARNING: sheet {sheet_name!r} skipped: {exc}", file=sys.stderr)
-                    continue
-                sheets.append((sheet_name, rows, header_index, sides))
-    except (KeyError, ET.ParseError, zipfile.BadZipFile) as exc:
-        raise ConversionError(f"invalid or unsupported XLSX structure: {exc}") from exc
-
-    if not sheets:
-        raise ConversionError("no CL/CS sheet with two name/port header pairs was found")
-
-    label, matches = choose_name_label(sheets, device_names) if device_names else ("", 0)
-    if device_names is None:
-        print(f"Device-name column: next to the port ({devices_path.name} not found)")
-    elif not label:
-        print(f"Device-name column: next to the port (no P2P name is in {devices_path.name})")
-    for sheet_name, rows, header_index, sides in sheets:
-        header_values = rows[header_index][1]
-        columns = []
-        for side in sides:
-            columns += [side_name_column(side, header_values, label), side.port]
-        if label:
-            print(f"Device-name column: {header_values[columns[0]]!r} / {header_values[columns[2]]!r} in "
-                  f"{sheet_name!r} ({matches} name(s) found in {devices_path.name})")
-        source_floor_column, source_rack_column, source_unit_column = location_columns(
-            header_values, sides[0].names[0]
-        )
-        destination_floor_column, destination_rack_column, destination_unit_column = location_columns(
-            header_values, sides[1].names[0]
-        )
-
-        sheet_count = 0
-        for row_number, values in rows[header_index + 1:]:
-            endpoints = [clean(values.get(column, "")) for column in columns]
-            if not any(endpoints):
-                continue
-            if not all(endpoints):
-                malformed += 1
-                continue
-            source_device, source_port, destination_device, destination_port = endpoints
-            extracted_links.append(ExtractedLink(
-                sheet=sheet_name,
-                row=row_number,
-                source_device=source_device,
-                source_port=source_port,
-                source_floor=clean(values.get(source_floor_column, "")) if source_floor_column is not None else "",
-                source_rack=clean(values.get(source_rack_column, "")) if source_rack_column is not None else "",
-                source_unit=clean(values.get(source_unit_column, "")) if source_unit_column is not None else "",
-                destination_device=destination_device,
-                destination_port=destination_port,
-                destination_floor=clean(values.get(destination_floor_column, "")) if destination_floor_column is not None else "",
-                destination_rack=clean(values.get(destination_rack_column, "")) if destination_rack_column is not None else "",
-                destination_unit=clean(values.get(destination_unit_column, "")) if destination_unit_column is not None else "",
-            ))
-            sheet_count += 1
-        matched_sheets.append((sheet_name, sheet_count))
+    extracted_links, malformed, matched_sheets, label = _extract_ib_links(
+        input_path, devices_path, device_names
+    )
 
     # An empty expected topology would make every live link "Undefined" and still look like a result.
     if not extracted_links:
