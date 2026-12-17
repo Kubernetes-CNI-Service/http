@@ -818,11 +818,13 @@ def write_private_inventory(destination, source, air_records=None):
 # ── 验证 ──────────────────────────────────────────────────────────────────────
 
 def validate(all_records):
-    errors        = []
-    seen_hn_iface = {}
-    seen_ips      = {}
-    seen_macs     = {}
-    valid         = []
+    errors           = []
+    seen_full_iface  = {}
+    seen_full_device = {}
+    seen_hn_iface    = {}
+    seen_ips         = {}
+    seen_macs        = {}
+    valid            = []
     eth_prod_records = [
         r for r in all_records
         if str(r.get("type") or "eth").strip().casefold() in {"eth", "eth_spx", "spx"}
@@ -833,21 +835,40 @@ def validate(all_records):
         src, hostname, ip, mac_raw = rec["src"], rec["hostname"], rec["ip"], rec["mac"]
         iface = rec["iface"]
 
-        if not hostname:
+        hostname_clean = str(hostname or "").strip()
+        if not hostname_clean:
             errors.append(f"  {src}：hostname 为空")
             continue
-        if not _SAFE_DHCP_NAME_RE.fullmatch(hostname):
+        if not _SAFE_DHCP_NAME_RE.fullmatch(hostname_clean):
             errors.append(
                 f"  {src}：hostname 含不安全字符，不能写入 DHCP 配置：{hostname!r}"
             )
             continue
+        rec_type = str(rec.get("type") or "eth").strip().casefold()
+        iface_key = iface.strip().casefold()
+        full_hn_key = hostname_clean.casefold()
+        full_iface_key = (full_hn_key, iface_key)
+        if full_iface_key in seen_full_iface:
+            errors.append(
+                f"  {src} [{hostname_clean}/{iface}]：与 {seen_full_iface[full_iface_key]} hostname 重复"
+            )
+            continue
+        if full_hn_key in seen_full_device:
+            prev_type, prev_src = seen_full_device[full_hn_key]
+            if rec_type != prev_type or src != prev_src:
+                errors.append(
+                    f"  {src} [{hostname_clean}/{iface}]：与 {prev_src} hostname 重复"
+                )
+                continue
+        seen_full_iface[full_iface_key] = src
+        seen_full_device.setdefault(full_hn_key, (rec_type, src))
         hn_key = (
             f"{_network_domain(rec.get('type', 'eth'))}|"
-            f"{device_identity.short_key(hostname)}|"
-            f"{iface.strip().casefold()}"
+            f"{device_identity.short_key(hostname_clean)}|"
+            f"{iface_key}"
         )
         if hn_key in seen_hn_iface:
-            errors.append(f"  {src} [{hostname}/{iface}]：与 {seen_hn_iface[hn_key]} 重复")
+            errors.append(f"  {src} [{hostname_clean}/{iface}]：与 {seen_hn_iface[hn_key]} 重复")
             continue
         seen_hn_iface[hn_key] = src
         dynamic = bool(rec.get("dynamic"))

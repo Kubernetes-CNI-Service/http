@@ -371,6 +371,7 @@ def read_devices(
                 "02-devices_config.csv 中 eth0_ip 后必须紧跟 netmask 列"
             )
         rows = []
+        seen_full_hostnames: dict[str, tuple[int, str]] = {}
         seen_hostnames: dict[tuple[str, str], tuple[int, str]] = {}
         for lineno, values in enumerate(reader, start=2):
             padded = values + [""] * max(0, len(headers) - len(values))
@@ -379,6 +380,15 @@ def read_devices(
             device_type = str(row.get("type") or "").strip().casefold()
             if not any(str(value or "").strip() for value in values):
                 continue
+            if hostname:
+                full_key = hostname.casefold()
+                if full_key in seen_full_hostnames:
+                    prev_lineno, prev_hostname = seen_full_hostnames[full_key]
+                    raise ManualZtpError(
+                        f"02-devices_config.csv 第 {lineno} 行 hostname 与第 "
+                        f"{prev_lineno} 行重复 ({prev_hostname!r}): {hostname!r}"
+                    )
+                seen_full_hostnames[full_key] = (lineno, hostname)
             if device_type in NON_SWITCH_TYPES:
                 continue
             if not hostname:
@@ -3201,16 +3211,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.non_interactive and args.url:
             raise ManualZtpError("非交互/GUI 模式不允许调用者指定 URL")
-        effective_by_name = {
-            device["hostname"]: (
-                "ztp" if args.url else effective_operation(args.operation, device)
+        plans_without_url = [
+            (
+                device,
+                "ztp" if args.url else effective_operation(args.operation, device),
             )
             for device in devices
-        }
+        ]
         needs_cumulus_url = any(
-            effective_by_name[device["hostname"]] == "ztp"
-            and device["type"] in ETHERNET_TYPES
-            for device in devices
+            actual == "ztp" and device["type"] in ETHERNET_TYPES
+            for device, actual in plans_without_url
         )
         urls = (
             provision_urls(
@@ -3220,8 +3230,7 @@ def main(argv: list[str] | None = None) -> int:
             if needs_cumulus_url and not args.url else []
         )
         plans = []
-        for device in devices:
-            actual = effective_by_name[device["hostname"]]
+        for device, actual in plans_without_url:
             url = (
                 args.url or bootstrap_url(device, urls)
                 if actual == "ztp" and device["type"] in ETHERNET_TYPES

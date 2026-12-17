@@ -445,6 +445,7 @@ def read_devices(
     # conventional last-value mapping.
     merged_rows: dict[tuple[str, str], tuple[dict[str, str], list[str], list[str]]] = {}
     configuration_methods: dict[tuple[str, str], str] = {}
+    seen_full_hostnames: dict[str, tuple[int, str]] = {}
     seen_scoped_rows: dict[tuple[str, str], tuple[int, str]] = {}
     with csv_path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
@@ -468,6 +469,14 @@ def read_devices(
                     raise ValueError(
                         f"devices_config.csv 第 {lineno} 行 hostname={raw_hostname!r} 无效"
                     )
+                full_key = raw_hostname.casefold()
+                if full_key in seen_full_hostnames:
+                    prev_lineno, prev_hostname = seen_full_hostnames[full_key]
+                    raise ValueError(
+                        f"devices_config.csv 第 {lineno} 行 hostname {raw_hostname!r} "
+                        f"与第 {prev_lineno} 行 {prev_hostname!r} 重复"
+                    )
+                seen_full_hostnames[full_key] = (lineno, raw_hostname)
                 scoped_key = (domain, skey)
                 if scoped_key in seen_scoped_rows:
                     prev_lineno, prev_hostname = seen_scoped_rows[scoped_key]
