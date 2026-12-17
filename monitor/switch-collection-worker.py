@@ -67,6 +67,8 @@ from project_contract import (
     setup_collection_link_hop,
     build_collection_cycle_identity,
     canonical_collection_cycle_json,
+    release_inventory_for_csv,
+    recheck_release_inventory,
     collection_cycle_project_key,
     collection_cycle_source_slots,
     summarize_collection_cycle_results,
@@ -1612,20 +1614,19 @@ def run_interruptible(
             raise
         deadline = time.monotonic() + timeout
         cancelled = False
+        timed_out = False
         cleanup_succeeded = True
         try:
             while process.poll() is None:
                 if _shutdown_requested() or lane_cancelled(lane):
                     cancelled = True
-                    terminate_collector_process(process)
+                    cleanup_succeeded = terminate_collector_process(process)
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    terminate_collector_process(process)
-                    return {
-                        "returncode": 124, "stdout": "",
-                        "stderr": f"timeout after {timeout}s",
-                    }, False
+                    timed_out = True
+                    cleanup_succeeded = terminate_collector_process(process)
+                    break
                 # Preserve the 200 ms cancellation bound without imposing a
                 # full polling sleep on collectors that finish sooner.
                 try:
@@ -1637,7 +1638,9 @@ def run_interruptible(
             # a detached session from surviving an unexpected worker failure.
             try:
                 if _process_group_exists(process.pid):
-                    cleanup_succeeded = terminate_collector_process(process)
+                    cleanup_succeeded = (
+                        terminate_collector_process(process) and cleanup_succeeded
+                    )
             finally:
                 _clear_active_collector(process, lane)
         if not cleanup_succeeded:
@@ -1647,8 +1650,16 @@ def run_interruptible(
         process.wait()
         stdout_file.seek(0)
         stderr_file.seek(0)
-        return {"returncode": process.returncode,
-                "stdout": stdout_file.read(), "stderr": stderr_file.read()}, cancelled
+        stdout = stdout_file.read()
+        stderr = stderr_file.read()
+        if timed_out:
+            # Retain the actual child streams for diagnosis, but a partial
+            # success marker cannot turn an expired collector into success.
+            if stderr and not stderr.endswith("\n"):
+                stderr += "\n"
+            stderr += f"timeout after {timeout}s"
+        return {"returncode": 124 if timed_out else process.returncode,
+                "stdout": stdout, "stderr": stderr}, cancelled
 
 
 def _yaml_backup_scope(scope: str) -> str:
@@ -2486,21 +2497,40 @@ def _collection_private_binding_paths(child: dict, bindings: dict) -> bool:
     return True
 
 
+def _selected_collector_inventory(area: str, source: Path):
+    try:
+        return release_inventory_for_csv(source)
+    except ValueError as exc:
+        if area == "infiniband" and str(exc) == "inventory alias is not the committed source/effective CSV":
+            active = active_project_dir(HTTP_ROOT)
+            if active is not None and os.path.lexists(active / "ib.csv"):
+                resolved_source = source.resolve(strict=True)
+                resolved_ib = (active / "ib.csv").resolve(strict=True)
+                resolved_devices = (active / "02-devices_config.csv").resolve(strict=True)
+                if resolved_source == resolved_ib and resolved_ib != resolved_devices:
+                    return None
+        raise
+
+
 def _collection_snapshot_inventory(slot: str, bindings: dict) -> bytes:
     area = slot.split("/", 1)[0]
     source_name = {"ethernet": "eth.csv", "infiniband": "ib.csv",
                    "nvlink": "nvsw.csv"}[area]
     source = SCRIPTS[area].parent / source_name
-    content = source.read_bytes()
+    selected = _selected_collector_inventory(area, source)
+    content = selected.effective_payload if selected is not None else source.read_bytes()
     destination = Path(bindings["input_inventory"])
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent,
                                      prefix=".frozen-inventory-", delete=False) as stream:
         temporary = Path(stream.name)
         try:
+            os.fchmod(stream.fileno(), 0o600)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+            if selected is not None:
+                recheck_release_inventory(selected.source_path.parent, selected.binding)
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
