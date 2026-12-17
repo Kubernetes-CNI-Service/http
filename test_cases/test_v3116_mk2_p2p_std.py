@@ -802,6 +802,41 @@ class MultiSheetStandardizationTests(unittest.TestCase):
         self.assertEqual(0.0, link.src.confidence)
         self.assertEqual("exact", link.dst.match_method)
 
+        # 3) FB2-03 (N6): Ambiguous exact short_key across networks (sw01.eth.corp + sw01.ib.corp)
+        # MUST NOT fall through to a weaker location_prefix candidate (site-sw01.nvl.corp) when sheet has no network hint!
+        for csv_order in (
+            ["sw01.eth.corp,eth", "sw01.ib.corp,ib", "site-sw01.nvl.corp,nvl", "peer01.eth.corp,eth"],
+            ["site-sw01.nvl.corp,nvl", "sw01.ib.corp,ib", "sw01.eth.corp,eth", "peer01.eth.corp,eth"],
+        ):
+            n6_csv = self.tmp / "n6_devices.csv"
+            n6_csv.write_text("hostname,type\n" + "\n".join(csv_order) + "\n", encoding="utf-8")
+            n6_generic_xlsx = self.tmp / "n6_generic.xlsx"
+            _save_workbook(
+                n6_generic_xlsx,
+                [("Links", [["Name", "Port", "Name", "Port"], ["sw01", "1", "peer01", "2"]])],
+            )
+            n6_model = P2P_STD.standardize_p2p_workbook(
+                n6_generic_xlsx, sheet_scope="all", devices_csv_path=n6_csv
+            )
+            n6_link = n6_model.links[0]
+            self.assertEqual("raw_unmatched", n6_link.src.match_method)
+            self.assertEqual("unknown", n6_link.src.network)
+            self.assertEqual(0.0, n6_link.src.confidence)
+            self.assertTrue(any("ambiguous exact match" in d for d in n6_link.diagnostics + n6_model.diagnostics))
+
+            # When sheet name supplies an unambiguous network hint (TAN-Ambig -> eth), exact match in eth resolves cleanly
+            n6_scoped_xlsx = self.tmp / "n6_scoped.xlsx"
+            _save_workbook(
+                n6_scoped_xlsx,
+                [("TAN-Ambig", [["Name", "Port", "Name", "Port"], ["sw01", "1", "peer01", "2"]])],
+            )
+            n6_scoped_model = P2P_STD.standardize_p2p_workbook(
+                n6_scoped_xlsx, sheet_scope="all", devices_csv_path=n6_csv
+            )
+            self.assertEqual("exact", n6_scoped_model.links[0].src.match_method)
+            self.assertEqual("eth", n6_scoped_model.links[0].src.network)
+            self.assertEqual("sw01.eth.corp", n6_scoped_model.links[0].src.canonical_device)
+
 
 if __name__ == "__main__":
     unittest.main()

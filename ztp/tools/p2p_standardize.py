@@ -1235,15 +1235,14 @@ def match_endpoint_device(
                     cleaned, csv_candidates, network=scope_net
                 )
             except AmbiguousNameError as exc:
-                if scope_net is not None:
-                    return (
-                        cleaned,
-                        "unknown",
-                        "raw_unmatched",
-                        0.0,
-                        f"ambiguous exact match in network {scope_net} for {cleaned!r}: {exc}",
-                    )
-                continue
+                where = f"in network {scope_net}" if scope_net is not None else "across networks"
+                return (
+                    cleaned,
+                    "unknown",
+                    "raw_unmatched",
+                    0.0,
+                    f"ambiguous exact match {where} for {cleaned!r}: {exc}",
+                )
             if exact_hit is not None:
                 hit_net, hit_host = exact_hit
                 out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
@@ -1261,15 +1260,14 @@ def match_endpoint_device(
                         cleaned, csv_candidates, aliases, network=scope_net
                     )
                 except AmbiguousNameError as exc:
-                    if scope_net is not None:
-                        return (
-                            cleaned,
-                            "unknown",
-                            "raw_unmatched",
-                            0.0,
-                            f"ambiguous alias match in network {scope_net} for {cleaned!r}: {exc}",
-                        )
-                    continue
+                    where = f"in network {scope_net}" if scope_net is not None else "across networks"
+                    return (
+                        cleaned,
+                        "unknown",
+                        "raw_unmatched",
+                        0.0,
+                        f"ambiguous alias match {where} for {cleaned!r}: {exc}",
+                    )
                 if alias_hit is not None:
                     hit_net, hit_host = alias_hit
                     out_net = hit_net if hit_net in {"eth", "ib", "nvl"} else "unknown"
