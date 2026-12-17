@@ -1,30 +1,81 @@
-# Public bootstrap template.  Documentation IP/MAC values and locked
-# credentials below are deliberately non-production defaults; replace them in
-# each local project before strict setup/load.
+# Public bootstrap template (01-global.yaml).
+# Documentation IP/MAC values and locked credentials below are deliberately
+# non-production defaults (RFC 5737 / 02:00:xx locally-administered MACs);
+# replace them in each local project before strict setup/load.
+#
+# 配置标注约定：
+#   - 未注释字段：当前已支持且作为默认骨架生效的基础配置；
+#   - 注释标 [已支持·可选]：当前版本已实现，按项目实际需求取消注释启用；
+#   - 注释标 [规划支持·v3.1.xx]：后续版本（.16 / .21 / .22 / .23）将启用的配置，
+#     当前保持注释以确保现有严格 schema 校验 100% 通过。
+
 schema_version: 2
+
 common:
   mgmt:
-    # Optional online Issue Tracker sync, disabled by default. When enabled,
-    # every collection is followed by syncing its link results into the online
-    # document: spreadsheet_id is the ID in the document URL (matching
-    # [A-Za-z0-9_-]{20,}); credentials names the Google service account JSON
-    # kept in this project directory (default cre.json, mode 600), never in git.
-    # publish_every_cycles defaults to 1.
+    # -------------------------------------------------------------------------
+    # 1) 在线 Issue Tracker 同步（Google Sheets）
+    #    仅同步 3 张业务表：ETH&IB Switch、ETH Cabling、IB Cabling（含底层 Import 计次表）。
+    #    开启时将 status 改为 enabled，填写 spreadsheet_id，并将 Google 服务账号密钥
+    #    cre.json（权限 0600，普通文件，不进 Git）放入本项目目录 DAY0-Prepare/<project>/cre.json。
+    # -------------------------------------------------------------------------
     issue-tracker:
       status: disabled
+      # [已支持·可选] status 为 enabled 时必填：Google Sheet URL 中 /d/ 与 /edit 之间的文档 ID
+      # spreadsheet_id: '<Google_Spreadsheet_ID_20_chars_or_more>'
+      # The following id is based on Google Spreadsheet example: 
+      # https://docs.google.com/spreadsheets/d/1A9IOa3jNXqDfh4B3cllI5q18f9FwMx8U4xQE2gIffO0/edit?gid=552996974#gid=552996974
+      # spreadsheet_id: '1A9IOa3jNXqDfh4B3cllI5q18f9FwMx8U4xQE2gIffO0'
+      # [已支持·可选] 项目目录下的服务账号密钥文件名（默认 cre.json；disabled 时勿开启此键）
+      # credentials: cre.json
+
+      # [已支持·可选] 每隔多少轮采集执行一次在线同步（整数 >= 1，默认 1）
+      # publish_every_cycles: 1
+      # [规划支持·v3.1.22 P10] 访问 Google OAuth/Sheets 的代理（支持 http://、socks5:// 本地 DNS、socks5h:// 远端代理解析 DNS）
+      # google_proxy: 'socks5h://192.0.2.100:1080'
+      # [规划支持·v3.1.22 P10] 多实例隔离标识（写入线上表格 Instance 列，默认留空单实例）
+      # instance: 'pod1'
+
+    # -------------------------------------------------------------------------
+    # 2) 管理服务器 DHCP 服务（关闭时 ztp.status 也必须同步设为 disabled）
+    # -------------------------------------------------------------------------
     dhcp-server:
       status: enabled
       package: isc-dhcp-server
+
+    # -------------------------------------------------------------------------
+    # 3) 管理服务器 HTTP 服务（status: enabled 时必须显式指定本机可达的服务 IPv4）
+    # -------------------------------------------------------------------------
     http:
       status: enabled
-      # Replace with this management host's explicit HTTP service IPv4.
-      address: 203.0.113.80
+      # [已支持] 支持写单个本机服务 IPv4，或多管理网出口下写成 IPv4 列表：
+      address: 
+      - 203.0.113.80
+      - 198.51.100.80
       http_root: /var/www/html
       package: apache2
-      port: 80
+      port: 8080
+      # [规划支持·v3.1.22 P1] 独立运行的 Fabric Studio Web 入口 URL（配置后展示在 HTTP 首页，勿写 localhost）
+      # fabricstudio_web_url: 'https://203.0.113.80:8443'
+
+    # -------------------------------------------------------------------------
+    # 4) ZTP 自动开局入口前缀（启用时 dhcp-server.status 也必须同步设为 enabled）
+    # -------------------------------------------------------------------------
     ztp:
       status: enabled
       ztp_url_prefix: /ztp
+
+    # -------------------------------------------------------------------------
+    # 5) [规划支持·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
+    # -------------------------------------------------------------------------
+    # execution-trace:
+    #   status: disabled          # disabled | enabled（亦可通过 tools/exec_trace.py on|off 动态热启停）
+    #   max_mb: 200               # sessions/periodic/crashes 三池总磁盘上限（MB，默认 200）
+    #   dir: /var/tmp/http-trace  # 可选自定义 0700 目录（须在 Apache DocumentRoot 外；默认 <项目>/99-output-trace/）
+
+  # ---------------------------------------------------------------------------
+  # 交换机跨网络族公共系统基线（会被合并进下方 switches 各族的 system 段）
+  # ---------------------------------------------------------------------------
   switch:
     system:
       config:
@@ -34,29 +85,45 @@ common:
         server:
         - 192.0.2.53
         - 198.51.100.53
+        # [已支持·可选] 全局默认 DNS 搜索域（也可在下方 switches[].eth.system.dns.domain 单独指定）
+        # domain: example.invalid
       ntp:
+        # [已支持] 每项可写简单主机/IP 字符串，或单键映射定制 iburst / state（仅接受字符串 'enabled' | 'disabled'）：
+        #   - 203.0.113.123:
+        #       iburst: disabled
+        #       state: enabled
         server:
         - 192.0.2.123
         - 198.51.100.123
         - 203.0.113.123
       date-time:
+        # 同时作为监控页面（monitor.html）的默认显示时区（例如 Asia/Shanghai 或 Etc/UTC）
         timezone: Etc/UTC
+
 switches:
+# =============================================================================
+# 1) 以太网交换机（Cumulus Linux：涵盖 eth / eth_spx / air，未单独声明 spx 段时亦含 spx）
+# =============================================================================
 - eth:
     version: 5.16.4
+    # [规划支持·v3.1.22 P1] 交换机 YAML 配置来源策略及完整可选参数：
+    #   source        : built-in（默认，本仓内置模板+CSV生成）| fabricstudio（内置 Fabric Studio 生成后自动合并受管底座）| external（导入现成完整 <hostname>.yaml，原字节保真）
+    yaml-file:
+      source: built-in
+      # --- (A) 当 source: external 时的可选参数 ---
+      # dir: import-configs/eth                   # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/eth 下最新 YYYYMMDD_HHMMSS 批次）
+      # --- (B) 当 source: fabricstudio（ETH Control 网络子引擎）时的可选参数 ---
+      # input: fabricstudio/eth-inventory.xlsx    # Control 网络规划工作簿（.xlsx 或 plan.json；未填默认查找 fabricstudio/eth-inventory.xlsx）
+      # site: site01                              # 站点标识名（[A-Za-z0-9_.-]{1,80}；未填默认取当前项目目录名）
+      # cluster_config: fabricstudio/cluster.yaml # 可选站点规则配置（如 description_include_peer_port、validation 例外）
+      # group_contract: fabricstudio/inventory.ini # 可选自定义设备组层级契约（未填使用内置默认 inventory.ini）
     mlag:
       init-delay: 20
       priority:
       - 100
       - 200
-      # Optional VXLAN active-active shared-address overrides, commented out so
-      # setup and config generation do not refuse a project without MLAG pairs
-      # for an override that matches nothing.  Without an override each
-      # VXLAN active-active MLAG pair (the rows of 02-devices_config.csv that share
-      # one bond_mac) uses the next IPv4 after the larger of its peer loopbacks.
-      # Uncomment only when that automatic address conflicts, and list only the
-      # bond_mac of such a pair: an entry that matches no VXLAN active-active MLAG
-      # pair in the CSV stops setup and config generation.
+      # [已支持·可选] VXLAN active-active MLAG 共享 Anycast IP 显式覆盖（无 MLAG 对或无需覆盖时请保持注释，
+      # 否则未匹配到 CSV 中 bond_mac 对的条目会阻断 setup 与配置生成）：
       # shared-addresses:
       # - bond-mac: '02:00:00:ff:01:ff'
       #   anycast-ip: 192.0.2.201
@@ -68,6 +135,8 @@ switches:
           stp:
             priority: 4096
     vrr:
+      # schema_version: 2 项目级 VRR 策略（base_mac 须为低 16 bit 为 0 的本地管理单播 MAC；
+      # gateway_ip 支持 subnet_maximum | subnet_minimum | null，默认 subnet_maximum）
       base_mac: 02:00:5e:01:00:00
       gateway_ip: subnet_maximum
     services:
@@ -92,10 +161,17 @@ switches:
           cumulus:
             full-name: cumulus,,,
             hashed-password: "'*'"
+          # [已支持·可选] 额外 Cumulus 本地运维账户（用户名限 [a-z_][a-z0-9_-]{0,31}，必填 role 与 hashed-password）：
+          # netops:
+          #   full-name: 'NetOps Admin'
+          #   role: system-admin
+          #   hashed-password: "'*'"
       ntp:
         vrf: mgmt
       dns:
         vrf: mgmt
+        # [已支持·可选] Cumulus 专属 DNS 搜索域
+        # domain: oob.example.invalid
     vrf:
       default:
         router:
@@ -113,8 +189,29 @@ switches:
       - oobnet: 198.51.100.0/24
         max-prefix-len: 29
         min-prefix-len: 20
+
+# =============================================================================
+# 2) [已支持镜像检查 / 规划完整分流·v3.1.22 P1] 独立计算网以太网交换机（type=spx 与 eth 使用不同 Cumulus 版本时启用）
+# =============================================================================
+# - spx:
+#     version: 5.19.0
+#     yaml-file:
+#       source: fabricstudio                  # built-in | fabricstudio | external
+#       # --- (A) 当 source: fabricstudio（SPX Two-tier 计算网子引擎）时的可选参数 ---
+#       input: fabricstudio/spx-two-tier.yaml # SPX 规模规划 .yaml 或可回导 LLD_Import.xlsx（未填默认查找 fabricstudio/spx.yaml）
+#       # planes: [0, 1]                      # 可选：仅建模导出指定 Plane 列表（未填默认导出全部 Plane）
+#       # --- (B) 当 source: external 时的可选参数 ---
+#       # dir: import-configs/spx             # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/spx 下最新 YYYYMMDD_HHMMSS 批次）
+
+# =============================================================================
+# 3) InfiniBand 交换机（NVOS：涵盖 ib）
+# =============================================================================
 - ib:
-    version: 25-02-8008
+    version: 25-03-2008
+    # [规划支持·v3.1.22 P1] IB 交换机 YAML 配置来源策略（built-in | external）
+    # yaml-file:
+    #   source: built-in                      # built-in | external
+    #   dir: import-configs/ib                # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/ib 下最新 YYYYMMDD_HHMMSS 批次）
     system:
       aaa:
         user:
@@ -125,8 +222,62 @@ switches:
           state: disabled
       ztp:
         config-save: enabled
+      # [已支持·可选] NVOS DNS / NTP 显式指定 VRF（如 mgmt；不配时不默认注入 mgmt）
+      # dns:
+      #   vrf: mgmt
+      # ntp:
+      #   vrf: mgmt
+    # [已支持·可选] IB 交换机多跳 OS / BIOS / CPLD / SSD 升级路线声明（供 xdr-upgrade/upgrade.py 与 os-image-download.py 使用；
+    # 最后一跳 OS 版本须等于上方 ib.version）：
+    # upgrade:
+    #   package_dir: /var/www/html
+    #   packages:
+    #     os:
+    #       sub_dir: image
+    #       files:
+    #       # 支持单包阶段，或用 alternatives 声明同一必经阶段的多个候选包（2..64 个）：
+    #       - file: nvos-amd64-25.02.6077.bin
+    #         version: 25-02-6077
+    #       - file: nvos-amd64-25.02.7002.bin
+    #         version: 25-02-7002
+    #       - alternatives:
+    #         - file: nvos-amd64-25.02.8008.bin
+    #           version: 25-02-8008
+    #         - file: nvos-amd64-25.02.8010.bin
+    #           version: 25-02-8010
+    #       - alternatives:
+    #         - file: nvos-amd64-25.03.1014.bin
+    #           version: 25-03-1014
+    #         - file: nvos-amd64-25.03.1015.bin
+    #           version: 25-03-1015
+    #       - file: nvos-amd64-25.03.2008.bin
+    #         version: 25-03-2008
+    #     bios:
+    #       sub_dir: firmware
+    #       file: 0ACQF.cab
+    #       version: 0ACQF_06.01.009
+    #       # [规划支持·v3.1.21 REQ-BIOS-AUTO] 无 BMC 交换机（如 Q3400-RA）随 NVOS 内置固件自动升 BIOS：
+    #       # 支持 (a) 仅 auto_update: true + version；(b) 仅 file + version；(c) 两者同配（先 auto_update，未达标再用 file 兜底）
+    #       # auto_update: true
+    #     cpld:
+    #       sub_dir: firmware
+    #       burn:
+    #         file: FUI000643_BURN_BM_CPLD000232_REV0900_CPLD000383_REV1001_CPLD000389_REV0600_CPLD000368_REV0300_CPLD000389_REV0600_CPLD000368_REV0300_OPN.vme
+    #       refresh:
+    #         file: FUI000643_REFRESH_BM_CPLD000232_REV0900_CPLD000383_REV1001_CPLD000389_REV0600_CPLD000368_REV0300_CPLD000389_REV0600_CPLD000368_REV0300_OPN.vme
+    #     ssd:
+    #       # 仅用于升级前后 SSD 固件版本信息性比对，不执行 SSD 烧录
+    #       version: 'CE00A474'
+
+# =============================================================================
+# 4) NVLink 交换机（NVOS：涵盖 nvl）
+# =============================================================================
 - nvl:
     version: 25.02.4347
+    # [规划支持·v3.1.22 P1] NVLink 交换机 YAML 配置来源策略（built-in | external）
+    # yaml-file:
+    #   source: built-in                      # built-in | external
+    #   dir: import-configs/nvl               # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/nvl 下最新 YYYYMMDD_HHMMSS 批次）
     system:
       aaa:
         user:
@@ -137,27 +288,49 @@ switches:
           state: disabled
       ztp:
         config-save: enabled
-# Optional UFM servers (R-013), commented out so a project without UFM is
-# unchanged.  For a project with UFM, uncomment and replace every documentation
-# address; the format is described in infiniband/bringup/ufm-setup-upgrade/README.md.
-# vip (the HA address, two nodes only) sits in the server_ufm rows' management
-# subnet, and so does an ipmi address written without a gateway; the other
-# interface addresses must not overlap that subnet.  version is optional: only a
-# declared version upgrades the UFM.
+    # [规划支持·v3.1.22 P11] NVSW 交换机 OS / BIOS / CPLD 统一升级路线声明（复用 upgrade.py，低速出口支持同 Rack 单层接力）：
+    # upgrade:
+    #   package_dir: /var/www/html
+    #   packages:
+    #     os:
+    #       sub_dir: image
+    #       files:
+    #       - file: nvos-amd64-25.02.4347.bin
+    #         version: 25.02.4347
+    #     bios:
+    #       sub_dir: firmware
+    #       file: 0ACQF.cab
+    #       version: 0ACQF_01.04.0006
+    #       auto_update: true
+    #     cpld:
+    #       sub_dir: firmware
+    #       burn:
+    #         file: CPLD000465_REV0600_FUI0001_BURN_example.vme
+    #       refresh:
+    #         file: CPLD000465_REV0600_FUI0001_REFRESH_example.vme
+
+# =============================================================================
+# 5) [已支持·可选] UFM HA 主备服务器集群配置（R-013；无 UFM 的项目保持注释即可）
+#    启用时取消注释并替换全部示例 IP：vip 须位于 devices_config.csv 中 server_ufm 管理子网内，其他业务接口不得与管理子网重叠；
+#    声明 version 时启用 UFM 版本升级；监控采集从 servers[].ufm.vip 读取 HA VIP。
+# =============================================================================
 # servers:
 #   - ufm:
 #       version: "2.6.1-5"
-#       vip: 192.0.2.20
+#       vip: 10.10.1.10
 #       interfaces:
 #         alias:
 #           eth0: eno8303
+#           eth1: eno8403
 #         primary:
 #           ipmi:
-#             address: 192.0.2.21/26
-#           eno8403: 192.0.2.129/30
-#           ib0: 192.0.2.193/27
+#             address: 10.10.2.101/26
+#           eno8403: 192.168.1.1/30
+#           ib0: 100.126.255.1/16
+#           ib1: 100.126.255.2/16
 #         secondary:
 #           ipmi:
-#             address: 192.0.2.22/26
-#           eno8403: 192.0.2.130/30
-#           ib0: 192.0.2.194/27
+#             address: 10.10.2.102/26
+#           eno8403: 192.168.1.2/30
+#           ib0: 100.126.255.3/16
+#           ib1: 100.126.255.4/16

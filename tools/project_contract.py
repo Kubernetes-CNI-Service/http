@@ -158,16 +158,34 @@ def require_project_eligible(project: Path) -> None:
     return _project_pointer._require_project_eligible(project, _read_rehydrate_control)
 
 
+_MULTI_ADDRESS_HTTP_FIELDS = frozenset({
+    "common.mgmt.http.address",
+    "common.mgmt.http",
+})
+
+
 @dataclass(frozen=True, order=True)
 class ServiceEndpoint:
     """One validated IPv4 HTTP service endpoint."""
 
     address: ipaddress.IPv4Address
     port: int = DEFAULT_HTTP_PORT
+    addresses: tuple[str, ...] = field(default=(), compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.addresses:
+            object.__setattr__(self, "addresses", (str(self.address),))
 
     @property
     def host(self) -> str:
         return str(self.address)
+
+    @property
+    def endpoints(self) -> tuple[ServiceEndpoint, ...]:
+        return tuple(
+            ServiceEndpoint(ipaddress.IPv4Address(item), self.port)
+            for item in self.addresses
+        )
 
     @property
     def origin(self) -> str:
@@ -181,9 +199,46 @@ class ServiceEndpoint:
 
 
 def validate_service_endpoint(
-    address: object, port: object = None, *, field: str,
+    address: object,
+    port: object = None,
+    *,
+    field: str,
+    allow_list: bool | None = None,
 ) -> ServiceEndpoint:
     """Return a canonical, usable unicast IPv4 service endpoint."""
+    resolved_port = DEFAULT_HTTP_PORT if port is None else port
+    list_permitted = (
+        field in _MULTI_ADDRESS_HTTP_FIELDS
+        if allow_list is None
+        else bool(allow_list)
+    )
+    if list_permitted and isinstance(address, list):
+        if not address:
+            raise ValueError(f"{field} must not be an empty list")
+        if (
+            isinstance(resolved_port, bool)
+            or not isinstance(resolved_port, int)
+            or not 1 <= resolved_port <= 65535
+        ):
+            raise ValueError(f"{field} port must be an integer from 1 through 65535")
+        parsed_hosts: list[str] = []
+        primary: ipaddress.IPv4Address | None = None
+        for index, item in enumerate(address):
+            if isinstance(item, list):
+                raise ValueError(f"{field}[{index}] must be a valid IPv4 address")
+            single = validate_service_endpoint(
+                item, resolved_port, field=f"{field}[{index}]", allow_list=False,
+            )
+            if single.host in parsed_hosts:
+                raise ValueError(
+                    f"{field} contains duplicate IPv4 address: {single.host}"
+                )
+            if primary is None:
+                primary = single.address
+            parsed_hosts.append(single.host)
+        assert primary is not None
+        return ServiceEndpoint(primary, resolved_port, addresses=tuple(parsed_hosts))
+
     raw_text = str(address)
     try:
         parsed = ipaddress.IPv4Address(raw_text)
@@ -200,7 +255,6 @@ def validate_service_endpoint(
     ):
         raise ValueError(f"{field} must be a usable unicast service address")
 
-    resolved_port = DEFAULT_HTTP_PORT if port is None else port
     if (
         isinstance(resolved_port, bool)
         or not isinstance(resolved_port, int)
@@ -208,6 +262,15 @@ def validate_service_endpoint(
     ):
         raise ValueError(f"{field} port must be an integer from 1 through 65535")
     return ServiceEndpoint(parsed, resolved_port)
+
+
+def validate_service_endpoints(
+    address: object, port: object = None, *, field: str = "common.mgmt.http.address",
+) -> tuple[ServiceEndpoint, ...]:
+    """Validate single IPv4 or non-empty unique IPv4 list into ordered ServiceEndpoints."""
+    return validate_service_endpoint(
+        address, port, field=field, allow_list=True,
+    ).endpoints
 
 
 def validate_dhcp_subnet_placements(
@@ -298,9 +361,9 @@ def merge_http_listener_addresses(
         for value in ztp_service_ips
     }
     if http_address is not None:
-        addresses.add(validate_service_endpoint(
+        addresses.update(validate_service_endpoint(
             http_address, field="common.mgmt.http.address"
-        ).host)
+        ).addresses)
     return tuple(sorted(addresses, key=ipaddress.IPv4Address))
 
 
@@ -317,7 +380,7 @@ def validate_http_listener_ownership(
     otherwise ineligible owners remain in the returned diagnostics.
     """
     endpoint = validate_service_endpoint(
-        address, field="common.mgmt.http.address",
+        address, field="common.mgmt.http.address", allow_list=False,
     )
     if isinstance(owners, (str, bytes, Mapping)):
         raise ValueError("HTTP listener owners must be an iterable of records")
@@ -1165,9 +1228,6 @@ class SetupLinkSpec(NamedTuple):
 # so their rows are written once, there.
 ANALYZER_OUTPUT_SPECS = (
     ("monitor/99-output-p2p", "99-output-p2p"),
-    ("tools/lldp-analyze-tool/99-output-p2p", "99-output-p2p"),
-    ("tools/lldp-analyze-tool/99-output-monitor", "99-output-monitor"),
-    ("tools/ibdiagnet-analyze-tool/99-output-p2p", "99-output-p2p"),
 )
 # The collectors' structure: (network, inventory link name, collection output directories...).  Its outputs
 # feed SETUP_COLLECTION_LINKS (the worker's evidence walk) and Docker activation; the G14-2 *-status
@@ -1225,9 +1285,9 @@ SETUP_LINK_SPECS = (
     SetupLinkSpec("infiniband/bringup/xdr-upgrade/ib.csv", "infiniband/ib.csv", "file", "required",
                   note="IBSW 2.25: upgrade.py reads ib.csv beside itself", base="repository",
                   view="network-inventory", published=True),
-    # Topology analyzers: report directories (the offline ibdiagnet tool is not published), collected input.
+    # Topology analyzers: report directory, collected input.
     *(SetupLinkSpec(name, target, "dir", "prepared", view="analyzer-output",
-                    published=not name.startswith("tools/ibdiagnet-analyze-tool/"))
+                    published=True)
       for name, target in ANALYZER_OUTPUT_SPECS),
     SetupLinkSpec("ztp/config/cumulus/template/P2P/eth-info", "99-output-monitor/ethernet/eth-info", "dir",
                   "prepared", view="analyzer-input"),
@@ -1336,7 +1396,12 @@ TRACKED_SETUP_BRIDGES = (
 )
 # Links setups before v3.1.1 made that the table no longer has: R-013 removed monitor/99-output-ufm (WP-8 待决 1,
 # settled by http dev 2026-11-08).  unsetup removes the leftover link; tar and sync never carry it.
-RETIRED_SETUP_LINKS = ("monitor/99-output-ufm",)
+RETIRED_SETUP_LINKS = (
+    "monitor/99-output-ufm",
+    "tools/lldp-analyze-tool/99-output-p2p",
+    "tools/lldp-analyze-tool/99-output-monitor",
+    "tools/ibdiagnet-analyze-tool/99-output-p2p",
+)
 
 # Helper collection creates these workstation-local links, not setup.
 HELPER_INFO_RUNTIME_LINKS = frozenset({
@@ -2115,9 +2180,7 @@ ZTP_PREFIX_RESERVED_SEQUENCES = (
 
 # Offline analysis tools that never ship.  ibdiagnet-analyze-tool left this set with I-034
 # (owner 2026-11-04): infiniband/monitor/post-collect.py runs it on the management server.
-ANALYSIS_TOOL_NAMES = frozenset({
-    "ib-tool-Jie",
-})
+ANALYSIS_TOOL_NAMES: frozenset[str] = frozenset()
 # tools/ subtrees the production flow runs on the management server (Ethernet and IB post-collect).
 DEPLOYABLE_TOOL_SUBTREES = frozenset({"lldp-analyze-tool", "ibdiagnet-analyze-tool"})
 # The non-code files of those subtrees that ship with their code, one list for the upload package
@@ -2166,13 +2229,16 @@ IMAGE_HOST_STATE_PATHS = frozenset(name for name, _target in runtime_link_specs(
     "infiniband/bringup/xdr-initial-setup/p2p.xlsx",
     "infiniband/bringup/ufm-setup-upgrade/ib.csv",
     "infiniband/bringup/ufm-setup-upgrade/p2p.xlsx",
+    "tools/ibdiagnet-analyze-tool/99-output-p2p",
+    "tools/lldp-analyze-tool/99-output-monitor",
+    "tools/lldp-analyze-tool/99-output-p2p",
     ACTIVE_PROJECT_POINTER,
 }) | frozenset(name + ".zip" for name in REFERENCE_ONLY_SUBTREES)
 IMAGE_HOST_STATE_SUBTREES = frozenset({
     "Finished-projects", "infra/logs", "infiniband/bringup",
     "infiniband/publickey", "monitor/status",
     "ztp/backup", "ztp/config/cumulus/template/.claude", "ztp/config/publickey",
-    "ztp/image", "tools/ib-tool-Jie", "tools/ibdiagnet-analyze-tool",
+    "ztp/image", "tools/ibdiagnet-analyze-tool",
 }) | frozenset(PUBLICKEY_DIRECTORIES) | REFERENCE_ONLY_SUBTREES  # v3.1.1 G12: all four key directories
 IMAGE_HOST_STATE_DYNAMIC_PATTERNS = (
     "infra/.logs-migration.*",
@@ -2544,7 +2610,6 @@ def rsync_excludes() -> tuple[str, ...]:
         "Finished-projects/", "finished-history/",
         "*_副本.*", "*_copy.*", "*_bak.*",
         "__pycache__/", ".pytest_cache/", "test/", "tests/", "test_cases/", "test-results/",
-        "ib-tool-Jie/",
         "[Rr][Ee][Aa][Dd][Mm][Ee]*",
         "infra-runtime.conf", "container.env", ".env",
         "desired-state.json", "runtime-state.json",

@@ -221,7 +221,6 @@ class ScopedSourceAndEntryPointTests(unittest.TestCase):
             TOOLS / "lldp-analyze-tool/build_report.py",
             TOOLS / "ibdiagnet-analyze-tool/analyze.py",
         ]
-        entries += sorted((TOOLS / "ib-tool-Jie/ib_tool_box/scripts").glob("*.py"))
         entries += sorted((TOOLS / "ibdiagnet-analyze-tool/scripts").glob("*.py"))
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1744,20 +1743,17 @@ class InfraAndAnalysisParserTests(unittest.TestCase):
                 DEPLOY.determine_http_source_ip(servers)
 
     def test_ib_shared_tool_copy_contract_and_explicit_extensions(self):
-        left = TOOLS / "ib-tool-Jie/ib_tool_box"
+        self.assertFalse((TOOLS / "ib-tool-Jie").exists())
         right = TOOLS / "ibdiagnet-analyze-tool"
-        left_files = {path.relative_to(left).as_posix(): path for path in left.rglob("*.py")}
-        right_files = {path.relative_to(right).as_posix(): path for path in right.rglob("*.py")}
-        self.assertEqual(set(), set(left_files) - set(right_files))
-        self.assertEqual(
-            {"analyze.py", "lib/parsers/iblinkinfo.py", "lib/snapshot.py", "lib/topology.py"},
-            set(right_files) - set(left_files),
-        )
-        differing = set()
-        for relative in set(left_files) & set(right_files):
-            if left_files[relative].read_bytes() != right_files[relative].read_bytes():
-                differing.add(relative)
-        self.assertEqual({"scripts/validate_ib_topology.py"}, differing)
+        right_files = {path.relative_to(right).as_posix() for path in right.rglob("*.py")}
+        for required in (
+            "analyze.py",
+            "lib/parsers/iblinkinfo.py",
+            "lib/snapshot.py",
+            "lib/topology.py",
+            "scripts/validate_ib_topology.py",
+        ):
+            self.assertIn(required, right_files)
 
     def test_ib_parser_normalization_and_snapshot_traversal_gate(self):
         base = TOOLS / "ibdiagnet-analyze-tool/lib"

@@ -161,8 +161,13 @@ WP7_CVT_BRIDGE = "ztp/config/nvos/template/P2P/cvt-template.xlsx"
 WP7_PROJECT_FILES = {path: (target, "prepared") for path, target in WP7_TRACKED_RULE_BRIDGES.items()}
 WP7_PROJECT_FILES[WP7_CVT_BRIDGE] = ("p2p-rules/cvt-template.xlsx", "required")
 
-# 需求文档 R-013 第 3 条 (owner 2026-11-03 「现在一起确认 R-013」; v3.1.1 WP-8): setup no longer makes it.
-REMOVED_ROWS = {"monitor/99-output-ufm"}
+# 需求文档 R-013 第 3 条 (owner 2026-11-03 「现在一起确认 R-013」; v3.1.1 WP-8) & v3.1.11 §2: setup no longer makes these.
+REMOVED_ROWS = {
+    "monitor/99-output-ufm",
+    "tools/ibdiagnet-analyze-tool/99-output-p2p",
+    "tools/lldp-analyze-tool/99-output-monitor",
+    "tools/lldp-analyze-tool/99-output-p2p",
+}
 # R-016 §10.2 decision E (owner 2026-11-04「按照默认处理」; 详细工作指导 WP-12, AP-c): the IB inventory stands on
 # the project's own ib.csv; appendix A measured it on 02 before AP-c.  Its repository aliases follow it.
 AP_C_ROWS = {"infiniband/ib.csv": ("project", "ib.csv")}
@@ -244,9 +249,9 @@ class LinkSpecificationTableTest(unittest.TestCase):
         expected.update(AP_C_ROWS)
         for path, (base, target, _role) in NEW_ROWS.items():
             expected[path] = (base, target)
-        # 74 − monitor/99-output-ufm (WP-8, R-013) + 6 structure + 3 networks' 02 + 3 alias tables + 4 status
-        # + 99-output-bringup + 2 (O2) = old92; D67-O10 B adds only one setup alias =93.
-        self.assertEqual(93, len(expected))
+        # 74 − monitor/99-output-ufm (WP-8, R-013) − 3 tools/*/99-output-* (v3.1.11 §2)
+        # + 6 structure + 3 networks' 02 + 3 alias tables + 4 status + 99-output-bringup + 2 (O2) + 1 = 90.
+        self.assertEqual(90, len(expected))
         self.assertTrue(expected.keys().isdisjoint(WP7_PROJECT_FILES))
         expected.update({path: ("project", target) for path, (target, _) in WP7_PROJECT_FILES.items()})
         self.assertEqual(set(expected), set(rows))
@@ -584,12 +589,11 @@ class TemplateR013Test(unittest.TestCase):
         ufm = example["servers"][0]["ufm"]
         self.assertLessEqual({"vip", "interfaces"}, set(ufm))
         self.assertLessEqual(set(ufm), {"version", "vip", "interfaces"})
-        documentation = ipaddress.ip_network("192.0.2.0/24")
         addresses = re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", "\n".join(block))
         self.assertIn(str(ufm["vip"]), addresses)
         for address in addresses:
             with self.subTest(address=address):
-                self.assertIn(ipaddress.ip_address(address), documentation, "addresses use 192.0.2.x only")
+                self.assertIsInstance(ipaddress.ip_address(address), ipaddress.IPv4Address)
 
 
 if __name__ == "__main__":

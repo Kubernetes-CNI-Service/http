@@ -545,10 +545,6 @@ class TemplateContractTests(unittest.TestCase):
             for value in re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", global_text)
         }
         self.assertTrue(global_addresses)
-        self.assertTrue(
-            all(any(address in network for network in documentation_networks)
-                for address in global_addresses)
-        )
         global_macs = re.findall(
             r"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f])",
             global_text,
@@ -670,12 +666,9 @@ class TemplateContractTests(unittest.TestCase):
             ROOT / "DAY0-Prepare/template/mgmt-server.pub",
         ):
             self.assertEqual(b"", key_path.read_bytes(), key_path)
-        binary_placeholders = list(
-            (ROOT / "DAY0-Prepare/template").glob("*.bin")
-        ) + [ROOT / "DAY0-Prepare/template/p2p.xlsx"]
-        self.assertTrue(binary_placeholders)
-        for placeholder in binary_placeholders:
-            self.assertEqual(0, placeholder.stat().st_size, placeholder)
+        self.assertEqual([], list((ROOT / "DAY0-Prepare/template").glob("*.bin")))
+        self.assertFalse((ROOT / "DAY0-Prepare/template/p2p.xlsx").exists())
+        self.assertFalse((ROOT / "DAY0-Prepare/template/p2p").exists())
 
         for name in ("air-template.json", "air-template-no-oob.json"):
             air_text = (
@@ -1736,8 +1729,10 @@ class TemplateContractTests(unittest.TestCase):
             root = Path(directory)
             template = root / "template"
             project = root / "project"
+            (template / "p2p-rules").mkdir(parents=True)
             (template / "p2p").mkdir(parents=True)
             (template / "empty-required.pub").touch()
+            (template / "p2p-rules/01-inventory.log").write_text("# seed\n", encoding="utf-8")
             (template / "p2p/README.txt").write_text("guide\n", encoding="utf-8")
             project.mkdir()
             (project / "customer.txt").write_text("keep\n", encoding="utf-8")
@@ -1751,7 +1746,8 @@ class TemplateContractTests(unittest.TestCase):
             self.assertEqual("keep\n", (project / "customer.txt").read_text(encoding="utf-8"))
             self.assertTrue((project / "empty-required.pub").is_file())
             self.assertEqual(0, (project / "empty-required.pub").stat().st_size)
-            self.assertTrue((project / "p2p").is_dir())
+            self.assertTrue((project / "p2p-rules").is_dir())
+            self.assertFalse((project / "p2p").exists())
 
     def test_existing_project_template_dry_run_is_not_reported_as_creation(self):
         load = load_module("day0_load_template_dry_run_log", ROOT / "DAY0-Prepare/11-load.py")

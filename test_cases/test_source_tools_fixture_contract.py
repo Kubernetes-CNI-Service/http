@@ -44,11 +44,20 @@ class SourceToolsFixtureContractTests(unittest.TestCase):
         helper = self.helper()
         self.assertEqual(EXPECTED_RUNTIME_PATHS, helper.OPERATOR_RUNTIME_LINKS)
         tree = ast.parse((ROOT / "tools/project_contract.py").read_bytes())
-        assignment = next(n for n in tree.body if isinstance(n, ast.Assign)
-                          and any(isinstance(t, ast.Name) and t.id == "ANALYZER_OUTPUT_SPECS"
-                                  for t in n.targets))
-        declared = frozenset(path[len("tools/"):] for path, _ in ast.literal_eval(assignment.value)
-                             if path.startswith("tools/"))
+        analyzer_assign = next(n for n in tree.body if isinstance(n, ast.Assign)
+                               and any(isinstance(t, ast.Name) and t.id == "ANALYZER_OUTPUT_SPECS"
+                                       for t in n.targets))
+        retired_assign = next(n for n in tree.body if isinstance(n, ast.Assign)
+                              and any(isinstance(t, ast.Name) and t.id == "RETIRED_SETUP_LINKS"
+                                      for t in n.targets))
+        declared = frozenset(
+            path[len("tools/"):]
+            for path in (
+                *(p for p, _ in ast.literal_eval(analyzer_assign.value)),
+                *ast.literal_eval(retired_assign.value),
+            )
+            if path.startswith("tools/")
+        )
         self.assertEqual(EXPECTED_RUNTIME_PATHS, declared)
 
     def test_regular_tree_keeps_original_copytree_bytes_modes_and_mtimes(self):
