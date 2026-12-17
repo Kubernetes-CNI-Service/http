@@ -2332,6 +2332,7 @@ def load_device_types(
             method_index = fields.index("config_method") if "config_method" in fields else None
             types: set[str] = set()
             scoped_methods: dict[tuple[str, str], tuple[str, str]] = {}
+            seen_full_hostnames: dict[str, tuple[int, str]] = {}
             seen_hostnames: dict[tuple[str, str], tuple[int, str]] = {}
             seen_eth0_addr: dict[str, tuple[int, str]] = {}
             seen_eth0_mac: dict[str, tuple[int, str]] = {}
@@ -2363,6 +2364,13 @@ def load_device_types(
                     )
                 if kind not in VALID_TYPES:
                     raise LoadError(f"devices_config.csv 第 {lineno} 行 type={kind!r} 无效")
+                full_hostname_key = hostname.casefold()
+                if full_hostname_key in seen_full_hostnames:
+                    prev_line, prev_host = seen_full_hostnames[full_hostname_key]
+                    raise LoadError(
+                        f"devices_config.csv hostname 重复"
+                        f"（首次第 {prev_line} 行 {prev_host}）：{hostname}"
+                    )
                 net = device_identity.device_network_from_type(kind)
                 try:
                     hostname_key = device_identity.scoped_short_key(net, hostname)
@@ -2376,6 +2384,7 @@ def load_device_types(
                         f"devices_config.csv hostname 重复（同网络 {net} 短名冲突，"
                         f"首次第 {prev_line} 行 {prev_host}）：{hostname}"
                     )
+                seen_full_hostnames[full_hostname_key] = (lineno, hostname)
                 seen_hostnames[hostname_key] = (lineno, hostname)
                 # server_ufm leaves every column after eth0_mac empty and has no
                 # executor in this repo, so (like eth_jump) it declares no method.
@@ -8687,11 +8696,18 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
             eth1_mac_col = header.index("eth1_mac")
         except ValueError as exc:
             raise LoadError(f"统一 release 无法读取设备身份列：{exc}") from exc
+        seen_full: set[str] = set()
         seen: set[tuple[str, str]] = set()
         for lineno, row in enumerate(reader, 2):
             row = [str(item or "").strip() for item in row]
             if not any(row):
                 continue
+            raw_hostname = row[hostname_col] if hostname_col < len(row) else ""
+            if raw_hostname:
+                full_key = raw_hostname.casefold()
+                if full_key in seen_full:
+                    raise LoadError(f"统一 release：hostname 为空或重复：{raw_hostname!r}")
+                seen_full.add(full_key)
             # Server rows are not release devices; a server_ufm row may stop
             # after eth0_mac, so skip them before the identity-width check.
             device_type = row[type_col].casefold() if type_col < len(row) else ""
@@ -10189,6 +10205,87 @@ def _ib_topology_provenance():
     return module
 
 
+def _p2p_standardize():
+    """The unified P2P workbook/BasicData helper shipped in ztp/tools."""
+    candidate = ZTP_DIR / "tools/p2p_standardize.py"
+    path = candidate if candidate.is_file() else (HTTP_ROOT / "ztp/tools/p2p_standardize.py")
+    name = f"_http_p2p_standardize_{abs(hash(os.fspath(path)))}"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise LoadError(f"cannot load P2P standardizer: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def _publish_project_p2p_location_json(
+    project: Path,
+    *,
+    source_identities: dict[str, str] | None = None,
+    effective_devices_csv: Path | None = None,
+) -> Path | None:
+    """Publish `<project>/99-output-p2p/<p2p_stem>-location.json` bound to P2P SHA-256."""
+    canonical_link = project / "p2p.xlsx"
+    if not os.path.lexists(canonical_link):
+        return None
+    try:
+        selected = select_upload_p2p(project)
+    except (OSError, ValueError) as exc:
+        raise LoadError(f"P2P 位置提取来源无效：{exc}") from exc
+    if not selected.is_file():
+        return None
+    expected_p2p = (source_identities or {}).get("p2p")
+    if expected_p2p is not None and _sha256_path(selected) != expected_p2p:
+        raise LoadError("P2P 位置提取输入字节与本次 load 校验的输入不一致")
+    try:
+        with zipfile.ZipFile(selected, "r") as archive:
+            names = set(archive.namelist())
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise LoadError(f"P2P 工作簿压缩包无效：{selected}: {exc}") from exc
+    if "[Content_Types].xml" not in names and not any(
+        entry.startswith("xl/worksheets/") for entry in names
+    ):
+        return None
+
+    p2p_std = _p2p_standardize()
+    csv_candidate = (
+        effective_devices_csv
+        if effective_devices_csv is not None and effective_devices_csv.is_file()
+        else None
+    )
+    if csv_candidate is None:
+        for child in (project / ("02-devices" + "_config.csv"),):
+            if child.is_file():
+                csv_candidate = child
+                break
+    try:
+        aliases = device_identity.read_device_aliases(
+            project / device_identity.DEVICE_ALIASES_FILENAME,
+            allow_missing=True,
+        )
+        payload = p2p_std.extract_basicdata_locations(
+            selected,
+            expected_sha256=expected_p2p,
+            devices_csv_path=csv_candidate,
+            aliases=aliases,
+        )
+        output_dir = project / "99-output-p2p"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        target = output_dir / f"{selected.stem}-location.json"
+        p2p_std.write_location_json(target, payload)
+        return target
+    except (OSError, ValueError, p2p_std.ConversionError) as exc:
+        raise LoadError(f"P2P BasicData 位置文件生成失败：{exc}") from exc
+
+
 def verify_ib_cvt(source_identities: dict[str, str] | None = None) -> dict[str, str]:
     """Bind the CVT that p2p-to-validation.py published to this load's P2P.
 
@@ -10500,6 +10597,13 @@ def generate_configs(
                  *map(str, kinds)],
                 cwd=ZTP_DIR / "config/nvos",
             )
+
+    if not dry_run and selected_project is not None:
+        _publish_project_p2p_location_json(
+            selected_project,
+            source_identities=source_identities,
+            effective_devices_csv=derived_path,
+        )
 
     if not dhcp_enabled:
         info("global 中 DHCP 已禁用；未生成、读取或安装五个 DHCP 制品")

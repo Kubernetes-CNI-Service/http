@@ -5643,6 +5643,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         }
         self.assertEqual({
             # Governed identity/config authority readers.
+            "_active_air_json_digest",
             "_read_bounded_regular_text", "project_timezone", "read_devices",
             # F02 re-observes the same parent/global/CSV bindings and the
             # owned child manifest/marker/YAML; it adds no W-1 authority.

@@ -2287,8 +2287,8 @@ def _validate_eth_csv(path):
                 if candidate_type in _ETH_TYPES and candidate[_COL_HOSTNAME].strip():
                     production_hostnames.append(candidate[_COL_HOSTNAME].strip())
 
-            # 按网络域分网短名去重（I-007 / v3.1.11 §6 P1-1 KEY）
-            seen_hosts, seen_eth0_mac = {}, {}
+            # 按全局完整主机名及网络域分网短名去重（[t196u] & I-007 / v3.1.11 §6 P1-1 KEY）
+            seen_full_hosts, seen_hosts, seen_eth0_mac = {}, {}, {}
             # IP -> [(row, hostname, type)]. One matching production/AIR pair
             # may intentionally share an address; every other duplicate stays
             # invalid, including a third row using the same address.
@@ -2318,16 +2318,22 @@ def _validate_eth_csv(path):
                                  f"server_mgmt/server_ufm/air/eth_jump）")
                     continue
 
+                hn_full = hn.casefold()
                 net = device_identity.device_network_from_type(row_type)
                 try:
                     hn_key = device_identity.scoped_short_key(net, hn)
                 except ValueError:
                     e(row_n, hn, "hostname 短名为空或无效")
                     continue
-                if hn_key in seen_hosts:
+                if hn_full in seen_full_hosts:
+                    prev_row, prev_hn = seen_full_hosts[hn_full]
+                    e(row_n, hn, f"hostname 重复（首次在行{prev_row} [{prev_hn}]，大小写不敏感）")
+                elif hn_key in seen_hosts:
                     prev_row, prev_hn = seen_hosts[hn_key]
                     e(row_n, hn, f"同网络({net})主机短名重复（首次在行{prev_row} [{prev_hn}]）")
+                    seen_full_hosts.setdefault(hn_full, (row_n, hn))
                 else:
+                    seen_full_hosts[hn_full] = (row_n, hn)
                     seen_hosts[hn_key] = (row_n, hn)
                 is_nvos  = row_type in _NVOS_TYPES
                 is_server = row_type in _SERVER_TYPES

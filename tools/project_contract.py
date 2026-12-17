@@ -3103,32 +3103,68 @@ def open_release_inventory(project: Path) -> SelectedReleaseInventory:
         else:
             import device_identity as _identity
         targets = {}
-        seen_scoped = set()
+        seen_full_hostnames = {}
+        seen_full_ifaces = set()
+        seen_scoped = {}
         for record in inventory:
             if not isinstance(record, dict) or not isinstance(record.get("hostname"), str):
                 raise ValueError("inventory parent target identity is invalid")
+            full_hn = record["hostname"].strip().casefold()
             skey = _identity.short_key(record["hostname"])
-            if not skey:
+            if not full_hn or not skey:
                 raise ValueError("inventory parent target identity is invalid")
             raw_type = record.get("type")
+            if raw_type is not None and not isinstance(raw_type, str):
+                raise ValueError("inventory parent target identity is invalid")
+            norm_type = raw_type.strip().casefold() if isinstance(raw_type, str) else None
+            raw_iface = record.get("interface")
+            if raw_iface is not None and not isinstance(raw_iface, str):
+                raise ValueError("inventory parent target identity is invalid")
+            norm_iface = (
+                raw_iface.strip().casefold()
+                if isinstance(raw_iface, str) and raw_iface.strip()
+                else None
+            )
+            scoped = None
             if raw_type is not None:
-                if not isinstance(raw_type, str):
-                    raise ValueError("inventory parent target identity is invalid")
                 try:
                     scoped = _identity.scoped_short_key(
                         _identity.device_network_from_type(raw_type), record["hostname"],
                     )
                 except ValueError as exc:
                     raise ValueError("inventory parent target identity is invalid") from exc
-                if scoped in seen_scoped:
-                    if raw_type.strip().casefold() == "air" or skey in targets:
+            if full_hn in seen_full_hostnames:
+                prev_type, prev_has_iface = seen_full_hostnames[full_hn]
+                same_multinic = (
+                    prev_type == norm_type
+                    and prev_has_iface
+                    and norm_iface is not None
+                    and (full_hn, norm_iface) not in seen_full_ifaces
+                )
+                if not same_multinic:
+                    if norm_type == "air" or prev_type == "air" or skey in targets:
+                        raise ValueError("inventory parent has duplicate AIR target names")
+                    if prev_type == norm_type and scoped is not None:
+                        raise ValueError(f"inventory parent has duplicate {scoped[0]} target names")
+                    raise ValueError(
+                        f"inventory parent has duplicate target hostname: {record['hostname']}"
+                    )
+            else:
+                seen_full_hostnames[full_hn] = (norm_type, norm_iface is not None)
+            if norm_iface is not None:
+                seen_full_ifaces.add((full_hn, norm_iface))
+            if scoped is not None:
+                if scoped in seen_scoped and seen_scoped[scoped] != full_hn:
+                    if norm_type == "air" or skey in targets:
                         raise ValueError("inventory parent has duplicate AIR target names")
                     raise ValueError(f"inventory parent has duplicate {scoped[0]} target names")
-                seen_scoped.add(scoped)
+                seen_scoped[scoped] = full_hn
             if record.get("type") == "air":
-                if skey in targets:
+                if skey in targets and seen_scoped.get(("air", skey)) != full_hn:
                     raise ValueError("inventory parent has duplicate AIR target names")
-                targets[skey] = MappingProxyType(dict(record))
+                if skey in targets and norm_iface is None:
+                    raise ValueError("inventory parent has duplicate AIR target names")
+                targets.setdefault(skey, MappingProxyType(dict(record)))
         for held_fd, parent_fd, name, held_path, identity, sealed, outer in held:
             named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             metadata = os.fstat(held_fd)

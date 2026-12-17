@@ -355,35 +355,42 @@ class Wt1bNamesAndAirContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hostname 重复"):
                 PUBLISHER.load_csv(str(dup_csv))
 
-        # 2) Cross-network eth sw01 + ib sw01 + nvl sw01 PASSES validation/load_csv
-        cross_net_rows = [("sw01", "eth"), ("sw01", "ib"), ("sw01", "nvl")]
+        # 2) [t196u] Cross-network identical full hostname REJECTED fail-closed in c1 & d-hostname2mac
+        cross_dup_rows = [("sw01", "eth"), ("sw01", "ib"), ("sw01", "nvl")]
         with tempfile.TemporaryDirectory() as tmp:
-            cross_csv = _write_prod_csv(Path(tmp) / "02-devices_config.csv", cross_net_rows)
+            cross_csv = _write_prod_csv(Path(tmp) / "02-devices_config.csv", cross_dup_rows)
             c1_recs = DHCP.load_csv(str(cross_csv))
             valid_cross, cross_errs = DHCP.validate(c1_recs)
-            self.assertEqual([], cross_errs)
-            self.assertEqual(3, len(valid_cross))
+            self.assertEqual(1, len(valid_cross))
+            self.assertEqual(2, len(cross_errs), cross_errs)
+            self.assertTrue(all("hostname 重复" in err for err in cross_errs), cross_errs)
 
-            pub_loaded = PUBLISHER.load_csv(str(cross_csv))
-            self.assertEqual(3, len(pub_loaded))
-            self.assertEqual(
-                {"eth", "ib", "nvl"},
-                {item["dev_type"] for item in pub_loaded.values()},
-            )
-            # Flat-directory combine collision between identical ib sw01.yaml and nvl sw01.yaml is preserved!
-            name_collisions = PUBLISHER._validate_publish_names(pub_loaded)
+            with self.assertRaisesRegex(ValueError, "hostname 重复"):
+                PUBLISHER.load_csv(str(cross_csv))
+
+            # Defense-in-depth flat-directory combine collision check on in-memory device dicts
+            synthetic_same_file = _publisher_devices([("sw01", "ib"), ("sw01", "nvl")])
+            name_collisions = PUBLISHER._validate_publish_names(synthetic_same_file)
             self.assertTrue(
                 any("sw01.yaml" in err for err in name_collisions),
                 name_collisions,
             )
 
-            # Distinct FQDNs sw01.ib.example + sw01.nvl.example share short_key across networks without file collision
+            # Distinct FQDNs sw01.eth.example + sw01.ib.example + sw01.nvl.example share short_key cleanly
             fqdn_cross_csv = _write_prod_csv(
                 Path(tmp) / "fqdn-cross.csv",
-                [("sw01.corp.example", "eth"), ("sw01.ib.example", "ib"), ("sw01.nvl.example", "nvl")],
+                [("sw01.eth.example", "eth"), ("sw01.ib.example", "ib"), ("sw01.nvl.example", "nvl")],
             )
+            fqdn_c1_valid, fqdn_c1_errs = DHCP.validate(DHCP.load_csv(str(fqdn_cross_csv)))
+            self.assertEqual([], fqdn_c1_errs)
+            self.assertEqual(3, len(fqdn_c1_valid))
+
             fqdn_pub = PUBLISHER.load_csv(str(fqdn_cross_csv))
             self.assertEqual(3, len(fqdn_pub))
+            self.assertEqual(
+                {"eth", "ib", "nvl"},
+                {item["dev_type"] for item in fqdn_pub.values()},
+            )
             self.assertEqual([], PUBLISHER._validate_publish_names(fqdn_pub))
 
     def test_c1_write_hosts_disambiguates_colliding_cross_family_labels_preserving_hostname_option(self) -> None:
@@ -413,6 +420,12 @@ class Wt1bNamesAndAirContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             devices_file = dhcp_dir / "02-devices_config.csv"
+
+            @contextlib.contextmanager
+            def noop_lock(_http_root):
+                yield
+
+            # [t196u] Identical cross-network full hostnames in CSV MUST abort DHCP.main() fail-closed
             with devices_file.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.writer(stream)
                 writer.writerow((
@@ -422,19 +435,52 @@ class Wt1bNamesAndAirContractTests(unittest.TestCase):
                 writer.writerows([
                     ("sw01", "eth", "leaf", "192.0.2.11", "24", "192.0.2.1",
                      "02:00:00:00:40:01", "NA", "NA", "NA", "NA"),
+                    ("sw01", "ib", "NA", "192.0.2.21", "24", "192.0.2.1",
+                     "02:00:00:00:40:11", "NA", "NA", "NA", "NA"),
+                ])
+            with mock.patch.multiple(
+                DHCP,
+                HTTP_ROOT=str(root),
+                SCRIPT_DIR=str(dhcp_dir),
+                OUTPUT_ETH=str(dhcp_dir / "dhcpd_eth.hosts"),
+                OUTPUT_IB=str(dhcp_dir / "dhcpd_ib.hosts"),
+                OUTPUT_NVL=str(dhcp_dir / "dhcpd_nvl.hosts"),
+                OUTPUT_CONF=str(dhcp_dir / "dhcpd.conf"),
+                OUTPUT_MANIFEST=str(dhcp_dir / "dhcp-release-manifest.json"),
+                SUBNET_CSV=str(subnet_file),
+                GLOBAL_YAML=str(global_file),
+                P2P_AIR_JSON=str(dhcp_dir / "absent-p2p-air.json"),
+                DEVICES_CSV=str(devices_file),
+                _AUTO_YES=False,
+                deployment_lock=noop_lock,
+                stop_native_ztp_monitors=lambda _root: (),
+            ), mock.patch.object(sys, "argv", ["c1-generate_dhcp.py", "-y"]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as dup_exit:
+                    DHCP.main()
+            self.assertNotEqual(0, dup_exit.exception.code)
+
+            # Valid [t196u] CSV with distinct full hostnames where eth `sw01-eth0` and ib `sw01` (eth0)
+            # collide on default ISC DHCP label `sw01-eth0`, plus distinct cross-network FQDNs:
+            with devices_file.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow((
+                    "hostname", "type", "template", "eth0_ip", "netmask",
+                    "eth0_gw", "eth0_mac", "eth1_ip", "netmask", "eth1_gw", "eth1_mac",
+                ))
+                writer.writerows([
+                    ("sw01-eth0", "eth", "leaf", "192.0.2.11", "24", "192.0.2.1",
+                     "02:00:00:00:40:01", "NA", "NA", "NA", "NA"),
                     ("leaf-plain01", "eth", "leaf", "192.0.2.12", "24", "192.0.2.1",
                      "02:00:00:00:40:02", "NA", "NA", "NA", "NA"),
                     ("sw01", "ib", "NA", "192.0.2.21", "24", "192.0.2.1",
                      "02:00:00:00:40:11", "NA", "NA", "NA", "NA"),
                     ("ib-only01", "ib", "NA", "192.0.2.22", "24", "192.0.2.1",
                      "02:00:00:00:40:12", "NA", "NA", "NA", "NA"),
-                    ("sw01", "nvl", "NA", "192.0.2.31", "24", "192.0.2.1",
+                    ("sw01.nvl.example", "nvl", "NA", "192.0.2.31", "24", "192.0.2.1",
                      "02:00:00:00:40:21", "NA", "NA", "NA", "NA"),
                 ])
-
-            @contextlib.contextmanager
-            def noop_lock(_http_root):
-                yield
 
             with mock.patch.multiple(
                 DHCP,
@@ -461,20 +507,20 @@ class Wt1bNamesAndAirContractTests(unittest.TestCase):
             nvl_text = (dhcp_dir / "dhcpd_nvl.hosts").read_text(encoding="utf-8")
 
             # Non-colliding labels stay 100% backward compatible
-            self.assertIn("host sw01 {", eth_text)
             self.assertIn("host leaf-plain01 {", eth_text)
             self.assertIn("host ib-only01-eth0 {", ib_text)
+            self.assertIn("host sw01.nvl.example-eth0 {", nvl_text)
 
-            # Colliding cross-family IB/NVL `sw01-eth0` labels get family prefixes
+            # Colliding cross-family `sw01-eth0` labels disambiguate cleanly
+            self.assertIn("host sw01-eth0-eth0 {", eth_text)
             self.assertIn("host ib-sw01-eth0 {", ib_text)
-            self.assertIn("host nvl-sw01-eth0 {", nvl_text)
+            self.assertNotIn("host sw01-eth0 {", eth_text)
             self.assertNotIn("host sw01-eth0 {", ib_text)
-            self.assertNotIn("host sw01-eth0 {", nvl_text)
 
             # Raw CSV `option host-name` is preserved verbatim in all 3 files!
-            self.assertIn('option host-name "sw01";', eth_text)
+            self.assertIn('option host-name "sw01-eth0";', eth_text)
             self.assertIn('option host-name "sw01";', ib_text)
-            self.assertIn('option host-name "sw01";', nvl_text)
+            self.assertIn('option host-name "sw01.nvl.example";', nvl_text)
 
             # Global ISC DHCP host-label namespace has ZERO duplicates across all 3 files
             all_labels = re.findall(
@@ -482,6 +528,31 @@ class Wt1bNamesAndAirContractTests(unittest.TestCase):
                 eth_text + "\n" + ib_text + "\n" + nvl_text,
             )
             self.assertEqual(len(all_labels), len({lbl.casefold() for lbl in all_labels}), all_labels)
+
+            # Unit-level _assign_dhcp_host_labels + write_hosts cross-family IB/NVL label collision check
+            assigned = DHCP._assign_dhcp_host_labels(
+                {
+                    "eth": [{
+                        "hostname": "sw01", "type": "eth", "iface": "eth0",
+                        "mac_norm": "02:00:00:00:41:01", "ip": "192.0.2.61", "dhcp_assignment": "fixed",
+                    }],
+                    "ib": [{
+                        "hostname": "sw01", "type": "ib", "iface": "eth0",
+                        "mac_norm": "02:00:00:00:41:11", "ip": "192.0.2.62", "dhcp_assignment": "fixed",
+                    }],
+                    "nvl": [{
+                        "hostname": "sw01", "type": "nvl", "iface": "eth0",
+                        "mac_norm": "02:00:00:00:41:21", "ip": "192.0.2.63", "dhcp_assignment": "fixed",
+                    }],
+                },
+                owned_families={"eth", "ib", "nvl"},
+            )
+            for fam in ("eth", "ib", "nvl"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    DHCP.write_hosts(str(dhcp_dir / f"unit_{fam}.hosts"), assigned[fam])
+            self.assertIn("host sw01 {", (dhcp_dir / "unit_eth.hosts").read_text(encoding="utf-8"))
+            self.assertIn("host ib-sw01-eth0 {", (dhcp_dir / "unit_ib.hosts").read_text(encoding="utf-8"))
+            self.assertIn("host nvl-sw01-eth0 {", (dhcp_dir / "unit_nvl.hosts").read_text(encoding="utf-8"))
 
         # merge_air_records deduplicates by (network_domain, short_key, iface)
         merged, skipped = DHCP.merge_air_records(

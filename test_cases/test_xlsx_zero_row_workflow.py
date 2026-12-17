@@ -151,29 +151,42 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
     def test_explicit_load_legacy_flag_reaches_real_producer_once_for_mixed_workbook(self):
         import openpyxl
 
-        def write_mixed_workbook(path):
-            book = openpyxl.Workbook()
-            book.active.title = "OOB Fabric"
-            book.active.cell(2, 18)  # no endpoint header: a drawing sheet
-            plan = book.create_sheet("OOB Plan")
-            plan.cell(1, 2, "Core POD")
-            plan.cell(2, 1, "sum")
-            plan.cell(2, 4, "HPS(Weka BMC)")
-            link = book.create_sheet("TAN OBJ-LF")
-            link.cell(1, 5, "Source")
-            link.cell(1, 11, "Dest")
-            for col, label in ((7, "name"), (8, "HCA/port"), (13, "name"), (14, "port")):
-                link.cell(2, col, label)
-            link.cell(2, 23)
-            for col, value in zip((7, 8, 13, 14), ("leaf01", "swp1", "leaf02", "swp1")):
-                link.cell(3, col, value)
-            book.save(path)
-            book.close()
+        def _make_workbook(*, include_unheadered_non_aux: bool):
+            def writer(path):
+                book = openpyxl.Workbook()
+                book.active.title = "OOB Fabric"
+                book.active.cell(2, 18)  # known auxiliary drawing sheet: skipped under .13 F01
+                plan = book.create_sheet("OOB Plan")
+                plan.cell(1, 2, "Core POD")
+                plan.cell(2, 1, "sum")
+                plan.cell(2, 4, "HPS(Weka BMC)")
+                if include_unheadered_non_aux:
+                    custom = book.create_sheet("OOB Custom Sheet")
+                    custom.cell(2, 18)  # non-auxiliary unheadered sheet: requires --p2p-legacy-columns
+                link = book.create_sheet("TAN OBJ-LF")
+                link.cell(1, 5, "Source")
+                link.cell(1, 11, "Dest")
+                for col, label in ((7, "name"), (8, "HCA/port"), (13, "name"), (14, "port")):
+                    link.cell(2, col, label)
+                link.cell(2, 23)
+                for col, value in zip((7, 8, 13, 14), ("leaf01", "swp1", "leaf02", "swp1")):
+                    link.cell(3, col, value)
+                book.save(path)
+                book.close()
+            return writer
 
-        for flags, succeeds in (([], False), (["--p2p-legacy-columns"] * 2, True)):
-            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as name:
-                root = Path(name)
-                paths = DIRECT.prepare_runtime(root, write_mixed_workbook)
+        cases = (
+            # .13 F01: known auxiliary tabs (OOB Fabric, OOB Plan) succeed WITHOUT --p2p-legacy-columns
+            (False, [], True),
+            # Non-auxiliary unheadered sheet still fails closed without --p2p-legacy-columns,
+            # and forwards --legacy-columns exactly once when opted in.
+            (True, [], False),
+            (True, ["--p2p-legacy-columns"] * 2, True),
+        )
+        for include_non_aux, flags, succeeds in cases:
+            with self.subTest(include_non_aux=include_non_aux, flags=flags), tempfile.TemporaryDirectory() as name:
+                root = Path(name).resolve()
+                paths = DIRECT.prepare_runtime(root, _make_workbook(include_unheadered_non_aux=include_non_aux))
                 policy = root / "03-air-topology-policy.json"
                 policy.write_text('{}\n')
                 args = LOAD.parse_args(["example-project", *flags])
@@ -188,7 +201,7 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
                     caught, stdout, stderr = DIRECT.invoke_main(paths, list(command[2:]))
                     if caught is not None:
                         if not succeeds:
-                            self.assertIn("sheet OOB Fabric: 表头自动检测失败", stderr)
+                            self.assertIn("sheet OOB Custom Sheet: 表头自动检测失败", stderr)
                         raise caught
 
                 with mock.patch.object(LOAD, "ZTP_DIR", root / "ztp"), mock.patch.object(
@@ -198,7 +211,7 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
                         frozenset({"eth"}), install_dhcp=False, deployment_scope="prod",
                         p2p_legacy_columns=args.p2p_legacy_columns, air_topology_policy=policy,
                     )
-                self.assertEqual(1 if succeeds else 0, commands[0].count("--legacy-columns"))
+                self.assertEqual(1 if flags else 0, commands[0].count("--legacy-columns"))
                 self.assertEqual(2 if succeeds else 1, len(commands))
                 if succeeds:
                     doc = json.loads((paths["output"] / "rack-links-splitter-profiles.json").read_text())
@@ -211,7 +224,7 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
 
     def test_generate_configs_stops_before_dhcp_generator_and_publication(self):
         with tempfile.TemporaryDirectory() as name:
-            root = Path(name)
+            root = Path(name).resolve()
             paths = DIRECT.prepare_runtime(root, DIRECT.make_legacy_column_workbook)
             exact_dot, exact_intent, unrelated = DIRECT.stale_artifacts(paths)
             commands: list[list[str]] = []

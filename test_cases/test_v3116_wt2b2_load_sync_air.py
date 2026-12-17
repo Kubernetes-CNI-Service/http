@@ -416,6 +416,141 @@ class P2PSelectionAndSyncTransferWorkflowTests(unittest.TestCase):
                     management_server=True,
                 )
 
+    def test_generate_configs_publishes_p2p_location_json_bound_to_p2p_sha256(self) -> None:
+        """Verify .11 §5.2 item 4: generate_configs publishes <p2p_stem>-location.json bound to P2P SHA-256."""
+        import openpyxl
+
+        with tempfile.TemporaryDirectory(prefix="wt2b2-p2p-location-") as tmp:
+            root = Path(tmp).resolve()
+            ztp = root / "ztp"
+            eth_out = ztp / "config/cumulus/template/99-output"
+            dhcp_dir = ztp / "config/isc-dhcp-server"
+            cumulus_p2p = ztp / "config/cumulus/template/P2P"
+            for directory in (eth_out, dhcp_dir, cumulus_p2p):
+                directory.mkdir(parents=True, exist_ok=True)
+
+            project = root / "site-project"
+            (project / "p2p").mkdir(parents=True)
+            wb_path = project / "p2p" / "Site P2P_v2.0.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "BasicData"
+            ws.append(["SU/POD", "Name", "Notes"])
+            ws.append(["SU02", "leaf01.eth.example.", "leading zero stripped"])
+            ws.append([])
+            ws.append(["Floor", "Hostname", "POD / SU"])
+            ws.append(["2F", "P2P-IB-SW01", "01"])
+            wb.save(wb_path)
+            wb.close()
+            (project / "p2p.xlsx").symlink_to(f"p2p/{wb_path.name}")
+            expected_p2p_sha = _sha256_bytes(wb_path.read_bytes())
+
+            devices_csv = project / "02-devices_config.csv"
+            csv_bytes = (
+                "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n"
+                "leaf01.eth.example.,eth,leaf,192.0.2.11,24,192.0.2.1,02:00:00:10:00:01\n"
+                "ib-sw01.ib.example,ib,NA,198.51.100.11,24,198.51.100.1,02:00:00:20:00:01\n"
+            ).encode("utf-8")
+            devices_csv.write_bytes(csv_bytes)
+            (project / "04-device-aliases.csv").write_text(
+                "P2P Device Name,Alias\n"
+                "ib-sw01,P2P-IB-SW01\n",
+                encoding="utf-8",
+            )
+
+            expected_eth_ver = eth_out / f".20261217_110000_with_desc.version.{'b' * 32}"
+            expected_eth_ptr = eth_out / "20261217_110000_with_desc_current"
+
+            def fake_run(command, **_kwargs):
+                argv = tuple(str(item) for item in command)
+                if len(argv) >= 2 and argv[1] == "90-c2-generate_configs.py":
+                    (eth_out / "20261217_110000").mkdir(exist_ok=True)
+                    expected_eth_ver.mkdir(exist_ok=True)
+                    if not expected_eth_ptr.is_symlink():
+                        expected_eth_ptr.symlink_to(expected_eth_ver.name)
+
+            loc_path = project / "99-output-p2p" / "Site P2P_v2.0-location.json"
+
+            # dry_run=True must NOT publish location.json
+            with mock.patch.object(LOAD, "ZTP_DIR", ztp), mock.patch.object(
+                LOAD, "run", side_effect=fake_run,
+            ), mock.patch.object(
+                LOAD, "_device_types_after_dhcp", return_value=frozenset({"eth"}),
+            ):
+                LOAD.generate_configs(
+                    frozenset({"eth"}),
+                    install_dhcp=False,
+                    dry_run=True,
+                    dhcp_enabled=False,
+                    selected_project=project,
+                    deployment_scope="prod",
+                    switch_scope="eth",
+                    source_identities={"p2p": expected_p2p_sha},
+                )
+            self.assertFalse(loc_path.exists())
+
+            # Real non-dry-run publishes <p2p_stem>-location.json with mode 0644 and exact SHA-256
+            old_umask = os.umask(0o077)
+            try:
+                with mock.patch.object(LOAD, "ZTP_DIR", ztp), mock.patch.object(
+                    LOAD, "run", side_effect=fake_run,
+                ), mock.patch.object(
+                    LOAD, "_device_types_after_dhcp", return_value=frozenset({"eth"}),
+                ):
+                    LOAD.generate_configs(
+                        frozenset({"eth"}),
+                        install_dhcp=False,
+                        dry_run=False,
+                        dhcp_enabled=False,
+                        selected_project=project,
+                        deployment_scope="prod",
+                        switch_scope="eth",
+                        source_identities={"p2p": expected_p2p_sha},
+                    )
+            finally:
+                os.umask(old_umask)
+
+            self.assertTrue(loc_path.is_file())
+            self.assertEqual(0o644, stat.S_IMODE(loc_path.lstat().st_mode))
+            doc = json.loads(loc_path.read_text(encoding="utf-8"))
+            self.assertEqual("p2p-device-locations-v1", doc["schema"])
+            self.assertEqual(1, doc["schema_version"])
+            self.assertEqual("loaded", doc["status"])
+            self.assertEqual(expected_p2p_sha, doc["source_p2p"]["sha256"])
+            self.assertEqual({"ib-sw01": "POD1", "leaf01": "SU2"}, doc["locations"])
+            self.assertEqual(
+                {"eth:leaf01": "SU2", "ib:ib-sw01": "POD1"},
+                doc["scoped_locations"],
+            )
+
+            # Mismatched expected P2P SHA-256 must fail closed with LoadError
+            def fake_run_second(command, **_kwargs):
+                argv = tuple(str(item) for item in command)
+                if len(argv) >= 2 and argv[1] == "90-c2-generate_configs.py":
+                    ver2 = eth_out / f".20261217_110001_with_desc.version.{'c' * 32}"
+                    ptr2 = eth_out / "20261217_110001_with_desc_current"
+                    (eth_out / "20261217_110001").mkdir(exist_ok=True)
+                    ver2.mkdir(exist_ok=True)
+                    if not ptr2.is_symlink():
+                        ptr2.symlink_to(ver2.name)
+
+            with mock.patch.object(LOAD, "ZTP_DIR", ztp), mock.patch.object(
+                LOAD, "run", side_effect=fake_run_second,
+            ), mock.patch.object(
+                LOAD, "_device_types_after_dhcp", return_value=frozenset({"eth"}),
+            ):
+                with self.assertRaisesRegex(LOAD.LoadError, "P2P"):
+                    LOAD.generate_configs(
+                        frozenset({"eth"}),
+                        install_dhcp=False,
+                        dry_run=False,
+                        dhcp_enabled=False,
+                        selected_project=project,
+                        deployment_scope="prod",
+                        switch_scope="eth",
+                        source_identities={"p2p": "0" * 64},
+                    )
+
 
 class LoadC130AndF25ContractTests(unittest.TestCase):
     """Verify .14 §5 C130 (fchmod before fsync) and .14 §6.1 F25 (physical CSV start lines)."""

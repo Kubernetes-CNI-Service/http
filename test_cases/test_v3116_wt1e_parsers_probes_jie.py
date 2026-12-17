@@ -502,8 +502,8 @@ class ZtpBootstrapBug07Tests(unittest.TestCase):
 
     def test_msn_mqm_and_mnv_prefixes_route_to_cumulus_ib_and_nvlink_branches(self):
         source = ZTP_BOOTSTRAP.read_text(encoding="utf-8")
-        # Ensure WT-2C's list_routes() block remains untouched in WT-1E.
-        self.assertIn("printf '%s\\n' direct\n", source)
+        # Verify list_routes() includes WT-2C's `direct default` route probe order.
+        self.assertIn("printf '%s\\n' direct default\n", source)
 
         start = source.index("# 根据设备型号不同执行不同的ztp流程")
         branch_block = source[start:]

@@ -67,7 +67,10 @@ PINS = {
     # project's p2p-air.json through DAY0-Prepare/activate-project (R-016 5.1, I-031); project_contract is
     # imported only on that AIR path.  Was
     # 2f8185ae5f7fdfdbce299b554caab57a39d2b77330924c78975bb5c1fcebb86e.  The bounded process helpers below are unchanged.
-    SOURCE: "6291d0b6777b9845a7621c7be74095b24af7d1ac3cddcb2b7ebed32662a193c2",
+    # 2026-12-17 v3.1.16 WT-2D: re-pinned after F24/C215/BUG-06/M4/hostname_ranges updates to
+    # ztp/backup/yaml-collect.py (was 6291d0b6777b9845a7621c7be74095b24af7d1ac3cddcb2b7ebed32662a193c2).
+    # The bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
+    SOURCE: "5bba90eef2dbaca23fdbccfc582c017f3ce2584f9b3b74629bf5193a55691512",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",

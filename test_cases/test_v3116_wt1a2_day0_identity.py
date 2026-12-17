@@ -224,9 +224,9 @@ class ScopedShortKeyDay0Tests(unittest.TestCase):
         header = V1_HEADER + ("config_method",)
         rows = [
             _make_v1_row("sw01.eth.example.", "eth", "192.0.2.11", eth0_mac="02:00:00:00:00:11") + ["ztp"],
-            _make_v1_row("sw01", "ib", "198.51.100.11", eth0_mac="02:00:00:00:00:21") + ["initial-setup"],
+            _make_v1_row("sw01.ib.example", "ib", "198.51.100.11", eth0_mac="02:00:00:00:00:21") + ["initial-setup"],
             _make_v1_row("sw01.nvl.example", "nvl", "203.0.113.11", eth0_mac="02:00:00:00:00:31") + ["ztp"],
-            _make_v1_row("sw01", "server_mgmt", "192.0.2.51", eth0_mac="02:00:00:00:00:51") + ["deploy_infra"],
+            _make_v1_row("sw01.mgmt.example", "server_mgmt", "192.0.2.51", eth0_mac="02:00:00:00:00:51") + ["deploy_infra"],
         ]
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = _write_csv(Path(tmp) / "02-devices_config.csv", rows, header=header)
@@ -239,19 +239,52 @@ class ScopedShortKeyDay0Tests(unittest.TestCase):
             types = LOAD.load_device_types(csv_path, schema_version=1, methods_out=methods)  # type: ignore[arg-type]
             self.assertEqual(frozenset({"eth", "ib", "nvl", "server_mgmt"}), types)
             self.assertEqual("ztp", methods["sw01.eth.example."])
+            self.assertEqual("initial-setup", methods["sw01.ib.example"])
             self.assertEqual("ztp", methods["sw01.nvl.example"])
-            self.assertEqual("initial-setup", methods[("ib", "sw01")])
-            self.assertEqual("deploy_infra", methods[("server", "sw01")])
+            self.assertEqual("deploy_infra", methods["sw01.mgmt.example"])
 
             release_records = LOAD._release_inventory(csv_path)
             self.assertEqual(
                 [
                     ("sw01.eth.example.", "sw01.eth.example.", ("eth", "sw01"), "eth"),
-                    ("sw01", "sw01", ("ib", "sw01"), "ib"),
+                    ("sw01.ib.example", "sw01.ib.example", ("ib", "sw01"), "ib"),
                     ("sw01.nvl.example", "sw01.nvl.example", ("nvl", "sw01"), "nvl"),
                 ],
                 [(r["hostname"], r["hostname_key"], r["scoped_key"], r["type"]) for r in release_records],
             )
+
+    def test_cross_network_identical_full_hostname_rejected_in_setup_and_load(self) -> None:
+        """Owner Rule [t196u]: identical full hostname across networks must fail closed."""
+        duplicate_cases = (
+            (
+                "eth_and_ib_short",
+                _make_v1_row("sw01", "eth", "192.0.2.11", eth0_mac="02:00:00:00:00:11"),
+                _make_v1_row("sw01", "ib", "198.51.100.11", eth0_mac="02:00:00:00:00:21"),
+            ),
+            (
+                "ib_and_nvl_casefolded_fqdn",
+                _make_v1_row("SW01.fabric.example", "ib", "198.51.100.11", eth0_mac="02:00:00:00:00:21"),
+                _make_v1_row("sw01.fabric.example", "nvl", "203.0.113.11", eth0_mac="02:00:00:00:00:31"),
+            ),
+            (
+                "eth_and_server_mgmt",
+                _make_v1_row("sw01", "eth", "192.0.2.11", eth0_mac="02:00:00:00:00:11"),
+                _make_v1_row("SW01", "server_mgmt", "192.0.2.51", eth0_mac="02:00:00:00:00:51"),
+            ),
+        )
+        for label, row_a, row_b in duplicate_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                csv_path = _write_csv(Path(tmp) / "02-devices_config.csv", [row_a, row_b])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    setup_errs, _warns = SETUP._validate_eth_csv(str(csv_path))
+                self.assertTrue(
+                    any("hostname 重复" in err for err in setup_errs),
+                    setup_errs,
+                )
+                with self.assertRaisesRegex(LOAD.LoadError, "hostname 重复"):
+                    LOAD.load_device_types(csv_path)
+                with self.assertRaisesRegex(LOAD.LoadError, "hostname 为空或重复"):
+                    LOAD._release_inventory(csv_path)
 
     def test_cross_network_same_hostname_end_to_end_validate_and_publish_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -289,8 +322,8 @@ class ScopedShortKeyDay0Tests(unittest.TestCase):
             host_payloads = {
                 "dhcpd.conf": "ddns-update-style none;\n",
                 "dhcpd_eth.hosts": "host sw01.oob.example {\n  hardware ethernet 02:00:00:00:00:11;\n}\n",
-                "dhcpd_ib.hosts": "host ib-sw01-eth0 {\n  hardware ethernet 02:00:00:00:00:21;\n}\n",
-                "dhcpd_nvl.hosts": "host nvl-sw01-eth0 {\n  hardware ethernet 02:00:00:00:00:31;\n}\n",
+                "dhcpd_ib.hosts": "host sw01.ib.example-eth0 {\n  hardware ethernet 02:00:00:00:00:21;\n}\n",
+                "dhcpd_nvl.hosts": "host sw01.nvl.example-eth0 {\n  hardware ethernet 02:00:00:00:00:31;\n}\n",
             }
             for fname, content in host_payloads.items():
                 fpath = dhcp_dir / fname
@@ -311,11 +344,11 @@ class ScopedShortKeyDay0Tests(unittest.TestCase):
                             "mac": "02:00:00:00:00:11", "identity_state": "identified",
                         },
                         {
-                            "hostname": "sw01", "type": "ib", "interface": "eth0",
+                            "hostname": "sw01.ib.example", "type": "ib", "interface": "eth0",
                             "mac": "02:00:00:00:00:21", "identity_state": "identified",
                         },
                         {
-                            "hostname": "sw01", "type": "nvl", "interface": "eth0",
+                            "hostname": "sw01.nvl.example", "type": "nvl", "interface": "eth0",
                             "mac": "02:00:00:00:00:31", "identity_state": "identified",
                         },
                     ],
@@ -648,12 +681,45 @@ class ProjectContractIdentityAndRedundancyMacTests(unittest.TestCase):
                 [
                     {"hostname": "AIR-Leaf01.oob.example.", "type": "air", "eth0_mac": "02:00:00:00:00:21"},
                     {"hostname": "sw01.eth.example", "type": "eth", "eth0_mac": "02:00:00:00:00:11"},
-                    {"hostname": "sw01", "type": "ib", "eth0_mac": "02:00:00:00:00:31"},
+                    {"hostname": "sw01.ib.example", "type": "ib", "eth0_mac": "02:00:00:00:00:31"},
                 ],
             )
             selected = CONTRACT.open_release_inventory(project)
             self.assertEqual({"air-leaf01"}, set(selected.air_targets))
             self.assertEqual("AIR-Leaf01.oob.example.", selected.air_targets["air-leaf01"]["hostname"])
+
+            # Multi-NIC per-interface entries for the same (hostname, type) with distinct interface succeed.
+            self._write_release_authority_project(
+                project,
+                [
+                    {"hostname": "sw01.ib.example", "type": "ib", "interface": "eth0", "mac": "02:00:00:00:00:31"},
+                    {"hostname": "sw01.ib.example", "type": "ib", "interface": "eth1", "mac": "02:00:00:00:00:32"},
+                ],
+            )
+            CONTRACT.open_release_inventory(project)
+
+            # Duplicate (hostname.casefold(), interface) must be rejected.
+            self._write_release_authority_project(
+                project,
+                [
+                    {"hostname": "sw01.ib.example", "type": "ib", "interface": "eth0", "mac": "02:00:00:00:00:31"},
+                    {"hostname": "SW01.IB.EXAMPLE", "type": "ib", "interface": "ETH0", "mac": "02:00:00:00:00:32"},
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                CONTRACT.open_release_inventory(project)
+
+            # [t196u] Cross-network identical full hostname (even with distinct interface) must be rejected.
+            for iface_a, iface_b in ((None, None), ("eth0", "eth1")):
+                row_eth: dict[str, object] = {"hostname": "sw01", "type": "eth", "eth0_mac": "02:00:00:00:00:11"}
+                row_ib: dict[str, object] = {"hostname": "SW01", "type": "ib", "eth0_mac": "02:00:00:00:00:31"}
+                if iface_a is not None:
+                    row_eth["interface"] = iface_a
+                if iface_b is not None:
+                    row_ib["interface"] = iface_b
+                self._write_release_authority_project(project, [row_eth, row_ib])
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    CONTRACT.open_release_inventory(project)
 
             # Duplicate AIR short_key (short + FQDN) must be rejected.
             self._write_release_authority_project(
