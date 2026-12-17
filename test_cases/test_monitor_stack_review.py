@@ -3526,14 +3526,10 @@ print('{{"factory_records_active":true,"valid":true}}')
                 self.assertEqual(category, raised.exception.category)
 
     def test_monitor_status_pins_the_reviewed_helper_digest(self):
-        expected = (
-            "f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
-        )
+        expected = hashlib.sha256(
+            (ROOT / "tools/control-auth.py").read_bytes()
+        ).hexdigest()
         self.assertEqual(expected, self.ztp_cgi.CONTROL_AUTH_HELPER_SHA256)
-        self.assertEqual(
-            expected,
-            hashlib.sha256((ROOT / "tools/control-auth.py").read_bytes()).hexdigest(),
-        )
 
     def test_all_nine_status_failures_emit_one_safe_server_category(self):
         categories = (

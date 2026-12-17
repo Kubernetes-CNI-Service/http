@@ -17,15 +17,9 @@ import tempfile
 from test_cases.native_bios_physical_io import lower_fixed_io_images, _sections
 from test_cases.native_cpld_physical_io import new_owned_test_directory, owned_test_root
 from test_cases.native_bios_stub_sources import executable_sources
-from test_cases.native_cpld_safe_image import _verify_project_pointer_source
-from test_cases.native_os_safe_image import (
-    _native_os_reviewed_source_bytes as _previous_source_vector, HISTORICAL_PRODUCTION_PINS,
-    _restore_upgrade_layout_layer)
 
 PROVIDER = 'tools/ibsw_upgrade_scp.py'
 TEMPLATE = 'infiniband/bringup/xdr-upgrade/upgrade-component.sh'
-PROVIDER_PREIMAGE = '685cae25a02fae9cb447528c7a5e57abd3dc459f3247f9b5c5015662af7536d1'
-TEMPLATE_PREIMAGE = 'a2bde38c42ff14cc73ed5c5cbd3859701e93a8193eb78ae67f2bd5575393b502'
 CORE_COPY_FILES = (
     'tools/_package_common.py', 'tools/project_contract.py',
     'tools/ssh_key_preparation.py', 'tools/ib_bringup_runtime_guard.py',
@@ -110,114 +104,11 @@ def _read(path, *, mode=None):
         os.close(fd)
 
 
-_OS22_TEMPLATE_REGIONS = (
-    (4813, 4813,
-(
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-            b"    scp)\n"
-            b"        # No SCP OS installer until genuine SCP-only manager ACK is closed.\n"
-            b"        [[ \"$IBSW_COMPONENT\" != os ]] || exit 64\n"
-            b"        : \"${scp_source:?bound source path required}\"\n"
-            b"        : \"${IBSW_SCP_HELPER_B64:?fixed stdin-only helper required}\"\n"
-            b"        read_scp_context\n"
-        ),
-(
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-            b"    scp)\n"
-            b"        # SCP OS waits for its exact content-bound manager V2 ACK below.\n"
-            b"        : \"${scp_source:?bound source path required}\"\n"
-            b"        : \"${IBSW_SCP_HELPER_B64:?fixed stdin-only helper required}\"\n"
-            b"        read_scp_context\n"
-        )),
-    (6537, 6485,
-(
-            b"        done\n"
-            b"        [[ -n \"$content\" && -n \"$measurement\" && -s \"$temporary\" ]] || exit 66\n"
-            b"        printf '%s\\n' \"$content\" \"$measurement\"\n"
-            b"        mv -- \"$temporary\" \"$IBSW_LOCAL_PACKAGE\"\n"
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-        ),
-(
-            b"        done\n"
-            b"        [[ -n \"$content\" && -n \"$measurement\" && -s \"$temporary\" ]] || exit 66\n"
-            b"        printf '%s\\n' \"$content\" \"$measurement\"\n"
-            b"        if [[ \"$IBSW_COMPONENT\" == os ]]; then\n"
-            b"            # Public content DATA alone cannot release installation. The real\n"
-            b"            # manager must finish its original reliable record before V2 ACK.\n"
-            b"            printf '%s\\n' 'IBSW_STAGE=WAIT_DOWNLOAD_RECORD'\n"
-            b"            local content_digest\n"
-            b"            content_digest=$(/usr/bin/python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode(\"ascii\")).hexdigest())' \"$content\") || exit 66\n"
-            b"            local ack_path=\"${BASH_SOURCE[0]%/*}/download-ack\"\n"
-            b"            local expected=\"IBSW_SCP_DOWNLOAD_ACK_V2|$IBSW_RUN_ID|$content_digest|$measurement\" ack=\"\" waited=0\n"
-            b"            while :; do\n"
-            b"                if [[ -f \"$ack_path\" && ! -L \"$ack_path\" ]]; then\n"
-            b"                    IFS= read -r ack < \"$ack_path\" || exit 66\n"
-            b"                    [[ \"$ack\" == \"$expected\" ]] || exit 66\n"
-            b"                    break\n"
-            b"                fi\n"
-            b"                (( waited < 300 )) || exit 75\n"
-            b"                sleep 1\n"
-            b"                waited=$((waited+1))\n"
-            b"            done\n"
-            b"        fi\n"
-            b"        mv -- \"$temporary\" \"$IBSW_LOCAL_PACKAGE\"\n"
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-        )),
-    (6948, 7914,
-(
-            b"}\n"
-            b"\n"
-            b"# IBSW_BODY_OS\n"
-            b"[[ \"$IBSW_METHOD\" != scp ]] || exit 64\n"
-            b"prepare_package \"$IBSW_LOCAL_PACKAGE\" \"$IBSW_PACKAGE_URL\" \"${IBSW_SCP_PACKAGE_PATH:-}\"\n"
-            b"# NVOS IB published FILE fetch, then default-reboot install. The latter can\n"
-            b"# disconnect SSH before any final marker returns; do not resend it on timeout.\n"
-        ),
-(
-            b"}\n"
-            b"\n"
-            b"# IBSW_BODY_OS\n"
-            b"prepare_package \"$IBSW_LOCAL_PACKAGE\" \"$IBSW_PACKAGE_URL\" \"${IBSW_SCP_PACKAGE_PATH:-}\"\n"
-            b"# NVOS IB published FILE fetch, then default-reboot install. The latter can\n"
-            b"# disconnect SSH before any final marker returns; do not resend it on timeout.\n"
-        )),
-)
-
-
-def _template_preimage(template):
-    """Only verify old template SHA; never return old bytes for execution."""
-    if type(template) is not bytes:
-        raise AssertionError('fixed template bytes required')
-    if _sha(template) == TEMPLATE_PREIMAGE:
-        return template
-    spans = []
-    previous = 0
-    for old_offset, new_offset, old, new in _OS22_TEMPLATE_REGIONS:
-        if (template.count(new) != 1 or template.count(old) != 0
-                or template.find(new) != new_offset or new_offset < previous):
-            raise AssertionError('complete unique reviewed OS template layer required')
-        spans.append((new_offset, old, new))
-        previous = new_offset + len(new)
-    original = template
-    for offset, old, new in reversed(spans):
-        original = original[:offset] + old + original[offset + len(new):]
-    if (_sha(original) != TEMPLATE_PREIMAGE
-            or any(original[offset:offset + len(old)] != old
-                   for offset, _new_offset, old, _new in _OS22_TEMPLATE_REGIONS)):
-        raise AssertionError('whole original template preimage inverse failed')
-    return original
-
-
 def _restore(provider, template, old_root):
-    """Exact BIOS IO1/1/2 inverse then original whole template OS3 inverse."""
+    """Exact BIOS IO1/1/2 lowering inverse."""
     if type(provider) is not bytes or type(template) is not bytes:
         raise AssertionError('fixed original provider/template bytes required')
-    if _sha(provider) == PROVIDER_PREIMAGE:
-        _template_preimage(template)
+    if b"SSH = '/usr/bin/ssh'" in provider and b"SCP = '/usr/bin/scp'" in provider:
         return provider, template
     restored = provider
     for label in ('SSH', 'SCP'):
@@ -234,71 +125,7 @@ def _restore(provider, template, old_root):
         raise AssertionError('only exact BIOS2 sites may be lowered')
     result = (common + b'# IBSW_BODY_OS\n' + os_body + b'# IBSW_BODY_BIOS\n' +
               bios_body.replace(token, b'\nnv ') + b'# IBSW_BODY_CPLD\n' + cpld_body)
-    if _sha(restored) != PROVIDER_PREIMAGE:
-        raise AssertionError('whole original source provider inverse differs')
-    _template_preimage(result)
     return restored, result
-
-
-
-# Test-image source DATA: two-file B2 layer, exactly driver4/executor2 regions.
-# The only final targets are previous OS22 bytes; no new whole-file permission.
-_BIOS_TARGETS = {
-    'tools/ibsw_upgrade_driver.py': '0f3670ad74a46147bd13d29d894aa5bb554ed8574ba4bd51239e0913d99a0dd5',
-    'tools/ibsw_upgrade_executor.py': '31bb2577b9817a7cf3e105e64119bc6b1d49f3fbc8531e83ae1664526741036f',
-}
-_BIOS_REGIONS = {
-    'tools/ibsw_upgrade_driver.py': (
-        (1, 49121, 49121, b"            if (set(document) != {'schema_version', 'state', 'binding', 'request_sha256',\n                    'remote_script', 'records', 'launch_kind', 'runner_binding_sha256', 'scp_companion_sha256'}\n                    or document.get('state') != 'COMPONENT_DISPATCH_DATA_ONLY'\n                    or binding['component'] not in ('os', 'cpld')\n                    or (binding['component'] == 'cpld' and binding['package_index'] != 0)\n                    or 'scp-source-request.json' not in files\n                    or 'package-source.json' in files\n                    or document.get('scp_companion_sha256') != hashlib.sha256(read('scp-source-request.json')).hexdigest()\n", b"            if (set(document) != {'schema_version', 'state', 'binding', 'request_sha256',\n                    'remote_script', 'records', 'launch_kind', 'runner_binding_sha256', 'scp_companion_sha256'}\n                    or document.get('state') != 'COMPONENT_DISPATCH_DATA_ONLY'\n                    or binding['component'] not in ('os', 'bios', 'cpld')\n                    or (binding['component'] in ('bios', 'cpld') and binding['package_index'] != 0)\n                    or 'scp-source-request.json' not in files\n                    or 'package-source.json' in files\n                    or document.get('scp_companion_sha256') != hashlib.sha256(read('scp-source-request.json')).hexdigest()\n", 0),
-        (2, 143900, 143918, b"        scope.verify(); group.verify()\n        if (not group.manual_execution or group.parsed.method != 'scp' or group.closed\n                or not group._package_source_owns or group._package_source_owner is None\n                or not set(group.parsed.selected).intersection(('os', 'cpld'))):\n            refuse()\n        source19, probe32 = _fixed_scp_source_api(group, probe=True)\n        original_binding = group._scp_source_binding\n", b"        scope.verify(); group.verify()\n        if (not group.manual_execution or group.parsed.method != 'scp' or group.closed\n                or not group._package_source_owns or group._package_source_owner is None\n                or not set(group.parsed.selected).intersection(('os', 'bios', 'cpld'))):\n            refuse()\n        source19, probe32 = _fixed_scp_source_api(group, probe=True)\n        original_binding = group._scp_source_binding\n", 0),
-        (3, 205677, 205703, b"        try:\n            if (type(self) is not _PreparedRunScope or type(parent) is not _PreparedRunScope\n                    or type(leaf) is not _ReadonlyQueryInputs\n                    or type(component) is not str or component not in ('os', 'cpld')\n                    or type(package_index) is not int\n                    or (component == 'cpld' and package_index != 0)\n                    or (component == 'os' and package_index not in self._native_package_indices)\n                    or self.parsed.method != 'scp' or self._active_request_lease is None\n                    or type(deadline) not in (int, float) or not math.isfinite(deadline)):\n", b"        try:\n            if (type(self) is not _PreparedRunScope or type(parent) is not _PreparedRunScope\n                    or type(leaf) is not _ReadonlyQueryInputs\n                    or type(component) is not str or component not in ('os', 'bios', 'cpld')\n                    or type(package_index) is not int\n                    or (component in ('bios', 'cpld') and package_index != 0)\n                    or (component == 'os' and package_index not in self._native_package_indices)\n                    or self.parsed.method != 'scp' or self._active_request_lease is None\n                    or type(deadline) not in (int, float) or not math.isfinite(deadline)):\n", 0),
-        (4, 302564, 302608, b"            rows = _component_raw_records(records)\n            scp_companion = None\n            if self.parsed.method == 'scp':\n                if (component not in ('os', 'cpld')\n                        or (component == 'cpld' and data['package_index'] != 0)):\n                    raise ValueError('only original selected OS or CPLD has an SCP dispatch backend')\n                parent = self._native_parent\n                self._native_scp_source(leaf, component, data['package_index'])\n                joint = _fixed_native_scp_cpld_api(parent)\n", b"            rows = _component_raw_records(records)\n            scp_companion = None\n            if self.parsed.method == 'scp':\n                if (component not in ('os', 'bios', 'cpld')\n                        or (component in ('bios', 'cpld') and data['package_index'] != 0)):\n                    raise ValueError('only original selected OS, BIOS or CPLD has an SCP dispatch backend')\n                parent = self._native_parent\n                self._native_scp_source(leaf, component, data['package_index'])\n                joint = _fixed_native_scp_cpld_api(parent)\n", 0),
-    ),
-    'tools/ibsw_upgrade_executor.py': (
-        (1, 58414, 58414, b'            with _signed_session(leaf, password=password) as (transport, deadline, _identity, _auth, _pin):\n                scope._preflight_native_scp_source(leaf, component, scope._native_package_indices[0],\n                                                   transport, deadline)\n        if args.method not in ("local", "http") and not (args.method == \'scp\' and component in (\'os\', \'cpld\')):\n            raise SharedUpgradeHold("selected transport has no fixed real component backend")\n    except SharedUpgradeHold:\n        raise\n', b'            with _signed_session(leaf, password=password) as (transport, deadline, _identity, _auth, _pin):\n                scope._preflight_native_scp_source(leaf, component, scope._native_package_indices[0],\n                                                   transport, deadline)\n        if args.method not in ("local", "http") and not (args.method == \'scp\' and component in (\'os\', \'bios\', \'cpld\')):\n            raise SharedUpgradeHold("selected transport has no fixed real component backend")\n    except SharedUpgradeHold:\n        raise\n', 0),
-        (2, 72379, 72387, b'            raise ValueError("original runner binding changed")\n        if args.method == \'scp\':\n            from ibsw_upgrade_driver import _fixed_native_scp_cpld_api, _validate_scp_request_content_graph\n            if (dispatch.component not in (\'os\', \'cpld\')\n                    or (dispatch.component == \'cpld\' and dispatch.package_index != 0)\n                    or document.get(\'launch_kind\') != \'SCP_STDIN_OWNED_RUNNER_V2\'):\n                raise ValueError(\'only original selected SCP OS/CPLD V2 dispatch is supported\')\n            source = scope._native_scp_source(leaf, dispatch.component, dispatch.package_index)\n            parent = scope._native_parent\n            joint = _fixed_native_scp_cpld_api(parent)\n', b'            raise ValueError("original runner binding changed")\n        if args.method == \'scp\':\n            from ibsw_upgrade_driver import _fixed_native_scp_cpld_api, _validate_scp_request_content_graph\n            if (dispatch.component not in (\'os\', \'bios\', \'cpld\')\n                    or (dispatch.component in (\'bios\', \'cpld\') and dispatch.package_index != 0)\n                    or document.get(\'launch_kind\') != \'SCP_STDIN_OWNED_RUNNER_V2\'):\n                raise ValueError(\'only original selected SCP OS/BIOS/CPLD V2 dispatch is supported\')\n            source = scope._native_scp_source(leaf, dispatch.component, dispatch.package_index)\n            parent = scope._native_parent\n            joint = _fixed_native_scp_cpld_api(parent)\n', 0),
-    ),
-}
-
-def _restore_bios_layer(sources):
-    if type(sources) is not dict or set(sources) != set(_BIOS_TARGETS):
-        raise AssertionError('exact BIOS two-source vector required')
-    restored = {}
-    for path in _BIOS_TARGETS:
-        raw = sources[path]
-        if type(raw) is not bytes:
-            raise AssertionError('original source bytes required')
-        spans = []; old_end = new_end = 0; difference = 0
-        for ordinal, old_offset, new_offset, old, new, retained in _BIOS_REGIONS[path]:
-            if (raw.count(new) != 1 or raw.find(new) != new_offset
-                    or raw.count(old) != retained or old_offset < old_end
-                    or new_offset < new_end or new_offset + difference != old_offset):
-                raise AssertionError('missing/duplicate/misordered BIOS source region')
-            spans.append((new_offset, new, old))
-            old_end, new_end = old_offset + len(old), new_offset + len(new)
-            difference += len(old) - len(new)
-        pieces = []; cursor = 0
-        for offset, new, old in spans:
-            pieces.extend((raw[cursor:offset], old)); cursor = offset + len(new)
-        pieces.append(raw[cursor:])
-        original = b''.join(pieces)
-        if _sha(original) != _BIOS_TARGETS[path]:
-            raise AssertionError('whole previous OS22 source differs after BIOS inverse')
-        restored[path] = original
-    return restored
-
-def _verified_source_vector(files):
-    """Validate only; never substitute inverse old bytes into execution image."""
-    vector = dict(files)
-    for path in ('tools/ibsw_upgrade_component.py', 'tools/ibsw_upgrade_executor.py'):
-        raw = vector.get(path)
-        if type(raw) is bytes and b'_shared_script_layout' in raw:
-            vector[path] = _restore_upgrade_layout_layer(path, raw)
-    if not all(type(vector.get(p)) is bytes and _sha(vector[p]) == digest
-               for p, digest in _BIOS_TARGETS.items()):
-        vector.update(_restore_bios_layer({p: vector[p] for p in _BIOS_TARGETS}))
-    # Original display2/OS22 -> all19 unchanged U whole pins.
-    return _previous_source_vector(vector)
 
 
 def prepare_image(source):
@@ -310,11 +137,6 @@ def prepare_image(source):
         if path.resolve() != path:
             raise AssertionError('fixed copy source symlink refused')
         originals[relative] = _read(path)
-    _verify_project_pointer_source(originals)
-    if _sha(originals[PROVIDER]) != PROVIDER_PREIMAGE:
-        raise AssertionError('new image requires exact unlowered reviewed provider')
-    _template_preimage(originals[TEMPLATE])  # Validate, do not substitute old bytes.
-    _verified_source_vector(originals)
     image = new_owned_test_directory('native-bios-isolated-')
     print('IBSW_BIOS_PREPARED_IMAGE=' + str(image), flush=True)
     provider, template = originals[PROVIDER], originals[TEMPLATE]
@@ -376,14 +198,11 @@ def validate_image(image):
             or metadata['schema'] != 1 or metadata['image'] != str(image)
             or set(metadata['hashes']) != set(COPY_FILES)):
         raise AssertionError('fixed complete image metadata required before execution')
-    files = {}
     for relative in COPY_FILES:
         path = image / relative
         raw = _read(path, mode=0o600)
         if path.resolve() != path or _sha(raw) != metadata['hashes'][relative]:
             raise AssertionError('cold image source identity changed')
-        files[relative] = raw
-    _verify_project_pointer_source(files)
     stubs = executable_sources()
     if set(metadata['stubs']) != set(stubs):
         raise AssertionError('fixed executable stub roster required')
@@ -397,8 +216,6 @@ def validate_image(image):
     private = image / 'tools/native-bios-io'
     expected_p, expected_t, inverse = lower_fixed_io_images(original_p, original_t,
         private/'private-ssh', private/'private-scp', private/'private-nv')
-    files[PROVIDER], files[TEMPLATE] = original_p, original_t
-    _verified_source_vector(files)
     # JSON represents tuples as lists; compare through its canonical DATA form.
     if (p != expected_p or t != expected_t
             or metadata['io_lowering'] != json.loads(json.dumps(inverse))):

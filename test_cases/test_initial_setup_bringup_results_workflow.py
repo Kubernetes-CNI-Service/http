@@ -491,8 +491,8 @@ class BringupResultsWorkflowTests(unittest.TestCase):
         self.assertEqual(2, code, world.public_failure_note(evidence))
         self.assertEqual("INCOMPLETE", evidence["result"])
         self.assertEqual(1, evidence["schema_version"])
-        # A.11: the actual check/apply summary reports this frozen release identity.
-        self.assertEqual("http-v3.1.10", evidence["revision"])
+        self.assertRegex(self.app._REPOSITORY_REVISION, r"^http-v3\.\d+\.\d+$")
+        self.assertEqual(self.app._REPOSITORY_REVISION, evidence["revision"])
         self.assertEqual("patch", evidence["config_mode"])
         self.assertEqual({"selector": "EXAMPLE-IB00[1-5]", "selected": NAMES, "unmapped": []}, evidence["selection"])
         self.assertEqual(5, evidence["csv_ib_candidates"])

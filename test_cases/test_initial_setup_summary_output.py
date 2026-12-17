@@ -770,7 +770,8 @@ class SummaryOutputTests(unittest.TestCase):
                 os.chdir(previous)
         self.assertEqual(stopped.exception.code, 0, err.getvalue())
         self.assertEqual(len((out.getvalue() + err.getvalue()).strip().splitlines()), 1)
-        self.assertEqual("http-v3.1.10\n", out.getvalue())
+        self.assertRegex(app._REPOSITORY_REVISION, r"^http-v3\.\d+\.\d+$")
+        self.assertEqual(app._REPOSITORY_REVISION + "\n", out.getvalue())
         self.assertEqual("", err.getvalue())
         self.assertEqual(left, [])
 

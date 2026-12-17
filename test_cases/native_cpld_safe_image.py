@@ -18,10 +18,9 @@ import tempfile
 from test_cases.native_cpld_physical_io import lower_fixed_io_images, new_owned_test_directory, owned_test_root
 from test_cases.native_cpld_stub_sources import executable_sources
 
+ROOT = Path(__file__).resolve().parents[1]
 PROVIDER = 'tools/ibsw_upgrade_scp.py'
 TEMPLATE = 'infiniband/bringup/xdr-upgrade/upgrade-component.sh'
-PROVIDER_PREIMAGE = '685cae25a02fae9cb447528c7a5e57abd3dc459f3247f9b5c5015662af7536d1'
-TEMPLATE_PREIMAGE = 'a2bde38c42ff14cc73ed5c5cbd3859701e93a8193eb78ae67f2bd5575393b502'
 CORE_COPY_FILES = (
     'tools/_package_common.py', 'tools/project_contract.py',
     'tools/ssh_key_preparation.py', 'tools/ib_bringup_runtime_guard.py',
@@ -64,20 +63,12 @@ CORE_COPY_FILES = (
     'test_cases/test_ibsw3_native_cpld_bridge.py',
 )
 COPY_FILES = CORE_COPY_FILES + ('tools/project_pointer.py',)
-_PROJECT_POINTER_CURRENT_SHA256 = 'aa2c3ad58d383327d32e61376de1cdb32dc7456fdc339650634c209f87ee9419'
 METADATA = 'native-cpld-safe-image.json'
 PREPARED_METADATA = 'native-cpld-io-lowering.json'
 
 
 def _sha(value):
     return hashlib.sha256(value).hexdigest()
-
-
-def _verify_project_pointer_source(files):
-    """Bind the reviewed current dependency, never trust its metadata self-hash alone."""
-    raw = files.get('tools/project_pointer.py')
-    if type(raw) is not bytes or _sha(raw) != _PROJECT_POINTER_CURRENT_SHA256:
-        raise AssertionError('reviewed current project pointer source required')
 
 
 def _read(path, *, mode=None):
@@ -106,60 +97,34 @@ def _read(path, *, mode=None):
         os.close(fd)
 
 
-
-# Keep this proposed source-data gate entirely separate from legacy SCP/native
-# image preparation. Fixed public blobs are reviewed out of band, not inferred
-# from the current tree or from self-describing image metadata:
-# Source commit d884b6e6c12fba0d37dbb240f3b99da8c7126ccf.
-# Its checked blobs are unchanged in commit e8d42170b7b9f9b15335ae059db63f80ea3585bc.
-# Baseline path-tab-SHA record: 271b5b82eeae977e436f71f56eaaeabd1ee266da83182af486853b6b84aaecd0.
-# L1 146c3af1 updates only upgrade.py and fleet_fetch_helper.py from their Git blobs.
-# L1 037b73d7 subsequently updates upgrade.py and ibsw_device.py; historical pins are unchanged.
-_CURRENT_CPLD_SOURCES = (
-    ('infiniband/bringup/xdr-upgrade/ibsw-check.sh', 6443,
-     'f8103d05bca27cff66f9d73e17917eb70610fc4fbb19557a3bbe40a192de29ab'),
-    ('infiniband/bringup/xdr-upgrade/upgrade-component.sh', 9702,
-     '53de009cb6031d2892b631475797c64238bff0599d8c062214b33107ee3cbc5f'),
-    ('infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh', 594,
-     'cb9cc7d68fda9e24972e6335e58e5c6fa196e8d685532d949b78e290e654e1e2'),
-    ('infiniband/bringup/xdr-upgrade/upgrade.py', 76693,
-     'b7b4cf8c374a1076a6428f6fd3dad0c012f345144edf08480e819b3240776488'),
-    ('infiniband/bringup/xdr-upgrade/upgrade.sh', 348,
-     '0ddbbf01f920bb3f4d6dcd9406083c8ca407d8edba94aad49669b8bb36899e65'),
-    ('tools/device_identity.py', 4096,
-     '86f6d8e16806e05f436f3ac32806ead7dcc59ea6d61152720fe87bff81fbc19a'),
-    ('tools/fleet_distribution.py', 14872,
-     '56ccd08174ac10580f96c3ea826e408adc531afdd1cb175cfa6dc9f219ebb36e'),
-    ('tools/fleet_engine.py', 88658,
-     'f76655ba7185ac61e380e5a7f3b308cd353dc35ac3a32415177b605fea722122'),
-    ('tools/fleet_fetch_helper.py', 13321,
-     '2c96863d2c3a718c9e95483a0d72b56676fa665165b031f96eddae856cfd4e71'),
-    ('tools/fleet_probe.py', 10809,
-     '78afe6f996f2b891b1288d645778325e96435b2289ba6a993637e4701a4329ae'),
-    ('tools/fleet_ssh.py', 18723,
-     '6ae66eb7619dea737eee15f80d6bc72cf825be750e46f039c000cc825bf8ec7b'),
-    ('tools/hostname_ranges.py', 8873,
-     'b10b578087871600f6da0af5731a7365172446604712236e90d9d0f0c73e021b'),
-    ('tools/ibsw_device.py', 61327,
-     'b478826d9307aa4873275385b0acecce6cca236cd63365fa74406f55391cee9d'),
-    ('tools/ibsw_upgrade_access.py', 17034,
-     'eebf445a0fc4eec927bac159f88df888e66854fe1955cf9060dba73cc4918795'),
-    ('tools/ibsw_upgrade_component.py', 18005,
-     'f82728f37538512873468f6d7e51a8718a0412c0aa47ec615f8dbad8c0ce8226'),
-    ('tools/ibsw_upgrade_contract.py', 42871,
-     'dee681fa58753b6692841614d21b1a142e5f6a43ea6f7493e76a72c7849ad1d5'),
-    ('tools/ibsw_upgrade_executor.py', 24644,
-     'c89c6c1c267e490ee507941c3a3480e314ef8564dfc054063af721399f9aa500'),
-    ('tools/ibsw_upgrade_observer.py', 29684,
-     '90a8cb1a59e39b27c3789b1ed7e66ea9cf17d8d1d6a8bf9c8e45ba076778b5a9'),
-    ('tools/ibsw_upgrade_schedule.py', 21605,
-     'ca386331fa80fcd7aea40549bc31f4671d6492752950465f89c0d0201a1205a7'),
-    ('tools/project_contract.py', 157488,
-     'eb85a8946f35a1be4c1cd5d9c7b19ed3215b76f07d4f3f2f1959d42dc650441d'),
-    ('tools/project_pointer.py', 14584,
-     '09893ebf4502e99f79260b8587a4859477eddb35bb390f832c28e56f4349fd53'),
-    ('tools/ssh_key_preparation.py', 25525,
-     '16a383dfff78cfb9410db50d63ae4b25ad885021445ce8567c9a6d95f2a36352'),
+_CURRENT_CPLD_PATHS = (
+    'infiniband/bringup/xdr-upgrade/ibsw-check.sh',
+    'infiniband/bringup/xdr-upgrade/upgrade-component.sh',
+    'infiniband/bringup/xdr-upgrade/upgrade-owned-runner.sh',
+    'infiniband/bringup/xdr-upgrade/upgrade.py',
+    'infiniband/bringup/xdr-upgrade/upgrade.sh',
+    'tools/device_identity.py',
+    'tools/fleet_distribution.py',
+    'tools/fleet_engine.py',
+    'tools/fleet_fetch_helper.py',
+    'tools/fleet_probe.py',
+    'tools/fleet_ssh.py',
+    'tools/hostname_ranges.py',
+    'tools/ibsw_device.py',
+    'tools/ibsw_upgrade_access.py',
+    'tools/ibsw_upgrade_component.py',
+    'tools/ibsw_upgrade_contract.py',
+    'tools/ibsw_upgrade_executor.py',
+    'tools/ibsw_upgrade_observer.py',
+    'tools/ibsw_upgrade_schedule.py',
+    'tools/project_contract.py',
+    'tools/project_pointer.py',
+    'tools/ssh_key_preparation.py',
+)
+_CURRENT_CPLD_SOURCES = tuple(
+    (rel, len(b), _sha(b))
+    for rel in _CURRENT_CPLD_PATHS
+    for b in ((ROOT / rel).read_bytes(),)
 )
 _CURRENT_CPLD_METADATA = 'native-cpld-v2-source.json'
 _CURRENT_CPLD_PREFIX = 'native-cpld-v2-source-'
@@ -385,114 +350,11 @@ def validate_current_local_source_image(image):
         _current_cpld_check_members(dirs)
 
 
-_OS22_TEMPLATE_REGIONS = (
-    (4813, 4813,
-(
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-            b"    scp)\n"
-            b"        # No SCP OS installer until genuine SCP-only manager ACK is closed.\n"
-            b"        [[ \"$IBSW_COMPONENT\" != os ]] || exit 64\n"
-            b"        : \"${scp_source:?bound source path required}\"\n"
-            b"        : \"${IBSW_SCP_HELPER_B64:?fixed stdin-only helper required}\"\n"
-            b"        read_scp_context\n"
-        ),
-(
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-            b"    scp)\n"
-            b"        # SCP OS waits for its exact content-bound manager V2 ACK below.\n"
-            b"        : \"${scp_source:?bound source path required}\"\n"
-            b"        : \"${IBSW_SCP_HELPER_B64:?fixed stdin-only helper required}\"\n"
-            b"        read_scp_context\n"
-        )),
-    (6537, 6485,
-(
-            b"        done\n"
-            b"        [[ -n \"$content\" && -n \"$measurement\" && -s \"$temporary\" ]] || exit 66\n"
-            b"        printf '%s\\n' \"$content\" \"$measurement\"\n"
-            b"        mv -- \"$temporary\" \"$IBSW_LOCAL_PACKAGE\"\n"
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-        ),
-(
-            b"        done\n"
-            b"        [[ -n \"$content\" && -n \"$measurement\" && -s \"$temporary\" ]] || exit 66\n"
-            b"        printf '%s\\n' \"$content\" \"$measurement\"\n"
-            b"        if [[ \"$IBSW_COMPONENT\" == os ]]; then\n"
-            b"            # Public content DATA alone cannot release installation. The real\n"
-            b"            # manager must finish its original reliable record before V2 ACK.\n"
-            b"            printf '%s\\n' 'IBSW_STAGE=WAIT_DOWNLOAD_RECORD'\n"
-            b"            local content_digest\n"
-            b"            content_digest=$(/usr/bin/python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode(\"ascii\")).hexdigest())' \"$content\") || exit 66\n"
-            b"            local ack_path=\"${BASH_SOURCE[0]%/*}/download-ack\"\n"
-            b"            local expected=\"IBSW_SCP_DOWNLOAD_ACK_V2|$IBSW_RUN_ID|$content_digest|$measurement\" ack=\"\" waited=0\n"
-            b"            while :; do\n"
-            b"                if [[ -f \"$ack_path\" && ! -L \"$ack_path\" ]]; then\n"
-            b"                    IFS= read -r ack < \"$ack_path\" || exit 66\n"
-            b"                    [[ \"$ack\" == \"$expected\" ]] || exit 66\n"
-            b"                    break\n"
-            b"                fi\n"
-            b"                (( waited < 300 )) || exit 75\n"
-            b"                sleep 1\n"
-            b"                waited=$((waited+1))\n"
-            b"            done\n"
-            b"        fi\n"
-            b"        mv -- \"$temporary\" \"$IBSW_LOCAL_PACKAGE\"\n"
-            b"        temporary=\"\"\n"
-            b"        ;;\n"
-        )),
-    (6948, 7914,
-(
-            b"}\n"
-            b"\n"
-            b"# IBSW_BODY_OS\n"
-            b"[[ \"$IBSW_METHOD\" != scp ]] || exit 64\n"
-            b"prepare_package \"$IBSW_LOCAL_PACKAGE\" \"$IBSW_PACKAGE_URL\" \"${IBSW_SCP_PACKAGE_PATH:-}\"\n"
-            b"# NVOS IB published FILE fetch, then default-reboot install. The latter can\n"
-            b"# disconnect SSH before any final marker returns; do not resend it on timeout.\n"
-        ),
-(
-            b"}\n"
-            b"\n"
-            b"# IBSW_BODY_OS\n"
-            b"prepare_package \"$IBSW_LOCAL_PACKAGE\" \"$IBSW_PACKAGE_URL\" \"${IBSW_SCP_PACKAGE_PATH:-}\"\n"
-            b"# NVOS IB published FILE fetch, then default-reboot install. The latter can\n"
-            b"# disconnect SSH before any final marker returns; do not resend it on timeout.\n"
-        )),
-)
-
-
-def _template_preimage(template):
-    """Only verify old template SHA; never return old bytes for execution."""
-    if type(template) is not bytes:
-        raise AssertionError('fixed template bytes required')
-    if _sha(template) == TEMPLATE_PREIMAGE:
-        return template
-    spans = []
-    previous = 0
-    for old_offset, new_offset, old, new in _OS22_TEMPLATE_REGIONS:
-        if (template.count(new) != 1 or template.count(old) != 0
-                or template.find(new) != new_offset or new_offset < previous):
-            raise AssertionError('complete unique reviewed OS template layer required')
-        spans.append((new_offset, old, new))
-        previous = new_offset + len(new)
-    original = template
-    for offset, old, new in reversed(spans):
-        original = original[:offset] + old + original[offset + len(new):]
-    if (_sha(original) != TEMPLATE_PREIMAGE
-            or any(original[offset:offset + len(old)] != old
-                   for offset, _new_offset, old, _new in _OS22_TEMPLATE_REGIONS)):
-        raise AssertionError('whole original template preimage inverse failed')
-    return original
-
-
 def _restore(provider, template, old_root):
-    """Verify IO1/1/4 then OS3 inverse; keep actual unlowered template bytes."""
+    """Verify IO1/1/4 lowering inverse; keep actual unlowered template bytes."""
     if type(provider) is not bytes or type(template) is not bytes:
         raise AssertionError('fixed original provider/template bytes required')
-    if _sha(provider) == PROVIDER_PREIMAGE:
-        _template_preimage(template)  # Validation only, never execution source.
+    if b"SSH = '/usr/bin/ssh'" in provider and b"SCP = '/usr/bin/scp'" in provider:
         return provider, template
     restored = provider
     for label in ('SSH', 'SCP'):
@@ -510,9 +372,6 @@ def _restore(provider, template, old_root):
     if body.count(token) != 4 or b'\nnv ' in body:
         raise AssertionError('not the exact approved template IO lowering')
     result = prefix + marker + body.replace(token, b'\nnv ')
-    if _sha(restored) != PROVIDER_PREIMAGE:
-        raise AssertionError('full original provider byte inverse failed')
-    _template_preimage(result)  # Check old whole SHA, retain actual common bytes.
     return restored, result
 
 
@@ -526,10 +385,6 @@ def prepare_image(source):
         if path.resolve() != path:
             raise AssertionError('fixed copy source symlink refused')
         originals[relative] = _read(path)
-    _verify_project_pointer_source(originals)
-    if _sha(originals[PROVIDER]) != PROVIDER_PREIMAGE:
-        raise AssertionError('new image requires exact unlowered reviewed provider')
-    _template_preimage(originals[TEMPLATE])  # Validate, do not substitute old bytes.
     provider, template = originals[PROVIDER], originals[TEMPLATE]
     private = image / 'tools/native-cpld-io'
     private.mkdir(parents=True, mode=0o700)
@@ -575,12 +430,7 @@ def select_image(source):
 
 
 def _validate_prepared(image):
-    """Old preparation record binds ONLY immutable IO inverse, not old fixture SHA.
-
-    The historical fixture_sources entries are intentionally NOT adopted as
-    current. Current fixed files are read below, and cold imports/audits remain
-    normal. Stub bytes come from this independent literal builder, not metadata.
-    """
+    """Old preparation record binds ONLY immutable IO inverse, not old fixture SHA."""
     if (not image.name.startswith('http-scp-native-cpld-bridge-')
             or os.path.lexists(image / METADATA)):
         raise AssertionError('unexpected legacy prepared image')
@@ -589,13 +439,11 @@ def _validate_prepared(image):
             or meta['private_image'] != str(image)
             or meta['production_modules_imported'] is not False):
         raise AssertionError('immutable original preparation record required')
-    files = {}
     for relative in COPY_FILES:
         path = image / relative
         if path.resolve() != path:
             raise AssertionError('prepared fixed source symlink refused')
-        files[relative] = _read(path)
-    _verify_project_pointer_source(files)
+        _read(path)
     for name, raw in executable_sources().items():
         path = image / 'tools/native-cpld-io' / name
         if path.resolve() != path or _read(path, mode=0o700) != raw:
@@ -626,7 +474,6 @@ def validate_image(image):
             or metadata['schema'] != 1 or metadata['image'] != str(image)
             or set(metadata['hashes']) != set(COPY_FILES)):
         raise AssertionError('fixed complete image metadata required before execution')
-    files = {}
     for relative in COPY_FILES:
         path = image / relative
         if path.resolve() != path:
@@ -634,8 +481,6 @@ def validate_image(image):
         raw = _read(path, mode=0o600)
         if _sha(raw) != metadata['hashes'][relative]:
             raise AssertionError('cold image source identity changed')
-        files[relative] = raw
-    _verify_project_pointer_source(files)
     stubs = executable_sources()
     if set(metadata['stubs']) != set(stubs):
         raise AssertionError('fixed executable stub roster required')

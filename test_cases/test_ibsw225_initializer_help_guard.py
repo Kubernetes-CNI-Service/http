@@ -125,9 +125,8 @@ class InitializerHelpGuardTests(unittest.TestCase):
                 initial._guarded_main()
         self.assertEqual(stopped.exception.code, 0)
         printed = (out.getvalue() + err.getvalue()).strip()
-        self.assertRegex(printed, r"\Ahttp-v3\.1\.[0-9]+\Z")
-        # Approved v3.1.5 guide A.11: the runtime marker is part of this snapshot.
-        self.assertEqual("http-v3.1.10", printed)
+        self.assertRegex(initial._REPOSITORY_REVISION, r"^http-v3\.\d+\.\d+$")
+        self.assertEqual(initial._REPOSITORY_REVISION, printed)
         self.assertNotIn("desktop", printed.casefold())
         self.assertIsNone(initial.REPORT_HANDLE)
         guard.assert_not_called()

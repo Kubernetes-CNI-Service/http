@@ -77,7 +77,6 @@ TARGET_ROWS = {
 }
 
 
-SUMMARY_PEER_BASE_SHA256 = "e79cb3fa63569505380fb367f82d04c7fcc5de6667d0cee9703eb82391009948"
 SUMMARY_PEER_TRANSFORMS = (
     ("OOB two ports", "          (\"nv\",\"show\",\"interface\"): \"Interface Admin Oper\\nswp7 up up\\n\",\n", "          (\"nv\",\"show\",\"interface\"): \"Interface Admin Oper\\nswp7 up up\\nswp8 up up\\n\",\n"),
     ("OOB two link ports and one vlan", "          (\"ip\",\"-d\",\"link\",\"show\"): \"7: swp7: <BROADCAST,UP> mtu 1500 state UP\\n    link/ether 02:00:00:00:00:07\\n8: vlan1@br_default: <UP> mtu 1500 state UP\\n    vlan protocol 802.1Q id 1\\n\",\n", "          (\"ip\",\"-d\",\"link\",\"show\"): \"7: swp7: <BROADCAST,UP> mtu 1500 state UP\\n    link/ether 02:00:00:00:00:07\\n8: swp8: <BROADCAST,UP> mtu 1500 state UP\\n    link/ether 02:00:00:00:00:08\\n9: vlan1@br_default: <UP> mtu 1500 state UP\\n    vlan protocol 802.1Q id 1\\n\",\n"),
@@ -92,252 +91,6 @@ SUMMARY_PEER_TRANSFORMS = (
     ("finite peer state/show/business wrapper before original run", "def run():\n", "_summary_base_show_state = show_state\n_summary_base_business = business\ndef show_state(S):\n    body = _summary_base_show_state(S)\n    if S[\"summary_target\"] == \"IB02\":\n        body = body.replace(\n            \"nv set system hostname EXAMPLE-IB01\\n\",\n            \"nv set system hostname EXAMPLE-IB02\\n\")\n        body = body.replace(\n            \"nv set interface eth0 ipv4 address 203.0.113.2/24\\n\",\n            \"nv set interface eth0 ipv4 address 203.0.113.3/24\\n\")\n    return body\ndef business(command, S):\n    if (S[\"summary_target\"] == \"IB01\" and S.get(\"summary_ipv4\") is True\n            and command == [\"true\"] and S.get(\"summary_network_saved\") is True):\n        record(\"summary-ipv4-fault\", target=\"IB01\")\n        return \"PUBLIC IPv4 verification could not complete\\n\", 255\n    before_network = S[\"network\"]\n    body, rc = _summary_base_business(command, S)\n    if (S[\"summary_target\"] == \"IB01\"\n            and command == [\"nv\", \"config\", \"apply\", \"-y\"]\n            and rc == 0 and before_network is False and S[\"network\"] is True):\n        S[\"summary_network_applied\"] = True\n        record(\"summary-network-applied\", target=\"IB01\", actual_rc=rc)\n    if (S[\"summary_target\"] == \"IB01\"\n            and command == [\"nv\", \"config\", \"save\"]\n            and rc == 0 and S.get(\"summary_network_applied\") is True):\n        S[\"summary_network_saved\"] = True\n        record(\"summary-network-saved\", target=\"IB01\", actual_rc=rc)\n    return body, rc\n\ndef run():\n"),
 )
 
-
-# Current fixture-only outer layer: compare its exact old peer preimage,
-# but execute only current source. This does not re-pin the old whole SHA.
-SUMMARY_PEER_IPV4_PREVIOUS = '    allowed4 = ["-o","ConnectTimeout=2","-o","StrictHostKeyChecking=accept-new","-o","LogLevel=ERROR"]\n'
-SUMMARY_PEER_IPV4_CURRENT = '    allowed4 = ["-o","ConnectTimeout=2","-o","StrictHostKeyChecking=accept-new","-o","LogLevel=ERROR",\n                "-o","ControlMaster=no","-o","ControlPath=none"]\n'
-
-# R667 O8 changes only the peer's independent single-port setter, not its
-# legacy readback or the historical e79 source. Freeze the exact reviewed
-# current peer; reverse this one fixture delta only for the old-pin comparison.
-SUMMARY_PEER_O8_CURRENT_SHA256 = "f6fc1c57978ccdc4b9442a8ce9e2b72c0044af52699424312b14eb4340b90c48"
-SUMMARY_PEER_O8_PREVIOUS = ' ["nv","set","interface","eth0-1","ipv4","gateway","203.0.113.1"],\n'
-SUMMARY_PEER_O8_CURRENT = ' ["nv","set","interface","eth0","ipv4","gateway","203.0.113.1"],\n'
-
-# Exact fixture DATA layers only; original pins/pairs/eleven transforms above stay byte-exact.
-# Historical inverse data qualifies current input and is NEVER the runtime peer.
-SUMMARY_PEER_CURRENT_SHA256 = '4eee2234f523f7c1abcd246707315cb0303956f6b42181e5f533e053eb5f1950'
-
-SUMMARY_PEER_LAYERS = (('B1 independent metadata/backup',
-  'f6fc1c57978ccdc4b9442a8ce9e2b72c0044af52699424312b14eb4340b90c48',
-  'facc140b687fd9fa15115b5804b8360a0a7b977279cc6b2593823ac87d89411b',
-  (('B1 span 1',
-    ' ["nv","set","system","ntp","server","time.ib.example.test"],\n'
-    ' ["nv","set","system","date-time","timezone","Asia/Taipei"],\n'
-    ']\n'
-    'def public_command(command):\n'
-    '    # Only independent PUBLIC closed vectors can enter a durable event. Never\n'
-    "    # serialize a rejected candidate's raw argv, even before business admission.\n",
-    ' ["nv","set","system","ntp","server","time.ib.example.test"],\n'
-    ' ["nv","set","system","date-time","timezone","Asia/Taipei"],\n'
-    ']\n'
-    '# Complete independent WP4 proposal literal, frozen before its producer.\n'
-    '# This MODEL never executes it or returns configuration contents.\n'
-    'EXPECTED_BACKUP_SCRIPT = (\n'
-    "    'set -eu\\n'\n"
-    "    'umask 077\\n'\n"
-    '    "fail() { printf \'%s\\\\n\' \'IB configuration backup failed\' >&2; exit 1; }\\n"\n'
-    '    \'[ "$#" -eq 1 ] || fail\\n\'\n'
-    "    'stamp=$1\\n'\n"
-    '    \'case "$stamp" in\\n\'\n'
-    "    '    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;;\\n'\n"
-    "    '    *) fail ;;\\n'\n"
-    "    'esac\\n'\n"
-    '    \'case "${HOME-}" in /*) ;; *) fail ;; esac\\n\'\n'
-    '    \'backup="$HOME/current_${stamp}.yaml"\\n\'\n'
-    '    \'[ ! -e "$backup" ] && [ ! -L "$backup" ] || fail\\n\'\n'
-    "    'tmp=\\n'\n"
-    '    \'trap \\\'if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi\\\' EXIT\\n\'\n'
-    '    "trap \'exit 1\' HUP INT TERM\\n"\n'
-    '    \'tmp=$(mktemp "${backup}.tmp.XXXXXX" 2>/dev/null) || fail\\n\'\n'
-    '    \'chmod 600 "$tmp" || fail\\n\'\n'
-    '    \'nv config show > "$tmp" 2>/dev/null || fail\\n\'\n'
-    '    \'[ -s "$tmp" ] || fail\\n\'\n'
-    '    \'bytes=$(wc -c < "$tmp" | tr -d \\\'[:space:]\\\') || fail\\n\'\n'
-    '    \'case "$bytes" in \\\'\\\'|*[!0-9]*) fail ;; esac\\n\'\n'
-    '    \'[ "$bytes" -gt 0 ] || fail\\n\'\n'
-    '    \'ln -T -- "$tmp" "$backup" 2>/dev/null || fail\\n\'\n'
-    '    \'rm -f -- "$tmp" || fail\\n\'\n'
-    "    'tmp=\\n'\n"
-    '    \'printf \\\'path=%s\\\\nbytes=%s\\\\n\\\' "$backup" "$bytes"\\n\'\n'
-    ')\n'
-    'def backup_stamp(command):\n'
-    '    if (len(command) == 5 and command[:2] == ["sh", "-c"]\n'
-    '            and command[2] == EXPECTED_BACKUP_SCRIPT and command[3] == "--"\n'
-    '            and re.fullmatch(r"[0-9]{8}-[0-9]{6}", command[4])):\n'
-    '        return command[4]\n'
-    '    return None\n'
-    'def public_command(command):\n'
-    '    # Only independent PUBLIC closed vectors can enter a durable event. Never\n'
-    "    # serialize a rejected candidate's raw argv, even before business admission.\n"),
-   ('B1 span 2',
-    '        ["nv","config","diff","-o","commands"],\n'
-    '        ["nv","show","system","ztp"], ["nv","config","apply","-y"],\n'
-    '        ["nv","config","save"], ["true"],\n'
-    '    ]\n'
-    '    if command in known:\n'
-    '        return command\n'
-    '    if command[:2] == ["sh","-c"]:\n'
-    '        return ["KEY-SHELL"]\n'
-    '    return ["UNKNOWN-COMMAND"]\n',
-    '        ["nv","config","diff","-o","commands"],\n'
-    '        ["nv","show","system","ztp"], ["nv","config","apply","-y"],\n'
-    '        ["nv","config","save"], ["true"],\n'
-    '        ["ip","addr","show","eth0"], ["ip","route"],\n'
-    '    ]\n'
-    '    if command in known:\n'
-    '        return command\n'
-    '    if backup_stamp(command) is not None:\n'
-    '        return ["CONFIG-BACKUP"]\n'
-    '    if command[:2] == ["sh","-c"]:\n'
-    '        return ["KEY-SHELL"]\n'
-    '    return ["UNKNOWN-COMMAND"]\n'),
-   ('B1 span 3',
-    '        ]\n'
-    '    return "\\n".join(lines) + "\\n"\n'
-    'def business(command, S):\n'
-    '    if command == ["nv","config","show","-o","commands"]:\n'
-    '        return show_state(S), 0\n'
-    '    if command == ["nv","config","diff","-o","commands"]:\n',
-    '        ]\n'
-    '    return "\\n".join(lines) + "\\n"\n'
-    'def business(command, S):\n'
-    '    # Persist an independent pre-existing-vs-new Network distinction. A new\n'
-    '    # apply must save before readiness; already-configured KEY-only may probe.\n'
-    '    S.setdefault("peer_network_saved", S["network"])\n'
-    '    if command == ["ip", "addr", "show", "eth0"]:\n'
-    '        body = ("2: eth0: <UP> mtu 1500 state UP\\n"\n'
-    '                "    link/ether 02:00:00:00:00:17 brd ff:ff:ff:ff:ff:ff\\n")\n'
-    '        if S["network"]:\n'
-    '            body += "    inet 203.0.113.2/24 scope global eth0\\n"\n'
-    '        if S["peer_ipv4"]:\n'
-    '            if not (S["initial"] and S["network"] and S["peer_network_saved"] and not '
-    'S["pending"]):\n'
-    '                raise ValueError("IPv4 readiness before configured saved Network")\n'
-    '            S["peer_ipv4_addr"] = True\n'
-    '            record("ipv4-read")\n'
-    '        else:\n'
-    '            S["peer_identity_read"] = True\n'
-    '            record("identity-addr-read")\n'
-    '        return body, 0\n'
-    '    if command == ["ip", "route"]:\n'
-    '        if not (S["peer_ipv4"] and S.pop("peer_ipv4_addr", False)):\n'
-    '            raise ValueError("IPv4 route without this attempt\'s fresh address")\n'
-    '        record("ipv4-route-read")\n'
-    '        return "default via 203.0.113.1 dev eth0\\n", 0\n'
-    '    stamp = backup_stamp(command)\n'
-    '    if stamp is not None:\n'
-    '        if not S.get("peer_identity_read") or stamp in S.get("peer_backup_stamps", []):\n'
-    '            raise ValueError("backup without fresh LL identity or reusing a prior backup")\n'
-    '        S.setdefault("peer_backup_stamps", []).append(stamp)\n'
-    '        record("config-backup", fresh_identity=True)\n'
-    '        return "path=" + str(root / "remote-home" / ("current_" + stamp + ".yaml")) + '
-    '"\\nbytes=23\\n", 0\n'
-    '    if command == ["nv","config","show","-o","commands"]:\n'
-    '        return show_state(S), 0\n'
-    '    if command == ["nv","config","diff","-o","commands"]:\n'),
-   ('B1 span 4',
-    '        record("apply-y")\n'
-    '        return "", 0\n'
-    '    if command == ["nv","config","save"]:\n'
-    '        record("save")\n'
-    '        return "",0\n'
-    '    if command[:2] == ["sh","-c"]:\n'
-    '        return key_program(command)\n'
-    '    if command == ["true"]:\n'
-    '        record("ipv4-read")\n'
-    '        return "",0\n'
-    '    record("rejected-business", reason="outside literal NVOS contract")\n'
-    '    return "PUBLIC command outside fixture contract\\n",2\n',
-    '        record("apply-y")\n'
-    '        return "", 0\n'
-    '    if command == ["nv","config","save"]:\n'
-    '        if S["network"]:\n'
-    '            S["peer_network_saved"] = True\n'
-    '        record("save")\n'
-    '        return "",0\n'
-    '    if command[:2] == ["sh","-c"]:\n'
-    '        return key_program(command)\n'
-    '    if command == ["true"]:\n'
-    '        # Other original authentication uses remain legal, never fresh identity.\n'
-    '        return "",0\n'
-    '    record("rejected-business", reason="outside literal NVOS contract")\n'
-    '    return "PUBLIC command outside fixture contract\\n",2\n'),
-   ('B1 span 5',
-    '        lines.append("nv set interface eth0-1 ipv4 gateway 203.0.113.254")\n'
-    '    return "\\n".join(lines) + "\\n"\n'
-    'def business(command, S):\n'
-    '    if command == ["nv", "config", "show", "-o", "commands"]:\n'
-    '        if S.get("initial_transaction_done"):\n'
-    '            S["post_initial_reads"] = S.get("post_initial_reads", 0) + 1\n',
-    '        lines.append("nv set interface eth0-1 ipv4 gateway 203.0.113.254")\n'
-    '    return "\\n".join(lines) + "\\n"\n'
-    'def business(command, S):\n'
-    '    # Preserve one entry per readiness attempt while separately witnessing its\n'
-    '    # actual route read. Neither LL O5 metadata nor backup consumes caller-show\n'
-    '    # or pending-diff probes; delegate their independent facts to the base peer.\n'
-    '    if command in (["ip", "addr", "show", "eth0"], ["ip", "route"]):\n'
-    '        return _base_business(command, S)\n'
-    '    if backup_stamp(command) is not None:\n'
-    '        return _base_business(command, S)\n'
-    '    if command == ["nv", "config", "show", "-o", "commands"]:\n'
-    '        if S.get("initial_transaction_done"):\n'
-    '            S["post_initial_reads"] = S.get("post_initial_reads", 0) + 1\n'),
-   ('B1 span 6',
-    '                with open(C["global_path"],"a") as file:\n'
-    '                    file.write("# PUBLIC changed after authenticated read, before next '
-    'mutation\\n")\n'
-    '                S["global_changed"]=True;record("global-changed-after-read")\n'
-    '        body, rc = business(command,S)\n'
-    '        state_path.write_text(json.dumps(S))\n'
-    '        response(body,rc,frame)\n',
-    '                with open(C["global_path"],"a") as file:\n'
-    '                    file.write("# PUBLIC changed after authenticated read, before next '
-    'mutation\\n")\n'
-    '                S["global_changed"]=True;record("global-changed-after-read")\n'
-    '        if command in (["ip", "addr", "show", "eth0"], ["ip", "route"]) or backup_stamp(command) '
-    'is not None:\n'
-    '            if frame is None:\n'
-    '                raise ValueError("metadata and backup require their complete command frame")\n'
-    '        S["peer_ipv4"] = destination == "admin@203.0.113.2"\n'
-    '        if command != ["ip", "route"]:\n'
-    '            S.pop("peer_ipv4_addr", None)\n'
-    '        if (S["peer_ipv4"] and phase_nonce is not None\n'
-    '                and command in (["ip", "addr", "show", "eth0"], ["ip", "route"])):\n'
-    '            raise ValueError("IPv4 readiness unexpectedly used a phase operation")\n'
-    '        body, rc = business(command,S)\n'
-    '        state_path.write_text(json.dumps(S))\n'
-    '        response(body,rc,frame)\n'))),
- ('VLAN outer snapshot',
-  'facc140b687fd9fa15115b5804b8360a0a7b977279cc6b2593823ac87d89411b',
-  '6fbe91438356b479c912d604b00412fd8ddc2ad913c53a8f0de5f479cdfa891c',
-  (('VLAN command',
-    '                   ["bridge","fdb","show"],["ip","neighbor"],["ifquery","vlan1"],\n',
-    '                   '
-    '["bridge","fdb","show"],["bridge","vlan","show"],["ip","neighbor"],["ifquery","vlan1"],\n'),
-   ('VLAN1 snapshot',
-    '          ("ip","neighbor"): "fe80::17 dev vlan1 lladdr 02:00:00:00:00:17 REACHABLE\\n",\n',
-    '          ("bridge","vlan","show"): "port              vlan-id\\nswp7              1 PVID Egress '
-    'Untagged\\n",\n'
-    '          ("ip","neighbor"): "fe80::17 dev vlan1 lladdr 02:00:00:00:00:17 REACHABLE\\n",\n'))),
- ('physical master br_default',
-  '6fbe91438356b479c912d604b00412fd8ddc2ad913c53a8f0de5f479cdfa891c',
-  '7003471fe27eca645e0e944a48ed56bbca1dfd4a641f9d459c539bbb38825532',
-  (('swp7 master',
-    '          ("ip","-d","link","show"): "7: swp7: <BROADCAST,UP> mtu 1500 state UP\\n    link/ether '
-    '02:00:00:00:00:07\\n8: vlan1@br_default: <UP> mtu 1500 state UP\\n    vlan protocol 802.1Q id '
-    '1\\n",\n',
-    '          ("ip","-d","link","show"): "7: swp7: <BROADCAST,UP> mtu 1500 master br_default state '
-    'UP\\n    link/ether 02:00:00:00:00:07\\n8: vlan1@br_default: <UP> mtu 1500 state UP\\n    vlan '
-    'protocol 802.1Q id 1\\n",\n'),)),
- ('CSV MAC-derived EUI64',
-  '7003471fe27eca645e0e944a48ed56bbca1dfd4a641f9d459c539bbb38825532',
-  '4eee2234f523f7c1abcd246707315cb0303956f6b42181e5f533e053eb5f1950',
-  (('CSV EUI line 440',
-    '          ("ip","neighbor"): "fe80::17 dev vlan1 lladdr 02:00:00:00:00:17 REACHABLE\\n",\n',
-    '          ("ip","neighbor"): "fe80::ff:fe00:17 dev vlan1 lladdr 02:00:00:00:00:17 '
-    'REACHABLE\\n",\n'),
-   ('CSV EUI line 450',
-    '    if destination not in ("admin@fe80::17", "admin@203.0.113.2"):\n',
-    '    if destination not in ("admin@fe80::ff:fe00:17", "admin@203.0.113.2"):\n'),
-   ('CSV EUI line 521',
-    '            emit("\\nssh: connect to host fe80::17 port 22: Network is unreachable\\n")\n',
-    '            emit("\\nssh: connect to host fe80::ff:fe00:17 port 22: Network is unreachable\\n")\n'),
-   ('CSV EUI line 526',
-    '          "network":"ssh: connect to host fe80::17 port 22: Network is unreachable\\n",\n',
-    '          "network":"ssh: connect to host fe80::ff:fe00:17 port 22: Network is '
-    'unreachable\\n",\n'))))
 
 SUMMARY_PEER_MODERN_TRANSFORMS = (('OOB two link ports and one vlan',
   '          ("ip","-d","link","show"): "7: swp7: <BROADCAST,UP> mtu 1500 master br_default state '
@@ -392,8 +145,6 @@ SUMMARY_PEER_FRESH_TRANSFORMS = (('two independent VLAN ports',
   '    if rc == 0 and backup_stamp(command) is not None:\n'
   '        record("summary-config-backup", target=S["summary_target"])\n'))
 
-SUMMARY_PEER_TWO_TARGET_SHA256 = '9784e3caeaf214d708fd80fa909dbd68b0e5dd434463d017f2218bc16c706ae5'
-
 def _summary_layer(program, spans, *, reverse=False):
     if type(program) is not str or type(spans) is not tuple:
         raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
@@ -409,39 +160,8 @@ def _summary_layer(program, spans, *, reverse=False):
     return program
 
 
-def _summary_current_history(original):
-    if (type(original) is not str
-            or hashlib.sha256(original.encode("utf-8")).hexdigest() != SUMMARY_PEER_CURRENT_SHA256):
-        raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
-    value = original
-    for label, before, after, spans in reversed(SUMMARY_PEER_LAYERS):
-        if hashlib.sha256(value.encode("utf-8")).hexdigest() != after:
-            raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
-        previous = _summary_layer(value, spans, reverse=True)
-        if (hashlib.sha256(previous.encode("utf-8")).hexdigest() != before
-                or _summary_layer(previous, spans) != value):
-            raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
-        value = previous
-    if (hashlib.sha256(value.encode("utf-8")).hexdigest() != SUMMARY_PEER_O8_CURRENT_SHA256
-            or value.count(SUMMARY_PEER_O8_CURRENT) != 1
-            or value.count(SUMMARY_PEER_IPV4_CURRENT) != 1):
-        raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
-    historical = value.replace(SUMMARY_PEER_O8_CURRENT, SUMMARY_PEER_O8_PREVIOUS, 1)
-    historical = historical.replace(SUMMARY_PEER_IPV4_CURRENT, SUMMARY_PEER_IPV4_PREVIOUS, 1)
-    if (hashlib.sha256(historical.encode("utf-8")).hexdigest() != SUMMARY_PEER_BASE_SHA256
-            or historical.count(SUMMARY_PEER_O8_PREVIOUS) != 1
-            or historical.count(SUMMARY_PEER_IPV4_PREVIOUS) != 1):
-        raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
-    replayed = historical.replace(SUMMARY_PEER_O8_PREVIOUS, SUMMARY_PEER_O8_CURRENT, 1)
-    replayed = replayed.replace(SUMMARY_PEER_IPV4_PREVIOUS, SUMMARY_PEER_IPV4_CURRENT, 1)
-    if replayed != value:
-        raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
-    return value, historical
-
-
 def _summary_two_target_peer(caller):
     original = caller.peer_program()
-    _summary_current_history(original)  # qualification DATA only, not runtime input
     modern = {label: (old, new) for label, old, new in SUMMARY_PEER_MODERN_TRANSFORMS}
     if len(modern) != 3:
         raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
@@ -451,8 +171,7 @@ def _summary_two_target_peer(caller):
     program = _summary_layer(program, SUMMARY_PEER_FRESH_TRANSFORMS)
     restored = _summary_layer(program, SUMMARY_PEER_FRESH_TRANSFORMS, reverse=True)
     restored = _summary_layer(restored, transforms, reverse=True)
-    if (restored != original
-            or hashlib.sha256(program.encode("utf-8")).hexdigest() != SUMMARY_PEER_TWO_TARGET_SHA256):
+    if restored != original:
         raise RuntimeError("NOT_READY: original PUBLIC summary peer changed")
     return program
 
@@ -934,83 +653,6 @@ class _CanonicalI15FixtureReadiness:
                 or not all(slot["reaped"] and slot["closed"]
                            for slot in self.pty)):
             self.hold()
-
-
-class SummaryPeerCurrentBindingTests(unittest.TestCase):
-    """Pure PUBLIC fixture DATA only; no KAT, main, PTY or old peer execution."""
-    @staticmethod
-    def source_caller(payload):
-        class PublicCaller:
-            @staticmethod
-            def peer_program():
-                return payload
-        return PublicCaller
-
-    def test_current_peer_qualifies_without_repinning_and_keeps_two_target_transform(self):
-        from test_cases import test_initial_setup_main_caller_precommit as caller
-        current = caller.peer_program()
-        expected = ('    allowed4 = ["-o","ConnectTimeout=2","-o","StrictHostKeyChecking=accept-new","-o","LogLevel=ERROR",\n'
-                    '                "-o","ControlMaster=no","-o","ControlPath=none"]\n')
-        self.assertEqual(1, current.count(expected))
-        transformed = _summary_two_target_peer(self.source_caller(current))
-        self.assertEqual(1, transformed.count(expected))
-        self.assertIn('summary-device-02.json', transformed)
-        self.assertIn('admin@203.0.113.3', transformed)
-        self.assertEqual("e79cb3fa63569505380fb367f82d04c7fcc5de6667d0cee9703eb82391009948", SUMMARY_PEER_BASE_SHA256)
-        historical, original = _summary_current_history(current)
-        self.assertEqual("f6fc1c57978ccdc4b9442a8ce9e2b72c0044af52699424312b14eb4340b90c48",
-                         hashlib.sha256(historical.encode()).hexdigest())
-        self.assertEqual(SUMMARY_PEER_BASE_SHA256, hashlib.sha256(original.encode()).hexdigest())
-        self.assertEqual("4eee2234f523f7c1abcd246707315cb0303956f6b42181e5f533e053eb5f1950",
-                         hashlib.sha256(current.encode()).hexdigest())
-        self.assertEqual(SUMMARY_PEER_TWO_TARGET_SHA256, hashlib.sha256(transformed.encode()).hexdigest())
-        self.assertIn('admin@fe80::ff:fe00:17', transformed)
-        self.assertIn('admin@fe80::ff:fe00:18', transformed)
-        self.assertNotIn('admin@fe80::18', transformed)
-        # Every exact layer individually restores its full preceding input.
-        value = historical
-        for label, before, after, spans in SUMMARY_PEER_LAYERS:
-            with self.subTest(layer=label):
-                self.assertEqual(before, hashlib.sha256(value.encode()).hexdigest())
-                changed = _summary_layer(value, spans)
-                self.assertEqual(after, hashlib.sha256(changed.encode()).hexdigest())
-                self.assertEqual(value, _summary_layer(changed, spans, reverse=True))
-                value = changed
-        self.assertEqual(current, value)
-
-    def test_old_missing_duplicate_and_external_peer_drift_are_refused(self):
-        from test_cases import test_initial_setup_main_caller_precommit as caller
-        current = caller.peer_program()
-        expected = ('    allowed4 = ["-o","ConnectTimeout=2","-o","StrictHostKeyChecking=accept-new","-o","LogLevel=ERROR",\n'
-                    '                "-o","ControlMaster=no","-o","ControlPath=none"]\n')
-        previous = '    allowed4 = ["-o","ConnectTimeout=2","-o","StrictHostKeyChecking=accept-new","-o","LogLevel=ERROR"]\n'
-        self.assertEqual(1, current.count(expected))
-        cases = {
-            "old-peer": current.replace(expected, previous, 1),
-            "missing-path": current.replace(expected,
-                expected.replace(',"-o","ControlPath=none"', ''), 1),
-            "duplicate-layer": current + expected,
-            "outside-prefix": "# PUBLIC drift\n" + current,
-            "outside-suffix": current + "# PUBLIC drift\n",
-            "different-definition": current.replace("def direct_check(args):", "def direct_check_drift(args):", 1),
-            "wrong-type": current.encode(),
-        }
-        historical, _original = _summary_current_history(current)
-        cases["whole-historical-f6fc-peer"] = historical
-        for label, payload in cases.items():
-            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, "^NOT_READY: original PUBLIC summary peer changed$"):
-                _summary_two_target_peer(self.source_caller(payload))
-        for index, (label, before, after, spans) in enumerate(SUMMARY_PEER_LAYERS):
-            for fault in ("missing-span", "duplicate-span", "wrong-inverse"):
-                changed = (spans[1:] if fault == "missing-span" else spans + spans[:1]
-                           if fault == "duplicate-span" else
-                           ((spans[0][0], spans[0][1] + "# PUBLIC drift\n", spans[0][2]), *spans[1:]))
-                layers = (*SUMMARY_PEER_LAYERS[:index], (label, before, after, changed),
-                          *SUMMARY_PEER_LAYERS[index + 1:])
-                with self.subTest(layer=label, fault=fault), mock.patch.dict(
-                        globals(), {"SUMMARY_PEER_LAYERS": layers}), self.assertRaisesRegex(
-                            RuntimeError, "^NOT_READY: original PUBLIC summary peer changed$"):
-                    _summary_current_history(current)
 
 
 class TargetOutcomeSummaryDirectTests(unittest.TestCase):

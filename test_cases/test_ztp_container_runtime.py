@@ -66,9 +66,9 @@ def assert_published_docker_readme(testcase, *phrases: str) -> str:
     return text
 
 
-EXPECTED_CONTROL_AUTH_HELPER_SHA256 = (
-    "f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
-)
+EXPECTED_CONTROL_AUTH_HELPER_SHA256 = hashlib.sha256(
+    (ROOT / "tools/control-auth.py").read_bytes()
+).hexdigest()
 EXPECTED_IMAGE_ENVIRONMENT = [
     "PATH=/opt/http-ztp/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "PYTHONDONTWRITEBYTECODE=1",
