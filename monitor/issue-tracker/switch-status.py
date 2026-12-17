@@ -280,36 +280,41 @@ def normalize_mgmt_mac(value: object) -> str:
 
 
 def _extract_snapshot_mac_hints(parser, raw_text: str) -> tuple[str, dict[str, str], dict[str, set[str]]]:
-    """Extract platform MAC and ip -br link/addr interface MAC maps from a raw `.info` text."""
+    """Extract explicit platform mgmt MAC and ip -br link/addr interface MAC maps from a raw `.info` text."""
     secs = parser.split_sections(raw_text)
     platform_mac = ""
     plat = parser.parse_nv_kv(secs.get("nv show platform", ""))
-    for key in PLATFORM_MAC_KEYS:
+    # Only explicit management MAC keys qualify; `system-mac` / `base-mac` are ASIC/chassis base MACs.
+    for key in ("mgmt-mac", "eth0-mac"):
         candidate = normalize_mgmt_mac(plat.get(key, ""))
         if candidate:
             platform_mac = candidate
             break
 
     link_macs: dict[str, str] = {}
-    for line in secs.get("ip -br link", "").splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        ifname = parts[0].split("@", 1)[0].strip()
-        mac = normalize_mgmt_mac(parts[2])
-        if ifname and mac:
-            link_macs[ifname] = mac
+    for cmd, body in secs.items():
+        if cmd == "ip -br link" or cmd.startswith("ip -br link "):
+            for line in body.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                ifname = parts[0].split("@", 1)[0].strip()
+                mac = normalize_mgmt_mac(parts[2])
+                if ifname and mac:
+                    link_macs[ifname] = mac
 
     iface_ips: dict[str, set[str]] = {}
-    for line in secs.get("ip -br addr", "").splitlines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        ifname = parts[0].split("@", 1)[0].strip()
-        for token in parts[2:]:
-            addr = token.split("/", 1)[0].strip()
-            if addr:
-                iface_ips.setdefault(ifname, set()).add(addr)
+    for cmd, body in secs.items():
+        if cmd == "ip -br addr" or cmd.startswith("ip -br addr "):
+            for line in body.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                ifname = parts[0].split("@", 1)[0].strip()
+                for token in parts[2:]:
+                    addr = token.split("/", 1)[0].strip()
+                    if addr:
+                        iface_ips.setdefault(ifname, set()).add(addr)
 
     return platform_mac, link_macs, iface_ips
 
@@ -639,6 +644,17 @@ def physical_identity_matches(
     prev_sn = normalize_serial(prev_identity.get("serial"))
     prev_mac = normalize_mgmt_mac(prev_identity.get("mgmt_mac"))
     prev_inv_mac = normalize_mgmt_mac(prev_identity.get("inventory_mac"))
+    if (
+        prev_sn
+        and obs_serial
+        and prev_sn.casefold() == obs_serial.casefold()
+        and prev_inv_mac
+        and prev_mac
+        and prev_mac != prev_inv_mac
+        and prev_inv_mac == inv_mac
+        and (not obs_mac or obs_mac == inv_mac)
+    ):
+        prev_mac = prev_inv_mac
 
     # Unknown prior physical identity is never auto-merged.
     if not prev_sn and not prev_mac:

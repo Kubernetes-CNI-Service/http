@@ -73,6 +73,7 @@ COMMON_CMDS=(
     "nv show system health"
     "nv show interface"
     "nv config show"
+    "ip -br link show eth0"
     "timedatectl"
     "df -PT"
     "free -b"

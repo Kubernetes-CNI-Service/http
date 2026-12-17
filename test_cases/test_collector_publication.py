@@ -38,7 +38,7 @@ class CollectorPublicationTest(unittest.TestCase):
                 "nv": seen + 'if [ "$2" = platform ] && [ -z "$3" ]; then echo "system-type  QM9790"; '
                              'else echo stub; fi',
             }
-            for command in ("timedatectl", "df", "free", "top", "uptime"):
+            for command in ("ip", "timedatectl", "df", "free", "top", "uptime"):
                 fakes[command] = seen + "echo stub"
             for name, body in fakes.items():
                 path = bin_dir / name

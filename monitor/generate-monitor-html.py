@@ -10359,57 +10359,59 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         str, dict[str, tuple[float, Optional[float]]]
     ] = {}
 
-    if IB_INFO_DIR.is_dir():
-        tar_path = find_latest_tar(IB_INFO_DIR)
-        if tar_path:
-            log(f"[IB] 读取最新归档: {tar_path.name}")
-            ib_source = tar_path.name
-            try:
-                info_files = extract_info_files(tar_path)
-                ib_count   = len(info_files)
-                log(f"[IB] 找到 {ib_count} 个 .info 文件")
-                archive_time_utc = parse_archive_time_utc(tar_path)
-                switch_infos = [
-                    parse_info_file(hn, content, archive_time_utc, family="IB")
-                    for hn, content in info_files.items()
-                ]
-                for switch in switch_infos:
-                    switch["collection_attempt_time"] = format_collection_batch_time(
-                        archive_time_utc
+    if scope != "air":
+        if IB_INFO_DIR.is_dir():
+            tar_path = find_latest_tar(IB_INFO_DIR)
+            if tar_path:
+                log(f"[IB] 读取最新归档: {tar_path.name}")
+                ib_source = tar_path.name
+                try:
+                    info_files = extract_info_files(tar_path)
+                    ib_count   = len(info_files)
+                    log(f"[IB] 找到 {ib_count} 个 .info 文件")
+                    archive_time_utc = parse_archive_time_utc(tar_path)
+                    switch_infos = [
+                        parse_info_file(hn, content, archive_time_utc, family="IB")
+                        for hn, content in info_files.items()
+                    ]
+                    for switch in switch_infos:
+                        switch["collection_attempt_time"] = format_collection_batch_time(
+                            archive_time_utc
+                        )
+                    switch_infos = align_with_inventory(
+                        switch_infos, IB_LOG, {"ib"}, "IB", "IB",
+                        format_collection_batch_time(archive_time_utc),
                     )
-                switch_infos = align_with_inventory(
-                    switch_infos, IB_LOG, {"ib"}, "IB", "IB",
-                    format_collection_batch_time(archive_time_utc),
-                )
-                ib_transceiver_temps = {
-                    sw["hostname"]: sw["transceiver_temps"]
-                    for sw in switch_infos if sw["transceiver_temps"]
-                }
-                ib_switch_infos = switch_infos
-                ib_parsed = True
-            except Exception as e:
-                log(f"[IB] 解析失败: {e}")
-                ib_error = f'<p style="padding:20px;color:#c0392b">解析 ib-info 时出错: {escape(str(e))}</p>'
+                    ib_transceiver_temps = {
+                        sw["hostname"]: sw["transceiver_temps"]
+                        for sw in switch_infos if sw["transceiver_temps"]
+                    }
+                    ib_switch_infos = switch_infos
+                    ib_parsed = True
+                except Exception as e:
+                    log(f"[IB] 解析失败: {e}")
+                    ib_error = f'<p style="padding:20px;color:#c0392b">解析 ib-info 时出错: {escape(str(e))}</p>'
+            else:
+                log("[IB] 未找到 tar.gz 文件")
         else:
-            log("[IB] 未找到 tar.gz 文件")
-    else:
-        log(f"[IB] 目录不存在: {IB_INFO_DIR}")
+            log(f"[IB] 目录不存在: {IB_INFO_DIR}")
 
     # UFM Servers 位于 InfiniBand Switches 组的最上面；IB 归档缺失或解析失败都不影响它。
-    try:
-        ufm_infos, ufm_source = load_ufm_status(UFM_INFO_DIR)
-    except Exception as e:
-        log(f"[UFM] 解析失败: {e}")
-        ufm_infos, ufm_source = [], ""
-        ib_error += f'<p style="padding:20px;color:#c0392b">解析 ufm-info 时出错: {escape(str(e))}</p>'
-    if ufm_source:
-        ib_source = f"{ib_source}；UFM: {ufm_source}" if ib_parsed or ib_error else ufm_source
-    if ib_parsed or ufm_infos:
-        switch_infos = sorted(
-            ufm_infos + ib_switch_infos, key=lambda s: air_first_hostname_key(s["hostname"])
-        )
-        ib_count = len(switch_infos)
-        ib_devices = switch_infos
+    if scope != "air":
+        try:
+            ufm_infos, ufm_source = load_ufm_status(UFM_INFO_DIR)
+        except Exception as e:
+            log(f"[UFM] 解析失败: {e}")
+            ufm_infos, ufm_source = [], ""
+            ib_error += f'<p style="padding:20px;color:#c0392b">解析 ufm-info 时出错: {escape(str(e))}</p>'
+        if ufm_source:
+            ib_source = f"{ib_source}；UFM: {ufm_source}" if ib_parsed or ib_error else ufm_source
+        if ib_parsed or ufm_infos:
+            switch_infos = sorted(
+                ufm_infos + ib_switch_infos, key=lambda s: air_first_hostname_key(s["hostname"])
+            )
+            ib_count = len(switch_infos)
+            ib_devices = switch_infos
     ib_notice = ib_error
 
     # ── SPX-LINK ──────────────────────────────────────────────────────────────
@@ -10420,13 +10422,16 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     spx_snap_count = 0
 
     if SPX_LINK_DIR.is_dir():
-        cutoff = datetime.now() - timedelta(days=3)
-        csv_paths = sorted(
-            (p for p in SPX_LINK_DIR.glob("*.csv")
-             if (ts := parse_snap_ts(p.stem)) is not None and ts >= cutoff),
-            key=lambda p: p.name,
-            reverse=True,
-        )[:SPX_MAX_SNAPS]
+        dated_spx = [
+            (ts, p) for p in SPX_LINK_DIR.glob("*.csv")
+            if (ts := parse_snap_ts(p.stem)) is not None
+        ]
+        max_snap_ts = max((ts for ts, _ in dated_spx), default=None)
+        cutoff = (max_snap_ts - timedelta(days=3)) if max_snap_ts is not None else None
+        csv_paths = [
+            p for ts, p in sorted(dated_spx, key=lambda item: item[1].name, reverse=True)
+            if cutoff is not None and ts >= cutoff
+        ][:SPX_MAX_SNAPS]
         log(f"[SPX] 找到 {len(csv_paths)} 个近3天 CSV 文件")
         spx_snap_count = len(csv_paths)
 
@@ -10468,46 +10473,50 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     ibl_latest_ts  = None
     ibl_snap_count = 0
 
-    if IBL_LINK_DIR.is_dir():
-        cutoff = datetime.now() - timedelta(days=3)
-        csv_paths = sorted(
-            (p for p in IBL_LINK_DIR.glob("*.csv")
-             if (ts := parse_snap_ts(p.stem)) is not None and ts >= cutoff),
-            key=lambda p: p.name,
-            reverse=True,
-        )[:IBL_MAX_SNAPS]
-        log(f"[IB-LINK] 找到 {len(csv_paths)} 个近3天 CSV 文件")
-        ibl_snap_count = len(csv_paths)
+    if scope != "air":
+        if IBL_LINK_DIR.is_dir():
+            dated_ibl = [
+                (ts, p) for p in IBL_LINK_DIR.glob("*.csv")
+                if (ts := parse_snap_ts(p.stem)) is not None
+            ]
+            max_snap_ts = max((ts for ts, _ in dated_ibl), default=None)
+            cutoff = (max_snap_ts - timedelta(days=3)) if max_snap_ts is not None else None
+            csv_paths = [
+                p for ts, p in sorted(dated_ibl, key=lambda item: item[1].name, reverse=True)
+                if cutoff is not None and ts >= cutoff
+            ][:IBL_MAX_SNAPS]
+            log(f"[IB-LINK] 找到 {len(csv_paths)} 个近3天 CSV 文件")
+            ibl_snap_count = len(csv_paths)
 
-        if csv_paths:
-            snaps = []
-            for p in csv_paths:
-                ts = parse_snap_ts(p.stem)
-                if ts is None:
-                    continue
-                try:
-                    headers, data = load_csv_snap(p)
-                    snaps.append((ts, p, data))
-                except Exception as e:
-                    log(f"[IB-LINK] 加载 {p.name} 失败: {e}")
+            if csv_paths:
+                snaps = []
+                for p in csv_paths:
+                    ts = parse_snap_ts(p.stem)
+                    if ts is None:
+                        continue
+                    try:
+                        headers, data = load_csv_snap(p)
+                        snaps.append((ts, p, data))
+                    except Exception as e:
+                        log(f"[IB-LINK] 加载 {p.name} 失败: {e}")
 
-            if snaps:
-                snaps.sort(key=lambda x: x[0], reverse=True)
-                ibl_latest_ts = snaps[0][0]
-                latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
-                if latest_path is None:
-                    log("[IB-LINK] 所有快照均为空，跳过")
+                if snaps:
+                    snaps.sort(key=lambda x: x[0], reverse=True)
+                    ibl_latest_ts = snaps[0][0]
+                    latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
+                    if latest_path is None:
+                        log("[IB-LINK] 所有快照均为空，跳过")
+                    else:
+                        headers, latest_data = load_csv_snap(latest_path)
+                        log(f"[IB-LINK] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
+                        ibl_thead, ibl_tbody, ibl_stats, _ = build_link_content(
+                            snaps, headers, latest_data, ibl_latest_ts,
+                            IBL_DIFF_HOURS, IBL_WATCH_FIELDS, ib_transceiver_temps,
+                        )
                 else:
-                    headers, latest_data = load_csv_snap(latest_path)
-                    log(f"[IB-LINK] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
-                    ibl_thead, ibl_tbody, ibl_stats, _ = build_link_content(
-                        snaps, headers, latest_data, ibl_latest_ts,
-                        IBL_DIFF_HOURS, IBL_WATCH_FIELDS, ib_transceiver_temps,
-                    )
-            else:
-                log("[IB-LINK] 没有有效快照")
-    else:
-        log(f"[IB-LINK] 目录不存在: {IBL_LINK_DIR}")
+                    log("[IB-LINK] 没有有效快照")
+        else:
+            log(f"[IB-LINK] 目录不存在: {IBL_LINK_DIR}")
 
     # ── NV-INFO ──────────────────────────────────────────────────────────────
     nv_notice = ""
@@ -10515,38 +10524,39 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     nv_source = "（无数据）"
     nv_count  = 0
 
-    if NV_INFO_DIR.is_dir():
-        tar_path = find_latest_tar(NV_INFO_DIR)
-        if tar_path:
-            log(f"[NV] 读取最新归档: {tar_path.name}")
-            nv_source = tar_path.name
-            try:
-                info_files = extract_info_files(tar_path)
-                nv_count   = len(info_files)
-                log(f"[NV] 找到 {nv_count} 个 .info 文件")
-                archive_time_utc = parse_archive_time_utc(tar_path)
-                switch_infos = [
-                    parse_info_file(hn, content, archive_time_utc, family="NVL")
-                    for hn, content in info_files.items()
-                ]
-                for switch in switch_infos:
-                    switch["collection_attempt_time"] = format_collection_batch_time(
-                        archive_time_utc
+    if scope != "air":
+        if NV_INFO_DIR.is_dir():
+            tar_path = find_latest_tar(NV_INFO_DIR)
+            if tar_path:
+                log(f"[NV] 读取最新归档: {tar_path.name}")
+                nv_source = tar_path.name
+                try:
+                    info_files = extract_info_files(tar_path)
+                    nv_count   = len(info_files)
+                    log(f"[NV] 找到 {nv_count} 个 .info 文件")
+                    archive_time_utc = parse_archive_time_utc(tar_path)
+                    switch_infos = [
+                        parse_info_file(hn, content, archive_time_utc, family="NVL")
+                        for hn, content in info_files.items()
+                    ]
+                    for switch in switch_infos:
+                        switch["collection_attempt_time"] = format_collection_batch_time(
+                            archive_time_utc
+                        )
+                    switch_infos = align_with_inventory(
+                        switch_infos, NV_LOG, {"nvl"}, "NVL", "NV",
+                        format_collection_batch_time(archive_time_utc),
                     )
-                switch_infos = align_with_inventory(
-                    switch_infos, NV_LOG, {"nvl"}, "NVL", "NV",
-                    format_collection_batch_time(archive_time_utc),
-                )
-                switch_infos.sort(key=lambda s: air_first_hostname_key(s["hostname"]))
-                nv_count = len(switch_infos)
-                nv_devices = switch_infos
-            except Exception as e:
-                log(f"[NV] 解析失败: {e}")
-                nv_notice = f'<p style="padding:20px;color:#c0392b">解析 nvsw-info 时出错: {escape(str(e))}</p>'
+                    switch_infos.sort(key=lambda s: air_first_hostname_key(s["hostname"]))
+                    nv_count = len(switch_infos)
+                    nv_devices = switch_infos
+                except Exception as e:
+                    log(f"[NV] 解析失败: {e}")
+                    nv_notice = f'<p style="padding:20px;color:#c0392b">解析 nvsw-info 时出错: {escape(str(e))}</p>'
+            else:
+                log("[NV] 未找到 tar.gz 文件")
         else:
-            log("[NV] 未找到 tar.gz 文件")
-    else:
-        log(f"[NV] 目录不存在: {NV_INFO_DIR}")
+            log(f"[NV] 目录不存在: {NV_INFO_DIR}")
 
     # ── NVL-LINK ──────────────────────────────────────────────────────────────
     nvl_thead      = "<tr><th>（无数据）</th></tr>"
@@ -10555,47 +10565,51 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     nvl_latest_ts  = None
     nvl_snap_count = 0
 
-    if NVL_LINK_DIR.is_dir():
-        cutoff = datetime.now() - timedelta(days=3)
-        csv_paths = sorted(
-            (p for p in NVL_LINK_DIR.glob("*.csv")
-             if (ts := parse_snap_ts(p.stem)) is not None and ts >= cutoff),
-            key=lambda p: p.name,
-            reverse=True,
-        )[:NVL_MAX_SNAPS]
-        log(f"[NVL-LINK] 找到 {len(csv_paths)} 个近3天 CSV 文件")
-        nvl_snap_count = len(csv_paths)
+    if scope != "air":
+        if NVL_LINK_DIR.is_dir():
+            dated_nvl = [
+                (ts, p) for p in NVL_LINK_DIR.glob("*.csv")
+                if (ts := parse_snap_ts(p.stem)) is not None
+            ]
+            max_snap_ts = max((ts for ts, _ in dated_nvl), default=None)
+            cutoff = (max_snap_ts - timedelta(days=3)) if max_snap_ts is not None else None
+            csv_paths = [
+                p for ts, p in sorted(dated_nvl, key=lambda item: item[1].name, reverse=True)
+                if cutoff is not None and ts >= cutoff
+            ][:NVL_MAX_SNAPS]
+            log(f"[NVL-LINK] 找到 {len(csv_paths)} 个近3天 CSV 文件")
+            nvl_snap_count = len(csv_paths)
 
-        if csv_paths:
-            snaps = []
-            for p in csv_paths:
-                ts = parse_snap_ts(p.stem)
-                if ts is None:
-                    continue
-                try:
-                    headers, data = load_csv_snap(p)
-                    snaps.append((ts, p, data))
-                except Exception as e:
-                    log(f"[NVL-LINK] 加载 {p.name} 失败: {e}")
+            if csv_paths:
+                snaps = []
+                for p in csv_paths:
+                    ts = parse_snap_ts(p.stem)
+                    if ts is None:
+                        continue
+                    try:
+                        headers, data = load_csv_snap(p)
+                        snaps.append((ts, p, data))
+                    except Exception as e:
+                        log(f"[NVL-LINK] 加载 {p.name} 失败: {e}")
 
-            if snaps:
-                snaps.sort(key=lambda x: x[0], reverse=True)
-                nvl_latest_ts = snaps[0][0]
-                latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
-                if latest_path is None:
-                    log("[NVL-LINK] 所有快照均为空，跳过")
+                if snaps:
+                    snaps.sort(key=lambda x: x[0], reverse=True)
+                    nvl_latest_ts = snaps[0][0]
+                    latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
+                    if latest_path is None:
+                        log("[NVL-LINK] 所有快照均为空，跳过")
+                    else:
+                        headers, latest_data = load_csv_snap(latest_path)
+                        log(f"[NVL-LINK] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
+                        nvl_thead, nvl_tbody, nvl_stats, _ = build_link_content(
+                            snaps, headers, latest_data, nvl_latest_ts,
+                            NVL_DIFF_HOURS, NVL_WATCH_FIELDS,
+                            show_transceiver_temp=False,
+                        )
                 else:
-                    headers, latest_data = load_csv_snap(latest_path)
-                    log(f"[NVL-LINK] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
-                    nvl_thead, nvl_tbody, nvl_stats, _ = build_link_content(
-                        snaps, headers, latest_data, nvl_latest_ts,
-                        NVL_DIFF_HOURS, NVL_WATCH_FIELDS,
-                        show_transceiver_temp=False,
-                    )
-            else:
-                log("[NVL-LINK] 没有有效快照")
-    else:
-        log(f"[NVL-LINK] 目录不存在: {NVL_LINK_DIR}")
+                    log("[NVL-LINK] 没有有效快照")
+        else:
+            log(f"[NVL-LINK] 目录不存在: {NVL_LINK_DIR}")
 
     eth_generation_reason = _generate_page_lldpq(scope,eth_devices) if convert_p2p else None
     ib_generation_reason = _generate_missing_page_cvt(scope) if convert_p2p else None

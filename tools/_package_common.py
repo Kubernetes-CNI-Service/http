@@ -34,7 +34,8 @@ import yaml
 
 from project_pointer import (
     P2PSelectionError, _p2p_regular_xlsx, assert_p2p_source_snapshot,
-    p2p_source_relative, p2p_source_snapshot, project_p2p_user_link,
+    p2p_source_relative, p2p_source_snapshot, project_p2p_root_link,
+    project_p2p_user_link,
 )
 
 from project_contract import (
@@ -243,7 +244,16 @@ def select_project_p2p_source(project: Path, explicit: str | None = None) -> Pat
     user_linked = project_p2p_user_link(project)
     if user_linked is not None:
         return user_linked
-    return newest_project_p2p(project)
+    root_linked = project_p2p_root_link(project)
+    candidates = project_p2p_candidates(project)
+    if root_linked is not None and root_linked not in candidates:
+        return root_linked
+    try:
+        return newest_project_p2p(project)
+    except P2PSelectionError:
+        if root_linked is not None:
+            return root_linked
+        raise
 
 
 def p2p_receipt_bytes(basename: str, digest: str) -> bytes:

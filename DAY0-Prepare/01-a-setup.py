@@ -983,8 +983,28 @@ def _process_latest_yaml(_proj_dir):
                 print(_c(GREEN, f"  [DEL] 无效发布链接 {os.path.relpath(stale, HTTP_BASE)}"))
 
 
+def _ensure_backup_output_dir(proj_dir):
+    """Ensure project 99-output-backup is an owned 0700 directory for yaml-collect."""
+    backup_dir = os.path.join(proj_dir, "99-output-backup")
+    if _safe_target_path(proj_dir, backup_dir) is None:
+        return
+    if os.path.lexists(backup_dir):
+        st = os.lstat(backup_dir)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            return
+        if not _DRY_RUN and stat.S_IMODE(st.st_mode) != 0o700:
+            os.chmod(backup_dir, 0o700)
+        return
+    if _DRY_RUN:
+        print(_c(CYAN, "  [DRY] mkdir 99-output-backup/"))
+        return
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+
+
 def _process_optimize_sample(proj_dir):
     """Create <project>-sample and its managed comparison/input links."""
+    _ensure_backup_output_dir(proj_dir)
     sample = sample_directory(os.path.join(ZTP, "optimize"), proj_dir)
     if _safe_target_path(proj_dir, comparison_output_directory(proj_dir)):
         prepare_comparison_output(

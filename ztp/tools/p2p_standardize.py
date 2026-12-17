@@ -2314,6 +2314,20 @@ def standardize_p2p_workbook(
             if not any((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
                 continue
 
+            if layout.detected_columns:
+                if classify_cell_token(raw_s_dev) != "real" and len(layout.src_side.names) > 1:
+                    for alt_col in layout.src_side.names:
+                        alt_val = vals.get(alt_col, "")
+                        if classify_cell_token(alt_val) == "real":
+                            raw_s_dev = alt_val
+                            break
+                if classify_cell_token(raw_d_dev) != "real" and len(layout.dst_side.names) > 1:
+                    for alt_col in layout.dst_side.names:
+                        alt_val = vals.get(alt_col, "")
+                        if classify_cell_token(alt_val) == "real":
+                            raw_d_dev = alt_val
+                            break
+
             if vals.get(1, "").casefold() == "#n/a" and not any(
                 classify_cell_token(x) == "real" for x in (raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)
             ):
@@ -2336,15 +2350,30 @@ def standardize_p2p_workbook(
             )
 
             if scope == "eth":
+                row_text_cf = " ".join((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)).casefold()
+                is_border_uplink_row = any(
+                    kw in row_text_cf
+                    for kw in ("border", "uplink", "wan", "isp", "customer", "external")
+                )
                 for side_label, ep_err, d_val, p_val in (
                     ("source", src_err, raw_s_dev, raw_s_port),
                     ("destination", dst_err, raw_d_dev, raw_d_port),
                 ):
                     if ep_err and "partial endpoint" in ep_err:
-                        raise ConversionError(
-                            f"{sheet_name} 第 {row_number} 行 {side_label} 端点只填写了一部分: "
-                            f"device={d_val!r}, port={p_val!r}"
-                        )
+                        if not is_border_uplink_row:
+                            raise ConversionError(
+                                f"{sheet_name} 第 {row_number} 行 {side_label} 端点只填写了一部分: "
+                                f"device={d_val!r}, port={p_val!r}"
+                            )
+                if is_border_uplink_row:
+                    if src_err and "partial endpoint" in src_err and dst_raw.state == "real":
+                        diagnostics.append(f"{sheet_name}!{row_number} source: {src_err}")
+                        src_raw = RawEndpoint("", "", "intentional_empty", src_raw.floor, src_raw.rack, src_raw.unit)
+                        src_err = None
+                    if dst_err and "partial endpoint" in dst_err and src_raw.state == "real":
+                        diagnostics.append(f"{sheet_name}!{row_number} destination: {dst_err}")
+                        dst_raw = RawEndpoint("", "", "intentional_empty", dst_raw.floor, dst_raw.rack, dst_raw.unit)
+                        dst_err = None
 
             if src_raw.state != "real" and dst_raw.state != "real":
                 for ep_err in (src_err, dst_err):

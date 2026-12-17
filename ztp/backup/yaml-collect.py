@@ -273,8 +273,25 @@ def _scan_backup_tree(canonical_root):
     ):
         raise BackupRetentionError("backup root must be an owned real 0700 directory")
     root_device = root_metadata.st_dev
+
+    def _is_ignorable_ds_store(dir_entry):
+        if dir_entry.name != ".DS_Store":
+            return False
+        ds_meta = dir_entry.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISREG(ds_meta.st_mode)
+            or ds_meta.st_nlink != 1
+            or ds_meta.st_uid != os.geteuid()
+            or ds_meta.st_dev != root_device
+            or (stat.S_IMODE(ds_meta.st_mode) & 0o022) != 0
+        ):
+            raise BackupRetentionError("unsafe .DS_Store entry in backup tree")
+        return True
+
     batches = []
     for entry in sorted(os.scandir(canonical_root), key=lambda item: item.name):
+        if _is_ignorable_ds_store(entry):
+            continue
         if entry.name == ".gitkeep":
             _validate_retention_gitkeep(entry, root_device)
             continue
@@ -307,6 +324,8 @@ def _scan_backup_tree(canonical_root):
             "files": {}, "metadata": [], "families": {},
         }
         for child in sorted(os.scandir(entry.path), key=lambda item: item.name):
+            if _is_ignorable_ds_store(child):
+                continue
             child_metadata = child.stat(follow_symlinks=False)
             if child_metadata.st_dev != root_device or child_metadata.st_uid != os.geteuid():
                 raise BackupRetentionError(f"backup child crosses authority: {entry.name}/{child.name}")
@@ -318,7 +337,10 @@ def _scan_backup_tree(canonical_root):
                         f"unsafe backup family mode: {entry.name}/{child.name}"
                     )
                 family = {"path": Path(child.path), "identity": _retention_identity(child_metadata)}
-                leaves = sorted(os.scandir(child.path), key=lambda item: item.name)
+                leaves = [
+                    leaf for leaf in sorted(os.scandir(child.path), key=lambda item: item.name)
+                    if not _is_ignorable_ds_store(leaf)
+                ]
                 _validate_backup_leaf_names([leaf.name for leaf in leaves])
                 for leaf in leaves:
                     leaf_metadata = leaf.stat(follow_symlinks=False)
