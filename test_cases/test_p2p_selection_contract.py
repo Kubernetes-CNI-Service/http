@@ -54,9 +54,9 @@ class P2PSelectionContractTests(unittest.TestCase):
             project = Path(directory).resolve()
             expected = workbook(project / "Fabric P2P_v2.1.xlsx")
             workbook(project / "ip assignment_v99.9.xlsx")
-            nested = project / "p2p"
-            nested.mkdir()
-            workbook(nested / "Fabric P2P_v999.9.xlsx")
+            deep = project / "p2p" / "archive"
+            deep.mkdir(parents=True)
+            workbook(deep / "Fabric P2P_v999.9.xlsx")
             self.assertEqual(expected, self.load.select_p2p(project))
 
     def test_root_candidate_filter_ignores_temporary_empty_and_canonical(self):
@@ -153,34 +153,29 @@ class P2PSelectionContractTests(unittest.TestCase):
         template = (ROOT / "DAY0-Prepare/template/README.txt").read_text(
             encoding="utf-8",
         )
-        guide = (ROOT / "DAY0-Prepare/template/p2p/README.txt").read_text(
-            encoding="utf-8",
-        )
+        self.assertFalse((ROOT / "DAY0-Prepare/template/p2p/README.txt").exists())
         help_text = self.load._build_parser().format_help()
 
-        for source, text in (("template", template), ("p2p", guide)):
-            with self.subTest(source=source):
-                self.assertIn("自动选择候选", text)
-                self.assertIn("显式 --p2p-file", text)
-                self.assertIn("无需包含 p2p", text)
-        self.assertIn("唯一候选", guide)
-        self.assertIn("多候选", guide)
-        self.assertIn("[-N]", guide)
-        self.assertIn("无原子无覆盖移动能力时停止", guide)
-        self.assertIn("项目根目录", help_text)
-        self.assertNotIn("项目根目录或 p2p/ 下", help_text)
+        self.assertIn("自动选择候选", template)
+        self.assertIn("显式 --p2p-file", template)
+        self.assertIn("无需包含 p2p", template)
+        self.assertIn("唯一候选", template)
+        self.assertIn("多候选", template)
+        self.assertIn("[-N]", template)
+        self.assertIn("无原子无覆盖移动能力时停止", template)
+        self.assertIn("项目根目录或 p2p/ 下", help_text)
 
     def test_override_rejects_old_subdirectory_and_outside_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             project = root / "project"
             project.mkdir()
-            nested = project / "p2p"
-            nested.mkdir()
-            workbook(nested / "Fabric P2P_v1.0.xlsx")
+            deep = project / "p2p" / "archive"
+            deep.mkdir(parents=True)
+            workbook(deep / "Fabric P2P_v1.0.xlsx")
             outside = workbook(root / "outside P2P_v1.0.xlsx")
             (project / "outside P2P_v1.0.xlsx").symlink_to(outside)
-            for name in ("p2p/Fabric P2P_v1.0.xlsx", "outside P2P_v1.0.xlsx"):
+            for name in ("p2p/archive/Fabric P2P_v1.0.xlsx", "outside P2P_v1.0.xlsx"):
                 with self.subTest(name=name), self.assertRaises(self.load.LoadError):
                     self.load.select_p2p(project, name)
 

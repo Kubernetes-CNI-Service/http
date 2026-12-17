@@ -3792,6 +3792,9 @@ def discover_comparison_sources(directory):
     directories containing YAML/INFO files. Generated CSV files are ignored.
     """
     directory = Path(directory).expanduser().absolute()
+    if (directory.name.casefold().endswith("-backup")
+            or directory.resolve().name.casefold().endswith("-backup")):
+        return []
     if any(path.is_file() and path.suffix.casefold() in {".yaml", ".yml", ".info"}
            and path.name not in {"01-global.yaml", "global.yaml"}
            and not path.name.endswith("-global.yaml")
@@ -3812,11 +3815,18 @@ def discover_comparison_sources(directory):
         elif path.is_dir() and _contains_yaml_source(path):
             raw_sources.append(path)
         elif (path.is_file() and path.suffix.casefold() == ".csv"
-              and path.name not in {
+              and lower not in {
                   "02-devices_config.csv",
+                  "devices_config.csv",
               }
               and not re.match(r"^compare-.*-(details|summary)\.csv$", path.name)):
             csv_sources.append(path)
+
+    if (raw_sources and not csv_sources
+            and all(item.is_dir() and not item.is_symlink()
+                    and item.name.casefold() in {"eth", "ib", "nvl"}
+                    for item in raw_sources)):
+        return []
 
     # A previously generated <source>.csv is an output, not an extra dataset.
     # It becomes a valid fallback only when the original source is unavailable.

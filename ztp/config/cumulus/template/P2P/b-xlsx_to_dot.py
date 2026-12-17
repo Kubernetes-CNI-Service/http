@@ -2159,6 +2159,14 @@ def main():
                 mini=mini_devices_file is not None,
                 mini_devices_file=mini_devices_file,
             )
+            if os.path.isfile(air_file) and _AIR_NODE_RE.search(
+                Path(air_file).read_text(encoding="utf-8")
+            ) is None:
+                os.unlink(air_file)
+                if os.path.isfile(air_json_file):
+                    os.unlink(air_json_file)
+                print(f"[SKIP] No AIR nodes found; skipped AIR JSON in: {out_dir}")
+                return
             generate_air_json(
                 air_file,
                 air_json_file,
@@ -3317,8 +3325,6 @@ def _parse_air_dot(air_file):
     links = [match.groups() for match in _DOT_EDGE_RE.finditer(source)]
     if not nodes:
         raise ValueError(f"no AIR nodes found in {air_file}")
-    if not links:
-        raise ValueError(f"no AIR links found in {air_file}")
     for left_node, _left_port, right_node, _right_port in links:
         for node in (left_node, right_node):
             if node not in seen_nodes:

@@ -132,7 +132,13 @@ def read_project_port_map(http_root: Path, *, project: Path | None = None) -> Pr
                     raise ProjectRulesError("activate-project must name one direct project")
                 selected = day0 / stamp[1]
             else:
-                selected = Path(project)
+                raw_project = Path(project)
+                if raw_project.name in ("", ".", "..") or not stat.S_ISDIR(raw_project.lstat().st_mode):
+                    raise ProjectRulesError("port-map project must be a direct project directory")
+                canonical_day0 = day0.resolve(strict=True)
+                if raw_project.parent.resolve(strict=True) != canonical_day0:
+                    raise ProjectRulesError("port-map project must be a direct project directory")
+                selected = canonical_day0 / raw_project.name
             if (selected.parent != day0 or selected.name.startswith(".")
                     or selected.name in project_pointer.ACTIVE_PROJECT_EXCLUDED_NAMES):
                 raise ProjectRulesError("port-map project must be a direct project directory")

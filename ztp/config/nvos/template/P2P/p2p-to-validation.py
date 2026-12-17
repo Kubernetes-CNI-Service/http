@@ -569,7 +569,9 @@ def parse_splitters(path: Path) -> tuple[dict[tuple[str, str], str], dict[str, s
 
 
 class RuleSet:
-    def __init__(self, inventory: Path, port_map: Path, splitter: Path) -> None:
+    def __init__(
+        self, inventory: Path, port_map: Path, splitter: Path, devices_csv: Optional[Path] = None
+    ) -> None:
         self.inventory_sections = load_inventory_sections(inventory)
         self.type_order = [section.name for section in self.inventory_sections]
         self.inventory_patterns = [
@@ -578,6 +580,48 @@ class RuleSet:
         ]
         self.port_direct, self.port_switch = parse_port_map(port_map)
         self.splitter_exact, self.splitter_default = parse_splitters(splitter)
+        self.csv_protocols = self._load_csv_protocols(devices_csv) if devices_csv and devices_csv.is_file() else {}
+
+    @staticmethod
+    def _load_csv_protocols(path: Path) -> dict[str, str]:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames:
+                return {}
+            fields = {name.strip().casefold(): name for name in reader.fieldnames if name}
+            host_col, type_col = fields.get("hostname"), fields.get("type")
+            if not host_col or not type_col:
+                return {}
+            exact_protos: dict[str, set[str]] = defaultdict(set)
+            short_protos: dict[str, set[str]] = defaultdict(set)
+            for row in reader:
+                raw_host = clean(row.get(host_col))
+                if not raw_host or raw_host.startswith("#"):
+                    continue
+                raw_type = clean(row.get(type_col)).casefold()
+                skey = device_name_key(raw_host)
+                if raw_type in ("ib", "nvl"):
+                    exact_protos[raw_host.casefold()].add(raw_type)
+                    if skey:
+                        short_protos[skey].add(raw_type)
+                elif raw_type and skey:
+                    short_protos[skey].add(f"other:{raw_type}")
+        resolved: dict[str, str] = {}
+        for key, protos in short_protos.items():
+            if len(protos) == 1:
+                only = next(iter(protos))
+                if only in ("ib", "nvl"):
+                    resolved[key] = only
+        for key, protos in exact_protos.items():
+            if len(protos) == 1:
+                resolved[key] = next(iter(protos))
+        return resolved
+
+    def csv_protocol(self, device: str) -> str:
+        exact = clean(device).casefold()
+        if exact in self.csv_protocols:
+            return self.csv_protocols[exact]
+        return self.csv_protocols.get(device_name_key(device), "unknown")
 
     def device_type(self, device: str) -> str:
         return resolve_inventory_device_type(device, self.inventory_sections)
@@ -585,6 +629,8 @@ class RuleSet:
     @staticmethod
     def protocol(device_type: str) -> str:
         value = device_type.casefold()
+        if "nvl" in value:
+            return "nvl"
         if "ib" in value:
             return "ib"
         if "eth" in value or "spx" in value:
@@ -749,7 +795,13 @@ def read_profile_template(path: Path, identity: dict[str, str]) -> list[list[str
 
 def link_protocol(link: ExtractedLink, rules: RuleSet) -> str:
     protocol = rules.protocol(rules.device_type(link.source_device))
-    return rules.protocol(rules.device_type(link.destination_device)) if protocol == "unknown" else protocol
+    if protocol == "unknown":
+        protocol = rules.protocol(rules.device_type(link.destination_device))
+    if protocol == "unknown" and hasattr(rules, "csv_protocol"):
+        protocol = rules.csv_protocol(link.source_device)
+    if protocol == "unknown" and hasattr(rules, "csv_protocol"):
+        protocol = rules.csv_protocol(link.destination_device)
+    return protocol
 
 
 def server_ib_ports(links: list[ExtractedLink], rules: RuleSet,
@@ -1382,7 +1434,12 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
     if inventory_guard is not None and inventory_guard != expected_sources["inventory"]["sha256"]:
         raise ConversionError("inventory differs from the ETH conversion in this load")
     profile_rows = read_profile_template(source_paths["cvt_template"], expected_sources["cvt_template"])
-    rules = RuleSet(source_paths["inventory"], source_paths["port_map"], source_paths["splitter"])
+    rules = RuleSet(
+        source_paths["inventory"],
+        source_paths["port_map"],
+        source_paths["splitter"],
+        devices_path if devices_path.is_file() else None,
+    )
 
     extracted_links, malformed, matched_sheets, label = _extract_ib_links(
         input_path, devices_path, device_names
@@ -1437,7 +1494,12 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
         hint_destination = None if getattr(args, "report_only_inventory_hints", False) else hint_project
         digest = record_unknown_inventory(unknown_devices, suggestion_csv, hint_destination, inv, current["sha256"])
         expected_sources = dict(expected_sources, inventory=dict(current, sha256=digest))
-        refreshed = RuleSet(inv, source_paths["port_map"], source_paths["splitter"])
+        refreshed = RuleSet(
+            inv,
+            source_paths["port_map"],
+            source_paths["splitter"],
+            suggestion_csv if suggestion_csv.is_file() else None,
+        )
         if (refreshed.inventory_sections != rules.inventory_sections
                 or capture_sources(source_paths) != expected_sources):
             raise ConversionError("CVT sources or active rules changed during inventory suggestions")

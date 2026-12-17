@@ -50,6 +50,18 @@ def project_p2p_user_link(project: Path) -> Path | None:
     return source
 
 
+def project_p2p_root_link(project: Path) -> Path | None:
+    """Return the root workbook targeted by an existing valid ``p2p.xlsx -> <root>.xlsx`` symlink."""
+    canonical = project / "p2p.xlsx"
+    if not canonical.is_symlink():
+        return None
+    target = os.readlink(canonical)
+    if PurePosixPath(target).name != target or target in {".", ".."} or target.casefold() == "p2p.xlsx":
+        return None
+    source = project / target
+    return source if _p2p_regular_xlsx(source) else None
+
+
 def p2p_source_relative(project: Path, source: Path) -> str:
     """Return the sole accepted lexical source identity for a selected file."""
     project = project.resolve()
