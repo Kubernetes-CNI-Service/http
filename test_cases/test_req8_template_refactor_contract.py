@@ -856,8 +856,29 @@ class H05H06RealWorkflowTests(unittest.TestCase):
         fixture.V2GenerationWorkflowTests.tearDownClass()
 
     def test_all_role_outputs_keep_exact_post_issue0007_bytes_with_and_without_eth1(self):
+        expected_role_keys = {
+            "border": {
+                "bridge", "evpn", "interface", "mlag", "nve",
+                "router", "service", "system", "vrf",
+            },
+            "oob-su-spine": {"interface", "router", "service", "system", "vrf"},
+            "oobofoob-leaf": {"bridge", "interface", "service", "system", "vrf"},
+            "oobofoob-spine": {
+                "bridge", "interface", "mlag", "router", "service", "system",
+            },
+        }
+        default_evpn_keys = {
+            "bridge", "evpn", "interface", "nve",
+            "router", "service", "system", "vrf",
+        }
+        mlag_roles = {"border", "oobofoob-spine"}
+        no_nve_roles = {"oob-su-spine", "oobofoob-leaf", "oobofoob-spine"}
+        no_bgp_roles = {"oobofoob-leaf", "oobofoob-spine"}
+        helper_only_bgp_roles = {"oob-rack-tor", "oob-su-spine"}
+
         self.assertEqual(14, len(ROLE_NAMES))
         environment = GENERATOR.build_env()
+        global_vars = fixture.V2GenerationWorkflowTests.intermediate_document["global"]
         for name in ROLE_NAMES:
             for eth1 in (False, True):
                 with self.subTest(role=name, eth1=eth1):
@@ -880,7 +901,7 @@ class H05H06RealWorkflowTests(unittest.TestCase):
                     })
                     rendered = GENERATOR.render(
                         environment,
-                        fixture.V2GenerationWorkflowTests.intermediate_document["global"],
+                        global_vars,
                         device["hostname"],
                         device,
                     )
@@ -892,21 +913,122 @@ class H05H06RealWorkflowTests(unittest.TestCase):
                     self.assertFalse(_mapping_contains_key(parsed, "fec"))
                     set_block = parsed[0].get("set")
                     self.assertIsInstance(set_block, dict)
+                    self.assertEqual(
+                        expected_role_keys.get(name, default_evpn_keys),
+                        set(set_block.keys()),
+                    )
                     interfaces = set_block.get("interface")
                     self.assertIsInstance(interfaces, dict)
-                    self.assertIn("eth0", interfaces)
+                    self.assertEqual(
+                        {
+                            "ipv4": {
+                                "address": {device["eth0_ip"]: {}},
+                                "gateway": {device["eth0_gw"]: {}},
+                            },
+                            "type": "eth",
+                            "vrf": "mgmt",
+                        },
+                        interfaces.get("eth0"),
+                    )
+                    self.assertEqual(
+                        {
+                            "ipv4": {"address": {device["lo_ip"]: {}}},
+                            "type": "loopback",
+                        },
+                        interfaces.get("lo"),
+                    )
                     self.assertEqual(eth1, "eth1" in interfaces)
                     if eth1:
                         self.assertEqual(
                             {
                                 "ipv4": {
-                                    "address": {"192.0.2.2/24": {}},
-                                    "gateway": {"192.0.2.1": {}},
+                                    "address": {device["eth1_ip"]: {}},
+                                    "gateway": {device["eth1_gw"]: {}},
                                 },
                                 "type": "eth",
                             },
                             interfaces["eth1"],
                         )
+
+                    system_block = set_block["system"]
+                    self.assertEqual(device["hostname"], system_block.get("hostname"))
+                    self.assertEqual(
+                        {"state": "enabled", "vrf": "mgmt"},
+                        system_block.get("docker"),
+                    )
+
+                    if name in mlag_roles:
+                        self.assertEqual(
+                            {
+                                "backup": {device["mlag_backup"]: {}},
+                                "init-delay": global_vars["mlag"]["init-delay"],
+                                "mac-address": device["mlag_mac_address"],
+                                "peer-ip": "linklocal",
+                                "priority": device["mlag_priority"],
+                                "state": "enabled",
+                            },
+                            set_block.get("mlag"),
+                        )
+                    else:
+                        self.assertNotIn("mlag", set_block)
+
+                    lo_addr = device["lo_ip"].removesuffix("/32")
+                    if name not in no_nve_roles:
+                        vxlan = set_block["nve"]["vxlan"]
+                        self.assertEqual("enabled", vxlan.get("state"))
+                        self.assertEqual({"address": lo_addr}, vxlan.get("source"))
+                        if name == "border":
+                            self.assertEqual(
+                                {"shared-address": device["mlag_shared_address"]},
+                                vxlan.get("mlag"),
+                            )
+                    else:
+                        self.assertNotIn("nve", set_block)
+
+                    if name not in no_bgp_roles:
+                        expected_gr = (
+                            "helper-only" if name in helper_only_bgp_roles else "full"
+                        )
+                        self.assertEqual(
+                            expected_gr,
+                            set_block["router"]["bgp"]["graceful-restart"]["mode"],
+                        )
+                        bgp_default = set_block["vrf"]["default"]["router"]["bgp"]
+                        self.assertEqual(device["bgp_asn"], bgp_default["autonomous-system"])
+                        self.assertEqual(lo_addr, bgp_default["router-id"])
+                        if name == "oob-su-spine":
+                            self.assertEqual(
+                                {device["eth0_gw"]: {"type": "ipv4-address"}},
+                                set_block["vrf"]["mgmt"]["router"]["static"]["default"]["via"],
+                            )
+
+            if name in DHCP_CLIENT_ROLES:
+                with self.subTest(role=name, eth0_mode="dhcp-client"):
+                    dhcp_device = copy.deepcopy(
+                        fixture.V2GenerationWorkflowTests.generated_devices[
+                            "EXAMPLE-NoVlan"
+                        ]
+                    )
+                    dhcp_device.update({
+                        "hostname": "EXAMPLE-DHCP-" + name,
+                        "template": name,
+                        "eth0_ip": "dhcp-client",
+                        "mlag_backup": "192.0.2.99",
+                        "mlag_mac_address": "02:00:00:00:20:ff",
+                        "mlag_priority": 100,
+                        "has_eth1": False,
+                    })
+                    dhcp_rendered = yaml.safe_load(GENERATOR.render(
+                        environment, global_vars, dhcp_device["hostname"], dhcp_device,
+                    ))
+                    self.assertEqual(
+                        {
+                            "ipv4": {"dhcp-client": {"state": "enabled"}},
+                            "type": "eth",
+                            "vrf": "mgmt",
+                        },
+                        dhcp_rendered[0]["set"]["interface"]["eth0"],
+                    )
 
     def test_real_csv_to_intermediate_yaml_bytes_survive_phase_extraction(self):
         intermediate = fixture.V2GenerationWorkflowTests.intermediate
@@ -923,7 +1045,83 @@ class H05H06RealWorkflowTests(unittest.TestCase):
                 GENERATOR, "_refresh_cumulus_defaults_from_global",
             ), redirect_stdout(io.StringIO()):
                 GENERATOR._generate_devices_yaml()
-            self.assertEqual(expected_bytes, output.read_bytes())
+            actual_bytes = output.read_bytes()
+            self.assertEqual(expected_bytes, actual_bytes)
+            parsed_output = yaml.safe_load(actual_bytes.decode("utf-8"))
+
+        with fixture.V2GenerationWorkflowTests.devices_file.open(
+            newline="", encoding="utf-8"
+        ) as stream:
+            raw_header = next(csv.reader(stream))
+            unique_fields = [
+                f"{col}#{idx}" if raw_header[:idx].count(col) else col
+                for idx, col in enumerate(raw_header)
+            ]
+            csv_rows = list(csv.DictReader(stream, fieldnames=unique_fields))
+
+        raw_global = yaml.safe_load(
+            fixture.V2GenerationWorkflowTests.global_file.read_text(encoding="utf-8")
+        )
+        eth_global = next(
+            entry["eth"] for entry in raw_global["switches"] if "eth" in entry
+        )
+        common_switch_system = raw_global["common"]["switch"]["system"]
+
+        for label, doc in (
+            ("intermediate", yaml.safe_load(expected_bytes.decode("utf-8"))),
+            ("regenerated", parsed_output),
+        ):
+            with self.subTest(document=label):
+                self.assertEqual({"global", "devices"}, set(doc.keys()))
+                g_sec = doc["global"]
+                self.assertEqual(raw_global["schema_version"], g_sec["_project_schema_version"])
+                self.assertEqual(eth_global["version"], g_sec["version"])
+                self.assertEqual(eth_global["vrr"], g_sec["vrr"])
+                self.assertEqual(eth_global["mlag"], g_sec["mlag"])
+                self.assertEqual(eth_global["bridge"], g_sec["bridge"])
+                self.assertEqual(eth_global["services"], g_sec["services"])
+                self.assertEqual(eth_global["vrf"], g_sec["vrf"])
+                self.assertEqual(
+                    {**common_switch_system, **eth_global["system"]},
+                    g_sec["system"],
+                )
+
+                eth_csv = {r["hostname"]: r for r in csv_rows if r["type"] == "eth"}
+                non_eth_hosts = {r["hostname"] for r in csv_rows if r["type"] != "eth"}
+                self.assertEqual(7, len(eth_csv))
+                self.assertEqual(
+                    len(eth_csv),
+                    len({r["eth0_mac"] for r in eth_csv.values()}),
+                )
+                devices = doc["devices"]
+                self.assertEqual(set(eth_csv.keys()), set(devices.keys()))
+                self.assertTrue(set(devices.keys()).isdisjoint(non_eth_hosts))
+
+                for host, row in eth_csv.items():
+                    dev = devices[host]
+                    self.assertEqual(host, dev["hostname"])
+                    self.assertEqual(row["template"], dev["template"])
+                    self.assertEqual(
+                        f"{row['eth0_ip']}/{row['netmask']}",
+                        dev["eth0_ip"],
+                    )
+                    self.assertEqual(row["eth0_gw"], dev["eth0_gw"])
+                    has_eth1 = row["eth1_ip"] not in ("", "NA")
+                    self.assertEqual(has_eth1, dev["has_eth1"])
+                    self.assertEqual(f"{row['lo_ip']}/32", dev["lo_ip"])
+                    expected_asn = (
+                        None if row["bgp_asn"] in ("", "NA") else int(row["bgp_asn"])
+                    )
+                    self.assertEqual(expected_asn, dev["bgp_asn"])
+                    if row["bond_mac"] not in ("", "NA"):
+                        bond_macs = {
+                            bg.get("mac-address")
+                            for bg in dev.get("bond_groups", ())
+                            if bg.get("mac-address")
+                        }
+                        self.assertIn(row["bond_mac"], bond_macs)
+                        if "mlag" in row["bond_type"].split("|"):
+                            self.assertEqual(row["bond_mac"], dev.get("mlag_mac_address"))
 
     def test_real_setup_load_dhcp_csv_triage_matches_published_eth_devices(self):
         source = fixture.V2GenerationWorkflowTests.devices_file
