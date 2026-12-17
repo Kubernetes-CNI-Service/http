@@ -57,10 +57,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ZTP_DIR = os.path.dirname(SCRIPT_DIR)
 HTTP_ROOT = os.path.dirname(ZTP_DIR)
 ZTP_TOOLS_DIR = os.path.join(ZTP_DIR, "tools")
+if HTTP_ROOT not in sys.path:
+    sys.path.insert(0, HTTP_ROOT)
 if ZTP_TOOLS_DIR not in sys.path:
     sys.path.insert(0, ZTP_TOOLS_DIR)
 from environment_probe import detect_environment
 from dynamic_air_inventory import dynamic_air_devices, static_air_lease_fallbacks
+import tools.device_identity as device_identity
 
 DEFAULT_ETH_USER = "cumulus"
 DEFAULT_IB_USER  = "admin"
@@ -70,7 +73,7 @@ ETH_YAML_PATH = "/etc/nvue.d/startup.yaml"
 IB_YAML_PATH  = "/etc/sonic/nvue.d/startup.yaml"
 NVL_YAML_PATH = "/etc/sonic/nvue.d/startup.yaml"
 
-SN_CMD = "nv show platform inventory 2>/dev/null | awk '/^SWITCH/ {print $4}'"
+SN_CMD = "nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}'"
 
 SSH_OPTS = [
     "-o", "LogLevel=ERROR",
@@ -106,10 +109,19 @@ _CANONICAL_BATCH_RE = re.compile(
 )
 _LEGACY_BATCH_RE = re.compile(r"^(?P<date>\d{8})_(?P<time>\d{6})$")
 _KNOWN_HOSTS_PIN_RE = re.compile(r"^[0-9a-f]{64}\.known_hosts$")
+_BACKUP_GITKEEP_BYTES = b"# Retain this empty runtime-output skeleton in source checkouts.\n"
 
 
 class BackupRetentionError(RuntimeError):
     """The backup tree cannot be safely deduplicated or retained."""
+
+
+class _HostKeyScanUnavailable(RuntimeError):
+    """A bounded key scan obtained no host key; caller decides its context."""
+
+
+class _FirstUseHostKeyUnavailable(RuntimeError):
+    """Only an unpinned target may be skipped as a connection candidate."""
 
 
 def _parse_backup_batch_name(name):
@@ -217,6 +229,41 @@ def _validate_retention_known_hosts_directory(entry, root_device):
         _hash_regular_file(pin.path, identity)
 
 
+def _validate_retention_gitkeep(entry, root_device):
+    """Retain only the shipped skeleton marker, never an arbitrary hidden file."""
+    try:
+        metadata = entry.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or metadata.st_dev != root_device
+            or metadata.st_nlink != 1
+            or stat.S_IMODE(metadata.st_mode) not in (0o600, 0o644)
+            or metadata.st_size != len(_BACKUP_GITKEEP_BYTES)
+        ):
+            raise BackupRetentionError("unsafe .gitkeep skeleton marker")
+        expected = _retention_identity(metadata)
+        descriptor = os.open(
+            entry.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+        try:
+            if _retention_identity(os.fstat(descriptor)) != expected:
+                raise BackupRetentionError(".gitkeep changed while opening")
+            # One bounded read also rejects trailing bytes; a replaced FIFO
+            # cannot block open or read, and its descriptor identity is refused.
+            if os.read(descriptor, len(_BACKUP_GITKEEP_BYTES) + 1) != _BACKUP_GITKEEP_BYTES:
+                raise BackupRetentionError("unknown .gitkeep skeleton contents")
+            if _retention_identity(os.fstat(descriptor)) != expected:
+                raise BackupRetentionError(".gitkeep changed while reading")
+            # DirEntry.stat caches: use a fresh named lookup after the held read.
+            if _retention_identity(os.stat(entry.path, follow_symlinks=False)) != expected:
+                raise BackupRetentionError(".gitkeep named identity changed")
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise BackupRetentionError("cannot safely read .gitkeep skeleton marker") from exc
+
+
 def _scan_backup_tree(canonical_root):
     root_metadata = os.lstat(canonical_root)
     if (
@@ -228,6 +275,9 @@ def _scan_backup_tree(canonical_root):
     root_device = root_metadata.st_dev
     batches = []
     for entry in sorted(os.scandir(canonical_root), key=lambda item: item.name):
+        if entry.name == ".gitkeep":
+            _validate_retention_gitkeep(entry, root_device)
+            continue
         if entry.name == ".ssh-known-hosts":
             _validate_retention_known_hosts_directory(entry, root_device)
             continue
@@ -1325,7 +1375,10 @@ def _na(val):
 
 
 def normalize_mac(value):
-    return re.sub(r"[^0-9a-f]", "", str(value or "").casefold())
+    try:
+        return device_identity.normalize_mac(str(value or "")).replace(":", "")
+    except ValueError:
+        return ""
 
 def _fallback_fmt(hostname):
     """无 type 列时的兜底判断：主机名前缀 ib → ib，nv/nvl → nvl，否则 → eth。"""
@@ -1385,6 +1438,16 @@ def load_devices_csv(path):
                 )
             def _col(i):
                 return "" if len(row) <= i or _na(row[i]) else row[i].strip()
+
+            def _mac_col(i, field_name):
+                raw_val = "" if len(row) <= i else row[i].strip()
+                try:
+                    return device_identity.normalize_mac(raw_val)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{os.path.basename(path)} 第 {lineno} 行 "
+                        f"{field_name}={raw_val!r} 无效"
+                    ) from exc
 
             hostname = _col(0)
             eth0_ip  = _col(3)
@@ -1446,11 +1509,11 @@ def load_devices_csv(path):
                 "eth0_ip":  eth0_ip,
                 "eth0_pfx": _col(4),
                 "eth0_gw":  _col(5),
-                "eth0_mac": _col(6),
+                "eth0_mac": _mac_col(6, "eth0_mac"),
                 "eth1_ip":  eth1_ip,
                 "eth1_pfx": _col(eth1_col + 1) if eth1_col is not None else "",
                 "eth1_gw":  _col(eth1_col + 2) if eth1_col is not None else "",
-                "eth1_mac": _col(eth1_col + 3) if eth1_col is not None else "",
+                "eth1_mac": _mac_col(eth1_col + 3, "eth1_mac") if eth1_col is not None else "",
                 "has_eth1": bool(eth1_ip),
                 "alternate_ssh_ips": list(dict.fromkeys(alternate_ssh_ips)),
             })
@@ -2442,7 +2505,19 @@ def _scan_offered_host_key(target, timeout, secret=None, key_type=None):
         scan_timeout, env=environment,
     )
     if completed.returncode != 0:
-        raise RuntimeError("无法取得对端 SSH public key")
+        has_key_data = any(
+            line.strip() and not line.lstrip().startswith("#")
+            for line in completed.stdout.splitlines()
+        )
+        if completed.returncode in (1, 124) and not has_key_data:
+            diagnostic = _safe_ssh_diagnostic(completed.stderr, secret)
+            detail = f"ssh-keyscan exit={completed.returncode}"
+            if diagnostic:
+                detail += f": {diagnostic}"
+            raise _HostKeyScanUnavailable(f"无法取得对端 SSH public key: {detail}")
+        raise RuntimeError(
+            f"无法取得对端 SSH public key: ssh-keyscan exit={completed.returncode}"
+        )
     records = [
         line.strip() for line in completed.stdout.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
@@ -2536,9 +2611,12 @@ def _password_ssh_attempt(
     ) as authority:
         records = authority["records"]
         if not records:
-            offered = _scan_offered_host_key(
-                target, timeout, password, key_type="ssh-ed25519",
-            )
+            try:
+                offered = _scan_offered_host_key(
+                    target, timeout, password, key_type="ssh-ed25519",
+                )
+            except _HostKeyScanUnavailable as exc:
+                raise _FirstUseHostKeyUnavailable(str(exc)) from exc
             authority["created_identity"] = _persist_first_use_pin(
                 authority["directory_fd"], authority["pin_name"],
                 offered, target,
@@ -2604,10 +2682,18 @@ def _ssh(
         elif password:
             if project_output is None:
                 raise ValueError("密码 SSH 需要 project-scoped known-host authority")
-            probe, safe_error, pin = _password_ssh_attempt(
-                user, password, ip, "true", timeout,
-                project_output, selected_scope,
-            )
+            try:
+                probe, safe_error, pin = _password_ssh_attempt(
+                    user, password, ip, "true", timeout,
+                    project_output, selected_scope,
+                )
+            except _FirstUseHostKeyUnavailable as exc:
+                diagnostic = _safe_ssh_diagnostic(probe.stderr, password)
+                if diagnostic:
+                    raise _FirstUseHostKeyUnavailable(
+                        f"{exc}; prior key-auth probe: {diagnostic}"
+                    ) from exc
+                raise
             if probe.returncode == 0:
                 mode = "password"
             else:
@@ -2644,6 +2730,51 @@ def _compact_error(message, limit=180):
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text
+
+
+def _safe_ssh_diagnostic(message, secret, limit=120):
+    """Keep untrusted SSH stderr bounded, single-line, and free of the password."""
+    value = message or ""
+    if secret:
+        value = value.replace(secret, "[REDACTED]")
+    printable = "".join(
+        character for character in value
+        if character.isprintable() or character.isspace()
+    )
+    if secret:
+        printable = printable.replace(secret, "[REDACTED]")
+    return _compact_error(printable, limit=limit)
+
+
+def _read_mgmt_default_gateway(_read_fn, iface: str) -> str:
+    """Read management interface default IPv4 gateway across VRF and non-VRF OSes."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", iface):
+        return ""
+    link_line = _read_fn(f"ip -o link show dev {iface} 2>/dev/null") or ""
+    vrf_match = re.search(r"\bmaster\s+([A-Za-z0-9_.-]{1,32})\b", link_line)
+    if vrf_match:
+        vrf = vrf_match.group(1)
+        route_out = (
+            _read_fn(
+                f"ip route show vrf {shlex.quote(vrf)} default dev {iface} 2>/dev/null"
+            )
+            or ""
+        )
+    else:
+        route_out = _read_fn(f"ip route show default dev {iface} 2>/dev/null") or ""
+    candidate_lines = []
+    for line in route_out.splitlines():
+        dev_match = re.search(r"\bdev\s+(\S+)", line)
+        if dev_match and dev_match.group(1) != iface:
+            continue
+        candidate_lines.append(line)
+    via_match = re.search(r"\bvia\s+(\S+)", "\n".join(candidate_lines))
+    if not via_match:
+        return ""
+    try:
+        return str(ipaddress.IPv4Address(via_match.group(1)))
+    except ValueError:
+        return ""
 
 # ── 单台设备收集 ──────────────────────────────────────────────────────────────
 
@@ -2685,10 +2816,16 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
     for target, label in candidates:
         if not target:
             continue
-        actual_hostname, actual_err, actual_rc = _ssh(
-            user, password, target, "hostname -s 2>/dev/null",
-            project_output=project_output, scope=_ENVIRONMENT,
-        )
+        try:
+            actual_hostname, actual_err, actual_rc = _ssh(
+                user, password, target, "hostname -s 2>/dev/null",
+                project_output=project_output, scope=_ENVIRONMENT,
+            )
+        except _FirstUseHostKeyUnavailable as exc:
+            log.append(
+                f"Not able to use {target} ({label}): {_compact_error(str(exc))}"
+            )
+            continue
         actual_hostname = actual_hostname.strip().split(".", 1)[0]
         if actual_rc != 0:
             detail = _compact_error(actual_err) or f"exit={actual_rc}"
@@ -2715,7 +2852,9 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                 "cat /sys/class/net/eth0/address 2>/dev/null",
                 project_output=project_output, scope=_ENVIRONMENT,
             )
-            if (mac_rc != 0 or normalize_mac(actual_mac) != normalize_mac(dev["eth0_mac"])):
+            expected_mac = normalize_mac(dev["eth0_mac"])
+            observed_mac = normalize_mac(actual_mac)
+            if mac_rc != 0 or not expected_mac or observed_mac != expected_mac:
                 detail = _compact_error(mac_err) or actual_mac.strip() or "MAC 读取失败"
                 log.append(
                     f"[ERROR] 动态地址身份不匹配：通过 {target} 期望 eth0 MAC "
@@ -2781,9 +2920,7 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         "ip -4 addr show eth0 2>/dev/null"
         " | awk '/inet / {split($2,a,\"/\"); print a[2]; exit}'"
     )
-    dev_eth0_gw  = _read(
-        "ip route show default 2>/dev/null | awk 'NR==1 {print $3}'"
-    )
+    dev_eth0_gw  = _read_mgmt_default_gateway(_read, "eth0")
 
     # eth1 IP / 前缀 / 网关：设备读取优先，回退到 CSV
     dev_eth1_ip  = _read(
@@ -2794,9 +2931,7 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         "ip -4 addr show eth1 2>/dev/null"
         " | awk '/inet / {split($2,a,\"/\"); print a[2]; exit}'"
     )
-    dev_eth1_gw  = _read(
-        "ip route show default dev eth1 2>/dev/null | awk 'NR==1 {print $3}'"
-    )
+    dev_eth1_gw  = _read_mgmt_default_gateway(_read, "eth1")
 
     eth0_ip  = dev_eth0_ip  or dev["eth0_ip"]
     eth0_pfx = dev_eth0_pfx or dev["eth0_pfx"]
@@ -3327,6 +3462,14 @@ _COMPARE_FIELDS = [
     ("eth1_mac", "eth1_mac", "ETH1 MAC"),
 ]
 
+def _compress_missing_hosts(names):
+    try:
+        from tools.hostname_ranges import compress
+    except ModuleNotFoundError:
+        return sorted(names)
+    return compress(names)
+
+
 def compare_csv_files(src_csv_paths, collected_csv_path, out_dir, expected_devices=None):
     """
     读取两个 CSV 文件进行比对：
@@ -3382,8 +3525,8 @@ def compare_csv_files(src_csv_paths, collected_csv_path, out_dir, expected_devic
             if not sv:
                 continue  # 源 CSV 未填该字段，跳过
             if "mac" in col_key:
-                cv = cv.replace(":", "").replace("-", "").lower()
-                sv = sv.replace(":", "").replace("-", "").lower()
+                cv = normalize_mac(cv) or cv.strip().casefold()
+                sv = normalize_mac(sv) or sv.strip().casefold()
             if cv != sv:
                 host_diffs.append(f"  {label:14s}  收集={cv!r:22s}  源CSV={sv!r}")
 
@@ -3404,7 +3547,7 @@ def compare_csv_files(src_csv_paths, collected_csv_path, out_dir, expected_devic
     if missing:
         diff_lines.append("")
         diff_lines.append("# 源 CSV 中存在但未成功收集（不可达）：")
-        for hn in sorted(missing):
+        for hn in _compress_missing_hosts(missing):
             msg = f"[MISS] {hn}"
             print(msg); diff_lines.append(msg)
         diffs += len(missing)
