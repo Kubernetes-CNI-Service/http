@@ -316,3 +316,105 @@ def run_as_operator(operator: Operator, script, args: Sequence[str], *, environ=
         for number, handler in previous.items():
             signal.signal(number, handler)
     return 128 - code if code < 0 else code
+
+
+def _make_path(raw):
+    from pathlib import Path
+
+    return Path(raw)
+
+
+DEPLOYMENT_LOCK_ENV = "HTTP_ZTP_DEPLOYMENT_LOCK"
+SYSTEM_DEPLOYMENT_LOCK_DIR = _make_path("/run/http-ztp")
+SYSTEM_DEPLOYMENT_LOCK_PATH = _make_path("/run/http-ztp/deployment.lock")
+
+
+def resolve_http_root(anchor_file=None):
+    """Deduce the HTTP-ZTP code tree root from ``anchor_file`` (defaults to this module)."""
+    from pathlib import Path
+
+    target = Path(__file__).resolve() if anchor_file is None else Path(os.path.abspath(anchor_file))
+    candidates_to_scan = [target]
+    try:
+        resolved = target.resolve()
+        if resolved != target:
+            candidates_to_scan.append(resolved)
+    except OSError:
+        pass
+
+    for base in candidates_to_scan:
+        start = base if base.is_dir() else base.parent
+        for candidate in (start, *start.parents):
+            if (candidate / "DAY0-Prepare").is_dir() or (
+                candidate / "tools" / "operator_identity.py"
+            ).is_file():
+                return candidate
+    if anchor_file is None:
+        return Path(__file__).resolve().parents[1]
+    raise ValueError(f"cannot determine HTTP root from {anchor_file}")
+
+
+def tree_owner_uid_gid(root, *, stat=None) -> tuple[int, int]:
+    """Return ``(st_uid, st_gid)`` of the HTTP code tree root directory."""
+    stat_fn = os.stat if stat is None else stat
+    info = stat_fn(root)
+    return info.st_uid, info.st_gid
+
+
+def resolve_tree_operator(http_root=None, *, euid=None, environ=None, getpwuid=None,
+                          getpwnam=None, stat=None) -> Resolution:
+    """Resolve the operator from the owner of the bound HTTP code tree root (.18 K4)."""
+    root = resolve_http_root() if http_root is None else _make_path(http_root)
+    euid_val = os.geteuid() if euid is None else euid
+    env_map = os.environ if environ is None else environ
+    pwuid_fn = pwd.getpwuid if getpwuid is None else getpwuid
+    pwnam_fn = pwd.getpwnam if getpwnam is None else getpwnam
+    stat_fn = os.stat if stat is None else stat
+
+    try:
+        stat_fn(root)
+    except FileNotFoundError:
+        if euid_val != 0:
+            try:
+                current = pwuid_fn(euid_val).pw_name
+            except KeyError:
+                current = f"uid {euid_val}"
+        elif "SUDO_USER" in env_map:
+            current = f"root 经 sudo（发起人 {env_map['SUDO_USER']}）"
+        else:
+            current = "root（由 root 父进程启动）" if ROOT_PARENT_MARKER in env_map else "root 直接运行"
+        arrow = "→" if current.endswith("）") else " →"
+        return Resolution(
+            "refuse",
+            None,
+            f"操作员：未知（代码树不存在）；当前：{current}{arrow} 拒绝",
+            f"代码树目录不存在：{root}；当前：{current}。",
+        )
+    return resolve_operator(
+        root, euid=euid_val, environ=env_map, getpwuid=pwuid_fn, getpwnam=pwnam_fn, stat=stat_fn
+    )
+
+
+def resolve_deployment_lock_path(http_root=None, *, allow_local_fallback: bool = True,
+                                 platform_name: str | None = None, euid: int | None = None,
+                                 environ: Mapping[str, str] | None = None,
+                                 system_lock_path=None):
+    """Return ``/run/http-ztp/deployment.lock`` on Linux management hosts or local fallback."""
+    env_map = os.environ if environ is None else environ
+    override = env_map.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if override:
+        return _make_path(override)
+
+    sys_lock = (
+        SYSTEM_DEPLOYMENT_LOCK_PATH if system_lock_path is None else _make_path(system_lock_path)
+    )
+    if not allow_local_fallback:
+        return sys_lock
+
+    plat = sys.platform if platform_name is None else platform_name
+    uid = os.geteuid() if euid is None else euid
+    if sys_lock.parent.is_dir() or (plat.startswith("linux") and uid == 0):
+        return sys_lock
+    root = resolve_http_root() if http_root is None else resolve_http_root(http_root)
+    return root / ".deployment.lock"
+
