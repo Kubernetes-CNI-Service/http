@@ -134,6 +134,20 @@ _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 DEFAULT_HTTP_PORT = 80
 
+
+def default_http_root(anchor: Path | str | None = None) -> Path:
+    """Resolve the active repository root dynamically from tools/project_contract.py."""
+    resolved = Path(__file__ if anchor is None else anchor).resolve()
+    candidate = resolved.parents[1] if len(resolved.parents) > 1 else resolved.parent
+    if str(candidate) == "/":
+        return resolved.parent
+    return candidate
+
+
+REPOSITORY_ROOT = default_http_root()
+DEFAULT_HTTP_ROOT = REPOSITORY_ROOT
+DEFAULT_IBSW_PACKAGE_DIR = str(REPOSITORY_ROOT)
+
 if __package__:
     from . import project_pointer as _project_pointer
 else:
@@ -2328,7 +2342,7 @@ def validate_ztp_url_prefix(value: object) -> str:
     In addition to traversal-safe URL syntax, this rejects path components
     reserved by the Apache publication boundary.  Matching is case-insensitive
     and applies at every depth so a nested custom prefix cannot bypass the
-    same policy that protects the real ``/var/www/html/ztp`` tree.
+    same policy that protects the real ``<HTTP_ROOT>/ztp`` tree.
     """
     prefix = str(value or "").strip().rstrip("/")
     if (
@@ -3400,10 +3414,113 @@ def _ibsw_cpld_targets(file, action):
     # Filename-derived targets are not proof of slot identity/compatibility.
     return identifiers[0], tuple(sorted(targets.items()))
 
-def _ibsw_validate_upgrade(ib):
+@dataclass(frozen=True)
+class IbBiosUpgradeSpec:
+    """Normalized switches[].ib.upgrade.packages.bios contract (REQ-BIOS-AUTO).
+
+    Supports all three valid combinations:
+      1) auto_update: true + version (no package file);
+      2) file + version (auto_update omitted or false);
+      3) auto_update: true + file + version (auto_update first, file fallback).
+
+    Preserves 3-tuple unpacking ``(file, version, sub_dir)`` for legacy callers
+    when ``file`` is configured, while separating ``auto_update``, ``version``,
+    ``file``, and ``sub_dir`` explicitly via attributes and mapping lookup.
+    """
+
+    version: str
+    auto_update: bool = False
+    file: str | None = None
+    sub_dir: str = ""
+
+    def as_tuple(self) -> tuple[str | None, str, str]:
+        return (self.file, self.version, self.sub_dir)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "auto_update": self.auto_update,
+            "version": self.version,
+            "file": self.file,
+            "sub_dir": self.sub_dir,
+        }
+
+    def keys(self) -> tuple[str, ...]:
+        return ("auto_update", "version", "file", "sub_dir")
+
+    def get(self, key: str, default: object = None) -> object:
+        return self.to_dict().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key in {"auto_update", "version", "file", "sub_dir"}
+
+    def __len__(self) -> int:
+        return 3
+
+    def __iter__(self):
+        return iter((self.file, self.version, self.sub_dir))
+
+    def __getitem__(self, key: int | slice | str) -> object:
+        if isinstance(key, (int, slice)):
+            return (self.file, self.version, self.sub_dir)[key]
+        if isinstance(key, str):
+            mapping = self.to_dict()
+            if key in mapping:
+                return mapping[key]
+            raise KeyError(key)
+        raise TypeError(f"unsupported IbBiosUpgradeSpec key type: {type(key).__name__}")
+
+
+BiosUpgradeSpec = IbBiosUpgradeSpec
+
+
+def normalize_ib_bios_package(raw: object) -> IbBiosUpgradeSpec:
+    """Validate and normalize switches[].ib.upgrade.packages.bios (REQ-BIOS-AUTO)."""
+    bios = _ibsw_mapping(raw, "bios", {"sub_dir", "file", "version", "auto_update"})
+    if "auto_update" in bios:
+        raw_auto = bios["auto_update"]
+        if type(raw_auto) is not bool:
+            raise ValueError("BIOS auto_update must be boolean")
+        auto_update = raw_auto
+    else:
+        auto_update = False
+
+    raw_version = bios.get("version")
+    if type(raw_version) is not str or not raw_version or not raw_version.strip():
+        raise ValueError("BIOS version must be non-empty string")
+    if raw_version != raw_version.strip() or re.search(r"[\s\x00-\x1f\x7f]", raw_version):
+        raise ValueError("BIOS version must not contain whitespace or control characters")
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw_version) is None:
+        raise ValueError("BIOS version must be a bounded literal string")
+
+    if "file" in bios:
+        raw_file = bios["file"]
+        if raw_file is None:
+            if not auto_update:
+                raise ValueError("BIOS requires non-empty file when auto_update is false")
+            raise ValueError("BIOS file must be safe basename when specified")
+        file: str | None = _ibsw_file(raw_file)
+    else:
+        if not auto_update:
+            raise ValueError("BIOS requires non-empty file when auto_update is false")
+        file = None
+
+    sub_dir = _ibsw_subdir(bios.get("sub_dir", ""))
+    return IbBiosUpgradeSpec(
+        version=raw_version,
+        auto_update=auto_update,
+        file=file,
+        sub_dir=sub_dir,
+    )
+
+
+_ibsw_bios = normalize_ib_bios_package
+
+
+def _ibsw_validate_upgrade(ib, *, default_package_dir: str | None = None):
     final = _ibsw_version(ib.get("version"))
     upgrade = _ibsw_mapping(ib.get("upgrade"), "ib.upgrade", {"package_dir", "packages"})
-    root = _ibsw_root(upgrade.get("package_dir", "/var/www/html"))
+    fallback_root = DEFAULT_IBSW_PACKAGE_DIR if default_package_dir is None else default_package_dir
+    root = _ibsw_root(upgrade.get("package_dir", fallback_root))
     packages = _ibsw_mapping(upgrade.get("packages"), "packages", {"os", "bios", "cpld", "ssd"})
     validated = {}
     if "os" in packages:
@@ -3453,12 +3570,7 @@ def _ibsw_validate_upgrade(ib):
         if has_alternatives:
             validated['os_stages']=tuple(stages)
     if "bios" in packages:
-        bios = _ibsw_mapping(packages["bios"], "bios", {"sub_dir", "file", "version"})
-        file = _ibsw_file(bios.get("file"))
-        version = bios.get("version")
-        if file != "0ACQF.cab" or not isinstance(version, str) or not re.fullmatch(r"0ACQF_[0-9]+(?:\.[0-9]+)+", version):
-            raise ValueError("BIOS requires 0ACQF.cab and explicit target version")
-        validated["bios"] = (file, version, _ibsw_subdir(bios.get("sub_dir", "")))
+        validated["bios"] = normalize_ib_bios_package(packages["bios"])
     if "cpld" in packages:
         cpld = _ibsw_mapping(packages["cpld"], "cpld", {"sub_dir", "burn", "refresh"})
         subdir = _ibsw_subdir(cpld.get("sub_dir", ""))
