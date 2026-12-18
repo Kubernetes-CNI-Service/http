@@ -10,7 +10,7 @@ set -u
 ROOT="${IBSW_SYSROOT:-}"
 LIMIT=25
 
-b64() { base64 -w0 2>/dev/null || base64; }
+b64() { base64 | tr -d '\r\n'; }
 
 item() {
     # item NAME SECONDS COMMAND...: run with stdin closed and a time limit.

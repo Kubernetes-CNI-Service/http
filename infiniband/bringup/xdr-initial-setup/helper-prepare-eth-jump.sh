@@ -16,6 +16,11 @@ csv_file=./ib.csv
 key_dir=./publickey
 prepare_mode=all
 positional=0
+for task_arg in "$@"; do
+    case "$task_arg" in
+        -h|--help) usage; exit 0 ;;
+    esac
+done
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
@@ -33,11 +38,15 @@ while (( $# )); do
     shift
 done
 
-for task_cmd in awk ssh ssh-keygen timeout; do
+for task_cmd in awk ssh ssh-keygen; do
     command -v "$task_cmd" >/dev/null || {
         echo "Missing command: $task_cmd" >&2; exit 1;
     }
 done
+has_timeout=0
+if command -v timeout >/dev/null 2>&1; then
+    has_timeout=1
+fi
 [[ -r "$csv_file" && -d "$key_dir" ]] || {
     echo "Cannot read CSV or publickey directory." >&2; exit 1;
 }
@@ -98,11 +107,19 @@ ensure_sshpass() {
 
 ensure_sshpass || exit 1
 echo "Loaded $key_count public-key file(s); mode=$prepare_mode"
-ssh_opts=(-o ConnectTimeout=5 -o ConnectionAttempts=1
+ssh_opts=(-o ConnectTimeout=10 -o ConnectionAttempts=1
+          -o ServerAliveInterval=5 -o ServerAliveCountMax=3
           -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR
           -o ControlMaster=no -o ControlPath=none)
 key_opts=(-o BatchMode=yes -o PreferredAuthentications=publickey
           -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+run_bounded() {
+    if (( has_timeout )); then
+        timeout 20s "$@"
+    else
+        "$@"
+    fi
+}
 verify_command=true
 if [[ "$prepare_mode" == all ]]; then
     verify_command='command -v bridge && command -v ip && command -v ifquery'
@@ -190,11 +207,11 @@ while IFS=$'\t' read -r hostname ip; do
     }
     target="cumulus@$ip"
     echo "[$hostname $ip]"
-    probe=$(timeout 5s ssh "${ssh_opts[@]}" "${key_opts[@]}" \
+    probe=$(run_bounded ssh "${ssh_opts[@]}" "${key_opts[@]}" \
         -n "$target" true 2>&1)
     probe_rc=$?
     if (( probe_rc == 0 )); then
-        send_setup | timeout 5s ssh "${ssh_opts[@]}" "${key_opts[@]}" \
+        send_setup | run_bounded ssh "${ssh_opts[@]}" "${key_opts[@]}" \
             "$target" /bin/bash -s
         setup_rc=$?
     elif [[ "$probe" == *"Permission denied"* ||
@@ -224,7 +241,7 @@ while IFS=$'\t' read -r hostname ip; do
             task_incomplete=$((task_incomplete + 1))
             continue
         }
-        send_setup | timeout 5s sshpass -d 3 ssh "${ssh_opts[@]}" \
+        send_setup | run_bounded sshpass -d 3 ssh "${ssh_opts[@]}" \
             -o BatchMode=no -o PubkeyAuthentication=no \
             -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 \
             "$target" /bin/bash -s 3<<<"$password"
@@ -238,7 +255,7 @@ while IFS=$'\t' read -r hostname ip; do
     if (( setup_rc != 0 )); then
         echo "[FAIL] Preparation failed/timed out (exit=$setup_rc); review before retry."
         task_incomplete=$((task_incomplete + 1))
-    elif timeout 5s ssh "${ssh_opts[@]}" "${key_opts[@]}" -n "$target" "$verify_command"; then
+    elif run_bounded ssh "${ssh_opts[@]}" "${key_opts[@]}" -n "$target" "$verify_command"; then
         task_verified=$((task_verified + 1))
         if [[ "$prepare_mode" == keys ]]; then
             echo "[OK] Current-user key login verified; persistent PATH unchanged."
