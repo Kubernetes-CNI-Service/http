@@ -21,6 +21,7 @@ import sys
 from deploy_infra import (
     DEFAULT_DEVICES,
     DEFAULT_NEUTRAL,
+    REMOTE_SSH_TIMEOUT,
     DeployError,
     NoActiveProjectError,
     _identity_args,
@@ -139,7 +140,7 @@ def prepare_check_access(
     target = f"{username}@{host}"
     sudo_check = subprocess.run(
         ["ssh", *_identity_args(identity), *_ssh_options(True), target, "sudo -n true"],
-        text=True, capture_output=True,
+        text=True, capture_output=True, timeout=REMOTE_SSH_TIMEOUT,
     )
     needs_sudo_password = username != "root" and sudo_check.returncode != 0
     mode = "共用密码 sudo" if needs_sudo_password else "免密 sudo/root"
@@ -431,7 +432,8 @@ def collect_server(
     ssh_base = ["ssh", *_identity_args(identity), *_ssh_options(True)]
     scp_base = ["scp", "-q", *_identity_args(identity), *_ssh_options(True)]
     home = subprocess.run(
-        [*ssh_base, target, "printf '%s' \"$HOME\""], check=True, text=True, capture_output=True
+        [*ssh_base, target, "printf '%s' \"$HOME\""],
+        check=True, text=True, capture_output=True, timeout=REMOTE_SSH_TIMEOUT,
     ).stdout.strip()
     if not re.fullmatch(r"/[A-Za-z0-9_./-]+", home):
         raise DeployError(f"无法确定 {target} 的安全家目录：{home!r}")
@@ -457,7 +459,8 @@ def collect_server(
         # command argument, so sudo cannot consume any probe bytes as password.
         probe_input = sudo_password + "\n"
     probe = subprocess.run(
-        probe_command, input=probe_input, check=True, text=True, capture_output=True,
+        probe_command, input=probe_input, check=True, text=True,
+        capture_output=True, timeout=REMOTE_SSH_TIMEOUT,
     )
     values = parse_key_values(probe.stdout)
     severity, issues = classify(values)
@@ -491,7 +494,10 @@ def collect_server(
         )
         destination = host_dir / name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([*scp_base, f"{target}:{remote_path}", str(destination)], check=True)
+        subprocess.run(
+            [*scp_base, f"{target}:{remote_path}", str(destination)],
+            check=True, timeout=REMOTE_SSH_TIMEOUT,
+        )
         copied.append(name)
 
     result.update(severity=severity, issues=issues, values=values, logs=copied)
@@ -538,6 +544,7 @@ def collect_local(output_dir: Path) -> dict[str, object]:
     probe = subprocess.run(
         ["bash", "-s"], input=remote_probe_script(), cwd=SCRIPT_DIR,
         env=environment, check=True, text=True, capture_output=True,
+        timeout=REMOTE_SSH_TIMEOUT,
     )
     values = parse_key_values(probe.stdout)
     severity, issues = classify(values)
@@ -675,7 +682,7 @@ def main() -> int:
         if not args.clients_only:
             try:
                 results.append(collect_local(output_dir))
-            except (DeployError, OSError, subprocess.CalledProcessError) as exc:
+            except (DeployError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 print(f"[ERROR] mgmt 本机：{exc}", file=sys.stderr)
                 results.append({
                     "hostname": "mgmt:local", "address": "local", "severity": "ERROR",
@@ -694,7 +701,7 @@ def main() -> int:
                 )
                 preferred_username = server_username
                 accesses.append((server, server_username, needs_sudo_password))
-            except (DeployError, OSError, subprocess.CalledProcessError) as exc:
+            except (DeployError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 print(f"[ERROR] {server['hostname']}：{exc}", file=sys.stderr)
                 results.append({
                     "hostname": server["hostname"], "address": server["address"],
@@ -749,7 +756,7 @@ def main() -> int:
                         sudo_password if needs_sudo_password else None,
                     )
                 )
-            except (DeployError, OSError, subprocess.CalledProcessError) as exc:
+            except (DeployError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 print(f"[ERROR] {server['hostname']}：{exc}", file=sys.stderr)
                 results.append({
                     "hostname": server["hostname"], "address": server["address"],

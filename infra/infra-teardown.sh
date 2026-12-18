@@ -164,13 +164,22 @@ timesyncd_unit_state_file="${state_dir}/original-timesyncd-unit-state"
 run_info_file="${state_dir}/run-info"
 public_status_file="${runtime_dir}/infra-status"
 apt_lock_timeout=600
+mgmt_http_root=$(cd -P -- "${runtime_dir}/.." && pwd -P)
+apache_boundary_renderer="${runtime_dir}/apache/boundary.py"
 apache_public_boundary_conf="/etc/apache2/conf-enabled/http-ztp-public-boundary.conf"
 apache_listener_conf="/etc/apache2/conf-enabled/http-ztp-listeners.conf"
 apache_ports_conf="/etc/apache2/ports.conf"
 apache_default_site_state="${state_dir}/apache-default-site-enabled"
-apache_public_boundary_sha256="bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
+apache_public_boundary_sha256=""
+if [[ -f "$apache_boundary_renderer" ]]; then
+  apache_public_boundary_sha256=$(python3 -B "$apache_boundary_renderer" \
+    --sha256 --http-root "$mgmt_http_root" \
+    --global-file "${runtime_dir}/01-global.yaml" 2>/dev/null || true)
+fi
 control_auth_helper="/usr/local/lib/http-ztp/control-auth.py"
-control_auth_helper_sha256="f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
+control_auth_helper_sha256="1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
+control_auth_core="/usr/local/lib/http-ztp/control_auth.py"
+control_auth_core_sha256="b915ae8d0db996bc69fbfd85e8addb24f9ce93942bfc4a69db9a2a0aea660510"
 control_auth_file="/etc/http-ztp/control-users.htpasswd"
 apache_boundary_snapshot=""
 
@@ -234,6 +243,7 @@ systemd_is_operational() {
 protected_monitor_content_present() {
   local target
   for target in \
+    "${mgmt_http_root:-/nonexistent}/monitor/monitor.html" \
     /var/www/html/monitor/monitor.html \
     /usr/lib/cgi-bin/ztp-monitor-control \
     /usr/lib/cgi-bin/switch-collection-control \
@@ -457,7 +467,7 @@ capture_monitor_authority_decision() {
 }
 
 preserve_apache_control_boundary() {
-  local boundary_actual helper_actual content_state="absent"
+  local boundary_actual helper_actual core_actual content_state="absent"
   protected_monitor_content_present && content_state="present"
   if [[ ! -f "$apache_public_boundary_conf" || -L "$apache_public_boundary_conf" || \
         "$(stat -c '%h' "$apache_public_boundary_conf" 2>/dev/null || true)" != "1" ]]; then
@@ -467,7 +477,7 @@ preserve_apache_control_boundary() {
     return 1
   fi
   boundary_actual=$(sha256sum "$apache_public_boundary_conf" | awk '{print $1}')
-  if [[ "$boundary_actual" != "$apache_public_boundary_sha256" ]]; then
+  if [[ -z "${apache_public_boundary_sha256:-}" || "$boundary_actual" != "$apache_public_boundary_sha256" ]]; then
     stop_apache_for_auth_failure
     error "Authenticated Apache boundary V2 hash mismatch; Apache remains stopped."
     return 1
@@ -483,6 +493,20 @@ preserve_apache_control_boundary() {
     stop_apache_for_auth_failure
     error "Native Monitor control auth helper hash mismatch; Apache remains stopped."
     return 1
+  fi
+  if [[ -n "${control_auth_core:-}" ]]; then
+    if [[ ! -f "$control_auth_core" || -L "$control_auth_core" || \
+          "$(stat -c '%h' "$control_auth_core" 2>/dev/null || true)" != "1" ]]; then
+      stop_apache_for_auth_failure
+      error "Native Monitor control auth core module is missing/unsafe; Apache remains stopped."
+      return 1
+    fi
+    core_actual=$(sha256sum "$control_auth_core" | awk '{print $1}')
+    if [[ "$core_actual" != "$control_auth_core_sha256" ]]; then
+      stop_apache_for_auth_failure
+      error "Native Monitor control auth core module hash mismatch; Apache remains stopped."
+      return 1
+    fi
   fi
   if ! capture_monitor_authority_decision \
       "$control_auth_helper" monitor-authority-attest-decision; then
@@ -742,10 +766,18 @@ if [[ "$teardown_confirmed" != "true" ]]; then
 fi
 logecho ""
 
+has_apache_control_surface=false
+if [[ -f "$apache_boundary_renderer" || -e "$apache_public_boundary_conf" || -L "$apache_public_boundary_conf" ]] || \
+   protected_monitor_content_present || dpkg -s apache2 &>/dev/null; then
+  has_apache_control_surface=true
+fi
+
 # Refuse the transaction before its first package/configuration mutation unless
 # the currently reachable Monitor surface is protected by the exact V2 policy
 # and a valid persistent credential state.
-preserve_apache_control_boundary
+if [[ "$has_apache_control_surface" == "true" ]]; then
+  preserve_apache_control_boundary
+fi
 
 # ─── Step 1: Stop package-owned services before removal ───────────────────────
 print_section "Step 1: Stop Managed Services"
@@ -799,8 +831,10 @@ done
 
 # ─── Step 3: Restore configuration after package purge ────────────────────────
 print_section "Step 3: Restore Managed Configuration"
-restore_preserved_apache_boundary
-preserve_apache_control_boundary
+if [[ "$has_apache_control_surface" == "true" ]]; then
+  restore_preserved_apache_boundary
+  preserve_apache_control_boundary
+fi
 restore_managed_files
 restore_apache_default_site_state
 rm -f -- "${apache_public_boundary_conf}".http-infra.bak.*
