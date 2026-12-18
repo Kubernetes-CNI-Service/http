@@ -74,11 +74,14 @@
    ibdiagnet 连续失败 3 次后改采 iblinkinfo，每 6 轮再试一次 ibdiagnet（owner 2026-10-22）。
 8. 只要本轮采到了任何数据（info/link 归档或 UFM 数据），就刷新 `monitor.html`，不要求整轮成功
    （owner 2026-10-21）。IB/NVLink 的 info 归档以及 SPX/IB/NVLink link CSV 是统一页面的直接输入。
-9. 清理超出保留期的数据（owner 2026-10-22：所有采集到的信息保留 3 天，当天原样，前两天按天打包，
-   CSV 不打包；由 `tools/collection_archive.py` 处理，数据目录可以是链接）。`cronjob.log` 到 10 MB 压缩，
+9. 清理超出保留期的数据（v3.1.17 E1 N24：采集历史默认保留 8 个 UTC 日历天以覆盖完整 168h / 7 天基准比较窗口，当天散放、此前 7 天按天打包为 `YYYYMMDD-daily.tar.gz`，链路 CSV 在保留期内保持散放供页面差值读取并受容量上限保护，页面 10 分钟刷新周期不改变后台采集频率或保留计算；由 `tools/collection_archive.py` 处理，数据目录可以是链接）。`cronjob.log` 到 10 MB 压缩，
    最多 7 个：cron.sh 每轮末尾轮转它；worker（页面的信息收集、持续收集）持有本 lane 的 `cron.lock` 时
    也把 cron.sh 的输出追加进来，追加后由 worker 用同一模块轮转（谁写谁转，I-053）。
-   本 lane 的采集锁被占用时（上一轮还在跑），日志写明后本轮跳过。
+   本 lane 的采集锁被占用时（上一轮还在跑），日志写明后本轮跳过。Ethernet 归档在持有采集锁时将本轮
+   不可变 `planned_devices` 名单、环境、`subset`/`partial`/`planned_count`/`failed_count` 直接写入
+   `collection.json`（全失败无归档时在 `eth-status/plans/` 写持久副本），有归档时由后台单实例
+   `post-collect.py` 唯一发布状态并在确认接收快照后即释放采集锁；局部（`subset`）或部分失败（`partial`）
+   轮次不更新自动别名、不覆盖正式全网 `latest-b.json` 同步指针（仅写独立诊断回执 `latest-diag-b.json`）。
 
 ## 文件
 

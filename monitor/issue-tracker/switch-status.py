@@ -58,6 +58,8 @@ import inspect
 import json
 import os
 import re
+import secrets
+import stat
 import sys
 import tarfile
 import tempfile
@@ -144,6 +146,10 @@ _TOOL_CACHE: dict[str, object] = {}
 
 class InputError(Exception):
     """A usage or input problem; nothing is written (exit 2)."""
+
+
+class BundleGenerationMismatchError(InputError):
+    """Status history and Issue Tracker documents carry mismatched generation stamps."""
 
 
 def say(message: str) -> None:
@@ -237,13 +243,52 @@ def read_inventory(path: Path) -> list[dict]:
     return rows
 
 
-def read_planned(path: Path) -> set[str]:
+def _reject_json_nan(token: str) -> object:
+    raise ValueError(f"non-standard JSON numeric token rejected: {token!r}")
+
+
+def read_planned(path: Path, *, expected_archive_sha256: str | None = None) -> set[str]:
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        st = path.lstat()
     except OSError as exc:
         raise InputError(f"cannot read planned devices {path}: {exc.strerror or exc}") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise InputError(f"planned devices must be a regular file: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"cannot read planned devices {path}: {getattr(exc, 'strerror', None) or exc}") from None
+
+    stripped = raw_text.lstrip()
+    if path.suffix.casefold() == ".json" or stripped.startswith("{"):
+        try:
+            payload = json.loads(raw_text, parse_constant=_reject_json_nan)
+        except ValueError as exc:
+            raise InputError(f"invalid JSON planned devices record {path}: {exc}") from None
+        if not isinstance(payload, dict):
+            raise InputError(f"planned devices JSON must be an object: {path}")
+        raw_list = payload.get("planned_devices")
+        if not isinstance(raw_list, list) or not raw_list:
+            raise InputError(f"planned devices JSON missing non-empty planned_devices: {path}")
+        if "planned_count" in payload:
+            pc = payload["planned_count"]
+            if isinstance(pc, bool) or not isinstance(pc, int) or pc != len(raw_list):
+                raise InputError(f"planned devices JSON planned_count mismatch: {path}")
+        if expected_archive_sha256 and payload.get("archive_sha256"):
+            if str(payload["archive_sha256"]).strip().casefold() != expected_archive_sha256.strip().casefold():
+                raise InputError(f"planned devices JSON archive_sha256 disagrees with archive: {path}")
+        names: set[str] = set()
+        for entry in raw_list:
+            if not isinstance(entry, str) or not entry.strip():
+                raise InputError(f"invalid hostname in planned_devices JSON: {path}")
+            name = entry.split("|", 1)[0].strip()
+            if not name or name.startswith("#"):
+                raise InputError(f"invalid hostname in planned_devices JSON: {path}")
+            names.add(name.casefold())
+        return names
+
     names = set()
-    for line in lines:
+    for line in raw_text.splitlines():
         name = line.split("|", 1)[0].strip()
         if name and not name.startswith("#"):
             names.add(name.casefold())
@@ -705,6 +750,34 @@ def classify_availability_state(*, collected: bool, has_prior_success: bool) -> 
     return "Offline" if has_prior_success else "Never collected"
 
 
+def classify_five_state_status(
+    *,
+    selected: bool,
+    collected_ok: bool,
+    has_prior_history: bool,
+    prior_status: str | None = None,
+    has_prior_success: bool = False,
+) -> str:
+    """Shared 5-state device status classifier (`FB4/5-R2` + `.17 E4`, identical to `WT-21-2C`):
+    1) Unselected (`not selected`) + has prior history -> preserve prior status (`Online`/`Offline`/`MISSING`).
+    2) Unselected (`not selected`) + no history -> `MISSING`.
+    3) Selected + collected OK -> `Online`.
+    4) Selected + failed + had prior success -> `Offline`.
+    5) Selected + failed + never succeeded -> `MISSING`.
+    """
+    if not selected:
+        if has_prior_history:
+            norm = str(prior_status or "").strip()
+            if norm in ("Online", "Offline"):
+                return norm
+            if has_prior_success:
+                return "Offline"
+        return "MISSING"
+    if collected_ok:
+        return "Online"
+    return "Offline" if has_prior_success else "MISSING"
+
+
 def build_device_history_record(
     parser,
     *,
@@ -755,8 +828,26 @@ def build_device_history_record(
 
     # Partial `--planned` run: carry forward unplanned inventory devices when physical identity still matches.
     if not planned_now:
-        if inherited and prior_record is not None:
+        prior_attempt_status = str(((prior_record or {}).get("current_attempt") or {}).get("status") or "")
+        has_real_prior_history = bool(
+            inherited
+            and prior_record is not None
+            and (
+                prior_record.get("last_success_at") is not None
+                or prior_record.get("availability_state") in {"Online", "Offline"}
+                or prior_attempt_status in {"success", "failed"}
+            )
+        )
+        if has_real_prior_history and prior_record is not None:
             carried_record = copy.deepcopy(prior_record)
+            prior_avail = str(carried_record.get("availability_state") or "Never collected")
+            five_state = classify_five_state_status(
+                selected=False,
+                collected_ok=False,
+                has_prior_history=True,
+                prior_status=("MISSING" if prior_avail == "Never collected" else prior_avail),
+                has_prior_success=bool(carried_record.get("last_success_at")),
+            )
             carried_record["hostname"] = host
             carried_record["short_name"] = short_n
             carried_record["short_key"] = short_k
@@ -764,12 +855,21 @@ def build_device_history_record(
             carried_record["oob_ip"] = oob_ip
             carried_record["template"] = entry.get("template", "")
             carried_record["fabric"] = fabric(entry.get("type", ""), entry.get("template", ""), short_n)
+            carried_record["status"] = five_state
+            carried_record["display_status"] = five_state
+            carried_record["planned_in_round"] = False
             carried_record["carried"] = True
             carried_record["physical_identity"]["continuity"] = "inherited"
             if inv_mac:
                 carried_record["physical_identity"]["inventory_mac"] = inv_mac
             return carried_record
 
+        five_state = classify_five_state_status(
+            selected=False,
+            collected_ok=False,
+            has_prior_history=False,
+            has_prior_success=False,
+        )
         eff_serial = inv_serial
         eff_mac = inv_mac
         return {
@@ -786,7 +886,9 @@ def build_device_history_record(
             "template": entry.get("template", ""),
             "fabric": fabric(entry.get("type", ""), entry.get("template", ""), short_n),
             "availability_state": "Never collected",
-            "status": "Never collected",
+            "status": five_state,
+            "display_status": five_state,
+            "planned_in_round": False,
             "collected": False,
             "healthy": False,
             "carried": False,
@@ -795,10 +897,10 @@ def build_device_history_record(
             "last_success_source": None,
             "last_known_snapshot": None,
             "current_attempt": {
-                "timestamp": attempt_utc,
-                "archive": archive_name,
+                "timestamp": None,
+                "archive": None,
                 "status": "skipped_unplanned",
-                "failure_reason": "device was not planned in this collection",
+                "failure_reason": None,
             },
             "physical_identity": {
                 "serial": eff_serial,
@@ -838,6 +940,12 @@ def build_device_history_record(
             "failure_reason": None,
         }
         state = classify_availability_state(collected=True, has_prior_success=bool(prior_last))
+        five_state = classify_five_state_status(
+            selected=True,
+            collected_ok=True,
+            has_prior_history=bool(inherited and prior_record is not None),
+            has_prior_success=bool(prior_last),
+        )
         healthy = len(issues) == 0
     else:
         # Failed or missing collection MUST NEVER advance last_success_at!
@@ -855,6 +963,12 @@ def build_device_history_record(
             "failure_reason": failure_reason or "no device information was returned",
         }
         state = classify_availability_state(collected=False, has_prior_success=has_prior_success)
+        five_state = classify_five_state_status(
+            selected=True,
+            collected_ok=False,
+            has_prior_history=bool(inherited and prior_record is not None),
+            has_prior_success=has_prior_success,
+        )
         healthy = False
 
     return {
@@ -871,7 +985,9 @@ def build_device_history_record(
         "template": entry.get("template", ""),
         "fabric": fabric(entry.get("type", ""), entry.get("template", ""), short_n),
         "availability_state": state,
-        "status": state,
+        "status": five_state,
+        "display_status": five_state,
+        "planned_in_round": True,
         "collected": info is not None,
         "healthy": healthy,
         "carried": False,
@@ -948,6 +1064,7 @@ def build_bundle(
     zone,
     previous_issues: Iterable[tuple[dict, dict]] = (),
     previous_history: dict | None = None,
+    bundle_generation: str | None = None,
 ) -> tuple[dict | None, dict | None]:
     """Build `(issue_document, history_document)` for `kind` in `(project_name, environment)`."""
     spec = TYPES[kind]
@@ -1091,8 +1208,11 @@ def build_bundle(
         ))
 
     history_records.sort(key=lambda item: (item["short_key"], item["hostname"].casefold()))
+    never_count = sum(1 for rec in history_records if rec["availability_state"] == "Never collected")
+    gen_stamp = bundle_generation or f"{generated_utc}:{secrets.token_hex(8)}"
     history_document = {
         "schema": HISTORY_SCHEMA,
+        "bundle_generation": gen_stamp,
         "project": project_name,
         "network": spec["network"],
         "network_domain": spec["domain"],
@@ -1114,7 +1234,8 @@ def build_bundle(
             "with_problems": sum(1 for rec in history_records if rec["issues"]),
             "online": sum(1 for rec in history_records if rec["availability_state"] == "Online"),
             "offline": sum(1 for rec in history_records if rec["availability_state"] == "Offline"),
-            "never_collected": sum(1 for rec in history_records if rec["availability_state"] == "Never collected"),
+            "never_collected": never_count,
+            "missing": never_count,
             "carried": sum(1 for rec in history_records if rec["carried"]),
         },
         "devices": history_records,
@@ -1144,6 +1265,7 @@ def build_bundle(
     reports = sorted(reports + carried, key=lambda pair: pair[0]["Host Name"].casefold())
     issue_document = {
         "schema": SCHEMA,
+        "bundle_generation": gen_stamp,
         "sheet": SHEET,
         "device_type": kind,
         "network": spec["network"],
@@ -1231,23 +1353,149 @@ def write_status_document(document: dict, destination: Path, *, suffix: str = ""
         raise
 
 
+def _stage_raw_bytes(payload: bytes, destination: Path, *, mode: int = 0o644, suffix: str = ".rollback") -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=suffix,
+        dir=destination.parent,
+    )
+    temp_path = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, mode)
+        return temp_path
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def verify_bundle_pair_generations(
+    hist_doc: dict | None,
+    issue_doc: dict | None,
+    *,
+    kind: str = "eth",
+    environment: str = "prod",
+) -> str | None:
+    """Verify `hist_doc` and `issue_doc` share the exact same `bundle_generation` stamp (`FB4/5-R7`)."""
+    if environment != "prod":
+        return str((hist_doc or {}).get("bundle_generation")) if isinstance(hist_doc, dict) and hist_doc.get("bundle_generation") else None
+    hist_gen = hist_doc.get("bundle_generation") if isinstance(hist_doc, dict) else None
+    issue_gen = issue_doc.get("bundle_generation") if isinstance(issue_doc, dict) else None
+    if hist_gen is None and issue_gen is None:
+        return None
+    if hist_doc is None or issue_doc is None or hist_gen != issue_gen:
+        raise BundleGenerationMismatchError(
+            f"{kind}: status bundle generation mismatch "
+            f"(device-status={hist_gen!r}, switch-status={issue_gen!r}); "
+            f"deferring consumption — rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
+        )
+    return str(hist_gen)
+
+
+def read_coherent_bundle(
+    project: Path,
+    kind: str,
+    *,
+    environment: str = "prod",
+) -> tuple[dict | None, dict | None]:
+    """Read `(hist_doc, issue_doc)` for `kind`, refusing torn cross-generation pairs (`FB4/5-R7`)."""
+    spec = TYPES[kind]
+    hist_path = project / history_relative_path(kind, environment=environment)
+    issue_path = project / "99-output-monitor" / spec["network"] / OUTPUT_SUBDIR / f"{kind}-switch-status.json"
+
+    def _read_optional_doc(target: Path, label: str) -> dict | None:
+        if not target.exists():
+            return None
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise BundleGenerationMismatchError(
+                f"{kind}: unreadable {label} ({target.name}: {exc}); "
+                f"deferring consumption — rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
+            ) from None
+        if not isinstance(parsed, dict):
+            raise BundleGenerationMismatchError(
+                f"{kind}: invalid {label} root in {target.name}; "
+                f"deferring consumption — rerun monitor/issue-tracker/switch-status.py --type {kind} to recompute coherent pair"
+            )
+        return parsed
+
+    hist_doc = _read_optional_doc(hist_path, "device-status")
+    issue_doc = _read_optional_doc(issue_path, "switch-status") if environment == "prod" else None
+    verify_bundle_pair_generations(hist_doc, issue_doc, kind=kind, environment=environment)
+    return hist_doc, issue_doc
+
+
 def write_bundle_documents(
     hist_doc: dict,
     hist_dest: Path,
     issue_doc: dict | None,
     issue_dest: Path,
+    *,
+    bundle_generation: str | None = None,
 ) -> None:
-    """Stage both S8 history and Issue Tracker JSON payloads before replacing either target."""
-    staged: list[tuple[Path, Path]] = []
+    """Stage both S8 history and Issue Tracker JSON payloads with shared generation stamp and rollback (`FB4/5-R7`)."""
+    hist_payload = dict(hist_doc)
+    issue_payload = dict(issue_doc) if issue_doc is not None else None
+
+    if (
+        bundle_generation is None
+        and issue_payload is not None
+        and hist_payload.get("bundle_generation")
+        and issue_payload.get("bundle_generation")
+        and hist_payload["bundle_generation"] != issue_payload["bundle_generation"]
+    ):
+        raise ValueError("refusing to write bundle documents with mismatched bundle_generation")
+
+    stamp = (
+        bundle_generation
+        or hist_payload.get("bundle_generation")
+        or (issue_payload.get("bundle_generation") if issue_payload is not None else None)
+        or f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}:{secrets.token_hex(8)}"
+    )
+    hist_payload["bundle_generation"] = stamp
+    if issue_payload is not None:
+        issue_payload["bundle_generation"] = stamp
+
+    prior_hist_bytes: bytes | None = None
+    prior_hist_mode = 0o644
     try:
-        staged.append((_stage_status_document(hist_doc, hist_dest, suffix=".part"), hist_dest))
-        if issue_doc is not None:
-            staged.append((_stage_status_document(issue_doc, issue_dest), issue_dest))
-        for temp_path, destination in staged:
-            os.replace(temp_path, destination)
+        if hist_dest.is_file() and not hist_dest.is_symlink():
+            prior_hist_mode = hist_dest.stat().st_mode & 0o777
+            prior_hist_bytes = hist_dest.read_bytes()
+    except OSError:
+        prior_hist_bytes = None
+
+    staged: list[tuple[Path, Path]] = []
+    first_replaced = False
+    try:
+        staged.append((_stage_status_document(hist_payload, hist_dest, suffix=".part"), hist_dest))
+        if issue_payload is not None:
+            staged.append((_stage_status_document(issue_payload, issue_dest), issue_dest))
+        os.replace(staged[0][0], staged[0][1])
+        first_replaced = True
+        if len(staged) > 1:
+            os.replace(staged[1][0], staged[1][1])
     except BaseException:
         for temp_path, _destination in staged:
             temp_path.unlink(missing_ok=True)
+        if first_replaced:
+            if prior_hist_bytes is None:
+                hist_dest.unlink(missing_ok=True)
+            else:
+                rollback_temp: Path | None = None
+                try:
+                    rollback_temp = _stage_raw_bytes(
+                        prior_hist_bytes, hist_dest, mode=prior_hist_mode, suffix=".rollback"
+                    )
+                    os.replace(rollback_temp, hist_dest)
+                except OSError:
+                    if rollback_temp is not None:
+                        rollback_temp.unlink(missing_ok=True)
         raise
 
 
@@ -1296,7 +1544,16 @@ def main(argv: Iterable[str] | None = None) -> int:
             raise InputError(f"archive not found: {args.archive}")
         project = project_directory(args.project_dir)
         inventory = read_inventory(project / "02-devices_config.csv")
-        planned = read_planned(args.planned) if args.planned is not None else None
+        archive_sha_for_plan = (
+            _sha256_file(args.archive)
+            if (args.archive is not None and args.archive.is_file())
+            else None
+        )
+        planned = (
+            read_planned(args.planned, expected_archive_sha256=archive_sha_for_plan)
+            if args.planned is not None
+            else None
+        )
         parser = monitor_parser()
         zone = parser.load_display_timezone(project / "01-global.yaml")
         bundles = []
@@ -1321,6 +1578,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                     continue
             issue_rel = Path("99-output-monitor") / spec["network"] / OUTPUT_SUBDIR / f"{kind}-switch-status.json"
             hist_rel = history_relative_path(kind, environment=environment)
+            if planned is not None and environment == "prod":
+                read_coherent_bundle(project, kind, environment=environment)
             previous_issues = (
                 previous_reports(project / issue_rel, kind)
                 if (planned is not None and environment == "prod")

@@ -30,10 +30,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from typing import Callable, Iterable, Optional
 
 
@@ -54,9 +56,11 @@ ARCHIVE_DIR = BASE / "eth-info"
 STATUS_LINK = BASE / "eth-status"
 HTML_GENERATOR = HTTP_ROOT / "monitor/generate-monitor-html.py"
 SWITCH_STATUS = HTTP_ROOT / "monitor/issue-tracker/switch-status.py"
+ISSUE_TRACKER_SYNC = HTTP_ROOT / "monitor/issue-tracker/issue-tracker-sync.py"
 
 SUBPROCESS_TIMEOUT_SECONDS = 600
 POINT_B_SCHEMA = "eth-post-collect-b-v1"
+DIAG_POINT_B_SCHEMA = "eth-post-collect-diag-b-v1"
 ARCHIVE_STAMP_RE = re.compile(
     r"^(?P<minute>\d{8}-\d{4})(?:-(?P<env>prod|air))?\.(?:tar\.gz|tgz)$",
     re.IGNORECASE,
@@ -232,8 +236,13 @@ def write_pending_round(status_dir: Path, payload: dict) -> dict:
             except (OSError, ValueError):
                 existing = None
         candidate = dict(payload)
-        if existing is not None and _round_order_key(existing) > _round_order_key(candidate):
-            return existing
+        if existing is not None:
+            ex_rkey = str(existing.get("round_key") or "")
+            cand_rkey = str(candidate.get("round_key") or "")
+            if "sequence" not in payload and cand_rkey >= ex_rkey:
+                candidate["sequence"] = int(existing.get("sequence") or 0) + 1
+            if _round_order_key(existing) > _round_order_key(candidate):
+                return existing
         _atomic_write_json(pending_path, candidate, mode=0o600)
         return candidate
     finally:
@@ -277,6 +286,7 @@ def drain_pending_rounds(
     runner: Callable[[dict], int],
     *,
     blocking_initial: bool = False,
+    ack_fd: Optional[int] = None,
     _before_unlock_hook: Optional[Callable[[], None]] = None,
 ) -> int:
     """Single-instance per-network consumer with post-unlock re-check to prevent lost wakeups."""
@@ -284,17 +294,35 @@ def drain_pending_rounds(
     analysis_lock = status_dir / ".post-collect.lock"
     fd = os.open(analysis_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     last_rc = 0
+    ack_state = {"fd": ack_fd}
+
+    def _send_ack() -> None:
+        cur = ack_state["fd"]
+        if cur is None:
+            return
+        ack_state["fd"] = None
+        try:
+            os.write(cur, b"ok\n")
+        except OSError:
+            pass
+        try:
+            os.close(cur)
+        except OSError:
+            pass
+
     try:
         try:
             flags = fcntl.LOCK_EX if blocking_initial else (fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, flags)
         except BlockingIOError:
+            _send_ack()
             return 0
 
         while True:
             _rotate_post_log(status_dir)
             while True:
                 pending = pop_pending_round(status_dir)
+                _send_ack()
                 if pending is None:
                     break
                 last_rc = runner(pending)
@@ -313,6 +341,7 @@ def drain_pending_rounds(
                 break
         return last_rc
     finally:
+        _send_ack()
         os.close(fd)
 
 
@@ -323,7 +352,7 @@ def submit_or_coalesce_round(
     runner: Callable[[dict], int],
     spawn_background: bool = False,
 ) -> int:
-    """Record newest pending round; spawn single-instance worker or return immediately if busy."""
+    """Record newest pending round; spawn single-instance worker and wait for handoff ack before returning."""
     write_pending_round(status_dir, payload)
     analysis_lock = status_dir / ".post-collect.lock"
     probe_fd = os.open(analysis_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -338,21 +367,43 @@ def submit_or_coalesce_round(
         os.close(probe_fd)
 
     if spawn_background:
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-B",
-                str(Path(__file__).resolve()),
-                "--drain",
-                "--status-dir",
-                str(status_dir),
-            ],
-            cwd=str(HTTP_ROOT),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ack_r, ack_w = os.pipe()
+        try:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    "--drain",
+                    "--status-dir",
+                    str(status_dir),
+                    "--ack-fd",
+                    str(ack_w),
+                ],
+                cwd=str(HTTP_ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(ack_w,),
+                close_fds=True,
+                start_new_session=True,
+            )
+        finally:
+            try:
+                os.close(ack_w)
+            except OSError:
+                pass
+        try:
+            ready, _, _ = select.select([ack_r], [], [], 10.0)
+            if ready:
+                os.read(ack_r, 64)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(ack_r)
+            except OSError:
+                pass
         return 0
     return drain_pending_rounds(status_dir, runner)
 
@@ -687,10 +738,226 @@ def _project_lldpq_wire_document(raw_payload: dict, collected_epoch: float) -> d
     }
 
 
+def _normalize_short_key(hostname: str) -> str:
+    head = str(hostname or "").strip().split("|", 1)[0].strip().rstrip(".")
+    if not head:
+        return ""
+    return head.split(".", 1)[0].casefold()
+
+
+def _extract_and_verify_eth_plan(
+    archive: Path,
+    *,
+    environment: str,
+    project: Optional[Path],
+    archive_devices: list[str],
+    qualified_archive: bool,
+    planned_file: Optional[Path] = None,
+    expected_planned_sha256: Optional[str] = None,
+    plan_record_file: Optional[Path] = None,
+    expected_plan_record_sha256: Optional[str] = None,
+    expect_plan: bool = False,
+) -> tuple[bool, dict, str]:
+    """Verify immutable planned-devices binding (`FB4/5-R2 + R4`) and completeness (`FB4/5-R3`)."""
+    meta: Optional[dict] = None
+    if qualified_archive and archive.is_file():
+        try:
+            with tarfile.open(archive, "r:gz") as tf:
+                coll_member = next(
+                    (m for m in tf.getmembers() if m.isfile() and Path(m.name).name == "collection.json"),
+                    None,
+                )
+                if coll_member is not None:
+                    stream = tf.extractfile(coll_member)
+                    if stream is None:
+                        return False, {}, "unreadable collection.json in archive"
+                    loaded = json.loads(stream.read().decode("utf-8"), parse_constant=_reject_json_nan)
+                    if not isinstance(loaded, dict):
+                        return False, {}, "invalid collection.json object in archive"
+                    meta = loaded
+        except (OSError, tarfile.TarError, EOFError, UnicodeDecodeError, ValueError) as exc:
+            return False, {}, f"corrupt archive metadata: {exc}"
+
+    has_embedded_plan = isinstance(meta, dict) and any(
+        k in meta for k in ("planned_devices", "planned_count", "subset", "partial", "plan_schema_version")
+    )
+    must_have_plan = bool(
+        expect_plan or planned_file is not None or plan_record_file is not None or has_embedded_plan
+    )
+
+    archive_sha: Optional[str] = sha256_file(archive) if (qualified_archive and archive.is_file()) else None
+    embedded_planned: Optional[list[str]] = None
+    is_subset = False
+    is_partial = False
+    planned_count = len(archive_devices)
+    failed_count = 0
+
+    if isinstance(meta, dict):
+        if "subset" in meta:
+            if not isinstance(meta["subset"], bool):
+                return False, {}, "invalid subset flag in collection.json"
+            is_subset = meta["subset"]
+        elif bool(meta.get("device_selector")) or str(meta.get("scope_mode") or "").casefold() == "subset":
+            is_subset = True
+
+        if "partial" in meta:
+            if not isinstance(meta["partial"], bool):
+                return False, {}, "invalid partial flag in collection.json"
+            is_partial = meta["partial"]
+        if str(meta.get("state") or "").strip().casefold() not in {"", "success", "complete", "ok"}:
+            is_partial = True
+        if "failed_count" in meta:
+            fc = meta["failed_count"]
+            if isinstance(fc, bool) or not isinstance(fc, int) or fc < 0:
+                return False, {}, "invalid failed_count in collection.json"
+            failed_count = fc
+            if fc > 0:
+                is_partial = True
+        if bool(meta.get("failed_devices")):
+            is_partial = True
+
+        if has_embedded_plan:
+            raw_pd = meta.get("planned_devices")
+            if not isinstance(raw_pd, list) or not raw_pd:
+                return False, {}, "collection.json missing non-empty planned_devices"
+            cleaned_pd: list[str] = []
+            for entry in raw_pd:
+                if not isinstance(entry, str) or not entry.strip():
+                    return False, {}, "collection.json contains invalid planned hostname"
+                cleaned_pd.append(entry.split("|", 1)[0].strip())
+            pc = meta.get("planned_count")
+            dc = meta.get("device_count")
+            if isinstance(pc, bool) or not isinstance(pc, int) or pc != len(cleaned_pd):
+                return False, {}, "collection.json planned_count disagrees with planned_devices"
+            if isinstance(dc, bool) or not isinstance(dc, int) or dc != len(archive_devices):
+                return False, {}, "collection.json device_count disagrees with archive .info members"
+            if (pc - failed_count) != dc:
+                return False, {}, "collection.json planned/failed/device counts are inconsistent"
+            arch_skeys = {_normalize_short_key(d) for d in archive_devices if _normalize_short_key(d)}
+            plan_skeys = {_normalize_short_key(d) for d in cleaned_pd if _normalize_short_key(d)}
+            if not arch_skeys.issubset(plan_skeys):
+                return False, {}, "archive contains device outside collection.json planned_devices"
+            embedded_planned = cleaned_pd
+            planned_count = pc
+
+    record_planned: Optional[list[str]] = None
+    if plan_record_file is not None:
+        try:
+            st_rec = plan_record_file.lstat()
+        except OSError as exc:
+            return False, {}, f"expected plan record is missing: {plan_record_file} ({exc})"
+        if stat.S_ISLNK(st_rec.st_mode) or not stat.S_ISREG(st_rec.st_mode):
+            return False, {}, f"plan record must be a regular file: {plan_record_file}"
+        actual_rec_sha = sha256_file(plan_record_file)
+        if expected_plan_record_sha256 and actual_rec_sha != expected_plan_record_sha256:
+            return False, {}, f"plan record SHA-256 changed after handoff: {plan_record_file}"
+        try:
+            rec_doc = json.loads(
+                plan_record_file.read_text(encoding="utf-8"), parse_constant=_reject_json_nan
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return False, {}, f"corrupt plan record {plan_record_file}: {exc}"
+        if not isinstance(rec_doc, dict) or rec_doc.get("schema") != "eth-collection-plan-v1":
+            return False, {}, f"invalid plan record schema in {plan_record_file}"
+        if str(rec_doc.get("environment") or "").strip().casefold() != environment:
+            return False, {}, f"plan record environment mismatch in {plan_record_file}"
+        if archive_sha and rec_doc.get("archive_sha256") != archive_sha:
+            return False, {}, f"plan record archive_sha256 mismatch in {plan_record_file}"
+        raw_rpd = rec_doc.get("planned_devices")
+        if not isinstance(raw_rpd, list) or not raw_rpd or any(not isinstance(x, str) or not x.strip() for x in raw_rpd):
+            return False, {}, f"plan record missing valid planned_devices in {plan_record_file}"
+        record_planned = [x.split("|", 1)[0].strip() for x in raw_rpd]
+        if embedded_planned is not None:
+            if [_normalize_short_key(x) for x in record_planned] != [_normalize_short_key(x) for x in embedded_planned]:
+                return False, {}, "plan record planned_devices disagrees with archive collection.json"
+        if rec_doc.get("subset") is True:
+            is_subset = True
+        if rec_doc.get("partial") is True or int(rec_doc.get("failed_count") or 0) > 0:
+            is_partial = True
+
+    cli_planned: Optional[list[str]] = None
+    if planned_file is not None:
+        try:
+            st_pl = planned_file.lstat()
+        except OSError as exc:
+            return False, {}, f"planned devices file is missing: {planned_file} ({exc})"
+        if stat.S_ISLNK(st_pl.st_mode) or not stat.S_ISREG(st_pl.st_mode):
+            return False, {}, f"planned devices file must be a regular file: {planned_file}"
+        actual_pl_sha = sha256_file(planned_file)
+        if expected_planned_sha256 and actual_pl_sha != expected_planned_sha256:
+            return False, {}, f"planned devices file changed after handoff: {planned_file}"
+        try:
+            raw_pl_text = planned_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return False, {}, f"unreadable planned devices file {planned_file}: {exc}"
+        if planned_file.suffix.casefold() == ".json" or raw_pl_text.lstrip().startswith("{"):
+            try:
+                pl_doc = json.loads(raw_pl_text, parse_constant=_reject_json_nan)
+            except ValueError as exc:
+                return False, {}, f"invalid JSON in --planned {planned_file}: {exc}"
+            if not isinstance(pl_doc, dict) or not isinstance(pl_doc.get("planned_devices"), list) or not pl_doc["planned_devices"]:
+                return False, {}, f"missing planned_devices in --planned {planned_file}"
+            if archive_sha and pl_doc.get("archive_sha256") and pl_doc["archive_sha256"] != archive_sha:
+                return False, {}, f"--planned archive_sha256 disagrees with archive: {planned_file}"
+            cli_planned = [str(x).split("|", 1)[0].strip() for x in pl_doc["planned_devices"] if str(x).strip()]
+        else:
+            cli_planned = [
+                line.split("|", 1)[0].strip()
+                for line in raw_pl_text.splitlines()
+                if line.split("|", 1)[0].strip() and not line.lstrip().startswith("#")
+            ]
+        if not cli_planned:
+            return False, {}, f"planned devices file is empty: {planned_file}"
+        cli_skeys = {_normalize_short_key(x) for x in cli_planned if _normalize_short_key(x)}
+        if embedded_planned is not None:
+            emb_skeys = {_normalize_short_key(x) for x in embedded_planned if _normalize_short_key(x)}
+            if cli_skeys != emb_skeys:
+                return False, {}, "--planned devices disagree with archive's immutable collection.json plan"
+        if record_planned is not None:
+            rec_skeys = {_normalize_short_key(x) for x in record_planned if _normalize_short_key(x)}
+            if cli_skeys != rec_skeys:
+                return False, {}, "--planned devices disagree with persisted plan record"
+
+    effective_planned = embedded_planned or record_planned or cli_planned
+    if must_have_plan and not effective_planned:
+        return False, {}, "expected immutable collection plan record is missing"
+
+    if effective_planned is not None:
+        planned_count = len(effective_planned)
+        if len(archive_devices) < planned_count:
+            is_partial = True
+            failed_count = max(failed_count, planned_count - len(archive_devices))
+
+    complete_for_sync = False
+    if qualified_archive and not is_subset and not is_partial and failed_count == 0:
+        try:
+            from monitor.tools import alias_extractor
+            devices_csv = (project / "02-devices_config.csv") if project is not None else None
+            complete_for_sync, _why = alias_extractor.is_complete_eth_snapshot(
+                archive,
+                devices_csv_path=devices_csv,
+                require_plan=has_embedded_plan,
+            )
+            if not complete_for_sync and _why == "subset_collection":
+                is_subset = True
+        except ImportError:
+            complete_for_sync = True
+
+    return True, {
+        "planned_devices": effective_planned,
+        "planned_count": planned_count,
+        "failed_count": failed_count,
+        "subset": is_subset,
+        "partial": is_partial,
+        "full_network_complete": complete_for_sync,
+    }, "ok"
+
+
 def _run_optional_switch_status(
     project: Optional[Path],
     archive: Path,
     environment: str,
+    planned_devices: Optional[list[str]] = None,
     planned_file: Optional[Path] = None,
 ) -> Optional[dict]:
     if (
@@ -711,9 +978,23 @@ def _run_optional_switch_status(
         "--archive",
         str(archive),
     ]
-    if planned_file is not None and planned_file.is_file():
-        cmd.extend(["--planned", str(planned_file)])
+    temp_plan_path: Optional[Path] = None
     try:
+        if planned_devices is not None:
+            status_base = ensure_status_dir(project / "99-output-monitor/ethernet/eth-status")
+            fd, tmp_name = tempfile.mkstemp(prefix=".verified-planned-", suffix=".txt", dir=status_base)
+            temp_plan_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("".join(f"{host}\n" for host in planned_devices))
+                handle.flush()
+                os.fsync(handle.fileno())
+            cmd.extend(["--planned", str(temp_plan_path)])
+        elif planned_file is not None:
+            if not planned_file.is_file() or planned_file.is_symlink():
+                log(f"[SWITCH-STATUS] ERROR: planned file missing or invalid: {planned_file}")
+                return None
+            cmd.extend(["--planned", str(planned_file)])
+
         completed = subprocess.run(
             cmd,
             text=True,
@@ -726,7 +1007,26 @@ def _run_optional_switch_status(
             log(f"[SWITCH-STATUS] WARN: switch-status.py exited {completed.returncode}")
             return None
         sw_path = project / "99-output-monitor/ethernet/issue-tracker/eth-switch-status.json"
+        hist_path = project / "99-output-monitor/ethernet/eth-status/eth-device-status.json"
         if sw_path.is_file():
+            if hist_path.is_file():
+                try:
+                    sw_doc = json.loads(sw_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+                    hist_doc = json.loads(hist_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+                    if (
+                        isinstance(sw_doc, dict)
+                        and isinstance(hist_doc, dict)
+                        and (sw_doc.get("bundle_generation") or hist_doc.get("bundle_generation"))
+                        and sw_doc.get("bundle_generation") != hist_doc.get("bundle_generation")
+                    ):
+                        log(
+                            "[SWITCH-STATUS] ERROR: bundle_generation mismatch across eth-device-status.json "
+                            "and eth-switch-status.json; deferring consumption until recomputed"
+                        )
+                        return None
+                except (OSError, ValueError) as exc:
+                    log(f"[SWITCH-STATUS] WARN: failed reading status pair coherence: {exc}")
+                    return None
             return {
                 "path": str(sw_path.resolve()),
                 "name": sw_path.name,
@@ -734,6 +1034,9 @@ def _run_optional_switch_status(
             }
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"[SWITCH-STATUS] WARN: switch-status.py failed: {exc}")
+    finally:
+        if temp_plan_path is not None:
+            temp_plan_path.unlink(missing_ok=True)
     return None
 
 
@@ -754,6 +1057,7 @@ def _publish_eth_point_b(
     report_path: Optional[Path],
     wire_payload_doc: Optional[dict],
     switch_status_info: Optional[dict],
+    plan_meta: Optional[dict] = None,
 ) -> Path:
     ensure_status_dir(status_dir)
     stem = archive_stem(archive)
@@ -761,8 +1065,20 @@ def _publish_eth_point_b(
     dot_sha = sha256_file(expected_dot) if (expected_dot is not None and expected_dot.is_file()) else ""
     alias_sha = str(aliases_info.get("sha256") or "")
 
+    pmeta = plan_meta or {}
+    is_subset = bool(pmeta.get("subset", False))
+    is_partial = bool(pmeta.get("partial", False))
+    full_network_complete = bool(
+        pmeta.get("full_network_complete", not is_subset and not is_partial)
+        and not is_subset
+        and not is_partial
+    )
+    planned_count = int(pmeta.get("planned_count") if pmeta.get("planned_count") is not None else len(devices))
+    failed_count = int(pmeta.get("failed_count") or 0)
+    planned_devices = list(pmeta["planned_devices"]) if isinstance(pmeta.get("planned_devices"), list) else None
+
     payload_entry: Optional[dict] = None
-    if wire_payload_doc is not None and verified_state == "verified":
+    if wire_payload_doc is not None and verified_state == "verified" and full_network_complete:
         wire_target = status_dir / f"{stem}-eth-lldpq.json"
         _atomic_write_json(wire_target, wire_payload_doc, mode=0o640)
         payload_entry = {
@@ -779,14 +1095,21 @@ def _publish_eth_point_b(
             "sha256": sha256_file(report_path),
         }
 
+    project_key = hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()
     record = {
-        "schema": POINT_B_SCHEMA,
-        "project_key": hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest(),
+        "schema": POINT_B_SCHEMA if full_network_complete else DIAG_POINT_B_SCHEMA,
+        "project_key": project_key,
         "environment": environment,
         "collected_epoch": collected_epoch,
         "verified_state": verified_state,
         "topology_verified": verified_state == "verified",
         "unverified_reason": unverified_reason,
+        "subset": is_subset,
+        "partial": is_partial,
+        "full_network_complete": full_network_complete,
+        "planned_count": planned_count,
+        "failed_count": failed_count,
+        "planned_devices": planned_devices,
         "dedup_key": {
             "collection_archive_sha256": archive_sha,
             "dot_sha256": dot_sha,
@@ -824,12 +1147,71 @@ def _publish_eth_point_b(
     dated_prefix = stem if re.match(r"^\d{8}-", stem) else (
         datetime.fromtimestamp(collected_epoch, tz=timezone.utc).strftime("%Y%m%d-%H%M") + f"_{stem}"
     )
+
+    if not full_network_complete:
+        # FB4/5-R3: Subset or partial rounds NEVER overwrite official full-network `latest-b.json`!
+        diag_receipt = status_dir / f"{dated_prefix}.diag-b-receipt.json"
+        latest_diag_b = status_dir / "latest-diag-b.json"
+        _atomic_write_json(diag_receipt, record, mode=0o640)
+        _atomic_write_json(latest_diag_b, record, mode=0o640)
+        _rotate_status_archive(status_dir)
+        return latest_diag_b
+
     per_run_receipt = status_dir / f"{dated_prefix}.b-receipt.json"
     latest_b = status_dir / "latest-b.json"
     _atomic_write_json(per_run_receipt, record, mode=0o640)
-    _atomic_write_json(latest_b, record, mode=0o640)
+
+    allow_latest_update = True
+    if latest_b.is_file() and not latest_b.is_symlink():
+        try:
+            prev_b = json.loads(latest_b.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            if (
+                isinstance(prev_b, dict)
+                and prev_b.get("project_key") == project_key
+                and prev_b.get("environment") == environment
+                and isinstance(prev_b.get("collected_epoch"), (int, float))
+                and float(prev_b["collected_epoch"]) > float(collected_epoch)
+            ):
+                allow_latest_update = False
+        except (OSError, ValueError):
+            pass
+
+    if allow_latest_update:
+        _atomic_write_json(latest_b, record, mode=0o640)
     _rotate_status_archive(status_dir)
     return latest_b
+
+
+def _maybe_trigger_eth_issue_tracker_sync(project: Optional[Path]) -> None:
+    if project is None or not ISSUE_TRACKER_SYNC.is_file():
+        return
+    engine_py = (
+        "/opt/http-ztp/venv/bin/python"
+        if Path("/opt/http-ztp/venv/bin/python").is_file()
+        else sys.executable
+    )
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(ISSUE_TRACKER_SYNC),
+                "--project-dir",
+                str(project),
+                "--only",
+                "eth",
+                "--engine-python",
+                engine_py,
+            ],
+            cwd=str(HTTP_ROOT),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
@@ -865,18 +1247,45 @@ def _execute_eth_round(
     worker_context_fd: Optional[int],
     no_p2p_convert: bool,
     planned_file: Optional[Path] = None,
+    expected_planned_sha256: Optional[str] = None,
+    plan_record_file: Optional[Path] = None,
+    expected_plan_record_sha256: Optional[str] = None,
+    expect_plan: bool = False,
+    is_background_drain: bool = False,
 ) -> int:
     global _ACTIVE_LOG_FILE
     prev_log = _ACTIVE_LOG_FILE
     if status_dir is not None:
         _ACTIVE_LOG_FILE = status_dir / "post-collect.log"
     try:
+        if not archive.is_file():
+            log(f"ERROR: collection archive disappeared before analysis: {archive}")
+            return 2
+
         qualified_archive, archive_devices, archive_epoch, archive_reason = inspect_qualified_eth_archive(
             archive, expected_environment=environment
         )
         effective_epoch = (
             archive_epoch if archive_epoch is not None else float(int(archive.stat().st_mtime))
         )
+
+        plan_ok, plan_meta, plan_err = _extract_and_verify_eth_plan(
+            archive,
+            environment=environment,
+            project=project,
+            archive_devices=archive_devices,
+            qualified_archive=qualified_archive,
+            planned_file=planned_file,
+            expected_planned_sha256=expected_planned_sha256,
+            plan_record_file=plan_record_file,
+            expected_plan_record_sha256=expected_plan_record_sha256,
+            expect_plan=expect_plan,
+        )
+        if not plan_ok:
+            log(f"ERROR: {plan_err}")
+            return 2
+
+        verified_planned_list = plan_meta.get("planned_devices")
 
         expected_dot: Optional[Path] = None
         dot_missing_reason = ""
@@ -889,11 +1298,19 @@ def _execute_eth_round(
                 context, _binding = read_worker_eth_activity_context_fd(worker_context_fd)
                 if context["source_slot"] != f"ethernet/{environment}":
                     raise ValueError("worker Ethernet slot disagrees with environment")
-                expected_dot = Path(context["activity"]["sources"]["dot"]["path"])
+                cand_dot = Path(context["activity"]["sources"]["dot"]["path"])
+                if cand_dot.is_file():
+                    expected_dot = cand_dot
+                else:
+                    dot_missing_reason = f"worker activity DOT missing: {cand_dot}"
                 topo_entry = context["activity"].get("topology")
                 if isinstance(topo_entry, dict) and isinstance(topo_entry.get("sha256"), str):
                     frozen_p2p_sha = topo_entry["sha256"]
             except ValueError as exc:
+                if qualified_archive and "source_slot" not in str(exc):
+                    _run_optional_switch_status(
+                        project, archive, environment, verified_planned_list, planned_file
+                    )
                 log(f"ERROR: {exc}")
                 return 2
         else:
@@ -914,11 +1331,15 @@ def _execute_eth_round(
             log(f"ERROR: {exc}")
             return 2
 
-        # Run deterministic auto-alias extraction on complete real snapshots (no background converters!)
+        # Run deterministic auto-alias extraction ONLY on complete non-subset non-partial snapshots!
         aliases_info: dict = {"path": None, "sha256": "", "all_verified": True}
         aliases_file = (project / "04-device-aliases.csv") if project is not None else None
         if project is not None:
-            if worker_context_fd is None and qualified_archive:
+            if (
+                worker_context_fd is None
+                and qualified_archive
+                and bool(plan_meta.get("full_network_complete", True))
+            ):
                 try:
                     from monitor.tools import alias_extractor
                     ext_res = alias_extractor.extract_auto_aliases(
@@ -928,6 +1349,7 @@ def _execute_eth_round(
                         p2p_path=project / "p2p.xlsx",
                         dot_path=expected_dot,
                         devices_csv_path=project / "02-devices_config.csv",
+                        is_partial=bool(plan_meta.get("partial") or plan_meta.get("subset")),
                     )
                     snap = ext_res.snapshot
                     aliases_info = {
@@ -951,13 +1373,18 @@ def _execute_eth_round(
                 except Exception:
                     pass
 
-        # `I-032` / `ND-011-007`: Missing DOT on a qualified real archive publishes unverified device facts!
+        # `I-032` / `ND-011-007` + `FB4/5-R2`: Missing DOT on a qualified real archive publishes switch status!
         if expected_dot is None:
-            if not qualified_archive or worker_context_fd is not None:
+            if not qualified_archive:
+                log(f"ERROR: {dot_missing_reason or archive_reason}")
+                return 2
+            sw_info = _run_optional_switch_status(
+                project, archive, environment, verified_planned_list, planned_file
+            )
+            if worker_context_fd is not None:
                 log(f"ERROR: {dot_missing_reason or archive_reason}")
                 return 2
             log(f"[ETH-UNVERIFIED] 本轮未校验 (missing expected DOT): {dot_missing_reason}")
-            sw_info = _run_optional_switch_status(project, archive, environment, planned_file)
             if status_dir is not None and project is not None:
                 _publish_eth_point_b(
                     status_dir,
@@ -975,6 +1402,7 @@ def _execute_eth_round(
                     report_path=None,
                     wire_payload_doc=None,
                     switch_status_info=sw_info,
+                    plan_meta=plan_meta,
                 )
             rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
             if rc != 0:
@@ -1089,13 +1517,17 @@ def _execute_eth_round(
                 staged_payload.unlink(missing_ok=True)
 
         if analysis_failed_reason:
-            if not qualified_archive or worker_context_fd is not None:
+            if not qualified_archive:
+                return 2
+            sw_info = _run_optional_switch_status(
+                project, archive, environment, verified_planned_list, planned_file
+            )
+            if worker_context_fd is not None:
                 return 2
             log(
                 "[ETH-UNVERIFIED] 本轮未校验 (LLDP analysis failed; publishing qualified switch facts): "
                 f"{analysis_failed_reason}"
             )
-            sw_info = _run_optional_switch_status(project, archive, environment, planned_file)
             if status_dir is not None and project is not None:
                 _publish_eth_point_b(
                     status_dir,
@@ -1113,6 +1545,7 @@ def _execute_eth_round(
                     report_path=None,
                     wire_payload_doc=None,
                     switch_status_info=sw_info,
+                    plan_meta=plan_meta,
                 )
             rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
             if rc != 0:
@@ -1120,7 +1553,9 @@ def _execute_eth_round(
             log("closed loop complete (unverified device facts published after analyzer error)")
             return 0
 
-        sw_info = _run_optional_switch_status(project, archive, environment, planned_file)
+        sw_info = _run_optional_switch_status(
+            project, archive, environment, verified_planned_list, planned_file
+        )
         if status_dir is not None and project is not None:
             _publish_eth_point_b(
                 status_dir,
@@ -1138,11 +1573,18 @@ def _execute_eth_round(
                 report_path=report,
                 wire_payload_doc=wire_payload_doc,
                 switch_status_info=sw_info,
+                plan_meta=plan_meta,
             )
 
         rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
         if rc != 0:
             return rc
+        if (
+            is_background_drain
+            and environment == "prod"
+            and bool(plan_meta.get("full_network_complete", True))
+        ):
+            _maybe_trigger_eth_issue_tracker_sync(project)
         log(f"closed loop complete: {report.name}")
         return 0
     finally:
@@ -1195,7 +1637,27 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="internal single-instance worker draining coalesced pending rounds",
     )
+    parser.add_argument("--ack-fd", type=int, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
+
+
+def _with_shared_report_lock(output_dir: Path, fn: Callable[[], int]) -> int:
+    try:
+        real_out = output_dir.resolve()
+        if not real_out.is_dir():
+            return fn()
+        lock_file = real_out / ".report-writer.lock"
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError:
+        return fn()
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -1208,26 +1670,40 @@ def main(argv: Iterable[str] | None = None) -> int:
             output_dir, args.project_dir, args.status_dir
         )
         if status_dir is None:
+            if args.ack_fd is not None:
+                try:
+                    os.close(args.ack_fd)
+                except OSError:
+                    pass
             log("ERROR: cannot resolve eth-status directory for --drain")
             return 2
 
         def _drain_one(item: dict) -> int:
-            arch = Path(item["archive"]).expanduser().resolve()
+            arch = Path(item["archive"]).expanduser()
             env_name = str(item.get("environment") or "prod")
             planned = Path(item["planned"]) if item.get("planned") else None
-            return _execute_eth_round(
-                archive=arch,
-                environment=env_name,
-                output_dir=output_dir,
-                analyzer=analyzer,
-                project=project,
-                status_dir=status_dir,
-                worker_context_fd=None,
-                no_p2p_convert=bool(item.get("no_p2p_convert")),
-                planned_file=planned,
+            plan_rec = Path(item["plan_record"]) if item.get("plan_record") else None
+            return _with_shared_report_lock(
+                output_dir,
+                lambda: _execute_eth_round(
+                    archive=arch,
+                    environment=env_name,
+                    output_dir=output_dir,
+                    analyzer=analyzer,
+                    project=project,
+                    status_dir=status_dir,
+                    worker_context_fd=None,
+                    no_p2p_convert=bool(item.get("no_p2p_convert")),
+                    planned_file=planned,
+                    expected_planned_sha256=item.get("planned_sha256"),
+                    plan_record_file=plan_rec,
+                    expected_plan_record_sha256=item.get("plan_record_sha256"),
+                    expect_plan=bool(item.get("expect_plan")),
+                    is_background_drain=True,
+                ),
             )
 
-        return drain_pending_rounds(status_dir, _drain_one)
+        return drain_pending_rounds(status_dir, _drain_one, ack_fd=args.ack_fd)
 
     environment = args.environment
     if args.archive is None:
@@ -1261,9 +1737,73 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
         return 2
 
+    planned_path: Optional[Path] = None
+    planned_sha: Optional[str] = None
+    if args.planned is not None:
+        cand_pl = args.planned.expanduser()
+        try:
+            st_pl = cand_pl.lstat()
+        except OSError as exc:
+            log(f"ERROR: planned devices file does not exist: {cand_pl} ({exc})")
+            return 2
+        if stat.S_ISLNK(st_pl.st_mode) or not stat.S_ISREG(st_pl.st_mode):
+            log(f"ERROR: planned devices file must be a regular file: {cand_pl}")
+            return 2
+        planned_path = cand_pl.resolve()
+        planned_sha = sha256_file(planned_path)
+
+    env_plan_rec = os.environ.get("HTTP_ZTP_ETH_PLAN_RECORD") or ""
+    plan_rec_path: Optional[Path] = None
+    plan_rec_sha: Optional[str] = None
+    if env_plan_rec.strip():
+        cand_rec = Path(env_plan_rec.strip()).expanduser()
+        try:
+            st_rec = cand_rec.lstat()
+        except OSError as exc:
+            log(f"ERROR: persisted plan record does not exist: {cand_rec} ({exc})")
+            return 2
+        if stat.S_ISLNK(st_rec.st_mode) or not stat.S_ISREG(st_rec.st_mode):
+            log(f"ERROR: persisted plan record must be a regular file: {cand_rec}")
+            return 2
+        plan_rec_path = cand_rec.resolve()
+        plan_rec_sha = sha256_file(plan_rec_path)
+
     project, status_dir = _resolve_project_and_status_dir(
         output_dir, args.project_dir, args.status_dir
     )
+
+    handoff_bg = bool(
+        args.enqueue
+        or (
+            os.environ.get("HTTP_ZTP_ETH_HANDOFF") == "background"
+            and status_dir is not None
+            and args.worker_context_fd is None
+            and not args.no_p2p_convert
+        )
+    )
+
+    if handoff_bg:
+        if status_dir is None:
+            log("ERROR: cannot enqueue without a project eth-status directory")
+            return 2
+        qual, arch_devs, _ep, _why = inspect_qualified_eth_archive(
+            archive, expected_environment=environment
+        )
+        ok_p, _pmeta, p_err = _extract_and_verify_eth_plan(
+            archive,
+            environment=environment,
+            project=project,
+            archive_devices=arch_devs,
+            qualified_archive=qual,
+            planned_file=planned_path,
+            expected_planned_sha256=planned_sha,
+            plan_record_file=plan_rec_path,
+            expected_plan_record_sha256=plan_rec_sha,
+            expect_plan=bool(planned_path is not None or plan_rec_path is not None),
+        )
+        if not ok_p:
+            log(f"ERROR: {p_err}")
+            return 2
 
     m_stamp = ARCHIVE_STAMP_RE.match(archive.name)
     round_key = m_stamp.group("minute") if m_stamp else archive_stem(archive)
@@ -1272,13 +1812,14 @@ def main(argv: Iterable[str] | None = None) -> int:
         "archive": str(archive),
         "environment": environment,
         "no_p2p_convert": bool(args.no_p2p_convert),
-        "planned": str(args.planned.resolve()) if args.planned else None,
+        "planned": str(planned_path) if planned_path else None,
+        "planned_sha256": planned_sha,
+        "plan_record": str(plan_rec_path) if plan_rec_path else None,
+        "plan_record_sha256": plan_rec_sha,
+        "expect_plan": bool(planned_path is not None or plan_rec_path is not None or args.enqueue),
     }
 
-    if args.enqueue:
-        if status_dir is None:
-            log("ERROR: cannot enqueue without a project eth-status directory")
-            return 2
+    if handoff_bg:
         return submit_or_coalesce_round(
             status_dir,
             round_payload,
@@ -1290,9 +1831,10 @@ def main(argv: Iterable[str] | None = None) -> int:
         write_pending_round(status_dir, round_payload)
 
         def _fg_runner(item: dict) -> int:
-            arch = Path(item["archive"]).expanduser().resolve()
+            arch = Path(item["archive"]).expanduser()
             env_name = str(item.get("environment") or environment)
             planned = Path(item["planned"]) if item.get("planned") else None
+            plan_rec = Path(item["plan_record"]) if item.get("plan_record") else None
             return _execute_eth_round(
                 archive=arch,
                 environment=env_name,
@@ -1303,6 +1845,10 @@ def main(argv: Iterable[str] | None = None) -> int:
                 worker_context_fd=None,
                 no_p2p_convert=bool(item.get("no_p2p_convert")),
                 planned_file=planned,
+                expected_planned_sha256=item.get("planned_sha256"),
+                plan_record_file=plan_rec,
+                expected_plan_record_sha256=item.get("plan_record_sha256"),
+                expect_plan=bool(item.get("expect_plan")),
             )
 
         return drain_pending_rounds(status_dir, _fg_runner, blocking_initial=True)
@@ -1316,7 +1862,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         status_dir=status_dir,
         worker_context_fd=args.worker_context_fd,
         no_p2p_convert=bool(args.no_p2p_convert),
-        planned_file=args.planned,
+        planned_file=planned_path,
+        expected_planned_sha256=planned_sha,
+        plan_record_file=plan_rec_path,
+        expected_plan_record_sha256=plan_rec_sha,
+        expect_plan=bool(planned_path is not None or plan_rec_path is not None),
     )
 
 
