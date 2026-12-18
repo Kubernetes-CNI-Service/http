@@ -4627,6 +4627,14 @@ def _setup_impl(proj_dir, *, server_delegated=False):
         target = os.path.join(proj_dir, row.target)
         if row.kind == "dir":
             _prepare_project_dir(proj_dir, target)
+            if (
+                row.target == "99-output-bringup"
+                and not _DRY_RUN
+                and os.path.isdir(target)
+                and not os.path.islink(target)
+                and _safe_target_path(proj_dir, target) is not None
+            ):
+                os.chmod(target, 0o700)
         elif not os.path.exists(target) and _safe_target_path(proj_dir, target):
             _prepare_project_dir(proj_dir, os.path.dirname(target))
             if _DRY_RUN:
@@ -5358,8 +5366,19 @@ def _setup_operator(proj_dir, *, server_delegated, euid=None, environ=None, getp
     if (os.geteuid() if euid is None else euid) != 0:
         return None
     import operator_identity
-    identity = operator_identity.resolve_operator(proj_dir, euid=euid, environ=environ, getpwuid=getpwuid,
-                                                  getpwnam=getpwnam, stat=stat)
+    if (
+        stat is None
+        and not os.path.exists(proj_dir)
+        and "SUDO_USER" not in environ
+        and os.path.isdir(HTTP_BASE)
+    ):
+        identity = operator_identity.resolve_tree_operator(
+            HTTP_BASE, euid=euid, environ=environ, getpwuid=getpwuid, getpwnam=getpwnam,
+        )
+    else:
+        identity = operator_identity.resolve_operator(
+            proj_dir, euid=euid, environ=environ, getpwuid=getpwuid, getpwnam=getpwnam, stat=stat,
+        )
     print(identity.banner)
     if identity.refusal is not None:
         print(_c(RED, f"[ERROR] {identity.refusal}"))

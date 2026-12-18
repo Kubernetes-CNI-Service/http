@@ -21,11 +21,12 @@ import time
 
 
 HERE = Path(__file__).resolve().parent
-HTTP_ROOT = HERE.parent
-ZTP_DIR = HTTP_ROOT / "ztp"
-TOOLS_DIR = HTTP_ROOT / "tools"
+TOOLS_DIR = HERE.parent / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+import operator_identity  # noqa: E402
+HTTP_ROOT = operator_identity.resolve_http_root(__file__)
+ZTP_DIR = HTTP_ROOT / "ztp"
 from project_contract import (  # noqa: E402
     ZTP_PREFIX_PUBLICATION_MARKER,
     ActiveProjectPointerError,
@@ -43,7 +44,6 @@ from ztp_service_runtime import (  # noqa: E402
     runtime_backend_from_environment,
     stop_native_ztp_monitors,
 )
-import operator_identity  # noqa: E402
 
 UNSETUP_SCRIPT = HERE / "02-unsetup.py"
 INFRA_TEARDOWN = HTTP_ROOT / "infra/infra-teardown.sh"
@@ -572,7 +572,11 @@ def main(argv: list[str] | None = None) -> int:
         # with a WARN.  A non-root --dry-run only prints the line; the supervisor (Docker) backend keeps v3.1.1.
         # 02-unsetup works out the operator again for its crontab cleanup.
         if runtime_backend.name == "systemd":
-            identity = operator_identity.resolve_operator(project)
+            identity = (
+                operator_identity.resolve_tree_operator(HTTP_ROOT)
+                if project is None and HTTP_ROOT.is_dir()
+                else operator_identity.resolve_operator(project)
+            )
             print(identity.banner)
             if identity.refusal is not None and os.geteuid() == 0:
                 if identity.operator is not None or "SUDO_USER" in os.environ:

@@ -46,6 +46,39 @@ MAX_NATIVE_PROVENANCE_BYTES = 4096
 MAX_GUARD_OUTPUT = 1024 * 1024
 GUARD_TIMEOUT = 900
 DOCKER_REBUILD_REQUIRED = b"HTTP_ZTP_DOCKER_REBUILD_REQUIRED"
+SYSTEM_DEPLOYMENT_LOCK_PATH = Path("/run/http-ztp/deployment.lock")
+DEPLOYMENT_LOCK_ENV = "HTTP_ZTP_DEPLOYMENT_LOCK"
+
+
+def _default_installation_root(anchor: Path | str | None = None) -> Path:
+    """Deduce <HTTP_ROOT> via operator_identity when inside a tree, else /srv/http-ztp."""
+    target = Path(__file__).resolve() if anchor is None else Path(os.path.abspath(anchor))
+    tools_dir = target.parent
+    if tools_dir.is_dir() and (tools_dir / "operator_identity.py").is_file():
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        try:
+            import operator_identity
+
+            return Path(operator_identity.resolve_http_root(target))
+        except Exception:
+            pass
+    start = target if target.is_dir() else target.parent
+    for candidate in (start, *start.parents):
+        if (candidate / "DAY0-Prepare").is_dir() or (candidate / "tools/operator_identity.py").is_file():
+            return candidate
+    return Path("/srv/http-ztp")
+
+
+def _resolve_guard_lock_path(root: Path) -> Path:
+    override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if override:
+        return Path(override)
+    if SYSTEM_DEPLOYMENT_LOCK_PATH.parent.is_dir() or (
+        sys.platform.startswith("linux") and os.geteuid() == 0
+    ):
+        return SYSTEM_DEPLOYMENT_LOCK_PATH
+    return root / ".deployment.lock"
 
 
 class InstallError(RuntimeError):
@@ -279,8 +312,8 @@ def parser() -> argparse.ArgumentParser:
         help="Path to the selected upload archive",
     )
     result.add_argument(
-        "--root", type=Path, default=Path("/var/www/html"),
-        help="Live installation root (default: /var/www/html)",
+        "--root", type=Path, default=_default_installation_root(),
+        help="Live installation root (default: resolved <HTTP_ROOT> or /srv/http-ztp)",
     )
     result.add_argument(
         "--runtime", choices=("native", "docker"), default="native",
@@ -1014,7 +1047,7 @@ def guard_argv(
 ) -> list[str]:
     return [
         python_executable, "-",
-        "--lock", os.fspath(root / ".deployment.lock"),
+        "--lock", os.fspath(_resolve_guard_lock_path(root)),
         "--root", os.fspath(root), "--runtime", runtime,
         "--archive-fd", str(archive_fd),
         "--archive-sha256", verified.archive_sha256,

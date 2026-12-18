@@ -48,6 +48,69 @@ REQUIRED_OFFLINE_PACKAGES = frozenset({
     "ssl-cert", "isc-dhcp-server", "jq", "whois",
 })
 HEX = frozenset("0123456789abcdef")
+SYSTEM_DEPLOYMENT_LOCK_PATH = Path("/run/http-ztp/deployment.lock")
+DEPLOYMENT_LOCK_ENV = "HTTP_ZTP_DEPLOYMENT_LOCK"
+
+
+def _default_installation_root(anchor: Path | str | None = None) -> Path:
+    """Deduce <HTTP_ROOT> via operator_identity when inside a tree, else /srv/http-ztp."""
+    target = Path(__file__).resolve() if anchor is None else Path(os.path.abspath(anchor))
+    tools_dir = target.parent
+    if tools_dir.is_dir() and (tools_dir / "operator_identity.py").is_file():
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        try:
+            import operator_identity
+
+            return Path(operator_identity.resolve_http_root(target))
+        except Exception:
+            pass
+    start = target if target.is_dir() else target.parent
+    for candidate in (start, *start.parents):
+        if (candidate / "DAY0-Prepare").is_dir() or (candidate / "tools/operator_identity.py").is_file():
+            return candidate
+    return Path("/srv/http-ztp")
+
+
+def required_offline_packages(
+    root: Path | None = None, table_path: Path | None = None,
+) -> frozenset[str]:
+    """Read required offline APT packages directly from infra/dependencies.json when available."""
+    candidates: list[Path] = []
+    if table_path is not None:
+        candidates.append(Path(table_path))
+    candidates.append(_default_installation_root() / "infra/dependencies.json")
+    if root is not None:
+        candidates.append(Path(root) / "infra/dependencies.json")
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            table = json.loads(candidate.read_text(encoding="utf-8"))
+            apt_sets = table["apt_sets"]
+            copy_row = next(
+                (
+                    row for row in table.get("code_copies", ())
+                    if row.get("path") == "tools/deploy-shared-artifacts.py"
+                    and row.get("symbol") == "REQUIRED_OFFLINE_PACKAGES"
+                ),
+                None,
+            )
+            set_names = (
+                copy_row["apt_sets"]
+                if copy_row is not None and "apt_sets" in copy_row
+                else ("base", "common", "ztp", "optional-services")
+            )
+            known_missing = set(
+                copy_row.get("known_missing", ())
+                if copy_row is not None
+                else ("apache2-utils",)
+            )
+            packages = {
+                pkg
+                for set_name in set_names
+                for pkg in apt_sets[set_name]["packages"]
+            }
+            return frozenset(packages - known_missing)
+    return REQUIRED_OFFLINE_PACKAGES
 
 
 class InstallError(RuntimeError):
@@ -102,8 +165,8 @@ def parser() -> argparse.ArgumentParser:
         help="Path to the selected shared-artifact archive",
     )
     result.add_argument(
-        "--root", type=Path, default=Path("/var/www/html"),
-        help="Live installation root (default: /var/www/html)",
+        "--root", type=Path, default=_default_installation_root(),
+        help="Live installation root (default: resolved <HTTP_ROOT> or /srv/http-ztp)",
     )
     result.add_argument(
         "--verify-only", action="store_true",
@@ -571,7 +634,7 @@ def _validate_archived_apps(
         }
         if archived_debs != referenced:
             raise InstallError(f"apps/{platform} contains unindexed package payloads")
-        missing_packages = sorted(REQUIRED_OFFLINE_PACKAGES - package_names)
+        missing_packages = sorted(required_offline_packages() - package_names)
         if missing_packages:
             raise InstallError(
                 f"apps/{platform} is missing required offline packages: "
@@ -947,17 +1010,39 @@ def _open_private_parent_chain(
         raise
 
 
+def _resolve_shared_deployment_lock(root: Path) -> Path:
+    override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if override:
+        return Path(override)
+    if SYSTEM_DEPLOYMENT_LOCK_PATH.parent.is_dir() or (
+        sys.platform.startswith("linux") and os.geteuid() == 0
+    ):
+        return SYSTEM_DEPLOYMENT_LOCK_PATH
+    return root / ".deployment.lock"
+
+
 @contextmanager
 def _deployment_lock(
     root: Path, required_uid: int, *, root_descriptor: Optional[int] = None,
 ) -> Iterator[int]:
-    lock_path = root / ".deployment.lock"
+    lock_path = _resolve_shared_deployment_lock(root)
+    use_system_lock = lock_path != (root / ".deployment.lock")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = -1
     try:
-        if root_descriptor is None:
+        if use_system_lock:
+            if not os.path.lexists(lock_path.parent) and lock_path.parent.parent.is_dir():
+                try:
+                    os.mkdir(lock_path.parent, 0o755)
+                except OSError:
+                    pass
+            descriptor = os.open(lock_path, flags, 0o644)
+            current = lock_path.lstat()
+            allowed_uids = {0, required_uid}
+        elif root_descriptor is None:
             descriptor = os.open(lock_path, flags, 0o600)
             current = lock_path.lstat()
+            allowed_uids = {required_uid}
         else:
             descriptor = os.open(
                 ".deployment.lock", flags, 0o600, dir_fd=root_descriptor,
@@ -966,11 +1051,12 @@ def _deployment_lock(
                 ".deployment.lock", dir_fd=root_descriptor,
                 follow_symlinks=False,
             )
+            allowed_uids = {required_uid}
         opened = os.fstat(descriptor)
         if (
             not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(current.st_mode)
             or opened.st_nlink != 1 or current.st_nlink != 1
-            or opened.st_uid != required_uid
+            or opened.st_uid not in allowed_uids
             or opened.st_mode & 0o022
             or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
         ):
@@ -978,7 +1064,7 @@ def _deployment_lock(
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise InstallError("another deployment operation owns .deployment.lock") from exc
+            raise InstallError(f"another deployment operation owns {lock_path}") from exc
         yield descriptor
     except InstallError:
         raise

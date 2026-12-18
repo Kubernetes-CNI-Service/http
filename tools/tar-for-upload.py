@@ -43,10 +43,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import operator_identity
 import _package_common as package_core
 
 
-ROOT = SCRIPT_DIR.parent
+ROOT = operator_identity.resolve_http_root(__file__)
+DEPENDENCIES_JSON = ROOT / "infra" / "dependencies.json"
 PREDEPLOY_TEST_RUNNER = ROOT / "test_cases" / "run_related_tests.py"
 RELAY_INSTALLER = ROOT / "tools" / "deploy-upload-archive.py"
 MAX_RELAY_ARCHIVE_BYTES = 8 * 1024 * 1024 * 1024
@@ -61,6 +63,57 @@ REQUIRED_OFFLINE_PACKAGES = {
     "python3-xlsxwriter", "openssh-client", "curl", "whois",
     "apache2", "ssl-cert", "isc-dhcp-server", "jq",
 }
+
+
+def required_offline_packages(table_path: Path | None = None) -> frozenset[str]:
+    """Read required offline APT packages directly from infra/dependencies.json."""
+    path = DEPENDENCIES_JSON if table_path is None else Path(table_path)
+    if not path.is_file():
+        return frozenset(REQUIRED_OFFLINE_PACKAGES)
+    table = json.loads(path.read_text(encoding="utf-8"))
+    apt_sets = table["apt_sets"]
+    copy_row = next(
+        (
+            row for row in table.get("code_copies", ())
+            if row.get("path") == "tools/tar-for-upload.py"
+            and row.get("symbol") == "REQUIRED_OFFLINE_PACKAGES"
+        ),
+        None,
+    )
+    set_names = (
+        copy_row["apt_sets"]
+        if copy_row is not None and "apt_sets" in copy_row
+        else ("base", "common", "ztp", "optional-services")
+    )
+    known_missing = set(
+        copy_row.get("known_missing", ())
+        if copy_row is not None
+        else ("apache2-utils",)
+    )
+    packages = {
+        pkg
+        for set_name in set_names
+        for pkg in apt_sets[set_name]["packages"]
+    }
+    return frozenset(packages - known_missing)
+
+
+def default_remote_root(
+    host: str | None, *, runtime: str = "native", no_sudo: bool = False,
+) -> str:
+    """Derive the default remote HTTP root from the SSH target user (.18 K4)."""
+    if host and "@" in host:
+        ssh_user = host.split("@", 1)[0].strip()
+        if ssh_user and ssh_user != "root":
+            return f"/home/{ssh_user}/http"
+    return "/srv/http-ztp"
+
+
+def _remote_deployment_lock_path() -> str:
+    override = os.environ.get(operator_identity.DEPLOYMENT_LOCK_ENV, "").strip()
+    if override:
+        return override
+    return os.fspath(operator_identity.SYSTEM_DEPLOYMENT_LOCK_PATH)
 
 HELP_EPILOG = """
 操作步骤：
@@ -102,7 +155,7 @@ HELP_EPILOG = """
      防止 load 消费半套代码。SSH 用户必须具备无密码 sudo；root SSH 登录请同时使用
      --no-sudo。仅本地打包、dry-run 或只上传不会取得远端锁。
      管理服务器部署不使用 import-from-download.py；
-     禁止对 live /var/www/html 手工解压。校验后的归档也只能由 --deploy 或
+     禁止对远端 live 部署根目录手工解压。校验后的归档也只能由 --deploy 或
      --deploy-uploaded 调用归档内
      source manifest 绑定的 deployment_prewrite_guard.py，在共享 deployment lock 内应用。
      选择 Docker 时必须显式传 --runtime docker，确保 guard 建立 Docker owner 并执行
@@ -156,7 +209,7 @@ HELP_EPILOG = """
     --client-platform ubuntu-24.04/arm64
 
 权限与故障处理：
-  * 默认远端暂存目录是 /tmp，部署根目录是 /var/www/html。
+  * 默认远端暂存目录是 /tmp，部署根目录按目标账号推算（普通用户 /home/<用户>/http，root 为 /srv/http-ztp）。
   * `.partial` 会在传输中断后保留；使用相同归档名重新执行会从已有长度续传。
     SHA-256 不一致时脚本会删除不可信前缀并完整重传一次。
   * Permission denied：不要反复重试 --deploy；登录管理服务器，以 root
@@ -206,8 +259,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--remote-dir", default="/tmp",
                         help="remote archive directory (default: /tmp)")
-    parser.add_argument("--remote-root", default="/var/www/html",
-                        help="deployment extraction root (default: /var/www/html)")
+    parser.add_argument(
+        "--remote-root", default=None,
+        help="deployment extraction root (default: /home/<user>/http or /srv/http-ztp)",
+    )
     parser.add_argument(
         "--runtime", choices=("native", "docker"), default="native",
         help=(
@@ -310,10 +365,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if positional_host and args.host:
         parser.error("provide HOST positionally or with --host, not both")
     args.host = args.host or positional_host
+    remote_root_explicit = args.remote_root is not None
+    if args.remote_root is None:
+        args.remote_root = default_remote_root(
+            args.host, runtime=args.runtime, no_sudo=args.no_sudo,
+        )
     if not args.dry_run and args.relay_bundle is None and not args.host:
         parser.error("HOST is required unless --dry-run/--list-only is used")
-    if args.runtime == "docker" and args.remote_root != "/var/www/html":
-        parser.error("--runtime docker requires --remote-root /var/www/html")
     if args.deploy_uploaded is not None:
         if args.deploy or args.dry_run:
             parser.error("--deploy-uploaded cannot be combined with --deploy/--dry-run")
@@ -361,7 +419,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             or args.upload_retries != 3
             or args.transfer_timeout != 3600
             or args.remote_dir != "/tmp"
-            or args.remote_root != "/var/www/html"
+            or remote_root_explicit
             or args.no_sudo
         )
         if transport_conflicts:
@@ -405,7 +463,7 @@ def validate_flat_apt_repository(repository: Path, platform: str) -> None:
         preview = ", ".join(missing[:5])
         suffix = f"（另有 {len(missing) - 5} 个）" if len(missing) > 5 else ""
         raise ValueError(f"apps/{platform} 索引引用缺失文件：{preview}{suffix}")
-    missing_roots = sorted(REQUIRED_OFFLINE_PACKAGES - packages)
+    missing_roots = sorted(required_offline_packages() - packages)
     if missing_roots:
         raise ValueError(
             f"apps/{platform} 缺少 infra 管理服务器必需包："
@@ -1242,7 +1300,7 @@ def deployment_payload_command(
 ) -> str:
     """Build the locked, fail-closed safe-overlay command run on the server."""
     root = args.remote_root.rstrip("/") or "/"
-    lock_path = root.rstrip("/") + "/.deployment.lock"
+    lock_path = _remote_deployment_lock_path()
     if expected_sha256 is None or not re.fullmatch(
         r"[0-9a-fA-F]{64}", expected_sha256,
     ):
@@ -1500,7 +1558,12 @@ def recommended_deploy_rerun_command(args: argparse.Namespace) -> list[str]:
         command += ["--transfer-timeout", str(args.transfer_timeout)]
     if getattr(args, "remote_dir", "/tmp") != "/tmp":
         command += ["--remote-dir", args.remote_dir]
-    if getattr(args, "remote_root", "/var/www/html") != "/var/www/html":
+    expected_default_root = default_remote_root(
+        getattr(args, "host", None),
+        runtime=getattr(args, "runtime", "native"),
+        no_sudo=getattr(args, "no_sudo", False),
+    )
+    if getattr(args, "remote_root", expected_default_root) != expected_default_root:
         command += ["--remote-root", args.remote_root]
     if getattr(args, "no_sudo", False):
         command.append("--no-sudo")
@@ -1668,7 +1731,7 @@ def upload(
     if args.deploy:
         print(
             f"[LOCK] Deploying below {args.remote_root} while holding "
-            f"{args.remote_root.rstrip('/')}/.deployment.lock"
+            f"{_remote_deployment_lock_path()}"
         )
         deployment_output = run(
             remote_deployment_command(args, remote_path, local_hash),

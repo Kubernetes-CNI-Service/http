@@ -16,12 +16,39 @@ import sys
 from typing import Iterator
 
 if __package__:
+    from . import operator_identity as _operator_identity
     from .finished_project_state import FinishStateError, assert_writer_allowed
 else:  # direct script import from the tools directory
+    import operator_identity as _operator_identity
     from finished_project_state import FinishStateError, assert_writer_allowed
 
 
 LOCK_FD_ENV = "HTTP_DEPLOYMENT_LOCK_FD"
+
+
+def resolve_lock_path(
+    http_root: str | Path | None = None,
+    *,
+    allow_local_fallback: bool = True,
+    platform_name: str | None = None,
+    euid: int | None = None,
+    environ=None,
+    system_lock_path: str | Path | None = None,
+) -> Path:
+    """Resolve /run/http-ztp/deployment.lock on Linux management hosts or local fallback."""
+    try:
+        return _operator_identity.resolve_deployment_lock_path(
+            http_root,
+            allow_local_fallback=allow_local_fallback,
+            platform_name=platform_name,
+            euid=euid,
+            environ=environ,
+            system_lock_path=system_lock_path,
+        )
+    except ValueError:
+        if http_root is not None and allow_local_fallback:
+            return Path(http_root) / ".deployment.lock"
+        raise
 
 
 class DeploymentLockError(RuntimeError):
@@ -58,6 +85,16 @@ def _validate_regular_fd(descriptor: int, lock_path: Path) -> None:
 
 
 def _open_lock(lock_path: Path, *, create: bool) -> int:
+    if create and not os.path.lexists(lock_path.parent):
+        env_override = os.environ.get(_operator_identity.DEPLOYMENT_LOCK_ENV, "").strip()
+        if (
+            lock_path == _operator_identity.SYSTEM_DEPLOYMENT_LOCK_PATH
+            or (env_override and Path(env_override) == lock_path)
+        ) and lock_path.parent.parent.is_dir():
+            try:
+                os.mkdir(lock_path.parent, 0o755)
+            except OSError:
+                pass
     flags = os.O_RDWR
     if create:
         flags |= os.O_CREAT
@@ -113,9 +150,9 @@ def acquire_lock_path_descriptor(
 def acquire_lock_descriptor(
     http_root: str | Path, *, exclusive: bool = True, create: bool = True,
 ) -> int:
-    """Acquire a workspace's validated ``.deployment.lock`` descriptor."""
+    """Acquire the resolved single system lock or local ``.deployment.lock`` descriptor."""
     return acquire_lock_path_descriptor(
-        Path(http_root) / ".deployment.lock",
+        resolve_lock_path(http_root),
         exclusive=exclusive, create=create,
     )
 
@@ -133,26 +170,29 @@ def release_lock_descriptor(descriptor: int | None) -> None:
 def deployment_lock(
     http_root: str | Path, *, dry_run: bool = False,
     finish_transaction_id: str | None = None,
+    lock_path: str | Path | None = None,
 ) -> Iterator[int | None]:
-    """Hold the workspace lock, reusing only a validated inherited lock FD.
+    """Hold the deployment lock, reusing only a validated inherited lock FD.
 
     Re-locking an inherited descriptor is the security check: a forged
     environment value cannot bypass exclusion.  It either acquires the lock
     itself or fails against the real owner's independent open description.
     """
-    lock_path = Path(http_root) / ".deployment.lock"
+    resolved_lock_path = (
+        Path(lock_path) if lock_path is not None else resolve_lock_path(http_root)
+    )
     descriptor: int | None = None
     inherited = False
-    if dry_run and not os.path.lexists(lock_path):
+    if dry_run and not os.path.lexists(resolved_lock_path):
         # A read-only preview must not create workspace state.
         yield None
         return
     if not dry_run:
-        descriptor = _inherited_descriptor(lock_path)
+        descriptor = _inherited_descriptor(resolved_lock_path)
         inherited = descriptor is not None
     if descriptor is None:
-        descriptor = acquire_lock_descriptor(
-            http_root, exclusive=not dry_run, create=not dry_run,
+        descriptor = acquire_lock_path_descriptor(
+            resolved_lock_path, exclusive=not dry_run, create=not dry_run,
         )
     else:
         # Darwin: a description rejected after an ambiguous EX re-assertion
@@ -164,7 +204,7 @@ def deployment_lock(
         try:
             fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise DeploymentLockError(_busy_lock_message(lock_path)) from exc
+            raise DeploymentLockError(_busy_lock_message(resolved_lock_path)) from exc
     try:
         if not dry_run:
             try:

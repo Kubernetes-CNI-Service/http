@@ -52,11 +52,35 @@ _NATIVE_PROJECT_RULE_FILES = frozenset({
     "cvt-template.xlsx",
 })
 DEFAULT_DEPLOYMENT_LOCK_NAME = ".deployment.lock"
+SYSTEM_DEPLOYMENT_LOCK_PATH = Path("/run/http-ztp/deployment.lock")
+DEPLOYMENT_LOCK_ENV = "HTTP_ZTP_DEPLOYMENT_LOCK"
 GUARD_CONTROL_ROOT_PATHS = frozenset({
     (DEFAULT_DEPLOYMENT_LOCK_NAME,),
     (SYNC_MARKER_NAME,),
     (NATIVE_INSTALL_TYPE_NAME,),
 })
+
+
+def _is_accepted_deployment_lock_path(http_root: Path, lock_path: Path) -> bool:
+    """Return whether *lock_path* is the single system lock, explicit env override, or local root lock."""
+    env_override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if env_override and Path(env_override) == lock_path:
+        return True
+    return lock_path in {
+        http_root / DEFAULT_DEPLOYMENT_LOCK_NAME,
+        SYSTEM_DEPLOYMENT_LOCK_PATH,
+    }
+
+
+def _resolve_default_guard_lock(http_root: Path) -> Path:
+    env_override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if env_override:
+        return Path(env_override)
+    if SYSTEM_DEPLOYMENT_LOCK_PATH.parent.is_dir() or (
+        sys.platform.startswith("linux") and os.geteuid() == 0
+    ):
+        return SYSTEM_DEPLOYMENT_LOCK_PATH
+    return http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
 # R-016 §7, O8 (owner 2026-11-07): the host's own setup owns its active project pointer and the
 # temporary link it renames over the pointer (DAY0-Prepare/.activate-project.<pid>.tmp).
 ACTIVE_PROJECT_POINTER_PARTS = ("DAY0-Prepare", "activate-project")
@@ -327,6 +351,16 @@ def ensure_deployment_root(http_root: Path) -> _RootBootstrapJournal:
 def safe_lock(
     lock_path: Path, *, wait_seconds: float = 0,
 ) -> Iterator[int]:
+    if not os.path.lexists(lock_path.parent):
+        env_override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
+        if (
+            lock_path == SYSTEM_DEPLOYMENT_LOCK_PATH
+            or (env_override and Path(env_override) == lock_path)
+        ) and lock_path.parent.parent.is_dir():
+            try:
+                os.mkdir(lock_path.parent, 0o755)
+            except OSError:
+                pass
     flags = os.O_RDWR | os.O_CREAT
     flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -720,7 +754,7 @@ def _validate_container_identity(record: dict, http_root: Path) -> None:
         for mount in mounts
     ):
         raise GuardError(
-            "Docker container must own the exact read-write /var/www/html bind"
+            f"Docker container must own the exact read-write {http_root} bind"
         )
 
 
@@ -4383,7 +4417,7 @@ def run_locked_archive(
     if _selected_release is not None and (
         type(_selected_release) is not _NativeArchiveReleaseAuthority or _native_release is not None
         or runtime != "native" or _archive_fd is None or archive_path is not None
-        or lock_path != http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
+        or not _is_accepted_deployment_lock_path(http_root, lock_path)
     ):
         raise GuardError("selected native installation requires the ordinary locked native archive FD")
     if _native_release is not None:
@@ -4943,7 +4977,7 @@ def run_lock_holder(
     selected = bool(expected_native_carrier_sha256)
     if selected and (
             runtime != "native" or _native_provenance is not None or _native_release is not None
-            or lock_path != http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
+            or not _is_accepted_deployment_lock_path(http_root, lock_path)
             or not re.fullmatch(r"[0-9a-f]{64}", expected_native_carrier_sha256)
             or not re.fullmatch(r"[0-9a-f]{64}", expected_source_manifest_sha256)):
         raise GuardError("invalid selected native sync bootstrap")
@@ -5085,8 +5119,8 @@ def run_lock_holder(
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--lock", type=Path, required=True,
-                        help="deployment prewrite lock path")
+    result.add_argument("--lock", type=Path, default=None,
+                        help="deployment prewrite lock path (default: /run/http-ztp/deployment.lock)")
     result.add_argument("--root", type=Path, required=True,
                         help="managed HTTP root protected by this operation")
     result.add_argument("--wait", type=float, default=0,
@@ -5114,6 +5148,8 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser().parse_args(argv)
+    if args.lock is None:
+        args.lock = _resolve_default_guard_lock(args.root)
     try:
         selected = {}
         if args.selected_native_archive is not None:

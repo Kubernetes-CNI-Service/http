@@ -7,11 +7,11 @@
   - ztp/optimize/*-sample/* 的链接；
   - 旧版 setup 留下的 4 条 ztp 旧名：99-output-ib、99-output-nvl、99-output-published、AIR/output-p2p，
     以及 RETIRED_SETUP_LINKS（monitor/99-output-ufm 与已退役的 tools/*/99-output-*；位置上是真实文件或目录时报错、保留，其余照常进行，以 1 退出）。
-撤销配置权威按指针所指的项目做；REQ10C 的 crontab 清理照旧。
-操作员是指针所指项目目录的属主（I-006）：开头打印一行身份说明；以 root 运行、项目属于普通用户时，
-清理的是该操作员的 crontab（crontab -u <操作员>）。以 root 运行而身份核对不通过时（别的用户经 sudo、sudo 发起人无效、
-经 sudo 而项目属主在 passwd 里查不到），拿到部署锁之后、停 monitor 之前以 1 退出，什么都不动（--dry-run 同样）；
-root 直接登录而项目属主在 passwd 里查不到时打一条 WARN，照常继续。非 root 运行只多一行身份说明；
+撤销配置权威按指针所指的项目做；bringup 输出链接仅解绑/移除链接，绝不删除项目 99-output-bringup 历史记录（BU0.5）；
+旧 --auto crontab 清理分支已随 O11 退役。
+操作员是指针所指项目目录或代码树根目录的属主（I-006 / .18 K4）：开头打印一行身份说明。以 root 运行而身份核对不通过时
+（别的用户经 sudo、sudo 发起人无效、经 sudo 而项目属主在 passwd 里查不到），拿到部署锁之后、停 monitor 之前以 1 退出，
+什么都不动（--dry-run 同样）；root 直接登录而项目属主在 passwd 里查不到时打一条 WARN，照常继续。非 root 运行只多一行身份说明；
 Docker（supervisor 后端）不判身份。
 
 用法：
@@ -23,31 +23,28 @@ Docker（supervisor 后端）不判身份。
 """
 
 import argparse
-from contextlib import contextmanager, nullcontext
-import fcntl
+from contextlib import nullcontext
 import os
 import glob
-import stat
-import subprocess
 import sys
 
 HERE          = os.path.dirname(os.path.realpath(__file__))
-HTTP_BASE     = os.path.normpath(os.path.join(HERE, ".."))
-ZTP           = os.path.join(HTTP_BASE, "ztp")
-MANIFEST_FILE = os.path.join(ZTP, ".setup_manifest")
-TOOLS_DIR     = os.path.join(HTTP_BASE, "tools")
+TOOLS_DIR     = os.path.normpath(os.path.join(HERE, "..", "tools"))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
+import operator_identity
+HTTP_BASE     = os.fspath(operator_identity.resolve_http_root(__file__))
+ZTP           = os.path.join(HTTP_BASE, "ztp")
+MANIFEST_FILE = os.path.join(ZTP, ".setup_manifest")
 if HTTP_BASE not in sys.path:
     sys.path.insert(0, HTTP_BASE)
 from ztp.tools import config_sync_authority
 from deployment_lock import DeploymentLockError, deployment_lock
 from project_contract import (
     ACTIVE_PROJECT_POINTER, RETIRED_SETUP_LINKS, ActiveProjectPointerError, active_project_dir,
-    infra_log_root_lock, managed_infra_log_project, setup_dynamic_link_patterns,
+    infra_log_root_lock, managed_infra_log_project, pointer_link_target, setup_dynamic_link_patterns,
 )
 from ztp_service_runtime import RUNTIME_BACKEND_ENV, RuntimeContractError, stop_native_ztp_monitors
-import operator_identity
 
 _AUTO_YES = False
 _DRY_RUN  = False
@@ -92,12 +89,20 @@ def _known_ztp_project_links():
 
 
 def _known_workspace_links():
-    """ztp/ 之外要删除的链接（O14）：规格表动态一节的逐把公钥链接，以及已退役的 RETIRED_SETUP_LINKS。"""
+    """ztp/ 之外要删除的链接（O14 / BU0.5）：规格表动态一节的逐把公钥链接、已退役的 RETIRED_SETUP_LINKS，
+    以及非指针形式的遗留 infiniband/bringup/99-output-bringup 直连符号链接（不删历史目录）。"""
     paths = [os.path.join(HTTP_BASE, name) for name in RETIRED_SETUP_LINKS]
     for pattern in setup_dynamic_link_patterns():
         if not pattern.startswith("ztp/"):
             paths.extend(glob.glob(os.path.join(HTTP_BASE, pattern)))
-    return [path for path in sorted(paths) if os.path.islink(path)]
+    bringup_rel = "infiniband/bringup/99-output-bringup"
+    bringup_link = os.path.join(HTTP_BASE, bringup_rel)
+    if (
+        os.path.islink(bringup_link)
+        and os.readlink(bringup_link) != pointer_link_target(bringup_rel, "99-output-bringup")
+    ):
+        paths.append(bringup_link)
+    return [path for path in sorted(set(paths)) if os.path.islink(path)]
 
 
 def _resolve_project(project):
@@ -122,195 +127,6 @@ def _parse_args(argv=None):
     parser.add_argument("-y", "--yes", action="store_true", help="自动确认删除")
     parser.add_argument("--dry-run", action="store_true", help="仅显示将删除的链接")
     return parser.parse_args(argv)
-
-
-@contextmanager
-def _req10c_crontab_lock(state, operator=None):
-    """Use the same persistent project lock inode as initial-setup.py.
-
-    operator: the project owner root acts for (operator_identity "represent", I-006), else None.  The
-    directory and the lock must belong to it instead of to the current user.
-    """
-    owner = os.geteuid() if operator is None else operator.uid
-    if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_CLOEXEC", "O_NOFOLLOW")):
-        raise OSError("REQ10C secure project crontab lock flags unavailable")
-    try:
-        directory_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError as exc:
-        raise OSError(f"REQ10C project crontab lock directory open failed: {exc}") from exc
-    try:
-        directory_info = os.fstat(directory_fd)
-        if (
-            not stat.S_ISDIR(directory_info.st_mode)
-            or directory_info.st_uid != owner
-            or directory_info.st_mode & 0o022
-        ):
-            raise OSError("REQ10C project crontab lock directory is not safely owned")
-        try:
-            fd = os.open(
-                "auto-crontab.lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600, dir_fd=directory_fd,
-            )
-        except OSError as exc:
-            raise OSError(f"REQ10C project crontab lock open failed: {exc}") from exc
-        try:
-            info = os.fstat(fd)
-            if (
-                operator is not None and info.st_uid == os.geteuid()
-                and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_mode & 0o777 == 0o600
-            ):
-                # O11 ②: a root-owned lock in the operator's directory, made by root just now or left by an
-                # earlier root run, goes to the operator before first use (the operator's own initial-setup
-                # needs it as its 0600 file).  Only a single-link regular 0600 file, so a planted hard link
-                # is never handed over.
-                os.fchown(fd, operator.uid, operator.gid)
-                info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or info.st_uid != owner
-                or info.st_mode & 0o777 != 0o600
-            ):
-                raise OSError("REQ10C project crontab lock is not an owned 0600 single-link file")
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                linked = os.stat(
-                    "auto-crontab.lock", dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
-                if (linked.st_dev, linked.st_ino) != (info.st_dev, info.st_ino):
-                    raise OSError("REQ10C project crontab lock pathname changed")
-                current = os.stat(state)
-                if (current.st_dev, current.st_ino) != (
-                    directory_info.st_dev, directory_info.st_ino
-                ):
-                    raise OSError("REQ10C project crontab lock directory changed")
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(directory_fd)
-
-
-def _cleanup_req10c_auto_watch(project_filter=None, operator=None):
-    """Remove only our current-user watch, even when no setup links remain.
-
-    operator: see _req10c_crontab_lock; with it the watch is the operator's (crontab -u <operator>).
-    """
-    if _DRY_RUN:
-        return
-    tool = os.path.join(HTTP_BASE, "infiniband", "bringup", "xdr-initial-setup")
-    credentials = os.path.join(tool, "xdr-initial-setup-logs", "auto.env")
-    marker = os.path.join(tool, "xdr-initial-setup-logs", "auto-watch.state")
-    terminal = os.path.join(tool, "xdr-initial-setup-logs", "auto-terminal.json")
-    if project_filter and not _inside(os.path.realpath(credentials), project_filter):
-        return
-    state = os.path.dirname(credentials)
-    # The log link is a fixed link unsetup keeps (Q7): dangling, no project is active and no state is reachable.
-    if not os.path.exists(state):
-        return
-    with _req10c_crontab_lock(state, operator):
-        _cleanup_req10c_auto_watch_locked(tool, credentials, marker, terminal, operator)
-
-
-def _read_req10c_crontab(operator=None):
-    try:
-        listing = subprocess.run(
-            ["crontab", "-l"] if operator is None else ["crontab", "-u", operator.name, "-l"],
-            capture_output=True, text=True,
-            timeout=10, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise OSError(f"REQ10C crontab read failed: {exc}") from exc
-    if listing.returncode == 0:
-        return listing.stdout
-    if listing.returncode == 1 and "no crontab" in listing.stderr.casefold():
-        return ""
-    raise OSError(f"REQ10C crontab read failed (exit {listing.returncode})")
-
-
-def _read_stable_req10c_crontab(operator=None):
-    """Return two identical snapshots or fail before replacing crontab."""
-    first = _read_req10c_crontab(operator)
-    second = _read_req10c_crontab(operator)
-    if first != second:
-        raise OSError(
-            "REQ10C crontab changed during the protected read window; "
-            "refusing to replace it"
-        )
-    return second
-
-
-def _cleanup_req10c_auto_watch_locked(tool, credentials, marker, terminal, operator=None):
-    if not any(os.path.lexists(path) for path in (credentials, marker, terminal)):
-        return
-    owner = os.geteuid() if operator is None else operator.uid
-    existing = _read_stable_req10c_crontab(operator)
-
-    def ours(line):
-        if "# http-v3-req10c-auto" in line and os.path.join(tool, "initial-setup.py") in line:
-            return True
-        return (
-            line.startswith("*/10 * * * * ")
-            and "initial-setup.py --auto --apply --yes --credentials-file " in line
-            and tool in line and credentials in line
-        )
-
-    retained = "".join(
-        line for line in existing.splitlines(keepends=True) if not ours(line)
-    )
-    if retained != existing:
-        try:
-            result = subprocess.run(
-                ["crontab", "-"] if operator is None else ["crontab", "-u", operator.name, "-"],
-                input=retained, capture_output=True,
-                text=True, timeout=10, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise OSError(f"REQ10C crontab update failed: {exc}") from exc
-        if result.returncode != 0:
-            raise OSError(f"REQ10C crontab update failed (exit {result.returncode})")
-    try:
-        info = os.lstat(credentials)
-    except FileNotFoundError:
-        pass
-    else:
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid != owner
-            or info.st_mode & 0o077
-        ):
-            raise OSError("REQ10C auto.env is not a safe owned regular secret; preserved")
-        os.unlink(credentials)
-    try:
-        marker_info = os.lstat(marker)
-    except FileNotFoundError:
-        pass
-    else:
-        if (
-            not stat.S_ISREG(marker_info.st_mode)
-            or marker_info.st_nlink != 1
-            or marker_info.st_uid != owner
-            or marker_info.st_mode & 0o077
-        ):
-            raise OSError("REQ10C auto watch marker is not a safe owned file; preserved")
-        os.unlink(marker)
-    try:
-        terminal_info = os.lstat(terminal)
-    except FileNotFoundError:
-        pass
-    else:
-        if (
-            not stat.S_ISREG(terminal_info.st_mode)
-            or terminal_info.st_nlink != 1
-            or terminal_info.st_uid != owner
-            or terminal_info.st_mode & 0o077
-        ):
-            raise OSError("REQ10C auto terminal state is not a safe owned file; preserved")
-        os.unlink(terminal)
 
 
 def _restore_deleted_links(deleted):
@@ -363,7 +179,11 @@ def _entry_identity():
         return None
     if os.environ.get(RUNTIME_BACKEND_ENV, "systemd") != "systemd":
         return project, None
-    identity = operator_identity.resolve_operator(project)
+    identity = (
+        operator_identity.resolve_tree_operator(HTTP_BASE)
+        if project is None and os.path.isdir(HTTP_BASE)
+        else operator_identity.resolve_operator(project)
+    )
     print(identity.banner)
     if identity.refusal is not None and os.geteuid() == 0:
         if identity.operator is not None or "SUDO_USER" in os.environ:
@@ -380,7 +200,7 @@ def _main_locked_impl(args, entry=None):
         entry = _entry_identity()
         if entry is None:
             return 1
-    active_project, operator = entry
+    active_project, _operator = entry
     if project_filter:
         name = os.path.basename(project_filter)
         if active_project is None:
@@ -389,11 +209,6 @@ def _main_locked_impl(args, entry=None):
         if os.fspath(active_project) != project_filter:
             print(_c(RED, f"[ERROR] 当前激活的项目是 {active_project.name}，不是 {name}；unsetup 未做任何改动"))
             return 1
-    try:
-        _cleanup_req10c_auto_watch(project_filter, operator)
-    except OSError as exc:
-        print(_c(RED, f"[ERROR] REQ10C auto watch cleanup failed: {exc}"))
-        return 1
     log_root = os.path.join(HTTP_BASE, "infra", "logs")
     # An interrupted setup still owns this link and its original directory
     # backup.  Removing the link would strand receipt-bound recovery even if

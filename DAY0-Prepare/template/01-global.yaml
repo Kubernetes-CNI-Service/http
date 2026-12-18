@@ -68,7 +68,7 @@ common:
     # -------------------------------------------------------------------------
     # 5) [规划支持·v3.1.22 REQ26] BCM 集群纳管主机/电源架清单接入（用于交换机-主机侧链路核验）
     #    开启时将 status 改为 enabled，填写 BCM 头节点 REST v2 地址，并将客户端证书与私钥
-    #    bcm-admin.pem / bcm-admin.key（权限 0600，不进 Git、不进下载包）放入本项目目录；
+    #    bcm-admin.pem / bcm-admin.key（权限 0600，不进 Git；随 tar-for-download 完整备份）放入本项目目录；
     #    拉取结果自动更新至 <项目>/04-host-interfaces.csv（保留 source=manual 手工采集的 CPU 节点行）。
     #    注：若 BCM 报 "REST v2 is disabled"，需在头节点执行：
     #    /cm/local/apps/cmd/sbin/cm-manipulate-advanced-config.py RestV2Enabled=1 && systemctl restart cmd

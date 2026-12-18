@@ -264,6 +264,51 @@ def _validate_retention_gitkeep(entry, root_device):
         raise BackupRetentionError("cannot safely read .gitkeep skeleton marker") from exc
 
 
+def _verify_ignorable_ds_store_at(parent_fd, name=".DS_Store", *, root_device=None):
+    """Verify one .DS_Store via O_NOFOLLOW + regular file identity check (FB4/5-R6)."""
+    if name != ".DS_Store":
+        return None
+    try:
+        ds_meta = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(ds_meta.st_mode)
+        or ds_meta.st_nlink != 1
+        or ds_meta.st_uid != os.geteuid()
+        or (root_device is not None and ds_meta.st_dev != root_device)
+        or (stat.S_IMODE(ds_meta.st_mode) & 0o022) != 0
+    ):
+        raise BackupRetentionError("unsafe .DS_Store entry in backup tree")
+    expected = _retention_identity(ds_meta)
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        raise BackupRetentionError("unsafe .DS_Store entry in backup tree") from exc
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or _retention_identity(opened) != expected:
+            raise BackupRetentionError("unsafe .DS_Store entry in backup tree")
+    finally:
+        os.close(fd)
+    return expected
+
+
+def _verify_ignorable_ds_store_entry(dir_entry, root_device):
+    """Verify a scandir DirEntry named .DS_Store using O_NOFOLLOW + regular file check."""
+    if dir_entry.name != ".DS_Store":
+        return None
+    parent_fd = os.open(
+        os.path.dirname(dir_entry.path),
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+    )
+    try:
+        return _verify_ignorable_ds_store_at(parent_fd, dir_entry.name, root_device=root_device)
+    finally:
+        os.close(parent_fd)
+
+
 def _scan_backup_tree(canonical_root):
     root_metadata = os.lstat(canonical_root)
     if (
@@ -274,23 +319,10 @@ def _scan_backup_tree(canonical_root):
         raise BackupRetentionError("backup root must be an owned real 0700 directory")
     root_device = root_metadata.st_dev
 
-    def _is_ignorable_ds_store(dir_entry):
-        if dir_entry.name != ".DS_Store":
-            return False
-        ds_meta = dir_entry.stat(follow_symlinks=False)
-        if (
-            not stat.S_ISREG(ds_meta.st_mode)
-            or ds_meta.st_nlink != 1
-            or ds_meta.st_uid != os.geteuid()
-            or ds_meta.st_dev != root_device
-            or (stat.S_IMODE(ds_meta.st_mode) & 0o022) != 0
-        ):
-            raise BackupRetentionError("unsafe .DS_Store entry in backup tree")
-        return True
-
     batches = []
     for entry in sorted(os.scandir(canonical_root), key=lambda item: item.name):
-        if _is_ignorable_ds_store(entry):
+        if entry.name == ".DS_Store":
+            _verify_ignorable_ds_store_entry(entry, root_device)
             continue
         if entry.name == ".gitkeep":
             _validate_retention_gitkeep(entry, root_device)
@@ -321,10 +353,16 @@ def _scan_backup_tree(canonical_root):
             raise BackupRetentionError(f"unsafe backup batch: {entry.name}")
         batch = {
             **parsed, "path": Path(entry.path), "identity": _retention_identity(metadata),
-            "files": {}, "metadata": [], "families": {},
+            "files": {}, "metadata": [], "families": {}, "ds_store": [],
         }
         for child in sorted(os.scandir(entry.path), key=lambda item: item.name):
-            if _is_ignorable_ds_store(child):
+            if child.name == ".DS_Store":
+                ds_identity = _verify_ignorable_ds_store_entry(child, root_device)
+                batch["ds_store"].append({
+                    "path": Path(child.path),
+                    "relative": f"{entry.name}/.DS_Store",
+                    "identity": ds_identity,
+                })
                 continue
             child_metadata = child.stat(follow_symlinks=False)
             if child_metadata.st_dev != root_device or child_metadata.st_uid != os.geteuid():
@@ -337,10 +375,17 @@ def _scan_backup_tree(canonical_root):
                         f"unsafe backup family mode: {entry.name}/{child.name}"
                     )
                 family = {"path": Path(child.path), "identity": _retention_identity(child_metadata)}
-                leaves = [
-                    leaf for leaf in sorted(os.scandir(child.path), key=lambda item: item.name)
-                    if not _is_ignorable_ds_store(leaf)
-                ]
+                leaves = []
+                for leaf in sorted(os.scandir(child.path), key=lambda item: item.name):
+                    if leaf.name == ".DS_Store":
+                        ds_identity = _verify_ignorable_ds_store_entry(leaf, root_device)
+                        batch["ds_store"].append({
+                            "path": Path(leaf.path),
+                            "relative": f"{entry.name}/{child.name}/.DS_Store",
+                            "identity": ds_identity,
+                        })
+                        continue
+                    leaves.append(leaf)
                 _validate_backup_leaf_names([leaf.name for leaf in leaves])
                 for leaf in leaves:
                     leaf_metadata = leaf.stat(follow_symlinks=False)
@@ -669,7 +714,8 @@ def _validated_retention_relative(path, kind):
         if len(parts) == 3:
             if parts[1] not in _BACKUP_FAMILIES:
                 raise BackupRetentionError("retention journal family is invalid")
-            _validate_backup_leaf_names([parts[2]])
+            if parts[2] != ".DS_Store":
+                _validate_backup_leaf_names([parts[2]])
         elif len(parts) != 2:
             raise BackupRetentionError("retention journal file depth is invalid")
     else:
@@ -738,6 +784,7 @@ def _recover_retention_journal(canonical_root, root_fd, journal):
             completed_paths.add(row["path"])
         else:
             raise BackupRetentionError("retention journal event is invalid")
+    root_device = os.fstat(root_fd).st_dev
     journal.seek(0, os.SEEK_END)
     for transaction, row in pending.items():
         parts = _validated_retention_relative(row["path"], row["kind"])
@@ -765,6 +812,37 @@ def _recover_retention_journal(canonical_root, root_fd, journal):
                     f"retention recovery target rebound: {row['path']}"
                 )
             if row["kind"] == "directory":
+                dir_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    dir_fd=parent_fd,
+                )
+                try:
+                    if not _same_directory_authority(record["identity"], os.fstat(dir_fd)):
+                        raise BackupRetentionError(
+                            f"retention recovery target rebound: {row['path']}"
+                        )
+                    unexpected = sorted(set(os.listdir(dir_fd)) - {".DS_Store"})
+                    if unexpected:
+                        raise BackupRetentionError(
+                            f"retention recovery directory contains unexpected entries: {row['path']}"
+                        )
+                    ds_identity = _verify_ignorable_ds_store_at(
+                        dir_fd, ".DS_Store", root_device=root_device,
+                    )
+                    if ds_identity is not None:
+                        ds_relative = f"{row['path']}/.DS_Store"
+                        ds_record = {
+                            "path": canonical_root / ds_relative,
+                            "relative": ds_relative,
+                            "identity": ds_identity,
+                        }
+                        ds_tx = _plan_retention_delete(journal, ds_record, "regular")
+                        os.unlink(".DS_Store", dir_fd=dir_fd)
+                        _finish_retention_delete(journal, ds_record, ds_tx, recovered=True)
+                        completed_paths.add(ds_relative)
+                finally:
+                    os.close(dir_fd)
                 os.rmdir(name, dir_fd=parent_fd)
             else:
                 os.unlink(name, dir_fd=parent_fd)
@@ -792,6 +870,12 @@ def _delete_retention_batch(batch, journal, root_fd):
     for record in sorted(batch["metadata"], key=lambda item: item["path"].name):
         if record["path"].exists():
             record = {**record, "relative": f"{batch['name']}/{record['path'].name}"}
+            _unlink_retention_file(record, journal, root_fd)
+    for record in sorted(
+        batch.get("ds_store", ()),
+        key=lambda item: (-len(PurePosixPath(item["relative"]).parts), item["relative"]),
+    ):
+        if os.path.lexists(record["path"]):
             _unlink_retention_file(record, journal, root_fd)
     for family in sorted(batch["families"]):
         family_record = batch["families"][family]
