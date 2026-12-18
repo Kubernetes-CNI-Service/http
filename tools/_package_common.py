@@ -1283,6 +1283,9 @@ def setup_managed_links() -> set[str]:
             for path in ROOT.glob(pattern) if path.is_symlink()
         )
     result.update(name for name in RETIRED_SETUP_LINKS if (ROOT / name).is_symlink())
+    for pf_path in ROOT.glob("**/project-files"):
+        if pf_path.is_symlink():
+            result.add(pf_path.relative_to(ROOT).as_posix())
     # A custom common.mgmt.ztp.ztp_url_prefix is published by load as a
     # host-owned symlink.  Validate its ownership marker on every call so
     # this management-server runtime path is never packaged or synced.
@@ -1769,6 +1772,9 @@ class PackageFilter:
             return None
         if is_private_b_primary_escrow_path(path):
             self.reject(info, PRIVATE_B_PRIMARY_ESCROW_EXCLUDE_REASON)
+            return None
+        if fnmatch.fnmatchcase(name, "**/project-files") or "project-files" in parts:
+            self.reject(info, "project-files runtime link")
             return None
         source_path = ROOT / name
 

@@ -169,6 +169,7 @@ core.*
 # links; /DAY0-Prepare/*/ above matches directories only.
 /DAY0-Prepare/activate-project
 /DAY0-Prepare/.activate-project.*.tmp
+**/project-files
 
 # setup/load-owned publication links and rendered entrypoints
 /ztp/.setup_manifest

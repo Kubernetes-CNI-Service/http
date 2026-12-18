@@ -31,9 +31,9 @@ common:
 
       # [已支持·可选] 每隔多少轮采集执行一次在线同步（整数 >= 1，默认 1）
       # publish_every_cycles: 1
-      # [规划支持·v3.1.22 P10] 访问 Google OAuth/Sheets 的代理（支持 http://、socks5:// 本地 DNS、socks5h:// 远端代理解析 DNS）
+      # [已支持·可选·v3.1.22 P10] 访问 Google OAuth/Sheets 的代理（支持 http://、socks5:// 本地 DNS、socks5h:// 远端代理解析 DNS）
       # google_proxy: 'socks5h://192.0.2.100:1080'
-      # [规划支持·v3.1.22 P10] 多实例隔离标识（写入线上表格 Instance 列，默认留空单实例）
+      # [已支持·可选·v3.1.22 P10] 多实例隔离标识（写入线上表格 Instance 列，默认留空单实例）
       # instance: 'pod1'
 
     # -------------------------------------------------------------------------
@@ -55,7 +55,7 @@ common:
       http_root: /var/www/html
       package: apache2
       port: 8080
-      # [规划支持·v3.1.22 P1] 独立运行的 Fabric Studio Web 入口 URL（配置后展示在 HTTP 首页，勿写 localhost）
+      # [已支持·可选·v3.1.22 P1] 独立运行的 Fabric Studio Web 入口 URL（配置后展示在 HTTP 首页，勿写 localhost）
       # fabricstudio_web_url: 'https://203.0.113.80:8443'
 
     # -------------------------------------------------------------------------
@@ -66,7 +66,7 @@ common:
       ztp_url_prefix: /ztp
 
     # -------------------------------------------------------------------------
-    # 5) [规划支持·v3.1.22 REQ26] BCM 集群纳管主机/电源架清单接入（用于交换机-主机侧链路核验）
+    # 5) [已支持·可选·v3.1.22 REQ26] BCM 集群纳管主机/电源架清单接入（用于交换机-主机侧链路核验）
     #    开启时将 status 改为 enabled，填写 BCM 头节点 REST v2 地址，并将客户端证书与私钥
     #    bcm-admin.pem / bcm-admin.key（权限 0600，不进 Git；随 tar-for-download 完整备份）放入本项目目录；
     #    拉取结果自动更新至 <项目>/04-host-interfaces.csv（保留 source=manual 手工采集的 CPU 节点行）。
@@ -121,7 +121,7 @@ switches:
 # =============================================================================
 - eth:
     version: 5.16.4
-    # [规划支持·v3.1.22 P1] 交换机 YAML 配置来源策略及完整可选参数：
+    # [已支持·v3.1.22 P1] 交换机 YAML 配置来源策略及完整可选参数：
     #   source        : built-in（默认，本仓内置模板+CSV生成）| fabricstudio（内置 Fabric Studio 生成后自动合并受管底座）| external（导入现成完整 <hostname>.yaml，原字节保真）
     yaml-file:
       source: built-in
@@ -206,7 +206,7 @@ switches:
         min-prefix-len: 20
 
 # =============================================================================
-# 2) [已支持镜像检查 / 规划完整分流·v3.1.22 P1] 独立计算网以太网交换机（type=spx 与 eth 使用不同 Cumulus 版本时启用）
+# 2) [已支持·可选·v3.1.22 P1] 独立计算网以太网交换机（type=spx 与 eth 使用不同 Cumulus 版本时启用）
 # =============================================================================
 # - spx:
 #     version: 5.19.0
@@ -223,7 +223,7 @@ switches:
 # =============================================================================
 - ib:
     version: 25-03-2008
-    # [规划支持·v3.1.22 P1] IB 交换机 YAML 配置来源策略（built-in | external）
+    # [已支持·可选·v3.1.22 P1] IB 交换机 YAML 配置来源策略（built-in | external）
     # yaml-file:
     #   source: built-in                      # built-in | external
     #   dir: import-configs/ib                # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/ib 下最新 YYYYMMDD_HHMMSS 批次）
@@ -289,7 +289,7 @@ switches:
 # =============================================================================
 - nvl:
     version: 25.02.4347
-    # [规划支持·v3.1.22 P1] NVLink 交换机 YAML 配置来源策略（built-in | external）
+    # [已支持·可选·v3.1.22 P1] NVLink 交换机 YAML 配置来源策略（built-in | external）
     # yaml-file:
     #   source: built-in                      # built-in | external
     #   dir: import-configs/nvl               # 存放外部 <hostname>.yaml 的目录（相对项目目录或绝对路径；未填默认取 <项目>/import-configs/nvl 下最新 YYYYMMDD_HHMMSS 批次）
@@ -303,7 +303,7 @@ switches:
           state: disabled
       ztp:
         config-save: enabled
-    # [规划支持·v3.1.22 P11] NVSW 交换机 OS / BIOS / CPLD 统一升级路线声明（复用 upgrade.py，低速出口支持同 Rack 单层接力）：
+    # [已支持·可选·v3.1.22 P11] NVSW 交换机 OS / BIOS / CPLD 统一升级路线声明（复用 upgrade.py，低速出口支持同 Rack 单层接力）：
     # upgrade:
     #   package_dir: /var/www/html
     #   packages:

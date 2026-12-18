@@ -275,6 +275,7 @@
     "wget": "wget"
   },
   "not_dependency_lists": {
+    "infra/requirements-issue-tracker-engine.txt": "Native pre-staged byte-identical copy of infra/docker/requirements-issue-tracker-engine.txt (becomes sole requirement_files entry when WT-22-3A retires infra/docker/*)",
     "monitor/issue-tracker/engine.lock.json": "sha256 of the copied CableTracker engine files, not a package list"
   },
   "platforms": {
@@ -505,6 +506,13 @@
       "used_by": "fleet/ibsw upgrade SSH",
       "version": "5.0.0"
     },
+    "passlib": {
+      "import_names": [
+        "passlib"
+      ],
+      "used_by": "Fabric Studio (ztp/tools/spx_config)",
+      "version": "1.7.4"
+    },
     "proto-plus": {
       "import_names": [
         "proto"
@@ -669,6 +677,23 @@
     }
   },
   "python_sets": {
+    "fabricstudio": {
+      "distributions": [
+        "pyyaml",
+        "jinja2",
+        "markupsafe",
+        "openpyxl",
+        "et-xmlfile",
+        "passlib"
+      ],
+      "import_probe": [
+        "yaml",
+        "jinja2",
+        "openpyxl",
+        "passlib.hash"
+      ],
+      "reason": "Fabric Studio (spx_config) offline ETH/SPX config generator (PyYAML, Jinja2, openpyxl, passlib==1.7.4)"
+    },
     "ibdiagnet-analyze-tool": {
       "distributions": [
         "pandas",

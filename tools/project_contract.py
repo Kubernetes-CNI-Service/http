@@ -20,6 +20,7 @@ import stat
 import sys
 from types import MappingProxyType
 from typing import Callable, Iterable, NamedTuple
+import urllib.parse
 
 import yaml
 
@@ -42,11 +43,66 @@ AIR_UNCONNECTED_ENDPOINT = "unconnected"
 AIR_OUTBOUND_ENDPOINT = "outbound"
 _MAC_ADDRESS = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
 _ISSUE_TRACKER_SPREADSHEET_ID = re.compile(r"^[A-Za-z0-9_-]{20,}$")
+_ISSUE_TRACKER_URL_RE = re.compile(
+    r"^https://docs\.google\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/?#].*)?$"
+)
+_ISSUE_TRACKER_INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ISSUE_TRACKER_PATH = "common.mgmt.issue-tracker"
 # REQ7 (owner 2026-10-23): the Google service account key the online sync uses, a plain .json file
 # name inside the project directory; never a path, never linked into the published tree.
 _ISSUE_TRACKER_CREDENTIALS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.json$")
 DEFAULT_ISSUE_TRACKER_CREDENTIALS = "cre.json"
+
+# v3.1.22 REQ19: non-public script directories receiving `project-files -> .../activate-project`.
+PROJECT_FILES_LINK_NAME = "project-files"
+PROJECT_FILES_LINK_DIRS: tuple[str, ...] = (
+    "tools",
+    "infra",
+    "monitor/issue-tracker",
+    "ethernet/monitor",
+    "infiniband/monitor",
+    "nvlink/monitor",
+    "infiniband/bringup",
+    "infiniband/bringup/xdr-initial-setup",
+    "infiniband/bringup/xdr-upgrade",
+    "infiniband/bringup/ufm-setup-upgrade",
+    "nvlink/bringup",
+    "nvlink/bringup/nmx-setup",
+    "ztp/backup",
+)
+
+
+def project_files_link_target(
+    link_dir: str,
+    *,
+    active_pointer: str = "DAY0-Prepare/activate-project",
+) -> str:
+    """Relative symlink target `<relpath>/DAY0-Prepare/activate-project` for one `PROJECT_FILES_LINK_DIRS` entry."""
+    cleaned = str(link_dir or "").strip().strip("/")
+    if not cleaned:
+        raise ValueError("link_dir must be a non-empty relative directory path")
+    return posixpath.relpath(active_pointer, cleaned)
+
+
+# v3.1.22 P1 / REQ26 constants.
+YAML_FILE_SWITCH_FAMILIES: tuple[str, ...] = ("eth", "spx", "ib", "nvl")
+SWITCH_CONFIG_FAMILIES: frozenset[str] = frozenset(YAML_FILE_SWITCH_FAMILIES)
+_YAML_FILE_SITE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_BCM_PATH = "common.mgmt.bcm"
+DEFAULT_BCM_CERT = "bcm-admin.pem"
+DEFAULT_BCM_KEY = "bcm-admin.key"
+_BCM_CERT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:pem|crt|cer)$")
+_BCM_KEY_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:key|pem)$")
+HOST_INTERFACES_FILENAME = "04-host-interfaces.csv"
+HOST_INTERFACES_COLUMNS: tuple[str, ...] = (
+    "source", "hostname", "sn", "interface", "mac", "ip", "bond_master", "timestamp",
+)
+DEFAULT_HOST_PORT_MAPPINGS: Mapping[str, str] = MappingProxyType({
+    "bmc": "rf0",
+    "ipmi": "rf0",
+    "mgmt": "eth0",
+})
+ETH_VALIDATION_PROVENANCE_SCHEMA = "eth-validation-provenance-v2"
 
 # One shared authority for switch families whose schema contains a managed
 # bootstrap credential. The ordered tuple is operator-facing; the schema set
@@ -1704,6 +1760,11 @@ class DeviceCsvLayout:
     metadata_start: int
     fixed_columns: tuple[str, ...] = DEVICE_FIXED_COLUMNS
     config_method_index: int | None = None
+    sn_index: int | None = None
+    extension_start: int | None = None
+    extension_indices: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({}), compare=False,
+    )
 
     @property
     def fixed_indices(self) -> dict[str, int]:
@@ -1751,8 +1812,611 @@ def validate_cumulus_dns_domain(eth_config: object) -> str | None:
     return value.strip()
 
 
+def extract_spreadsheet_id(
+    value: object,
+    *,
+    field: str = f"{_ISSUE_TRACKER_PATH}.spreadsheet_id",
+) -> str:
+    """Validate a raw Google Spreadsheet ID or extract it from a canonical Google Sheets URL."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{field} must fullmatch [A-Za-z0-9_-]{{20,}} or https://docs.google.com/spreadsheets/d/<ID>/..."
+        )
+    if _ISSUE_TRACKER_SPREADSHEET_ID.fullmatch(value) is not None:
+        return value
+    match = _ISSUE_TRACKER_URL_RE.fullmatch(value)
+    if match is not None:
+        return match.group(1)
+    raise ValueError(
+        f"{field} must fullmatch [A-Za-z0-9_-]{{20,}} or https://docs.google.com/spreadsheets/d/<ID>/..."
+    )
+
+
+def validate_google_proxy_url(
+    value: object,
+    *,
+    field: str = f"{_ISSUE_TRACKER_PATH}.google_proxy",
+) -> str:
+    """Validate optional `http://`, `https://`, `socks5://`, or `socks5h://` Google proxy URL."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field} must be a non-empty proxy URL string without surrounding spaces")
+    if re.search(r"[\s\x00-\x1f\x7f]", value):
+        raise ValueError(f"{field} must not contain whitespace or control characters")
+    parsed = urllib.parse.urlsplit(value)
+    scheme = parsed.scheme.casefold()
+    if scheme not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError(f"{field} scheme must be http, https, socks5, or socks5h")
+    if not parsed.hostname:
+        raise ValueError(f"{field} must specify a valid proxy hostname or IP")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field} has invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{field} port must be between 1 and 65535")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(f"{field} must not contain path, query, or fragment components")
+    return value
+
+
+def redact_proxy_url(url: str | None) -> str | None:
+    """Mask proxy credentials (`scheme://***@host:port`) before logging or status display."""
+    if url is None or not url:
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<redacted-proxy>"
+    if parsed.username is None and parsed.password is None:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port_suffix = f":{parsed.port}" if parsed.port is not None else ""
+    except ValueError:
+        port_suffix = ""
+    netloc = f"***@{host}{port_suffix}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def _validate_non_local_web_endpoint(
+    value: object,
+    *,
+    field: str,
+    allowed_schemes: frozenset[str],
+    allow_credentials: bool = False,
+) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field} must be a non-empty URL string")
+    if re.search(r"[\s\x00-\x1f\x7f<>\"']", value):
+        raise ValueError(f"{field} contains unsafe whitespace, control, or quote characters")
+    parsed = urllib.parse.urlsplit(value)
+    scheme = parsed.scheme.casefold()
+    if scheme not in allowed_schemes:
+        raise ValueError(f"{field} scheme must be one of {sorted(allowed_schemes)}")
+    if not allow_credentials and (parsed.username is not None or parsed.password is not None):
+        raise ValueError(f"{field} must not embed credentials in URL")
+    host = (parsed.hostname or "").strip().rstrip(".").casefold()
+    if not host:
+        raise ValueError(f"{field} must contain a valid host")
+    if host == "localhost" or host.endswith(".localhost") or host == "localhost.localdomain":
+        raise ValueError(f"{field} must use a deployment-reachable address, not localhost")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_link_local
+    ):
+        raise ValueError(f"{field} must not use loopback/unspecified/link-local IP {ip_obj}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field} has invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{field} port must be between 1 and 65535")
+    return value
+
+
+def validate_fabricstudio_web_url(
+    value: object,
+    *,
+    field: str = "common.mgmt.http.fabricstudio_web_url",
+) -> str:
+    """Validate optional `common.mgmt.http.fabricstudio_web_url` (`P1`)."""
+    return _validate_non_local_web_endpoint(
+        value,
+        field=field,
+        allowed_schemes=frozenset({"http", "https"}),
+        allow_credentials=False,
+    )
+
+
+def normalize_fabricstudio_web_url(global_document: object) -> str | None:
+    """Read and validate optional `common.mgmt.http.fabricstudio_web_url` from `01-global.yaml`."""
+    if not isinstance(global_document, dict):
+        raise ValueError("common.mgmt.http.fabricstudio_web_url: global document must be a mapping")
+    common = global_document.get("common")
+    if not isinstance(common, dict):
+        return None
+    mgmt = common.get("mgmt")
+    if not isinstance(mgmt, dict):
+        return None
+    http = mgmt.get("http")
+    if not isinstance(http, dict) or "fabricstudio_web_url" not in http:
+        return None
+    return validate_fabricstudio_web_url(http["fabricstudio_web_url"])
+
+
+def _validate_safe_project_path(
+    value: object,
+    *,
+    field: str,
+    allow_absolute: bool = False,
+) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field} must be a non-empty path string")
+    if "\x00" in value or "\\" in value or re.search(r"[\r\n\x00-\x1f\x7f]", value):
+        raise ValueError(f"{field} contains unsafe path characters")
+    if value.startswith("/"):
+        if not allow_absolute or value == "/":
+            raise ValueError(f"{field} must be a relative project path")
+        parts = [p for p in value.split("/") if p]
+        if not parts or any(p in {".", ".."} for p in parts):
+            raise ValueError(f"{field} must not contain dot traversal segments")
+        return posixpath.normpath("/" + "/".join(parts))
+    parts = value.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        raise ValueError(f"{field} must be a clean relative path without '..' segments")
+    return "/".join(parts)
+
+
+def normalize_yaml_file_block(family: str, raw_block: object) -> dict[str, object]:
+    """Validate one `switches[].<family>.yaml-file` mapping (`P1` across `{eth, spx, ib, nvl}`)."""
+    fam = str(family or "").strip().casefold()
+    if fam not in SWITCH_CONFIG_FAMILIES:
+        raise ValueError(f"unsupported switch family for yaml-file: {family!r}")
+    field_prefix = f"switches.{fam}.yaml-file"
+    default_dir = f"import-configs/{fam}"
+    default_input = (
+        "fabricstudio/eth-inventory.xlsx"
+        if fam == "eth"
+        else ("fabricstudio/spx.yaml" if fam == "spx" else None)
+    )
+    if raw_block is None:
+        raise ValueError(f"{field_prefix} must be a mapping when declared")
+    if not isinstance(raw_block, dict):
+        raise ValueError(f"{field_prefix} must be a mapping")
+
+    allowed_sources = {"built-in", "fabricstudio", "external"} if fam in {"eth", "spx"} else {"built-in", "external"}
+    source = raw_block.get("source")
+    if not isinstance(source, str) or source not in allowed_sources:
+        raise ValueError(
+            f"{field_prefix}.source must be one of {sorted(allowed_sources)} (got {source!r})"
+        )
+
+    allowed_keys: set[str] = {"source"}
+    if source == "external":
+        allowed_keys.add("dir")
+    elif source == "fabricstudio":
+        allowed_keys.add("input")
+        if fam == "eth":
+            allowed_keys.update({"site", "cluster_config", "group_contract"})
+        elif fam == "spx":
+            allowed_keys.add("planes")
+
+    unexpected = set(raw_block) - allowed_keys
+    if unexpected:
+        names = ", ".join(sorted(repr(k) for k in unexpected))
+        raise ValueError(
+            f"{field_prefix} (source={source!r}) contains unsupported keys: {names}"
+        )
+
+    result: dict[str, object] = {
+        "family": fam,
+        "presence": "explicit",
+        "source": source,
+        "dir": None,
+        "input": None,
+        "site": None,
+        "cluster_config": None,
+        "group_contract": None,
+        "planes": None,
+    }
+    if source == "external":
+        result["dir"] = (
+            _validate_safe_project_path(
+                raw_block["dir"], field=f"{field_prefix}.dir", allow_absolute=True,
+            )
+            if "dir" in raw_block
+            else default_dir
+        )
+    elif source == "fabricstudio":
+        result["input"] = (
+            _validate_safe_project_path(
+                raw_block["input"], field=f"{field_prefix}.input", allow_absolute=False,
+            )
+            if "input" in raw_block
+            else default_input
+        )
+        if fam == "eth":
+            if "site" in raw_block:
+                site = raw_block["site"]
+                if not isinstance(site, str) or not _YAML_FILE_SITE_RE.fullmatch(site):
+                    raise ValueError(f"{field_prefix}.site must match [A-Za-z0-9_.-]{{1,80}}")
+                result["site"] = site
+            if "cluster_config" in raw_block:
+                result["cluster_config"] = _validate_safe_project_path(
+                    raw_block["cluster_config"],
+                    field=f"{field_prefix}.cluster_config",
+                    allow_absolute=False,
+                )
+            if "group_contract" in raw_block:
+                result["group_contract"] = _validate_safe_project_path(
+                    raw_block["group_contract"],
+                    field=f"{field_prefix}.group_contract",
+                    allow_absolute=False,
+                )
+        elif fam == "spx" and "planes" in raw_block:
+            planes = raw_block["planes"]
+            if not isinstance(planes, list) or not planes:
+                raise ValueError(f"{field_prefix}.planes must be a non-empty list of integers >= 0")
+            parsed_planes: list[int] = []
+            for idx, p in enumerate(planes):
+                if isinstance(p, bool) or not isinstance(p, int) or p < 0:
+                    raise ValueError(f"{field_prefix}.planes[{idx}] must be an integer >= 0")
+                if p in parsed_planes:
+                    raise ValueError(f"{field_prefix}.planes contains duplicate plane {p}")
+                parsed_planes.append(p)
+            result["planes"] = tuple(parsed_planes)
+
+    return result
+
+
+def normalize_switch_yaml_file_policy(
+    global_document: object,
+    *,
+    family: str | None = None,
+) -> dict[str, object]:
+    """Validate and normalize `switches[].{eth, spx, ib, nvl}.yaml-file` across a global document."""
+    if not isinstance(global_document, dict):
+        raise ValueError("switches.yaml-file: global document must be a mapping")
+    schema_version = detect_global_schema_version(global_document)
+    switches = global_document.get("switches", [])
+    if not isinstance(switches, list):
+        raise ValueError("global.switches 必须是 list")
+
+    by_family: dict[str, dict[str, object]] = {
+        fam: {
+            "family": fam,
+            "presence": "absent",
+            "source": "built-in",
+            "dir": None,
+            "input": None,
+            "site": None,
+            "cluster_config": None,
+            "group_contract": None,
+            "planes": None,
+        }
+        for fam in YAML_FILE_SWITCH_FAMILIES
+    }
+    seen: set[str] = set()
+    for entry in switches:
+        if not isinstance(entry, dict) or len(entry) != 1:
+            raise ValueError("global.switches 每项必须只包含一种设备类型")
+        fam, cfg = next(iter(entry.items()))
+        if fam not in SWITCH_CONFIG_FAMILIES:
+            continue
+        if fam in seen:
+            raise ValueError(f"global.switches 包含重复设备类型：{fam}")
+        seen.add(fam)
+        if not isinstance(cfg, dict):
+            raise ValueError(f"switches.{fam} 必须是 mapping")
+        if "yaml-file" in cfg:
+            if schema_version != CURRENT_GLOBAL_SCHEMA_VERSION:
+                raise ValueError(f"switches.{fam}.yaml-file 仅支持 schema_version: 2")
+            by_family[fam] = normalize_yaml_file_block(fam, cfg["yaml-file"])
+
+    if family is not None:
+        fam_norm = str(family).strip().casefold()
+        if fam_norm not in by_family:
+            raise ValueError(f"unsupported switch family: {family!r}")
+        return by_family[fam_norm]
+    return by_family
+
+
+def normalize_bcm_policy(global_document: object) -> dict[str, object]:
+    """Validate and normalize `common.mgmt.bcm` (`REQ26`)."""
+    path = _BCM_PATH
+    if not isinstance(global_document, dict):
+        raise ValueError(f"{path}: global document must be a mapping")
+    try:
+        schema_version = detect_global_schema_version(global_document)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+    common = global_document.get("common")
+    if common is not None and not isinstance(common, dict):
+        raise ValueError(f"{path}: common must be a mapping")
+    mgmt = common.get("mgmt") if isinstance(common, dict) else None
+    if mgmt is not None and not isinstance(mgmt, dict):
+        raise ValueError(f"{path}: common.mgmt must be a mapping")
+    if not isinstance(mgmt, dict) or "bcm" not in mgmt:
+        return {
+            "status": "disabled",
+            "presence": "absent",
+            "endpoint": None,
+            "cert": None,
+            "key": None,
+            "verify_tls": False,
+        }
+
+    if schema_version != CURRENT_GLOBAL_SCHEMA_VERSION:
+        raise ValueError(f"{path}: schema v1 documents forbid this block")
+    block = mgmt["bcm"]
+    if not isinstance(block, dict):
+        raise ValueError(f"{path}: block must be a mapping")
+
+    allowed = {"status", "endpoint", "cert", "key", "verify_tls", "timeout"}
+    unexpected = set(block) - allowed
+    if unexpected:
+        names = sorted(repr(k) for k in unexpected)
+        raise ValueError(f"{path}: unsupported keys: {names!r}")
+
+    status = block.get("status")
+    if not isinstance(status, str) or status not in {"disabled", "enabled"}:
+        raise ValueError(f"{path}.status must be exactly disabled or enabled")
+
+    verify_tls = block.get("verify_tls", False)
+    if isinstance(verify_tls, bool):
+        norm_verify: bool | str = verify_tls
+    elif isinstance(verify_tls, str) and _BCM_CERT_FILE_RE.fullmatch(verify_tls):
+        norm_verify = verify_tls
+    else:
+        raise ValueError(
+            f"{path}.verify_tls must be a boolean or a .pem/.crt/.cer CA file name in the project directory"
+        )
+
+    if "timeout" in block:
+        timeout = block["timeout"]
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 300:
+            raise ValueError(f"{path}.timeout must be an integer from 1 through 300")
+
+    endpoint: str | None = None
+    if "endpoint" in block and block["endpoint"] is not None:
+        endpoint = _validate_non_local_web_endpoint(
+            block["endpoint"],
+            field=f"{path}.endpoint",
+            allowed_schemes=frozenset({"https"}),
+            allow_credentials=False,
+        )
+    elif status == "enabled":
+        raise ValueError(f"{path}.endpoint is required when status is enabled")
+
+    if status == "enabled":
+        cert = block.get("cert", DEFAULT_BCM_CERT)
+        key = block.get("key", DEFAULT_BCM_KEY)
+    else:
+        cert = block.get("cert")
+        key = block.get("key")
+
+    if cert is not None and (not isinstance(cert, str) or not _BCM_CERT_FILE_RE.fullmatch(cert)):
+        raise ValueError(f"{path}.cert must be a .pem/.crt/.cer file name in the project directory")
+    if key is not None and (not isinstance(key, str) or not _BCM_KEY_FILE_RE.fullmatch(key)):
+        raise ValueError(f"{path}.key must be a .key/.pem file name in the project directory")
+
+    out: dict[str, object] = {
+        "status": status,
+        "presence": "explicit",
+        "endpoint": endpoint,
+        "cert": cert,
+        "key": key,
+        "verify_tls": norm_verify,
+    }
+    if "timeout" in block:
+        out["timeout"] = block["timeout"]
+    return out
+
+
+def normalize_host_port_label(
+    port_label: str,
+    port_mappings: Mapping[str, str] | None = None,
+) -> str:
+    """Normalize a P2P or host-OS interface name using project rules + REQ26 defaults (`BMC->rf0`, `ipmi->rf0`, `mgmt->eth0`)."""
+    cleaned = str(port_label or "").strip()
+    if not cleaned:
+        return ""
+    folded = cleaned.casefold()
+    if port_mappings:
+        if cleaned in port_mappings:
+            return port_mappings[cleaned]
+        for src, dst in port_mappings.items():
+            if str(src).strip().casefold() == folded:
+                return dst
+    if folded in DEFAULT_HOST_PORT_MAPPINGS:
+        return DEFAULT_HOST_PORT_MAPPINGS[folded]
+    return cleaned
+
+
+def _optional_input_state_and_sha256(
+    path: Path | str | None,
+    explicit_sha256: str | None,
+    *,
+    field: str,
+    max_bytes: int = 256 * 1024 * 1024,
+) -> tuple[str, str]:
+    if explicit_sha256 is not None:
+        norm = str(explicit_sha256).strip().lower()
+        if norm in {"", "missing"}:
+            return ("missing", "missing")
+        _require_collection_cycle_sha256(norm, field)
+        return ("present", norm)
+    if path is None:
+        return ("missing", "missing")
+
+    file_path = Path(path)
+    try:
+        outer = file_path.lstat()
+    except FileNotFoundError:
+        return ("missing", "missing")
+
+    if stat.S_ISLNK(outer.st_mode):
+        link_target = os.readlink(file_path)
+        open_target = Path(link_target) if os.path.isabs(link_target) else (file_path.parent / link_target)
+        try:
+            target_stat = open_target.lstat()
+        except FileNotFoundError:
+            return ("missing", "missing")
+        if stat.S_ISLNK(target_stat.st_mode):
+            raise ValueError(f"{field}: multi-hop symlink chain rejected: {file_path}")
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise ValueError(f"{field}: symlink target is not a regular file: {file_path}")
+    elif stat.S_ISREG(outer.st_mode):
+        open_target = file_path
+    else:
+        raise ValueError(f"{field}: path is not a regular file: {file_path}")
+
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(open_target, flags)
+    except FileNotFoundError:
+        return ("missing", "missing")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{field}: opened descriptor is not regular: {open_target}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{field}: file exceeds max_bytes ({st.st_size} > {max_bytes})")
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"{field}: file grew past max_bytes while hashing")
+            hasher.update(chunk)
+        return ("present", hasher.hexdigest())
+    finally:
+        os.close(fd)
+
+
+def compute_eth_validation_provenance(
+    *,
+    archive: Path | str | None = None,
+    archive_sha256: str | None = None,
+    dot: Path | str | None = None,
+    dot_sha256: str | None = None,
+    p2p: Path | str | None = None,
+    p2p_sha256: str | None = None,
+    project_dir: Path | str | None = None,
+    p2p_rules_dir: Path | str | None = None,
+    inventory_rule: Path | str | None = None,
+    inventory_sha256: str | None = None,
+    port_mapping_rule: Path | str | None = None,
+    port_mapping_sha256: str | None = None,
+    splitter_rule: Path | str | None = None,
+    splitter_sha256: str | None = None,
+    aliases: Path | str | None = None,
+    aliases_sha256: str | None = None,
+    host_interfaces: Path | str | None = None,
+    host_interfaces_sha256: str | None = None,
+    location: Path | str | None = None,
+    location_sha256: str | None = None,
+) -> dict[str, object]:
+    """Compute the shared 5-input versioned ETH Link Validation provenance digest (`REQ26`)."""
+    proj_path = Path(project_dir) if project_dir is not None else None
+    rules_dir = (
+        Path(p2p_rules_dir)
+        if p2p_rules_dir is not None
+        else ((proj_path / "p2p-rules") if proj_path is not None else None)
+    )
+
+    eff_p2p = p2p if p2p is not None else ((proj_path / "p2p.xlsx") if proj_path is not None else None)
+    eff_inv = inventory_rule if inventory_rule is not None else (
+        (rules_dir / "01-inventory.log") if rules_dir is not None else None
+    )
+    eff_pm = port_mapping_rule if port_mapping_rule is not None else (
+        (rules_dir / "02-port-mapping.log") if rules_dir is not None else None
+    )
+    eff_sp = splitter_rule if splitter_rule is not None else (
+        (rules_dir / "03-splitter.log") if rules_dir is not None else None
+    )
+    eff_aliases = aliases if aliases is not None else (
+        (proj_path / "04-device-aliases.csv") if proj_path is not None else None
+    )
+    eff_host_ifaces = host_interfaces if host_interfaces is not None else (
+        (proj_path / HOST_INTERFACES_FILENAME) if proj_path is not None else None
+    )
+
+    arch_state, arch_sha = _optional_input_state_and_sha256(archive, archive_sha256, field="archive")
+    dot_state, dot_sha = _optional_input_state_and_sha256(dot, dot_sha256, field="dot")
+    p2p_state, p2p_sha = _optional_input_state_and_sha256(eff_p2p, p2p_sha256, field="p2p")
+    inv_state, inv_sha = _optional_input_state_and_sha256(eff_inv, inventory_sha256, field="inventory_rule")
+    pm_state, pm_sha = _optional_input_state_and_sha256(eff_pm, port_mapping_sha256, field="port_mapping_rule")
+    sp_state, sp_sha = _optional_input_state_and_sha256(eff_sp, splitter_sha256, field="splitter_rule")
+    al_state, al_sha = _optional_input_state_and_sha256(eff_aliases, aliases_sha256, field="device_aliases")
+    hi_state, hi_sha = _optional_input_state_and_sha256(
+        eff_host_ifaces, host_interfaces_sha256, field="host_interfaces",
+    )
+    loc_state, loc_sha = _optional_input_state_and_sha256(location, location_sha256, field="location")
+
+    rules_payload = {
+        "inventory": {"state": inv_state, "sha256": inv_sha},
+        "port_mapping": {"state": pm_state, "sha256": pm_sha},
+        "splitter": {"state": sp_state, "sha256": sp_sha},
+    }
+    rules_combined_sha = hashlib.sha256(canonical_collection_cycle_json(rules_payload)).hexdigest()
+
+    inputs_obj = {
+        "archive": {"state": arch_state, "sha256": arch_sha},
+        "topology": {
+            "dot": {"state": dot_state, "sha256": dot_sha},
+            "p2p": {"state": p2p_state, "sha256": p2p_sha},
+        },
+        "p2p_rules": {
+            **rules_payload,
+            "combined_sha256": rules_combined_sha,
+        },
+        "device_aliases": {"state": al_state, "sha256": al_sha},
+        "host_interfaces": {"state": hi_state, "sha256": hi_sha},
+        "location": {"state": loc_state, "sha256": loc_sha},
+    }
+    provenance_sha256 = hashlib.sha256(
+        canonical_collection_cycle_json({
+            "schema": ETH_VALIDATION_PROVENANCE_SCHEMA,
+            "inputs": inputs_obj,
+        })
+    ).hexdigest()
+
+    report_properties = {
+        "lldp_prov_schema": ETH_VALIDATION_PROVENANCE_SCHEMA,
+        "lldp_prov_archive_sha256": arch_sha,
+        "lldp_prov_dot_sha256": dot_sha,
+        "lldp_prov_p2p_sha256": p2p_sha,
+        "lldp_prov_inventory_sha256": inv_sha,
+        "lldp_prov_port_mapping_sha256": pm_sha,
+        "lldp_prov_splitter_sha256": sp_sha,
+        "lldp_prov_rules_sha256": rules_combined_sha,
+        "lldp_prov_aliases_sha256": al_sha,
+        "lldp_prov_host_interfaces_sha256": hi_sha,
+        "lldp_prov_location_sha256": loc_sha,
+        "lldp_prov_digest": provenance_sha256,
+    }
+    return {
+        "schema": ETH_VALIDATION_PROVENANCE_SCHEMA,
+        "inputs": inputs_obj,
+        "report_properties": report_properties,
+        "provenance_sha256": provenance_sha256,
+    }
+
+
 def normalize_issue_tracker_policy(
-        global_document: object) -> dict[str, object]:
+        global_document: object,
+        *,
+        include_optional: bool = False) -> dict[str, object]:
     """Validate and normalize ``common.mgmt.issue-tracker`` without mutation.
 
     This setup/load handoff does not discharge the nonvacuous L2b integration
@@ -1785,18 +2449,25 @@ def normalize_issue_tracker_policy(
             block = mgmt.get("issue-tracker")
 
     if not block_present:
-        return {
+        base_absent: dict[str, object] = {
             "status": "disabled",
             "presence": "absent",
             "spreadsheet_id": None,
             "publish_every_cycles": 1,
         }
+        if include_optional:
+            base_absent["google_proxy"] = None
+            base_absent["instance"] = None
+        return base_absent
     if schema_version != CURRENT_GLOBAL_SCHEMA_VERSION:
         raise ValueError(f"{path}: schema v1 documents forbid this block")
     if not isinstance(block, dict):
         raise ValueError(f"{path}: block must be a mapping")
 
-    allowed = {"status", "spreadsheet_id", "credentials", "publish_every_cycles"}
+    allowed = {
+        "status", "spreadsheet_id", "credentials",
+        "publish_every_cycles", "google_proxy", "instance",
+    }
     unexpected = set(block) - allowed
     if unexpected:
         names = sorted(repr(key) for key in unexpected)
@@ -1810,6 +2481,25 @@ def normalize_issue_tracker_policy(
         raise ValueError(
             f"{path}.publish_every_cycles must be an integer >= 1, excluding bool"
         )
+
+    google_proxy: str | None = None
+    if "google_proxy" in block:
+        google_proxy = validate_google_proxy_url(
+            block["google_proxy"], field=f"{path}.google_proxy",
+        )
+
+    instance: str | None = None
+    if "instance" in block:
+        raw_inst = block["instance"]
+        if not isinstance(raw_inst, str):
+            raise ValueError(f"{path}.instance must be a string")
+        if raw_inst != raw_inst.strip() or (
+            raw_inst != "" and _ISSUE_TRACKER_INSTANCE_RE.fullmatch(raw_inst) is None
+        ):
+            raise ValueError(
+                f"{path}.instance must be empty or match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}}"
+            )
+        instance = raw_inst
 
     if status == "disabled":
         if "spreadsheet_id" in block:
@@ -1826,21 +2516,21 @@ def normalize_issue_tracker_policy(
             raise ValueError(
                 f"{path}.credentials must be a .json file name in the project directory"
             )
-        spreadsheet_id = block.get("spreadsheet_id")
-        if (
-            not isinstance(spreadsheet_id, str)
-            or _ISSUE_TRACKER_SPREADSHEET_ID.fullmatch(spreadsheet_id) is None
-        ):
-            raise ValueError(
-                f"{path}.spreadsheet_id must fullmatch [A-Za-z0-9_-]{{20,}}"
-            )
+        spreadsheet_id = extract_spreadsheet_id(
+            block.get("spreadsheet_id"), field=f"{path}.spreadsheet_id",
+        )
 
-    return {
+    normalized: dict[str, object] = {
         "status": status,
         "presence": "explicit",
         "spreadsheet_id": spreadsheet_id,
         "publish_every_cycles": cycles,
     }
+    if "google_proxy" in block or include_optional:
+        normalized["google_proxy"] = google_proxy
+    if "instance" in block or include_optional:
+        normalized["instance"] = instance
+    return normalized
 
 
 def issue_tracker_credentials_name(global_document: object) -> str | None:
@@ -1853,6 +2543,23 @@ def issue_tracker_credentials_name(global_document: object) -> str | None:
         return None
     block = global_document["common"]["mgmt"]["issue-tracker"]
     return block.get("credentials", DEFAULT_ISSUE_TRACKER_CREDENTIALS)
+
+
+def issue_tracker_google_proxy(global_document: object) -> str | None:
+    """Validated `google_proxy` URL for an enabled online Issue Tracker sync, else None."""
+    policy = normalize_issue_tracker_policy(global_document, include_optional=True)
+    if policy["status"] != "enabled":
+        return None
+    return policy.get("google_proxy")  # type: ignore[return-value]
+
+
+def issue_tracker_instance(global_document: object) -> str | None:
+    """Validated `instance` label for an enabled online Issue Tracker sync, else None."""
+    policy = normalize_issue_tracker_policy(global_document, include_optional=True)
+    if policy["status"] != "enabled":
+        return None
+    val = policy.get("instance")
+    return str(val) if isinstance(val, str) and val else None
 
 
 def normalize_v2_vrr_policy(eth_config: object) -> dict[str, object]:
@@ -2083,15 +2790,44 @@ def parse_device_csv_layout(
             "devices_config.csv source metadata 必须完整且位于末尾："
             + ",".join(DEVICE_SOURCE_METADATA_COLUMNS)
         )
-    body = columns[:metadata_start]
-    config_method_index = None
-    if body and body[-1] == "config_method":
-        config_method_index = len(body) - 1
-        body = body[:-1]
-    if "config_method" in body:
-        raise ValueError(
-            "devices_config.csv config_method 必须唯一且位于 source metadata 前"
+    # Lazy import from sibling `devices_csv` with built-in fallback so isolated
+    # single-file copies of `project_contract.py` in legacy tests never fail import.
+    try:
+        if __package__:
+            from . import devices_csv as _devices_csv_mod
+        else:
+            import devices_csv as _devices_csv_mod
+        body, extension_start, ext_indices = _devices_csv_mod.strip_registered_extension_columns(
+            columns, metadata_start,
         )
+    except ModuleNotFoundError:
+        for idx, col in enumerate(columns):
+            if not col:
+                raise ValueError(f"devices_config.csv 第 {idx + 1} 列表头名称不能为空")
+        fallback_exts = ("config_method", "sn")
+        for idx in range(metadata_start, len(columns)):
+            if columns[idx] in fallback_exts:
+                raise ValueError(
+                    f"devices_config.csv 扩展列 {columns[idx]!r} 必须位于 source metadata 之前"
+                )
+        extension_start = metadata_start
+        raw_ext_idx: dict[str, int] = {}
+        while extension_start > len(DEVICE_BASE_COLUMNS) and columns[extension_start - 1] in fallback_exts:
+            ename = columns[extension_start - 1]
+            if ename in raw_ext_idx:
+                raise ValueError(f"devices_config.csv 扩展列 {ename!r} 重复")
+            raw_ext_idx[ename] = extension_start - 1
+            extension_start -= 1
+        body = columns[:extension_start]
+        for ename in fallback_exts:
+            if ename in body:
+                raise ValueError(
+                    f"devices_config.csv {ename} 必须唯一且位于 source metadata 前"
+                )
+        ext_indices = {k: raw_ext_idx[k] for k in reversed(list(raw_ext_idx))}
+
+    config_method_index = ext_indices.get("config_method")
+    sn_index = ext_indices.get("sn")
 
     if schema_version == 1:
         legacy_fixed = DEVICE_FIXED_COLUMNS[:-1]
@@ -2118,6 +2854,9 @@ def parse_device_csv_layout(
             metadata_start=metadata_start,
             fixed_columns=fixed_columns,
             config_method_index=config_method_index,
+            sn_index=sn_index,
+            extension_start=extension_start,
+            extension_indices=MappingProxyType(ext_indices),
         )
 
     try:
@@ -2151,6 +2890,9 @@ def parse_device_csv_layout(
         evpn_group_starts=evpn_starts,
         metadata_start=metadata_start,
         config_method_index=config_method_index,
+        sn_index=sn_index,
+        extension_start=extension_start,
+        extension_indices=MappingProxyType(ext_indices),
     )
 
 
@@ -2533,6 +3275,8 @@ def transfer_exclude_reason(path: PurePosixPath | str) -> str | None:
         )
     ):
         return "active project pointer (host runtime)"
+    if PROJECT_FILES_LINK_NAME in parts:
+        return "project-files runtime link"
     if value.as_posix() in RETIRED_SETUP_LINKS:
         return "retired setup link"
     if (len(parts) >= 2 and parts[0] == "infra"
@@ -2628,6 +3372,7 @@ def rsync_excludes() -> tuple[str, ...]:
         "infra-runtime.conf", "container.env", ".env",
         "desired-state.json", "runtime-state.json",
         ".logs.lock", ".logs-migration.*",
+        "**/project-files", "project-files", "project-files/",
         REHYDRATE_RECEIPT_NAME, REHYDRATE_READY_NAME, REHYDRATE_COMMIT_NAME,
         ZTP_PREFIX_PUBLICATION_MARKER,
     )

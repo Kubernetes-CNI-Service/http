@@ -60,10 +60,23 @@ DEVICE_TYPE_TO_NETWORK: Mapping[str, str] = MappingProxyType({
     "server_mgmt": "server",
 })
 
-# v3.1.11 §3 ALIASES / §12 AUTOALIAS: canonical `04-device-aliases.csv` constants.
+# v3.1.11 §3 ALIASES / §12 AUTOALIAS / v3.1.22 P1 3-col Generator Name: canonical `04-device-aliases.csv` constants.
 DEVICE_ALIASES_FILENAME = "04-device-aliases.csv"
 MANUAL_ALIAS_HEADERS = ("p2p device name", "alias")
+EXTENDED_ALIAS_HEADERS = ("p2p device name", "alias", "generator name")
+SUPPORTED_ALIAS_HEADERS = (MANUAL_ALIAS_HEADERS, EXTENDED_ALIAS_HEADERS)
 AUTO_ALIAS_SECTION_MARKER = "# --- AUTO-GENERATED-ALIASES ---"
+
+# v3.1.22 REQ24: hardware serial number (SN) normalization & anti-placeholder rules.
+SN_EMPTY_WORDS: frozenset[str] = frozenset({"", "na", "n/a", "-"})
+SN_PLACEHOLDER_WORDS: frozenset[str] = frozenset({
+    "NA", "N/A", "NONE", "NULL", "TBD", "UNKNOWN", "DEFAULT",
+    "UNSPECIFIED", "PLACEHOLDER", "-", "TODO", "DUMMY", "EXAMPLE", "TEST",
+})
+_SN_VALID_RE = re.compile(r"^[A-Z0-9_-]{4,32}$")
+_SN_MAC_PAIR_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:[:._-][0-9A-Fa-f]{2}){5}$")
+_SN_MAC_QUAD_RE = re.compile(r"^[0-9A-Fa-f]{4}(?:[:._-][0-9A-Fa-f]{4}){2}$")
+_SN_MAC_HEX12_RE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]{12}$")
 
 _PHYSICAL_LINE_RE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -108,6 +121,11 @@ class DeviceAliasSnapshot:
     display_aliases: Mapping[str, tuple[str, ...]]
     auto_entries: Mapping[str, frozenset[str]]
     diagnostics: tuple[AliasDiagnostic, ...]
+    header_columns: int = 2
+    generator_to_canonical: Mapping[str, str] = _EMPTY_STR_MAP
+    canonical_to_generator: Mapping[str, str] = _EMPTY_STR_MAP
+    generator_to_alias: Mapping[str, str] = _EMPTY_STR_MAP
+    display_generators: Mapping[str, str] = _EMPTY_STR_MAP
 
 
 @dataclass(frozen=True)
@@ -118,6 +136,8 @@ class _ParsedAliasRow:
     raw_alias: str
     norm_p2p: str
     norm_alias: str
+    raw_generator: str = ""
+    norm_generator: str = ""
 
 
 def short_name(hostname: str) -> str:
@@ -172,6 +192,64 @@ def eth1_follows_eth0(eth0: str, eth1: str) -> Optional[bool]:
     if not first or not second:
         return None
     return int(second.replace(":", ""), 16) == int(first.replace(":", ""), 16) + 1
+
+
+def is_mac_shaped_sn(value: str) -> bool:
+    """True when `value` looks like a 48-bit MAC address (e.g. AIR fake serial or pasted MAC)."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return False
+    return bool(
+        _SN_MAC_PAIR_RE.fullmatch(stripped)
+        or _SN_MAC_QUAD_RE.fullmatch(stripped)
+        or _SN_MAC_HEX12_RE.fullmatch(stripped)
+    )
+
+
+def validate_serial_number(value: str) -> str:
+    """Validate a non-empty hardware serial number (`[A-Z0-9_-]{4,32}`) and return uppercase SN."""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid serial number: {value!r}")
+    raw = value.strip()
+    if not raw:
+        raise ValueError("serial number cannot be empty")
+    if is_mac_shaped_sn(raw):
+        raise ValueError(f"invalid serial number (MAC-shaped string rejected): {value!r}")
+    upper = raw.upper()
+    if upper in SN_PLACEHOLDER_WORDS:
+        raise ValueError(f"invalid serial number (placeholder rejected): {value!r}")
+    if not _SN_VALID_RE.fullmatch(upper):
+        raise ValueError(
+            f"invalid serial number {value!r}: expected [A-Z0-9_-]{{4,32}}"
+        )
+    alnum_only = upper.replace("-", "").replace("_", "")
+    if not alnum_only or set(alnum_only) <= {"0"}:
+        raise ValueError(f"invalid serial number (degenerate filler rejected): {value!r}")
+    return upper
+
+
+def normalize_sn(value: str, *, allow_empty: bool = True) -> str:
+    """Normalize a CSV/runtime serial number (`SN.strip().upper()`); `""`/`NA` -> `""` when `allow_empty=True`."""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid serial number: {value!r}")
+    stripped = value.strip()
+    if stripped.casefold() in SN_EMPTY_WORDS:
+        if allow_empty:
+            return ""
+        raise ValueError(f"invalid serial number (empty/NA placeholder): {value!r}")
+    return validate_serial_number(stripped)
+
+
+def duplicate_serial_numbers(items: Iterable[tuple[str, str]]) -> dict[str, list[str]]:
+    """Return `{sn_upper: [host1, host2, ...]}` for any SN claimed by >= 2 rows globally."""
+    groups: dict[str, list[str]] = {}
+    for hostname, raw_sn in items:
+        sn = normalize_sn(raw_sn, allow_empty=True)
+        if sn:
+            groups.setdefault(sn, []).append(hostname)
+    return {sn: hosts for sn, hosts in groups.items() if len(hosts) > 1}
 
 
 def _normalize_network(network: str) -> str:
@@ -270,11 +348,17 @@ def normalize_alias_token(value: str) -> str:
     return value.strip().rstrip(".").casefold()
 
 
+def _alias_header_columns(row: list[str]) -> Optional[int]:
+    folded = tuple(cell.strip().casefold() for cell in row)
+    if folded == MANUAL_ALIAS_HEADERS:
+        return 2
+    if folded == EXTENDED_ALIAS_HEADERS:
+        return 3
+    return None
+
+
 def _is_valid_alias_header(row: list[str]) -> bool:
-    return (
-        len(row) == 2
-        and (row[0].strip().casefold(), row[1].strip().casefold()) == MANUAL_ALIAS_HEADERS
-    )
+    return _alias_header_columns(row) is not None
 
 
 def _missing_alias_snapshot(source_path: Optional[Path]) -> DeviceAliasSnapshot:
@@ -337,8 +421,9 @@ def parse_device_aliases_bytes(
     *,
     source_path: Optional[Path] = None,
     known_canonicals: Optional[Iterable[str]] = None,
+    strict_header: bool = False,
 ) -> DeviceAliasSnapshot:
-    """Parse `04-device-aliases.csv` raw bytes with strict UTF-8 validation and conflict diagnostics."""
+    """Parse `04-device-aliases.csv` raw bytes (2-col or 3-col) with UTF-8 and conflict diagnostics."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("data must be bytes-like")
     raw_bytes = bytes(data)
@@ -367,8 +452,10 @@ def parse_device_aliases_bytes(
     marker_byte_offset: Optional[int] = None
     in_auto = False
     manual_header_state = "unseen"  # "unseen" | "valid" | "invalid"
+    manual_header_cols = 2
     auto_first_row = False
     auto_header_valid = False
+    auto_header_cols = 2
 
     saw_any_row = False
     saw_non_header_row = False
@@ -383,6 +470,7 @@ def parse_device_aliases_bytes(
 
     manual_rows: list[_ParsedAliasRow] = []
     auto_rows: list[_ParsedAliasRow] = []
+    generator_rows: list[_ParsedAliasRow] = []
     manual_self_canonicals: set[str] = set()
     auto_self_canonicals: set[str] = set()
 
@@ -399,6 +487,7 @@ def parse_device_aliases_bytes(
                 in_auto = True
                 auto_first_row = True
                 auto_header_valid = manual_header_state == "valid"
+                auto_header_cols = manual_header_cols
             idx += 1
             continue
         if stripped.startswith("#"):
@@ -413,8 +502,10 @@ def parse_device_aliases_bytes(
 
         if not in_auto:
             if manual_header_state == "unseen":
-                if _is_valid_alias_header(row):
+                cols = _alias_header_columns(row)
+                if cols is not None:
                     manual_header_state = "valid"
+                    manual_header_cols = cols
                 else:
                     saw_non_header_row = True
                     manual_header_state = "invalid"
@@ -422,7 +513,7 @@ def parse_device_aliases_bytes(
                         lineno,
                         raw_tuple,
                         "invalid_header",
-                        "expected 2-column header 'P2P Device Name,Alias' before manual alias rows",
+                        "expected header 'P2P Device Name,Alias' or 'P2P Device Name,Alias,Generator Name' before manual alias rows",
                     )
                 continue
             if manual_header_state == "invalid":
@@ -431,8 +522,10 @@ def parse_device_aliases_bytes(
         else:
             if auto_first_row:
                 auto_first_row = False
-                if _is_valid_alias_header(row):
+                cols = _alias_header_columns(row)
+                if cols is not None:
                     auto_header_valid = True
+                    auto_header_cols = cols
                     continue
                 if not auto_header_valid:
                     saw_non_header_row = True
@@ -440,7 +533,7 @@ def parse_device_aliases_bytes(
                         lineno,
                         raw_tuple,
                         "invalid_header",
-                        "expected 2-column header 'P2P Device Name,Alias' before auto alias rows",
+                        "expected header 'P2P Device Name,Alias' or 'P2P Device Name,Alias,Generator Name' before auto alias rows",
                     )
                     continue
             elif not auto_header_valid:
@@ -448,20 +541,39 @@ def parse_device_aliases_bytes(
                 continue
 
         saw_non_header_row = True
-        if len(row) != 2:
-            _add_diag(
-                lineno,
-                raw_tuple,
-                "wrong_column_count",
-                f"expected 2 columns ('P2P Device Name,Alias'), got {len(row)}",
-            )
-            continue
+        expected_cols = auto_header_cols if in_auto else manual_header_cols
+        if expected_cols == 2:
+            if len(row) != 2:
+                _add_diag(
+                    lineno,
+                    raw_tuple,
+                    "wrong_column_count",
+                    f"expected 2 columns ('P2P Device Name,Alias'), got {len(row)}",
+                )
+                continue
+            raw_gen = ""
+        else:
+            if len(row) not in {2, 3}:
+                _add_diag(
+                    lineno,
+                    raw_tuple,
+                    "wrong_column_count",
+                    f"expected 2 or 3 columns ('P2P Device Name,Alias[,Generator Name]'), got {len(row)}",
+                )
+                continue
+            raw_gen = row[2].strip() if len(row) == 3 else ""
 
+        norm_gen = (
+            ""
+            if not raw_gen or raw_gen.casefold() in SN_EMPTY_WORDS
+            else normalize_alias_token(raw_gen)
+        )
         raw_p2p = row[0].strip()
         raw_alias = row[1].strip()
         norm_p2p = normalize_alias_token(raw_p2p)
         norm_alias = normalize_alias_token(raw_alias)
-        if not raw_p2p or not raw_alias or not norm_p2p or not norm_alias:
+
+        if not raw_p2p or not norm_p2p or ((not raw_alias or not norm_alias) and not norm_gen):
             _add_diag(
                 lineno,
                 raw_tuple,
@@ -470,7 +582,21 @@ def parse_device_aliases_bytes(
             )
             continue
 
-        if norm_p2p == norm_alias:
+        if norm_gen and not in_auto:
+            generator_rows.append(
+                _ParsedAliasRow(
+                    lineno=lineno,
+                    raw_row=raw_tuple,
+                    raw_p2p=raw_p2p,
+                    raw_alias=raw_alias or raw_p2p,
+                    norm_p2p=norm_p2p,
+                    norm_alias=norm_alias or norm_p2p,
+                    raw_generator=raw_gen,
+                    norm_generator=norm_gen,
+                )
+            )
+
+        if not raw_alias or not norm_alias or norm_p2p == norm_alias:
             if in_auto:
                 auto_self_canonicals.add(norm_p2p)
             else:
@@ -484,6 +610,8 @@ def parse_device_aliases_bytes(
             raw_alias=raw_alias,
             norm_p2p=norm_p2p,
             norm_alias=norm_alias,
+            raw_generator=raw_gen,
+            norm_generator=norm_gen,
         )
         if in_auto:
             auto_rows.append(parsed)
@@ -641,7 +769,41 @@ def parse_device_aliases_bytes(
         display_aliases_mut.setdefault(r.norm_p2p, []).append(r.raw_alias)
         auto_entries_mut.setdefault(r.norm_p2p, set()).add(r.norm_alias)
 
-    if not saw_any_row:
+    gen_by_key: dict[str, list[_ParsedAliasRow]] = {}
+    seen_gen_pairs: set[tuple[str, str]] = set()
+    for gr in generator_rows:
+        gpair = (gr.norm_p2p, gr.norm_generator)
+        if gpair in seen_gen_pairs:
+            continue
+        seen_gen_pairs.add(gpair)
+        gen_by_key.setdefault(gr.norm_generator, []).append(gr)
+
+    gen_to_canon_mut: dict[str, str] = {}
+    canon_to_gen_mut: dict[str, str] = {}
+    gen_to_alias_mut: dict[str, str] = {}
+    display_gen_mut: dict[str, str] = {}
+    for gen_key, group in gen_by_key.items():
+        summary = _bounded_conflict_owners_summary(group, tier_label="generator")
+        if summary is not None:
+            for item in group:
+                _add_diag(
+                    item.lineno,
+                    item.raw_row,
+                    "generator_conflicts_owner",
+                    f"generator name {item.raw_generator!r} is {summary}",
+                )
+        else:
+            chosen = group[0]
+            gen_to_canon_mut[gen_key] = chosen.norm_p2p
+            canon_to_gen_mut.setdefault(chosen.norm_p2p, gen_key)
+            gen_to_alias_mut[gen_key] = chosen.norm_alias
+            display_gen_mut.setdefault(chosen.norm_p2p, chosen.raw_generator)
+
+    if manual_header_state == "invalid" or (
+        saw_any_row and manual_header_state != "valid" and not auto_header_valid
+    ):
+        state = "invalid_header"
+    elif not saw_any_row:
         state = "empty"
     elif not saw_non_header_row:
         state = "header_only"
@@ -649,6 +811,15 @@ def parse_device_aliases_bytes(
         state = "loaded"
 
     sorted_diags = tuple(item[2] for item in sorted(diagnostics, key=lambda entry: (entry[0], entry[1])))
+
+    if strict_header:
+        header_err = next((d for d in sorted_diags if d.reason == "invalid_header"), None)
+        if state == "invalid_header" or header_err is not None:
+            loc = f"{resolved_source}:{header_err.lineno}" if (resolved_source and header_err) else (
+                str(resolved_source or DEVICE_ALIASES_FILENAME)
+            )
+            detail = header_err.message if header_err is not None else "invalid or missing header"
+            raise ValueError(f"{loc}: invalid {DEVICE_ALIASES_FILENAME} header ({detail})")
 
     return DeviceAliasSnapshot(
         path=resolved_source,
@@ -667,6 +838,11 @@ def parse_device_aliases_bytes(
             {canon: frozenset(aset) for canon, aset in auto_entries_mut.items()}
         ),
         diagnostics=sorted_diags,
+        header_columns=manual_header_cols if manual_header_state == "valid" else auto_header_cols,
+        generator_to_canonical=MappingProxyType(gen_to_canon_mut),
+        canonical_to_generator=MappingProxyType(canon_to_gen_mut),
+        generator_to_alias=MappingProxyType(gen_to_alias_mut),
+        display_generators=MappingProxyType(display_gen_mut),
     )
 
 
@@ -676,6 +852,7 @@ def read_device_aliases(
     allow_missing: bool = True,
     known_canonicals: Optional[Iterable[str]] = None,
     max_bytes: int = 4 * 1024 * 1024,
+    strict_header: bool = True,
 ) -> DeviceAliasSnapshot:
     """Follow project-level setup symlink at most once, verify regular file <= max_bytes, and parse."""
     if max_bytes < 0:
@@ -749,7 +926,50 @@ def read_device_aliases(
         raw_bytes,
         source_path=file_path,
         known_canonicals=known_canonicals,
+        strict_header=strict_header,
     )
+
+
+def resolve_generator_name(
+    generator_name: str,
+    csv_hostnames: Iterable[str],
+    aliases: Optional[DeviceAliasSnapshot] = None,
+) -> Optional[str]:
+    """Align a Fabric Studio generator hostname to the unique `02-devices_config.csv` hostname.
+
+    Same-name matches resolve directly without needing a row; otherwise the
+    optional 3rd column (`Generator Name`) of `04-device-aliases.csv` maps to
+    the device's canonical/alias equivalence group.
+    """
+    host_list = list(csv_hostnames)
+    direct = resolve(generator_name, host_list)
+    if direct is not None or aliases is None or not isinstance(generator_name, str):
+        return direct
+
+    norm_gen = normalize_alias_token(generator_name)
+    skey_gen = short_key(generator_name)
+    canon = aliases.generator_to_canonical.get(norm_gen) or aliases.generator_to_canonical.get(skey_gen)
+    if canon is None:
+        return None
+
+    equiv: set[str] = {canon, short_key(canon)}
+    mapped_alias = aliases.generator_to_alias.get(norm_gen) or aliases.generator_to_alias.get(skey_gen)
+    if mapped_alias:
+        equiv.add(mapped_alias)
+        equiv.add(short_key(mapped_alias))
+    for item in aliases.canonical_to_aliases.get(canon, ()):
+        equiv.add(item)
+        equiv.add(short_key(item))
+
+    matches = [
+        host for host in host_list
+        if normalize_alias_token(host) in equiv or short_key(host) in equiv
+    ]
+    if len(matches) > 1:
+        raise AmbiguousNameError(
+            f"generator name {generator_name!r} matches {len(matches)} CSV hosts: {', '.join(matches)}"
+        )
+    return matches[0] if matches else None
 
 
 def resolve_with_aliases(

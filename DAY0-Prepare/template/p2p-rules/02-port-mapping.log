@@ -3,6 +3,8 @@
 # In the project-scoped flow the project copy takes effect on its next conversion or validation.
 # Write [device role] followed by source,target pairs. Only a whole line beginning with # is a comment.
 # A # within 1to1# or swp# is a literal port placeholder; do not remove it.
+# REQ26 host out-of-band / management port normalization defaults (applied when not overridden per role):
+#   BMC,rf0   |   ipmi,rf0   |   mgmt,eth0
 
 [FW]
 mgmt,eth0
