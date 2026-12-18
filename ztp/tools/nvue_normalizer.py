@@ -212,3 +212,73 @@ def normalize_nvue_selectors(value):
             else:
                 normalized[key] = copy.deepcopy(child)
     return normalized
+
+
+_NVUE_DASH_SEPARATOR = re.compile(r"^\s*-+(?:\s+-+)*\s*$")
+
+
+def parse_nvue_table(text, required_headers=()):
+    """Parse an NVUE fixed-width CLI table underlined by ``---`` column spans.
+
+    Scans ``text`` for a header line followed immediately by a ``---`` column
+    separator line whose parsed column names include every name in
+    ``required_headers``.  Returns ``list[dict[str, str]]`` keyed by header
+    name, stopping at the next ``#`` / ``=====`` command marker or EOF.
+    """
+    if not isinstance(text, str):
+        raise TypeError("NVUE table text must be str")
+    required = tuple(str(item) for item in (required_headers or ()))
+    lines = text.replace("\r\n", "\n").splitlines()
+    matched_missing = None
+
+    for idx in range(len(lines) - 1):
+        sep_line = lines[idx + 1]
+        if not _NVUE_DASH_SEPARATOR.fullmatch(sep_line):
+            continue
+        spans = list(re.finditer(r"-+", sep_line))
+        if not spans:
+            continue
+        starts = [span.start() for span in spans]
+        header_line = lines[idx]
+        headers = []
+        for col, start in enumerate(starts):
+            end = starts[col + 1] if col + 1 < len(starts) else len(header_line)
+            headers.append(header_line[start:end].strip() if start < len(header_line) else "")
+        if any(not name for name in headers) or len(set(headers)) != len(headers):
+            continue
+        missing = [name for name in required if name not in headers]
+        if missing:
+            matched_missing = missing
+            continue
+
+        rows = []
+        for raw_row in lines[idx + 2:]:
+            stripped = raw_row.strip()
+            if not stripped:
+                continue
+            if (
+                stripped.startswith("#")
+                or stripped.startswith("=====")
+                or _NVUE_DASH_SEPARATOR.fullmatch(raw_row)
+            ):
+                break
+            values = []
+            for col, start in enumerate(starts):
+                end = starts[col + 1] if col + 1 < len(starts) else len(raw_row)
+                values.append(raw_row[start:end].strip() if start < len(raw_row) else "")
+            if len(headers) > 1 and all(not val for val in values[:-1]) and values[-1] and rows:
+                prev = rows[-1][headers[-1]]
+                rows[-1][headers[-1]] = f"{prev}\n{values[-1]}" if prev else values[-1]
+                continue
+            if any(values):
+                rows.append(dict(zip(headers, values)))
+        return rows
+
+    if matched_missing:
+        raise ValueError(f"NVUE table missing required headers: {', '.join(matched_missing)}")
+    if required:
+        raise ValueError(
+            f"NVUE table header not found for required columns: {', '.join(required)}"
+        )
+    raise ValueError("NVUE table header not found")
+
