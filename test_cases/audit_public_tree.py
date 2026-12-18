@@ -250,15 +250,15 @@ EXACT_TEST_FIXTURE_EXCEPTIONS = frozenset(
 # contains only complete-source-line digests, not another copy of either
 # verifier.  Every other password hash, including live/rotated state, remains
 # prohibited.  Exactly two line authorities is a fail-closed invariant.
-PUBLIC_FACTORY_VERIFIER_PATH = "tools/control-auth.py"
+PUBLIC_FACTORY_VERIFIER_PATH = "tools/control_auth.py"
 PUBLIC_FACTORY_VERIFIER_LINE_AUTHORITIES = (
     (37, "a413f1a3384e97dec91a9e4922d249208698c44286f8f9261e9000d40765dfff"),
-    (38, "503d66d2392e60e24306ed201cf57f9ce8117a0dbcdd05a361de712002199ee6"),
+    (38, "243f9cef831ccba33a4bc39ab543aeb971d2f447856475e5c33f16241c42b576"),
 )
 PUBLIC_FACTORY_VERIFIER_CONTEXT_START = 36
 PUBLIC_FACTORY_VERIFIER_CONTEXT_END = 39
 PUBLIC_FACTORY_VERIFIER_CONTEXT_DIGEST = (
-    "e3be7cb0122e5b189744e1133a955a40be4a8c2254a37bffa942298f9a15032a"
+    "932ab33f81d127280b118a0c779ee29bb65ff37c46d8417e5316a15808706605"
 )
 
 PRIVATE_KEY_RE = re.compile(
