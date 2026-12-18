@@ -37,7 +37,6 @@ HTTP_ROOT = Path(__file__).resolve().parent.parent
 if str(HTTP_ROOT) not in sys.path:
     sys.path.insert(0, str(HTTP_ROOT))
 
-from tools import hostname_ranges
 from monitor.tools.switch_collection_gate import (
     CollectionGate,
     CollectionGateCancelled,
@@ -3257,6 +3256,7 @@ def run_collection_slots(
                         ))
                         continue
                     if ib_devices_override:
+                        from tools import hostname_ranges
                         ib_selector = ",".join(ib_devices_override)
                         hostname_ranges.parse_selector(ib_selector, option="--devices")
                         slot_command.extend(["--devices", ib_selector])
