@@ -1005,6 +1005,99 @@ class ControlAuthDirectTests(unittest.TestCase):
         self.assertEqual({"valid": True, "factory_records_active": False}, status)
         self.assertNotIn("rotated", status)
 
+    def test_candidate_file_and_directory_fsync_failures_across_ensure_migrate_rotate(self):
+        import errno
+
+        real_fsync = CORE_MODULE.os.fsync
+        real_fstat = CORE_MODULE.os.fstat
+        legacy_bytes = (
+            _synthetic_bcrypt_record("nvis", "L")
+            + _synthetic_bcrypt_record("cumulus", "C")
+        )
+
+        # 1. Candidate file fsync failure BEFORE publish leaves original untouched and cleans temp.
+        for op in ("ensure", "migrate", "rotate"):
+            with self.subTest(stage="file-fsync", op=op):
+                shutil.rmtree(self.auth_dir, ignore_errors=True)
+                if op == "ensure":
+                    self._make_directory()
+                elif op == "migrate":
+                    self._write(legacy_bytes)
+                else:
+                    self._write(FACTORY_BYTES)
+
+                def fail_regular_fsync(fd: int):
+                    info = real_fstat(fd)
+                    if stat.S_ISREG(info.st_mode):
+                        raise OSError(errno.EIO, "injected candidate file fsync EIO")
+                    return real_fsync(fd)
+
+                with mock.patch.object(CORE_MODULE.os, "fsync", side_effect=fail_regular_fsync):
+                    with self.assertRaises(CONTROL_AUTH.ControlAuthError) as ctx:
+                        if op == "ensure":
+                            CONTROL_AUTH.ensure_auth_file(self.auth_file, **self._kwargs())
+                        elif op == "migrate":
+                            CONTROL_AUTH.migrate_legacy_auth_file(self.auth_file, **self._kwargs())
+                        else:
+                            CONTROL_AUTH.rotate_auth_file(
+                                self.auth_file,
+                                user="nvis",
+                                password_reader=lambda _p: "A-long!secure7",
+                                runner=self._fake_runner(ROTATED_NVIS, []),
+                                **self._kwargs(),
+                            )
+                    self.assertNotIsInstance(
+                        ctx.exception, CONTROL_AUTH.ControlAuthIndeterminateError
+                    )
+
+                self.assertEqual([], self._temporary_entries())
+                if op == "ensure":
+                    self.assertFalse(self.auth_file.exists())
+                elif op == "migrate":
+                    self.assertEqual(legacy_bytes, self.auth_file.read_bytes())
+                else:
+                    self.assertEqual(FACTORY_BYTES, self.auth_file.read_bytes())
+
+        # 2. Post-publish directory fsync failure raises ControlAuthIndeterminateError (CLI exit 3)
+        #    and never silently returns clean success (F6).
+        for op in ("ensure", "migrate", "rotate"):
+            with self.subTest(stage="dir-fsync", op=op):
+                shutil.rmtree(self.auth_dir, ignore_errors=True)
+                self._make_directory()
+                if op == "migrate":
+                    self._write(legacy_bytes)
+                elif op == "rotate":
+                    self._write(FACTORY_BYTES)
+
+                def fail_dir_fsync(fd: int):
+                    info = real_fstat(fd)
+                    if stat.S_ISDIR(info.st_mode):
+                        raise OSError(errno.EIO, "injected directory fsync EIO")
+                    return real_fsync(fd)
+
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with mock.patch.object(
+                    CORE_MODULE.os, "fsync", side_effect=fail_dir_fsync
+                ), redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    if op == "ensure":
+                        rc = CORE_MODULE.main(["ensure"], auth_path=self.auth_file, **self._kwargs())
+                    elif op == "migrate":
+                        rc = CORE_MODULE.main(["migrate"], auth_path=self.auth_file, **self._kwargs())
+                    else:
+                        rc = CORE_MODULE.main(
+                            ["rotate", "--user", "nvis"],
+                            auth_path=self.auth_file,
+                            password_reader=lambda _p: "A-long!secure7",
+                            runner=self._fake_runner(ROTATED_NVIS, []),
+                            **self._kwargs(),
+                        )
+                self.assertEqual(3, rc)
+                self.assertEqual("", out_buf.getvalue())
+                self.assertIn("committed=true durable=false valid=true", err_buf.getvalue())
+                self.assertIn("do not blindly retry", err_buf.getvalue())
+                self.assertEqual([], self._temporary_entries())
+
     def test_production_source_contains_no_forbidden_factory_plaintext(self):
         shell_source = SCRIPT.read_text(encoding="utf-8")
         core_source = CORE_SOURCE.read_text(encoding="utf-8")

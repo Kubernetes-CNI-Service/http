@@ -444,6 +444,17 @@ class BringupStateProgressionTests(unittest.TestCase):
         with self.assertRaises(bs.DeviceStateError):
             bs.validate_device_state(bad_ufm_ha)
 
+        # F4: finished state cannot bypass prior-stage or 2-node UFM HA prerequisites.
+        bad_ufm_ha_finished = copy.deepcopy(doc)
+        bad_ufm_ha_finished["devices"]["ufm-01"]["stages"]["ha"]["state"] = "finished"
+        with self.assertRaises(bs.DeviceStateError):
+            bs.validate_device_state(bad_ufm_ha_finished)
+
+        bad_ib_finished = copy.deepcopy(doc)
+        bad_ib_finished["devices"]["ib-sw-01"]["stages"]["bios"]["state"] = "finished"
+        with self.assertRaises(bs.DeviceStateError):
+            bs.validate_device_state(bad_ib_finished)
+
         out_dir = self.project / "99-output-bringup"
         out_dir.mkdir(parents=True, exist_ok=True)
         decoy = self.project / "decoy.json"
@@ -451,6 +462,134 @@ class BringupStateProgressionTests(unittest.TestCase):
         (out_dir / "device-state.json").symlink_to(decoy)
         with self.assertRaises(bs.DeviceStateError):
             bs.load_device_state(self.project)
+
+    def test_f4_rejects_out_of_order_finished_and_invalidates_peer_ha_on_single_side_reset(self) -> None:
+        doc = bs.create_initial_device_state(
+            ib_devices=["ib-01"],
+            ufm_devices=["site-ufm01", "site-ufm02"],
+            now="2026-12-18T14:00:00Z",
+        )
+        # 1. Out-of-order finished before any config/upgrade must fail closed.
+        with self.assertRaises(bs.DeviceStateError):
+            bs.update_stage_state(doc, "site-ufm01", "ha", "finished")
+        with self.assertRaises(bs.DeviceStateError):
+            bs.update_stage_state(doc, "ib-01", "os", "finished")
+
+        # 2. Only primary finished config + upgrade while secondary has not -> ha=finished rejected.
+        doc = bs.update_stage_state(doc, "site-ufm01", "config", "finished")
+        doc = bs.update_stage_state(doc, "site-ufm01", "upgrade", "finished")
+        with self.assertRaises(bs.DeviceStateError):
+            bs.update_stage_state(doc, "site-ufm01", "ha", "finished")
+        self.assertEqual(bs.ready_devices_for_stage(doc, "ufm", "collect"), [])
+
+        # Corrupt disk payload with premature ha=finished fails both write and load.
+        corrupt_doc = copy.deepcopy(doc)
+        corrupt_doc["devices"]["site-ufm01"]["stages"]["ha"]["state"] = "finished"
+        with self.assertRaises(bs.DeviceStateError):
+            bs.write_device_state(self.project, corrupt_doc)
+        (self.project / "99-output-bringup").mkdir(parents=True, exist_ok=True)
+        (self.project / "99-output-bringup/device-state.json").write_text(
+            json.dumps(corrupt_doc), encoding="utf-8"
+        )
+        with self.assertRaises(bs.DeviceStateError):
+            bs.load_device_state(self.project)
+        (self.project / "99-output-bringup/device-state.json").unlink()
+
+        # 3. Complete full 2-node UFM cluster cleanly.
+        doc = bs.update_stage_state(doc, "site-ufm02", "config", "finished")
+        doc = bs.update_stage_state(doc, "site-ufm02", "upgrade", "finished")
+        doc = bs.update_stage_state(doc, "site-ufm01", "ha", "finished")
+        doc = bs.update_stage_state(doc, "site-ufm02", "ha", "finished")
+        doc = bs.update_stage_state(doc, "site-ufm01", "collect", "finished")
+        doc = bs.update_stage_state(doc, "site-ufm02", "collect", "finished")
+        bs.write_device_state(self.project, doc)
+        reloaded = bs.load_device_state(self.project)
+        assert reloaded is not None
+        self.assertTrue(bs.is_device_completed(reloaded["devices"]["site-ufm01"]))
+        self.assertTrue(bs.is_device_completed(reloaded["devices"]["site-ufm02"]))
+
+        # 4. Single-side factory reset invalidates peer's stale ha and collect!
+        after_reset = bs.reconcile_for_rerun(
+            reloaded,
+            factory_reset_devices=["site-ufm02"],
+            now="2026-12-18T14:30:00Z",
+        )
+        self.assertEqual(after_reset["devices"]["site-ufm01"]["stages"]["config"]["state"], "finished")
+        self.assertEqual(after_reset["devices"]["site-ufm01"]["stages"]["upgrade"]["state"], "finished")
+        self.assertEqual(after_reset["devices"]["site-ufm01"]["stages"]["ha"]["state"], "not-ready")
+        self.assertEqual(after_reset["devices"]["site-ufm01"]["stages"]["collect"]["state"], "not-ready")
+        # Stale late HA receipt while peer is reset must fail closed.
+        with self.assertRaises(bs.DeviceStateError):
+            bs.update_stage_state(after_reset, "site-ufm01", "ha", "finished")
+
+        # Once secondary finishes config + upgrade again, BOTH nodes re-enter HA ready list.
+        after_reset = bs.update_stage_state(after_reset, "site-ufm02", "config", "finished")
+        after_reset = bs.update_stage_state(after_reset, "site-ufm02", "upgrade", "finished")
+        self.assertEqual(
+            bs.ready_devices_for_stage(after_reset, "ufm", "ha"),
+            ["site-ufm01", "site-ufm02"],
+        )
+
+        # Single-side update_stage_state downgrade below upgrade=finished also invalidates peer HA.
+        both_done = bs.update_stage_state(after_reset, "site-ufm01", "ha", "finished")
+        both_done = bs.update_stage_state(both_done, "site-ufm02", "ha", "finished")
+        downgraded = bs.update_stage_state(both_done, "site-ufm02", "upgrade", "ready")
+        self.assertEqual(downgraded["devices"]["site-ufm01"]["stages"]["ha"]["state"], "not-ready")
+        self.assertEqual(downgraded["devices"]["site-ufm02"]["stages"]["ha"]["state"], "not-ready")
+
+        # Single-node UFM retains HA exemption while still blocking premature collect=finished.
+        solo = bs.create_initial_device_state(ufm_devices=["ufm-solo-01"])
+        self.assertEqual(solo["devices"]["ufm-solo-01"]["stages"]["ha"]["state"], "finished")
+        with self.assertRaises(bs.DeviceStateError):
+            bs.update_stage_state(solo, "ufm-solo-01", "collect", "finished")
+
+    def test_f7_rejects_cross_project_output_symlink_while_supporting_repo_entry_link(self) -> None:
+        http_root = Path(self._tmp.name).resolve() / "http-tree"
+        p1 = http_root / "DAY0-Prepare/proj-p1"
+        p2 = http_root / "DAY0-Prepare/proj-p2"
+        p1.mkdir(parents=True)
+        p2.mkdir(parents=True)
+
+        doc_p2 = bs.create_initial_device_state(ib_devices=["ib-02"])
+        bs.write_device_state(p2, doc_p2)
+
+        # Cross-project symlink P1/99-output-bringup -> P2/99-output-bringup must fail closed!
+        (p1 / "99-output-bringup").symlink_to(p2 / "99-output-bringup")
+        doc_p1 = bs.create_initial_device_state(ib_devices=["ib-01"])
+
+        with self.assertRaises(bs.DeviceStateError):
+            bs.acquire_bringup_lock(p1)
+        self.assertFalse(bs.is_bringup_running(p2))
+
+        with self.assertRaises(bs.DeviceStateError):
+            bs.write_device_state(p1, doc_p1)
+        with self.assertRaises(bs.DeviceStateError):
+            bs.load_device_state(p1)
+
+        reloaded_p2 = bs.load_device_state(p2)
+        assert reloaded_p2 is not None
+        self.assertEqual(["ib-02"], list(reloaded_p2["devices"].keys()))
+
+        # Repo-level managed entry symlink <http_root>/infiniband/bringup/99-output-bringup
+        # -> ../../DAY0-Prepare/activate-project/99-output-bringup remains supported for valid P2.
+        bringup_entry = http_root / "infiniband/bringup"
+        bringup_entry.mkdir(parents=True)
+        (http_root / "DAY0-Prepare/activate-project").symlink_to("proj-p2")
+        (bringup_entry / "99-output-bringup").symlink_to(
+            "../../DAY0-Prepare/activate-project/99-output-bringup"
+        )
+        with bs.acquire_bringup_lock(bringup_entry):
+            self.assertTrue(bs.is_bringup_running(p2))
+            self.assertTrue(bs.is_bringup_running(bringup_entry))
+            entry_loaded = bs.load_device_state(bringup_entry)
+            assert entry_loaded is not None
+            self.assertEqual(["ib-02"], list(entry_loaded["devices"].keys()))
+
+        # If active project points to P1 (whose 99-output-bringup is a cross-project symlink), entry link also fails closed.
+        (http_root / "DAY0-Prepare/activate-project").unlink()
+        (http_root / "DAY0-Prepare/activate-project").symlink_to("proj-p1")
+        with self.assertRaises(bs.DeviceStateError):
+            bs.load_device_state(bringup_entry)
 
 
 class BringupLockAndCollectionAvoidanceTests(unittest.TestCase):
@@ -497,14 +636,23 @@ class BringupLockAndCollectionAvoidanceTests(unittest.TestCase):
         self.assertFalse(bs.is_bringup_running(self.project))
 
     def test_collectable_ib_devices_during_bringup_filters_in_flight_only_when_locked(self) -> None:
+        import errno
+
         all_ib = ["IB-SW-01", "ib-sw-02", "ib-sw-03", "ib-sw-04", "ib-sw-05"]
 
-        # While locked before device-state.json exists (P1-P3 read-only precheck), returns full list.
+        # F3: While locked before device-state.json exists (or if moved away), emits warning and returns []!
+        missing_warnings: list[str] = []
         with bs.acquire_bringup_lock(self.project):
             self.assertEqual(
-                bs.collectable_ib_devices_during_bringup(self.project, all_ib),
-                all_ib,
+                bs.collectable_ib_devices_during_bringup(
+                    self.project,
+                    all_ib,
+                    on_warning=missing_warnings.append,
+                ),
+                [],
             )
+        self.assertEqual(len(missing_warnings), 1)
+        self.assertIn("missing", missing_warnings[0])
 
         doc = bs.create_initial_device_state(
             ib_devices=[
@@ -541,6 +689,7 @@ class BringupLockAndCollectionAvoidanceTests(unittest.TestCase):
                 [],
             )
 
+            # F3: Corrupt device-state.json while locked -> emits warning and returns [] (never all_ib!).
             warnings_seen: list[str] = []
             bs.device_state_path(self.project).write_text("{corrupt json\n", encoding="utf-8")
             self.assertEqual(
@@ -549,9 +698,39 @@ class BringupLockAndCollectionAvoidanceTests(unittest.TestCase):
                     all_ib,
                     on_warning=warnings_seen.append,
                 ),
-                all_ib,
+                [],
             )
             self.assertEqual(len(warnings_seen), 1)
+
+        # F3: PermissionError / unexpected OSError when probing .bringup.lock must NOT report "not running".
+        bs.write_device_state(self.project, doc)
+        real_open = bs.os.open
+        lock_target = (self.project.resolve() / "99-output-bringup/.bringup.lock")
+
+        def deny_lock_open(path, flags, *args, **kwargs):
+            if Path(path) == lock_target:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        perm_warnings: list[str] = []
+        with mock.patch.object(bs.os, "open", side_effect=deny_lock_open):
+            self.assertTrue(bs.is_bringup_running(self.project))
+            self.assertEqual(
+                bs.collectable_ib_devices_during_bringup(
+                    self.project,
+                    all_ib,
+                    on_warning=perm_warnings.append,
+                ),
+                [],
+            )
+        self.assertEqual(len(perm_warnings), 1)
+
+        # Once lock is genuinely unlocked and state is valid, full list resumes.
+        self.assertFalse(bs.is_bringup_running(self.project))
+        self.assertEqual(
+            bs.collectable_ib_devices_during_bringup(self.project, all_ib),
+            all_ib,
+        )
 
 
 class ProjectContractBiosAutoAndDynamicRootTests(unittest.TestCase):

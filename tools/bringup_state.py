@@ -127,12 +127,94 @@ def bringup_lock_path(project_dir: str | os.PathLike[str]) -> Path:
     return bringup_output_dir(project_dir) / BRINGUP_LOCK_FILENAME
 
 
+def _resolve_validated_bringup_dir(
+    project_dir: str | os.PathLike[str],
+    *,
+    create: bool,
+) -> Path | None:
+    """Resolve and validate <project>/99-output-bringup within its owning project root."""
+    raw_project = Path(project_dir)
+    if not os.path.lexists(raw_project):
+        if not create:
+            return None
+        raw_project.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        resolved_project = raw_project.resolve(strict=True)
+    except OSError as exc:
+        raise DeviceStateError(f"cannot resolve project directory {raw_project}: {exc}") from exc
+    if not resolved_project.is_dir():
+        raise DeviceStateError(f"project path is not a directory: {raw_project}")
+
+    candidate = resolved_project / BRINGUP_OUTPUT_DIRNAME
+
+    # Support repo-level entry symlink: <http_root>/infiniband/bringup/99-output-bringup
+    # -> ../../DAY0-Prepare/activate-project/99-output-bringup
+    if (
+        resolved_project.name == "bringup"
+        and resolved_project.parent.name == "infiniband"
+        and os.path.islink(candidate)
+    ):
+        http_root = resolved_project.parents[1]
+        day0_dir = http_root / "DAY0-Prepare"
+        pointer = day0_dir / "activate-project"
+        try:
+            resolved_day0 = day0_dir.resolve(strict=True)
+            active_project = pointer.resolve(strict=True)
+        except OSError as exc:
+            raise DeviceStateError(
+                f"dangling or invalid bringup entry symlink: {candidate}"
+            ) from exc
+        if active_project.parent != resolved_day0 or not active_project.is_dir():
+            raise DeviceStateError(
+                f"bringup entry symlink escapes DAY0-Prepare active project: {candidate}"
+            )
+        expected_target = active_project / BRINGUP_OUTPUT_DIRNAME
+        if os.path.islink(expected_target):
+            raise DeviceStateError(
+                f"project bringup output directory must not be a symlink: {expected_target}"
+            )
+        if not os.path.lexists(expected_target):
+            if not create:
+                return None
+            expected_target.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            resolved_out = candidate.resolve(strict=True)
+            expected_resolved = expected_target.resolve(strict=True)
+        except OSError as exc:
+            raise DeviceStateError(
+                f"cannot resolve bringup entry symlink {candidate}: {exc}"
+            ) from exc
+        if resolved_out != expected_resolved or not resolved_out.is_dir():
+            raise DeviceStateError(
+                f"bringup entry symlink {candidate} does not point to {expected_resolved}"
+            )
+        return resolved_out
+
+    if os.path.islink(candidate):
+        raise DeviceStateError(
+            f"project bringup output directory must not be a symlink: {candidate}"
+        )
+    if not os.path.lexists(candidate):
+        if not create:
+            return None
+        candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        st_dir = candidate.lstat()
+        resolved_out = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise DeviceStateError(f"cannot inspect bringup output directory {candidate}: {exc}") from exc
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise DeviceStateError(f"bringup output path is not a regular directory: {candidate}")
+    if resolved_out.parent != resolved_project or resolved_out != resolved_project / BRINGUP_OUTPUT_DIRNAME:
+        raise DeviceStateError(
+            f"bringup output directory {resolved_out} escapes project root {resolved_project}"
+        )
+    return resolved_out
+
+
 def _ensure_bringup_dir(project_dir: str | os.PathLike[str]) -> Path:
-    out_dir = bringup_output_dir(project_dir)
-    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    resolved = out_dir.resolve(strict=True)
-    if not resolved.is_dir():
-        raise DeviceStateError(f"bringup output path is not a directory: {out_dir}")
+    resolved = _resolve_validated_bringup_dir(project_dir, create=True)
+    assert resolved is not None
     return resolved
 
 
@@ -159,22 +241,54 @@ def acquire_bringup_lock(project_dir: str | os.PathLike[str]) -> BringupLock:
     return BringupLock(lock_file, fd)
 
 
-def is_bringup_running(project_dir: str | os.PathLike[str]) -> bool:
-    """Read-only non-blocking flock probe for an active bringup holder (Y21-1)."""
-    lock_file = bringup_lock_path(project_dir)
+def _probe_bringup_lock(project_dir: str | os.PathLike[str]) -> tuple[bool, str | None]:
+    """Return ``(locked_or_indeterminate, indeterminate_reason)`` for ``.bringup.lock``."""
     try:
-        fd = os.open(lock_file, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        return False
+        resolved_dir = _resolve_validated_bringup_dir(project_dir, create=False)
+    except (DeviceStateError, OSError) as exc:
+        return True, str(exc)
+    if resolved_dir is None:
+        return False, None
+
+    lock_file = resolved_dir / BRINGUP_LOCK_FILENAME
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
+        fd = os.open(lock_file, flags)
+    except FileNotFoundError:
+        return False, None
     except OSError as exc:
-        return exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
+        return True, f"cannot open {lock_file}: {exc}"
+
+    try:
+        st_lock = os.fstat(fd)
+        if not stat.S_ISREG(st_lock.st_mode):
+            return True, f"non-regular bringup lock {lock_file}"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True, None
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                return True, None
+            return True, f"flock probe failed on {lock_file}: {exc}"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False, None
     finally:
         os.close(fd)
-    return False
+
+
+def is_bringup_running(project_dir: str | os.PathLike[str]) -> bool:
+    """Read-only non-blocking flock probe for an active bringup holder (Y21-1).
+
+    Only ``FileNotFoundError`` or a clean non-blocking ``LOCK_SH`` acquisition proves
+    that no bringup instance holds the lock; ``PermissionError`` or unexpected probe
+    failures conservatively report ``True`` so callers never assume unlocked.
+    """
+    running, _indeterminate = _probe_bringup_lock(project_dir)
+    return running
 
 
 def _parse_timestamp_epoch(value: str | int | float | datetime) -> float:
@@ -497,13 +611,13 @@ def reconcile_stage_gates(
         for stage_name in IB_STAGES:
             stage = stages[stage_name]
             state = stage["state"]
-            if any_prior_manual:
-                if state in {STATE_READY, STATE_IN_PROGRESS}:
+            if any_prior_manual or not all_prior_finished:
+                if state in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED}:
+                    if state == STATE_FINISHED:
+                        stage["reason"] = ""
+                        stage["attempts"] = 0
                     stage["state"] = STATE_NOT_READY
-                    stage["updated_at"] = timestamp
-            elif not all_prior_finished:
-                if state in {STATE_READY, STATE_IN_PROGRESS}:
-                    stage["state"] = STATE_NOT_READY
+                    stage["next_at"] = None
                     stage["updated_at"] = timestamp
             else:
                 if state == STATE_NOT_READY and stage_name != IB_STAGES[0]:
@@ -540,8 +654,12 @@ def reconcile_stage_gates(
                 if upg["state"] == STATE_NOT_READY:
                     upg["state"] = STATE_READY
                     upg["updated_at"] = timestamp
-            elif upg["state"] in {STATE_READY, STATE_IN_PROGRESS}:
+            elif upg["state"] in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED}:
+                if upg["state"] == STATE_FINISHED:
+                    upg["reason"] = ""
+                    upg["attempts"] = 0
                 upg["state"] = STATE_NOT_READY
+                upg["next_at"] = None
                 upg["updated_at"] = timestamp
             if ha["state"] != STATE_FINISHED:
                 ha["state"] = STATE_FINISHED
@@ -555,8 +673,12 @@ def reconcile_stage_gates(
                 if col["state"] == STATE_NOT_READY:
                     col["state"] = STATE_READY
                     col["updated_at"] = timestamp
-            elif col["state"] in {STATE_READY, STATE_IN_PROGRESS}:
+            elif col["state"] in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED}:
+                if col["state"] == STATE_FINISHED:
+                    col["reason"] = ""
+                    col["attempts"] = 0
                 col["state"] = STATE_NOT_READY
+                col["next_at"] = None
                 col["updated_at"] = timestamp
     elif mode == "ha" and len(ufm_entries) == 2:
         # Step 2a: individual config -> upgrade progression per node.
@@ -570,8 +692,12 @@ def reconcile_stage_gates(
                 if upg["state"] == STATE_NOT_READY:
                     upg["state"] = STATE_READY
                     upg["updated_at"] = timestamp
-            elif upg["state"] in {STATE_READY, STATE_IN_PROGRESS}:
+            elif upg["state"] in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED}:
+                if upg["state"] == STATE_FINISHED:
+                    upg["reason"] = ""
+                    upg["attempts"] = 0
                 upg["state"] = STATE_NOT_READY
+                upg["next_at"] = None
                 upg["updated_at"] = timestamp
 
             if cfg_state == STATE_MANUAL:
@@ -585,6 +711,13 @@ def reconcile_stage_gates(
         # Step 2b: paired HA gate across primary and secondary.
         for host, entry in ufm_entries:
             ha = entry["stages"]["ha"]
+            if not both_pre_ha_finished and ha["state"] == STATE_FINISHED:
+                ha["state"] = STATE_NOT_READY
+                ha["reason"] = ""
+                ha["attempts"] = 0
+                ha["next_at"] = None
+                ha.pop("peer_blocked", None)
+                ha["updated_at"] = timestamp
             if manual_pre_ha:
                 if ha["state"] != STATE_FINISHED and (
                     ha["state"] != STATE_MANUAL or ha.get("peer_blocked")
@@ -627,8 +760,12 @@ def reconcile_stage_gates(
                 if col["state"] == STATE_NOT_READY:
                     col["state"] = STATE_READY
                     col["updated_at"] = timestamp
-            elif col["state"] in {STATE_READY, STATE_IN_PROGRESS}:
+            elif col["state"] in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED}:
+                if col["state"] == STATE_FINISHED:
+                    col["reason"] = ""
+                    col["attempts"] = 0
                 col["state"] = STATE_NOT_READY
+                col["next_at"] = None
                 col["updated_at"] = timestamp
 
     document["updated_at"] = timestamp
@@ -758,25 +895,16 @@ def validate_device_state(document: object) -> dict[str, object]:
         elif "role" in raw_entry and raw_entry["role"] is not None:
             raise DeviceStateError(f"IB device {host} must not declare UFM role")
 
-        # Validate stage-chain order invariants per device.
-        for idx, stage_name in enumerate(expected_stages):
-            st = normalized_stages[stage_name]["state"]
-            if st in {STATE_READY, STATE_IN_PROGRESS} and idx > 0:
-                prior_names = expected_stages[:idx]
-                if any(normalized_stages[p]["state"] != STATE_FINISHED for p in prior_names):
-                    raise DeviceStateError(
-                        f"device {host}.{stage_name} cannot be {st} before prior stages finish"
-                    )
-
         normalized_devices[host] = dev_record
 
     # Validate UFM cluster metadata & two-node HA gate invariant.
     if len(ufm_by_host) > 2:
         raise DeviceStateError("UFM supports at most 2 nodes in device-state")
     raw_cluster = document.get("ufm_cluster")
+    is_single_ufm = len(ufm_by_host) == 1
     if len(ufm_by_host) == 0:
         ufm_cluster = {"mode": "none", "primary": None, "secondary": None}
-    elif len(ufm_by_host) == 1:
+    elif is_single_ufm:
         only_host = next(iter(ufm_by_host))
         ufm_cluster = {"mode": "single", "primary": only_host, "secondary": None}
     else:
@@ -792,7 +920,7 @@ def validate_device_state(document: object) -> dict[str, object]:
         )
         for host, dev in ufm_by_host.items():
             ha_state = dev["stages"]["ha"]["state"]
-            if ha_state in {STATE_READY, STATE_IN_PROGRESS} and not both_ready_for_ha:
+            if ha_state in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED} and not both_ready_for_ha:
                 raise DeviceStateError(
                     f"UFM {host}.ha cannot be {ha_state} until both primary and secondary "
                     "finish config and upgrade"
@@ -802,6 +930,28 @@ def validate_device_state(document: object) -> dict[str, object]:
             raise DeviceStateError("ufm_cluster must be mapping")
         if raw_cluster.get("mode") not in {None, ufm_cluster["mode"]}:
             raise DeviceStateError("ufm_cluster.mode disagrees with UFM device entries")
+
+    # Validate stage-chain order invariants per device (including STATE_FINISHED).
+    for host, dev_record in normalized_devices.items():
+        dev_family = str(dev_record["family"])
+        expected_stages = FAMILY_STAGES[dev_family]
+        dev_stages = dev_record["stages"]
+        assert isinstance(dev_stages, dict)
+        for idx, stage_name in enumerate(expected_stages):
+            st = dev_stages[stage_name]["state"]
+            if st in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED} and idx > 0:
+                if (
+                    dev_family == FAMILY_UFM
+                    and stage_name == "ha"
+                    and is_single_ufm
+                    and st == STATE_FINISHED
+                ):
+                    continue
+                prior_names = expected_stages[:idx]
+                if any(dev_stages[p]["state"] != STATE_FINISHED for p in prior_names):
+                    raise DeviceStateError(
+                        f"device {host}.{stage_name} cannot be {st} before prior stages finish"
+                    )
 
     normalized_doc: dict[str, object] = {
         "schema_version": STATE_SCHEMA_VERSION,
@@ -818,7 +968,10 @@ def validate_device_state(document: object) -> dict[str, object]:
 
 def load_device_state(project_dir: str | os.PathLike[str]) -> dict[str, object] | None:
     """Read and validate <project>/99-output-bringup/device-state.json, or return None if absent."""
-    path = device_state_path(project_dir)
+    resolved_dir = _resolve_validated_bringup_dir(project_dir, create=False)
+    if resolved_dir is None:
+        return None
+    path = resolved_dir / DEVICE_STATE_FILENAME
     if not os.path.lexists(path):
         return None
     try:
@@ -953,10 +1106,33 @@ def update_stage_state(
         raise DeviceStateError("increment_attempts must be boolean")
 
     dev = devices[validated_host]
-    family = dev["family"]
+    family = str(dev["family"])
     expected_stages = FAMILY_STAGES[family]
     if stage not in expected_stages:
         raise DeviceStateError(f"stage {stage!r} is invalid for family {family!r}")
+
+    if state in {STATE_READY, STATE_IN_PROGRESS, STATE_FINISHED}:
+        stage_idx = expected_stages.index(stage)
+        is_single_ufm = working["ufm_cluster"]["mode"] == "single"  # type: ignore[index]
+        if stage_idx > 0 and not (
+            family == FAMILY_UFM and stage == "ha" and is_single_ufm and state == STATE_FINISHED
+        ):
+            prior_names = expected_stages[:stage_idx]
+            if any(dev["stages"][p]["state"] != STATE_FINISHED for p in prior_names):
+                raise DeviceStateError(
+                    f"device {validated_host}.{stage} cannot be {state} before prior stages finish"
+                )
+        if family == FAMILY_UFM and stage == "ha" and not is_single_ufm:
+            ufm_peers = [d for d in devices.values() if d["family"] == FAMILY_UFM]
+            if any(
+                d["stages"]["config"]["state"] != STATE_FINISHED
+                or d["stages"]["upgrade"]["state"] != STATE_FINISHED
+                for d in ufm_peers
+            ):
+                raise DeviceStateError(
+                    f"UFM {validated_host}.ha cannot be {state} until both primary and secondary "
+                    "finish config and upgrade"
+                )
 
     timestamp = utc_now_iso(now)
     stage_entry = dev["stages"][stage]
@@ -1151,11 +1327,13 @@ def collectable_ib_devices_during_bringup(
 ) -> list[str]:
     """Return IB hostnames safe for switch-collection-worker while bringup may be active (BU1.5).
 
-    - When ``.bringup.lock`` is NOT held, returns *all_ib_hostnames* unchanged.
-    - When ``.bringup.lock`` IS held, returns only devices that either completed
-      all stages in ``device-state.json`` or are outside bringup's scope.
-    - If ``device-state.json`` is missing or corrupt, emits optional *on_warning*
-      and falls back to *all_ib_hostnames* so monitoring is never bricked.
+    - When ``.bringup.lock`` is NOT held (explicitly absent or non-blocking probe unlocked),
+      returns *all_ib_hostnames* unchanged.
+    - When ``.bringup.lock`` IS held (or lock probe is indeterminate), returns only devices
+      that either completed all stages in ``device-state.json`` or are outside bringup's scope.
+    - If ``.bringup.lock`` is held/indeterminate and ``device-state.json`` is missing or
+      unreadable/corrupt, emits *on_warning* and returns ``[]`` so in-flight switches are
+      never collected while bringup owns the lock.
     """
     normalized: list[str] = []
     seen: set[str] = set()
@@ -1166,18 +1344,28 @@ def collectable_ib_devices_during_bringup(
             seen.add(folded)
             normalized.append(host)
 
-    if not is_bringup_running(project_dir):
+    running, probe_error = _probe_bringup_lock(project_dir)
+    if not running:
         return normalized
+    if probe_error is not None:
+        if on_warning is not None:
+            on_warning(f"bringup lock probe indeterminate during collection check: {probe_error}")
+        return []
 
     try:
         state_doc = load_device_state(project_dir)
     except (DeviceStateError, OSError) as exc:
         if on_warning is not None:
             on_warning(f"bringup state unreadable during collection check: {exc}")
-        return normalized
+        return []
 
     if state_doc is None:
-        return normalized
+        if on_warning is not None:
+            on_warning(
+                "bringup lock is held but device-state.json is missing; "
+                "skipping IB collection for this cycle"
+            )
+        return []
 
     devices = state_doc["devices"]
     assert isinstance(devices, dict)

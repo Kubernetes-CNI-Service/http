@@ -281,4 +281,3 @@ def parse_nvue_table(text, required_headers=()):
             f"NVUE table header not found for required columns: {', '.join(required)}"
         )
     raise ValueError("NVUE table header not found")
-

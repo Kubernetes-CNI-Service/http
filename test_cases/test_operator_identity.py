@@ -427,6 +427,23 @@ class ModuleContractTests(unittest.TestCase):
                 names.add(node.module.split(".")[0])
         self.assertLessEqual(names, {"__future__", "json", "os", "pwd", "signal", "subprocess", "sys", "typing"})
 
+    def test_strict_deployment_lock_ignores_env_override_and_rejects_relative_override(self):
+        sys_lock = Path("/run/http-ztp/deployment.lock")
+        self.assertEqual(
+            sys_lock,
+            OI.resolve_deployment_lock_path(
+                allow_local_fallback=False,
+                platform_name="linux",
+                euid=0,
+                environ={"HTTP_ZTP_DEPLOYMENT_LOCK": "example.lock"},
+            ),
+        )
+        with self.assertRaises(ValueError):
+            OI.resolve_deployment_lock_path(
+                allow_local_fallback=True,
+                environ={"HTTP_ZTP_DEPLOYMENT_LOCK": "example.lock"},
+            )
+
 
 class OperatorEnvironmentPipeWorkflowTests(unittest.TestCase):
     """Q-060 / r515 §9: real exec/wait, original reader, independent public input."""

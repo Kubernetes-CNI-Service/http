@@ -344,7 +344,8 @@ class OperatorIdentityTreeAndLockDirectTests(unittest.TestCase):
                 system_lock_path=absent_sys_lock,
             ),
         )
-        # Strict mode (allow_local_fallback=False) never falls back to the tree lock.
+        # Strict mode (allow_local_fallback=False) never falls back to the tree lock
+        # and ignores HTTP_ZTP_DEPLOYMENT_LOCK environment overrides (W4-lock).
         self.assertEqual(
             absent_sys_lock,
             self.oi.resolve_deployment_lock_path(
@@ -356,6 +357,25 @@ class OperatorIdentityTreeAndLockDirectTests(unittest.TestCase):
                 system_lock_path=absent_sys_lock,
             ),
         )
+        for ignored_env in ("example.lock", str(self.base / "override.lock")):
+            self.assertEqual(
+                absent_sys_lock,
+                self.oi.resolve_deployment_lock_path(
+                    fake_tree,
+                    allow_local_fallback=False,
+                    platform_name="linux",
+                    euid=0,
+                    environ={"HTTP_ZTP_DEPLOYMENT_LOCK": ignored_env},
+                    system_lock_path=absent_sys_lock,
+                ),
+            )
+        # Fallback mode rejects relative HTTP_ZTP_DEPLOYMENT_LOCK paths.
+        with self.assertRaises(ValueError):
+            self.oi.resolve_deployment_lock_path(
+                fake_tree,
+                allow_local_fallback=True,
+                environ={"HTTP_ZTP_DEPLOYMENT_LOCK": "example.lock"},
+            )
 
     def test_resolve_http_root_deduces_from_anchor_without_var_www_html(self):
         self.assertEqual(ROOT, self.oi.resolve_http_root())
@@ -576,42 +596,199 @@ class ControlAuthRoleMatrixDirectTests(unittest.TestCase):
             ).http_status,
         )
 
-    def test_migrate_legacy_auth_file_preserves_rotated_nvis_verifier(self):
+    def test_migrate_legacy_auth_file_preserves_rotated_verifiers_and_flags_factory_users(self):
+        factory_lines = self.auth.FACTORY_RECORDS.splitlines(keepends=True)
+        factory_nvis_line = factory_lines[0]
+        factory_admin_hash = factory_lines[1].decode("ascii").strip().split(":", 1)[1]
+        factory_nvis_hash = factory_nvis_line.decode("ascii").strip().split(":", 1)[1]
+        factory_cumulus_as_admin = f"cumulus:{factory_admin_hash}\n".encode("ascii")
+
+        rotated_nvis = _synthetic_bcrypt_line("nvis", "R")
+        rotated_nvis_hash = rotated_nvis.decode("ascii").strip().split(":", 1)[1]
+        rotated_cumulus = _synthetic_bcrypt_line("cumulus", "L")
+        rotated_cumulus_hash = rotated_cumulus.decode("ascii").strip().split(":", 1)[1]
+
+        cases = (
+            (
+                "both-rotated",
+                rotated_nvis + rotated_cumulus,
+                rotated_nvis_hash,
+                rotated_cumulus_hash,
+                False,
+                [],
+            ),
+            (
+                "nvis-rotated-cumulus-factory",
+                rotated_nvis + factory_cumulus_as_admin,
+                rotated_nvis_hash,
+                factory_admin_hash,
+                True,
+                ["admin"],
+            ),
+            (
+                "cumulus-rotated-nvis-factory",
+                factory_nvis_line + rotated_cumulus,
+                factory_nvis_hash,
+                rotated_cumulus_hash,
+                True,
+                ["nvis"],
+            ),
+            (
+                "all-factory",
+                factory_nvis_line + factory_cumulus_as_admin,
+                factory_nvis_hash,
+                factory_admin_hash,
+                True,
+                ["nvis", "admin"],
+            ),
+        )
+
+        for label, legacy_bytes, exp_nvis, exp_admin, exp_factory_active, exp_factory_users in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                auth_dir = Path(tmp) / "etc-http-ztp"
+                auth_dir.mkdir(mode=0o750)
+                auth_file = auth_dir / "control-users.htpasswd"
+                uid, gid = os.getuid(), os.getgid()
+                auth_file.write_bytes(legacy_bytes)
+                auth_file.chmod(0o640)
+
+                with self.assertRaisesRegex(self.auth.ControlAuthError, "cumulus|users"):
+                    self.auth.validate_auth_file(auth_file, required_uid=uid, required_gid=gid)
+
+                import io
+                from contextlib import redirect_stderr, redirect_stdout
+
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc = self.auth.main(
+                        ["migrate"], auth_path=auth_file, required_uid=uid, required_gid=gid
+                    )
+                self.assertEqual(0, rc)
+                migrated = json.loads(out_buf.getvalue())
+                self.assertEqual(
+                    {
+                        "migrated": True,
+                        "valid": True,
+                        "factory_records_active": exp_factory_active,
+                        "factory_users": exp_factory_users,
+                    },
+                    migrated,
+                )
+                if exp_factory_active:
+                    self.assertIn("WARNING:", err_buf.getvalue())
+                    for uname in exp_factory_users:
+                        self.assertIn(uname, err_buf.getvalue())
+                else:
+                    self.assertEqual("", err_buf.getvalue())
+
+                snapshot = self.auth.validate_auth_file(
+                    auth_file, required_uid=uid, required_gid=gid
+                )
+                self.assertEqual(set(self.auth.USERS), set(snapshot.records))
+                self.assertEqual(exp_nvis, snapshot.records["nvis"])
+                self.assertEqual(exp_admin, snapshot.records["admin"])
+
+                # Idempotent second call preserves exact bytes, inodes, and factory_users report.
+                before_stat = auth_file.stat()
+                second = self.auth.migrate_legacy_auth_file(
+                    auth_file, required_uid=uid, required_gid=gid
+                )
+                after_stat = auth_file.stat()
+                self.assertEqual(
+                    {
+                        "migrated": False,
+                        "valid": True,
+                        "factory_records_active": exp_factory_active,
+                        "factory_users": exp_factory_users,
+                    },
+                    second,
+                )
+                self.assertEqual(before_stat.st_ino, after_stat.st_ino)
+
+    def test_recover_monitor_authority_precheck_preserves_unknown_files_and_hardlinked_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
-            auth_dir = Path(tmp) / "etc-http-ztp"
-            auth_dir.mkdir(mode=0o750)
-            auth_file = auth_dir / "control-users.htpasswd"
+            boundary = Path(tmp).resolve() / "auth-boundary"
+            parent = boundary / "var/lib"
+            parent.mkdir(parents=True)
+            boundary.chmod(0o700)
+            (boundary / "var").chmod(0o755)
+            parent.chmod(0o755)
+            authority = parent / "http-ztp-monitor-auth"
             uid, gid = os.getuid(), os.getgid()
-            rotated_nvis = _synthetic_bcrypt_line("nvis", "R")
-            legacy_cumulus = _synthetic_bcrypt_line("cumulus", "L")
-            auth_file.write_bytes(rotated_nvis + legacy_cumulus)
-            auth_file.chmod(0o640)
+            opts = {
+                "authority_boundary": boundary,
+                "required_root_uid": uid,
+                "required_root_gid": gid,
+                "required_web_uid": uid,
+                "required_web_gid": gid,
+            }
 
-            with self.assertRaisesRegex(self.auth.ControlAuthError, "cumulus|users"):
-                self.auth.validate_auth_file(auth_file, required_uid=uid, required_gid=gid)
+            with mock.patch.object(self.auth.os, "geteuid", return_value=uid):
+                self.auth.provision_monitor_authority(authority, **opts)
+                lock_path = authority / "status.lock"
+                cache_dir = authority / "monitor-auth"
+                cache_file = cache_dir / "factory-status.json"
 
-            migrated = self.auth.migrate_legacy_auth_file(
-                auth_file, required_uid=uid, required_gid=gid
-            )
-            self.assertTrue(migrated["migrated"])
-            self.assertTrue(migrated["valid"])
-            self.assertFalse(migrated["factory_records_active"])
+                # Scenario 1 (F1): unknown operator-note.txt inside monitor-auth/ alongside corrupt state.
+                lock_path.write_bytes(b"bad-lock\n")
+                cache_file.write_bytes(b"bad-cache")
+                cache_file.chmod(0o600)
+                note = cache_dir / "operator-note.txt"
+                note.write_bytes(b"keep-note")
+                note.chmod(0o600)
 
-            snapshot = self.auth.validate_auth_file(
-                auth_file, required_uid=uid, required_gid=gid
-            )
-            self.assertEqual(set(self.auth.USERS), set(snapshot.records))
-            self.assertEqual(
-                rotated_nvis.decode("ascii").strip().split(":", 1)[1],
-                snapshot.records["nvis"],
-            )
+                with self.assertRaises(self.auth.ControlAuthError):
+                    self.auth.attest_monitor_authority(authority, **opts)
+                with self.assertRaisesRegex(self.auth.ControlAuthError, "unknown entry"):
+                    self.auth.recover_monitor_authority(authority, **opts)
 
-            # Idempotent second call when already migrated.
-            second = self.auth.migrate_legacy_auth_file(
-                auth_file, required_uid=uid, required_gid=gid
-            )
-            self.assertFalse(second["migrated"])
-            self.assertTrue(second["valid"])
+                self.assertTrue(note.is_file(), "recover_monitor_authority must not delete unknown file")
+                self.assertEqual(b"keep-note", note.read_bytes())
+                self.assertEqual(b"bad-lock\n", lock_path.read_bytes())
+                self.assertEqual(b"bad-cache", cache_file.read_bytes())
+                note.unlink()
+
+                # Scenario 2 (F1): hardlinked status.lock (st_nlink > 1) with alias outside authority root.
+                external_alias = Path(tmp).resolve() / "external-lock-hardlink"
+                os.link(lock_path, external_alias)
+                self.assertEqual(2, lock_path.lstat().st_nlink)
+
+                with self.assertRaises(self.auth.ControlAuthError):
+                    self.auth.attest_monitor_authority(authority, **opts)
+                with self.assertRaisesRegex(self.auth.ControlAuthError, "lock metadata"):
+                    self.auth.recover_monitor_authority(authority, **opts)
+
+                self.assertEqual(b"bad-lock\n", external_alias.read_bytes())
+                self.assertEqual(9, external_alias.lstat().st_size)
+                self.assertEqual(b"bad-cache", cache_file.read_bytes())
+                external_alias.unlink()
+
+                # Scenario 3 (F1): once structural anomaly is cleared, interrupted repair retries cleanly.
+                real_unlink = os.unlink
+
+                def fail_first_unlink(target_path, *args, **kwargs):
+                    raise OSError("simulated unlink interruption")
+
+                import io
+                from contextlib import redirect_stderr
+
+                with mock.patch.object(self.auth.os, "unlink", side_effect=fail_first_unlink):
+                    with redirect_stderr(io.StringIO()), self.assertRaises(self.auth.ControlAuthError):
+                        self.auth.recover_monitor_authority(authority, **opts)
+                self.assertIs(self.auth.os.unlink, real_unlink)
+                with self.assertRaises(self.auth.ControlAuthError):
+                    self.auth.attest_monitor_authority(authority, **opts)
+
+                with redirect_stderr(io.StringIO()):
+                    recovered = self.auth.recover_monitor_authority(authority, **opts)
+                self.assertEqual(
+                    {"cleanup": "complete", "recovery_committed": True, "restart_allowed": True},
+                    recovered,
+                )
+                self.assertEqual(b"", lock_path.read_bytes())
+                self.assertFalse(cache_file.exists())
+                self.auth.attest_monitor_authority(authority, **opts)
 
 
 class MicroKernelCrossScriptWorkflowTests(unittest.TestCase):
@@ -710,6 +887,50 @@ class MicroKernelCrossScriptWorkflowTests(unittest.TestCase):
         )
         self.assertTrue(ok_nvis_post)
         self.assertEqual(200, code_nvis_post)
+
+        # Real CLI workflow for Monitor authority recovery precheck (F1):
+        with tempfile.TemporaryDirectory() as auth_tmp:
+            boundary = Path(auth_tmp).resolve() / "cli-boundary"
+            parent = boundary / "var/lib"
+            parent.mkdir(parents=True)
+            boundary.chmod(0o700)
+            (boundary / "var").chmod(0o755)
+            parent.chmod(0o755)
+            authority = parent / "http-ztp-monitor-auth"
+            uid, gid = os.getuid(), os.getgid()
+            real_recover = control_auth.recover_monitor_authority
+            with mock.patch.object(control_auth.os, "geteuid", return_value=uid), mock.patch.object(
+                control_auth,
+                "recover_monitor_authority",
+                side_effect=lambda: real_recover(
+                    authority,
+                    authority_boundary=boundary,
+                    required_root_uid=uid,
+                    required_root_gid=gid,
+                    required_web_uid=uid,
+                    required_web_gid=gid,
+                ),
+            ):
+                control_auth.provision_monitor_authority(
+                    authority,
+                    authority_boundary=boundary,
+                    required_root_uid=uid,
+                    required_root_gid=gid,
+                    required_web_uid=uid,
+                    required_web_gid=gid,
+                )
+                note = authority / "monitor-auth/operator-note.txt"
+                note.write_bytes(b"9-byte-nt")
+                note.chmod(0o600)
+                import io
+                from contextlib import redirect_stderr, redirect_stdout
+
+                out_s, err_s = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_s), redirect_stderr(err_s):
+                    rc_rec = loaded_shell.main(["monitor-authority-recover"])
+                self.assertEqual(1, rc_rec)
+                self.assertEqual("", out_s.getvalue())
+                self.assertEqual(b"9-byte-nt", note.read_bytes())
 
     def test_operator_tree_lock_atomic_and_nvue_table_end_to_end_workflow(self):
         import operator_identity

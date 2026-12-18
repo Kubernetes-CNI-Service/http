@@ -400,16 +400,19 @@ def resolve_deployment_lock_path(http_root=None, *, allow_local_fallback: bool =
                                  environ: Mapping[str, str] | None = None,
                                  system_lock_path=None):
     """Return ``/run/http-ztp/deployment.lock`` on Linux management hosts or local fallback."""
-    env_map = os.environ if environ is None else environ
-    override = env_map.get(DEPLOYMENT_LOCK_ENV, "").strip()
-    if override:
-        return _make_path(override)
-
     sys_lock = (
         SYSTEM_DEPLOYMENT_LOCK_PATH if system_lock_path is None else _make_path(system_lock_path)
     )
     if not allow_local_fallback:
         return sys_lock
+
+    env_map = os.environ if environ is None else environ
+    override = env_map.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if override:
+        override_path = _make_path(override)
+        if not override_path.is_absolute():
+            raise ValueError(f"{DEPLOYMENT_LOCK_ENV} must be an absolute path: {override!r}")
+        return override_path
 
     plat = sys.platform if platform_name is None else platform_name
     uid = os.geteuid() if euid is None else euid
@@ -417,4 +420,3 @@ def resolve_deployment_lock_path(http_root=None, *, allow_local_fallback: bool =
         return sys_lock
     root = resolve_http_root() if http_root is None else resolve_http_root(http_root)
     return root / ".deployment.lock"
-
