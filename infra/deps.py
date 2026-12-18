@@ -44,6 +44,10 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools import cli_args  # noqa: E402
+
 TABLE_RELATIVE = "infra/dependencies.json"
 EXIT_OK = 0
 EXIT_PROBLEM = 1
@@ -56,6 +60,9 @@ TARGET_KINDS = frozenset({"container-venv", "apt", "venv", "user-site", "ci"})
 FILE_FORMATS = frozenset({"hashed", "pins", "lower-bounds"})
 COPY_KINDS = frozenset({"pins", "import-map", "names", "requirement-path", "apt",
                         "dockerfile-apt", "venv-path"})
+WORKSTATION_PYTHON_VERSIONS = ("3.9", "3.10", "3.11", "3.12", "3.13")
+OFFLINE_DEFAULT_SETS = ("toplevel-5", "fabricstudio", "ibsw-upgrade", "issue-tracker-engine")
+INSTALL_TARGET_CHOICES = ("venv-ibsw-upgrade", "venv-cabletracker", "venv-fabricstudio", "fabricstudio")
 IDENTITY_PROBE = (
     "# deps-identity\n"
     "import json, platform, sys\n"
@@ -637,11 +644,30 @@ def _check_python(table: dict, target_name: str, target: dict, report: Report) -
             report.add(target_name, "ok" if actual == version else "info", f"python {name}=={actual}", detail)
 
 
+def is_supported_workstation_python(version: object = None) -> bool:
+    """Return True when `version` is within supported workstation CPython 3.9..3.13."""
+    if version is None:
+        ver_str = "%d.%d" % sys.version_info[:2]
+    elif isinstance(version, tuple):
+        ver_str = "%d.%d" % (int(version[0]), int(version[1]))
+    else:
+        ver_str = ".".join(str(version).strip().split(".")[:2])
+    return ver_str in WORKSTATION_PYTHON_VERSIONS
+
+
+def platform_python_version(platform_name: str) -> str:
+    """Extract `major.minor` (e.g. `3.12`) from a table platform tag like `linux-cp312-x86_64`."""
+    match = re.search(r"-cp(\d)(\d+)-", f"-{platform_name}-")
+    return f"{match.group(1)}.{match.group(2)}" if match else ""
+
+
 def _check_interpreter(target_name: str, target: dict, report: Report) -> None:
     version = "%d.%d" % sys.version_info[:2]
     wanted = target.get("python")
-    allowed = wanted if isinstance(wanted, list) else [wanted]
-    if wanted and version not in allowed:
+    allowed = list(wanted) if isinstance(wanted, list) else ([wanted] if wanted else [])
+    if target["kind"] in ("user-site", "ci"):
+        allowed = list(dict.fromkeys([*allowed, *WORKSTATION_PYTHON_VERSIONS]))
+    if allowed and version not in allowed:
         report.add(target_name, "mismatch", "python version", f"running {version}, target needs {' or '.join(allowed)}")
     interpreter = target.get("interpreter")
     # Only the container venv has a fixed path; /usr/bin/python3 is a shim on macOS whose
@@ -753,7 +779,14 @@ def venv_distributions(site_packages: Path) -> dict:
     return found
 
 
-def check_venv_target(table: dict, target_name: str, report: Report, *, import_probe: bool = True) -> None:
+def check_venv_target(
+    table: dict,
+    target_name: str,
+    report: Report,
+    *,
+    import_probe: bool = True,
+    allow_workstation_wheelhouse: bool = False,
+) -> None:
     target = table["targets"][target_name]
     venv = venv_path(target)
     fix = f"python3 infra/deps.py install --target {target_name}"
@@ -779,9 +812,13 @@ def check_venv_target(table: dict, target_name: str, report: Report, *, import_p
         return
     site_python = ".".join(version.split(".")[:2]) or target["python"]
     if venv_platform not in target["platforms"]:
-        report.add(target_name, "mismatch", "venv python",
-                   f"its interpreter is {venv_platform} (pyvenv.cfg version {version or 'unknown'}), not a platform "
-                   f"of this target: {', '.join(target['platforms'])}", f"recreate the venv: {fix}")
+        py_ver = platform_python_version(venv_platform)
+        if allow_workstation_wheelhouse and is_supported_workstation_python(py_ver):
+            site_python = py_ver or site_python
+        else:
+            report.add(target_name, "mismatch", "venv python",
+                       f"its interpreter is {venv_platform} (pyvenv.cfg version {version or 'unknown'}), not a platform "
+                       f"of this target: {', '.join(target['platforms'])}", f"recreate the venv: {fix}")
     else:
         wanted = venv_variant(target, venv_platform)[0]
         if not (version == wanted or version.startswith(wanted + ".")):
@@ -819,6 +856,71 @@ def check_venv_target(table: dict, target_name: str, report: Report, *, import_p
             report.add(target_name, "error", "import probe", tail[0][:300], fix)
         else:
             report.add(target_name, "ok", "import probe", ", ".join(modules))
+
+
+def check_set_venv(
+    table: dict,
+    label: str,
+    venv: Path,
+    set_names: list,
+    report: Report,
+    *,
+    import_probe: bool = True,
+) -> None:
+    """Verify an offline venv built from one or more `python_sets` across Python 3.9..3.13."""
+    fix = f"python3 infra/deps.py install --set {' --set '.join(set_names)} --wheelhouse <dir>"
+    if not (venv / "pyvenv.cfg").is_file():
+        report.add(label, "missing", f"venv {venv}", "not created", fix)
+        return
+    cfg = read_pyvenv_cfg(venv)
+    version = cfg.get("version") or cfg.get("version_info") or ""
+    python = venv / "bin" / "python"
+    if not (python.exists() and os.access(python, os.X_OK)):
+        report.add(label, "missing", f"{python}", interpreter_problem(python), f"recreate the venv: {fix}")
+        return
+    try:
+        venv_platform = probe_platform(str(python))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+        report.add(label, "error", "venv python", f"cannot identify {python}: {exc}", f"recreate the venv: {fix}")
+        return
+    py_ver = platform_python_version(venv_platform)
+    if not is_supported_workstation_python(py_ver):
+        report.add(label, "mismatch", "venv python",
+                   f"interpreter {venv_platform} uses unsupported Python {py_ver or 'unknown'}; "
+                   f"supported: {', '.join(WORKSTATION_PYTHON_VERSIONS)}", f"recreate the venv: {fix}")
+    site_python = ".".join(version.split(".")[:2]) or py_ver
+    installed = venv_distributions(venv_site_packages(venv, site_python))
+    expected_names = set_distributions(table, set_names)
+    problems = 0
+    for name in expected_names:
+        expected = table["python_distributions"][name]["version"]
+        actual = installed.get(name)
+        if actual is None:
+            problems += 1
+            report.add(label, "missing", f"python {name}=={expected}", "not installed in the venv", fix)
+        elif actual != expected:
+            problems += 1
+            report.add(label, "mismatch", f"python {name}", f"venv {actual}, table {expected}", fix)
+        else:
+            report.add(label, "ok", f"python {name}=={actual}")
+    allowed = set(expected_names) | VENV_BASE_DISTRIBUTIONS
+    for name in sorted(set(installed) - allowed):
+        problems += 1
+        report.add(label, "unexpected", f"python {name}=={installed[name]}", "not in the requested set(s)",
+                   f"recreate the venv: {fix}")
+    modules = []
+    for set_name in set_names:
+        for mod in table["python_sets"][set_name].get("import_probe", []):
+            if mod not in modules:
+                modules.append(mod)
+    if import_probe and modules and not problems:
+        result = subprocess.run([str(python), "-I", "-c", IMPORT_PROBE, *modules], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, check=False)
+        if result.returncode:
+            tail = result.stdout.strip().splitlines()[-1:] or ["no output"]
+            report.add(label, "error", "import probe", tail[0][:300], fix)
+        else:
+            report.add(label, "ok", "import probe", ", ".join(modules))
 
 
 def default_targets(table: dict) -> list:
@@ -894,45 +996,262 @@ def half_built(venv: Path, target_name: str, problem: str) -> int:
     return EXIT_PROBLEM
 
 
-def install(root: Path, table: dict, target_name: str, python: str, dry_run: bool) -> int:
-    target = table["targets"][target_name]
-    problem = root_home_problem()
-    if problem:
-        print(f"[ERROR] {problem}", file=sys.stderr)
+def validate_wheelhouse_dir(raw_path: object) -> Path:
+    """Validate `<dir>` is an existing, readable directory and return its canonical `Path`."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise ValueError("wheelhouse directory path must not be empty")
+    candidate = Path(cleaned).expanduser()
+    if not candidate.exists():
+        raise ValueError(f"wheelhouse directory does not exist: {candidate}")
+    if not candidate.is_dir():
+        raise ValueError(f"wheelhouse path is not a directory: {candidate}")
+    try:
+        resolved = candidate.resolve(strict=True)
+        os.listdir(resolved)
+    except OSError as exc:
+        raise ValueError(f"wheelhouse directory is not readable: {candidate} ({exc})") from exc
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        raise ValueError(f"wheelhouse directory lacks read/traverse permission: {resolved}")
+    return resolved
+
+
+def scan_wheelhouse(wheelhouse_dir: Path) -> dict:
+    """Return `{(canonical_name, version): [Path, ...]}` for readable `.whl` files in `wheelhouse_dir`."""
+    found: dict = {}
+    for entry in sorted(wheelhouse_dir.iterdir()):
+        if entry.suffix.lower() != ".whl" or not entry.is_file() or not os.access(entry, os.R_OK):
+            continue
+        parts = entry.name[:-4].split("-")
+        if len(parts) not in (5, 6) or not parts[0] or not parts[1]:
+            continue
+        found.setdefault((canonical(parts[0]), parts[1]), []).append(entry)
+    return found
+
+
+def resolve_offline_pins(table: dict, *, target_name: str | None = None, set_names=()) -> list:
+    """Resolve ordered `[(canonical_name, exact_version), ...]` from `infra/dependencies.json`."""
+    ordered_names = []
+    if target_name:
+        if target_name in table["targets"]:
+            for name in target_distributions(table, table["targets"][target_name]):
+                if name not in ordered_names:
+                    ordered_names.append(name)
+        elif target_name in ("fabricstudio", "venv-fabricstudio"):
+            for name in set_distributions(table, ["fabricstudio"]):
+                if name not in ordered_names:
+                    ordered_names.append(name)
+        else:
+            raise ValueError(f"unknown offline target: {target_name}")
+    for set_name in set_names:
+        if set_name not in table["python_sets"]:
+            raise ValueError(
+                f"unknown python set {set_name!r}; choose from {', '.join(sorted(table['python_sets']))}"
+            )
+        for name in table["python_sets"][set_name]["distributions"]:
+            if name not in ordered_names:
+                ordered_names.append(name)
+    return [(name, table["python_distributions"][name]["version"]) for name in ordered_names]
+
+
+def find_missing_wheels(table: dict, wheelhouse_dir: Path, required_pins) -> list:
+    available = scan_wheelhouse(wheelhouse_dir)
+    return [f"{name}=={version}" for name, version in required_pins if (name, version) not in available]
+
+
+def build_pip_install_command(
+    pip_prefix: list,
+    *,
+    requirements_path: Path | None = None,
+    pinned_specs=(),
+    wheelhouse_dir: Path | None = None,
+) -> list:
+    """Build isolated `pip install` argv; `--no-index --find-links` is always enforced when `wheelhouse_dir` is set."""
+    cmd = pip_prefix + ["install", "--no-cache-dir", "--disable-pip-version-check", "--only-binary=:all:", "--no-deps"]
+    if wheelhouse_dir is not None:
+        cmd += ["--no-index", "--find-links", str(wheelhouse_dir)]
+    if requirements_path is not None:
+        cmd += ["--require-hashes", "-r", str(requirements_path)]
+    else:
+        cmd += list(pinned_specs)
+    return cmd
+
+
+def resolve_cli_project(cli_project: str | None, *, root: Path = ROOT) -> Path | None:
+    if cli_project is None:
+        return None
+    from tools import project_loader
+
+    return project_loader.resolve_project_dir(
+        cli_project=cli_project,
+        caller_file=__file__,
+        http_root=root,
+    )
+
+
+def run_bundle_verify(table: dict, wheelhouse_dir: Path, *, target_names=(), set_names=()) -> Report:
+    """Verify an offline wheelhouse covers pinned distributions (including `fabricstudio` / `passlib==1.7.4`)."""
+    report = Report()
+    effective_sets = list(set_names)
+    if not target_names and not effective_sets:
+        effective_sets = list(OFFLINE_DEFAULT_SETS)
+    required_pins = []
+    for target_name in target_names:
+        for pair in resolve_offline_pins(table, target_name=target_name):
+            if pair not in required_pins:
+                required_pins.append(pair)
+    for pair in resolve_offline_pins(table, set_names=effective_sets):
+        if pair not in required_pins:
+            required_pins.append(pair)
+    available = scan_wheelhouse(wheelhouse_dir)
+    for name, version in required_pins:
+        wheels = available.get((name, version))
+        if wheels:
+            report.add("wheelhouse", "ok", f"python {name}=={version}", wheels[0].name)
+        else:
+            report.add(
+                "wheelhouse",
+                "missing",
+                f"python {name}=={version}",
+                f"missing from offline wheelhouse {wheelhouse_dir} (refusing PyPI fallback under --no-index)",
+                f"place compatible wheel for {name}=={version} in {wheelhouse_dir}",
+            )
+    return report
+
+
+def install(
+    root: Path,
+    table: dict,
+    target_name: str | None,
+    python: str,
+    dry_run: bool,
+    *,
+    wheelhouse: object = None,
+    set_names=(),
+    venv_override: object = None,
+) -> int:
+    wheelhouse_dir = None
+    if wheelhouse is not None:
+        try:
+            wheelhouse_dir = validate_wheelhouse_dir(wheelhouse)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return EXIT_USAGE
+
+    explicit_sets = list(dict.fromkeys(set_names or ()))
+    for s_name in explicit_sets:
+        if s_name not in table["python_sets"]:
+            print(
+                f"[ERROR] unknown python set {s_name}; choose from {', '.join(sorted(table['python_sets']))}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+
+    is_standard_target = bool(target_name and target_name in table["targets"] and not explicit_sets)
+    if not is_standard_target and not explicit_sets and target_name not in ("fabricstudio", "venv-fabricstudio"):
+        print(
+            "[ERROR] install requires --target (venv-ibsw-upgrade | venv-cabletracker | fabricstudio) "
+            "or --set <python_set> --wheelhouse <dir>",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
+    if not is_standard_target and wheelhouse_dir is None:
+        print(
+            "[ERROR] installing python set(s) or fabricstudio requires --wheelhouse / --find-links <dir> "
+            "for offline installation (--no-index)",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    if venv_override is None:
+        problem = root_home_problem()
+        if problem:
+            print(f"[ERROR] {problem}", file=sys.stderr)
+            return EXIT_USAGE
+
     try:
         platform_name = probe_platform(python)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"[ERROR] cannot identify the base interpreter {python}: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    if platform_name not in target["platforms"]:
-        status = table["platforms"].get(platform_name, {}).get("status", "unsupported")
-        detail = "planned for phase 2 (no hashed list yet)" if status == "planned" else "not supported"
-        print(f"[ERROR] {target_name}: platform {platform_name} is {detail}; supported: "
-              f"{', '.join(target['platforms'])}", file=sys.stderr)
-        return EXIT_USAGE
-    venv = venv_path(target)
+    py_ver = platform_python_version(platform_name)
+
+    requirements = None
+    if is_standard_target:
+        assert target_name is not None
+        target = table["targets"][target_name]
+        if platform_name not in target["platforms"]:
+            if wheelhouse_dir is None:
+                status = table["platforms"].get(platform_name, {}).get("status", "unsupported")
+                detail = "planned for phase 2 (no hashed list yet)" if status == "planned" else "not supported"
+                print(f"[ERROR] {target_name}: platform {platform_name} is {detail}; supported: "
+                      f"{', '.join(target['platforms'])}", file=sys.stderr)
+                return EXIT_USAGE
+            if not is_supported_workstation_python(py_ver):
+                print(
+                    f"[ERROR] {target_name}: interpreter {platform_name} uses unsupported Python {py_ver or 'unknown'}; "
+                    f"supported workstation Python versions: {', '.join(WORKSTATION_PYTHON_VERSIONS)}",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+        else:
+            _python_version, requirements_relative = venv_variant(target, platform_name)
+            requirements = root / requirements_relative
+        venv = Path(str(venv_override)).expanduser() if venv_override else venv_path(target)
+        system_site_packages = target["system_site_packages"]
+        label = target_name
+        rerun_hint = f"python3 infra/deps.py install --target {target_name}"
+        required_pins = resolve_offline_pins(table, target_name=target_name)
+    else:
+        if not is_supported_workstation_python(py_ver):
+            print(
+                f"[ERROR] interpreter {platform_name} uses unsupported Python {py_ver or 'unknown'}; "
+                f"supported workstation Python versions: {', '.join(WORKSTATION_PYTHON_VERSIONS)}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        effective_sets = list(dict.fromkeys(
+            (["fabricstudio"] if target_name in ("fabricstudio", "venv-fabricstudio") else []) + explicit_sets
+        ))
+        label = target_name or f"venv-{effective_sets[0]}"
+        default_sub = "fabricstudio" if target_name in ("fabricstudio", "venv-fabricstudio") else effective_sets[0]
+        venv = Path(str(venv_override)).expanduser() if venv_override else Path(os.path.expanduser(f"~/.venvs/http/{default_sub}"))
+        system_site_packages = False
+        rerun_hint = f"python3 infra/deps.py install --set {' --set '.join(effective_sets)} --wheelhouse {wheelhouse_dir}"
+        required_pins = resolve_offline_pins(table, set_names=effective_sets)
+
+    if wheelhouse_dir is not None and not dry_run:
+        missing = find_missing_wheels(table, wheelhouse_dir, required_pins)
+        if missing:
+            pinned_all = ", ".join(f"{n}=={v}" for n, v in required_pins)
+            print(
+                f"[ERROR] offline wheelhouse {wheelhouse_dir} is missing required distribution(s) pinned in "
+                f"{TABLE_RELATIVE}: {', '.join(missing)} (strictly offline --no-index --find-links {wheelhouse_dir}; "
+                f"never falls back to PyPI). Required set pins: {pinned_all}",
+                file=sys.stderr,
+            )
+            return EXIT_PROBLEM
+
     venv_python = venv / "bin" / "python"
-    _python_version, requirements_relative = venv_variant(target, platform_name)
-    requirements = root / requirements_relative
     # -I: no PYTHON* environment, user site or cwd shadowing; --isolated: no PIP_* environment and no
     # pip.conf; --no-cache-dir: nothing written to ~/.cache/pip. The hashes decide what is installed.
     pip = [str(venv_python), "-I", "-m", "pip", "--isolated"]
     create = None
     if (venv / "pyvenv.cfg").is_file():
         if not (venv_python.exists() and os.access(venv_python, os.X_OK)):
-            return half_built(venv, target_name, f"{venv_python} is {interpreter_problem(venv_python)}")
+            return half_built(venv, label, f"{venv_python} is {interpreter_problem(venv_python)}")
         # Never reuse a venv of another platform or python: its interpreter must be the selected variant's.
         try:
             existing = probe_platform(str(venv_python))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
-            return half_built(venv, target_name, f"its interpreter {venv_python} cannot be identified ({exc})")
+            return half_built(venv, label, f"its interpreter {venv_python} cannot be identified ({exc})")
         if existing != platform_name:
+            selected_desc = str(requirements.relative_to(root)) if requirements is not None else label
             print(f"[ERROR] {venv} holds a {existing} interpreter, but {python} is {platform_name}, which selects "
-                  f"{requirements_relative}; nothing was changed. Remove it and rerun with the interpreter you "
+                  f"{selected_desc}; nothing was changed. Remove it and rerun with the interpreter you "
                   f"want the venv built from:\n"
                   f"  rm -rf {venv}\n"
-                  f"  python3 infra/deps.py install --target {target_name}", file=sys.stderr)
+                  f"  {rerun_hint}", file=sys.stderr)
             return EXIT_USAGE
         if not dry_run:
             try:
@@ -943,17 +1262,23 @@ def install(root: Path, table: dict, target_name: str, python: str, dry_run: boo
             except (OSError, subprocess.SubprocessError) as exc:
                 detail, usable = exc.__class__.__name__, False
             if not usable:
-                return half_built(venv, target_name, f"pip does not run in it ({detail})")
+                return half_built(venv, label, f"pip does not run in it ({detail})")
     elif venv.exists():
         print(f"[ERROR] {venv} exists but is not a venv; move it away first", file=sys.stderr)
         return EXIT_USAGE
     else:
         create = [python, "-I", "-m", "venv"]
-        if target["system_site_packages"]:
+        if system_site_packages:
             create.append("--system-site-packages")
         create.append(str(venv))
-    install_command = pip + ["install", "--no-cache-dir", "--disable-pip-version-check", "--only-binary=:all:",
-                             "--no-deps", "--require-hashes", "-r", str(requirements)]
+
+    pinned_specs = [f"{n}=={v}" for n, v in required_pins]
+    install_command = build_pip_install_command(
+        pip,
+        requirements_path=requirements,
+        pinned_specs=pinned_specs,
+        wheelhouse_dir=wheelhouse_dir,
+    )
     for command in ([create] if create else []) + [install_command]:
         print("[RUN] " + " ".join(command))
         if dry_run:
@@ -970,18 +1295,29 @@ def install(root: Path, table: dict, target_name: str, python: str, dry_run: boo
             reason = (f"python -m venv failed ({code}); on Ubuntu install python3-venv first "
                       f"(sudo apt-get install python3-venv)")
             if venv.exists():
-                return half_built(venv, target_name, reason)
-            print(f"[ERROR] {reason}; then rerun: python3 infra/deps.py install --target {target_name}",
-                  file=sys.stderr)
+                return half_built(venv, label, reason)
+            print(f"[ERROR] {reason}; then rerun: {rerun_hint}", file=sys.stderr)
+            return EXIT_PROBLEM
+        if wheelhouse_dir is not None:
+            print(
+                f"[ERROR] offline pip install (--no-index --find-links {wheelhouse_dir}) into {venv} failed ({code}); "
+                f"the venv was kept and no PyPI fallback was attempted. Verify compatible wheels for {platform_name} "
+                f"({', '.join(pinned_specs)}) in {wheelhouse_dir} and rerun: {rerun_hint}",
+                file=sys.stderr,
+            )
             return EXIT_PROBLEM
         print(f"[ERROR] pip install into {venv} failed ({code}); the venv was kept. Fix the cause shown above "
-              f"(for example PyPI access) and rerun: python3 infra/deps.py install --target {target_name}",
+              f"(for example PyPI access) and rerun: {rerun_hint}",
               file=sys.stderr)
         return EXIT_PROBLEM
     if dry_run:
         return EXIT_OK
     report = Report()
-    check_venv_target(table, target_name, report)
+    if is_standard_target:
+        assert target_name is not None
+        check_venv_target(table, target_name, report, allow_workstation_wheelhouse=(wheelhouse_dir is not None))
+    else:
+        check_set_venv(table, label, venv, effective_sets, report)
     print(report.render())
     return EXIT_OK if report.ok else EXIT_PROBLEM
 
@@ -989,22 +1325,154 @@ def install(root: Path, table: dict, target_name: str, python: str, dry_run: boo
 # --------------------------------------------------------------------------- CLI
 
 
+def _attach_project_mutex(subparser: argparse.ArgumentParser) -> None:
+    group = subparser.add_mutually_exclusive_group()
+    cli_args.add_project_arg(subparser, dest="project", mutex_group=group)
+    group.add_argument(
+        "project_pos",
+        nargs="?",
+        default=None,
+        metavar="project",
+        type=cli_args._non_empty_expr("project"),
+        help=(
+            "可选位置参数：DAY0 项目名或项目目录路径。取值格式：非空字符串。"
+            "默认按需使用仓库依赖表（不强制绑定活动项目）。约束：严禁与 -p / --project 同时传入。"
+        ),
+    )
+
+
+def _add_wheelhouse_arg(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--wheelhouse",
+        "--find-links",
+        dest="wheelhouse",
+        default=None,
+        metavar="DIR",
+        type=cli_args._non_empty_expr("--wheelhouse"),
+        help=(
+            "指定本地离线 Python Wheel 目录（启用 pip --no-index --find-links 严格纯离线安装/校验）。"
+            "取值格式：已存在且可读的本地目录路径 DIR。"
+            "默认未传（install 默认走哈希锁文件安装）。"
+            "约束：缺包立即报错阻断，绝不静默回连 PyPI 或公网。"
+        ),
+    )
+
+
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    result = cli_args.create_parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli_args.add_project_arg(result, dest="top_project")
     sub = result.add_subparsers(dest="action")
+
     check = sub.add_parser("check", help="compare targets with the table")
-    check.add_argument("--target", action="append", default=[],
-                       help="files, a target name from the table, or all (repeatable)")
-    check.add_argument("--json", action="store_true", help="print the result as JSON")
-    install_parser = sub.add_parser("install", help="create one of the two venvs from hashed requirements")
-    install_parser.add_argument("--target", required=True, choices=("venv-ibsw-upgrade", "venv-cabletracker"),
-                                help="the venv to create under ~/.venvs/http/<name>")
-    install_parser.add_argument("--python", default=sys.executable,
-                                help="base interpreter for python3 -m venv (default: this interpreter)")
-    install_parser.add_argument("--dry-run", action="store_true", help="print the commands only")
-    sub.add_parser("bundle", help="phase 2: offline bundle (not implemented)")
+    _attach_project_mutex(check)
+    check.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        help=(
+            "指定待核验依赖目标。可选值：files、dependencies.json 中的 target 名或 all（可重复传入）。"
+            "默认按当前平台自动选择（macOS 取 files+local-test，Linux 取 native+已建 venv）。"
+            "约束：传未知 target 时以退出码 2 报错。"
+        ),
+    )
+    cli_args.add_json_arg(check)
+
+    install_parser = sub.add_parser("install", help="create managed venvs from hashed requirements or offline wheelhouse")
+    _attach_project_mutex(install_parser)
+    install_parser.add_argument(
+        "--target",
+        default=None,
+        choices=INSTALL_TARGET_CHOICES,
+        help=(
+            "指定创建的受管虚拟环境目标。可选值：venv-ibsw-upgrade、venv-cabletracker、venv-fabricstudio、fabricstudio。"
+            "默认未传（可配合 --set 与 --wheelhouse 按依赖集安装）。"
+            "约束：fabricstudio 目标须提供 --wheelhouse / --find-links 离线目录。"
+        ),
+    )
+    install_parser.add_argument(
+        "--set",
+        dest="sets",
+        action="append",
+        default=[],
+        metavar="SET",
+        type=cli_args._non_empty_expr("--set"),
+        help=(
+            "按 infra/dependencies.json 的 python_sets 名称安装精确固定版本包集合（如 fabricstudio，含 passlib==1.7.4）。"
+            "取值格式：已登记 python_sets 名称（可重复）。默认为空。"
+            "约束：必须配合 --wheelhouse / --find-links 在 --no-index 离线模式下运行。"
+        ),
+    )
+    install_parser.add_argument(
+        "--python",
+        default=sys.executable,
+        type=cli_args._non_empty_expr("--python"),
+        help=(
+            "指定创建虚拟环境的基础 CPython 解释器路径。取值格式：可执行解释器路径（工作站离线模式支持 Python 3.9–3.13）。"
+            "默认值：当前运行解释器。约束：须与目标平台或 Python 3.9–3.13 兼容范围一致。"
+        ),
+    )
+    _add_wheelhouse_arg(install_parser)
+    install_parser.add_argument(
+        "--venv",
+        dest="venv_dir",
+        default=None,
+        metavar="DIR",
+        type=cli_args._non_empty_expr("--venv"),
+        help=(
+            "显式指定离线安装的目标虚拟环境目录路径。取值格式：本地目录路径 DIR。"
+            "默认安装到当前用户 ~/.venvs/http/<name>。"
+            "约束：若目录已存在且非匹配的虚拟环境则拒绝覆盖。"
+        ),
+    )
+    install_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "仅打印将执行的 venv 与 pip 命令而不落盘修改。取值格式：布尔开关。"
+            "默认关闭。约束：仍执行解释器、平台与离线目录前置校验。"
+        ),
+    )
+
+    bundle_parser = sub.add_parser("bundle", help="verify an offline wheelhouse (full apt+wheel build is phase 2)")
+    _attach_project_mutex(bundle_parser)
+    _add_wheelhouse_arg(bundle_parser)
+    bundle_parser.add_argument(
+        "--target",
+        dest="targets",
+        action="append",
+        default=[],
+        help=(
+            "限定离线 wheelhouse 核验的目标集合。取值格式：target 名称（可重复）。"
+            "默认未指定时覆盖 toplevel-5、fabricstudio（含 passlib==1.7.4）、ibsw-upgrade 与 issue-tracker-engine。"
+            "约束：必须提供 --wheelhouse / --find-links。"
+        ),
+    )
+    bundle_parser.add_argument(
+        "--set",
+        dest="sets",
+        action="append",
+        default=[],
+        metavar="SET",
+        type=cli_args._non_empty_expr("--set"),
+        help=(
+            "限定离线 wheelhouse 核验的 python_sets 集合（如 fabricstudio）。取值格式：python_sets 名称（可重复）。"
+            "默认为空。约束：必须提供 --wheelhouse / --find-links。"
+        ),
+    )
+    cli_args.add_json_arg(bundle_parser)
+
     sub.add_parser("fmt", help="rewrite the table in canonical JSON")
     return result
+
+
+def _extract_selected_project(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    top_proj = getattr(args, "top_project", None)
+    sub_flag = getattr(args, "project", None)
+    sub_pos = getattr(args, "project_pos", None)
+    sub_proj = sub_flag if sub_flag is not None else sub_pos
+    if top_proj is not None and sub_proj is not None:
+        return None, "cannot specify -p/--project both before and after subcommand"
+    return (top_proj if top_proj is not None else sub_proj), None
 
 
 def main(argv=None) -> int:
@@ -1012,10 +1480,34 @@ def main(argv=None) -> int:
     if args.action is None:
         parser().print_help()
         return EXIT_USAGE
-    if args.action == "bundle":
-        print("[ERROR] bundle is phase 2 and not implemented yet: no offline apt/wheel bundle is produced. "
-              "Use 'check' and 'install' (online) for now.", file=sys.stderr)
+    selected_project, proj_err = _extract_selected_project(args)
+    if proj_err is not None:
+        print(f"[ERROR] {proj_err}", file=sys.stderr)
         return EXIT_USAGE
+    if selected_project is not None:
+        try:
+            resolve_cli_project(selected_project, root=ROOT)
+        except Exception as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return EXIT_USAGE
+    if args.action == "bundle":
+        if getattr(args, "wheelhouse", None) is None:
+            print("[ERROR] bundle without --wheelhouse / --find-links is phase 2 and not implemented yet: "
+                  "no offline apt/wheel bundle is produced automatically. Pass --wheelhouse <dir> to verify "
+                  "an offline wheelhouse, or use 'check' and 'install'.", file=sys.stderr)
+            return EXIT_USAGE
+        try:
+            table = load_table(ROOT)
+            wh_dir = validate_wheelhouse_dir(args.wheelhouse)
+            report = run_bundle_verify(table, wh_dir, target_names=args.targets, set_names=args.sets)
+        except (TableError, ValueError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        if args.json:
+            print(json.dumps(report.as_json(), indent=2, sort_keys=True))
+        else:
+            print(report.render())
+        return EXIT_OK if report.ok else EXIT_PROBLEM
     if args.action == "fmt":
         path = ROOT / TABLE_RELATIVE
         try:
@@ -1032,7 +1524,16 @@ def main(argv=None) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return EXIT_USAGE
     if args.action == "install":
-        return install(ROOT, table, args.target, args.python, args.dry_run)
+        return install(
+            ROOT,
+            table,
+            args.target,
+            args.python,
+            args.dry_run,
+            wheelhouse=args.wheelhouse,
+            set_names=args.sets,
+            venv_override=args.venv_dir,
+        )
     known = ["files", *table["targets"]]
     targets = []
     for name in args.target or default_targets(table):
