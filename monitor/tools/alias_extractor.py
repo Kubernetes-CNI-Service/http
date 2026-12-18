@@ -259,8 +259,41 @@ def _extract_ib_neighbor_hostname(raw_desc: str, *, force_switch: bool = False) 
     return host_part
 
 
-def is_complete_eth_snapshot(snapshot_path: Path) -> tuple[bool, str]:
-    """Verify `snapshot_path` is a complete, non-partial Ethernet collection `.tar.gz`."""
+def _scoped_eth_csv_short_keys(devices_csv_path: Path, environment: str) -> set[str]:
+    found: set[str] = set()
+    if not devices_csv_path.is_file():
+        return found
+    allowed = {"air"} if environment == "air" else {"eth", "eth_spx", "spx"}
+    try:
+        with devices_csv_path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames:
+                return found
+            fmap = {k.strip().casefold(): k for k in reader.fieldnames if k}
+            hcol = fmap.get("hostname")
+            tcol = fmap.get("type")
+            if hcol is None or tcol is None:
+                return found
+            for row in reader:
+                host = str(row.get(hcol) or "").strip()
+                dtype = str(row.get(tcol) or "").strip().casefold()
+                if not host or host.startswith("#") or dtype not in allowed:
+                    continue
+                skey = device_identity.short_key(host)
+                if skey:
+                    found.add(skey)
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return set()
+    return found
+
+
+def is_complete_eth_snapshot(
+    snapshot_path: Path,
+    *,
+    devices_csv_path: Optional[Path] = None,
+    require_plan: bool = False,
+) -> tuple[bool, str]:
+    """Verify `snapshot_path` is a complete, non-subset, non-partial Ethernet `.tar.gz`."""
     path = Path(snapshot_path)
     if not path.is_file():
         return False, "snapshot_missing"
@@ -280,21 +313,75 @@ def is_complete_eth_snapshot(snapshot_path: Path) -> tuple[bool, str]:
                 ),
                 None,
             )
-            if coll_member is not None:
+            meta: Optional[dict] = None
+            has_plan_fields = False
+            if coll_member is None:
+                if require_plan:
+                    return False, "missing_collection_plan"
+            else:
                 stream = tf.extractfile(coll_member)
                 if stream is None:
                     return False, "unreadable_collection_json"
-                meta = json.loads(stream.read().decode("utf-8"))
-                if not isinstance(meta, dict):
+                parsed_meta = json.loads(stream.read().decode("utf-8"))
+                if not isinstance(parsed_meta, dict):
                     return False, "invalid_collection_json"
+                meta = parsed_meta
+
+                if "subset" in meta:
+                    if not isinstance(meta["subset"], bool):
+                        return False, "invalid_subset_flag"
+                    if meta["subset"] is True:
+                        return False, "subset_collection"
                 if (
-                    meta.get("partial") is True
-                    or str(meta.get("state", "")).casefold() == "partial"
-                    or int(meta.get("failed_count") or 0) > 0
-                    or bool(meta.get("failed_devices"))
+                    bool(meta.get("device_selector"))
+                    or str(meta.get("scope_mode") or "").strip().casefold() == "subset"
                 ):
+                    return False, "subset_collection"
+
+                if "partial" in meta:
+                    if not isinstance(meta["partial"], bool):
+                        return False, "invalid_partial_flag"
+                    if meta["partial"] is True:
+                        return False, "partial_collection"
+
+                raw_state = str(meta.get("state") or "").strip().casefold()
+                if raw_state not in {"", "success", "complete", "ok"}:
                     return False, "partial_collection"
 
+                if "failed_count" in meta:
+                    fc = meta["failed_count"]
+                    if isinstance(fc, bool) or not isinstance(fc, int) or fc < 0:
+                        return False, "inconsistent_collection_counts"
+                    if fc > 0:
+                        return False, "partial_collection"
+                if bool(meta.get("failed_devices")):
+                    return False, "partial_collection"
+
+                has_plan_fields = any(
+                    k in meta
+                    for k in ("planned_devices", "planned_count", "subset", "partial", "plan_schema_version")
+                )
+                dc = meta.get("device_count")
+                if dc is None and not has_plan_fields:
+                    return False, "missing_collection_plan"
+                if isinstance(dc, bool) or not isinstance(dc, int) or dc <= 0 or dc != len(info_members):
+                    return False, "inconsistent_collection_counts"
+
+                if require_plan or has_plan_fields:
+                    raw_planned = meta.get("planned_devices")
+                    if not isinstance(raw_planned, list) or not raw_planned:
+                        return False, "missing_planned_devices"
+                    for p_item in raw_planned:
+                        if not isinstance(p_item, str) or not p_item.strip():
+                            return False, "missing_planned_devices"
+                    pc = meta.get("planned_count")
+                    if isinstance(pc, bool) or not isinstance(pc, int) or pc <= 0 or pc != len(raw_planned):
+                        return False, "inconsistent_collection_counts"
+                    fc_val = int(meta.get("failed_count", 0))
+                    if pc != len(info_members) or (pc - fc_val) != dc:
+                        return False, "inconsistent_collection_counts"
+
+            observed_info_skeys: set[str] = set()
             for member in info_members:
                 stream = tf.extractfile(member)
                 if stream is None:
@@ -303,6 +390,31 @@ def is_complete_eth_snapshot(snapshot_path: Path) -> tuple[bool, str]:
                 valid_table, _ = _parse_eth_interface_remote_hosts(text)
                 if not valid_table:
                     return False, f"incomplete_interface_table:{Path(member.name).name}"
+                hdr_match = _DEVICE_HEADER_RE.search(text)
+                stem_key = device_identity.short_key(Path(member.name).stem)
+                if stem_key:
+                    observed_info_skeys.add(stem_key)
+                if hdr_match:
+                    hdr_key = device_identity.short_key(hdr_match.group(1).strip())
+                    if hdr_key:
+                        observed_info_skeys.add(hdr_key)
+
+            if meta is not None and (require_plan or has_plan_fields):
+                planned_skeys = {
+                    device_identity.short_key(h.strip())
+                    for h in meta["planned_devices"]
+                    if device_identity.short_key(h.strip())
+                }
+                if len(planned_skeys) != len(meta["planned_devices"]) or not planned_skeys.issubset(observed_info_skeys):
+                    return False, "inconsistent_collection_counts"
+
+            if devices_csv_path is not None and Path(devices_csv_path).is_file():
+                raw_env = str((meta or {}).get("environment") or "").strip().casefold()
+                if raw_env not in {"air", "prod"}:
+                    raw_env = "air" if re.search(r"[-_]air\.(?:tar\.gz|tgz)$", path.name, re.I) else "prod"
+                csv_skeys = _scoped_eth_csv_short_keys(Path(devices_csv_path), raw_env)
+                if csv_skeys and not csv_skeys.issubset(observed_info_skeys):
+                    return False, "subset_collection"
     except (OSError, tarfile.TarError, EOFError, UnicodeDecodeError, ValueError, TypeError) as exc:
         return False, f"corrupt_archive:{exc}"
     return True, "ok"
@@ -771,7 +883,7 @@ def extract_auto_aliases(
         )
 
     complete, reason = (
-        is_complete_eth_snapshot(snapshot_path)
+        is_complete_eth_snapshot(snapshot_path, devices_csv_path=devices_csv_path)
         if net == "eth"
         else is_complete_ib_snapshot(snapshot_path, done_path=done_path)
     )

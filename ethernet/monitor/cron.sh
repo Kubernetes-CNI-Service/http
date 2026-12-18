@@ -300,7 +300,7 @@ IDENTITY_PY
             exec "${cron_reexec[@]}" "${CRON_ARGS[@]}"
             ;;
         key) CRON_OPERATOR_KEY=${cron_identity#*$'\n'} ;;
-        run) (( CRON_EUID == 0 )) || CRON_COLLECT_ONLY=1 ;;
+        run) (( CRON_EUID == 0 )) || [[ -n "$WORKER_CONTEXT_FD" ]] || CRON_COLLECT_ONLY=1 ;;
     esac
 fi
 ETH=$(mktemp)   # eth/eth_spx/spx (sw-info.sh)
@@ -396,6 +396,10 @@ SWLSH=${BASE}/sw-link.sh         # unified link script for SPX and IB switches
 POST_COLLECT=${BASE}/post-collect.py  # exact-archive validation + HTML refresh
 HTML_GENERATOR=${BASE}/../../monitor/generate-monitor-html.py
 ETH_ARCHIVE=""
+ETH_PLAN_RECORD_FILE=""
+ETH_DURABLE_PLANNED_FILE=""
+ETH_ARCHIVE_FULL_COMPLETE=0
+ETH_POST_DISPATCHED_ASYNC=0
 
 ETH_WAIT=120    # seconds to wait for sw-info.sh   to finish on ETH switches
 SPX_WAIT=300    # seconds to wait for sw-link.sh   to finish on SPX switches
@@ -405,9 +409,9 @@ NV_WAIT=120     # seconds to wait for sw-info.sh   to finish on NV  switches
 NVL_WAIT=180    # seconds to wait for sw-link.sh   to finish on NV  switches
 RETRIEVE_FIRST_WAIT=60  # owner 2026-10-21: after triggering, wait this long before the first check,
 RETRIEVE_POLL=5         # then check every RETRIEVE_POLL seconds; the *_WAIT values above are the limits
-# Owner 2026-10-22: every collected file on the ztp server is kept 3 days: today as it is, the two days
-# before in one daily bundle each (CSVs stay unbundled for the page), older ones deleted.
-RETAIN_DAYS=3   # number of days of data to retain (older files are deleted), need to >=2
+# v3.1.17 E1 N24: retain >= 8 UTC calendar days (today loose + 7 full prior days) so 168h (7 days) of
+# baseline history across any UTC time-of-day stays available; CSVs stay loose for Link diff windows.
+RETAIN_DAYS=8   # number of days of data to retain (older files are deleted), need to >=2
 CRON_LOG_MAX_BYTES=$((10 * 1024 * 1024))   # owner 2026-10-22: cronjob.log is compressed at 10 MB,
 CRON_LOG_KEEP=7                             # keeping at most 7 compressed copies
 MAX_PARALLEL=8  # conservative limit for NVOS sshd; avoids MaxStartups resets
@@ -2169,6 +2173,283 @@ deploy_ssh_keys() {
 }
 
 # ── ETH collection (SN* switches) ────────────────────────────────────────────
+write_eth_collection_json() {
+    local target_json="$1" round_ts="$2" count="$3" collected_iso
+    collected_iso=$(date -Iseconds)
+    ETH_ARCHIVE_FULL_COMPLETE=$(python3 - \
+        "$target_json" "$round_ts" "${COLLECTION_ENV:-prod}" "$collected_iso" "$count" \
+        "$PLANNED_DEVICES" "$ETH" "$DEVICE_FAILURES" "${INVENTORY_CSV:-}" \
+        "${DEVICE_SELECTOR:-}" "${CONTEXT_FILE:-}" <<'ETH_COLL_JSON_PY'
+import csv
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+
+(
+    target_json,
+    round_ts,
+    env_scope,
+    collected_iso,
+    count_str,
+    planned_path,
+    surviving_path,
+    failures_path,
+    inventory_csv,
+    device_selector,
+    context_file,
+) = sys.argv[1:]
+
+count = int(count_str)
+planned = [line.strip() for line in Path(planned_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+collected = [
+    line.split("|", 1)[0].strip()
+    for line in Path(surviving_path).read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.lstrip().startswith("#")
+]
+collected_keys = {name.casefold() for name in collected}
+planned_by_key = {name.casefold(): name for name in planned}
+
+failures_map = {}
+for raw in Path(failures_path).read_text(encoding="utf-8").splitlines():
+    if not raw.strip():
+        continue
+    parts = raw.split("\t", 2)
+    if len(parts) != 3:
+        continue
+    h, op, reason = parts
+    k = h.strip().casefold()
+    if k not in planned_by_key:
+        continue
+    rec = failures_map.setdefault(k, {"operations": [], "reasons": []})
+    if op not in rec["operations"]:
+        rec["operations"].append(op)
+    if reason not in rec["reasons"]:
+        rec["reasons"].append(reason)
+
+for name in planned:
+    k = name.casefold()
+    if k not in collected_keys and k not in failures_map:
+        failures_map[k] = {"operations": ["collection"], "reasons": ["no info file collected"]}
+
+failed_devices = [
+    {
+        "hostname": planned_by_key[k],
+        "operation": ",".join(sorted(v["operations"])),
+        "reason": "; ".join(v["reasons"])[:1024],
+    }
+    for k, v in sorted(failures_map.items())
+]
+planned_count = len(planned)
+failed_count = max(len(failed_devices), max(0, planned_count - count))
+partial = bool(failed_count > 0 or count < planned_count)
+state = "partial" if partial else "success"
+
+full_scope_skeys = set()
+if inventory_csv and os.path.isfile(inventory_csv):
+    allowed = {"air"} if env_scope == "air" else {"eth", "eth_spx", "spx"}
+    try:
+        with open(inventory_csv, encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            if reader.fieldnames:
+                fmap = {c.strip().casefold(): c for c in reader.fieldnames if c}
+                hcol, tcol = fmap.get("hostname"), fmap.get("type")
+                if hcol and tcol:
+                    for row in reader:
+                        hval = str(row.get(hcol) or "").strip()
+                        tval = str(row.get(tcol) or "").strip().casefold()
+                        if hval and not hval.startswith("#") and tval in allowed:
+                            full_scope_skeys.add(hval.split(".", 1)[0].casefold())
+    except Exception:
+        pass
+
+planned_skeys = {name.split(".", 1)[0].casefold() for name in planned if name.strip()}
+subset = bool(device_selector.strip()) or bool(full_scope_skeys and not full_scope_skeys.issubset(planned_skeys))
+
+iso_norm = collected_iso.strip().replace("Z", "+00:00")
+collected_epoch = datetime.fromisoformat(iso_norm).astimezone(timezone.utc).timestamp()
+
+cycle_info = round_ts
+if context_file and os.path.isfile(context_file):
+    try:
+        ctx = json.loads(Path(context_file).read_text(encoding="utf-8"))
+        if isinstance(ctx, dict) and ctx.get("identity"):
+            cycle_info = ctx["identity"]
+    except Exception:
+        pass
+
+doc = {
+    "schema_version": 1,
+    "plan_schema_version": 1,
+    "environment": env_scope,
+    "scope": env_scope,
+    "cycle": cycle_info,
+    "round_id": f"{round_ts}-{secrets.token_hex(4)}",
+    "collector": "cron.sh",
+    "collected_at": collected_iso,
+    "collected_epoch": collected_epoch,
+    "subset": subset,
+    "partial": partial,
+    "state": state,
+    "planned_devices": planned,
+    "planned_count": planned_count,
+    "collected_devices": collected,
+    "device_count": count,
+    "failed_count": failed_count,
+    "failed_devices": failed_devices,
+}
+Path(target_json).write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+print("1" if (not subset and not partial and failed_count == 0 and count > 0) else "0")
+ETH_COLL_JSON_PY
+    ) || return 1
+}
+
+persist_eth_plan_snapshot() {
+    local stamp_label="$1" archive_file="${2:-}" status_dir="${BASE}/eth-status" out_paths
+    [[ -d "$status_dir" ]] || return 0
+    local collected_iso
+    collected_iso=$(date -Iseconds)
+    out_paths=$(python3 - \
+        "$status_dir" "$stamp_label" "$archive_file" "${COLLECTION_ENV:-prod}" "$collected_iso" \
+        "$PLANNED_DEVICES" "$ETH" "$DEVICE_FAILURES" "${INVENTORY_CSV:-}" \
+        "${DEVICE_SELECTOR:-}" "${CONTEXT_FILE:-}" <<'ETH_PLAN_SNAP_PY'
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import tarfile
+
+(
+    status_dir_raw,
+    stamp_label,
+    archive_raw,
+    env_scope,
+    collected_iso,
+    planned_path,
+    surviving_path,
+    failures_path,
+    inventory_csv,
+    device_selector,
+    context_file,
+) = sys.argv[1:]
+
+status_dir = Path(status_dir_raw).resolve()
+plans_dir = status_dir / "plans"
+plans_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(status_dir, 0o750)
+os.chmod(plans_dir, 0o750)
+
+planned = [line.strip() for line in Path(planned_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+if not planned:
+    raise SystemExit(0)
+
+if archive_raw and os.path.isfile(archive_raw):
+    arch_path = Path(archive_raw).resolve()
+    arch_sha = hashlib.sha256(arch_path.read_bytes()).hexdigest()
+    with tarfile.open(arch_path, "r:gz") as tf:
+        coll_m = next((m for m in tf.getmembers() if m.isfile() and Path(m.name).name == "collection.json"), None)
+        meta = json.loads(tf.extractfile(coll_m).read().decode("utf-8")) if coll_m else {}
+    record = {
+        "schema": "eth-collection-plan-v1",
+        "environment": env_scope,
+        "scope": env_scope,
+        "cycle": meta.get("cycle", stamp_label),
+        "round_id": meta.get("round_id", stamp_label),
+        "collected_at": meta.get("collected_at", collected_iso),
+        "collected_epoch": meta.get("collected_epoch"),
+        "archive_name": arch_path.name,
+        "archive_sha256": arch_sha,
+        "subset": bool(meta.get("subset", False)),
+        "partial": bool(meta.get("partial", False)),
+        "state": str(meta.get("state") or "success"),
+        "planned_devices": meta.get("planned_devices", planned),
+        "planned_count": int(meta.get("planned_count", len(planned))),
+        "device_count": int(meta.get("device_count", 0)),
+        "failed_count": int(meta.get("failed_count", 0)),
+        "failed_devices": meta.get("failed_devices", []),
+    }
+else:
+    full_scope_skeys = set()
+    if inventory_csv and os.path.isfile(inventory_csv):
+        allowed = {"air"} if env_scope == "air" else {"eth", "eth_spx", "spx"}
+        try:
+            with open(inventory_csv, encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                if reader.fieldnames:
+                    fmap = {c.strip().casefold(): c for c in reader.fieldnames if c}
+                    hcol, tcol = fmap.get("hostname"), fmap.get("type")
+                    if hcol and tcol:
+                        for row in reader:
+                            hval = str(row.get(hcol) or "").strip()
+                            tval = str(row.get(tcol) or "").strip().casefold()
+                            if hval and not hval.startswith("#") and tval in allowed:
+                                full_scope_skeys.add(hval.split(".", 1)[0].casefold())
+        except Exception:
+            pass
+    planned_skeys = {name.split(".", 1)[0].casefold() for name in planned if name.strip()}
+    subset = bool(device_selector.strip()) or bool(full_scope_skeys and not full_scope_skeys.issubset(planned_skeys))
+    iso_norm = collected_iso.strip().replace("Z", "+00:00")
+    collected_epoch = datetime.fromisoformat(iso_norm).astimezone(timezone.utc).timestamp()
+    cycle_info = stamp_label
+    if context_file and os.path.isfile(context_file):
+        try:
+            ctx = json.loads(Path(context_file).read_text(encoding="utf-8"))
+            if isinstance(ctx, dict) and ctx.get("identity"):
+                cycle_info = ctx["identity"]
+        except Exception:
+            pass
+    record = {
+        "schema": "eth-collection-plan-v1",
+        "environment": env_scope,
+        "scope": env_scope,
+        "cycle": cycle_info,
+        "round_id": f"{stamp_label}-{secrets.token_hex(4)}",
+        "collected_at": collected_iso,
+        "collected_epoch": collected_epoch,
+        "archive_name": None,
+        "archive_sha256": None,
+        "subset": subset,
+        "partial": False,
+        "state": "failed",
+        "planned_devices": planned,
+        "planned_count": len(planned),
+        "device_count": 0,
+        "failed_count": len(planned),
+    }
+
+def atomic_write(dest: Path, data: bytes) -> None:
+    tmp = dest.parent / f".{dest.name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as s:
+            s.write(data)
+            s.flush()
+            os.fchmod(s.fileno(), 0o640)
+            os.fsync(s.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+json_target = plans_dir / f"{stamp_label}.plan.json"
+txt_target = plans_dir / f"{stamp_label}.planned"
+atomic_write(json_target, (json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+atomic_write(txt_target, ("".join(f"{h}\n" for h in planned)).encode("utf-8"))
+print(f"{json_target}\n{txt_target}")
+ETH_PLAN_SNAP_PY
+    ) || return 1
+    if [[ -n "$out_paths" ]]; then
+        ETH_PLAN_RECORD_FILE=${out_paths%%$'\n'*}
+        ETH_DURABLE_PLANNED_FILE=${out_paths#*$'\n'}
+    fi
+}
+
 collect_eth_info() {
     local ts dir
     ts=$(date -u "+%Y%m%d-%H%M")
@@ -2214,12 +2495,12 @@ collect_eth_info() {
     log "[ETH] collected ${count} info file(s)"
     if (( count != expected )); then log "[ETH] ERROR: expected ${expected} unique info files, got ${count}"; return 1; fi
 
-    printf '{\n  "schema_version": 1,\n  "environment": "%s",\n  "collector": "cron.sh",\n  "collected_at": "%s",\n  "device_count": %s\n}\n' \
-        "${COLLECTION_ENV:-prod}" "$(date -Iseconds)" "$count" > "${dir}/collection.json"
+    write_eth_collection_json "${dir}/collection.json" "$ts" "$count" || return 1
 
     archive_collection_dir "$dir" "[ETH]" || return 1
     ETH_ARCHIVE="${dir}.tar.gz"
     INFO_ARCHIVE="$ETH_ARCHIVE"
+    persist_eth_plan_snapshot "$ts" "${dir}.tar.gz" || return 1
     log "[ETH] done → ${dir}.tar.gz"
 }
 
@@ -3101,6 +3382,14 @@ _with_report_writer_locked() {
 
 with_report_writer() {   # with_report_writer <99-output-p2p path> <command> [args...]
     local lock
+    if [[ "${_collector_area:-}" == "ethernet" && "${2:-}" == "python3" && "${3:-}" == "$POST_COLLECT" \
+          && "${activity_context:-0}" == "0" && -d "${BASE}/eth-status" ]]; then
+        ETH_POST_DISPATCHED_ASYNC=1
+        shift
+        HTTP_ZTP_ETH_HANDOFF=background HTTP_ZTP_ETH_PLAN_RECORD="${ETH_PLAN_RECORD_FILE:-}" \
+            without_collection_lock "$@"
+        return
+    fi
     if ! lock=$(report_lock_file "$1"); then
         shift
         without_collection_lock "$@"   # no such directory: the post-collect reports it
@@ -3367,6 +3656,9 @@ collection_failed=0
 if hosts_file_has_entries "$ETH"; then collect_eth_info || collection_failed=1; fi
 # SN56* → SPX link collection
 if hosts_file_has_entries "$SPX"; then collect_spx_link || collection_failed=1; fi
+if [[ "${_collector_area:-}" == "ethernet" && -z "$ETH_ARCHIVE" ]] && hosts_file_has_entries "$PLANNED_DEVICES"; then
+    persist_eth_plan_snapshot "$(date -u '+%Y%m%d-%H%M')-${COLLECTION_ENV:-prod}-failed" "" || true
+fi
 
 # IB switches → IB info + IB link collection
 (( ufm_active )) && { ufm_info_start || ufm_failed=1; }
@@ -3553,7 +3845,7 @@ switch_status() {
     return 0
 }
 if [[ "${COLLECTION_ENV:-prod}" == prod ]]; then
-    switch_status eth "$ETH_ARCHIVE" "$PLANNED_DEVICES"
+    [[ -z "$ETH_ARCHIVE" ]] && switch_status eth "$ETH_ARCHIVE" "${ETH_DURABLE_PLANNED_FILE:-$PLANNED_DEVICES}"
     switch_status ib "$IB_INFO_ARCHIVE" "$PLANNED_DEVICES"
     switch_status nvl "$NV_INFO_ARCHIVE" "$PLANNED_DEVICES"
     # every UFM planned in this run, also when key preparation failed on all of them (ufm_active is then 0)
@@ -3610,7 +3902,7 @@ issue_tracker_sync() {
     return 0
 }
 if [[ "${COLLECTION_ENV:-prod}" == prod ]]; then
-    [[ -n "$ETH_ARCHIVE" ]] && issue_tracker_sync eth
+    [[ -n "$ETH_ARCHIVE" && "${ETH_ARCHIVE_FULL_COMPLETE:-0}" == 1 && "${ETH_POST_DISPATCHED_ASYNC:-0}" == 0 ]] && issue_tracker_sync eth
     [[ -n "$UFM_IBDIAG_ARCHIVE" ]] && issue_tracker_sync ib
 fi
 

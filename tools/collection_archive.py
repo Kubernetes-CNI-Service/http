@@ -34,6 +34,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
+import math
 import os
 import re
 import shutil
@@ -41,14 +43,88 @@ import tarfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, List, Optional, Union
+from typing import Dict, Iterable, List, Optional, Union
 
-RETAIN_DAYS = 3
+BASELINE_HOURS = 168
+RETAIN_DAYS = 8
+DEFAULT_COLLECTION_INTERVAL_MINUTES = 15
+MIN_COLLECTION_INTERVAL_MINUTES = 1
+MAX_COLLECTION_INTERVAL_MINUTES = 240
+MIN_RETENTION_SNAPSHOTS = 192
+MAX_RETENTION_SNAPSHOTS = 2160
+SAFETY_MARGIN_HOURS = 12
 DATED = re.compile(r"^([0-9]{8})-")
 BATCH_PREFIX = re.compile(r"^[0-9]{8}-[0-9]{4}")
 BATCH = re.compile(r"^([0-9]{8})-[0-9]{4}(-(air|prod))?$")
 STAMP = re.compile(r"^[0-9]{8}-[0-9]*")
 RUN_NONCE = re.compile(r"^(-(?:prod|air))-[0-9a-f]{16}(?=[_.]|$)")
+
+
+def resolve_configured_collection_interval_minutes(
+    http_root: Optional[Union[str, Path]] = None,
+    *,
+    default_minutes: int = DEFAULT_COLLECTION_INTERVAL_MINUTES,
+) -> int:
+    """Read backend continuous-collection interval when active; never use UI refresh settings."""
+    if http_root is not None:
+        status_file = Path(http_root) / "monitor/status/continuous-collection.status.json"
+        try:
+            if status_file.is_file() and not status_file.is_symlink():
+                payload = json.loads(status_file.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and payload.get("enabled") is True:
+                    raw = payload.get("interval_minutes")
+                    if not isinstance(raw, bool) and isinstance(raw, int) and raw > 0:
+                        return max(
+                            MIN_COLLECTION_INTERVAL_MINUTES,
+                            min(raw, MAX_COLLECTION_INTERVAL_MINUTES),
+                        )
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+    return default_minutes
+
+
+def calculate_168h_retention(
+    *,
+    collection_interval_minutes: Optional[int] = None,
+    ui_refresh_minutes: Optional[int] = None,
+    min_snapshots_floor: int = MIN_RETENTION_SNAPSHOTS,
+    max_snapshots_cap: int = MAX_RETENTION_SNAPSHOTS,
+    http_root: Optional[Union[str, Path]] = None,
+) -> Dict[str, int]:
+    """Compute bounded 168h (7-day) minimum archive retention counts.
+
+    ``ui_refresh_minutes`` (e.g. Link page 10-minute browser refresh) is intentionally ignored
+    so UI display refresh never alters backend collection or archive retention policy.
+    """
+    _ = ui_refresh_minutes
+    if collection_interval_minutes is not None:
+        if (
+            isinstance(collection_interval_minutes, bool)
+            or not isinstance(collection_interval_minutes, int)
+            or collection_interval_minutes <= 0
+        ):
+            raise ValueError("collection_interval_minutes must be a positive integer")
+        interval = min(collection_interval_minutes, MAX_COLLECTION_INTERVAL_MINUTES)
+    else:
+        interval = resolve_configured_collection_interval_minutes(http_root)
+
+    if isinstance(max_snapshots_cap, bool) or not isinstance(max_snapshots_cap, int) or max_snapshots_cap <= 0:
+        raise ValueError("max_snapshots_cap must be a positive integer")
+
+    baseline_snapshots = math.ceil((BASELINE_HOURS * 60) / interval)
+    safety_margin = max(16, math.ceil((SAFETY_MARGIN_HOURS * 60) / interval))
+    floor = min(min_snapshots_floor, max_snapshots_cap)
+    min_snapshots = min(max(floor, baseline_snapshots + safety_margin), max_snapshots_cap)
+    retain_days = max(RETAIN_DAYS, math.ceil((BASELINE_HOURS + 24) / 24))
+    return {
+        "baseline_hours": BASELINE_HOURS,
+        "collection_interval_minutes": interval,
+        "baseline_snapshots": baseline_snapshots,
+        "safety_margin": safety_margin,
+        "min_snapshots": min_snapshots,
+        "max_snapshots": max_snapshots_cap,
+        "retain_days": retain_days,
+    }
 
 
 def kind_of(name: str) -> str:
@@ -134,7 +210,8 @@ def bundle_day(directory: Path, date_text: str, members: List[Path], keep: froze
 
 
 def archive_directory(directory: Union[str, Path], retain_days: int = RETAIN_DAYS,
-                      now: Optional[datetime] = None) -> List[str]:
+                      now: Optional[datetime] = None, *,
+                      max_loose_csvs: Optional[int] = MAX_RETENTION_SNAPSHOTS) -> List[str]:
     """Apply the rule to one directory (a link is followed to its real directory); the lines to log."""
     real = Path(os.path.realpath(directory))
     if not real.is_dir():
@@ -219,6 +296,25 @@ def archive_directory(directory: Union[str, Path], retain_days: int = RETAIN_DAY
                          + (f"; newest of its kind kept loose: {', '.join(kept)}" if kept else ""))
         else:
             lines.append(f"[CLN] {date_text}: WARN bundle failed, originals kept")
+
+    if max_loose_csvs is not None and max_loose_csvs > 0:
+        remaining_csvs = sorted(
+            path for path in real.iterdir()
+            if path.is_file() and not path.is_symlink() and DATED.match(path.name) and path.name.endswith(".csv")
+        )
+        if len(remaining_csvs) > max_loose_csvs:
+            keep_newest_csv = frozenset(newest_of_each_kind(remaining_csvs))
+            excess = len(remaining_csvs) - max_loose_csvs
+            pruned = 0
+            for csv_path in remaining_csvs:
+                if pruned >= excess:
+                    break
+                if csv_path in keep_newest_csv:
+                    continue
+                csv_path.unlink(missing_ok=True)
+                pruned += 1
+            if pruned:
+                lines.append(f"[CLN] pruned {pruned} excess CSV file(s) above capacity bound ({max_loose_csvs})")
     return lines
 
 
@@ -226,9 +322,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Bundle and expire the dated files of collected-data directories.")
     parser.add_argument("directories", nargs="+", help="data directories (or links to them); missing ones are skipped")
     parser.add_argument("--retain-days", type=int, default=RETAIN_DAYS, help=f"days kept (default {RETAIN_DAYS})")
+    parser.add_argument("--max-loose-csvs", type=int, default=MAX_RETENTION_SNAPSHOTS,
+                        help=f"maximum loose dated CSV snapshots retained per directory (default {MAX_RETENTION_SNAPSHOTS})")
     args = parser.parse_args(argv)
     for directory in args.directories:
-        for line in archive_directory(directory, args.retain_days):
+        for line in archive_directory(directory, args.retain_days, max_loose_csvs=args.max_loose_csvs):
             print(line, flush=True)
     return 0
 
