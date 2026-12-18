@@ -64,8 +64,13 @@ from project_contract import (
 )
 
 
+if __package__:
+    from . import operator_identity as _operator_identity
+else:
+    import operator_identity as _operator_identity
+
 TOOLS_DIR = Path(__file__).resolve().parent
-ROOT = TOOLS_DIR.parent
+ROOT = _operator_identity.resolve_http_root(__file__)
 DAY0 = ROOT / "DAY0-Prepare"
 # setup's derived record (R-016 Q5).  Packaging reads neither its project line nor its links (R16-14).
 MANIFEST = ROOT / "ztp/.setup_manifest"
@@ -1032,6 +1037,7 @@ def project_directories() -> list[Path]:
 ARCHIVAL_CORE_INPUTS: tuple[str, ...] = (
     "01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv",
 )
+ARCHIVAL_LINKABLE_CORE_INPUTS: frozenset[str] = frozenset({"02-devices_config.csv"})
 
 
 def archive_project_directories() -> list[Path]:
@@ -1050,7 +1056,7 @@ def archive_project_directories() -> list[Path]:
 
 
 def missing_archive_project_core(project: Path) -> tuple[str, ...]:
-    """Return absent core filenames; raise ValueError if a present entry is neither a regular file nor a valid R-014/R-016 input link."""
+    """Return absent core filenames; among core files ONLY 02-devices_config.csv may be a symlink to a non-empty regular file (R5)."""
     missing: list[str] = []
     flags = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
     for name in ARCHIVAL_CORE_INPUTS:
@@ -1063,6 +1069,10 @@ def missing_archive_project_core(project: Path) -> tuple[str, ...]:
         if stat.S_ISREG(metadata.st_mode):
             continue
         if stat.S_ISLNK(metadata.st_mode):
+            if name not in ARCHIVAL_LINKABLE_CORE_INPUTS:
+                raise ValueError(
+                    f"historical project core is not a regular file (symlink forbidden for {name}): {source}"
+                )
             try:
                 real_path = source.resolve(strict=True)
                 descriptor = os.open(real_path, flags)
@@ -1077,6 +1087,56 @@ def missing_archive_project_core(project: Path) -> tuple[str, ...]:
             continue
         raise ValueError(f"historical project core is not a regular file: {source}")
     return tuple(missing)
+
+
+def archive_project_linked_entries(
+    project: Path, *, managed_pubkeys: set[Path] | None = None,
+) -> tuple[str, ...]:
+    """Return sorted top-level user symlinks inside *project* archived without materialization (R5)."""
+    excluded_pubkeys = managed_pubkeys or set()
+    linked: list[str] = []
+    try:
+        entries = sorted(os.scandir(project), key=lambda entry: entry.name)
+    except OSError:
+        return ()
+    with_entries = entries
+    for entry in with_entries:
+        if not entry.is_symlink():
+            continue
+        entry_path = project / entry.name
+        if entry_path in excluded_pubkeys:
+            continue
+        rel_project = PurePosixPath(entry.name)
+        if classify_project_entry(rel_project) in {
+            "metadata", "legacy", "runtime-security", "transport-artifact",
+            "finished project history link",
+        }:
+            continue
+        if transfer_exclude_reason(PurePosixPath("DAY0-Prepare", project.name, entry.name)):
+            continue
+        linked.append(entry.name)
+    return tuple(linked)
+
+
+def format_archive_rehydration_notices(
+    project: Path,
+    *,
+    missing_core: tuple[str, ...],
+    linked_entries: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Format per-project rehydration/import limitation notices for .21 download archives (R5)."""
+    notices: list[str] = []
+    if linked_entries:
+        notices.append(
+            f"[REHYDRATE-LIMIT] {project.name} 含未物化软链项（{', '.join(linked_entries)}）："
+            "历史下载归档保留原符号链接，不可直接经 import-from-download.py 导回，请先手工解压核对。"
+        )
+    if missing_core:
+        notices.append(
+            f"[REHYDRATE-LIMIT] {project.name} 含残缺核心项（缺失 {', '.join(missing_core)}）："
+            "仅作历史留档，不可直接经 import-from-download.py 导回为完整项目。"
+        )
+    return tuple(notices)
 
 
 def setup_managed_links() -> set[str]:
@@ -2749,7 +2809,7 @@ def create_package(
             ) as archive:
                 # Add workspace children, not ROOT itself. Archiving a top-level "."
                 # entry preserves the local directory owner/mode and root extraction
-                # can then change /var/www/html itself (for example to macOS UID 501
+                # can then change the live HTTP root itself (for example to macOS UID 501
                 # and mode 0700). Child-only archives never alter target-root metadata.
                 for source in sorted(ROOT.iterdir(), key=lambda item: item.name):
                     _add_reproducible_source(
@@ -3084,9 +3144,17 @@ def create_package(
         print(f"     {reason:<32} {count}")
     print(f"[OK] SHA-256          : {archive_sha256}")
     if artifact_kind == "download":
+        managed_pubkeys_set = managed_pubkey_paths(archive_projects)
         print("[NON-DEPLOYABLE] 历史下载归档不含部署授权文件；不可用作 upload/deploy。")
         for item, absent in sorted(missing_core_by_project.items()):
             if absent:
                 print(f"[NON-DEPLOYABLE] {item.name} 缺失核心文件：{', '.join(absent)}")
+            linked_entries = archive_project_linked_entries(
+                item, managed_pubkeys=managed_pubkeys_set,
+            )
+            for notice in format_archive_rehydration_notices(
+                item, missing_core=absent, linked_entries=linked_entries,
+            ):
+                print(notice)
     # This digest came from the held staging FD, not the replaceable public name.
     return (output, archive_sha256, release) if return_approved_publication else output

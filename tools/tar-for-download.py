@@ -27,12 +27,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import operator_identity
 import _package_common as package_core
+
+ROOT = operator_identity.resolve_http_root(__file__)
 
 
 HELP_EPILOG = """
 操作步骤：
-  1. 登录 AIR 管理服务器并进入 /var/www/html。
+  1. 登录管理服务器并进入代码树根目录（如 ~/http 或 /srv/http-ztp）。
   2. 推荐直接把项目目录作为位置参数（也保留 -p/--project）。默认归档只包含
      该项目目录，不包含公共 load.py、infra、
      ztp、monitor 或 tools 源代码，因此下载到本地后不会覆盖本地代码。
@@ -53,7 +56,7 @@ HELP_EPILOG = """
 
 常用示例：
   # 推荐：只打包当前 AIR 项目的全部数据
-  cd /var/www/html
+  cd ~/http
   python3 tools/tar-for-download.py DAY0-Prepare/2099-example-site/
 
   # 兼容旧写法
@@ -186,9 +189,16 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
     published_size = None
     published_sha256 = None
     projects_for_keys = sources
+    managed_pubkey_set = package_core.managed_pubkey_paths(projects_for_keys)
     managed_names = {
         (Path("DAY0-Prepare") / path.relative_to(package_core.DAY0)).as_posix()
-        for path in package_core.managed_pubkey_paths(projects_for_keys)
+        for path in managed_pubkey_set
+    }
+    linked_by_project = {
+        item: package_core.archive_project_linked_entries(
+            item, managed_pubkeys=managed_pubkey_set,
+        )
+        for item in sources
     }
 
     omitted: dict[str, int] = {}
@@ -355,6 +365,12 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
     for item, absent in sorted(missing_core.items()):
         if absent:
             print(f"[NON-DEPLOYABLE] {item.name} 缺失核心文件：{', '.join(absent)}")
+        for notice in package_core.format_archive_rehydration_notices(
+            item,
+            missing_core=absent,
+            linked_entries=linked_by_project.get(item, ()),
+        ):
+            print(notice)
     return output
 
 

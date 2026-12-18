@@ -100,8 +100,7 @@ except ModuleNotFoundError as exc:
 
 
 HERE = Path(__file__).resolve().parent
-HTTP_ROOT = HERE.parent
-TOOLS_DIR = HTTP_ROOT / "tools"
+TOOLS_DIR = HERE.parent / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 import generation_report
@@ -110,6 +109,7 @@ import ssh_key_preparation as ssh_keys
 # v3.1.9 H15: M4's device_identity (I-041 eth1 hint) shares this statement so the module keeps its
 # reviewed top-level statement list; only the whole-module digest is re-pinned (D9-9 (a)).
 import device_identity, operator_identity
+HTTP_ROOT = operator_identity.resolve_http_root(__file__)
 from project_contract import (
     GLOBAL_SCHEMA_VERSION,
     ActiveProjectPointerError,
@@ -155,6 +155,7 @@ from deployment_lock import (
     deployment_lock,
     inherited_lock_subprocess_kwargs,
     release_lock_descriptor,
+    resolve_lock_path,
 )
 from finished_project_state import FinishStateError
 
@@ -192,7 +193,7 @@ CONTROL_AUTH_SOURCE = TOOLS_DIR / "control-auth.py"
 CONTROL_AUTH_NATIVE_HELPER = Path("/usr/local/lib/http-ztp/control-auth.py")
 CONTROL_AUTH_CONTAINER_HELPER = Path("/opt/http-ztp/control-auth.py")
 CONTROL_AUTH_SOURCE_SHA256 = (
-    "f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
+    "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
 )
 CONTROL_AUTH_HELPER_MAX_BYTES = 256 * 1024
 CONTROL_AUTH_STATUS_MAX_BYTES = 4096
@@ -206,7 +207,9 @@ APACHE_PUBLIC_BOUNDARY_SHA256 = (
     "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
 )
 MANIFEST = ZTP_DIR / ".setup_manifest"
-DEPLOYMENT_LOCK = HTTP_ROOT / ".deployment.lock"
+DEPENDENCIES_JSON = INFRA_DIR / "dependencies.json"
+_DEFAULT_DEPLOYMENT_LOCK = resolve_lock_path(HTTP_ROOT)
+DEPLOYMENT_LOCK = _DEFAULT_DEPLOYMENT_LOCK
 LOCAL_TEST_RUNNER = HTTP_ROOT / "test_cases/run_related_tests.py"
 ZTP_PREFIX_MARKER = HTTP_ROOT / ".ztp-prefix-publication.json"
 PROMPT_TIMEOUT = 15
@@ -1038,6 +1041,13 @@ def _require_root_for_load(
     )
 
 
+def _current_deployment_lock_path() -> Path:
+    """Return the active single system lock or local fallback, honoring explicit test overrides."""
+    if DEPLOYMENT_LOCK != _DEFAULT_DEPLOYMENT_LOCK:
+        return DEPLOYMENT_LOCK
+    return resolve_lock_path(HTTP_ROOT)
+
+
 def acquire_deployment_lock(*, exclusive: bool = True) -> int:
     """Acquire the process-wide deployment gate without waiting.
 
@@ -1045,19 +1055,20 @@ def acquire_deployment_lock(*, exclusive: bool = True) -> int:
     ``current-release.json`` commit.  Holding this lock across the whole load
     keeps every cooperating manual/GUI operation outside that short window.
     """
+    lock_path = _current_deployment_lock_path()
     lock_context = None
     lock_entered = False
     try:
         if not exclusive:
             return acquire_lock_path_descriptor(
-                DEPLOYMENT_LOCK, exclusive=False, create=True,
+                lock_path, exclusive=False, create=True,
             )
         # A container management wrapper may already hold this exact lock and
         # pass its open descriptor through HTTP_DEPLOYMENT_LOCK_FD.  Reuse the
         # shared contract so the descriptor is validated against the lock path
         # and the child closes its copy without unlocking the parent's open
         # file description.  Opening the path again here would self-deadlock.
-        lock_context = deployment_lock(DEPLOYMENT_LOCK.parent)
+        lock_context = deployment_lock(HTTP_ROOT, lock_path=lock_path)
         descriptor = lock_context.__enter__()
         lock_entered = True
         if descriptor is None:  # actual load never requests a dry-run lock
@@ -1077,7 +1088,7 @@ def acquire_deployment_lock(*, exclusive: bool = True) -> int:
         elif isinstance(cause, OSError):
             reason = "没有权限" if isinstance(cause, PermissionError) else "系统错误"
             message = (
-                f"无法打开部署锁 {DEPLOYMENT_LOCK}（{reason}）：{exc}；"
+                f"无法打开部署锁 {lock_path}（{reason}）：{exc}；"
                 "请用 sudo 运行，或检查它的属主和权限"
             )
         else:
@@ -1108,6 +1119,48 @@ def _default_regular_file(path: Path) -> bool:
     return stat.S_ISREG(metadata.st_mode)
 
 
+_DIST_DISPLAY_LABELS = {
+    "pyyaml": "PyYAML",
+    "jinja2": "Jinja2",
+    "xlsxwriter": "XlsxWriter",
+}
+_VALIDATION_ONLY_DISTS = frozenset({"pandas", "xlsxwriter"})
+
+
+def load_dependencies_table(table_path: Path | None = None) -> dict:
+    """Load the single-source dependency table infra/dependencies.json directly."""
+    path = DEPENDENCIES_JSON if table_path is None else Path(table_path)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def macos_dependencies_from_table(
+    table_path: Path | None = None,
+) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """Derive macOS generation modules, validation modules, and transfer commands from dependencies.json."""
+    path = DEPENDENCIES_JSON if table_path is None else Path(table_path)
+    if not path.is_file():
+        return MACOS_GENERATION_MODULES, MACOS_VALIDATION_MODULES, MACOS_TRANSFER_COMMANDS
+    table = load_dependencies_table(path)
+    distributions = table["python_distributions"]
+    toplevel = table["python_sets"]["toplevel-5"]["distributions"]
+    generation: list[tuple[str, str]] = []
+    validation: list[tuple[str, str]] = []
+    # Preserve canonical display ordering (PyYAML, Jinja2, openpyxl) while reading from table.
+    preferred_order = ("pyyaml", "jinja2", "openpyxl", "pandas", "xlsxwriter")
+    ordered_dists = [d for d in preferred_order if d in toplevel] + [
+        d for d in toplevel if d not in preferred_order
+    ]
+    for dist_name in ordered_dists:
+        import_name = distributions[dist_name]["import_names"][0]
+        label = _DIST_DISPLAY_LABELS.get(dist_name, dist_name)
+        if dist_name in _VALIDATION_ONLY_DISTS:
+            validation.append((label, import_name))
+        else:
+            generation.append((label, import_name))
+    commands = tuple(table["targets"]["local-test"]["commands"])
+    return tuple(generation), tuple(validation), commands
+
+
 def macos_client_requirement_status(
     *,
     command_resolver=None,
@@ -1120,6 +1173,7 @@ def macos_client_requirement_status(
     module_resolver = module_resolver or importlib.util.find_spec
     regular_file = regular_file or _default_regular_file
     version = tuple(python_version or sys.version_info[:3])
+    generation_modules, validation_modules, transfer_commands = macos_dependencies_from_table()
 
     def module_present(name: str) -> bool:
         try:
@@ -1128,15 +1182,15 @@ def macos_client_requirement_status(
             return False
 
     missing_generation = tuple(
-        label for label, module in MACOS_GENERATION_MODULES
+        label for label, module in generation_modules
         if not module_present(module)
     )
     missing_validation = tuple(
-        label for label, module in MACOS_VALIDATION_MODULES
+        label for label, module in validation_modules
         if not module_present(module)
     )
     missing_commands = tuple(
-        command for command in MACOS_TRANSFER_COMMANDS
+        command for command in transfer_commands
         if not command_resolver(command)
     )
 
@@ -1180,7 +1234,8 @@ def print_macos_client_requirements(
         f"{python_mark} Python 3.9+：当前 {status.python_version}"
     )
 
-    generation_all = ", ".join(label for label, _ in MACOS_GENERATION_MODULES)
+    generation_modules, validation_modules, _transfer_commands = macos_dependencies_from_table()
+    generation_all = ", ".join(label for label, _ in generation_modules)
     if status.missing_generation_modules:
         printer(
             "[MISSING] 配置生成模块："
@@ -1200,7 +1255,7 @@ def print_macos_client_requirements(
     else:
         printer(f"[OK] 上传/同步命令：{command_all}")
 
-    validation_all = ", ".join(label for label, _ in MACOS_VALIDATION_MODULES)
+    validation_all = ", ".join(label for label, _ in validation_modules)
     if status.missing_validation_modules:
         printer(
             "[MISSING] 全量测试/报表模块："
@@ -1445,11 +1500,15 @@ def initialize_from_template(project: Path, dry_run: bool = False) -> None:
 
 
 def _resolve_load_operator(project: Path) -> operator_identity.Resolution:
-    """This load's operator: the project directory's owner (I-006; tools/operator_identity.py).
+    """This load's operator: the project directory's owner, or tree owner for a new project (.18 K4).
 
     main computes it once, right after the project is resolved, and passes it down.  Tests replace this
     function with operator_identity.resolve_operator on injected inputs to play root.
     """
+    if not project.exists() and "SUDO_USER" not in os.environ and HTTP_ROOT.is_dir():
+        tree_uid, _tree_gid = operator_identity.tree_owner_uid_gid(HTTP_ROOT)
+        if tree_uid != 0:
+            return operator_identity.resolve_tree_operator(HTTP_ROOT)
     return operator_identity.resolve_operator(project)
 
 
@@ -2023,7 +2082,7 @@ def load_global(
         # A section that is present must still pass every explicit field gate.
         http = mgmt.get("http", {
             "status": "enabled", "package": "apache2",
-            "http_root": "/var/www/html", "port": 80,
+            "http_root": os.fspath(HTTP_ROOT), "port": 80,
         })
         ztp = mgmt["ztp"]
         switch_system = common["switch"]["system"]
@@ -2043,7 +2102,8 @@ def load_global(
     http_package = str(http.get("package") or "").strip()
     if not http_package:
         raise LoadError("common.mgmt.http.package 不能为空")
-    http_root_text = str(http.get("http_root") or "").strip()
+    raw_http_root = http.get("http_root", os.fspath(HTTP_ROOT))
+    http_root_text = str(raw_http_root if raw_http_root is not None else "").strip()
     if not http_root_text or not Path(http_root_text).is_absolute():
         raise LoadError("common.mgmt.http.http_root 必须是绝对路径")
     try:
@@ -7290,9 +7350,10 @@ def _require_runtime_lock_guard(deployment_lock_descriptor) -> None:
     """Check the original exclusive lock independently of service phase."""
     if type(deployment_lock_descriptor) is not int or deployment_lock_descriptor < 3:
         raise LoadError("runtime rollback deployment lock descriptor is invalid")
+    lock_path = _current_deployment_lock_path()
     try:
         descriptor_stat = os.fstat(deployment_lock_descriptor)
-        lock_stat = DEPLOYMENT_LOCK.lstat()
+        lock_stat = lock_path.lstat()
     except (OSError, ValueError) as exc:
         raise LoadError(f"runtime rollback deployment lock is invalid: {exc}") from exc
     if (not stat.S_ISREG(descriptor_stat.st_mode)
@@ -7312,7 +7373,7 @@ def _require_runtime_lock_guard(deployment_lock_descriptor) -> None:
                     _read_runtime_lock_fdinfo(deployment_lock_descriptor), descriptor_stat,
                 )
                 if (tuple(getattr(os.fstat(deployment_lock_descriptor), name) for name in fields) != identity
-                        or tuple(getattr(DEPLOYMENT_LOCK.lstat(), name) for name in fields) != identity):
+                        or tuple(getattr(lock_path.lstat(), name) for name in fields) != identity):
                     raise LoadError("runtime rollback deployment lock changed during current-FD check; HOLD")
         except (OSError, ValueError) as exc:
             raise LoadError(f"runtime rollback deployment lock fdinfo unavailable; HOLD: {exc}") from exc
@@ -7323,7 +7384,7 @@ def _require_runtime_lock_guard(deployment_lock_descriptor) -> None:
     # EX re-assertion rejects, and a description that never held a flock is
     # rejected before any EX call.  The EX call is never accepted on its own.
     _require_darwin_witnessed_current_exclusive(
-        DEPLOYMENT_LOCK, deployment_lock_descriptor, fields, identity, LoadError,
+        lock_path, deployment_lock_descriptor, fields, identity, LoadError,
     )
 
 
@@ -10831,9 +10892,11 @@ def _canonical_apache_listener_addresses(
 def render_native_apache_listener_config(
     service_ips: tuple[str, ...],
     *, port: int = 80,
+    http_root: Path | str | None = None,
 ) -> str:
     """Render Native Apache listeners bound only to canonical service IPv4s."""
     addresses = _canonical_apache_listener_addresses(service_ips, port=port)
+    doc_root = os.fspath(HTTP_ROOT if http_root is None else Path(http_root))
     lines = [
         "# Generated by DAY0-Prepare/11-load.py; do not edit.",
         "# Exact service-IP listeners only; wildcard binds are forbidden.",
@@ -10845,7 +10908,7 @@ def render_native_apache_listener_config(
             "",
             f"<VirtualHost {endpoint.host}:{endpoint.port}>",
             f"    ServerName {endpoint.host}",
-            "    DocumentRoot /var/www/html",
+            f"    DocumentRoot {doc_root}",
             "    ErrorLog /var/log/apache2/error.log",
             "    CustomLog /var/log/apache2/access.log combined",
         ]
@@ -12264,7 +12327,23 @@ def verify_apache_publication_boundary(*, dry_run: bool = False) -> None:
             f"{APACHE_PUBLIC_BOUNDARY_CONF}: {exc}"
         ) from exc
     actual = hashlib.sha256(payload).hexdigest()
-    if actual != APACHE_PUBLIC_BOUNDARY_SHA256:
+    accepted_hashes = {APACHE_PUBLIC_BOUNDARY_SHA256}
+    infra_setup_path = INFRA_DIR / "infra-setup.py"
+    if actual not in accepted_hashes and infra_setup_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("_http_ztp_infra_boundary_probe", infra_setup_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                renderer = getattr(mod, "render_apache_public_boundary", None)
+                if callable(renderer):
+                    rendered_boundary = renderer(HTTP_ROOT)
+                    if isinstance(rendered_boundary, str):
+                        rendered_boundary = rendered_boundary.encode("utf-8")
+                    accepted_hashes.add(hashlib.sha256(rendered_boundary).hexdigest())
+        except Exception:
+            pass
+    if actual not in accepted_hashes:
         raise LoadError(
             "Apache 静态发布边界与当前 load 版本不一致："
             f"{APACHE_PUBLIC_BOUNDARY_CONF} sha256={actual}，"
@@ -14093,8 +14172,9 @@ def main(
             configure_ztp_prefix_publication(inputs.settings, args.dry_run)
         elif not local_services_supported:
             # A workstation preparation run renders artifacts for the remote
-            # Linux management server.  Its declared http_root (normally
-            # /var/www/html) is not this checkout and must never be published
+            # Linux management server.  Its declared http_root (for example
+            # /home/<operator>/http or /srv/http-ztp) is not this checkout and
+            # must never be published
             # as a local runtime symlink or ownership marker.  The Linux load
             # path above retains the strict root, ownership and rollback gates.
             info(
