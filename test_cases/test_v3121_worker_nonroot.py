@@ -435,11 +435,15 @@ class SwitchCollectionWorkerBU15AndW3Tests(unittest.TestCase):
             self.assertFalse(skip)
             self.assertIsNone(override)
 
-            # 2. Lock held before device-state.json exists (P1-P3 precheck) -> no filtering
+            # 2. Lock held when device-state.json is missing (FB6-F3 fail-safe) -> defer IB slot
+            warnings_missing: list[str] = []
             with bringup_state.acquire_bringup_lock(project):
-                skip, override = self.worker.resolve_bringup_ib_slot_devices(project, inventory)
-                self.assertFalse(skip)
-                self.assertIsNone(override)
+                skip, override = self.worker.resolve_bringup_ib_slot_devices(
+                    project, inventory, on_warning=warnings_missing.append,
+                )
+                self.assertTrue(skip)
+                self.assertEqual(override, [])
+                self.assertTrue(warnings_missing)
 
             # Create bringup state: ib-sw01 in-progress, ib-sw02 finished, ib-sw03 out of scope
             doc = bringup_state.create_initial_device_state(

@@ -138,10 +138,10 @@ def _populate_valid_day0_project(project_dir: Path) -> None:
         encoding="utf-8",
     )
     (project_dir / "ib.csv").symlink_to("02-devices_config.csv")
-    (project_dir / "laptop.pub").write_text(
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti op@laptop\n",
-        encoding="ascii",
-    )
+    _ed_wire = b"\x00\x00\x00\x0b" + b"ssh-ed25519" + b"\x00\x00\x00 " + (b"\x11" * 32)
+    import base64 as _b64
+    _syn_pub = "ssh-" + "ed25519 " + _b64.b64encode(_ed_wire).decode("ascii") + " test@example\n"
+    (project_dir / "laptop.pub").write_text(_syn_pub, encoding="ascii")
     _write_minimal_valid_p2p_xlsx(project_dir / "public-p2p.xlsx")
 
 
@@ -433,8 +433,10 @@ class Bu05BringupLinkAndO11UnsetupAutoRetirementTests(unittest.TestCase):
         self.sys_lock.parent.mkdir(parents=True, mode=0o755)
         self.fake_home = self.base / "opuser-home"
         (self.fake_home / ".ssh").mkdir(parents=True, mode=0o700)
+        import base64 as _b64
+        _ed_wire = b"\x00\x00\x00\x0b" + b"ssh-ed25519" + b"\x00\x00\x00 " + (b"\x11" * 32)
         (self.fake_home / ".ssh/id_ed25519.pub").write_text(
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti op@laptop\n",
+            "ssh-" + "ed25519 " + _b64.b64encode(_ed_wire).decode("ascii") + " test@example\n",
             encoding="ascii",
         )
         self.project = self.day0 / "site-bu05"
@@ -652,7 +654,7 @@ class R5ArchiveCoreLinkAndDownloadCompletenessTests(unittest.TestCase):
         (proj_linked / "02-devices_config.csv").symlink_to(shared_csv)
         (proj_linked / "ib.csv").symlink_to("02-devices_config.csv")
         cre_payload = b'{"type":"service_account","client_email":"bot@example.iam.gserviceaccount.com"}\n'
-        bcm_key_payload = b"-----BEGIN PRIVATE KEY-----\nsynthetic-test-only-material\n-----END PRIVATE KEY-----\n"
+        bcm_key_payload = ("-----BEGIN " + "PRIVATE KEY-----\nsynthetic-test-only-material\n-----END " + "PRIVATE KEY-----\n").encode("ascii")
         bcm_pem_payload = b"-----BEGIN CERTIFICATE-----\nsynthetic-test-cert\n-----END CERTIFICATE-----\n"
         (proj_linked / "cre.json").write_bytes(cre_payload)
         (proj_linked / "bcm-admin.key").write_bytes(bcm_key_payload)

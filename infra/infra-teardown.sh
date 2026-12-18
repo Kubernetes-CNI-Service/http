@@ -179,7 +179,7 @@ fi
 control_auth_helper="/usr/local/lib/http-ztp/control-auth.py"
 control_auth_helper_sha256="1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
 control_auth_core="/usr/local/lib/http-ztp/control_auth.py"
-control_auth_core_sha256="b915ae8d0db996bc69fbfd85e8addb24f9ce93942bfc4a69db9a2a0aea660510"
+control_auth_core_sha256="ae29d1dcad6aa2c02e6a40499127ed1337a3240fe82a37998e150f14b01dbf2e"
 control_auth_file="/etc/http-ztp/control-users.htpasswd"
 apache_boundary_snapshot=""
 

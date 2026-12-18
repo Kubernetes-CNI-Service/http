@@ -54,7 +54,7 @@ CONTROL_AUTH_WRAPPER = TOOLS_DIR / "control-auth.py"
 CONTROL_AUTH_CORE = TOOLS_DIR / "control_auth.py"
 
 EXPECTED_WRAPPER_SHA256 = "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
-EXPECTED_CORE_SHA256 = "b915ae8d0db996bc69fbfd85e8addb24f9ce93942bfc4a69db9a2a0aea660510"
+EXPECTED_CORE_SHA256 = "ae29d1dcad6aa2c02e6a40499127ed1337a3240fe82a37998e150f14b01dbf2e"
 
 
 def _load_module(name: str, path: Path, extra_sys_path: Path | None = None):
