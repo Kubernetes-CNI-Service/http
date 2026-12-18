@@ -66,7 +66,22 @@ common:
       ztp_url_prefix: /ztp
 
     # -------------------------------------------------------------------------
-    # 5) [规划支持·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
+    # 5) [规划支持·v3.1.22 REQ26] BCM 集群纳管主机/电源架清单接入（用于交换机-主机侧链路核验）
+    #    开启时将 status 改为 enabled，填写 BCM 头节点 REST v2 地址，并将客户端证书与私钥
+    #    bcm-admin.pem / bcm-admin.key（权限 0600，不进 Git、不进下载包）放入本项目目录；
+    #    拉取结果自动更新至 <项目>/04-host-interfaces.csv（保留 source=manual 手工采集的 CPU 节点行）。
+    #    注：若 BCM 报 "REST v2 is disabled"，需在头节点执行：
+    #    /cm/local/apps/cmd/sbin/cm-manipulate-advanced-config.py RestV2Enabled=1 && systemctl restart cmd
+    # -------------------------------------------------------------------------
+    # bcm:
+    #   status: disabled                      # disabled | enabled
+    #   endpoint: 'https://198.51.100.10:8081'
+    #   cert: bcm-admin.pem                   # 项目目录下的客户端公钥证书文件名（默认 bcm-admin.pem）
+    #   key: bcm-admin.key                    # 项目目录下的客户端私钥文件名（默认 bcm-admin.key，严禁提交 Git）
+    #   verify_tls: false                     # BCM 自签证书默认免校 CA，可填项目内 CA 证书文件名开启双向校验
+
+    # -------------------------------------------------------------------------
+    # 6) [规划支持·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
     # -------------------------------------------------------------------------
     # execution-trace:
     #   status: disabled          # disabled | enabled（亦可通过 tools/exec_trace.py on|off 动态热启停）
