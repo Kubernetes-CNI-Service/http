@@ -381,13 +381,8 @@ class _OperatorFlow(M3.SystemdLoadMainFixture):
         # 以谁执行: 13-unload runs 02-unsetup itself (no runuser), so the crontab is driven by root.
         self.assertEqual([[sys.executable, str(UNLOAD.UNSETUP_SCRIPT), "-y", str(flow.project)]], run.commands)
         self.assertFalse(os.path.lexists(flow.root / "DAY0-Prepare/activate-project"), "unsetup ran to the end")
-        # 文件属于谁: whose crontab root edits, and that only the project's watch line went from it.
-        self.assertTrue(run.crontab)
-        self.assertEqual({"-l", "-"}, {argv[-1] for argv in run.crontab})
-        prefix = [] if crontab_user is None else ["-u", crontab_user]
-        for argv in run.crontab:
-            self.assertEqual(prefix, argv[:-1], run.crontab)
-        W8.Fixture.assert_cleaned(self, flow.tree)
+        # O11 (v3.1.21): legacy REQ10C --auto crontab cleanup retired from 02-unsetup.py; crontab DB untouched.
+        self.assertEqual([], run.crontab)
 
 
 class OperatorModesWorkflowTests(_OperatorFlow, unittest.TestCase):
@@ -430,8 +425,9 @@ class OperatorModesWorkflowTests(_OperatorFlow, unittest.TestCase):
             unload = self.unload(flow, view)
         self.assert_unload(flow, unload, crontab_user=name)   # design §4.3 :96
         self.assertEqual([banner_sudo(name)] * 2, identity_lines(unload.output), "13-unload and 02-unsetup")
-        # O11 ②: the crontab lock root made in U's directory is U's at once.
-        self.assertEqual([(flow.tree.lock.lstat().st_ino, flow.u.pw_uid, flow.u.pw_gid)], unload.chowns)
+        # O11 (v3.1.21): auto-crontab.lock is no longer created by 02-unsetup.py after REQ10C --auto retirement.
+        self.assertFalse(flow.tree.lock.exists())
+        self.assertEqual([], unload.chowns)
 
     def test_mode_b_root_throughout_never_runuser(self) -> None:
         # Design §1/§4.6 way B: root logs in and runs everything on a root-owned project; §4.2 「以 root 执行」.
@@ -496,10 +492,10 @@ class OperatorModesWorkflowTests(_OperatorFlow, unittest.TestCase):
             self.assertNotIn("sudo", line)
             self.assertTrue(line.endswith(f"项目侧以 {name} 执行"), line)
         operators.extend(operator_named(line) for line in lines)
-        operators.append(unload.crontab[-1][1])                     # crontab -u <whose>
-        self.assertEqual([(flow.tree.lock.lstat().st_ino, flow.u.pw_uid, flow.u.pw_gid)], unload.chowns)
+        self.assertFalse(flow.tree.lock.exists())
+        self.assertEqual([], unload.chowns)
         # Four steps, one operator: the project owner U, whoever runs (design §4.2 「不会来回变」).
-        self.assertEqual([name] * 6, operators)
+        self.assertEqual([name] * 5, operators)
 
 
 class LoadCrossScriptOwnershipWorkflowTests(_OperatorFlow, unittest.TestCase):
@@ -661,7 +657,8 @@ class LoadCrossScriptOwnershipWorkflowTests(_OperatorFlow, unittest.TestCase):
         with self.process_as(flow, euid=0, sudo=flow.u):
             unload = self.unload(flow, W8.OwnerView(owners), W8.OwnerView(dict(owners)))
         self.assert_unload(flow, unload, crontab_user=flow.u.pw_name)
-        self.assertEqual([(flow.tree.lock.lstat().st_ino, *operator)], unload.chowns)
+        self.assertFalse(flow.tree.lock.exists())
+        self.assertEqual([], unload.chowns)
         self.assertEqual(("failed", True), tuple(authority.read_current(manual, "leaf1")[name]
                                                  for name in ("state", "veto")))
         self.assertEqual(("failed", True), tuple(authority.read_method_current(methods, "leaf1")[name]

@@ -155,7 +155,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
 
     @staticmethod
     def factory_source_lines() -> list[bytes]:
-        return (ROOT / "tools/control-auth.py").read_bytes().splitlines(
+        return (ROOT / "tools/control_auth.py").read_bytes().splitlines(
             keepends=True
         )
 
@@ -163,7 +163,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         lines = self.factory_source_lines()
         expected_line_digests = {
             37: "a413f1a3384e97dec91a9e4922d249208698c44286f8f9261e9000d40765dfff",
-            38: "503d66d2392e60e24306ed201cf57f9ce8117a0dbcdd05a361de712002199ee6",
+            38: "243f9cef831ccba33a4bc39ab543aeb971d2f447856475e5c33f16241c42b576",
         }
         for line_number, expected_digest in expected_line_digests.items():
             self.assertEqual(
@@ -171,11 +171,11 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
                 hashlib.sha256(lines[line_number - 1]).hexdigest(),
             )
         self.assertEqual(
-            "e3be7cb0122e5b189744e1133a955a40be4a8c2254a37bffa942298f9a15032a",
+            "932ab33f81d127280b118a0c779ee29bb65ff37c46d8417e5316a15808706605",
             hashlib.sha256(b"".join(lines[35:39])).hexdigest(),
         )
         self.write(
-            "tools/control-auth.py",
+            "tools/control_auth.py",
             b"# exact line padding\n" * 35 + b"".join(lines[35:39]),
         )
         return lines
@@ -194,7 +194,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         result = self.audit()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
-        canonical = self.root / "tools/control-auth.py"
+        canonical = self.root / "tools/control_auth.py"
         exact = canonical.read_bytes()
         self.write("src/copied-helper.py", exact)
         result = self.audit()

@@ -4128,7 +4128,7 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
             source = root / "source-helper"
             source_core = root / "source-core"
             installed = root / INFRA_SETUP.CONTROL_AUTH_HELPER.lstrip("/")
-            installed_core = root / INFRA_SETUP.CONTROL_AUTH_CORE.lstrip("/")
+            installed_core = root / INFRA_SETUP.CONTROL_AUTH_CORE_HELPER.lstrip("/")
             installed.parent.mkdir(parents=True)
             (root / "run").mkdir()
             event_log = root / "events"

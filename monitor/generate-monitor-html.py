@@ -5963,17 +5963,21 @@ def _norm_mgmt_mac(value: object) -> str:
     return "" if normalized in _NON_AUTH_MACS else normalized
 
 
-def _effective_status_dir(kind: str) -> Path:
-    mapping = {
-        "eth": (ETH_STATUS_DIR, ETH_INFO_DIR.parent / "eth-status"),
-        "ib":  (IB_STATUS_DIR,  IB_INFO_DIR.parent / "ib-status"),
-        "ufm": (UFM_STATUS_DIR, UFM_INFO_DIR.parent / "ufm-status"),
-        "nvl": (NV_STATUS_DIR,  NV_INFO_DIR.parent / "nvsw-status"),
+def _effective_status_dir(kind: str) -> Optional[Path]:
+    raw_map = {
+        "eth": (ETH_STATUS_DIR, ETH_INFO_DIR, "eth-status"),
+        "ib":  (IB_STATUS_DIR,  IB_INFO_DIR,  "ib-status"),
+        "ufm": (UFM_STATUS_DIR, UFM_INFO_DIR, "ufm-status"),
+        "nvl": (NV_STATUS_DIR,  NV_INFO_DIR,  "nvsw-status"),
     }
-    if kind not in mapping:
+    if kind not in raw_map:
         raise ValueError(f"unsupported status kind: {kind!r}")
-    configured, derived = mapping[kind]
-    return configured if configured != _DEFAULT_STATUS_DIRS[kind] else derived
+    configured, info_dir, subname = raw_map[kind]
+    if configured != _DEFAULT_STATUS_DIRS[kind]:
+        return configured
+    if isinstance(info_dir, Path):
+        return info_dir.parent / subname
+    return None
 
 
 def _parse_iso_utc(raw: object) -> Optional[datetime]:
@@ -7576,12 +7580,16 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
     # ── ETH Status (`eth-status/` 优先同源消费；无 status 且无 Point-B 时兼容旧单测归档) ──
     eth_status_dir = _effective_status_dir("eth")
-    eth_status_files = {
-        "air": eth_status_dir / "eth-air-device-status.json",
-        "production": eth_status_dir / "eth-device-status.json",
-    }
-    eth_point_b = eth_status_dir / "latest-b.json"
-    if eth_point_b.is_file():
+    eth_status_files = (
+        {
+            "air": eth_status_dir / "eth-air-device-status.json",
+            "production": eth_status_dir / "eth-device-status.json",
+        }
+        if eth_status_dir is not None
+        else {}
+    )
+    eth_point_b = (eth_status_dir / "latest-b.json") if eth_status_dir is not None else None
+    if eth_point_b is not None and eth_point_b.is_file():
         try:
             b_doc = json.loads(eth_point_b.read_text(encoding="utf-8"))
             if isinstance(b_doc, dict) and b_doc.get("verified_state") == "unverified":
@@ -7593,9 +7601,10 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         except (OSError, UnicodeError, ValueError):
             pass
 
-    any_eth_status_mode = any(
-        os.path.lexists(eth_status_files[env]) for env in selected_environments(scope)
-    ) or eth_point_b.is_file()
+    any_eth_status_mode = eth_status_dir is not None and (
+        any(os.path.lexists(eth_status_files[env]) for env in selected_environments(scope))
+        or (eth_point_b is not None and eth_point_b.is_file())
+    )
 
     if any_eth_status_mode:
         status_sources: list[str] = []
@@ -7930,9 +7939,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
     if scope != "air":
         ib_status_dir = _effective_status_dir("ib")
-        ib_status_file = ib_status_dir / "ib-device-status.json"
-        ib_point_b = ib_status_dir / "latest-b.json"
-        if os.path.lexists(ib_status_file) or ib_point_b.is_file():
+        ib_status_file = (ib_status_dir / "ib-device-status.json") if ib_status_dir is not None else None
+        ib_point_b = (ib_status_dir / "latest-b.json") if ib_status_dir is not None else None
+        if ib_status_dir is not None and (os.path.lexists(ib_status_file) or ib_point_b.is_file()):
             ib_switch_infos, src_ib, ib_error = _load_status_slice(
                 ib_status_file,
                 kind="ib",
@@ -7985,8 +7994,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
     # UFM Servers 位于 InfiniBand Switches 组的最上面；IB 归档缺失或解析失败都不影响它。
     if scope != "air":
-        ufm_status_file = _effective_status_dir("ufm") / "ufm-device-status.json"
-        if os.path.lexists(ufm_status_file):
+        ufm_status_dir = _effective_status_dir("ufm")
+        ufm_status_file = (ufm_status_dir / "ufm-device-status.json") if ufm_status_dir is not None else None
+        if ufm_status_file is not None and os.path.lexists(ufm_status_file):
             ufm_infos, ufm_source, ufm_err = _load_status_slice(
                 ufm_status_file, kind="ufm", environment="production",
                 inventory_path=IB_LOG, log_tag="UFM", status_dir_label="ufm-status",
@@ -8039,9 +8049,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
     if scope != "air":
         nv_status_dir = _effective_status_dir("nvl")
-        nv_status_file = nv_status_dir / "nvl-device-status.json"
-        nv_point_b = nv_status_dir / "latest-b.json"
-        if os.path.lexists(nv_status_file) or nv_point_b.is_file():
+        nv_status_file = (nv_status_dir / "nvl-device-status.json") if nv_status_dir is not None else None
+        nv_point_b = (nv_status_dir / "latest-b.json") if nv_status_dir is not None else None
+        if nv_status_dir is not None and (os.path.lexists(nv_status_file) or nv_point_b.is_file()):
             nv_devices, src_nv, nv_notice = _load_status_slice(
                 nv_status_file, kind="nvl", environment="production",
                 inventory_path=NV_LOG, log_tag="NV", status_dir_label="nvsw-status",

@@ -9556,7 +9556,7 @@ print("actual-copied-validator-selected-B")
         deploy=self.root/"owned install' root"
         scripts=deploy/"tools"
         scripts.mkdir(parents=True)
-        for name in ("load-record.py","deployment_lock.py","project_pointer.py","finished_project_state.py"):
+        for name in ("load-record.py","deployment_lock.py","operator_identity.py","project_pointer.py","finished_project_state.py"):
             shutil.copyfile(ROOT/"tools"/name,scripts/name)
         hint=io.StringIO()
         with mock.patch.object(LOAD,"__file__",str(deploy/"DAY0-Prepare/11-load.py")):

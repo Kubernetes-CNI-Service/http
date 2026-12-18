@@ -1184,7 +1184,7 @@ class UfmCronFabricModeAndRetentionTest(UfmCronCase):
     def test_everything_collected_is_kept_three_days_and_the_two_days_before_today_are_bundled(self):
         from datetime import datetime, timedelta, timezone
         today = datetime.now(timezone.utc)
-        yesterday, old = ((today - timedelta(days=days)).strftime("%Y%m%d") for days in (1, 4))
+        yesterday, old = ((today - timedelta(days=days)).strftime("%Y%m%d") for days in (1, 9))
         for day in (yesterday, old):
             for suffix in ("_ufm01_ibdiagnet2.tgz", "_ufm01_ibdiagnet2.done", "_ufm02_iblinkinfo.log"):
                 (self.ibdiag_output / f"{day}-0100-prod-0000000000000001{suffix}").write_text("x")
@@ -1236,7 +1236,7 @@ class UfmCronFabricModeAndRetentionTest(UfmCronCase):
         # Owner 2026-10-22: every file with a date in its name follows the cron.sh rule, reports too.
         from datetime import datetime, timedelta, timezone
         today = datetime.now(timezone.utc)
-        yesterday, old = ((today - timedelta(days=days)).strftime("%Y%m%d") for days in (1, 4))
+        yesterday, old = ((today - timedelta(days=days)).strftime("%Y%m%d") for days in (1, 9))
         (self.root / "monitor/99-output-p2p").symlink_to(self.p2p_output)   # the page's setup link
         names = ("-0100-prod-0000000000000001_ufm01-ibdiagnet-topology-validation.xlsx",
                  "-0100-prod-0000000000000001_ufm01-ibdiagnet-topology-validation.xlsx.provenance.json",
@@ -1464,7 +1464,7 @@ class UfmSharedReportCleanupTest(UfmCronCase):
         self.assertIn("1 个迟到文件", result.stdout)
 
     def test_an_old_day_kept_only_as_a_bundle_is_deleted_with_its_late_files(self):
-        [old] = self.days(4)
+        [old] = self.days(9)
         for directory in (self.p2p_output, self.ibdiag_output):
             (directory / f"{old}-daily.tar.gz").write_bytes(b"bundle")
         late = self.p2p_output / f"{old}-2358-prod-0000000000000009_ufm01-ibdiagnet-topology-validation.xlsx"
@@ -1482,7 +1482,7 @@ class UfmSharedReportCleanupTest(UfmCronCase):
         # Owner 2026-10-23 (lab): a cron.sh run that collected only the UFMs bundled the IB switch archive of
         # the day before, the only one there, and the page lost every IB switch. 所有采集信息一定要留一份最新
         # 的散放；可以打包，但是不要删除掉最新的一份.
-        yesterday, old = self.days(1, 4)
+        yesterday, old = self.days(1, 9)
         info = self.mkdir("infiniband/monitor/ib-info")
         newest = info / f"{yesterday}-0659.tar.gz"
         for path in (info / f"{old}-0100.tar.gz", info / f"{yesterday}-0100.tar.gz", newest):

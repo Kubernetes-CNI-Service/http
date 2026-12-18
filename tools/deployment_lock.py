@@ -213,9 +213,14 @@ def deployment_lock(
         descriptor = _inherited_descriptor(resolved_lock_path)
         inherited = descriptor is not None
     if descriptor is None:
-        descriptor = acquire_lock_path_descriptor(
-            resolved_lock_path, exclusive=not dry_run, create=not dry_run,
-        )
+        if lock_path is None:
+            descriptor = acquire_lock_descriptor(
+                http_root, exclusive=not dry_run, create=not dry_run,
+            )
+        else:
+            descriptor = acquire_lock_path_descriptor(
+                resolved_lock_path, exclusive=not dry_run, create=not dry_run,
+            )
     else:
         # Darwin: a description rejected after an ambiguous EX re-assertion
         # stays rejected for every reference, including this inherited copy,

@@ -426,7 +426,6 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
             with mock.patch.object(LOAD, "CONTROL_AUTH_SOURCE", source), \
                     mock.patch.object(LOAD, "CONTROL_AUTH_CORE_SOURCE", source_core), \
                     mock.patch.object(LOAD, "CONTROL_AUTH_CONTAINER_HELPER", helper), \
-                    mock.patch.object(LOAD, "CONTROL_AUTH_CONTAINER_CORE", core), \
                     mock.patch.object(LOAD, "sudo_command", side_effect=lambda *x: list(x)), \
                     mock.patch.object(LOAD, "run", runner):
                 LOAD.verify_control_auth(runtime_backend=backend)
