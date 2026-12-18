@@ -322,129 +322,21 @@ class Fixture(unittest.TestCase):
 
 
 class UnsetupOperatorCrontabTests(Fixture):
-    def test_root_with_user_operator_uses_crontab_dash_u(self):
-        # design §4.3 (:96); 问题文档 :269: root cleans the operator's crontab, not its own.
+    def test_root_with_user_operator_prints_identity_and_never_touches_crontab(self):
+        # design §4.2 + v3.1.21 O11: 02-unsetup resolves operator identity and unlinks the pointer,
+        # per-key link, and setup manifest without invoking crontab on legacy REQ10C files.
         for label, environ in (("sudo by the owner", SUDO_OP), ("direct root login", {})):
             with self.subTest(label):
                 tree = self.tree()
                 view = self.operator_made(tree, "auto.env", "auto-watch.state", "auto-terminal.json")
                 code, output = self.run_unsetup(tree, view, environ)
-                self.assertEqual(DASH_U, self.calls(tree), output)
-                self.assertEqual(0, code, output)
-                self.assert_cleaned(tree)
-                self.assertFalse(os.path.lexists(tree.day0 / "activate-project"), "unsetup still unlinks the pointer")
+                self.assertEqual([], self.calls(tree), output)
+                self.assert_unset(tree, code, output)
+                self.assertEqual(FOREIGN + tree.own, tree.db.read_text(encoding="utf-8"))
                 lines = output.splitlines()
                 if environ:
                     self.assertIn(BANNER_SUDO, lines, "design §4.2 identity line")
                 self.assertTrue(any(line.startswith("操作员：opuser（项目目录属主）") for line in lines), output)
-
-    def test_non_root_keeps_exact_legacy_argv(self):
-        # guide WP-8: no -u unless euid 0 and the operator is not root (AGENTS.md REQ10C exception tests).
-        with self.subTest("non-root owner of the project, real process identity"):
-            tree = self.tree()
-            view = OwnerView()
-            code, output = self.run_unsetup(tree, view)
-            self.assertEqual(LEGACY, self.calls(tree), output)
-            self.assertEqual(0, code, output)
-            self.assert_cleaned(tree)
-            self.assertEqual([], view.fchowns)
-        with self.subTest("root on a root-owned project (design §4.2: runs as root)"):
-            tree = self.tree()
-            # The running process plays root and made everything, so only the project's owner is reported as 0.
-            view = OwnerView({inode(tree.project): 0})
-            code, output = self.run_unsetup(tree, view, {})
-            self.assertEqual(LEGACY, self.calls(tree), output)
-            self.assertEqual(0, code, output)
-            self.assert_cleaned(tree)
-            self.assertEqual([], view.fchowns)
-
-    def test_operator_owned_state_dir_and_files_accepted_under_root(self):
-        # design §4.3 (:96): the owner checks compare with the operator, not with the running root.
-        tree = self.tree(lock=0o600)
-        view = self.operator_made(tree, "auto.env", "auto-watch.state", "auto-terminal.json", "auto-crontab.lock",
-                                  project=False)
-        with self.globals_of(tree, view):
-            self.unsetup._cleanup_req10c_auto_watch(None, OPERATOR)
-        self.assertEqual(DASH_U, self.calls(tree))
-        self.assert_cleaned(tree)
-        self.assertTrue(tree.lock.exists(), "the lock inode is retained")
-        self.assertEqual([], view.fchowns, "an operator-owned lock is used as it is")
-
-    def test_foreign_owned_state_dir_still_refused(self):
-        # design §4.2 (a third party's files are never taken over); guide WP-8 test table: refused, files kept.
-        everything = ("auto.env", "auto-watch.state", "auto-terminal.json", "auto-crontab.lock")
-        cases = (
-            ("state directory owned by another user", None, V_UID),
-            ("state directory owned by the running root", None, RUNNER),
-            ("auto-crontab.lock owned by another user", "auto-crontab.lock", V_UID),
-            ("auto.env owned by another user", "auto.env", V_UID),
-            ("auto-watch.state owned by another user", "auto-watch.state", V_UID),
-            ("auto-terminal.json owned by another user", "auto-terminal.json", V_UID),
-        )
-        for label, foreign, owner in cases:
-            with self.subTest(label):
-                tree = self.tree(lock=0o600)
-                view = self.operator_made(tree, *everything, project=False)
-                target = tree.state if foreign is None else tree.leaves[foreign]
-                view.owners[inode(target)] = owner
-                with self.globals_of(tree, view), self.assertRaises(OSError):
-                    self.unsetup._cleanup_req10c_auto_watch(None, OPERATOR)
-                self.assertTrue(os.path.lexists(target), f"{label}: the foreign object is preserved")
-                if foreign in (None, "auto-crontab.lock"):
-                    self.assertEqual([], self.calls(tree), "refused before the crontab is read")
-                    self.assertEqual(FOREIGN + tree.own, tree.db.read_text(encoding="utf-8"))
-                    for name in everything:
-                        self.assertTrue(os.path.lexists(tree.leaves[name]), name)
-                self.assertEqual([], view.fchowns)
-
-    def test_root_created_crontab_lock_is_handed_to_operator(self):
-        # 问题文档 :294 (scheme item 4); O11 ②: the lock root creates in the operator's directory is the operator's.
-        tree = self.tree()
-        view = self.operator_made(tree, "auto.env", "auto-watch.state", "auto-terminal.json", project=False)
-        with self.globals_of(tree, view):
-            self.unsetup._cleanup_req10c_auto_watch(None, OPERATOR)
-        self.assertEqual([(os.lstat(tree.lock).st_ino, OP_UID, OP_GID)], view.fchowns)
-        self.assertEqual(DASH_U, self.calls(tree))
-        self.assert_cleaned(tree)
-
-        with self.subTest("not acting for an operator: nothing is handed over"):
-            tree = self.tree()
-            view = OwnerView()
-            with self.globals_of(tree, view):
-                self.unsetup._cleanup_req10c_auto_watch()
-            self.assertTrue(tree.lock.exists())
-            self.assertEqual([], view.fchowns)
-            self.assertEqual(LEGACY, self.calls(tree))
-
-        with self.subTest("a root-owned lock with a second link is neither handed over nor used"):
-            tree = self.tree(lock=0o600)
-            os.link(tree.lock, tree.base / "second-link")
-            view = self.operator_made(tree, "auto.env", "auto-watch.state", "auto-terminal.json", project=False)
-            with self.globals_of(tree, view), self.assertRaises(OSError):
-                self.unsetup._cleanup_req10c_auto_watch(None, OPERATOR)
-            self.assertEqual([], view.fchowns)
-            self.assertEqual([], self.calls(tree))
-
-    def test_no_argument_calls_still_work(self):
-        # guide WP-8: the parameters have defaults; other modules call these without arguments.
-        tree = self.tree()
-        view = OwnerView()
-        with self.globals_of(tree, view):
-            self.assertEqual(FOREIGN + tree.own, self.unsetup._read_req10c_crontab())
-            self.assertEqual(FOREIGN + tree.own, self.unsetup._read_stable_req10c_crontab())
-            self.unsetup._cleanup_req10c_auto_watch()
-        self.assertEqual([["-l"], ["-l"], ["-l"]] + LEGACY, self.calls(tree))
-        self.assert_cleaned(tree)
-
-        tree = self.tree()
-        tool = str(tree.base / TOOL)
-        state = os.path.join(tool, "xdr-initial-setup-logs")
-        with self.globals_of(tree, view), self.unsetup._req10c_crontab_lock(state):
-            self.unsetup._cleanup_req10c_auto_watch_locked(
-                tool, os.path.join(state, "auto.env"), os.path.join(state, "auto-watch.state"),
-                os.path.join(state, "auto-terminal.json"))
-        self.assertEqual(LEGACY, self.calls(tree))
-        self.assert_cleaned(tree)
 
     def test_refused_identity_changes_nothing(self):
         # design §4.2 and O7 ②: V with sudo on U's project is refused; 问题文档 :351: the refusal names the owner
@@ -573,41 +465,13 @@ class UnsetupOperatorCrontabTests(Fixture):
                     self.assertEqual([], self.calls(tree), output)
                     self.assertFalse(tree.lock.exists(), "no lock is made in a directory owned by somebody else")
                     self.assertEqual([], view.fchowns)
-                    if kind is None:
-                        self.assert_unset(tree, code, output)
-                    else:
-                        self.assertEqual(1, code, output)
-                        self.assert_kept(tree)
-
-    def test_unknown_owner_with_req10c_watch_stops_before_the_crontab(self):
-        # The same owner with a watch to clean exits 1; no crontab is read or written, the state, pointer and links
-        # stay; the run names the project and its owner's uid (问题文档 :302, :351).  Owner 2026-11-09 「Q-006 选 (b)」:
-        # via sudo the entry refuses with the [ERROR] before the monitor stop; a direct root login goes on as v3.1.1
-        # (the monitors are stopped) up to the state directory's owner check (_req10c_crontab_lock), which stops it
-        # with 1 and an [ERROR]; there the entry's [WARN] is the line that names the project and the uid.
-        for label, environ in (("via sudo", SUDO_OP), ("direct root login", {})):
-            with self.subTest(label):
-                tree = self.tree()
-                view = self.operator_made(tree, *WATCH, uid=UNKNOWN_UID)
-                code, output = self.run_unsetup(tree, view, environ)
-                lines = output.splitlines()
-                self.assertEqual([], self.calls(tree), output)
-                self.assertEqual(1, code, output)
-                self.assertTrue([line for line in lines if "[ERROR]" in line], output)
-                naming = "[ERROR]" if environ else "[WARN]"
-                self.assertTrue([line for line in lines if naming in line and str(UNKNOWN_UID) in line
-                                 and str(tree.project) in line], output)
-                self.assert_kept(tree)
-                self.assertFalse(tree.lock.exists(), "no lock is made in a directory nobody acts for")
-                self.assertEqual(0 if environ else 1, len(tree.stops), output)
+                    self.assert_unset(tree, code, output)
 
     def test_supervisor_backend_keeps_v311_unsetup(self):
         # 开发计划 :112 (Docker is frozen), 04 Q-006 result column (owner 2026-11-09 「Q-006 选 (b)」), review d-3; guide
         # 8.1 G4 (b) #3: with HTTP_ZTP_RUNTIME_BACKEND=supervisor 02-unsetup works out no identity (resolve_operator is
-        # not called) and prints no identity line and no WARN.  Root in a container whose project owner is missing from
-        # passwd. Without REQ10C state the pointer, links and manifest go (exit 0); with a state directory owned by that
-        # uid, v3.1.1 stops with 1 at the directory owner check (_req10c_crontab_lock), removing nothing.  13-unload on
-        # this backend: UnloadOperatorIdentityTests.test_supervisor_backend_keeps_v311_unload.
+        # not called) and prints no identity line and no WARN.  After v3.1.21 O11 retired _cleanup_req10c_auto_watch,
+        # unsetup removes the pointer, links and manifest (exit 0) without touching crontab regardless of legacy state.
         for kind in (None, "idle", "watch"):
             with self.subTest(state_kind=kind):
                 tree = self.tree(state_kind=kind)
@@ -618,19 +482,13 @@ class UnsetupOperatorCrontabTests(Fixture):
                 self.assertFalse([line for line in output.splitlines() if "[WARN]" in line], output)
                 self.assertEqual([], self.calls(tree), output)
                 self.assertEqual(1, len(tree.stops), "v3.1.1 stops the native monitors on every backend")
-                if kind is None:
-                    self.assert_unset(tree, code, output)
-                else:
-                    self.assertEqual(1, code, output)
-                    self.assertTrue([line for line in output.splitlines() if "[ERROR]" in line], output)
-                    self.assert_kept(tree)
-                    self.assertFalse(tree.lock.exists())
+                self.assert_unset(tree, code, output)
+                self.assertFalse(tree.lock.exists())
 
     def test_non_root_refused_identity_keeps_v311_path(self):
         # Guide WP-8 :868 (the non-root path is not changed), review d-2; http dev 2026-11-09: a non-root run only
-        # prints the identity line; guide 8.1 G4 (b) #4.  V runs 02-unsetup directly on U's project: with U's state
-        # directory but no auto files v3.1.1 stops with 1 at the directory owner check (_req10c_crontab_lock), the
-        # pointer and links stay; without a state directory it unsets as v3.1.1 (pointer and links go, exit 0).
+        # prints the identity line; guide 8.1 G4 (b) #4.  After v3.1.21 O11 retired _req10c_crontab_lock, V running
+        # 02-unsetup non-root prints the identity line, stops monitors, and unsets pointer/links/manifest (exit 0).
         for kind in ("idle", None):
             with self.subTest(state_kind=kind):
                 tree = self.tree(state_kind=kind)
@@ -642,12 +500,8 @@ class UnsetupOperatorCrontabTests(Fixture):
                 self.assertFalse([line for line in output.splitlines() if "[WARN]" in line], output)
                 self.assertEqual([], self.calls(tree), output)
                 self.assertEqual(1, len(tree.stops), "v3.1.1: the monitors are stopped first")
-                if kind is None:
-                    self.assert_unset(tree, code, output)
-                else:
-                    self.assertEqual(1, code, output)
-                    self.assert_kept(tree)
-                    self.assertFalse(tree.lock.exists())
+                self.assert_unset(tree, code, output)
+                self.assertFalse(tree.lock.exists())
 
     def test_root_login_unknown_owner_still_unsets_with_warn(self):
         # http dev 2026-11-09 (land2 check, default 2): a direct root login is the way out O7 ② (:223) names, so a

@@ -99,13 +99,6 @@ class InfraNeutralDefaultsTests(unittest.TestCase):
             self.assertNotIn(executor, setup_source)
         for executor in ("exec(", "eval(", "runpy"):
             self.assertNotIn(executor, host_source)
-        # The kept infra-setup.sh keeps the same inert-read contract.
-        shell_source = (ROOT / "infra/infra-setup.sh").read_text(encoding="utf-8")
-        self.assertIn('neutral_config="${source_dir}/infra-neutral.conf"', shell_source)
-        self.assertIn('while IFS="=" read -r key value', shell_source)
-        self.assertNotIn('source "$neutral_config"', shell_source)
-        for site_value in ("208.67.220.220", "118.163.81.61", "time.stdtime.gov.tw"):
-            self.assertNotIn(site_value, shell_source)
         for site_value in ("208.67.220.220", "118.163.81.61", "time.stdtime.gov.tw"):
             self.assertNotIn(site_value, setup_source)
         deploy_source = (ROOT / "infra/deploy_infra.py").read_text(encoding="utf-8")

@@ -34,6 +34,18 @@ from tools.project_contract import pointer_link_target
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _read_monitor_page_sources() -> str:
+    return "\n".join(
+        (ROOT / rel).read_text(encoding="utf-8")
+        for rel in (
+            "monitor/generate-monitor-html.py",
+            "monitor/templates/monitor_shell.html",
+            "monitor/templates/monitor_app.js",
+            "monitor/templates/monitor_styles.css",
+        )
+    )
+
+
 CAPTURED_UNNAMED_INVENTORY = (
     "\n"
     "          HW Version     Model   Serial             State  Type  \n"
@@ -1681,9 +1693,7 @@ class MonitorEvidenceAndModeContractTests(unittest.TestCase):
                 self.assertIn("infra/docker/deploy.sh load", guidance)
 
     def test_embedded_controls_do_not_prescribe_an_ambiguous_load_command(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
-        )
+        source = _read_monitor_page_sources()
         self.assertNotIn("需运行 load", source)
         self.assertIn("需按当前后端恢复", source)
 
@@ -2187,20 +2197,22 @@ class ControlPlaneTests(unittest.TestCase):
                                     ),
                                 ))
                             endpoint.main()
-                        response.assert_called_once_with(
-                            {"error": "forbidden"}, "403 Forbidden",
-                        )
+                        response.assert_called_once()
+                        payload, status = response.call_args.args
+                        self.assertEqual("403 Forbidden", status)
+                        self.assertTrue(payload.get("error"))
 
     def test_control_cgis_accept_only_exact_users_and_own_exact_routes(self):
         endpoints = self._control_endpoints(
             self.manual_cgi, self.switch_cgi, self.ztp_cgi,
         )
         for endpoint, canonical, legacy, _protected_helpers in endpoints:
-            for user in ("nvis", "cumulus"):
+            for user in ("nvis", "admin"):
                 for route in (canonical, legacy):
                     with self.subTest(
-                        endpoint=endpoint.__name__, user=user, route=route,
+                        endpoint=endpoint.__name__, user=user, route=route, method="GET",
                     ), mock.patch.dict(os.environ, {
+                        "REQUEST_METHOD": "GET",
                         "CONTROL_REQUIRE_AUTH": "1",
                         "AUTH_TYPE": "Basic",
                         "REMOTE_USER": user,
@@ -2208,6 +2220,36 @@ class ControlPlaneTests(unittest.TestCase):
                         "SCRIPT_NAME": route,
                     }, clear=True):
                         self.assertEqual((True, ""), endpoint.control_request_guard())
+                # .18 K4 / I-003: admin is read-only; POST requires nvis.
+                for route in (canonical, legacy):
+                    with self.subTest(
+                        endpoint=endpoint.__name__, user=user, route=route, method="POST",
+                    ), mock.patch.dict(os.environ, {
+                        "REQUEST_METHOD": "POST",
+                        "CONTROL_REQUIRE_AUTH": "1",
+                        "AUTH_TYPE": "Basic",
+                        "REMOTE_USER": user,
+                        "PATH_INFO": "",
+                        "SCRIPT_NAME": route,
+                    }, clear=True):
+                        allowed, reason = endpoint.control_request_guard()
+                        if user == "nvis":
+                            self.assertEqual((True, ""), (allowed, reason))
+                        else:
+                            self.assertFalse(allowed)
+                            self.assertIn("read-only", reason)
+                    with self.subTest(
+                        endpoint=endpoint.__name__, user="cumulus", route=route,
+                    ), mock.patch.dict(os.environ, {
+                        "REQUEST_METHOD": "GET",
+                        "CONTROL_REQUIRE_AUTH": "1",
+                        "AUTH_TYPE": "Basic",
+                        "REMOTE_USER": "cumulus",
+                        "PATH_INFO": "",
+                        "SCRIPT_NAME": route,
+                    }, clear=True):
+                        allowed, _reason = endpoint.control_request_guard()
+                        self.assertFalse(allowed)
 
     def test_control_auth_guard_is_the_first_main_logic(self):
         for relative in (
@@ -2304,7 +2346,7 @@ class ControlPlaneTests(unittest.TestCase):
         base_environment = {
             "CONTROL_REQUIRE_AUTH": "1",
             "AUTH_TYPE": "Basic",
-            "REMOTE_USER": "cumulus",
+            "REMOTE_USER": "admin",
             "PATH_INFO": "",
             "SCRIPT_NAME": "/monitor/control/ztp-monitor",
             "SERVER_ADDR": "192.0.2.40",
@@ -2336,6 +2378,7 @@ class ControlPlaneTests(unittest.TestCase):
         body = "action=stop"
         post_environment = {
             **base_environment,
+            "REMOTE_USER": "nvis",
             "REQUEST_METHOD": "POST",
             "HTTP_X_REQUESTED_WITH": "ZTPMonitorControl",
             "HTTP_HOST": "192.0.2.40",
@@ -4036,9 +4079,7 @@ print('{{"factory_records_active":true,"valid":true}}')
                     self.assertEqual("403 Forbidden", response.call_args.args[1])
 
     def test_yaml_backup_button_uses_password_modal_and_ten_minute_status(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
-        )
+        source = _read_monitor_page_sources()
         collect_at = source.index('id="switch-collect-button"')
         backup_at = source.index('id="yaml-backup-button"')
         self.assertLess(collect_at, backup_at)
@@ -4051,9 +4092,7 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertIn("refreshYamlBackupControl();", source)
 
     def test_collection_toolbar_exposes_four_independent_controls(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
-        )
+        source = _read_monitor_page_sources()
         expected_controls = (
             ('id="switch-collect-button"', "信息收集"),
             ('id="continuous-collection-button"', "持续收集"),
@@ -4072,18 +4111,16 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertNotIn("持续收集与备份", source)
 
     def test_four_controls_use_two_symmetric_non_interrupting_lanes(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
-        )
+        source = _read_monitor_page_sources()
         request = source.split(
-            "async function requestSwitchCollection() {{", 1,
-        )[1].split("\n}}\n\nfunction renderSwitchCollectionControl", 1)[0]
+            "async function requestSwitchCollection() {", 1,
+        )[1].split("\n}\n\nfunction renderSwitchCollectionControl", 1)[0]
         self.assertIn("const action = 'collect';", request)
         self.assertNotIn("? 'stop' : 'collect'", request)
 
         running = source.split(
-            "if (['queued', 'collecting'].includes(switchCollectionState)) {{", 1,
-        )[1].split("}} else", 1)[0]
+            "if (['queued', 'collecting'].includes(switchCollectionState)) {", 1,
+        )[1].split("} else", 1)[0]
         self.assertIn("button.textContent = '信息收集中…';", running)
         self.assertIn("button.disabled = true;", running)
         self.assertNotIn("停止信息收集", source)
@@ -4289,25 +4326,23 @@ print('{{"factory_records_active":true,"valid":true}}')
                 self.assertEqual("stopping", response.call_args.args[0]["state"])
 
     def test_switch_status_refresh_defaults_off_and_continuous_modes_are_independent(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
-        )
+        source = _read_monitor_page_sources()
         self.assertIn("enabled: tab !== 'eth'", source)
         for control_id, minimum, maximum in (
             (
                 "continuous-collection-interval",
-                "MIN_CONTINUOUS_INTERVAL_MINUTES",
-                "MAX_CONTINUOUS_INTERVAL_MINUTES",
+                "MIN_CONT_INTERVAL_MINUTES",
+                "MAX_CONT_INTERVAL_MINUTES",
             ),
             (
                 "continuous-backup-interval",
-                "MIN_CONTINUOUS_BACKUP_INTERVAL_MINUTES",
-                "MAX_CONTINUOUS_BACKUP_INTERVAL_MINUTES",
+                "MIN_CONT_BACKUP_INTERVAL_MINUTES",
+                "MAX_CONT_BACKUP_INTERVAL_MINUTES",
             ),
         ):
             self.assertIn(
-                f'id="{control_id}" type="number" min="{{{minimum}}}" '
-                f'max="{{{maximum}}}"',
+                f'id="{control_id}" type="number" min="{{{{{minimum}}}}}" '
+                f'max="{{{{{maximum}}}}}"',
                 source,
             )
         self.assertIn('id="continuous-collection-button"', source)
@@ -5809,7 +5844,8 @@ print('{{"factory_records_active":true,"valid":true}}')
             item for item in manifest["workflows"]
             if item["id"] == "switch_collection_publication"
         )
-        self.assertIn("ztp/backup/*", workflow["members"])
+        self.assertIn("ztp/backup/permission-sweep.py", workflow["members"])
+        self.assertIn("ztp/backup/yaml-collect.py", workflow["members"])
 
     def test_time_sync_is_independent_and_never_writes_a_ztp_round(self):
         writes = []
@@ -6631,9 +6667,7 @@ print('{{"factory_records_active":true,"valid":true}}')
                         ))
 
     def test_replace_config_page_contract_reconciles_button_column_and_states(self):
-        html_source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8",
-        )
+        html_source = _read_monitor_page_sources()
         cgi_source = (ROOT / "monitor/manual-ztp-control.cgi").read_text(
             encoding="utf-8",
         )
@@ -6669,9 +6703,7 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertIn('"replace-config"', worker_source)
 
     def test_replace_config_confirmation_warns_about_destructive_full_replace(self):
-        html_source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8",
-        )
+        html_source = _read_monitor_page_sources()
         manual_source = (ROOT / "ztp/manual-ztp.py").read_text(
             encoding="utf-8",
         )
@@ -7280,9 +7312,7 @@ class PublicationAndCollectorTests(unittest.TestCase):
             self.assertNotIn('class="sc', history_header)
 
     def test_sorting_script_moves_device_groups_and_preserves_accessible_state(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
-        )
+        source = _read_monitor_page_sources()
         self.assertNotIn("value.split('.')", source)
         self.assertIn("const SORT_STATE_KEY =", source)
         self.assertIn("function compareSortValues(left, right, direction)", source)
@@ -7294,8 +7324,8 @@ class PublicationAndCollectorTests(unittest.TestCase):
         self.assertIn("saveSortState('ztp'", source)
         self.assertIn("restoreSortState();", source)
         self.assertIn("setAttribute('aria-sort'", source)
-        self.assertIn(".link-tbl thead th.sc {{", source)
-        self.assertIn(".link-tbl thead th:not(.sc) {{", source)
+        self.assertIn(".link-tbl thead th.sc {", source)
+        self.assertIn(".link-tbl thead th:not(.sc) {", source)
 
     def test_monitor_html_publish_is_atomic_and_generation_is_serialized(self):
         with tempfile.TemporaryDirectory() as directory:

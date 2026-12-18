@@ -1359,7 +1359,7 @@ class WP9bInfraLogPointerTests(unittest.TestCase):
       taking the name.
     """
 
-    SHELLS = ("infra/infra-setup.sh", "infra/infra-teardown.sh")
+    SHELLS = ("infra/infra-teardown.sh",)
     MANAGED = "../DAY0-Prepare/activate-project/99-output-infra"
 
     def setUp(self):

@@ -1,17 +1,21 @@
-"""REQ10C direct contract kept after the --auto retirement: 02-unsetup's old-watch read
-window, the day-0 classification and the target cache origin.
+"""REQ10C direct contract kept after the --auto and O11 old-watch retirements:
+day-0 classification, target cache origin, and P2 baked-cache fail-closed validation.
 
 Values and safety predicates come from requirements §10C, not the implementation.  The
-initial-setup --auto watch and its credential file retired in v3.1.3 (owner 2026-11-02,
-guide O3); their tests left with it (guide table 4-1).
+initial-setup --auto watch retired in v3.1.3 (O3) and 02-unsetup's legacy crontab
+cleanup retired in v3.1.21 (O11).
 """
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import importlib.util
+import io
+import json
 import os
 from pathlib import Path
-import hashlib
-import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -22,34 +26,12 @@ from test_cases.module_loader import load_script
 
 ROOT = Path(os.environ.get("REQ10C_TEST_ROOT") or Path(__file__).resolve().parents[1])
 INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
-UNSETUP = ROOT / "DAY0-Prepare/02-unsetup.py"
 
 
 class Req10CAutoDirectTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.initial = load_script("req10c_auto_direct_initial", INITIAL)
-        cls.unsetup = load_script("req10c_auto_direct_unsetup", UNSETUP)
-
-    def test_crontab_update_requires_two_identical_snapshots(self) -> None:
-        # v3.1.3 guide table 4-1: the initial-setup half retired with --auto (O3); the
-        # 02-unsetup half is kept unchanged because its old-watch cleanup stays until K6r (O11).
-        stable = "1 * * * * /usr/bin/true\n"
-        changed = stable + "2 * * * * /usr/bin/false\n"
-
-        with mock.patch.object(
-            self.unsetup, "_read_req10c_crontab", side_effect=[stable, stable]
-        ) as reads:
-            self.assertEqual(stable, self.unsetup._read_stable_req10c_crontab())
-        self.assertEqual(2, reads.call_count)
-
-        with mock.patch.object(
-            self.unsetup, "_read_req10c_crontab", side_effect=[stable, changed]
-        ):
-            with self.assertRaisesRegex(
-                OSError, "changed during the protected read window"
-            ):
-                self.unsetup._read_stable_req10c_crontab()
 
     def test_real_environment_card_has_title_and_remains_not_run(self) -> None:
         document = (ROOT / "test_cases/REAL_ENVIRONMENT.md").read_text(
@@ -245,6 +227,72 @@ class Req10CAutoDirectTests(unittest.TestCase):
                     cache, csv, p2p, public_key_tool=p2,
                     allow_baked_missing_global=True,
                 ))
+
+    def test_p2_invalid_baked_cache_fails_closed_before_local_yaml_or_network(self) -> None:
+        self.assertIsNotNone(
+            importlib.util.find_spec("yaml"),
+            "fail-closed proof must run where PyYAML is installed",
+        )
+        with tempfile.TemporaryDirectory(prefix="req10c-p2-invalid-") as directory:
+            base = Path(directory)
+            p1 = base / "management-tool"
+            p2_tool = base / "leaf-tool"
+            p1.mkdir()
+            p2_tool.mkdir()
+            (p2_tool / "initial-setup.py").write_bytes(INITIAL.read_bytes())
+            (p2_tool / "tools").mkdir()
+            for name in ("device_identity", "hostname_ranges", "login_path"):
+                shutil.copyfile(ROOT / "tools" / (name + ".py"), p2_tool / "tools" / (name + ".py"))
+            global_file = p1 / "01-global.yaml"
+            global_file.write_text("system:\n  timezone: UTC\n", encoding="ascii")
+            csv = base / "ib.csv"
+            p2p = base / "p2p.dot"
+            csv.write_text(
+                "hostname,type,eth0_ip,netmask,eth0_gw,eth0_mac,eth1_ip,netmask,eth1_gw\n"
+                "EXAMPLE-IB01,ib,203.0.113.2,24,203.0.113.1,02:00:00:00:00:02,,,\n"
+                "EXAMPLE-LEAF01,eth,192.0.2.10,24,192.0.2.1,,,,\n", encoding="ascii")
+            p2p.write_text('"EXAMPLE-IB01":"eth0" -- "EXAMPLE-LEAF01":"swp7";\n', encoding="ascii")
+            qualification = base / "qualification"
+            qualification.mkdir()
+            (qualification / "02-devices_config.csv").write_bytes(csv.read_bytes())
+            compared = self.initial._compare_inventory(csv, qualification)
+            cache = base / "targets.json"
+            ib, ethernet = self.initial.load_devices(csv)
+            targets = self.initial.build_targets(self.initial.parse_p2p(p2p), ib, ethernet)
+            self.initial.save_target_cache(
+                cache, csv, p2p, 1, targets,
+                global_file=global_file, services=None, public_keys=[], inventory_check=compared,
+            )
+            newer = cache.stat().st_mtime + 30
+            os.utime(csv, (newer, newer))
+            argv = [
+                "initial-setup.py", "--execution-mode", "ethernet",
+                "--ib-csv", str(csv), "--p2p", str(p2p),
+                "--target-cache", str(cache), "--report", str(base / "report.log"),
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.initial, "__file__", str(p2_tool / "initial-setup.py")), \
+                 mock.patch.object(self.initial, "_TOOLS_ROOT", None), \
+                 mock.patch.object(sys, "path", list(sys.path)), \
+                 mock.patch.dict(sys.modules), \
+                 mock.patch.object(self.initial, "_global_yaml_subset") as yaml_subset, \
+                 mock.patch.object(self.initial, "load_devices") as parse_csv, \
+                 mock.patch.object(self.initial, "collect_ethernet_interfaces") as network, \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                for name in list(sys.modules):
+                    if name == "tools" or name.startswith("tools."):
+                        del sys.modules[name]
+                try:
+                    with self.assertRaises(self.initial.SetupError) as caught:
+                        self.initial.main()
+                finally:
+                    if self.initial.REPORT_HANDLE is not None:
+                        self.initial.REPORT_HANDLE.close()
+                        self.initial.REPORT_HANDLE = None
+            self.assertIn("management server", str(caught.exception).casefold())
+            yaml_subset.assert_not_called()
+            parse_csv.assert_not_called()
+            network.assert_not_called()
 
 
 if __name__ == "__main__":

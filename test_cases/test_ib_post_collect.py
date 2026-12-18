@@ -352,8 +352,8 @@ class IbPagePartialNoticeTest(unittest.TestCase):
                 self.assertRegex(html, re.escape(f"采集：<strong>UFM ufm01 · ibdiagnet · run-id {RUN_ID}")
                                  + r"(?:</strong>)?\s*<span class=\"i-warn\">" + re.escape(PAGE_SUFFIX) + "</span>")
         # the existing warning colour: .i-warn is orange (#e67e22)
-        self.assertRegex((ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8"),
-                         r"\.i-warn \{\{ color: #e67e22;")
+        self.assertRegex((ROOT / "monitor/templates/monitor_styles.css").read_text(encoding="utf-8"),
+                         r"\.i-warn \{ color: #e67e22;")
 
     def test_other_runs_and_receipts_without_a_reason_keep_the_original_text(self):
         # rc 1 is the original plain success; a receipt without the reason is not turned into a timeout.
@@ -432,12 +432,14 @@ class IbPostCollectRealAnalyzerWorkflowTest(unittest.TestCase):
             active = root / "DAY0-Prepare/activate-project"
             eth = root / "ztp/config/cumulus/template/P2P"
             for rel in ("monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
+                        "monitor/templates/monitor_app.js", "monitor/templates/monitor_shell.html",
+                        "monitor/templates/monitor_styles.css", "monitor/templates/topology_viewer.html",
                         "infiniband/monitor/post-collect.py",
                         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
                         "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py",
                         "tools/project_contract.py", "tools/project_pointer.py", "tools/generation_report.py",
                         "tools/log_rotation.py", "tools/deployment_lock.py", "tools/finished_project_state.py",
-                        "tools/ztp_service_runtime.py"):
+                        "tools/ztp_service_runtime.py", "tools/operator_identity.py"):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / rel, root / rel)
             for name in ("01-inventory.log", "02-port-mapping.log", "03-splitter.log"):

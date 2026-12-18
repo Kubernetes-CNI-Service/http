@@ -75,7 +75,6 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(finish_module, "FINISH_STATE_ROOT", workspace / "private-finish-state"))
                 stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
                 stack.enter_context(mock.patch.object(unsetup, "stop_native_ztp_monitors"))
-                stack.enter_context(mock.patch.object(unsetup, "_cleanup_req10c_auto_watch"))
                 for name in ("_known_ztp_project_links", "_known_workspace_links"):
                     stack.enter_context(mock.patch.object(unsetup, name, return_value=[]))
                 stack.enter_context(mock.patch.object(SourceFileLoader, "exec_module", isolate_leaf))
@@ -117,7 +116,6 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                 with mock.patch.object(unsetup, "HTTP_BASE", str(workspace)), mock.patch.object(unsetup, "HERE", str(project.parent)), \
                         mock.patch.object(unsetup, "MANIFEST_FILE", str(manifest)), mock.patch.object(unsetup, "_AUTO_YES", True), \
                         mock.patch.object(unsetup, "_DRY_RUN", case == "dry-run"), \
-                        mock.patch.object(unsetup, "_cleanup_req10c_auto_watch"), \
                         mock.patch.object(unsetup, "_known_ztp_project_links", return_value=[]), \
                         mock.patch.object(unsetup, "_known_workspace_links", return_value=[]):
                     result = unsetup._main_locked_impl(SimpleNamespace(project=str(project)))

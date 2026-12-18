@@ -762,7 +762,7 @@ class InstallerDirectTests(unittest.TestCase):
             parser.parse_args([])
         args = parser.parse_args(["shared-artifacts.tar.gz"])
         self.assertEqual(Path("shared-artifacts.tar.gz"), args.archive)
-        self.assertEqual(Path("/var/www/html"), args.root)
+        self.assertEqual(self.installer._default_installation_root(), args.root)
         self.assertFalse(args.verify_only)
         help_text = parser.format_help()
         self.assertNotIn("--force", help_text)

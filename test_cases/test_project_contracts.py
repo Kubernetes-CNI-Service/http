@@ -33,6 +33,18 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _read_monitor_page_sources() -> str:
+    return "\n".join(
+        (ROOT / rel).read_text(encoding="utf-8")
+        for rel in (
+            "monitor/generate-monitor-html.py",
+            "monitor/templates/monitor_shell.html",
+            "monitor/templates/monitor_app.js",
+            "monitor/templates/monitor_styles.css",
+        )
+    )
+
+
 def load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -700,12 +712,9 @@ class TemplateContractTests(unittest.TestCase):
         match = re.search(r"^COMMON_PACKAGES = \(([^)]*)\)$", source, re.MULTILINE)
         self.assertIsNotNone(match)
         self.assertIn('"jq"', [item.strip() for item in match.group(1).split(",")])
-        self.assertIn("self.install_missing(COMMON_PACKAGES,", source)
-        shell = (ROOT / "infra/infra-setup.sh").read_text(encoding="utf-8")
-        match = re.search(r"^common_packages=\(([^)]*)\)$", shell, re.MULTILINE)
-        self.assertIsNotNone(match)
-        self.assertIn("jq", match.group(1).split())
-        self.assertIn('"${common_packages[@]}"', shell)
+        self.assertIn("self.install_missing(self.common_packages,", source)
+        deps = json.loads((ROOT / "infra/dependencies.json").read_text(encoding="utf-8"))
+        self.assertIn("jq", deps["apt_sets"]["common"]["packages"])
 
     def test_public_documentation_boundary_has_safe_entrypoints(self):
         public_paths = (
@@ -1465,7 +1474,9 @@ class TemplateContractTests(unittest.TestCase):
                 "create_day0_archive.sanitize_project_archive",
             },
             "tools/_package_common.py": {
-                "deployment_archive_source_paths", "PackageFilter.__call__",
+                "deployment_archive_source_paths",
+                "archive_project_linked_entries",
+                "PackageFilter.__call__",
             },
         }
 
@@ -4357,7 +4368,7 @@ class TemplateContractTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_monitor_page_separates_ztp_start_stop_from_collection_controls(self):
-        html = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        html = _read_monitor_page_sources()
         ztp_cgi = (ROOT / "monitor/ztp-monitor-control.cgi").read_text(encoding="utf-8")
         switch_cgi = (ROOT / "monitor/switch-collection-control.cgi").read_text(encoding="utf-8")
         self.assertIn("/monitor/control/ztp-monitor", html)
@@ -4384,7 +4395,7 @@ class TemplateContractTests(unittest.TestCase):
             "only a non-interrupting collection request is supported",
             switch_cgi,
         )
-        self.assertIn("body: `action=${{action}}`", html)
+        self.assertIn("body: `action=${action}`", html)
         for label in ("信息收集", "配置备份", "持续收集", "持续备份"):
             self.assertIn(label, html)
         self.assertIn("label.textContent = '收集中'", html)
@@ -4408,7 +4419,9 @@ class TemplateContractTests(unittest.TestCase):
             'os.fspath(CONTROL_AUTH_PYTHON), "-I", "-B", "-c", capsule,',
             ztp_cgi,
         )
-        self.assertIn("pass_fds=(helper_descriptor,)", ztp_cgi)
+        self.assertIn("pass_fds = (helper_descriptor,)", ztp_cgi)
+        self.assertIn("pass_fds = (helper_descriptor, core_descriptor)", ztp_cgi)
+        self.assertIn("pass_fds=pass_fds,", ztp_cgi)
         self.assertIn("stdin=subprocess.DEVNULL", ztp_cgi)
         self.assertIn("env=dict(CONTROL_AUTH_SAFE_ENV)", ztp_cgi)
         self.assertIn("close_fds=True", ztp_cgi)
@@ -6336,14 +6349,15 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertIn('LC_ALL=C bash -c "${cmd}"', source)
 
     def test_status_tabs_have_independent_auto_refresh_controls(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         for tab in ("ztp", "eth", "spx", "ibl", "nvl"):
-            self.assertIn(f"auto_refresh_control('{tab}')", source)
+            self.assertIn(f'auto_refresh_control("{tab}")', source)
+            self.assertIn(f"{{{{AUTO_REFRESH_{tab.upper()}}}}}", source)
         self.assertIn("const autoRefreshSettings = Object.fromEntries", source)
         self.assertNotIn("let autoRefreshEnabled", source)
 
     def test_link_validation_tabs_are_next_to_their_status_or_monitor_tabs(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         tabs = source.split('<div id="tabs">', 1)[1].split("</div>", 1)[0]
         tab_ids = re.findall(r"switchTab\('([^']+)'\)", tabs)
         labels = re.findall(r">([^<]+)</button>", tabs)
@@ -6367,7 +6381,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         )
 
     def test_switch_list_has_no_duplicate_global_column_header(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         list_view = source.split('<div id="list-view" style="display:none">', 1)[1].split(
             "</div>", 1
         )[0]
@@ -6376,7 +6390,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertNotIn(".lst-tbl thead th", source)
 
     def test_refresh_preserves_the_active_tab(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         self.assertIn("function reloadActiveTab()", source)
         self.assertIn("window.setTimeout(reloadActiveTab", source)
         self.assertIn("tabFromLocation() || storageGet(ACTIVE_TAB_KEY)", source)
@@ -6384,7 +6398,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertNotIn('class="tab active"', source)
 
     def test_refresh_preserves_switch_card_or_list_view(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         self.assertIn("const SWITCH_VIEW_KEY", source)
         # v3.1.6 R-027 (guide 8.13 :2206): views are pie/list, the pie is the default and
         # an old stored 'card' value falls back to the pie view.
@@ -6394,7 +6408,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertNotIn("isCard ? 'card' : 'list'", source)
 
     def test_switch_collection_does_not_relabel_ztp_control(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         self.assertIn("let ztpMonitorState = 'unknown'", source)
         self.assertIn("let switchCollectionState = 'unknown'", source)
         self.assertIn("function renderZtpMonitorControl", source)
@@ -8578,7 +8592,7 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertTrue(result["command_ztp_complete"])
 
     def test_monitor_button_requires_user_confirmation(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         self.assertIn("手工 ZTP", source)
         self.assertIn("window.confirm", source)
         self.assertIn("ManualZTPControl", source)
@@ -8592,17 +8606,13 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertIn("manualZtpIntents", source)
         self.assertIn("setManualZtpIntent", source)
         self.assertIn("renderManualZtpFailureRow", source)
-        self.assertIn("重试${{idleLabel}}", source)
-        self.assertIn("action=preview&operation=${{action}}", source)
-        self.assertIn("action=confirm&hostname=${{encodeURIComponent(hostname)}}", source)
+        self.assertIn("重试${idleLabel}", source)
+        self.assertIn("action=preview&operation=${action}", source)
+        self.assertIn("action=confirm&hostname=${encodeURIComponent(hostname)}", source)
         self.assertIn("changed_paths", source)
-        # This JavaScript lives inside a Python triple-quoted template.  The
-        # source therefore needs two backslashes so the generated HTML keeps
-        # one literal ``\\n`` escape instead of emitting a syntax-breaking
-        # newline inside a single-quoted JavaScript string.
-        self.assertIn("join('\\\\n')", source)
+        self.assertIn("join('\\n')", source)
         self.assertIn("requestManualRenew", source)
-        self.assertIn("等待${{expected}}", source)
+        self.assertIn("等待${expected}", source)
         self.assertIn("CLI执行中…", source)
         self.assertIn("resetReportMatchesIntent", source)
         self.assertIn("manualTriggerSourceLabel", source)
@@ -8613,8 +8623,8 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertEqual(
             3, source.count('class="ztp-meta-row ztp-overall-result"'),
         )
-        self.assertIn(".ztp-meta-row {{ display:flex;", source)
-        self.assertIn(".ztp-event-time {{ display:block;", source)
+        self.assertIn(".ztp-meta-row { display:flex;", source)
+        self.assertIn(".ztp-event-time { display:block;", source)
         self.assertIn("root.querySelectorAll('.ztp-event-time')", source)
         self.assertIn("return isReset ? 'CLI 重置' : 'CLI 手工';", source)
         self.assertIn("padding:8px 7px; text-align:center", source)
@@ -8829,7 +8839,7 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertTrue(monitor.ztp_completed(complete_device))
 
     def test_monitor_converts_all_displayed_times_in_the_browser(self):
-        source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
+        source = _read_monitor_page_sources()
         self.assertIn("PAGE_SOURCE_TIME_ZONE", source)
         self.assertIn("sourceWallTimeToDate", source)
         self.assertIn("convertDisplayedTimes();", source)

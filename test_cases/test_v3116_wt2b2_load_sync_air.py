@@ -45,7 +45,6 @@ UPLOAD_PATH = ROOT / "tools/tar-for-upload.py"
 PKG_SHARED_PATH = ROOT / "tools/package-shared-artifacts.py"
 DEPLOY_SHARED_PATH = ROOT / "tools/deploy-shared-artifacts.py"
 INFRA_SETUP_PY_PATH = ROOT / "infra/infra-setup.py"
-INFRA_SETUP_SH_PATH = ROOT / "infra/infra-setup.sh"
 DEPS_SCRIPT_PATH = ROOT / "infra/deps.py"
 DEPS_TABLE_PATH = ROOT / "infra/dependencies.json"
 SSH_KEYS_PATH = ROOT / "tools/ssh_key_preparation.py"
@@ -876,11 +875,6 @@ class WhoisClosureAndSshPubkeyConvergenceTests(unittest.TestCase):
 
         self.assertIn("whois", INFRA_SETUP.ZTP_DEPENDENCY_PACKAGES)
         self.assertIn("whois", INFRA_SETUP.MGMT_CACHE_PACKAGES)
-        sh_text = INFRA_SETUP_SH_PATH.read_text(encoding="utf-8")
-        ztp_block = re.search(r"ztp_dependency_packages=\((.*?)\)", sh_text, re.S)
-        self.assertIsNotNone(ztp_block)
-        assert ztp_block is not None
-        self.assertIn("whois", ztp_block.group(1).split())
 
         for mod in (UPLOAD, PKG_SHARED, DEPLOY_SHARED):
             self.assertIn("whois", mod.REQUIRED_OFFLINE_PACKAGES, mod.__name__)

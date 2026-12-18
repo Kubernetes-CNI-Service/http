@@ -719,7 +719,7 @@ class RelayArchiveInstallerTests(unittest.TestCase):
             self.installer.parser().parse_args([])
         args = self.installer.parser().parse_args(["/tmp/project-upload.tar.gz"])
         self.assertEqual(Path("/tmp/project-upload.tar.gz"), args.archive)
-        self.assertEqual(Path("/var/www/html"), args.root)
+        self.assertEqual(self.installer._default_installation_root(), args.root)
         self.assertEqual("native", args.runtime)
         self.assertFalse(args.verify_only)
         docker = self.installer.parser().parse_args([

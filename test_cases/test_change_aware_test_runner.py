@@ -1216,6 +1216,12 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/template/p2p-rules/lldpq-template.dot",
                 "tools/os-image-sources.json",
                 "test_cases/v5r_converter_launch_guard.py",
+                "monitor/templates/monitor_app.js",
+                "monitor/templates/monitor_shell.html",
+                "monitor/templates/monitor_styles.css",
+                "monitor/templates/topology_viewer.html",
+                "test_cases/initial_setup_cache_file_fixture.py",
+                "test_cases/validation_unittest.py",
             ],
             manifest["tracked_support"],
         )
@@ -1442,11 +1448,11 @@ class ImpactManifestTests(unittest.TestCase):
             rule for rule in manifest["path_rules"]
             if rule.get("complete_tracked_support") is True
         ]
-        self.assertEqual(3, len(complete))
+        self.assertEqual(4, len(complete))
         by_paths = {tuple(rule["paths"]): rule for rule in complete}
         self.assertEqual(
             {TEMPLATE_AUTHORITY_PATTERN, *DEFAULT_AUTHORITY_PATTERNS,
-             "DAY0-Prepare/template/p2p-rules/*"},
+             "DAY0-Prepare/template/p2p-rules/*", "monitor/templates/*"},
             {path for paths in by_paths for path in paths},
         )
         template_rule = by_paths[(TEMPLATE_AUTHORITY_PATTERN,)]
@@ -1645,6 +1651,10 @@ class ImpactManifestTests(unittest.TestCase):
             "ztp/config/cumulus/default.yaml",
             "ztp/config/cumulus/default_5.16.5.yaml",
             "ztp/config/nvos/default.yaml",
+            "monitor/templates/monitor_app.js",
+            "monitor/templates/monitor_shell.html",
+            "monitor/templates/monitor_styles.css",
+            "monitor/templates/topology_viewer.html",
         }
         ordinary_hasher = RUNNER.sha256_support_path
 
@@ -3351,18 +3361,17 @@ FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
     "eth_activity_cycle_handoff_workflow",
     # H2 retires its two whole quiet modules; it does not replace A6's retirement below.
     # R1/WP-4a retires the five legacy whole modules rather than moving live work.
+    # v3.1.21 K6r: retires req10c_auto_workflow (O11) and returns isolated non-singleton,
+    # non-subsecond UFM/monitor modules to parallel phase A.
     "ibsw3_native_os_event_clock", "monitor_authority_semantic_workflow",
     "initial_setup_bare_expiry_readonly", "initial_setup_handoff_transport",
     "initial_setup_ib_phase_protocol", "initial_setup_jump_sessions",
     "initial_setup_main_caller_precommit", "initial_setup_oob_credentials",
     "initial_setup_pty_cleanup", "initial_setup_target_credentials_workflow",
-    "initial_setup_target_outcome_summary", "monitor_legacy_tracker_retirement_workflow",
-    "monitor_stack_review", "req10b_services_keys_workflow", "req10c_auto_workflow",
-    "runner_preflight", "switch_status_workflow", "ufm_monitor_cron_workflow",
-    "ufm_req7_ib_cycle_workflow", "ufm_worker_collection", "ztp_group_handoff_display",
+    "initial_setup_target_outcome_summary",
+    "monitor_stack_review", "req10b_services_keys_workflow",
+    "runner_preflight", "ztp_group_handoff_display",
     "ztp_monitor_watch_resilience", "ztp_release_core_review",
-    # v3.1.6 A.5 batch: quiet-lane modules of the batch.
-    "ufm_partial_notice_workflow",
     "helper_info_collect_full",
     # v3.1.16 WP-6: SFTP drop recovery workflow with tight real subprocess budgets.
     "ibsw_upgrade_connection_drops_workflow",

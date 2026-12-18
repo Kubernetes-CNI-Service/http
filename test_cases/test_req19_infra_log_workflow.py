@@ -597,9 +597,9 @@ class Req19InfraLogWorkflowTests(unittest.TestCase):
             logs.symlink_to(os.path.relpath(first, infra))
             replacement = infra / ".logs-test-repoint"
             replacement.symlink_to(os.path.relpath(second, infra))
-            source = (ROOT / "infra/infra-setup.sh").read_text(encoding="utf-8")
+            source = (ROOT / "infra/infra-teardown.sh").read_text(encoding="utf-8")
             start = source.index("apt_log() {")
-            end = source.index("\n}\n\napt_updated=false", start) + 2
+            end = source.index("\n}\n", start) + 2
             actual_function = source[start:end]
             log_name = "infra-setup-20260924_010203.log"
             script = "\n".join((
@@ -662,7 +662,7 @@ class Req19InfraLogWorkflowTests(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
             self.assert_python_setup_log_open_rules(infra, outside, a / "99-output-infra")
-            for script_name in ("infra-setup.sh", "infra-teardown.sh"):
+            for script_name in ("infra-teardown.sh",):
                 source = (ROOT / "infra" / script_name).read_text(encoding="utf-8")
                 start = source.index('log_dir="${runtime_dir}/logs"')
                 end = source.index('echo "[$(date', start)

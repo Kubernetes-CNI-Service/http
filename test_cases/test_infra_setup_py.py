@@ -481,9 +481,13 @@ class Sandbox:
         self.infra.mkdir(parents=True)
         for source in (PY_SETUP, HOST_MODULE, NEUTRAL):
             shutil.copy2(source, self.infra / source.name)
+        shutil.copy2(ROOT / "infra/dependencies.json", self.infra / "dependencies.json")
+        (self.infra / "apache").mkdir()
+        shutil.copy2(ROOT / "infra/apache/boundary.py", self.infra / "apache/boundary.py")
         tools = self.http / "tools"
         tools.mkdir()
         shutil.copy2(CONTROL_AUTH, tools / "control-auth.py")
+        shutil.copy2(ROOT / "tools/control_auth.py", tools / "control_auth.py")
         (self.http / "apps").mkdir()
         if global_text is not None:
             (self.infra / "01-global.yaml").write_text(global_text, encoding="utf-8")
@@ -646,13 +650,26 @@ class InfraSetupPySourceContracts(unittest.TestCase):
         spec.loader.exec_module(cls.module)
 
     def test_apache_boundary_is_the_load_pinned_policy(self):
-        boundary = self.module.APACHE_PUBLIC_BOUNDARY
-        self.assertEqual(LOAD_BOUNDARY_SHA, hashlib.sha256(boundary.encode("utf-8")).hexdigest())
-        self.assertEqual(DOCKER_BOUNDARY, boundary)
+        spec = importlib.util.spec_from_file_location(
+            "infra_setup_boundary_mod", ROOT / "infra/apache/boundary.py"
+        )
+        boundary_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(boundary_mod)
+        native_boundary = boundary_mod.render_apache_public_boundary("/srv/http-ztp")
+        self.assertIn("# HTTP-ZTP-PUBLIC-BOUNDARY-V2", native_boundary)
+        self.assertIn('Alias "/ztp/ztp.json" "/srv/http-ztp/ztp/ztp.json"', native_boundary)
+        self.assertEqual(
+            LOAD_BOUNDARY_SHA,
+            hashlib.sha256(DOCKER_BOUNDARY.encode("utf-8")).hexdigest(),
+        )
 
     def test_pins_and_package_tables_match_the_shell_script(self):
         self.assertEqual(SH_CONTROL_AUTH_SHA, self.module.CONTROL_AUTH_SOURCE_SHA256)
         self.assertEqual(hashlib.sha256(CONTROL_AUTH.read_bytes()).hexdigest(), self.module.CONTROL_AUTH_SOURCE_SHA256)
+        self.assertEqual(
+            hashlib.sha256((ROOT / "tools/control_auth.py").read_bytes()).hexdigest(),
+            self.module.CONTROL_AUTH_CORE_SOURCE_SHA256,
+        )
         self.assertEqual(SH_BASE, list(self.module.BASE_PACKAGES))
         self.assertEqual(SH_COMMON, list(self.module.COMMON_PACKAGES))
         self.assertEqual(SH_ZTP, list(self.module.ZTP_DEPENDENCY_PACKAGES))
@@ -664,7 +681,6 @@ class InfraSetupPySourceContracts(unittest.TestCase):
         self.assertEqual("infra-setup.py", PY_SETUP.name)
         self.assertTrue(os.access(PY_SETUP, os.X_OK))
         self.assertTrue(PY_SETUP.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n"))
-        self.assertTrue(os.access(ROOT / "infra/infra-setup.sh", os.X_OK), "infra-setup.sh is kept (保留)")
 
     def test_overlapping_duties_have_no_second_implementation(self):
         source = PY_SETUP.read_text(encoding="utf-8")
@@ -683,46 +699,6 @@ class InfraSetupPySourceContracts(unittest.TestCase):
         for dependency in ("deployment.lock", "prewrite", "deployment-source-manifest", "project_contract",
                            "DEPLOYMENT_WRITER", "import yaml"):
             self.assertNotIn(dependency, source.replace(DOCKER_BOUNDARY, ""))
-
-
-class RecordedShellContractMatchesKeptScript(unittest.TestCase):
-    """The literals above are the kept infra-setup.sh's contract; prove they still are."""
-
-    SHELL = ROOT / "infra/infra-setup.sh"
-
-    def heredoc(self, opening: str, terminator: str) -> str:
-        source = self.SHELL.read_text(encoding="utf-8")
-        start = source.index(opening) + len(opening) + 1
-        return source[start:source.index(f"\n{terminator}\n", start) + 1]
-
-    def array(self, name: str) -> list:
-        source = self.SHELL.read_text(encoding="utf-8")
-        match = re.search(rf"^{re.escape(name)}=\((.*?)\)", source, re.S | re.M)
-        return [item for item in match.group(1).split() if not item.startswith('"')]
-
-    def test_recorded_tables_and_bytes_match_the_kept_shell_script(self):
-        rename = lambda text: text.replace("infra-setup.sh", "infra-setup.py")  # noqa: E731
-        self.assertEqual(SH_USAGE, rename(self.heredoc("usage() {\n  cat <<'EOF'", "EOF")))
-        self.assertEqual(SH_LLDP, self.heredoc("cat > \"$lldpcli_conf\" << 'EOF'", "EOF"))
-        self.assertEqual(EXPECTED_PORTS, rename(self.heredoc("cat > \"$ports_candidate\" <<'EOF'", "EOF")))
-        self.assertEqual(DOCKER_BOUNDARY, self.heredoc("cat <<'APACHE_PUBLIC_BOUNDARY_EOF'", "APACHE_PUBLIC_BOUNDARY_EOF"))
-        for name, expected in (("base_packages", SH_BASE), ("common_packages", SH_COMMON),
-                               ("ztp_dependency_packages", SH_ZTP), ("optional_service_packages", SH_OPTIONAL),
-                               ("apache_auth_modules", SH_MODULES)):
-            self.assertEqual(expected, self.array(name), name)
-        self.assertIn(f'control_auth_source_sha256="{SH_CONTROL_AUTH_SHA}"', self.SHELL.read_text(encoding="utf-8"))
-
-    def test_recorded_cli_table_matches_the_kept_shell_script(self):
-        # Every case ends while parsing arguments, so nothing on this machine is touched.
-        workspace = tempfile.TemporaryDirectory(prefix="infra-cli-")
-        self.addCleanup(workspace.cleanup)
-        for argv, returncode, stdout, stderr in SH_CLI_TABLE:
-            with self.subTest(argv=argv):
-                shell = subprocess.run(["/bin/bash", str(self.SHELL), *argv], capture_output=True, text=True,
-                                       stdin=subprocess.DEVNULL, timeout=30, cwd=workspace.name)
-                rename = lambda text: text.replace("infra-setup.sh", "infra-setup.py")  # noqa: E731
-                self.assertEqual((returncode, stdout, stderr),
-                                 (shell.returncode, rename(shell.stdout), rename(shell.stderr)))
 
 
 PY_USAGE = SH_USAGE.replace(
@@ -1394,9 +1370,18 @@ class InfraSetupPyManagement(unittest.TestCase):
             self.assertIn("apache2|*/apache2|isc-dhcp-server|*/isc-dhcp-server) exit 101 ;;", call["policy"])
         self.assertEqual("#!/bin/sh\nexit 0\n", box.read("usr/sbin/policy-rc.d"))
         self.assertEqual([], list((box.root / "usr/sbin").glob("policy-rc.d.http-infra.*")))
-        # Apache boundary, listeners and default site exactly as the shell script leaves them.
+        # Apache dynamic Alias boundary, listeners and default site.
         boundary = (box.root / "etc/apache2/conf-enabled/http-ztp-public-boundary.conf").read_bytes()
-        self.assertEqual(LOAD_BOUNDARY_SHA, hashlib.sha256(boundary).hexdigest())
+        spec = importlib.util.spec_from_file_location(
+            "infra_setup_mgmt_boundary_mod", ROOT / "infra/apache/boundary.py"
+        )
+        boundary_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(boundary_mod)
+        expected_boundary_sha = boundary_mod.apache_public_boundary_sha256(
+            os.path.realpath(box.http),
+            ztp_url_prefix=boundary_mod.read_ztp_url_prefix_from_global(box.infra / "01-global.yaml"),
+        )
+        self.assertEqual(expected_boundary_sha, hashlib.sha256(boundary).hexdigest())
         self.assertEqual(EXPECTED_PORTS, box.read("etc/apache2/ports.conf"))
         self.assertEqual("ServerName mgmt01.lab.example\n", box.read("etc/apache2/conf-available/servername.conf"))
         self.assertEqual("enabled\n", box.read("var/lib/http-infra/apache-default-site-enabled"))
@@ -1405,7 +1390,12 @@ class InfraSetupPyManagement(unittest.TestCase):
         self.assertEqual(SH_MODULES, commands(calls, "a2enmod"))
         self.assertEqual(["000-default"], commands(calls, "a2dissite"))
         helper = box.root / "usr/local/lib/http-ztp/control-auth.py"
+        core = box.root / "usr/local/lib/http-ztp/control_auth.py"
         self.assertEqual(SH_CONTROL_AUTH_SHA, hashlib.sha256(helper.read_bytes()).hexdigest())
+        self.assertEqual(
+            hashlib.sha256((ROOT / "tools/control_auth.py").read_bytes()).hexdigest(),
+            hashlib.sha256(core.read_bytes()).hexdigest(),
+        )
         helper_calls = [call["args"][1] for call in calls if call["tool"] == "python3"]
         self.assertEqual(["monitor-authority-provision-decision", "monitor-authority-attest-decision", "ensure",
                           "validate", "status"], helper_calls)
@@ -1535,6 +1525,7 @@ class InfraSetupPyRecovery(unittest.TestCase):
         helper = box.root / "usr/local/lib/http-ztp/control-auth.py"
         helper.parent.mkdir(parents=True)
         shutil.copy2(CONTROL_AUTH, helper)
+        shutil.copy2(ROOT / "tools/control_auth.py", helper.parent / "control_auth.py")
         box.state["active"]["apache2"] = "active"
         box.state["monitor"] = {"monitor-authority-recover-decision": {"stdout": recover},
                                 "monitor-authority-attest-decision": {"stdout": attest}}

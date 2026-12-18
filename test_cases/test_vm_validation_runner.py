@@ -1834,7 +1834,7 @@ class VmFullSystemdProfileTests(unittest.TestCase):
         self.assertIn(b"# HTTP-ZTP-PUBLIC-BOUNDARY-V2\n", payload)
         self.assertNotIn(b"# HTTP-ZTP-PUBLIC-BOUNDARY-V1\n", payload)
         # Independent wire contract: never silently downgrade the emitted policy.
-        self.assertIn(b"handle.write(APACHE_PUBLIC_BOUNDARY)", source.read_bytes())
+        self.assertIn(b"self.rendered_apache_public_boundary()", source.read_bytes())
 
     def test_apache_boundary_rejects_unknown_missing_or_duplicate_marker(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

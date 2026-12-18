@@ -589,11 +589,11 @@ class SyncDeploymentLockTests(unittest.TestCase):
                     "-p", "customer", "--host", "ubuntu@worker.example",
                     "--runtime", "docker", "--remote-root", "/srv/http",
                 ])
-            with self.assertRaises(SystemExit):
-                UPLOAD.parse_args([
-                    "-p", "customer", "--dry-run", "--runtime", "docker",
-                    "--remote-root", "/srv/http",
-                ])
+        upload_docker_custom = UPLOAD.parse_args([
+            "-p", "customer", "--dry-run", "--runtime", "docker",
+            "--remote-root", "/srv/http",
+        ])
+        self.assertEqual("/srv/http", upload_docker_custom.remote_root)
 
     def test_sync_help_routes_source_writes_by_explicit_runtime(self):
         output = io.StringIO()
@@ -667,7 +667,7 @@ class SyncDeploymentLockTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertNotIn("校验归档后直接解压即可", help_text)
-        self.assertIn("禁止对 live /var/www/html 手工解压", help_text)
+        self.assertIn("禁止对远端 live 部署根目录手工解压", help_text)
         self.assertIn("deployment_prewrite_guard.py", help_text)
         self.assertIn("--runtime docker", help_text)
         self.assertIn("run_locked_archive", guard_source)
@@ -2964,7 +2964,7 @@ class PrivateReleaseLedgerRelationPrototypeTests(unittest.TestCase):
             if "--root" in command:
                 self.assertEqual(kwargs["root"],root)
             else:
-                self.assertEqual(kwargs["root"],Path("/var/www/html"))
+                self.assertEqual(kwargs["root"],installer._default_installation_root())
                 kwargs["root"] = root
             return apply(archive, **kwargs, required_uid=uid, staging_parent=base)
         def held(*args, **kwargs):
@@ -6441,7 +6441,7 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
         )
         self.assertEqual("a" * 64, remote[remote.index("--archive-sha256") + 1])
         self.assertEqual(
-            "/var/www/html/.deployment.lock",
+            "/run/http-ztp/deployment.lock",
             remote[remote.index("--lock") + 1],
         )
 
@@ -6478,7 +6478,7 @@ class ArchiveDeploymentLockTests(unittest.TestCase):
         self.assertEqual(["sudo", "-n", "python3", "-"], remote[:4])
         self.assertLess(len(command[-1].encode("utf-8")), 4096)
         self.assertIn("--archive", remote)
-        self.assertIn("/var/www/html/.deployment.lock", remote)
+        self.assertIn("/run/http-ztp/deployment.lock", remote)
         self.assertEqual(args.deployment_guard_source, run.call_args.kwargs["input_text"])
 
     def test_managed_container_archive_deploy_only_recommends_image_rebuild(self):

@@ -291,8 +291,8 @@ class SharedModuleBoundaryTests(unittest.TestCase):
         from test_cases import test_apache_publication_boundary as boundary
 
         configs = {
-            "infra-setup.sh": boundary.rendered_boundary(),
-            "infra-setup.py": boundary.rendered_python_boundary(),
+            "native": boundary.rendered_python_boundary(),
+            "native-custom-prefix": boundary.rendered_python_boundary(ztp_url_prefix="/custom-prefix"),
             "docker": boundary.APACHE_CONFIG.read_text(encoding="utf-8"),
         }
         self.assertEqual(boundary.APACHE_CONFIG_SHA256,

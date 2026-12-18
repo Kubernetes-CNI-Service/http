@@ -913,6 +913,10 @@ class EthPostCollectUnverifiedAndDualOutputWorkflowTests(unittest.TestCase):
             "tools/lldp-analyze-tool/build_report.py",
             "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
             "monitor/generate-monitor-html.py",
+            "monitor/templates/monitor_app.js",
+            "monitor/templates/monitor_shell.html",
+            "monitor/templates/monitor_styles.css",
+            "monitor/templates/topology_viewer.html",
             "monitor/issue-tracker/switch-status.py",
             "monitor/tools/dot_to_html.py",
             "monitor/tools/alias_extractor.py",
@@ -931,6 +935,7 @@ class EthPostCollectUnverifiedAndDualOutputWorkflowTests(unittest.TestCase):
             "tools/finished_project_state.py",
             "tools/ztp_service_runtime.py",
             "tools/collection_archive.py",
+            "tools/operator_identity.py",
         ):
             dst = self.root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1141,6 +1146,10 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
         for rel in (
             "nvlink/monitor/post-collect.py",
             "monitor/generate-monitor-html.py",
+            "monitor/templates/monitor_app.js",
+            "monitor/templates/monitor_shell.html",
+            "monitor/templates/monitor_styles.css",
+            "monitor/templates/topology_viewer.html",
             "monitor/issue-tracker/switch-status.py",
             "monitor/tools/dot_to_html.py",
             "ztp/tools/dynamic_air_inventory.py",
@@ -1155,6 +1164,7 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
             "tools/finished_project_state.py",
             "tools/ztp_service_runtime.py",
             "tools/collection_archive.py",
+            "tools/operator_identity.py",
         ):
             dst = self.root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)

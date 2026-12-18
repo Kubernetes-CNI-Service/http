@@ -1045,7 +1045,7 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
             "Listen 192.0.2.10:80\n\n"
             "<VirtualHost 192.0.2.10:80>\n"
             "    ServerName 192.0.2.10\n"
-            "    DocumentRoot /var/www/html\n"
+            f"    DocumentRoot {LOAD.HTTP_ROOT}\n"
             "    ErrorLog /var/log/apache2/error.log\n"
             "    CustomLog /var/log/apache2/access.log combined\n"
             "</VirtualHost>\n",
