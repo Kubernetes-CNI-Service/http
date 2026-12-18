@@ -98,7 +98,7 @@ class UfmWorkerCollectionWorkflowTest(unittest.TestCase):
                     'eval "fixture_original_ssh() $(declare -f ssh | tail -n +2)"\n'
                     f'ssh() {{ printf "%s\\n" "$*" >> "{calls}"; fixture_original_ssh "$@"; }}\n'
                     "export -f ssh fixture_original_ssh\n")
-            completed, payload, traces = harness.run_workflow(root, "prod")
+            completed, payload, traces = _run_patient_worker(self, harness, root)
             ssh_calls = calls.read_text(encoding="utf-8") if calls.exists() else ""
             by_slot = {trace["source_slot"]: trace for trace in traces}
             records = [json.loads(path.read_text(encoding="utf-8"))
@@ -180,6 +180,20 @@ SLOT_TIMEOUT = 90
 WORKFLOW_TIMEOUT = 600
 
 
+def _run_patient_worker(test_case: unittest.TestCase, harness, root: Path):
+    test_case.assertEqual(1, handoff.BOOTSTRAP.count(HARNESS_SLOT_CALL), "the harness's worker call changed")
+    bootstrap = handoff.BOOTSTRAP.replace(
+        HARNESS_SLOT_CALL, HARNESS_SLOT_CALL.replace("timeout=10", f"timeout={SLOT_TIMEOUT}"))
+    real_run = subprocess.run
+
+    def patient_run(*args, **kwargs):
+        return real_run(*args, **dict(kwargs, timeout=WORKFLOW_TIMEOUT))
+
+    with mock.patch.object(handoff, "BOOTSTRAP", bootstrap), \
+            mock.patch.object(handoff.subprocess, "run", patient_run):
+        return harness.run_workflow(root, "prod")
+
+
 class UfmWorkerIbdiagnetSuccessWorkflowTest(unittest.TestCase):
     """Codex review 2026-10-22: one run of the whole success chain. The real worker freezes the plan,
     the real cron.sh (infiniband entry point) runs ibdiagnet on the UFM holding the VIP, the real
@@ -189,17 +203,7 @@ class UfmWorkerIbdiagnetSuccessWorkflowTest(unittest.TestCase):
     HOLDER = ufm_cron.UFMS["ufm02.example.test"][0]   # ufm02 holds the VIP
 
     def run_worker(self, harness, root):
-        self.assertEqual(1, handoff.BOOTSTRAP.count(HARNESS_SLOT_CALL), "the harness's worker call changed")
-        bootstrap = handoff.BOOTSTRAP.replace(
-            HARNESS_SLOT_CALL, HARNESS_SLOT_CALL.replace("timeout=10", f"timeout={SLOT_TIMEOUT}"))
-        real_run = subprocess.run
-
-        def patient_run(*args, **kwargs):
-            return real_run(*args, **dict(kwargs, timeout=WORKFLOW_TIMEOUT))
-
-        with mock.patch.object(handoff, "BOOTSTRAP", bootstrap), \
-                mock.patch.object(handoff.subprocess, "run", patient_run):
-            return harness.run_workflow(root, "prod")
+        return _run_patient_worker(self, harness, root)
 
     def make_layout(self, harness, directory):
         root = harness.make_layout(directory)
