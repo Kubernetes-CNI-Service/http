@@ -44,7 +44,7 @@ body {
   color:#40505f; font-size:12px; font-weight:600; white-space:nowrap;
 }
 .auto-refresh-toggle { width:15px; height:15px; accent-color:var(--accent); cursor:pointer; }
-.auto-refresh-seconds {
+.auto-refresh-seconds, .auto-refresh-minutes {
   width:58px !important; min-width:58px !important; padding:3px 5px !important;
   border:1px solid #aeb9c6 !important; border-radius:4px; font-size:12px;
 }
@@ -147,6 +147,7 @@ body {
 .h-warn { background: #f39c12; color: #fff; }
 .h-unk  { background: #95a5a6; color: #fff; }
 .h-miss { background: #7f1d1d; color: #fca5a5; }
+.h-offline { background: #b45309; color: #fff; }
 .sw-miss-body {
   padding: 24px 14px;
   text-align: center;
@@ -279,6 +280,36 @@ tr.lst-sec.hidden, tr.lst-btns.hidden, tr.lst-repeat-head.hidden { display: none
 }
 .lst-tbl tr.lst-cat-miss td::before { content: '&#9888; '; }
 .lst-tbl tr.lst-row-miss td { background: #fff5f5 !important; color: #9b2335; }
+.lst-tbl tr.lst-row-offline td { background: #fffbeb !important; }
+/* ── Bringup 只读进度看板（.20 BU2） ── */
+.bringup-board {
+  background: #f8fafc; border-bottom: 1px solid var(--border);
+  padding: 10px 18px; flex-shrink: 0; font-size: 12px;
+}
+.bu-header {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.bu-meta { color: #5b6570; }
+.bu-body { display: flex; gap: 14px; flex-wrap: wrap; }
+.bu-family {
+  background: #fff; border: 1px solid #d7dde5; border-radius: 6px;
+  padding: 8px 12px; flex: 1 1 380px;
+}
+.bu-family-hdr {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 8px; margin-bottom: 6px; color: #263548;
+}
+.bu-stage-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.bu-stage {
+  display: inline-flex; flex-direction: column; gap: 2px;
+  padding: 4px 8px; border: 1px solid #dde3ea; border-radius: 4px;
+  background: #f8f9fa; font-size: 11px;
+}
+.bu-stage-name { font-weight: 700; color: #263548; }
+.bu-stage-nums { color: #5b6570; }
+.bu-stage-done { background: #ecfdf5; border-color: #86efac; }
+.bu-stage-active { background: #eff6ff; border-color: #93c5fd; }
+.bu-stage-manual { background: #fef2f2; border-color: #fca5a5; }
 .lst-tbl tr.lst-cat {
   cursor: pointer; user-select: none;
 }
@@ -360,6 +391,15 @@ select {
   font-size: 13px;
 }
 .row-info { font-size: 12px; color: #6c757d; margin-left: auto; }
+.link-toolbar .row-info { font-size: 14px; }
+.link-toolbar .row-vis { color: #dc3545; font-weight: 700; }
+.link-toolbar .row-total { color: var(--new-fg); font-weight: 700; }
+.link-snap-note { font-size: 14px; color: #495057; }
+.link-zero-issues-badge {
+  display: inline-flex; align-items: center; padding: 4px 10px;
+  border-radius: 12px; font-size: 12px; font-weight: 700;
+  background: #dcfce7; color: #166534; border: 1px solid #86efac;
+}
 .dl-btn {
   padding: 5px 12px;
   border: none;
@@ -370,7 +410,8 @@ select {
   background: var(--accent);
   color: #fff;
 }
-.dl-btn:hover { background: #2d66b8; }
+.dl-btn:hover:not(:disabled) { background: #2d66b8; }
+.dl-btn:disabled { opacity: .5; cursor: not-allowed; }
 .down-btn {
   padding: 5px 12px;
   border: 1px solid #dc3545;
@@ -444,6 +485,12 @@ tr.grp td {
 }
 tr.grp td::before { content: '▾ '; font-size: 11px; }
 tr.grp.collapsed td::before { content: '▸ '; }
+tr.grp.grp-no-issue td { background: #e8f5e9 !important; color: #1b5e20 !important; }
+.grp-no-issue-badge {
+  margin-left: 10px; padding: 1px 8px; border-radius: 10px;
+  font-size: 12px; font-weight: 600; background: #dcfce7;
+  color: #166534; border: 1px solid #86efac;
+}
 .link-tbl tbody tr:not(.grp):nth-child(even) { background: #f8f9fa; }
 .link-tbl tbody tr:not(.grp):hover { background: #e9ecef; }
 .link-tbl td {

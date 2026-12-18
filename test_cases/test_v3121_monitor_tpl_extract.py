@@ -73,16 +73,16 @@ BASELINE_DOT_AIR = (
 )
 BASELINE_MONITOR_HTML = {
     "all": (
-        271410,
-        "c3fe4aecbf7ac97314fb42cf833c753f0215f2ebdb7564e65c816d780a318228",
+        296033,
+        "f9dc4482eb80bd7afcb391b70717b410d0d1fa68ce6ba165eaad47dccd7954a1",
     ),
     "prod": (
-        261159,
-        "077aedfc8926f881c6979b5fcc5e2e3cf5395eeb49ad919bdd7266b120e72c24",
+        285512,
+        "91179b641dd3a56a3ab1e297616745c85379fc5b9c1fc9685ad31846400e35c7",
     ),
     "air": (
-        219989,
-        "4606b222f96e344fb4f52fc20ff0aff783ffa0c5ee4a31e437866baae1ac1434",
+        235818,
+        "99db2c87cab64a2f051130e236c128b62a9cfc0705a522765d73b3fd9ebbe1e4",
     ),
 }
 
@@ -929,6 +929,11 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
             normalized = re.sub(
                 r"(修改时间：<strong>)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
                 r"\g<1>2026-12-01 01:30:00",
+                normalized,
+            )
+            normalized = re.sub(
+                r"(switch-status-(?:all|prod|air)-)\d{8}-\d{4}(\.xlsx)",
+                r"\g<1>20261201-0200\g<2>",
                 normalized,
             )
             self.assertEqual(
