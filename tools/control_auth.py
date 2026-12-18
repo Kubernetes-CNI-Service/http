@@ -630,7 +630,16 @@ def _write_candidate_and_publish(
                 raise ControlAuthError("credential file appeared during initialization") from exc
             except OSError as exc:
                 raise ControlAuthError("cannot publish credential file atomically") from exc
-            os.unlink(candidate_name, dir_fd=directory_descriptor)
+            try:
+                os.unlink(candidate_name, dir_fd=directory_descriptor)
+            except OSError as exc:
+                created = False
+                raise ControlAuthIndeterminateError(
+                    "credential candidate cleanup failed after publication",
+                    committed=True,
+                    durable=False,
+                    valid=False,
+                ) from exc
             created = False
         else:
             try:
@@ -645,8 +654,13 @@ def _write_candidate_and_publish(
             created = False
         try:
             os.fsync(directory_descriptor)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise ControlAuthIndeterminateError(
+                "credential directory fsync failed after publication",
+                committed=True,
+                durable=False,
+                valid=True,
+            ) from exc
     except BaseException as exc:
         if fd >= 0:
             try:
@@ -742,13 +756,34 @@ def status_auth_file(
     }
 
 
+_LEGACY_CUMULUS_FACTORY_LINE_SHA256 = (
+    "503d66d2392e60e24306ed201cf57f9ce8117a0dbcdd05a361de712002199ee6"
+)
+
+
+def _active_factory_users(
+    records: Mapping[str, str], factory_map: Mapping[str, str]
+) -> list[str]:
+    active: list[str] = []
+    if hmac.compare_digest(records["nvis"], factory_map["nvis"]):
+        active.append("nvis")
+    admin_verifier = records["admin"]
+    legacy_line = f'    b"cumulus:{admin_verifier}\\n"\n'.encode("ascii")
+    if hmac.compare_digest(admin_verifier, factory_map["admin"]) or hmac.compare_digest(
+        hashlib.sha256(legacy_line).hexdigest(),
+        _LEGACY_CUMULUS_FACTORY_LINE_SHA256,
+    ):
+        active.append("admin")
+    return active
+
+
 def migrate_legacy_auth_file(
     auth_path: Path | str = AUTH_FILE,
     *,
     required_uid: int = REQUIRED_UID,
     required_gid: int = REQUIRED_GID,
-) -> dict[str, bool]:
-    """Migrate a pre-.18 ``(nvis, cumulus)`` file to ``(nvis, admin)`` preserving ``nvis``."""
+) -> dict[str, object]:
+    """Migrate a pre-.18 ``(nvis, cumulus)`` file to ``(nvis, admin)`` preserving verifiers."""
     path = _validate_call_contract(auth_path, required_uid, required_gid)
     factory_map = _parse_records(FACTORY_RECORDS)
     directory_descriptor = _open_auth_directory(
@@ -764,10 +799,12 @@ def migrate_legacy_auth_file(
                     required_gid=required_gid,
                     expected_users=USERS,
                 )
+                factory_users = _active_factory_users(current.records, factory_map)
                 return {
                     "migrated": False,
                     "valid": True,
-                    "factory_records_active": hmac.compare_digest(current.data, FACTORY_RECORDS),
+                    "factory_records_active": bool(factory_users),
+                    "factory_users": factory_users,
                 }
             except ControlAuthError:
                 pass
@@ -778,10 +815,13 @@ def migrate_legacy_auth_file(
                 required_gid=required_gid,
                 expected_users=("nvis", "cumulus"),
             )
-            merged = (
-                f"nvis:{legacy.records['nvis']}\n"
-                f"admin:{factory_map['admin']}\n"
-            ).encode("ascii")
+            lines: list[bytes] = []
+            for raw_line in legacy.data[:-1].split(b"\n"):
+                uname, _sep, pwhash = raw_line.decode("ascii").partition(":")
+                mapped = "admin" if uname == "cumulus" else uname
+                lines.append(f"{mapped}:{pwhash}".encode("ascii"))
+            merged = b"\n".join(lines) + b"\n"
+            merged_records = _parse_records(merged)
             _write_candidate_and_publish(
                 directory_descriptor,
                 path.name,
@@ -790,10 +830,12 @@ def migrate_legacy_auth_file(
                 required_gid=required_gid,
                 initial_only=False,
             )
+            factory_users = _active_factory_users(merged_records, factory_map)
             return {
                 "migrated": True,
                 "valid": True,
-                "factory_records_active": hmac.compare_digest(merged, FACTORY_RECORDS),
+                "factory_records_active": bool(factory_users),
+                "factory_users": factory_users,
             }
     finally:
         os.close(directory_descriptor)
@@ -1120,7 +1162,7 @@ def _resolve_authority_options(
     return root, boundary, required_web_uid, required_web_gid, digest
 
 
-def _validate_authority_tree(
+def _validate_authority_structure(
     root: Path,
     boundary: Path,
     *,
@@ -1128,8 +1170,7 @@ def _validate_authority_tree(
     required_root_gid: int,
     required_web_uid: int,
     required_web_gid: int,
-    expected_helper_sha256: str,
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, list[str]]:
     parent_info = root.parent.lstat()
     if (
         not stat.S_ISDIR(parent_info.st_mode)
@@ -1138,13 +1179,20 @@ def _validate_authority_tree(
     ):
         raise ControlAuthError("Monitor authority parent must be root-owned and non-writable")
     if boundary != root.parent:
-        b_info = boundary.lstat()
-        if (
-            not stat.S_ISDIR(b_info.st_mode)
-            or b_info.st_uid != required_root_uid
-            or stat.S_IMODE(b_info.st_mode) & 0o022
-        ):
-            raise ControlAuthError("Monitor authority boundary is unsafe")
+        anc = root.parent.parent
+        while True:
+            b_info = anc.lstat()
+            if (
+                not stat.S_ISDIR(b_info.st_mode)
+                or b_info.st_uid != required_root_uid
+                or stat.S_IMODE(b_info.st_mode) & 0o022
+            ):
+                raise ControlAuthError("Monitor authority boundary is unsafe")
+            if anc == boundary:
+                break
+            if anc.parent == anc:
+                raise ControlAuthError("Monitor authority root is outside its boundary")
+            anc = anc.parent
 
     try:
         root_info = root.lstat()
@@ -1173,7 +1221,6 @@ def _validate_authority_tree(
         or lock_info.st_size > MONITOR_AUTHORITY_BREAKER_MAX_BYTES
     ):
         raise ControlAuthError("Monitor authority lock metadata is invalid")
-    parse_monitor_authority_breaker(lock_path.read_bytes())
 
     cache_info = cache_path.lstat()
     if (
@@ -1184,8 +1231,8 @@ def _validate_authority_tree(
     ):
         raise ControlAuthError("Monitor cache directory must be www-data mode 0700")
 
-    phases: list[str] = []
-    for name in sorted(os.listdir(cache_path)):
+    entries = sorted(os.listdir(cache_path))
+    for name in entries:
         if name != MONITOR_AUTHORITY_FINAL_NAME and _MONITOR_CANDIDATE.fullmatch(name) is None:
             raise ControlAuthError("Monitor cache directory contains an unknown entry")
         leaf = (cache_path / name).lstat()
@@ -1198,6 +1245,31 @@ def _validate_authority_tree(
             or leaf.st_size > MONITOR_AUTHORITY_CACHE_MAX_BYTES
         ):
             raise ControlAuthError("Monitor cache leaf metadata is invalid")
+    return lock_path, cache_path, entries
+
+
+def _validate_authority_tree(
+    root: Path,
+    boundary: Path,
+    *,
+    required_root_uid: int,
+    required_root_gid: int,
+    required_web_uid: int,
+    required_web_gid: int,
+    expected_helper_sha256: str,
+) -> tuple[Path, Path]:
+    lock_path, cache_path, entries = _validate_authority_structure(
+        root,
+        boundary,
+        required_root_uid=required_root_uid,
+        required_root_gid=required_root_gid,
+        required_web_uid=required_web_uid,
+        required_web_gid=required_web_gid,
+    )
+    parse_monitor_authority_breaker(lock_path.read_bytes())
+
+    phases: list[str] = []
+    for name in entries:
         payload = (cache_path / name).read_bytes()
         if name == MONITOR_AUTHORITY_FINAL_NAME:
             parse_monitor_authority_cache(payload, expected_helper_sha256=expected_helper_sha256)
@@ -1306,7 +1378,49 @@ def recover_monitor_authority(
     )
     if os.geteuid() != required_root_uid:
         raise ControlAuthError("Monitor authority recovery requires root identity")
+
     try:
+        lock_path, cache_path, entries = _validate_authority_structure(
+            root,
+            boundary,
+            required_root_uid=required_root_uid,
+            required_root_gid=required_root_gid,
+            required_web_uid=web_uid,
+            required_web_gid=web_gid,
+        )
+        lock_bytes = lock_path.read_bytes()
+        leaf_payloads = {name: (cache_path / name).read_bytes() for name in entries}
+    except ControlAuthError:
+        raise
+    except OSError as exc:
+        raise ControlAuthError("Monitor authority recovery precheck failed") from exc
+
+    try:
+        parse_monitor_authority_breaker(lock_bytes)
+        reset_breaker = False
+    except ControlAuthError:
+        reset_breaker = True
+
+    markers: list[tuple[str, str]] = []
+    removals: list[str] = []
+    for name in entries:
+        payload = leaf_payloads[name]
+        if name == MONITOR_AUTHORITY_FINAL_NAME:
+            try:
+                parse_monitor_authority_cache(payload, expected_helper_sha256=digest)
+            except ControlAuthError:
+                removals.append(name)
+        else:
+            try:
+                parsed_marker = parse_monitor_authority_recovery_marker(payload)
+                markers.append((name, str(parsed_marker["phase"])))
+            except ControlAuthError:
+                removals.append(name)
+
+    if len(markers) > 1:
+        raise ControlAuthError("Monitor cache directory contains ambiguous recovery state")
+
+    if not reset_breaker and not removals and not markers:
         attest_monitor_authority(
             root, authority_boundary=boundary,
             required_root_uid=required_root_uid, required_root_gid=required_root_gid,
@@ -1314,27 +1428,51 @@ def recover_monitor_authority(
             expected_helper_sha256=digest,
         )
         return {"cleanup": "complete", "recovery_committed": True, "restart_allowed": True}
-    except ControlAuthError:
-        pass
 
-    lock_path = root / MONITOR_AUTHORITY_LOCK_NAME
-    cache_path = root / MONITOR_AUTHORITY_CACHE_NAME
-    if not lock_path.is_file() or lock_path.is_symlink() or not cache_path.is_dir() or cache_path.is_symlink():
-        raise ControlAuthError("Monitor authority structure is unsafe for recovery")
-    print(MONITOR_AUTHORITY_RECOVERY_WARNING, file=sys.stderr)
+    only_committed_marker = (
+        not reset_breaker
+        and not removals
+        and len(markers) == 1
+        and markers[0][1] == "recovery-committed-cleanup-pending"
+    )
+    if not only_committed_marker:
+        print(MONITOR_AUTHORITY_RECOVERY_WARNING, file=sys.stderr)
+
     try:
-        parse_monitor_authority_breaker(lock_path.read_bytes())
-    except ControlAuthError:
-        lock_path.write_bytes(b"")
-    for name in list(os.listdir(cache_path)):
-        leaf_path = cache_path / name
-        if name != MONITOR_AUTHORITY_FINAL_NAME:
-            leaf_path.unlink()
-            continue
+        if reset_breaker:
+            lock_fd = os.open(
+                os.fspath(lock_path),
+                os.O_WRONLY | _no_follow_flag() | getattr(os, "O_CLOEXEC", 0),
+            )
+            try:
+                f_info = os.fstat(lock_fd)
+                if (
+                    not stat.S_ISREG(f_info.st_mode)
+                    or f_info.st_nlink != 1
+                    or f_info.st_uid != required_root_uid
+                    or f_info.st_gid != web_gid
+                    or stat.S_IMODE(f_info.st_mode) != MONITOR_AUTHORITY_LOCK_MODE
+                ):
+                    raise ControlAuthError("Monitor authority lock metadata is invalid")
+                os.ftruncate(lock_fd, 0)
+                os.fsync(lock_fd)
+            finally:
+                os.close(lock_fd)
+        for name in [*removals, *(item[0] for item in markers)]:
+            os.unlink(os.fspath(cache_path / name))
+        cache_dir_fd = os.open(
+            os.fspath(cache_path),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _no_follow_flag() | getattr(os, "O_CLOEXEC", 0),
+        )
         try:
-            parse_monitor_authority_cache(leaf_path.read_bytes(), expected_helper_sha256=digest)
-        except ControlAuthError:
-            leaf_path.unlink()
+            os.fsync(cache_dir_fd)
+        finally:
+            os.close(cache_dir_fd)
+    except ControlAuthError:
+        raise
+    except OSError as exc:
+        raise ControlAuthError("Monitor authority recovery failed") from exc
+
     attest_monitor_authority(
         root, authority_boundary=boundary,
         required_root_uid=required_root_uid, required_root_gid=required_root_gid,
@@ -1515,6 +1653,13 @@ def main(
                 auth_path, required_uid=required_uid, required_gid=required_gid
             )
             print(json.dumps(migrated, sort_keys=True, separators=(",", ":")))
+            if migrated["factory_records_active"]:
+                users_text = ", ".join(migrated["factory_users"])  # type: ignore[arg-type]
+                print(
+                    f"WARNING: factory Monitor control credentials remain active for {users_text}; "
+                    "rotate immediately.",
+                    file=sys.stderr,
+                )
         elif args.command == "rotate":
             rotate_auth_file(
                 auth_path,

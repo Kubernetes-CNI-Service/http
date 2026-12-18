@@ -2637,7 +2637,11 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
         stale.chmod(0o600)
         errors = io.StringIO()
         with redirect_stderr(errors):
-            CONTROL_AUTH.recover_monitor_authority(authority, **options)
+            result = CONTROL_AUTH.recover_monitor_authority(authority, **options)
+        self.assertEqual(
+            {"cleanup": "complete", "recovery_committed": True, "restart_allowed": True},
+            result,
+        )
         self.assertEqual(b"", lock.read_bytes())
         self.assertFalse(cache.exists())
         self.assertEqual([], list(cache_dir.iterdir()))
@@ -2647,61 +2651,106 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
             errors.getvalue(),
         )
 
-        for checkpoint in CONTROL_AUTH.MONITOR_AUTHORITY_RECOVERY_CHECKPOINTS:
-            with self.subTest(checkpoint=checkpoint):
+        # F1 precheck: unknown file or hardlinked status.lock must fail closed with zero mutations.
+        lock.write_bytes(b'{"schema_version":1')
+        cache.write_bytes(b"")
+        cache.chmod(0o600)
+        unknown_note = cache_dir / "operator-note.txt"
+        unknown_note.write_bytes(b"9byteNote")
+        unknown_note.chmod(0o600)
+        with self.assertRaises(CONTROL_AUTH.ControlAuthError):
+            CONTROL_AUTH.recover_monitor_authority(authority, **options)
+        self.assertEqual(b"9byteNote", unknown_note.read_bytes())
+        self.assertEqual(b'{"schema_version":1', lock.read_bytes())
+        self.assertTrue(cache.exists())
+        unknown_note.unlink()
+
+        outside_alias = self.sandbox / "recover-lock-alias"
+        os.link(lock, outside_alias)
+        try:
+            with self.assertRaises(CONTROL_AUTH.ControlAuthError):
+                CONTROL_AUTH.recover_monitor_authority(authority, **options)
+            self.assertEqual(b'{"schema_version":1', outside_alias.read_bytes())
+            self.assertTrue(cache.exists())
+        finally:
+            outside_alias.unlink()
+
+        # Observable OS interruption boundaries remain fail-closed and retryable.
+        real_open = CONTROL_AUTH.os.open
+        real_unlink = CONTROL_AUTH.os.unlink
+        real_fsync = CONTROL_AUTH.os.fsync
+        for fault_stage in ("lock-open", "leaf-unlink", "dir-fsync"):
+            with self.subTest(fault_stage=fault_stage):
                 lock.write_bytes(b'{"schema_version":1')
                 cache.write_bytes(b"")
                 cache.chmod(0o600)
 
-                def fail_here(name):
-                    if name == checkpoint:
-                        raise OSError("injected recovery interruption")
+                if fault_stage == "lock-open":
+                    def fail_open(path, flags, *args, **kwargs):
+                        if os.fspath(path) == os.fspath(lock) and (flags & os.O_WRONLY):
+                            raise OSError("injected lock open interruption")
+                        return real_open(path, flags, *args, **kwargs)
 
-                with mock.patch.object(
-                    CONTROL_AUTH, "_monitor_recovery_checkpoint", side_effect=fail_here,
-                ), self.assertRaises(CONTROL_AUTH.ControlAuthError):
+                    patcher = mock.patch.object(CONTROL_AUTH.os, "open", side_effect=fail_open)
+                elif fault_stage == "leaf-unlink":
+                    def fail_unlink(path, *args, **kwargs):
+                        raise OSError("injected leaf unlink interruption")
+
+                    patcher = mock.patch.object(CONTROL_AUTH.os, "unlink", side_effect=fail_unlink)
+                else:
+                    def fail_dir_fsync(fd):
+                        if stat.S_ISDIR(os.fstat(fd).st_mode):
+                            raise OSError("injected dir fsync interruption")
+                        return real_fsync(fd)
+
+                    patcher = mock.patch.object(CONTROL_AUTH.os, "fsync", side_effect=fail_dir_fsync)
+
+                with patcher, redirect_stderr(io.StringIO()), self.assertRaises(
+                    CONTROL_AUTH.ControlAuthError
+                ):
                     CONTROL_AUTH.recover_monitor_authority(authority, **options)
-                with self.assertRaises(CONTROL_AUTH.ControlAuthError):
-                    CONTROL_AUTH.attest_monitor_authority(authority, **options)
-                CONTROL_AUTH.recover_monitor_authority(authority, **options)
+                if fault_stage in {"lock-open", "leaf-unlink"}:
+                    with self.assertRaises(CONTROL_AUTH.ControlAuthError):
+                        CONTROL_AUTH.attest_monitor_authority(authority, **options)
+                with redirect_stderr(io.StringIO()):
+                    retried = CONTROL_AUTH.recover_monitor_authority(authority, **options)
+                self.assertEqual(
+                    {"cleanup": "complete", "recovery_committed": True, "restart_allowed": True},
+                    retried,
+                )
                 CONTROL_AUTH.attest_monitor_authority(authority, **options)
 
     def test_post_commit_fault_is_success_or_leaves_non_attestable_marker(self) -> None:
         _boundary, authority, options = self.authority("post-commit-double-fault")
-        lock, _cache_dir, cache = self.paths(authority)
+        lock, cache_dir, cache = self.paths(authority)
         lock.write_bytes(b'{"schema_version":1')
         cache.write_bytes(b"")
         cache.chmod(0o600)
-        real_create = CONTROL_AUTH._create_monitor_recovery_marker
-        creates = 0
+        marker = cache_dir / (".factory-status." + "c" * 32 + ".tmp")
+        marker.write_bytes(
+            CONTROL_AUTH.build_monitor_authority_recovery_marker("recovery-in-progress")
+        )
+        marker.chmod(0o600)
 
-        def create_once(*args, **kwargs):
-            nonlocal creates
-            creates += 1
-            if creates > 1:
-                raise OSError("injected re-marker failure")
-            return real_create(*args, **kwargs)
+        real_fsync = CONTROL_AUTH.os.fsync
 
-        def fail_after_marker_remove(name):
-            if name == "marker-remove":
-                raise OSError("injected post-commit failure")
+        def fail_cache_dir_fsync(fd: int):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("injected post-repair dir fsync failure")
+            return real_fsync(fd)
 
-        failed = False
         with mock.patch.object(
-            CONTROL_AUTH, "_create_monitor_recovery_marker", side_effect=create_once,
-        ), mock.patch.object(
-            CONTROL_AUTH, "_monitor_recovery_checkpoint",
-            side_effect=fail_after_marker_remove,
-        ), redirect_stderr(io.StringIO()):
-            try:
-                CONTROL_AUTH.recover_monitor_authority(authority, **options)
-            except CONTROL_AUTH.ControlAuthError:
-                failed = True
-        if failed:
-            with self.assertRaises(CONTROL_AUTH.ControlAuthError):
-                CONTROL_AUTH.attest_monitor_authority(authority, **options)
-        else:
-            CONTROL_AUTH.attest_monitor_authority(authority, **options)
+            CONTROL_AUTH.os, "fsync", side_effect=fail_cache_dir_fsync
+        ), redirect_stderr(io.StringIO()), self.assertRaises(CONTROL_AUTH.ControlAuthError):
+            CONTROL_AUTH.recover_monitor_authority(authority, **options)
+
+        with redirect_stderr(io.StringIO()):
+            retried = CONTROL_AUTH.recover_monitor_authority(authority, **options)
+        self.assertEqual(
+            {"cleanup": "complete", "recovery_committed": True, "restart_allowed": True},
+            retried,
+        )
+        CONTROL_AUTH.attest_monitor_authority(authority, **options)
 
     def test_recovery_marker_shared_grammar_has_two_exact_canonical_phases(self) -> None:
         phases = (
@@ -2733,142 +2782,122 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                 CONTROL_AUTH.parse_monitor_authority_recovery_marker(invalid)
 
     def test_post_commit_marker_cleanup_four_by_two_matrix(self) -> None:
-        original_unlink = os.unlink
-        expected = {
-            ("fail-before", "succeed"): ("marker-retained", False, True),
-            ("fail-before", "fail"): ("marker-retained", False, True),
-            ("succeed", "succeed"): ("complete", True, False),
-            ("succeed", "fail"): (
-                "marker-removal-durability-unknown", True, False,
-            ),
-            ("unlink-then-raise", "succeed"): ("complete", True, False),
-            ("unlink-then-raise", "fail"): (
-                "marker-removal-durability-unknown", True, False,
-            ),
-            ("wrong-slot", "succeed"): (
-                "marker-authority-uncertain", False, True,
-            ),
-            ("wrong-slot", "fail"): (
-                "marker-authority-uncertain", False, True,
-            ),
-        }
-        self.assertEqual(8, len(expected))
-        for index, ((unlink_mode, fsync_mode), outcome) in enumerate(expected.items()):
-            cleanup, restart_allowed, marker_present = outcome
+        original_unlink = CONTROL_AUTH.os.unlink
+        original_fsync = CONTROL_AUTH.os.fsync
+        cases = (
+            ("fail-before", "succeed", False),
+            ("fail-before", "fail", False),
+            ("succeed", "succeed", True),
+            ("succeed", "fail", False),
+            ("wrong-slot", "succeed", False),
+            ("wrong-slot", "fail", False),
+        )
+        for index, (unlink_mode, fsync_mode, should_succeed) in enumerate(cases):
             with self.subTest(unlink=unlink_mode, fsync=fsync_mode):
                 _boundary, authority, options = self.authority(f"matrix-{index}")
-                lock, cache_dir, cache = self.paths(authority)
-                lock.write_bytes(b'{"schema_version":1')
-                cache.write_bytes(b"")
-                cache.chmod(0o600)
-                marker_creations = 0
-                real_create = CONTROL_AUTH._create_monitor_recovery_marker
+                lock, cache_dir, _cache = self.paths(authority)
+                marker_name = ".factory-status." + f"{index:032x}" + ".tmp"
+                marker_path = cache_dir / marker_name
+                marker_path.write_bytes(
+                    CONTROL_AUTH.build_monitor_authority_recovery_marker(
+                        "recovery-committed-cleanup-pending"
+                    )
+                )
+                marker_path.chmod(0o600)
 
-                def count_create(*args, **kwargs):
-                    nonlocal marker_creations
-                    marker_creations += 1
-                    return real_create(*args, **kwargs)
-
-                def unlink_marker(directory_descriptor, name):
+                def patched_unlink(path, *args, **kwargs):
                     if unlink_mode == "fail-before":
                         raise OSError("injected fail-before unlink")
-                    original_unlink(name, dir_fd=directory_descriptor)
-                    if unlink_mode == "unlink-then-raise":
-                        raise OSError("injected unlink-then-raise")
+                    original_unlink(path, *args, **kwargs)
                     if unlink_mode == "wrong-slot":
-                        replacement = os.open(
-                            name,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                            0o600,
-                            dir_fd=directory_descriptor,
-                        )
-                        os.write(replacement, b"wrong-slot\n")
-                        os.close(replacement)
-                        raise OSError("injected wrong canonical slot")
+                        wrong = Path(path)
+                        wrong.write_bytes(b"wrong-slot\n")
+                        wrong.chmod(0o600)
 
-                def fsync_parent(directory_descriptor):
-                    if fsync_mode == "fail":
-                        raise OSError("injected marker-parent fsync failure")
-                    os.fsync(directory_descriptor)
+                def patched_fsync(fd: int):
+                    if fsync_mode == "fail" and stat.S_ISDIR(os.fstat(fd).st_mode):
+                        raise OSError("injected cache-dir fsync failure")
+                    return original_fsync(fd)
 
                 warnings = io.StringIO()
                 with mock.patch.object(
-                    CONTROL_AUTH, "_create_monitor_recovery_marker",
-                    side_effect=count_create,
+                    CONTROL_AUTH.os, "unlink", side_effect=patched_unlink
                 ), mock.patch.object(
-                    CONTROL_AUTH, "_monitor_marker_unlink",
-                    side_effect=unlink_marker,
-                ), mock.patch.object(
-                    CONTROL_AUTH, "_monitor_marker_parent_fsync",
-                    side_effect=fsync_parent,
+                    CONTROL_AUTH.os, "fsync", side_effect=patched_fsync
                 ), redirect_stderr(warnings):
-                    result = CONTROL_AUTH.recover_monitor_authority(
-                        authority, **options,
-                    )
-                self.assertEqual(
-                    {
-                        "cleanup": cleanup,
-                        "recovery_committed": True,
-                        "restart_allowed": restart_allowed,
-                    },
-                    result,
-                )
-                self.assertEqual(1, marker_creations, "speculative re-marker write")
-                self.assertEqual(b"", lock.read_bytes())
-                self.assertFalse(cache.exists())
-                candidates = list(cache_dir.iterdir())
-                self.assertEqual(marker_present, bool(candidates))
-                if cleanup == "marker-retained":
-                    self.assertEqual(1, len(candidates))
-                    self.assertEqual(
-                        "recovery-committed-cleanup-pending",
-                        CONTROL_AUTH.parse_monitor_authority_recovery_marker(
-                            candidates[0].read_bytes(),
-                        )["phase"],
-                    )
-                if cleanup == "marker-removal-durability-unknown":
-                    self.assertIn("stale", warnings.getvalue().casefold())
-                    self.assertNotIn(cache_payload(True).decode().strip(), warnings.getvalue())
+                    if should_succeed:
+                        result = CONTROL_AUTH.recover_monitor_authority(authority, **options)
+                        self.assertEqual(
+                            {
+                                "cleanup": "complete",
+                                "recovery_committed": True,
+                                "restart_allowed": True,
+                            },
+                            result,
+                        )
+                        self.assertEqual("", warnings.getvalue())
+                        self.assertEqual(b"", lock.read_bytes())
+                        self.assertEqual([], list(cache_dir.iterdir()))
+                        CONTROL_AUTH.attest_monitor_authority(authority, **options)
+                    else:
+                        with self.assertRaises(CONTROL_AUTH.ControlAuthError):
+                            CONTROL_AUTH.recover_monitor_authority(authority, **options)
+                        if unlink_mode == "fail-before":
+                            self.assertTrue(marker_path.is_file())
+                            with self.assertRaises(CONTROL_AUTH.MonitorAuthorityMarkerError):
+                                CONTROL_AUTH.attest_monitor_authority(authority, **options)
 
     def test_every_marker_phase_transition_fault_remains_routine_blocking(
         self,
     ) -> None:
-        checkpoints = (
-            "marker-committed-truncate",
-            "marker-committed-write",
-            "marker-committed-fsync",
-            "marker-committed-rebind",
-            "marker-committed-directory-fsync",
-            "marker-committed-attest",
+        real_open = CONTROL_AUTH.os.open
+        real_unlink = CONTROL_AUTH.os.unlink
+        scenarios = (
+            ("recovery-in-progress", "lock-open"),
+            ("recovery-in-progress", "marker-unlink"),
+            ("recovery-committed-cleanup-pending", "lock-open"),
+            ("recovery-committed-cleanup-pending", "marker-unlink"),
         )
-        self.assertTrue(
-            set(checkpoints).issubset(
-                set(CONTROL_AUTH.MONITOR_AUTHORITY_RECOVERY_CHECKPOINTS)
-            )
-        )
-        for index, checkpoint in enumerate(checkpoints):
-            with self.subTest(checkpoint=checkpoint):
-                _boundary, authority, options = self.authority(
-                    f"phase-fault-{index}"
-                )
-                lock, _cache_dir, cache = self.paths(authority)
+        for index, (phase, fault) in enumerate(scenarios):
+            with self.subTest(phase=phase, fault=fault):
+                _boundary, authority, options = self.authority(f"phase-fault-{index}")
+                lock, cache_dir, cache = self.paths(authority)
                 lock.write_bytes(b'{"schema_version":1')
                 cache.write_bytes(b"")
                 cache.chmod(0o600)
+                marker = cache_dir / (".factory-status." + f"{index + 10:032x}" + ".tmp")
+                marker.write_bytes(
+                    CONTROL_AUTH.build_monitor_authority_recovery_marker(phase)
+                )
+                marker.chmod(0o600)
 
-                def fail_here(name):
-                    if name == checkpoint:
-                        raise OSError("injected marker phase interruption")
+                if fault == "lock-open":
+                    def fail_open(path, flags, *args, **kwargs):
+                        if os.fspath(path) == os.fspath(lock) and (flags & os.O_WRONLY):
+                            raise OSError("injected lock open failure")
+                        return real_open(path, flags, *args, **kwargs)
 
-                with mock.patch.object(
-                    CONTROL_AUTH, "_monitor_recovery_checkpoint",
-                    side_effect=fail_here,
-                ), redirect_stderr(io.StringIO()), self.assertRaises(
-                    CONTROL_AUTH.ControlAuthError,
+                    patcher = mock.patch.object(CONTROL_AUTH.os, "open", side_effect=fail_open)
+                else:
+                    def fail_marker_unlink(path, *args, **kwargs):
+                        if Path(path).name == marker.name:
+                            raise OSError("injected marker unlink failure")
+                        return real_unlink(path, *args, **kwargs)
+
+                    patcher = mock.patch.object(
+                        CONTROL_AUTH.os, "unlink", side_effect=fail_marker_unlink
+                    )
+
+                with patcher, redirect_stderr(io.StringIO()), self.assertRaises(
+                    CONTROL_AUTH.ControlAuthError
                 ):
                     CONTROL_AUTH.recover_monitor_authority(authority, **options)
                 with self.assertRaises(CONTROL_AUTH.ControlAuthError):
                     CONTROL_AUTH.attest_monitor_authority(authority, **options)
+                refresher = mock.Mock(side_effect=AssertionError("blocked marker spawned helper"))
+                with self.assertRaises(MONITOR_CGI.ControlAuthStatusError):
+                    self.cgi_status(authority, refresher)
+                refresher.assert_not_called()
 
     def test_resurrected_completed_marker_has_distinct_machine_classification(
         self,
@@ -2878,31 +2907,20 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
         lock.write_bytes(b'{"schema_version":1')
         cache.write_bytes(b"")
         cache.chmod(0o600)
-        captured: dict[str, object] = {}
-        original_unlink = os.unlink
-
-        def unlink_then_capture(directory_descriptor, name):
-            captured["name"] = name
-            captured["data"] = (cache_dir / name).read_bytes()
-            original_unlink(name, dir_fd=directory_descriptor)
-
-        with mock.patch.object(
-            CONTROL_AUTH, "_monitor_marker_unlink", side_effect=unlink_then_capture,
-        ), mock.patch.object(
-            CONTROL_AUTH, "_monitor_marker_parent_fsync",
-            side_effect=OSError("injected cleanup durability failure"),
-        ), redirect_stderr(io.StringIO()):
-            result = CONTROL_AUTH.recover_monitor_authority(authority, **options)
+        with redirect_stderr(io.StringIO()):
+            initial = CONTROL_AUTH.recover_monitor_authority(authority, **options)
         self.assertEqual(
-            {
-                "cleanup": "marker-removal-durability-unknown",
-                "recovery_committed": True,
-                "restart_allowed": True,
-            },
-            result,
+            {"cleanup": "complete", "recovery_committed": True, "restart_allowed": True},
+            initial,
         )
-        resurrected = cache_dir / str(captured["name"])
-        resurrected.write_bytes(captured["data"])
+
+        # Simulate post-crash resurrection of a completed marker in cache_dir.
+        resurrected = cache_dir / (".factory-status." + "e" * 32 + ".tmp")
+        resurrected.write_bytes(
+            CONTROL_AUTH.build_monitor_authority_recovery_marker(
+                "recovery-committed-cleanup-pending"
+            )
+        )
         resurrected.chmod(0o600)
         with self.assertRaises(CONTROL_AUTH.MonitorAuthorityMarkerError) as raised:
             CONTROL_AUTH.attest_monitor_authority(authority, **options)
@@ -2916,10 +2934,12 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
             "recovery-committed-cleanup-pending", cgi_error.exception.category,
         )
         refresher.assert_not_called()
-        with redirect_stderr(io.StringIO()):
+        errors = io.StringIO()
+        with redirect_stderr(errors):
             retried = CONTROL_AUTH.recover_monitor_authority(authority, **options)
         self.assertTrue(retried["restart_allowed"])
         self.assertEqual("complete", retried["cleanup"])
+        self.assertEqual("", errors.getvalue())
         CONTROL_AUTH.attest_monitor_authority(authority, **options)
 
     def test_docker_read_only_adapter_reports_both_marker_phases_exactly(self) -> None:

@@ -6297,39 +6297,6 @@ MONITOR_TEMPLATE_FILES = (
     "monitor_shell.html",
 )
 
-_STAGED_STYLES_FALLBACK = "body { font-family: sans-serif; } .hidden { display: none !important; }"
-_STAGED_APP_JS_FALLBACK = (
-    "const ZTP_SORT_STATUS_RANK = __TPL_ZTP_SORT_STATUS_RANK__;\n"
-    "const MANUAL_ZTP_SCOPE_PROJECT = __TPL_MANUAL_ZTP_SCOPE_PROJECT__;\n"
-    "const PAGE_SOURCE_TIME_ZONE = __TPL_PAGE_SOURCE_TIME_ZONE__;\n"
-    "const SWITCH_HASH_KEYS = __SWITCH_HASH_KEYS__;\n"
-    "const SWITCH_VIEWS = __SWITCH_VIEWS__;\n"
-    "const SWITCH_GROUP_BUTTONS = __SWITCH_GROUP_BUTTONS__;\n"
-    "const SWITCH_BUCKETS = __SWITCH_BUCKETS__;\n"
-    "const SWITCH_BUCKET_LABELS = __SWITCH_BUCKET_LABELS__;"
-)
-_STAGED_SHELL_FALLBACK = (
-    "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"UTF-8\">"
-    "<title>Network Monitor Dashboard</title><style>\n{{MONITOR_STYLES}}\n</style></head>\n"
-    "<body><div id=\"topbar\"><span class=\"meta\">生成时间：{{GEN_TIME}}</span></div>"
-    "<div id=\"panel-eth\" class=\"panel\">{{ETH_SOURCE_ESCAPED}}{{SWITCH_NOTICES_BLOCK}}"
-    "<div id=\"pie-view\">{{SWITCH_PIES}}</div>"
-    "<div id=\"list-view\" style=\"display:none\"><table class=\"lst-tbl\">"
-    "<tbody id=\"lst-body\">{{SWITCH_ROWS}}</tbody></table></div></div>"
-    "<div id=\"panel-spx\" class=\"panel\"><table id=\"spx-tbl\"><thead>{{SPX_THEAD}}</thead>"
-    "<tbody id=\"spx-tbody\">{{SPX_TBODY}}</tbody></table></div>"
-    "<div id=\"panel-ibl\" class=\"panel\"><table id=\"ibl-tbl\"><thead>{{IBL_THEAD}}</thead>"
-    "<tbody id=\"ibl-tbody\">{{IBL_TBODY}}</tbody></table></div>"
-    "<div id=\"panel-nvl\" class=\"panel\"><table id=\"nvl-tbl\"><thead>{{NVL_THEAD}}</thead>"
-    "<tbody id=\"nvl-tbody\">{{NVL_TBODY}}</tbody></table></div>"
-    "<div id=\"panel-ztp\" class=\"panel\"><span class=\"ztp-meta\">{{ZTP_PROJECT_ESCAPED}}</span>"
-    "{{ZTP_WATCH_BANNER}}<table id=\"ztp-tbl\"><tbody>{{ZTP_ROWS}}</tbody></table>"
-    "{{ZTP_RUNTIME_DIAGNOSTICS}}</div>"
-    "{{ETHERNET_TOPOLOGY_PANEL}}{{INFINIBAND_TOPOLOGY_PANEL}}"
-    "{{ETHERNET_DIAGRAM_PANEL}}{{AIR_DIAGRAM_PANEL}}"
-    "<script>\n{{MONITOR_APP_JS}}\n</script></body>\n</html>"
-)
-
 _JS_PLACEHOLDER_KEYS = (
     "__TPL_ZTP_SORT_STATUS_RANK__",
     "__TPL_MANUAL_ZTP_SCOPE_PROJECT__",
@@ -6411,9 +6378,13 @@ _SHELL_PLACEHOLDER_RE = re.compile("|".join(re.escape(key) for key in _SHELL_PLA
 
 
 def _read_template_triplet(template_dir: Path) -> tuple[str, str, str]:
+    if not template_dir.is_dir():
+        raise FileNotFoundError(f"monitor templates directory is missing: {template_dir}")
     loaded: list[str] = []
     for filename in MONITOR_TEMPLATE_FILES:
         path = template_dir / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"monitor template file is missing: {path}")
         text = path.read_text(encoding="utf-8")
         if not text.strip():
             raise ValueError(f"monitor template is empty: {path}")
@@ -6422,28 +6393,9 @@ def _read_template_triplet(template_dir: Path) -> tuple[str, str, str]:
 
 
 def _load_monitor_templates() -> tuple[str, str, str]:
-    """Load static CSS, JS, and HTML shell templates from monitor/templates/."""
-    script_resolved = Path(__file__).resolve()
-    primary_dir = script_resolved.parent / "templates"
-    repo_root = script_resolved.parents[1]
-    if primary_dir.is_dir() or (repo_root / ".git").exists():
-        return _read_template_triplet(primary_dir)
-
-    # Fallback for single-file staged test directories that copy generate-monitor-html.py without templates/.
-    candidates: list[Path] = [BASE_DIR / "templates"]
-    for raw_base in (os.environ.get("PWD", ""), os.getcwd()):
-        if not raw_base:
-            continue
-        base = Path(raw_base)
-        for ancestor in (base, *base.parents):
-            candidates.append(ancestor / "monitor/templates")
-    for candidate_dir in candidates:
-        try:
-            if candidate_dir.is_dir() and all((candidate_dir / f).is_file() for f in MONITOR_TEMPLATE_FILES):
-                return _read_template_triplet(candidate_dir)
-        except OSError:
-            continue
-    return _STAGED_STYLES_FALLBACK, _STAGED_APP_JS_FALLBACK, _STAGED_SHELL_FALLBACK
+    """Load static CSS, JS, and HTML shell templates strictly from monitor/templates/."""
+    template_dir = Path(__file__).resolve().parent / "templates"
+    return _read_template_triplet(template_dir)
 
 
 def switch_status_script() -> str:

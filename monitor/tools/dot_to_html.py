@@ -17,13 +17,6 @@ from pathlib import Path
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
 TOPOLOGY_TEMPLATE_NAME = "topology_viewer.html"
 _TOPOLOGY_PLACEHOLDER_RE = re.compile(r"\{\{TOPOLOGY_TITLE\}\}|__TOPOLOGY_GRAPH_PAYLOAD__")
-_STAGED_TOPOLOGY_FALLBACK = (
-    '<!doctype html>\n<html lang="en">\n<head><meta charset="utf-8">'
-    "<title>{{TOPOLOGY_TITLE}} - Network Topology</title><style>:root{color-scheme:dark;}</style></head>\n"
-    '<body><div id="title">{{TOPOLOGY_TITLE}}</div><svg id="canvas"></svg><script>\n'
-    "const graph = __TOPOLOGY_GRAPH_PAYLOAD__;\n"
-    "</script></body>\n</html>\n"
-)
 
 
 EDGE_RE = re.compile(
@@ -164,37 +157,17 @@ def filter_topology(
 
 
 def _load_topology_template() -> str:
-    """Load the static topology viewer HTML template from monitor/templates/."""
-    script_resolved = Path(__file__).resolve()
-    primary_dir = script_resolved.parents[1] / "templates"
-    repo_root = script_resolved.parents[2] if len(script_resolved.parents) >= 3 else script_resolved.parent
-    if primary_dir.is_dir() or (repo_root / ".git").exists():
-        template_path = primary_dir / TOPOLOGY_TEMPLATE_NAME
-        text = template_path.read_text(encoding="utf-8")
-        if not text.strip():
-            raise ValueError(f"topology template is empty: {template_path}")
-        return text
-
-    # Fallback for single-file staged test directories that copy dot_to_html.py without monitor/templates/.
-    search_roots: list[Path] = []
-    lexical_monitor = Path(os.path.abspath(__file__)).parents[1]
-    search_roots.append(lexical_monitor / "templates")
-    for raw_base in (os.environ.get("PWD", ""), os.getcwd()):
-        if not raw_base:
-            continue
-        base = Path(raw_base)
-        for ancestor in (base, *base.parents):
-            search_roots.append(ancestor / "monitor/templates")
-    for candidate_dir in search_roots:
-        candidate = candidate_dir / TOPOLOGY_TEMPLATE_NAME
-        try:
-            if candidate.is_file():
-                text = candidate.read_text(encoding="utf-8")
-                if text.strip():
-                    return text
-        except OSError:
-            continue
-    return _STAGED_TOPOLOGY_FALLBACK
+    """Load the static topology viewer HTML template strictly from monitor/templates/."""
+    template_dir = Path(__file__).resolve().parents[1] / "templates"
+    if not template_dir.is_dir():
+        raise FileNotFoundError(f"monitor templates directory is missing: {template_dir}")
+    template_path = template_dir / TOPOLOGY_TEMPLATE_NAME
+    if not template_path.is_file():
+        raise FileNotFoundError(f"topology template file is missing: {template_path}")
+    text = template_path.read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"topology template is empty: {template_path}")
+    return text
 
 
 def build_html(dot_path: Path, nodes: list[dict[str, object]], edges: list[dict[str, object]]) -> str:

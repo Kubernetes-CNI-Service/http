@@ -634,6 +634,9 @@ class MonitorTemplateExtractionDirectTests(unittest.TestCase):
 
         self.assertNotIn("/var/www/html", page_source)
         self.assertNotIn("/var/www/html", dot_source)
+        self.assertNotIn("_STAGED_STYLES_FALLBACK", page_source)
+        self.assertNotIn("_STAGED_SHELL_FALLBACK", page_source)
+        self.assertNotIn("_STAGED_TOPOLOGY_FALLBACK", dot_source)
         self.assertIn("Path(__file__).resolve().parents[1]", page_source)
 
         page_mod = _load_module_at("tpl_cli_check_page", PAGE_SCRIPT)
@@ -646,7 +649,7 @@ class MonitorTemplateExtractionDirectTests(unittest.TestCase):
 
     def test_missing_template_inside_present_templates_dir_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
-            stage = Path(tmp) / "checkout"
+            stage = Path(tmp).resolve() / "checkout"
             (stage / "monitor/templates").mkdir(parents=True)
             (stage / "monitor/tools").mkdir(parents=True)
             shutil.copy2(PAGE_SCRIPT, stage / "monitor/generate-monitor-html.py")
@@ -672,6 +675,119 @@ class MonitorTemplateExtractionDirectTests(unittest.TestCase):
             staged_dot = _load_module_at("tpl_fail_closed_dot", stage / "monitor/tools/dot_to_html.py")
             with self.assertRaises((FileNotFoundError, ValueError)):
                 staged_dot.build_html(Path("demo.dot"), [{"id": "a", "label": "a"}], [])
+
+    def test_missing_entire_templates_dir_and_pwd_isolation_fail_closed_preserving_prior_html(self) -> None:
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
+            base = Path(tmp).resolve()
+            # 1) Non-Git release tree missing monitor/templates/ completely.
+            broken_release = base / "broken-release"
+            mon = populate_full_monitor_fixture(broken_release, symlink_generator=False)
+            shutil.copy2(PAGE_SCRIPT, mon / "generate-monitor-html.py")
+            (mon / "tools").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(DOT_SCRIPT, mon / "tools/dot_to_html.py")
+            shutil.copytree(ROOT / "tools", broken_release / "tools", symlinks=True)
+            shutil.copytree(
+                ROOT / "ztp/tools",
+                broken_release / "ztp/tools",
+                symlinks=True,
+                dirs_exist_ok=True,
+            )
+            self.assertFalse((broken_release / ".git").exists())
+            self.assertFalse((mon / "templates").exists())
+
+            prior_monitor_html = mon / "monitor.html"
+            prior_monitor_html.write_text("<!-- prior valid monitor page -->\n", encoding="utf-8")
+            prior_topo_html = mon / "99-output-p2p/fabric-demo-lldpq.html"
+            prior_topo_html.write_text("<!-- prior valid topology page -->\n", encoding="utf-8")
+
+            # 2) Separate decoy workspace containing monitor/templates/* with marker text,
+            #    used as both cwd and PWD to verify strict isolation (F8).
+            decoy_ws = base / "decoy-tree"
+            (decoy_ws / "monitor/templates").mkdir(parents=True)
+            for name in EXPECTED_TEMPLATE_FILES:
+                src_text = (TEMPLATES_DIR / name).read_text(encoding="utf-8")
+                (decoy_ws / "monitor/templates" / name).write_text(
+                    src_text + "\n/* DECOY_PWD_MARKER */\n",
+                    encoding="utf-8",
+                )
+
+            hostile_env = {
+                **os.environ,
+                "PWD": str(decoy_ws),
+                "MONITOR_TIMEZONE": "UTC",
+            }
+            dot_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(mon / "tools/dot_to_html.py"),
+                    "-f",
+                    str(mon / "99-output-p2p/fabric-demo-lldpq.dot"),
+                    "-o",
+                    str(prior_topo_html),
+                ],
+                cwd=decoy_ws,
+                env=hostile_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(0, dot_proc.returncode)
+            self.assertIn("monitor templates directory is missing", dot_proc.stderr)
+            self.assertEqual(
+                "<!-- prior valid topology page -->\n",
+                prior_topo_html.read_text(encoding="utf-8"),
+            )
+
+            page_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(mon / "generate-monitor-html.py"),
+                    "--type",
+                    "all",
+                    "--no-p2p-convert",
+                ],
+                cwd=decoy_ws,
+                env=hostile_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(0, page_proc.returncode)
+            self.assertIn("monitor templates directory is missing", page_proc.stderr)
+            self.assertEqual(
+                "<!-- prior valid monitor page -->\n",
+                prior_monitor_html.read_text(encoding="utf-8"),
+            )
+
+            # 3) Empty template file also fails closed and preserves prior HTML.
+            (mon / "templates").mkdir(parents=True)
+            for name in EXPECTED_TEMPLATE_FILES:
+                shutil.copy2(TEMPLATES_DIR / name, mon / "templates" / name)
+            (mon / "templates/topology_viewer.html").write_text("   \n", encoding="utf-8")
+            (mon / "templates/monitor_shell.html").write_text("   \n", encoding="utf-8")
+
+            staged_dot = _load_module_at("tpl_empty_dot", mon / "tools/dot_to_html.py")
+            with self.assertRaises(ValueError):
+                staged_dot.convert(
+                    mon / "99-output-p2p/fabric-demo-lldpq.dot",
+                    output=prior_topo_html,
+                )
+            self.assertEqual(
+                "<!-- prior valid topology page -->\n",
+                prior_topo_html.read_text(encoding="utf-8"),
+            )
+
+            staged_page = _load_module_at("tpl_empty_page", mon / "generate-monitor-html.py")
+            with self.assertRaises(ValueError):
+                staged_page.main("all", convert_p2p=False)
+            self.assertEqual(
+                "<!-- prior valid monitor page -->\n",
+                prior_monitor_html.read_text(encoding="utf-8"),
+            )
 
 
 class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
@@ -752,7 +868,7 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
 
     def test_cli_invocation_from_arbitrary_cwd_via_relative_path_and_single_file_symlink(self) -> None:
         with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             ws = base / "project-ws"
             mon = populate_full_monitor_fixture(ws, symlink_generator=True)
             arbitrary_cwd = base / "nested/work/dir"
