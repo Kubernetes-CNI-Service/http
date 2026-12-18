@@ -3132,6 +3132,7 @@ def finish_monitor_method_cycle(
 def apply_current_initial_method_authority(
     device: dict[str, Any], root: Path, expected: Optional[dict[str, Any]],
     observation: dict[str, Any], expected_input_sha256: str,
+    *, read_only: bool = False,
 ) -> None:
     """Consume a pre-session local era and independently observed initial input.
 
@@ -3176,7 +3177,7 @@ def apply_current_initial_method_authority(
     except (OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
         reason = str(exc)
         device["configuration_method_authority"] = {"state": "veto", "reason": reason}
-        if isinstance(expected, dict) and expected.get("state") == "success":
+        if not read_only and isinstance(expected, dict) and expected.get("state") == "success":
             try:
                 config_sync_authority.revoke_method(root, hostname, expected=expected)
             except (OSError, ValueError, TypeError, KeyError, UnicodeError):
@@ -3331,7 +3332,7 @@ def capture_monitor_method_input(project: Path, device: dict[str, Any], release:
 
 def apply_current_config_sync_authority(
     device: dict[str, Any], result: dict[str, Any], root: Path,
-    expected: Optional[dict[str, Any]],
+    expected: Optional[dict[str, Any]], *, read_only: bool = False,
 ) -> None:
     """Reconcile an observation with a local era captured BEFORE collection.
 
@@ -3386,7 +3387,7 @@ def apply_current_config_sync_authority(
         reason = ""
     except (OSError, ValueError, TypeError, UnicodeError) as exc:
         reason = str(exc)
-        if can_revoke:
+        if can_revoke and not read_only:
             try:
                 # Compare inside the actual single-writer lock; a different
                 # new era appearing here is retained and must not be revoked.
@@ -5519,7 +5520,31 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             raise ValueError("活动 AIR JSON 在本轮设备读取期间发生变化")
     elif not offline and air_json is None and active_air_json(ACTIVE_AIR_JSON) is not None:
         raise ValueError("活动 AIR JSON 在本轮设备读取期间发生变化")
-    attribution_state_path = output_root / COLLECTION_ATTRIBUTION_STATE_NAME
+    diag_devices_mode = bool(getattr(args, "devices", None))
+    diag_state_root = output_root / "_diag_state" if diag_devices_mode else None
+    if diag_state_root is not None:
+        live_proj_out = (project / "99-output-ztp").resolve(strict=False)
+        live_status_out = ZTP_STATUS_DIR.resolve(strict=False)
+        if os.path.lexists(diag_state_root) and diag_state_root.is_symlink():
+            raise ValueError("--devices _diag_state 不得为软链接")
+        diag_state_resolved = diag_state_root.resolve(strict=False)
+        if _path_within(diag_state_resolved, live_proj_out) or _path_within(diag_state_resolved, live_status_out):
+            raise ValueError("--devices _diag_state 不得位于在线发布目录或项目 99-output-ztp 内")
+        diag_state_root.mkdir(parents=True, exist_ok=True)
+        for candidate_sub in (
+            diag_state_root / COLLECTION_ATTRIBUTION_STATE_NAME,
+            diag_state_root / "configuration-methods",
+        ):
+            if os.path.lexists(candidate_sub) and candidate_sub.is_symlink():
+                raise ValueError("--devices _diag_state 内不得包含软链接")
+            resolved_sub = candidate_sub.resolve(strict=False)
+            if _path_within(resolved_sub, live_proj_out) or _path_within(resolved_sub, live_status_out):
+                raise ValueError("--devices _diag_state 子路径不得指向在线发布目录或项目 99-output-ztp")
+    attribution_state_path = (
+        diag_state_root / COLLECTION_ATTRIBUTION_STATE_NAME
+        if diag_state_root is not None
+        else output_root / COLLECTION_ATTRIBUTION_STATE_NAME
+    )
     attribution_state_status: dict[str, Any] = {}
     attribution_records = load_collection_attribution(
         attribution_state_path, identity_devices, attribution_digests,
@@ -5645,6 +5670,11 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
     config_sync_root = project / "99-output-ztp/manual-config-sync"
     config_sync_contexts: dict[int, Optional[dict[str, Any]]] = {}
     method_root = project / "99-output-ztp/configuration-methods"
+    method_write_root = (
+        diag_state_root / "configuration-methods"
+        if diag_state_root is not None
+        else method_root
+    )
     method_contexts: dict[int, dict[str, Any]] = {}
     initial_contexts: dict[int, dict[str, Any]] = {}
     hostname_counts: dict[str, int] = {}
@@ -5660,6 +5690,16 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             # unknown pre-collection boundary into a positive current era.
             config_sync_contexts[id(device)] = {"authority_error": str(exc)}
     if not args.no_ssh:
+        effective_known_hosts = args.known_hosts
+        if diag_state_root is not None and effective_known_hosts is not None:
+            kh_resolved = effective_known_hosts.expanduser().resolve(strict=False)
+            live_proj_out = (project / "99-output-ztp").resolve(strict=False)
+            live_status_out = ZTP_STATUS_DIR.resolve(strict=False)
+            if _path_within(kh_resolved, live_proj_out) or _path_within(kh_resolved, live_status_out):
+                isolated_kh = diag_state_root / "ztp-known-hosts"
+                if effective_known_hosts.is_file() and not isolated_kh.exists():
+                    shutil.copyfile(effective_known_hosts, isolated_kh)
+                effective_known_hosts = isolated_kh
         collection_devices = devices_for_switch_collection(
             devices, active_owners, identity_devices=identity_devices,
             http_identity_claims=http_identity_claims,
@@ -5671,7 +5711,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                 collection_devices,
                 lambda address, candidates: probe_shared_address_identity(
                     address, candidates, args.ssh_timeout,
-                    args.identity, args.known_hosts,
+                    args.identity, effective_known_hosts,
                 ),
                 identity_devices=identity_devices,
             )
@@ -5715,7 +5755,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             try:
                 operation_id = "monitor-" + uuid.uuid4().hex
                 context["ticket"] = config_sync_authority.begin_method(
-                    method_root, device["hostname"], operation_id, device["hostname"] + ":" + operation_id,
+                    method_write_root, device["hostname"], operation_id, device["hostname"] + ":" + operation_id,
                     "ztp_monitor_cycle",
                 )
                 context["input"] = capture_monitor_method_input(
@@ -5728,7 +5768,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futures = {
                 pool.submit(collect_switch, device, args.ssh_timeout, args.identity,
-                            args.known_hosts): device for device in collection_devices
+                            effective_known_hosts): device for device in collection_devices
             }
             for future in concurrent.futures.as_completed(futures):
                 device = futures[future]
@@ -5763,6 +5803,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         apply_current_config_sync_authority(
             device, switch_results_by_id.get(id(device), {"kind": "not-collected"}),
             config_sync_root, config_sync_contexts.get(id(device)),
+            read_only=diag_devices_mode,
         )
         initial_context = initial_contexts.get(id(device))
         if initial_context is not None:
@@ -5774,14 +5815,16 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             except (OSError, ValueError, TypeError, KeyError, UnicodeError, RuntimeError) as exc:
                 initial_observation = {"reason": str(exc)}
             apply_current_initial_method_authority(device, method_root, initial_context.get("current"),
-                                                   initial_observation, initial_input)
+                                                   initial_observation, initial_input,
+                                                   read_only=diag_devices_mode)
             if initial_reader is not None:
                 try:
                     # Include mutations at the held receipt/current read boundary.
                     initial_reader.recheck()
                 except (OSError, ValueError, TypeError, KeyError, UnicodeError, RuntimeError) as exc:
                     apply_current_initial_method_authority(device, method_root, initial_context.get("current"),
-                                                           {"reason": str(exc)}, "")
+                                                           {"reason": str(exc)}, "",
+                                                           read_only=diag_devices_mode)
         context = method_contexts.get(id(device))
         if context is not None:
             expected_text = ""
@@ -5797,7 +5840,7 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
                 context["error"] = str(exc)
             if "ticket" in context:
                 finish_monitor_method_cycle(device, switch_results_by_id.get(id(device), {"kind": "not-collected"}),
-                                            method_root, context["ticket"], expected_text, input_error=context.get("error", ""))
+                                            method_write_root, context["ticket"], expected_text, input_error=context.get("error", ""))
             else:
                 device["configuration_method_authority"] = {"state": "veto", "reason": context.get("error", "boundary missing")}
         annotate_progress_stall(
@@ -6336,9 +6379,13 @@ def run_completion_handoff(
             log(f"[WARN] 采集脚本不存在: {script}", file=sys.stderr)
             return False
         log("[RUN] " + shlex.join(command))
-        # 已定 2 (owner 2026-11-07; v3.1.2 WP-11): the cron.sh this root monitor starts keeps running as root.
-        result = run_command(command, timeout=collector_timeout,
-                             env={**os.environ, ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE})
+        # Non-root tree-owner monitor (v3.1.18 K4): only propagate ROOT_PARENT_MARKER when euid==0.
+        collector_env = (
+            {**os.environ, ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE}
+            if os.geteuid() == 0
+            else dict(os.environ)
+        )
+        result = run_command(command, timeout=collector_timeout, env=collector_env)
         append_collector_log(script, command, result)
         for line in result["stdout"].splitlines():
             log(f"[COLLECT][stdout] {line}")
@@ -7141,9 +7188,27 @@ def validate_monitor_mode(args: argparse.Namespace, project: Path) -> None:
         if args.output_dir is None:
             raise ValueError("--devices 局部查看必须显式指定独立的 --output-dir，禁止覆盖在线状态目录")
         live_proj_out = (project / "99-output-ztp").resolve(strict=False)
-        out_resolved = args.output_dir.expanduser().resolve(strict=False)
-        if _path_within(out_resolved, live_proj_out) or _path_within(out_resolved, ZTP_STATUS_DIR.resolve(strict=False)):
+        live_status_out = ZTP_STATUS_DIR.resolve(strict=False)
+        raw_out = args.output_dir.expanduser()
+        raw_diag_state = raw_out / "_diag_state"
+        if os.path.lexists(raw_diag_state) and raw_diag_state.is_symlink():
+            raise ValueError("--devices 输出目录下的 _diag_state 不得为软链接")
+        out_resolved = raw_out.resolve(strict=False)
+        diag_state_resolved = raw_diag_state.resolve(strict=False)
+        if (
+            _path_within(out_resolved, live_proj_out)
+            or _path_within(out_resolved, live_status_out)
+            or _path_within(diag_state_resolved, live_proj_out)
+            or _path_within(diag_state_resolved, live_status_out)
+        ):
             raise ValueError("--devices 输出目录不得位于在线发布目录或项目 99-output-ztp 内")
+        if raw_diag_state.is_dir():
+            for child in (raw_diag_state, *raw_diag_state.rglob("*")):
+                if child.is_symlink():
+                    raise ValueError("--devices _diag_state 内不得包含软链接")
+                resolved_child = child.resolve(strict=False)
+                if _path_within(resolved_child, live_proj_out) or _path_within(resolved_child, live_status_out):
+                    raise ValueError("--devices _diag_state 不得指向在线发布目录或项目 99-output-ztp")
     if not args.offline:
         if args.dhcp_log is not None or args.air_json is not None:
             raise ValueError("自定义 DHCP/AIR 证据必须使用 --offline")
@@ -7236,7 +7301,7 @@ def parser() -> argparse.ArgumentParser:
         default=DEFAULT_STALL_WARNING_MINUTES, metavar="MINUTES",
         help="最后一条可解析进度证据超过此时间时仅发出 warning（默认 60）",
     )
-    result.add_argument("--output-dir", type=Path, help="报告根目录（默认 /var/www/html/ztp/status）")
+    result.add_argument("--output-dir", type=Path, help=f"报告根目录（默认 {ZTP_STATUS_DIR}）")
     result.add_argument(
         "--offline", action="store_true",
         help="仅用显式本地证据做一次性分析；不读取 active runtime 或连接设备",
@@ -7288,7 +7353,7 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument(
         "--html-script", type=Path, default=DEFAULT_HTML_SCRIPT,
-        help="HTML 生成脚本路径（默认 /var/www/html/monitor/generate-monitor-html.py）",
+        help=f"HTML 生成脚本路径（默认 {DEFAULT_HTML_SCRIPT}）",
     )
     result.add_argument(
         "--collect-on-complete", action="store_true",
@@ -7581,7 +7646,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         log(f"[ERROR] {_bounded_watch_message(exc)}", file=sys.stderr)
         return 2
     finally:
-        if not args.offline:
+        if not args.offline and not getattr(args, "devices", None):
             remove_own_pid_file(live_output_root(args) / "ztp-monitor.pid")
 
 

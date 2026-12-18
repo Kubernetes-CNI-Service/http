@@ -19,18 +19,42 @@ import types
 from urllib.parse import parse_qs
 
 
-STATUS_DIR = Path("/var/www/html/ztp/status")
+def _http_root():
+    for env_name in ("HTTP_ROOT", "HTTP_ZTP_ROOT"):
+        env_root = os.environ.get(env_name, "").strip()
+        if env_root:
+            return Path(env_root)
+    candidate = Path(__file__).resolve().parent.parent
+    if (candidate / "DAY0-Prepare").is_dir() or (candidate / "monitor").is_dir():
+        return candidate
+    for env_name in ("CONTEXT_DOCUMENT_ROOT", "DOCUMENT_ROOT"):
+        doc_root = os.environ.get(env_name, "").strip()
+        if doc_root:
+            doc_candidate = Path(doc_root)
+            if (doc_candidate / "DAY0-Prepare").is_dir() or (doc_candidate / "monitor").is_dir():
+                return doc_candidate
+    return candidate
+
+
+_DEFAULT_HTTP_ROOT = _http_root()
+STATUS_DIR = _DEFAULT_HTTP_ROOT / "ztp/status"
 CONTROL_FILE = STATUS_DIR / "ztp-monitor.control"
 PID_FILE = STATUS_DIR / "ztp-monitor.pid"
-CONTROL_USERS = frozenset(("nvis", "cumulus"))
+_DEFAULT_CONTROL_FILE = CONTROL_FILE
+_DEFAULT_PID_FILE = PID_FILE
+CONTROL_AUTH_UNAVAILABLE_REASON = "control authentication module unavailable"
 CONTROL_SCRIPT_NAMES = frozenset((
     "/monitor/control/ztp-monitor",
     "/cgi-bin/ztp-monitor-control",
 ))
 CONTROL_AUTH_HELPER = Path("/usr/local/lib/http-ztp/control-auth.py")
+CONTROL_AUTH_CORE_NAME = "control_auth.py"
 CONTROL_AUTH_PYTHON = Path("/usr/bin/python3")
 CONTROL_AUTH_HELPER_SHA256 = (
-    "f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
+    "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
+)
+CONTROL_AUTH_CORE_SHA256 = (
+    "b915ae8d0db996bc69fbfd85e8addb24f9ce93942bfc4a69db9a2a0aea660510"
 )
 CONTROL_AUTH_HELPER_MAX_BYTES = 256 * 1024
 CONTROL_AUTH_OUTPUT_LIMIT = 256
@@ -72,6 +96,39 @@ sys.argv=[display,'status']
 scope={'__name__':'__main__','__file__':display,'__package__':None,'__cached__':None,'__builtins__':builtins.__dict__}
 try:
  exec(code,scope,scope)
+except SystemExit:
+ raise
+except BaseException:
+ os._exit(121)
+"""
+CONTROL_AUTH_HELD_PAIR_LAUNCH_V1 = """import builtins,hashlib,os,sys,types
+def _read_exact(fd,size,digest):
+ if fd < 0 or size <= 0 or size > 262144 or len(digest) != 64: raise ValueError()
+ os.lseek(fd,0,os.SEEK_SET); chunks=[]; remaining=size
+ while remaining:
+  chunk=os.read(fd,min(65536,remaining))
+  if not chunk: raise ValueError()
+  chunks.append(chunk); remaining-=len(chunk)
+ source=b''.join(chunks)
+ if os.read(fd,1) or hashlib.sha256(source).hexdigest()!=digest: raise ValueError()
+ return source
+try:
+ hfd=int(sys.argv[1]); hsize=int(sys.argv[2]); hdig=sys.argv[3]; display=sys.argv[4]
+ cfd=int(sys.argv[5]); csize=int(sys.argv[6]); cdig=sys.argv[7]; cdisplay=sys.argv[8]
+ csrc=_read_exact(cfd,csize,cdig); hsrc=_read_exact(hfd,hsize,hdig)
+ ccode=compile(csrc,cdisplay,'exec',dont_inherit=True)
+ hcode=compile(hsrc,display,'exec',dont_inherit=True)
+except BaseException:
+ os._exit(120)
+cmod=types.ModuleType('control_auth')
+cmod.__file__=cdisplay; cmod.__package__=''; cmod.__loader__=None; cmod.__spec__=None
+tpkg=types.ModuleType('tools'); tpkg.__path__=[]; tpkg.control_auth=cmod
+sys.modules['control_auth']=cmod; sys.modules['tools']=tpkg; sys.modules['tools.control_auth']=cmod
+sys.argv=[display,'status']
+scope={'__name__':'__main__','__file__':display,'__package__':None,'__cached__':None,'__builtins__':builtins.__dict__}
+try:
+ exec(ccode,cmod.__dict__,cmod.__dict__)
+ exec(hcode,scope,scope)
 except SystemExit:
  raise
 except BaseException:
@@ -1200,6 +1257,66 @@ def _validate_helper_file(metadata, required_uid, required_gid):
         raise ControlAuthStatusError("helper-authority")
 
 
+def _validate_core_file(metadata, required_uid, required_gid):
+    mode = stat.S_IMODE(metadata.st_mode)
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or metadata.st_uid != required_uid
+        or metadata.st_gid != required_gid
+        or (mode & 0o022) != 0
+        or (mode & 0o400) == 0
+        or metadata.st_size <= 0
+        or metadata.st_size > CONTROL_AUTH_HELPER_MAX_BYTES
+    ):
+        raise ControlAuthStatusError("helper-authority")
+
+
+def _open_core_snapshot(parent_descriptor, required_uid, required_gid):
+    core_descriptor = None
+    try:
+        try:
+            core_descriptor = os.open(
+                CONTROL_AUTH_CORE_NAME,
+                _file_flags("helper-authority"),
+                dir_fd=parent_descriptor,
+            )
+        except OSError as exc:
+            raise ControlAuthStatusError("helper-authority") from exc
+        before = _stat_bound_name(
+            parent_descriptor,
+            CONTROL_AUTH_CORE_NAME,
+            core_descriptor,
+            "helper-authority",
+        )
+        _validate_core_file(before, required_uid, required_gid)
+        data = _read_all(core_descriptor, before.st_size, "helper-rebind")
+        try:
+            after = os.fstat(core_descriptor)
+        except OSError as exc:
+            raise ControlAuthStatusError("helper-rebind") from exc
+        _validate_core_file(after, required_uid, required_gid)
+        if _stable_file_metadata(before) != _stable_file_metadata(after):
+            raise ControlAuthStatusError("helper-rebind")
+        rebound = _stat_bound_name(
+            parent_descriptor,
+            CONTROL_AUTH_CORE_NAME,
+            core_descriptor,
+            "helper-rebind",
+        )
+        return {
+            "core_descriptor": core_descriptor,
+            "identity": _identity(rebound),
+            "digest": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+            "metadata": _stable_file_metadata(rebound),
+            "source": data,
+        }
+    except Exception:
+        _close_descriptors(core_descriptor)
+        raise
+
+
 def _open_helper_snapshot(
     helper_path, authority_root, required_uid, required_gid,
 ):
@@ -1288,7 +1405,9 @@ def _close_helper_snapshot(snapshot):
     if snapshot is None:
         return
     _close_descriptors(
-        snapshot.get("helper_descriptor"), snapshot.get("parent_descriptor")
+        snapshot.get("core_descriptor"),
+        snapshot.get("helper_descriptor"),
+        snapshot.get("parent_descriptor"),
     )
 
 
@@ -1296,35 +1415,82 @@ def _load_control_auth_semantic_api(
     *, helper_path=CONTROL_AUTH_HELPER, authority_root=Path("/"),
     required_uid=0, required_gid=0,
     expected_helper_sha256=CONTROL_AUTH_HELPER_SHA256,
+    expected_core_sha256=None,
 ):
     """Load the parser API from one held, pinned helper snapshot in-process."""
     initial = replacement = None
+    core_initial = core_replacement = None
     module = None
+    require_core = (
+        expected_core_sha256 is not None
+        or expected_helper_sha256 == CONTROL_AUTH_HELPER_SHA256
+    )
+    target_core_sha256 = (
+        CONTROL_AUTH_CORE_SHA256
+        if expected_core_sha256 is None
+        else expected_core_sha256
+    )
     try:
         initial = _open_helper_snapshot(
             helper_path, authority_root, required_uid, required_gid,
         )
         if initial["digest"] != expected_helper_sha256:
             raise ControlAuthStatusError("helper-digest")
+        if require_core:
+            core_initial = _open_core_snapshot(
+                initial["parent_descriptor"], required_uid, required_gid,
+            )
+            if core_initial["digest"] != target_core_sha256:
+                raise ControlAuthStatusError("helper-digest")
         try:
             source = initial["source"].decode("utf-8")
             code = compile(source, os.fspath(helper_path), "exec", dont_inherit=True)
+            core_code = None
+            core_display = os.fspath(Path(helper_path).with_name(CONTROL_AUTH_CORE_NAME))
+            if core_initial is not None:
+                core_source = core_initial["source"].decode("utf-8")
+                core_code = compile(
+                    core_source, core_display, "exec", dont_inherit=True,
+                )
         except (SyntaxError, UnicodeError, ValueError) as exc:
             raise ControlAuthStatusError("helper-authority") from exc
-        name = "_http_ztp_cgi_control_auth_" + secrets.token_hex(16)
+        token = secrets.token_hex(16)
+        name = "_http_ztp_cgi_control_auth_" + token
         module = types.ModuleType(name)
         module.__file__ = os.fspath(helper_path)
         module.__package__ = ""
         module.__loader__ = None
         module.__spec__ = None
+        saved_modules = {}
+        for mod_key in ("control_auth", "tools", "tools.control_auth"):
+            saved_modules[mod_key] = (mod_key in sys.modules, sys.modules.get(mod_key))
         sys.modules[name] = module
         try:
+            if core_code is not None:
+                core_mod = types.ModuleType("control_auth")
+                core_mod.__file__ = core_display
+                core_mod.__package__ = ""
+                core_mod.__loader__ = None
+                core_mod.__spec__ = None
+                tools_pkg = types.ModuleType("tools")
+                tools_pkg.__path__ = []
+                tools_pkg.control_auth = core_mod
+                sys.modules["control_auth"] = core_mod
+                sys.modules["tools"] = tools_pkg
+                sys.modules["tools.control_auth"] = core_mod
+                exec(core_code, core_mod.__dict__)
             exec(code, module.__dict__)
         except BaseException as exc:
             raise ControlAuthStatusError("helper-authority") from exc
         finally:
             if sys.modules.get(name) is module:
                 sys.modules.pop(name, None)
+            if core_code is not None:
+                for mod_key, (existed, prev_mod) in saved_modules.items():
+                    if existed:
+                        sys.modules[mod_key] = prev_mod
+                    else:
+                        sys.modules.pop(mod_key, None)
         required = (
             "parse_monitor_authority_breaker", "parse_monitor_authority_cache",
             "parse_monitor_authority_recovery_marker",
@@ -1347,12 +1513,29 @@ def _load_control_auth_semantic_api(
             != initial["metadata"]
         ):
             raise ControlAuthStatusError("helper-rebind")
+        if core_initial is not None:
+            try:
+                core_replacement = _open_core_snapshot(
+                    replacement["parent_descriptor"], required_uid, required_gid,
+                )
+            except ControlAuthStatusError as exc:
+                raise ControlAuthStatusError("helper-rebind") from exc
+            if (
+                core_replacement["identity"] != core_initial["identity"]
+                or core_replacement["digest"] != target_core_sha256
+                or core_replacement["metadata"] != core_initial["metadata"]
+                or _stable_file_metadata(os.fstat(core_initial["core_descriptor"]))
+                != core_initial["metadata"]
+            ):
+                raise ControlAuthStatusError("helper-rebind")
         return module
     except ControlAuthStatusError:
         raise
     except (OSError, TypeError, ValueError) as exc:
         raise ControlAuthStatusError("helper-rebind") from exc
     finally:
+        _close_helper_snapshot(core_replacement)
+        _close_helper_snapshot(core_initial)
         _close_helper_snapshot(replacement)
         _close_helper_snapshot(initial)
 
@@ -1375,16 +1558,34 @@ def _stop_process(process):
         pass
 
 
-def _run_status_process(snapshot, timeout_seconds):
-    capsule = CONTROL_AUTH_HELD_LAUNCH_V1
-    if len(capsule.encode("utf-8")) > CONTROL_AUTH_HELD_LAUNCH_MAX_BYTES:
-        raise ControlAuthStatusError("helper-protocol")
+def _run_status_process(snapshot, timeout_seconds, *, core_snapshot=None):
     helper_descriptor = snapshot["helper_descriptor"]
-    command = [
-        os.fspath(CONTROL_AUTH_PYTHON), "-I", "-B", "-c", capsule,
-        str(helper_descriptor), str(snapshot["size"]), snapshot["digest"],
-        os.fspath(CONTROL_AUTH_HELPER),
-    ]
+    if core_snapshot is None:
+        capsule = CONTROL_AUTH_HELD_LAUNCH_V1
+        if len(capsule.encode("utf-8")) > CONTROL_AUTH_HELD_LAUNCH_MAX_BYTES:
+            raise ControlAuthStatusError("helper-protocol")
+        command = [
+            os.fspath(CONTROL_AUTH_PYTHON), "-I", "-B", "-c", capsule,
+            str(helper_descriptor), str(snapshot["size"]), snapshot["digest"],
+            os.fspath(CONTROL_AUTH_HELPER),
+        ]
+        pass_fds = (helper_descriptor,)
+    else:
+        capsule = CONTROL_AUTH_HELD_PAIR_LAUNCH_V1
+        if len(capsule.encode("utf-8")) > CONTROL_AUTH_HELD_LAUNCH_MAX_BYTES:
+            raise ControlAuthStatusError("helper-protocol")
+        core_descriptor = core_snapshot["core_descriptor"]
+        core_display = os.fspath(
+            CONTROL_AUTH_HELPER.with_name(CONTROL_AUTH_CORE_NAME)
+        )
+        command = [
+            os.fspath(CONTROL_AUTH_PYTHON), "-I", "-B", "-c", capsule,
+            str(helper_descriptor), str(snapshot["size"]), snapshot["digest"],
+            os.fspath(CONTROL_AUTH_HELPER),
+            str(core_descriptor), str(core_snapshot["size"]),
+            core_snapshot["digest"], core_display,
+        ]
+        pass_fds = (helper_descriptor, core_descriptor)
     try:
         process = subprocess.Popen(
             command,
@@ -1393,7 +1594,7 @@ def _run_status_process(snapshot, timeout_seconds):
             stderr=subprocess.PIPE,
             env=dict(CONTROL_AUTH_SAFE_ENV),
             close_fds=True,
-            pass_fds=(helper_descriptor,),
+            pass_fds=pass_fds,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ControlAuthStatusError("helper-protocol") from exc
@@ -1457,19 +1658,38 @@ def _refresh_control_auth_status(
     required_uid=0,
     required_gid=0,
     expected_helper_sha256=CONTROL_AUTH_HELPER_SHA256,
+    expected_core_sha256=None,
     timeout_seconds=CONTROL_AUTH_TIMEOUT_SECONDS,
 ):
     initial = replacement = None
+    core_initial = core_replacement = None
     process_error = None
     result = None
+    require_core = (
+        expected_core_sha256 is not None
+        or expected_helper_sha256 == CONTROL_AUTH_HELPER_SHA256
+    )
+    target_core_sha256 = (
+        CONTROL_AUTH_CORE_SHA256
+        if expected_core_sha256 is None
+        else expected_core_sha256
+    )
     try:
         initial = _open_helper_snapshot(
             helper_path, authority_root, required_uid, required_gid
         )
         if initial["digest"] != expected_helper_sha256:
             raise ControlAuthStatusError("helper-digest")
+        if require_core:
+            core_initial = _open_core_snapshot(
+                initial["parent_descriptor"], required_uid, required_gid
+            )
+            if core_initial["digest"] != target_core_sha256:
+                raise ControlAuthStatusError("helper-digest")
         try:
-            result = _run_status_process(initial, timeout_seconds)
+            result = _run_status_process(
+                initial, timeout_seconds, core_snapshot=core_initial,
+            )
         except ControlAuthStatusError as exc:
             process_error = exc
         try:
@@ -1486,6 +1706,22 @@ def _refresh_control_auth_status(
             != initial["metadata"]
         ):
             raise ControlAuthStatusError("helper-rebind")
+        if core_initial is not None:
+            try:
+                core_replacement = _open_core_snapshot(
+                    replacement["parent_descriptor"], required_uid, required_gid
+                )
+            except ControlAuthStatusError as exc:
+                raise ControlAuthStatusError("helper-rebind") from exc
+            if (
+                core_replacement["identity"] != core_initial["identity"]
+                or core_replacement["digest"] != target_core_sha256
+                or _identity(os.fstat(core_initial["core_descriptor"]))
+                != core_initial["identity"]
+                or _stable_file_metadata(os.fstat(core_initial["core_descriptor"]))
+                != core_initial["metadata"]
+            ):
+                raise ControlAuthStatusError("helper-rebind")
         if process_error is not None:
             raise process_error
         returncode, stdout, stderr = result
@@ -1503,6 +1739,8 @@ def _refresh_control_auth_status(
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         raise ControlAuthStatusError("helper-rebind") from exc
     finally:
+        _close_helper_snapshot(core_replacement)
+        _close_helper_snapshot(core_initial)
         _close_helper_snapshot(replacement)
         _close_helper_snapshot(initial)
 
@@ -1521,19 +1759,30 @@ def control_auth_status():
     )
 
 
+def _runtime_path(current_value, default_value, relative):
+    if current_value != default_value:
+        return current_value
+    return _http_root() / relative
+
+
 def control_request_guard():
-    """Require exact upstream authentication and routing for every request."""
-    if os.environ.get("CONTROL_REQUIRE_AUTH") != "1":
-        return False, "control authentication is not enforced"
-    if os.environ.get("AUTH_TYPE") != "Basic":
-        return False, "invalid authentication type"
-    if os.environ.get("REMOTE_USER") not in CONTROL_USERS:
-        return False, "invalid control user"
-    if os.environ.get("PATH_INFO", "") != "":
-        return False, "path info is not allowed"
-    if os.environ.get("SCRIPT_NAME") not in CONTROL_SCRIPT_NAMES:
-        return False, "invalid control route"
-    return True, ""
+    """Require exact upstream authentication, role, and routing via control_auth."""
+    root_str = str(_http_root())
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    try:
+        from tools.control_auth import cgi_request_guard
+    except Exception:
+        return False, CONTROL_AUTH_UNAVAILABLE_REASON
+    try:
+        allowed, reason, _status = cgi_request_guard(
+            os.environ,
+            allowed_script_names=CONTROL_SCRIPT_NAMES,
+            allow_head=False,
+        )
+    except Exception:
+        return False, CONTROL_AUTH_UNAVAILABLE_REASON
+    return allowed, reason
 
 
 def post_control_guard():
@@ -1598,8 +1847,9 @@ def post_control_guard():
 
 
 def process_state():
+    pid_file = _runtime_path(PID_FILE, _DEFAULT_PID_FILE, "ztp/status/ztp-monitor.pid")
     try:
-        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
         os.kill(pid, 0)
         return True, pid
     except PermissionError:
@@ -1609,8 +1859,11 @@ def process_state():
 
 
 def control_state():
+    control_file = _runtime_path(
+        CONTROL_FILE, _DEFAULT_CONTROL_FILE, "ztp/status/ztp-monitor.control",
+    )
     try:
-        value = CONTROL_FILE.read_text(encoding="utf-8").strip()
+        value = control_file.read_text(encoding="utf-8").strip()
         if value == "paused":
             return "paused"
         return "running"
@@ -1619,11 +1872,14 @@ def control_state():
 
 
 def write_control(value):
+    control_file = _runtime_path(
+        CONTROL_FILE, _DEFAULT_CONTROL_FILE, "ztp/status/ztp-monitor.control",
+    )
     flags = (
         os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    descriptor = os.open(CONTROL_FILE, flags)
+    descriptor = os.open(control_file, flags)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         metadata = os.fstat(descriptor)
@@ -1650,9 +1906,15 @@ def respond(payload, status="200 OK"):
 
 
 def main():
-    allowed, _reason = control_request_guard()
+    allowed, reason = control_request_guard()
     if not allowed:
-        respond({"error": "forbidden"}, "403 Forbidden")
+        if reason == CONTROL_AUTH_UNAVAILABLE_REASON:
+            status = "503 Service Unavailable"
+        elif reason == "method not allowed":
+            status = "405 Method Not Allowed"
+        else:
+            status = "403 Forbidden"
+        respond({"error": reason or "forbidden"}, status)
         return
     try:
         factory_records_active = control_auth_status()

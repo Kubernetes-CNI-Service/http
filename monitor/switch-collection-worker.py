@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent root worker for fixed Switch Status collection requests."""
+"""Independent tree-owner worker for fixed Switch Status collection requests."""
 
 from __future__ import annotations
 
@@ -1194,8 +1194,11 @@ def open_memory_socket(path: Path = YAML_BACKUP_SOCKET):
         os.chmod(path, 0o660)
         if os.geteuid() == 0:
             os.chown(path, 0, grp.getgrnam("www-data").gr_gid)
-        elif sys.platform != "darwin":
-            raise PermissionError("YAML backup socket worker must run as root")
+        else:
+            try:
+                os.chown(path, -1, grp.getgrnam("www-data").gr_gid)
+            except (KeyError, PermissionError):
+                pass
         metadata = os.lstat(path)
         if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_nlink != 1:
             raise OSError(f"invalid YAML backup socket: {path}")
@@ -2971,6 +2974,115 @@ def _append_lane_cron_log(lane: Path, area: str, head: str, result: dict | None 
         print(f"[{timestamp()}] [LOG] {message}", flush=True)
 
 
+def _read_ib_slot_hostnames(frozen_inventory: bytes) -> list[str]:
+    """Extract IB-slot target hostnames matching infiniband/monitor/cron.sh rules.
+
+    Only ``type=ib`` switches and ``type=server_ufm`` nodes with a non-empty,
+    non-``NA`` management IP enter the IB slot's target list. Non-IB rows
+    (``eth``, ``eth_spx``, ``spx``, ``air``, ``nvl``, ``server_mgmt``, etc.)
+    and ``server_ufm`` rows missing ``eth0_ip`` are excluded so ``--devices``
+    never hands an unknown hostname to ``infiniband/monitor/cron.sh``.
+    """
+    try:
+        table = list(csv.reader(io.StringIO(frozen_inventory.decode("utf-8-sig"))))
+    except (UnicodeDecodeError, csv.Error):
+        return []
+    header = ["".join(name.split()).lower() for name in table[0]] if table else []
+    if "hostname" not in header or "type" not in header:
+        return []
+    host_idx = header.index("hostname")
+    type_idx = header.index("type")
+    eth0_idx = (
+        header.index("eth0_ip")
+        if "eth0_ip" in header
+        else (header.index("ip") if "ip" in header else None)
+    )
+    hostnames: list[str] = []
+    seen_folded: set[str] = set()
+    for row in table[1:]:
+        cells = row + [""] * len(header)
+        hostname = cells[host_idx].strip()
+        if not hostname or hostname.startswith("#"):
+            continue
+        dev_type = cells[type_idx].strip().lower()
+        if dev_type == "ib":
+            pass
+        elif dev_type == "server_ufm":
+            if eth0_idx is not None:
+                target_ip = cells[eth0_idx].strip()
+                if not target_ip or target_ip.lower() == "na":
+                    continue
+        else:
+            continue
+        folded = hostname.casefold()
+        if folded not in seen_folded:
+            seen_folded.add(folded)
+            hostnames.append(hostname)
+    return hostnames
+
+
+def resolve_bringup_ib_slot_devices(
+    project_dir: Path | None,
+    frozen_inventory: bytes,
+    *,
+    on_warning=None,
+) -> tuple[bool, list[str] | None]:
+    """BU1.5: Filter IB collection targets while .bringup.lock is held.
+
+    Returns ``(skip_slot, devices_override)``:
+    - ``(False, None)`` when bringup is not running or all IB-slot devices are collectable.
+    - ``(True, [])`` when bringup is running and zero IB-slot devices are collectable, or
+      when ``device-state.json`` is unreadable/corrupt while ``.bringup.lock`` is held.
+    - ``(False, allowed)`` when bringup is running and only a subset of IB-slot devices is collectable.
+    """
+    if project_dir is None:
+        return False, None
+    from bringup_state import (
+        DeviceStateError,
+        collectable_ib_devices_during_bringup,
+        is_bringup_running,
+        load_device_state,
+    )
+
+    if not is_bringup_running(project_dir):
+        return False, None
+    ib_hostnames = _read_ib_slot_hostnames(frozen_inventory)
+    if not ib_hostnames:
+        return False, None
+    try:
+        load_device_state(project_dir)
+    except (DeviceStateError, OSError) as exc:
+        if on_warning is not None:
+            on_warning(
+                f"bringup state unreadable while .bringup.lock is held; deferring IB slot: {exc}"
+            )
+        return True, []
+
+    state_unreadable = False
+
+    def _capture_warning(message: str) -> None:
+        nonlocal state_unreadable
+        state_unreadable = True
+        if on_warning is not None:
+            on_warning(message)
+
+    try:
+        allowed = collectable_ib_devices_during_bringup(
+            project_dir, ib_hostnames, on_warning=_capture_warning,
+        )
+    except (DeviceStateError, OSError) as exc:
+        if on_warning is not None:
+            on_warning(
+                f"bringup state check failed while .bringup.lock is held; deferring IB slot: {exc}"
+            )
+        return True, []
+    if state_unreadable or not allowed:
+        return True, []
+    if len(allowed) == len(ib_hostnames):
+        return False, None
+    return False, allowed
+
+
 def run_collection_slots(
     identity: object,
     *,
@@ -3001,8 +3113,12 @@ def run_collection_slots(
     if len(commands) != len(slots):
         raise RuntimeError("collection command count does not match declared slots")
 
-    # 已定 2 (owner 2026-11-07; v3.1.2 WP-11): the cron.sh this root worker starts keeps running as root.
-    collector_env = {**os.environ, ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE}
+    # Non-root tree-owner worker (v3.1.18 K4): only propagate ROOT_PARENT_MARKER when euid==0.
+    collector_env = (
+        {**os.environ, ROOT_PARENT_MARKER: ROOT_PARENT_MARKER_VALUE}
+        if os.geteuid() == 0
+        else dict(os.environ)
+    )
     outcomes: list[dict[str, object]] = []
     for slot, command in zip(slots, commands):
         empty_result = {"returncode": 1, "stdout": "", "stderr": ""}
@@ -3110,13 +3226,44 @@ def run_collection_slots(
                             {"returncode": 0, "stdout": "", "stderr": ""}, validated_identity,
                         ))
                         continue
+                slot_command = list(command)
+                if area == "infiniband":
+                    ib_warnings: list[str] = []
+                    skip_ib, ib_devices_override = resolve_bringup_ib_slot_devices(
+                        active_project_dir(HTTP_ROOT),
+                        frozen,
+                        on_warning=ib_warnings.append,
+                    )
+                    for warning in ib_warnings:
+                        _append_lane_cron_log(
+                            cwd, area,
+                            f"[WARN] slot={slot} cycle={validated_identity['sequence']}: {warning}",
+                        )
+                    if skip_ib:
+                        skip_reason = (
+                            "bringup 运行中且状态不可读，暂缓本轮 IB 采集"
+                            if ib_warnings
+                            else "bringup 运行中，当前无可采集 IB 设备"
+                        )
+                        _append_lane_cron_log(
+                            cwd, area,
+                            f"[SKIP] slot={slot} cycle={validated_identity['sequence']}: "
+                            f"{skip_reason}",
+                        )
+                        outcomes.append(_collection_slot_wrapper(
+                            slot, "no_devices", None,
+                            {"returncode": 0, "stdout": "", "stderr": ""}, validated_identity,
+                        ))
+                        continue
+                    if ib_devices_override:
+                        slot_command.extend(["--devices", ",".join(ib_devices_override)])
                 with tempfile.TemporaryFile(mode="w+b") as plan_context, \
                         tempfile.TemporaryFile(mode="w+b") as plan_file:
                     plan_context.write(_canonical_json_line(context))
                     plan_context.flush()
                     plan_context.seek(0)
                     planner_command = [
-                        *command, "--worker-context-fd", str(plan_context.fileno()),
+                        *slot_command, "--worker-context-fd", str(plan_context.fileno()),
                         "--emit-target-plan-fd", str(plan_file.fileno()),
                         "--preheld-lock-fd", str(cron_lock_fd),
                     ]
@@ -3159,7 +3306,7 @@ def run_collection_slots(
                     context_file.flush()
                     context_file.seek(0)
                     managed_command = [
-                        *command, "--worker-context-fd", str(context_file.fileno()),
+                        *slot_command, "--worker-context-fd", str(context_file.fileno()),
                         "--preheld-lock-fd", str(cron_lock_fd),
                     ]
                     process_result, cancelled = run_interruptible(
