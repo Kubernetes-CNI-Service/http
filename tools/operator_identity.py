@@ -409,9 +409,11 @@ def resolve_deployment_lock_path(http_root=None, *, allow_local_fallback: bool =
     env_map = os.environ if environ is None else environ
     override = env_map.get(DEPLOYMENT_LOCK_ENV, "").strip()
     if override:
+        if "\x00" in override:
+            raise ValueError(f"{DEPLOYMENT_LOCK_ENV} must not contain NUL bytes: {override!r}")
         override_path = _make_path(override)
-        if not override_path.is_absolute():
-            raise ValueError(f"{DEPLOYMENT_LOCK_ENV} must be an absolute path: {override!r}")
+        if not override_path.is_absolute() or any(part in {".", ".."} for part in override_path.parts):
+            raise ValueError(f"{DEPLOYMENT_LOCK_ENV} must be a canonical absolute path: {override!r}")
         return override_path
 
     plat = sys.platform if platform_name is None else platform_name

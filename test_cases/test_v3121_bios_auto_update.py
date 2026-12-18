@@ -766,6 +766,77 @@ class TestReqBiosAutoDirect(unittest.TestCase):
                 self.assertEqual(decision, "HOLD", f"{name} must HOLD, got {decision} ({_reason})")
                 self.assertIsNone(slot)
 
+    def test_a1_pre_uninstall_rejects_failed_unavailable_and_contradictory_empty_slots(self):
+        """FB7 A1: Slot 2 with failed/unavailable/error/pending or contradictory empty flag must HOLD."""
+        a1_hold_cases = {
+            "slot2_bare_failed": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          failed\n"
+            ),
+            "slot2_unavailable_standby": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          unavailable      standby\n"
+            ),
+            "slot2_error_standby": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          error            standby\n"
+            ),
+            "slot2_unknown_standby": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          unknown          standby\n"
+            ),
+            "slot2_pending_standby": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          pending          standby\n"
+            ),
+            "slot2_installing_standby": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          installing       standby\n"
+            ),
+            "slot2_version_with_empty_flag": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          nvos-25.02.7002  empty\n"
+            ),
+            "slot2_version_with_none_flag": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          nvos-25.02.7002  none\n"
+            ),
+            "slot2_version_without_status_column": (
+                "Partition  Version          Status\n"
+                "---------  ---------------  -------------\n"
+                "1          nvos-25.02.8008  current next\n"
+                "2          nvos-25.02.7002\n"
+            ),
+            "slot2_key_value_without_explicit_standby": (
+                "Current: 1\n"
+                "Next: 1\n"
+                "Slot 1: nvos-25.02.8008\n"
+                "Slot 2: nvos-25.02.7002\n"
+            ),
+        }
+        for name, raw in a1_hold_cases.items():
+            with self.subTest(a1_hold_case=name):
+                parsed = contract.parse_system_image_state(raw.encode("ascii"))
+                decision, slot, reason = contract.decide_bios_auto_image_cleanup(parsed)
+                self.assertEqual(decision, "HOLD", f"{name} must HOLD, got {decision} ({reason})")
+                self.assertIsNone(slot)
+
     def test_compare_commands_allows_bios_auto_update_enabled(self):
         before = (
             "nv set system hostname sw01\n"
@@ -988,6 +1059,277 @@ class TestReqBiosAutoWorkflows(unittest.TestCase):
         self.assertFalse(
             any(act.startswith(("fetch_bios_file:", "install_bios_file:")) for act in world.actions("sw01"))
         )
+
+    def test_a1_rendered_bios_auto_script_aborts_before_enable_save_or_reboot_when_post_uninstall_fails(self):
+        """FB7 A1: rendered step + mock nv must verify post-uninstall image cleanup before enable/save/reboot."""
+        import subprocess
+
+        policy = contract.normalize_upgrade(
+            _global_doc({"auto_update": True, "version": "0ACQF_06.01.009"}),
+            selected=("bios",),
+            method="local",
+        )
+        device = contract.InventoryDevice("sw01", "192.0.2.71", "02:00:00:00:00:47")
+
+        def run_isolated_step(nv_body: str, *, permit_payload: bytes = b"UNINSTALL_APPROVED\n"):
+            with tempfile.TemporaryDirectory(prefix="a1-step-") as tmp:
+                base = Path(tmp).resolve()
+                switch_dir = base / "home" / "admin"
+                step_dir = switch_dir / ".ibsw-r1-sw01-bios_auto"
+                bin_dir = base / "bin"
+                step_dir.mkdir(parents=True, mode=0o700)
+                bin_dir.mkdir(parents=True, mode=0o755)
+                calls_file = base / "nv.calls"
+                state_dir = base / "state"
+                state_dir.mkdir(mode=0o700)
+
+                step = ibsw_device.render_step(
+                    policy, device, component="bios", package_index=0, run_id="r1", switch_dir=str(switch_dir)
+                )
+                step_sh = step_dir / "step.sh"
+                step_sh.write_bytes(step.script)
+                step_sh.chmod(0o700)
+                (step_dir / "uninstall-nonrunning-image.permit").write_bytes(permit_payload)
+                (step_dir / "uninstall-nonrunning-image.permit").chmod(0o600)
+
+                nv_script = bin_dir / "nv"
+                nv_script.write_text("#!" + sys.executable + "\n" + textwrap.dedent(nv_body), encoding="utf-8")
+                nv_script.chmod(0o755)
+
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "FAKE_CALLS": str(calls_file),
+                    "FAKE_STATE": str(state_dir),
+                    "IBSW_IMAGE_VERIFY_SLEEP_SECONDS": "0.01",
+                    "LC_ALL": "C",
+                }
+                proc = subprocess.run(
+                    ["/bin/bash", str(step_sh)],
+                    cwd=str(step_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                calls = (
+                    calls_file.read_text(encoding="utf-8").splitlines()
+                    if calls_file.exists()
+                    else []
+                )
+                return proc, calls
+
+        # 1) Exact FB7 A1 reproduction: nv returns 0, but Slot 2 remains occupied after uninstall.
+        proc_unchanged, calls_unchanged = run_isolated_step(
+            """
+            import os, sys
+            with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8") as fh:
+                fh.write(" ".join(sys.argv[1:]) + "\\n")
+            if sys.argv[1:] == ["show", "system", "image"]:
+                print("Partition  Version          Status")
+                print("---------  ---------------  ------------")
+                print("1          nvos-25.02.8008  current next")
+                print("2          nvos-25.02.7002  standby")
+            sys.exit(0)
+            """
+        )
+        self.assertNotEqual(proc_unchanged.returncode, 0, proc_unchanged.stdout + proc_unchanged.stderr)
+        self.assertIn("action uninstall system image force", calls_unchanged)
+        for forbidden in (
+            "set platform firmware BIOS auto-update enabled",
+            "config apply -y",
+            "config save",
+            "action reboot system",
+        ):
+            self.assertNotIn(forbidden, calls_unchanged, f"must not execute {forbidden} on failed verification")
+        self.assertNotIn("IBSW_EXPECTED_EFFECT=", proc_unchanged.stdout)
+
+        # 2) Post-uninstall current slot/version unexpectedly altered -> abort with zero enable/save/reboot.
+        proc_swapped, calls_swapped = run_isolated_step(
+            """
+            import os, sys
+            state = os.environ["FAKE_STATE"]
+            with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8") as fh:
+                fh.write(" ".join(sys.argv[1:]) + "\\n")
+            marker = os.path.join(state, "uninstalled")
+            if sys.argv[1:] == ["action", "uninstall", "system", "image", "force"]:
+                open(marker, "w").write("1")
+                sys.exit(0)
+            if sys.argv[1:] == ["show", "system", "image"]:
+                if os.path.exists(marker):
+                    print("Partition  Version          Status")
+                    print("---------  ---------------  ------------")
+                    print("1          empty            none")
+                    print("2          nvos-25.02.7002  current next")
+                else:
+                    print("Partition  Version          Status")
+                    print("---------  ---------------  ------------")
+                    print("1          nvos-25.02.8008  current next")
+                    print("2          nvos-25.02.7002  standby")
+            sys.exit(0)
+            """
+        )
+        self.assertNotEqual(proc_swapped.returncode, 0)
+        self.assertNotIn("set platform firmware BIOS auto-update enabled", calls_swapped)
+        self.assertNotIn("action reboot system", calls_swapped)
+
+        # 3) Async cleanup completes on poll #3 -> succeeds and runs enable, apply, save, reboot.
+        proc_async, calls_async = run_isolated_step(
+            """
+            import os, sys
+            state = os.environ["FAKE_STATE"]
+            with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8") as fh:
+                fh.write(" ".join(sys.argv[1:]) + "\\n")
+            cnt_file = os.path.join(state, "polls")
+            if sys.argv[1:] == ["action", "uninstall", "system", "image", "force"]:
+                open(cnt_file, "w").write("0")
+                sys.exit(0)
+            if sys.argv[1:] == ["show", "system", "image"]:
+                if not os.path.exists(cnt_file):
+                    print("Partition  Version          Status")
+                    print("---------  ---------------  ------------")
+                    print("1          nvos-25.02.8008  current next")
+                    print("2          nvos-25.02.7002  standby")
+                else:
+                    n = int(open(cnt_file).read()) + 1
+                    open(cnt_file, "w").write(str(n))
+                    if n < 3:
+                        print("Partition  Version          Status")
+                        print("---------  ---------------  ------------")
+                        print("1          nvos-25.02.8008  current next")
+                        print("2          nvos-25.02.7002  standby")
+                    else:
+                        print("Partition  Version          Status")
+                        print("---------  ---------------  ------------")
+                        print("1          nvos-25.02.8008  current next")
+                        print("2          empty            none")
+            sys.exit(0)
+            """
+        )
+        self.assertEqual(proc_async.returncode, 0, proc_async.stdout + proc_async.stderr)
+        self.assertIn("set platform firmware BIOS auto-update enabled", calls_async)
+        self.assertIn("config apply -y", calls_async)
+        self.assertIn("config save", calls_async)
+        self.assertIn("action reboot system", calls_async)
+
+        # 4) Full BiosWorkflowWorld Combo 3 (auto_update + fallback file): when uninstall fails to clear Slot 2,
+        #    device ends FAILED (BIOS_AUTO_UNINSTALL_IMAGE) with zero enable/reboot AND zero 0ACQF.cab fallback!
+        world = BiosWorkflowWorld(
+            self,
+            [("sw01", "25.02.8008")],
+            ["auto_update: true", "sub_dir: firmware", "file: 0ACQF.cab", "version: '0ACQF_06.01.009'"],
+        )
+        stuck_nv = _BIOS_AUTO_NV_STUB.replace(
+            '    write("system_image",\n'
+            '          "Partition  Version          Status\\n"\n'
+            '          "---------  ---------------  ------------\\n"\n'
+            '          "1          nvos-25.02.8008  current next\\n"\n'
+            '          "2          empty            none\\n")',
+            "    pass  # simulate silent no-op uninstall leaving Partition 2 occupied",
+        )
+        nv_path = world.switches["sw01"].bin / "nv"
+        nv_path.write_text("#!" + sys.executable + "\n" + textwrap.dedent(stuck_nv), encoding="utf-8")
+        nv_path.chmod(0o755)
+        (world.switches["sw01"].state / "system_image").write_text(
+            "Partition  Version          Status\n"
+            "---------  ---------------  -------------\n"
+            "1          nvos-25.02.8008  current next\n"
+            "2          nvos-25.02.7002  standby\n",
+            encoding="utf-8",
+        )
+        (world.switches["sw01"].state / "bios_file_offer").write_text("0ACQF_06.01.009", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"IBSW_IMAGE_VERIFY_SLEEP_SECONDS": "0.01"}):
+            code, out = world.run("--bios", "--upgrade", "-y")
+        self.assertEqual(code, 3, out)
+        report = json.loads((world.latest_run() / "run-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["devices"][0]["category"], "FAILED", report["devices"][0])
+        self.assertEqual(report["devices"][0]["reason"], "BIOS_AUTO_UNINSTALL_IMAGE")
+        self.assertEqual(world.actions("sw01"), ["uninstall_system_image"])
+
+    def test_a2_dispatch_recheck_blocks_bmc_and_unparseable_bios_without_false_at_target(self):
+        """FB7 A2: normal devices whose facts change between precheck and dispatch must NOT become AT_TARGET."""
+        world = BiosWorkflowWorld(
+            self,
+            [("sw01", "25.02.8008"), ("sw02", "25.02.8008"), ("sw03", "25.02.8008"), ("sw04", "25.02.8008")],
+            ["auto_update: true", "sub_dir: firmware", "file: 0ACQF.cab", "version: '0ACQF_06.01.009'"],
+        )
+        for name in ("sw01", "sw02", "sw03", "sw04"):
+            (world.switches[name].state / "bios_auto_offer").write_text("0ACQF_06.01.009", encoding="utf-8")
+            (world.switches[name].state / "bios_file_offer").write_text("0ACQF_06.01.009", encoding="utf-8")
+
+        real_ops_factory = world.ops_factory
+
+        def mutating_ops_factory(**kwargs):
+            live = real_ops_factory(**kwargs)
+            real_dispatch = live.dispatch
+
+            def wrapped_dispatch(device, step, **d_kwargs):
+                if device.hostname == "sw02":
+                    # Low BIOS (.003) + BMC row appearing at dispatch -> must reject, NEVER AT_TARGET!
+                    (world.switches["sw02"].state / "bmc").write_text("1.2.3", encoding="utf-8")
+                elif device.hostname == "sw03":
+                    # Unparseable BIOS version at dispatch -> must pause for review, NEVER AT_TARGET!
+                    (world.switches["sw03"].state / "bios").write_text("NOT_A_VERSION", encoding="utf-8")
+                elif device.hostname == "sw04":
+                    # Already >= target (.009) + BMC row -> genuinely AT_TARGET, zero fallback staging!
+                    (world.switches["sw04"].state / "bios").write_text("0ACQF_06.01.009", encoding="utf-8")
+                    (world.switches["sw04"].state / "bmc").write_text("1.2.3", encoding="utf-8")
+                return real_dispatch(device, step, **d_kwargs)
+
+            live.dispatch = wrapped_dispatch
+            return live
+
+        out = io.StringIO()
+        argv = [
+            "--project", str(world.project),
+            "--p2p", str(world.base / "p2p.csv"),
+            "--identity", str(world.private),
+            "--management-public-key", str(world.public),
+            "--known-hosts", str(world.known_hosts),
+            "--server-link", "1G",
+            "--progress-seconds", "1",
+            "--bios", "--upgrade", "-y",
+        ]
+        code = load_entry().run(
+            argv,
+            out=out,
+            password_reader=lambda _prompt: SENTINEL,
+            ops_factory=mutating_ops_factory,
+            link_run=world.ip,
+            timings=FAST,
+        )
+        self.assertEqual(code, 3, out.getvalue())
+        run_dir = world.latest_run()
+        report = json.loads((run_dir / "run-report.json").read_text(encoding="utf-8"))
+        by_host = {row["hostname"]: row for row in report["devices"]}
+
+        self.assertEqual(by_host["sw01"]["category"], "UPGRADED")
+        self.assertEqual(by_host["sw02"]["category"], "REVIEW_REQUIRED")
+        self.assertEqual(by_host["sw02"]["reason"], "BIOS_AUTO_UPDATE_BMC_REJECTED")
+        self.assertEqual(world.actions("sw02"), [])
+        self.assertFalse((world.switches["sw02"].home / "0ACQF.cab").exists())
+
+        self.assertEqual(by_host["sw03"]["category"], "REVIEW_REQUIRED")
+        self.assertEqual(by_host["sw03"]["reason"], "BIOS_VERSION_CHECK_FAILED")
+        self.assertEqual(world.actions("sw03"), [])
+        self.assertFalse((world.switches["sw03"].home / "0ACQF.cab").exists())
+
+        self.assertEqual(by_host["sw04"]["category"], "AT_TARGET")
+        self.assertEqual(world.actions("sw04"), [])
+        self.assertFalse((world.switches["sw04"].home / "0ACQF.cab").exists())
+
+        # Clearing the transient anomalies on sw02 & sw03 allows clean recovery to UPGRADED on rerun.
+        (world.switches["sw02"].state / "bmc").write_text("", encoding="utf-8")
+        (world.switches["sw03"].state / "bios").write_text("0ACQF_06.01.003", encoding="utf-8")
+        code_retry, out_retry = world.run("--bios", "--upgrade", "-y")
+        self.assertEqual(code_retry, 0, out_retry)
+        retry_report = json.loads((world.latest_run() / "run-report.json").read_text(encoding="utf-8"))
+        retry_by_host = {row["hostname"]: row for row in retry_report["devices"]}
+        self.assertEqual(retry_by_host["sw01"]["category"], "AT_TARGET")
+        self.assertEqual(retry_by_host["sw02"]["category"], "UPGRADED")
+        self.assertEqual(retry_by_host["sw03"]["category"], "UPGRADED")
+        self.assertEqual(retry_by_host["sw04"]["category"], "AT_TARGET")
 
 
 class TestBug10PythonCore(unittest.TestCase):

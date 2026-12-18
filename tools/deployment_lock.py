@@ -36,18 +36,36 @@ def resolve_lock_path(
     system_lock_path: str | Path | None = None,
 ) -> Path:
     """Resolve /run/http-ztp/deployment.lock on Linux management hosts or local fallback."""
+    env_map = os.environ if environ is None else environ
+    if allow_local_fallback and env_map.get(_operator_identity.DEPLOYMENT_LOCK_ENV, "").strip():
+        try:
+            return _operator_identity.resolve_deployment_lock_path(
+                http_root,
+                allow_local_fallback=allow_local_fallback,
+                platform_name=platform_name,
+                euid=euid,
+                environ=env_map,
+                system_lock_path=system_lock_path,
+            )
+        except ValueError as exc:
+            raise DeploymentLockError(str(exc)) from exc
     try:
         return _operator_identity.resolve_deployment_lock_path(
             http_root,
             allow_local_fallback=allow_local_fallback,
             platform_name=platform_name,
             euid=euid,
-            environ=environ,
+            environ=env_map,
             system_lock_path=system_lock_path,
         )
     except ValueError:
         if http_root is not None and allow_local_fallback:
-            return Path(http_root) / ".deployment.lock"
+            root_path = Path(http_root)
+            if not root_path.is_absolute() or any(part in {".", ".."} for part in root_path.parts):
+                raise DeploymentLockError(
+                    f"deployment lock http_root must be a canonical absolute path: {http_root!r}"
+                ) from None
+            return root_path / ".deployment.lock"
         raise
 
 
@@ -85,6 +103,10 @@ def _validate_regular_fd(descriptor: int, lock_path: Path) -> None:
 
 
 def _open_lock(lock_path: Path, *, create: bool) -> int:
+    if not lock_path.is_absolute() or any(part in {".", ".."} for part in lock_path.parts):
+        raise DeploymentLockError(
+            f"deployment lock path must be a canonical absolute path: {lock_path}"
+        )
     if create and not os.path.lexists(lock_path.parent):
         env_override = os.environ.get(_operator_identity.DEPLOYMENT_LOCK_ENV, "").strip()
         if (

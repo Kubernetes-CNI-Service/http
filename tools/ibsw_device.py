@@ -50,7 +50,10 @@ FETCH_HELPER = (Path(__file__).resolve().parent / "fleet_fetch_helper.py").read_
 VERSION_ARGV = ("nv", "show", "system", "version")
 FIRMWARE_ARGV = ("nv", "show", "platform", "firmware")
 HEALTH_ARGV = ("nv", "show", "system", "health")
-PREINSTALL_STAGES = {"PACKAGE_DOWNLOAD", "WAIT_DOWNLOAD_RECORD", "PACKAGE_READY", "IMAGE_FETCH", "BIOS_FETCH"}
+PREINSTALL_STAGES = {
+    "PACKAGE_DOWNLOAD", "WAIT_DOWNLOAD_RECORD", "PACKAGE_READY", "IMAGE_FETCH", "BIOS_FETCH",
+    "BIOS_AUTO_PRECHECK", "BIOS_AUTO_UNINSTALL_IMAGE", "BIOS_AUTO_ENABLE",
+}
 CHECK_SECONDS = 300.0
 VERIFY_SECONDS = 600.0
 LONG_COMMAND_SECONDS = 120.0
@@ -530,7 +533,16 @@ def upload_step(session, step, *, uid, run_id, hostname, switch_dir, permit_imag
                    script_sha256=hashlib.sha256(step.script).hexdigest())
     _upload(sftp, uid, posixpath.join(remote_dir, "runner.sh"), _owned_runner_bytes(binding, remote))
     if permit_image_uninstall:
-        _upload(sftp, uid, posixpath.join(remote_dir, "uninstall-nonrunning-image.permit"), b"UNINSTALL_APPROVED\n")
+        if isinstance(permit_image_uninstall, dict):
+            permit_bytes = (
+                "UNINSTALL_APPROVED\n"
+                f"current_slot={permit_image_uninstall['current_slot']}\n"
+                f"current_version={permit_image_uninstall['current_version']}\n"
+                f"target_slot={permit_image_uninstall['target_slot']}\n"
+            ).encode("ascii")
+        else:
+            permit_bytes = b"UNINSTALL_APPROVED\n"
+        _upload(sftp, uid, posixpath.join(remote_dir, "uninstall-nonrunning-image.permit"), permit_bytes)
     for name in ("execution.stdout", "execution.stderr"):
         _upload(sftp, uid, posixpath.join(remote_dir, name), b"")
     return remote_dir
@@ -931,6 +943,9 @@ class LiveOps:
             if guard:
                 return dict(state="GUARD", reason=guard, detail=where)
             plan = plan_device(self.policy, self.selected, facts, available=self.available_packages)
+            component_issues = [code for comp, code in getattr(plan, "issues", ()) if comp == step.component]
+            if component_issues:
+                return dict(state="GUARD", reason=component_issues[0], facts=facts)
             still = (bool(plan.os_path) and plan.os_path[0].version == step.target_version if step.component == "os"
                      else plan.bios if step.component == "bios" else plan.cpld)
             if not still:
@@ -977,7 +992,13 @@ class LiveOps:
                 ))
                 if decision == "HOLD":
                     return dict(state="GUARD", reason="BIOS_AUTO_IMAGE_CLEANUP_HOLD", detail=cleanup_reason)
-                permit_image_uninstall = (decision == "UNINSTALL")
+                if decision == "UNINSTALL":
+                    cur_slot = image_state["current"]
+                    permit_image_uninstall = {
+                        "current_slot": cur_slot,
+                        "current_version": image_state["slots"][cur_slot],
+                        "target_slot": target_slot,
+                    }
             access_unchanged(session, backup, self.creds.user)
             uid, _home = account(session, self.creds.user)
             try:                                   # G6: the recovery password still works before any write
@@ -1277,6 +1298,15 @@ class IbEngine(fleet_engine.Engine):
                 elif dev.current.component == "bios" and dev.step_index > 0:
                     dev.need_since = min(dev.need_since, now - self.options.later_hop_batch_seconds)
         super()._open_sessions(now)
+
+    def _on_dispatch(self, dev, event):
+        if (event.error is None and event.result is not None
+                and event.result.get("state") == "AT_TARGET"
+                and getattr(dev.step, "stage", None) == "bios_auto"
+                and dev.step_index + 1 < len(dev.steps)):
+            dev.steps = dev.steps[:dev.step_index + 1]
+            dev.required_steps = {idx for idx in dev.required_steps if idx <= dev.step_index}
+        super()._on_dispatch(dev, event)
 
     def _on_verify(self, dev, event):
         if (dev.recheck is None and event.error is None and event.result is not None

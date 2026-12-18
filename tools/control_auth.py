@@ -743,7 +743,8 @@ def status_auth_file(
     required_uid: int = REQUIRED_UID,
     required_gid: int = REQUIRED_GID,
 ) -> dict[str, bool]:
-    """Return exact machine status; false does not attest password rotation."""
+    """Return exact machine status; True while any user retains a factory verifier."""
+    factory_map = _parse_records(FACTORY_RECORDS)
     try:
         snapshot = validate_auth_file(
             auth_path, required_uid=required_uid, required_gid=required_gid
@@ -752,7 +753,7 @@ def status_auth_file(
         return {"valid": False, "factory_records_active": False}
     return {
         "valid": True,
-        "factory_records_active": hmac.compare_digest(snapshot.data, FACTORY_RECORDS),
+        "factory_records_active": bool(_active_factory_users(snapshot.records, factory_map)),
     }
 
 
@@ -927,7 +928,7 @@ def rotate_auth_file(
     password_reader: Callable[[str], str] = getpass.getpass,
     runner: Callable[..., object] = subprocess.run,
     htpasswd_program: str = HTPASSWD_PROGRAM,
-) -> dict[str, bool]:
+) -> dict[str, object]:
     """Rotate one exact user with the secret transported through stdin only."""
     if user not in USERS:
         if is_legacy_web_user(user):
@@ -938,6 +939,7 @@ def rotate_auth_file(
     if not htpasswd_program.startswith("/"):
         raise ControlAuthError("htpasswd program path must be absolute")
     path = _validate_call_contract(auth_path, required_uid, required_gid)
+    factory_map = _parse_records(FACTORY_RECORDS)
     directory_descriptor = _open_auth_directory(
         path, required_uid=required_uid, required_gid=required_gid, create=False
     )
@@ -977,9 +979,11 @@ def rotate_auth_file(
                 required_uid=required_uid,
                 required_gid=required_gid,
             )
+            factory_users = _active_factory_users(final.records, factory_map)
             return {
                 "valid": True,
-                "factory_records_active": hmac.compare_digest(final.data, FACTORY_RECORDS),
+                "factory_records_active": bool(factory_users),
+                "factory_users": factory_users,
             }
     finally:
         os.close(directory_descriptor)

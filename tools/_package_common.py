@@ -1089,6 +1089,117 @@ def missing_archive_project_core(project: Path) -> tuple[str, ...]:
     return tuple(missing)
 
 
+def chown_staged_download_to_sudo_invoker(descriptor: int) -> bool:
+    """When invoked via sudo as root with valid non-zero SUDO_UID/SUDO_GID, hand staged 0600 archive to invoker."""
+    if os.geteuid() != 0:
+        return False
+    raw_uid = os.environ.get("SUDO_UID", "").strip()
+    raw_gid = os.environ.get("SUDO_GID", "").strip()
+    raw_user = os.environ.get("SUDO_USER", "").strip()
+    if not raw_uid or not raw_gid or raw_user == "root":
+        return False
+    if not (raw_uid.isascii() and raw_uid.isdigit() and raw_gid.isascii() and raw_gid.isdigit()):
+        return False
+    sudo_uid = int(raw_uid, 10)
+    sudo_gid = int(raw_gid, 10)
+    if sudo_uid <= 0 or sudo_gid <= 0 or sudo_uid >= (1 << 31) or sudo_gid >= (1 << 31):
+        return False
+    if raw_user:
+        try:
+            import pwd
+
+            pw_entry = pwd.getpwnam(raw_user)
+        except (ImportError, KeyError):
+            pass
+        else:
+            if pw_entry.pw_uid == 0 or pw_entry.pw_uid != sudo_uid:
+                return False
+    st_info = os.fstat(descriptor)
+    if not stat.S_ISREG(st_info.st_mode) or st_info.st_nlink != 1:
+        raise ValueError("staged download archive must be a single-link regular file")
+    os.fchown(descriptor, sudo_uid, sudo_gid)
+    return True
+
+
+def inspect_archive_rehydration_limits(
+    members: Iterable[tarfile.TarInfo],
+    project_names: Iterable[str],
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """Inspect reopened tar members against import-from-download.py rules (FB7 B3)."""
+    project_set = set(project_names)
+    filtered: list[tuple[tarfile.TarInfo, str, str, str]] = []
+    symlink_full_names: set[str] = set()
+
+    for member in members:
+        clean_name = member.name.removeprefix("./").rstrip("/")
+        if not clean_name:
+            continue
+        parts = PurePosixPath(clean_name).parts
+        if len(parts) < 3 or parts[0] != "DAY0-Prepare" or parts[1] not in project_set:
+            continue
+        proj_name = parts[1]
+        rel_posix = PurePosixPath(*parts[2:])
+        if classify_project_entry(rel_posix) in {
+            "metadata", "legacy", "runtime-security", "transport-artifact",
+            "finished project history link",
+        }:
+            continue
+        if (
+            member.issym()
+            and parts[-1] == "latest"
+            and any(part.startswith("99-output-") for part in parts)
+        ):
+            continue
+        full_norm = f"DAY0-Prepare/{proj_name}/{rel_posix.as_posix()}"
+        if member.issym():
+            symlink_full_names.add(full_norm)
+        filtered.append((member, proj_name, rel_posix.as_posix(), full_norm))
+
+    by_project: dict[str, list[tuple[str, str]]] = {name: [] for name in project_set}
+    seen_per_project: dict[str, set[str]] = {name: set() for name in project_set}
+
+    for member, proj_name, rel_str, full_norm in filtered:
+        reason: str | None = None
+        if member.islnk():
+            target_clean = member.linkname.removeprefix("./")
+            proj_prefix = f"DAY0-Prepare/{proj_name}/"
+            target_disp = (
+                target_clean[len(proj_prefix):]
+                if target_clean.startswith(proj_prefix)
+                else target_clean
+            )
+            reason = f"硬链接 -> {target_disp}"
+        elif member.issym():
+            link_path = PurePosixPath(member.linkname)
+            resolved_target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(full_norm), member.linkname)
+            )
+            if link_path.is_absolute():
+                reason = f"绝对软链 -> {member.linkname}"
+            elif not resolved_target.startswith(f"DAY0-Prepare/{proj_name}/"):
+                reason = f"越界软链 -> {member.linkname}"
+            elif resolved_target in symlink_full_names:
+                reason = f"链式软链 -> {member.linkname}"
+        elif (
+            member.ischr()
+            or member.isblk()
+            or member.isfifo()
+            or member.issparse()
+            or not (member.isdir() or member.isfile())
+        ):
+            reason = "不支持的特殊文件成员"
+
+        if reason is not None and rel_str not in seen_per_project[proj_name]:
+            seen_per_project[proj_name].add(rel_str)
+            by_project[proj_name].append((rel_str, reason))
+
+    return {
+        proj_name: tuple(items)
+        for proj_name, items in by_project.items()
+        if items
+    }
+
+
 def archive_project_linked_entries(
     project: Path, *, managed_pubkeys: set[Path] | None = None,
 ) -> tuple[str, ...]:
@@ -1122,11 +1233,18 @@ def format_archive_rehydration_notices(
     project: Path,
     *,
     missing_core: tuple[str, ...],
-    linked_entries: tuple[str, ...],
+    linked_entries: tuple[str, ...] = (),
+    rehydrate_issues: tuple[tuple[str, str], ...] = (),
 ) -> tuple[str, ...]:
-    """Format per-project rehydration/import limitation notices for .21 download archives (R5)."""
+    """Format per-project rehydration/import limitation notices for .21 download archives (R5 + FB7 B3)."""
     notices: list[str] = []
-    if linked_entries:
+    if rehydrate_issues:
+        rendered_items = [f"{rel_path}（{reason}）" for rel_path, reason in rehydrate_issues]
+        notices.append(
+            f"[REHYDRATE-LIMIT] {project.name} 含受限归档成员（{', '.join(rendered_items)}）："
+            "历史下载归档保留原符号链接/硬链接形态，不可直接经 import-from-download.py 导回，请先手工解压核对。"
+        )
+    elif linked_entries:
         notices.append(
             f"[REHYDRATE-LIMIT] {project.name} 含未物化软链项（{', '.join(linked_entries)}）："
             "历史下载归档保留原符号链接，不可直接经 import-from-download.py 导回，请先手工解压核对。"
@@ -2950,7 +3068,11 @@ def create_package(
                 "./ztp/templates/ztp-bootstrap.sh",
                 "./ztp/templates/ztp.json",
             }
+            rehydration_limits_by_project: dict[str, tuple[tuple[str, str], ...]] = {}
             if artifact_kind == "download":
+                rehydration_limits_by_project = inspect_archive_rehydration_limits(
+                    archive.getmembers(), [item.name for item in archive_projects]
+                )
                 for item, absent in missing_core_by_project.items():
                     rel = item.relative_to(ROOT).as_posix()
                     for core_name in ARCHIVAL_CORE_INPUTS:
@@ -3045,6 +3167,8 @@ def create_package(
         visible = output.parent.lstat()
         if (visible.st_dev, visible.st_ino) != (parent.st_dev, parent.st_ino):
             raise ValueError("output directory changed after archive validation")
+        if artifact_kind == "download":
+            chown_staged_download_to_sudo_invoker(descriptor)
         os.fchmod(descriptor, 0o600)
         os.fsync(descriptor)
         before_hash = os.fstat(descriptor)
@@ -3144,16 +3268,14 @@ def create_package(
         print(f"     {reason:<32} {count}")
     print(f"[OK] SHA-256          : {archive_sha256}")
     if artifact_kind == "download":
-        managed_pubkeys_set = managed_pubkey_paths(archive_projects)
         print("[NON-DEPLOYABLE] 历史下载归档不含部署授权文件；不可用作 upload/deploy。")
         for item, absent in sorted(missing_core_by_project.items()):
             if absent:
                 print(f"[NON-DEPLOYABLE] {item.name} 缺失核心文件：{', '.join(absent)}")
-            linked_entries = archive_project_linked_entries(
-                item, managed_pubkeys=managed_pubkeys_set,
-            )
             for notice in format_archive_rehydration_notices(
-                item, missing_core=absent, linked_entries=linked_entries,
+                item,
+                missing_core=absent,
+                rehydrate_issues=rehydration_limits_by_project.get(item.name, ()),
             ):
                 print(notice)
     # This digest came from the held staging FD, not the replaceable public name.

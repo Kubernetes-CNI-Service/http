@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import os
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 import stat
@@ -43,7 +44,9 @@ class DownloadCliContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--all-day0"):
             DOWNLOAD.validate_scope_options(args)
 
-    def test_validated_final_archive_is_world_readable(self):
+    def test_validated_final_archive_is_owner_only_0600(self):
+        self.assertIn("0600", DOWNLOAD.HELP_EPILOG)
+        self.assertNotIn("0644", DOWNLOAD.HELP_EPILOG)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             project = root / "DAY0-Prepare/customer"
@@ -53,17 +56,21 @@ class DownloadCliContractTests(unittest.TestCase):
             )
             output = root / "customer-download.tar.gz"
             args = DOWNLOAD.parse_args(["customer", "-o", str(output)])
-            with (
-                mock.patch.object(
-                    DOWNLOAD.package_core, "resolve_project", return_value=project,
-                ),
-                mock.patch.object(
-                    DOWNLOAD.package_core, "managed_pubkey_paths", return_value=[],
-                ),
-                redirect_stdout(io.StringIO()),
-            ):
-                DOWNLOAD.create_day0_archive(args)
-            self.assertEqual(0o644, stat.S_IMODE(output.stat().st_mode))
+            previous_umask = os.umask(0o022)
+            try:
+                with (
+                    mock.patch.object(
+                        DOWNLOAD.package_core, "resolve_project", return_value=project,
+                    ),
+                    mock.patch.object(
+                        DOWNLOAD.package_core, "managed_pubkey_paths", return_value=[],
+                    ),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    DOWNLOAD.create_day0_archive(args)
+            finally:
+                os.umask(previous_umask)
+            self.assertEqual(0o600, stat.S_IMODE(output.stat().st_mode))
 
     def test_project_archive_rebound_output_parent_cannot_publish_foreign_file(self):
         with tempfile.TemporaryDirectory() as directory:

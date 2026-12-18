@@ -50,7 +50,7 @@ HELP_EPILOG = """
   5. 只有完整迁移管理服务器时才使用 --full-workspace；此模式会包含公共
      源代码，并可通过 include 参数加入共享 image/apps/firmware，但仍排除所有 README。
   6. 脚本在输出目录先写临时文件并重新打开验证，成功后原子替换，
-     最终归档权限为 0644，并打印路径、大小和 SHA-256。归档可能包含内部
+     最终归档权限为 0600（经 sudo 执行时自动移交发起操作员属主以便 SCP 下载），并打印路径、大小和 SHA-256。归档可能包含项目凭据、内部
      配置和日志，因此只应放在受控的管理服务器上，不得写入 Web 发布目录。
   7. 回到本地通过 SCP 下载，始终先解压到新目录查看。
 
@@ -194,12 +194,7 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
         (Path("DAY0-Prepare") / path.relative_to(package_core.DAY0)).as_posix()
         for path in managed_pubkey_set
     }
-    linked_by_project = {
-        item: package_core.archive_project_linked_entries(
-            item, managed_pubkeys=managed_pubkey_set,
-        )
-        for item in sources
-    }
+    rehydration_limits_by_project: dict[str, tuple[tuple[str, str], ...]] = {}
 
     omitted: dict[str, int] = {}
 
@@ -281,7 +276,8 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
         with os.fdopen(os.dup(descriptor), "rb") as stream, tarfile.open(
             fileobj=stream, mode="r:gz",
         ) as archive:
-            names = set(archive.getnames())
+            reopened_members = archive.getmembers()
+            names = {member.name for member in reopened_members}
             required = {
                 f"DAY0-Prepare/{item.name}/{name}"
                 for item, absent in missing_core.items()
@@ -291,10 +287,14 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
             missing = sorted(required - names)
             if missing:
                 raise RuntimeError(f"归档验证缺少：{', '.join(missing)}")
+            rehydration_limits_by_project = package_core.inspect_archive_rehydration_limits(
+                reopened_members, [item.name for item in sources]
+            )
         visible = output.parent.lstat()
         if (visible.st_dev, visible.st_ino) != (parent.st_dev, parent.st_ino):
             raise ValueError("输出目录在归档校验后发生变化")
-        os.fchmod(descriptor, 0o644)
+        package_core.chown_staged_download_to_sudo_invoker(descriptor)
+        os.fchmod(descriptor, 0o600)
         os.fsync(descriptor)
         before_hash = os.fstat(descriptor)
         published_size = before_hash.st_size
@@ -368,7 +368,7 @@ def create_day0_archive(args: argparse.Namespace) -> Path:
         for notice in package_core.format_archive_rehydration_notices(
             item,
             missing_core=absent,
-            linked_entries=linked_by_project.get(item, ()),
+            rehydrate_issues=rehydration_limits_by_project.get(item.name, ()),
         ):
             print(notice)
     return output

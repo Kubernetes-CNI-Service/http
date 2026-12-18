@@ -732,6 +732,49 @@ class BringupLockAndCollectionAvoidanceTests(unittest.TestCase):
             all_ib,
         )
 
+    def test_b4_fifo_bringup_lock_never_blocks_open_and_returns_conservative_locked(self) -> None:
+        """FB7 B4: if .bringup.lock is a writerless FIFO, probe must not hang on open() and must report locked."""
+        import time
+
+        doc = bs.create_initial_device_state(ib_devices=["ib-sw-01", "ib-sw-02"])
+        for stage in bs.IB_STAGES:
+            doc = bs.update_stage_state(doc, "ib-sw-01", stage, "finished")
+        bs.write_device_state(self.project, doc)
+
+        fifo_lock = self.project / "99-output-bringup" / ".bringup.lock"
+        if fifo_lock.exists():
+            fifo_lock.unlink()
+        os.mkfifo(fifo_lock, 0o600)
+
+        probe_script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from tools import bringup_state as bs\n"
+            "warns = []\n"
+            "running = bs.is_bringup_running(sys.argv[1])\n"
+            "allowed = bs.collectable_ib_devices_during_bringup(\n"
+            "    sys.argv[1], ['ib-sw-01', 'ib-sw-02'], on_warning=warns.append\n"
+            ")\n"
+            "print(json.dumps({'running': running, 'allowed': allowed, 'warns': warns}))\n"
+        )
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe_script, str(self.project)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(elapsed, 1.5, "FIFO .bringup.lock probe must return immediately via O_NONBLOCK")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["running"])
+        self.assertEqual(payload["allowed"], [])
+        self.assertEqual(len(payload["warns"]), 1)
+        self.assertIn("non-regular", payload["warns"][0])
+
 
 class ProjectContractBiosAutoAndDynamicRootTests(unittest.TestCase):
     def _global_doc(self, bios_block: object, *, include_package_dir: bool = False, package_dir: str = "/opt/pkg") -> dict:
