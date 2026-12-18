@@ -15,10 +15,31 @@ import uuid
 from urllib.parse import parse_qs
 
 
-STATUS_DIR = Path("/var/www/html/monitor/status")
+def _http_root():
+    for env_name in ("HTTP_ROOT", "HTTP_ZTP_ROOT"):
+        env_root = os.environ.get(env_name, "").strip()
+        if env_root:
+            return Path(env_root)
+    candidate = Path(__file__).resolve().parent.parent
+    if (candidate / "DAY0-Prepare").is_dir() or (candidate / "monitor").is_dir():
+        return candidate
+    for env_name in ("CONTEXT_DOCUMENT_ROOT", "DOCUMENT_ROOT"):
+        doc_root = os.environ.get(env_name, "").strip()
+        if doc_root:
+            doc_candidate = Path(doc_root)
+            if (doc_candidate / "DAY0-Prepare").is_dir() or (doc_candidate / "monitor").is_dir():
+                return doc_candidate
+    return candidate
+
+
+_DEFAULT_HTTP_ROOT = _http_root()
+STATUS_DIR = _DEFAULT_HTTP_ROOT / "monitor/status"
 REQUEST_FILE = STATUS_DIR / "manual-ztp.request.json"
 STATUS_FILE = STATUS_DIR / "manual-ztp.status.json"
 PID_FILE = STATUS_DIR / "manual-ztp.pid"
+_DEFAULT_REQUEST_FILE = REQUEST_FILE
+_DEFAULT_STATUS_FILE = STATUS_FILE
+_DEFAULT_PID_FILE = PID_FILE
 SAFE_HOSTNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 SAFE_OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,511}$")
 CONFIG_SYNC_STATES = {
@@ -31,26 +52,37 @@ PREVIEW_BUSY_STATES = {
     "preview_queued", "previewing", "confirm_queued", "cancel_queued",
 }
 ACTIVE_STATES = BUSY_STATES | PREVIEW_BUSY_STATES
-CONTROL_USERS = frozenset(("nvis", "cumulus"))
+CONTROL_AUTH_UNAVAILABLE_REASON = "control authentication module unavailable"
 CONTROL_SCRIPT_NAMES = frozenset((
     "/monitor/control/manual-ztp",
     "/cgi-bin/manual-ztp-control",
 ))
 
 
+def _runtime_path(current_value, default_value, relative):
+    if current_value != default_value:
+        return current_value
+    return _http_root() / relative
+
+
 def control_request_guard():
-    """Require exact upstream authentication and routing for every request."""
-    if os.environ.get("CONTROL_REQUIRE_AUTH") != "1":
-        return False, "control authentication is not enforced"
-    if os.environ.get("AUTH_TYPE") != "Basic":
-        return False, "invalid authentication type"
-    if os.environ.get("REMOTE_USER") not in CONTROL_USERS:
-        return False, "invalid control user"
-    if os.environ.get("PATH_INFO", "") != "":
-        return False, "path info is not allowed"
-    if os.environ.get("SCRIPT_NAME") not in CONTROL_SCRIPT_NAMES:
-        return False, "invalid control route"
-    return True, ""
+    """Require exact upstream authentication, role, and routing via control_auth."""
+    root_str = str(_http_root())
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    try:
+        from tools.control_auth import cgi_request_guard
+    except Exception:
+        return False, CONTROL_AUTH_UNAVAILABLE_REASON
+    try:
+        allowed, reason, _status = cgi_request_guard(
+            os.environ,
+            allowed_script_names=CONTROL_SCRIPT_NAMES,
+            allow_head=False,
+        )
+    except Exception:
+        return False, CONTROL_AUTH_UNAVAILABLE_REASON
+    return allowed, reason
 
 
 def timestamp():
@@ -119,8 +151,11 @@ def post_control_guard():
 
 
 def process_state():
+    pid_file = _runtime_path(
+        PID_FILE, _DEFAULT_PID_FILE, "monitor/status/manual-ztp.pid",
+    )
     try:
-        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
         os.kill(pid, 0)
         return True, pid
     except PermissionError:
@@ -169,12 +204,16 @@ def _decode_queue(raw):
 
 
 def read_queue():
+    request_file = _runtime_path(
+        REQUEST_FILE, _DEFAULT_REQUEST_FILE,
+        "monitor/status/manual-ztp.request.json",
+    )
     try:
         flags = (
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_NOFOLLOW", 0)
         )
-        descriptor = os.open(REQUEST_FILE, flags)
+        descriptor = os.open(request_file, flags)
     except OSError:
         return []
     try:
@@ -195,11 +234,15 @@ def read_queue():
 def enqueue_request(
     hostname, action="trigger", operation_id="", trigger_id="", phase="preview",
 ):
+    request_file = _runtime_path(
+        REQUEST_FILE, _DEFAULT_REQUEST_FILE,
+        "monitor/status/manual-ztp.request.json",
+    )
     flags = (
         os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    descriptor = os.open(REQUEST_FILE, flags)
+    descriptor = os.open(request_file, flags)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         metadata = os.fstat(descriptor)
@@ -236,7 +279,11 @@ def enqueue_request(
 
 
 def status_with_queue():
-    status = normalize_status(read_json(STATUS_FILE, {}))
+    status_file = _runtime_path(
+        STATUS_FILE, _DEFAULT_STATUS_FILE,
+        "monitor/status/manual-ztp.status.json",
+    )
+    status = normalize_status(read_json(status_file, {}))
     devices = dict(status.get("devices") or {})
     for request in read_queue():
         hostname = str(request.get("hostname") or "")
@@ -293,9 +340,15 @@ def exact_preview_matches(device_status, operation_id, trigger_id):
 
 
 def main():
-    allowed, _reason = control_request_guard()
+    allowed, reason = control_request_guard()
     if not allowed:
-        respond({"error": "forbidden"}, "403 Forbidden")
+        if reason == CONTROL_AUTH_UNAVAILABLE_REASON:
+            status = "503 Service Unavailable"
+        elif reason == "method not allowed":
+            status = "405 Method Not Allowed"
+        else:
+            status = "403 Forbidden"
+        respond({"error": reason or "forbidden"}, status)
         return
     method = os.environ.get("REQUEST_METHOD", "GET").upper()
     if method == "POST":

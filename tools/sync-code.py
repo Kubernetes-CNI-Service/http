@@ -503,7 +503,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     del args.host_option
     del args.legacy_project
     del args.legacy_host
-    if args.runtime == "docker" and args.remote_root != "/var/www/html":
+    if args.runtime == "docker" and (args.remote_root.rstrip("/") or "/") != "/var/www/html":
         parser.error("--runtime docker requires --remote-root /var/www/html")
     return args
 
@@ -1240,7 +1240,13 @@ try:
         payload = payload[written:]
     os.fchmod(descriptor, stat.S_IMODE(current_meta.st_mode) if current_meta else 0o644)
     if current_meta is not None and hasattr(os, "fchown"):
-        os.fchown(descriptor, current_meta.st_uid, current_meta.st_gid)
+        if os.geteuid() == 0:
+            os.fchown(descriptor, current_meta.st_uid, current_meta.st_gid)
+        elif os.fstat(descriptor).st_gid != current_meta.st_gid:
+            try:
+                os.fchown(descriptor, -1, current_meta.st_gid)
+            except PermissionError:
+                pass
     os.fsync(descriptor)
 finally:
     os.close(descriptor)
