@@ -106,41 +106,43 @@ class SwitchStatusCronWorkflowTest(UfmCronCase):
 
 
 class CronWiringTest(unittest.TestCase):
-    """The switch-status call in cron.sh: production only, after the page, before the REQ7 sync, and each type
+    """The switch-status call in collector-cron.py: production only, after the page, before the REQ7 sync, and each type
     reads the archive its own collector published in this run."""
 
     def setUp(self):
-        self.source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
+        self.source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
 
-    def function(self, name):
-        match = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}", self.source, re.MULTILINE | re.DOTALL)
+    def method(self, name):
+        match = re.search(rf"^    def {name}\(.*?\n(.*?)(?=^    def |\Z)", self.source, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(match, name)
         return match.group(1)
 
     def test_each_collector_publishes_the_archive_its_type_is_given(self):
-        calls = dict(re.findall(r'^\s*(?:\[\[[^\]]*\]\] && )?switch_status (\w+) "\$(\w+)"', self.source, re.MULTILINE))
-        self.assertEqual(calls, {"eth": "ETH_ARCHIVE", "ib": "IB_INFO_ARCHIVE", "nvl": "NV_INFO_ARCHIVE",
-                                 "ufm": "UFM_INFO_ARCHIVE"})
-        for collector, variable in (("collect_eth_info", "ETH_ARCHIVE"), ("collect_ib_info", "IB_INFO_ARCHIVE"),
-                                    ("collect_nv_info", "NV_INFO_ARCHIVE"), ("ufm_info_fetch", "UFM_INFO_ARCHIVE")):
+        calls = dict(re.findall(r'self\.switch_status\("(\w+)",\s*self\.(\w+),', self.source))
+        self.assertEqual(calls, {"eth": "eth_archive", "ib": "ib_info_archive", "nvl": "nv_info_archive",
+                                 "ufm": "ufm_info_archive"})
+        for collector, attr in (("collect_eth_info", "eth_archive"), ("collect_ib_info", "ib_info_archive"),
+                                ("collect_nv_info", "nv_info_archive"), ("ufm_info_fetch", "ufm_info_archive")):
             with self.subTest(collector=collector):
-                body = self.function(collector)
-                published = body.index('archive_collection_dir')
-                assigned = re.search(rf"^\s*{variable}=", body, re.MULTILINE)
-                self.assertIsNotNone(assigned, f"{collector} never sets {variable}")
+                body = self.method(collector)
+                published = body.index("self.archive_collection_dir(")
+                assigned = re.search(rf"^\s*self\.{attr}\s*=", body, re.MULTILINE)
+                self.assertIsNotNone(assigned, f"{collector} never sets self.{attr}")
                 self.assertGreater(assigned.start(), published, "set only once the archive is published")
-                self.assertEqual(len(re.findall(rf"^\s*{variable}=", self.source, re.MULTILINE)), 2,
-                                 f"{variable}: declared empty once, set by {collector} only")
+                self.assertEqual(len(re.findall(rf"^\s*self\.{attr}(?::\s*str)?\s*=", self.source, re.MULTILINE)), 2,
+                                 f"self.{attr}: declared empty once, set by {collector} only")
 
     def test_production_only_after_the_page_and_before_the_sync(self):
-        block = re.search(r'^if \[\[ "\$\{COLLECTION_ENV:-prod\}" == prod \]\]; then\n((?:    .*\n)+?)fi\n',
-                          self.source[self.source.index("switch_status() {"):], re.MULTILINE)
-        self.assertIsNotNone(block)
-        self.assertEqual(block.group(1).count("switch_status "), 4)
-        start = self.source.index("switch_status() {")
-        self.assertLess(self.source.index('python3 "$HTML_GENERATOR"'), start)
-        self.assertLess(start, self.source.index("ISSUE_TRACKER_SYNC="))
-        self.assertIn('[[ -s "$UFM_CANDIDATES" ]] && switch_status ufm', block.group(1),
+        exec_body = self.method("execute")
+        html_pos = exec_body.index("html_generator, html_flag")
+        status_pos = exec_body.index("# Domain 10: Switch status")
+        sync_pos = exec_body.index("# Domain 11: Issue Tracker sync")
+        self.assertLess(html_pos, status_pos)
+        self.assertLess(status_pos, sync_pos)
+        status_block = exec_body[status_pos:sync_pos]
+        self.assertIn('if env_scope == "prod":', status_block)
+        self.assertEqual(status_block.count("self.switch_status("), 4)
+        self.assertIn("if self.ufm_candidates:", status_block,
                       "every planned UFM, also when key preparation failed on all of them")
 
 

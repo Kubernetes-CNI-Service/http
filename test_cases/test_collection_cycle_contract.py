@@ -1106,13 +1106,27 @@ class CollectionCycleContractTests(unittest.TestCase):
 
 
 class EthernetCollectionResultContractTests(unittest.TestCase):
-    def test_multibyte_failure_reason_is_bounded_by_utf8_bytes(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        self.assertEqual(1, source.count("emit_collection_result() {"))
-        body = source.split("emit_collection_result() {", 1)[1]
-        self.assertEqual(1, body.count("<<'PY'\n"))
-        program = body.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    @staticmethod
+    def _run_emit_result(planned: Path, failures: Path) -> subprocess.CompletedProcess[str]:
+        driver = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('cc_res', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "pl = [l.strip() for l in Path(sys.argv[2]).read_text(encoding='utf-8').splitlines() if l.strip()]\n"
+            "fl = [tuple(l.rstrip('\\n').split('\\t', 2)) for l in Path(sys.argv[3]).read_text(encoding='utf-8').splitlines() if l.strip()]\n"
+            "payload, rc = mod.build_collection_result_payload(pl, fl)\n"
+            "print('[HTTP_ZTP_TASK_RESULT] ' + json.dumps(payload, ensure_ascii=False, separators=(',', ':')))\n"
+            "raise SystemExit(rc)\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(ROOT / "monitor/collector-cron.py"), str(planned), str(failures)],
+            text=True, capture_output=True, check=False,
+        )
 
+    def test_multibyte_failure_reason_is_bounded_by_utf8_bytes(self):
         reason = "界" * 1200
         self.assertEqual(3600, len(reason.encode("utf-8")))
         self.assertGreater(len(reason[:1024].encode("utf-8")), 1024)
@@ -1123,10 +1137,7 @@ class EthernetCollectionResultContractTests(unittest.TestCase):
             failures.write_text(
                 f"leaf-a\tcollection\t{reason}\n", encoding="utf-8",
             )
-            completed = subprocess.run(
-                [sys.executable, "-c", program, str(planned), str(failures)],
-                text=True, capture_output=True, check=False,
-            )
+            completed = self._run_emit_result(planned, failures)
 
         self.assertEqual(0, completed.returncode, completed.stderr)
         prefix = "[HTTP_ZTP_TASK_RESULT] "
@@ -1140,9 +1151,6 @@ class EthernetCollectionResultContractTests(unittest.TestCase):
         self.assertEqual(1023, len(stored.encode("utf-8")))
 
     def test_failure_reason_preserves_whole_three_and_four_byte_characters_at_limit(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        body = source.split("emit_collection_result() {", 1)[1]
-        program = body.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         cases = (
             ("three-byte-straddle", "a" * 1022 + "界" + "tail", "a" * 1022, 1022),
             ("four-byte-straddle", "a" * 1021 + "😀" + "tail", "a" * 1021, 1021),
@@ -1154,10 +1162,7 @@ class EthernetCollectionResultContractTests(unittest.TestCase):
                 failures = Path(directory) / "failures"
                 planned.write_text("leaf-a\nleaf-b\n", encoding="utf-8")
                 failures.write_text(f"leaf-a\tcollection\t{reason}\n", encoding="utf-8")
-                completed = subprocess.run(
-                    [sys.executable, "-c", program, str(planned), str(failures)],
-                    text=True, capture_output=True, check=False,
-                )
+                completed = self._run_emit_result(planned, failures)
                 self.assertEqual(0, completed.returncode, completed.stderr)
                 prefix = "[HTTP_ZTP_TASK_RESULT] "
                 self.assertTrue(completed.stdout.startswith(prefix), completed.stdout)

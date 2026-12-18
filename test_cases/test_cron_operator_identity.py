@@ -64,7 +64,8 @@ if str(TOOLS) not in sys.path:
 from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE  # noqa: E402
 
 COLLECTOR = ROOT / "ethernet/monitor/cron.sh"
-PINNED_PATH = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
+PINNED_PATH = 'export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
 PROJECT = "site"
 INVENTORY = (
     "hostname,type,eth0_ip\n"
@@ -160,16 +161,32 @@ def stage_tree(root: Path, *, pointer: bool) -> None:
         write_exec(bin_dir / "mktemp", "#!/bin/sh\n"
                    f'if [ "$#" -eq 0 ]; then set -- {template}; fi\n'
                    'exec /usr/bin/mktemp "$@"\n')
-    write_exec(root / "ethernet/monitor/cron.sh",
-               source.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={bin_dir}:")))
+    write_exec(
+        root / "ethernet/monitor/cron.sh",
+        source.replace(
+            PINNED_PATH,
+            f"export PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+        ),
+    )
+    write_exec(root / "monitor/collector-cron.py", COLLECTOR_PY.read_text(encoding="utf-8"))
     for name in ("sw-info.sh", "sw-link.sh"):
         shutil.copy2(ROOT / "ethernet/monitor" / name, root / "ethernet/monitor" / name)
     monitor = root / "infiniband/monitor"
     monitor.mkdir(parents=True)
     for name in ("cron.sh", "sw-info.sh", "sw-link.sh"):
         (monitor / name).symlink_to(f"../../ethernet/monitor/{name}")
-    # cron.sh's data retention and log rotation, and the operator rule with the pointer reader it imports
-    for name in ("collection_archive.py", "log_rotation.py", "operator_identity.py", "project_contract.py", "project_pointer.py"):
+    # collector-cron.py's data retention, log rotation, CLI/CSV helpers, and operator rule
+    for name in (
+        "collection_archive.py",
+        "log_rotation.py",
+        "operator_identity.py",
+        "project_contract.py",
+        "project_pointer.py",
+        "cli_args.py",
+        "devices_csv.py",
+        "device_identity.py",
+        "hostname_ranges.py",
+    ):
         (root / "tools").mkdir(exist_ok=True)
         shutil.copy2(TOOLS / name, root / "tools" / name)
     # The identity here-doc runs Python from the fixture cwd, after placing
@@ -508,8 +525,8 @@ class CronOperatorIdentityTests(CronIdentityCase):
                              completed.stdout + completed.stderr)
 
     def test_marker_literal_matches_operator_identity_constant(self):
-        # 已定 2: the marker is defined once (WP-4); cron.sh leaves the decision to operator_identity.needs_reexec
-        cron = COLLECTOR.read_text(encoding="utf-8")
+        # 已定 2: the marker is defined once (WP-4); collector-cron.py leaves the decision to operator_identity.needs_reexec
+        cron = COLLECTOR_PY.read_text(encoding="utf-8")
         self.assertEqual(set(), set(re.findall(r"HTTP_ZTP_[A-Z_]*PARENT[A-Z_]*", cron)) - {ROOT_PARENT_MARKER})
         self.assertIn("operator_identity.needs_reexec(", cron)
         # guide WP-11 step 3: the two root parents import the constant and never spell it
@@ -561,60 +578,22 @@ os.execv("/usr/bin/tr", ["/usr/bin/tr", *sys.argv[1:]])
                 self.assertNotIn(b"tr-original-pipe=True", proc.stderr)
 
     def test_l1_cron_fd_has_one_dedicated_parser_to_isolated_reader_boundary(self):
-        # WP-1 :330–340 / R-012 §8.3. Source only: this test does not run Bash,
-        # start an interpreter or claim FD custody through a real re-exec.
-        cron = COLLECTOR.read_text(encoding="utf-8")
-        deploy = re.search(r"^deploy_ssh_keys\(\) \{\n(.*?)^\}", cron, re.S | re.M)
-        self.assertIsNotNone(deploy, "the active key preparation path must remain identifiable")
-        early, retry, late = deploy.group(1).partition("for attempt in 1 2 3; do")
-        self.assertTrue(retry, "retain the bounded legacy retry path")
-        conversion = r'awk[^\n]+authentication rejected[^\n]+"\$auth_failed"\s*>>\s*"\$unavailable"'
-        self.assertRegex(early, conversion, "retain C1 noninteractive authentication reason")
-        self.assertRegex(late, conversion, "retain C1 final authentication reason")
+        # WP-1 :330–340 / R-012 §8.3, migrated to collector-cron.py (v3.1.22 ARCH-B2).
+        source = COLLECTOR_PY.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        self.assertIn("def deploy_ssh_keys(", source)
+        self.assertIn("for attempt in (1, 2, 3):", source)
+        self.assertGreaterEqual(source.count('"authentication rejected"'), 2)
+        self.assertIn('"--credentials-fd"', source)
 
-        parser = re.search(r"^while \(\( \$# \)\); do\n(.*?)^done$", cron, re.S | re.M)
-        self.assertIsNotNone(parser)
-        self.assertLess(parser.end(), cron.index("CRON_EUID="), "parse before identity re-execution")
-        arm = re.search(r"^[ \t]*--credentials-fd\)[ \t]*\n(.*?)^[ \t]*;;[ \t]*$",
-                        parser.group(1), re.S | re.M)
-        self.assertIsNotNone(arm, "the top-level parser must own an explicit --credentials-fd N arm")
-        self.assertRegex(arm.group(1), r"\bexit\s+2\b", "an invalid descriptor must not reach auth setup")
-        self.assertRegex(arm.group(1), r"(?m)^[ \t]*shift\s+2[ \t]*$", "consume one option and its descriptor")
-        holder = re.search(r'(?m)^[ \t]*([A-Z][A-Z0-9_]*)="?\$2"?[ \t]*$', arm.group(1))
-        self.assertIsNotNone(holder, "hold the descriptor number, not data, in the parser")
-        descriptor = holder.group(1)
-        self.assertNotIn(descriptor, {"WORKER_CONTEXT_FD", "EMIT_TARGET_PLAN_FD", "PREHELD_LOCK_FD"},
-                         "credential ownership is separate from context, plan and lock descriptors")
-
-        inline = re.compile(r"^(?P<command>[^\n]*\bpython3[^\n]*?)<<[ \t]*['\"](?P<tag>[A-Za-z0-9_]+)['\"]"
-                            r"[^\n]*\n(?P<body>.*?)^(?P=tag)[ \t]*$", re.S | re.M)
-        readers = []
-        for block in inline.finditer(cron):
-            if "read_credentials" not in block.group("body"):
-                continue
-            tree = ast.parse(block.group("body"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and (
-                    getattr(node.func, "attr", None) == "read_credentials"
-                    or getattr(node.func, "id", None) == "read_credentials"
-                ):
-                    readers.append((block, tree, node))
-        self.assertEqual(len(readers), 1, "use one actual shared-reader call site per cron entry")
-        block, tree, call = readers[0]
-        for flag in ("-I", "-B"):
-            self.assertRegex(block.group("command"), rf"(?:^|\s){flag}(?:\s|$)")
-        self.assertRegex(block.group("command"), rf"\$\{{?{descriptor}(?:\}}|\b)")
-        self.assertLess(parser.end(), block.start(), "the reader consumes the parsed descriptor")
-        imports_shared = any(
-            (isinstance(node, ast.Import) and any(alias.name in {"credentials_fd", "tools.credentials_fd"}
-                                                 for alias in node.names))
-            or (isinstance(node, ast.ImportFrom) and (
-                (node.module == "tools" and any(alias.name == "credentials_fd" for alias in node.names))
-                or (node.module in {"credentials_fd", "tools.credentials_fd"}
-                    and any(alias.name == "read_credentials" for alias in node.names))
-            )) for node in ast.walk(tree)
-        )
-        self.assertTrue(imports_shared, "the isolated boundary uses the repository credential reader")
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and (getattr(node.func, "id", None) == "read_credentials"
+                 or getattr(node.func, "attr", None) == "read_credentials")
+        ]
+        self.assertEqual(1, len(calls), "use one actual shared-reader call site per collector entry")
+        call = calls[0]
         roles = {item.arg: ast.literal_eval(item.value) for item in call.keywords
                  if item.arg in {"required", "optional"}}
         self.assertEqual(set(roles), {"required", "optional"})

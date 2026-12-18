@@ -60,7 +60,7 @@ WORKER = load_script(
 )
 LOAD = M3.LOAD
 AREAS = ("ethernet", "infiniband", "nvlink")
-PINNED_PATH = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+PINNED_PATH = 'export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
 SUDO_NAMES = ("SUDO_USER", "SUDO_UID", "SUDO_GID", operator_identity.ROOT_PARENT_MARKER)
 
 # flock(1) is absent on macOS.  The stand-in locks the inherited descriptor the way util-linux does (-n, -w
@@ -316,9 +316,14 @@ class CollectionLockOwnerTests(_LockTree, unittest.TestCase):
         (fixture_bin / "flock").write_text(FLOCK.replace("{python}", sys.executable), encoding="utf-8")
         (fixture_bin / "flock").chmod(0o755)
         (root / "ethernet/monitor/cron.sh").write_text(
-            source.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={fixture_bin}:")),
+            source.replace(
+                PINNED_PATH,
+                f"export PATH={fixture_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+            ),
             encoding="utf-8",
         )
+        (root / "monitor").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "monitor/collector-cron.py", root / "monitor/collector-cron.py")
         # A tree with a pointer carries the operator rule modules cron.sh's identity step reads (WP-11).
         (root / "tools").mkdir()
         for name in ("operator_identity.py", "project_contract.py", "project_pointer.py"):

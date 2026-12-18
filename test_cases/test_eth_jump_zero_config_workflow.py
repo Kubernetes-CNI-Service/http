@@ -158,6 +158,8 @@ class EthJumpZeroConfigWorkflowTests(unittest.TestCase):
         for family, csv_name, type_filter in cases:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as name:
                 root = Path(name)
+                (root / "monitor").mkdir(parents=True)
+                shutil.copy2(ROOT / "monitor/collector-cron.py", root / "monitor/collector-cron.py")
                 monitor = root / family
                 monitor.mkdir(parents=True)
                 shutil.copy2(ROOT / "ethernet/monitor/cron.sh", monitor / "cron.sh")

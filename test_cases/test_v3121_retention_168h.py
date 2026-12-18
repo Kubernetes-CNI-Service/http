@@ -52,10 +52,11 @@ if str(ROOT / "tools") not in sys.path:
 
 COLLECTION_ARCHIVE = ROOT / "tools/collection_archive.py"
 CRON_SH = ROOT / "ethernet/monitor/cron.sh"
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
 ETH_POST_COLLECT = ROOT / "ethernet/monitor/post-collect.py"
 SWITCH_STATUS = ROOT / "monitor/issue-tracker/switch-status.py"
 ISSUE_TRACKER_SYNC = ROOT / "monitor/issue-tracker/issue-tracker-sync.py"
-PINNED_PATH = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+PINNED_PATH = 'export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
 SEP = "#" * 60
 
 
@@ -252,9 +253,9 @@ class Retention168hDirectAndWorkflowTests(unittest.TestCase):
         self.assertEqual("20261218-1004.csv", kept_csvs[0])
         self.assertEqual("20261218-1011.csv", kept_csvs[-1])
 
-        # Verify cron.sh declares RETAIN_DAYS=8 (>=8 for 168h) and passes it to collection_archive.py.
-        cron_src = CRON_SH.read_text(encoding="utf-8")
-        self.assertIn("RETAIN_DAYS=8", cron_src)
+        # Verify collector-cron.py declares RETAIN_DAYS = 8 (>=8 for 168h) and passes it to collection_archive.py.
+        cron_src = COLLECTOR_PY.read_text(encoding="utf-8")
+        self.assertIn("RETAIN_DAYS = 8", cron_src)
 
 
 class FiveStateStatusAndR7BundleRollbackTests(unittest.TestCase):
@@ -859,6 +860,9 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             "tools/finished_project_state.py",
             "tools/ztp_service_runtime.py",
             "tools/collection_archive.py",
+            "tools/cli_args.py",
+            "tools/devices_csv.py",
+            "monitor/collector-cron.py",
         ):
             dst = root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -867,7 +871,10 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
         shutil.copytree(ROOT / "monitor/templates", root / "monitor/templates")
 
         source_cron = CRON_SH.read_text(encoding="utf-8")
-        patched_cron = source_cron.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={bin_dir}:"))
+        patched_cron = source_cron.replace(
+            PINNED_PATH,
+            f"export PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+        )
         _write_exec(root / "ethernet/monitor/cron.sh", patched_cron)
         for area in ("infiniband", "nvlink"):
             (root / area / "monitor").mkdir(parents=True, exist_ok=True)

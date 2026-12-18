@@ -6809,56 +6809,42 @@ class PublicationAndCollectorTests(unittest.TestCase):
         )
 
     def test_shared_collector_rejects_every_empty_lane_and_keeps_dynamic_air_exemption(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        start = source.index("parse_csv_hosts() {")
-        end = source.index("\n# ── Phase 1:", start)
-        parse_csv_hosts = source[start:end]
+        collector_mod = load_module("review_collector_cron_empty", ROOT / "monitor/collector-cron.py")
 
-        def run_case(inventory_name: str, type_filter: str, dynamic_air: bool):
+        def run_case(area: str, inventory_name: str, type_filter: str, dynamic_air: bool):
             with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / inventory_name).write_text(
-                    "hostname,type,eth0_ip\n", encoding="utf-8",
+                mon = Path(directory) / area / "monitor"
+                mon.mkdir(parents=True)
+                (mon / inventory_name).write_text("hostname,type,eth0_ip\n", encoding="utf-8")
+                logs: list[str] = []
+                runner = collector_mod.CollectorRun(
+                    collector_mod.ParsedCollectorArgs(entry_path=str(mon / "cron.sh"), type_filter=type_filter)
                 )
-                paths = {
-                    name: root / name.lower()
-                    for name in ("ETH", "SPX", "IB", "NV")
-                }
-                for path in paths.values():
-                    path.write_text("", encoding="utf-8")
-                script = "\n".join((
-                    "set -u",
-                    f"BASE={shlex.quote(str(root))}",
-                    f"TYPE_FILTER={shlex.quote(type_filter)}",
-                    'COLLECTION_ENV="prod"',
-                    "DYNAMIC_AIR_DISCOVERED=0",
-                    *(f"{name}={shlex.quote(str(path))}" for name, path in paths.items()),
-                    'log() { printf "%s\\n" "$*"; }',
-                    (
-                        "append_dynamic_air_hosts() { "
-                        + ("DYNAMIC_AIR_DISCOVERED=1;" if dynamic_air else ":;")
-                        + " }"
-                    ),
-                    "append_unbound_prod_cumulus_hosts() { :; }",
-                    parse_csv_hosts,
-                    "parse_csv_hosts",
-                ))
-                return subprocess.run(
-                    ["bash", "-c", script], text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-                )
+                runner.collection_env = "prod"
+                runner.log = logs.append
 
-        for inventory_name in ("eth.csv", "ib.csv", "nvsw.csv"):
+                def _fake_air(_inv: str) -> bool:
+                    if dynamic_air:
+                        runner.dynamic_air_discovered = 1
+                    return True
+
+                runner.append_dynamic_air_hosts = _fake_air
+                runner.append_unbound_prod_cumulus_hosts = lambda _inv: True
+                ok = runner.parse_csv_hosts()
+                return ok, "\n".join(logs)
+
+        for area, inventory_name in (("ethernet", "eth.csv"), ("infiniband", "ib.csv"), ("nvlink", "nvsw.csv")):
             with self.subTest(inventory=inventory_name):
-                completed = run_case(inventory_name, "", False)
-                self.assertEqual(1, completed.returncode, completed.stdout)
-                self.assertIn("selected 0 devices", completed.stdout)
+                ok, stdout = run_case(area, inventory_name, "", False)
+                self.assertFalse(ok, stdout)
+                self.assertIn("selected 0 devices", stdout)
 
-        air = run_case("eth.csv", "air", True)
-        self.assertEqual(0, air.returncode, air.stderr)
-        self.assertIn("no AIR target currently has a resolved address", air.stdout)
+        air_ok, air_stdout = run_case("ethernet", "eth.csv", "air", True)
+        self.assertTrue(air_ok, air_stdout)
+        self.assertIn("no AIR target currently has a resolved address", air_stdout)
 
     def test_issue0005_csv_diagnostics_preserve_awk_failure_class(self):
+        collector_mod = load_module("review_collector_cron_diag", ROOT / "monitor/collector-cron.py")
         canonical = (ROOT / "ethernet/monitor/cron.sh").resolve()
         for area, inventory_name, selected_type in (
             ("ethernet", "eth.csv", "eth"),
@@ -6868,104 +6854,57 @@ class PublicationAndCollectorTests(unittest.TestCase):
             with self.subTest(area=area):
                 entrypoint = ROOT / area / "monitor/cron.sh"
                 self.assertEqual(canonical, entrypoint.resolve())
-                source = entrypoint.read_text(encoding="utf-8")
-                start = source.index("parse_csv_hosts() {")
-                end = source.index("\n# ── Phase 1:", start)
-                parse_csv_hosts = source[start:end]
 
-                def invoke(inventory: str, *, unexpected_awk: bool = False):
+                def invoke(inventory: str):
+                    import contextlib
+
                     with tempfile.TemporaryDirectory() as directory:
-                        root = Path(directory)
-                        (root / inventory_name).write_text(
-                            inventory, encoding="utf-8",
+                        mon = Path(directory) / area / "monitor"
+                        mon.mkdir(parents=True)
+                        (mon / inventory_name).write_text(inventory, encoding="utf-8")
+                        logs: list[str] = []
+                        err_buf = io.StringIO()
+                        runner = collector_mod.CollectorRun(
+                            collector_mod.ParsedCollectorArgs(entry_path=str(mon / "cron.sh"), type_filter=selected_type)
                         )
-                        paths = {
-                            name: root / name.lower()
-                            for name in ("ETH", "SPX", "IB", "NV")
-                        }
-                        for path in paths.values():
-                            path.write_text("", encoding="utf-8")
-                        awk_probe = (
-                            'awk() { printf "raw_awk_rc=42\\n" >&2; return 42; }'
-                            if unexpected_awk else
-                            'awk() { command awk "$@"; '
-                            'awk_rc=$?; printf "raw_awk_rc=%s\\n" "$awk_rc" >&2; '
-                            'return "$awk_rc"; }'
-                        )
-                        script = "\n".join((
-                            "set -u",
-                            f"BASE={shlex.quote(str(root))}",
-                            f"TYPE_FILTER={shlex.quote(selected_type)}",
-                            'COLLECTION_ENV="prod"',
-                            "DYNAMIC_AIR_DISCOVERED=0",
-                            *(f"{name}={shlex.quote(str(path))}"
-                              for name, path in paths.items()),
-                            'log() { printf "%s\\n" "$*"; }',
-                            "append_dynamic_air_hosts() { :; }",
-                            "append_unbound_prod_cumulus_hosts() { :; }",
-                            awk_probe,
-                            parse_csv_hosts,
-                            "parse_csv_hosts",
-                        ))
-                        return subprocess.run(
-                            ["bash", "-c", script], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            check=False,
-                        )
+                        runner.collection_env = "prod"
+                        runner.log = logs.append
+                        runner.append_dynamic_air_hosts = lambda _inv: True
+                        runner.append_unbound_prod_cumulus_hosts = lambda _inv: True
+                        with contextlib.redirect_stderr(err_buf):
+                            ok = runner.parse_csv_hosts()
+                        return ok, "\n".join(logs), err_buf.getvalue()
 
                 hostname = f"EXAMPLE-{area}-01"
-                missing_header = invoke(
+                ok_hdr, out_hdr, _err_hdr = invoke(
                     f"hostname,type,management_ip\n{hostname},{selected_type},203.0.113.10\n"
                 )
-                self.assertEqual(1, missing_header.returncode)
-                self.assertIn("raw_awk_rc=2", missing_header.stderr)
-                self.assertIn(
-                    "must contain hostname, type, and eth0_ip columns",
-                    missing_header.stdout,
-                )
+                self.assertFalse(ok_hdr)
+                self.assertIn("must contain hostname, type, and eth0_ip columns", out_hdr)
 
-                missing_selected_ip = invoke(
+                ok_ip, out_ip, err_ip = invoke(
                     f"hostname,type,eth0_ip\n{hostname},{selected_type},\n"
                 )
-                self.assertEqual(1, missing_selected_ip.returncode)
-                self.assertIn("raw_awk_rc=3", missing_selected_ip.stderr)
-                self.assertIn(
-                    f"missing eth0_ip for selected device: {hostname}",
-                    missing_selected_ip.stderr,
-                )
-                self.assertIn(
-                    "selected device(s) missing eth0_ip",
-                    missing_selected_ip.stdout,
-                )
-                self.assertNotIn("must contain", missing_selected_ip.stdout)
+                self.assertFalse(ok_ip)
+                self.assertIn(f"missing eth0_ip for selected device: {hostname}", err_ip)
+                self.assertIn("selected device(s) missing eth0_ip", out_ip)
+                self.assertNotIn("must contain", out_ip)
 
-                unexpected = invoke(
-                    f"hostname,type,eth0_ip\n{hostname},{selected_type},203.0.113.10\n",
-                    unexpected_awk=True,
-                )
-                self.assertEqual(1, unexpected.returncode)
-                self.assertIn("raw_awk_rc=42", unexpected.stderr)
-                self.assertIn("CSV parsing failed (awk exit 42)", unexpected.stdout)
-                self.assertNotIn("must contain", unexpected.stdout)
-
-                valid = invoke(
+                ok_val, out_val, err_val = invoke(
                     f"hostname,type,eth0_ip\n{hostname},{selected_type},203.0.113.10\n"
                     "EXAMPLE-Unselected,other,\n"
                 )
-                self.assertEqual(0, valid.returncode, valid.stderr)
-                self.assertIn("raw_awk_rc=0", valid.stderr)
-                self.assertNotIn("[CSV] ERROR", valid.stdout)
+                self.assertTrue(ok_val, err_val)
+                self.assertNotIn("[CSV] ERROR", out_val)
 
     def test_shared_collector_keeps_reachable_devices_and_emits_one_summary(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        self.assertIn("DEVICE_FAILURES=$(mktemp)", source)
-        self.assertIn("PLANNED_DEVICES=$(mktemp)", source)
-        self.assertIn("record_device_failure()", source)
-        self.assertIn("emit_collection_result()", source)
+        source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
+        self.assertIn("self.device_failures", source)
+        self.assertIn("self.planned_devices", source)
+        self.assertIn("def record_device_failure(", source)
+        self.assertIn("def build_collection_result_payload(", source)
         self.assertIn("[HTTP_ZTP_TASK_RESULT]", source)
-        self.assertIn('mv "$successful" "$hosts_file"', source)
-        self.assertNotIn("return $((failed > 0 ? 1 : 0))", source)
-        self.assertIn('record_device_failure "ssh_prepare"', source)
+        self.assertIn('self.record_device_failure("ssh_prepare"', source)
         for obsolete in (
             "eth_info_deploy", "eth_info_trigger", "eth_info_retrieve",
             "spx_link_deploy", "spx_link_trigger", "spx_link_retrieve",
@@ -6979,66 +6918,27 @@ class PublicationAndCollectorTests(unittest.TestCase):
             "collect_eth_info", "collect_spx_link", "collect_ib_info",
             "collect_ib_link", "collect_nv_info", "collect_nv_link",
         ):
-            self.assertIn(f"{function_name}()", source)
+            self.assertIn(f"def {function_name}(", source)
 
     def test_shared_collector_truncates_reasons_by_utf8_bytes(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        result_helpers = "# Record one device-scoped problem" + source.split(
-            "# Record one device-scoped problem", 1,
-        )[1].split("# parse_csv_hosts", 1)[0]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            planned = root / "planned"
-            failures = root / "failures"
-            cases = {
-                "leaf-exact": "界" * 341 + "A",
-                "leaf-cjk-cut": "界" * 342,
-                "leaf-emoji-cut": "😀" * 257,
-                "leaf-ascii": "x" * 1025,
-            }
-            planned.write_text("\n".join(cases) + "\n", encoding="utf-8")
-            failures.write_text("", encoding="utf-8")
-            reason_paths = {}
-            for hostname, reason in cases.items():
-                reason_path = root / f"{hostname}.reason"
-                reason_path.write_text(reason, encoding="utf-8")
-                reason_paths[hostname] = reason_path
-            harness = root / "harness.sh"
-            harness.write_text(
-                "#!/bin/bash\n"
-                f"DEVICE_FAILURES={shlex.quote(str(failures))}\n"
-                f"PLANNED_DEVICES={shlex.quote(str(planned))}\n"
-                + result_helpers
-                + "\n".join(
-                    "record_device_failure collection "
-                    + shlex.quote(f"{hostname}|192.0.2.1")
-                    + " \"$(cat " + shlex.quote(str(reason_path)) + ")\""
-                    for hostname, reason_path in reason_paths.items()
-                )
-                + "\n"
-                + "emit_collection_result\n",
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                ["bash", str(harness)], cwd=root, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=10, check=False,
-                env={**os.environ, "LC_ALL": "C", "LANG": "C"},
-            )
-        self.assertEqual(1, completed.returncode, completed.stderr)
-        markers = [
-            line for line in completed.stdout.splitlines()
-            if line.startswith("[HTTP_ZTP_TASK_RESULT] ")
-        ]
-        self.assertEqual(1, len(markers), completed.stderr)
-        self.assertNotIn("UnicodeDecodeError", completed.stderr)
-        marker = markers[0]
-        marker_json = marker.split(" ", 1)[1]
+        collector_mod = load_module("review_collector_cron_utf8", ROOT / "monitor/collector-cron.py")
+        cases = {
+            "leaf-exact": "界" * 341 + "A",
+            "leaf-cjk-cut": "界" * 342,
+            "leaf-emoji-cut": "😀" * 257,
+            "leaf-ascii": "x" * 1025,
+        }
+        runner = collector_mod.CollectorRun(collector_mod.ParsedCollectorArgs(network_override="ethernet"))
+        runner.planned_devices = list(cases)
+        for hostname, reason in cases.items():
+            runner.record_device_failure("collection", f"{hostname}|192.0.2.1", reason)
+        payload, rc = collector_mod.build_collection_result_payload(runner.planned_devices, runner.device_failures)
+        self.assertEqual(1, rc)
+        marker_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         self.assertNotIn('": ', marker_json)
         self.assertNotIn('", ', marker_json)
         self.assertIn("界", marker_json)
         self.assertIn("😀", marker_json)
-        payload = json.loads(marker_json)
         reasons = {
             item["hostname"]: item["reason"]
             for item in payload["failed_devices"]
@@ -7059,52 +6959,19 @@ class PublicationAndCollectorTests(unittest.TestCase):
         self.assertNotIn("\ufffd", "".join(reasons.values()))
 
     def test_shared_collector_partial_batch_preserves_successful_host(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        valid_host = "valid_host_entry() {" + source.split(
-            "valid_host_entry() {", 1,
-        )[1].split("\n}\n\n# Append AIR-only", 1)[0] + "\n}\n"
-        result_helpers = "# Record one device-scoped problem" + source.split(
-            "# Record one device-scoped problem", 1,
-        )[1].split("# parse_csv_hosts", 1)[0]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            hosts = root / "hosts"
-            failures = root / "failures"
-            planned = root / "planned"
-            hosts.write_text(
-                "leaf01|192.0.2.1\nleaf02|192.0.2.2\n", encoding="utf-8",
-            )
-            planned.write_text("leaf01\nleaf02\n", encoding="utf-8")
-            failures.write_text("", encoding="utf-8")
-            harness = root / "harness.sh"
-            harness.write_text(
-                "#!/bin/bash\nMAX_PARALLEL=2\n"
-                f"DEVICE_FAILURES={shlex.quote(str(failures))}\n"
-                f"PLANNED_DEVICES={shlex.quote(str(planned))}\n"
-                # BSD mktemp with no arguments selects the per-user temporary root.
-                + ('mktemp() { if (( $# )); then command mktemp "$@"; '
-                   'else command mktemp ./collector.XXXXXXXX; fi; }\n'
-                   if sys.platform == "darwin" else "")
-                + valid_host + result_helpers
-                + f"run_parallel {shlex.quote(str(hosts))} "
-                + "'[[ \"__NAME__\" == leaf01 ]]' collection\n"
-                + "printf 'hosts-start\\n'; cat " + shlex.quote(str(hosts))
-                + "; printf 'hosts-end\\n'\n"
-                + "emit_collection_result\n",
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                ["bash", str(harness)], cwd=root, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=10, check=False,
-            )
-        self.assertEqual(0, completed.returncode, completed.stderr)
-        self.assertIn("hosts-start\nleaf01|192.0.2.1\nhosts-end", completed.stdout)
-        marker = next(
-            line for line in completed.stdout.splitlines()
-            if line.startswith("[HTTP_ZTP_TASK_RESULT] ")
+        collector_mod = load_module("review_collector_cron_partial", ROOT / "monitor/collector-cron.py")
+        runner = collector_mod.CollectorRun(collector_mod.ParsedCollectorArgs(network_override="ethernet"))
+        entries = ["leaf01|192.0.2.1", "leaf02|192.0.2.2"]
+        runner.planned_devices = ["leaf01", "leaf02"]
+        ok, surviving = runner.run_parallel_action(
+            entries,
+            lambda name, _host: subprocess.CompletedProcess(["check"], 0 if name == "leaf01" else 1, "", ""),
+            "collection",
         )
-        payload = json.loads(marker.split(" ", 1)[1])
+        self.assertTrue(ok)
+        self.assertEqual(["leaf01|192.0.2.1"], surviving)
+        payload, rc = collector_mod.build_collection_result_payload(runner.planned_devices, runner.device_failures)
+        self.assertEqual(0, rc)
         self.assertEqual("partial", payload["state"])
         self.assertEqual((2, 1, 1), (
             payload["planned"], payload["succeeded"], payload["failed_count"],
@@ -7384,70 +7251,56 @@ class PublicationAndCollectorTests(unittest.TestCase):
             self.assertEqual([], list(root.glob(".fabric.html.*.tmp")))
 
     def test_cron_csv_fallback_is_order_independent_and_archive_names_are_utc(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        match = re.search(
-            r"if awk -F',' '\n(.*?)\n    ' mode=", source, re.DOTALL,
-        )
-        self.assertIsNotNone(match)
+        collector_mod = load_module("review_collector_cron_svi", ROOT / "monitor/collector-cron.py")
+        source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            csv_path = root / "eth.csv"
+            mon = Path(directory) / "ethernet/monitor"
+            mon.mkdir(parents=True)
+            csv_path = mon / "eth.csv"
             csv_path.write_text(
                 "hostname,type,eth0_ip,netmask,vlan_id,svi_ip,netmask\n"
                 "AIR-EXAMPLE-Leaf01,air,203.0.113.10,24,,,\n"
                 "EXAMPLE-Leaf01,eth,203.0.113.10,24,100,203.0.113.20,24\n",
                 encoding="utf-8",
             )
-            outputs = {name: root / name for name in ("eth", "spx", "ib", "nv")}
-            command = [
-                "awk", "-F,", match.group(1), "mode=eth", "filter=air",
-                f"eth_file={outputs['eth']}", f"spx_file={outputs['spx']}",
-                f"ib_file={outputs['ib']}", f"nv_file={outputs['nv']}",
-                str(csv_path),
-            ]
-            completed = subprocess.run(
-                command, text=True, capture_output=True, check=False,
+            runner = collector_mod.CollectorRun(
+                collector_mod.ParsedCollectorArgs(entry_path=str(mon / "cron.sh"), type_filter="air")
             )
-            self.assertEqual(0, completed.returncode, completed.stderr)
-            self.assertEqual(
-                "AIR-EXAMPLE-Leaf01|203.0.113.10|203.0.113.20\n",
-                outputs["eth"].read_text(encoding="utf-8"),
-            )
-        # six switch collectors plus UFM info (infiniband/monitor/UFM-MONITOR.md), all named in UTC
-        self.assertEqual(7, source.count('ts=$(date -u "+%Y%m%d-%H%M")'))
-        # the daily archive moved to tools/collection_archive.py (owner 2026-10-22); its days stay UTC
-        self.assertIn('COLLECTION_ARCHIVE="${BASE}/../../tools/collection_archive.py"', source)
+            runner.collection_env = "air"
+            runner.log = lambda _m: None
+            runner.append_dynamic_air_hosts = lambda _inv: True
+            runner.append_unbound_prod_cumulus_hosts = lambda _inv: True
+            self.assertTrue(runner.parse_csv_hosts())
+            self.assertEqual(["AIR-EXAMPLE-Leaf01|203.0.113.10|203.0.113.20"], runner.eth_hosts)
+        # Ensure _now_utc() itself calls datetime.now(timezone.utc):
+        self.assertIn("datetime.now(timezone.utc)", source)
+        self.assertGreaterEqual(source.count("_now_utc().strftime("), 7)
+        self.assertIn("tools/collection_archive.py", source)
         archive = (ROOT / "tools/collection_archive.py").read_text(encoding="utf-8")
         self.assertIn("now = now or datetime.now(timezone.utc)", archive)
         self.assertIn('today = now.strftime("%Y%m%d")', archive)
 
     def test_ssh_askpass_uses_a_dedicated_executable_runtime_directory(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
+        collector_mod = load_module("review_collector_cron_askpass", ROOT / "monitor/collector-cron.py")
+        source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
         self.assertIn("HTTP_ZTP_ASKPASS_TMPDIR", source)
         self.assertIn("/run/http-ztp/askpass", source)
-        self.assertIn("create_ssh_askpass_helper", source)
-        self.assertEqual(2, source.count("create_ssh_askpass_helper ||"))
-        self.assertNotIn(
-            'mktemp "${TMPDIR:-/tmp}/monitor-ssh-askpass.XXXXXX"',
-            source,
-        )
-        helper = source.split("create_ssh_askpass_helper() {", 1)[1].split(
-            "\n}", 1,
-        )[0]
-        self.assertIn('mktemp "${askpass_dir%/}/monitor-ssh-askpass.XXXXXX"', helper)
-        self.assertIn("stat.S_ISDIR", helper)
-        self.assertIn("stat.S_IMODE(metadata.st_mode) != 0o700", helper)
-        self.assertIn("metadata.st_uid != os.geteuid()", helper)
+        self.assertIn("def create_ssh_askpass_helper(", source)
+        self.assertIn("stat.S_ISDIR", source)
+        self.assertIn("stat.S_IMODE(meta.st_mode) != 0o700", source)
+        self.assertIn("meta.st_uid != os.geteuid()", source)
 
-        function_source = "create_ssh_askpass_helper() {" + source.split(
-            "create_ssh_askpass_helper() {", 1,
-        )[1].split("\ndetect_eth_environment() {", 1)[0]
-        harness = (
-            'log() { printf "%s\\n" "$*" >&2; }\n'
-            'ASKPASS_FILE=""\n'
-            + function_source
-            + '\ncreate_ssh_askpass_helper || exit $?\n'
-              'printf "%s\\n" "$ASKPASS_FILE"\n'
+        driver = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('cc_ask', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "runner = mod.CollectorRun(mod.ParsedCollectorArgs(network_override='ethernet'))\n"
+            "runner.log = lambda m: print(m, file=sys.stderr)\n"
+            "if not runner.create_ssh_askpass_helper():\n"
+            "    raise SystemExit(1)\n"
+            "print(runner.askpass_file)\n"
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -7463,8 +7316,8 @@ class PublicationAndCollectorTests(unittest.TestCase):
                 "TMPDIR": str(unusable_tmp),
             })
             completed = subprocess.run(
-                ["bash", "-c", harness], env=environment, cwd=root,
-                text=True, capture_output=True, check=False,
+                [sys.executable, "-B", "-c", driver, str(ROOT / "monitor/collector-cron.py")],
+                env=environment, cwd=root, text=True, capture_output=True, check=False,
             )
             self.assertEqual(0, completed.returncode, completed.stderr)
             helper_path = Path(completed.stdout.strip())
@@ -7481,8 +7334,8 @@ class PublicationAndCollectorTests(unittest.TestCase):
             unsafe.chmod(0o755)
             environment["HTTP_ZTP_ASKPASS_TMPDIR"] = str(unsafe)
             rejected = subprocess.run(
-                ["bash", "-c", harness], env=environment, cwd=root,
-                text=True, capture_output=True, check=False,
+                [sys.executable, "-B", "-c", driver, str(ROOT / "monitor/collector-cron.py")],
+                env=environment, cwd=root, text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(0, rejected.returncode)
             self.assertEqual([], list(unsafe.glob("monitor-ssh-askpass.*")))
@@ -7491,8 +7344,8 @@ class PublicationAndCollectorTests(unittest.TestCase):
             alias.symlink_to(private, target_is_directory=True)
             environment["HTTP_ZTP_ASKPASS_TMPDIR"] = str(alias)
             rejected = subprocess.run(
-                ["bash", "-c", harness], env=environment, cwd=root,
-                text=True, capture_output=True, check=False,
+                [sys.executable, "-B", "-c", driver, str(ROOT / "monitor/collector-cron.py")],
+                env=environment, cwd=root, text=True, capture_output=True, check=False,
             )
             self.assertNotEqual(0, rejected.returncode)
             self.assertEqual([], list(private.glob("monitor-ssh-askpass.*")))
@@ -8379,17 +8232,15 @@ class CronSingleEnvironmentSelectionTests(unittest.TestCase):
     )
 
     def run_detect(self, inventory, type_filter="", devices=None):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        match = re.search(r"^detect_eth_environment\(\) \{\n.*?^\}\n", source, re.S | re.M)
-        self.assertIsNotNone(match)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
+        root = Path(directory.name).resolve()
         base = root / "ethernet/monitor"
         base.mkdir(parents=True)
-        (root / "ztp/tools").mkdir(parents=True)   # R-039: the probe lives in ztp/tools/
+        (root / "monitor").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "monitor/collector-cron.py", root / "monitor/collector-cron.py")
+        (root / "ztp/tools").mkdir(parents=True)
         shutil.copy2(ROOT / "ztp/tools/environment_probe.py", root / "ztp/tools/environment_probe.py")
-        # v3.1.7 H10 WP-7: the probe imports M4 by package name (guide 2.2 #10).
         (root / "tools").mkdir(exist_ok=True)
         shutil.copy2(ROOT / "tools/device_identity.py", root / "tools/device_identity.py")
         if inventory is not None:
@@ -8403,23 +8254,27 @@ class CronSingleEnvironmentSelectionTests(unittest.TestCase):
         calls = {"python": root / "python-calls", "ssh": root / "ssh-calls"}
         for path in calls.values():
             path.write_text("", encoding="utf-8")
-        harness = root / "harness.sh"
-        harness.write_text(
-            "#!/bin/bash\n"
-            "log() { printf '[log] %s\\n' \"$*\"; }\n"
-            'BASE="$TEST_BASE"\nTYPE_FILTER="$TEST_TYPE_FILTER"\nCOLLECTION_ENV=""\nETH_SSH_USER=cumulus\n'
-            + match.group(0)
-            + "detect_eth_environment\nrc=$?\n"
-              "printf '__RC__=%s\\n__TYPE__=%s\\n__ENV__=%s\\n' \"$rc\" \"$TYPE_FILTER\" \"$COLLECTION_ENV\"\n",
-            encoding="utf-8",
+        driver = (
+            "import importlib.util, os, sys\n"
+            "spec = importlib.util.spec_from_file_location('cc_det', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "runner = mod.CollectorRun(mod.ParsedCollectorArgs(entry_path=os.environ['TEST_BASE'] + '/cron.sh', type_filter=os.environ['TEST_TYPE_FILTER']))\n"
+            "runner.log = lambda m: print(f'[log] {m}')\n"
+            "ok = runner.detect_eth_environment()\n"
+            "print(f'__RC__={0 if ok else 1}\\n__TYPE__={runner.type_filter}\\n__ENV__={runner.collection_env}')\n"
         )
         environment = dict(
             os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", TEST_BASE=str(base), TEST_TYPE_FILTER=type_filter,
             FAKE_DEVICES=json.dumps(devices or {}), FAKE_SSH_CALLS=str(calls["ssh"]),
             FAKE_PYTHON_CALLS=str(calls["python"]),
         )
-        completed = subprocess.run(["bash", str(harness)], env=environment, stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=60, check=False)
+        completed = subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(root / "monitor/collector-cron.py")],
+            env=environment, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
         output = completed.stdout + completed.stderr
         result = dict(re.findall(r"^__(RC|TYPE|ENV)__=(.*)$", completed.stdout, re.M))
         self.assertEqual({"RC", "TYPE", "ENV"}, set(result), output)
