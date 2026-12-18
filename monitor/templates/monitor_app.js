@@ -1,7 +1,9 @@
 // ── Auto-Refresh（两个 Status + 三个 Monitor 页面）──────────────────────────
 const TAB_NAMES = ['ztp','eth','etop','spx','itop','ibl','nvl','p2p','air'];
 const AUTO_REFRESH_TABS = new Set(['ztp','eth','spx','ibl','nvl']);
+const LINK_REFRESH_TABS = new Set(['spx', 'ibl', 'nvl']);
 const AUTO_REFRESH_KEY = 'network-monitor:auto-refresh';
+const LINK_REFRESH_MIGRATED_KEY = 'network-monitor:auto-refresh-v3117-migrated';
 const ACTIVE_TAB_KEY = 'network-monitor:active-tab';
 const SWITCH_VIEW_KEY = 'network-monitor:switch-view:' + window.location.pathname;
 const COLLAPSE_STATE_KEY = 'network-monitor:collapse-state:' + window.location.pathname;
@@ -13,7 +15,10 @@ const COLLAPSE_TOGGLE_SELECTOR = [
   'tr.grp',
 ].join(',');
 const autoRefreshSettings = Object.fromEntries(
-  Array.from(AUTO_REFRESH_TABS, tab => [tab, {enabled: tab !== 'eth', seconds: 15}])
+  Array.from(AUTO_REFRESH_TABS, tab => [
+    tab,
+    {enabled: tab !== 'eth', seconds: LINK_REFRESH_TABS.has(tab) ? 600 : 15},
+  ])
 );
 let autoRefreshTimer = null;
 let autoRefreshCountdownTimer = null;
@@ -146,6 +151,14 @@ function storageSet(key, value) {
   try { window.localStorage.setItem(key, value); } catch (_error) { /* unavailable */ }
 }
 
+function sessionGet(key) {
+  try { return window.sessionStorage.getItem(key); } catch (_error) { return null; }
+}
+
+function sessionSet(key, value) {
+  try { window.sessionStorage.setItem(key, value); } catch (_error) { /* unavailable */ }
+}
+
 function collapseEnvironment(element) {
   if (element.dataset.environment) return element.dataset.environment;
   let previous = element.previousElementSibling;
@@ -158,7 +171,7 @@ function collapseEnvironment(element) {
 }
 
 function collapseLabel(element) {
-  const title = element.querySelector?.('.topo-section-title');
+  const title = element.querySelector?.('.topo-section-title') || element.querySelector?.('.grp-title');
   const raw = title?.textContent || element.cells?.[0]?.textContent || element.textContent || '';
   return raw.replace(/[（(]\s*\d+(?:\s*\/\s*\d+)?(?:\s*台)?\s*[）)]\s*$/, '')
     .replace(/\s+/g, ' ').trim().toLowerCase();
@@ -232,6 +245,11 @@ function normalizeRefreshSeconds(value) {
   return Number.isFinite(parsed) ? Math.min(3600, Math.max(2, parsed)) : 15;
 }
 
+function normalizeLinkRefreshMinutes(value) {
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isFinite(parsed) ? Math.min(60, Math.max(1, parsed)) : 10;
+}
+
 function activeTabName() {
   return document.querySelector('.panel.active')?.id.replace(/^panel-/, '') || 'ztp';
 }
@@ -267,13 +285,19 @@ function setRefreshStatus(tab, text) {
 
 function syncRefreshControls() {
   document.querySelectorAll('.auto-refresh[data-refresh-tab]').forEach(control => {
-    const settings = refreshSettings(control.dataset.refreshTab);
+    const tab = control.dataset.refreshTab;
+    const settings = refreshSettings(tab);
     const toggle = control.querySelector('.auto-refresh-toggle');
     const seconds = control.querySelector('.auto-refresh-seconds');
+    const minutes = control.querySelector('.auto-refresh-minutes');
     if (toggle) toggle.checked = settings.enabled;
     if (seconds) {
       seconds.value = String(settings.seconds);
       seconds.disabled = !settings.enabled;
+    }
+    if (minutes) {
+      minutes.value = String(normalizeLinkRefreshMinutes(Math.round(settings.seconds / 60)));
+      minutes.disabled = !settings.enabled;
     }
   });
 }
@@ -313,17 +337,36 @@ function scheduleAutoRefresh() {
 
 function initAutoRefresh() {
   const saved = storageGet(AUTO_REFRESH_KEY);
+  const migrated = storageGet(LINK_REFRESH_MIGRATED_KEY) === '1';
   if (saved) {
     try {
       const settings = JSON.parse(saved);
-      for (const tab of AUTO_REFRESH_TABS) {
-        if (!settings[tab]) continue;
-        autoRefreshSettings[tab] = {
-          enabled: settings[tab].enabled !== false,
-          seconds: normalizeRefreshSeconds(settings[tab].seconds),
-        };
+      if (settings && typeof settings === 'object') {
+        for (const tab of AUTO_REFRESH_TABS) {
+          if (LINK_REFRESH_TABS.has(tab) && !migrated) continue;
+          if (!settings[tab]) continue;
+          if (LINK_REFRESH_TABS.has(tab)) {
+            const mins = normalizeLinkRefreshMinutes(Math.round((Number(settings[tab].seconds) || 600) / 60));
+            autoRefreshSettings[tab] = {
+              enabled: settings[tab].enabled !== false,
+              seconds: mins * 60,
+            };
+          } else {
+            autoRefreshSettings[tab] = {
+              enabled: settings[tab].enabled !== false,
+              seconds: normalizeRefreshSeconds(settings[tab].seconds),
+            };
+          }
+        }
       }
     } catch (_error) { /* use per-tab defaults */ }
+  }
+  if (!migrated) {
+    for (const tab of LINK_REFRESH_TABS) {
+      autoRefreshSettings[tab] = {enabled: true, seconds: 600};
+    }
+    storageSet(LINK_REFRESH_MIGRATED_KEY, '1');
+    saveRefreshSettings();
   }
   document.querySelectorAll('.auto-refresh-toggle').forEach(input => {
     input.addEventListener('change', event => {
@@ -339,6 +382,15 @@ function initAutoRefresh() {
       const tab = event.currentTarget.closest('.auto-refresh')?.dataset.refreshTab;
       if (!tab || !autoRefreshSettings[tab]) return;
       autoRefreshSettings[tab].seconds = normalizeRefreshSeconds(event.currentTarget.value);
+      saveRefreshSettings();
+      scheduleAutoRefresh();
+    });
+  });
+  document.querySelectorAll('.auto-refresh-minutes').forEach(input => {
+    input.addEventListener('change', event => {
+      const tab = event.currentTarget.closest('.auto-refresh')?.dataset.refreshTab;
+      if (!tab || !autoRefreshSettings[tab]) return;
+      autoRefreshSettings[tab].seconds = normalizeLinkRefreshMinutes(event.currentTarget.value) * 60;
       saveRefreshSettings();
       scheduleAutoRefresh();
     });
@@ -2255,68 +2307,382 @@ function initSwitchStatus() {
 
 
 // ── Tab2/3: 链路通用逻辑工厂 ─────────────────────────────────────────────────
+const MONITOR_LINK_META = __MONITOR_LINK_META__;
+const SWITCH_XLSX_PAYLOAD = __SWITCH_XLSX_PAYLOAD__;
+const BRINGUP_PROGRESS = __BRINGUP_PROGRESS__;
+
+// ── Switch Status XLSX 导出 ──────────────────────────────────────────────────
+const _XLSX_CRC_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function _crc32Bytes(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) {
+    c = _XLSX_CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  }
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function _xlsxColLetters(idx) {
+  let out = '', n = idx + 1;
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+function _xlsxSanitizeText(val) {
+  if (val === null || val === undefined) return '';
+  return String(val).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]/g, '');
+}
+
+function _xlsxNeedsQuotePrefix(text) {
+  if (!text) return false;
+  const trimmed = text.replace(/^ +/, '');
+  if (!trimmed) return false;
+  return ['=', '+', '-', '@', '\t', '\r', '\n'].includes(text[0])
+    || ['=', '+', '-', '@', '\t', '\r', '\n'].includes(trimmed[0]);
+}
+
+function _xlsxXmlEscape(text) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function _storeZipArchive(entries) {
+  const enc = new TextEncoder();
+  const files = entries.map(([name, body]) => {
+    const nameBytes = enc.encode(name);
+    const dataBytes = typeof body === 'string' ? enc.encode(body) : body;
+    return {nameBytes, dataBytes, crc: _crc32Bytes(dataBytes)};
+  });
+  let localSize = 0, centralSize = 0;
+  files.forEach(f => {
+    localSize += 30 + f.nameBytes.length + f.dataBytes.length;
+    centralSize += 46 + f.nameBytes.length;
+  });
+  const out = new Uint8Array(localSize + centralSize + 22);
+  const view = new DataView(out.buffer);
+  let pos = 0;
+  files.forEach(f => {
+    f.offset = pos;
+    view.setUint32(pos, 0x04034B50, true);
+    view.setUint16(pos + 4, 20, true);
+    view.setUint16(pos + 6, 0, true);
+    view.setUint16(pos + 8, 0, true);
+    view.setUint16(pos + 10, 0, true);
+    view.setUint16(pos + 12, 0x5C21, true);
+    view.setUint32(pos + 14, f.crc, true);
+    view.setUint32(pos + 18, f.dataBytes.length, true);
+    view.setUint32(pos + 22, f.dataBytes.length, true);
+    view.setUint16(pos + 26, f.nameBytes.length, true);
+    view.setUint16(pos + 28, 0, true);
+    pos += 30;
+    out.set(f.nameBytes, pos); pos += f.nameBytes.length;
+    out.set(f.dataBytes, pos); pos += f.dataBytes.length;
+  });
+  const centralStart = pos;
+  files.forEach(f => {
+    view.setUint32(pos, 0x02014B50, true);
+    view.setUint16(pos + 4, 20, true);
+    view.setUint16(pos + 6, 20, true);
+    view.setUint16(pos + 8, 0, true);
+    view.setUint16(pos + 10, 0, true);
+    view.setUint16(pos + 12, 0, true);
+    view.setUint16(pos + 14, 0x5C21, true);
+    view.setUint32(pos + 16, f.crc, true);
+    view.setUint32(pos + 20, f.dataBytes.length, true);
+    view.setUint32(pos + 24, f.dataBytes.length, true);
+    view.setUint16(pos + 28, f.nameBytes.length, true);
+    view.setUint16(pos + 30, 0, true);
+    view.setUint16(pos + 32, 0, true);
+    view.setUint16(pos + 34, 0, true);
+    view.setUint16(pos + 36, 0, true);
+    view.setUint32(pos + 38, 0, true);
+    view.setUint32(pos + 42, f.offset, true);
+    pos += 46;
+    out.set(f.nameBytes, pos); pos += f.nameBytes.length;
+  });
+  view.setUint32(pos, 0x06054B50, true);
+  view.setUint16(pos + 4, 0, true);
+  view.setUint16(pos + 6, 0, true);
+  view.setUint16(pos + 8, files.length, true);
+  view.setUint16(pos + 10, files.length, true);
+  view.setUint32(pos + 12, centralSize, true);
+  view.setUint32(pos + 16, centralStart, true);
+  view.setUint16(pos + 20, 0, true);
+  return out;
+}
+
+function buildSwitchXlsxBytes(xlsxPayload) {
+  const hdrs = (xlsxPayload?.headers || []).map(_xlsxSanitizeText);
+  const dataRows = (xlsxPayload?.rows || []).map(row => {
+    const arr = Array.from(row || [], _xlsxSanitizeText);
+    while (arr.length < hdrs.length) arr.push('—');
+    return arr.slice(0, hdrs.length);
+  });
+  const allRows = [hdrs, ...dataRows];
+  const lastCol = _xlsxColLetters(Math.max(0, hdrs.length - 1));
+  const dimRef = `A1:${lastCol}${allRows.length}`;
+  const rowXml = allRows.map((cells, rIdx) => {
+    const rowNum = rIdx + 1;
+    const isHdr = rowNum === 1;
+    const cellXml = cells.map((rawVal, cIdx) => {
+      const txt = rawVal !== '' ? rawVal : (isHdr ? '' : '—');
+      const styleIdx = isHdr ? 0 : (_xlsxNeedsQuotePrefix(txt) ? 2 : 1);
+      const ref = `${_xlsxColLetters(cIdx)}${rowNum}`;
+      return `<c r="${ref}" s="${styleIdx}" t="inlineStr"><is><t xml:space="preserve">${_xlsxXmlEscape(txt)}</t></is></c>`;
+    }).join('');
+    return `    <row r="${rowNum}">${cellXml}</row>`;
+  }).join('\n');
+
+  const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">\n'
+    + '  <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>\n'
+    + '  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>\n'
+    + '  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>\n'
+    + '  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>\n'
+    + '  <cellXfs count="3">\n'
+    + '    <xf numFmtId="49" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>\n'
+    + '    <xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>\n'
+    + '    <xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" quotePrefix="1"/>\n'
+    + '  </cellXfs>\n'
+    + '  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>\n'
+    + '</styleSheet>\n';
+  const sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">\n'
+    + `  <dimension ref="${dimRef}"/>\n`
+    + '  <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>\n'
+    + `  <sheetData>\n${rowXml}\n  </sheetData>\n`
+    + `  <autoFilter ref="${dimRef}"/>\n`
+    + '</worksheet>\n';
+  const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+    + '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+    + '  <Default Extension="xml" ContentType="application/xml"/>\n'
+    + '  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>\n'
+    + '  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>\n'
+    + '  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>\n'
+    + '</Types>\n';
+  const rootRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+    + '</Relationships>\n';
+  const workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    + '<sheets><sheet name="Switch Status" sheetId="1" r:id="rId1"/></sheets>'
+    + '</workbook>\n';
+  const wbRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+    + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    + '</Relationships>\n';
+  return _storeZipArchive([
+    ['[Content_Types].xml', contentTypes],
+    ['_rels/.rels', rootRels],
+    ['xl/workbook.xml', workbookXml],
+    ['xl/_rels/workbook.xml.rels', wbRels],
+    ['xl/styles.xml', stylesXml],
+    ['xl/worksheets/sheet1.xml', sheetXml],
+  ]);
+}
+// ── END Switch Status XLSX 导出 ──────────────────────────────────────────────
+
+function downloadSwitchStatusXlsx() {
+  if (!SWITCH_XLSX_PAYLOAD?.rows?.length) return;
+  const bytes = buildSwitchXlsxBytes(SWITCH_XLSX_PAYLOAD);
+  const blob = new Blob([bytes], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const a = Object.assign(document.createElement('a'), {
+    href: URL.createObjectURL(blob),
+    download: SWITCH_XLSX_PAYLOAD.filename || 'switch-status.xlsx',
+  });
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
 function makeCtx(pfx) {
+  const sessionKey = 'network-monitor:link-ui:' + pfx;
+  const allProbs = pfx === 'nvl'
+    ? ['down', 'ber', 'flap']
+    : ['down', 'ber', 'flap', 'temp'];
   let badge = null;
-  let downOnly = false;
+  let activeProbs = new Set(allProbs);
+  let showMode = 'problems';
   let scol = -1, sdir = 1;
 
-  function filterBadge(cls) {
-    badge = (badge === cls) ? null : cls;
+  function syncToolbarUi() {
+    allProbs.forEach(probKey => {
+      const btn = document.getElementById(`${pfx}-prob-${probKey}`);
+      if (!btn) return;
+      const on = activeProbs.has(probKey);
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    const showSel = document.getElementById(pfx + '-show-sel');
+    if (showSel) {
+      if (activeProbs.size > 0) showSel.value = 'problems';
+      else showSel.value = showMode === 'changes' ? 'changes' : 'all';
+    }
     document.querySelectorAll('#' + pfx + '-topbar .bdg')
       .forEach(b => b.classList.remove('active'));
     if (badge)
       document.querySelector('#' + pfx + '-topbar .bdg-' + badge)?.classList.add('active');
+  }
+
+  function saveSessionState() {
+    sessionSet(sessionKey, JSON.stringify({
+      probs: Array.from(activeProbs),
+      showMode,
+      badge,
+    }));
+  }
+
+  function restoreSessionState() {
+    const raw = sessionGet(sessionKey);
+    if (!raw) {
+      activeProbs = new Set(allProbs);
+      showMode = 'problems';
+      badge = null;
+      syncToolbarUi();
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.probs)) {
+        throw new Error('invalid link state');
+      }
+      const validProbs = parsed.probs.filter(k => allProbs.includes(k));
+      activeProbs = new Set(validProbs);
+      showMode = activeProbs.size > 0
+        ? 'problems'
+        : (parsed.showMode === 'changes' ? 'changes' : 'all');
+      badge = ['chg', 'new', 'rm', 'same'].includes(parsed.badge) ? parsed.badge : null;
+    } catch (_error) {
+      activeProbs = new Set(allProbs);
+      showMode = 'problems';
+      badge = null;
+    }
+    syncToolbarUi();
+  }
+
+  function filterBadge(cls) {
+    badge = (badge === cls) ? null : cls;
+    saveSessionState();
+    syncToolbarUi();
     applyFilters();
   }
 
-  function toggleDown() {
-    downOnly = !downOnly;
-    document.getElementById(pfx + '-down-btn').classList.toggle('active', downOnly);
+  function toggleProblem(probKey) {
+    if (!allProbs.includes(probKey)) return;
+    if (activeProbs.has(probKey)) activeProbs.delete(probKey);
+    else activeProbs.add(probKey);
+    showMode = activeProbs.size > 0 ? 'problems' : 'all';
+    saveSessionState();
+    syncToolbarUi();
+    applyFilters();
+  }
+
+  function onShowSelectChange(mode) {
+    if (mode === 'problems') {
+      activeProbs = new Set(allProbs);
+      showMode = 'problems';
+    } else if (mode === 'changes') {
+      activeProbs.clear();
+      showMode = 'changes';
+    } else {
+      activeProbs.clear();
+      showMode = 'all';
+    }
+    saveSessionState();
+    syncToolbarUi();
     applyFilters();
   }
 
   function applyFilters() {
-    const q     = document.getElementById(pfx + '-search').value.toLowerCase();
-    const show  = document.getElementById(pfx + '-show-sel').value;
+    const q     = (document.getElementById(pfx + '-search')?.value || '').toLowerCase();
     const tbody = document.getElementById(pfx + '-tbody');
+    if (!tbody) return;
     const rows  = tbody.querySelectorAll('tr:not(.grp):not(.link-env)');
     let vis = 0, total = 0;
-    const devVis = {};
+    const devSearchBadgeHits = {};
+    const devMatchingPorts = {};
+    const hasProbFilter = activeProbs.size > 0;
+
     rows.forEach(tr => {
       const dev = tr.dataset.dev || '', port = tr.dataset.port || '';
       const cls = tr.className;
       const matchQ    = !q || dev.toLowerCase().includes(q) || port.toLowerCase().includes(q);
-      const matchShow = show !== 'changes' ||
+      const matchShow = showMode !== 'changes' ||
         cls.includes('r-chg') || cls.includes('r-new') || cls.includes('r-rm');
-      const matchDown = !downOnly || (tr.dataset.state || '').toLowerCase() === 'down';
       let matchBadge = true;
       if (badge === 'chg')  matchBadge = cls.includes('r-chg');
       if (badge === 'new')  matchBadge = cls.includes('r-new');
       if (badge === 'rm')   matchBadge = cls.includes('r-rm');
       if (badge === 'same') matchBadge =
         !cls.includes('r-chg') && !cls.includes('r-new') && !cls.includes('r-rm');
-      const ok = matchQ && matchShow && matchBadge && matchDown;
+
+      const baseOk = matchQ && matchShow && matchBadge;
+      if (baseOk) devSearchBadgeHits[dev] = (devSearchBadgeHits[dev] || 0) + 1;
+
+      const rowProbs = (tr.dataset.problems || '').split(' ').filter(Boolean);
+      const matchProb = !hasProbFilter || rowProbs.some(k => activeProbs.has(k));
+      const ok = baseOk && matchProb;
+
       total++;
-      if (tr.classList.contains('grp-hidden')) {
-        // 折叠行：不改变可见性，但仍需参与 devVis 判断以保留 group 标题
-        if (ok) devVis[dev] = true;
-        return;
-      }
+      // 筛选严格只控制 hidden，与折叠状态 grp-hidden 完全解耦；x 统计所有匹配行。
       tr.classList.toggle('hidden', !ok);
-      if (ok) { vis++; devVis[dev] = true; }
+      if (ok) {
+        vis++;
+        devMatchingPorts[dev] = (devMatchingPorts[dev] || 0) + 1;
+      }
     });
-    tbody.querySelectorAll('tr.grp').forEach(g =>
-      g.classList.toggle('hidden', !devVis[g.dataset.dev || '']));
+
+    // B4: 通过搜索/徽章但无选中问题类别端口的设备保留绿色标题与“当前没有问题端口（共 N 个端口）”；
+    // 被搜索或徽章排除的设备照常隐藏，绝不误标绿色。
+    tbody.querySelectorAll('tr.grp').forEach(g => {
+      const dev = g.dataset.dev || '';
+      const baseHits = devSearchBadgeHits[dev] || 0;
+      const probHits = devMatchingPorts[dev] || 0;
+      const noIssueBadge = g.querySelector('.grp-no-issue-badge');
+      if (probHits > 0) {
+        g.classList.remove('hidden', 'grp-no-issue');
+        noIssueBadge?.classList.add('hidden');
+      } else if (hasProbFilter && baseHits > 0) {
+        g.classList.remove('hidden');
+        g.classList.add('grp-no-issue');
+        noIssueBadge?.classList.remove('hidden');
+      } else {
+        g.classList.add('hidden');
+        g.classList.remove('grp-no-issue');
+        noIssueBadge?.classList.add('hidden');
+      }
+    });
+
     tbody.querySelectorAll('tr.link-env').forEach(env => {
       const name = env.dataset.environment || '';
       const hasVisible = Array.from(tbody.querySelectorAll('tr.grp')).some(
         group => group.dataset.environment === name && !group.classList.contains('hidden')
       );
-      const filtering = !!q || show !== 'all' || downOnly || badge !== null;
+      const filtering = !!q || showMode !== 'all' || hasProbFilter || badge !== null;
       env.classList.toggle('hidden', !hasVisible && filtering);
     });
-    document.getElementById(pfx + '-row-info').textContent =
-      `${vis} / ${total} 端口`;
+    const rowInfo = document.getElementById(pfx + '-row-info');
+    if (rowInfo) {
+      rowInfo.innerHTML =
+        `<span class="row-vis">${vis}</span> / <span class="row-total">${total}</span> 端口`;
+    }
   }
 
   function doSort(th, col, requestedDirection = null, persist = true) {
@@ -2398,25 +2764,27 @@ function makeCtx(pfx) {
     doSort(th, state.column, state.direction, false);
   }
 
-  function downloadCsv(changesOnly) {
-    const tbl = document.getElementById(pfx + '-tbl');
-    const ths = Array.from(tbl.querySelectorAll('thead th'));
-    const hdr = ths.map(th => '"' + th.textContent
-      .replace(/\r?\n/g,' ').replace(/"/g,'""').trim() + '"').join(',');
-    const lines = [hdr];
-    document.querySelectorAll(
-      '#' + pfx + '-tbody tr:not(.grp):not(.link-env):not(.hidden)'
-    ).forEach(tr => {
-      if (changesOnly) {
-        const c = tr.className;
-        if (!c.includes('r-chg') && !c.includes('r-new') && !c.includes('r-rm')) return;
-      }
-      lines.push(Array.from(tr.querySelectorAll('td'))
-        .map(td => '"' + td.textContent
-          .replace(/\r?\n/g,' ').replace(/"/g,'""').trim() + '"').join(','));
-    });
+  function _quoteCsvCells(cells) {
+    return cells.map(val => '"' + String(val ?? '')
+      .replace(/\r?\n/g, ' ').replace(/"/g, '""').trim() + '"').join(',');
+  }
+
+  function downloadCsv(problemsOnly) {
+    const meta = MONITOR_LINK_META?.[pfx];
+    const hdrs = Array.isArray(meta?.export_headers) ? meta.export_headers : [];
+    const rows = Array.isArray(meta?.export_rows)
+      ? [...meta.export_rows].sort((a, b) => Number(a.orig_idx) - Number(b.orig_idx))
+      : [];
+    const lines = [];
+    if (hdrs.length) {
+      lines.push(_quoteCsvCells(hdrs));
+      rows.forEach(item => {
+        if (problemsOnly && !item.has_problem) return;
+        lines.push(_quoteCsvCells(item.cells || []));
+      });
+    }
     const ts   = new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
-    const name = (changesOnly ? pfx + '-changes-' : pfx + '-export-') + ts + '.csv';
+    const name = (problemsOnly ? pfx + '-problems-' : pfx + '-export-') + ts + '.csv';
     const a = Object.assign(document.createElement('a'), {
       href: URL.createObjectURL(
         new Blob([lines.join('\r\n')], {type:'text/csv;charset=utf-8;'})),
@@ -2430,20 +2798,19 @@ function makeCtx(pfx) {
       g.addEventListener('click', () => {
         const dev = g.dataset.dev;
         const col = g.classList.toggle('collapsed');
+        // 收起严格只控制 grp-hidden，不修改筛选 hidden，确保计数与导出完全独立。
         document.querySelectorAll(
           '#' + pfx + '-tbody tr[data-dev="' + CSS.escape(dev) + '"]:not(.grp)'
         ).forEach(r => {
           r.classList.toggle('grp-hidden', col);
-          if (col) r.classList.add('hidden');
         });
-        if (!col) applyFilters();
       });
     });
   }
 
   return {
-    filterBadge, toggleDown, applyFilters, srt: doSort, downloadCsv,
-    initCollapse, restoreSort,
+    filterBadge, toggleProblem, onShowSelectChange, applyFilters, srt: doSort,
+    downloadCsv, initCollapse, restoreSort, restoreSessionState,
   };
 }
 
@@ -2545,6 +2912,9 @@ ibl.initCollapse();
 nvl.initCollapse();
 initCollapsePersistence();
 restoreSortState();
+spx.restoreSessionState();
+ibl.restoreSessionState();
+nvl.restoreSessionState();
 spx.applyFilters();
 ibl.applyFilters();
 nvl.applyFilters();

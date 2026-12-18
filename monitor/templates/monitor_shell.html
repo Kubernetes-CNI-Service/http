@@ -85,6 +85,7 @@
       <button id="btn-pie" class="vtbtn active" onclick="setView('pie')">饼图</button>
       <button id="btn-list" class="vtbtn"       onclick="setView('list')">列表</button>
     </div>
+    <button id="btn-export-xlsx" type="button" class="dl-btn" onclick="downloadSwitchStatusXlsx()"{{EXPORT_XLSX_DISABLED}}>⬇ 导出 XLSX</button>
   </div>
   <dialog id="yaml-backup-dialog" class="yaml-backup-dialog">
     <form onsubmit="submitYamlBackupDialog(event)">
@@ -100,6 +101,7 @@
       </menu>
     </form>
   </dialog>
+  {{BRINGUP_PROGRESS_BOARD}}
   {{SWITCH_NOTICES_BLOCK}}
   <div id="pie-view">
     {{SWITCH_PIES}}
@@ -139,21 +141,17 @@
              placeholder="设备名 / 端口…" oninput="spx.applyFilters()">
     </label>
     <label>显示：
-      <select id="spx-show-sel" onchange="spx.applyFilters()">
+      <select id="spx-show-sel" onchange="spx.onShowSelectChange(this.value)">
+        <option value="problems" selected>有问题行</option>
         <option value="all">全部</option>
         <option value="changes">仅变化行</option>
       </select>
     </label>
-    <label>高亮时间窗：
-      <select id="spx-hl-sel" onchange="spx.applyFilters()">
-        <option value="0">任意变化</option>
-        {{SPX_DIFF_OPTS}}
-      </select>
-    </label>
-    <button id="spx-down-btn" class="down-btn" onclick="spx.toggleDown()">Down Interfaces</button>
+    {{SPX_PROBLEM_BUTTONS}}
+    <span id="spx-snap-note" class="link-snap-note">{{SPX_SNAP_NOTE}}</span>
     <span id="spx-row-info" class="row-info"></span>
-    <button class="dl-btn" onclick="spx.downloadCsv(false)">⬇ 导出 CSV</button>
-    <button class="dl-btn" onclick="spx.downloadCsv(true)">⬇ 仅导出变化</button>
+    <button type="button" class="dl-btn" onclick="spx.downloadCsv(false)">⬇ 导出 CSV</button>
+    <button type="button" class="dl-btn" onclick="spx.downloadCsv(true)">⬇ 导出有问题</button>
   </div>
   <div id="spx-wrap" class="link-wrap">
     <table id="spx-tbl" class="link-tbl">
@@ -182,21 +180,17 @@
              placeholder="设备名 / 端口…" oninput="ibl.applyFilters()">
     </label>
     <label>显示：
-      <select id="ibl-show-sel" onchange="ibl.applyFilters()">
+      <select id="ibl-show-sel" onchange="ibl.onShowSelectChange(this.value)">
+        <option value="problems" selected>有问题行</option>
         <option value="all">全部</option>
         <option value="changes">仅变化行</option>
       </select>
     </label>
-    <label>高亮时间窗：
-      <select id="ibl-hl-sel" onchange="ibl.applyFilters()">
-        <option value="0">任意变化</option>
-        {{IBL_DIFF_OPTS}}
-      </select>
-    </label>
-    <button id="ibl-down-btn" class="down-btn" onclick="ibl.toggleDown()">Down Interfaces</button>
+    {{IBL_PROBLEM_BUTTONS}}
+    <span id="ibl-snap-note" class="link-snap-note">{{IBL_SNAP_NOTE}}</span>
     <span id="ibl-row-info" class="row-info"></span>
-    <button class="dl-btn" onclick="ibl.downloadCsv(false)">⬇ 导出 CSV</button>
-    <button class="dl-btn" onclick="ibl.downloadCsv(true)">⬇ 仅导出变化</button>
+    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(false)">⬇ 导出 CSV</button>
+    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(true)">⬇ 导出有问题</button>
   </div>
   <div id="ibl-wrap" class="link-wrap">
     <table id="ibl-tbl" class="link-tbl">
@@ -225,21 +219,17 @@
              placeholder="设备名 / 端口…" oninput="nvl.applyFilters()">
     </label>
     <label>显示：
-      <select id="nvl-show-sel" onchange="nvl.applyFilters()">
+      <select id="nvl-show-sel" onchange="nvl.onShowSelectChange(this.value)">
+        <option value="problems" selected>有问题行</option>
         <option value="all">全部</option>
         <option value="changes">仅变化行</option>
       </select>
     </label>
-    <label>高亮时间窗：
-      <select id="nvl-hl-sel" onchange="nvl.applyFilters()">
-        <option value="0">任意变化</option>
-        {{NVL_DIFF_OPTS}}
-      </select>
-    </label>
-    <button id="nvl-down-btn" class="down-btn" onclick="nvl.toggleDown()">Down Interfaces</button>
+    {{NVL_PROBLEM_BUTTONS}}
+    <span id="nvl-snap-note" class="link-snap-note">{{NVL_SNAP_NOTE}}</span>
     <span id="nvl-row-info" class="row-info"></span>
-    <button class="dl-btn" onclick="nvl.downloadCsv(false)">⬇ 导出 CSV</button>
-    <button class="dl-btn" onclick="nvl.downloadCsv(true)">⬇ 仅导出变化</button>
+    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(false)">⬇ 导出 CSV</button>
+    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(true)">⬇ 导出有问题</button>
   </div>
   <div id="nvl-wrap" class="link-wrap">
     <table id="nvl-tbl" class="link-tbl">

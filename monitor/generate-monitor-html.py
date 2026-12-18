@@ -45,6 +45,27 @@ MONITOR_TOOLS_DIR = _SCRIPT_PATH.parent / "tools"
 if str(MONITOR_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(MONITOR_TOOLS_DIR))
 from dot_to_html import convert as convert_dot_to_html
+try:
+    from switch_status_xlsx import (
+        DEFAULT_XLSX_HEADERS,
+        build_switch_xlsx_bytes,
+        build_switch_xlsx_filename,
+        format_switch_xlsx_row,
+    )
+except ImportError:
+    DEFAULT_XLSX_HEADERS = (
+        "分类", "主机名", "SN", "型号", "SW 版本", "BIOS 版本", "SSD 版本",
+        "ASIC 版本", "ASIC 温度", "PSU 温度", "PSU", "FAN", "CPU Use",
+        "Disk Use", "Mem Use", "NTP Sync", "接口", "BGP", "EVPN/MLAG Bond",
+        "健康", "Uptime", "采集",
+    )
+    def build_switch_xlsx_filename(scope: str, gen_time_slug: str) -> str:
+        s = scope if scope in {"prod", "air", "all"} else "all"
+        slug = re.sub(r"[^0-9-]", "", str(gen_time_slug or "")).strip("-") or "00000000-0000"
+        return f"switch-status-{s}-{slug}.xlsx"
+    def format_switch_xlsx_row(sw: dict, *, category_label: str, family: str, plans=None, planned_ports_fn=None) -> list[str]:
+        return [category_label, str(sw.get("hostname") or "—"), str(sw.get("serial") or "—"), *(["—"] * 19)]
+    build_switch_xlsx_bytes = None  # type: ignore[assignment]
 
 # ``generate-monitor-html.py`` may be invoked from the repository root, the
 # monitor directory, or a collector directory.  Resolve the repository root
@@ -55,6 +76,10 @@ if str(HTTP_ROOT) not in sys.path:
 TOOLS_ROOT = HTTP_ROOT / "tools"
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
+try:
+    import bringup_state as _bringup_state_mod
+except ImportError:
+    _bringup_state_mod = None  # type: ignore[assignment]
 from project_contract import (
     MIN_CONTINUOUS_INTERVAL_MINUTES,
     MAX_CONTINUOUS_INTERVAL_MINUTES,
@@ -105,12 +130,22 @@ ETH_MON_DIR  = BASE_DIR / "ethernet"
 IB_MON_DIR   = BASE_DIR / "infiniband"
 NV_MON_DIR   = BASE_DIR / "nvlink"
 ETH_INFO_DIR = ETH_MON_DIR / "eth-info"
+ETH_STATUS_DIR = ETH_MON_DIR / "eth-status"
 SPX_LINK_DIR = ETH_MON_DIR / "spx-link"
 IB_INFO_DIR  = IB_MON_DIR  / "ib-info"
+IB_STATUS_DIR = IB_MON_DIR / "ib-status"
 IBL_LINK_DIR = IB_MON_DIR  / "ib-link"
 UFM_INFO_DIR = IB_MON_DIR  / "ufm-info"
+UFM_STATUS_DIR = IB_MON_DIR / "ufm-status"
 NV_INFO_DIR  = NV_MON_DIR  / "nvsw-info"
+NV_STATUS_DIR = NV_MON_DIR / "nvsw-status"
 NVL_LINK_DIR = NV_MON_DIR  / "nvsw-link"
+_DEFAULT_STATUS_DIRS = {
+    "eth": ETH_STATUS_DIR,
+    "ib": IB_STATUS_DIR,
+    "ufm": UFM_STATUS_DIR,
+    "nvl": NV_STATUS_DIR,
+}
 OUTPUT       = BASE_DIR / "monitor.html"
 LOG_FILE     = BASE_DIR / "generate-monitor.log"
 GENERATION_LOCK = BASE_DIR / ".generate-monitor-html.lock"
@@ -4515,7 +4550,9 @@ def extract_nvlink_group(hostname: str) -> Optional[tuple[str, str]]:
 
 
 def switch_status_bucket(sw: dict) -> str:
-    """V2 三色：ok 绿；未采集（missing）黄；其余已采得值（含 unknown/N/A/空）红。"""
+    """V2 三色：ok 绿；Offline 或未采集（missing）黄；其余已采得值（含 unknown/N/A/空）红。"""
+    if str(sw.get("availability_state") or "") == "Offline":
+        return "offline"
     health = str(sw.get("health") or "").casefold()
     if health == "missing":
         return "offline"
@@ -5623,7 +5660,11 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     hostname  = escape(sw["hostname"])
     placement = switch_status_placement(sw, family)
     bucket    = switch_status_bucket(sw)
-    row_attrs = f'data-hn="{hostname.lower()}" data-hostname="{hostname}"'
+    avail     = str(sw.get("availability_state") or ("MISSING" if str(sw.get("health") or "").casefold() == "missing" else "Online"))
+    row_attrs = (
+        f'data-hn="{hostname.lower()}" data-hostname="{hostname}" '
+        f'data-availability="{escape(avail)}"'
+    )
     if placement is not None:
         row_attrs += (
             f' data-env="{escape(placement["env"])}" data-family="{placement["family"]}"'
@@ -5694,25 +5735,32 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
     uptime = escape(sw.get("uptime") or "—")
 
     h = sw["health"].lower()
-    h_cls = {"ok": "h-ok", "not ok": "h-err", "error": "h-err", "warning": "h-warn", "missing": "h-miss"}.get(h, "h-unk")
-    if sw["sw_type"] == "UFM":
-        h_lbl = "MISSING" if h == "missing" else (h.upper() if h else "N/A")
+    if avail == "Offline":
+        h_cls = "h-miss h-offline"
+        h_lbl = "Offline"
     else:
-        h_lbl = "OK" if h == "ok" else "NOT OK"
+        h_cls = {"ok": "h-ok", "not ok": "h-err", "error": "h-err", "warning": "h-warn", "missing": "h-miss"}.get(h, "h-unk")
+        if sw["sw_type"] == "UFM":
+            h_lbl = "MISSING" if h == "missing" else (h.upper() if h else "N/A")
+        else:
+            h_lbl = "OK" if h == "ok" else "NOT OK"
     # R-027 V2：红桶的普通交换机悬停显示采集原值；标签、h_cls 和 raw 都不改。
     health_title = ""
-    if bucket == "notok" and sw["sw_type"] != "UFM":
+    if avail == "Offline":
+        last_disp = str(sw.get("last_success_display") or sw.get("collect_time") or "—")
+        health_title = f' title="设备本轮未采得；上次成功：{escape(last_disp)}（旧数据）"'
+    elif bucket == "notok" and sw["sw_type"] != "UFM":
         raw_health = str(sw.get("health_raw") or sw.get("health") or "（空）")
         health_title = f' title="采集原值：{escape(raw_health)}"'
 
-    if h == "missing":
+    if h == "missing" and avail != "Offline":
         reason = escape(sw.get("collection_error") or "本批次未返回采集文件")
         attempted = bool(sw.get("collection_attempted", True))
         collection_label = "失败" if attempted else "未发起"
         collection_class = "collect-fail" if attempted else "collect-pending"
         missing_summary = (
-            "未采集到数据 — 设备可能已掉线"
-            if attempted else "未发起采集 — 待绑定或待人工识别"
+            "未采集到数据（MISSING · 记录期内尚无成功采集）"
+            if attempted else "未发起采集 — 待绑定或待人工识别（MISSING）"
         )
         collection_html = (
             f'<span class="collect-result {collection_class}">{collection_label} · {c_time}</span>'
@@ -5806,8 +5854,26 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         bgp_html = '<span class="na">N/A</span>'
     bond_html = render_bond_multihoming_summary(sw, compact=True)
 
+    if avail == "Offline":
+        last_disp = escape(str(sw.get("last_success_display") or sw.get("collect_time") or "—"))
+        elapsed_raw = str(sw.get("offline_elapsed_text") or "").strip()
+        elapsed_part = f"（已过 {escape(elapsed_raw)}）" if elapsed_raw else ""
+        attempt_disp = str(sw.get("collection_attempt_time") or "").strip()
+        attempt_prefix = f"{escape(attempt_disp)} " if attempt_disp else ""
+        reason_disp = escape(str(sw.get("collection_error") or "本轮未返回采集数据"))
+        collect_td = (
+            f'<td class="collect-cell">'
+            f'<span class="collect-result collect-fail">Offline · 上次成功 {last_disp}{elapsed_part}</span>'
+            f'<span class="collect-reason">旧数据（本轮 {attempt_prefix}未采得：{reason_disp}）</span>'
+            f'</td>'
+        )
+        row_cls_str = "lst-row lst-row-offline"
+    else:
+        collect_td = f'<td class="collect-cell"><span class="collect-result collect-ok">成功 · {c_time}</span></td>'
+        row_cls_str = "lst-row"
+
     return (
-        f'<tr class="lst-row" {row_attrs}>'
+        f'<tr class="{row_cls_str}" {row_attrs}>'
         f'<td class="lst-hn{hn_class}">{hostname}</td>'
         f'<td class="lst-num">{serial}</td>'
         f'<td class="lst-model">{model}</td>'
@@ -5830,7 +5896,7 @@ def render_sw_list_row(sw: dict, family: str = "", targets: Optional[dict] = Non
         f'{upgrade_cell}'
         f'<td class="lst-num"{health_title}><span class="h-badge {h_cls}">{h_lbl}</span></td>'
         f'<td class="lst-num">{uptime}</td>'
-        f'<td class="collect-cell"><span class="collect-result collect-ok">成功 · {c_time}</span></td>'
+        f'{collect_td}'
         f'</tr>\n'
     )
 
@@ -5868,9 +5934,429 @@ def build_switch_list_html(
     return html
 
 
+# ── Switch Status 5 态同源消费（.17 E4）+ XLSX 导出载荷（.17 E2）+ Bringup 只读看板（.20 BU2） ──
+
+_HISTORY_SCHEMA = "switch-device-history-v1"
+_STATUS_KIND_META = {
+    "eth": {"network": "ethernet", "sw_type": "ETH", "prod_types": {"eth", "eth_spx", "spx"}, "air_types": {"air"}},
+    "ib":  {"network": "infiniband", "sw_type": "IB", "prod_types": {"ib"}, "air_types": set()},
+    "ufm": {"network": "infiniband", "sw_type": "UFM", "prod_types": {"server_ufm"}, "air_types": set()},
+    "nvl": {"network": "nvlink", "sw_type": "NVL", "prod_types": {"nvl"}, "air_types": set()},
+}
+_SERIAL_PLACEHOLDERS = frozenset({
+    "", "na", "n/a", "none", "null", "tbd", "-", "unknown",
+    "not specified", "unspecified", "to be filled by o.e.m.", "default string",
+})
+_NON_AUTH_MACS = frozenset({"", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
+
+
+def _norm_serial(value: object) -> str:
+    text = str(value or "").strip()
+    return "" if text.casefold() in _SERIAL_PLACEHOLDERS else text
+
+
+def _norm_mgmt_mac(value: object) -> str:
+    try:
+        normalized = normalize_mac(str(value or ""))
+    except ValueError:
+        return ""
+    return "" if normalized in _NON_AUTH_MACS else normalized
+
+
+def _effective_status_dir(kind: str) -> Path:
+    mapping = {
+        "eth": (ETH_STATUS_DIR, ETH_INFO_DIR.parent / "eth-status"),
+        "ib":  (IB_STATUS_DIR,  IB_INFO_DIR.parent / "ib-status"),
+        "ufm": (UFM_STATUS_DIR, UFM_INFO_DIR.parent / "ufm-status"),
+        "nvl": (NV_STATUS_DIR,  NV_INFO_DIR.parent / "nvsw-status"),
+    }
+    if kind not in mapping:
+        raise ValueError(f"unsupported status kind: {kind!r}")
+    configured, derived = mapping[kind]
+    return configured if configured != _DEFAULT_STATUS_DIRS[kind] else derived
+
+
+def _parse_iso_utc(raw: object) -> Optional[datetime]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (dt.replace(tzinfo=SOURCE_TZ) if dt.tzinfo is None else dt).astimezone(SOURCE_TZ)
+
+
+def _format_iso_display_time(raw: object) -> str:
+    dt = _parse_iso_utc(raw)
+    return dt.astimezone(DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S") if dt is not None else str(raw or "").strip()
+
+
+def _format_elapsed_between(start_raw: object, end_raw: object) -> str:
+    start_dt, end_dt = _parse_iso_utc(start_raw), _parse_iso_utc(end_raw)
+    if start_dt is None or end_dt is None or end_dt < start_dt:
+        return ""
+    days, rem_min = divmod(int((end_dt - start_dt).total_seconds() // 60), 1440)
+    hours, minutes = divmod(rem_min, 60)
+    if days > 0:
+        return f"{days}d{hours}h" if hours else f"{days}d"
+    return (f"{hours}h{minutes}m" if minutes else f"{hours}h") if hours > 0 else f"{minutes}m"
+
+
+def _read_full_inventory_rows(path: Path) -> list[dict[str, str]]:
+    selected_inventory = committed_mini_inventory(path)
+    effective = selected_inventory.effective_path if selected_inventory is not None else path
+    if not effective.is_file():
+        return []
+    ztp_enriched = load_ztp_inventory(path)
+    rows: list[dict[str, str]] = []
+    with effective.open(newline="", encoding="utf-8-sig", errors="replace") as stream:
+        for raw_row in csv.DictReader(stream):
+            lowered = {str(k or "").strip().lower(): str(v or "").strip() for k, v in raw_row.items()}
+            host = lowered.get("hostname", "")
+            if not host or host.startswith("#"):
+                continue
+            rtype = lowered.get("type", "").casefold()
+            if selected_inventory is not None and rtype == "air" and not _in_selected_air_targets(host, selected_inventory):
+                continue
+            enriched = ztp_enriched.get(host.casefold(), {})
+            if enriched.get("template") and (not lowered.get("template") or (rtype == "air" and "oobofoob" in str(enriched.get("template")).casefold())):
+                lowered["template"] = enriched["template"]
+            rows.append(lowered)
+    if selected_inventory is not None:
+        recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
+    return rows
+
+
+def _expected_project_name_for_inventory(path: Path) -> str:
+    try:
+        parent = path.resolve(strict=True).parent
+    except OSError:
+        return ""
+    if parent.name.startswith(".load-inventory-"):
+        parent = parent.parent
+    return "" if parent.name in {"monitor", "infiniband", "ethernet", "nvlink"} else parent.name
+
+
+def validate_switch_status_document(document: object, *, kind: str, environment: str, expected_project: str = "") -> dict:
+    if not isinstance(document, dict) or document.get("schema") != _HISTORY_SCHEMA:
+        raise ValueError(f"unsupported status schema: {(document.get('schema') if isinstance(document, dict) else type(document).__name__)!r}")
+    spec, expected_env = _STATUS_KIND_META[kind], ("air" if environment == "air" else "prod")
+    if document.get("network") != spec["network"] or document.get("device_type") != kind or document.get("environment") != expected_env:
+        raise ValueError("status document metadata (network/device_type/environment) mismatch")
+    if expected_project and document.get("project") != expected_project:
+        raise ValueError(f"status project {document.get('project')!r} != {expected_project!r}")
+    if not isinstance(document.get("devices"), list) or not isinstance(document.get("source"), dict):
+        raise ValueError("status document missing devices list or source object")
+    return document
+
+
+def _hydrate_snapshot_dict(raw_snap: dict, *, hostname: str, sw_type: str, is_ufm: bool) -> dict:
+    base = make_missing_switch(hostname, sw_type)
+    if is_ufm:
+        base.update({"device_kind": "ufm", "ha_summary": "未就绪", "ufm_release": ""})
+    base.update(raw_snap)
+    base["hostname"], base["sw_type"] = hostname, sw_type
+    if is_ufm:
+        base["device_kind"] = "ufm"
+    raw_tt = base.get("transceiver_temps")
+    if isinstance(raw_tt, dict):
+        norm_tt: dict[str, tuple[float, Optional[float]]] = {}
+        for mod_name, pair in raw_tt.items():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] is not None:
+                try:
+                    norm_tt[str(mod_name).lower()] = (float(pair[0]), float(pair[1]) if pair[1] is not None else None)
+                except (TypeError, ValueError):
+                    continue
+        base["transceiver_temps"] = norm_tt
+    return base
+
+
+def project_status_document_devices(
+    status_doc: Optional[dict], inventory_rows: list[dict], *, kind: str, environment: str = "production",
+) -> list[dict]:
+    """Project `*-device-status.json` onto current inventory via the shared 5-state table."""
+    spec, is_ufm = _STATUS_KIND_META[kind], (kind == "ufm")
+    sw_type, env_norm = str(spec["sw_type"]), ("air" if environment == "air" else "production")
+    allowed_types = spec["air_types"] if env_norm == "air" else spec["prod_types"]
+    scoped_rows, seen_hosts, short_counts = [], set(), {}
+    for row in inventory_rows:
+        host, rtype = str(row.get("hostname") or "").strip(), str(row.get("type") or "").strip().casefold()
+        if host and rtype in allowed_types and host.casefold() not in seen_hosts:
+            seen_hosts.add(host.casefold())
+            scoped_rows.append(row)
+            sk = short_key(host)
+            if sk:
+                short_counts[sk] = short_counts.get(sk, 0) + 1
+
+    rec_by_exact: dict[str, list[dict]] = {}
+    rec_by_short: dict[str, list[dict]] = {}
+    for item in ((status_doc.get("devices") or []) if isinstance(status_doc, dict) else []):
+        if isinstance(item, dict) and str(item.get("hostname") or "").strip():
+            rhost = str(item["hostname"]).strip()
+            rec_by_exact.setdefault(rhost.casefold(), []).append(item)
+            rsk = str(item.get("short_key") or short_key(rhost))
+            if rsk:
+                rec_by_short.setdefault(rsk, []).append(item)
+
+    generated_at = status_doc.get("generated_at") if isinstance(status_doc, dict) else None
+    projected: list[dict] = []
+    for entry in scoped_rows:
+        host, folded, sk = entry["hostname"], entry["hostname"].casefold(), short_key(entry["hostname"])
+        exact_hits, short_hits = rec_by_exact.get(folded, []), rec_by_short.get(sk, [])
+        rec = exact_hits[0] if len(exact_hits) == 1 else (short_hits[0] if short_counts.get(sk, 0) == 1 and len(short_hits) == 1 else None)
+        inv_sn = _norm_serial(entry.get("serial") or entry.get("sn") or "")
+        inv_mac = _norm_mgmt_mac(entry.get("eth0_mac") or entry.get("mac") or "")
+        if rec is not None:
+            pid = rec.get("physical_identity") if isinstance(rec.get("physical_identity"), dict) else {}
+            prev_sn, prev_mac = _norm_serial(pid.get("serial")), _norm_mgmt_mac(pid.get("mgmt_mac"))
+            if (inv_sn and prev_sn and inv_sn.casefold() != prev_sn.casefold()) or (inv_mac and prev_mac and inv_mac != prev_mac):
+                rec = None
+
+        attempt = (rec.get("current_attempt") or {}) if isinstance(rec, dict) and isinstance(rec.get("current_attempt"), dict) else {}
+        selected_now = bool(rec is not None and not rec.get("carried") and str(attempt.get("status") or "") != "skipped_unplanned")
+        last_success_at = rec.get("last_success_at") if isinstance(rec, dict) else None
+        raw_snap = rec.get("last_known_snapshot") if isinstance(rec, dict) and isinstance(rec.get("last_known_snapshot"), dict) else None
+        has_prior_history = bool(last_success_at and raw_snap is not None)
+        collected_ok = bool(rec is not None and rec.get("collected") is True and raw_snap is not None)
+        prior_avail = str(rec.get("availability_state") or "") if isinstance(rec, dict) else ""
+
+        if not selected_now:
+            if has_prior_history:
+                preserved_state = "Offline" if prior_avail == "Offline" else "Online"
+                sw = _hydrate_snapshot_dict(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm)
+                sw["availability_state"] = preserved_state
+                last_disp = _format_iso_display_time(last_success_at)
+                if not sw.get("collect_time") and last_disp:
+                    sw["collect_time"] = last_disp
+                if preserved_state == "Offline":
+                    sw.update({
+                        "last_success_at": last_success_at, "last_success_display": last_disp,
+                        "offline_elapsed_text": _format_elapsed_between(last_success_at, attempt.get("timestamp") or generated_at),
+                        "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp")),
+                        "collection_error": str(attempt.get("failure_reason") or "本轮未选中采集；保留上次离线记录"),
+                    })
+            else:
+                sw = make_missing_switch(host, sw_type)
+                if is_ufm:
+                    sw["device_kind"] = "ufm"
+                sw.update({
+                    "availability_state": "MISSING", "collection_attempted": False,
+                    "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp") or generated_at),
+                    "collection_error": "本轮未选中采集且记录期内尚无成功采集",
+                })
+                if inv_sn:
+                    sw["serial"] = inv_sn
+        elif collected_ok:
+            sw = _hydrate_snapshot_dict(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm)
+            sw["availability_state"] = "Online"
+            last_disp = _format_iso_display_time(last_success_at)
+            if not sw.get("collect_time") and last_disp:
+                sw["collect_time"] = last_disp
+            sw["collection_attempt_time"] = _format_iso_display_time(attempt.get("timestamp"))
+        elif has_prior_history:
+            sw = _hydrate_snapshot_dict(raw_snap, hostname=host, sw_type=sw_type, is_ufm=is_ufm)
+            sw.update({
+                "availability_state": "Offline", "last_success_at": last_success_at,
+                "last_success_display": _format_iso_display_time(last_success_at),
+                "offline_elapsed_text": _format_elapsed_between(last_success_at, attempt.get("timestamp") or generated_at),
+                "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp")),
+                "collection_error": str(attempt.get("failure_reason") or "本轮未返回采集数据"),
+            })
+        else:
+            sw = make_missing_switch(host, sw_type)
+            if is_ufm:
+                sw["device_kind"] = "ufm"
+            sw.update({
+                "availability_state": "MISSING", "collection_attempted": True,
+                "collection_attempt_time": _format_iso_display_time(attempt.get("timestamp") or generated_at),
+                "collection_error": str(attempt.get("failure_reason") or ("本批次未返回 UFM 采集文件" if is_ufm else "本批次未返回采集文件")),
+            })
+            if inv_sn:
+                sw["serial"] = inv_sn
+        sw.update({"environment": env_norm, "template": str(entry.get("template") or ""), "csv_type": str(entry.get("type") or "")})
+        projected.append(sw)
+    projected.sort(key=lambda item: air_first_hostname_key(item["hostname"]))
+    return projected
+
+
+def build_switch_xlsx_payload(
+    eth_devices: dict,
+    ib_devices,
+    nv_devices,
+    *,
+    scope: str = "all",
+    gen_time_slug: str = "",
+    plans: Optional[dict] = None,
+) -> dict[str, object]:
+    """Build structured 22-column Switch Status XLSX payload reusing the 5-state device lists."""
+    eth_map = eth_devices or {}
+    family_lists: list[tuple[str, str, list[dict]]] = [
+        ("eth", env, list(eth_map.get(env) or [])) for env, _ in SWITCH_ENVIRONMENTS
+    ] + [("ib", "production", list(ib_devices or [])), ("nvl", "production", list(nv_devices or []))]
+    groups, uncounted = switch_status_groups(family_lists)
+    for env, _ in SWITCH_ENVIRONMENTS:
+        uncounted[env].extend(list(eth_map.get(f"unbound_{env}") or []))
+    family_info = {family: label for family, label, _prefix in SWITCH_FAMILIES}
+    rows: list[list[str]] = []
+    for env, env_label in SWITCH_ENVIRONMENTS:
+        for group in (g for g in groups if g["env"] == env):
+            fam, fam_label = group["family"], family_info[group["family"]]
+            by_cat: dict[str, list[dict]] = {}
+            for sw, placement in zip(group["devices"], group["placements"]):
+                by_cat.setdefault(placement["cat"], []).append(sw)
+            for cat_key, cat_label in switch_status_categories(fam, group["devices"]):
+                full_cat = f"{env_label} / {fam_label} / {cat_label}"
+                for sw in sorted(by_cat.get(cat_key, []), key=lambda s: air_first_hostname_key(s["hostname"])):
+                    rows.append(format_switch_xlsx_row(sw, category_label=full_cat, family=fam, plans=plans, planned_ports_fn=planned_ports_for))
+        if uncounted[env]:
+            uncounted_cat = f"{env_label} / {_SWITCH_UNCOUNTED_LABEL}"
+            for sw in sorted(uncounted[env], key=lambda s: air_first_hostname_key(s["hostname"])):
+                eff_fam = _SWITCH_FAMILY_OF_TYPE.get(str(sw.get("sw_type") or ""), "")
+                rows.append(format_switch_xlsx_row(sw, category_label=uncounted_cat, family=eff_fam, plans=plans, planned_ports_fn=planned_ports_for))
+    return {"filename": build_switch_xlsx_filename(scope, gen_time_slug), "headers": list(DEFAULT_XLSX_HEADERS), "rows": rows}
+
+
+_BRINGUP_STAGE_LABELS = {
+    "initial_setup": "初始配置", "os": "OS 升级", "bios": "BIOS 升级", "cpld": "CPLD 升级",
+    "config": "UFM 配置", "upgrade": "UFM 升级", "ha": "UFM HA", "collect": "信息采集",
+}
+_BRINGUP_RUN_STATE_LABELS = {
+    "running": ("running", "运行中"), "manual_required": ("warning", "需人工处理"),
+    "completed": ("success", "已完成"), "paused": ("pending", "已停止 / 待续跑"), "idle": ("pending", "空闲"),
+}
+
+
+def _resolve_active_project_for_bringup() -> Optional[Path]:
+    candidates: list[Path] = []
+    try:
+        if os.path.lexists(DEVICES_CSV):
+            parent = DEVICES_CSV.resolve(strict=True).parent
+            if parent.name.startswith(".load-inventory-"):
+                parent = parent.parent
+            if parent != BASE_DIR:
+                candidates.append(parent)
+    except OSError:
+        pass
+    if BASE_DIR == HTTP_ROOT / "monitor":
+        try:
+            from project_contract import active_project_dir
+            active = active_project_dir(HTTP_ROOT)
+            if active is not None:
+                candidates.append(active)
+        except (ImportError, ValueError, OSError):
+            pass
+    return next((c for c in candidates if (c / "99-output-bringup" / "device-state.json").is_file()), candidates[0] if candidates else None)
+
+
+def load_sanitized_bringup_progress(project_dir: Optional[Path] = None, *, scope: str = "all") -> Optional[dict[str, object]]:
+    """Read-only, strictly sanitized projection of `99-output-bringup/device-state.json` (BU2)."""
+    if scope == "air" or _bringup_state_mod is None:
+        return None
+    target_project = project_dir if project_dir is not None else _resolve_active_project_for_bringup()
+    if target_project is None:
+        return None
+    try:
+        doc = _bringup_state_mod.load_device_state(target_project)
+        if doc is None:
+            return None
+        running = _bringup_state_mod.is_bringup_running(target_project)
+        raw_summary = _bringup_state_mod.summarize_device_state(doc, running=running)
+    except (ValueError, OSError) as exc:
+        log(f"[BRINGUP] 跳过无效或不可读的 device-state.json: {exc}")
+        return None
+    raw_families = raw_summary.get("families") if isinstance(raw_summary.get("families"), dict) else {}
+    sanitized_families: dict[str, dict[str, object]] = {}
+    total_all = completed_all = manual_all = 0
+    for fam_key, stage_order in (("ib", ("initial_setup", "os", "bios", "cpld", "collect")), ("ufm", ("config", "upgrade", "ha", "collect"))):
+        fam_src = raw_families.get(fam_key) if isinstance(raw_families.get(fam_key), dict) else {}
+        stages_src = fam_src.get("stages") if isinstance(fam_src.get("stages"), dict) else {}
+        stage_out = {
+            sname: {k: int((stages_src.get(sname) or {}).get(k, 0)) for k in ("total", "finished", "in_progress", "manual", "ready", "not_ready")}
+            for sname in stage_order
+        }
+        tot_dev, comp_dev = int(fam_src.get("total_devices", 0)), int(fam_src.get("completed_devices", 0))
+        inp_dev, man_dev = int(fam_src.get("in_progress_devices", 0)), int(fam_src.get("manual_devices", 0))
+        total_all += tot_dev; completed_all += comp_dev; manual_all += man_dev
+        sanitized_families[fam_key] = {
+            "total_devices": tot_dev, "completed_devices": comp_dev, "in_progress_devices": inp_dev,
+            "manual_devices": man_dev, "pending_devices": int(fam_src.get("pending_devices", max(0, tot_dev - comp_dev - man_dev))),
+            "stages": stage_out,
+        }
+    run_state = "running" if running else ("manual_required" if manual_all > 0 else ("completed" if total_all > 0 and completed_all == total_all else ("idle" if total_all == 0 else "paused")))
+    cluster_raw = raw_summary.get("ufm_cluster") if isinstance(raw_summary.get("ufm_cluster"), dict) else {}
+    return {
+        "available": True, "schema_version": int(raw_summary.get("schema_version", 1)), "running": bool(running),
+        "run_state": run_state, "updated_at": format_ztp_write_time(raw_summary.get("updated_at")),
+        "config_mode": str(raw_summary.get("config_mode") or "patch"), "ufm_cluster_mode": str(cluster_raw.get("mode") or "none"),
+        "families": sanitized_families,
+    }
+
+
+def render_bringup_progress_board(progress: Optional[dict]) -> str:
+    """Render read-only Bringup Progress summary section (zero write buttons / zero secrets)."""
+    if not isinstance(progress, dict) or not progress.get("available"):
+        return ""
+    run_state = str(progress.get("run_state") or "idle")
+    badge_cls, state_label = _BRINGUP_RUN_STATE_LABELS.get(run_state, ("pending", run_state))
+    families = progress.get("families") if isinstance(progress.get("families"), dict) else {}
+    family_cards: list[str] = []
+    for fam_key, fam_title, stage_order in (("ib", "IB Switches", ("initial_setup", "os", "bios", "cpld", "collect")), ("ufm", "UFM Servers", ("config", "upgrade", "ha", "collect"))):
+        fam = families.get(fam_key) if isinstance(families.get(fam_key), dict) else {}
+        tot, comp, inp, man = int(fam.get("total_devices", 0)), int(fam.get("completed_devices", 0)), int(fam.get("in_progress_devices", 0)), int(fam.get("manual_devices", 0))
+        stages = fam.get("stages") if isinstance(fam.get("stages"), dict) else {}
+        pills = []
+        for sname in stage_order:
+            sc = stages.get(sname) if isinstance(stages.get(sname), dict) else {}
+            fin_c, inp_c, man_c, tot_c = int(sc.get("finished", 0)), int(sc.get("in_progress", 0)), int(sc.get("manual", 0)), int(sc.get("total", tot))
+            pill_cls = "bu-stage-manual" if man_c else ("bu-stage-active" if inp_c else ("bu-stage-done" if tot_c and fin_c == tot_c else ""))
+            pills.append(
+                f'<div class="bu-stage {pill_cls}" data-family="{fam_key}" data-stage="{sname}">'
+                f'<span class="bu-stage-name">{escape(_BRINGUP_STAGE_LABELS.get(sname, sname))}</span>'
+                f'<span class="bu-stage-nums">完成 <strong>{fin_c}</strong>/{tot_c} · 进行中 <strong>{inp_c}</strong> · 需人工 <strong>{man_c}</strong></span></div>'
+            )
+        family_cards.append(
+            f'<div class="bu-family" data-family="{fam_key}"><div class="bu-family-hdr"><strong>{fam_title}</strong>'
+            f'<span>共 {tot} 台 · 已完成 {comp} · 进行中 {inp} · 需人工 {man}</span></div>'
+            f'<div class="bu-stage-grid">{"".join(pills)}</div></div>'
+        )
+    return (
+        f'<section id="bringup-progress-board" class="bringup-board" aria-label="Bringup 进度看板（只读）">'
+        f'<div class="bu-header"><strong>Bringup 开局进度（只读）</strong>'
+        f'<span class="ztp-state ztp-{badge_cls}">{escape(state_label)}</span>'
+        f'<span class="bu-meta">配置模式：<strong>{escape(str(progress.get("config_mode") or "patch"))}</strong> · '
+        f'UFM 集群：<strong>{escape(str(progress.get("ufm_cluster_mode") or "none"))}</strong> · '
+        f'更新时间：<strong>{escape(str(progress.get("updated_at") or "—"))}</strong></span></div>'
+        f'<div class="bu-body">{"".join(family_cards)}</div></section>'
+    )
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# SPX-LINK 解析
+# SPX / IB / NVL LINK 解析与问题分类（.17 E1: LINKUI / NEW / FLAP）
 # ══════════════════════════════════════════════════════════════════════════════
+
+BAD_BER_THRESHOLD = Decimal("15E-255")
+FLAPPING_MIN_EVENTS = 2
+FLAPPING_WINDOW = timedelta(hours=24)
+
+# Y21-3: 各平台链路跳变计数器→单次断链事件换算倍率常量字典（默认标准 1:1 语义，可按机型实测微调）
+FLAPPING_EVENT_MULTIPLIERS: dict[str, int] = {
+    "spx": 1,
+    "ibl": 1,
+    "nvl": 1,
+}
+FLAPPING_COUNTER_HEADERS: dict[str, str] = {
+    "spx": "Carrier-Transitions",
+    "ibl": "Carrier-Down-Count",
+    "nvl": "Link-Downed",
+}
+LINK_PROBLEM_CATEGORIES: dict[str, tuple[tuple[str, str], ...]] = {
+    "spx": (("down", "Down"), ("ber", "Bad BER"), ("flap", "Flapping"), ("temp", "High Temp")),
+    "ibl": (("down", "Down"), ("ber", "Bad BER"), ("flap", "Flapping"), ("temp", "High Temp")),
+    "nvl": (("down", "Down"), ("ber", "Bad BER"), ("flap", "Flapping")),
+}
+_RENDERED_LINK_META_CACHE: dict[tuple[str, str], dict] = {}
+
 
 def parse_snap_ts(stem: str) -> Optional[datetime]:
     m = re.match(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$", stem)
@@ -5911,8 +6397,67 @@ def _looks_numeric(value: str) -> bool:
         return False
 
 
+def _valid_link_state_word(value: str, *, allow_empty: bool = True) -> bool:
+    cleaned = str(value or "").strip()
+    if cleaned == "":
+        return allow_empty
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z_-]*", cleaned))
+
+
+def is_down_link_state(raw_state: object, *, alive: bool = True) -> bool:
+    """Down Interfaces: any non-'up' state (case-insensitive), blank state, or disappeared port."""
+    if not alive:
+        return True
+    return str(raw_state or "").strip().casefold() != "up"
+
+
+def is_bad_ber(raw_value: object) -> bool:
+    """Bad BER: numeric Effective-BER strictly > 15E-255 (exact Decimal, zero float underflow)."""
+    text = str(raw_value or "").strip()
+    if not text:
+        return False
+    try:
+        val = Decimal(text)
+    except InvalidOperation:
+        return False
+    if not val.is_finite():
+        return False
+    return val > BAD_BER_THRESHOLD
+
+
+def compute_flapping_events(cur_raw: object, old_raw: object, *, multiplier: int = 1) -> int:
+    """Compute link down/transition events from 24h earliest baseline (counter reset -> cur_val)."""
+    if multiplier <= 0:
+        return 0
+    cur_text = str(cur_raw or "").strip()
+    old_text = str(old_raw or "").strip()
+    if not cur_text or not old_text:
+        return 0
+    try:
+        cur_val = Decimal(cur_text)
+        old_val = Decimal(old_text)
+    except InvalidOperation:
+        return 0
+    if not cur_val.is_finite() or not old_val.is_finite() or cur_val < 0 or old_val < 0:
+        return 0
+    delta = cur_val if cur_val < old_val else (cur_val - old_val)
+    return int(delta // Decimal(multiplier))
+
+
+def _format_flap_span(span: Optional[timedelta]) -> str:
+    if span is None:
+        return ""
+    total_minutes = max(0, int(span.total_seconds() // 60))
+    hours, minutes = divmod(total_minutes, 60)
+    if hours and minutes:
+        return f"{hours}h{minutes}m"
+    if hours:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+
 def normalize_link_row(headers: list[str], row: list[str]) -> Optional[list[str]]:
-    """校验并按表头恢复旧采集器产生的短行，拒绝拼接超长行。"""
+    """校验并按表头恢复旧采集器产生的短行，拒绝拼接超长行与列错乱码。"""
     if len(row) < 3 or len(row) > len(headers):
         return None
     if not valid_link_interface(row[1]):
@@ -5922,16 +6467,15 @@ def normalize_link_row(headers: list[str], row: list[str]) -> Optional[list[str]
     header_set = set(header_keys)
 
     # SPX数据包含日期、时间和peer，字段缺失后无法可靠判断错位位置；
-    # 新旧有效快照本身均为完整13列，因此只接受精确列数。
+    # 新旧有效快照本身均为完整列数，允许普通字母/-/_状态词及空状态，拒绝数字/乱码。
     if "oper-status" in header_set:
         status_index = header_keys.index("oper-status")
         return row if (
             len(row) == len(headers)
-            and row[status_index].lower() in {"up", "down"}
+            and _valid_link_state_word(row[status_index], allow_empty=True)
         ) else None
 
-    state = row[-1].lower()
-    if state not in {"up", "down"}:
+    if not _valid_link_state_word(row[-1], allow_empty=(len(row) == len(headers))):
         return None
 
     middle = row[2:-1]
@@ -6032,6 +6576,8 @@ def load_csv_snap(path: Path) -> tuple[list[str], dict[tuple, list[str]]]:
 def find_closest(snaps, target: datetime, tol: timedelta = timedelta(minutes=45)):
     best_ts, best_data, best_d = None, None, tol + timedelta(seconds=1)
     for ts, _, data in snaps:
+        if not data:
+            continue
         d = abs(ts - target)
         if d < best_d:
             best_d, best_ts, best_data = d, ts, data
@@ -6053,33 +6599,100 @@ def nat_key(k: tuple) -> list:
     return [natural_text_key(part) for part in k]
 
 
-def build_link_content(snaps, headers, latest, latest_ts,
-                       diff_hours, watch_fields, transceiver_temps=None,
-                       show_transceiver_temp=True):
-    """返回 (thead_html, tbody_html, stats)。通用于 SPX 和 IB link。"""
+def _infer_link_domain(headers: list[str], show_transceiver_temp: bool) -> str:
+    lowered = {h.casefold() for h in headers}
+    if "oper-status" in lowered:
+        return "spx"
+    if "carrier-down-count" in lowered:
+        return "ibl"
+    if "link-downed" in lowered:
+        return "nvl"
+    return "spx" if show_transceiver_temp else "nvl"
+
+
+def export_link_csv_text(link_meta: dict, *, problems_only: bool = False) -> str:
+    """Serialize Link Monitor rows in fixed generation order (1 header per data column)."""
+    headers = list(link_meta.get("export_headers") or [])
+    if not headers:
+        return ""
+    rows = sorted(
+        list(link_meta.get("export_rows") or []),
+        key=lambda item: int(item.get("orig_idx", 0)),
+    )
+
+    def _quote_line(cells: list[object]) -> str:
+        return ",".join(
+            '"' + str(c).replace("\r\n", " ").replace("\n", " ").replace('"', '""').strip() + '"'
+            for c in cells
+        )
+
+    lines = [_quote_line(headers)]
+    for item in rows:
+        if problems_only and not item.get("has_problem"):
+            continue
+        lines.append(_quote_line(list(item.get("cells") or [])))
+    return "\r\n".join(lines)
+
+
+def build_link_content(
+    snaps,
+    headers,
+    latest,
+    latest_ts,
+    diff_hours,
+    watch_fields,
+    transceiver_temps=None,
+    show_transceiver_temp=True,
+    *,
+    domain: str = "",
+    meta_out: Optional[dict] = None,
+):
+    """返回 (thead_html, tbody_html, stats, hist)。通用于 SPX / IB / NVL link。"""
     transceiver_temps = transceiver_temps or {}
+    eff_domain = domain or _infer_link_domain(headers, show_transceiver_temp)
     if len(headers) < 2:
         empty_tbody = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">最新快照为空，无法解析表头。</td></tr>'
         return "<tr><th>（空快照）</th></tr>", empty_tbody, {"changed": 0, "new": 0, "removed": 0, "same": 0}, []
     key_cols = 2
-    # 确定历史参考点
+
+    # 仅保留非空有效快照并按时间倒序排列，确保输入乱序或损坏空文件不影响基准选择。
+    valid_snaps = sorted(
+        [(ts, p, d) for ts, p, d in snaps if ts is not None and d],
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    prior_valid = [
+        (ts, p, d) for ts, p, d in valid_snaps
+        if latest_ts is not None and ts < latest_ts
+    ]
+    # I-062 (N63): 当前快照之前时间最近的有效同域快照（无历史则 None，new=0）。
+    prev_snap_data = prior_valid[0][2] if prior_valid else None
+    # N68 Flapping: 当前快照前含恰 24h 窗口内最早的有效同域快照。
+    in_24h = [
+        (ts, p, d) for ts, p, d in prior_valid
+        if latest_ts is not None and ts >= latest_ts - FLAPPING_WINDOW
+    ]
+    flap_base_ts, _, flap_base_data = in_24h[-1] if in_24h else (None, None, None)
+    flap_span_text = _format_flap_span(latest_ts - flap_base_ts) if (latest_ts is not None and flap_base_ts is not None) else ""
+
+    # 确定历史差值参考点
     hist = []
     for h in diff_hours:
-        ts, data = find_closest(snaps, latest_ts - timedelta(hours=h))
+        ts, data = find_closest(valid_snaps, latest_ts - timedelta(hours=h))
         hist.append((h, ts, data))
 
     all_keys: set[tuple] = set(latest.keys())
-    for _, _, d in snaps:
-        if d:
-            all_keys.update(d.keys())
+    for _, _, d in valid_snaps:
+        all_keys.update(d.keys())
     sorted_keys = sorted(
         all_keys,
         key=lambda key: (0 if is_air_hostname(key[0]) else 1, nat_key(key)),
     )
 
     # 状态和对端信息紧跟Interface，其他指标保持原始CSV顺序。
+    header_fold_map = {h.casefold(): idx for idx, h in enumerate(headers)}
     priority_headers = ("Oper-Status", "State", "Peer", "Peer-Interface")
-    priority_indexes = [headers.index(h) for h in priority_headers if h in headers]
+    priority_indexes = [header_fold_map[h.casefold()] for h in priority_headers if h.casefold() in header_fold_map]
     remaining_indexes = [
         i for i in range(key_cols, len(headers)) if i not in priority_indexes
     ]
@@ -6089,9 +6702,13 @@ def build_link_content(snaps, headers, latest, latest_ts,
     wf_idx = {f: headers.index(f) for f in wf_present}
     n_wf = len(wf_present)
     state_idx = next(
-        (headers.index(name) for name in ("Oper-Status", "State") if name in headers),
+        (header_fold_map[name] for name in ("oper-status", "state") if name in header_fold_map),
         None,
     )
+    ber_idx = header_fold_map.get("effective-ber")
+    flap_hdr_name = FLAPPING_COUNTER_HEADERS.get(eff_domain, "").casefold()
+    flap_idx = header_fold_map.get(flap_hdr_name)
+    flap_multiplier = int(FLAPPING_EVENT_MULTIPLIERS.get(eff_domain, 1))
 
     # ── 表头 ─────────────────────────────────────────────────────────────────
     extra_key_cols = 1 if show_transceiver_temp else 0
@@ -6140,6 +6757,25 @@ def build_link_content(snaps, headers, latest, latest_ts,
     )
     thead_html = f"<tr>{key_ths}{data_ths}{time_ths}</tr><tr>{sub_ths}</tr>"
 
+    export_headers = [
+        headers[0],
+        *(["Transceiver Temp"] if show_transceiver_temp else []),
+        headers[1],
+        *data_hdrs,
+        *(f"{_diff_label(h)} {short.get(wf, wf)}" for h, _, _ in hist for wf in wf_present),
+    ]
+    allowed_probs = [k for k, _ in LINK_PROBLEM_CATEGORIES.get(eff_domain, LINK_PROBLEM_CATEGORIES["nvl"])]
+    problem_counts: dict[str, int] = {k: 0 for k in allowed_probs}
+    problem_union_count = 0
+    export_rows: list[dict[str, object]] = []
+
+    dev_alive_counts: dict[str, int] = {}
+    for k in sorted_keys:
+        if k[0] not in dev_alive_counts:
+            dev_alive_counts[k[0]] = 0
+        if latest.get(k) is not None:
+            dev_alive_counts[k[0]] += 1
+
     # ── 数据行：可能含 AIR 的 Ethernet/SPX 表统一先按环境分组 ────────────────
     rows: list[str] = []
     stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
@@ -6160,7 +6796,7 @@ def build_link_content(snaps, headers, latest, latest_ts,
             f'<td colspan="{environment_colspan}">AIR（0 台）</td></tr>'
         )
 
-    for key in sorted_keys:
+    for orig_idx, key in enumerate(sorted_keys):
         cur   = latest.get(key)
         alive = cur is not None
         dev, port = key[0], key[1]
@@ -6178,17 +6814,23 @@ def build_link_content(snaps, headers, latest, latest_ts,
 
         if dev != prev_dev:
             ncol = key_cols + extra_key_cols + len(data_hdrs) + len(diff_hours) * n_wf
+            alive_n = dev_alive_counts.get(dev, 0)
             rows.append(
                 f'<tr class="grp" data-environment="{environment}" '
-                f'data-dev="{escape(dev)}" data-sort-value="{escape(dev, quote=True)}">'
-                f'<td colspan="{ncol}">{escape(dev)}</td></tr>'
+                f'data-dev="{escape(dev)}" data-port-count="{alive_n}" '
+                f'data-sort-value="{escape(dev, quote=True)}">'
+                f'<td colspan="{ncol}"><span class="grp-title">{escape(dev)}</span>'
+                f'<span class="grp-no-issue-badge hidden">当前没有问题端口（共 {alive_n} 个端口）</span></td></tr>'
             )
             prev_dev = dev
 
         temp_td = ""
+        temp_plain = ""
+        reading = None
         if show_transceiver_temp:
             reading = transceiver_reading_for_interface(dev, port, transceiver_temps)
             if reading is None:
+                temp_plain = "—"
                 temp_td = (
                     '<td class="c-temp temp-na" data-sort-kind="number" '
                     'data-sort-value="" data-sort-missing="true">—</td>'
@@ -6196,6 +6838,7 @@ def build_link_content(snaps, headers, latest, latest_ts,
             else:
                 module_temp, high_threshold = reading
                 temp_text = f"{module_temp:.0f}°C"
+                temp_plain = temp_text
                 temp_sort = _sort_attributes("number", module_temp)
                 if high_threshold is None:
                     temp_td = (
@@ -6215,17 +6858,23 @@ def build_link_content(snaps, headers, latest, latest_ts,
             f'<td class="c-port" {_link_sort_attributes(headers[1], port)}>{escape(port)}</td>'
         )
         if alive:
-            data_tds = "".join(
-                f'<td {_link_sort_attributes(headers[i], cur[i] if i < len(cur) else "")}>{escape(format_link_value(headers[i], cur[i] if i < len(cur) else ""))}</td>'
+            data_plain = [
+                format_link_value(headers[i], cur[i] if i < len(cur) else "")
                 for i in data_indexes
+            ]
+            data_tds = "".join(
+                f'<td {_link_sort_attributes(headers[i], cur[i] if i < len(cur) else "")}>{escape(val)}</td>'
+                for i, val in zip(data_indexes, data_plain)
             )
         else:
+            data_plain = ["—"] * len(data_hdrs)
             data_tds = "".join(
                 f'<td class="na" {_sort_attributes(link_sort_kind(header), "", missing=True)}>—</td>'
                 for header in data_hdrs
             )
 
         diff_tds: list[str] = []
+        diff_plain: list[str] = []
         row_changed = False
 
         for h, h_ts, h_data in hist:
@@ -6233,37 +6882,92 @@ def build_link_content(snaps, headers, latest, latest_ts,
             for wf in wf_present:
                 if h_data is None:
                     diff_tds.append('<td class="inc-na">n/a</td>')
+                    diff_plain.append("n/a")
                     continue
                 if not alive:
-                    diff_tds.append(
-                        '<td class="inc-rm">DEL</td>' if old is not None
-                        else '<td class="inc-zero">—</td>'
-                    )
                     if old is not None:
+                        diff_tds.append('<td class="inc-rm">DEL</td>')
+                        diff_plain.append("DEL")
                         row_changed = True
+                    else:
+                        diff_tds.append('<td class="inc-zero">—</td>')
+                        diff_plain.append("—")
                     continue
                 if old is None:
                     diff_tds.append('<td class="inc-new">NEW</td>')
+                    diff_plain.append("NEW")
                     row_changed = True
                     continue
                 inc = get_inc(old, cur, wf_idx[wf])
                 if inc is None or inc == 0:
                     diff_tds.append('<td class="inc-zero">—</td>')
+                    diff_plain.append("—")
                 elif isinstance(inc, str):
                     diff_tds.append(f'<td class="inc-txt">{escape(inc)}</td>')
+                    diff_plain.append(inc)
                     row_changed = True
                 elif inc > 0:
                     disp = f"+{int(inc)}" if inc == int(inc) else f"+{inc:.4g}"
                     diff_tds.append(f'<td class="inc-pos">{disp}</td>')
+                    diff_plain.append(disp)
                     row_changed = True
                 else:
                     disp = f"{int(inc)}" if inc == int(inc) else f"{inc:.4g}"
                     diff_tds.append(f'<td class="inc-neg">{disp}</td>')
+                    diff_plain.append(disp)
                     row_changed = True
 
+        # ── E1 问题四分类（独立统计、可重叠，并集决定 data-has-problem）────────
+        raw_state_val = cur[state_idx].strip() if (alive and state_idx is not None and state_idx < len(cur)) else ""
+        row_probs: list[str] = []
+        if "down" in problem_counts and is_down_link_state(raw_state_val, alive=alive):
+            row_probs.append("down")
+            problem_counts["down"] += 1
+        if (
+            "ber" in problem_counts
+            and alive
+            and ber_idx is not None
+            and ber_idx < len(cur)
+            and is_bad_ber(cur[ber_idx])
+        ):
+            row_probs.append("ber")
+            problem_counts["ber"] += 1
+        if (
+            "flap" in problem_counts
+            and alive
+            and flap_idx is not None
+            and flap_idx < len(cur)
+            and flap_base_data is not None
+            and key in flap_base_data
+        ):
+            old_flap_row = flap_base_data[key]
+            old_flap_val = old_flap_row[flap_idx] if flap_idx < len(old_flap_row) else ""
+            if compute_flapping_events(cur[flap_idx], old_flap_val, multiplier=flap_multiplier) >= FLAPPING_MIN_EVENTS:
+                row_probs.append("flap")
+                problem_counts["flap"] += 1
+        if (
+            "temp" in problem_counts
+            and alive
+            and show_transceiver_temp
+            and reading is not None
+            and reading[1] is not None
+            and reading[0] >= reading[1]
+        ):
+            row_probs.append("temp")
+            problem_counts["temp"] += 1
+
+        has_prob = bool(row_probs)
+        if has_prob:
+            problem_union_count += 1
+
+        # I-062 (N63): 新增相对最近一次有效同域快照判断；无历史 new=0；消失算 r-rm。
+        is_new_port = bool(alive and prev_snap_data is not None and key not in prev_snap_data)
         if not alive:
             row_cls = "r-rm"
             stats["removed"] += 1
+        elif is_new_port:
+            row_cls = "r-new"
+            stats["new"] += 1
         elif row_changed:
             row_cls = "r-chg"
             stats["changed"] += 1
@@ -6271,10 +6975,28 @@ def build_link_content(snaps, headers, latest, latest_ts,
             row_cls = ""
             stats["same"] += 1
 
+        export_cells = [
+            dev,
+            *([temp_plain] if show_transceiver_temp else []),
+            port,
+            *data_plain,
+            *diff_plain,
+        ]
+        export_rows.append(
+            {
+                "orig_idx": orig_idx,
+                "has_problem": has_prob,
+                "problems": row_probs,
+                "cells": export_cells,
+            }
+        )
+
         rows.append(
             f'<tr class="{row_cls}" data-environment="{environment}" '
+            f'data-orig-idx="{orig_idx}" data-problems="{" ".join(row_probs)}" '
+            f'data-has-problem="{1 if has_prob else 0}" '
             f'data-dev="{escape(dev)}" data-port="{escape(port)}" '
-            f'data-state="{escape(cur[state_idx].strip().lower() if alive and state_idx is not None and state_idx < len(cur) else "")}">'
+            f'data-state="{escape(raw_state_val.lower())}">'
             f"{key_tds}{data_tds}{''.join(diff_tds)}</tr>"
         )
 
@@ -6284,97 +7006,117 @@ def build_link_content(snaps, headers, latest, latest_ts,
             f'<td colspan="{environment_colspan}">Production（0 台）</td></tr>'
         )
 
-    return thead_html, "".join(rows), stats, hist
+    tbody_html = "".join(rows)
+    computed_meta = {
+        "domain": eff_domain,
+        "export_headers": export_headers,
+        "export_rows": export_rows,
+        "problem_counts": problem_counts,
+        "problem_union_count": problem_union_count,
+        "total_ports": len(sorted_keys),
+        "flap_span_text": flap_span_text,
+    }
+    if meta_out is not None:
+        meta_out.clear()
+        meta_out.update(computed_meta)
+    if len(_RENDERED_LINK_META_CACHE) >= 16:
+        _RENDERED_LINK_META_CACHE.pop(next(iter(_RENDERED_LINK_META_CACHE)))
+    _RENDERED_LINK_META_CACHE[(thead_html, tbody_html)] = computed_meta
+
+    return thead_html, tbody_html, stats, hist
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # HTML 生成
 # ══════════════════════════════════════════════════════════════════════════════
 
-MONITOR_TEMPLATE_FILES = (
-    "monitor_styles.css",
-    "monitor_app.js",
-    "monitor_shell.html",
-)
+MONITOR_TEMPLATE_FILES = ("monitor_styles.css", "monitor_app.js", "monitor_shell.html")
 
 _JS_PLACEHOLDER_KEYS = (
-    "__TPL_ZTP_SORT_STATUS_RANK__",
-    "__TPL_MANUAL_ZTP_SCOPE_PROJECT__",
-    "__TPL_PAGE_SOURCE_TIME_ZONE__",
-    "__TPL_MIN_CONT_INTERVAL_MINUTES__",
-    "__TPL_MIN_CONT_BACKUP_INTERVAL_MINUTES__",
-    "__TPL_ZTP_HASH_KEYS__",
-    "__TPL_ZTP_FILTER_STATUSES__",
-    "__SWITCH_HASH_KEYS__",
-    "__SWITCH_VIEWS__",
-    "__SWITCH_GROUP_BUTTONS__",
-    "__SWITCH_BUCKETS__",
-    "__SWITCH_BUCKET_LABELS__",
+    "__TPL_ZTP_SORT_STATUS_RANK__", "__TPL_MANUAL_ZTP_SCOPE_PROJECT__", "__TPL_PAGE_SOURCE_TIME_ZONE__",
+    "__TPL_MIN_CONT_INTERVAL_MINUTES__", "__TPL_MIN_CONT_BACKUP_INTERVAL_MINUTES__",
+    "__TPL_ZTP_HASH_KEYS__", "__TPL_ZTP_FILTER_STATUSES__",
+    "__SWITCH_HASH_KEYS__", "__SWITCH_VIEWS__", "__SWITCH_GROUP_BUTTONS__",
+    "__SWITCH_BUCKETS__", "__SWITCH_BUCKET_LABELS__",
+    "__MONITOR_LINK_META__", "__SWITCH_XLSX_PAYLOAD__", "__BRINGUP_PROGRESS__",
 )
 _JS_PLACEHOLDER_RE = re.compile("|".join(re.escape(key) for key in _JS_PLACEHOLDER_KEYS))
 
 _SHELL_PLACEHOLDER_KEYS = (
-    "{{MONITOR_STYLES}}",
-    "{{MONITOR_APP_JS}}",
-    "{{GEN_TIME}}",
-    "{{ETH_COUNT}}",
-    "{{IB_COUNT}}",
-    "{{NV_COUNT}}",
-    "{{UNBOUND_COUNT}}",
-    "{{ETH_SOURCE_ESCAPED}}",
-    "{{MIN_CONT_INTERVAL_MINUTES}}",
-    "{{MAX_CONT_INTERVAL_MINUTES}}",
-    "{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}",
-    "{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}",
-    "{{AUTO_REFRESH_ETH}}",
-    "{{SWITCH_NOTICES_BLOCK}}",
-    "{{SWITCH_PIES}}",
-    "{{SWITCH_ROWS}}",
-    "{{SPX_TS_STR}}",
-    "{{SPX_SNAP_COUNT}}",
-    "{{SPX_STATS_CHANGED}}",
-    "{{SPX_STATS_NEW}}",
-    "{{SPX_STATS_REMOVED}}",
-    "{{SPX_STATS_SAME}}",
-    "{{AUTO_REFRESH_SPX}}",
-    "{{SPX_DIFF_OPTS}}",
-    "{{SPX_THEAD}}",
-    "{{SPX_TBODY}}",
-    "{{IBL_TS_STR}}",
-    "{{IBL_SNAP_COUNT}}",
-    "{{IBL_STATS_CHANGED}}",
-    "{{IBL_STATS_NEW}}",
-    "{{IBL_STATS_REMOVED}}",
-    "{{IBL_STATS_SAME}}",
-    "{{AUTO_REFRESH_IBL}}",
-    "{{IBL_DIFF_OPTS}}",
-    "{{IBL_THEAD}}",
-    "{{IBL_TBODY}}",
-    "{{NVL_TS_STR}}",
-    "{{NVL_SNAP_COUNT}}",
-    "{{NVL_STATS_CHANGED}}",
-    "{{NVL_STATS_NEW}}",
-    "{{NVL_STATS_REMOVED}}",
-    "{{NVL_STATS_SAME}}",
-    "{{AUTO_REFRESH_NVL}}",
-    "{{NVL_DIFF_OPTS}}",
-    "{{NVL_THEAD}}",
-    "{{NVL_TBODY}}",
-    "{{ZTP_PROJECT_ESCAPED}}",
-    "{{ZTP_RELEASE_ID_ESCAPED}}",
-    "{{ZTP_RELEASE_TIME_ESCAPED}}",
-    "{{ZTP_UPDATE_SUMMARY_ESCAPED}}",
-    "{{ZTP_SUMMARY}}",
-    "{{AUTO_REFRESH_ZTP}}",
-    "{{ZTP_WATCH_BANNER}}",
-    "{{ZTP_ROWS}}",
-    "{{ZTP_RUNTIME_DIAGNOSTICS}}",
-    "{{ETHERNET_TOPOLOGY_PANEL}}",
-    "{{INFINIBAND_TOPOLOGY_PANEL}}",
-    "{{ETHERNET_DIAGRAM_PANEL}}",
-    "{{AIR_DIAGRAM_PANEL}}",
+    "{{MONITOR_STYLES}}", "{{MONITOR_APP_JS}}", "{{GEN_TIME}}",
+    "{{ETH_COUNT}}", "{{IB_COUNT}}", "{{NV_COUNT}}", "{{UNBOUND_COUNT}}", "{{ETH_SOURCE_ESCAPED}}",
+    "{{MIN_CONT_INTERVAL_MINUTES}}", "{{MAX_CONT_INTERVAL_MINUTES}}",
+    "{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}", "{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}",
+    "{{AUTO_REFRESH_ETH}}", "{{EXPORT_XLSX_DISABLED}}", "{{BRINGUP_PROGRESS_BOARD}}",
+    "{{SWITCH_NOTICES_BLOCK}}", "{{SWITCH_PIES}}", "{{SWITCH_ROWS}}",
+    "{{SPX_TS_STR}}", "{{SPX_SNAP_COUNT}}", "{{SPX_STATS_CHANGED}}", "{{SPX_STATS_NEW}}",
+    "{{SPX_STATS_REMOVED}}", "{{SPX_STATS_SAME}}", "{{AUTO_REFRESH_SPX}}",
+    "{{SPX_PROBLEM_BUTTONS}}", "{{SPX_SNAP_NOTE}}", "{{SPX_THEAD}}", "{{SPX_TBODY}}",
+    "{{IBL_TS_STR}}", "{{IBL_SNAP_COUNT}}", "{{IBL_STATS_CHANGED}}", "{{IBL_STATS_NEW}}",
+    "{{IBL_STATS_REMOVED}}", "{{IBL_STATS_SAME}}", "{{AUTO_REFRESH_IBL}}",
+    "{{IBL_PROBLEM_BUTTONS}}", "{{IBL_SNAP_NOTE}}", "{{IBL_THEAD}}", "{{IBL_TBODY}}",
+    "{{NVL_TS_STR}}", "{{NVL_SNAP_COUNT}}", "{{NVL_STATS_CHANGED}}", "{{NVL_STATS_NEW}}",
+    "{{NVL_STATS_REMOVED}}", "{{NVL_STATS_SAME}}", "{{AUTO_REFRESH_NVL}}",
+    "{{NVL_PROBLEM_BUTTONS}}", "{{NVL_SNAP_NOTE}}", "{{NVL_THEAD}}", "{{NVL_TBODY}}",
+    "{{ZTP_PROJECT_ESCAPED}}", "{{ZTP_RELEASE_ID_ESCAPED}}", "{{ZTP_RELEASE_TIME_ESCAPED}}",
+    "{{ZTP_UPDATE_SUMMARY_ESCAPED}}", "{{ZTP_SUMMARY}}", "{{AUTO_REFRESH_ZTP}}",
+    "{{ZTP_WATCH_BANNER}}", "{{ZTP_ROWS}}", "{{ZTP_RUNTIME_DIAGNOSTICS}}",
+    "{{ETHERNET_TOPOLOGY_PANEL}}", "{{INFINIBAND_TOPOLOGY_PANEL}}",
+    "{{ETHERNET_DIAGRAM_PANEL}}", "{{AIR_DIAGRAM_PANEL}}",
 )
 _SHELL_PLACEHOLDER_RE = re.compile("|".join(re.escape(key) for key in _SHELL_PLACEHOLDER_KEYS))
+
+
+def _json_for_script(value: object) -> str:
+    """Serialize *value* as HTML-entity-safe RFC-8259 JSON for `<script>` embedding."""
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+def _default_empty_link_meta(domain: str) -> dict[str, object]:
+    cats = LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])
+    return {
+        "domain": domain,
+        "export_headers": [],
+        "export_rows": [],
+        "problem_counts": {k: 0 for k, _ in cats},
+        "problem_union_count": 0,
+        "total_ports": 0,
+        "flap_span_text": "",
+    }
+
+
+def _render_link_problem_buttons(domain: str, meta: dict[str, object]) -> str:
+    cats = LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])
+    counts = meta.get("problem_counts") if isinstance(meta.get("problem_counts"), dict) else {}
+    union_cnt = int(meta.get("problem_union_count", 0))
+    buttons = []
+    for prob_key, prob_label in cats:
+        cnt = int(counts.get(prob_key, 0))
+        buttons.append(
+            f'<button id="{domain}-prob-{prob_key}" type="button" '
+            f'class="down-btn prob-btn active" data-prob="{prob_key}" '
+            f'aria-pressed="true" onclick="{domain}.toggleProblem(\'{prob_key}\')">'
+            f'{escape(prob_label)} ({cnt})</button>'
+        )
+    no_issue_cls = "" if union_cnt == 0 else " hidden"
+    buttons.append(
+        f'<span id="{domain}-zero-issues-badge" class="link-zero-issues-badge{no_issue_cls}">'
+        f'无问题端口 (0)</span>'
+    )
+    return "".join(buttons)
+
+
+def _render_link_snap_note(ts_str: str, snap_count: int, meta: dict[str, object]) -> str:
+    span_text = str(meta.get("flap_span_text") or "").strip()
+    flap_note = f" · Flapping 跨度 {escape(span_text)}" if span_text else ""
+    return (
+        f'快照：<strong>{escape(ts_str)}</strong>（共 {snap_count} 份{flap_note}）'
+    )
 
 
 def _read_template_triplet(template_dir: Path) -> tuple[str, str, str]:
@@ -6454,13 +7196,14 @@ def build_html(
     *,
     version_targets: Optional[dict] = None,
     planned_ports: Optional[dict] = None,
+    link_meta: Optional[dict] = None,
+    bringup_progress: Optional[dict] = None,
 ) -> str:
-    gen_time      = datetime.now(DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    now_local     = datetime.now(DISPLAY_TZ)
+    gen_time      = now_local.strftime("%Y-%m-%d %H:%M:%S")
+    gen_slug      = now_local.strftime("%Y%m%d-%H%M")
     spx_ts_str    = spx_latest_ts.strftime("%Y-%m-%d %H:%M") if spx_latest_ts else "—"
     ibl_ts_str    = ibl_latest_ts.strftime("%Y-%m-%d %H:%M") if ibl_latest_ts else "—"
-    spx_diff_opts = "".join(f'<option value="{h}">{_diff_label(h)}</option>' for h in SPX_DIFF_HOURS)
-    ibl_diff_opts = "".join(f'<option value="{h}">{_diff_label(h)}</option>' for h in IBL_DIFF_HOURS)
-    nvl_diff_opts = "".join(f'<option value="{h}">{_diff_label(h)}</option>' for h in NVL_DIFF_HOURS)
     nvl_ts_str    = nvl_latest_ts.strftime("%Y-%m-%d %H:%M") if nvl_latest_ts else "—"
     ethernet_topology_panel = render_topology_panel(
         ethernet_topology,
@@ -6521,42 +7264,57 @@ def build_html(
         eth_devices or {}, ib_devices or [], nv_devices or [], switch_list_headers,
         version_targets, planned_ports,
     )
+    xlsx_payload = build_switch_xlsx_payload(
+        eth_devices or {}, ib_devices or [], nv_devices or [],
+        scope=ENVIRONMENT_SCOPE, gen_time_slug=gen_slug, plans=planned_ports,
+    )
+    export_xlsx_disabled = "" if xlsx_payload["rows"] else " disabled"
+    bringup_board_html = render_bringup_progress_board(bringup_progress)
+    resolved_link_meta = {
+        pfx: dict(((link_meta or {}).get(pfx) if isinstance(link_meta, dict) else None)
+                  or _RENDERED_LINK_META_CACHE.get((th_html, tb_html))
+                  or _default_empty_link_meta(pfx))
+        for pfx, th_html, tb_html in (("spx", spx_thead, spx_tbody), ("ibl", ibl_thead, ibl_tbody), ("nvl", nvl_thead, nvl_tbody))
+    }
     switch_notices = "".join(
-        str(notice) for notice in (
-            (eth_summary or {}).get("error", ""), ib_notice or "", nv_notice or "",
-        ) if notice
+        str(n) for n in ((eth_summary or {}).get("error", ""), (eth_summary or {}).get("notice", ""), ib_notice or "", nv_notice or "") if n
     )
     unbound_count = int(switch_view["unbound_count"])
 
     def auto_refresh_control(tab: str) -> str:
-        return f"""
-    <label class="auto-refresh" data-refresh-tab="{tab}"
-           title="单独控制当前页面的自动刷新">
-      <input class="auto-refresh-toggle" type="checkbox">
-      <span>Auto-Refresh</span>
-      <input class="auto-refresh-seconds" type="number" min="2" max="3600"
-             step="1" value="15" aria-label="自动刷新间隔（秒）">
-      <span>s</span>
-      <span class="auto-refresh-countdown" aria-live="polite"></span>
-    </label>
-    """
+        if tab in {"spx", "ibl", "nvl"}:
+            return (
+                f'<label class="auto-refresh" data-refresh-tab="{tab}" title="单独控制当前链路页面的自动刷新（1～60 分钟）">'
+                '<input class="auto-refresh-toggle" type="checkbox" checked><span>Auto-Refresh</span>'
+                '<input class="auto-refresh-minutes" type="number" min="1" max="60" step="1" value="10" aria-label="自动刷新间隔（分钟）">'
+                '<span>min</span><span class="auto-refresh-countdown" aria-live="polite"></span></label>'
+            )
+        return (
+            f'<label class="auto-refresh" data-refresh-tab="{tab}" title="单独控制当前页面的自动刷新">'
+            '<input class="auto-refresh-toggle" type="checkbox"><span>Auto-Refresh</span>'
+            '<input class="auto-refresh-seconds" type="number" min="2" max="3600" step="1" value="15" aria-label="自动刷新间隔（秒）">'
+            '<span>s</span><span class="auto-refresh-countdown" aria-live="polite"></span></label>'
+        )
 
     styles_css, app_js, shell_html = _load_monitor_templates()
     js_replacements = {
-        "__TPL_ZTP_SORT_STATUS_RANK__": json.dumps(ZTP_SORT_STATUS_RANK, sort_keys=True),
-        "__TPL_MANUAL_ZTP_SCOPE_PROJECT__": json.dumps(
+        "__TPL_ZTP_SORT_STATUS_RANK__": _json_for_script(dict(sorted(ZTP_SORT_STATUS_RANK.items()))),
+        "__TPL_MANUAL_ZTP_SCOPE_PROJECT__": _json_for_script(
             f"{ENVIRONMENT_SCOPE}|{ztp_status.get('project', '')}"
         ),
-        "__TPL_PAGE_SOURCE_TIME_ZONE__": json.dumps(getattr(DISPLAY_TZ, "key", str(DISPLAY_TZ))),
+        "__TPL_PAGE_SOURCE_TIME_ZONE__": _json_for_script(getattr(DISPLAY_TZ, "key", str(DISPLAY_TZ))),
         "__TPL_MIN_CONT_INTERVAL_MINUTES__": str(MIN_CONTINUOUS_INTERVAL_MINUTES),
         "__TPL_MIN_CONT_BACKUP_INTERVAL_MINUTES__": str(MIN_CONTINUOUS_BACKUP_INTERVAL_MINUTES),
-        "__TPL_ZTP_HASH_KEYS__": json.dumps(list(ZTP_HASH_KEYS)),
-        "__TPL_ZTP_FILTER_STATUSES__": json.dumps(list(ZTP_FILTER_STATUSES)),
-        "__SWITCH_HASH_KEYS__": json.dumps(list(SWITCH_HASH_KEYS), ensure_ascii=False),
-        "__SWITCH_VIEWS__": json.dumps(list(SWITCH_VIEWS), ensure_ascii=False),
-        "__SWITCH_GROUP_BUTTONS__": json.dumps(list(SWITCH_GROUP_BUTTONS), ensure_ascii=False),
-        "__SWITCH_BUCKETS__": json.dumps(list(SWITCH_BUCKETS), ensure_ascii=False),
-        "__SWITCH_BUCKET_LABELS__": json.dumps(SWITCH_BUCKET_LABELS, ensure_ascii=False),
+        "__TPL_ZTP_HASH_KEYS__": _json_for_script(list(ZTP_HASH_KEYS)),
+        "__TPL_ZTP_FILTER_STATUSES__": _json_for_script(list(ZTP_FILTER_STATUSES)),
+        "__SWITCH_HASH_KEYS__": _json_for_script(list(SWITCH_HASH_KEYS)),
+        "__SWITCH_VIEWS__": _json_for_script(list(SWITCH_VIEWS)),
+        "__SWITCH_GROUP_BUTTONS__": _json_for_script(list(SWITCH_GROUP_BUTTONS)),
+        "__SWITCH_BUCKETS__": _json_for_script(list(SWITCH_BUCKETS)),
+        "__SWITCH_BUCKET_LABELS__": _json_for_script(SWITCH_BUCKET_LABELS),
+        "__MONITOR_LINK_META__": _json_for_script(resolved_link_meta),
+        "__SWITCH_XLSX_PAYLOAD__": _json_for_script(xlsx_payload),
+        "__BRINGUP_PROGRESS__": _json_for_script(bringup_progress if bringup_progress else {"available": False}),
     }
     rendered_js = _JS_PLACEHOLDER_RE.sub(lambda match: js_replacements[match.group(0)], app_js)
 
@@ -6574,6 +7332,8 @@ def build_html(
         "{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}": str(MIN_CONTINUOUS_BACKUP_INTERVAL_MINUTES),
         "{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}": str(MAX_CONTINUOUS_BACKUP_INTERVAL_MINUTES),
         "{{AUTO_REFRESH_ETH}}": auto_refresh_control("eth"),
+        "{{EXPORT_XLSX_DISABLED}}": export_xlsx_disabled,
+        "{{BRINGUP_PROGRESS_BOARD}}": bringup_board_html,
         "{{SWITCH_NOTICES_BLOCK}}": (
             f'<div class="switch-notices">{switch_notices}</div>' if switch_notices else ""
         ),
@@ -6586,7 +7346,8 @@ def build_html(
         "{{SPX_STATS_REMOVED}}": str(spx_stats["removed"]),
         "{{SPX_STATS_SAME}}": str(spx_stats["same"]),
         "{{AUTO_REFRESH_SPX}}": auto_refresh_control("spx"),
-        "{{SPX_DIFF_OPTS}}": spx_diff_opts,
+        "{{SPX_PROBLEM_BUTTONS}}": _render_link_problem_buttons("spx", resolved_link_meta["spx"]),
+        "{{SPX_SNAP_NOTE}}": _render_link_snap_note(spx_ts_str, spx_snap_count, resolved_link_meta["spx"]),
         "{{SPX_THEAD}}": spx_thead,
         "{{SPX_TBODY}}": spx_tbody,
         "{{IBL_TS_STR}}": ibl_ts_str,
@@ -6596,7 +7357,8 @@ def build_html(
         "{{IBL_STATS_REMOVED}}": str(ibl_stats["removed"]),
         "{{IBL_STATS_SAME}}": str(ibl_stats["same"]),
         "{{AUTO_REFRESH_IBL}}": auto_refresh_control("ibl"),
-        "{{IBL_DIFF_OPTS}}": ibl_diff_opts,
+        "{{IBL_PROBLEM_BUTTONS}}": _render_link_problem_buttons("ibl", resolved_link_meta["ibl"]),
+        "{{IBL_SNAP_NOTE}}": _render_link_snap_note(ibl_ts_str, ibl_snap_count, resolved_link_meta["ibl"]),
         "{{IBL_THEAD}}": ibl_thead,
         "{{IBL_TBODY}}": ibl_tbody,
         "{{NVL_TS_STR}}": nvl_ts_str,
@@ -6606,7 +7368,8 @@ def build_html(
         "{{NVL_STATS_REMOVED}}": str(nvl_stats["removed"]),
         "{{NVL_STATS_SAME}}": str(nvl_stats["same"]),
         "{{AUTO_REFRESH_NVL}}": auto_refresh_control("nvl"),
-        "{{NVL_DIFF_OPTS}}": nvl_diff_opts,
+        "{{NVL_PROBLEM_BUTTONS}}": _render_link_problem_buttons("nvl", resolved_link_meta["nvl"]),
+        "{{NVL_SNAP_NOTE}}": _render_link_snap_note(nvl_ts_str, nvl_snap_count, resolved_link_meta["nvl"]),
         "{{NVL_THEAD}}": nvl_thead,
         "{{NVL_TBODY}}": nvl_tbody,
         "{{ZTP_PROJECT_ESCAPED}}": escape(str(ztp_status.get("project", "—"))),
@@ -6624,6 +7387,109 @@ def build_html(
         "{{AIR_DIAGRAM_PANEL}}": air_diagram_panel,
     }
     return _SHELL_PLACEHOLDER_RE.sub(lambda match: html_replacements[match.group(0)], shell_html)
+
+
+def _load_status_slice(
+    status_file: Path,
+    *,
+    kind: str,
+    environment: str,
+    inventory_path: Path,
+    log_tag: str,
+    status_dir_label: str,
+    require_when_missing: bool = False,
+) -> tuple[list[dict], str, str]:
+    """Load and validate one `*-device-status.json` slice; return `(items, source_label, error_html)`."""
+    inv_rows = _read_full_inventory_rows(inventory_path)
+    expected_proj = _expected_project_name_for_inventory(inventory_path)
+    if os.path.lexists(status_file):
+        try:
+            raw_doc = json.loads(status_file.read_text(encoding="utf-8"))
+            valid_doc = validate_switch_status_document(
+                raw_doc, kind=kind, environment=environment, expected_project=expected_proj
+            )
+            items = project_status_document_devices(
+                valid_doc, inv_rows, kind=kind, environment=environment
+            )
+            src = str((valid_doc.get("source") or {}).get("archive") or status_file.name)
+            log(f"[{log_tag}] 读取同源状态: {status_file.name} ({len(items)} 台)")
+            return items, src, ""
+        except (OSError, UnicodeError, ValueError) as exc:
+            log(f"[{log_tag}] 状态文件无效 {status_file.name}: {exc}")
+            err = f'<p style="padding:12px 20px;color:#c0392b">读取 {escape(status_file.name)} 失败: {escape(str(exc))}</p>'
+            items = project_status_document_devices(None, inv_rows, kind=kind, environment=environment)
+            for m_sw in items:
+                m_sw["collection_attempted"] = True
+                m_sw["collection_error"] = f"状态文件 {status_file.name} 损坏或无效"
+            return items, status_file.name, err
+    if require_when_missing:
+        log(f"[{log_tag}] {status_dir_label} 缺少 {status_file.name}")
+        err = f'<p style="padding:12px 20px;color:#c0392b">{escape(status_dir_label)} 目录缺少 {escape(status_file.name)}</p>'
+        items = project_status_document_devices(None, inv_rows, kind=kind, environment=environment)
+        for m_sw in items:
+            m_sw["collection_attempted"] = True
+            m_sw["collection_error"] = f"缺少 {status_file.name}"
+        return items, "", err
+    return [], "", ""
+
+
+def _load_link_domain_section(
+    link_dir: Path,
+    *,
+    domain: str,
+    log_tag: str,
+    empty_dir_label: str,
+    max_snaps: int,
+    diff_hours: list[int],
+    watch_fields: list[str],
+    transceiver_temps: Optional[dict] = None,
+    show_transceiver_temp: bool = True,
+) -> tuple[str, str, dict, Optional[datetime], int, Optional[dict]]:
+    """Load 3-day CSV snapshots for one Link Monitor tab and build rendered HTML + structured meta."""
+    thead = "<tr><th>（无数据）</th></tr>"
+    tbody = f'<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">{empty_dir_label} 目录下没有 CSV 文件。</td></tr>'
+    stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+    if not link_dir.is_dir():
+        log(f"[{log_tag}] 目录不存在: {link_dir}")
+        return thead, tbody, stats, None, 0, None
+    dated = [(ts, p) for p in link_dir.glob("*.csv") if (ts := parse_snap_ts(p.stem)) is not None]
+    max_ts = max((ts for ts, _ in dated), default=None)
+    cutoff = (max_ts - timedelta(days=3)) if max_ts is not None else None
+    csv_paths = [
+        p for ts, p in sorted(dated, key=lambda item: item[1].name, reverse=True)
+        if cutoff is not None and ts >= cutoff
+    ][:max_snaps]
+    log(f"[{log_tag}] 找到 {len(csv_paths)} 个近3天 CSV 文件")
+    snap_count = len(csv_paths)
+    if not csv_paths:
+        return thead, tbody, stats, None, snap_count, None
+    snaps = []
+    for p in csv_paths:
+        ts = parse_snap_ts(p.stem)
+        if ts is None:
+            continue
+        try:
+            _hdrs, data = load_csv_snap(p)
+            snaps.append((ts, p, data))
+        except Exception as exc:
+            log(f"[{log_tag}] 加载 {p.name} 失败: {exc}")
+    if not snaps:
+        log(f"[{log_tag}] 没有有效快照")
+        return thead, tbody, stats, None, snap_count, None
+    snaps.sort(key=lambda item: item[0], reverse=True)
+    valid_snaps = [(ts, p, d) for ts, p, d in snaps if d]
+    if not valid_snaps:
+        log(f"[{log_tag}] 所有快照均为空，跳过")
+        return thead, tbody, stats, None, snap_count, None
+    latest_ts, latest_path, latest_data = valid_snaps[0]
+    headers, _ = load_csv_snap(latest_path)
+    log(f"[{log_tag}] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
+    meta: dict[str, object] = {}
+    thead, tbody, stats, _ = build_link_content(
+        snaps, headers, latest_data, latest_ts, diff_hours, watch_fields,
+        transceiver_temps, show_transceiver_temp=show_transceiver_temp, domain=domain, meta_out=meta,
+    )
+    return thead, tbody, stats, latest_ts, snap_count, meta
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -6708,7 +7574,60 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
             f"{len(dynamic_air_inventory) - resolved_count})"
         )
 
-    if ETH_INFO_DIR.is_dir():
+    # ── ETH Status (`eth-status/` 优先同源消费；无 status 且无 Point-B 时兼容旧单测归档) ──
+    eth_status_dir = _effective_status_dir("eth")
+    eth_status_files = {
+        "air": eth_status_dir / "eth-air-device-status.json",
+        "production": eth_status_dir / "eth-device-status.json",
+    }
+    eth_point_b = eth_status_dir / "latest-b.json"
+    if eth_point_b.is_file():
+        try:
+            b_doc = json.loads(eth_point_b.read_text(encoding="utf-8"))
+            if isinstance(b_doc, dict) and b_doc.get("verified_state") == "unverified":
+                reason_txt = str(b_doc.get("unverified_reason") or "拓扑校验未通过或缺少预期 DOT")
+                eth_summary["notice"] = (
+                    f'<p style="padding:10px 20px;color:#b9600b;background:#fff8e1">'
+                    f'ETH 本轮拓扑未校验 / 分析提示：{escape(reason_txt)}（设备状态已照常更新）</p>'
+                )
+        except (OSError, UnicodeError, ValueError):
+            pass
+
+    any_eth_status_mode = any(
+        os.path.lexists(eth_status_files[env]) for env in selected_environments(scope)
+    ) or eth_point_b.is_file()
+
+    if any_eth_status_mode:
+        status_sources: list[str] = []
+        eth_errors: list[str] = []
+        for environment in selected_environments(scope):
+            env_title = "AIR" if environment == "air" else "Production"
+            items, src_arch, err_html = _load_status_slice(
+                eth_status_files[environment],
+                kind="eth",
+                environment=environment,
+                inventory_path=ETH_LOG,
+                log_tag=f"ETH-{environment.upper()}",
+                status_dir_label="eth-status",
+                require_when_missing=(eth_point_b.is_file() and environment == "production"),
+            )
+            if src_arch and not err_html:
+                status_sources.append(f"{env_title}: {src_arch}")
+            if err_html:
+                eth_errors.append(err_html)
+            for sw in items:
+                if sw.get("availability_state") == "Online" and sw.get("transceiver_temps"):
+                    eth_transceiver_temps[sw["hostname"]] = sw["transceiver_temps"]
+            rendered_eth_names[environment] = {str(item.get("hostname") or "").casefold() for item in items}
+            rendered_eth_skeys[environment] = {
+                short_key(str(item.get("hostname") or "")) for item in items if short_key(str(item.get("hostname") or ""))
+            }
+            eth_devices[environment] = items
+        eth_source = "；".join(status_sources) or "（无数据）"
+        eth_count = sum(len(eth_devices.get(env, [])) for env in selected_environments(scope))
+        if eth_errors:
+            eth_summary["error"] = "".join(eth_errors)
+    elif ETH_INFO_DIR.is_dir():
         tar_paths = find_latest_eth_tars(ETH_INFO_DIR)
         if tar_paths:
             switch_infos = []
@@ -6997,7 +7916,7 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         placeholders.sort(key=lambda item: air_first_hostname_key(item["hostname"]))
         eth_devices[f"unbound_{environment}"] = placeholders
 
-    # ── IB-INFO ──────────────────────────────────────────────────────────────
+    # ── IB & UFM Status (`ib-status/` & `ufm-status/` 优先同源消费) ─────────────
     ib_notice = ""
     ib_devices: list[dict] = []
     ib_source = "（无数据）"
@@ -7010,7 +7929,28 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     ] = {}
 
     if scope != "air":
-        if IB_INFO_DIR.is_dir():
+        ib_status_dir = _effective_status_dir("ib")
+        ib_status_file = ib_status_dir / "ib-device-status.json"
+        ib_point_b = ib_status_dir / "latest-b.json"
+        if os.path.lexists(ib_status_file) or ib_point_b.is_file():
+            ib_switch_infos, src_ib, ib_error = _load_status_slice(
+                ib_status_file,
+                kind="ib",
+                environment="production",
+                inventory_path=IB_LOG,
+                log_tag="IB",
+                status_dir_label="ib-status",
+                require_when_missing=ib_point_b.is_file(),
+            )
+            if src_ib and not ib_error:
+                ib_source = src_ib
+            ib_transceiver_temps = {
+                sw["hostname"]: sw["transceiver_temps"]
+                for sw in ib_switch_infos
+                if sw.get("availability_state") == "Online" and sw.get("transceiver_temps")
+            }
+            ib_parsed = True if not ib_error else bool(ib_switch_infos)
+        elif IB_INFO_DIR.is_dir():
             tar_path = find_latest_tar(IB_INFO_DIR)
             if tar_path:
                 log(f"[IB] 读取最新归档: {tar_path.name}")
@@ -7025,12 +7965,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                         for hn, content in info_files.items()
                     ]
                     for switch in switch_infos:
-                        switch["collection_attempt_time"] = format_collection_batch_time(
-                            archive_time_utc
-                        )
+                        switch["collection_attempt_time"] = format_collection_batch_time(archive_time_utc)
                     switch_infos = align_with_inventory(
-                        switch_infos, IB_LOG, {"ib"}, "IB", "IB",
-                        format_collection_batch_time(archive_time_utc),
+                        switch_infos, IB_LOG, {"ib"}, "IB", "IB", format_collection_batch_time(archive_time_utc)
                     )
                     ib_transceiver_temps = {
                         sw["hostname"]: sw["transceiver_temps"]
@@ -7048,134 +7985,72 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
     # UFM Servers 位于 InfiniBand Switches 组的最上面；IB 归档缺失或解析失败都不影响它。
     if scope != "air":
-        try:
-            ufm_infos, ufm_source = load_ufm_status(UFM_INFO_DIR)
-        except Exception as e:
-            log(f"[UFM] 解析失败: {e}")
-            ufm_infos, ufm_source = [], ""
-            ib_error += f'<p style="padding:20px;color:#c0392b">解析 ufm-info 时出错: {escape(str(e))}</p>'
+        ufm_status_file = _effective_status_dir("ufm") / "ufm-device-status.json"
+        if os.path.lexists(ufm_status_file):
+            ufm_infos, ufm_source, ufm_err = _load_status_slice(
+                ufm_status_file, kind="ufm", environment="production",
+                inventory_path=IB_LOG, log_tag="UFM", status_dir_label="ufm-status",
+            )
+            ib_error += ufm_err
+        else:
+            try:
+                ufm_infos, ufm_source = load_ufm_status(UFM_INFO_DIR)
+            except Exception as e:
+                log(f"[UFM] 解析失败: {e}")
+                ufm_infos, ufm_source = [], ""
+                ib_error += f'<p style="padding:20px;color:#c0392b">解析 ufm-info 时出错: {escape(str(e))}</p>'
         if ufm_source:
             ib_source = f"{ib_source}；UFM: {ufm_source}" if ib_parsed or ib_error else ufm_source
         if ib_parsed or ufm_infos:
-            switch_infos = sorted(
-                ufm_infos + ib_switch_infos, key=lambda s: air_first_hostname_key(s["hostname"])
-            )
+            switch_infos = sorted(ufm_infos + ib_switch_infos, key=lambda s: air_first_hostname_key(s["hostname"]))
             ib_count = len(switch_infos)
             ib_devices = switch_infos
     ib_notice = ib_error
 
-    # ── SPX-LINK ──────────────────────────────────────────────────────────────
-    spx_thead      = "<tr><th>（无数据）</th></tr>"
-    spx_tbody      = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">spx-link/ 目录下没有 CSV 文件。</td></tr>'
-    spx_stats      = {"changed": 0, "new": 0, "removed": 0, "same": 0}
-    spx_latest_ts  = None
-    spx_snap_count = 0
+    link_meta_bundle: dict[str, dict[str, object]] = {}
 
-    if SPX_LINK_DIR.is_dir():
-        dated_spx = [
-            (ts, p) for p in SPX_LINK_DIR.glob("*.csv")
-            if (ts := parse_snap_ts(p.stem)) is not None
-        ]
-        max_snap_ts = max((ts for ts, _ in dated_spx), default=None)
-        cutoff = (max_snap_ts - timedelta(days=3)) if max_snap_ts is not None else None
-        csv_paths = [
-            p for ts, p in sorted(dated_spx, key=lambda item: item[1].name, reverse=True)
-            if cutoff is not None and ts >= cutoff
-        ][:SPX_MAX_SNAPS]
-        log(f"[SPX] 找到 {len(csv_paths)} 个近3天 CSV 文件")
-        spx_snap_count = len(csv_paths)
+    # ── SPX / IB / NVL LINK ───────────────────────────────────────────────────
+    spx_thead, spx_tbody, spx_stats, spx_latest_ts, spx_snap_count, spx_m = _load_link_domain_section(
+        SPX_LINK_DIR, domain="spx", log_tag="SPX", empty_dir_label="spx-link/",
+        max_snaps=SPX_MAX_SNAPS, diff_hours=SPX_DIFF_HOURS, watch_fields=SPX_WATCH_FIELDS,
+        transceiver_temps=eth_transceiver_temps, show_transceiver_temp=True,
+    )
+    if spx_m is not None:
+        link_meta_bundle["spx"] = spx_m
 
-        if csv_paths:
-            snaps = []
-            for p in csv_paths:
-                ts = parse_snap_ts(p.stem)
-                if ts is None:
-                    continue
-                try:
-                    headers, data = load_csv_snap(p)
-                    snaps.append((ts, p, data))
-                except Exception as e:
-                    log(f"[SPX] 加载 {p.name} 失败: {e}")
-
-            if snaps:
-                snaps.sort(key=lambda x: x[0], reverse=True)
-                spx_latest_ts = snaps[0][0]
-                # 优先选有有效表头的最新快照（跳过空文件）
-                latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
-                if latest_path is None:
-                    log("[SPX] 所有快照均为空，跳过")
-                else:
-                    headers, latest_data = load_csv_snap(latest_path)
-                    log(f"[SPX] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
-                    spx_thead, spx_tbody, spx_stats, _ = build_link_content(
-                        snaps, headers, latest_data, spx_latest_ts,
-                        SPX_DIFF_HOURS, SPX_WATCH_FIELDS, eth_transceiver_temps,
-                    )
-            else:
-                log("[SPX] 没有有效快照")
-    else:
-        log(f"[SPX] 目录不存在: {SPX_LINK_DIR}")
-
-    # ── IB-LINK ───────────────────────────────────────────────────────────────
-    ibl_thead      = "<tr><th>（无数据）</th></tr>"
-    ibl_tbody      = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">ib-link/ 目录下没有 CSV 文件。</td></tr>'
-    ibl_stats      = {"changed": 0, "new": 0, "removed": 0, "same": 0}
-    ibl_latest_ts  = None
-    ibl_snap_count = 0
-
+    ibl_thead = "<tr><th>（无数据）</th></tr>"
+    ibl_tbody = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">ib-link/ 目录下没有 CSV 文件。</td></tr>'
+    ibl_stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+    ibl_latest_ts, ibl_snap_count = None, 0
     if scope != "air":
-        if IBL_LINK_DIR.is_dir():
-            dated_ibl = [
-                (ts, p) for p in IBL_LINK_DIR.glob("*.csv")
-                if (ts := parse_snap_ts(p.stem)) is not None
-            ]
-            max_snap_ts = max((ts for ts, _ in dated_ibl), default=None)
-            cutoff = (max_snap_ts - timedelta(days=3)) if max_snap_ts is not None else None
-            csv_paths = [
-                p for ts, p in sorted(dated_ibl, key=lambda item: item[1].name, reverse=True)
-                if cutoff is not None and ts >= cutoff
-            ][:IBL_MAX_SNAPS]
-            log(f"[IB-LINK] 找到 {len(csv_paths)} 个近3天 CSV 文件")
-            ibl_snap_count = len(csv_paths)
+        ibl_thead, ibl_tbody, ibl_stats, ibl_latest_ts, ibl_snap_count, ibl_m = _load_link_domain_section(
+            IBL_LINK_DIR, domain="ibl", log_tag="IB-LINK", empty_dir_label="ib-link/",
+            max_snaps=IBL_MAX_SNAPS, diff_hours=IBL_DIFF_HOURS, watch_fields=IBL_WATCH_FIELDS,
+            transceiver_temps=ib_transceiver_temps, show_transceiver_temp=True,
+        )
+        if ibl_m is not None:
+            link_meta_bundle["ibl"] = ibl_m
 
-            if csv_paths:
-                snaps = []
-                for p in csv_paths:
-                    ts = parse_snap_ts(p.stem)
-                    if ts is None:
-                        continue
-                    try:
-                        headers, data = load_csv_snap(p)
-                        snaps.append((ts, p, data))
-                    except Exception as e:
-                        log(f"[IB-LINK] 加载 {p.name} 失败: {e}")
-
-                if snaps:
-                    snaps.sort(key=lambda x: x[0], reverse=True)
-                    ibl_latest_ts = snaps[0][0]
-                    latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
-                    if latest_path is None:
-                        log("[IB-LINK] 所有快照均为空，跳过")
-                    else:
-                        headers, latest_data = load_csv_snap(latest_path)
-                        log(f"[IB-LINK] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
-                        ibl_thead, ibl_tbody, ibl_stats, _ = build_link_content(
-                            snaps, headers, latest_data, ibl_latest_ts,
-                            IBL_DIFF_HOURS, IBL_WATCH_FIELDS, ib_transceiver_temps,
-                        )
-                else:
-                    log("[IB-LINK] 没有有效快照")
-        else:
-            log(f"[IB-LINK] 目录不存在: {IBL_LINK_DIR}")
-
-    # ── NV-INFO ──────────────────────────────────────────────────────────────
+    # ── NV Status (`nvsw-status/` 优先同源消费) ───────────────────────────────
     nv_notice = ""
     nv_devices: list[dict] = []
     nv_source = "（无数据）"
     nv_count  = 0
 
     if scope != "air":
-        if NV_INFO_DIR.is_dir():
+        nv_status_dir = _effective_status_dir("nvl")
+        nv_status_file = nv_status_dir / "nvl-device-status.json"
+        nv_point_b = nv_status_dir / "latest-b.json"
+        if os.path.lexists(nv_status_file) or nv_point_b.is_file():
+            nv_devices, src_nv, nv_notice = _load_status_slice(
+                nv_status_file, kind="nvl", environment="production",
+                inventory_path=NV_LOG, log_tag="NV", status_dir_label="nvsw-status",
+                require_when_missing=nv_point_b.is_file(),
+            )
+            if src_nv and not nv_notice:
+                nv_source = src_nv
+            nv_count = len(nv_devices)
+        elif NV_INFO_DIR.is_dir():
             tar_path = find_latest_tar(NV_INFO_DIR)
             if tar_path:
                 log(f"[NV] 读取最新归档: {tar_path.name}")
@@ -7190,12 +8065,9 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
                         for hn, content in info_files.items()
                     ]
                     for switch in switch_infos:
-                        switch["collection_attempt_time"] = format_collection_batch_time(
-                            archive_time_utc
-                        )
+                        switch["collection_attempt_time"] = format_collection_batch_time(archive_time_utc)
                     switch_infos = align_with_inventory(
-                        switch_infos, NV_LOG, {"nvl"}, "NVL", "NV",
-                        format_collection_batch_time(archive_time_utc),
+                        switch_infos, NV_LOG, {"nvl"}, "NVL", "NV", format_collection_batch_time(archive_time_utc)
                     )
                     switch_infos.sort(key=lambda s: air_first_hostname_key(s["hostname"]))
                     nv_count = len(switch_infos)
@@ -7208,58 +8080,18 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         else:
             log(f"[NV] 目录不存在: {NV_INFO_DIR}")
 
-    # ── NVL-LINK ──────────────────────────────────────────────────────────────
-    nvl_thead      = "<tr><th>（无数据）</th></tr>"
-    nvl_tbody      = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">nvsw-link/ 目录下没有 CSV 文件。</td></tr>'
-    nvl_stats      = {"changed": 0, "new": 0, "removed": 0, "same": 0}
-    nvl_latest_ts  = None
-    nvl_snap_count = 0
-
+    nvl_thead = "<tr><th>（无数据）</th></tr>"
+    nvl_tbody = '<tr><td colspan="1" style="padding:20px;text-align:center;color:#6c757d">nvsw-link/ 目录下没有 CSV 文件。</td></tr>'
+    nvl_stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+    nvl_latest_ts, nvl_snap_count = None, 0
     if scope != "air":
-        if NVL_LINK_DIR.is_dir():
-            dated_nvl = [
-                (ts, p) for p in NVL_LINK_DIR.glob("*.csv")
-                if (ts := parse_snap_ts(p.stem)) is not None
-            ]
-            max_snap_ts = max((ts for ts, _ in dated_nvl), default=None)
-            cutoff = (max_snap_ts - timedelta(days=3)) if max_snap_ts is not None else None
-            csv_paths = [
-                p for ts, p in sorted(dated_nvl, key=lambda item: item[1].name, reverse=True)
-                if cutoff is not None and ts >= cutoff
-            ][:NVL_MAX_SNAPS]
-            log(f"[NVL-LINK] 找到 {len(csv_paths)} 个近3天 CSV 文件")
-            nvl_snap_count = len(csv_paths)
-
-            if csv_paths:
-                snaps = []
-                for p in csv_paths:
-                    ts = parse_snap_ts(p.stem)
-                    if ts is None:
-                        continue
-                    try:
-                        headers, data = load_csv_snap(p)
-                        snaps.append((ts, p, data))
-                    except Exception as e:
-                        log(f"[NVL-LINK] 加载 {p.name} 失败: {e}")
-
-                if snaps:
-                    snaps.sort(key=lambda x: x[0], reverse=True)
-                    nvl_latest_ts = snaps[0][0]
-                    latest_path = next((p for _, p, _ in snaps if len(load_csv_snap(p)[0]) >= 2), None)
-                    if latest_path is None:
-                        log("[NVL-LINK] 所有快照均为空，跳过")
-                    else:
-                        headers, latest_data = load_csv_snap(latest_path)
-                        log(f"[NVL-LINK] 最新快照: {latest_path.name}  ({len(latest_data)} 行)")
-                        nvl_thead, nvl_tbody, nvl_stats, _ = build_link_content(
-                            snaps, headers, latest_data, nvl_latest_ts,
-                            NVL_DIFF_HOURS, NVL_WATCH_FIELDS,
-                            show_transceiver_temp=False,
-                        )
-                else:
-                    log("[NVL-LINK] 没有有效快照")
-        else:
-            log(f"[NVL-LINK] 目录不存在: {NVL_LINK_DIR}")
+        nvl_thead, nvl_tbody, nvl_stats, nvl_latest_ts, nvl_snap_count, nvl_m = _load_link_domain_section(
+            NVL_LINK_DIR, domain="nvl", log_tag="NVL-LINK", empty_dir_label="nvsw-link/",
+            max_snaps=NVL_MAX_SNAPS, diff_hours=NVL_DIFF_HOURS, watch_fields=NVL_WATCH_FIELDS,
+            show_transceiver_temp=False,
+        )
+        if nvl_m is not None:
+            link_meta_bundle["nvl"] = nvl_m
 
     eth_generation_reason = _generate_page_lldpq(scope,eth_devices) if convert_p2p else None
     ib_generation_reason = _generate_missing_page_cvt(scope) if convert_p2p else None
@@ -7335,6 +8167,10 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
     elif scope == "prod":
         eth_devices["air"] = []
         air_diagram = empty_diagram
+    eth_count = sum(len(eth_devices.get(env, [])) for env in selected_environments(scope))
+
+    # .20 BU2: 只读消费活动项目 99-output-bringup/device-state.json（无则不展示）
+    bringup_progress = load_sanitized_bringup_progress(scope=scope)
 
     # R-029 V4: optional per-family version targets from the project's 01-global.yaml.
     version_targets = load_version_targets(GLOBAL_FILE)
@@ -7366,6 +8202,8 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
         ztp_status,
         version_targets=version_targets,
         planned_ports=planned_ports,
+        link_meta=link_meta_bundle,
+        bringup_progress=bringup_progress,
     )
     if selected_inventory is not None:
         recheck_release_inventory(selected_inventory.source_path.parent, selected_inventory.binding)
