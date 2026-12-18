@@ -33,6 +33,7 @@ TOOLS_DIR     = os.path.normpath(os.path.join(HERE, "..", "tools"))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 import operator_identity
+import cli_args
 HTTP_BASE     = os.fspath(operator_identity.resolve_http_root(__file__))
 ZTP           = os.path.join(HTTP_BASE, "ztp")
 MANIFEST_FILE = os.path.join(ZTP, ".setup_manifest")
@@ -42,12 +43,14 @@ from ztp.tools import config_sync_authority
 from deployment_lock import DeploymentLockError, deployment_lock
 from project_contract import (
     ACTIVE_PROJECT_POINTER, RETIRED_SETUP_LINKS, ActiveProjectPointerError, active_project_dir,
+    PROJECT_FILES_LINK_DIRS, PROJECT_FILES_LINK_NAME,
     infra_log_root_lock, managed_infra_log_project, pointer_link_target, setup_dynamic_link_patterns,
 )
 from ztp_service_runtime import RUNTIME_BACKEND_ENV, RuntimeContractError, stop_native_ztp_monitors
 
 _AUTO_YES = False
 _DRY_RUN  = False
+_PREFLIGHT_CONFIRMED = False
 
 RESET  = "\033[0m"
 GREEN  = "\033[32m"
@@ -77,11 +80,16 @@ LEGACY_ZTP_LINKS = (
 
 
 def _known_ztp_project_links():
-    """ztp/ 下要删除的链接（O14）：4 条旧名，以及规格表动态一节在 ztp/ 下的逐个链接。
+    """ztp/ 下要删除的链接（O14 + REQ19）：4 条旧名、ztp/*/project-files，以及规格表动态一节在 ztp/ 下的逐个链接。
 
     规格表里的固定链接不在其中：unsetup 保留它们，悬空即「没有激活的项目」（Q7）。
     """
     paths = [os.path.join(ZTP, rel) for rel in LEGACY_ZTP_LINKS]
+    paths.extend(
+        os.path.join(ZTP, link_dir[len("ztp/"):], PROJECT_FILES_LINK_NAME)
+        for link_dir in PROJECT_FILES_LINK_DIRS
+        if link_dir.startswith("ztp/")
+    )
     for pattern in setup_dynamic_link_patterns():
         if pattern.startswith("ztp/"):
             paths.extend(glob.glob(os.path.join(ZTP, pattern[len("ztp/"):])))
@@ -89,9 +97,14 @@ def _known_ztp_project_links():
 
 
 def _known_workspace_links():
-    """ztp/ 之外要删除的链接（O14 / BU0.5）：规格表动态一节的逐把公钥链接、已退役的 RETIRED_SETUP_LINKS，
-    以及非指针形式的遗留 infiniband/bringup/99-output-bringup 直连符号链接（不删历史目录）。"""
+    """ztp/ 之外要删除的链接（O14 / BU0.5 / REQ19）：规格表动态一节的逐把公钥链接、已退役的 RETIRED_SETUP_LINKS、
+    PROJECT_FILES_LINK_DIRS 下的 project-files 软链接，以及非指针形式的遗留 infiniband/bringup/99-output-bringup 直连符号链接（不删历史目录）。"""
     paths = [os.path.join(HTTP_BASE, name) for name in RETIRED_SETUP_LINKS]
+    paths.extend(
+        os.path.join(HTTP_BASE, link_dir, PROJECT_FILES_LINK_NAME)
+        for link_dir in PROJECT_FILES_LINK_DIRS
+        if not link_dir.startswith("ztp/")
+    )
     for pattern in setup_dynamic_link_patterns():
         if not pattern.startswith("ztp/"):
             paths.extend(glob.glob(os.path.join(HTTP_BASE, pattern)))
@@ -105,11 +118,20 @@ def _known_workspace_links():
     return [path for path in sorted(set(paths)) if os.path.islink(path)]
 
 
+def _normalize_candidate_project_path(raw):
+    path = raw
+    if not os.path.isabs(path):
+        here_name = os.path.basename(HERE)
+        if path.startswith(here_name + os.sep) or path.startswith(here_name + "/"):
+            path = path[len(here_name) + 1:]
+        path = os.path.join(HERE, path)
+    return os.path.realpath(path)
+
+
 def _resolve_project(project):
     if not project:
         return None
-    path = project if os.path.isabs(project) else os.path.join(HERE, project)
-    path = os.path.realpath(path)
+    path = _normalize_candidate_project_path(project)
     if not os.path.isdir(path):
         print(_c(RED, f"[ERROR] 项目目录不存在：{path}"))
         sys.exit(1)
@@ -119,14 +141,69 @@ def _resolve_project(project):
     return path
 
 
+def _check_active_project_filter(args, active_project):
+    """Return None when allowed to proceed, or exit status 0/1 before stopping any monitor (FB3-03)."""
+    expect_arg = getattr(args, "expect_project", None)
+    pos_arg = getattr(args, "project", None)
+    if expect_arg:
+        cand = _normalize_candidate_project_path(expect_arg)
+        shown_name = os.path.basename(cand) or expect_arg
+        if active_project is None:
+            print(_c(
+                RED,
+                f"[ERROR] 当前没有激活的项目（{ACTIVE_PROJECT_POINTER} 不存在），"
+                f"与 --expect-project 要求的 {shown_name} 不一致；unsetup 未做任何改动",
+            ))
+            return 1
+        if not os.path.isdir(cand) or not _inside(cand, HERE) or os.fspath(active_project) != cand:
+            print(_c(
+                RED,
+                f"[ERROR] 当前激活的项目是 {active_project.name}，不是 {shown_name}；unsetup 未做任何改动",
+            ))
+            return 1
+        return None
+
+    if pos_arg:
+        cand = _normalize_candidate_project_path(pos_arg)
+        if not os.path.isdir(cand):
+            print(_c(RED, f"[ERROR] 项目目录不存在：{cand}"))
+            return 1
+        if not _inside(cand, HERE):
+            print(_c(RED, f"[ERROR] 项目目录必须位于 {HERE} 内：{cand}"))
+            return 1
+        name = os.path.basename(cand)
+        if active_project is None:
+            print(_c(YELLOW, f"[INFO] 没有激活的项目（{ACTIVE_PROJECT_POINTER} 不存在），{name} 未激活；无需操作"))
+            return 0
+        if os.fspath(active_project) != cand:
+            print(_c(RED, f"[ERROR] 当前激活的项目是 {active_project.name}，不是 {name}；unsetup 未做任何改动"))
+            return 1
+    return None
+
+
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("project", nargs="?", help="只有当前激活的正是该 DAY0 项目时才执行")
-    parser.add_argument("-y", "--yes", action="store_true", help="自动确认删除")
-    parser.add_argument("--dry-run", action="store_true", help="仅显示将删除的链接")
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "project",
+        nargs="?",
+        help=(
+            "可选位置项目名或目录路径；只有当前激活的正是该 DAY0 项目时才执行，无激活项目时以 0 退出。"
+            "取值格式：DAY0 项目名或路径。默认卸载当前激活项目。约束：与 --expect-project 互斥。"
+        ),
+    )
+    cli_args.add_expect_project_arg(parser)
+    cli_args.add_yes_arg(parser)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅显示将删除的链接，不停止监控进程也不实际删除任何链接。取值格式：布尔开关。默认关闭。约束：只读预览。",
+    )
+    args = parser.parse_args(argv)
+    if args.project is not None and args.expect_project is not None:
+        parser.error("位置参数 project 与 --expect-project 不能同时指定")
+    return args
 
 
 def _restore_deleted_links(deleted):
@@ -193,22 +270,83 @@ def _entry_identity():
     return project, identity.operator if identity.action == "represent" else None
 
 
+def _occupied_non_symlink_paths():
+    candidates = [os.path.join(HTTP_BASE, retired_rel) for retired_rel in RETIRED_SETUP_LINKS]
+    for link_dir in PROJECT_FILES_LINK_DIRS:
+        base_dir = os.path.join(ZTP, link_dir[len("ztp/"):]) if link_dir.startswith("ztp/") else os.path.join(HTTP_BASE, link_dir)
+        candidates.append(os.path.join(base_dir, PROJECT_FILES_LINK_NAME))
+    return [path for path in candidates if os.path.lexists(path) and not os.path.islink(path)]
+
+
+def _preflight_and_confirm(args, entry):
+    """FB3-03: 在停止任何后台监控前完成目标项目匹配校验、安全预检与用户交互确认。
+
+    返回 None 表示已通过校验与确认，可安全停止监控并继续删除；返回 int 表示直接以该状态码结束。
+    """
+    global _PREFLIGHT_CONFIRMED
+    active_project, _operator = entry
+    early = _check_active_project_filter(args, active_project)
+    if early is not None:
+        return early
+
+    log_root = os.path.join(HTTP_BASE, "infra", "logs")
+    receipt = os.path.join(HTTP_BASE, "infra", ".logs-migration.json")
+    if os.path.lexists(receipt):
+        print(_c(RED, f"[ERROR] 日志迁移凭据未结清，拒绝 unsetup：{receipt}"))
+        return 1
+    if os.path.islink(log_root) and managed_infra_log_project(log_root, HERE) is None:
+        print(_c(RED, f"[ERROR] infra/logs 不是规范 DAY0 项目日志链接：{log_root}"))
+        return 1
+
+    combined_candidates = _known_ztp_project_links() + _known_workspace_links()
+    planned = sorted({os.path.abspath(cand_path)
+                      for cand_path in combined_candidates
+                      if _inside(cand_path, HTTP_BASE) and os.path.islink(cand_path)})
+    occupied = _occupied_non_symlink_paths()
+    for path in occupied:
+        print(_c(RED, f"[ERROR] 旧链接位置上是真实文件或目录，保留不删：{os.path.relpath(path, HTTP_BASE)}"))
+    status = 1 if occupied else 0
+    if active_project is None:
+        print(_c(YELLOW, f"[INFO] 没有激活的项目（{ACTIVE_PROJECT_POINTER} 不存在）"))
+    else:
+        print(_c(CYAN, f"[INFO] 当前激活的项目：{active_project}"))
+        planned = [os.path.join(HTTP_BASE, ACTIVE_PROJECT_POINTER), *planned]
+    manifest = active_project is not None and os.path.isfile(MANIFEST_FILE)
+    if not planned and not manifest:
+        print(_c(YELLOW, "\n未找到指针或 setup 的派生链接，无需操作。"))
+        return status
+
+    print(f"\n工作目录：{HTTP_BASE}")
+    print(f"共找到 {len(planned)} 个要删除的链接：\n")
+    for item in planned:
+        print(f"  {os.path.relpath(item, HTTP_BASE)}  →  {os.readlink(item)}")
+    if manifest:
+        print(f"  {os.path.relpath(MANIFEST_FILE, HTTP_BASE)}（setup 清单）")
+    print("树里的固定链接保留：删除指针后它们悬空，表示没有激活的项目；再 setup 一次就恢复。")
+
+    if not _AUTO_YES and not _DRY_RUN:
+        try:
+            answer = input(f"\n删除以上 {len(planned)} 个链接？[y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("已取消。")
+            return 0
+
+    _PREFLIGHT_CONFIRMED = True
+    return None
+
+
 def _main_locked_impl(args, entry=None):
     """entry: _entry_identity()'s result from main; callers without it get the same function run here."""
-    project_filter = _resolve_project(args.project) if args.project else None
     if entry is None:
         entry = _entry_identity()
         if entry is None:
             return 1
     active_project, _operator = entry
-    if project_filter:
-        name = os.path.basename(project_filter)
-        if active_project is None:
-            print(_c(YELLOW, f"[INFO] 没有激活的项目（{ACTIVE_PROJECT_POINTER} 不存在），{name} 未激活；无需操作"))
-            return 0
-        if os.fspath(active_project) != project_filter:
-            print(_c(RED, f"[ERROR] 当前激活的项目是 {active_project.name}，不是 {name}；unsetup 未做任何改动"))
-            return 1
+    early = _check_active_project_filter(args, active_project)
+    if early is not None:
+        return early
     log_root = os.path.join(HTTP_BASE, "infra", "logs")
     # An interrupted setup still owns this link and its original directory
     # backup.  Removing the link would strand receipt-bound recovery even if
@@ -228,36 +366,43 @@ def _main_locked_impl(args, entry=None):
                     for path in (*_known_ztp_project_links(), *_known_workspace_links())
                     if _inside(path, HTTP_BASE) and os.path.islink(path)})
     # Owner rule 2026-11-03: a same-named real file is reported, never replaced or deleted; the run goes on.
-    occupied = [path for path in (os.path.join(HTTP_BASE, name) for name in RETIRED_SETUP_LINKS)
-                if os.path.lexists(path) and not os.path.islink(path)]
-    for path in occupied:
-        print(_c(RED, f"[ERROR] 旧链接位置上是真实文件或目录，保留不删：{os.path.relpath(path, HTTP_BASE)}"))
+    occupied = _occupied_non_symlink_paths()
+    if not _PREFLIGHT_CONFIRMED:
+        for path in occupied:
+            print(_c(RED, f"[ERROR] 旧链接位置上是真实文件或目录，保留不删：{os.path.relpath(path, HTTP_BASE)}"))
     status = 1 if occupied else 0
     if active_project is None:
-        print(_c(YELLOW, f"[INFO] 没有激活的项目（{ACTIVE_PROJECT_POINTER} 不存在）"))
+        if not _PREFLIGHT_CONFIRMED:
+            print(_c(YELLOW, f"[INFO] 没有激活的项目（{ACTIVE_PROJECT_POINTER} 不存在）"))
     else:
-        print(_c(CYAN, f"[INFO] 当前激活的项目：{active_project}"))
+        if not _PREFLIGHT_CONFIRMED:
+            print(_c(CYAN, f"[INFO] 当前激活的项目：{active_project}"))
         # Unlinked first: from then on no project is active, whatever happens to the cleanup below.
         links.insert(0, os.path.join(HTTP_BASE, ACTIVE_PROJECT_POINTER))
     # Q5: the manifest is the derived record of the active project; it goes with the pointer.
     manifest = active_project is not None and os.path.isfile(MANIFEST_FILE)
     if not links and not manifest:
-        print(_c(YELLOW, "\n未找到指针或 setup 的派生链接，无需操作。"))
+        if not _PREFLIGHT_CONFIRMED:
+            print(_c(YELLOW, "\n未找到指针或 setup 的派生链接，无需操作。"))
         return status
 
-    print(f"\n工作目录：{HTTP_BASE}")
-    print(f"共找到 {len(links)} 个要删除的链接：\n")
-    for path in links:
-        print(f"  {os.path.relpath(path, HTTP_BASE)}  →  {os.readlink(path)}")
-    if manifest:
-        print(f"  {os.path.relpath(MANIFEST_FILE, HTTP_BASE)}（setup 清单）")
-    print("树里的固定链接保留：删除指针后它们悬空，表示没有激活的项目；再 setup 一次就恢复。")
+    if not _PREFLIGHT_CONFIRMED:
+        print(f"\n工作目录：{HTTP_BASE}")
+        print(f"共找到 {len(links)} 个要删除的链接：\n")
+        for path in links:
+            print(f"  {os.path.relpath(path, HTTP_BASE)}  →  {os.readlink(path)}")
+        if manifest:
+            print(f"  {os.path.relpath(MANIFEST_FILE, HTTP_BASE)}（setup 清单）")
+        print("树里的固定链接保留：删除指针后它们悬空，表示没有激活的项目；再 setup 一次就恢复。")
 
-    if not _AUTO_YES and not _DRY_RUN:
-        answer = input(f"\n删除以上 {len(links)} 个链接？[y/N] ").strip().lower()
-        if answer not in ("y", "yes"):
-            print("已取消。")
-            return
+        if not _AUTO_YES and not _DRY_RUN:
+            try:
+                answer = input(f"\n删除以上 {len(links)} 个链接？[y/N] ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer not in ("y", "yes"):
+                print("已取消。")
+                return 0
 
     deleted = []
     print()
@@ -301,22 +446,29 @@ def _main_locked(args, entry=None):
 
 
 def main(argv=None):
-    global _AUTO_YES, _DRY_RUN
+    global _AUTO_YES, _DRY_RUN, _PREFLIGHT_CONFIRMED
     args = _parse_args(argv)
     _AUTO_YES = args.yes
     _DRY_RUN = args.dry_run
+    _PREFLIGHT_CONFIRMED = False
     try:
         with deployment_lock(HTTP_BASE, dry_run=_DRY_RUN):
-            # Owner 2026-11-09 「Q-006 选 (b)」: the identity is settled before any monitor is stopped.
+            # Owner 2026-11-09 「Q-006 选 (b)」 + FB3-03: identity, active-project match,
+            # and operator confirmation are all settled before any monitor is stopped.
             entry = _entry_identity()
             if entry is None:
                 return 1
             if not _DRY_RUN:
+                precheck = _preflight_and_confirm(args, entry)
+                if precheck is not None:
+                    return precheck
                 stop_native_ztp_monitors(HTTP_BASE)
             return _main_locked(args, entry)
     except (DeploymentLockError, RuntimeContractError, OSError) as exc:
         print(_c(RED, f"[ERROR] 部署/Monitor 写前保护失败：{exc}"))
         return 1
+    finally:
+        _PREFLIGHT_CONFIRMED = False
 
 
 if __name__ == "__main__":

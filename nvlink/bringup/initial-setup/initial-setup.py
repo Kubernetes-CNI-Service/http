@@ -1,0 +1,1 @@
+../../../infiniband/bringup/xdr-initial-setup/initial-setup.py
