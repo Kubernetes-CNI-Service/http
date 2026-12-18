@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""WT-21-1E (`ARCH-A1`) direct & workflow contracts for monitor static template extraction.
+
+Verifies:
+1. `monitor/templates/*` static assets (`monitor_styles.css`, `monitor_app.js`,
+   `monitor_shell.html`, `topology_viewer.html`) exist, are non-empty UTF-8 regular
+   files with pure CSS/JS/HTML syntax (no `.py`/`.sh`/`.cgi` scripts inside
+   `monitor/templates/`), and `monitor/generate-monitor-html.py` shrinks by >= 2,500 lines
+   from its v3.1.16 baseline (10,752 lines) while `monitor/tools/dot_to_html.py` shrinks
+   substantially from its 962-line baseline.
+2. Hardcoded `/var/www/html` references are completely removed from
+   `monitor/generate-monitor-html.py` and `monitor/tools/dot_to_html.py`, with repository
+   root dynamically resolved via `Path(__file__).resolve().parents[1]` while preserving
+   CLI flags (`--type`, `--air`, `--prod`, `--no-p2p-convert`).
+3. Compiled `monitor.html` (`all` / `prod` / `air` scopes) and `dot_to_html.py` topology
+   HTML outputs remain 100% single-file self-contained HTML (zero external `<link>` or
+   `<script src>` requests) and match the pre-refactor v3.1.16 baseline byte-for-byte
+   (exact byte length + SHA-256).
+4. Invoking `generate-monitor-html.py` and `dot_to_html.py` from an arbitrary working
+   directory via relative path and via a single-file symlink (without copying
+   `monitor/templates/` into the symlinked project workspace) succeeds cleanly, and
+   corrupting/removing a template inside a real `monitor/templates/` directory fails closed.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+from html.parser import HTMLParser
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+for _candidate in (ROOT, ROOT / "tools"):
+    if str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+PAGE_SCRIPT = ROOT / "monitor/generate-monitor-html.py"
+DOT_SCRIPT = ROOT / "monitor/tools/dot_to_html.py"
+TEMPLATES_DIR = ROOT / "monitor/templates"
+
+EXPECTED_TEMPLATE_FILES = (
+    "monitor_styles.css",
+    "monitor_app.js",
+    "monitor_shell.html",
+    "topology_viewer.html",
+)
+
+# Pre-refactor v3.1.16 (`b6a88c9`) exact line counts & deterministic fixture SHA-256 digests.
+V3116_GENERATE_MONITOR_LINES = 10752
+V3116_DOT_TO_HTML_LINES = 962
+MIN_NET_LINE_REDUCTION = 2500
+
+BASELINE_DOT_LLDPQ = (
+    63000,
+    "8748dfd9152ff5d1719321d06d06487746aed02df17e6a2975917f4c14313d3e",
+)
+BASELINE_DOT_AIR = (
+    62329,
+    "248c3c1669dd67dff43e780ea43e8f43336b79ad8e500183d134f0b56fc32e77",
+)
+BASELINE_MONITOR_HTML = {
+    "all": (
+        271410,
+        "c3fe4aecbf7ac97314fb42cf833c753f0215f2ebdb7564e65c816d780a318228",
+    ),
+    "prod": (
+        261159,
+        "077aedfc8926f881c6979b5fcc5e2e3cf5395eeb49ad919bdd7266b120e72c24",
+    ),
+    "air": (
+        219989,
+        "4606b222f96e344fb4f52fc20ff0aff783ffa0c5ee4a31e437866baae1ac1434",
+    ),
+}
+
+SEP = "#" * 52
+
+
+def _owned_tmp_base() -> Path | None:
+    raw = os.environ.get("HTTP_TEST_OWNED_ROOT") or os.environ.get("TMPDIR")
+    if raw:
+        candidate = Path(raw)
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _cmd_section(command: str, body: str) -> str:
+    return f"\n{SEP}\n# Execute Command: {command}\n{SEP}\n{body}\n"
+
+
+def _write_tar_gz(path: Path, members: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tf:
+        for name, content in sorted(members.items()):
+            raw = content.encode("utf-8")
+            info = tarfile.TarInfo(name=name)
+            info.size = len(raw)
+            info.mtime = 1764550800
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(raw))
+
+
+def _write_minimal_xlsx(path: Path, sheets: list[tuple[str, list[list[str]]]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def col_letters(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(65 + rem) + out
+        return out
+
+    def esc(text: str) -> str:
+        return (
+            text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
+
+    ctypes = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+        '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+        '  <Default Extension="xml" ContentType="application/xml"/>',
+        '  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    ]
+    wb_sheets: list[str] = []
+    wb_rels: list[str] = []
+    sheet_xmls: dict[str, str] = {}
+    for idx, (sname, rows) in enumerate(sheets, start=1):
+        part = f"worksheets/sheet{idx}.xml"
+        rid = f"rId{idx}"
+        ctypes.append(
+            f'  <Override PartName="/xl/{part}" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        )
+        wb_sheets.append(f'    <sheet name="{esc(sname)}" sheetId="{idx}" r:id="{rid}"/>')
+        wb_rels.append(
+            f'  <Relationship Id="{rid}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="{part}"/>'
+        )
+        srows = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells = "".join(
+                f'<c r="{col_letters(c_idx)}{r_idx}" t="inlineStr"><is><t>{esc(str(v))}</t></is></c>'
+                for c_idx, v in enumerate(row)
+            )
+            srows.append(f'<row r="{r_idx}">{cells}</row>')
+        sheet_xmls[f"xl/{part}"] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>" + "".join(srows) + "</sheetData></worksheet>"
+        )
+    ctypes.append("</Types>")
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "\n".join(ctypes))
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            "<sheets>" + "\n".join(wb_sheets) + "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "\n".join(wb_rels)
+            + "</Relationships>",
+        )
+        for arc, xml_body in sheet_xmls.items():
+            zf.writestr(arc, xml_body)
+
+
+def populate_full_monitor_fixture(ws: Path, *, symlink_generator: bool = True) -> Path:
+    """Populate a deterministic multi-fabric (ETH/IB/NVL/SPX/ZTP/Topology/DOT) workspace."""
+    mon = ws / "monitor"
+    mon.mkdir(parents=True, exist_ok=True)
+    (ws / "infiniband/monitor").mkdir(parents=True, exist_ok=True)
+    (ws / "ztp/config/isc-dhcp-server").mkdir(parents=True, exist_ok=True)
+    (ws / "ztp/config/cumulus/template/P2P").mkdir(parents=True, exist_ok=True)
+
+    (mon / "01-global.yaml").write_text(
+        "common:\n"
+        "  mgmt:\n"
+        "    timezone: UTC\n"
+        "switches:\n"
+        "  eth:\n"
+        "    upgrade:\n"
+        '      os: "5.11.0"\n'
+        "  ib:\n"
+        "    upgrade:\n"
+        '      os: "25.02.1000"\n',
+        encoding="utf-8",
+    )
+    csv_text = (
+        "hostname,type,template,eth0_ip,eth0_mac\n"
+        "EXAMPLE-OOB-Leaf01,eth,oob-leaf,192.0.2.11,02:00:00:00:01:01\n"
+        "EXAMPLE-SPX-Leaf01,eth_spx,tan-leaf,192.0.2.12,02:00:00:00:01:02\n"
+        "AIR-EXAMPLE-OOB-Leaf01,air,oob-leaf,192.0.2.21,02:00:00:00:02:01\n"
+        "EXAMPLE-IB-Leaf01,ib,NA,192.0.2.31,02:00:00:00:03:01\n"
+        "EXAMPLE-NVL-SW01,nvl,NA,192.0.2.41,02:00:00:00:04:01\n"
+    )
+    (mon / "02-devices_config.csv").write_text(csv_text, encoding="utf-8")
+    (ws / "infiniband/monitor/ib.csv").write_text(csv_text, encoding="utf-8")
+
+    eth_info = (
+        "Switch Type: ETH (SN2201)\nCollect Time: 2026-12-01 01:00:00\n"
+        + _cmd_section("nv show platform", "product-name  SN2201\nserial-number MT0001\nasic-version  Spectrum-1")
+        + _cmd_section("nv show system", "build  Cumulus Linux 5.11.0\nuptime 10 days")
+        + _cmd_section("nv show system health", "status  OK")
+        + _cmd_section(
+            "nv show platform firmware",
+            "Name   Actual FW   Part Number  FW Source\n"
+            "-----  ----------  -----------  ---------\n"
+            "BIOS   0ACLH010    P1           default\n"
+            "CPLD1  000274      P2           default\n",
+        )
+        + _cmd_section(
+            "nv show platform inventory",
+            "Component  HW Version  Model  Serial  State  Type\n"
+            "---------  ----------  -----  ------  -----  ----\n"
+            "PSU1       A1          M1     S1      ok     psu\n"
+            "FAN1       A1          M2     S2      ok     fan\n",
+        )
+        + _cmd_section(
+            "nv show platform environment temperature",
+            "Sensor     Current  Max   Crit  State\n"
+            "---------  -------  ----  ----  -----\n"
+            "ASIC Temp  42.5     85.0  95.0  ok\n",
+        )
+        + _cmd_section(
+            "nv show platform transceiver detail",
+            "Port swp1\n  temperature: 38.0 C\n  high-warn: 70.0 C\n",
+        )
+        + _cmd_section(
+            "nv show interface",
+            "Interface  Admin  Oper  Speed\n"
+            "---------  -----  ----  -----\n"
+            "swp1       up     up    100G\n"
+            "swp2       up     down  100G\n",
+        )
+        + _cmd_section("nv show system ntp", "synchronized  yes")
+        + _cmd_section("top -bn2 -d 1", "%Cpu(s):  5.0 us,  2.0 sy,  0.0 ni, 93.0 id")
+        + _cmd_section(
+            "df -kP",
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 250 750 25% /",
+        )
+        + _cmd_section(
+            "free -m",
+            "              total        used        free\nMem:           8000        2000        6000",
+        )
+    )
+    _write_tar_gz(
+        mon / "ethernet/eth-info/20261201-0100-prod.tar.gz",
+        {
+            "EXAMPLE-OOB-Leaf01.info": eth_info,
+            "EXAMPLE-SPX-Leaf01.info": eth_info,
+        },
+    )
+    _write_tar_gz(
+        mon / "ethernet/eth-info/20261201-0100-air.tar.gz",
+        {"AIR-EXAMPLE-OOB-Leaf01.info": eth_info},
+    )
+    ib_info = (
+        eth_info.replace("ETH (SN2201)", "IB (QM3400)")
+        .replace("Cumulus Linux 5.11.0", "NVOS 25.02.1000")
+        .replace("swp1", "sw1p1")
+        .replace("swp2", "sw1p2")
+    )
+    _write_tar_gz(
+        mon / "infiniband/ib-info/20261201-0100.tar.gz",
+        {"EXAMPLE-IB-Leaf01.info": ib_info},
+    )
+    nv_info = (
+        eth_info.replace("ETH (SN2201)", "NVL (N5100_LD)")
+        .replace("swp1", "sw1p1")
+        .replace("swp2", "sw1p2")
+    )
+    _write_tar_gz(
+        mon / "nvlink/nvsw-info/20261201-0100.tar.gz",
+        {"EXAMPLE-NVL-SW01.info": nv_info},
+    )
+
+    spx_dir = mon / "ethernet/spx-link"
+    spx_dir.mkdir(parents=True, exist_ok=True)
+    (spx_dir / "20261130-2100.csv").write_text(
+        "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"
+        "EXAMPLE-SPX-Leaf01,swp1,up,1E-254,0,1,0,0,0,PEER01:eth0\n",
+        encoding="utf-8",
+    )
+    (spx_dir / "20261201-0100.csv").write_text(
+        "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"
+        "EXAMPLE-SPX-Leaf01,swp1,up,1E-254,2,1,0,0,0,PEER01:eth0\n"
+        "EXAMPLE-SPX-Leaf01,swp2,down,1E-12,5,3,0,0,0,PEER02:eth0\n",
+        encoding="utf-8",
+    )
+
+    ibl_dir = mon / "infiniband/ib-link"
+    ibl_dir.mkdir(parents=True, exist_ok=True)
+    (ibl_dir / "20261130-2100.csv").write_text(
+        "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Down-Count,QP1-Drops-Receive,QP1-Drops-Transmit,State\n"
+        "EXAMPLE-IB-Leaf01,sw1p1,1E-254,0,0,0,0,up\n",
+        encoding="utf-8",
+    )
+    (ibl_dir / "20261201-0100.csv").write_text(
+        "Hostname,Interface,Effective-BER,Effective-Error,Carrier-Down-Count,QP1-Drops-Receive,QP1-Drops-Transmit,State\n"
+        "EXAMPLE-IB-Leaf01,sw1p1,1E-254,1,0,0,0,up\n",
+        encoding="utf-8",
+    )
+
+    nvl_dir = mon / "nvlink/nvsw-link"
+    nvl_dir.mkdir(parents=True, exist_ok=True)
+    (nvl_dir / "20261130-2100.csv").write_text(
+        "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State\n"
+        "EXAMPLE-NVL-SW01,sw1p1,1E-254,0,0,0,up\n",
+        encoding="utf-8",
+    )
+    (nvl_dir / "20261201-0100.csv").write_text(
+        "Hostname,Interface,Effective-BER,Effective-Error,Link-Downed,QP1-Drops,State\n"
+        "EXAMPLE-NVL-SW01,sw1p1,1E-254,0,1,0,up\n",
+        encoding="utf-8",
+    )
+
+    ztp_prod = mon / "ztp-status/20261201_010000"
+    ztp_prod.mkdir(parents=True, exist_ok=True)
+    (ztp_prod / "report.json").write_text(
+        json.dumps(
+            {
+                "project": "demo-proj",
+                "scope": "prod",
+                "release_id": "rel-20261201",
+                "release_generated_at": "2026-12-01T00:30:00+00:00",
+                "generated_at": "2026-12-01T01:00:00+00:00",
+                "devices": [
+                    {
+                        "hostname": "EXAMPLE-OOB-Leaf01",
+                        "type": "eth",
+                        "ip": "192.0.2.11",
+                        "mac": "02:00:00:00:01:01",
+                        "overall": "success",
+                        "progress_percent": 100,
+                        "stages": {
+                            s: {"status": "success", "timestamp": "2026-12-01T00:55:00+00:00"}
+                            for s in (
+                                "dhcp",
+                                "bootstrap",
+                                "config_http",
+                                "ssh",
+                                "network",
+                                "version",
+                                "config_apply",
+                                "ssh_keys",
+                                "complete",
+                            )
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ztp_air = mon / "ztp-status/20261201_010001"
+    ztp_air.mkdir(parents=True, exist_ok=True)
+    (ztp_air / "report.json").write_text(
+        json.dumps(
+            {
+                "project": "demo-proj",
+                "scope": "air",
+                "release_id": "rel-20261201",
+                "release_generated_at": "2026-12-01T00:30:00+00:00",
+                "generated_at": "2026-12-01T01:00:01+00:00",
+                "devices": [
+                    {
+                        "hostname": "AIR-EXAMPLE-OOB-Leaf01",
+                        "type": "air",
+                        "ip": "192.0.2.21",
+                        "mac": "02:00:00:00:02:01",
+                        "overall": "running",
+                        "progress_percent": 50,
+                        "stages": {
+                            "dhcp": {"status": "success", "timestamp": "2026-12-01T00:56:00+00:00"}
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mon / "ztp-status/.ztp-monitor-watch-state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "project": "demo-proj",
+                "scope": "all",
+                "pid": 12345,
+                "state": "unhealthy",
+                "consecutive_failures": 2,
+                "last_success_at": "2026-12-01T00:50:00+00:00",
+                "last_failure_at": "2026-12-01T01:00:00+00:00",
+                "next_retry_at": "2026-12-01T01:01:00+00:00",
+                "category": "probe_timeout",
+                "message": "SSH Banner Timeout",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    p2p_out = mon / "99-output-p2p"
+    p2p_out.mkdir(parents=True, exist_ok=True)
+    eth_xlsx = p2p_out / "20261201-0100-prod-ethernet-topology-validation.xlsx"
+    _write_minimal_xlsx(
+        eth_xlsx,
+        [
+            (
+                "Matching",
+                [
+                    ["Src", "SrcPort", "Dst", "DstPort", "Status"],
+                    ["EXAMPLE-OOB-Leaf01", "swp1", "EXAMPLE-SPX-Leaf01", "swp1", "PASS"],
+                ],
+            ),
+            (
+                "Miswired",
+                [
+                    ["Src", "SrcPort", "Dst", "DstPort", "Status"],
+                    ["EXAMPLE-SPX-Leaf01", "swp2", "UNKNOWN", "eth0", "FAIL"],
+                ],
+            ),
+        ],
+    )
+    ib_xlsx = p2p_out / "20261201-0100-infiniband-topology-validation.xlsx"
+    _write_minimal_xlsx(
+        ib_xlsx,
+        [
+            (
+                "Miswired",
+                [
+                    ["Src", "SrcPort", "Dst", "DstPort", "Status"],
+                    ["EXAMPLE-IB-Leaf01", "sw1p1", "EXAMPLE-IB-Spine01", "sw1p1", "FAIL"],
+                ],
+            )
+        ],
+    )
+    os.utime(eth_xlsx, (1764552600, 1764552600))
+    os.utime(ib_xlsx, (1764552600, 1764552600))
+    dot_lldpq = p2p_out / "fabric-demo-lldpq.dot"
+    dot_lldpq.write_text(
+        'graph "demo" {\n'
+        '  "EXAMPLE-OOB-Spine01":"swp1" -- "EXAMPLE-OOB-Leaf01":"swp49"\n'
+        '  "EXAMPLE-TAN-Spine01":"swp1" -- "EXAMPLE-SPX-Leaf01":"swp49"\n'
+        '  "EXAMPLE-OOB-Leaf01":"swp1" -- "EXAMPLE-SRV01":"eth0"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    dot_air = p2p_out / "fabric-demo-air.dot"
+    dot_air.write_text(
+        'graph "air" {\n'
+        '  "AIR-EXAMPLE-OOB-Spine01":"swp1" -- "AIR-EXAMPLE-OOB-Leaf01":"swp49"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    os.utime(dot_lldpq, (1764550800, 1764550800))
+    os.utime(dot_air, (1764550800, 1764550800))
+
+    if symlink_generator:
+        (mon / "generate-monitor-html.py").symlink_to(PAGE_SCRIPT)
+    return mon
+
+
+class _FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        base = datetime(2026, 12, 1, 2, 0, 0, tzinfo=timezone.utc)
+        return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+    @classmethod
+    def fromtimestamp(cls, timestamp, tz=None):
+        base = datetime(2026, 12, 1, 1, 30, 0, tzinfo=timezone.utc)
+        return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+
+class _SelfContainedHtmlInspector(HTMLParser):
+    """Collect `<link>`, `<script>`, `<style>`, and `<iframe>` tags to verify zero external CSS/JS."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.external_links: list[dict[str, str]] = []
+        self.external_scripts: list[dict[str, str]] = []
+        self.inline_style_count = 0
+        self.inline_script_count = 0
+        self._in_style = False
+        self._in_script = False
+        self.style_texts: list[str] = []
+        self.script_texts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        t = tag.lower()
+        if t == "link":
+            self.external_links.append(attr_map)
+        elif t == "script":
+            if "src" in attr_map:
+                self.external_scripts.append(attr_map)
+            else:
+                self.inline_script_count += 1
+                self._in_script = True
+        elif t == "style":
+            self.inline_style_count += 1
+            self._in_style = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "style":
+            self._in_style = False
+        elif t == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self.style_texts.append(data)
+        elif self._in_script:
+            self.script_texts.append(data)
+
+
+def _load_module_at(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    saved_path = list(sys.path)
+    sys.modules[name] = module
+    sys.path.insert(0, str(path.parent))
+    try:
+        with mock.patch.dict(os.environ, {"MONITOR_TIMEZONE": "UTC"}):
+            spec.loader.exec_module(module)
+    finally:
+        sys.path[:] = saved_path
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+    return module
+
+
+class MonitorTemplateExtractionDirectTests(unittest.TestCase):
+    """Direct static & fail-closed contracts for `monitor/templates/*` and `/var/www/html` removal."""
+
+    def test_templates_directory_contains_only_nonempty_static_web_assets(self) -> None:
+        self.assertTrue(TEMPLATES_DIR.is_dir(), "monitor/templates/ must exist")
+        entries = sorted(p.name for p in TEMPLATES_DIR.iterdir() if not p.name.startswith("."))
+        for expected in EXPECTED_TEMPLATE_FILES:
+            with self.subTest(template=expected):
+                path = TEMPLATES_DIR / expected
+                self.assertTrue(path.is_file(), f"missing template {expected}")
+                self.assertFalse(path.is_symlink(), f"template {expected} must be a regular file")
+                text = path.read_text(encoding="utf-8")
+                self.assertGreater(len(text.strip()), 200, f"template {expected} is unexpectedly small")
+
+        for item in TEMPLATES_DIR.rglob("*"):
+            if item.is_file():
+                self.assertIn(
+                    item.suffix.lower(),
+                    {".html", ".css", ".js"},
+                    f"monitor/templates/ must only contain static .html/.css/.js assets, found {item.name}",
+                )
+                self.assertNotIn(item.suffix.lower(), {".py", ".sh", ".cgi"})
+        self.assertEqual(sorted(EXPECTED_TEMPLATE_FILES), entries)
+
+    def test_extracted_css_and_js_use_native_unbraced_syntax(self) -> None:
+        css_text = (TEMPLATES_DIR / "monitor_styles.css").read_text(encoding="utf-8")
+        js_text = (TEMPLATES_DIR / "monitor_app.js").read_text(encoding="utf-8")
+        shell_text = (TEMPLATES_DIR / "monitor_shell.html").read_text(encoding="utf-8")
+        topo_text = (TEMPLATES_DIR / "topology_viewer.html").read_text(encoding="utf-8")
+
+        self.assertNotIn("<style", css_text.lower())
+        self.assertNotIn("</style>", css_text.lower())
+        self.assertNotIn("{{", css_text, "CSS must use native single-brace syntax, not Python f-string {{")
+        self.assertNotIn("}}", css_text)
+        self.assertIn(".i-warn { color: #e67e22; font-weight: 600; }", css_text)
+
+        self.assertNotIn("<script", js_text.lower())
+        self.assertNotIn("</script>", js_text.lower())
+        self.assertNotIn("${{", js_text, "JS template literals must use native ${...}, not Python ${{...}}")
+        self.assertIn("async function requestSwitchCollection() {", js_text)
+        self.assertIn("function initSwitchStatus() {", js_text)
+
+        self.assertTrue(shell_text.startswith("<!DOCTYPE html>\n"))
+        self.assertIn('<div id="tabs">', shell_text)
+        self.assertTrue(topo_text.startswith("<!doctype html>\n"))
+        self.assertIn('<svg id="canvas"', topo_text)
+
+    def test_line_counts_drop_substantially_and_hardcoded_var_www_html_is_removed(self) -> None:
+        page_source = PAGE_SCRIPT.read_text(encoding="utf-8")
+        dot_source = DOT_SCRIPT.read_text(encoding="utf-8")
+
+        page_lines = len(page_source.splitlines())
+        dot_lines = len(dot_source.splitlines())
+        net_reduction = V3116_GENERATE_MONITOR_LINES - page_lines
+        self.assertGreaterEqual(
+            net_reduction,
+            MIN_NET_LINE_REDUCTION,
+            f"expected net reduction >= {MIN_NET_LINE_REDUCTION} lines, got {net_reduction} "
+            f"({V3116_GENERATE_MONITOR_LINES} -> {page_lines})",
+        )
+        self.assertLessEqual(
+            dot_lines,
+            V3116_DOT_TO_HTML_LINES - 550,
+            f"expected dot_to_html.py to shrink by >= 550 lines ({V3116_DOT_TO_HTML_LINES} -> {dot_lines})",
+        )
+
+        self.assertNotIn("/var/www/html", page_source)
+        self.assertNotIn("/var/www/html", dot_source)
+        self.assertIn("Path(__file__).resolve().parents[1]", page_source)
+
+        page_mod = _load_module_at("tpl_cli_check_page", PAGE_SCRIPT)
+        self.assertEqual(ROOT, page_mod.HTTP_ROOT)
+        self.assertEqual("all", page_mod.parse_args([]).scope)
+        self.assertEqual("air", page_mod.parse_args(["--air"]).scope)
+        self.assertEqual("prod", page_mod.parse_args(["--prod"]).scope)
+        self.assertEqual("prod", page_mod.parse_args(["--type", "prod"]).scope)
+        self.assertFalse(page_mod.parse_args(["--no-p2p-convert"]).convert_p2p)
+
+    def test_missing_template_inside_present_templates_dir_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
+            stage = Path(tmp) / "checkout"
+            (stage / "monitor/templates").mkdir(parents=True)
+            (stage / "monitor/tools").mkdir(parents=True)
+            shutil.copy2(PAGE_SCRIPT, stage / "monitor/generate-monitor-html.py")
+            shutil.copy2(DOT_SCRIPT, stage / "monitor/tools/dot_to_html.py")
+            for name in EXPECTED_TEMPLATE_FILES:
+                shutil.copy2(TEMPLATES_DIR / name, stage / "monitor/templates" / name)
+            # Remove one required template while `monitor/templates/` directory is present.
+            (stage / "monitor/templates/monitor_styles.css").unlink()
+            staged_page = _load_module_at("tpl_fail_closed_page", stage / "monitor/generate-monitor-html.py")
+            stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+            with self.assertRaises((FileNotFoundError, ValueError)):
+                staged_page.build_html(
+                    {}, "", 0, "", "", 0, {}, [],
+                    "", "", stats, None, 0,
+                    "", "", stats, None, 0,
+                    "", "", 0, [],
+                    "", "", stats, None, 0,
+                    {}, {}, {}, {},
+                    {"available": False, "counts": {}, "environment_updates": {}, "devices": []},
+                )
+
+            (stage / "monitor/templates/topology_viewer.html").unlink()
+            staged_dot = _load_module_at("tpl_fail_closed_dot", stage / "monitor/tools/dot_to_html.py")
+            with self.assertRaises((FileNotFoundError, ValueError)):
+                staged_dot.build_html(Path("demo.dot"), [{"id": "a", "label": "a"}], [])
+
+
+class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
+    """Workflow contracts: `dot_to_html.py` -> `generate-monitor-html.py` byte-exact parity & CLI invocation."""
+
+    def test_byte_identical_baseline_parity_and_self_contained_html(self) -> None:
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
+            ws = Path(tmp) / "ws"
+            mon = populate_full_monitor_fixture(ws, symlink_generator=True)
+
+            dot_mod = _load_module_at("tpl_parity_dot", DOT_SCRIPT)
+            lldpq_html = dot_mod.convert(mon / "99-output-p2p/fabric-demo-lldpq.dot")
+            air_html = dot_mod.convert(mon / "99-output-p2p/fabric-demo-air.dot")
+            os.utime(lldpq_html, (1764552600, 1764552600))
+            os.utime(air_html, (1764552600, 1764552600))
+
+            for path, (expected_len, expected_sha) in (
+                (lldpq_html, BASELINE_DOT_LLDPQ),
+                (air_html, BASELINE_DOT_AIR),
+            ):
+                raw = path.read_bytes()
+                self.assertEqual(expected_len, len(raw), f"size mismatch for {path.name}")
+                self.assertEqual(
+                    expected_sha,
+                    hashlib.sha256(raw).hexdigest(),
+                    f"SHA-256 mismatch for {path.name}",
+                )
+                inspector = _SelfContainedHtmlInspector()
+                inspector.feed(raw.decode("utf-8"))
+                self.assertEqual([], inspector.external_links)
+                self.assertEqual([], inspector.external_scripts)
+                self.assertEqual(1, inspector.inline_style_count)
+                self.assertEqual(1, inspector.inline_script_count)
+
+            page_mod = _load_module_at("tpl_parity_page", mon / "generate-monitor-html.py")
+            with mock.patch.object(page_mod, "datetime", _FixedDatetime):
+                for scope, (expected_len, expected_sha) in BASELINE_MONITOR_HTML.items():
+                    with self.subTest(scope=scope):
+                        page_mod.main(scope, convert_p2p=False)
+                        raw = (mon / "monitor.html").read_bytes()
+                        self.assertEqual(expected_len, len(raw))
+                        self.assertEqual(expected_sha, hashlib.sha256(raw).hexdigest())
+
+                        html_text = raw.decode("utf-8")
+                        inspector = _SelfContainedHtmlInspector()
+                        inspector.feed(html_text)
+                        self.assertEqual([], inspector.external_links)
+                        self.assertEqual([], inspector.external_scripts)
+                        self.assertEqual(1, inspector.inline_style_count)
+                        self.assertEqual(1, inspector.inline_script_count)
+                        self.assertNotIn("monitor_styles.css", html_text)
+                        self.assertNotIn("monitor_app.js", html_text)
+                        self.assertNotIn("monitor_shell.html", html_text)
+
+    def test_placeholder_tokens_in_runtime_data_do_not_cascade(self) -> None:
+        page_mod = _load_module_at("tpl_non_cascading_page", PAGE_SCRIPT)
+        stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+        canary = "{{MONITOR_STYLES}} __SWITCH_VIEWS__ {{MONITOR_APP_JS}}"
+        rendered = page_mod.build_html(
+            {}, canary, 0, "", "", 0, {}, [],
+            "", "", stats, None, 0,
+            "", "", stats, None, 0,
+            "", "", 0, [],
+            "", "", stats, None, 0,
+            {}, {}, {}, {},
+            {
+                "available": True,
+                "project": canary,
+                "counts": {},
+                "environment_updates": {},
+                "devices": [],
+            },
+        )
+        # Canary appears literally 3 times (ETH source, ZTP project header, ZTP JS key) and never cascades.
+        self.assertEqual(3, rendered.count(canary))
+        self.assertEqual(1, rendered.count("<style>"))
+        self.assertEqual(1, rendered.count("<script>"))
+
+    def test_cli_invocation_from_arbitrary_cwd_via_relative_path_and_single_file_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
+            base = Path(tmp)
+            ws = base / "project-ws"
+            mon = populate_full_monitor_fixture(ws, symlink_generator=True)
+            arbitrary_cwd = base / "nested/work/dir"
+            arbitrary_cwd.mkdir(parents=True)
+
+            # 1) Relative path invocation of dot_to_html.py from an arbitrary working directory.
+            rel_dot_script = os.path.relpath(DOT_SCRIPT, arbitrary_cwd)
+            dot_out = base / "standalone-topo.html"
+            dot_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    rel_dot_script,
+                    "-f",
+                    str(mon / "99-output-p2p/fabric-demo-lldpq.dot"),
+                    "-o",
+                    str(dot_out),
+                ],
+                cwd=arbitrary_cwd,
+                env={**os.environ, "MONITOR_TIMEZONE": "UTC"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, dot_proc.returncode, dot_proc.stderr)
+            self.assertEqual(
+                BASELINE_DOT_LLDPQ[1],
+                hashlib.sha256(dot_out.read_bytes()).hexdigest(),
+            )
+
+            # 2) Single-file symlink invocation of generate-monitor-html.py via relative path from arbitrary CWD
+            #    (notice `ws/monitor/templates` does NOT exist!).
+            self.assertFalse((mon / "templates").exists())
+            rel_symlink_page = os.path.relpath(mon / "generate-monitor-html.py", arbitrary_cwd)
+            page_proc = subprocess.run(
+                [sys.executable, "-B", rel_symlink_page, "--type", "all", "--no-p2p-convert"],
+                cwd=arbitrary_cwd,
+                env={**os.environ, "MONITOR_TIMEZONE": "UTC"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(0, page_proc.returncode, page_proc.stderr + page_proc.stdout)
+            output_html = mon / "monitor.html"
+            self.assertTrue(output_html.is_file())
+            html_text = output_html.read_text(encoding="utf-8")
+
+            # Normalize the live wall-clock timestamps (`生成时间：...` and newly generated diagram `修改时间：...`)
+            # and verify exact byte-for-byte parity with the pre-refactor baseline!
+            normalized = re.sub(
+                r"(生成时间：)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+                r"\g<1>2026-12-01 02:00:00",
+                html_text,
+                count=1,
+            )
+            normalized = re.sub(
+                r"(修改时间：<strong>)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+                r"\g<1>2026-12-01 01:30:00",
+                normalized,
+            )
+            self.assertEqual(
+                BASELINE_MONITOR_HTML["all"][1],
+                hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
