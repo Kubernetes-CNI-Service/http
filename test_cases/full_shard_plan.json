@@ -152,7 +152,6 @@
     {
       "lane": "w2",
       "units": [
-        "test_cases.test_ibsw_upgrade_connection_drops_workflow",
         "test_cases.test_ibsw_upgrade_entry_runtime",
         "test_cases.test_ibsw_upgrade_layout_independence",
         "test_cases.test_ibsw_upgrade_layout_independence_workflow",
@@ -234,6 +233,7 @@
         "test_cases.test_initial_setup_operator_reexec_workflow",
         "test_cases.test_initial_setup_pending_diff",
         "test_cases.test_initial_setup_project_names_workflow",
+        "test_cases.test_ztp_container_runtime",
         "test_cases.test_v3116_wt2a2_dual_render_air_bug03",
         "test_cases.test_v3116_wt2b1_day0_pkg"
       ]
@@ -277,6 +277,8 @@
         "test_cases.test_monitor_authority_entrypoints",
         "test_cases.test_monitor_authority_source_guard",
         "test_cases.test_monitor_c4_contract",
+        "test_cases.test_upload_package_contract",
+        "test_cases.test_v2_project_schema",
         "test_cases.test_v3116_wt2b2_load_sync_air",
         "test_cases.test_v3116_wt2c_cfg_k16_bug07",
         "test_cases.test_v3116_wt2d_ops_bug06"
@@ -399,9 +401,7 @@
         "test_cases.test_unsetup_operator_crontab",
         "test_cases.test_upgrade_operator_reexec",
         "test_cases.test_upgrade_operator_reexec_workflow",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_v2_generation_flow",
-        "test_cases.test_v2_project_schema",
         "test_cases.test_v5r_page_lock_workflow",
         "test_cases.test_vm_validation_runner",
         "test_cases.test_worker_status_publication",
@@ -412,7 +412,6 @@
         "test_cases.test_ztp_applied_receipt",
         "test_cases.test_ztp_collection_attribution",
         "test_cases.test_ztp_collection_attribution_workflow",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_group_handoff",
         "test_cases.test_ztp_http_identity_binding",
         "test_cases.test_ztp_monitor_shared_module_move",
@@ -439,6 +438,7 @@
       "test_cases.test_docker_management_ssh_key",
       "test_cases.test_eth_activity_cycle_handoff_workflow",
       "test_cases.test_ibsw3_native_os_event_clock",
+      "test_cases.test_ibsw_upgrade_connection_drops_workflow",
       "test_cases.test_initial_setup_bare_expiry_readonly",
       "test_cases.test_initial_setup_direct_observers::test_cases.test_initial_setup_direct_observers.DirectBoundaryObserverTests.test_phase_builder_entry_has_no_outer_endpoint",
       "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_pam_fixed_eight_second_reserve_refuses_before_pam_input",
@@ -541,7 +541,8 @@
     "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_phase_split_hostkey_warning_requires_both_active_reads": "R611/WP3: real owned ActiveReadWorld PTY startup, 8 s producer/read acknowledgement and reap; isolate scheduling without changing deadlines or assertions.",
     "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_readonly_expiry_cancels_before_pam_writes": "R611/WP3: real owned PhaseWorld PTY startup, 8 s peer handshake and reap; isolate scheduling without changing deadlines or assertions.",
     "test_cases.test_ufm_partial_notice_workflow": "v3.1.6 C1-I065：A.6风险类型同R611：模块经test_ufm_monitor_cron_workflow的staged harness运行真实cron.sh与ufm-ibdiagnet.sh（fake SSH/SCP、fake docker），该模块本身已按R611整模块在quiet；同一harness的真实staged UFM cron/bash与fake remote collector进程不与之并行（agentC1-I065.report.md :165、:197第3项）。",
-    "test_cases.test_helper_info_collect_full": "R1 WP20: 逐条真实计时（--commands 1s、两次 sleep 3 对 5s），含真实进程组回收与类夹具，整模块串行；不改原超时与断言。"
+    "test_cases.test_helper_info_collect_full": "R1 WP20: 逐条真实计时（--commands 1s、两次 sleep 3 对 5s），含真实进程组回收与类夹具，整模块串行；不改原超时与断言。",
+    "test_cases.test_ibsw_upgrade_connection_drops_workflow": "v3.1.16 WP-6: 真实upgrade-component.sh与upgrade-owned-runner.sh子进程在FAST(ssh_check=0.3, ladder_budget=4.0, deadline=15.0)预算下做SFTP断连恢复，并发负载下易超紧时间预算，整模块迁入串行安静车道；原期限与业务断言不变。"
   },
   "runtime_skips": {},
   "leftover_allowlist": {}

@@ -455,16 +455,46 @@ def deployment_project_contract():
         cached = sys.modules.get("tools." + name)
         if cached is not None and Path(getattr(cached, "__file__", "")).resolve() != path:
             raise ValueError("foreign cached deployment contract: " + name)
-    package = sys.modules.get("tools")
-    if package is not None and {Path(path).resolve() for path in getattr(package, "__path__", ())} != {tools}:
-        raise ValueError("foreign cached deployment tools package")
+    inserted_root = False
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    from tools import project_contract, generation_report
-    for module, name in ((project_contract, "project_contract"), (generation_report, "generation_report")):
-        if Path(module.__file__).resolve() != tools / (name + ".py"):
-            raise ValueError("deployment contract import did not bind requested --root")
-    return project_contract
+        inserted_root = True
+    try:
+        package = sys.modules.get("tools")
+        if package is not None:
+            spec = getattr(package, "__spec__", None)
+            is_namespace = (
+                getattr(package, "__file__", None) is None
+                and spec is not None
+                and spec.origin is None
+                and spec.submodule_search_locations is not None
+            )
+            if is_namespace:
+                importlib.invalidate_caches()
+                pkg_path = getattr(package, "__path__", ())
+                if hasattr(pkg_path, "_last_parent_path"):
+                    pkg_path._last_parent_path = None
+                resolved_paths = {Path(entry).resolve() for entry in pkg_path}
+                if tools not in resolved_paths or any(
+                    not entry.is_relative_to(root) for entry in resolved_paths
+                ):
+                    raise ValueError("foreign cached deployment tools package")
+            else:
+                pkg_file = getattr(package, "__file__", None)
+                if (
+                    (pkg_file is not None and Path(pkg_file).resolve() != tools / "__init__.py")
+                    or {Path(entry).resolve() for entry in getattr(package, "__path__", ())} != {tools}
+                ):
+                    raise ValueError("foreign cached deployment tools package")
+        from tools import project_contract, generation_report
+        for module, name in ((project_contract, "project_contract"), (generation_report, "generation_report")):
+            if Path(module.__file__).resolve() != tools / (name + ".py"):
+                raise ValueError("deployment contract import did not bind requested --root")
+        return project_contract
+    except BaseException:
+        if inserted_root and str(root) in sys.path:
+            sys.path.remove(str(root))
+        raise
 
 
 def validated_parent_dhcp_status(project: Path, parent: dict[str, Any]) -> str:

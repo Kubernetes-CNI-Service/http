@@ -312,6 +312,39 @@ class VmCopiedDeploymentRootContracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "foreign cached"):
                 VM.deployment_project_contract()
 
+    def test_namespace_tools_survives_prior_import_and_stale_temp_sys_path_while_rejecting_foreign_live_dir(self):
+        saved_path = sys.path[:]
+        saved_modules = {
+            name: mod for name, mod in sys.modules.copy().items()
+            if name == "tools" or name.startswith("tools.")
+        }
+        try:
+            for name in tuple(sys.modules):
+                if name == "tools" or name.startswith("tools."):
+                    sys.modules.pop(name, None)
+            with tempfile.TemporaryDirectory() as stale_tmp:
+                (Path(stale_tmp) / "tools").mkdir(mode=0o700)
+                sys.path[:0] = [stale_tmp, str(ROOT / "ztp"), str(ROOT)]
+                import tools.device_identity  # populates PEP 420 _NamespacePath while stale_tmp exists
+            with mock.patch.object(VM, "_VALIDATION_DEPLOYMENT_ROOT", ROOT):
+                contract = VM.deployment_project_contract()
+                self.assertEqual(
+                    ROOT / "tools/project_contract.py",
+                    Path(contract.__file__).resolve(),
+                )
+            with tempfile.TemporaryDirectory() as foreign_live:
+                (Path(foreign_live) / "tools").mkdir(mode=0o700)
+                sys.path.insert(0, foreign_live)
+                with mock.patch.object(VM, "_VALIDATION_DEPLOYMENT_ROOT", ROOT):
+                    with self.assertRaisesRegex(ValueError, "foreign cached deployment tools package"):
+                        VM.deployment_project_contract()
+        finally:
+            sys.path[:] = saved_path
+            for name in tuple(sys.modules):
+                if name == "tools" or name.startswith("tools."):
+                    sys.modules.pop(name, None)
+            sys.modules.update(saved_modules)
+
     def test_missing_actual_root_contract_does_not_fallback_repo(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value).resolve()

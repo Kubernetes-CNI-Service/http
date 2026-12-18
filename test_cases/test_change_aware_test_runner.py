@@ -3364,6 +3364,8 @@ FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
     # v3.1.6 A.5 batch: quiet-lane modules of the batch.
     "ufm_partial_notice_workflow",
     "helper_info_collect_full",
+    # v3.1.16 WP-6: SFTP drop recovery workflow with tight real subprocess budgets.
+    "ibsw_upgrade_connection_drops_workflow",
 ))
 FROZEN_QUIET_CASES = (
     "test_cases.test_bootstrap_config_fetch_workflow::"

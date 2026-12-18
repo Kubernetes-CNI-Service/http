@@ -461,10 +461,22 @@ class SubnetF20AndCsvF25AndC130Tests(unittest.TestCase):
                     "infra/docker/deployment-source-manifest.json", names,
                 )
 
-                # Symlinked core file in historical project must fail closed
-                (hist / "02-devices_config.csv").symlink_to("notes.txt")
+                # Dangling or non-regular symlinked core file in historical project must fail closed;
+                # valid R-014/R-016 non-empty regular file input links remain supported.
+                (hist / "02-devices_config.csv").symlink_to("missing-devices.csv")
                 with self.assertRaisesRegex(ValueError, "not a regular file"):
                     DOWNLOAD.package_core.missing_archive_project_core(hist)
+                (hist / "02-devices_config.csv").unlink()
+                (hist / "empty.csv").write_bytes(b"")
+                (hist / "02-devices_config.csv").symlink_to("empty.csv")
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    DOWNLOAD.package_core.missing_archive_project_core(hist)
+                (hist / "02-devices_config.csv").unlink()
+                (hist / "02-devices_config.csv").symlink_to("notes.txt")
+                self.assertEqual(
+                    ("02-dhcp-subnet_config.csv",),
+                    DOWNLOAD.package_core.missing_archive_project_core(hist),
+                )
 
 
 class AnalyzerLinksAndJieCleanupTests(unittest.TestCase):

@@ -284,7 +284,7 @@ def lay_out_direct_tree(space: Workspace, name: str, *, v310: bool, infra_logs: 
              else posixpath.relpath(row.target, posixpath.dirname(row.path)))
     if v310:
         for retired in CONTRACT.RETIRED_SETUP_LINKS:
-            (project / posixpath.basename(retired)).mkdir()
+            (project / posixpath.basename(retired)).mkdir(exist_ok=True)
             link(retired, direct_text(retired, name, posixpath.basename(retired)))
     for key, (seed, comment) in PROJECT_KEYS.items():
         (project / key).write_text(public_key(seed, comment), encoding="ascii")

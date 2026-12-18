@@ -115,9 +115,12 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
             bash_env.write_text(bash_env.read_text(encoding="utf-8") + ROOT_WORKER_EUID_SHIM,
                                 encoding="utf-8")
             analyzer = root / "tools/lldp-analyze-tool"
-            # The real report builder imports this runtime dependency from its script path.
+            # The real report builder and location reader import runtime dependencies from script path.
+            import et_xmlfile
+            import openpyxl
             import xlsxwriter
-            handoff_workflow.bind_fixture_package(analyzer, xlsxwriter)
+            for runtime_pkg in (xlsxwriter, openpyxl, et_xmlfile):
+                handoff_workflow.bind_fixture_package(analyzer, runtime_pkg)
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/analyze_lldp.py",
                          analyzer / "analyze_lldp.py")
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/build_report.py",
@@ -166,6 +169,8 @@ class EthActivityCycleHandoffWorkflowTests(unittest.TestCase):
             topology_rules = root / "ztp/tools/topology_rules.py"
             topology_rules.parent.mkdir(parents=True, exist_ok=True)   # R-039: ztp/tools/
             shutil.copy2(ROOT / "ztp/tools/topology_rules.py", topology_rules)
+            shutil.copy2(ROOT / "ztp/tools/p2p_standardize.py", root / "ztp/tools/p2p_standardize.py")
+            shutil.copy2(ROOT / "tools/p2p_project_rules.py", root / "tools/p2p_project_rules.py")
             shutil.copy2(ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
                          analyzer / "04-lldp-device-aliases.json")
 

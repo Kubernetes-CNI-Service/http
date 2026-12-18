@@ -397,8 +397,8 @@ class TableRowsTest(unittest.TestCase):
 class OutsideWritesTest(unittest.TestCase):
     """R-014 第 2 条 / I-027: nothing is written through a link that leaves the project."""
 
-    TEMPLATE = {"p2p/README.txt": b"template guide\n", "99-output-p2p/.gitkeep": b"",
-                "README.txt": b"project readme\n"}
+    TEMPLATE = {"p2p/README.txt": b"template guide\n", "p2p-rules/01-inventory.log": b"template guide\n",
+                "99-output-p2p/.gitkeep": b"", "README.txt": b"project readme\n"}
 
     def outside(self, base: Path, name: str) -> Path:
         directory = base / name
@@ -415,12 +415,12 @@ class OutsideWritesTest(unittest.TestCase):
             (project / "p2p").symlink_to(material)
             output, errors, exited = run_setup(root, project)
             self.assertEqual({"owner-material.txt": b"owner material\n"}, listing(material))
-            self.assertIn(OUTSIDE_MESSAGE, output)
-            self.assertIn("p2p", output[output.index(OUTSIDE_MESSAGE) - 200:output.index(OUTSIDE_MESSAGE)])
-            # R-014 验收: such a project passes setup without --force; the rest of the template still lands.
-            self.assertEqual((0, None), (errors, exited))
+            # R-014 验收 (.13 DAY0 retired template/p2p/ placeholder): external p2p/ link is untouched
+            # and such a project passes setup without --force; the rest of the template still lands.
+            self.assertEqual((0, None), (errors, exited), output)
             self.assertTrue((root / "ztp/.setup_manifest").is_file())
             self.assertEqual(b"project readme\n", (project / "README.txt").read_bytes())
+            self.assertEqual(b"template guide\n", (project / "p2p-rules/01-inventory.log").read_bytes())
 
     def test_external_p2p_and_99_output_p2p_directories_are_never_written(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -441,13 +441,20 @@ class OutsideWritesTest(unittest.TestCase):
             base = Path(directory)
             root = base / "http"
             project = build_tree(root, template=self.TEMPLATE)
-            (project / "p2p").symlink_to(self.outside(base, "Work-material"))
-            (project / "99-output-p2p").symlink_to(self.outside(base, "shared-reports"))
+            material = self.outside(base, "Work-material")
+            rules_outside = self.outside(base, "shared-rules")
+            reports_outside = self.outside(base, "shared-reports")
+            (project / "p2p").symlink_to(material)
+            (project / "p2p-rules").symlink_to(rules_outside)
+            (project / "99-output-p2p").symlink_to(reports_outside)
             output = io.StringIO()
             with mock.patch.multiple(SETUP, **setup_globals(root)), redirect_stdout(output):
                 SETUP._initialize_project_from_template(str(project))
+            self.assertEqual({"owner-material.txt": b"owner material\n"}, listing(material))
+            self.assertEqual({"owner-material.txt": b"owner material\n"}, listing(rules_outside))
+            self.assertEqual({"owner-material.txt": b"owner material\n"}, listing(reports_outside))
             lines = [line for line in output.getvalue().splitlines() if OUTSIDE_MESSAGE in line]
-            self.assertTrue(any("p2p" in line and "99-output" not in line for line in lines), lines)
+            self.assertTrue(any("p2p-rules" in line for line in lines), lines)
             self.assertTrue(any("99-output-p2p" in line for line in lines), lines)
 
     def test_a_prepared_output_file_is_never_created_through_an_external_leaf_link(self):
@@ -468,12 +475,13 @@ class OutsideWritesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             project = build_tree(root, template=self.TEMPLATE)
-            (project / "material/p2p").mkdir(parents=True)
-            (project / "p2p").symlink_to("material/p2p")
+            (project / "material/p2p-rules").mkdir(parents=True)
+            (project / "p2p-rules").symlink_to("material/p2p-rules")
             with mock.patch.multiple(SETUP, **setup_globals(root)), redirect_stdout(io.StringIO()):
                 SETUP._initialize_project_from_template(str(project))
                 self.assertEqual(0, SETUP._LINK_ERRORS)
-            self.assertEqual(b"template guide\n", (project / "material/p2p/README.txt").read_bytes())
+            self.assertEqual(b"template guide\n", (project / "material/p2p-rules/01-inventory.log").read_bytes())
+            self.assertFalse(os.path.lexists(project / "p2p"))
 
 
 class PublicKeyLinksTest(unittest.TestCase):
@@ -623,6 +631,7 @@ class TemplateCompletionTest(unittest.TestCase):
         (template / "nested/inner.txt").write_bytes(b"inner\n")
         (template / "laptop.pub").write_bytes(b"")
         (template / "switch-image.bin").write_bytes(b"")
+        (template / "p2p.xlsx").write_bytes(b"")
         (template / "ib.csv").symlink_to("02-devices_config.csv")
         (template / "occupied-by-directory").write_bytes(b"template file\n")
         (template / "occupied-by-file").mkdir()
@@ -642,7 +651,8 @@ class TemplateCompletionTest(unittest.TestCase):
             self.assertEqual(b"customer\n", (project / "required.txt").read_bytes(), "never overwritten")
             self.assertEqual(b"inner\n", (project / "nested/inner.txt").read_bytes())
             self.assertFalse(os.path.lexists(project / "laptop.pub"), "ssh_key_preparation owns laptop.pub")
-            self.assertEqual(b"", (project / "switch-image.bin").read_bytes(), "R-013 第 2 条: kept for now")
+            self.assertFalse(os.path.lexists(project / "switch-image.bin"), ".13 DAY0: .bin placeholders retired")
+            self.assertFalse(os.path.lexists(project / "p2p.xlsx"), ".13 DAY0: p2p.xlsx placeholder retired")
             self.assertEqual("02-devices_config.csv", os.readlink(project / "ib.csv"), "template links by text")
             self.assertTrue((project / "occupied-by-directory").is_dir())
             self.assertEqual(b"customer file\n", (project / "occupied-by-file").read_bytes())
@@ -682,7 +692,9 @@ class TemplateCompletionTest(unittest.TestCase):
             self.assertIn("laptop.pub", by_load, "the load entry adds the empty placeholder")
             self.assertEqual(("file", b""), by_load["laptop.pub"][:2])
             self.assertEqual(by_setup, {name: item for name, item in by_load.items() if name != "laptop.pub"})
-            self.assertTrue(any(name.endswith(".bin") for name in by_load), "R-013 第 2 条: .bin placeholders")
+            self.assertFalse(any(name.endswith(".bin") for name in by_load), ".13 DAY0: .bin placeholders retired")
+            self.assertNotIn("p2p.xlsx", by_load)
+            self.assertIn(os.path.join("p2p-rules", "cvt-template.xlsx"), by_load)
             self.assertEqual(("file", b"customer: global\n"), by_load["01-global.yaml"][:2])
 
     def test_the_load_entry_adds_an_empty_laptop_placeholder_only_where_nothing_is(self):
@@ -735,12 +747,12 @@ class TemplateCompletionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory) / PROJECT
             project.mkdir()
-            (project / "p2p").write_bytes(b"customer file where the template has p2p/\n")
+            (project / "p2p-rules").write_bytes(b"customer file where the template has p2p-rules/\n")
             with redirect_stdout(io.StringIO()), self.assertRaises(Exception) as caught:
                 LOAD.initialize_from_template(project)
             # setup's rule (详细工作指导 WP-2): a conflict is an error; load stops at its template phase.
             self.assertIsInstance(caught.exception, LOAD.LoadError)
-            self.assertEqual(b"customer file where the template has p2p/\n", (project / "p2p").read_bytes())
+            self.assertEqual(b"customer file where the template has p2p-rules/\n", (project / "p2p-rules").read_bytes())
 
     def test_the_load_entry_never_writes_into_an_external_p2p_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -748,13 +760,18 @@ class TemplateCompletionTest(unittest.TestCase):
             material = base / "Work-material"
             material.mkdir()
             (material / "owner-material.txt").write_bytes(b"owner material\n")
+            rules_outside = base / "shared-rules"
+            rules_outside.mkdir()
+            (rules_outside / "owner-rules.txt").write_bytes(b"owner rules\n")
             project = base / PROJECT
             project.mkdir()
             (project / "p2p").symlink_to(material)
+            (project / "p2p-rules").symlink_to(rules_outside)
             output = io.StringIO()
             with redirect_stdout(output):
                 LOAD.initialize_from_template(project)
             self.assertEqual({"owner-material.txt": b"owner material\n"}, listing(material))
+            self.assertEqual({"owner-rules.txt": b"owner rules\n"}, listing(rules_outside))
             self.assertIn(OUTSIDE_MESSAGE, output.getvalue())
             self.assertTrue((project / "01-global.yaml").is_file(), "the rest of the template still lands")
 

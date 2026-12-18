@@ -1050,8 +1050,9 @@ def archive_project_directories() -> list[Path]:
 
 
 def missing_archive_project_core(project: Path) -> tuple[str, ...]:
-    """Return absent core filenames; raise ValueError if a present core entry is a symlink or non-regular."""
+    """Return absent core filenames; raise ValueError if a present entry is neither a regular file nor a valid R-014/R-016 input link."""
     missing: list[str] = []
+    flags = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
     for name in ARCHIVAL_CORE_INPUTS:
         source = project / name
         try:
@@ -1059,8 +1060,22 @@ def missing_archive_project_core(project: Path) -> tuple[str, ...]:
         except FileNotFoundError:
             missing.append(name)
             continue
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError(f"historical project core is not a regular file: {source}")
+        if stat.S_ISREG(metadata.st_mode):
+            continue
+        if stat.S_ISLNK(metadata.st_mode):
+            try:
+                real_path = source.resolve(strict=True)
+                descriptor = os.open(real_path, flags)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"historical project core is not a regular file: {source}") from exc
+            try:
+                target_meta = os.fstat(descriptor)
+                if not stat.S_ISREG(target_meta.st_mode) or target_meta.st_size == 0:
+                    raise ValueError(f"historical project core is not a regular file: {source}")
+            finally:
+                os.close(descriptor)
+            continue
+        raise ValueError(f"historical project core is not a regular file: {source}")
     return tuple(missing)
 
 

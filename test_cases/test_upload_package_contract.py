@@ -1751,9 +1751,13 @@ class UploadPackageContractTests(unittest.TestCase):
                     "requirements-container-top-level.lock", packaged_names,
                 )
                 self.assertIn("user-manual.html", packaged_names)
-                self.assertIn(
+                self.assertNotIn(
                     "DAY0-Prepare/template/p2p.xlsx", packaged_names,
-                    "the tracked template placeholder is an image source, not an alternate project workbook",
+                    ".13 DAY0 retired the empty template p2p.xlsx placeholder",
+                )
+                self.assertIn(
+                    "DAY0-Prepare/template/p2p-rules/cvt-template.xlsx", packaged_names,
+                    "the tracked template workbook seed is an image source, not an alternate project workbook",
                 )
                 self.assertIn("tools/control-auth.py", packaged_names)
                 self.assertNotIn(
