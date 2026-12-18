@@ -405,6 +405,85 @@ class K4CrossScriptSystemLockWorkflowTests(unittest.TestCase):
                 )
             self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
 
+    def test_b2_relative_deployment_lock_env_rejected_consistently_across_lock_guard_and_entrypoints(self) -> None:
+        cwd_a = self.base / "cwd-a"
+        cwd_b = self.base / "cwd-b"
+        cwd_a.mkdir()
+        cwd_b.mkdir()
+
+        for bad_override in ("relative.lock", "./relative.lock", "../escape.lock", f"{self.base}/sub/../escape.lock"):
+            with self.subTest(bad_override=bad_override), mock.patch.dict(
+                os.environ, {operator_identity.DEPLOYMENT_LOCK_ENV: bad_override}, clear=False
+            ):
+                with self.assertRaises(deployment_lock.DeploymentLockError):
+                    deployment_lock.resolve_lock_path(self.tree)
+                with self.assertRaises(deployment_lock.DeploymentLockError):
+                    deployment_lock.acquire_lock_descriptor(self.tree)
+                with self.assertRaises(deployment_lock.DeploymentLockError):
+                    with deployment_lock.deployment_lock(self.tree):
+                        pass
+                with self.assertRaises(PREWRITE_GUARD.GuardError):
+                    PREWRITE_GUARD._resolve_default_guard_lock(self.tree)
+                with self.assertRaises(PREWRITE_GUARD.GuardError):
+                    with PREWRITE_GUARD.safe_lock(Path(bad_override), wait_seconds=0):
+                        pass
+                with mock.patch.object(LOAD_MOD, "HTTP_ROOT", self.tree), \
+                        mock.patch.object(LOAD_MOD, "_DEFAULT_DEPLOYMENT_LOCK", LOAD_MOD.DEPLOYMENT_LOCK):
+                    with self.assertRaises(LOAD_MOD.LoadError):
+                        LOAD_MOD.acquire_deployment_lock(exclusive=True)
+                self.assertFalse((self.tree / ".deployment.lock").exists())
+
+        # Cross-process mutual exclusion from TWO DIFFERENT CWDs with valid absolute override:
+        shared_abs_lock = self.base / "custom-run/http-ztp/deployment.lock"
+        shared_abs_lock.parent.mkdir(parents=True, mode=0o755)
+        ready_marker = self.base / "guard.ready"
+        release_marker = self.base / "guard.release"
+        holder_code = (
+            "import importlib.util, os, sys, time\n"
+            "from pathlib import Path\n"
+            f"spec = importlib.util.spec_from_file_location('g', {str(ROOT / 'tools/deployment_prewrite_guard.py')!r})\n"
+            "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\n"
+            f"lock_path = g._resolve_default_guard_lock(Path({str(self.tree)!r}))\n"
+            "with g.safe_lock(lock_path, wait_seconds=0):\n"
+            f"    Path({str(ready_marker)!r}).write_text('held', encoding='ascii')\n"
+            "    deadline = time.monotonic() + 10.0\n"
+            f"    while not Path({str(release_marker)!r}).exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.02)\n"
+        )
+        env = {**os.environ, operator_identity.DEPLOYMENT_LOCK_ENV: str(shared_abs_lock)}
+        proc_holder = subprocess.Popen(
+            [sys.executable, "-B", "-c", holder_code],
+            cwd=str(cwd_a),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            import time
+
+            deadline = time.monotonic() + 5.0
+            while not ready_marker.exists() and proc_holder.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready_marker.exists(), "guard holder failed to acquire lock")
+
+            contender = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "DAY0-Prepare/02-unsetup.py"), "-y"],
+                cwd=str(cwd_b),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertNotEqual(0, contender.returncode)
+            self.assertIn("写前保护失败", contender.stdout + contender.stderr)
+        finally:
+            release_marker.write_text("done", encoding="ascii")
+            proc_holder.communicate(timeout=5)
+
 
 class Bu05BringupLinkAndO11UnsetupAutoRetirementTests(unittest.TestCase):
     """Direct and workflow contracts for .19 BU0.5 (99-output-bringup) and .21 O11 (--auto retirement)."""
@@ -729,6 +808,157 @@ class R5ArchiveCoreLinkAndDownloadCompletenessTests(unittest.TestCase):
         self.assertIn("随 tar-for-download 完整备份", template_global)
         self.assertNotIn("不进下载包", template_global)
         self.assertNotIn("不进 Git / tar-for-download", template_global)
+
+    def test_a3_tar_for_download_enforces_0600_and_sudo_invoker_ownership_across_all_modes(self) -> None:
+        proj = self.day0 / "2026-cred-site"
+        proj.mkdir(parents=True)
+        (proj / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        (proj / "02-devices_config.csv").write_text("hostname,type\nib-01,ib\n", encoding="utf-8")
+        (proj / "02-dhcp-subnet_config.csv").write_text("shared_network,subnet\n", encoding="utf-8")
+        (proj / "cre.json").write_text('{"client_email":"bot@example.com"}\n', encoding="utf-8")
+        os.chmod(proj / "cre.json", 0o600)
+
+        out_dir = Path(self._tmp.name).resolve() / "archives"
+        out_dir.mkdir(mode=0o755)
+        single_out = out_dir / "single.tar.gz"
+        all_out = out_dir / "all.tar.gz"
+        overwrite_out = out_dir / "overwrite.tar.gz"
+        overwrite_out.write_bytes(b"old-world-readable")
+        os.chmod(overwrite_out, 0o644)
+
+        self.assertIn("0600", TAR_DOWNLOAD.HELP_EPILOG)
+        self.assertNotIn("0644", TAR_DOWNLOAD.HELP_EPILOG)
+
+        prev_umask = os.umask(0o022)
+        try:
+            with mock.patch.multiple(TAR_DOWNLOAD.package_core, ROOT=self.root, DAY0=self.day0):
+                with redirect_stdout(io.StringIO()):
+                    TAR_DOWNLOAD.create_day0_archive(
+                        TAR_DOWNLOAD.parse_args([str(proj), "-o", str(single_out)])
+                    )
+                    TAR_DOWNLOAD.create_day0_archive(
+                        TAR_DOWNLOAD.parse_args(["--all-day0", "-o", str(all_out)])
+                    )
+                    TAR_DOWNLOAD.create_day0_archive(
+                        TAR_DOWNLOAD.parse_args([str(proj), "-o", str(overwrite_out), "--force"])
+                    )
+        finally:
+            os.umask(prev_umask)
+
+        for built in (single_out, all_out, overwrite_out):
+            self.assertEqual(0o600, stat.S_IMODE(built.lstat().st_mode), f"{built} must be 0600")
+
+        # Verify sudo invoker fchown handoff when geteuid() == 0 and valid non-zero SUDO_UID/SUDO_GID exist.
+        fchown_calls: list[tuple[int, int]] = []
+
+        def fake_fchown(fd: int, uid: int, gid: int) -> None:
+            st = os.fstat(fd)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(1, st.st_nlink)
+            fchown_calls.append((uid, gid))
+
+        sudo_out = out_dir / "sudo-single.tar.gz"
+        with mock.patch.multiple(TAR_DOWNLOAD.package_core, ROOT=self.root, DAY0=self.day0), \
+                mock.patch.dict(os.environ, {"SUDO_UID": "1001", "SUDO_GID": "1002", "SUDO_USER": "opuser"}, clear=False), \
+                mock.patch("os.geteuid", return_value=0), \
+                mock.patch("os.fchown", side_effect=fake_fchown), \
+                redirect_stdout(io.StringIO()):
+            TAR_DOWNLOAD.create_day0_archive(
+                TAR_DOWNLOAD.parse_args([str(proj), "-o", str(sudo_out)])
+            )
+        self.assertEqual([(1001, 1002)], fchown_calls)
+        self.assertEqual(0o600, stat.S_IMODE(sudo_out.lstat().st_mode))
+
+        # SUDO_UID=0 must NOT fchown to 0:0 via sudo handoff.
+        fchown_calls.clear()
+        sudo_root_out = out_dir / "sudo-root.tar.gz"
+        with mock.patch.multiple(TAR_DOWNLOAD.package_core, ROOT=self.root, DAY0=self.day0), \
+                mock.patch.dict(os.environ, {"SUDO_UID": "0", "SUDO_GID": "0", "SUDO_USER": "root"}, clear=False), \
+                mock.patch("os.geteuid", return_value=0), \
+                mock.patch("os.fchown", side_effect=fake_fchown), \
+                redirect_stdout(io.StringIO()):
+            TAR_DOWNLOAD.create_day0_archive(
+                TAR_DOWNLOAD.parse_args([str(proj), "-o", str(sudo_root_out)])
+            )
+        self.assertEqual([], fchown_calls)
+
+    def test_b3_tar_for_download_reopen_detects_subdir_external_symlinks_and_hardlinks(self) -> None:
+        IMPORTER = _load_script("v3121_fb7_importer", "tools/import-from-download.py")
+        outside_dir = Path(self._tmp.name).resolve() / "outside-shared"
+        outside_dir.mkdir()
+        outside_csv = outside_dir / "source.csv"
+        outside_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+
+        # 1) Project with subdir absolute symlink + subdir relative escaping symlink
+        proj_sub = self.day0 / "2026-subdir-link"
+        (proj_sub / "p2p").mkdir(parents=True)
+        (proj_sub / "99-output-ztp/r1").mkdir(parents=True)
+        (proj_sub / "99-output-ztp/latest").symlink_to("r1")  # excluded rebuildable link -> must NOT warn!
+        (proj_sub / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        (proj_sub / "02-devices_config.csv").write_text("hostname,type\nib-01,ib\n", encoding="utf-8")
+        (proj_sub / "02-dhcp-subnet_config.csv").write_text("shared_network,subnet\n", encoding="utf-8")
+        (proj_sub / "p2p/source.csv").symlink_to(outside_csv)
+        (proj_sub / "p2p/escape_rel.csv").symlink_to("../../../../outside-shared/source.csv")
+
+        # 2) Project with archive hardlink (p2p/historical.yaml -> 01-global.yaml)
+        proj_hl = self.day0 / "2026-hardlink-site"
+        (proj_hl / "p2p").mkdir(parents=True)
+        (proj_hl / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        (proj_hl / "02-devices_config.csv").write_text("hostname,type\nib-01,ib\n", encoding="utf-8")
+        (proj_hl / "02-dhcp-subnet_config.csv").write_text("shared_network,subnet\n", encoding="utf-8")
+        os.link(proj_hl / "01-global.yaml", proj_hl / "p2p/historical.yaml")
+
+        # 3) Clean project with internal non-chained ib.csv -> 02-devices_config.csv + omitted latest link
+        proj_clean = self.day0 / "2026-clean-site"
+        (proj_clean / "99-output-ztp/r1").mkdir(parents=True)
+        (proj_clean / "99-output-ztp/latest").symlink_to("r1")
+        (proj_clean / "01-global.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+        (proj_clean / "02-devices_config.csv").write_text("hostname,type\nib-01,ib\n", encoding="utf-8")
+        (proj_clean / "02-dhcp-subnet_config.csv").write_text("shared_network,subnet\n", encoding="utf-8")
+        (proj_clean / "ib.csv").symlink_to("02-devices_config.csv")
+
+        out_sub = Path(self._tmp.name).resolve() / "sub.tar.gz"
+        out_hl = Path(self._tmp.name).resolve() / "hl.tar.gz"
+        out_all = Path(self._tmp.name).resolve() / "all-b3.tar.gz"
+
+        with mock.patch.multiple(TAR_DOWNLOAD.package_core, ROOT=self.root, DAY0=self.day0):
+            buf_sub = io.StringIO()
+            with redirect_stdout(buf_sub):
+                TAR_DOWNLOAD.create_day0_archive(TAR_DOWNLOAD.parse_args([str(proj_sub), "-o", str(out_sub)]))
+            sub_out_text = buf_sub.getvalue()
+            self.assertIn("[REHYDRATE-LIMIT] 2026-subdir-link", sub_out_text)
+            self.assertIn("p2p/source.csv", sub_out_text)
+            self.assertIn("p2p/escape_rel.csv", sub_out_text)
+            self.assertNotIn("99-output-ztp/latest", sub_out_text)
+
+            buf_hl = io.StringIO()
+            with redirect_stdout(buf_hl):
+                TAR_DOWNLOAD.create_day0_archive(TAR_DOWNLOAD.parse_args([str(proj_hl), "-o", str(out_hl)]))
+            hl_out_text = buf_hl.getvalue()
+            self.assertIn("[REHYDRATE-LIMIT] 2026-hardlink-site", hl_out_text)
+            self.assertIn("p2p/historical.yaml", hl_out_text)
+            self.assertIn("硬链接", hl_out_text)
+
+            buf_all = io.StringIO()
+            with redirect_stdout(buf_all):
+                TAR_DOWNLOAD.create_day0_archive(TAR_DOWNLOAD.parse_args(["--all-day0", "-o", str(out_all)]))
+            all_out_text = buf_all.getvalue()
+            self.assertIn("[REHYDRATE-LIMIT] 2026-subdir-link", all_out_text)
+            self.assertIn("p2p/source.csv", all_out_text)
+            self.assertIn("[REHYDRATE-LIMIT] 2026-hardlink-site", all_out_text)
+            self.assertIn("p2p/historical.yaml", all_out_text)
+            self.assertNotIn("[REHYDRATE-LIMIT] 2026-clean-site", all_out_text)
+
+        # Round-trip parity against import-from-download.py::validate_members:
+        with tarfile.open(out_sub, "r:gz") as tf:
+            with self.assertRaises(IMPORTER.ImportErrorSafe):
+                IMPORTER.validate_members(tf.getmembers(), ["2026-subdir-link"], 64 * 1024 * 1024)
+        with tarfile.open(out_hl, "r:gz") as tf:
+            with self.assertRaises(IMPORTER.ImportErrorSafe):
+                IMPORTER.validate_members(tf.getmembers(), ["2026-hardlink-site"], 64 * 1024 * 1024)
+        with tarfile.open(out_all, "r:gz") as tf:
+            chosen = IMPORTER.validate_members(tf.getmembers(), ["2026-clean-site"], 64 * 1024 * 1024)
+            self.assertTrue(any(name.endswith("/ib.csv") for _m, name in chosen))
 
 
 class R6YamlCollectDsStoreRetentionAndRecoveryTests(unittest.TestCase):

@@ -63,6 +63,10 @@ ROTATED_ADMIN = (
     FACTORY_BYTES.splitlines(keepends=True)[0]
     + _synthetic_bcrypt_record("admin", "A")
 )
+ROTATED_BOTH = (
+    _synthetic_bcrypt_record("nvis", "N")
+    + _synthetic_bcrypt_record("admin", "A")
+)
 
 
 class _Completed:
@@ -314,7 +318,21 @@ class ControlAuthDirectTests(unittest.TestCase):
         self.assertEqual(1, len(errors.getvalue().splitlines()))
         self.assertLessEqual(len(errors.getvalue().encode("utf-8")), 192)
 
+        # Partial rotation (only nvis rotated, admin still factory) MUST keep emitting the factory warning (B1).
         self._write(ROTATED_NVIS)
+        errors = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            code = CONTROL_AUTH.main(
+                ["ensure"],
+                auth_path=self.auth_file,
+                required_uid=self.uid,
+                required_gid=self.gid,
+            )
+        self.assertEqual(0, code)
+        self.assertEqual(expected, errors.getvalue())
+
+        # Once BOTH nvis and admin are rotated, ensure emits no warning.
+        self._write(ROTATED_BOTH)
         errors = io.StringIO()
         with redirect_stdout(io.StringIO()), redirect_stderr(errors):
             code = CONTROL_AUTH.main(
@@ -354,7 +372,7 @@ class ControlAuthDirectTests(unittest.TestCase):
         self.assertEqual(before.st_ino, after.st_ino)
         self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
         self.assertEqual(
-            {"valid": True, "factory_records_active": False},
+            {"valid": True, "factory_records_active": True},
             CONTROL_AUTH.status_auth_file(self.auth_file, **self._kwargs()),
         )
 
@@ -372,7 +390,7 @@ class ControlAuthDirectTests(unittest.TestCase):
         self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
 
     def test_valid_existing_records_may_be_reordered_but_are_preserved(self):
-        reordered = b"".join(reversed(ROTATED_NVIS.splitlines(keepends=True)))
+        reordered = b"".join(reversed(ROTATED_BOTH.splitlines(keepends=True)))
         self._write(reordered)
 
         self.assertFalse(
@@ -562,7 +580,14 @@ class ControlAuthDirectTests(unittest.TestCase):
             **self._kwargs(),
         )
 
-        self.assertEqual({"valid": True, "factory_records_active": False}, result)
+        self.assertEqual(
+            {
+                "valid": True,
+                "factory_records_active": True,
+                "factory_users": ["admin"],
+            },
+            result,
+        )
         self.assertEqual(ROTATED_NVIS, self.auth_file.read_bytes())
         self.assertEqual(1, len(calls))
         argv, options = calls[0]
@@ -951,8 +976,8 @@ class ControlAuthDirectTests(unittest.TestCase):
                 self.assertEqual(FACTORY_BYTES, self.auth_file.read_bytes())
 
     def test_htpasswd_single_record_accepts_platform_trailing_blank_line(self):
-        self._write()
-        generated = ROTATED_NVIS.splitlines(keepends=True)[0] + b"\n"
+        self._write(ROTATED_ADMIN)
+        generated = ROTATED_BOTH.splitlines(keepends=True)[0] + b"\n"
         result = CONTROL_AUTH.rotate_auth_file(
             self.auth_file,
             user="nvis",
@@ -961,9 +986,14 @@ class ControlAuthDirectTests(unittest.TestCase):
             **self._kwargs(),
         )
         self.assertEqual(
-            {"valid": True, "factory_records_active": False}, result
+            {
+                "valid": True,
+                "factory_records_active": False,
+                "factory_users": [],
+            },
+            result,
         )
-        self.assertEqual(ROTATED_NVIS, self.auth_file.read_bytes())
+        self.assertEqual(ROTATED_BOTH, self.auth_file.read_bytes())
 
     def test_status_cli_is_exact_machine_json_and_fails_closed(self):
         output = io.StringIO()
@@ -999,8 +1029,18 @@ class ControlAuthDirectTests(unittest.TestCase):
             output.getvalue(),
         )
 
-    def test_factory_status_false_is_only_a_byte_inequality_statement(self):
+    def test_factory_status_remains_true_until_both_users_are_rotated(self):
         self._write(ROTATED_NVIS)
+        self.assertEqual(
+            {"valid": True, "factory_records_active": True},
+            CONTROL_AUTH.status_auth_file(self.auth_file, **self._kwargs()),
+        )
+        self._write(ROTATED_ADMIN)
+        self.assertEqual(
+            {"valid": True, "factory_records_active": True},
+            CONTROL_AUTH.status_auth_file(self.auth_file, **self._kwargs()),
+        )
+        self._write(ROTATED_BOTH)
         status = CONTROL_AUTH.status_auth_file(self.auth_file, **self._kwargs())
         self.assertEqual({"valid": True, "factory_records_active": False}, status)
         self.assertNotIn("rotated", status)

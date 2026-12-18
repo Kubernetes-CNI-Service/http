@@ -706,6 +706,53 @@ class ControlAuthRoleMatrixDirectTests(unittest.TestCase):
                 )
                 self.assertEqual(before_stat.st_ino, after_stat.st_ino)
 
+                # FB7 B1: immediately after migrate, status_auth_file AND CLI status MUST agree
+                # with migrate's factory_records_active, and stay True until ALL factory users rotate!
+                self.assertEqual(
+                    {"valid": True, "factory_records_active": exp_factory_active},
+                    self.auth.status_auth_file(auth_file, required_uid=uid, required_gid=gid),
+                )
+                status_out = io.StringIO()
+                with redirect_stdout(status_out), redirect_stderr(io.StringIO()):
+                    rc_status = self.auth.main(
+                        ["status"], auth_path=auth_file, required_uid=uid, required_gid=gid
+                    )
+                self.assertEqual(0, rc_status)
+                self.assertEqual(
+                    {"valid": True, "factory_records_active": exp_factory_active},
+                    json.loads(status_out.getvalue()),
+                )
+
+                # Step-by-step rotation until the last factory verifier disappears:
+                remaining_expected = list(exp_factory_users)
+                for idx, target_user in enumerate(list(exp_factory_users)):
+                    new_line = _synthetic_bcrypt_line(target_user, "X" if idx == 0 else "Y")
+                    remaining_expected.remove(target_user)
+                    still_active = bool(remaining_expected)
+                    rot_res = self.auth.rotate_auth_file(
+                        auth_file,
+                        user=target_user,
+                        required_uid=uid,
+                        required_gid=gid,
+                        password_reader=lambda _p: "Valid-Rotation!12",
+                        runner=lambda *_a, _line=new_line, **_kw: type(
+                            "C", (), {"returncode": 0, "stdout": _line, "stderr": b""}
+                        )(),
+                        htpasswd_program="/safe/htpasswd",
+                    )
+                    self.assertEqual(
+                        {
+                            "valid": True,
+                            "factory_records_active": still_active,
+                            "factory_users": remaining_expected,
+                        },
+                        rot_res,
+                    )
+                    self.assertEqual(
+                        {"valid": True, "factory_records_active": still_active},
+                        self.auth.status_auth_file(auth_file, required_uid=uid, required_gid=gid),
+                    )
+
     def test_recover_monitor_authority_precheck_preserves_unknown_files_and_hardlinked_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             boundary = Path(tmp).resolve() / "auth-boundary"

@@ -858,28 +858,60 @@ def firmware_table_has_bmc(stdout: bytes) -> bool:
 _EMPTY_IMAGE_TOKENS = frozenset({"none", "empty", "n/a", "-", "(empty)", "null", "unoccupied"})
 _AMBIGUOUS_IMAGE_VERSION_WORDS = frozenset({
     "unknown", "error", "corrupt", "invalid", "?",
-    "current", "running", "active", "next", "next-boot", "standby", "backup", "inactive",
+    "failed", "fail", "unavailable", "pending", "installing", "in-progress",
+    "partial", "missing", "broken", "aborted", "incomplete", "bad", "warning", "degraded",
+    "current", "running", "active", "next", "next-boot", "standby", "backup", "inactive", "default",
 })
-_KNOWN_IMAGE_SLOT_FLAGS = frozenset({
-    "current", "running", "active", "next", "next-boot",
-    "standby", "backup", "inactive", "none", "empty", "n/a", "-", "default",
+_OCCUPIED_RUNNING_SLOT_FLAGS = frozenset({
+    "current", "running", "active", "next", "next-boot", "default",
 })
+_OCCUPIED_STANDBY_SLOT_FLAGS = frozenset({
+    "standby", "backup", "inactive",
+})
+_OCCUPIED_SLOT_FLAGS = _OCCUPIED_RUNNING_SLOT_FLAGS | _OCCUPIED_STANDBY_SLOT_FLAGS
+_EMPTY_SLOT_FLAGS = frozenset({"none", "empty", "n/a", "-", "unoccupied"})
+_KNOWN_IMAGE_SLOT_FLAGS = _OCCUPIED_SLOT_FLAGS | _EMPTY_SLOT_FLAGS
 _STANDARD_IMAGE_SLOTS = frozenset({"1", "2"})
+
+
+def _is_valid_installed_image_version(version_text: object) -> bool:
+    """Return True iff *version_text* is a provably valid installed NVOS build/version string."""
+    if not isinstance(version_text, str):
+        return False
+    cleaned = version_text.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered in (_EMPTY_IMAGE_TOKENS | _AMBIGUOUS_IMAGE_VERSION_WORDS):
+        return False
+    if any(
+        bad in lowered
+        for bad in (
+            "fail", "error", "corrupt", "invalid", "unavailable",
+            "unknown", "pending", "install",
+        )
+    ):
+        return False
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", cleaned) is None:
+        return False
+    return re.search(r"[0-9]+\.[0-9]+", cleaned) is not None
 
 
 def parse_system_image_state(stdout: bytes) -> dict:
     """Parse nv show system image output for BIOS auto-update cleanup safety gate.
 
-    Fail-safe contract (FB6 W1):
+    Fail-safe contract (FB6 W1 + FB7 A1):
       - Never overwrite conflicting current/next declarations or duplicate slot IDs.
       - Never ignore unknown partitions outside standard 2-slot layout (e.g. Partition 3).
       - Preserve explicit empty slot declarations so decide_bios_auto_image_cleanup returns SKIP.
-      - Flag any ambiguous/unrecognized slot text so decide_bios_auto_image_cleanup returns HOLD.
+      - Require provably valid installed version tokens and non-contradictory status flags;
+        flag any failed/unavailable/pending/contradictory/missing-status slot text for HOLD.
     """
     if type(stdout) is not bytes:
         raise ValueError("original immutable stdout bytes required")
     base_state = lambda **extra: {
         "slots": {},
+        "slot_flags": {},
         "empty_slots": (),
         "current": None,
         "next": None,
@@ -904,6 +936,7 @@ def parse_system_image_state(stdout: bytes) -> dict:
         return base_state(conflicts=("empty system image output",))
 
     slots: dict[str, str] = {}
+    slot_flags: dict[str, tuple[str, ...]] = {}
     empty_slots: set[str] = set()
     seen_slots: set[str] = set()
     duplicate_slots: list[str] = []
@@ -914,8 +947,9 @@ def parse_system_image_state(stdout: bytes) -> dict:
     next_candidates: list[str] = []
     install_in_progress = False
     rollback_protected = False
+    has_status_column = False
 
-    def record_slot(slot_id: str, raw_rest: str, source_line: str) -> None:
+    def record_slot(slot_id: str, raw_rest: str, source_line: str, *, is_table_row: bool = False) -> None:
         if slot_id not in _STANDARD_IMAGE_SLOTS:
             unknown_partitions.append(slot_id)
             return
@@ -926,28 +960,58 @@ def parse_system_image_state(stdout: bytes) -> dict:
         body = raw_rest.strip()
         if not body or body.lower() in {"not installed", "no image"}:
             empty_slots.add(slot_id)
+            slot_flags[slot_id] = ()
             return
         parts = re.split(r"\s{2,}|\s+", body, maxsplit=1)
         version_text = parts[0]
         flags_raw = parts[1].strip() if len(parts) > 1 else ""
+        lowered_flags: list[str] = []
         if flags_raw:
-            flag_tokens = [tok.strip("(),") for tok in re.split(r"[,\s]+", flags_raw) if tok.strip("(),")]
-            if not flag_tokens or any(tok.lower() not in _KNOWN_IMAGE_SLOT_FLAGS for tok in flag_tokens):
-                ambiguous_lines.append(source_line)
-                return
-            lowered_flags = [tok.lower() for tok in flag_tokens]
-            if any(tok in {"current", "running", "active"} for tok in lowered_flags):
-                current_candidates.append(slot_id)
-            if any(tok in {"next", "next-boot"} for tok in lowered_flags):
-                next_candidates.append(slot_id)
+            if flags_raw.lower() in {"not installed", "no image"}:
+                lowered_flags = ["empty"]
+            else:
+                flag_tokens = [tok.strip("(),") for tok in re.split(r"[,\s]+", flags_raw) if tok.strip("(),")]
+                if not flag_tokens or any(tok.lower() not in _KNOWN_IMAGE_SLOT_FLAGS for tok in flag_tokens):
+                    ambiguous_lines.append(source_line)
+                    return
+                lowered_flags = [tok.lower() for tok in flag_tokens]
+
         lowered_ver = version_text.lower()
         if lowered_ver in _EMPTY_IMAGE_TOKENS:
+            if any(
+                tok in (_OCCUPIED_RUNNING_SLOT_FLAGS | {"standby", "backup"})
+                for tok in lowered_flags
+            ):
+                conflicts.append(f"contradictory empty partition {slot_id} status")
+                ambiguous_lines.append(source_line)
+                return
             empty_slots.add(slot_id)
-        elif (lowered_ver in _AMBIGUOUS_IMAGE_VERSION_WORDS
-              or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version_text) is None):
+            slot_flags[slot_id] = tuple(lowered_flags)
+            return
+
+        if not _is_valid_installed_image_version(version_text):
             ambiguous_lines.append(source_line)
-        else:
-            slots[slot_id] = version_text
+            return
+        if any(tok in _EMPTY_SLOT_FLAGS for tok in lowered_flags):
+            conflicts.append(f"conflicting installed image and empty status on partition {slot_id}")
+            ambiguous_lines.append(source_line)
+            return
+        if (
+            any(tok in {"current", "running", "active", "next", "next-boot"} for tok in lowered_flags)
+            and any(tok in _OCCUPIED_STANDBY_SLOT_FLAGS for tok in lowered_flags)
+        ):
+            conflicts.append(f"conflicting active and standby status on partition {slot_id}")
+            ambiguous_lines.append(source_line)
+            return
+        if (is_table_row or has_status_column) and not lowered_flags:
+            ambiguous_lines.append(source_line)
+            return
+        if any(tok in {"current", "running", "active"} for tok in lowered_flags):
+            current_candidates.append(slot_id)
+        if any(tok in {"next", "next-boot"} for tok in lowered_flags):
+            next_candidates.append(slot_id)
+        slots[slot_id] = version_text
+        slot_flags[slot_id] = tuple(lowered_flags)
 
     for stripped in lines:
         lower = stripped.lower()
@@ -962,8 +1026,16 @@ def parse_system_image_state(stdout: bytes) -> dict:
             rollback_protected = True
         if re.fullmatch(r"[=-]{2,}(?:\s+[=-]{2,})*", stripped):
             continue
-        if (re.fullmatch(r"operational(?:\s+applied)?", stripped, re.I)
-                or re.fullmatch(r"(?:partition|slot|id)\s+(?:version|image)(?:\s+(?:status|state|flags|boot))?", stripped, re.I)):
+        if re.fullmatch(r"operational(?:\s+applied)?", stripped, re.I):
+            continue
+        header_match = re.fullmatch(
+            r"(?:partition|slot|id)\s+(?:version|image)(?:\s+(status|state|flags|boot))?",
+            stripped,
+            re.I,
+        )
+        if header_match:
+            if header_match.group(1):
+                has_status_column = True
             continue
         if re.fullmatch(
             r"(?:install(?:\s+status|\s+state)?|status|rollback(?:\s+protection|\s+state)?)\s*:\s*.+",
@@ -996,11 +1068,11 @@ def parse_system_image_state(stdout: bytes) -> dict:
         )
         if slot_match:
             slot_id = slot_match.group(1) or slot_match.group(2)
-            record_slot(slot_id, slot_match.group(3) or "", stripped)
+            record_slot(slot_id, slot_match.group(3) or "", stripped, is_table_row=False)
             continue
         table_match = re.fullmatch(r"([0-9]+)\s+(\S.*)", stripped)
         if table_match:
-            record_slot(table_match.group(1), table_match.group(2), stripped)
+            record_slot(table_match.group(1), table_match.group(2), stripped, is_table_row=True)
             continue
         ambiguous_lines.append(stripped)
 
@@ -1047,6 +1119,7 @@ def parse_system_image_state(stdout: bytes) -> dict:
 
     return base_state(
         slots=slots,
+        slot_flags=slot_flags,
         empty_slots=tuple(sorted(empty_slots)),
         current=current,
         next=next_boot,
@@ -1064,7 +1137,7 @@ def decide_bios_auto_image_cleanup(image_state: dict) -> tuple[str, Optional[str
 
     Returns (decision, target_slot, reason) where decision is one of:
       - "SKIP": fewer than 2 slots occupied (including explicit empty Slot 2), no uninstall needed
-      - "UNINSTALL": safe to uninstall non-current, non-next slot in standard 2-slot layout
+      - "UNINSTALL": safe to uninstall non-current, non-next standby slot in standard 2-slot layout
       - "HOLD": ambiguous/conflicting/unknown-partition/unsafe state; pause device and preserve evidence
     """
     if not isinstance(image_state, dict):
@@ -1093,9 +1166,7 @@ def decide_bios_auto_image_cleanup(image_state: dict) -> tuple[str, Optional[str
     for sid, val in raw_slots.items():
         if val is None or (isinstance(val, str) and (not val.strip() or val.strip().lower() in _EMPTY_IMAGE_TOKENS)):
             empty_slots.add(sid)
-        elif (not isinstance(val, str)
-              or val.strip().lower() in _AMBIGUOUS_IMAGE_VERSION_WORDS
-              or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", val.strip()) is None):
+        elif not _is_valid_installed_image_version(val):
             return ("HOLD", None, "ambiguous system image slot version")
         else:
             occupied[sid] = val.strip()
@@ -1120,7 +1191,22 @@ def decide_bios_auto_image_cleanup(image_state: dict) -> tuple[str, Optional[str
     other_slots = [slot for slot in occupied if slot != current and slot != next_boot]
     if len(other_slots) != 1:
         return ("HOLD", None, "unable to identify unique non-running partition")
-    return ("UNINSTALL", other_slots[0], f"safe to uninstall non-running partition {other_slots[0]}")
+    target_slot = other_slots[0]
+    raw_slot_flags = image_state.get("slot_flags")
+    target_flags = (
+        tuple(str(flag).lower() for flag in raw_slot_flags.get(target_slot, ()))
+        if isinstance(raw_slot_flags, dict)
+        else ()
+    )
+    if (
+        not any(flag in _OCCUPIED_STANDBY_SLOT_FLAGS for flag in target_flags)
+        or any(
+            flag in (_EMPTY_SLOT_FLAGS | {"current", "running", "active", "next", "next-boot"})
+            for flag in target_flags
+        )
+    ):
+        return ("HOLD", None, f"non-running partition {target_slot} lacks explicit standby status")
+    return ("UNINSTALL", target_slot, f"safe to uninstall non-running partition {target_slot}")
 
 
 def compare_commands(before: str, after: str) -> CommandsDifference:

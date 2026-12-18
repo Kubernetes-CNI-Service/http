@@ -190,10 +190,15 @@ MANUAL_ZTP_CONTROL_SOURCE = HTTP_ROOT / "monitor/manual-ztp-control.cgi"
 MANUAL_ZTP_CONTROL_DEST = Path("/usr/lib/cgi-bin/manual-ztp-control")
 PASSWORD_UPDATE_SCRIPT = TOOLS_DIR / "password-update.py"
 CONTROL_AUTH_SOURCE = TOOLS_DIR / "control-auth.py"
+CONTROL_AUTH_CORE_SOURCE = TOOLS_DIR / "control_auth.py"
 CONTROL_AUTH_NATIVE_HELPER = Path("/usr/local/lib/http-ztp/control-auth.py")
+CONTROL_AUTH_NATIVE_CORE = Path("/usr/local/lib/http-ztp/control_auth.py")
 CONTROL_AUTH_CONTAINER_HELPER = Path("/opt/http-ztp/control-auth.py")
 CONTROL_AUTH_SOURCE_SHA256 = (
     "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
+)
+CONTROL_AUTH_CORE_SOURCE_SHA256 = (
+    "4bbca43d963d980e73b4ff9d71ef63a5ee0473e39da70799966e29e7379ab046"
 )
 CONTROL_AUTH_HELPER_MAX_BYTES = 256 * 1024
 CONTROL_AUTH_STATUS_MAX_BYTES = 4096
@@ -208,7 +213,7 @@ APACHE_PUBLIC_BOUNDARY_SHA256 = (
 )
 MANIFEST = ZTP_DIR / ".setup_manifest"
 DEPENDENCIES_JSON = INFRA_DIR / "dependencies.json"
-_DEFAULT_DEPLOYMENT_LOCK = resolve_lock_path(HTTP_ROOT)
+_DEFAULT_DEPLOYMENT_LOCK = resolve_lock_path(HTTP_ROOT, environ={})
 DEPLOYMENT_LOCK = _DEFAULT_DEPLOYMENT_LOCK
 LOCAL_TEST_RUNNER = HTTP_ROOT / "test_cases/run_related_tests.py"
 ZTP_PREFIX_MARKER = HTTP_ROOT / ".ztp-prefix-publication.json"
@@ -1055,10 +1060,11 @@ def acquire_deployment_lock(*, exclusive: bool = True) -> int:
     ``current-release.json`` commit.  Holding this lock across the whole load
     keeps every cooperating manual/GUI operation outside that short window.
     """
-    lock_path = _current_deployment_lock_path()
+    lock_path: Path | str = "<unresolved-deployment-lock>"
     lock_context = None
     lock_entered = False
     try:
+        lock_path = _current_deployment_lock_path()
         if not exclusive:
             return acquire_lock_path_descriptor(
                 lock_path, exclusive=False, create=True,
@@ -11094,10 +11100,14 @@ def publish_native_apache_listener_config(
 
 def _reload_apache_if_active(
     runtime_backend: ServiceRuntimeBackend | None = None,
+    *,
+    ztp_url_prefix: str | None = None,
 ) -> None:
     backend = runtime_backend or service_runtime_backend()
     verify_control_auth(runtime_backend=backend)
-    verify_apache_publication_boundary()
+    verify_apache_publication_boundary(
+        runtime_backend=backend, ztp_url_prefix=ztp_url_prefix,
+    )
     if backend.name == "systemd":
         if _run_subprocess(
             ["systemctl", "is-active", "--quiet", "apache2"], check=False,
@@ -11178,7 +11188,7 @@ def start_switch_collection_worker(
     backend = runtime_backend or service_runtime_backend()
     if control_endpoint:
         verify_control_auth(runtime_backend=backend, dry_run=dry_run)
-        verify_apache_publication_boundary(dry_run=dry_run)
+        verify_apache_publication_boundary(runtime_backend=backend, dry_run=dry_run)
     if dry_run:
         if control_endpoint:
             print(
@@ -11280,7 +11290,7 @@ def start_manual_ztp_worker(
     display = " ".join(shlex_quote(item) for item in command)
     backend = runtime_backend or service_runtime_backend()
     verify_control_auth(runtime_backend=backend, dry_run=dry_run)
-    verify_apache_publication_boundary(dry_run=dry_run)
+    verify_apache_publication_boundary(runtime_backend=backend, dry_run=dry_run)
     if dry_run:
         print(
             f"[DRY] 安装手工 ZTP 控制端点：{MANUAL_ZTP_CONTROL_SOURCE} -> "
@@ -11429,7 +11439,7 @@ def start_ztp_monitor(
     display = " ".join(shlex_quote(item) for item in command)
     backend = runtime_backend or service_runtime_backend()
     verify_control_auth(runtime_backend=backend, dry_run=dry_run)
-    verify_apache_publication_boundary(dry_run=dry_run)
+    verify_apache_publication_boundary(runtime_backend=backend, dry_run=dry_run)
     if dry_run:
         print(
             f"[DRY] 安装 ZTP 页面控制端点：{ZTP_MONITOR_CONTROL_SOURCE} -> "
@@ -12127,79 +12137,190 @@ def verify_published_files(
     ok("公钥与 HTTP 发布文件检查通过：" + ", ".join(runtime_keys))
 
 
-def _verified_control_auth_payload(path: Path, label: str) -> bytes:
-    """Read one single-link regular helper and bind it to the frozen source."""
+def _verified_control_auth_payload(
+    path: Path,
+    label: str,
+    *,
+    expected_sha256: str | None = None,
+    require_installed_owner: bool = False,
+    expected_parent: Path | None = None,
+) -> bytes:
+    """Read one single-link regular helper/module and bind it to its frozen SHA-256."""
     no_follow = getattr(os, "O_NOFOLLOW", None)
     if no_follow is None:
         raise LoadError("Monitor control auth helper 校验要求 O_NOFOLLOW")
+    target_digest = CONTROL_AUTH_SOURCE_SHA256 if expected_sha256 is None else expected_sha256
     flags = (
         os.O_RDONLY
         | no_follow
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NONBLOCK", 0)
     )
+    parent_fd: int | None = None
+    parent_meta: os.stat_result | None = None
+    is_system_install = str(path).startswith(("/usr/", "/opt/")) or os.geteuid() == 0
+    allowed_uids = {0} if is_system_install else {0, os.geteuid()}
     try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise LoadError(f"{label}不可用：{path}: {exc}") from exc
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise LoadError(f"{label}必须是 single-link regular file：{path}")
-        if metadata.st_size <= 0 or metadata.st_size > CONTROL_AUTH_HELPER_MAX_BYTES:
-            raise LoadError(f"{label}大小超出安全范围：{path}")
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(
-                descriptor,
-                min(65536, CONTROL_AUTH_HELPER_MAX_BYTES + 1 - total),
+        if require_installed_owner:
+            dir_flag = getattr(os, "O_DIRECTORY", None)
+            if dir_flag is None:
+                raise LoadError("Monitor control auth 目录校验要求 O_DIRECTORY")
+            try:
+                parent_fd = os.open(
+                    path.parent,
+                    os.O_RDONLY | dir_flag | no_follow | getattr(os, "O_CLOEXEC", 0),
+                )
+                parent_meta = os.fstat(parent_fd)
+                parent_visible = path.parent.lstat()
+            except OSError as exc:
+                raise LoadError(f"{label}父目录不可用：{path.parent}: {exc}") from exc
+            if (
+                not stat.S_ISDIR(parent_meta.st_mode)
+                or (parent_meta.st_dev, parent_meta.st_ino)
+                != (parent_visible.st_dev, parent_visible.st_ino)
+            ):
+                raise LoadError(f"{label}父目录不是稳定的真实目录：{path.parent}")
+            if (parent_meta.st_mode & 0o022) != 0 or parent_meta.st_uid not in allowed_uids:
+                raise LoadError(f"{label}父目录属主或权限不安全：{path.parent}")
+            if is_system_install and parent_meta.st_gid != 0:
+                raise LoadError(f"{label}父目录属组必须为 root：{path.parent}")
+            if expected_parent is not None:
+                try:
+                    exp_stat = expected_parent.lstat()
+                except OSError as exc:
+                    raise LoadError(f"{label}配对目录不可用：{expected_parent}: {exc}") from exc
+                if (parent_meta.st_dev, parent_meta.st_ino) != (exp_stat.st_dev, exp_stat.st_ino):
+                    raise LoadError(f"{label}与认证入口不在同一目录：{path}")
+
+        try:
+            descriptor = (
+                os.open(path.name, flags, dir_fd=parent_fd)
+                if parent_fd is not None
+                else os.open(path, flags)
             )
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > CONTROL_AUTH_HELPER_MAX_BYTES:
+        except OSError as exc:
+            raise LoadError(f"{label}不可用：{path}: {exc}") from exc
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                raise LoadError(f"{label}必须是 single-link regular file：{path}")
+            if require_installed_owner:
+                if (metadata.st_mode & 0o022) != 0 or metadata.st_uid not in allowed_uids:
+                    raise LoadError(f"{label}属主或权限不安全：{path}")
+                if is_system_install and metadata.st_gid != 0:
+                    raise LoadError(f"{label}属组必须为 root：{path}")
+            if metadata.st_size <= 0 or metadata.st_size > CONTROL_AUTH_HELPER_MAX_BYTES:
                 raise LoadError(f"{label}大小超出安全范围：{path}")
-        payload = b"".join(chunks)
-        after = os.fstat(descriptor)
-    except OSError as exc:
-        raise LoadError(f"{label}读取失败：{path}: {exc}") from exc
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(
+                    descriptor,
+                    min(65536, CONTROL_AUTH_HELPER_MAX_BYTES + 1 - total),
+                )
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > CONTROL_AUTH_HELPER_MAX_BYTES:
+                    raise LoadError(f"{label}大小超出安全范围：{path}")
+            payload = b"".join(chunks)
+            after = os.fstat(descriptor)
+        except OSError as exc:
+            raise LoadError(f"{label}读取失败：{path}: {exc}") from exc
+        finally:
+            os.close(descriptor)
+
+        def identity(value: os.stat_result) -> tuple[int, ...]:
+            return (
+                value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+                value.st_uid, value.st_gid, value.st_size,
+                getattr(value, "st_mtime_ns", 0),
+                getattr(value, "st_ctime_ns", 0),
+            )
+
+        try:
+            named = (
+                os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if parent_fd is not None
+                else path.lstat()
+            )
+            if parent_fd is not None and parent_meta is not None:
+                parent_after = path.parent.lstat()
+                if (parent_after.st_dev, parent_after.st_ino) != (
+                    parent_meta.st_dev, parent_meta.st_ino
+                ):
+                    raise LoadError(f"{label}父目录在校验期间发生变化：{path.parent}")
+        except OSError as exc:
+            raise LoadError(f"{label}在校验期间发生变化：{path}") from exc
+        if (
+            identity(metadata) != identity(after)
+            or identity(after) != identity(named)
+            or len(payload) != after.st_size
+        ):
+            raise LoadError(f"{label}在校验期间发生变化：{path}")
     finally:
-        os.close(descriptor)
+        if parent_fd is not None:
+            os.close(parent_fd)
 
-    def identity(value: os.stat_result) -> tuple[int, ...]:
-        return (
-            value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
-            value.st_uid, value.st_gid, value.st_size,
-            getattr(value, "st_mtime_ns", 0),
-            getattr(value, "st_ctime_ns", 0),
-        )
-
-    try:
-        named = path.lstat()
-    except OSError as exc:
-        raise LoadError(f"{label}在校验期间发生变化：{path}") from exc
-    if (
-        identity(metadata) != identity(after)
-        or identity(after) != identity(named)
-        or len(payload) != after.st_size
-    ):
-        raise LoadError(f"{label}在校验期间发生变化：{path}")
     actual = hashlib.sha256(payload).hexdigest()
-    if actual != CONTROL_AUTH_SOURCE_SHA256:
+    if actual != target_digest:
         raise LoadError(
             f"{label} source/helper hash 不一致：{path} sha256={actual}，"
-            f"期望={CONTROL_AUTH_SOURCE_SHA256}"
+            f"期望={target_digest}"
         )
     return payload
+
+
+def _verify_control_auth_unit(helper: Path, *, backend_name: str) -> None:
+    """Verify both the CLI wrapper and its paired control_auth.py core before invocation (FB7 A5)."""
+    source_payload = _verified_control_auth_payload(
+        CONTROL_AUTH_SOURCE,
+        "Monitor control auth 源码",
+        expected_sha256=CONTROL_AUTH_SOURCE_SHA256,
+    )
+    installed_payload = _verified_control_auth_payload(
+        helper,
+        "Monitor control auth 已安装 helper",
+        expected_sha256=CONTROL_AUTH_SOURCE_SHA256,
+        require_installed_owner=True,
+    )
+    if not hmac.compare_digest(source_payload, installed_payload):
+        raise LoadError("Monitor control auth source/helper bytes 不一致")
+
+    if backend_name == "systemd":
+        if helper.name != "control-auth.py":
+            raise LoadError(f"Monitor control auth 已安装入口文件名异常：{helper}")
+        default_native_helper = Path("/usr/local/lib/http-ztp/control-auth.py")
+        default_native_core = Path("/usr/local/lib/http-ztp/control_auth.py")
+        installed_core = (
+            CONTROL_AUTH_NATIVE_CORE
+            if helper == default_native_helper and CONTROL_AUTH_NATIVE_CORE != default_native_core
+            else helper.with_name("control_auth.py")
+        )
+        if installed_core.name != "control_auth.py":
+            raise LoadError(f"Monitor control auth 已安装核心模块文件名异常：{installed_core}")
+        source_core_payload = _verified_control_auth_payload(
+            CONTROL_AUTH_CORE_SOURCE,
+            "Monitor control auth 核心模块源码",
+            expected_sha256=CONTROL_AUTH_CORE_SOURCE_SHA256,
+        )
+        installed_core_payload = _verified_control_auth_payload(
+            installed_core,
+            "Monitor control auth 已安装核心模块",
+            expected_sha256=CONTROL_AUTH_CORE_SOURCE_SHA256,
+            require_installed_owner=True,
+            expected_parent=helper.parent,
+        )
+        if not hmac.compare_digest(source_core_payload, installed_core_payload):
+            raise LoadError("Monitor control auth 核心模块 source/installed bytes 不一致")
 
 
 def verify_control_auth(
     *, runtime_backend: ServiceRuntimeBackend | None = None,
     dry_run: bool = False,
 ) -> None:
-    """Bind source + installed helper bytes and validate persistent auth state."""
+    """Bind source + installed helper pair bytes and validate persistent auth state."""
     backend = runtime_backend or service_runtime_backend()
     helpers = {
         "systemd": CONTROL_AUTH_NATIVE_HELPER,
@@ -12215,14 +12336,7 @@ def verify_control_auth(
             f"helper={helper}，sha256={CONTROL_AUTH_SOURCE_SHA256}"
         )
         return
-    source_payload = _verified_control_auth_payload(
-        CONTROL_AUTH_SOURCE, "Monitor control auth 源码",
-    )
-    installed_payload = _verified_control_auth_payload(
-        helper, "Monitor control auth 已安装 helper",
-    )
-    if not hmac.compare_digest(source_payload, installed_payload):
-        raise LoadError("Monitor control auth source/helper bytes 不一致")
+    _verify_control_auth_unit(helper, backend_name=backend.name)
     run(sudo_command(str(helper), "validate"), dry_run=False)
     ok(f"Monitor control auth 已验证：{helper}")
 
@@ -12246,14 +12360,7 @@ def verify_monitor_authority(
     if dry_run:
         print(f"[DRY] 只读校验 Monitor cache authority：helper={helper}")
         return
-    source_payload = _verified_control_auth_payload(
-        CONTROL_AUTH_SOURCE, "Monitor control auth 源码",
-    )
-    installed_payload = _verified_control_auth_payload(
-        helper, "Monitor control auth 已安装 helper",
-    )
-    if not hmac.compare_digest(source_payload, installed_payload):
-        raise LoadError("Monitor control auth source/helper bytes 不一致")
+    _verify_control_auth_unit(helper, backend_name=backend.name)
     command = sudo_command(str(helper), "monitor-authority-attest")
     print(f"[RUN] ({Path.cwd()}) {' '.join(shlex_quote(item) for item in command)}")
     result = _run_subprocess(
@@ -12311,12 +12418,19 @@ def verify_monitor_authority(
     ok(f"Monitor cache authority 已只读验证：{helper}")
 
 
-def verify_apache_publication_boundary(*, dry_run: bool = False) -> None:
-    """Require the exact infra-managed static publication policy before start."""
+def verify_apache_publication_boundary(
+    *,
+    runtime_backend: ServiceRuntimeBackend | None = None,
+    ztp_url_prefix: str | None = None,
+    http_root: Path | str | None = None,
+    dry_run: bool = False,
+) -> None:
+    """Require the exact infra-managed Apache publication policy before start (FB7 A4)."""
+    backend = service_runtime_backend() if runtime_backend is None else runtime_backend
     if dry_run:
         print(
             f"[DRY] 校验 Apache 静态发布边界：{APACHE_PUBLIC_BOUNDARY_CONF} "
-            f"sha256={APACHE_PUBLIC_BOUNDARY_SHA256}"
+            f"(backend={backend.name})"
         )
         return
     try:
@@ -12327,27 +12441,73 @@ def verify_apache_publication_boundary(*, dry_run: bool = False) -> None:
             f"{APACHE_PUBLIC_BOUNDARY_CONF}: {exc}"
         ) from exc
     actual = hashlib.sha256(payload).hexdigest()
-    accepted_hashes = {APACHE_PUBLIC_BOUNDARY_SHA256}
-    infra_setup_path = INFRA_DIR / "infra-setup.py"
-    if actual not in accepted_hashes and infra_setup_path.is_file():
-        try:
-            spec = importlib.util.spec_from_file_location("_http_ztp_infra_boundary_probe", infra_setup_path)
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                renderer = getattr(mod, "render_apache_public_boundary", None)
-                if callable(renderer):
-                    rendered_boundary = renderer(HTTP_ROOT)
-                    if isinstance(rendered_boundary, str):
-                        rendered_boundary = rendered_boundary.encode("utf-8")
-                    accepted_hashes.add(hashlib.sha256(rendered_boundary).hexdigest())
-        except Exception:
-            pass
-    if actual not in accepted_hashes:
+
+    if backend.name == "supervisor":
+        if actual != APACHE_PUBLIC_BOUNDARY_SHA256:
+            raise LoadError(
+                "Apache 静态发布边界与当前容器版本不一致："
+                f"{APACHE_PUBLIC_BOUNDARY_CONF} sha256={actual}，"
+                f"期望={APACHE_PUBLIC_BOUNDARY_SHA256}"
+            )
+        ok(f"Apache 静态发布边界已验证：{APACHE_PUBLIC_BOUNDARY_CONF}")
+        return
+
+    if backend.name != "systemd":
+        raise LoadError(f"不支持的 Apache 发布边界 runtime backend：{backend.name}")
+
+    target_root = HTTP_ROOT if http_root is None else Path(http_root)
+    bound_root = str(target_root.resolve()) if os.path.lexists(target_root) else str(target_root)
+    boundary_file = (
+        target_root / "infra/apache/boundary.py"
+        if (target_root / "infra/apache/boundary.py").is_file()
+        else INFRA_DIR / "apache/boundary.py"
+    )
+    if not boundary_file.is_file():
+        raise LoadError(f"缺少 Native Apache 边界渲染器：{boundary_file}")
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_http_ztp_apache_boundary_renderer", boundary_file
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load spec from {boundary_file}")
+        boundary_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(boundary_mod)
+    except Exception as exc:
+        raise LoadError(f"无法加载 Native Apache 边界渲染器 {boundary_file}：{exc}") from exc
+
+    renderer = getattr(boundary_mod, "render_apache_public_boundary", None)
+    validate_prefix_fn = getattr(boundary_mod, "validate_ztp_url_prefix", None)
+    read_prefix_fn = getattr(boundary_mod, "read_ztp_url_prefix_from_global", None)
+    if not callable(renderer) or not callable(validate_prefix_fn) or not callable(read_prefix_fn):
+        raise LoadError(f"Native Apache 边界渲染器接口不完整：{boundary_file}")
+
+    try:
+        if ztp_url_prefix is not None:
+            effective_prefix = validate_prefix_fn(ztp_url_prefix)
+        elif (INFRA_DIR / "01-global.yaml").is_file():
+            effective_prefix = read_prefix_fn(INFRA_DIR / "01-global.yaml")
+        else:
+            active_proj = operator_identity.active_project(target_root)
+            if active_proj is not None and (active_proj / "01-global.yaml").is_file():
+                effective_prefix = read_prefix_fn(active_proj / "01-global.yaml")
+            else:
+                effective_prefix = "/ztp"
+        rendered_boundary = renderer(bound_root, ztp_url_prefix=effective_prefix)
+        if isinstance(rendered_boundary, str):
+            rendered_boundary = rendered_boundary.encode("utf-8")
+    except Exception as exc:
         raise LoadError(
-            "Apache 静态发布边界与当前 load 版本不一致："
+            f"无法渲染 Native Apache 静态发布边界（http_root={bound_root}, "
+            f"ztp_url_prefix={ztp_url_prefix or '/ztp'}）：{exc}"
+        ) from exc
+
+    expected_sha256 = hashlib.sha256(rendered_boundary).hexdigest()
+    if actual != expected_sha256:
+        raise LoadError(
+            "Apache 静态发布边界与当前 load 版本或项目配置不一致："
             f"{APACHE_PUBLIC_BOUNDARY_CONF} sha256={actual}，"
-            f"期望={APACHE_PUBLIC_BOUNDARY_SHA256}；请重新运行当前 infra-setup.py --mgmt --apply"
+            f"期望={expected_sha256}（http_root={bound_root}, ztp_url_prefix={effective_prefix}）；"
+            "请重新运行当前 infra-setup.py --mgmt --apply"
         )
     ok(f"Apache 静态发布边界已验证：{APACHE_PUBLIC_BOUNDARY_CONF}")
 
@@ -12444,7 +12604,12 @@ def preflight_services(
         if http_required:
             checked(verify_control_auth, runtime_backend=backend, dry_run=dry_run)
             checked(verify_published_files, inputs, images, dry_run=dry_run)
-            checked(verify_apache_publication_boundary, dry_run=dry_run)
+            checked(
+                verify_apache_publication_boundary,
+                runtime_backend=backend,
+                ztp_url_prefix=inputs.settings.ztp_prefix,
+                dry_run=dry_run,
+            )
             checked(run, sudo_command("apache2ctl", "configtest"), dry_run=dry_run)
         if dhcp_required:
             check_dhcp_sources()
@@ -12474,7 +12639,12 @@ def preflight_services(
             raise LoadError("本机服务启动条件不满足")
         checked(verify_control_auth, runtime_backend=backend, dry_run=dry_run)
         checked(verify_published_files, inputs, images, dry_run=dry_run)
-        checked(verify_apache_publication_boundary, dry_run=dry_run)
+        checked(
+            verify_apache_publication_boundary,
+            runtime_backend=backend,
+            ztp_url_prefix=inputs.settings.ztp_prefix,
+            dry_run=dry_run,
+        )
     if dhcp_required:
         check_dhcp_sources()
         checked(run,

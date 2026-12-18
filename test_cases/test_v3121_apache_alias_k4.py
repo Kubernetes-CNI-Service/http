@@ -21,6 +21,7 @@ Covers:
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -54,7 +55,7 @@ CONTROL_AUTH_WRAPPER = TOOLS_DIR / "control-auth.py"
 CONTROL_AUTH_CORE = TOOLS_DIR / "control_auth.py"
 
 EXPECTED_WRAPPER_SHA256 = "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
-EXPECTED_CORE_SHA256 = "ae29d1dcad6aa2c02e6a40499127ed1337a3240fe82a37998e150f14b01dbf2e"
+EXPECTED_CORE_SHA256 = "4bbca43d963d980e73b4ff9d71ef63a5ee0473e39da70799966e29e7379ab046"
 
 
 def _load_module(name: str, path: Path, extra_sys_path: Path | None = None):
@@ -1144,6 +1145,215 @@ class PairedControlAuthAndHomeAclWorkflowTests(unittest.TestCase):
             log_out = events.read_text(encoding="utf-8")
             self.assertIn("stopped", log_out)
             self.assertIn("ERR:", log_out)
+
+    def test_a4_native_load_validates_project_ztp_url_prefix_rejects_docker_static_and_surfaces_renderer_errors(self):
+        load_mod = _load_module("v3121_fb7_load_a4", ROOT / "DAY0-Prepare/11-load.py", TOOLS_DIR)
+        boundary_mod = _load_module("v3121_fb7_boundary_a4", BOUNDARY_PY, INFRA_DIR)
+        systemd_backend = SimpleNamespace(name="systemd")
+        supervisor_backend = SimpleNamespace(name="supervisor")
+
+        with tempfile.TemporaryDirectory(prefix="wt21-fb7-a4-") as tmp:
+            tdir = Path(tmp).resolve()
+            http_root = tdir / "home/opuser/http"
+            other_root = tdir / "srv/http-ztp"
+            (http_root / "infra/apache").mkdir(parents=True)
+            shutil.copy2(BOUNDARY_PY, http_root / "infra/apache/boundary.py")
+            conf_file = tdir / "http-ztp-public-boundary.conf"
+
+            # 1) Default /ztp rendered boundary passes on Native.
+            default_cfg = boundary_mod.render_apache_public_boundary(http_root, ztp_url_prefix="/ztp")
+            conf_file.write_text(default_cfg, encoding="utf-8")
+            with mock.patch.multiple(
+                load_mod,
+                HTTP_ROOT=http_root,
+                INFRA_DIR=http_root / "infra",
+                APACHE_PUBLIC_BOUNDARY_CONF=conf_file,
+            ), redirect_stdout(io.StringIO()):
+                load_mod.verify_apache_publication_boundary(
+                    runtime_backend=systemd_backend, ztp_url_prefix="/ztp"
+                )
+
+            # 2) Custom /custom/ztp-pub rendered boundary passes when project uses /custom/ztp-pub,
+            #    and fails on prefix mismatch (/ztp or /other/ztp)!
+            custom_cfg = boundary_mod.render_apache_public_boundary(
+                http_root, ztp_url_prefix="/custom/ztp-pub"
+            )
+            self.assertEqual(
+                (True, 200),
+                _independent_apache_evaluate(
+                    custom_cfg, uri="/custom/ztp-pub/ztp-bootstrap_oob.sh", method="GET"
+                ),
+            )
+            conf_file.write_text(custom_cfg, encoding="utf-8")
+            with mock.patch.multiple(
+                load_mod,
+                HTTP_ROOT=http_root,
+                INFRA_DIR=http_root / "infra",
+                APACHE_PUBLIC_BOUNDARY_CONF=conf_file,
+            ), redirect_stdout(io.StringIO()):
+                load_mod.verify_apache_publication_boundary(
+                    runtime_backend=systemd_backend, ztp_url_prefix="/custom/ztp-pub"
+                )
+                with self.assertRaisesRegex(load_mod.LoadError, "不一致"):
+                    load_mod.verify_apache_publication_boundary(
+                        runtime_backend=systemd_backend, ztp_url_prefix="/ztp"
+                    )
+                with self.assertRaisesRegex(load_mod.LoadError, "不一致"):
+                    load_mod.verify_apache_publication_boundary(
+                        runtime_backend=systemd_backend, ztp_url_prefix="/other/ztp"
+                    )
+
+                # Also resolves /custom/ztp-pub automatically from infra/01-global.yaml when ztp_url_prefix is omitted!
+                (http_root / "infra/01-global.yaml").write_text(
+                    "common:\n  mgmt:\n    ztp:\n      ztp_url_prefix: /custom/ztp-pub\n",
+                    encoding="utf-8",
+                )
+                load_mod.verify_apache_publication_boundary(runtime_backend=systemd_backend)
+
+            # 3) Boundary rendered for a different HTTP_ROOT (/srv/http-ztp) is rejected!
+            other_cfg = boundary_mod.render_apache_public_boundary(
+                other_root, ztp_url_prefix="/custom/ztp-pub"
+            )
+            conf_file.write_text(other_cfg, encoding="utf-8")
+            with mock.patch.multiple(
+                load_mod,
+                HTTP_ROOT=http_root,
+                INFRA_DIR=http_root / "infra",
+                APACHE_PUBLIC_BOUNDARY_CONF=conf_file,
+            ), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(load_mod.LoadError, "不一致"):
+                    load_mod.verify_apache_publication_boundary(
+                        runtime_backend=systemd_backend, ztp_url_prefix="/custom/ztp-pub"
+                    )
+
+            # 4) Legacy Docker static /var/www/html apache-ztp.conf MUST be rejected on Native (systemd),
+            #    while remaining accepted on container (supervisor) backend!
+            docker_static = (INFRA_DIR / "docker/apache-ztp.conf").read_bytes()
+            conf_file.write_bytes(docker_static)
+            with mock.patch.multiple(
+                load_mod,
+                HTTP_ROOT=http_root,
+                INFRA_DIR=http_root / "infra",
+                APACHE_PUBLIC_BOUNDARY_CONF=conf_file,
+            ), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(load_mod.LoadError, "不一致"):
+                    load_mod.verify_apache_publication_boundary(
+                        runtime_backend=systemd_backend, ztp_url_prefix="/ztp"
+                    )
+                load_mod.verify_apache_publication_boundary(runtime_backend=supervisor_backend)
+
+            # 5) Renderer exceptions (e.g. forbidden /root HTTP_ROOT or invalid prefix) surface as LoadError, never swallowed!
+            conf_file.write_text(default_cfg, encoding="utf-8")
+            with mock.patch.multiple(
+                load_mod,
+                HTTP_ROOT=Path("/root/http"),
+                INFRA_DIR=http_root / "infra",
+                APACHE_PUBLIC_BOUNDARY_CONF=conf_file,
+            ):
+                with self.assertRaisesRegex(load_mod.LoadError, "/root"):
+                    load_mod.verify_apache_publication_boundary(
+                        runtime_backend=systemd_backend, ztp_url_prefix="/ztp"
+                    )
+
+    def test_a5_native_load_verifies_paired_control_auth_unit_before_privileged_invocation(self):
+        load_mod = _load_module("v3121_fb7_load_a5", ROOT / "DAY0-Prepare/11-load.py", TOOLS_DIR)
+        systemd_backend = SimpleNamespace(name="systemd")
+
+        with tempfile.TemporaryDirectory(prefix="wt21-fb7-a5-") as tmp:
+            tdir = Path(tmp).resolve()
+            install_dir = tdir / "usr/local/lib/http-ztp"
+            install_dir.mkdir(parents=True, mode=0o755)
+            helper = install_dir / "control-auth.py"
+            core = install_dir / "control_auth.py"
+
+            def reset_pair() -> None:
+                for p in (helper, core, tdir / "hardlink-alias.py"):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                shutil.copy2(CONTROL_AUTH_WRAPPER, helper)
+                shutil.copy2(CONTROL_AUTH_CORE, core)
+                helper.chmod(0o755)
+                core.chmod(0o644)
+
+            # 1) Valid paired unit -> both verify_control_auth and verify_monitor_authority pass!
+            reset_pair()
+            run_recorder = mock.Mock()
+            sub_recorder = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""))
+            with mock.patch.multiple(
+                load_mod,
+                CONTROL_AUTH_NATIVE_HELPER=helper,
+                sudo_command=lambda *x: list(x),
+                run=run_recorder,
+                _run_subprocess=sub_recorder,
+            ), redirect_stdout(io.StringIO()):
+                load_mod.verify_control_auth(runtime_backend=systemd_backend)
+                load_mod.verify_monitor_authority(runtime_backend=systemd_backend)
+            run_recorder.assert_called_once_with([str(helper), "validate"], dry_run=False)
+            sub_recorder.assert_called_once()
+
+            # 2) Missing sibling control_auth.py core -> fails closed BEFORE invoking helper!
+            reset_pair()
+            core.unlink()
+            run_recorder.reset_mock()
+            sub_recorder.reset_mock()
+            with mock.patch.multiple(
+                load_mod,
+                CONTROL_AUTH_NATIVE_HELPER=helper,
+                sudo_command=lambda *x: list(x),
+                run=run_recorder,
+                _run_subprocess=sub_recorder,
+            ):
+                with self.assertRaises(load_mod.LoadError):
+                    load_mod.verify_control_auth(runtime_backend=systemd_backend)
+                with self.assertRaises(load_mod.LoadError):
+                    load_mod.verify_monitor_authority(runtime_backend=systemd_backend)
+            run_recorder.assert_not_called()
+            sub_recorder.assert_not_called()
+
+            # 3) Single comment/byte appended to installed control_auth.py core -> fails closed BEFORE invoking helper!
+            reset_pair()
+            core.write_bytes(core.read_bytes() + b"# harmless comment\n")
+            with mock.patch.multiple(
+                load_mod,
+                CONTROL_AUTH_NATIVE_HELPER=helper,
+                sudo_command=lambda *x: list(x),
+                run=run_recorder,
+                _run_subprocess=sub_recorder,
+            ):
+                with self.assertRaisesRegex(load_mod.LoadError, "hash"):
+                    load_mod.verify_control_auth(runtime_backend=systemd_backend)
+                with self.assertRaisesRegex(load_mod.LoadError, "hash"):
+                    load_mod.verify_monitor_authority(runtime_backend=systemd_backend)
+            run_recorder.assert_not_called()
+            sub_recorder.assert_not_called()
+
+            # 4) Symlinked or hardlinked (st_nlink > 1) core -> fails closed BEFORE invoking helper!
+            reset_pair()
+            os.link(core, tdir / "hardlink-alias.py")
+            with mock.patch.multiple(
+                load_mod,
+                CONTROL_AUTH_NATIVE_HELPER=helper,
+                sudo_command=lambda *x: list(x),
+                run=run_recorder,
+                _run_subprocess=sub_recorder,
+            ):
+                with self.assertRaisesRegex(load_mod.LoadError, "single-link"):
+                    load_mod.verify_control_auth(runtime_backend=systemd_backend)
+            run_recorder.assert_not_called()
+
+            reset_pair()
+            core.unlink()
+            core.symlink_to(CONTROL_AUTH_CORE)
+            with mock.patch.multiple(
+                load_mod,
+                CONTROL_AUTH_NATIVE_HELPER=helper,
+                sudo_command=lambda *x: list(x),
+                run=run_recorder,
+                _run_subprocess=sub_recorder,
+            ):
+                with self.assertRaises(load_mod.LoadError):
+                    load_mod.verify_control_auth(runtime_backend=systemd_backend)
+            run_recorder.assert_not_called()
 
 
 class Bug09HostAndInfraTests(unittest.TestCase):

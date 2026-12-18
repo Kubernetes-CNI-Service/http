@@ -61,10 +61,24 @@ GUARD_CONTROL_ROOT_PATHS = frozenset({
 })
 
 
+def _validated_env_lock_override() -> Optional[Path]:
+    raw = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
+    if not raw:
+        return None
+    if "\x00" in raw:
+        raise GuardError(f"{DEPLOYMENT_LOCK_ENV} must not contain NUL bytes")
+    candidate = Path(raw)
+    if not candidate.is_absolute() or any(part in {".", ".."} for part in candidate.parts):
+        raise GuardError(f"{DEPLOYMENT_LOCK_ENV} must be a canonical absolute path: {raw!r}")
+    return candidate
+
+
 def _is_accepted_deployment_lock_path(http_root: Path, lock_path: Path) -> bool:
     """Return whether *lock_path* is the single system lock, explicit env override, or local root lock."""
-    env_override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
-    if env_override and Path(env_override) == lock_path:
+    if not lock_path.is_absolute() or any(part in {".", ".."} for part in lock_path.parts):
+        return False
+    override = _validated_env_lock_override()
+    if override is not None and override == lock_path:
         return True
     return lock_path in {
         http_root / DEFAULT_DEPLOYMENT_LOCK_NAME,
@@ -73,13 +87,15 @@ def _is_accepted_deployment_lock_path(http_root: Path, lock_path: Path) -> bool:
 
 
 def _resolve_default_guard_lock(http_root: Path) -> Path:
-    env_override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
-    if env_override:
-        return Path(env_override)
+    override = _validated_env_lock_override()
+    if override is not None:
+        return override
     if SYSTEM_DEPLOYMENT_LOCK_PATH.parent.is_dir() or (
         sys.platform.startswith("linux") and os.geteuid() == 0
     ):
         return SYSTEM_DEPLOYMENT_LOCK_PATH
+    if not http_root.is_absolute() or any(part in {".", ".."} for part in http_root.parts):
+        raise GuardError(f"deployment root must be a canonical absolute path: {http_root!r}")
     return http_root / DEFAULT_DEPLOYMENT_LOCK_NAME
 # R-016 §7, O8 (owner 2026-11-07): the host's own setup owns its active project pointer and the
 # temporary link it renames over the pointer (DAY0-Prepare/.activate-project.<pid>.tmp).
@@ -351,11 +367,14 @@ def ensure_deployment_root(http_root: Path) -> _RootBootstrapJournal:
 def safe_lock(
     lock_path: Path, *, wait_seconds: float = 0,
 ) -> Iterator[int]:
+    lock_path = Path(lock_path)
+    if not lock_path.is_absolute() or any(part in {".", ".."} for part in lock_path.parts):
+        raise GuardError(f"deployment lock path must be a canonical absolute path: {lock_path!r}")
+    override = _validated_env_lock_override()
     if not os.path.lexists(lock_path.parent):
-        env_override = os.environ.get(DEPLOYMENT_LOCK_ENV, "").strip()
         if (
             lock_path == SYSTEM_DEPLOYMENT_LOCK_PATH
-            or (env_override and Path(env_override) == lock_path)
+            or (override is not None and override == lock_path)
         ) and lock_path.parent.parent.is_dir():
             try:
                 os.mkdir(lock_path.parent, 0o755)
@@ -5148,9 +5167,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser().parse_args(argv)
-    if args.lock is None:
-        args.lock = _resolve_default_guard_lock(args.root)
     try:
+        if args.lock is None:
+            args.lock = _resolve_default_guard_lock(args.root)
         selected = {}
         if args.selected_native_archive is not None:
             if (args.runtime != "native" or args.archive_fd is None or args.archive is not None

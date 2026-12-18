@@ -251,7 +251,12 @@ def _probe_bringup_lock(project_dir: str | os.PathLike[str]) -> tuple[bool, str 
         return False, None
 
     lock_file = resolved_dir / BRINGUP_LOCK_FILENAME
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(lock_file, flags)
     except FileNotFoundError:
@@ -983,7 +988,12 @@ def load_device_state(project_dir: str | os.PathLike[str]) -> dict[str, object] 
     if st_before.st_size > MAX_STATE_FILE_BYTES:
         raise DeviceStateError(f"device-state.json exceeds size limit: {path}")
 
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:
