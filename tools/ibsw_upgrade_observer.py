@@ -27,7 +27,7 @@ from ibsw_upgrade_contract import (
     normalize_upgrade, select_os_path, _documented_table_lines,
     _documented_firmware_fields, _version, SharedUpgradeHold,
 )
-from ibsw_upgrade_component import _bios_upgrade_needed, _cpld_upgrade_needed
+from ibsw_upgrade_component import _bios_upgrade_needed, _cpld_upgrade_needed, compare_bios_versions
 from ibsw_upgrade_schedule import component_order
 
 
@@ -391,17 +391,17 @@ def _assess_component_versions(policy, dispatch, os_record, firmware_record):
     if dispatch.component == "os":
         if _version(actual_os) != _version(dispatch.target_version):
             raise ValueError("actual OS does not match this ordered step")
-    elif dispatch.component in ("bios", "cpld"):
+    elif dispatch.component in ("bios", "bios_auto", "cpld"):
         if _version(actual_os) != _version(policy.final_os):
             raise ValueError("actual final OS required before firmware completion")
         if (firmware_record is None or firmware_record.argv != ("nv", "show", "platform", "firmware")
                 or firmware_record.returncode != 0 or firmware_record.stderr):
             raise ValueError("complete actual firmware query required")
-        targets = ("BIOS",) if dispatch.component == "bios" else ("CPLD",)
+        targets = ("BIOS",) if dispatch.component in ("bios", "bios_auto") else ("CPLD",)
         actual = dict(_documented_firmware_fields(_documented_table_lines(firmware_record.stdout), targets=targets))
-        if dispatch.component == "bios":
-            if actual["BIOS"] != dispatch.target_version:
-                raise ValueError("actual BIOS does not match target")
+        if dispatch.component in ("bios", "bios_auto"):
+            if compare_bios_versions(actual["BIOS"], dispatch.target_version) < 0:
+                raise ValueError("actual BIOS is below target")
         else:
             expected = {}
             for value in dispatch.target_version.split("+"):

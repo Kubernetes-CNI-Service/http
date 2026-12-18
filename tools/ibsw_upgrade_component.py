@@ -189,21 +189,36 @@ def _package_url(package, method):
 
 
 def _render(policy, device, *, run_id, method, switch_dir, component,
-            package, target_version, refresh=None, effect="REBOOT_EXPECTED"):
+            package, target_version, refresh=None, effect="REBOOT_EXPECTED",
+            section=None, uninstall_nonrunning_image=False):
     switch_dir = _validate_plan(policy, device, run_id, method, switch_dir)
-    url = _package_url(package, method)
+    chosen_section = component if section is None else section
+    if package is None:
+        if chosen_section != "bios_auto":
+            raise ValueError("package required for file-based component step")
+        url = ""
+        package_file = ""
+        local_package = ""
+    else:
+        url = _package_url(package, method)
+        package_file = package.file
+        local_package = str(Path(switch_dir) / package.file)
     binding = (run_id, device.hostname, device.address, device.mac, component, target_version)
     values = {
         "IBSW_RUN_ID": run_id,
-        "IBSW_COMPONENT": component,
+        "IBSW_COMPONENT": chosen_section,
         "IBSW_METHOD": method,
-        "IBSW_PACKAGE_FILE": package.file,
+        "IBSW_PACKAGE_FILE": package_file,
         "IBSW_PACKAGE_URL": url,
         "IBSW_SWITCH_DIR": switch_dir,
-        "IBSW_LOCAL_PACKAGE": str(Path(switch_dir) / package.file),
+        "IBSW_LOCAL_PACKAGE": local_package,
         "IBSW_BINDING_JSON": json.dumps(binding, ensure_ascii=True, separators=(",", ":")),
         "IBSW_EXPECTED_EFFECT": effect,
     }
+    if chosen_section == "bios_auto":
+        if type(uninstall_nonrunning_image) is not bool:
+            raise ValueError("boolean uninstall_nonrunning_image required")
+        values["IBSW_UNINSTALL_NONRUNNING_IMAGE"] = "true" if uninstall_nonrunning_image else "false"
     if refresh is not None:
         values.update(IBSW_REFRESH_FILE=refresh.file, IBSW_REFRESH_URL=_package_url(refresh, method),
                       IBSW_REFRESH_LOCAL=str(Path(switch_dir) / refresh.file))
@@ -218,14 +233,15 @@ def _render(policy, device, *, run_id, method, switch_dir, component,
     template = _TEMPLATE.read_text(encoding="utf-8")
     # Fixed repository-owned section markers, not caller-provided code or eval.
     sections = {}
-    for name in ("os", "bios", "cpld"):
+    for name in ("os", "bios", "cpld", "bios_auto"):
         marker = "# IBSW_BODY_" + name.upper() + "\n"
         if template.count(marker) != 1:
             raise ValueError("fixed component template section missing or repeated")
     common, remainder = template.split("# IBSW_BODY_OS\n", 1)
     sections["os"], remainder = remainder.split("# IBSW_BODY_BIOS\n", 1)
-    sections["bios"], sections["cpld"] = remainder.split("# IBSW_BODY_CPLD\n", 1)
-    return RenderedStep(header + common + sections[component], target_version, binding, effect)
+    sections["bios"], remainder = remainder.split("# IBSW_BODY_CPLD\n", 1)
+    sections["cpld"], sections["bios_auto"] = remainder.split("# IBSW_BODY_BIOS_AUTO\n", 1)
+    return RenderedStep(header + common + sections[chosen_section], target_version, binding, effect)
 
 
 def render_os_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: str,
@@ -241,21 +257,29 @@ def render_os_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: st
 
 
 def render_declared_step(policy, device, *, component, package_index=0,
-                         run_id, method, switch_dir="/home/admin"):
+                         run_id, method, switch_dir="/home/admin",
+                         uninstall_nonrunning_image=False):
     """Internal candidate artifact, NOT current/on-demand/OS-final permission.
 
     Caller indices select declared files only, never justify reinstall/downgrade.
     A future fixed executor must independently obtain live device observations.
     """
     from ibsw_upgrade_schedule import declared_step_key
-    declared_step_key(policy, component, package_index)
+    stage = declared_step_key(policy, component, package_index)
     if component == "os":
         package = policy.os[package_index]
         return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
                        component=component, package=package, target_version=package.version)
+    if stage == "bios_auto":
+        return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
+                       component="bios" if component == "bios" else "bios_auto",
+                       section="bios_auto", package=None,
+                       target_version=policy.effective_bios_version,
+                       uninstall_nonrunning_image=uninstall_nonrunning_image)
     if component == "bios":
         return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
-                       component=component, package=policy.bios, target_version=policy.bios.version)
+                       component="bios", section="bios", package=policy.bios,
+                       target_version=policy.effective_bios_version)
     target = "+".join(identifier + "_" + revision for identifier, revision in policy.cpld_targets)
     return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
                    component=component, package=policy.cpld_burn, refresh=policy.cpld_refresh,
@@ -263,34 +287,88 @@ def render_declared_step(policy, device, *, component, package_index=0,
 
 
 def _bios_key(version):
-    if not isinstance(version, str) or not re.fullmatch(r"0ACQF_[0-9]+(?:\.[0-9]+)+", version):
+    if not isinstance(version, str):
         raise ValueError("unknown BIOS observation cannot establish no-downgrade")
-    parts = tuple(int(part) for part in version.split("_", 1)[1].split("."))
+    match = re.fullmatch(r"([A-Za-z0-9]+)_([0-9]+(?:\.[0-9]+)+)", version)
+    if match is None:
+        raise ValueError("unknown BIOS observation cannot establish no-downgrade")
+    prefix = match.group(1)
+    parts = tuple(int(part) for part in match.group(2).split("."))
     while len(parts) > 1 and parts[-1] == 0:
         parts = parts[:-1]
-    return parts
+    return (prefix, parts)
 
 
-def render_bios_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: str,
-                     current_bios: str, method: str, switch_dir: str = "/home/admin"):
-    """On-demand BIOS plan, not source/hardware compatibility or OS admission."""
+def compare_bios_versions(current_bios: str, target_bios: str) -> int:
+    """Compare two BIOS versions sharing the same family prefix.
+
+    Returns -1 if current < target, 0 if current == target, 1 if current > target.
+    Raises ValueError if either version is unparseable or prefixes differ.
+    """
+    current_prefix, current_parts = _bios_key(current_bios)
+    target_prefix, target_parts = _bios_key(target_bios)
+    if current_prefix != target_prefix:
+        raise ValueError("BIOS prefix mismatch; cannot compare across firmware families")
+    if current_parts < target_parts:
+        return -1
+    if current_parts > target_parts:
+        return 1
+    return 0
+
+
+def render_bios_auto_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: str,
+                          current_bios: str, method: str, switch_dir: str = "/home/admin",
+                          uninstall_nonrunning_image: bool = False):
+    """On-demand package-less BIOS auto-update plan."""
     _validate_plan(policy, device, run_id, method, switch_dir)
+    if not policy.bios_auto_update:
+        raise ValueError("BIOS auto_update policy required for bios_auto step")
     if not _bios_upgrade_needed(policy, current_bios):
         return None
     return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
-                   component="bios", package=policy.bios, target_version=policy.bios.version)
+                   component="bios", section="bios_auto", package=None,
+                   target_version=policy.effective_bios_version,
+                   uninstall_nonrunning_image=uninstall_nonrunning_image)
+
+
+def render_bios_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: str,
+                     current_bios: str, method: str, switch_dir: str = "/home/admin",
+                     auto_attempted: bool = False, uninstall_nonrunning_image: bool = False):
+    """On-demand BIOS plan across all 3 policy combinations (REQ-BIOS-AUTO / W2).
+
+    1) auto_update=True without file -> renders bios_auto; None after auto_attempted.
+    2) file only (auto_update=False) -> renders file-based bios.
+    3) auto_update=True + file -> renders bios_auto first (never skipping BIOS_AUTO
+       merely because file is declared); renders file-based bios ONLY when
+       auto_attempted=True and post-reboot current_bios is still < target.
+    """
+    _validate_plan(policy, device, run_id, method, switch_dir)
+    if not _bios_upgrade_needed(policy, current_bios):
+        return None
+    if policy.bios_auto_update and not auto_attempted:
+        return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
+                       component="bios", section="bios_auto", package=None,
+                       target_version=policy.effective_bios_version,
+                       uninstall_nonrunning_image=uninstall_nonrunning_image)
+    if policy.bios is None:
+        if policy.bios_auto_update and auto_attempted:
+            return None
+        raise ValueError("BIOS package required for file-based BIOS step")
+    return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
+                   component="bios", section="bios", package=policy.bios,
+                   target_version=policy.effective_bios_version)
 
 
 def _bios_upgrade_needed(policy, current_bios):
-    """Pure on-demand comparison DATA, never execution permission."""
-    if policy.bios is None:
+    """Pure on-demand comparison DATA, never execution permission.
+
+    REQ-BIOS-AUTO: if comparable Actual FW >= target version, return False
+    (UP_TO_DATE zero-write short-circuit).
+    """
+    target_version = policy.effective_bios_version
+    if target_version is None:
         raise ValueError("selected BIOS policy required")
-    current, target = _bios_key(current_bios), _bios_key(policy.bios.version)
-    if current > target:
-        raise ValueError("BIOS is newer than target; automatic downgrade forbidden")
-    if current == target:
-        return False
-    return True
+    return compare_bios_versions(current_bios, target_version) < 0
 
 
 def render_cpld_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: str,

@@ -32,14 +32,15 @@ if _REPOSITORY_ROOT not in sys.path:
 from tools.device_identity import normalize_mac, same_device  # noqa: E402
 
 from ibsw_upgrade_access import _key_lines, _read_keys, _replace_keys, merge_authorized_keys, AccessHold
-from ibsw_upgrade_component import _bios_upgrade_needed, _cpld_upgrade_needed, render_declared_step
-from ibsw_upgrade_contract import (compare_commands, parse_readonly_query_data, record_readonly_query,
+from ibsw_upgrade_component import _bios_upgrade_needed, _cpld_upgrade_needed, compare_bios_versions, render_declared_step
+from ibsw_upgrade_contract import (compare_commands, decide_bios_auto_image_cleanup, firmware_table_has_bmc,
+                                   parse_readonly_query_data, parse_system_image_state, record_readonly_query,
                                    select_os_path, ssd_check_from_firmware, _documented_firmware_fields,
                                    _documented_table_lines, _version)
 from ibsw_upgrade_executor import _owned_runner_bytes
 from ibsw_upgrade_observer import (_assess_component_health, _assess_component_versions, _is_nvos_initializing,
                                    _require_upgrade_health, _NativeObservationHold)
-from ibsw_upgrade_schedule import select_os_canaries
+from ibsw_upgrade_schedule import declared_step_key, select_os_canaries
 import fleet_engine
 import fleet_ssh as ssh
 
@@ -312,7 +313,7 @@ def plan_device(policy, selected, facts, *, available=None):
         if component not in selected:
             continue
         entry = dict(component=component, current="UNVERIFIED", action="REVIEW_REQUIRED",
-                     target=policy.bios.version if component == "bios" else
+                     target=policy.effective_bios_version if component == "bios" else
                      "+".join(name + "_" + version for name, version in policy.cpld_targets))
         rows.append(entry)
         try:
@@ -322,7 +323,13 @@ def plan_device(policy, selected, facts, *, available=None):
                 current = dict(_documented_firmware_fields(_documented_table_lines(record.stdout), targets=("BIOS",)))["BIOS"]
                 entry["current"] = current
                 bios = _bios_upgrade_needed(policy, current)
-                entry["action"] = "UPGRADE_REQUIRED" if bios else "AT_TARGET_NO_FLASH"
+                if not bios:
+                    entry["action"] = "AT_TARGET_NO_FLASH"
+                elif policy.bios_auto_update and firmware_table_has_bmc(record.stdout):
+                    bios = False
+                    issues.append(("bios", "BIOS_AUTO_UPDATE_BMC_REJECTED"))
+                else:
+                    entry["action"] = "UPGRADE_REQUIRED"
             else:
                 slots = cpld_slots(record.stdout)
                 entry["current"] = ";".join(f"{slot}={name}_{revision}" for slot, name, revision in slots)
@@ -469,12 +476,15 @@ class Step:
         return json.dumps(list(self.binding), ensure_ascii=True, separators=(",", ":"))
 
 
-def render_step(policy, device, *, component, package_index, run_id, switch_dir):
+def render_step(policy, device, *, component, package_index, run_id, switch_dir,
+                uninstall_nonrunning_image=False):
     """The v1 component section with the local method: the package is already staged and verified."""
+    stage = declared_step_key(policy, component, package_index)
     rendered = render_declared_step(policy, device, component=component, package_index=package_index,
-                                    run_id=run_id, method="local", switch_dir=switch_dir)
-    stage = f"os-{package_index:04d}" if component == "os" else component
-    return Step(component, package_index, stage, rendered.target_version, rendered.script.encode("utf-8"),
+                                    run_id=run_id, method="local", switch_dir=switch_dir,
+                                    uninstall_nonrunning_image=uninstall_nonrunning_image)
+    stage_name = f"os-{package_index:04d}" if component == "os" else stage
+    return Step(component, package_index, stage_name, rendered.target_version, rendered.script.encode("utf-8"),
                 tuple(rendered.binding), rendered.expected_install_effect)
 
 
@@ -494,11 +504,11 @@ def _upload(sftp, uid, path, payload):
         handle.close()
     _remote_private(sftp.lstat(path), uid, directory=False)
     with sftp.open(path, "rb") as handle:
-        if handle.read(len(payload) + 1) != payload:
+        if handle.read(len(payload + b"") + 1) != payload:
             raise DeviceError("UPLOAD_READBACK_MISMATCH")
 
 
-def upload_step(session, step, *, uid, run_id, hostname, switch_dir):
+def upload_step(session, step, *, uid, run_id, hostname, switch_dir, permit_image_uninstall=False):
     """Private step directory with step.sh, runner.sh and empty logs (v1 executor.py:166-277 layout)."""
     sftp = session.sftp()
     path = "/"
@@ -519,6 +529,8 @@ def upload_step(session, step, *, uid, run_id, hostname, switch_dir):
     binding = dict(run_id=run_id, node=dict(hostname=hostname), component=step.component, stage=step.stage,
                    script_sha256=hashlib.sha256(step.script).hexdigest())
     _upload(sftp, uid, posixpath.join(remote_dir, "runner.sh"), _owned_runner_bytes(binding, remote))
+    if permit_image_uninstall:
+        _upload(sftp, uid, posixpath.join(remote_dir, "uninstall-nonrunning-image.permit"), b"UNINSTALL_APPROVED\n")
     for name in ("execution.stdout", "execution.stderr"):
         _upload(sftp, uid, posixpath.join(remote_dir, name), b"")
     return remote_dir
@@ -649,13 +661,19 @@ def fetch(session, context, *, timeout):
 def assess(policy, step, facts, *, before, baseline_health, force_health):
     """Post-install judgement: versions, configuration and health, like v1 observer.py:980-989.
 
-    Returns (state, reason, difference) with state VERIFIED, REPAIR or UNKNOWN."""
+    Returns (state, reason, difference) with state VERIFIED, BIOS_FALLBACK_REQUIRED, REPAIR or UNKNOWN."""
+    below_target_fallback = False
     try:
         _assess_component_versions(policy, types.SimpleNamespace(component=step.component,
                                                                  target_version=step.target_version),
                                    facts.os_record, facts.firmware_record)
-    except (ValueError, KeyError):
-        return "UNKNOWN", "COMPONENT_VERSION_NOT_VERIFIED", None
+    except (ValueError, KeyError) as error:
+        if (str(error) == "actual BIOS is below target"
+                and getattr(step, "stage", "") == "bios_auto"
+                and policy.bios is not None):
+            below_target_fallback = True
+        else:
+            return "UNKNOWN", "COMPONENT_VERSION_NOT_VERIFIED", None
     if facts.pending_diff is None or facts.pending_diff.strip():
         return "UNKNOWN", "CONFIG_PENDING_NOT_EMPTY", None
     if facts.before_commands is None or not before:
@@ -666,6 +684,8 @@ def assess(policy, step, facts, *, before, baseline_health, force_health):
     except _NativeObservationHold as error:
         return "UNKNOWN", getattr(error, "reason_code", "HEALTH_DEGRADED"), None
     if difference.state == "PASS":
+        if below_target_fallback:
+            return "BIOS_FALLBACK_REQUIRED", "BIOS_AUTO_BELOW_TARGET_FALLBACK", difference
         return "VERIFIED", None, difference
     if difference.state == "REPAIR_REQUIRED":
         return "REPAIR", None, difference
@@ -935,6 +955,29 @@ class LiveOps:
             for name, expected in staged.items():
                 if facts.staged.get(name) != tuple(expected):
                     return dict(state="FAILED", reason="STAGED_PACKAGE_CHANGED", detail=name)
+            permit_image_uninstall = False
+            if getattr(step, "stage", "") == "bios_auto":
+                image_res = session.run("nv show system image", timeout=ssh.COMMAND_SECONDS)
+                if not image_res.complete:
+                    raise ssh.SshError("COMMAND_INCOMPLETE")
+                if image_res.rc != 0 or image_res.stderr:
+                    journal("bios-auto-image-before.json", dict(
+                        decision="HOLD", target_slot=None, reason="system image query failed",
+                        raw=raw_row("nv show system image", (image_res.rc, image_res.stdout, image_res.stderr)),
+                    ))
+                    return dict(state="GUARD", reason="BIOS_AUTO_IMAGE_CLEANUP_HOLD", detail="system image query failed")
+                image_state = parse_system_image_state(image_res.stdout)
+                decision, target_slot, cleanup_reason = decide_bios_auto_image_cleanup(image_state)
+                journal("bios-auto-image-before.json", dict(
+                    decision=decision, target_slot=target_slot, reason=cleanup_reason,
+                    slots=dict(image_state.get("slots") or {}),
+                    empty_slots=list(image_state.get("empty_slots") or ()),
+                    current=image_state.get("current"), next=image_state.get("next"),
+                    raw=raw_row("nv show system image", (image_res.rc, image_res.stdout, image_res.stderr)),
+                ))
+                if decision == "HOLD":
+                    return dict(state="GUARD", reason="BIOS_AUTO_IMAGE_CLEANUP_HOLD", detail=cleanup_reason)
+                permit_image_uninstall = (decision == "UNINSTALL")
             access_unchanged(session, backup, self.creds.user)
             uid, _home = account(session, self.creds.user)
             try:                                   # G6: the recovery password still works before any write
@@ -943,13 +986,17 @@ class LiveOps:
                 if error.code != "PASSWORD_REJECTED":
                     raise
                 return dict(state="FAILED", reason="PASSWORD_PREWRITE_REJECTED")
+            upload_kwargs = {"permit_image_uninstall": True} if permit_image_uninstall else {}
             remote_dir = upload_step(session, step, uid=uid, run_id=self.run_id, hostname=device.hostname,
-                                     switch_dir=self.dir_for(device))
-            journal("dispatch.json", dict(state="REQUESTED", component=step.component, stage=step.stage,
-                                          target_version=step.target_version, remote_dir=remote_dir,
-                                          boot_before=facts.boot_id,
-                                          script_sha256=hashlib.sha256(step.script).hexdigest(),
-                                          health=raw_row("nv show system health", facts.raw["health"])))   # G9
+                                     switch_dir=self.dir_for(device), **upload_kwargs)
+            dispatch_record = dict(state="REQUESTED", component=step.component, stage=step.stage,
+                                   target_version=step.target_version, remote_dir=remote_dir,
+                                   boot_before=facts.boot_id,
+                                   script_sha256=hashlib.sha256(step.script).hexdigest(),
+                                   health=raw_row("nv show system health", facts.raw["health"]))   # G9
+            if step.component == "bios" and self.policy.bios_auto_update and self.policy.bios is not None:
+                journal(f"dispatch-{step.stage}.json", dispatch_record)
+            journal("dispatch.json", dispatch_record)
             try:
                 confirmed = launch(session, remote_dir)
             except ssh.SshError:
@@ -1075,7 +1122,7 @@ class LiveOps:
                 facts = facts_from(items, device)
                 state, reason, _difference = assess(self.policy, step, facts, before=before,
                                                     baseline_health=baseline_health, force_health=self.force_health)
-            if state != "VERIFIED":
+            if state not in ("VERIFIED", "BIOS_FALLBACK_REQUIRED"):
                 if reason == "HEALTH_STATUS_UNAVAILABLE":     # G7: `status N/A`; the engine asks again
                     return dict(state="HEALTH_PENDING", reason=reason, facts=facts, repaired=repaired,
                                 version_at_target=version_at_target(self.policy, step, facts),
@@ -1086,6 +1133,13 @@ class LiveOps:
             result = key_session.run("cat /proc/sys/kernel/random/boot_id")
             if not result.ok or result.stdout.decode("ascii", "replace").strip() != boot_after:
                 return dict(state="REBOOTED", boot_id=result.stdout.decode("ascii", "replace").strip())
+        if state == "BIOS_FALLBACK_REQUIRED":
+            observed_bios = dict(
+                _documented_firmware_fields(_documented_table_lines(facts.firmware_record.stdout), targets=("BIOS",))
+            )["BIOS"]
+            return dict(state="BIOS_FALLBACK_REQUIRED", reason=reason, os_version=facts.os_version,
+                        observed_bios=observed_bios, repaired=repaired, facts=facts,
+                        version_at_target=False, ssd=ssd_row(self.policy, facts, "POST_UPGRADE"))
         return dict(state="VERIFIED", os_version=facts.os_version, repaired=repaired, facts=facts,
                     ssd=ssd_row(self.policy, facts, "POST_UPGRADE"))
 
@@ -1140,7 +1194,14 @@ class IbFamily(fleet_engine.Family):
             return [StepPlan("os", policy.os.index(package), (infos[package.path],), package.version)
                     for package in plan.os_path]
         if component == "bios":
-            return [StepPlan("bios", 0, (infos[policy.bios.path],), policy.bios.version)] if plan.bios else []
+            if not plan.bios:
+                return []
+            if policy.bios_auto_update:
+                steps = [StepPlan("bios", 0, (), policy.effective_bios_version)]
+                if policy.bios is not None:
+                    steps.append(StepPlan("bios", 1, (infos[policy.bios.path],), policy.effective_bios_version))
+                return steps
+            return [StepPlan("bios", 0, (infos[policy.bios.path],), policy.effective_bios_version)]
         if component == "cpld" and plan.cpld:
             target = "+".join(name + "_" + version for name, version in policy.cpld_targets)
             return [StepPlan("cpld", 0, (infos[policy.cpld_burn.path], infos[policy.cpld_refresh.path]), target)]
@@ -1164,9 +1225,15 @@ class IbFamily(fleet_engine.Family):
         current = rows[component]['current'] if component in rows else ''
         result = []
         for step in self.steps(plan, component, infos):
-            result.append((component, current, step.target_version, tuple(p.file for p in step.packages),
-                           tuple(p.sha256 for p in step.packages)))
-            current = step.target_version
+            if step.packages:
+                files = tuple(p.file for p in step.packages)
+                hashes = tuple(p.sha256 for p in step.packages)
+            else:
+                files = ("bios-auto-update",)
+                hashes = (hashlib.sha256(f"bios_auto:{step.target_version}".encode("ascii")).hexdigest(),)
+            result.append((component, current, step.target_version, files, hashes))
+            if component != "bios":
+                current = step.target_version
         return result
 
     def render(self, device, step_plan, *, run_id, switch_dir):
@@ -1184,3 +1251,56 @@ class IbFamily(fleet_engine.Family):
             need += sum(info.size for component in ("bios", "cpld") for step in self.steps(plan, component, infos)
                         for info in step.packages)
         return need
+
+
+class IbEngine(fleet_engine.Engine):
+    """Fleet engine specialization supporting package-less BIOS_AUTO and post-reboot file fallback."""
+
+    def _start_canary_pull(self, now):
+        if self.stopping or self.hold or self.phase_blocked or not self.canary_queue:
+            return False
+        dev = self.devs[self.canary_queue[0]]
+        if dev.state != "NEED_STAGE" or dev.category is not None or not self._route_ready(dev):
+            return False
+        if not dev.current.packages:
+            self._staged(dev, "BIOS_AUTO_NO_PACKAGE")
+            return False
+        return super()._start_canary_pull(now)
+
+    def _open_sessions(self, now):
+        if self.stopping or self.hold or self.phase_blocked:
+            return
+        for dev in sorted(self.devs.values(), key=lambda item: item.order):
+            if dev.state == "NEED_STAGE" and dev.category is None and not dev.canary:
+                if not dev.current.packages:
+                    self._staged(dev, "BIOS_AUTO_NO_PACKAGE")
+                elif dev.current.component == "bios" and dev.step_index > 0:
+                    dev.need_since = min(dev.need_since, now - self.options.later_hop_batch_seconds)
+        super()._open_sessions(now)
+
+    def _on_verify(self, dev, event):
+        if (dev.recheck is None and event.error is None and event.result is not None
+                and getattr(dev.step, "stage", None) == "bios_auto"):
+            result = event.result
+            if result.get("state") == "VERIFIED" and dev.step_index + 1 < len(dev.steps):
+                dev.steps = dev.steps[:dev.step_index + 1]
+                dev.required_steps = {idx for idx in dev.required_steps if idx <= dev.step_index}
+            elif result.get("state") == "BIOS_FALLBACK_REQUIRED":
+                self.evidence.journal(dev.host)(f"verify-{dev.step.stage}.json", dict(
+                    state=result["state"], reason=result.get("reason"),
+                    os_version=result.get("os_version"),
+                    observed_bios=result.get("observed_bios"),
+                    repaired=result.get("repaired"), ssd=result.get("ssd"),
+                    queued_seconds=round(event.waited, 3),
+                    observed=result.get("observed")))
+                if result.get("ssd") is not None:
+                    dev.ssd_post = result["ssd"]
+                dev.performed.append(dict(
+                    component=dev.step.component, stage=dev.step.stage,
+                    target=dev.step.target_version, warnings=list(dev.warnings),
+                    verdict="FALLBACK_REQUIRED", observed_bios=result.get("observed_bios"),
+                ))
+                dev.verified_steps.add(dev.step_index)
+                self._step_done(dev, performed=False)
+                return
+        super()._on_verify(dev, event)

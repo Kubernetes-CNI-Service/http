@@ -43,7 +43,7 @@ def _owned_runner_bytes(binding, remote):
     prefix = ".ibsw-" + binding["run_id"] + "-" + binding["node"]["hostname"] + "-" + binding["stage"] + "-"
     if (filename != "step.sh" or not remote.startswith("/") or posixpath.normpath(remote) != remote
             or not re.fullmatch(re.escape(prefix) + "[0-9a-f]{32}", posixpath.basename(parent))
-            or binding["component"] not in {"os", "bios", "cpld"}
+            or binding["component"] not in {"os", "bios", "bios_auto", "cpld"}
             or not re.fullmatch(r"[0-9a-f]{64}", binding["script_sha256"])):
         raise ValueError("original private step/run/component binding required")
     values = (("IBSW_RUN_ID", binding["run_id"]), ("IBSW_NODE", binding["node"]["hostname"]),
@@ -243,8 +243,19 @@ def _package_source_snapshot(root, package):
 
 def _component_package_snapshot(policy, component, index):
     """Needed HTTP source availability only, not a checksum/authenticity proof."""
-    packages = ((policy.os[index],) if component == "os" else (policy.bios,)
-                if component == "bios" else (policy.cpld_burn, policy.cpld_refresh))
+    if component == "os":
+        packages = (policy.os[index],)
+    elif component == "bios_auto":
+        packages = ()
+    elif component == "bios":
+        if policy.bios_auto_update and index == 0:
+            packages = ()
+        else:
+            packages = () if policy.bios is None else (policy.bios,)
+    elif component == "cpld":
+        packages = (policy.cpld_burn, policy.cpld_refresh)
+    else:
+        raise ValueError("fixed supported component required")
     return tuple(_package_source_snapshot(policy.package_dir,package) for package in packages)
 
 

@@ -135,9 +135,20 @@ def declared_step_key(policy, component, package_index=0):
         raise ValueError("declared policy and integer candidate index required")
     if component == "os" and 0 <= package_index < len(policy.os):
         return f"os-{package_index:04d}"
-    if package_index == 0 and ((component == "bios" and policy.bios is not None)
-                              or (component == "cpld" and policy.cpld_burn is not None
-                                  and policy.cpld_refresh is not None)):
+    if component == "bios_auto":
+        if package_index == 0 and policy.bios_auto_update and policy.effective_bios_version is not None:
+            return "bios_auto"
+        raise ValueError("selected declared component candidate required")
+    if component == "bios":
+        if policy.bios_auto_update:
+            if package_index == 0 and policy.effective_bios_version is not None:
+                return "bios_auto"
+            if package_index == 1 and policy.bios is not None and policy.effective_bios_version is not None:
+                return "bios"
+        elif package_index == 0 and policy.bios is not None:
+            return "bios"
+        raise ValueError("selected declared component candidate required")
+    if package_index == 0 and component == "cpld" and policy.cpld_burn is not None and policy.cpld_refresh is not None:
         return component
     raise ValueError("selected declared component candidate required")
 
