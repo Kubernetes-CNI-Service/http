@@ -58,10 +58,18 @@ NODE_TYPE_LABEL = {
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Build per-port M_Key inventory from an OpenSM config snapshot.",
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                p.exit(2, f"{p.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     p.add_argument(
         "-c", "--opensm-config", required=True, metavar="FOLDER",
         help="OpenSM config folder (snapshot X) — must contain guid2mkey and guid2lid.",
@@ -83,11 +91,7 @@ def parse_args() -> argparse.Namespace:
         help="OpenSM logs folder (snapshot Y) — required when --compare-config is set; "
              "no implicit fallback to -l.",
     )
-    p.add_argument(
-        "-v", "--verbose", action="store_true",
-        help="Print detailed change lists in comparison mode.",
-    )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 # ─── Loaders ─────────────────────────────────────────────────────────────────
@@ -368,7 +372,7 @@ def main() -> None:
 
         diff = compare_dataframes(df_x, df_y, ["Node GUID"], ["M_Key"])
         diff = _trim_diff_columns(diff)
-        print_compare_summary(df_x, df_y, diff, verbose=args.verbose)
+        print_compare_summary(df_x, df_y, diff, verbose=False)
 
         wb = xlsxwriter.Workbook(str(output))
         if not df_x.empty:

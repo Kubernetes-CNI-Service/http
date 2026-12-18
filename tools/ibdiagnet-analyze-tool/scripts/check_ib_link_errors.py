@@ -43,10 +43,18 @@ from lib.link_errors import (
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Analyse IB link errors from ibdiagnet2 dumps"
+        description="Analyse IB link errors from ibdiagnet2 dumps",
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                p.exit(2, f"{p.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     p.add_argument(
         "-i", "--ibdiagnet",
         required=True,
@@ -63,11 +71,6 @@ def parse_args() -> argparse.Namespace:
        "-p", "--compare",
         metavar="FOLDER",
         help="Path to a second ibdiagnet2 folder (snapshot Y) — enables comparison mode",
-    )
-    p.add_argument(
-        "-v", "--verbose",
-        action="store_true",
-        help="Print detailed change lists in comparison mode",
     )
     # NOTE: Raw BER check disabled — not used for flagging for now.
     # To re-enable, import RAW_BER_THRESHOLD from lib.link_errors and uncomment:
@@ -99,7 +102,7 @@ def parse_args() -> argparse.Namespace:
         metavar="CELSIUS",
         help=f"Transceiver temperature threshold in °C (default: {TEMP_THRESHOLD})",
     )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 # ─── CLI output helpers ───────────────────────────────────────────────────────
@@ -439,7 +442,7 @@ def main() -> None:
             ini_x, ini_y,
             plane_x, plane_y,
             flapped_diff, ber_diff,
-            verbose=args.verbose,
+            verbose=False,
         )
         comparison_excel(
             output,

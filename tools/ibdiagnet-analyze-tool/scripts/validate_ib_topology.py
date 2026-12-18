@@ -52,12 +52,14 @@ from lib.topology import (  # noqa: E402
     ActualResult,
     CompareResult,
     PlanResult,
+    attribute_ib_compare_result,
     build_actual_links,
     build_actual_links_from_iblinkinfo,
     build_cvt_payload_from_ibdiagnet,
     build_cvt_payload_from_iblinkinfo,
     compare_links,
     device_key,
+    enrich_cvt_circuits_with_attribution,
     is_host_type,
     is_switch_type,
     parse_plan,
@@ -110,8 +112,16 @@ def cvt_remedy_line(exc: ProvenanceError) -> str | None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compare IB fabric links with a legacy P2P or CVT workbook"
+        description="Compare IB fabric links with a legacy P2P or CVT workbook",
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                parser.exit(2, f"{parser.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     actual_group = parser.add_mutually_exclusive_group(required=True)
     actual_group.add_argument(
         "-i", "--ibdiagnet", metavar="PATH",
@@ -258,6 +268,10 @@ def write_report(
     summary_sheet.set_column(1, 1, 150)
     summary_sheet.set_column(2, 2, 32)
 
+    attribution = attribute_ib_compare_result(compared, planned=plan.links, aliases=aliases)
+    miss_fg, miss_sa, _ = attribution["missing_cols"]
+    mis_fg, mis_sa, _ = attribution["miswired_cols"]
+
     matching_df = decorate_comparison_sheet(
         _strip_internal(compared.matching),
         peer_col="DstDevice",
@@ -271,7 +285,10 @@ def write_report(
         default_columns=["SrcDevice", "SrcPort_Alias", "SrcPort", "Expected_DstDevice", "Expected_DstPort_Alias", "Expected_DstPort", "Source-Ref"],
         location_payload=location_payload,
         aliases=aliases,
-    )
+    ).copy()
+    missing_df["Fix_Group"] = miss_fg if len(missing_df) == len(miss_fg) else pd.Series(dtype="object")
+    missing_df["Suggested_Action"] = miss_sa if len(missing_df) == len(miss_sa) else pd.Series(dtype="object")
+
     undefined_df = decorate_comparison_sheet(
         compared.undefined,
         peer_col=None,
@@ -289,7 +306,9 @@ def write_report(
         ],
         location_payload=location_payload,
         aliases=aliases,
-    )
+    ).copy()
+    miswired_df["Fix_Group"] = mis_fg if len(miswired_df) == len(mis_fg) else pd.Series(dtype="object")
+    miswired_df["Suggested_Action"] = mis_sa if len(miswired_df) == len(mis_sa) else pd.Series(dtype="object")
 
     sheets = [
         ("IBDGNT_Link_Table", _strip_internal(actual.links), True),
@@ -434,6 +453,8 @@ def main(argv: list[str] | None = None) -> None:
             mapping_failed=plan.mapping_failed if plan.format_name == "cvt" else None,
             aliases=aliases,
         )
+        if payload_records is not None:
+            enrich_cvt_circuits_with_attribution(payload_records, plan, compared, aliases=aliases)
 
         # Stage XLSX report and optional wire JSON to hidden sibling .tmp files first
         output.parent.mkdir(parents=True, exist_ok=True)

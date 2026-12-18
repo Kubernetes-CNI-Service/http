@@ -25,8 +25,18 @@ EDGE_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"',
     re.MULTILINE,
 )
-BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_TOKEN_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|/\*[\s\S]*?\*/|//[^\r\n]*|#[^\r\n]*')
+_MGMT_NIC_PORTS = frozenset({"eth0", "eth1", "mgmt"})
 PORT_NUMBER_RE = re.compile(r"^(.*?)(\d+)$")
+
+
+def _strip_dot_comments(text: str) -> str:
+    """Strip /* ... */, // ..., and # ... comments only outside double-quoted string literals."""
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return token if token.startswith('"') else ("\n" * token.count("\n"))
+
+    return _TOKEN_OR_COMMENT_RE.sub(_replace, text)
 
 
 def dot_unescape(value: str) -> str:
@@ -71,8 +81,7 @@ def simplify_ports(ports: list[str]) -> str:
 
 def parse_dot(path: Path) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     text = path.read_text(encoding="utf-8-sig")
-    clean = BLOCK_COMMENT_RE.sub("", text)
-    clean = re.sub(r"//.*?$|#.*?$", "", clean, flags=re.MULTILINE)
+    clean = _strip_dot_comments(text)
 
     raw_links: list[tuple[str, str, str, str]] = []
     for match in EDGE_RE.finditer(clean):
@@ -90,7 +99,7 @@ def parse_dot(path: Path) -> tuple[list[dict[str, object]], list[dict[str, objec
             left, right, left_port, right_port = device_a, device_b, port_a, port_b
         else:
             left, right, left_port, right_port = device_b, device_a, port_b, port_a
-        is_eth0 = left_port.casefold() == "eth0" or right_port.casefold() == "eth0"
+        is_eth0 = left_port.casefold() in _MGMT_NIC_PORTS or right_port.casefold() in _MGMT_NIC_PORTS
         is_bmc = "bmc" in left_port.casefold() or "bmc" in right_port.casefold()
         link_kind = "eth0" if is_eth0 else "bmc" if is_bmc else "data"
         key = (left, right, link_kind)
@@ -238,7 +247,8 @@ def find_inputs(value: Path) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Convert LLDP-style DOT links to draggable standalone HTML topology files."
+        description="Convert LLDP-style DOT links to draggable standalone HTML topology files.",
+        allow_abbrev=False,
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument("-f", "--dot-file", type=Path, help="convert one specified .dot file")

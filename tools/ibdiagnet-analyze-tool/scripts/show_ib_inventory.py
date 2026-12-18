@@ -42,10 +42,18 @@ from lib.inventory import (
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Extract IB hardware/firmware inventory from ibdiagnet2 dumps"
+        description="Extract IB hardware/firmware inventory from ibdiagnet2 dumps",
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                p.exit(2, f"{p.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     p.add_argument(
         "-i", "--ibdiagnet",
         required=True,
@@ -63,12 +71,7 @@ def parse_args() -> argparse.Namespace:
         metavar="FOLDER",
         help="Path to a second ibdiagnet2 folder (snapshot Y) — enables comparison mode",
     )
-    p.add_argument(
-        "-v", "--verbose",
-        action="store_true",
-        help="Print detailed change lists in comparison mode",
-    )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 # ─── CLI output helpers ───────────────────────────────────────────────────────
@@ -929,7 +932,7 @@ def main() -> None:
         cable_y = build_cable_inventory(ibdir_y)
 
         comparison_cli(sw_x, sw_y, rt_x, rt_y, psu_x, psu_y, temp_x, temp_y,
-                       hca_x, hca_y, cable_x, cable_y, verbose=args.verbose)
+                       hca_x, hca_y, cable_x, cable_y, verbose=False)
         comparison_excel(output, sw_x, sw_y, rt_x, rt_y, psu_x, psu_y,
                           temp_x, temp_y, hca_x, hca_y, cable_x, cable_y)
     else:
