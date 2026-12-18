@@ -5124,3 +5124,379 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - 证据：脱敏后的响应头摘录、`03-selected-p2p.json` 与 `latest-b.json` 摘要、采集与同步日志时间戳及退出码；严禁留存真实凭据、`cre.json`、私网拓扑原表或客户敏感信息。
 - 清理与风险：本机转发进程验证后 Ctrl-C 退出；隔离项目试验结束后按既有 `02-unsetup.py` / 快照流程清理，不自动回滚已提交生产项目或交换机运行配置。
 
+## TC-REAL-V3117-LINK-STATUS-XLSX-BROWSER-001 — 三 Link 页问题并集、筛选与折叠解耦、独立 sessionStorage 及双 CSV / Switch Status 21 列全文本 XLSX 浏览器交互验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3117-LINK-STATUS-XLSX-BROWSER-001`
+- 名称：IB / SPX / NVL 三 Link 页问题并集默认视图、筛选与折叠分离、独立 `sessionStorage`、10 分钟刷新、全量/问题双 CSV 下载，以及 Switch Status 5 态展示、Bringup 只读进度看板与 21 列全文本 XLSX 导出在真实浏览器与桌面表格软件中的交互核验。
+- 类型：real-environment / scenario（浏览器 DOM / `sessionStorage` / 文件下载与 Excel 打开验证）。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.17` `E1`（`R-010` / `I-061` / `I-062` / `N24` / `N68`）、`E4`（`R-018` + `R-022` 共享 5 态表）、`E2`（`R-009` Switch Status XLSX 导出）、`ARCH-A1`（`monitor/templates/*` 静态模板外置）与 `v3.1.20` `BU2`（Bringup 只读进度看板）；遵循 `R21-4` 不在单元测试门禁引入无头浏览器引擎。
+- 自动化文件与测试方法：`test_cases/test_v3121_monitor_link_status_xlsx.py`、`test_cases/test_v3121_monitor_tpl_extract.py`、`test_cases/test_v3121_retention_168h.py`（覆盖注入 JSON 数据结构、纯逻辑筛选/NEW/Flapping 计算及独立 Python XML/ZIP 读取器校验 XLSX 单元格类型与防公式注入；真实浏览器 DOM 渲染、会话存储与 Excel 打开体验由本卡验收）。
+- 适用平台：management-server（Ubuntu 22.04 AIR 或 Ubuntu 24.04 prod 已生成 `monitor/monitor.html`）+ 桌面浏览器（Chrome / Edge / Safari）+ Microsoft Excel（或兼容桌面电子表格软件）。执行人为 owner 或获授权现场人员，验证 AI 只读核对脱敏截图与摘要。
+
+### 风险与目标
+
+- 要防止的故障：三 Link 页筛选状态跨标签页互相污染；点击设备分组折叠行意外篡改端口筛选计数或筛选操作破坏手工折叠记忆；无问题端口的搜索命中设备被误隐藏或搜索排除设备被误标绿；导出的 CSV 存在合并表头错列或受当前 UI 筛选/排序裁剪；导出的 XLSX 在 Excel 中触发损坏修复弹窗、序列号/版本号前导零丢失、科学计数法变形或以 `=`/`+`/`-`/`@` 开头的文本触发公式执行；Bringup 看板意外暴露写控制入口或敏感凭据。
+- 涉及的模块和状态边界：`monitor/generate-monitor-html.py`、`monitor/templates/monitor_shell.html`、`monitor/templates/monitor_styles.css`、`monitor/templates/monitor_app.js`、`monitor/tools/switch_status_xlsx.py`、`monitor/issue-tracker/switch-status.py`、`tools/bringup_state.py`。仅浏览器端只读浏览与本地下载验证，零管理端配置或设备写入。
+- 成功标准：三 Link 页默认准确聚焦问题并集、独立持久化 `sessionStorage`、筛选（`tr.hidden`）与折叠（`tr.grp-hidden`）完全解耦、双 CSV 与 22 列（`分类` + 21 列）全文本 XLSX 在 Excel 中零告警干净打开且格式/行数与页面真源逐项吻合。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 源码树的正式全量证明（`--check --require-full` 返回 `0`）；管理服务器活动项目具备至少两轮同域采集快照（支撑 `NEW` 与 24h 最早快照 Flapping 对比）及 `*-status/<kind>-device-status.json`（含 `Online`、曾成功但本轮未采到的 `Offline`、从未成功的 `MISSING` 样本；如有 `99-output-bringup/device-state.json` 一并核对 `BU2` 只读看板，缺某类真实样本的分项记 `NOT RUN`）。
+- 外部依赖：桌面浏览器与桌面版 Excel。
+- 所需权限：网页只读账号 `admin`（或 `nvis`）访问 `/monitor/monitor.html`；无需设备 SSH 权限。
+- 初始状态：记录当前源码提交 SHA、`monitor/monitor.html` 的 SHA-256 与生成时间戳；首次测试前清空该站点旧 `sessionStorage` 或使用全新无痕窗口。
+
+### 步骤
+
+1. **三 Link 页默认问题并集与 `sessionStorage` 隔离核验**：打开 `/monitor/monitor.html` 依次切到 `IB Link`（`ibl`）、`SPX Link`（`spx`）、`NVLink`（`nvl`）：核对初始模式均为 `problems`，`IB`/`SPX` 默认激活 `down`、`ber`（`> 15E-255`）、`flap`（24h 内最早有效快照增量换算事件 `>= 2`）、`temp` 四项问题按钮，`NVLink` 默认激活 `down`、`ber`、`flap` 三项按钮；核对 `NEW` 徽章仅标记相对最近一次有效同域快照新增的链路（无历史时 `new=0`）。在 `IB Link` 取消 `temp` 并切换 `NEW` 徽章筛选，按 `F5` 刷新并检查浏览器开发者工具 `Application -> Session Storage` 中 `network-monitor:link-ui:ibl`、`network-monitor:link-ui:spx`、`network-monitor:link-ui:nvl` 三键：确认 `IB Link` 状态完整恢复，而切换到 `SPX Link` 与 `NVLink` 仍保持各自独立状态不串改；核对三 Link 页 Auto-Refresh 默认周期为 10 分钟（可在 `1～60` 分钟调整），且不影响 `ZTP Status` / `Switch Status` 原 15 秒刷新设置（`network-monitor:auto-refresh-v3117-migrated`）。
+2. **筛选与折叠严格分离及 `B4` 无问题绿标核验**：在任一有数据的 Link 页记录右上角 `<vis> / <total> 端口` 数字；点击若干设备分组标题行（`tr.grp`）执行折叠与展开，确认只切换子行 `grp-hidden` 类而 `<vis> / <total> 端口` 分母与分子均恒定不变；保持某设备组折叠后切换问题类别按钮或输入搜索词再恢复，确认原先手工折叠的设备组仍保持折叠（`network-monitor:collapse-state:<path>`）；输入命中某台健康设备的搜索词并保持问题筛选开启，确认该设备保留绿色分组头并显示「当前没有问题端口（共 N 个端口）」，而未命中搜索词的设备分组整组隐藏、绝不误显绿标。
+3. **全量 / 问题双 CSV 下载与 Excel 打开核验**：在自定义搜索词、列排序与分组折叠状态下，分别点击 Link 页「导出全部 CSV」与「导出问题 CSV」；用文本编辑器与桌面 Excel 打开两份 CSV，确认导出行数不受当前搜索/折叠裁剪、排序保持确定性原始顺序、首行为一列一表头扁平单行（例如 IB Link 固定 37 列），无错列或乱码。
+4. **Switch Status 5 态展示、`BU2` 只读看板与 21 列全文本 XLSX 下载核验**：切到 `Switch Status` 页，核对曾采集成功但本轮离线设备保留在原设备分类组内显示 `Offline`、附上次成功采集时间与旧数据提示，从未成功采集设备标 `MISSING`；若活动项目存在 `99-output-bringup/device-state.json`，核对页面只读展示 IB（`initial_setup`/`os`/`bios`/`cpld`/`collect`）与 UFM（`config`/`upgrade`/`ha`/`collect`）各阶段台数汇总且页面无任何启动/停止 bringup 写按钮或新 CGI 请求。点击「导出 XLSX」下载 `switch-status.xlsx` 并在桌面 Excel 打开：确认零修复弹窗、首行冻结（`A2`）、自动筛选已启用、总列数为 22 列（`分类` + 21 个状态列）、总行数等于当前合法 scope 全部设备数加表头行，且所有单元格均为文本格式（`@`，长数字 SN、带前导零的 CPLD/BIOS 版本号不变形，含 `=`/`+`/`-`/`@` 前缀文本不作为公式求值）。
+
+### 预期结果
+
+- 正向结果：上述第 1～4 步全部浏览器视觉表现、`sessionStorage` 键值隔离、计数不变量及 CSV/XLSX 在桌面 Excel 中的打开效果均成立。
+- 拒绝/失败结果：若 `*-status/<kind>-device-status.json` 损坏或项目身份不匹配，页面按 fail-closed 规则显式告警，不回退解包旧 `.tar.gz` 冒充最新在线状态。
+- 不允许发生的副作用：页面浏览或导出触发任何后端文件改写、跨页签状态串扰、Excel 公式注入执行或科学计数法截断。
+- 需要保存的证据：源码提交 SHA、`monitor/monitor.html` 及导出的脱敏 CSV/XLSX 文件 SHA-256、浏览器 `Session Storage` 键值截图（脱敏主机名）、Excel 打开冻结首行与单元格格式属性截图；严禁外带含客户真实主机名/IP/序列号的原始导出表。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：在浏览器开发者工具中向 `network-monitor:link-ui:ibl` 写入非法 JSON 字符串后按 `F5` 刷新，确认页面不抛未捕获异常并自动回退至默认 `problems` 并集视图。
+- 清理/回滚验证：验证完成后删除本机浏览器临时下载的 CSV/XLSX 副本并还原浏览器存储测试项；管理服务器零改动无需回滚。
+- 重复执行与幂等性：纯只读浏览器与本地导出验证，可任意次重复执行且结果一致。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_monitor_link_status_xlsx.py` 与 `test_cases/test_v3121_monitor_tpl_extract.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3118-K4-APACHE-NONROOT-ROLE-001 — Native 树属主非 root 运行、家目录 0750 + www-data:x ACL、Apache Alias 精确白名单与 admin/nvis 角色实拒现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3118-K4-APACHE-NONROOT-ROLE-001`
+- 名称：Native 管理服务器迁至 `/home/<operator>/http`（含旧 `/var/www/html` 5 步人工迁移）、操作员家目录 `0750` + `www-data:x` 最小穿越 ACL、单系统锁 `/run/http-ztp/deployment.lock`、常驻 worker 非 root 属主运行、Apache `Alias` 精确白名单及网页 `admin`（只读 `403` POST）/ `nvis`（读写 `200` POST）双层实拒现场验证。
+- 类型：real-environment / scenario / security-boundary。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.18` `K4`（`R-005` `OWNER` / `LOCK` / `APACHE` / `MIGRATE`、`I-003` `ROLE`、`N15` 轮转日志与状态目录封堵）、`ARCH-A3`（`tools/control_auth.py` + `tools/control-auth.py` 成对安装与 `fs_atomic`）及 `FB6 F1/F2/W4`、`FB7 A3/A4/A5/B1/B2`。
+- 自动化文件与测试方法：`test_cases/test_v3121_apache_alias_k4.py`、`test_cases/test_v3121_day0_owner_lock.py`、`test_cases/test_v3121_worker_nonroot.py`、`test_cases/test_v3121_mk_auth_atomic.py`（本机已完成独立 Apache 配置解析器评估、CGI 环境模拟与锁/权限契约单测；真实 Ubuntu Apache 2.4 + POSIX ACL + Linux `runuser`/进程属主与旧树人工迁移在真机/VM 验证）。
+- 适用平台：management-server（Ubuntu 22.04 AIR 或 Ubuntu 24.04 prod Native/systemd 管理服务器；prod 写操作仅由 owner 或获授权现场人员在维护窗口执行，验证 AI 只读核验）。
+
+### 风险与目标
+
+- 要防止的故障：Apache 仍暴露代码树目录、`.py`/`.cgi` 源码、项目 CSV/YAML、`*.log.1.gz` 轮转日志、`*-status` 或 `99-output-bringup`（`N15`）；`/home/<operator>` 权限过宽泄露私密文件或缺少 `www-data:x` ACL 导致设备拉取 ZTP `403`；`cumulus -> admin` 迁移把现场已轮换密码重置回出厂口令（`FB6 F2`）；`control-auth.py` 与 `control_auth.py` 未成对部署导致鉴权失效（`FB6 W4` / `FB7 A5`）；`admin` 只读账号仍能发起控制 CGI `POST` 触发采集或手工 ZTP；常驻 worker 仍以 `root` 运行产生 root 属主产物阻塞后续非 root 周期。
+- 涉及的模块和状态边界：`infra/infra-setup.py`、`infra/apache/boundary.py`、`tools/operator_identity.py`、`tools/deployment_lock.py`、`tools/control_auth.py`、`tools/control-auth.py`、`DAY0-Prepare/{01-a-setup,02-unsetup,11-load,13-unload}.py`、`DAY0-Prepare/12-ztp-monitor.py`、`monitor/*-worker.py`、`monitor/*-control.cgi`。
+- 成功标准：5 步迁移或新装一步到位；Apache 精确放行设备 ZTP 与受控监控路由、对一切非白名单路径返回真实 HTTP `403`；常驻 worker 100% 以 `<operator>` UID/GID 运行；`admin` `GET` 为 `200`、`POST` 实拒 `403`，`nvis` 同源 `POST` 为 `200`。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 精确源码树的全量证明（`--check --require-full` 返回 `0`）；一台具备普通操作员账号 `<operator>` 与管理网 Service IP（示例记为 `192.0.2.10`）的 Ubuntu Native 管理服务器（若为存量 `/var/www/html` 机器则兼测 5 步人工迁移）。
+- 外部依赖：Ubuntu `apache2`、`acl`（`setfacl`/`getfacl`）、`isc-dhcp-server`、`curl`。
+- 所需权限：`<operator>` 普通登录权限与 `sudo` 权限（prod 仅由授权人员执行命令，验证方只读核对脱敏回执）。
+- 初始状态：记录迁移或部署前 `/etc/apache2/conf-enabled/`、`crontab`、`/etc/http-ztp/control-users.htpasswd` 账号名列表（不记录密码哈希原文）及活动项目摘要。
+
+### 步骤
+
+1. **5 步迁移 / 新树准备与 ACL 核验**：按 [`docs/deployment/README.md`](../docs/deployment/README.md) 的「存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南」执行（新机直接从第 2 步起在 `/home/<operator>/http` 部署）：核对第 1 步 `tar-for-download.py` 产出的备份归档权限为 `0600` 且属主归发起操作员（`FB7 A3`）；核对第 2/4 步后 `stat -c '%U:%G %a' /home/<operator>` 为 `<operator>:<operator> 750`、`getfacl -p /home/<operator>` 含 `user:www-data:--x`，实测 `sudo -u www-data ls /home/<operator>` 被拒绝（非 0）而 `sudo -u www-data test -x /home/<operator>` 返回 `0`。
+2. **成对鉴权模块、`cumulus -> admin` 迁移与正式 `11-load` 启动核验**：执行 `sudo python3 infra/infra-setup.py --mgmt --apply`、`python3 DAY0-Prepare/01-a-setup.py -y <project>` 与 `sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>`（按实际追加 `--air` 或 `--prod`）：
+   - 核对 `/usr/local/lib/http-ztp/control-auth.py` 与 `/usr/local/lib/http-ztp/control_auth.py` 均存在、`0755`/`0644` root 属主且 SHA-256 与当前源码树完全一致，`python3 -IB /usr/local/lib/http-ztp/control-auth.py --help` 返回 `0`；
+   - 核对 `/etc/http-ztp/control-users.htpasswd` 仅含 `nvis` 与 `admin` 两行（原已改密的旧 `cumulus` 记录迁移后 `admin` 直接沿用原口令登录成功，未重置回出厂口令，`FB6 F2` / `FB7 B1`）；
+   - 核对系统部署锁位于 `/run/http-ztp/deployment.lock`，且 `ps -eo user:20,group:20,pid,args | grep -E '12-ztp-monitor|switch-collection-worker|manual-ztp-worker'` 显示三个常驻进程全部以 `<operator>`（非 `root`）身份运行于 `/home/<operator>/http`。
+3. **Apache `Alias` 精确白名单正向与负向实测**：在管理网或本机对 `http://192.0.2.10`（若项目配置自定义 `common.mgmt.ztp.ztp_url_prefix` 同步测试该前缀，`FB7 A4`）用 `curl -s -o /dev/null -w '%{http_code}\n'` 实测：
+   - 免认证 ZTP 正向路径（均须返回 `200`）：`/ztp/ztp.json`、`/ztp/ztp-bootstrap_oob.sh`、`/ztp/config/nvos/disable-password-hardening.nv` 及已发布的 `/ztp/config/publickey/<key>.pub`、`/ztp/config/cumulus/latest_yaml/<switch>.yaml`（或 NVOS YAML）；
+   - 敏感路径封堵负向路径（均须返回真实 HTTP `403`，绝非 `200` 或连接失败 `000`）：`/`、`/DAY0-Prepare/01-a-setup.py`、`/tools/control_auth.py`、`/monitor/generate-monitor-html.py`、`/01-global.yaml`、`/02-devices_config.csv`、`/monitor/status/switch-collection.status.json`、`/eth-status/eth-device-status.json`、`/99-output-bringup/device-state.json` 及任意 `*.log` / `*.log.1.gz`。
+4. **网页 `admin` 只读 vs `nvis` 读写控制实测**：
+   - 用旧用户名 `cumulus` 请求 `/monitor/monitor.html`：返回 `401`；
+   - 用 `admin` 凭据请求 `GET /monitor/monitor.html`、`GET /monitor/control/ztp-monitor`、`GET /monitor/control/switch-collection`、`GET /monitor/control/manual-ztp`：均返回 `200` 且含 `Cache-Control: no-store`；
+   - 用 `admin` 凭据携带合法同源头 `-H 'Origin: http://192.0.2.10'` 对 `/monitor/control/switch-collection`、`/monitor/control/ztp-monitor`、`/monitor/control/manual-ztp` 及兼容路径 `/cgi-bin/switch-collection-control` 发起 `POST`：**全部返回 `403 Forbidden`**，后台日志与状态文件确认未触发任何动作；
+   - 用 `nvis` 凭据携带同源头发起安全控制 `POST`（例如在隔离环境触发一次状态/采集动作或受控操作）：**返回 `200`**，且生成的状态与采集产物属主保持为 `<operator>:<operator>`。
+
+### 预期结果
+
+- 正向结果：设备 ZTP 拉取路径与旧版 100% 兼容（`200`），常驻进程非 root 正常运行完至少一轮采集/刷新，Apache 白名单与角色读写矩阵完全符合上述状态码表。
+- 拒绝/失败结果：任何非白名单 URI、`admin` 的一切 `POST`/`PUT`/`PATCH`/`DELETE` 请求、旧 `cumulus` 网页账号及缺省/篡改 `control_auth.py` 均 fail closed 拒绝。
+- 不允许发生的副作用：`/var/www` 仍可被访问；操作员家目录被放宽为 `0755` 或被授予 `www-data:r`；worker 重新产生 `root` 属主状态文件；交换机 SSH 侧 `cumulus` 配置被误改。
+- 需要保存的证据：脱敏后的 `stat` / `getfacl` 输出、`apache2ctl -t` 与边界配置 SHA-256（对照 `python3 -B infra/apache/boundary.py --sha256 --http-root /home/<operator>/http --global-file DAY0-Prepare/<project>/01-global.yaml`）、`ps` 非 root 进程表、各 `curl` 测试 URL 对应的 HTTP 状态码清单及 `load-record.py show --json` 脱敏输出；严禁记录任何明文口令或 htpasswd 哈希值。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅在获准的 AIR 隔离 VM 上，临时移走 `/usr/local/lib/http-ztp/control_auth.py` 保留壳文件后请求 CGI 或运行 `11-load.py`，验证 CGI 直接返回 `503` 拒绝（零静默内联降级，`FB6 W4`）且 `11-load.py` 在提权前报错拦截（`FB7 A5`），随后运行 `sudo python3 infra/infra-setup.py --mgmt --apply` 恢复成对文件。
+- 清理/回滚验证：AIR 测试项恢复成对模块并复核服务正常；存量迁移机器在确认新树稳定运行前保留 `/tmp/<project>-pre-v3121-migrate.tar.gz` 与归档后的旧树备份。
+- 重复执行与幂等性：重复运行 `sudo python3 infra/infra-setup.py --mgmt` 返回退出码 `0`（零待改动），重复运行 `11-load.py` 门禁前 `[PERM]` 改正项数为 `0`。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_apache_alias_k4.py`、`test_cases/test_v3121_day0_owner_lock.py`、`test_cases/test_v3121_worker_nonroot.py`、`test_cases/test_v3121_mk_auth_atomic.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3119-BU14-INITIAL-BRINGUP-001 — 一站式 bringup.py 全新开局双通道（IB 交换机 + UFM 双机 HA）端到端现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3119-BU14-INITIAL-BRINGUP-001`
+- 名称：全新开局场景下 `infiniband/bringup/bringup.py` 双通道并行编排 IB 交换机（`initial_setup -> os -> bios -> cpld -> collect`）与 UFM 双机（`config -> upgrade -> ha -> collect`）、`device-state.json` 断点续跑及 `BU1.5` 普通采集 worker 自动避让现场验证（`BU1.4` 现场卡 1/4）。
+- 类型：real-environment / scenario / destructive / reboot。状态：**NOT RUN / REAL_ENV REQUIRED**。本卡仅定义验收条件，不构成真机连接或写操作授权。
+- 对应需求或缺陷：`v3.1.19` `R-012`（`BU1.1 STATE`、`BU1.2 FAMILY`、`BU1.3 CLI`、`BU1.4 FIELD`、`BU1.5 WORKER`）与 `v3.1.21` `Y21-1`（默认单轮汇总退出，`--watch` 按需长轮询）、`FB6 F3/F4/F7/W3`、`FB7 B4`。
+- 自动化文件与测试方法：`test_cases/test_v3121_bringup_cli_workflow.py`、`test_cases/test_v3121_mk_bringup_state.py`、`test_cases/test_v3121_worker_nonroot.py`（本机已完成双通道子进程脱离终端、`--credentials-fd` 管道透传、UFM 双机 HA 解锁门禁、锁忙 `75` 推迟与 worker 避让模拟测试；真实 NVOS 交换机与 UFM 设备双通道开局由本卡验证）。
+- 适用平台：management-server + NVOS IB 交换机 + UFM Appliance（仅在具备授权 IB 交换机与 UFM 测试/新开局设备的现场维护窗口由 owner 或获授权人员执行，验证 AI 全程只读核对脱敏记录；缺 UFM 或缺 IB 设备时对应通道记 `NOT RUN`）。
+
+### 风险与目标
+
+- 要防止的故障：开局中途多次重复弹出密码提示或把明文口令落盘/写入命令行；UFM 仅单台完成配置/升级就提前触发 `ha` 导致脑裂或建集群失败；`bringup` 运行期间后台常驻 `switch-collection-worker.py` 同时登录正在重启/刷写的 IB 交换机抢锁或造成假离线告警；偶发单台未就绪挂死终端数小时或重跑时重复刷写已完成阶段。
+- 涉及的模块和状态边界：`infiniband/bringup/bringup.py`（及 `ethernet`/`nvlink` 软链接）、`tools/bringup_state.py`、`tools/bringup_family_ibsw.py`、`tools/bringup_family_ufm.py`、`infiniband/bringup/xdr-initial-setup/initial-setup.py`、`infiniband/bringup/xdr-upgrade/upgrade.py`、`infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py`、`monitor/switch-collection-worker.py`、`<project>/99-output-bringup/{device-state.json,.bringup.lock,plan.json}`。
+- 成功标准：一次问密（或 `--credentials-fd` 零交互提示）走通 P1～P4 预检确认，IB 与 UFM 双通道并行推进且 UFM `ha` 严格在两台均完成 `config`+`upgrade` 后解锁，常驻采集 worker 在 `.bringup.lock` 持有期间只采集已完成全部阶段或不在范围内的设备，当轮结束后清晰打印 Completed / Incomplete / Manual-Required 汇总退出且重跑自动续跑未完成项。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 源码树的全量证明；获准的新开局项目（`01-global.yaml`、`02-devices_config.csv`、P2P 及所需 NVOS/BIOS/CPLD/UFM 包已就位并校验 SHA-256）。
+- 外部依赖：受管跳板 `eth_jump`（若经跳板管理 IB）、HTTP 镜像服务可达、设备控制台回退通道可用。
+- 所需权限：代码树属主 `<operator>` 执行权限（`bringup.py` 原生非 root 运行），设备与 UFM 合法凭据由获授权操作员当场输入或经匿名管道传入。
+- 初始状态：记录执行前 `<project>/99-output-bringup/` 目录初态（首次开局不存在 `device-state.json`）、各目标设备初始 OS/固件版本与 UFM 节点状态。
+
+### 步骤
+
+1. **只读状态与 `--plan` 预检**：在代码树下先运行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --status --json`（确认未初始化项目零文件创建），再运行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --devices <获准设备选择式> --plan`：核对 P2 仅集中询问一次所需密码，P3 并行完成 IB 与 UFM 只读预检，输出 `plan.json` 与终端计划表，设备侧零配置改动。
+2. **双通道 `--apply` 执行与 `BU1.5` 采集避让核验**：在获准写窗口运行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --devices <获准设备选择式> --apply`，核对 P4 计划表后输入 `yes`：
+   - 观察 IB 通道按 `initial_setup -> os -> bios -> cpld -> collect` 顺序推进，UFM 通道按 `config -> upgrade -> ha -> collect` 推进；核对 `device-state.json` 时间戳证明只有两台 UFM 的 `config` 与 `upgrade` 全部进入 `finished` 后，`ha` 阶段才从门禁等待转为执行（若项目仅配置 1 台 UFM，核对 `ha` 自动安全跳过不报错）；
+   - 在 `.bringup.lock` 持有期间，另开只读终端执行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --status` 查看实时阶段与 `events.jsonl` 进度，并观察后台 `switch-collection-worker.py` 的一轮 IB 槽位日志：确认未完成开局的设备被自动过滤避让（若全部目标均在开局中则记 `no_devices` 跳过本轮，绝不抢登正在重启的交换机）。
+3. **单轮退出与断点续跑核验（`Y21-1`）**：核对当轮执行（含本批已完成设备的 `cron.sh --devices` 采集）完毕后，`bringup.py` 打印 Completed / Incomplete / Manual-Required 汇总表并正常退出（不挂死终端）；若存在暂未上电或需人工排障后重跑的设备，排障后重跑同一 `--apply` 命令，核对已 `finished` 阶段设备不再重复写入或重启，仅从未完成阶段断点续跑。
+
+### 预期结果
+
+- 正向结果：双通道按契约收敛至 `finished` 并完成首轮监控采集；监控页 `Switch Status` 只读展示最新 `Bringup Progress` 台数汇总与采集后的设备在线数据；全程密码零落盘。
+- 拒绝/失败结果：锁忙（另一 `bringup.py` 实例持 `.bringup.lock`）立即以退出码 `75` 拒绝启动；底层工具锁忙 `75` 在 `bringup` 内记为推迟而非永久 `manual` 失败；真实配置冲突或硬件异常标为 `manual` 保留证据停在该台，不波及其他健康设备。
+- 不允许发生的副作用：子进程抢读终端 `stdin` 卡死；单台 UFM 未就绪时误跑 `ha`；重跑时覆盖或丢失既有失败证据目录。
+- 需要保存的证据：脱敏后的 `plan.json`、`device-state.json` 前后快照与 SHA-256、各子阶段 `summary.json`/`run-report.json`/`result.json` 摘要、worker 避让日志行、完整退出码与耗时记录；严禁留存凭据或私网敏感清单。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：在 `bringup.py` 运行持锁期间从另一终端再起一个 `bringup.py --apply`，确认第二个实例立即返回退出码 `75` 且不修改 `device-state.json`。
+- 清理/回滚验证：新开局目标完成后即为期望投产状态；若在 AIR/实验室隔离台验证需回退，由现场负责人按既定设备备份与 UFM 恢复流程还原，保留 `99-output-bringup` 审计证据。
+- 重复执行与幂等性：全部目标 `finished` 后再次运行 `--plan` 或 `--apply` 不产生任何重复刷写或重启。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_bringup_cli_workflow.py` 与 `test_cases/test_v3121_mk_bringup_state.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3119-BU14-SETUP-WITHOUT-LOAD-001 — 仅执行 01-a-setup.py 未执行 11-load.py 场景下 bringup.py 独立开局现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3119-BU14-SETUP-WITHOUT-LOAD-001`
+- 名称：仅执行 `DAY0-Prepare/01-a-setup.py` 建立项目指针与 `infiniband/bringup/99-output-bringup` 受管链接、未执行 `11-load.py` 场景下运行 `bringup.py`，以及 `02-unsetup.py` 拆链保留历史记录的现场验证（`BU1.4` 现场卡 2/4）。
+- 类型：real-environment / scenario。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.19` `BU0.5`（`R-012` `DIR`：`01-a-setup.py` 受管链接 `infiniband/bringup/99-output-bringup`，`unsetup` 只拆链接不删历史，运行不要求先 `11-load.py`）与 `BU1.3`/`BU1.4`、`WT-21-1B` `#11`。
+- 自动化文件与测试方法：`test_cases/test_v3121_day0_owner_lock.py`、`test_cases/test_v3121_bringup_cli_workflow.py`（本机已验证 `01-a-setup` / `02-unsetup` 指针链接契约与无 `load` 回执下的 `bringup.py` 运行；真实管理服务器环境与设备侧连接在现场验证）。
+- 适用平台：management-server + NVOS IB 交换机 / UFM（由 owner 或获授权现场人员在尚未启动 ZTP/DHCP 服务的管理服务器项目上执行，验证 AI 只读核验）。
+
+### 风险与目标
+
+- 要防止的故障：现场纯手工带外/跳板开局项目（不需要 DHCP ZTP 服务、尚未执行 `sudo python3 DAY0-Prepare/11-load.py`）被错误要求先通过 `11-load.py` 才能运行 `bringup.py`；或执行 `02-unsetup.py` 切换/撤销活动项目时误删 `<project>/99-output-bringup/device-state.json` 历史进度导致重激活后丢失已完成记录。
+- 涉及的模块和状态边界：`DAY0-Prepare/01-a-setup.py`、`DAY0-Prepare/02-unsetup.py`、`tools/project_contract.py`、`infiniband/bringup/bringup.py`、`infiniband/bringup/99-output-bringup`、`<project>/99-output-bringup/device-state.json`。
+- 成功标准：仅完成 `01-a-setup.py`（无 `99-output-ztp/load-records` 成功回执、未启动 DHCP 服务；若需升级包拉取则基础 Apache `infra-setup.py` 已就位，或只验 `--plan` / 初始配置）即可正常执行 `bringup.py`；`02-unsetup.py` 后历史 `device-state.json` 逐字节完好保留，再次 `01-a-setup.py` 后 `bringup.py --status` 原样读回。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 源码树的全量证明；管理服务器上一个尚未运行 `11-load.py` 的合法 DAY0 项目副本（含 `01-global.yaml`、`02-devices_config.csv` 与 P2P）。
+- 外部依赖：至少 1 台获准测试 IB 交换机或 UFM 节点可达（只读 `--plan` 亦可在 prod 获准只读窗口先行验证）。
+- 所需权限：代码树属主 `<operator>` 普通用户权限（无需 `sudo` 运行 `01-a-setup.py`、`02-unsetup.py` 与 `bringup.py`）。
+- 初始状态：确认 `<project>/99-output-ztp/load-records/` 为空（未执行过 `11-load.py`）。
+
+### 步骤
+
+1. **执行 `01-a-setup.py` 并核验受管链接**：以 `<operator>` 运行 `python3 DAY0-Prepare/01-a-setup.py -y <project>`；核对 `DAY0-Prepare/activate-project` 指向 `<project>`，`readlink infiniband/bringup/99-output-bringup` 经活动项目指针解析至 `<project>/99-output-bringup` 且 `<project>/99-output-bringup` 目录属主为 `<operator>`。
+2. **未 `load` 状态下运行 `bringup.py`**：不执行 `11-load.py`，直接运行 `python3 infiniband/bringup/bringup.py --devices <获准目标> --plan`（默认读取活动项目，默认 `--config-mode patch` 不依赖 ZTP 发布的 `latest_yaml`）；在获准写窗口下可继续对测试目标运行 `--apply`，记录 `<project>/99-output-bringup/device-state.json` 与 `plan.json` 的 SHA-256。
+3. **`02-unsetup.py` 拆链保历史与重绑核验**：运行 `python3 DAY0-Prepare/02-unsetup.py -y <project>`；核对 `DAY0-Prepare/activate-project` 已移除，但 `<project>/99-output-bringup/device-state.json` 及其同目录历史文件逐字节未变（SHA-256 与第 2 步完全相同）；再次运行 `python3 DAY0-Prepare/01-a-setup.py -y <project>` 后执行 `python3 infiniband/bringup/bringup.py --status --json`，确认原历史状态完整恢复。
+
+### 预期结果
+
+- 正向结果：无 `11-load.py` 前置下 `bringup.py` `--plan`（及获准 `--apply`）顺畅完成，不报缺少 load 回执或 DHCP 发布件；`unsetup` -> `setup` 往返零历史丢失。
+- 拒绝/失败结果：若在未运行 `11-load.py` 发布 NVOS YAML 的情况下显式指定依赖发布件的 `replace` 模式，按 `D7` 契约明确报告缺少已验证发布件 `YAML_MISSING_OR_INVALID`、绝不静默降级为 `patch`。
+- 不允许发生的副作用：`02-unsetup.py` 删除或清空 `<project>/99-output-bringup/` 下的任何历史 JSON/日志；无 `sudo` 运行意外触碰 `/etc/dhcp` 或 `/etc/hosts`。
+- 需要保存的证据：`readlink` 输出、`load-records` 空目录证明、`unsetup` 前后 `device-state.json` 的 `stat` 与 SHA-256、`bringup.py --status --json` 脱敏输出。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：在 `02-unsetup.py` 已撤销指针后不传 `--project-dir` 直接运行 `bringup.py --status`，确认干净报错提示无活动项目（退出码 `2`），不误写仓库模板目录。
+- 清理/回滚验证：测试副本验证结束后按需要保留或 `02-unsetup.py` 切回原活动项目。
+- 重复执行与幂等性：重复 `01-a-setup.py` / `02-unsetup.py` 往返幂等，`device-state.json` 字节摘要恒定。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_day0_owner_lock.py` 与 `test_cases/test_v3121_bringup_cli_workflow.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3119-BU14-DEPLOYED-ZERO-MUTATION-001 — 已投产达标环境运行 bringup.py 零配置改动与零重启幂等核验
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3119-BU14-DEPLOYED-ZERO-MUTATION-001`
+- 名称：已部署且配置与固件均达标的 IB 交换机及 UFM 环境运行 `bringup.py`（`--plan` 与获准子集 `--apply`）零配置写入、零重启、仅收敛状态与只读采集的现场核验（`BU1.4` 现场卡 3/4）。
+- 类型：real-environment / scenario / idempotency。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.19` `BU1.4`（已部署环境零改动验证）、`BU1.2`/`BU1.3`、`REQ-BIOS-AUTO`（`Actual FW >= bios.version` 最高优先 `UP_TO_DATE` 零写入短路）与 `I-040`。
+- 自动化文件与测试方法：`test_cases/test_v3121_bringup_cli_workflow.py`、`test_cases/test_v3121_bios_auto_update.py`（本机已验证达标设备 `ALREADY_PRESENT` / `UP_TO_DATE` 零写收敛流；真实已投产设备配置回读与运行时间不变量在现场核验）。
+- 适用平台：management-server + NVOS IB 交换机 + UFM（prod 默认只由获授权现场人员执行只读 `--plan`；`--apply` 仅在获准维护窗口对明确指定的已达标测试/代表子集 `--devices` 执行，验证 AI 全程只读核对）。
+
+### 风险与目标
+
+- 要防止的故障：对已正常投产且固件已等于或高于 `01-global.yaml` 目标版本的交换机或 UFM 运行 `bringup.py` 时，因主机名格式、逗号接口、公钥比对或 BIOS 高于目标版本误判而触发不必要的 `nv set`、`nv config apply`、删分区、设备重启或 UFM HA 切换导致业务闪断。
+- 涉及的模块和状态边界：`infiniband/bringup/bringup.py`、`tools/bringup_family_ibsw.py`、`tools/bringup_family_ufm.py`、`infiniband/bringup/xdr-initial-setup/initial-setup.py`、`infiniband/bringup/xdr-upgrade/upgrade.py`、`infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py`。
+- 成功标准：`--plan` 显示所有选中已达标设备的配置与 OS/BIOS/CPLD/UFM 阶段均无需改动；获准 `--apply` 运行中设备侧 `writes_attempted=false`、零 `nv set`/零镜像卸载/零重启/零 UFM 服务重启，设备 `uptime` 连续递增、前后配置 SHA-256 完全一致，`device-state.json` 各阶段直接标记 `finished` 并顺利完成只读采集。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 源码树的全量证明；管理服务器项目清单中至少 1～2 台已完成配置且 OS/BIOS/CPLD（及可选 UFM）版本均 `>=` `01-global.yaml` 目标版本的设备。
+- 外部依赖：设备 SSH 只读/管理访问可达。
+- 所需权限：由 owner 或获授权现场人员执行，验证 AI 只读核对脱敏摘要。
+- 初始状态：执行前只读记录选中设备的 `nv config show -o commands | sha256sum`、`/proc/sys/kernel/random/boot_id`（或 `nv show system` uptime）、`nv show system image` 分区表以及 UFM 集群主备状态与服务 PID/启动时间。
+
+### 步骤
+
+1. **只读 `--plan` 核验**：对选中的已达标设备运行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --devices <已达标设备子集> --plan`；检查终端计划表与 `plan.json`：确认 IB `initial_setup` 为无需写改动（`base=ALREADY_PRESENT`、公钥在位）、`os`/`bios`/`cpld` 均为 `AT_TARGET` / `UP_TO_DATE`（含现场设备 BIOS `Actual FW > bios.version` 时的 `>=` 达标短路），UFM `check` 全部达标。
+2. **获准窗口 `--apply` 零变更核验**：仅在 owner 另行批准的维护窗口内，对同一受控已达标测试子集运行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --devices <已达标设备子集> --apply`（若 prod 窗口仅批只读，则此步在 AIR/实验室已达标设备上执行，prod 记只读完成）：确认执行迅速收敛完成并运行 `cron.sh --devices` 采集，退出码为 `0`。
+3. **事后零副作用逐项复核**：重新读取同一批设备的 `nv config show -o commands | sha256sum`、`boot_id`/uptime、`nv show system image` 及 UFM 主备/服务启动时间，与初始状态逐一比对。
+
+### 预期结果
+
+- 正向结果：前后配置 SHA-256、`boot_id`、双分区镜像表与 UFM 服务启动时间 100% 不变（uptime 连续未归零）；子任务报告中 `writes_attempted=false`、`metrics.nvue_write_commands=0`；`device-state.json` 中选中设备全部阶段为 `finished`。
+- 拒绝/失败结果：若选中子集中混有真实未达标或配置冲突的设备，`--plan` 必须在 P4 明确列出预计动作或冲突原因，绝不伪报零改动。
+- 不允许发生的副作用：对已达标设备生成多余设备侧 `current_<时间戳>.yaml` 写前备份、修改 `BIOS auto-update` 配置项、卸载备用分区镜像或触发任何网络/服务闪断。
+- 需要保存的证据：运行前后脱敏 `boot_id`/uptime 与配置 SHA-256 对照表、`plan.json`、`summary.json`、`run-report.json` 及 `device-state.json` 摘要。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：不在已投产环境注入任何故障。
+- 清理/回滚验证：设备零改动，无需回滚设备配置。
+- 重复执行与幂等性：连续两次运行 `--plan` 输出等价，连续两次获准运行 `--apply` 保持零设备写入。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_bringup_cli_workflow.py` 与 `test_cases/test_v3121_bios_auto_update.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3119-BU14-ZTP-PROVISIONED-PROJECT-001 — 已由 ZTP 完成开局的 IB 项目衔接 bringup.py 状态识别与升级/采集现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3119-BU14-ZTP-PROVISIONED-PROJECT-001`
+- 名称：已通过 DHCP/HTTP ZTP 完成初始配置的 NVOS IB 交换机项目接入 `bringup.py` 时，准确识别 ZTP 已配状态、零冲突衔接后续固件升级（`os -> bios -> cpld`）与监控采集，且不破坏 `99-output-ztp` 归因记录的现场验证（`BU1.4` 现场卡 4/4）。
+- 类型：real-environment / scenario。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.19` `BU1.4`（ZTP 项目现场验证卡）、`R-012`（`BU1.2`/`BU1.3`）及 `TC-REAL-D6-INITIAL-RESULTS-001` ZTP 状态协同。
+- 自动化文件与测试方法：`test_cases/test_v3121_bringup_cli_workflow.py`、`test_cases/test_initial_setup_bringup_results.py`、`test_cases/test_initial_setup_bringup_results_workflow.py`（本机已覆盖 ZTP `status success` 解析与 `bringup` 阶段衔接；真实 NVOS ZTP 落盘配置与 `bringup.py` 实机衔接由本卡验收）。
+- 适用平台：management-server + NVOS IB 交换机（具备真实 NVOS ZTP 已完成设备的授权现场或完整模拟 ZTP 的隔离环境；执行人为 owner 或获授权现场人员，验证 AI 只读核验）。
+
+### 风险与目标
+
+- 要防止的故障：已通过 ZTP 自动下发 `latest_yaml` 完成配置的 IB 交换机在运行 `bringup.py` 时，被 `initial_setup` 阶段误判为管理地址冲突、未知接口或未关闭 ZTP 而阻断后续 BIOS/CPLD 固件补齐；或 `bringup.py` 误改 `99-output-ztp/{configuration-methods,attribution}` 既有 ZTP 归因台账与 `ztp/config/nvos/latest_yaml` 发布软链。
+- 涉及的模块和状态边界：`infiniband/bringup/bringup.py`、`tools/bringup_family_ibsw.py`、`infiniband/bringup/xdr-initial-setup/initial-setup.py`、`infiniband/bringup/xdr-upgrade/upgrade.py`、`<project>/99-output-ztp/`、`<project>/99-output-bringup/device-state.json`。
+- 成功标准：`bringup.py --plan` 对已由同项目 ZTP 成功配好的 IB 交换机准确识别 ZTP 状态与既有合规配置（无假性 `BLOCKED_NETWORK_CONFLICT`）；获准 `--apply` 顺畅通过 `initial_setup`（仅补齐确有差异的允许项或零写直通）并衔接执行所需 `os`/`bios`/`cpld` 检查或升级与 `collect`；`<project>/99-output-ztp/` 原有 ZTP 归因记录保持完好。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 源码树的全量证明；管理服务器活动项目已运行过 `11-load.py` 且至少 1 台目标 IB 交换机已通过该项目 ZTP 完成开局（`nv show system ztp` 具真实 ZTP 完成态样本）。
+- 外部依赖：管理服务器与该 ZTP 已开局 IB 交换机管理网连通。
+- 所需权限：由 owner 或获授权现场人员执行，验证 AI 只读核验。
+- 初始状态：执行前记录 `<project>/99-output-ztp/` 下 `configuration-methods` 与归因文件的 SHA-256，以及目标交换机 `nv show system ztp` 与 `nv config show -o commands` 的脱敏摘要。
+
+### 步骤
+
+1. **ZTP 项目 `bringup.py --plan` 预检**：运行 `python3 infiniband/bringup/bringup.py --project-dir DAY0-Prepare/<project> --devices <ZTP已配IB设备> --plan`；检查 `plan.json` 与 `initial-setup` 预检 `summary.json` 中 `ztp.status`、`existing_configuration` 与 `conflicts` 字段：确认与同项目 `01-global.yaml`/`02-devices_config.csv` 一致的 ZTP 配置不产生任何假冲突，OS 已在目标版本时标记 `AT_TARGET`、待升固件（如 BIOS/CPLD）准确排入计划。
+2. **获准窗口 `--apply` 衔接核验**：在获准维护窗口（若 prod 仅批只读则只核第 1 步，写阶段保持 `NOT RUN`）执行 `--apply`：观察 `initial_setup` 阶段平滑收敛为 `finished`、按需执行未达标固件升级并完成 `cron.sh --devices` 采集。
+3. **ZTP 台账与发布件无损复核**：核对 `<project>/99-output-ztp/configuration-methods`、ZTP `initial_method` 归因及 `ztp/config/nvos/latest_yaml` 发布软链在 `bringup.py` 运行前后未被篡改或误清。
+
+### 预期结果
+
+- 正向结果：ZTP 已开局设备无缝纳入 `bringup.py` 状态机管理，`device-state.json` 与 `Monitor` 页面 `Bringup Progress` / `ZTP Status` 各自准确反映开局与固件状态，互不覆盖。
+- 拒绝/失败结果：若某台交换机 ZTP 仍在 `in-progress` 未完成或实际落盘 IP/主机名与当前项目 CSV 真实不符，`bringup.py` 必须在写入前明确拦截报告，不强行覆盖在途 ZTP。
+- 不允许发生的副作用：篡改 `initial_method=ztp` 的历史首次开局归因、改动 `ztp/config/nvos/latest_yaml` 发布目录或干扰正在监听其他未开局设备的 `12-ztp-monitor.py`。
+- 需要保存的证据：脱敏后的 `nv show system ztp` 结构样本、`plan.json`、`summary.json`、`device-state.json` 及 `99-output-ztp/` 关键台账前后 SHA-256。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：不在真实 ZTP 环境中人为破坏设备配置；如有自然出现的 ZTP 半完成样本，仅只读运行 `--plan` 验证其被安全识别拦截。
+- 清理/回滚验证：只读 `--plan` 无改动；获准 `--apply` 升级后按现场目标版本保持，保留全部运行报告。
+- 重复执行与幂等性：衔接完成后重跑 `--plan` 所有阶段均为已达标零改动。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_bringup_cli_workflow.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3119-REQ-BIOS-AUTO-001 — 无 BMC IB 交换机（如 Q3400-RA）BIOS auto-update 双槽非运行镜像清理、启动目标保护与 bios.file 兜底真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3119-REQ-BIOS-AUTO-001`
+- 名称：无 BMC NVOS IB 交换机（如 Q3400-RA）`xdr-upgrade/upgrade.py` 执行 `BIOS auto-update`（含 `Actual FW >= version` 最高优先短路、双分区非运行镜像安全卸载与事后复验、启动目标 `next`/回退保护、`BIOS auto-update enabled` 重启生效、`compare_commands` 精确放行及可选 `bios.file` 自动兜底）真机验证。
+- 类型：real-environment / destructive / reboot。状态：**NOT RUN / REAL_ENV REQUIRED**。本卡仅登记真机验收条件，不授予真机刷写或重启权限。
+- 对应需求或缺陷：`v3.1.19` `REQ-BIOS-AUTO`（含 `R3-03`/`R3-04` 安全修订）、`BUG-10`（动态匹配目标 BIOS 代号前缀、放宽无关固件行空格与 `status-led` 解析、`ibsw-check.sh` `base64` 防折行）、`FB6 W1/W2`（双槽冲突 `HOLD`/空槽 `SKIP`、`auto+file` 独立步骤渲染与顺序兜底）及 `FB7 A1/A2`（仅对合法版本+明确非运行态卸载且卸载后实读核验槽位清空与 `current`/`next` 未变，`plan.issues` 优先于 `AT_TARGET`）。
+- 自动化文件与测试方法：`test_cases/test_v3121_bios_auto_update.py`、`test_cases/test_v3121_mk_bringup_state.py`、`test_cases/test_v3121_ndr_and_jump_probes.py`（本机 SimFleet 与 NVOS 替身已覆盖全部三种 YAML 组合、卸载前后安全门、BMC 拦截与回退链；真实无 BMC 交换机分区卸载、重启期间主板 BIOS 自升级耗时与硬件固件读回必须在真机验证）。
+- 适用平台：management-server + 无 BMC NVOS IB 交换机（如 Quantum-3 Q3400-RA；仅在具备控制台恢复能力与明确维护窗口的实验室/AIR 真机或获准新开局现场由 owner 或获授权人员执行，验证 AI 只读核对脱敏报告）。
+
+### 风险与目标
+
+- 要防止的故障：BIOS 已达标（`Actual FW >= bios.version`）仍误触发删镜像或重启（违反 `t100u` 铁律）；在含独立 BMC 的机型上误跑免包 `BIOS auto-update`；双分区占满导致 NVOS 拒绝启用 `BIOS auto-update` 或在清理镜像时误删 `current`、`next` 待启动槽位、在途安装槽位或卸载后未复验即盲目重启（`R3-04` / `FB6 W1` / `FB7 A1`）；SSH 超时或固件表读取失败被误判为“版本低于目标”触发刷写；重启后持久保留的 `nv set platform firmware BIOS auto-update enabled` 被 `compare_commands` 误判为配置漂移失败；OS 捆绑 BIOS 版本低于项目目标时缺少受控 `bios.file` 兜底或两步证据互相覆盖。
+- 涉及的模块和状态边界：`tools/project_contract.py`（`switches[].ib.upgrade.packages.bios` 三种合法组合）、`infiniband/bringup/xdr-upgrade/upgrade.py`、`infiniband/bringup/xdr-upgrade/upgrade-component.sh`、`infiniband/bringup/xdr-upgrade/ibsw-check.sh`、`tools/ibsw_device.py`、`tools/ibsw_upgrade_{contract,schedule,component,observer,executor}.py`。严格限定于 `bios` 组件分支，绝不改变 `os`、`cpld` 或 `90-c2` ZTP 行为。
+- 成功标准：已达标设备 100% 零写跳过；未达标无 BMC 设备按安全门精准处理双分区（单槽 `SKIP`、合法非运行槽 `UNINSTALL` 并复验清空、`next` 异槽或未知态立即 `HOLD`），启用 `BIOS auto-update enabled` 重启并等满 `NVUE_READY` + 30 秒稳定期后准确读回新 `Actual FW`；配置了 `bios.file` 且自升级后仍 `< version` 时平滑衔接独立包刷写且两步证据独立留存。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.21` 源码树的全量证明；隔离测试项目的 `01-global.yaml` 按需验证 `switches[].ib.upgrade.packages.bios` 支持的组合（① `auto_update: true` + `version`；② `file` + `version`；③ `auto_update: true` + `file` + `version`），若含 `file` 则 BIOS 包已置于 HTTP `package_dir` 并核对 SHA-256。
+- 外部依赖：至少 1 台目标 OS 已在位（或随同轮先升到目标 OS）的无 BMC NVOS IB 交换机（如 Q3400-RA），带串口/带外电源恢复手段；如有含 `BMC` 行的交换机可做只读 `--plan` 负向核验。
+- 所需权限：代码树属主 `<operator>` 执行 `upgrade.py`（或经 `bringup.py` 调用），获授权现场人员操作。
+- 初始状态：执行前在目标交换机只读保存 `nv show system version`、`nv show system image`、`nv show platform firmware`、`nv show system health` 及 `nv config show -o commands | sha256sum`。
+
+### 步骤
+
+1. **前置拦截与 `Actual FW >= version` 短路只读/无损核验**：
+   - 若现场有固件表含 `BMC` 行的测试设备，在隔离副本配 `auto_update: true` 运行 `upgrade.py --plan --devices <含BMC设备>`：确认计划阶段即明确报错拦截（`FB7 A2`：即使当前 BIOS 版本已 `>= target` 也先报 `plan.issues` 阻断，不误标 `AT_TARGET`）；
+   - 对无 BMC 且当前 `BIOS Actual FW >= bios.version` 的设备运行 `upgrade.py --plan` 与获准 `--upgrade --bios-only`：确认直接判定 `UP_TO_DATE` 零写入跳过——不执行 `nv action uninstall system image force`、不改 `BIOS auto-update`、不重启。
+2. **双槽位非运行镜像安全清理与 `BIOS auto-update enabled` 重启验证**：选用一台目标 OS 已在位、`BIOS Actual FW < bios.version` 且 `nv show system image` 双分区均有合法镜像（例如槽 1 `current next`、槽 2 为旧版合法非运行状态）的无 BMC 测试交换机，先跑 `upgrade.py --plan --devices <测试台>` 核对计划显示 `BIOS_AUTO` 步骤，再在获准窗口执行升级：
+   - 核对执行日志与证据：事前记录双分区版本号 -> 执行 `nv action uninstall system image force` -> **卸载后立即复查 `nv show system image` 确认备用槽已清空且 `current`/`next` 分区未变（`FB7 A1`）** -> 执行写前配置备份 -> `nv set platform firmware BIOS auto-update enabled` -> `nv config apply -y` -> `nv config save` -> `nv action reboot system`；
+   - 若测试前另一台设备处于单分区镜像（另一槽为 `empty` / `none`），确认其自动 `SKIP` 卸载直接进入 `BIOS auto-update enabled` 重启。
+3. **重启后 30 秒稳定期、`compare_commands` 放行与可选 `bios.file` 顺序兜底验证**：
+   - 重启恢复后，核对升级器等待新 `boot_id` 达成 `NVUE_READY` 并走完固定 30 秒稳定等待后读取 `nv show platform firmware` 的 `BIOS Actual FW`（动态匹配目标代号前缀，`BUG-10`）及配置对比：确认持久保留的 `nv set platform firmware BIOS auto-update enabled` 在 `compare_commands` 中被精确放行，不报配置差异；
+   - 若重启后实读 `Actual FW >= bios.version`：确认该台直接 `PASS` 结束（即使同时配置了 `bios.file` 也不再刷独立包）；
+   - 若目标 `bios.version` 高于当前 OS 内置自升级版本且同时配置了 `auto_update: true` + `file` + `version`（组合 ③）：确认重启实读 `< bios.version` 后自动衔接执行独立 `bios.file` 升级，且 `BIOS_AUTO` 与 `BIOS_FILE` 两步请求/回执/证据文件分开保存互不覆盖，金丝雀设备跑完全部所需步骤验证通过后才放行后续批次（`FB6 W2`）。
+
+### 预期结果
+
+- 正向结果：上述各场景严格按状态机收敛，最终 `nv show platform firmware` 中 `BIOS Actual FW >= bios.version`、系统健康与管理连通正常、`os` 与 `cpld` 分支行为零回归。
+- 拒绝/失败结果：若执行前 `nv show system image` 中 `next` 指向非 `current` 分区、存在在途安装或分区状态无法识别，升级器必须在卸载前立即 `HOLD`/中止该单台并保留原始分区表证据，严禁盲删镜像；若卸载后复读发现目标槽未清空或 `current`/`next` 异常，立即停止该台，零 `enable`、零 `reboot`（`FB7 A1`）；SSH 超时或固件表查询失败按异常停机，绝不当作低版本触发卸载或兜底刷包。
+- 不允许发生的副作用：误删运行中或待启动系统镜像；篡改 `os`/`cpld`/`90-c2` 配置逻辑；在重启前丢失设备侧配置备份。
+- 需要保存的证据：脱敏后的运行前后 `nv show system image`、`nv show platform firmware`、`run-report.json`（含 `verification_timeline`、双槽卸载前后快照、两步独立证据摘要）、源码提交与包 SHA-256；严禁保存口令或私钥。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅在获准的实验室测试交换机（带串口控制台）上，若需验证 `next != current` 保护门，可只读观察或按厂商手册安全检验升级器在卸载前 `HOLD` 拒绝且零修改分区表；严禁在重启刷写 BIOS 过程中人为断电。
+- 清理/回滚验证：升级达标后保留目标 BIOS 版本与持久化的 `BIOS auto-update enabled`（符合 NVOS 推荐态）；测试项目配置按快照复原。
+- 重复执行与幂等性：达标后再次运行 `upgrade.py --plan` 或 `--upgrade` 命中第 1 步最高优先短路（`UP_TO_DATE`），零卸载、零配置写、零重启。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3121_bios_auto_update.py`、`test_cases/test_v3121_mk_bringup_state.py`、`test_cases/test_v3121_ndr_and_jump_probes.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）

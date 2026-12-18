@@ -10,11 +10,11 @@ generic image、项目 upload release、共享大制品和可选 project image �
 
 | 模式 | 唯一生命周期入口 | 服务管理 | 宿主限制 |
 |---|---|---|---|
-| Native/systemd | `DAY0-Prepare/11-load.py`、`13-unload.py` | systemd/cron | 由 infra 管理宿主 Apache/DHCP |
-| Docker/Supervisor | `infra/docker/deploy.sh` | 容器内 Supervisor | 不运行宿主 load/systemctl，不修改 NIC/Netplan |
+| Native/systemd | `DAY0-Prepare/11-load.py`、`13-unload.py` | systemd/cron | 由 infra 管理宿主 Apache（`Alias` 白名单）/DHCP；代码树默认位于 `/home/<operator>/http`（root 专属主机为 `/srv/http-ztp`） |
+| Docker/Supervisor（仅 `.16` 回归兼容保留） | `infra/docker/deploy.sh` | 容器内 Supervisor | **v3.1.21 不支持用于新建部署**（仅保留 `.16` 存量容器回归兼容，待 v3.1.22 通用容器重写） |
 
 Native/systemd 的详细操作见私有工作区中的 `DAY0-Prepare/README.md`；
-Docker/Supervisor 的完整命令和限制见 [`infra/docker/README.md`](../../infra/docker/README.md)。
+遗留容器兼容栈说明见 [`infra/docker/README.md`](../../infra/docker/README.md)（注：按 `v3.1.21` 架构边界与 `FB7 A5` 口径，`infra/docker/*` 容器内 `/var/www/html` 挂载与静态边界仅用于保持 `v3.1.16` 回归兼容，**不支持用于新建 `v3.1.21` 部署**；`v3.1.21` 新建与升级管理服务器请统一使用 Native/systemd 模式）。
 
 Native infra 的 DNS、NTP 与 timezone 中性值只有一个权威：
 [`infra/infra-neutral.conf`](../../infra/infra-neutral.conf)。该文件是严格的惰性 `KEY=VALUE`
@@ -23,7 +23,7 @@ Native infra 的 DNS、NTP 与 timezone 中性值只有一个权威：
 名称。`deploy_infra.py` 与 `infra-setup.py` 共用 `infra/ubuntu24_host.py` 的同一个解析，不合格时前者报
 `DeployError`、后者以 1 退出（v3.1.2 起；此前 `deploy_infra.py` 接受末行无换行和 CRLF，`infra-setup.py`
 接受 CRLF）。setup 的准备步骤把这份文件写成项目里受管 initial-setup 的缺省 tool 根
-`infiniband/bringup/xdr-initial-setup/infra-neutral.conf`（内容不同就原子替换）。`infra-setup.py`（`infra-setup.sh` 保留，当前入口为 infra-setup.py）不加 `--apply` 时只检查并列出 `WOULD APPLY`，加 `--apply` 后在第一次改动前确认一次（`--yes` 跳过）；退出码 0 = 已是期望状态，3 = 检查发现需改动，1 = 失败或未授权，2 = 用法错误。`--mgmt`（非 `--offline`）检查时只读核对 `apps/ubuntu-<ver>/<arch>/Packages.gz`：仓库缺失或不可读、或缺少任一必需顶层包才算待改动（只核对顶层包名，不核对依赖闭包）；`--apply` 仍每次刷新离线缓存。Step 6 通用工具（v3.1.6 R-036）：本机已装受支持的
+`infiniband/bringup/xdr-initial-setup/infra-neutral.conf`（内容不同就原子替换）。`infra-setup.py`（唯一宿主基础环境入口，旧 `infra/infra-setup.sh` 已于 v3.1.21 退役）不加 `--apply` 时只检查并列出 `WOULD APPLY`，加 `--apply` 后在第一次改动前确认一次（`--yes` 跳过）；退出码 0 = 已是期望状态，3 = 检查发现需改动，1 = 失败或未授权，2 = 用法错误。`--mgmt`（非 `--offline`）检查时只读核对 `apps/ubuntu-<ver>/<arch>/Packages.gz`：仓库缺失或不可读、或缺少任一必需顶层包才算待改动（只核对顶层包名，不核对依赖闭包）；`--apply` 仍每次刷新离线缓存。Step 6 通用工具（v3.1.6 R-036）：本机已装受支持的
 Docker CE（`docker-ce`、`docker-ce-cli`、`containerd.io` 三个包都已安装）时不再安装 `docker.io`，不记
 ownership，也不替换、停止 CE 或现有容器；只装了 `docker.io` 或四个都没装时照旧；其它组合（两套都装、CE 不全、
 包状态异常或读不到）在这一批 apt 之前停止并列出四个包的 dpkg 状态。离线缓存仍含 `docker.io`，供没有 CE 的
@@ -39,8 +39,8 @@ ownership，也不替换、停止 CE 或现有容器；只装了 `docker.io` 或
 零目标的普通部署和显式 `--host` 未匹配均失败。仅 `--prepare-only` 可不选设备，但此时必须
 给出 `--http-server-ip`，并仍会校验 global、写入且验证 `infra-runtime.conf`。
 
-两种后端都默认保护 `/monitor/monitor.html`。首次打开时使用固定用户名 `nvis` 或 `cumulus`
-认证；canonical 控制 URL 与页面同在 `/monitor/` protection path，支持的浏览器会复用凭据，
+两种后端都默认保护 `/monitor/monitor.html`。Native 模式自 v3.1.21（`.18 K4 ROLE` / `I-003`）起实施网页账号读写分级：
+**`nvis` 为读写控制账号**（允许访问静态监控页与控制 CGI 的 `GET`/`HEAD`/`POST`），**`admin` 为只读查看账号**（仅允许访问静态监控页、P2P 报告与控制状态 `GET`/`HEAD`，所有控制 CGI 的 `POST` 写操作在 Apache 与 `tools/control_auth.py` 双层实拒并返回 `403 Forbidden`）；旧版网页账号 `cumulus` 在运行 `sudo python3 infra/infra-setup.py --mgmt --apply` 时自动迁移为 `admin` 并继承原密码哈希（不重置为出厂口令；交换机设备侧 SSH 登录账号 `cumulus` 保持不变）。canonical 控制 URL 与页面同在 `/monitor/` protection path，支持的浏览器会复用凭据，
 因此后续操作不再弹出登录框。Apache 仍认证每个控制请求，旧 `/cgi-bin/*-control` 只是受认证的
 升级兼容入口。Basic over HTTP 仅限隔离、ACL 保护的可信管理网，不等于完成 TLS。
 
@@ -166,13 +166,99 @@ python3 tools/tar-for-upload.py <project> \
 python3 tools/sync-code.py <project> \
   --host <user>@<mgmt-host> --runtime native
 
-# 管理服务器：接收首次包或增量更新后再执行生产 load
-ssh -t <user>@<mgmt-host> \
-  'cd /var/www/html && sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>'
+# 管理服务器：接收首次包或增量更新后再执行生产 load（代码树默认位于 /home/<operator>/http，root 专属主机为 /srv/http-ztp）
+ssh -t <operator>@<mgmt-host> \
+  'cd /home/<operator>/http && sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>'
 ```
 
 本机 `--dry-run` 不生成文件也不运行全量测试，不能替代正式本机 load。不得在正式本机 load
 成功后继续修改源码、测试或 manifest；一旦发生变化，旧证明失效，必须从本机 load 重新开始。
+
+## 存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南（v3.1.18 `K4 MIGRATE`）
+
+自 `v3.1.21`（集成 `v3.1.18 K4`）起，Native 管理服务器不再将代码树放在 `/var/www/html` 下充当 Apache `DocumentRoot`：
+普通操作员管理服务器统一迁至 **`/home/<operator>/http`**（无普通操作员的纯 root 维护主机使用 **`/srv/http-ztp`**，严禁置于 `/root` 下）；
+部署互斥锁统一收敛为单系统锁 **`/run/http-ztp/deployment.lock`**；常驻守护进程（`12-ztp-monitor.py`、`switch-collection-worker.py`、`manual-ztp-worker.py`）与控制 CGI 子进程统一以代码树属主 `<operator>` 非 root 身份运行；Apache 改为由 `infra/apache/boundary.py` 渲染动态 `<HTTP_ROOT>` 的精确 `Alias` / `ScriptAliasMatch` 白名单（保持设备侧 `/ztp/...` URL 逐字不变，同时彻底封堵源码、CSV/YAML、轮转日志 `*.log.N.gz`、`*-status` 与 `99-output-bringup`）。
+
+遵循仓库安全治理铁律（`R-020`），**本仓库不提供自动搬迁或自动删除旧目录的破坏性迁移脚本**，也不引入全局多树注册表（Apache 生效配置 `/etc/apache2/conf-enabled/http-ztp-public-boundary.conf` 与受管进程工作目录即唯一运行真源）。存量 `/var/www/html` Native 管理服务器请由获授权管理员在维护窗口内严格按以下 **5 步标准人工命令** 完成迁移：
+
+### 第 1 步：备份活动项目（`tar-for-download.py`）并卸载旧 `/var/www/html` 运行态
+
+登录管理服务器，确认当前活动项目名称后，先通过 `tar-for-download.py` 将活动项目的完整输入、历史输出与凭据备份到树外 `/tmp`（归档默认权限 `0600`；经 `sudo` 执行时自动赋属主给发起操作员以便异机留存，若项目含外部软链或硬链请留意终端输出的 `REHYDRATE-LIMIT` 提示），随后执行 `13-unload.py` 停止旧服务并解除旧树软链接：
+
+```bash
+# 1) 查看当前激活项目并完整打包备份（保留全部项目文件与历史产物，校验 SHA-256）
+readlink -f /var/www/html/DAY0-Prepare/activate-project
+cd /var/www/html
+sudo python3 tools/tar-for-download.py DAY0-Prepare/<project> \
+  -o /tmp/<project>-pre-v3121-migrate.tar.gz
+sha256sum /tmp/<project>-pre-v3121-migrate.tar.gz
+
+# 2) 停止旧树 ZTP monitor、采集/手工 worker、isc-dhcp-server 与 apache2，并清理旧 setup 动态软链（项目数据原样保留）
+sudo python3 DAY0-Prepare/13-unload.py -y
+```
+
+### 第 2 步：准备 `<operator>` 属主的 `/home/<operator>/http` 代码树并配置家目录 `0750` + `www-data:x` ACL
+
+确保操作员家目录 `/home/<operator>` 属主为 `<operator>:<operator>`、权限收紧为 `0750`（防同机其他普通用户遍历），并仅授予 `www-data` 最小目录穿越权限 `x`（无 `r` 列目录权限）；随后将已通过本机正式 `11-load.py` 全量证明的 `v3.1.21` 代码树部署至 `/home/<operator>/http`（若旧树存有共享 `image/`、`apps/`、`firmware/` 大制品，一并迁入新树对应目录并保持 `<operator>` 属主）：
+
+```bash
+# 1) 收紧操作员家目录为 0750，并授予 Apache (www-data) 最小穿越 ACL (--x)
+sudo chown <operator>:<operator> /home/<operator>
+sudo chmod 0750 /home/<operator>
+sudo setfacl -m u:www-data:x /home/<operator>
+getfacl -p /home/<operator> | grep '^user:www-data:--x$'
+
+# 2) 建立操作员属主的新代码树目录（后续从项目电脑通过受控 tar-for-upload.py / deploy-upload-archive.py 写入 v3.1.21 代码树）
+mkdir -p /home/<operator>/http
+# 如需复用本机旧树共享镜像/离线包/固件，可在停服后拷入或移入新树并归属操作员：
+# sudo cp -a /var/www/html/image/* /home/<operator>/http/image/
+# sudo chown -R <operator>:<operator> /home/<operator>/http
+```
+
+### 第 3 步：迁移活动项目目录至 `/home/<operator>/http/DAY0-Prepare/<project>`
+
+将旧树下的目标项目完整复制到新树 `DAY0-Prepare/<project>`，确保项目根目录归属 `<operator>:<operator>`，并确认操作员自身 `~/.ssh/id_ed25519` 密钥对已就绪（若此前仅 `/root/.ssh` 有密钥，由 `<operator>` 本人不加 `sudo` 执行 `ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519` 生成，并在后续设备维护中发布新公钥）：
+
+```bash
+sudo cp -a /var/www/html/DAY0-Prepare/<project> \
+  /home/<operator>/http/DAY0-Prepare/<project>
+sudo chown <operator>:<operator> /home/<operator>/http/DAY0-Prepare/<project>
+ls -ld /home/<operator>/.ssh /home/<operator>/http/DAY0-Prepare/<project>
+```
+
+### 第 4 步：执行 `sudo python3 infra/infra-setup.py --mgmt --apply` 安装动态 Apache `Alias` 边界、成对 `control_auth` 并迁移 `cumulus -> admin`
+
+在新代码树下先只读检查、再应用宿主基础配置（离线环境且 `apps/` 已就绪时追加 `--offline --all`）：
+
+```bash
+cd /home/<operator>/http
+sudo python3 infra/infra-setup.py --mgmt
+sudo python3 infra/infra-setup.py --mgmt --apply
+```
+
+本步会原子完成四项关键切换：
+1. 生成绑定 `HTTP_ROOT=/home/<operator>/http` 的 `/etc/apache2/conf-enabled/http-ztp-public-boundary.conf`（`# HTTP-ZTP-PUBLIC-BOUNDARY-V2`），关闭 `/var/www` 默认授权，仅通过显式 `Alias` / `ScriptAliasMatch` 发布 ZTP 引导脚本、YAML、公钥、镜像、离线 APT 与受控监控端点；
+2. 复核 `/home/<operator>` 的 `0750` 权限与 `user:www-data:--x` 穿越 ACL；
+3. 核验 SHA-256 并成对安装 `/usr/local/lib/http-ztp/control-auth.py`（CLI 壳）与 `/usr/local/lib/http-ztp/control_auth.py`（核心鉴权模块）；
+4. 将 `/etc/http-ztp/control-users.htpasswd` 中的旧网页账号 `cumulus` 平滑迁移为只读账号 `admin`（保留原加密口令哈希不重置，`nvis` 保持读写控制权限）。
+
+### 第 5 步：执行 `01-a-setup.py` + `sudo python3 DAY0-Prepare/11-load.py` 激活新树并完成核验
+
+以 `<operator>` 身份建立新树活动项目指针与受管软链，先做 `--dry-run` 权限与配置预检，再正式执行管理服务器 `11-load.py` 启动服务（双环境项目按现场实际追加 `--prod` / `--air` 或 `--ztp-monitor-scope`）：
+
+```bash
+cd /home/<operator>/http
+python3 DAY0-Prepare/01-a-setup.py -y <project>
+sudo python3 DAY0-Prepare/11-load.py --dry-run --host-role=management-server DAY0-Prepare/<project>
+sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>
+```
+
+迁移后逐项核验（全部通过后再将闲置的 `/var/www/html` 移至 `/var/www` 之外的归档备份位置留存观察，切勿在未核验前直接删除旧备份）：
+- 运行 `python3 -B tools/load-record.py show --json` 返回退出码 `0`，确认成功回执绑定 `/home/<operator>/http`；
+- 检查 `ps -eo user:20,pid,args | grep -E '12-ztp-monitor|switch-collection-worker|manual-ztp-worker'`，确认常驻进程均以 `<operator>`（非 `root`）运行且路径指向 `/home/<operator>/http`；
+- 检查 `crontab -l` 与 `sudo crontab -l`，确认无残留指向 `/var/www/html` 的旧定时任务；
+- 用 `curl` 对管理服务器 Service IP（如 `192.0.2.10`）实测：`/ztp/ztp.json` 返回 `200`；`/DAY0-Prepare/01-a-setup.py`、`/01-global.yaml`、`/eth-status/eth-device-status.json`、`/99-output-bringup/device-state.json` 均返回 `403`；`admin` 访问 `GET /monitor/monitor.html` 与 `GET /monitor/control/switch-collection` 返回 `200`、发起 `POST /monitor/control/switch-collection` 返回 `403`；`nvis` 携带同源 `Origin` 发起 `POST` 返回 `200`。
 
 Native load 不传范围参数时默认同时生成并发布 Production 与 AIR。本轮只部署一侧时使用
 `--air` 或 `--prod`；`--mini` 进一步裁剪 AIR 拓扑和 AIR 设备配置，并自动推导 AIR + Ethernet，
@@ -187,7 +273,7 @@ Native load 不传范围参数时默认同时生成并发布 Production 与 AIR�
 
 ## 受控写入 live 树（CUX-03）
 
-禁止对 live `/var/www/html` 手工执行 `tar`，也不得把 upload 归档直接解压、rsync 或复制到正在
+禁止对 live `<HTTP_ROOT>`（如 `/home/<operator>/http` 或 `/srv/http-ztp`）手工执行 `tar`，也不得把 upload 归档直接解压、rsync 或复制到正在
 服务的源码树。首次部署和更新都应从项目电脑运行经过全量门禁的受控入口：
 
 ```bash
