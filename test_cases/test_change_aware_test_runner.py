@@ -3549,17 +3549,18 @@ class FullShardDirectTests(unittest.TestCase):
         self.assertGreaterEqual(plan["lane_deadline_seconds"], RUNNER.FULL_SHARD_MIN_LANE_DEADLINE_SECONDS)
         self.assertGreaterEqual(RUNNER.FULL_SHARD_MIN_LANE_DEADLINE_SECONDS, 7800)
 
-    def test_real_plan_splits_only_fixture_free_units_and_keeps_ufm_whole(self):
+    def test_real_plan_splits_only_fixture_free_units_and_balances_ufm_slices(self):
         import ast as ast_module
         plan = RUNNER.load_full_shard_plan(ROOT)
         self.assertEqual([], plan["same_lane"])
-        self.assertEqual({}, plan["slices"])
+        self.assertEqual({"test_cases.test_ufm_setup_upgrade"}, set(plan["slices"]))
         phase_a_units = [
             unit for lane in plan["phase_a"] for unit in lane["units"]
         ]
-        self.assertIn("test_cases.test_ufm_setup_upgrade", phase_a_units)
-        self.assertFalse(
-            any(unit.startswith("test_cases.test_ufm_setup_upgrade#") for unit in phase_a_units),
+        self.assertNotIn("test_cases.test_ufm_setup_upgrade", phase_a_units)
+        self.assertEqual(
+            {f"test_cases.test_ufm_setup_upgrade#{i}/7" for i in range(7)},
+            {unit for unit in phase_a_units if unit.startswith("test_cases.test_ufm_setup_upgrade#")},
         )
         split_modules = set(plan["slices"]) | {unit.split("::", 1)[0] for unit in FROZEN_QUIET_CASES}
         for module in sorted(split_modules):

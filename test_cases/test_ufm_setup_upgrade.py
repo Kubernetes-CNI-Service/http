@@ -1,6 +1,7 @@
 """Direct and simulated-login tests for infiniband/bringup/ufm-setup-upgrade."""
 
 import argparse
+import atexit
 from contextlib import ExitStack, redirect_stderr
 import inspect
 import io
@@ -681,13 +682,15 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.outcome("\n__UFM_BEGIN_m__\nmac=x\n__UFM_END_m__=0\n", code=0), "OK")
 
 
-FAKE_SSH = r'''#!{python} -SB
-import getpass, glob, json, os, re, shlex, subprocess, sys, time
+FAKE_SSH = r'''#!{python} -SIB
+import json, os, sys
 STATE = os.environ["FAKE_UFM_STATE"]
 _sandbox = os.environ.get("FAKE_UFM_SANDBOX", "")
-_bg_deadline = time.monotonic() + 15.0
-while _sandbox and glob.glob(os.path.join(_sandbox, "*.bg.*")) and time.monotonic() < _bg_deadline:
-    time.sleep(0.01)
+if _sandbox and os.path.isdir(_sandbox) and any(".bg." in _n for _n in os.listdir(_sandbox)):
+    import time
+    _bg_deadline = time.monotonic() + 15.0
+    while any(".bg." in _n for _n in os.listdir(_sandbox)) and time.monotonic() < _bg_deadline:
+        time.sleep(0.01)
 state = json.load(open(STATE))
 args = sys.argv[1:]
 target = next(a for a in args if "@" in a and not a.startswith("-"))
@@ -736,7 +739,38 @@ def host_key_gate(dest, name):
         with open(path, "a") as handle:
             handle.write(f"{dest} {kind} {blob}\n")
 
+def _exec_ufm_command(_ufm_tool, name, base, command):
+    import re, shlex, subprocess
+    rewritten = _ufm_tool.rewrite(command, base)
+    m = re.fullmatch(
+        r'printf "\\n(__UFM_BEGIN_[A-Za-z0-9_]+__)\\n"; ([^|&;$<>`()\n]+); '
+        r'rc=\$\?; printf "\\n(__UFM_END_[A-Za-z0-9_]+__)=%s\\n" "\$rc"; exit "\$rc"',
+        rewritten,
+    )
+    if m:
+        try:
+            tokens = shlex.split(m.group(2))
+        except ValueError:
+            tokens = []
+        if tokens and os.path.basename(tokens[0]) in {
+            "hostname", "hostnamectl", "ip", "netplan", "ipmitool",
+            "systemctl", "timedatectl", "getent", "ssh-keygen", "ssh", "ping", "wget", "tar",
+            "ibstat", "arping", "ufm_ha_cluster", "drbdadm", "ufm_enterprise_sanity.sh",
+            "docker", "pcs", "networkctl", "sleep", "dig",
+        }:
+            os.environ["FAKE_UFM_NAME"] = name
+            os.environ["PATH"] = os.environ["FAKE_UFM_BIN"] + os.pathsep + os.environ["PATH"]
+            sys.argv = [os.path.basename(tokens[0]), *tokens[1:]]
+            print("\n" + m.group(1), flush=True)
+            rc = _ufm_tool.main()
+            print(f"\n{m.group(3)}={rc}", flush=True)
+            sys.exit(rc)
+    env = dict(os.environ, FAKE_UFM_NAME=name,
+               PATH=os.environ["FAKE_UFM_BIN"] + os.pathsep + os.environ["PATH"])
+    sys.exit(subprocess.call(["/bin/sh", "-c", rewritten], env=env))
+
 def ufm_session(name, dest, command):
+    import getpass
     item = state["ufms"][name]
     if item.get("down_sessions", 0) > 0:
         item["down_sessions"] -= 1
@@ -751,9 +785,7 @@ def ufm_session(name, dest, command):
         if not (os.path.exists(keys) and os.environ["FAKE_LOCAL_KEY_BLOB"] in open(keys).read()):
             say(f"root@{dest}: Permission denied (publickey).")
             sys.exit(255)
-        env = dict(os.environ, FAKE_UFM_NAME=name,
-                   PATH=os.environ["FAKE_UFM_BIN"] + os.pathsep + os.environ["PATH"])
-        sys.exit(subprocess.call(["/bin/sh", "-c", _ufm_tool.rewrite(command, base)], env=env))
+        _exec_ufm_command(_ufm_tool, name, base, command)
     password = getpass.getpass(f"root@{dest}'s password: ")
     if password != item["password"] and item.get("kbd_interactive"):
         # sshd with KbdInteractiveAuthentication retries through keyboard-interactive
@@ -784,11 +816,10 @@ def ufm_session(name, dest, command):
         item["password"], item["expired"] = new, False
         json.dump(state, open(STATE, "w"))
     base = _ufm_tool.prepare(name)
-    env = dict(os.environ, FAKE_UFM_NAME=name,
-               PATH=os.environ["FAKE_UFM_BIN"] + os.pathsep + os.environ["PATH"])
-    sys.exit(subprocess.call(["/bin/sh", "-c", _ufm_tool.rewrite(command, base)], env=env))
+    _exec_ufm_command(_ufm_tool, name, base, command)
 
 if user == "cumulus":
+    import getpass, re, shlex
     sw = state["switches"].get(host)
     if sw is None:
         say(f"ssh: connect to host {host} port 22: Connection timed out")
@@ -924,8 +955,8 @@ def networkd_units(ethernets):
 
 
 # A stateful stand-in for the UFM host tools seen in ufm-manual.log; one file, dispatched by argv[0].
-FAKE_TOOL = r'''#!{python} -SB
-import getpass, glob, hashlib, json, os, subprocess, sys, tempfile, time
+FAKE_TOOL = r'''#!{python} -SIB
+import json, os, sys
 STATE = os.environ["FAKE_UFM_STATE"]
 MGMT = "eno8303"
 
@@ -1069,6 +1100,7 @@ def systemctl(state, item, args):
 
 
 def netplan(state, item, base, args):
+    import glob
     sys.path.insert(0, "{yaml_site}")
     import yaml
     merged = {}
@@ -1115,6 +1147,7 @@ def netplan(state, item, base, args):
 
 
 def ipmitool(state, item, args):
+    import getpass
     ipmi = item["ipmi"]
     lan, users = ipmi["lan"], ipmi["users"]
     if args[:2] == ["-I", "lanplus"]:   # over the network to the BMC: address, LAN access, user and password
@@ -1250,11 +1283,13 @@ STATUS_LOG = "var/log/ufm_os_upgrade_26.07.24-9_status.log"
 
 
 def stamp():
+    import time
     return time.strftime("%Y%m%d-%H_%M_%S")
 
 
 def ufm_os_upgrade(state, item, base, args):
     """Mimics ufm-os-upgrade.sh from ufm-manual.log, including the reboot and first boot."""
+    import glob, time
     version, options = args[0], args[1:]
     if options != ["--appliance-sw-upgrade", "-r", "-y"]:
         return 9
@@ -1317,6 +1352,7 @@ def ufm_os_upgrade(state, item, base, args):
 
 
 def systemd_run(args, base):
+    import glob, subprocess, time
     index, delay, unit, env = 0, 0, "", dict(os.environ)
     while index < len(args) and args[index].startswith("--"):
         if args[index] == "--unit":
@@ -1891,9 +1927,11 @@ def main():
                 return 0
         return 2
     if tool == "sha256sum" and not args:
+        import hashlib
         print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest() + "  -")
         return 0
     if tool == "sha256sum" and args == ["-c", "--status"]:
+        import hashlib
         valid = True
         for line in sys.stdin.read().splitlines():
             digest, path = line.split(None, 1)
@@ -2039,12 +2077,6 @@ class FakeSshCase(unittest.TestCase):
     @classmethod
     def _ensure_template_inputs(cls):
         return _ensure_shared_ufm_inputs(cls.CSV_ROWS)
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls._ensure_shared_tools()
-        cls._ensure_template_inputs()
 
     def switches(self):
         return {"203.0.112.119": switch_state("oob-leaf117", LEAF_INTERFACES, LEAF_LINKS, LEAF_FDB, LEAF_NEIGH,
@@ -7764,15 +7796,14 @@ class SharedFixtureCacheCleanupTest(unittest.TestCase):
         self.assertGreaterEqual(len(cached_roots), 3)
         self.assertTrue(all(root.is_dir() for root in cached_roots))
 
-        tearDownModule()
+        _cleanup_shared_ufm_fixtures()
         self.assertTrue(all(not root.exists() for root in cached_roots))
         self.assertIsNone(_SHARED_UFM_FIXTURE_CACHE["tools_tmp"])
         self.assertIsNone(_SHARED_UFM_FIXTURE_CACHE["tools_dir"])
         self.assertEqual(_SHARED_UFM_FIXTURE_CACHE["inputs"], {})
 
 
-def tearDownModule():
-    _cleanup_shared_ufm_fixtures()
+atexit.register(_cleanup_shared_ufm_fixtures)
 
 
 if __name__ == "__main__":
