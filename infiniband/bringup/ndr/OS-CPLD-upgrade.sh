@@ -4,13 +4,16 @@
 set -uo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+TARGET_OS_VERSION="${TARGET_OS_VERSION:-3.12.2002}"
 BASE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SWITCHES_FILE="${BASE}/IB-switches-IP.log"
-IMAGE="${BASE}/image-X86_64-3.12.2002.img"
+IMAGE="${BASE}/image-X86_64-${TARGET_OS_VERSION}.img"
+IMAGE_EXPLICIT=false
 CPLD_TOOL="${BASE}/updateswitchcpld"
 LOG_FILE="${BASE}/mlnxos-upgrade.log"
 USERNAME="admin"
 WAIT_SECONDS=360
+VRF_NAME="${VRF_NAME:-}"
 DRY_RUN=false
 CONFIRMED=false
 INSECURE_HOST_KEY=false
@@ -20,16 +23,22 @@ usage() {
 Usage: bash OS-CPLD-upgrade.sh (--dry-run | --yes) [OPTIONS]
 
 Options:
-  --dry-run             Validate and print the plan; never contact a switch
-  --yes                 Explicitly authorize image install, reload and CPLD update
-  --switches FILE       One IPv4 address or DNS hostname per line
-  --image FILE          MLNX-OS image file
-  --cpld-tool FILE      Executable updateswitchcpld path
-  --user USER           Switch user (default: admin)
-  --wait SECONDS        Reboot wait before CPLD (default: 360)
-  --log FILE            Operation log
-  --insecure-host-key   Disable host-key verification (explicit lab-only mode)
-  -h, --help            Show this help and exit
+  --dry-run                 Validate and print the plan; never contact a switch
+  --yes                     Explicitly authorize image install, reload and CPLD update
+  --switches FILE           One IPv4 address or DNS hostname per line
+  --target-os-version VER   Target MLNX-OS version for default image (default: 3.12.2002)
+  --image FILE              MLNX-OS image file (overrides --target-os-version default path)
+  --cpld-tool FILE          Executable updateswitchcpld path
+  --user USER               Switch user (default: admin)
+  --wait SECONDS            Reboot wait before CPLD (default: 360)
+  --vrf NAME                Optional VRF for CPLD stage via 'ip vrf exec NAME' (default: none)
+  --log FILE                Operation log
+  --insecure-host-key       Disable host-key verification (explicit lab-only mode)
+  -h, --help                Show this help and exit
+
+Environment overrides:
+  TARGET_OS_VERSION         Default target MLNX-OS version when --image is not passed
+  VRF_NAME                  Default VRF name when --vrf is not passed
 
 Real execution requires IB_SWITCH_PASSWORD in the environment. sshpass -e keeps
 it out of SSH/SCP argv; the vendor CPLD tool still receives it through its
@@ -37,15 +46,25 @@ required -p option, so run this only on a trusted management host.
 EOF
 }
 
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+    esac
+done
+
 while (( $# )); do
     case "$1" in
         --dry-run) DRY_RUN=true; shift ;;
         --yes) CONFIRMED=true; shift ;;
         --switches) [[ $# -ge 2 ]] || { echo "--switches requires FILE" >&2; exit 2; }; SWITCHES_FILE=$2; shift 2 ;;
-        --image) [[ $# -ge 2 ]] || { echo "--image requires FILE" >&2; exit 2; }; IMAGE=$2; shift 2 ;;
+        --target-os-version) [[ $# -ge 2 ]] || { echo "--target-os-version requires VER" >&2; exit 2; }; TARGET_OS_VERSION=$2; shift 2 ;;
+        --target-os-version=*) TARGET_OS_VERSION=${1#*=}; shift ;;
+        --image) [[ $# -ge 2 ]] || { echo "--image requires FILE" >&2; exit 2; }; IMAGE=$2; IMAGE_EXPLICIT=true; shift 2 ;;
         --cpld-tool) [[ $# -ge 2 ]] || { echo "--cpld-tool requires FILE" >&2; exit 2; }; CPLD_TOOL=$2; shift 2 ;;
         --user) [[ $# -ge 2 ]] || { echo "--user requires USER" >&2; exit 2; }; USERNAME=$2; shift 2 ;;
         --wait) [[ $# -ge 2 ]] || { echo "--wait requires SECONDS" >&2; exit 2; }; WAIT_SECONDS=$2; shift 2 ;;
+        --vrf) [[ $# -ge 2 ]] || { echo "--vrf requires NAME" >&2; exit 2; }; VRF_NAME=$2; shift 2 ;;
+        --vrf=*) VRF_NAME=${1#*=}; shift ;;
         --log) [[ $# -ge 2 ]] || { echo "--log requires FILE" >&2; exit 2; }; LOG_FILE=$2; shift 2 ;;
         --insecure-host-key) INSECURE_HOST_KEY=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -57,8 +76,19 @@ if ! $DRY_RUN && ! $CONFIRMED; then
     echo "Refusing destructive upgrade without --yes; use --dry-run first" >&2
     exit 2
 fi
+[[ "$TARGET_OS_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+    echo "Invalid target OS version: $TARGET_OS_VERSION" >&2
+    exit 2
+}
+if ! $IMAGE_EXPLICIT; then
+    IMAGE="${BASE}/image-X86_64-${TARGET_OS_VERSION}.img"
+fi
 [[ "$USERNAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid switch user" >&2; exit 2; }
 [[ "$WAIT_SECONDS" =~ ^[0-9]+$ ]] || { echo "Invalid --wait value" >&2; exit 2; }
+[[ -z "$VRF_NAME" || "$VRF_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+    echo "Invalid --vrf value: $VRF_NAME" >&2
+    exit 2
+}
 [[ -f "$SWITCHES_FILE" && ! -L "$SWITCHES_FILE" ]] || {
     echo "Switch list is missing or not a regular non-symlink file: $SWITCHES_FILE" >&2
     exit 2
@@ -76,6 +106,9 @@ if ! $DRY_RUN; then
         exit 2
     }
     command -v sshpass >/dev/null 2>&1 || { echo "sshpass is required" >&2; exit 2; }
+    if [[ -n "$VRF_NAME" ]]; then
+        command -v ip >/dev/null 2>&1 || { echo "ip command is required when --vrf is set" >&2; exit 2; }
+    fi
 fi
 
 load_targets() {
@@ -105,7 +138,8 @@ while IFS= read -r target; do
 done <<< "$TARGET_TEXT"
 
 if $DRY_RUN; then
-    printf 'DRY RUN: image=%s cpld_tool=%s wait=%ss\n' "$IMAGE" "$CPLD_TOOL" "$WAIT_SECONDS"
+    printf 'DRY RUN: target_os_version=%s image=%s cpld_tool=%s wait=%ss vrf=%s\n' \
+        "$TARGET_OS_VERSION" "$IMAGE" "$CPLD_TOOL" "$WAIT_SECONDS" "${VRF_NAME:-none}"
     printf '  target=%s\n' "${TARGETS[@]}"
     exit 0
 fi
@@ -140,16 +174,26 @@ for target in "${TARGETS[@]}"; do
     reloaded+=("$target")
 done
 
-if (( ${#reloaded[@]} > 0 && WAIT_SECONDS > 0 )); then
-    sleep "$WAIT_SECONDS"
-fi
-for target in "${reloaded[@]}"; do
-    if ! printf 'y\n' | ip vrf exec default "$CPLD_TOOL" --managed \
-        -t "$target" -u "$USERNAME" -p "$IB_SWITCH_PASSWORD" \
-        --os mlnx-os --verbose --debug >> "$LOG_FILE" 2>&1; then
-        printf 'ERROR: %s CPLD update failed\n' "$target" >> "$LOG_FILE"
-        failed=1
+run_cpld_tool() {
+    if [[ -n "$VRF_NAME" ]]; then
+        ip vrf exec "$VRF_NAME" "$CPLD_TOOL" "$@"
+    else
+        "$CPLD_TOOL" "$@"
     fi
-done
+}
+
+if (( ${#reloaded[@]} > 0 )); then
+    if (( WAIT_SECONDS > 0 )); then
+        sleep "$WAIT_SECONDS"
+    fi
+    for target in "${reloaded[@]}"; do
+        if ! printf 'y\n' | run_cpld_tool --managed \
+            -t "$target" -u "$USERNAME" -p "$IB_SWITCH_PASSWORD" \
+            --os mlnx-os --verbose --debug >> "$LOG_FILE" 2>&1; then
+            printf 'ERROR: %s CPLD update failed\n' "$target" >> "$LOG_FILE"
+            failed=1
+        fi
+    done
+fi
 unset SSHPASS IB_SWITCH_PASSWORD
 exit "$failed"
