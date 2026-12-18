@@ -1197,10 +1197,10 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         relay_fanout=args.relay_fanout, relay_transfers=args.relay_transfers, method=args.method,
         progress_seconds=args.progress_seconds, password_given=password is not None,
         **({"timings": timings} if timings is not None else {}))
-    engine = fleet_engine.Engine(devices, ib.IbFamily(policy, push=args.method == "push"), ops, options, evidence,
-                                 out=out,
-                                 blocked_inputs=snapshot.blocked_devices, service_issues=service_issues,
-                                 locked_inputs=locked_inputs, watched_inputs=watched_inputs, review_inputs=pin_review,
+    engine = ib.IbEngine(devices, ib.IbFamily(policy, push=args.method == "push"), ops, options, evidence,
+                         out=out,
+                         blocked_inputs=snapshot.blocked_devices, service_issues=service_issues,
+                         locked_inputs=locked_inputs, watched_inputs=watched_inputs, review_inputs=pin_review,
             packages_ready=ops.bind_available_packages, routes_path=run_dir.parent / 'canary-routes.jsonl',
             former_roots=(run_dir.parent.parent / FORMER_RUN_DIRECTORY_NAME,))   # G9 recheck across the A6 rename
     interrupts = []

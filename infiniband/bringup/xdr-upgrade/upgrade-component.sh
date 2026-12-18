@@ -3,9 +3,11 @@
 set -euo pipefail
 : "${IBSW_RUN_ID:?bound plan required}"
 : "${IBSW_METHOD:?bound transport required}"
-: "${IBSW_PACKAGE_FILE:?bound package required}"
+if [[ "${IBSW_COMPONENT:-}" != "bios_auto" ]]; then
+    : "${IBSW_PACKAGE_FILE:?bound package required}"
+    : "${IBSW_LOCAL_PACKAGE:?bound local package required}"
+fi
 : "${IBSW_SWITCH_DIR:?bound switch directory required}"
-: "${IBSW_LOCAL_PACKAGE:?bound local package required}"
 : "${IBSW_BINDING_JSON:?bound node/run/step required}"
 
 temporary=""
@@ -204,3 +206,19 @@ install_requested=true
 printf '%s\n' 'IBSW_COMPONENT_STAGE=REFRESH_REQUESTED'
 printf '%s\n' 'IBSW_STAGE=CPLD_REFRESH'
 nv action install platform firmware CPLD1 files "$IBSW_REFRESH_FILE" force skip-version-check
+
+# IBSW_BODY_BIOS_AUTO
+printf '%s\n' 'IBSW_STAGE=BIOS_AUTO_PRECHECK'
+ibsw_step_dir="${BASH_SOURCE[0]%/*}"
+if [ "${IBSW_UNINSTALL_NONRUNNING_IMAGE:-false}" = "true" ] || { [ -f "$ibsw_step_dir/uninstall-nonrunning-image.permit" ] && [ ! -L "$ibsw_step_dir/uninstall-nonrunning-image.permit" ]; }; then
+    printf '%s\n' 'IBSW_STAGE=BIOS_AUTO_UNINSTALL_IMAGE'
+    nv action uninstall system image force
+    nv show system image
+fi
+printf '%s\n' 'IBSW_STAGE=BIOS_AUTO_ENABLE'
+nv set platform firmware BIOS auto-update enabled
+nv config apply -y
+nv config save
+install_requested=true
+printf '%s\n' 'IBSW_STAGE=INSTALL_REQUESTED'
+nv action reboot system

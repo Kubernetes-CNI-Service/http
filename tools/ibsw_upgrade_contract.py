@@ -96,7 +96,7 @@ def _documented_os_fields(lines):
     if (len(lines) < 2 or lines[0].strip(" ") != "operational"
             or not re.fullmatch(r"-{2,} {2,}-{2,}", lines[1])):
         raise ValueError("unknown/incomplete operational system version table")
-    if len(lines) != 6:
+    if "image" in lines[2:]:
         # Observed NVOS 25.02.8008: image is a parent, not a version value.
         # Do not guess from a kernel/base-os string or an unrelated number.
         roots, image, in_image, children = {}, False, False, {}
@@ -107,32 +107,32 @@ def _documented_os_fields(lines):
                 image, in_image = True, True
                 continue
             if line.startswith("  "):
-                row = re.fullmatch(r"  (build-id|build-date) {2,}(\S(?:.*\S)?)", line)
+                row = re.fullmatch(r"  ([A-Za-z0-9][A-Za-z0-9_-]*) {2,}(\S(?:.*\S)?)", line)
                 if not in_image or row is None or row[1] in children:
                     raise ValueError("unknown/duplicate image child or image section missing")
                 children[row[1]] = row[2]
             else:
-                row = re.fullmatch(r"(onie|kernel|base-os|product-release) {2,}(\S(?:.*\S)?)", line)
+                row = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_-]*) {2,}(\S(?:.*\S)?)", line)
                 if row is None or row[1] in roots:
                     raise ValueError("unknown/duplicate system version row")
                 roots[row[1]], in_image = row[2], False
-        if (not image or set(roots) != {"onie", "kernel", "base-os", "product-release"}
-                or set(children) != {"build-id", "build-date"}):
+        if (not image or not {"onie", "kernel", "base-os", "product-release"}.issubset(roots)
+                or not {"build-id", "build-date"}.issubset(children)):
             raise ValueError("incomplete hierarchical system version table")
-        label = re.fullmatch(r"nvos-([0-9]+\.[0-9]+\.[0-9]+)", children["build-id"])
+        label = re.fullmatch(r"nvos-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)", children["build-id"])
         if label is None or roots["product-release"] != label[1]:
             raise ValueError("unknown image build-id or conflicting product-release")
         return (("image", children["build-id"]), ("image_version_text", label[1]))
     values = {}
     for line in lines[2:]:
-        row = re.fullmatch(r"(kernel|build-date|image|onie) {2,}(\S(?:.*\S)?)", line)
+        row = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_-]*) {2,}(\S(?:.*\S)?)", line)
         if row is None or row[1] in values:
             raise ValueError("unknown/duplicate system version row")
         values[row[1]] = row[2]
-    if set(values) != {"kernel", "build-date", "image", "onie"}:
+    if not {"kernel", "build-date", "image", "onie"}.issubset(values):
         raise ValueError("missing operational system version field")
     image = values["image"]
-    label = re.fullmatch(r"nvos-([0-9]+\.[0-9]+\.[0-9]+)", image)
+    label = re.fullmatch(r"nvos-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)", image)
     if label is None:
         raise ValueError("unknown image label/suffix; no version fallback")
     return (("image", image), ("image_version_text", label[1]))
@@ -160,18 +160,20 @@ def _documented_firmware_fields(lines, *, targets=("BIOS", "CPLD")):
         columns.append(line[starts[-1]:].strip(" "))
         name, actual, _part_number, source = columns
         if (any(not item for item in columns) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", name)
-                or " " in actual or " " in source or name in seen):
+                or name in seen):
             raise ValueError("unknown/duplicate firmware row or column layout")
         seen.add(name)
         cpld_slot = re.fullmatch(r"CPLD[1-9][0-9]*", name)
         if name.startswith("CPLD") and cpld_slot is None and any(item.startswith("CPLD") for item in targets):
             raise ValueError("unknown CPLD slot layout")
         if name in targets or ("CPLD" in targets and cpld_slot is not None):
+            if " " in actual or " " in source:
+                raise ValueError("unknown/duplicate firmware row or column layout")
             if actual == "N/A":
                 raise ValueError("target Actual FW missing; never use Part Number")
             values[name] = actual
         # Non-target Actual FW, Part Number and FW Source may legitimately be
-        # N/A. They are neither a target-version failure nor compatibility data.
+        # N/A or "Not Specified". They are neither a target-version failure nor compatibility data.
     result = []
     for target in targets:
         names = (sorted((name for name in values if name.startswith("CPLD")), key=lambda name: int(name[4:]))
@@ -239,7 +241,7 @@ def _parse_global_health_data(stdout, stderr, returncode):
                 raise ValueError("missing/duplicate global health field")
             values[match[1]] = match[2]
         if (set(values) != {"status", "status-led"} or values["status"] not in {"OK", "Not OK"}
-                or values["status-led"] not in {"green", "amber", "off"}):
+                or values["status-led"] not in {"green", "amber", "off", "red", "blue"}):
             raise ValueError("unsupported global health field value")
         issues = []
         if lines[6:] != ["No Data"]:
@@ -274,11 +276,12 @@ class SharedUpgradeHold(ValueError):
 
 def _validate_component_fact(component, hostname, package_index, target_version,
                              raw_records, evidence_paths):
-    if (component not in ("os", "bios", "cpld")
+    if (component not in ("os", "bios", "bios_auto", "cpld")
             or type(hostname) is not str
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", hostname) is None
             or type(package_index) is not int or package_index < 0
-            or (component != "os" and package_index != 0)
+            or (component == "bios" and package_index not in (0, 1))
+            or (component not in ("os", "bios") and package_index != 0)
             or type(target_version) is not str or not target_version
             or len(target_version) > 1024
             or type(raw_records) is not tuple or type(evidence_paths) is not tuple):
@@ -308,8 +311,10 @@ class ComponentDispatchResult:
     def __post_init__(self):
         _validate_component_fact(self.component, self.hostname, self.package_index,
                                  self.target_version, self.raw_records, self.evidence_paths)
-        expected_stage = f"os-{self.package_index:04d}" if self.component == "os" else self.component
-        if (self.stage != expected_stage or self.state not in ("NO_WRITE", "DISPATCHED_UNKNOWN")
+        expected_stages = ({f"os-{self.package_index:04d}"} if self.component == "os"
+                           else {"bios", "bios_auto"} if self.component == "bios"
+                           else {self.component})
+        if (self.stage not in expected_stages or self.state not in ("NO_WRITE", "DISPATCHED_UNKNOWN")
                 or self.expected_effect not in ("NONE", "REBOOT_EXPECTED", "ACTIVATION_EXPECTED", "POWER_CYCLE_EXPECTED")):
             raise ValueError("fixed dispatch state, stage and effect required")
 
@@ -367,6 +372,18 @@ class UpgradePolicy:
     cpld_targets: tuple[tuple[str, str], ...] = ()
     ssd_version: Optional[str] = None
     os_stages: tuple[tuple[int, ...], ...] = ()
+    bios_target_version: Optional[str] = None
+    bios_auto_update: bool = False
+
+    @property
+    def effective_bios_version(self) -> Optional[str]:
+        if self.bios_target_version is not None:
+            return self.bios_target_version
+        return self.bios.version if self.bios is not None else None
+
+    @property
+    def has_bios_policy(self) -> bool:
+        return self.effective_bios_version is not None
 
 
 def load_global_text(text: str) -> dict:
@@ -632,7 +649,18 @@ def normalize_upgrade(document, *, selected, method, package_dir=None):
             url = endpoint.origin + "/" + relative.as_posix()
         return Package(file, version, path.as_posix(), url)
     os = tuple(package(*entry) for entry in validated.get("os", ())) if "os" in selected else ()
-    bios = package(*validated["bios"]) if "bios" in selected else None
+    bios = None
+    bios_target_version = None
+    bios_auto_update = False
+    if "bios" in selected:
+        bios_spec = validated["bios"]
+        if hasattr(bios_spec, "version") and hasattr(bios_spec, "auto_update"):
+            bios_target_version = bios_spec.version
+            bios_auto_update = bool(bios_spec.auto_update)
+            bios = package(bios_spec.file, bios_spec.version, bios_spec.sub_dir) if bios_spec.file else None
+        else:
+            bios = package(*bios_spec)
+            bios_target_version = bios.version
     burn = refresh = None
     targets = ()
     if "cpld" in selected:
@@ -640,7 +668,9 @@ def normalize_upgrade(document, *, selected, method, package_dir=None):
         burn = package(burn_file, None, subdir)
         refresh = package(refresh_file, None, subdir)
     return UpgradePolicy(root, final, os, bios, burn, refresh, targets, validated.get("ssd"),
-                         validated.get('os_stages',()) if 'os' in selected else ())
+                         validated.get('os_stages',()) if 'os' in selected else (),
+                         bios_target_version=bios_target_version,
+                         bios_auto_update=bios_auto_update)
 
 
 def ssd_check_from_firmware(expected_version, row, *, verification_basis):
@@ -803,11 +833,305 @@ def same_backup_snapshot(before: bytes, current: bytes) -> bool:
         return False
 
 
+_BIOS_AUTO_UPDATE_ENABLED_KEY = ("nv", "set", "platform", "firmware", "BIOS", "auto-update", "enabled")
+_BIOS_AUTO_UPDATE_DISABLED_KEY = ("nv", "set", "platform", "firmware", "BIOS", "auto-update", "disabled")
+
+
+def firmware_table_has_bmc(stdout: bytes) -> bool:
+    """Return True if nv show platform firmware output contains a BMC row."""
+    lines = _documented_table_lines(stdout)
+    if len(lines) < 3:
+        raise ValueError("incomplete platform firmware table")
+    header = re.fullmatch(r"(Name) {2,}(Actual FW) {2,}(Part Number) {2,}(FW Source)", lines[0])
+    if header is None or not re.fullmatch(r"-{2,}(?: {2,}-{2,}){3}", lines[1]):
+        raise ValueError("unknown firmware columns/separator")
+    starts = tuple(header.start(index) for index in range(1, 5))
+    for line in lines[2:]:
+        if len(line) <= starts[-1]:
+            raise ValueError("truncated firmware row")
+        name = line[starts[0]:starts[1]].strip(" ")
+        if name == "BMC":
+            return True
+    return False
+
+
+_EMPTY_IMAGE_TOKENS = frozenset({"none", "empty", "n/a", "-", "(empty)", "null", "unoccupied"})
+_AMBIGUOUS_IMAGE_VERSION_WORDS = frozenset({
+    "unknown", "error", "corrupt", "invalid", "?",
+    "current", "running", "active", "next", "next-boot", "standby", "backup", "inactive",
+})
+_KNOWN_IMAGE_SLOT_FLAGS = frozenset({
+    "current", "running", "active", "next", "next-boot",
+    "standby", "backup", "inactive", "none", "empty", "n/a", "-", "default",
+})
+_STANDARD_IMAGE_SLOTS = frozenset({"1", "2"})
+
+
+def parse_system_image_state(stdout: bytes) -> dict:
+    """Parse nv show system image output for BIOS auto-update cleanup safety gate.
+
+    Fail-safe contract (FB6 W1):
+      - Never overwrite conflicting current/next declarations or duplicate slot IDs.
+      - Never ignore unknown partitions outside standard 2-slot layout (e.g. Partition 3).
+      - Preserve explicit empty slot declarations so decide_bios_auto_image_cleanup returns SKIP.
+      - Flag any ambiguous/unrecognized slot text so decide_bios_auto_image_cleanup returns HOLD.
+    """
+    if type(stdout) is not bytes:
+        raise ValueError("original immutable stdout bytes required")
+    base_state = lambda **extra: {
+        "slots": {},
+        "empty_slots": (),
+        "current": None,
+        "next": None,
+        "install_in_progress": False,
+        "rollback_protected": False,
+        "duplicate_slots": (),
+        "unknown_partitions": (),
+        "ambiguous_lines": (),
+        "conflicts": (),
+        **extra,
+    }
+    if not stdout or len(stdout) > 4 * 1024 * 1024:
+        return base_state(conflicts=("empty or over-limit system image output",))
+    try:
+        text = stdout.decode("ascii").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return base_state(conflicts=("non-ascii system image output",))
+    if re.search(r"[^\x20-\x7e\n]", text):
+        return base_state(conflicts=("binary or control bytes in system image output",))
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    if not lines:
+        return base_state(conflicts=("empty system image output",))
+
+    slots: dict[str, str] = {}
+    empty_slots: set[str] = set()
+    seen_slots: set[str] = set()
+    duplicate_slots: list[str] = []
+    unknown_partitions: list[str] = []
+    ambiguous_lines: list[str] = []
+    conflicts: list[str] = []
+    current_candidates: list[str] = []
+    next_candidates: list[str] = []
+    install_in_progress = False
+    rollback_protected = False
+
+    def record_slot(slot_id: str, raw_rest: str, source_line: str) -> None:
+        if slot_id not in _STANDARD_IMAGE_SLOTS:
+            unknown_partitions.append(slot_id)
+            return
+        if slot_id in seen_slots:
+            duplicate_slots.append(slot_id)
+            return
+        seen_slots.add(slot_id)
+        body = raw_rest.strip()
+        if not body or body.lower() in {"not installed", "no image"}:
+            empty_slots.add(slot_id)
+            return
+        parts = re.split(r"\s{2,}|\s+", body, maxsplit=1)
+        version_text = parts[0]
+        flags_raw = parts[1].strip() if len(parts) > 1 else ""
+        if flags_raw:
+            flag_tokens = [tok.strip("(),") for tok in re.split(r"[,\s]+", flags_raw) if tok.strip("(),")]
+            if not flag_tokens or any(tok.lower() not in _KNOWN_IMAGE_SLOT_FLAGS for tok in flag_tokens):
+                ambiguous_lines.append(source_line)
+                return
+            lowered_flags = [tok.lower() for tok in flag_tokens]
+            if any(tok in {"current", "running", "active"} for tok in lowered_flags):
+                current_candidates.append(slot_id)
+            if any(tok in {"next", "next-boot"} for tok in lowered_flags):
+                next_candidates.append(slot_id)
+        lowered_ver = version_text.lower()
+        if lowered_ver in _EMPTY_IMAGE_TOKENS:
+            empty_slots.add(slot_id)
+        elif (lowered_ver in _AMBIGUOUS_IMAGE_VERSION_WORDS
+              or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version_text) is None):
+            ambiguous_lines.append(source_line)
+        else:
+            slots[slot_id] = version_text
+
+    for stripped in lines:
+        lower = stripped.lower()
+        matched_progress = any(
+            token in lower
+            for token in ("in-progress", "in progress", "installing", "pending install", "pending-install")
+        )
+        matched_rollback = any(token in lower for token in ("rollback", "protected", "preserve"))
+        if matched_progress:
+            install_in_progress = True
+        if matched_rollback:
+            rollback_protected = True
+        if re.fullmatch(r"[=-]{2,}(?:\s+[=-]{2,})*", stripped):
+            continue
+        if (re.fullmatch(r"operational(?:\s+applied)?", stripped, re.I)
+                or re.fullmatch(r"(?:partition|slot|id)\s+(?:version|image)(?:\s+(?:status|state|flags|boot))?", stripped, re.I)):
+            continue
+        if re.fullmatch(
+            r"(?:install(?:\s+status|\s+state)?|status|rollback(?:\s+protection|\s+state)?)\s*:\s*.+",
+            stripped,
+            re.I,
+        ):
+            if not (matched_progress or matched_rollback):
+                ambiguous_lines.append(stripped)
+            continue
+        cur_match = re.fullmatch(
+            r"(?:current|running)(?:\s+(?:boot|partition|slot|image))?\s*(?::\s*|\s+)(?:(?:partition|slot)\s*[-#]?)?(\S+)",
+            stripped,
+            re.I,
+        )
+        if cur_match:
+            current_candidates.append(cur_match.group(1))
+            continue
+        next_match = re.fullmatch(
+            r"next(?:\s+(?:boot|partition|slot|image))?\s*(?::\s*|\s+)(?:(?:partition|slot)\s*[-#]?)?(\S+)",
+            stripped,
+            re.I,
+        )
+        if next_match:
+            next_candidates.append(next_match.group(1))
+            continue
+        slot_match = re.fullmatch(
+            r"(?:slot|partition|image)(?:\s+([A-Za-z0-9._-]+)|[-#]?([0-9]+))(?:\s*(?::\s*|\s+)(.*))?",
+            stripped,
+            re.I,
+        )
+        if slot_match:
+            slot_id = slot_match.group(1) or slot_match.group(2)
+            record_slot(slot_id, slot_match.group(3) or "", stripped)
+            continue
+        table_match = re.fullmatch(r"([0-9]+)\s+(\S.*)", stripped)
+        if table_match:
+            record_slot(table_match.group(1), table_match.group(2), stripped)
+            continue
+        ambiguous_lines.append(stripped)
+
+    def resolve_ref(raw_ref: str, label: str) -> Optional[str]:
+        num_match = re.fullmatch(r"(?:(?:partition|slot)[- ]?)?([0-9]+)", raw_ref, re.I)
+        if num_match:
+            sid = num_match.group(1)
+            if sid not in _STANDARD_IMAGE_SLOTS:
+                unknown_partitions.append(sid)
+                conflicts.append(f"unknown {label} partition {sid}")
+                return None
+            return sid
+        if raw_ref.lower() in (_EMPTY_IMAGE_TOKENS | _AMBIGUOUS_IMAGE_VERSION_WORDS):
+            conflicts.append(f"invalid {label} boot target {raw_ref}")
+            return None
+        matches = [sid for sid, ver in slots.items() if ver == raw_ref]
+        if len(matches) == 1:
+            return matches[0]
+        conflicts.append(f"unresolved or ambiguous {label} boot image {raw_ref}")
+        return None
+
+    resolved_cur = [resolve_ref(item, "current") for item in current_candidates]
+    if any(item is None for item in resolved_cur) or len(set(resolved_cur)) > 1:
+        if len({item for item in resolved_cur if item is not None}) > 1:
+            conflicts.append("conflicting current boot declarations")
+        current: Optional[str] = None
+    else:
+        current = resolved_cur[0] if resolved_cur else None
+
+    resolved_next = [resolve_ref(item, "next") for item in next_candidates]
+    if any(item is None for item in resolved_next) or len(set(resolved_next)) > 1:
+        if len({item for item in resolved_next if item is not None}) > 1:
+            conflicts.append("conflicting next boot declarations")
+        next_boot: Optional[str] = None
+    else:
+        next_boot = resolved_next[0] if resolved_next else None
+
+    if duplicate_slots:
+        conflicts.append("duplicate system image slot declarations")
+    if unknown_partitions:
+        conflicts.append("unexpected system image partition outside 2-slot layout")
+    if ambiguous_lines:
+        conflicts.append("ambiguous system image output")
+
+    return base_state(
+        slots=slots,
+        empty_slots=tuple(sorted(empty_slots)),
+        current=current,
+        next=next_boot,
+        install_in_progress=install_in_progress,
+        rollback_protected=rollback_protected,
+        duplicate_slots=tuple(duplicate_slots),
+        unknown_partitions=tuple(unknown_partitions),
+        ambiguous_lines=tuple(ambiguous_lines),
+        conflicts=tuple(conflicts),
+    )
+
+
+def decide_bios_auto_image_cleanup(image_state: dict) -> tuple[str, Optional[str], str]:
+    """Safety gate for non-running system image uninstall during BIOS auto-update.
+
+    Returns (decision, target_slot, reason) where decision is one of:
+      - "SKIP": fewer than 2 slots occupied (including explicit empty Slot 2), no uninstall needed
+      - "UNINSTALL": safe to uninstall non-current, non-next slot in standard 2-slot layout
+      - "HOLD": ambiguous/conflicting/unknown-partition/unsafe state; pause device and preserve evidence
+    """
+    if not isinstance(image_state, dict):
+        return ("HOLD", None, "system image state missing")
+    if image_state.get("install_in_progress"):
+        return ("HOLD", None, "system image install in progress")
+    if image_state.get("rollback_protected"):
+        return ("HOLD", None, "system image rollback protection active")
+    if image_state.get("unknown_partitions"):
+        return ("HOLD", None, "unexpected system image partition outside 2-slot layout")
+    if image_state.get("duplicate_slots"):
+        return ("HOLD", None, "duplicate system image slot declarations")
+    if image_state.get("ambiguous_lines"):
+        return ("HOLD", None, "ambiguous system image output")
+    if image_state.get("conflicts"):
+        return ("HOLD", None, str(image_state["conflicts"][0]))
+
+    raw_slots = image_state.get("slots")
+    if not isinstance(raw_slots, dict) or not raw_slots:
+        return ("HOLD", None, "system image slots unavailable")
+    empty_slots = set(image_state.get("empty_slots") or ())
+    if (set(raw_slots) | empty_slots) - _STANDARD_IMAGE_SLOTS:
+        return ("HOLD", None, "unexpected system image partition outside 2-slot layout")
+
+    occupied: dict[str, str] = {}
+    for sid, val in raw_slots.items():
+        if val is None or (isinstance(val, str) and (not val.strip() or val.strip().lower() in _EMPTY_IMAGE_TOKENS)):
+            empty_slots.add(sid)
+        elif (not isinstance(val, str)
+              or val.strip().lower() in _AMBIGUOUS_IMAGE_VERSION_WORDS
+              or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", val.strip()) is None):
+            return ("HOLD", None, "ambiguous system image slot version")
+        else:
+            occupied[sid] = val.strip()
+
+    if set(occupied) & empty_slots:
+        return ("HOLD", None, "conflicting occupied and empty slot state")
+    if not occupied:
+        return ("HOLD", None, "system image slots unavailable")
+
+    current = image_state.get("current")
+    next_boot = image_state.get("next")
+    if current not in _STANDARD_IMAGE_SLOTS or current not in occupied:
+        return ("HOLD", None, "current boot partition unknown")
+    if next_boot not in _STANDARD_IMAGE_SLOTS or next_boot not in occupied:
+        return ("HOLD", None, "next boot partition unknown")
+    if next_boot != current:
+        return ("HOLD", None, "next boot partition differs from current")
+    if len(occupied) < 2:
+        return ("SKIP", None, "single system image installed; no cleanup required")
+    if len(occupied) > 2:
+        return ("HOLD", None, "unexpected number of system image partitions")
+    other_slots = [slot for slot in occupied if slot != current and slot != next_boot]
+    if len(other_slots) != 1:
+        return ("HOLD", None, "unable to identify unique non-running partition")
+    return ("UNINSTALL", other_slots[0], f"safe to uninstall non-running partition {other_slots[0]}")
+
+
 def compare_commands(before: str, after: str) -> CommandsDifference:
     old, old_holds = _parse_commands(before)
     new, new_holds = _parse_commands(after)
     holds = list(old_holds + new_holds)
-    missing_keys = [key for key in old if key not in new]
+    allow_bios_auto_transition = _BIOS_AUTO_UPDATE_ENABLED_KEY in new
+    missing_keys = [
+        key for key in old
+        if key not in new and not (allow_bios_auto_transition and key == _BIOS_AUTO_UPDATE_DISABLED_KEY)
+    ]
     added_keys = [key for key in new if key not in old]
     missing = tuple(old[key][1] for key in missing_keys)
     added = tuple(new[key][1] for key in added_keys)
