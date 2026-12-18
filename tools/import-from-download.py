@@ -28,12 +28,15 @@ TOOLS_DIR = SCRIPT_DIR
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 import _package_common as project_contract
+import cli_args
 
 ROOT = TOOLS_DIR.parent
 DAY0 = ROOT / "DAY0-Prepare"
 DEFAULT_REVIEW_ROOT = ROOT / "package-imports"
 FINISHED_ROOT = ROOT / "Finished-projects"
 MAX_MEMBERS = 500_000
+ARCHIVE_MANIFEST_NAME = "archive-manifest.json"
+MAX_ARCHIVE_MANIFEST_BYTES = 32 * 1024 * 1024
 SAFE_PROJECT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 GLOBAL_SYNC_STATE = Path("99-output-ztp/.sync-code-global.sha256")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -145,20 +148,17 @@ class ImportErrorSafe(RuntimeError):
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description=__doc__, epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "archive", type=Path,
-        help="legacy DAY0 download 或固定根 V3 finished bundle",
+        help="DAY0 download 归档包或固定根 V3 finished bundle",
     )
-    parser.add_argument(
-        "-p", "--project", type=Path,
-        help=(
-            "本地目标项目文件夹；必须是 DAY0-Prepare 的直接子目录；"
-            "名称不一致需确认，已有 release 身份必须匹配源名或目标名"
-        ),
+    cli_args.add_project_arg(
+        parser,
+        help_extra="本地目标项目文件夹（必须是 DAY0-Prepare 的直接子目录；名称不一致需确认）。",
     )
     parser.add_argument(
         "--review-root", type=Path, default=DEFAULT_REVIEW_ROOT,
@@ -176,15 +176,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "不可变记录；legacy download 包不接受此参数"
         ),
     )
-    parser.add_argument(
-        "-y", "--yes", action="store_true",
-        help="源项目名与本地目标名不一致时，明确同意非交互导入",
+    cli_args.add_yes_arg(
+        parser,
+        help_extra="源项目名与本地目标名不一致时，明确同意非交互导入。",
     )
     parser.add_argument(
         "--max-expanded-gib", type=float, default=20.0,
         help="允许的最大展开大小 GiB（默认 20；必须大于 0）",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.project is not None:
+        args.project = Path(args.project)
+    return args
 
 
 def normalized_member_name(value: str) -> str:
@@ -425,6 +428,92 @@ def validate_members(
     return chosen
 
 
+def verify_download_archive_manifest(
+    archive: tarfile.TarFile,
+    members: list[tarfile.TarInfo],
+    max_bytes: int,
+) -> dict[str, Any] | None:
+    """Verify root `archive-manifest.json` fail-closed whenever present (`REQ27`)."""
+    manifest_hits = [
+        m for m in members
+        if safe_non_project_name(m.name) == ARCHIVE_MANIFEST_NAME
+    ]
+    if not manifest_hits:
+        return None
+    if len(manifest_hits) > 1:
+        raise ImportErrorSafe("归档包含重复的 archive-manifest.json")
+    manifest_member = manifest_hits[0]
+    if not manifest_member.isfile():
+        raise ImportErrorSafe("archive-manifest.json 必须是普通文件")
+    if manifest_member.size <= 0 or manifest_member.size > MAX_ARCHIVE_MANIFEST_BYTES:
+        raise ImportErrorSafe(f"archive-manifest.json 大小不合法：{manifest_member.size}")
+    m_stream = archive.extractfile(manifest_member)
+    if m_stream is None:
+        raise ImportErrorSafe("无法读取 archive-manifest.json")
+    with m_stream:
+        manifest_raw = m_stream.read(MAX_ARCHIVE_MANIFEST_BYTES + 1)
+    if len(manifest_raw) != manifest_member.size:
+        raise ImportErrorSafe("archive-manifest.json 读取长度不一致")
+    manifest = _json_object(manifest_raw, ARCHIVE_MANIFEST_NAME)
+    if manifest.get("schema_version") != 1:
+        raise ImportErrorSafe("archive-manifest.json schema_version 不受支持")
+    if not isinstance(manifest.get("services_stopped_before_archive"), bool):
+        raise ImportErrorSafe("archive-manifest.json services_stopped_before_archive 必须是布尔值")
+    rows = manifest.get("files")
+    if not isinstance(rows, list):
+        raise ImportErrorSafe("archive-manifest.json files 必须是数组")
+
+    expected: dict[str, tuple[int, str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ImportErrorSafe("archive-manifest.json 条目格式无效")
+        raw_p = str(row.get("path") or "")
+        norm_p = normalized_member_name(raw_p)
+        if norm_p != raw_p or norm_p == ARCHIVE_MANIFEST_NAME or norm_p in expected:
+            raise ImportErrorSafe(f"archive-manifest.json 包含重复或不安全路径：{raw_p!r}")
+        sz = row.get("size")
+        sha = str(row.get("sha256") or "")
+        if isinstance(sz, bool) or not isinstance(sz, int) or sz < 0 or not SHA256_PATTERN.fullmatch(sha):
+            raise ImportErrorSafe(f"archive-manifest.json 大小或 SHA-256 字段无效：{norm_p}")
+        expected[norm_p] = (sz, sha)
+
+    seen_regular: set[str] = set()
+    expanded_total = 0
+    for member in members:
+        if not member.isfile():
+            continue
+        norm = normalized_member_name(member.name)
+        if norm == ARCHIVE_MANIFEST_NAME:
+            continue
+        if norm in seen_regular:
+            raise ImportErrorSafe(f"archive-manifest.json 校验发现重复普通成员：{norm}")
+        seen_regular.add(norm)
+        if norm not in expected:
+            raise ImportErrorSafe(f"archive-manifest.json 未记录普通成员（疑似被注入）：{norm}")
+        exp_size, exp_sha = expected[norm]
+        if member.size != exp_size:
+            raise ImportErrorSafe(f"archive-manifest.json 成员字节数不匹配（疑似截断或篡改）：{norm}")
+        expanded_total += member.size
+        if expanded_total > max_bytes:
+            raise ImportErrorSafe(f"归档展开总大小超过限制：{expanded_total} > {max_bytes}")
+        stream = archive.extractfile(member)
+        if stream is None:
+            raise ImportErrorSafe(f"archive-manifest.json 无法读取普通成员：{norm}")
+        hasher = hashlib.sha256()
+        read_bytes = 0
+        with stream:
+            while chunk := stream.read(1024 * 1024):
+                hasher.update(chunk)
+                read_bytes += len(chunk)
+        if read_bytes != exp_size or hasher.hexdigest() != exp_sha:
+            raise ImportErrorSafe(f"archive-manifest.json SHA-256 校验失败（成员已损坏或被篡改）：{norm}")
+
+    missing = sorted(set(expected) - seen_regular)
+    if missing:
+        raise ImportErrorSafe(f"archive-manifest.json 记录的成员在归档中缺失：{', '.join(missing)}")
+    return manifest
+
+
 def find_newer_non_project_files(
     members: list[tarfile.TarInfo], projects: set[str], root: Path,
 ) -> list[dict[str, Any]]:
@@ -435,9 +524,11 @@ def find_newer_non_project_files(
         if not member.isfile():
             continue
         name = safe_non_project_name(member.name)
-        if name is None:
+        if name is None or name == ARCHIVE_MANIFEST_NAME:
             continue
         parts = PurePosixPath(name).parts
+        if parts[0] in {"runtime-tree", "service-snapshot"}:
+            continue
         if (len(parts) >= 2 and parts[0] == "DAY0-Prepare"
                 and parts[1] in projects):
             continue
@@ -2098,6 +2189,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ImportErrorSafe(
                     "--finish 只支持 V3 finished bundle；legacy download 包保持原导入语义"
                 )
+            manifest_info = verify_download_archive_manifest(
+                archive, members, int(args.max_expanded_gib * 1024 ** 3),
+            )
             available = project_names(members)
             selected = select_projects(available)
             targets = {
@@ -2123,6 +2217,11 @@ def main(argv: list[str] | None = None) -> int:
             "archive": str(archive_path),
             "review": str(review),
             "mode": "review-only" if args.review_only else "merge-new-only",
+            "archive_manifest_verified": manifest_info is not None,
+            "services_stopped_before_archive": (
+                manifest_info.get("services_stopped_before_archive")
+                if manifest_info is not None else None
+            ),
             "newer_non_project_files": newer_non_project,
             "project_targets": {
                 name: str(target) for name, target in targets.items()
