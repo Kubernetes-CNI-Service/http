@@ -65,6 +65,7 @@ NA_VALUES = {"", "na", "n/a", "none", "null", "-"}
 # infiniband/bringup/ufm-setup-upgrade) is never an infra target
 # (owner 2026-10-19..22).
 INFRA_SERVER_TYPES = frozenset({"server", "server_mgmt"})
+REMOTE_SSH_TIMEOUT = 120
 
 
 class DeployError(RuntimeError):
@@ -569,7 +570,15 @@ def _ssh_options(batch_mode: bool = False) -> list[str]:
 def key_login_works(host: str, username: str, identity: Path | None) -> bool:
     target = f"{_validate_username(username)}@{host}"
     command = ["ssh", *_identity_args(identity), *_ssh_options(True), target, "true"]
-    return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    try:
+        return subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=REMOTE_SSH_TIMEOUT,
+        ).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def find_public_key(identity: Path | None) -> tuple[Path | None, Path | None]:
@@ -629,7 +638,12 @@ def copy_public_key_with_password(
             sshpass, "-d", str(read_fd), ssh_copy_id, "-i", str(public_key),
             "-o", "StrictHostKeyChecking=accept-new", f"{username}@{host}",
         ]
-        return subprocess.run(command, pass_fds=(read_fd,)).returncode == 0
+        try:
+            return subprocess.run(
+                command, pass_fds=(read_fd,), timeout=REMOTE_SSH_TIMEOUT,
+            ).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
     finally:
         os.close(read_fd)
         if write_fd >= 0:
@@ -694,7 +708,9 @@ def prepare_server_access(
         command = [
             "ssh", *_identity_args(identity), *_ssh_options(True), target, "sudo -n true"
         ]
-        check = subprocess.run(command, text=True, capture_output=True)
+        check = subprocess.run(
+            command, text=True, capture_output=True, timeout=REMOTE_SSH_TIMEOUT,
+        )
         if check.returncode != 0:
             if not sys.stdin.isatty():
                 raise DeployError(
@@ -717,14 +733,18 @@ def sudo_password_works(
         "ssh", *_identity_args(identity), *_ssh_options(True), target,
         "sudo -S -k -p '' -v && sudo -k",
     ]
-    result = subprocess.run(
-        command,
-        input=password + "\n",
-        text=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return result.returncode == 0
+    try:
+        result = subprocess.run(
+            command,
+            input=password + "\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=REMOTE_SSH_TIMEOUT,
+        )
+        return result.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def confirm_teardown_targets(
@@ -769,10 +789,15 @@ def deploy_server(
     scp_base = ["scp", *_identity_args(identity), *_ssh_options(True)]
     client_log.parent.mkdir(parents=True, exist_ok=True)
     with client_log.open("a", encoding="utf-8") as log_stream:
-        def logged_run(command: list[str], input_text: str | None = None) -> None:
+        def logged_run(
+            command: list[str],
+            input_text: str | None = None,
+            *,
+            timeout: int = REMOTE_SSH_TIMEOUT,
+        ) -> None:
             subprocess.run(
                 command, check=True, text=True, stdout=log_stream,
-                stderr=subprocess.STDOUT, input=input_text,
+                stderr=subprocess.STDOUT, input=input_text, timeout=timeout,
             )
 
         log_stream.write(
@@ -780,7 +805,7 @@ def deploy_server(
         )
         home_result = subprocess.run(
             [*ssh_base, target, "printf '%s' \"$HOME\""],
-            check=True, text=True, capture_output=True,
+            check=True, text=True, capture_output=True, timeout=REMOTE_SSH_TIMEOUT,
         )
         if home_result.stderr:
             log_stream.write(home_result.stderr)
@@ -1082,7 +1107,7 @@ def main() -> int:
                 preferred_identity = identity
                 preferred_username_confirmed = True
                 accesses.append((server, username, identity, client_log, needs_sudo_password))
-            except (DeployError, subprocess.CalledProcessError, OSError) as exc:
+            except (DeployError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
                 message = f"{server['hostname']} ({server['address']}): {exc}"
                 client_log.write_text(f"AUTH/PREFLIGHT ERROR: {message}\n", encoding="utf-8")
                 failures.append(message)
@@ -1178,7 +1203,7 @@ def main() -> int:
                             f"{action} 执行完成；"
                             f"日志：{client_log}"
                         )
-                    except (DeployError, subprocess.CalledProcessError, OSError) as exc:
+                    except (DeployError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
                         message = f"{server['hostname']} ({server['address']}): {exc}"
                         with client_log.open("a", encoding="utf-8") as log_stream:
                             log_stream.write(
@@ -1207,7 +1232,7 @@ def main() -> int:
                 print(f"  - {failure}", file=sys.stderr)
             return 1
         return 0
-    except (DeployError, OSError, subprocess.CalledProcessError) as exc:
+    except (DeployError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Prepare an Ubuntu 22.04/24.04 infra host: management server (--mgmt) or deployed client.
 
-The active entry; infra-setup.sh is kept (保留) but no caller runs it.  The command line keeps the
-shell script's options and adds the check/apply contract shared with ufm-setup-upgrade and
+The sole host setup entry (.18 K4 retired infra-setup.sh).  The command line supports check/apply
+shared with ufm-setup-upgrade and
 initial-setup: without --apply every stage only reads, decides and prints `WOULD APPLY: <action>`;
 --apply asks once before the first change (--yes: never).  Exit 0: already in the desired state
 (or the changes were applied); 3 (EXIT_PENDING): check mode found changes; 1: failure or not
@@ -102,8 +102,11 @@ FLAG_NAMES = {
     "--recover-monitor-authority": "recover", "--apply": "apply", "--yes": "yes",
 }
 
-CONTROL_AUTH_SOURCE_SHA256 = "f5cea5266ab808250b718250a8a73d7d6f6452a199b97fa500643d7ed9e988db"
+CONTROL_AUTH_SOURCE_SHA256 = "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
+CONTROL_AUTH_CORE_SOURCE_SHA256 = "b915ae8d0db996bc69fbfd85e8addb24f9ce93942bfc4a69db9a2a0aea660510"
 CONTROL_AUTH_HELPER = "/usr/local/lib/http-ztp/control-auth.py"
+CONTROL_AUTH_CORE_HELPER = "/usr/local/lib/http-ztp/control_auth.py"
+DEPENDENCIES_JSON_NAME = "dependencies.json"
 MONITOR_AUTHORITY_RECOVERY_WARNING = "WARNING: explicit Monitor authority recovery reset invalid cache state; review the accepted www-data denial residual."  # noqa: E501
 MONITOR_DECISION_TOKENS = (
     "attest-valid",
@@ -155,6 +158,56 @@ APACHE_PACKAGES = ("apache2", "apache2-utils", "ssl-cert")
 APACHE_AUTH_MODULES = ("auth_basic", "authn_file", "authn_core", "authz_user", "authz_core", "env",
                        "alias", "cgid", "headers")
 MGMT_CACHE_PACKAGES = BASE_PACKAGES + COMMON_PACKAGES + ZTP_DEPENDENCY_PACKAGES + OPTIONAL_SERVICE_PACKAGES
+
+
+def load_apt_sets_from_dependencies(dep_file: Path | str | None = None) -> dict[str, tuple[str, ...]]:
+    """Read `apt_sets.{base,common,ztp,optional-services}` directly from `infra/dependencies.json`."""
+    path = Path(dep_file) if dep_file is not None else (SCRIPT_DIR / DEPENDENCIES_JSON_NAME)
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError(f"cannot parse {path}: {exc}") from exc
+    if not isinstance(table, dict) or not isinstance(table.get("apt_sets"), dict):
+        raise ValueError(f"{path} lacks apt_sets mapping")
+    apt_sets = table["apt_sets"]
+    resolved: dict[str, tuple[str, ...]] = {}
+    for key, out_key in (
+        ("base", "base"),
+        ("common", "common"),
+        ("ztp", "ztp"),
+        ("optional-services", "optional_services"),
+    ):
+        row = apt_sets.get(key)
+        packages = row.get("packages") if isinstance(row, dict) else None
+        if (
+            not isinstance(packages, list)
+            or not packages
+            or any(not isinstance(pkg, str) or not pkg.strip() for pkg in packages)
+        ):
+            raise ValueError(f"{path} apt_sets.{key}.packages must be a non-empty string list")
+        resolved[out_key] = tuple(packages)
+    resolved["apache"] = tuple(
+        pkg for pkg in resolved["optional_services"] if pkg != "isc-dhcp-server"
+    )
+    resolved["mgmt_cache"] = tuple(
+        dict.fromkeys(
+            resolved["base"]
+            + resolved["common"]
+            + resolved["ztp"]
+            + resolved["optional_services"]
+        )
+    )
+    return resolved
+
+
+if (SCRIPT_DIR / DEPENDENCIES_JSON_NAME).is_file():
+    _APT_TABLE = load_apt_sets_from_dependencies(SCRIPT_DIR / DEPENDENCIES_JSON_NAME)
+    BASE_PACKAGES = _APT_TABLE["base"]
+    COMMON_PACKAGES = _APT_TABLE["common"]
+    ZTP_DEPENDENCY_PACKAGES = _APT_TABLE["ztp"]
+    OPTIONAL_SERVICE_PACKAGES = _APT_TABLE["optional_services"]
+    APACHE_PACKAGES = _APT_TABLE["apache"]
+    MGMT_CACHE_PACKAGES = _APT_TABLE["mgmt_cache"]
 # R-036/P054: an installed Docker CE satisfies the common docker.io.  Only these four dpkg package states
 # decide (never a docker on PATH, DOCKER_HOST/context or a running daemon); one fixed read-only query.
 DOCKER_ENGINE_PACKAGES = ("docker.io", "docker-ce", "docker-ce-cli", "containerd.io")
@@ -197,102 +250,225 @@ APT_SUMMARY_RE = re.compile(
 RUNTIME_SCALARS = ("http_server", "local_http_enabled", "time_zone")
 RUNTIME_ARRAYS = ("dns_servers", "ntp_servers")
 
-# DAY0 load pins the SHA-256 of these exact bytes before Apache may start; keep them identical
-# to infra/docker/apache-ztp.conf (the historical "infra-setup.sh" marker is part of the bytes).
-APACHE_PUBLIC_BOUNDARY = r'''# Managed by http/infra/infra-setup.sh.  Keep the marker and bytes stable:
-# DAY0 load verifies this exact policy before Apache can be started.
-# HTTP-ZTP-PUBLIC-BOUNDARY-V2
+def _load_apache_boundary_module(base_dir: Path | None = None):
+    candidates = []
+    if base_dir is not None:
+        candidates.append(Path(base_dir) / "apache/boundary.py")
+    candidates.append(SCRIPT_DIR / "apache/boundary.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            import importlib.util
 
-# Direct URLs remain usable, but Apache must not enumerate DocumentRoot.
-<Directory "/var/www/html">
-    Options -Indexes
+            spec = importlib.util.spec_from_file_location("http_infra_apache_boundary", candidate)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+    raise FileNotFoundError("infra/apache/boundary.py is missing")
 
-    <FilesMatch "(?i)\.(?:py|pyc|pyo|cgi|log)$">
-        Require all denied
-    </FilesMatch>
 
-    <FilesMatch "(?i)(?:manifest|current-release\.json|\.setup_manifest|\.ztp-prefix-publication\.json|\.deployment\.lock)">
-        Require all denied
-    </FilesMatch>
+def render_apache_public_boundary(
+    http_root: Path | str,
+    *,
+    ztp_url_prefix: str = "/ztp",
+    source_dir: Path | None = None,
+) -> str:
+    """Render the Native dynamic `<HTTP_ROOT>` Apache Alias allowlist via `infra/apache/boundary.py`."""
+    mod = _load_apache_boundary_module(source_dir)
+    return mod.render_apache_public_boundary(http_root, ztp_url_prefix=ztp_url_prefix)
 
-    <FilesMatch "(?i)(?:01-global\.yaml|02-devices_config\.csv|02-dhcp-subnet_config\.csv|dhcpd(?:_[^/]*)?\.(?:conf|hosts)|p2p-air\.json)">
-        Require all denied
-    </FilesMatch>
-</Directory>
 
-# The Monitor landing page is the browser authentication entry point.  The
-# browser reuses this Basic-auth protection space for subsequent control calls,
-# while Apache still authenticates every request server-side.
-<Directory "/var/www/html/monitor">
-    <Files "monitor.html">
-        AuthType Basic
-        AuthName "HTTP ZTP Monitor Control"
-        AuthBasicProvider file
-        AuthUserFile /etc/http-ztp/control-users.htpasswd
-        Require user nvis cumulus
-        Header always set Cache-Control "no-store"
-    </Files>
-</Directory>
+class MstMappingError(ValueError):
+    """Ambiguous or invalid PCI BDF <-> /dev/mst/mt* identity mapping."""
 
-# Bind both canonical and compatibility URLs to the same three exact CGI
-# filesystem targets.  Anchors plus AcceptPathInfo Off reject suffix paths.
-ScriptAliasMatch "^/monitor/control/ztp-monitor$" "/usr/lib/cgi-bin/ztp-monitor-control"
-ScriptAliasMatch "^/monitor/control/switch-collection$" "/usr/lib/cgi-bin/switch-collection-control"
-ScriptAliasMatch "^/monitor/control/manual-ztp$" "/usr/lib/cgi-bin/manual-ztp-control"
 
-<Directory "/usr/lib/cgi-bin">
-    <FilesMatch "^(?:ztp-monitor-control|switch-collection-control|manual-ztp-control)$">
-        AuthType Basic
-        AuthName "HTTP ZTP Monitor Control"
-        AuthBasicProvider file
-        AuthUserFile /etc/http-ztp/control-users.htpasswd
-        Require user nvis cumulus
-        SetEnv CONTROL_REQUIRE_AUTH 1
-        AcceptPathInfo Off
-        Header always set Cache-Control "no-store"
-    </FilesMatch>
-</Directory>
+PCI_BDF_TOKEN_RE = re.compile(
+    r"^(?:([0-9a-fA-F]{4,8}):)?([0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])$"
+)
+PCI_BDF_FN0_RE = re.compile(
+    r"^(?:([0-9a-fA-F]{4,8}):)?([0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.0)$"
+)
+MST_NODE_RE = re.compile(r"/dev/mst/mt[0-9A-Za-z_.]+")
+MST_COMPANION_RE = re.compile(r"^(/dev/mst/mt[0-9A-Za-z]+)_(pciconf|pci_cr)(\d+(?:\.\d+)?)$")
 
-# Authenticate the canonical and legacy URL spaces as well as their rejected
-# PATH_INFO variants, so an invalid suffix can never bypass the challenge.
-<LocationMatch "^/(?:monitor/control/(?:ztp-monitor|switch-collection|manual-ztp)|cgi-bin/(?:ztp-monitor-control|switch-collection-control|manual-ztp-control))(?:/.*)?$">
-    AuthType Basic
-    AuthName "HTTP ZTP Monitor Control"
-    AuthBasicProvider file
-    AuthUserFile /etc/http-ztp/control-users.htpasswd
-    Require user nvis cumulus
-    SetEnv CONTROL_REQUIRE_AUTH 1
-    AcceptPathInfo Off
-    Header always set Cache-Control "no-store"
-</LocationMatch>
 
-# Protect the real filesystem targets even when another URL maps to them.
-<DirectoryMatch "^/var/www/html/(?:DAY0-Prepare|monitor/status|ztp/(?:status|backup|optimize)|ztp/config/(?:isc-dhcp-server|cumulus/template|nvos/template))(?:/|$)">
-    Require all denied
-</DirectoryMatch>
+def normalize_pci_bdf(raw: str) -> tuple[str, bool]:
+    """Return `(canonical_domain_bdf, had_explicit_domain)`."""
+    match = PCI_BDF_TOKEN_RE.fullmatch(raw.strip())
+    if match is None:
+        raise MstMappingError(f"invalid PCI BDF: {raw!r}")
+    domain, bdf = match.group(1), match.group(2).lower()
+    if domain is None:
+        return f"0000:{bdf}", False
+    return f"{domain.lower()}:{bdf}", True
 
-# URL-space rules cover setup aliases and arbitrary ztp_url_prefix links.  A
-# segment match is deliberate: infra does not know the selected prefix.
-<LocationMatch "(?i)(?:^|/)(?:DAY0-Prepare|status|backup|optimize|monitor/ztp-status|config/(?:isc-dhcp-server|cumulus/template|nvos/template))(?:/|$)">
-    Require all denied
-</LocationMatch>
 
-# Deny executable source and logs even if a future symlink publishes one
-# outside the protected directory prefixes.
-<LocationMatch "(?i)(?:^|/)[^/]*\.(?:py|pyc|pyo|cgi|log)(?:/|$)">
-    Require all denied
-</LocationMatch>
+def parse_bluefield_pci_devices(lspci_text: str) -> list[str]:
+    """Extract canonical domain-preserved function-.0 PCI BDFs for BlueField-3 cards (`lspci -D`)."""
+    devices: list[str] = []
+    for line in lspci_text.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        if not re.search(r"MT43244 BlueField", line, re.IGNORECASE):
+            continue
+        if PCI_BDF_FN0_RE.fullmatch(tokens[0]) is None:
+            continue
+        bdf, _explicit = normalize_pci_bdf(tokens[0])
+        if bdf in devices:
+            raise MstMappingError(f"duplicate BlueField PCI address in lspci output: {bdf}")
+        devices.append(bdf)
+    return devices
 
-# Release manifests and host-local deployment state are never public assets.
-<LocationMatch "(?i)(?:^|/)(?:[^/]*manifest[^/]*|current-release\.json|\.setup_manifest|\.ztp-prefix-publication\.json|\.deployment\.lock)(?:/|$)">
-    Require all denied
-</LocationMatch>
 
-# Protect declarative inputs and DHCP runtime files wherever they are linked.
-<LocationMatch "(?i)(?:^|/)(?:01-global\.yaml|02-devices_config\.csv|02-dhcp-subnet_config\.csv|dhcpd(?:_[^/]*)?\.(?:conf|hosts)|p2p-air\.json)(?:/|$)">
-    Require all denied
-</LocationMatch>
-'''
+def _select_companion_mst_node(nodes: list[str], bdf: str) -> str:
+    """Allow at most one physical MST card (`_pciconfN` + optional `_pci_crN`) per PCI BDF."""
+    unique = list(dict.fromkeys(nodes))
+    if len(unique) == 1:
+        return unique[0]
+    parsed = [MST_COMPANION_RE.fullmatch(node) for node in unique]
+    if any(item is None for item in parsed):
+        raise MstMappingError(f"PCI {bdf} maps to multiple unrelated MST nodes: {unique}")
+    prefixes = {(item.group(1), item.group(3)) for item in parsed if item is not None}
+    kinds = [item.group(2) for item in parsed if item is not None]
+    if len(prefixes) != 1 or len(kinds) != len(set(kinds)):
+        raise MstMappingError(f"PCI {bdf} maps to multiple distinct MST devices: {unique}")
+    for node, item in zip(unique, parsed):
+        if item is not None and item.group(2) == "pciconf":
+            return node
+    return unique[0]
+
+
+def parse_mst_pci_map(status_text: str, expected_pcis: tuple | list = ()) -> dict[str, str]:
+    """Strictly map `PCI BDF <-> /dev/mst/mt...` 1-to-1 by device record boundaries."""
+    expected_norm = [normalize_pci_bdf(p)[0] for p in expected_pcis]
+    short_counts: dict[str, int] = {}
+    short_to_full: dict[str, str] = {}
+    for full in expected_norm:
+        short = full.split(":", 1)[1]
+        short_counts[short] = short_counts.get(short, 0) + 1
+        short_to_full[short] = full
+
+    records: list[tuple[list[str], list[tuple[str, bool]]]] = []
+    current_nodes: list[str] | None = None
+    current_bdfs: list[tuple[str, bool]] = []
+    current_is_stanza = False
+
+    def flush_record() -> None:
+        nonlocal current_nodes, current_bdfs, current_is_stanza
+        if current_nodes is not None:
+            records.append((current_nodes, current_bdfs))
+        current_nodes = None
+        current_bdfs = []
+        current_is_stanza = False
+
+    def extract_bdfs_from_line(text: str) -> list[tuple[str, bool]]:
+        found: list[tuple[str, bool]] = []
+        for match in re.finditer(
+            r"domain:bus:dev\.fn=([0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]"
+            r"|[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])",
+            text,
+        ):
+            found.append(normalize_pci_bdf(match.group(1)))
+        if found:
+            return found
+        for tok in text.split():
+            cleaned = tok.strip(",;()")
+            if PCI_BDF_TOKEN_RE.fullmatch(cleaned):
+                found.append(normalize_pci_bdf(cleaned))
+        return found
+
+    for raw_line in status_text.splitlines():
+        if not raw_line.strip():
+            flush_record()
+            continue
+        is_indented = raw_line[:1] in (" ", "\t")
+        mst_matches = MST_NODE_RE.findall(raw_line)
+        if mst_matches:
+            flush_record()
+            line_bdfs = extract_bdfs_from_line(raw_line)
+            current_nodes = list(mst_matches)
+            current_bdfs = list(line_bdfs)
+            current_is_stanza = not line_bdfs and not is_indented
+            if not current_is_stanza:
+                flush_record()
+        elif is_indented and current_nodes is not None and current_is_stanza:
+            current_bdfs.extend(extract_bdfs_from_line(raw_line))
+        elif not is_indented:
+            flush_record()
+    flush_record()
+
+    node_to_bdf: dict[str, str] = {}
+    bdf_to_nodes: dict[str, list[str]] = {}
+    for nodes, bdfs in records:
+        if not nodes or not bdfs:
+            continue
+        if len(set(nodes)) > 1:
+            raise MstMappingError(f"single MST record contains multiple nodes: {nodes}")
+        resolved_bdfs: set[str] = set()
+        for norm_bdf, explicit_domain in bdfs:
+            short = norm_bdf.split(":", 1)[1]
+            if not explicit_domain:
+                if short_counts.get(short, 0) > 1:
+                    raise MstMappingError(
+                        f"domain-less PCI {short} in mst status is ambiguous across PCI domains"
+                    )
+                if short in short_to_full:
+                    norm_bdf = short_to_full[short]
+            resolved_bdfs.add(norm_bdf)
+        if len(resolved_bdfs) != 1:
+            raise MstMappingError(f"MST record {nodes[0]} has ambiguous PCI BDFs: {sorted(resolved_bdfs)}")
+        bdf = next(iter(resolved_bdfs))
+        node = nodes[0]
+        if node in node_to_bdf and node_to_bdf[node] != bdf:
+            raise MstMappingError(
+                f"MST device {node} claims multiple PCI addresses: {node_to_bdf[node]} and {bdf}"
+            )
+        node_to_bdf[node] = bdf
+        bdf_to_nodes.setdefault(bdf, []).append(node)
+
+    mapping: dict[str, str] = {}
+    for bdf, nodes in bdf_to_nodes.items():
+        mapping[bdf] = _select_companion_mst_node(nodes, bdf)
+    if len(set(mapping.values())) != len(mapping):
+        raise MstMappingError(f"non-unique PCI-to-MST assignment: {mapping}")
+    return mapping
+
+
+def parse_mlxconfig_offload_engine(query_text: str) -> tuple[str, str]:
+    """Return `(current_value, next_boot_value)` for `INTERNAL_CPU_OFFLOAD_ENGINE` from `mlxconfig q`.
+
+    Reads the `Current` column (first status column in 1/2-column `mlxconfig q`, or second status
+    column when `Default` precedes `Current` in 3-column `mlxconfig -e q`), never `[-1]` Next-Boot.
+    """
+    has_default_column = False
+    for line in query_text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("configurations:"):
+            rest = stripped.split(":", 1)[1].lower()
+            if "default" in rest and "current" in rest and rest.index("default") < rest.index("current"):
+                has_default_column = True
+            continue
+        tokens = stripped.split()
+        if not tokens:
+            continue
+        param_idx = next(
+            (i for i, tok in enumerate(tokens) if "internal_cpu_offload_engine" in tok.casefold()),
+            None,
+        )
+        if param_idx is None:
+            continue
+        values = tokens[param_idx + 1 :]
+        if not values:
+            return "", ""
+        if len(values) == 1:
+            return values[0], values[0]
+        if len(values) >= 3 or has_default_column:
+            current = values[1]
+            next_boot = values[2] if len(values) >= 3 else values[-1]
+            return current, next_boot
+        return values[0], values[1]
+    return "", ""
 
 
 class SetupExit(Exception):
@@ -353,6 +529,15 @@ def canonical_single_link_executable(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) and info.st_nlink == 1
+
+
+def canonical_single_link_regular(path: Path) -> bool:
+    """[[ -f && ! -L && -r ]] and a link count of exactly one."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.R_OK) and info.st_nlink == 1
 
 
 def write_atomic(path: Path, text: str, mode: int, prefix: str | None = None) -> None:
@@ -525,9 +710,30 @@ class InfraSetup:
             self.runtime_dir = Path(os.path.abspath(source_dir))
         self.mgmt_http_root = Path(os.path.realpath(os.path.join(source_dir, "..")))
         self.control_auth_source = self.mgmt_http_root / "tools/control-auth.py"
+        self.control_auth_core_source = self.mgmt_http_root / "tools/control_auth.py"
+        self.ztp_url_prefix = "/ztp"
         self.apps_root = self.mgmt_http_root / "apps"
         self.apps_dir: Path | None = None
         self.public_status_file = self.runtime_dir / "infra-status"
+        self.base_packages = BASE_PACKAGES
+        self.common_packages = COMMON_PACKAGES
+        self.ztp_dependency_packages = ZTP_DEPENDENCY_PACKAGES
+        self.optional_service_packages = OPTIONAL_SERVICE_PACKAGES
+        self.apache_packages = APACHE_PACKAGES
+        self.mgmt_cache_packages = MGMT_CACHE_PACKAGES
+        for dep_candidate in (
+            self.source_dir / DEPENDENCIES_JSON_NAME,
+            self.mgmt_http_root / "infra" / DEPENDENCIES_JSON_NAME,
+        ):
+            if os.path.lexists(dep_candidate):
+                loaded = load_apt_sets_from_dependencies(dep_candidate)
+                self.base_packages = loaded["base"]
+                self.common_packages = loaded["common"]
+                self.ztp_dependency_packages = loaded["ztp"]
+                self.optional_service_packages = loaded["optional_services"]
+                self.apache_packages = loaded["apache"]
+                self.mgmt_cache_packages = loaded["mgmt_cache"]
+                break
 
     # ------------------------------------------------------------- output
     def to_log(self, text: str) -> None:
@@ -867,12 +1073,18 @@ class InfraSetup:
         if not self.apply:
             # The apply run checks these only after Apache is stopped; here they are read-only.
             helper = host_path(CONTROL_AUTH_HELPER)
+            core_helper = host_path(CONTROL_AUTH_CORE_HELPER)
             problem = ""
             if (not canonical_single_link_executable(self.control_auth_source)
-                    or sha256_file(self.control_auth_source) != CONTROL_AUTH_SOURCE_SHA256):
-                problem = "recovery requires the pinned canonical sibling tools/control-auth.py"
-            elif not canonical_single_link_executable(helper) or sha256_file(helper) != CONTROL_AUTH_SOURCE_SHA256:
-                problem = "the installed recovery helper is missing, unsafe or not the pinned version"
+                    or sha256_file(self.control_auth_source) != CONTROL_AUTH_SOURCE_SHA256
+                    or not canonical_single_link_regular(self.control_auth_core_source)
+                    or sha256_file(self.control_auth_core_source) != CONTROL_AUTH_CORE_SOURCE_SHA256):
+                problem = "recovery requires the pinned canonical sibling tools/control-auth.py and tools/control_auth.py"
+            elif (not canonical_single_link_executable(helper)
+                  or sha256_file(helper) != CONTROL_AUTH_SOURCE_SHA256
+                  or not canonical_single_link_regular(core_helper)
+                  or sha256_file(core_helper) != CONTROL_AUTH_CORE_SOURCE_SHA256):
+                problem = "the installed recovery helper pair is missing, unsafe or not the pinned version"
             elif not self.succeeds_visible([helper, "validate"]):
                 problem = "Monitor credentials are invalid"
             if problem:
@@ -898,12 +1110,26 @@ class InfraSetup:
         if sha256_file(self.control_auth_source) != CONTROL_AUTH_SOURCE_SHA256:
             self.stderr_line("ERROR: recovery helper source hash mismatch; Apache remains stopped.")
             return 1
+        if not canonical_single_link_regular(self.control_auth_core_source):
+            self.stderr_line("ERROR: recovery requires canonical sibling tools/control_auth.py; "
+                             "Apache remains stopped.")
+            return 1
+        if sha256_file(self.control_auth_core_source) != CONTROL_AUTH_CORE_SOURCE_SHA256:
+            self.stderr_line("ERROR: recovery core source hash mismatch; Apache remains stopped.")
+            return 1
         helper = host_path(CONTROL_AUTH_HELPER)
+        core_helper = host_path(CONTROL_AUTH_CORE_HELPER)
         if not canonical_single_link_executable(helper):
             self.stderr_line("ERROR: installed recovery helper is missing or unsafe; Apache remains stopped.")
             return 1
         if sha256_file(helper) != CONTROL_AUTH_SOURCE_SHA256:
             self.stderr_line("ERROR: installed recovery helper hash mismatch; Apache remains stopped.")
+            return 1
+        if not canonical_single_link_regular(core_helper):
+            self.stderr_line("ERROR: installed recovery core module is missing or unsafe; Apache remains stopped.")
+            return 1
+        if sha256_file(core_helper) != CONTROL_AUTH_CORE_SOURCE_SHA256:
+            self.stderr_line("ERROR: installed recovery core module hash mismatch; Apache remains stopped.")
             return 1
         if not self.succeeds_visible([helper, "validate"]):
             self.stderr_line("ERROR: Monitor credentials are invalid; Apache remains stopped.")
@@ -1036,7 +1262,24 @@ class InfraSetup:
             for item in errors:
                 print(f"ERROR: {global_file}: {item}", file=sys.stderr)
             raise SetupExit(1)
-        return {"dns": dns or None, "ntp": ntp or None, "timezone": zone or None, "path": str(global_file)}
+        ztp_prefix = "/ztp"
+        mgmt = common.get("mgmt") if isinstance(common, dict) else None
+        ztp_cfg = mgmt.get("ztp") if isinstance(mgmt, dict) else None
+        if isinstance(ztp_cfg, dict) and ztp_cfg.get("ztp_url_prefix") is not None:
+            try:
+                ztp_prefix = _load_apache_boundary_module(self.source_dir).validate_ztp_url_prefix(
+                    ztp_cfg["ztp_url_prefix"]
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"ERROR: {global_file}: {exc}", file=sys.stderr)
+                raise SetupExit(1) from exc
+        return {
+            "dns": dns or None,
+            "ntp": ntp or None,
+            "timezone": zone or None,
+            "ztp_url_prefix": ztp_prefix,
+            "path": str(global_file),
+        }
 
     def resolve_inputs(self) -> None:
         self.load_neutral_defaults()
@@ -1051,11 +1294,13 @@ class InfraSetup:
             self.dns_servers = runtime.get("dns_servers", neutral_dns)
             self.ntp_servers = runtime.get("ntp_servers", neutral_ntp)
             self.time_zone = runtime.get("time_zone", neutral_zone)
+            self.ztp_url_prefix = "/ztp"
             self.input_note = ("infra-runtime.conf" if runtime else "infra-neutral.conf") + " (no 01-global.yaml)"
         else:
             self.dns_servers = settings["dns"] if settings["dns"] is not None else neutral_dns
             self.ntp_servers = settings["ntp"] if settings["ntp"] is not None else neutral_ntp
             self.time_zone = settings["timezone"] if settings["timezone"] is not None else neutral_zone
+            self.ztp_url_prefix = settings.get("ztp_url_prefix") or "/ztp"
             self.input_note = settings["path"]
             stale = [label for label, key, mine in (("DNS", "dns_servers", self.dns_servers),
                                                     ("NTP", "ntp_servers", self.ntp_servers),
@@ -1569,6 +1814,13 @@ class InfraSetup:
             if sha256_file(self.control_auth_source) != CONTROL_AUTH_SOURCE_SHA256:
                 print(f"ERROR: Control auth helper source hash mismatch: {self.control_auth_source}", file=sys.stderr)
                 raise SetupExit(1)
+            if not canonical_single_link_regular(self.control_auth_core_source):
+                print(f"ERROR: --mgmt requires canonical sibling tools/control_auth.py: {self.control_auth_core_source}",
+                      file=sys.stderr)
+                raise SetupExit(1)
+            if sha256_file(self.control_auth_core_source) != CONTROL_AUTH_CORE_SOURCE_SHA256:
+                print(f"ERROR: Control auth core source hash mismatch: {self.control_auth_core_source}", file=sys.stderr)
+                raise SetupExit(1)
         if not is_root():
             print(f"ERROR: {ENTRY} must be run as root.", file=sys.stderr)
             raise SetupExit(1)
@@ -1652,6 +1904,94 @@ class InfraSetup:
         if self.mgmt:
             self.apps_dir = self.apps_root / self.repo_relative_path
 
+    def operator_home_traversal_targets(self) -> tuple[Path | None, list[Path]]:
+        """Identify `<HOST_ROOT>/home/<operator>` (0750) and restricted ancestors needing `u:www-data:x`."""
+        http_real = Path(os.path.realpath(str(self.mgmt_http_root)))
+        root_real = Path(os.path.realpath(str(HOST_ROOT)))
+        if str(root_real) == "/":
+            canon_root = str(http_real)
+        else:
+            try:
+                canon_root = "/" + http_real.relative_to(root_real).as_posix()
+            except ValueError:
+                canon_root = canonical(self.mgmt_http_root)
+        if canon_root == "/root" or canon_root.startswith("/root/"):
+            self.fail(
+                f"HTTP tree must not reside under /root ({canon_root}); "
+                "relocate to /home/<operator>/http or /srv/http-ztp."
+            )
+        home_raw = host_path("/home")
+        home_base = Path(os.path.realpath(str(home_raw))) if os.path.exists(home_raw) else Path(os.path.abspath(str(home_raw)))
+        try:
+            rel = http_real.relative_to(home_base)
+        except ValueError:
+            return None, []
+        if len(rel.parts) < 2:
+            return None, []
+        home_dir = home_base / rel.parts[0]
+        acl_targets = [home_dir]
+        cursor = home_dir
+        for part in rel.parts[1:-1]:
+            cursor = cursor / part
+            try:
+                if (stat.S_IMODE(os.stat(cursor).st_mode) & 0o001) == 0:
+                    acl_targets.append(cursor)
+            except OSError:
+                pass
+        return home_dir, acl_targets
+
+    def has_www_data_traverse_acl(self, directory: Path) -> bool:
+        if not self.has("getfacl"):
+            return False
+        result = self.run(["getfacl", "-ce", str(directory)], check=False, capture=True, quiet=True)
+        if result.returncode != 0:
+            return False
+        return any(line.strip() == "user:www-data:--x" for line in result.stdout.splitlines())
+
+    def ensure_operator_home_traversal(self, *, require_acl: bool = False) -> None:
+        home_dir, acl_targets = self.operator_home_traversal_targets()
+        if home_dir is not None:
+            try:
+                home_mode = stat.S_IMODE(os.stat(home_dir).st_mode)
+            except OSError:
+                home_mode = -1
+            if home_mode != 0o750:
+                shown = format(home_mode, "o") if home_mode >= 0 else "unknown"
+                self.warn(f"Operator home {canonical(home_dir)} has mode {shown}; setting 0750 for privacy.")
+                if self.change(f"chmod 0750 {canonical(home_dir)} (operator home privacy)"):
+                    os.chmod(home_dir, 0o750)
+                    self.success(f"Operator home {canonical(home_dir)} mode set to 0750.")
+        if not acl_targets or (not require_acl and not user_exists("www-data")):
+            return
+        for target_dir in acl_targets:
+            if self.has_www_data_traverse_acl(target_dir):
+                continue
+            if self.change(f"setfacl -m u:www-data:x {canonical(target_dir)} (Apache minimal traverse ACL)"):
+                if not self.has("setfacl"):
+                    self.install_recorded(["acl"])
+                self.run(["setfacl", "-m", "u:www-data:x", str(target_dir)])
+                self.success(f"Granted minimal www-data:x traverse ACL on {canonical(target_dir)}.")
+
+    def rendered_apache_public_boundary(self) -> str:
+        http_real = Path(os.path.realpath(str(self.mgmt_http_root)))
+        root_real = Path(os.path.realpath(str(HOST_ROOT)))
+        if str(root_real) == "/":
+            bound_root = str(http_real)
+        else:
+            try:
+                bound_root = "/" + http_real.relative_to(root_real).as_posix()
+            except ValueError:
+                bound_root = canonical(self.mgmt_http_root)
+        try:
+            return render_apache_public_boundary(
+                bound_root,
+                ztp_url_prefix=self.ztp_url_prefix,
+                source_dir=self.source_dir,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            self.fail(f"Cannot render Native Apache Alias boundary: {exc}")
+            raise AssertionError("unreachable")
+
     def preflight(self) -> None:
         self.print_section("Preflight Checks")
         self.success(f"OS check passed: {self.pretty_name} ({self.arch})")
@@ -1661,17 +2001,18 @@ class InfraSetup:
             self.warn(f"infra-runtime.conf {label} differs from 01-global.yaml; using 01-global.yaml.")
         self.ensure_local_hostname_resolution()
         if self.mgmt:
+            self.ensure_operator_home_traversal(require_acl=False)
             try:
                 mode = format(stat.S_IMODE(os.stat(self.mgmt_http_root).st_mode), "o")
             except OSError:
                 mode = ""
             if mode != "755":
-                self.warn(f"HTTP document root {self.mgmt_http_root} has mode {mode or 'unknown'}; Apache needs 0755.")
-                if self.change(f"chmod 0755 {self.mgmt_http_root} (HTTP document root traversal)"):
+                self.warn(f"HTTP tree root {self.mgmt_http_root} has mode {mode or 'unknown'}; Apache needs 0755.")
+                if self.change(f"chmod 0755 {self.mgmt_http_root} (HTTP tree traversal)"):
                     os.chmod(self.mgmt_http_root, 0o755)
-                    self.success("HTTP document root permissions set to 0755.")
+                    self.success("HTTP tree root permissions set to 0755.")
             else:
-                self.success("HTTP document root permissions already allow Apache traversal.")
+                self.success("HTTP tree root permissions already allow Apache traversal.")
             if self.offline:
                 packages = self.apps_dir / "Packages.gz"
                 if packages.is_file() and packages.stat().st_size > 0:
@@ -1698,21 +2039,21 @@ class InfraSetup:
                 self.success("Offline mode: reusing the packaged repository without Internet downloads.")
                 return
             action = (f"refresh APT indexes and cache the offline package closure "
-                      f"({len(MGMT_CACHE_PACKAGES)} packages) into {self.apps_dir}")
+                      f"({len(self.mgmt_cache_packages)} packages) into {self.apps_dir}")
             gap = "" if self.apply else self.offline_cache_gap()
             if not self.apply and not gap:
                 # Complete is not pending; --apply still checks upstream and refreshes on every run.
-                self.info(f"离线缓存完整：{len(dict.fromkeys(MGMT_CACHE_PACKAGES))} 个必需顶层包都在 "
+                self.info(f"离线缓存完整：{len(dict.fromkeys(self.mgmt_cache_packages))} 个必需顶层包都在 "
                           f"{self.apps_dir}/Packages.gz（未核对依赖闭包）；--apply 时会检查上游更新并刷新。")
             elif self.change(action + (f" ({gap})" if gap else "")):
                 self.apt_update_once()
-                self.cache_mgmt_package_closure(*MGMT_CACHE_PACKAGES)
+                self.cache_mgmt_package_closure(*self.mgmt_cache_packages)
 
     def offline_cache_gap(self) -> str:
         """Read-only gap of the management offline cache; '' when every required package is present.
 
         Reads <apps>/Packages.gz, gunzips it in memory and parses its stanzas.  A required package (every
-        MGMT_CACHE_PACKAGES name) is present only when a stanza names it and its Filename is a regular
+        mgmt_cache_packages name) is present only when a stanza names it and its Filename is a regular
         file inside the repository.  Only the top-level names are checked: proving the dependency closure
         from the cached metadata needs version relations, alternatives and Provides, i.e. a resolver, so
         that is left to --apply, which re-downloads the whole closure on every run.
@@ -1739,7 +2080,7 @@ class InfraSetup:
             if (name and filename and not relative.is_absolute() and ".." not in relative.parts
                     and (self.apps_dir / relative).is_file()):
                 present.add(name)
-        missing = [name for name in dict.fromkeys(MGMT_CACHE_PACKAGES) if name not in present]
+        missing = [name for name in dict.fromkeys(self.mgmt_cache_packages) if name not in present]
         return "missing from the offline repository: " + " ".join(missing) if missing else ""
 
     # ------------------------------------ shared-module duties (ubuntu24_host)
@@ -1978,7 +2319,7 @@ class InfraSetup:
 
     def step_doca(self) -> None:
         self.print_section("Step 5: Mellanox NIC & DOCA-OFED")
-        lspci = self.output_of(["lspci"])
+        lspci = self.output_of(["lspci", "-D"])
         has_mellanox = "mellanox" in lspci.casefold()
         process_doca = has_mellanox
         if self.opt["skip_doca"]:
@@ -2063,9 +2404,11 @@ class InfraSetup:
         return self.output_of(["dpkg-query", "-W", "-f=${db:Status-Status}", "doca-host"]) == "installed"
 
     def bluefield_mode_check(self) -> None:
-        devices = [line.split()[0] for line in self.output_of(["lspci"]).splitlines()
-                   if re.search("MT43244 BlueField", line, re.IGNORECASE)
-                   and re.search(r"[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.0", line) and line.split()]
+        try:
+            devices = parse_bluefield_pci_devices(self.output_of(["lspci", "-D"]))
+        except MstMappingError as exc:
+            self.fail(f"Cannot parse BlueField PCI addresses from lspci -D: {exc}")
+            return
         if not devices:
             self.info("No BlueField-3 device detected, skipping mode check.")
             return
@@ -2077,43 +2420,88 @@ class InfraSetup:
             self.run(["mst", "start"], check=False, quiet=True)
         else:
             self.info("Check mode does not run `mst start`; devices without an mst node are queried by PCI address.")
-        status_lines = self.output_of(["mst", "status"]).splitlines()
+        status_text = self.output_of(["mst", "status"])
+        try:
+            mst_map = parse_mst_pci_map(status_text, devices)
+        except MstMappingError as exc:
+            self.fail(f"Ambiguous BlueField MST/PCI mapping ({exc}); refusing to modify mlxconfig.")
+            return
+        if not mst_map and self.apply:
+            verbose_text = self.output_of(["mst", "status", "-v"])
+            if verbose_text:
+                try:
+                    mst_map = parse_mst_pci_map(verbose_text, devices)
+                except MstMappingError as exc:
+                    self.fail(f"Ambiguous BlueField MST/PCI mapping ({exc}); refusing to modify mlxconfig.")
+                    return
         for pci in devices:
             self.info(f"── Processing BF3 at PCI {pci} ──")
-            context = []
-            for index, line in enumerate(status_lines):
-                if grep_matches(pci, line):
-                    context.extend(range(max(0, index - 1), min(len(status_lines), index + 2)))
-            device = ""
-            for index in sorted(set(context)):
-                match = re.search(r"/dev/mst/mt[0-9a-zA-Z_]+", status_lines[index])
-                if match:
-                    device = match.group(0)
-                    break
+            device = mst_map.get(pci, "")
             target = device or ("" if self.apply else pci)
             if not target:
                 self.warn(f"No mst device found for PCI {pci}, skipping.")
                 continue
             self.info(f"Using mst device: {target}")
             query = self.output_of(["mlxconfig", "-d", target, "q"])
-            offload = "\n".join(line.split()[-1] for line in query.splitlines()
-                                if "internal_cpu_offload_engine" in line.casefold() and line.split())
-            self.info(f"INTERNAL_CPU_OFFLOAD_ENGINE = {offload or 'unknown'}")
+            offload, next_boot = parse_mlxconfig_offload_engine(query)
+            if next_boot and next_boot.upper() != offload.upper():
+                self.info(f"INTERNAL_CPU_OFFLOAD_ENGINE Current={offload or 'unknown'} NextBoot={next_boot}")
+            else:
+                self.info(f"INTERNAL_CPU_OFFLOAD_ENGINE = {offload or 'unknown'}")
             if offload.upper() == "ENABLED(0)":
-                self.warn(f"BF3 [{pci}] is in DPU mode (INTERNAL_CPU_OFFLOAD_ENGINE=ENABLED(0)).")
-                if not self.confirm_action(self.modes["bluefield"], f"Change BF3 [{pci}] from DPU to NIC mode?",
-                                           PROMPT_TIMEOUT, "yes"):
-                    self.info(f"Skipping BF3 [{pci}] mode change.")
-                elif self.change(f"set BF3 [{pci}] to NIC mode (mlxconfig -d {target} set "
-                                 "INTERNAL_CPU_OFFLOAD_ENGINE=1; takes effect after a power cycle)"):
-                    self.run(["mlxconfig", "-d", target, "-y", "set", "INTERNAL_CPU_OFFLOAD_ENGINE=1"], to_log=True)
-                    self.success(f"BF3 [{pci}] mode set to NIC (INTERNAL_CPU_OFFLOAD_ENGINE=DISABLED(1)).")
-                    self.success("Power cycle required to take effect.")
+                if next_boot.upper() == "DISABLED(1)":
+                    self.warn(
+                        f"BF3 [{pci}] Current mode is still DPU (ENABLED(0)) while Next Boot is "
+                        "DISABLED(1); a full server power cycle (cold boot) is required to take effect."
+                    )
                     self.bluefield_mode_changed = True
                     self.changed_mst_devices.append(target)
+                else:
+                    self.warn(f"BF3 [{pci}] is in DPU mode (INTERNAL_CPU_OFFLOAD_ENGINE=ENABLED(0)).")
+                    if not self.confirm_action(
+                        self.modes["bluefield"],
+                        f"Change BF3 [{pci}] from DPU to NIC mode?",
+                        PROMPT_TIMEOUT,
+                        "yes",
+                    ):
+                        self.info(f"Skipping BF3 [{pci}] mode change.")
+                    elif self.change(
+                        f"set BF3 [{pci}] to NIC mode (mlxconfig -d {target} set "
+                        "INTERNAL_CPU_OFFLOAD_ENGINE=1; takes effect after a power cycle)"
+                    ):
+                        self.run(
+                            ["mlxconfig", "-d", target, "-y", "set", "INTERNAL_CPU_OFFLOAD_ENGINE=1"],
+                            to_log=True,
+                        )
+                        self.success(f"BF3 [{pci}] mode set to NIC (INTERNAL_CPU_OFFLOAD_ENGINE=DISABLED(1)).")
+                        self.success("Power cycle required to take effect.")
+                        self.bluefield_mode_changed = True
+                        self.changed_mst_devices.append(target)
             elif offload.upper() == "DISABLED(1)":
-                self.success(f"BF3 [{pci}] is already in NIC mode (INTERNAL_CPU_OFFLOAD_ENGINE=DISABLED(1)), "
-                             "no change needed.")
+                if next_boot and next_boot.upper() != "DISABLED(1)":
+                    self.warn(
+                        f"BF3 [{pci}] Current mode is NIC (DISABLED(1)) but Next Boot is {next_boot}; "
+                        "a cold power cycle would switch back unless reset."
+                    )
+                    if self.confirm_action(
+                        self.modes["bluefield"],
+                        f"Keep BF3 [{pci}] Next Boot in NIC mode?",
+                        PROMPT_TIMEOUT,
+                        "yes",
+                    ) and self.change(
+                        f"set BF3 [{pci}] Next Boot to NIC mode (mlxconfig -d {target} set "
+                        "INTERNAL_CPU_OFFLOAD_ENGINE=1)"
+                    ):
+                        self.run(
+                            ["mlxconfig", "-d", target, "-y", "set", "INTERNAL_CPU_OFFLOAD_ENGINE=1"],
+                            to_log=True,
+                        )
+                        self.success(f"BF3 [{pci}] Next Boot restored to NIC (DISABLED(1)).")
+                else:
+                    self.success(
+                        f"BF3 [{pci}] is already in NIC mode (INTERNAL_CPU_OFFLOAD_ENGINE=DISABLED(1)), "
+                        "no change needed."
+                    )
             else:
                 self.warn(f"BF3 [{pci}] mode undetermined (value: {offload or 'unknown'}), skipping.")
 
@@ -2151,12 +2539,12 @@ class InfraSetup:
             self.install_missing(load_component_packages(self.opt["load_components"])[0],
                                  "Missing", "Packages installed")
             return
-        self.install_missing(COMMON_PACKAGES, "Missing", "Packages installed")
+        self.install_missing(self.common_packages, "Missing", "Packages installed")
 
     def step_ztp_and_services(self) -> None:
         self.print_section("Step 7: ZTP Dependencies & Optional Services")
         if self.mgmt:
-            ztp_packages = ZTP_DEPENDENCY_PACKAGES
+            ztp_packages = self.ztp_dependency_packages
             if self.opt["load_components"] is not None:
                 ztp_packages = load_component_packages(self.opt["load_components"])[1]
             if self.install_missing(ztp_packages, "Missing ZTP dependencies",
@@ -2189,13 +2577,24 @@ class InfraSetup:
     def apache_pending(self) -> list:
         """Read-only list of what the authenticated Monitor Apache configuration still needs."""
         pending = []
-        missing = [package for package in APACHE_PACKAGES if not self.dpkg_installed(package)]
+        missing = [package for package in self.apache_packages if not self.dpkg_installed(package)]
         if missing:
             pending.append(f"install {' '.join(missing)}")
+        _home_dir, acl_targets = self.operator_home_traversal_targets()
+        for target_dir in acl_targets:
+            if not self.has_www_data_traverse_acl(target_dir):
+                pending.append(f"setfacl -m u:www-data:x {canonical(target_dir)}")
         helper = host_path(CONTROL_AUTH_HELPER)
-        if (helper.parent.is_symlink() or not canonical_single_link_executable(helper)
-                or sha256_file(helper) != CONTROL_AUTH_SOURCE_SHA256):
-            pending.append(f"install {CONTROL_AUTH_HELPER} and provision the Monitor cache authority and credentials")
+        core_helper = host_path(CONTROL_AUTH_CORE_HELPER)
+        if (helper.parent.is_symlink()
+                or not canonical_single_link_executable(helper)
+                or sha256_file(helper) != CONTROL_AUTH_SOURCE_SHA256
+                or not canonical_single_link_regular(core_helper)
+                or sha256_file(core_helper) != CONTROL_AUTH_CORE_SOURCE_SHA256):
+            pending.append(
+                f"install {CONTROL_AUTH_HELPER} + {CONTROL_AUTH_CORE_HELPER} and "
+                "provision the Monitor cache authority and credentials"
+            )
         else:
             if not self.monitor_authority_attests(helper):
                 pending.append("provision the Monitor cache authority")
@@ -2231,8 +2630,9 @@ class InfraSetup:
         if os.path.lexists(listener):
             pending.append(f"remove {APACHE_LISTENER_CONF}")
         boundary = host_path(APACHE_PUBLIC_BOUNDARY_CONF)
+        expected_boundary = self.rendered_apache_public_boundary()
         if (not boundary.is_file()
-                or boundary.read_text(encoding="utf-8", errors="replace") != APACHE_PUBLIC_BOUNDARY):
+                or boundary.read_text(encoding="utf-8", errors="replace") != expected_boundary):
             pending.append(f"install the authenticated publication boundary {APACHE_PUBLIC_BOUNDARY_CONF}")
         return pending
 
@@ -2246,12 +2646,13 @@ class InfraSetup:
             return
         if not self.change("configure apache2: " + "; ".join(pending)):
             return
-        missing = [package for package in APACHE_PACKAGES if not self.dpkg_installed(package)]
+        missing = [package for package in self.apache_packages if not self.dpkg_installed(package)]
         if missing:
             self.install_recorded(missing)
-        for package in APACHE_PACKAGES:
+        for package in self.apache_packages:
             if not self.dpkg_installed(package):
                 self.fail(f"Required Apache package is unavailable after installation: {package}")
+        self.ensure_operator_home_traversal(require_acl=True)
         self.info("Configuring apache2...")
         if self.systemd_is_operational() and self.succeeds(["systemctl", "is-active", "--quiet", "apache2"]):
             self.run(["systemctl", "stop", "apache2"])
@@ -2296,6 +2697,7 @@ class InfraSetup:
 
     def install_control_auth_helper(self) -> None:
         helper = host_path(CONTROL_AUTH_HELPER)
+        core_helper = host_path(CONTROL_AUTH_CORE_HELPER)
         helper_dir = helper.parent
         if helper_dir.is_symlink() or (os.path.lexists(helper_dir) and not helper_dir.is_dir()):
             self.fail(f"Unsafe control auth helper directory: {canonical(helper_dir)}")
@@ -2304,30 +2706,62 @@ class InfraSetup:
         chown(helper_dir, "root", "root")
         if helper_dir.is_symlink():
             self.fail(f"Control auth helper directory became a symbolic link: {canonical(helper_dir)}")
+        core_fd, core_candidate = tempfile.mkstemp(prefix=f"{core_helper.name}.tmp.", dir=str(helper_dir))
+        with os.fdopen(core_fd, "wb") as handle:
+            handle.write(self.control_auth_core_source.read_bytes())
+        os.chmod(core_candidate, 0o644)
+        chown(core_candidate, "root", "root")
+        if sha256_file(core_candidate) != CONTROL_AUTH_CORE_SOURCE_SHA256:
+            os.unlink(core_candidate)
+            self.fail("Installed control auth core candidate hash mismatch.")
         descriptor, candidate = tempfile.mkstemp(prefix=f"{helper.name}.tmp.", dir=str(helper_dir))
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(self.control_auth_source.read_bytes())
         os.chmod(candidate, 0o755)
         chown(candidate, "root", "root")
         if sha256_file(candidate) != CONTROL_AUTH_SOURCE_SHA256:
+            os.unlink(core_candidate)
             os.unlink(candidate)
             self.fail("Installed control auth helper candidate hash mismatch.")
-        os.replace(candidate, helper)
+        prior_core = core_helper.read_bytes() if core_helper.is_file() and not core_helper.is_symlink() else None
+        os.replace(core_candidate, core_helper)
+        try:
+            os.replace(candidate, helper)
+        except BaseException:
+            if os.path.lexists(candidate):
+                os.unlink(candidate)
+            if prior_core is not None:
+                write_atomic_bytes(core_helper, prior_core, 0o644, f"{core_helper.name}.rollback.")
+                chown(core_helper, "root", "root")
+            elif os.path.lexists(core_helper):
+                os.unlink(core_helper)
+            raise
+        if sha256_file(core_helper) != CONTROL_AUTH_CORE_SOURCE_SHA256:
+            self.fail("Installed control auth core hash mismatch.")
         if sha256_file(helper) != CONTROL_AUTH_SOURCE_SHA256:
             self.fail("Installed control auth helper hash mismatch.")
-        # Create only a missing factory file, then validate the complete persistent state before
-        # publishing any Apache policy which references it.
+        # Create only a missing factory file, migrate pre-.18 cumulus record if present, then validate
+        # the complete persistent state before publishing any Apache policy which references it.
         for operation in ("monitor-authority-provision", "monitor-authority-attest"):
             if not self.run_native_monitor_authority_routine(operation):
                 raise SetupExit(1)
+        htpasswd_file = host_path("/etc/http-ztp/control-users.htpasswd")
+        if htpasswd_file.is_file() and not htpasswd_file.is_symlink():
+            try:
+                raw_auth = htpasswd_file.read_bytes()
+            except OSError:
+                raw_auth = b""
+            if any(line.startswith(b"cumulus:") for line in raw_auth.splitlines()):
+                self.run([helper, "migrate"])
         self.run([helper, "ensure"])
         self.run([helper, "validate"])
         status_json = self.run([helper, "status"], capture=True).stdout.rstrip("\n")
         self.info(f"Monitor control auth status: {status_json}")
-        self.success("Monitor control auth helper and credential state validated.")
+        self.success("Monitor control auth helper pair and credential state validated.")
 
     def install_apache_publication_boundary(self) -> None:
         destination = host_path(APACHE_PUBLIC_BOUNDARY_CONF)
+        rendered_boundary = self.rendered_apache_public_boundary()
         self.track_managed_file(APACHE_PUBLIC_BOUNDARY_CONF)
         descriptor, candidate = tempfile.mkstemp(prefix=f"{destination.name}.tmp.", dir=str(destination.parent))
         os.close(descriptor)
@@ -2337,7 +2771,7 @@ class InfraSetup:
         if existed:
             copy_preserving(destination, Path(rollback))
         with open(candidate, "w", encoding="utf-8") as handle:
-            handle.write(APACHE_PUBLIC_BOUNDARY)
+            handle.write(rendered_boundary)
         os.chmod(candidate, 0o644)
         chown(candidate, "root", "root")
         os.replace(candidate, destination)
@@ -2418,7 +2852,7 @@ class InfraSetup:
         self.print_section("SUMMARY")
         self.logecho("")
         self.logecho("── Installed packages ──────────────────────────────────")
-        for package in MGMT_CACHE_PACKAGES + ("doca-host", "doca-ofed"):
+        for package in self.mgmt_cache_packages + ("doca-host", "doca-ofed"):
             if self.dpkg_installed(package):
                 self.logecho(f"  [+] {package}")
         self.logecho("")

@@ -348,7 +348,7 @@ def config_line_script(path: str, key: str, value: str, service: str, backup_dir
         'load=$(systemctl show --property=LoadState --value "$unit" 2>/dev/null || true)\n'
         'if [ -z "$load" ] || [ "$load" = "not-found" ]; then echo "result=service_missing"; exit 0; fi\n'
         'state=$(systemctl is-enabled "$unit" 2>/dev/null || true)\n'
-        f"current() {{ grep -E '{active}' \"$f\" 2>/dev/null | head -n 1 | sed 's/^[^=]*=//' | xargs || true; }}\n"
+        f"current() {{ awk -v on='{active}' '$0 ~ on {{ sub(/^[^=]*=/, \"\"); $1 = $1; print; exit }}' \"$f\" 2>/dev/null || true; }}\n"
         'before=$(current)\nprintf "before=%s\\n" "$before"\n')
     if check_only:
         return (head + would("write", '[ "$before" != "$want" ]') + would("unmask", '[ "$state" = "masked" ]')
@@ -779,12 +779,27 @@ def ipmi_user_list_script(channel: int) -> str:
     return f"set -eu\nipmitool user list {int(channel)}\n"
 
 
+IPMI_MAX_PASSWORD_BYTES = 20
+_IPMI_EMPTY_USER_NAMES = frozenset({
+    "", "(empty user)", "empty user", "<empty>", "(empty)", "<empty user>",
+})
+
+
 def parse_user_list(text: str) -> list:
     users = []
     for line in text.splitlines():
         tokens = line.split()
         if tokens and tokens[0].isdigit():
-            name = tokens[1] if len(tokens) > 1 and tokens[1] not in {"true", "false"} else ""
+            callin_idx = next(
+                (idx for idx in range(1, len(tokens)) if tokens[idx] in {"true", "false"}),
+                None,
+            )
+            raw_name = (
+                " ".join(tokens[1:callin_idx]).strip()
+                if callin_idx is not None
+                else " ".join(tokens[1:]).strip()
+            )
+            name = "" if raw_name.casefold() in _IPMI_EMPTY_USER_NAMES else raw_name
             users.append((int(tokens[0]), name))
     return users
 
@@ -816,12 +831,51 @@ def ipmi_user_set_script(channel: int, uid: int, name: str, create: bool) -> str
     return "\n".join(lines) + "\n"
 
 
-def ipmi_user_test_script(uid: int) -> str:
+def _resolve_ipmi_password_test_width(
+    password_or_length: int | str | bytes | None = None,
+    *,
+    password_length: int | None = None,
+    password: str | bytes | None = None,
+) -> int:
+    supplied = [
+        item for item in (password_or_length, password_length, password)
+        if item is not None
+    ]
+    if len(supplied) > 1:
+        raise HostConfigError("IPMI 密码长度参数冲突")
+    if not supplied:
+        return 16
+    raw = supplied[0]
+    if isinstance(raw, bool):
+        raise HostConfigError("IPMI 密码长度参数类型无效")
+    if isinstance(raw, int):
+        byte_len = raw
+    elif isinstance(raw, str):
+        byte_len = len(raw.encode("utf-8"))
+    elif isinstance(raw, (bytes, bytearray)):
+        byte_len = len(raw)
+    else:
+        raise HostConfigError("IPMI 密码长度参数类型无效")
+    if byte_len < 0 or byte_len > IPMI_MAX_PASSWORD_BYTES:
+        raise HostConfigError("IPMI v2.0 密码长度不能超过 20 字节")
+    return 20 if byte_len > 16 else 16
+
+
+def ipmi_user_test_script(
+    uid: int,
+    password_or_length: int | str | bytes | None = None,
+    *,
+    password_length: int | None = None,
+    password: str | bytes | None = None,
+) -> str:
     """`ipmitool user test` prompts for the password on the terminal (never an argument); the caller
-    answers that prompt. password_ok=yes when the stored 16-byte password matches."""
+    answers that prompt. Uses IPMI v2.0 20-byte slot when the password exceeds 16 bytes (<= 20)."""
     uid = int(uid)
+    slot_width = _resolve_ipmi_password_test_width(
+        password_or_length, password_length=password_length, password=password,
+    )
     return ("set -u\n"
-            f"if ipmitool user test {uid} 16; then echo password_ok=yes; else echo password_ok=no; fi\n")
+            f"if ipmitool user test {uid} {slot_width}; then echo password_ok=yes; else echo password_ok=no; fi\n")
 
 
 def parse_getaccess(text: str) -> dict:
