@@ -105,7 +105,7 @@ class FeedbackGlobalWritebackWorkflowTests(unittest.TestCase):
         )
         self.assertTrue(required.issubset(set(workflow["tests"])))
         self.assertIn("tools/deployment_lock.py", workflow["members"])
-        self.assertIn("ztp/optimize/*", workflow["members"])
+        self.assertIn("ztp/optimize/feedback.py", workflow["members"])
         suite = next(
             item for item in manifest["test_suites"]
             if item["id"] == "configuration-generation"

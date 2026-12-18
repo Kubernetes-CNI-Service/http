@@ -19,6 +19,7 @@ readonly TREE_ID_FILE="$EVIDENCE_ROOT/expected-tree-id"
 readonly AUTHORITY=/var/lib/http-ztp-monitor-auth
 readonly DOCKER_AUTHORITY=/var/lib/http-ztp-container/monitor-auth
 readonly INSTALLED_HELPER=/usr/local/lib/http-ztp/control-auth.py
+readonly INSTALLED_CORE=/usr/local/lib/http-ztp/control_auth.py
 readonly REAL_CGI=/usr/lib/cgi-bin/ztp-monitor-control
 
 RECORDED_OPERATION_NAME=""
@@ -131,6 +132,8 @@ required = {
     "test_cases/monitor_authority_root_warden.py",
     "test_cases/monitor_authority_source_guard.py",
     "tools/control-auth.py",
+    "tools/control_auth.py",
+    "infra/apache/boundary.py",
     "infra/infra-setup.py",
     "infra/ubuntu24_host.py",
     "infra/infra-teardown.sh",
@@ -1011,7 +1014,7 @@ exercise_recovery_decision_enum() {
   python3 -B - <<'PY'
 import runpy
 
-module = runpy.run_path("tools/control-auth.py", run_name="monitor_decision_probe")
+module = runpy.run_path("tools/control_auth.py", run_name="monitor_decision_probe")
 decide = module["monitor_authority_recovery_decision"]
 reset_warning = module["MONITOR_AUTHORITY_RECOVERY_WARNING"] + "\n"
 durability = module["MONITOR_AUTHORITY_CLEANUP_DURABILITY_WARNING"] + "\n"
@@ -1059,6 +1062,7 @@ exercise_teardown_preservation() {
     fail "pre-teardown read-only attest wrote stderr"
   snapshot_protected_paths "$EVIDENCE_ROOT/teardown-before.json" @single \
     "$INSTALLED_HELPER" \
+    "$INSTALLED_CORE" \
     /etc/apache2/conf-enabled/http-ztp-public-boundary.conf \
     "$AUTHORITY"
   execute_recorded_operation \
@@ -1068,6 +1072,7 @@ exercise_teardown_preservation() {
   [[ $rc == 0 ]] || fail "real teardown entrypoint failed"
   snapshot_protected_paths "$EVIDENCE_ROOT/teardown-after.json" @single \
     "$INSTALLED_HELPER" \
+    "$INSTALLED_CORE" \
     /etc/apache2/conf-enabled/http-ztp-public-boundary.conf \
     "$AUTHORITY"
   cmp -s "$EVIDENCE_ROOT/teardown-before.json" \

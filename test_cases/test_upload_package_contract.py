@@ -1860,7 +1860,7 @@ class UploadPackageContractTests(unittest.TestCase):
     def test_help_forbids_manual_live_extraction_and_requires_deploy_guard(self):
         help_text = upload_tool.HELP_EPILOG
         self.assertNotIn("校验归档后直接解压即可", help_text)
-        self.assertIn("禁止对 live /var/www/html 手工解压", help_text)
+        self.assertIn("禁止对远端 live 部署根目录手工解压", help_text)
         self.assertIn("--deploy", help_text)
         self.assertIn("deployment_prewrite_guard.py", help_text)
         self.assertIn("共享 deployment lock", help_text)

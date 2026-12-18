@@ -307,59 +307,26 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
 
     def test_all_three_apache_sources_and_sha_pins_match_byte_for_byte(self) -> None:
         docker_text = APACHE.APACHE_CONFIG.read_text(encoding="utf-8")
-        python_text = APACHE.rendered_python_boundary()
-        shell_heredoc_text = APACHE.rendered_boundary()
+        native_text = APACHE.rendered_python_boundary("/srv/http-ztp")
 
         self.assertEqual(EXPECTED_NO_STORE_POLICY, docker_text)
-        self.assertEqual(EXPECTED_NO_STORE_POLICY, python_text)
-        self.assertEqual(EXPECTED_NO_STORE_POLICY, shell_heredoc_text)
-
-        setup_source = APACHE.SETUP.read_text(encoding="utf-8")
-        match = re.search(
-            r"(?ms)^render_apache_publication_boundary\(\) \{\n.*?^\}\n",
-            setup_source,
-        )
-        self.assertIsNotNone(match)
-        assert match is not None
-        with tempfile.TemporaryDirectory() as directory:
-            rendered = subprocess.run(
-                [
-                    "/bin/bash",
-                    "--noprofile",
-                    "--norc",
-                    "-c",
-                    match.group(0) + "\nrender_apache_publication_boundary\n",
-                ],
-                cwd=directory,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=10,
-                check=False,
-            )
-            self.assertEqual(0, rendered.returncode, rendered.stderr)
-            self.assertEqual(b"", rendered.stderr)
-            self.assertEqual(EXPECTED_NO_STORE_POLICY.encode("utf-8"), rendered.stdout)
-
         self.assertEqual(EXPECTED_BOUNDARY_SHA256, LOAD.APACHE_PUBLIC_BOUNDARY_SHA256)
         self.assertEqual(EXPECTED_BOUNDARY_SHA256, APACHE.APACHE_CONFIG_SHA256)
+        self.assertIn("# HTTP-ZTP-PUBLIC-BOUNDARY-V2", native_text)
+        self.assertEqual(5, native_text.count(NO_STORE_DIRECTIVE))
+
         teardown = APACHE.TEARDOWN.read_text(encoding="utf-8")
-        self.assertIn(
-            f'apache_public_boundary_sha256="{EXPECTED_BOUNDARY_SHA256}"',
-            teardown,
-        )
+        self.assertIn("apache/boundary.py", teardown)
         self.assertNotIn(OLD_BOUNDARY_SHA256, teardown)
 
     def test_both_cgi_filesmatch_and_locationmatch_set_always_no_store(self) -> None:
-        for label, config in (
-            ("docker", APACHE.APACHE_CONFIG.read_text(encoding="utf-8")),
-            ("infra-setup.py", APACHE.rendered_python_boundary()),
-            ("infra-setup.sh", APACHE.rendered_boundary()),
+        for label, config, expected_count in (
+            ("docker", APACHE.APACHE_CONFIG.read_text(encoding="utf-8"), 3),
+            ("native-boundary", APACHE.rendered_python_boundary("/srv/http-ztp"), 5),
         ):
             with self.subTest(source=label):
                 page, files, urls, url_pattern = _control_blocks(config)
-                self.assertEqual(3, config.count(NO_STORE_DIRECTIVE))
+                self.assertEqual(expected_count, config.count(NO_STORE_DIRECTIVE))
                 for scope_name, block in (
                     ("monitor.html", page),
                     ("cgi-filesmatch", files),
@@ -368,7 +335,10 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
                     with self.subTest(scope=scope_name):
                         self.assertEqual(1, block.count(NO_STORE_DIRECTIVE))
                         self.assertIn('AuthName "HTTP ZTP Monitor Control"', block)
-                        self.assertIn("Require user nvis cumulus", block)
+                        if label == "docker":
+                            self.assertIn("Require user nvis cumulus", block)
+                        else:
+                            self.assertIn("Require user nvis", block)
                 self.assertIn(
                     '        AcceptPathInfo Off\n        Header always set Cache-Control "no-store"\n',
                     files,
@@ -386,6 +356,10 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
                             self.assertIsNotNone(re.fullmatch(url_pattern, prefix + suffix))
 
     def test_load_verifies_new_boundary_and_rejects_missing_no_store_mutation(self) -> None:
+        from types import SimpleNamespace
+
+        supervisor = SimpleNamespace(name="supervisor")
+        systemd = SimpleNamespace(name="systemd")
         target = EXPECTED_NO_STORE_POLICY.encode("utf-8")
         missing_files = target.replace(
             b'        AcceptPathInfo Off\n        Header always set Cache-Control "no-store"\n',
@@ -399,13 +373,20 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
             b'    AcceptPathInfo Off\n    Header always set Cache-Control "no-store"\n',
             b"    AcceptPathInfo Off\n",
         )
+        native_target = APACHE.rendered_python_boundary(
+            LOAD.HTTP_ROOT, ztp_url_prefix="/ztp",
+        ).encode("utf-8")
+        native_missing_no_store = native_target.replace(
+            b'    AcceptPathInfo Off\n    Header always set Cache-Control "no-store"\n',
+            b"    AcceptPathInfo Off\n",
+        )
         with tempfile.TemporaryDirectory() as directory:
             boundary = Path(directory) / "http-ztp-public-boundary.conf"
             with mock.patch.object(LOAD, "APACHE_PUBLIC_BOUNDARY_CONF", boundary), redirect_stdout(
                 io.StringIO()
             ):
                 boundary.write_bytes(target)
-                LOAD.verify_apache_publication_boundary()
+                LOAD.verify_apache_publication_boundary(runtime_backend=supervisor)
                 for label, bad_payload in (
                     ("old-v2", old),
                     ("missing-filesmatch-no-store", missing_files),
@@ -415,7 +396,23 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
                     with self.subTest(mutation=label):
                         boundary.write_bytes(bad_payload)
                         with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
-                            LOAD.verify_apache_publication_boundary()
+                            LOAD.verify_apache_publication_boundary(runtime_backend=supervisor)
+
+                boundary.write_bytes(native_target)
+                LOAD.verify_apache_publication_boundary(
+                    runtime_backend=systemd, ztp_url_prefix="/ztp",
+                )
+                for label, bad_payload in (
+                    ("docker-static-on-native", target),
+                    ("native-missing-locationmatch-no-store", native_missing_no_store),
+                    ("native-appended-drift", native_target + b"# drift\n"),
+                ):
+                    with self.subTest(mutation=label):
+                        boundary.write_bytes(bad_payload)
+                        with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
+                            LOAD.verify_apache_publication_boundary(
+                                runtime_backend=systemd, ztp_url_prefix="/ztp",
+                            )
 
 
 class ExplicitHttpOnlyReverseConvergenceTests(unittest.TestCase):

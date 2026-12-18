@@ -28,6 +28,7 @@ RUNNER = ROOT / "test_cases/run_monitor_authority_entrypoints.sh"
 WARDEN = ROOT / "test_cases/monitor_authority_root_warden.py"
 SOURCE_GUARD = ROOT / "test_cases/monitor_authority_source_guard.py"
 CONTROL_AUTH_HELPER = ROOT / "tools/control-auth.py"
+CONTROL_AUTH_CORE = ROOT / "tools/control_auth.py"
 PUBLIC_CI = ROOT / ".github/workflows/tests.yml"
 ROOT_CI = ROOT / ".github/workflows/monitor-authority-root.yml"
 REAL_ENVIRONMENT = ROOT / "test_cases/REAL_ENVIRONMENT.md"
@@ -105,14 +106,28 @@ ROOT_TEARDOWN_COMPLETE = b"[OK]    infra-teardown.sh completed.\n"
 ROOT_CONTROL_AUTH_HELPER_SHA256 = hashlib.sha256(
     CONTROL_AUTH_HELPER.read_bytes()
 ).hexdigest()
-ROOT_APACHE_PUBLIC_BOUNDARY_SHA256 = (
-    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
-)
+ROOT_CONTROL_AUTH_CORE_SHA256 = hashlib.sha256(
+    CONTROL_AUTH_CORE.read_bytes()
+).hexdigest()
+
+
+def _load_root_apache_boundary_sha256() -> str:
+    spec = importlib.util.spec_from_file_location(
+        "_root_entrypoints_apache_boundary", ROOT / "infra/apache/boundary.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.apache_public_boundary_sha256("/source")
+
+
+ROOT_APACHE_PUBLIC_BOUNDARY_SHA256 = _load_root_apache_boundary_sha256()
 ROOT_ABSOLUTE_EXECUTABLE_LITERALS = {
     "DAY0-Prepare/11-load.py": {
         "/bin/sh", "/usr/bin/env", "/usr/bin/ssh-keygen",
         "/usr/local/bin/brew",
     },
+    "infra/apache/boundary.py": {"/usr/bin/env"},
     "infra/docker/activate.py": {
         "/usr/bin/env", "/usr/bin/python3", "/usr/sbin/apache2ctl",
         "/usr/sbin/dhcpd",
@@ -130,9 +145,6 @@ ROOT_ABSOLUTE_EXECUTABLE_LITERALS = {
     "infra/docker/hostlock.py": {"/usr/bin/env", "/usr/bin/python3"},
     "infra/infra-setup.py": {
         "/bin/sh", "/usr/bin/env", "/usr/sbin/policy-rc.d",
-    },
-    "infra/infra-setup.sh": {
-        "/bin/bash", "/bin/sh", "/usr/bin/timeout", "/usr/sbin/policy-rc.d",
     },
     "infra/ubuntu24_host.py": {"/bin/sh"},
     "infra/infra-teardown.sh": {"/bin/bash", "/usr/bin/timeout"},
@@ -157,6 +169,7 @@ ROOT_ABSOLUTE_EXECUTABLE_LITERALS = {
     },
     "test_cases/run_monitor_authority_entrypoints.sh": {"/usr/bin/env"},
     "tools/control-auth.py": {"/usr/bin/env", "/usr/bin/htpasswd"},
+    "tools/control_auth.py": {"/usr/bin/htpasswd"},
 }
 ROOT_BOUND_ABSOLUTE_EXECUTABLES = {
     "/usr/bin/bash": "bash",
@@ -377,6 +390,20 @@ def independent_teardown_snapshot():
             "mtime_ns": 1_700_000_000_000_090_001,
             "path": "/usr/local/lib/http-ztp/control-auth.py",
             "sha256": ROOT_CONTROL_AUTH_HELPER_SHA256,
+            "size": 65_536,
+            "type": "file",
+            "uid": 0,
+        },
+        {
+            "ctime_ns": 1_700_000_000_000_090_003,
+            "device": 71,
+            "gid": 0,
+            "inode": 9003,
+            "links": 1,
+            "mode": 0o100644,
+            "mtime_ns": 1_700_000_000_000_090_003,
+            "path": "/usr/local/lib/http-ztp/control_auth.py",
+            "sha256": ROOT_CONTROL_AUTH_CORE_SHA256,
             "size": 65_536,
             "type": "file",
             "uid": 0,
@@ -1047,13 +1074,13 @@ class MonitorAuthorityEntrypointRunnerContracts(unittest.TestCase):
             "the two public bootstrap verifiers must have one source authority",
         )
         warden = load_warden()
-        helper_payload = CONTROL_AUTH_HELPER.read_bytes()
+        helper_payload = CONTROL_AUTH_CORE.read_bytes()
         records = warden._factory_control_users_from_pinned_helper(helper_payload)
         self.assertEqual(
-            "197edfef9a0092e9c87f70a7a48bcbddac0dcf9d7a5005e39407ff81f8353639",
+            "6156d43962e6442c7f922e4b837986731b06910bf1bf86201f460f21692ea92a",
             hashlib.sha256(records).hexdigest(),
         )
-        self.assertEqual([b"nvis", b"cumulus"], [
+        self.assertEqual([b"nvis", b"admin"], [
             line.split(b":", 1)[0] for line in records.splitlines()
         ])
         with self.assertRaises(warden.WardenError):
@@ -2056,6 +2083,7 @@ class MonitorAuthorityWardenContracts(unittest.TestCase):
             teardown_authority_paths=(
                 "/etc/apache2/conf-enabled/http-ztp-public-boundary.conf",
                 "/usr/local/lib/http-ztp/control-auth.py",
+                "/usr/local/lib/http-ztp/control_auth.py",
                 "/var/lib/http-ztp-monitor-auth",
                 "/var/lib/http-ztp-monitor-auth/monitor-auth",
                 "/var/lib/http-ztp-monitor-auth/monitor-auth/factory-status.json",
@@ -2167,6 +2195,7 @@ class MonitorAuthorityWardenContracts(unittest.TestCase):
             "teardown_authority_paths": [
                 "/etc/apache2/conf-enabled/http-ztp-public-boundary.conf",
                 "/usr/local/lib/http-ztp/control-auth.py",
+                "/usr/local/lib/http-ztp/control_auth.py",
                 "/var/lib/http-ztp-monitor-auth",
                 "/var/lib/http-ztp-monitor-auth/monitor-auth",
                 "/var/lib/http-ztp-monitor-auth/monitor-auth/factory-status.json",

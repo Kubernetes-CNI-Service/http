@@ -40,7 +40,6 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = load_script("infra_neutral_parser_host", ROOT / "infra/ubuntu24_host.py")
 DEPLOY = load_script("infra_neutral_parser_deploy", ROOT / "infra/deploy_infra.py")
 SETUP_PY = load_script("infra_neutral_parser_setup_py", ROOT / "infra/infra-setup.py")
-SHELL = ROOT / "infra/infra-setup.sh"
 
 CANONICAL = "DNS=192.0.2.53\nNTP=ntp.example.test\nTIMEZONE=Etc/UTC\n"
 ACCEPTED = {
@@ -121,15 +120,6 @@ def setup_py_verdict(directory: Path):
     except SETUP_PY.SetupExit as exc:
         return exc.code, stderr.getvalue()
     return holder.neutral
-
-
-def shell_fragment() -> str:
-    """The kept infra-setup.sh's neutral block, unchanged, followed by a print of what it accepted."""
-    source = SHELL.read_text(encoding="utf-8")
-    start = source.index('neutral_config="${source_dir}/infra-neutral.conf"\n')
-    end_marker = 'echo "ERROR: neutral defaults are incomplete or invalid" >&2\n  exit 2\nfi\n'
-    end = source.index(end_marker, start) + len(end_marker)
-    return source[start:end] + 'printf "%s\\n" "$neutral_dns" "$neutral_ntp" "$neutral_timezone"\n'
 
 
 class NeutralParserTests(unittest.TestCase):
@@ -215,30 +205,6 @@ class NeutralParserTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stdout + result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(INFRA_SETUP_TESTS.UBUNTU_RESOLVED, box.read("etc/systemd/resolved.conf"))
-
-    def test_kept_shell_cross_check(self):
-        fragment = shell_fragment()
-        expected = {name: values for name, (_text, values) in ACCEPTED.items()}
-        for name, raw in all_inputs().items():
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
-                (Path(directory) / "infra-neutral.conf").write_bytes(raw)
-                shell = subprocess.run(
-                    ["/bin/bash", "-c", 'source_dir="$1"\n' + fragment, "neutral-cross-check", directory],
-                    cwd=directory, capture_output=True, stdin=subprocess.DEVNULL, timeout=30,
-                    env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": directory},
-                )
-                if name in expected:
-                    self.assertEqual((0, "\n".join(expected[name]) + "\n"), (shell.returncode, shell.stdout.decode()))
-                elif name in SHELL_LAXER:
-                    self.assertEqual(0, shell.returncode, "the shell is laxer here; O2 is not")
-                    self.assert_refused(raw.decode("utf-8"))
-                else:
-                    self.assertEqual(2, shell.returncode, shell.stdout)
-                    text = raw.decode("utf-8", errors="replace")
-                    with self.assertRaises(HOST.HostConfigError) as refused:
-                        parse()(text)
-                    # Same refusal, same words: infra-setup.py prints "ERROR: <message>" as the shell did.
-                    self.assertEqual("ERROR: " + str(refused.exception) + "\n", shell.stderr.decode("utf-8"))
 
 
 if __name__ == "__main__":

@@ -41,6 +41,8 @@ ethernet/01-global.yaml
 ethernet/01-global.yaml/**
 ethernet/02-devices_config.csv
 ethernet/02-devices_config.csv/**
+ethernet/bringup
+ethernet/bringup/**
 ethernet/eth.csv
 ethernet/eth.csv/**
 ethernet/monitor/01-global.yaml
@@ -171,6 +173,8 @@ nvlink/01-global.yaml
 nvlink/01-global.yaml/**
 nvlink/02-devices_config.csv
 nvlink/02-devices_config.csv/**
+nvlink/bringup
+nvlink/bringup/**
 nvlink/monitor/01-global.yaml
 nvlink/monitor/01-global.yaml/**
 nvlink/monitor/04-device-aliases.csv

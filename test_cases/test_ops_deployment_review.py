@@ -286,8 +286,6 @@ class ScopedSourceAndEntryPointTests(unittest.TestCase):
             ([sys.executable, "-B", str(ROOT / "infra/infra-setup.py"), "--help"],
              [sys.executable, "-B", "-c", "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read())",
               str(ROOT / "infra/infra-setup.py")]),
-            (["bash", str(ROOT / "infra/infra-setup.sh"), "--help"],
-             ["bash", "-n", str(ROOT / "infra/infra-setup.sh")]),
             (["bash", str(ROOT / "infra/infra-teardown.sh"), "--help"],
              ["bash", "-n", str(ROOT / "infra/infra-teardown.sh")]),
         ):
@@ -909,7 +907,7 @@ class AtomicArchiveAndImportTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()),
             ):
                 DOWNLOAD.create_day0_archive(args)
-            self.assertEqual(0o644, stat.S_IMODE(output.stat().st_mode))
+            self.assertEqual(0o600, stat.S_IMODE(output.stat().st_mode))
 
     def test_review_snapshot_and_extracted_files_are_private(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1639,8 +1637,6 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
     def test_infra_teardown_can_restore_setup_managed_hosts(self):
         teardown = (ROOT / "infra/infra-teardown.sh").read_text(encoding="utf-8")
         setup = (ROOT / "infra/infra-setup.py").read_text(encoding="utf-8")
-        # infra-setup.sh is kept (no caller runs it); its log-root contract stays covered.
-        shell_setup = (ROOT / "infra/infra-setup.sh").read_text(encoding="utf-8")
         self.assertIn("/etc/hosts|/etc/systemd/resolved.conf", teardown)
         self.assertIn("restore_file /etc/hosts", teardown)
         # Setup records /etc/hosts in managed-files before the shared module appends the mapping.
@@ -1669,7 +1665,7 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
             self.assertLess(log_existing, log_create)
             self.assertLess(log_create, log_open)
 
-        for script in (teardown, shell_setup):
+        for script in (teardown,):
             assert_locked_log_root(script)
             for mutant in (
                 script.replace("flock -x 8", "# missing log-root lock", 1),

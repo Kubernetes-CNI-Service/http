@@ -231,8 +231,13 @@ print(json.dumps({
                 with self.subTest(action=action, value=value), self.assertRaises(ValueError):
                     validate(value, action)
 
-        generator = (ROOT / "monitor/generate-monitor-html.py").read_text(
-            encoding="utf-8"
+        generator = "\n".join(
+            (ROOT / rel).read_text(encoding="utf-8")
+            for rel in (
+                "monitor/generate-monitor-html.py",
+                "monitor/templates/monitor_shell.html",
+                "monitor/templates/monitor_app.js",
+            )
         )
         for name in (
             "MIN_CONTINUOUS_INTERVAL_MINUTES",

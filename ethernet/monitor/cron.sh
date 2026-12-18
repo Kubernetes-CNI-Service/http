@@ -1237,7 +1237,7 @@ archive_collection_dir() {
     local dir="$1" label="$2" archive="${1}.tar.gz"
     # Owner 2026-10-22: written as .part and renamed, so a reader (the page, REQ7) never sees half an
     # archive; the retention cleanup leaves *.part alone.
-    if ! tar -czf "${archive}.part" \
+    if ! COPYFILE_DISABLE=1 tar -czf "${archive}.part" \
         -C "$(dirname "$dir")" "$(basename "$dir")"; then
         rm -f -- "${archive}.part"
         log "${label} ERROR: failed to create archive ${archive}"

@@ -2249,8 +2249,8 @@ IMAGE_HOST_STATE_PATHS = frozenset(name for name, _target in runtime_link_specs(
     ACTIVE_PROJECT_POINTER,
 }) | frozenset(name + ".zip" for name in REFERENCE_ONLY_SUBTREES)
 IMAGE_HOST_STATE_SUBTREES = frozenset({
-    "Finished-projects", "infra/logs", "infiniband/bringup",
-    "infiniband/publickey", "monitor/status",
+    "Finished-projects", "ethernet/bringup", "infra/logs", "infiniband/bringup",
+    "infiniband/publickey", "monitor/status", "nvlink/bringup",
     "ztp/backup", "ztp/config/cumulus/template/.claude", "ztp/config/publickey",
     "ztp/image", "tools/ibdiagnet-analyze-tool",
 }) | frozenset(PUBLICKEY_DIRECTORIES) | REFERENCE_ONLY_SUBTREES  # v3.1.1 G12: all four key directories

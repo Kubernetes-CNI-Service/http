@@ -201,12 +201,26 @@ FORBIDDEN_COMMAND_ARGV_SEQUENCE = (
 )
 
 INITIAL_SERVICE_STATE = b'{"schema_version":1}\n'
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTROL_AUTH_HELPER_SHA256 = hashlib.sha256(
-    (Path(__file__).resolve().parents[1] / "tools/control-auth.py").read_bytes()
+    (_REPO_ROOT / "tools/control-auth.py").read_bytes()
 ).hexdigest()
-APACHE_PUBLIC_BOUNDARY_SHA256 = (
-    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
-)
+CONTROL_AUTH_CORE_SHA256 = hashlib.sha256(
+    (_REPO_ROOT / "tools/control_auth.py").read_bytes()
+).hexdigest()
+
+
+def _load_native_source_apache_boundary() -> bytes:
+    boundary_path = _REPO_ROOT / "infra/apache/boundary.py"
+    spec = importlib.util.spec_from_file_location("_warden_apache_boundary", boundary_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.render_apache_public_boundary("/source").encode("utf-8")
+
+
+NATIVE_SOURCE_APACHE_BOUNDARY = _load_native_source_apache_boundary()
+APACHE_PUBLIC_BOUNDARY_SHA256 = hashlib.sha256(NATIVE_SOURCE_APACHE_BOUNDARY).hexdigest()
 
 # These are copied by descriptor into the root-owned one-component PATH.  The
 # explicit tuple is also emitted into evidence; adding a utility is a governed
@@ -274,7 +288,9 @@ HOST_SENTINEL_PATHS = (
     "test_cases/monitor_authority_source_guard.py",
     "test_cases/run_monitor_authority_entrypoints.sh",
     "tools/control-auth.py",
+    "tools/control_auth.py",
     "monitor/ztp-monitor-control.cgi",
+    "infra/apache/boundary.py",
     "infra/infra-setup.py",
     "infra/ubuntu24_host.py",
     "infra/infra-teardown.sh",
@@ -394,13 +410,13 @@ def _factory_control_users_from_pinned_helper(helper_payload: bytes) -> bytes:
 
     if (
         type(helper_payload) is not bytes
-        or hashlib.sha256(helper_payload).hexdigest() != CONTROL_AUTH_HELPER_SHA256
+        or hashlib.sha256(helper_payload).hexdigest() != CONTROL_AUTH_CORE_SHA256
     ):
-        raise WardenError("control-auth helper bytes do not match the pinned authority")
+        raise WardenError("control_auth core bytes do not match the pinned authority")
     try:
-        module = ast.parse(helper_payload.decode("utf-8"), filename="control-auth.py")
+        module = ast.parse(helper_payload.decode("utf-8"), filename="control_auth.py")
     except (UnicodeDecodeError, SyntaxError) as exc:
-        raise WardenError("pinned control-auth helper is not parseable Python") from exc
+        raise WardenError("pinned control_auth core is not parseable Python") from exc
     assignments = [
         node
         for node in module.body
@@ -410,7 +426,7 @@ def _factory_control_users_from_pinned_helper(helper_payload: bytes) -> bytes:
         and node.targets[0].id == "FACTORY_RECORDS"
     ]
     if len(assignments) != 1:
-        raise WardenError("pinned control-auth helper has no unique factory authority")
+        raise WardenError("pinned control_auth core has no unique factory authority")
     try:
         records = ast.literal_eval(assignments[0].value)
     except (ValueError, TypeError, SyntaxError) as exc:
@@ -420,7 +436,7 @@ def _factory_control_users_from_pinned_helper(helper_payload: bytes) -> bytes:
     lines = records.splitlines(keepends=True)
     if len(lines) != 2:
         raise WardenError("pinned factory authority must contain exactly two records")
-    for line, username in zip(lines, (b"nvis", b"cumulus")):
+    for line, username in zip(lines, (b"nvis", b"admin")):
         prefix = username + b":"
         if not line.endswith(b"\n") or not line.startswith(prefix):
             raise WardenError("pinned factory authority username/order changed")
@@ -1538,6 +1554,7 @@ def _validate_verified_workflow_facts(facts: VerifiedWorkflowFacts) -> None:
         "teardown_authority_paths": (
             "/etc/apache2/conf-enabled/http-ztp-public-boundary.conf",
             "/usr/local/lib/http-ztp/control-auth.py",
+            "/usr/local/lib/http-ztp/control_auth.py",
             "/var/lib/http-ztp-monitor-auth",
             "/var/lib/http-ztp-monitor-auth/monitor-auth",
             "/var/lib/http-ztp-monitor-auth/monitor-auth/factory-status.json",
@@ -2780,21 +2797,30 @@ def _install_private_fixtures(root: Path) -> set[str]:
         ),
         _bind_governed_fixture_file(
             root,
+            source_relative="tools/control_auth.py",
+            target_relative="usr/local/lib/http-ztp/control_auth.py",
+            mode=0o644,
+            expected_sha256=CONTROL_AUTH_CORE_SHA256,
+        ),
+        _bind_governed_fixture_file(
+            root,
             source_relative="monitor/ztp-monitor-control.cgi",
             target_relative="usr/lib/cgi-bin/ztp-monitor-control",
             mode=0o755,
         ),
-        _bind_governed_fixture_file(
-            root,
-            source_relative="infra/docker/apache-ztp.conf",
-            target_relative="etc/apache2/conf-enabled/http-ztp-public-boundary.conf",
-            mode=0o644,
-            expected_sha256=APACHE_PUBLIC_BOUNDARY_SHA256,
-        ),
     }
+    boundary_digest = _fixture_regular(
+        root / "etc/apache2/conf-enabled/http-ztp-public-boundary.conf",
+        NATIVE_SOURCE_APACHE_BOUNDARY,
+        0o644,
+        uid=0,
+        gid=0,
+    )
+    if boundary_digest != APACHE_PUBLIC_BOUNDARY_SHA256:
+        raise WardenError("Apache boundary fixture digest changed")
     factory_control_users = _factory_control_users_from_pinned_helper(
         _regular_payload_with_metadata(
-            root / "usr/local/lib/http-ztp/control-auth.py", mode=0o755,
+            root / "usr/local/lib/http-ztp/control_auth.py", mode=0o644,
         )
     )
     for relative in (
@@ -3503,6 +3529,7 @@ def _live_teardown_snapshot_records() -> tuple[dict[str, object], ...]:
     paths = {
         Path("/etc/apache2/conf-enabled/http-ztp-public-boundary.conf"),
         Path("/usr/local/lib/http-ztp/control-auth.py"),
+        Path("/usr/local/lib/http-ztp/control_auth.py"),
         *(Path(path) for path in _authority_expected_paths(root, marker_phase=None)),
     }
     return tuple(_live_snapshot_record(path) for path in sorted(paths))
@@ -3744,6 +3771,7 @@ def _parse_teardown_snapshot(
     fixed_paths = {
         "/etc/apache2/conf-enabled/http-ztp-public-boundary.conf",
         "/usr/local/lib/http-ztp/control-auth.py",
+        "/usr/local/lib/http-ztp/control_auth.py",
     }
     by_path = {str(record["path"]): record for record in records}
     if set(by_path) != authority_paths | fixed_paths:
@@ -3759,6 +3787,9 @@ def _parse_teardown_snapshot(
         ),
         "/usr/local/lib/http-ztp/control-auth.py": (
             stat.S_IFREG | 0o755, CONTROL_AUTH_HELPER_SHA256,
+        ),
+        "/usr/local/lib/http-ztp/control_auth.py": (
+            stat.S_IFREG | 0o644, CONTROL_AUTH_CORE_SHA256,
         ),
     }
     for path, (mode, digest) in expected_fixed.items():
@@ -4706,6 +4737,7 @@ def _freeze_private_fixture_state() -> str:
     paths = (
         Path("/fixture"),
         Path("/usr/local/lib/http-ztp/control-auth.py"),
+        Path("/usr/local/lib/http-ztp/control_auth.py"),
         Path("/usr/lib/cgi-bin/ztp-monitor-control"),
         Path("/etc/apache2/conf-enabled/http-ztp-public-boundary.conf"),
         Path("/etc/http-ztp/control-users.htpasswd"),
@@ -4885,11 +4917,12 @@ def _validate_private_fixture_state() -> str:
 
     factory_control_users = _factory_control_users_from_pinned_helper(
         _regular_payload_with_metadata(
-            Path("/usr/local/lib/http-ztp/control-auth.py"), mode=0o755,
+            Path("/usr/local/lib/http-ztp/control_auth.py"), mode=0o644,
         )
     )
     fixed_files = (
         (Path("/usr/local/lib/http-ztp/control-auth.py"), 0o755, CONTROL_AUTH_HELPER_SHA256),
+        (Path("/usr/local/lib/http-ztp/control_auth.py"), 0o644, CONTROL_AUTH_CORE_SHA256),
         (Path("/usr/lib/cgi-bin/ztp-monitor-control"), 0o755, None),
         (Path("/etc/apache2/conf-enabled/http-ztp-public-boundary.conf"), 0o644, APACHE_PUBLIC_BOUNDARY_SHA256),
         (Path("/etc/http-ztp/control-users.htpasswd"), 0o640, hashlib.sha256(factory_control_users).hexdigest()),

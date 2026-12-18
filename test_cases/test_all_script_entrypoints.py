@@ -23,11 +23,13 @@ from test_cases import run_related_tests as RUNNER  # noqa: E402
 
 SOURCE_DOMAINS = (
     "DAY0-Prepare/",
+    "ethernet/bringup/",
     "ethernet/monitor/",
     "infiniband/bringup/",
     "infiniband/monitor/",
     "infra/",
     "monitor/",
+    "nvlink/bringup/",
     "nvlink/monitor/",
     "tools/",
     "ztp/",
@@ -40,7 +42,6 @@ SHELL_HELP_ENTRYPOINTS = (
     "infiniband/bringup/ndr/data-collect-IB.sh",
     "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
     "infiniband/bringup/xdr-upgrade/upgrade.sh",
-    "infra/infra-setup.sh",
     "infra/infra-teardown.sh",
 )
 

@@ -1286,7 +1286,7 @@ def command_result(argv: list[str], *, timeout: int = 30) -> tuple[bool, str]:
 
 
 def expected_apache_boundary(source: Path) -> bytes:
-    """Read infra-setup.py's APACHE_PUBLIC_BOUNDARY string literal without importing or running it."""
+    """Read or render infra-setup.py's Apache public boundary without importing or running infra-setup.py."""
     payload = read_regular_bytes(source, max_bytes=2 * 1024 * 1024)
     try:
         tree = ast.parse(payload, filename=str(source))
@@ -1299,9 +1299,28 @@ def expected_apache_boundary(source: Path) -> bytes:
         and [getattr(target, "id", None) for target in node.targets] == ["APACHE_PUBLIC_BOUNDARY"]
         and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
     ]
-    if len(values) != 1:
+    if len(values) == 1:
+        result = values[0].encode("utf-8")
+    elif not values and (source.parent / "apache/boundary.py").is_file():
+        boundary_path = source.parent / "apache/boundary.py"
+        read_regular_bytes(boundary_path, max_bytes=512 * 1024)
+        spec = importlib.util.spec_from_file_location("vm_validation_apache_boundary", boundary_path)
+        if spec is None or spec.loader is None:
+            raise ValueError("infra/apache/boundary.py 无法加载")
+        boundary_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(boundary_mod)
+        http_root = source.resolve().parent.parent
+        active_global = http_root / "DAY0-Prepare/activate-project/01-global.yaml"
+        sibling_global = source.parent / "01-global.yaml"
+        global_file = active_global if active_global.is_file() else (
+            sibling_global if sibling_global.is_file() else None
+        )
+        prefix = boundary_mod.read_ztp_url_prefix_from_global(global_file)
+        result = boundary_mod.render_apache_public_boundary(
+            http_root, ztp_url_prefix=prefix,
+        ).encode("utf-8")
+    else:
         raise ValueError("infra-setup.py 缺少唯一的 APACHE_PUBLIC_BOUNDARY 字符串常量")
-    result = values[0].encode("utf-8")
     if not result.endswith(b"\n"):
         raise ValueError("Apache publication boundary 结尾不完整")
     markers = [line for line in result.splitlines()

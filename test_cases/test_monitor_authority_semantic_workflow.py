@@ -982,7 +982,7 @@ raise SystemExit(124)
         self.binary_producer = binary_producer
 
     def _fixture_script(self, script, descriptor):
-        eligible = (ROOT / "infra/infra-setup.sh", ROOT / "infra/infra-teardown.sh",
+        eligible = (ROOT / "infra/infra-teardown.sh",
                     ROOT / "infra/docker/deploy.sh")
         if script not in eligible or script.resolve() != script:
             raise AssertionError("unexpected shell fixture source")
@@ -3484,14 +3484,14 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
             "\n"
             "<VirtualHost 192.0.2.40:80>\n"
             "    ServerName 192.0.2.40\n"
-            "    DocumentRoot /var/www/html\n"
+            f"    DocumentRoot {loader.HTTP_ROOT}\n"
             "    ErrorLog /var/log/apache2/error.log\n"
             "    CustomLog /var/log/apache2/access.log combined\n"
             "</VirtualHost>\n"
             "\n"
             "<VirtualHost 198.51.100.20:80>\n"
             "    ServerName 198.51.100.20\n"
-            "    DocumentRoot /var/www/html\n"
+            f"    DocumentRoot {loader.HTTP_ROOT}\n"
             "    ErrorLog /var/log/apache2/error.log\n"
             "    CustomLog /var/log/apache2/access.log combined\n"
             "</VirtualHost>\n"
@@ -3543,8 +3543,8 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                 b"Listen 192.0.2.40:80\n\n"
                 b"<VirtualHost 192.0.2.40:80>\n"
                 b"    ServerName 192.0.2.40\n"
-                b"    DocumentRoot /var/www/html\n"
-                b"    ErrorLog /var/log/apache2/error.log\n"
+                + f"    DocumentRoot {loader.HTTP_ROOT}\n".encode("utf-8")
+                + b"    ErrorLog /var/log/apache2/error.log\n"
                 b"    CustomLog /var/log/apache2/access.log combined\n"
                 b"</VirtualHost>\n"
             )
@@ -3811,8 +3811,8 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
             b"Listen 192.0.2.40:80\n\n"
             b"<VirtualHost 192.0.2.40:80>\n"
             b"    ServerName 192.0.2.40\n"
-            b"    DocumentRoot /var/www/html\n"
-            b"    ErrorLog /var/log/apache2/error.log\n"
+            + f"    DocumentRoot {loader.HTTP_ROOT}\n".encode("utf-8")
+            + b"    ErrorLog /var/log/apache2/error.log\n"
             b"    CustomLog /var/log/apache2/access.log combined\n"
             b"</VirtualHost>\n"
         )
@@ -3950,28 +3950,6 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                         for path in root.glob(f".{destination.name}.*.{suffix}")
                     ),
                 )
-
-    def test_native_setup_removes_default_wildcard_http_and_https_listeners(
-        self,
-    ) -> None:
-        setup = (ROOT / "infra/infra-setup.sh").read_text(encoding="utf-8")
-        teardown = (ROOT / "infra/infra-teardown.sh").read_text(encoding="utf-8")
-        self.assertNotIn("<VirtualHost *:443>", setup)
-        self.assertNotRegex(setup, r"(?m)^\s*Listen\s+(?:80|443|\*:80|\*:443)\s*$")
-        self.assertIn("track_managed_file /etc/apache2/ports.conf", setup)
-        self.assertRegex(setup, r"\ba2dissite\b[^\n]*\b000-default\b")
-        self.assertIn("http-ztp-listeners.conf", setup)
-        configure_at = setup.index('info "Configuring apache2..."')
-        setup_gate = setup.index("apache2ctl configtest", configure_at)
-        self.assertLess(setup.index("a2dissite", configure_at), setup_gate)
-        self.assertLess(setup.index("/etc/apache2/ports.conf", configure_at), setup_gate)
-        for managed in (
-            "/etc/apache2/ports.conf",
-            "/etc/apache2/sites-enabled/000-default.conf",
-            "/etc/apache2/conf-enabled/http-ztp-listeners.conf",
-        ):
-            with self.subTest(teardown_managed=managed):
-                self.assertIn(managed, teardown)
 
     def test_python_setup_removes_default_wildcard_http_and_https_listeners(
         self,
@@ -4128,7 +4106,7 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
         self.assertIn("--recover-monitor-authority-decision", option_strings)
 
     def test_ordinary_darwin_capture_fixture_no_stale_group_signal_or_discovery(self) -> None:
-        for path in ("infra/infra-setup.sh", "infra/infra-teardown.sh", "infra/docker/deploy.sh"):
+        for path in ("infra/infra-teardown.sh", "infra/docker/deploy.sh"):
             with self.subTest(path=path):
                 original = decision_capture_shell(ROOT / path, portable=False)
                 fixture = _ordinary_darwin_capture_fixture(original)
@@ -4142,146 +4120,15 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                 self.assertIn("fixture_capture_terminal_receipt", fixture)
                 self.assertIn('then "$@"; else exec "$@"; fi', fixture)
 
-    def test_native_recovery_executes_stop_attest_start_and_never_repairs_a_live_writer(
-        self,
-    ) -> None:
-        setup = ROOT / "infra/infra-setup.sh"
-        recovery = (
-            shell_function(setup, "monitor_authority_result_directory")
-            + decision_capture_shell(setup)
-            + shell_function(setup, "run_native_monitor_authority_routine")
-            + shell_function(setup, "recover_monitor_authority_action")
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "source-helper"
-            installed = root / "installed-helper"
-            event_log = root / "events"
-            helper_script = (
-                "#!/bin/bash\n"
-                "printf 'helper:%s\\n' \"$1\" >> \"$EVENT_LOG\"\n"
-                "if [[ \"${HELPER_FAILURE:-}\" == \"$1\" ]]; then exit 1; fi\n"
-                "case \"$1\" in\n"
-                "  monitor-authority-recover-decision)\n"
-                "    printf '%s' \"${RECOVERY_DECISION:-restart-allowed:complete;reset-invalid-cache=false}\"\n"
-                "    exit \"${DECISION_RC:-0}\" ;;\n"
-                "  monitor-authority-attest-decision|monitor-authority-provision-decision)\n"
-                "    printf '%s' attest-valid ;;\n"
-                "esac\n"
-            )
-            source.write_text(helper_script, encoding="utf-8")
-            installed.write_text(helper_script, encoding="utf-8")
-            source.chmod(0o755)
-            installed.chmod(0o755)
-            digest = hashlib.sha256(source.read_bytes()).hexdigest()
-
-            harness = recovery + f'''
-exec 3>/dev/null
-control_auth_source={shlex.quote(os.fspath(source))}
-control_auth_helper={shlex.quote(os.fspath(installed))}
-control_auth_source_sha256={digest}
-EVENT_LOG={shlex.quote(os.fspath(event_log))}
-export EVENT_LOG HELPER_FAILURE RECOVERY_DECISION DECISION_RC
-monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(os.fspath(root))}; }}
-systemd_is_operational() {{ [[ "${{SYSTEMD_OK:-1}}" == 1 ]]; }}
-stat() {{ printf '1\\n'; }}
-sha256sum() {{ printf '%s  %s\\n' {digest} "$1"; }}
-systemctl() {{
-  printf 'systemctl:%s\\n' "$*" >> "$EVENT_LOG"
-  case "$1" in
-    show)
-      if [[ -e "$EVENT_LOG.started" ]]; then
-        printf '%s\\n' "${{AFTER_START_STATE:-active}}"
-      elif [[ -e "$EVENT_LOG.stopped" ]]; then
-        printf '%s\\n' "${{AFTER_STOP_STATE:-inactive}}"
-      else
-        printf '%s\\n' "${{INITIAL_STATE:-active}}"
-      fi
-      ;;
-    stop) : > "$EVENT_LOG.stopped"; return "${{STOP_RC:-0}}" ;;
-    start) : > "$EVENT_LOG.started"; return "${{START_RC:-0}}" ;;
-    *) return 90 ;;
-  esac
-}}
-recover_monitor_authority_action
-'''
-
-            negative_cases = (
-                ("no-systemd", {"SYSTEMD_OK": "0"}),
-                ("stop-failed", {"STOP_RC": "1"}),
-                ("still-active", {"AFTER_STOP_STATE": "active"}),
-            )
-            for label, variables in negative_cases:
-                with self.subTest(case=label), mock.patch.dict(
-                    os.environ, variables, clear=False,
-                ):
-                    event_log.unlink(missing_ok=True)
-                    Path(os.fspath(event_log) + ".stopped").unlink(missing_ok=True)
-                    Path(os.fspath(event_log) + ".started").unlink(missing_ok=True)
-                    result = run_shell(harness)
-                    self.assertNotEqual(0, result.returncode)
-                    events = event_log.read_text(encoding="utf-8").splitlines() \
-                        if event_log.exists() else []
-                    self.assertFalse(
-                        any(event.startswith("helper:") for event in events),
-                        events,
-                    )
-
-            event_log.unlink(missing_ok=True)
-            Path(os.fspath(event_log) + ".stopped").unlink(missing_ok=True)
-            Path(os.fspath(event_log) + ".started").unlink(missing_ok=True)
-            result = run_shell(harness)
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(
-                [
-                    "systemctl:show --property=ActiveState --value apache2",
-                    "systemctl:stop apache2",
-                    "systemctl:show --property=ActiveState --value apache2",
-                    "helper:validate",
-                    "helper:monitor-authority-recover-decision",
-                    "helper:monitor-authority-attest-decision",
-                    "systemctl:start apache2",
-                    "systemctl:show --property=ActiveState --value apache2",
-                ],
-                event_log.read_text(encoding="utf-8").splitlines(),
-            )
-
-            blocked_results = (
-                ("restart-blocked:marker-retained;reset-invalid-cache=false", "0"),
-                ("restart-blocked:marker-authority-uncertain;reset-invalid-cache=true", "0"),
-                ("restart-allowed", "0"),
-                ("restart-allowed:complete;reset-invalid-cache=false", "7"),
-            )
-            for recovery_decision, decision_rc in blocked_results:
-                with self.subTest(recovery_decision=recovery_decision), mock.patch.dict(
-                    os.environ,
-                    {"RECOVERY_DECISION": recovery_decision, "DECISION_RC": decision_rc},
-                    clear=False,
-                ):
-                    event_log.unlink(missing_ok=True)
-                    Path(os.fspath(event_log) + ".stopped").unlink(missing_ok=True)
-                    Path(os.fspath(event_log) + ".started").unlink(missing_ok=True)
-                    result = run_shell(harness)
-                    self.assertNotEqual(0, result.returncode)
-                    events = event_log.read_text(encoding="utf-8").splitlines()
-                    self.assertIn("helper:monitor-authority-recover-decision", events)
-                    self.assertNotIn("helper:monitor-authority-attest-decision", events)
-                    self.assertNotIn("systemctl:start apache2", events)
-
-        exact_cli = subprocess.run(
-            ["/bin/bash", os.fspath(setup), "--recover-monitor-authority", "--client"],
-            cwd=ROOT, text=True, capture_output=True, check=False, timeout=10,
-        )
-        self.assertEqual(2, exact_cli.returncode)
-        self.assertIn("--recover-monitor-authority must be the only option", exact_cli.stderr)
-
     def test_python_native_recovery_executes_stop_attest_start_and_never_repairs_a_live_writer(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "source-helper"
+            source_core = root / "source-core"
             installed = root / INFRA_SETUP.CONTROL_AUTH_HELPER.lstrip("/")
+            installed_core = root / INFRA_SETUP.CONTROL_AUTH_CORE.lstrip("/")
             installed.parent.mkdir(parents=True)
             (root / "run").mkdir()
             event_log = root / "events"
@@ -4303,7 +4150,13 @@ recover_monitor_authority_action
             installed.write_text(helper_script, encoding="utf-8")
             source.chmod(0o755)
             installed.chmod(0o755)
+            core_bytes = b"# synthetic control_auth core\n"
+            source_core.write_bytes(core_bytes)
+            installed_core.write_bytes(core_bytes)
+            source_core.chmod(0o644)
+            installed_core.chmod(0o644)
             digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            core_digest = hashlib.sha256(core_bytes).hexdigest()
             systemctl = fake_bin / "systemctl"
             systemctl.write_text(
                 "#!/bin/bash\n"
@@ -4339,11 +4192,13 @@ recover_monitor_authority_action
                 }
                 setup = python_native_setup(root, *argv)
                 setup.control_auth_source = source
+                setup.control_auth_core_source = source_core
                 stderr = io.StringIO()
                 with _darwin_owned_python_adapter_capture(root, installed), \
                         mock.patch.dict(os.environ, environment, clear=(sys.platform == "darwin")), \
                         mock.patch.object(INFRA_SETUP, "HOST_ROOT", root), \
                         mock.patch.object(INFRA_SETUP, "CONTROL_AUTH_SOURCE_SHA256", digest), \
+                        mock.patch.object(INFRA_SETUP, "CONTROL_AUTH_CORE_SOURCE_SHA256", core_digest), \
                         redirect_stderr(stderr):
                     code = setup.recover_monitor_authority()
                 events = event_log.read_text(encoding="utf-8").splitlines() \
@@ -4517,38 +4372,6 @@ preserve_apache_control_boundary
                     self.assertIn(phrase, log)
                     self.assertIn(NATIVE_RECOVERY_COMMAND, log)
 
-    def test_native_setup_routine_adapter_never_repairs_marker_state(self) -> None:
-        setup = ROOT / "infra/infra-setup.sh"
-        adapter = (
-            shell_function(setup, "monitor_authority_result_directory")
-            + decision_capture_shell(setup)
-            + shell_function(setup, "run_native_monitor_authority_routine")
-        )
-        for operation in ("monitor-authority-provision", "monitor-authority-attest"):
-            for phase, phrase in (
-                ("recovery-in-progress", "not been committed"),
-                ("recovery-committed-cleanup-pending", "COMPLETED"),
-            ):
-                with self.subTest(operation=operation, phase=phase):
-                    with tempfile.TemporaryDirectory() as temporary:
-                        helper = private_capture_executable(
-                            Path(temporary),
-                            "decision-helper",
-                            (f"{operation}-decision",),
-                            phase,
-                        )
-                        result = run_shell(adapter + f'''
-monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
-control_auth_helper={shlex.quote(os.fspath(helper))}
-run_native_monitor_authority_routine {shlex.quote(operation)}
-''')
-                    self.assertNotEqual(0, result.returncode)
-                    self.assertIn(phrase, result.stderr)
-                    self.assertIn(
-                        "sudo ./infra/infra-setup.sh --recover-monitor-authority",
-                        result.stderr,
-                    )
-
     def test_python_setup_routine_adapter_never_repairs_marker_state(self) -> None:
         for operation in ("monitor-authority-provision", "monitor-authority-attest"):
             for phase, phrase in (
@@ -4671,7 +4494,6 @@ printf '%s\n' "${events[*]}"
 
     def test_private_executable_capture_rejects_argv_rc_and_extra_byte(self) -> None:
         scripts = (
-            ROOT / "infra/infra-setup.sh",
             ROOT / "infra/infra-teardown.sh",
             ROOT / "infra/docker/deploy.sh",
         )
@@ -4712,7 +4534,6 @@ exit 9
 
     def test_shell_decision_capture_is_binary_exact_and_bounded(self) -> None:
         scripts = (
-            ROOT / "infra/infra-setup.sh",
             ROOT / "infra/infra-teardown.sh",
             ROOT / "infra/docker/deploy.sh",
         )
@@ -4772,7 +4593,7 @@ exit 9
         self._assert_shell_capture_owned_relay(("clean",))
 
     def _assert_shell_capture_owned_relay(self, modes: tuple[str, ...]) -> None:
-        paths = ("infra/infra-setup.sh", "infra/infra-teardown.sh", "infra/docker/deploy.sh")
+        paths = ("infra/infra-teardown.sh", "infra/docker/deploy.sh")
         accepted = "capture=accepted rc=0 token=<restart-allowed:complete;reset-invalid-cache=false>\n"
         rejected = "capture=rejected rc=1 token=<>\n"
         for path in paths:
@@ -4801,7 +4622,7 @@ exit 9
                     self.assertIsNone(fixture.rescue_rc)
 
     def _assert_shell_capture_owned_reader_deadline(self) -> None:
-        paths = ("infra/infra-setup.sh", "infra/infra-teardown.sh", "infra/docker/deploy.sh")
+        paths = ("infra/infra-teardown.sh", "infra/docker/deploy.sh")
         for path in paths:
             with self.subTest(path=path), tempfile.TemporaryDirectory(dir=self.sandbox) as tmp:
                 root = Path(tmp)
@@ -4827,7 +4648,7 @@ exit 9
             root = Path(tmp)
             with _FixtureShellCapture(root, mode="clean", omit_writer=True) as fixture:
                 started = time.monotonic()
-                result = fixture.capture(ROOT / "infra/infra-setup.sh")
+                result = fixture.capture(ROOT / "infra/infra-teardown.sh")
                 elapsed = time.monotonic() - started
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual("capture=rejected rc=1 token=<>\n", result.stdout)
@@ -5213,7 +5034,6 @@ printf 'timeout rc=%s\n' "$timeout_rc"
 
     def test_shell_capture_bounds_bytes_while_reading_and_has_a_fixed_deadline(self) -> None:
         paths = (
-            ROOT / "infra/infra-setup.sh",
             ROOT / "infra/infra-teardown.sh",
             ROOT / "infra/docker/deploy.sh",
         )
@@ -5244,18 +5064,11 @@ printf 'timeout rc=%s\n' "$timeout_rc"
 
     def test_native_and_docker_publish_the_exact_reset_warning_once(self) -> None:
         warning = CONTROL_AUTH.MONITOR_AUTHORITY_RECOVERY_WARNING
-        setup = (ROOT / "infra/infra-setup.sh").read_text(encoding="utf-8")
         deploy = (ROOT / "infra/docker/deploy.sh").read_text(encoding="utf-8")
         teardown = (ROOT / "infra/infra-teardown.sh").read_text(encoding="utf-8")
-        self.assertEqual(1, setup.count(warning))
         self.assertEqual(1, deploy.count(warning))
         self.assertNotIn(warning, teardown)
-        self.assertIn("reset-invalid-cache=true", setup)
         self.assertIn("reset-invalid-cache=true", deploy)
-        self.assertRegex(
-            setup,
-            r'printf .*MONITOR_AUTHORITY_RECOVERY_WARNING.*>&2.*\n.*printf .*MONITOR_AUTHORITY_RECOVERY_WARNING.*>&3',
-        )
         self.assertRegex(
             deploy,
             r'printf .*MONITOR_AUTHORITY_RECOVERY_WARNING.*>&2',
@@ -5329,8 +5142,9 @@ printf 'timeout rc=%s\n' "$timeout_rc"
             if item["id"] == "monitor_authority_lifecycle_to_cgi"
         )
         required_members = {
-            "tools/control-auth.py", "monitor/ztp-monitor-control.cgi",
-            "infra/infra-setup.py", "infra/infra-setup.sh", "infra/ubuntu24_host.py",
+            "tools/control-auth.py", "tools/control_auth.py",
+            "monitor/ztp-monitor-control.cgi",
+            "infra/infra-setup.py", "infra/ubuntu24_host.py",
             "infra/infra-teardown.sh",
             "infra/docker/deploy.sh", "infra/docker/hostlock.py",
             "infra/docker/entrypoint.py", "infra/docker/activate.py",

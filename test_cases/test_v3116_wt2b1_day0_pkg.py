@@ -542,10 +542,9 @@ class OwnerDirectivesHttpAddressAndPublicAuditTests(unittest.TestCase):
     def test_template_global_yaml_has_list_http_address_and_passes_public_audit(self):
         rel = "DAY0-Prepare/template/01-global.yaml"
         raw = (ROOT / rel).read_bytes()
-        expected_master = Path("/Users/joeyyang/Desktop/http-v3.1/DAY0-Prepare/template/01-global.yaml")
-        if expected_master.is_file():
-            self.assertEqual(expected_master.read_bytes(), raw)
-        doc = yaml.safe_load(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        self.assertIn("（权限 0600，不进 Git；随 tar-for-download 完整备份）", text)
+        doc = yaml.safe_load(text)
         self.assertEqual(
             ["203.0.113.80", "198.51.100.80"],
             doc["common"]["mgmt"]["http"]["address"],

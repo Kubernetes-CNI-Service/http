@@ -1313,9 +1313,14 @@ class SwitchStatusV5SourceTests(unittest.TestCase):
         stage = Path(self.folder.name) / "page-stage"
         for relative in (
             "monitor/generate-monitor-html.py",
+            "monitor/templates/monitor_app.js",
+            "monitor/templates/monitor_shell.html",
+            "monitor/templates/monitor_styles.css",
+            "monitor/templates/topology_viewer.html",
             "monitor/tools/dot_to_html.py",
             "tools/device_identity.py",
             "tools/log_rotation.py",
+            "tools/operator_identity.py",
             "tools/project_contract.py",
             "tools/project_pointer.py",
             "ztp/tools/config_sync_authority.py",

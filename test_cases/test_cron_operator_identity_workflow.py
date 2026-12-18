@@ -107,6 +107,7 @@ class CronRootParentMarkerWorkflowTests(unittest.TestCase):
 
         scripts = {area: root / area / "monitor/cron.sh" for area in ("ethernet", "infiniband", "nvlink")}
         with self.root_parent_environment(root), \
+                mock.patch.object(WORKER.os, "geteuid", return_value=0), \
                 mock.patch.object(WORKER, "SCRIPTS", scripts), \
                 mock.patch.object(WORKER, "HTML_SCRIPT", root / "monitor/generate-monitor-html.py"), \
                 mock.patch.object(WORKER, "run_interruptible", side_effect=observe):
@@ -136,6 +137,7 @@ class CronRootParentMarkerWorkflowTests(unittest.TestCase):
         os.chdir(root)  # The real cron subprocess inherits this fixture's writable directory.
         scripts = {area: root / area / "monitor/cron.sh" for area in ("ethernet", "infiniband", "nvlink")}
         with self.root_parent_environment(root), \
+                mock.patch.object(MONITOR.os, "geteuid", return_value=0), \
                 mock.patch.object(MONITOR, "COLLECTOR_SCRIPTS", scripts), \
                 mock.patch.object(MONITOR, "generate_monitor_html", return_value=True):
             MONITOR.run_completion_handoff({"devices": [{"type": "ib"}]}, root / "unused-html", 120)
@@ -178,7 +180,10 @@ stem = re.sub(r"\\.(?:tar\\.gz|tgz)$", "", pathlib.Path(arguments.archive).name)
 (pathlib.Path(arguments.output_dir) / f"{stem}-ethernet-topology-validation.xlsx").write_bytes(b"fixture report\\n")
 '''
 PAGE_FILES = ("ethernet/monitor/post-collect.py", "monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
-              "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py", "tools/device_identity.py")
+              "monitor/templates/monitor_app.js", "monitor/templates/monitor_shell.html",
+              "monitor/templates/monitor_styles.css", "monitor/templates/topology_viewer.html",
+              "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py",
+              "tools/device_identity.py", "tools/operator_identity.py")
 PAGE_END = "=== generate-monitor-html end ==="
 
 

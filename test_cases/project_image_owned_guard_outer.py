@@ -39,8 +39,8 @@ def _exact_launch(argv, env, archive_fd, archive_key):
     # WP-17 O8): guard and bootstrap re-pinned with test_project_image_bundle.py; were
     # bootstrap 2f05041501c167aff815a2c76873e14f7be404b8ca1406b88311354a85e1e3b0,
     # guard 4d83f487d735b417e8c20ce21fe71e4db80aa6fe0645adcb8937784245e3d1cd.
-    bootstrap_sha = '5fa9639af2973fce141ca001c1f69087f4bbf178cdf023af77940f99c2f63246'
-    guard_sha = 'dae20d47d0bd5d073e504dddc545a88861f8d13b841221a73e3ec9890947cb2d'
+    bootstrap_sha = 'd3d9c0b011406d4d772cb9993e4d23d9e0c4dcdc53dd2a69dfee5ea0b006fec7'
+    guard_sha = '4c19d93d3688382e34ccdc5a7ec3e556e8bb11ad0961ae4306e15a6351e55e27'
     if (len(argv) != 18 or any(type(s) is not str for s in argv)
             or argv[:5] != [python, '-I', '-S', '-B', '-c']
             or hashlib.sha256(argv[5].encode()).hexdigest() != bootstrap_sha

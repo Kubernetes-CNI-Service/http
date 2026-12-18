@@ -265,8 +265,8 @@ def write_bundled_payload(
 # bootstrap 2f05041501c167aff815a2c76873e14f7be404b8ca1406b88311354a85e1e3b0
 # (the bootstrap literal changes only in its GUARD_SHA256 value); same values re-pinned in
 # project_image_owned_guard_outer.py and test_project_image_owned_guard.py.
-OWNED_NATIVE_GUARD_BOOTSTRAP_SHA256 = '5fa9639af2973fce141ca001c1f69087f4bbf178cdf023af77940f99c2f63246'
-OWNED_NATIVE_GUARD_SOURCE_SHA256 = 'dae20d47d0bd5d073e504dddc545a88861f8d13b841221a73e3ec9890947cb2d'
+OWNED_NATIVE_GUARD_BOOTSTRAP_SHA256 = 'd3d9c0b011406d4d772cb9993e4d23d9e0c4dcdc53dd2a69dfee5ea0b006fec7'
+OWNED_NATIVE_GUARD_SOURCE_SHA256 = '4c19d93d3688382e34ccdc5a7ec3e556e8bb11ad0961ae4306e15a6351e55e27'
 OWNED_NATIVE_GUARD_BOOTSTRAP_SOURCE = r'''# SOURCE-ONLY TEST BOOTSTRAP. NOT INSTALLED, IMPORTED OR EXECUTED.
 # The parent test supplies a separately frozen literal bootstrap SHA.
 import builtins
@@ -284,7 +284,7 @@ import sys
 import tempfile
 import threading
 
-GUARD_SHA256 = 'dae20d47d0bd5d073e504dddc545a88861f8d13b841221a73e3ec9890947cb2d'
+GUARD_SHA256 = '4c19d93d3688382e34ccdc5a7ec3e556e8bb11ad0961ae4306e15a6351e55e27'
 MODULE_NAME = '_test_owned_complete_verified_guard'
 FILE_FIELDS = ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_gid',
                'st_size', 'st_mtime_ns', 'st_ctime_ns')
