@@ -13,7 +13,8 @@
   "ufm": "Keep the original three contiguous nonquiet UFM slices, five free lanes and same-lane group; actual boundaries/row counts/predictions come only from this census and unchanged minmax_dp, not old 111/19/36 or FP-311b times.",
   "eth_quiet_adjustment": "Owner-approved RV31-142 A.6 single-module scheduling adjustment after N full: move both ETH handoff tests from w0 into existing serial phase B. Prior dev_rederivation records the earlier 18 quiet modules; current policy has 19 whole quiet modules and the same 18 quiet cases. All other lane cuts, weights, slices, same-lane groups, deadlines and canonical methods are retained. No new minmax/reweight run or green full is claimed.",
   "v3111_wp0_rederivation": "WP-0 (3111-TEST-SLIM) formal sync #1: canonical discovery 378 modules / 8189 rows (sha256 7dd6ccb146245f2a8f085a6fde7e17930fc017e46063b3a830a3dcb386a0d9b3); retired 7 historical public capsules, 6 source-inverse modules, SEQ37 private doc skip, and 36 static classifier microtests -> test_quiesce_static_classifier; test_ufm_setup_upgrade kept whole in phase_a after sleep elimination; slices == {}, same_lane == [], runtime_skips == {}.",
-  "v3116_wp6_rederivation": "WP-6 (3.1.6R2 close) formal sync #2: canonical discovery 399 modules / 8465 rows (sha256 d48a93ef7865b5396e2450236066e53cc39345b946925d1da6daa2934acb13c6); added 21 v3.1.16 lane modules across phase_a w0..w7; slices == {}, same_lane == [], runtime_skips == {}."
+  "v3116_wp6_rederivation": "WP-6 (3.1.6R2 close) formal sync #2: canonical discovery 399 modules / 8465 rows (sha256 d48a93ef7865b5396e2450236066e53cc39345b946925d1da6daa2934acb13c6); added 21 v3.1.16 lane modules across phase_a w0..w7; slices == {}, same_lane == [], runtime_skips == {}.",
+  "v3122_close_rederivation": "v3.1.22 Close (#28 WT-22-4B): removed 21 retired legacy Docker/upload-sync/finish-project test modules (20 from phase_a, 1 test_docker_management_ssh_key from phase_b wq), preserved test_ufm_setup_upgrade#0/7..#6/7 7-way slicing, and water-filled 18 new test_v3122_* modules across phase_a w0..w7 based on v3.1.21 measured lane wall-clock weights."
  },
  "lane_deadline_seconds": 9000,
  "phase_a": [
@@ -67,7 +68,6 @@
     "test_cases.test_cumulus_snippet_rendering",
     "test_cases.test_current_exclusive_deployment_lock",
     "test_cases.test_darwin_lock_kernel_witness",
-    "test_cases.test_deploy_upload_archive",
     "test_cases.test_deployment_writer_lock",
     "test_cases.test_deps_table",
     "test_cases.test_deps_table_workflow",
@@ -82,7 +82,10 @@
     "test_cases.test_ufm_setup_upgrade#5/7",
     "test_cases.test_ufm_partial_notice_workflow",
     "test_cases.test_v3121_mk_auth_atomic",
-    "test_cases.test_v3121_apache_alias_k4"
+    "test_cases.test_v3121_apache_alias_k4",
+    "test_cases.test_v3122_collector_cron",
+    "test_cases.test_v3122_nmx_setup",
+    "test_cases.test_v3122_spx_dualhash"
    ]
   },
   {
@@ -93,8 +96,6 @@
     "test_cases.test_dhcp_switch_scope_preservation",
     "test_cases.test_dhcp_switch_scope_preservation_workflow",
     "test_cases.test_diagnostic_bundle",
-    "test_cases.test_docker_destructive_confirmation",
-    "test_cases.test_docker_destructive_confirmation_workflow",
     "test_cases.test_documentation_catalog",
     "test_cases.test_download_cli_contract",
     "test_cases.test_etc_hosts",
@@ -105,16 +106,6 @@
     "test_cases.test_eth_jump_zero_config_workflow",
     "test_cases.test_feedback_global_writeback",
     "test_cases.test_feedback_global_writeback_workflow",
-    "test_cases.test_finish_deployment_interlock",
-    "test_cases.test_finish_docker_workflow",
-    "test_cases.test_finish_native_workflow",
-    "test_cases.test_finish_project",
-    "test_cases.test_finish_transaction_state",
-    "test_cases.test_finish_whitelist_workflow",
-    "test_cases.test_finished_bundle",
-    "test_cases.test_finished_project_import",
-    "test_cases.test_finished_project_lifecycle",
-    "test_cases.test_finished_project_rehydrate",
     "test_cases.test_fleet_canary_routes",
     "test_cases.test_fleet_distribution",
     "test_cases.test_fleet_engine",
@@ -153,7 +144,10 @@
     "test_cases.test_v3116_realdata_day0_hardening",
     "test_cases.test_ufm_setup_upgrade#6/7",
     "test_cases.test_v3121_day0_owner_lock",
-    "test_cases.test_v3121_worker_nonroot"
+    "test_cases.test_v3121_worker_nonroot",
+    "test_cases.test_v3122_miswire_attribution",
+    "test_cases.test_v3122_offline_wheelhouse",
+    "test_cases.test_v3122_p2p_intra_rack"
    ]
   },
   {
@@ -168,7 +162,6 @@
     "test_cases.test_ibsw_upgrade_schedule",
     "test_cases.test_ibsw_upgrade_unversioned_workflow",
     "test_cases.test_ibsw_workflow",
-    "test_cases.test_image_context_safety",
     "test_cases.test_import_from_download_target",
     "test_cases.test_independent_ib_csv_workflow",
     "test_cases.test_infra_check_and_manual_reset",
@@ -188,7 +181,8 @@
     "test_cases.test_v3116_wt1f_init_mac",
     "test_cases.test_ufm_monitor_cron_workflow",
     "test_cases.test_v3121_retention_168h",
-    "test_cases.test_v3121_bringup_cli_workflow"
+    "test_cases.test_v3121_bringup_cli_workflow",
+    "test_cases.test_v3122_mk_project_loader"
    ]
   },
   {
@@ -243,12 +237,12 @@
     "test_cases.test_initial_setup_operator_reexec_workflow",
     "test_cases.test_initial_setup_pending_diff",
     "test_cases.test_initial_setup_project_names_workflow",
-    "test_cases.test_ztp_container_runtime",
     "test_cases.test_v3116_wt2a2_dual_render_air_bug03",
     "test_cases.test_v3116_wt2b1_day0_pkg",
     "test_cases.test_ufm_setup_upgrade#0/7",
     "test_cases.test_v3121_mk_bringup_state",
-    "test_cases.test_v3121_monitor_tpl_extract"
+    "test_cases.test_v3121_monitor_tpl_extract",
+    "test_cases.test_v3122_hotfix_doctor_download"
    ]
   },
   {
@@ -290,14 +284,16 @@
     "test_cases.test_monitor_authority_entrypoints",
     "test_cases.test_monitor_authority_source_guard",
     "test_cases.test_monitor_c4_contract",
-    "test_cases.test_upload_package_contract",
     "test_cases.test_v2_project_schema",
     "test_cases.test_v3116_wt2b2_load_sync_air",
     "test_cases.test_v3116_wt2c_cfg_k16_bug07",
     "test_cases.test_v3116_wt2d_ops_bug06",
     "test_cases.test_ufm_setup_upgrade#2/7",
     "test_cases.test_ufm_req7_ib_cycle_workflow",
-    "test_cases.test_v3121_ndr_and_jump_probes"
+    "test_cases.test_v3121_ndr_and_jump_probes",
+    "test_cases.test_v3122_ztp_sn_provision",
+    "test_cases.test_v3122_nvsw_bringup_relay",
+    "test_cases.test_v3122_setup_validate"
    ]
   },
   {
@@ -335,11 +331,8 @@
     "test_cases.test_p2p_selection_contract",
     "test_cases.test_p2p_selection_workflow",
     "test_cases.test_password_update",
-    "test_cases.test_predeploy_test_gate",
     "test_cases.test_private_public_fixture_input",
     "test_cases.test_project_contracts",
-    "test_cases.test_project_image_bundle",
-    "test_cases.test_project_image_owned_guard",
     "test_cases.test_project_link_inputs_workflow",
     "test_cases.test_project_pointer_contract",
     "test_cases.test_project_pointer_entry_workflow",
@@ -350,7 +343,10 @@
     "test_cases.test_v3116_wt3a_eth_analyzer",
     "test_cases.test_ufm_setup_upgrade#4/7",
     "test_cases.test_ufm_worker_collection",
-    "test_cases.test_v3121_bios_auto_update"
+    "test_cases.test_v3121_bios_auto_update",
+    "test_cases.test_v3122_monitor_5in1",
+    "test_cases.test_v3122_cabletracker_p10",
+    "test_cases.test_v3122_manual_slim"
    ]
   },
   {
@@ -386,7 +382,6 @@
     "test_cases.test_setup_operator_identity_workflow",
     "test_cases.test_setup_switch_scope_contract",
     "test_cases.test_setup_ufm_links_workflow",
-    "test_cases.test_shared_artifact_bundle",
     "test_cases.test_source_tools_fixture_contract",
     "test_cases.test_splitter_profile_breakout",
     "test_cases.test_splitter_profile_breakout_workflow",
@@ -409,7 +404,9 @@
     "test_cases.test_v3116_wt3c1_collect_point_a",
     "test_cases.test_ufm_setup_upgrade#3/7",
     "test_cases.test_switch_status_workflow",
-    "test_cases.test_v3121_monitor_link_status_xlsx"
+    "test_cases.test_v3121_monitor_link_status_xlsx",
+    "test_cases.test_v3122_fb8_hardening",
+    "test_cases.test_v3122_generic_docker_deploy"
    ]
   },
   {
@@ -444,7 +441,9 @@
     "test_cases.test_v3116_wt3c2_post_collect_autoalias",
     "test_cases.test_v3116_wt3d1_switch_status_history",
     "test_cases.test_v3116_wt3d2_monitor_html",
-    "test_cases.test_monitor_legacy_tracker_retirement_workflow"
+    "test_cases.test_monitor_legacy_tracker_retirement_workflow",
+    "test_cases.test_v3122_cli_unified",
+    "test_cases.test_v3122_legacy_retire"
    ]
   }
  ],
@@ -458,7 +457,6 @@
    "test_cases.test_config_sync_authority",
    "test_cases.test_config_sync_authority_workflow",
    "test_cases.test_cron_operator_identity",
-   "test_cases.test_docker_management_ssh_key",
    "test_cases.test_eth_activity_cycle_handoff_workflow",
    "test_cases.test_ibsw3_native_os_event_clock",
    "test_cases.test_ibsw_upgrade_connection_drops_workflow",
@@ -519,7 +517,6 @@
   "test_cases.test_collector_retrieval": "DEV 普查：真实 bash 经新写出的 scp 桩 sleep/轮询（:52-54），assertLess(elapsed, 10)（:108），串行 6.9 s",
   "test_cases.test_config_sync_authority": "共享主机锁（实测）：经真实 managed_initial_main（:30、:124）拿 tools/ib_bringup_runtime_guard.py:9 写死的 /tmp/http-ib-bringup.runtime.lock（ztp/config_sync_authority.py:1610-1612），没有改路径；两条车道同时进入会得到 ALREADY_RUNNING",
   "test_cases.test_config_sync_authority_workflow": "共享主机锁（实测）：:68 经真实 managed_initial_main 拿同一把 /tmp 锁，没有改路径",
-  "test_cases.test_docker_management_ssh_key": "沿用 TEST（V8a 审计安静清单）；DEV 实测原因仍在：真实 kill/reap 周围的耗时断言 <4.0 s、<2.5 s、≥0.7 s（历史基准:1162-1200、:1486-1494、:1854-1867）；RV31-98候选7488066已将原:95/:186两factory迁到显式owned根，真实kill/reap计时仍要求安静车道，生产固定路径/拒绝参数不变",
   "test_cases.test_ibsw3_native_os_event_clock": "DEV 普查：新写出的可执行文件（Defender 首次执行延迟）在 timeout=5 下运行（:25-38）",
   "test_cases.test_manual_applied_config::test_cases.test_manual_applied_config.MonitorLiveConfigTransportTests.test_actual_private_shell_monitor_and_manual_observe_same_raw_live_bytes": "MANUAL_LIVE：DEV 普查（推断）：三个新写出的桩（chmod 0700）经 /bin/sh 在真实 5 s 超时下运行（:1788-1803）",
   "test_cases.test_monitor_authority_semantic_workflow": "沿用 TEST（deadline 用例在 V2、V8a、PHB 失败）；DEV 更严：耗时窗口 0.70–1.5 s、0.20–2.0 s、<5.0 s，harness deadline 2.0 s（:169-181、:3631-3639、:3857-3977）",

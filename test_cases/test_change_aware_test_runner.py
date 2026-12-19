@@ -663,7 +663,7 @@ class ImpactManifestTests(unittest.TestCase):
             manifest, ["deployment-runtime", "ztp-runtime"],
         )
         self.assertFalse(selection.full_suite)
-        self.assertIn("test_cases.test_ztp_container_runtime", selection.tests)
+        self.assertIn("test_cases.test_v3122_generic_docker_deploy", selection.tests)
         self.assertIn("test_cases.test_ztp_release_core_review", selection.tests)
         self.assertNotIn("test_cases.test_documentation_catalog", selection.tests)
         self.assertTrue(any("deployment-runtime" in item for item in selection.reasons))
@@ -994,13 +994,14 @@ class ImpactManifestTests(unittest.TestCase):
                 ".github/workflows/tests.yml",
                 ".gitignore",
                 "AGENTS.md",
-                "Finished-projects/.gitignore",
-                "Finished-projects/README.txt",
+                "Dockerfile",
                 "PUBLIC_REPOSITORY.md",
                 "SECURITY.md",
+                "docker/logrotate-http-ztp.conf",
+                "docker/rsyslog-dhcp.conf",
+                "docker/supervisord.conf",
                 "docs/README.md",
                 "docs/architecture/README.md",
-                "docs/deployment/BUNDLE_WORKFLOWS.md",
                 "docs/deployment/README.md",
                 "docs/operations/README.md",
                 "docs/reference/README.md",
@@ -1009,7 +1010,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "examples/public-project/02-devices_config.csv.example",
                 "examples/public-project/02-dhcp-subnet_config.csv.example",
                 "index.html",
-                "infra/docker/README.md",
                 "infra/infra-neutral.conf",
                 "requirements-dev.txt",
                 "test_cases/audit_public_tree.py",
@@ -1020,7 +1020,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases/public_project_fixture.py",
                 "test_cases/splitter_profile_fixture.py",
                 "test_cases/module_loader.py",
-                "test_cases/project_image_owned_guard_outer.py",
                 "test_cases/run_monitor_authority_entrypoints.sh",
                 "test_cases/run_related_tests.py",
                 "test_cases/full_shard_plan.json",
@@ -1044,17 +1043,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "DAY0-Prepare/template/99-output-ztp/.gitkeep",
                 "DAY0-Prepare/template/laptop.pub",
                 "DAY0-Prepare/template/mgmt-server.pub",
-                "infra/docker/.dockerignore",
-                "infra/docker/.gitignore",
-                "infra/docker/Dockerfile",
-                "infra/docker/Dockerfile.dockerignore",
-                "infra/docker/apache-ztp.conf",
-                "infra/docker/compose.yaml",
-                "infra/docker/container.env.example",
-                "infra/docker/logrotate-http-ztp.conf",
-                "infra/docker/rsyslog-dhcp.conf",
-                "infra/docker/runtime-contract.json",
-                "infra/docker/supervisord.conf",
                 "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
                 "ztp/config/cumulus/ar_profile_custom.conf",
                 "ztp/config/cumulus/default.yaml",
@@ -1115,7 +1103,7 @@ class ImpactManifestTests(unittest.TestCase):
                 "monitor/issue-tracker/engine.lock.json",
                 # 2026-10-23 unified dependency table (phase 1).
                 "infra/dependencies.json",
-                "infra/docker/requirements-issue-tracker-engine.txt",
+                "infra/requirements-issue-tracker-engine.txt",
                 "infra/requirements-ibsw-upgrade.txt",
                 # H2 removes the retired SDK routing helper; retain the supported macOS upgrade venv.
                 "infra/requirements-ibsw-upgrade-macos-cp39.txt",
@@ -1158,6 +1146,101 @@ class ImpactManifestTests(unittest.TestCase):
                 "monitor/templates/topology_viewer.html",
                 "test_cases/initial_setup_cache_file_fixture.py",
                 "test_cases/validation_unittest.py",
+                "ztp/tools/spx_config/profiles/leaf-5.17.json",
+                "ztp/tools/spx_config/profiles/leaf-5.18.json",
+                "ztp/tools/spx_config/profiles/nvue-schema-5.18.json",
+                "ztp/tools/spx_config/profiles/spine-5.17.json",
+                "ztp/tools/spx_config/profiles/spine-5.18.json",
+                "ztp/tools/spx_config/profiles/telemetry-5.18.json",
+                "ztp/tools/spx_config/site_network/inventory.ini",
+                "ztp/tools/spx_config/site_network/profiles/denver-v1.json",
+                "ztp/tools/spx_config/site_network/profiles/tainan-v1.json",
+                "ztp/tools/spx_config/site_network/templates/aaa.j2",
+                "ztp/tools/spx_config/site_network/templates/acl.j2",
+                "ztp/tools/spx_config/site_network/templates/bonding_ports.j2",
+                "ztp/tools/spx_config/site_network/templates/control.j2",
+                "ztp/tools/spx_config/site_network/templates/dhcp_relay.j2",
+                "ztp/tools/spx_config/site_network/templates/dhcp_server.j2",
+                "ztp/tools/spx_config/site_network/templates/dns.j2",
+                "ztp/tools/spx_config/site_network/templates/enable_routing_protocols.j2",
+                "ztp/tools/spx_config/site_network/templates/hostname.j2",
+                "ztp/tools/spx_config/site_network/templates/ipv6_neighbor_discovery.j2",
+                "ztp/tools/spx_config/site_network/templates/lo_port.j2",
+                "ztp/tools/spx_config/site_network/templates/mgmt_port.j2",
+                "ztp/tools/spx_config/site_network/templates/mlag.j2",
+                "ztp/tools/spx_config/site_network/templates/mlag_peerlink.j2",
+                "ztp/tools/spx_config/site_network/templates/ntp.j2",
+                "ztp/tools/spx_config/site_network/templates/qos.j2",
+                "ztp/tools/spx_config/site_network/templates/radius.j2",
+                "ztp/tools/spx_config/site_network/templates/roce.j2",
+                "ztp/tools/spx_config/site_network/templates/routing_configs.j2",
+                "ztp/tools/spx_config/site_network/templates/snmp.j2",
+                "ztp/tools/spx_config/site_network/templates/stp.j2",
+                "ztp/tools/spx_config/site_network/templates/svi_ports.j2",
+                "ztp/tools/spx_config/site_network/templates/switch_nvue_yaml_conf_template.j2",
+                "ztp/tools/spx_config/site_network/templates/swp_ports.j2",
+                "ztp/tools/spx_config/site_network/templates/syslog.j2",
+                "ztp/tools/spx_config/site_network/templates/tacacs.j2",
+                "ztp/tools/spx_config/site_network/templates/telemetry.j2",
+                "ztp/tools/spx_config/site_network/templates/timezone.j2",
+                "ztp/tools/spx_config/site_network/templates/vlans.j2",
+                "ztp/tools/spx_config/site_network/templates/vtep.j2",
+                "ztp/tools/spx_config/site_network/templates/vtep_anycast_mac.j2",
+                "ztp/tools/spx_config/templates/interfaces/loopback.j2",
+                "ztp/tools/spx_config/templates/interfaces/management.j2",
+                "ztp/tools/spx_config/templates/interfaces/switch_ports.j2",
+                "ztp/tools/spx_config/templates/lld.html.j2",
+                "ztp/tools/spx_config/templates/lld/routing_l3evpn.j2",
+                "ztp/tools/spx_config/templates/lld/routing_pure_l3.j2",
+                "ztp/tools/spx_config/templates/nvue-5.17.yaml.j2",
+                "ztp/tools/spx_config/templates/nvue-generated.yaml.j2",
+                "ztp/tools/spx_config/templates/qos/roce.j2",
+                "ztp/tools/spx_config/templates/routing/adaptive_routing.j2",
+                "ztp/tools/spx_config/templates/routing/bfd.j2",
+                "ztp/tools/spx_config/templates/routing/overlay.j2",
+                "ztp/tools/spx_config/templates/routing/policies.j2",
+                "ztp/tools/spx_config/templates/routing/tenants.j2",
+                "ztp/tools/spx_config/templates/routing/underlay.j2",
+                "ztp/tools/spx_config/templates/snippets/adaptive_routing.conf.j2",
+                "ztp/tools/spx_config/templates/system/accounts.j2",
+                "ztp/tools/spx_config/templates/system/base.j2",
+                "ztp/tools/spx_config/templates/system/lldp.j2",
+                "ztp/tools/spx_config/templates/system/ntp.j2",
+                "ztp/tools/spx_config/templates/system/snippets.j2",
+                "ztp/tools/spx_config/templates/telemetry/telemetry.j2",
+                "ztp/tools/spx_config/web/account.css",
+                "ztp/tools/spx_config/web/account.js",
+                "ztp/tools/spx_config/web/air-console.js",
+                "ztp/tools/spx_config/web/air-report.css",
+                "ztp/tools/spx_config/web/air-report.html",
+                "ztp/tools/spx_config/web/air-report.js",
+                "ztp/tools/spx_config/web/air-shell-page.js",
+                "ztp/tools/spx_config/web/air-shell.css",
+                "ztp/tools/spx_config/web/air-shell.html",
+                "ztp/tools/spx_config/web/air-topology.css",
+                "ztp/tools/spx_config/web/air-topology.js",
+                "ztp/tools/spx_config/web/air.css",
+                "ztp/tools/spx_config/web/air.js",
+                "ztp/tools/spx_config/web/app.js",
+                "ztp/tools/spx_config/web/appearance.css",
+                "ztp/tools/spx_config/web/clusters.css",
+                "ztp/tools/spx_config/web/examples/two-tier-pure-l3.yaml",
+                "ztp/tools/spx_config/web/examples/two-tier-small.yaml",
+                "ztp/tools/spx_config/web/examples/two-tier.yaml",
+                "ztp/tools/spx_config/web/g6-LICENSE.txt",
+                "ztp/tools/spx_config/web/g6-vendor.json",
+                "ztp/tools/spx_config/web/g6.min.js",
+                "ztp/tools/spx_config/web/index.html",
+                "ztp/tools/spx_config/web/nvidia-logo.svg",
+                "ztp/tools/spx_config/web/preferences.js",
+                "ztp/tools/spx_config/web/site-choices.js",
+                "ztp/tools/spx_config/web/site-network.css",
+                "ztp/tools/spx_config/web/site-network.js",
+                "ztp/tools/spx_config/web/style.css",
+                "ztp/tools/spx_config/web/translations.json",
+                "ztp/tools/spx_config/web/xterm-LICENSE.txt",
+                "ztp/tools/spx_config/web/xterm.css",
+                "ztp/tools/spx_config/web/xterm.js",
             ],
             manifest["tracked_support"],
         )
@@ -1169,7 +1252,7 @@ class ImpactManifestTests(unittest.TestCase):
         image_test = "test_cases.test_os_image_download"
         [direct] = [rule for rule in manifest["test_rules"] if rule["id"] == "os_image_download_direct"]
         self.assertEqual(["tools/os-image-download.py", "tools/os_image_transfer.py"], direct["paths"])
-        self.assertEqual([image_test], direct["tests"])
+        self.assertEqual([image_test, "test_cases.test_v3122_cli_unified"], direct["tests"])
         [workflow] = [
             rule for rule in manifest["workflows"] if rule["id"] == "os_image_prepare_load_and_v2_route"
         ]
@@ -1179,7 +1262,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "tools/os_image_transfer.py",
                 "DAY0-Prepare/11-load.py",
                 "tools/deployment_lock.py",
-                "tools/deploy-shared-artifacts.py",
                 "infiniband/bringup/xdr-upgrade/upgrade.py",
                 "tools/ibsw_upgrade_contract.py",
                 "tools/ibsw_device.py",
@@ -1208,7 +1290,7 @@ class ImpactManifestTests(unittest.TestCase):
 
     def test_runtime_contract_asset_change_invalidates_approval_and_selects_tests(self):
         manifest = RUNNER.load_and_validate_manifest(ROOT, MANIFEST_PATH)
-        relative = "infra/docker/runtime-contract.json"
+        relative = "docker/supervisord.conf"
         self.assertIn(relative, manifest["tracked_support"])
         snapshot = RUNNER.make_snapshot(ROOT, MANIFEST_PATH, manifest)
         approvals = RUNNER.snapshot_as_json(snapshot)
@@ -1226,7 +1308,7 @@ class ImpactManifestTests(unittest.TestCase):
 
         selection = RUNNER.select_tests(ROOT, manifest, [], pending)
         self.assertIn(relative, selection.changed_paths)
-        self.assertIn("test_cases.test_ztp_container_runtime", selection.tests)
+        self.assertIn("test_cases.test_v3122_generic_docker_deploy", selection.tests)
 
     def test_output_infra_sentinel_bytes_invalidate_approval_and_select_req19(self):
         relative = "DAY0-Prepare/template/99-output-infra/.gitkeep"
@@ -1282,14 +1364,12 @@ class ImpactManifestTests(unittest.TestCase):
                 "test_cases.test_documentation_catalog",
                 "test_cases.test_req9_manual_preservation_workflow",
                 "test_cases.test_project_contracts",
-                "test_cases.test_upload_package_contract",
                 "test_cases.test_deployment_writer_lock",
             }),
             ("infra/dependencies.json", {
                 "test_cases.test_deps_table",
                 "test_cases.test_deps_table_workflow",
                 "test_cases.test_issue_tracker_engine_runtime",
-                "test_cases.test_ztp_container_runtime",
                 "test_cases.test_change_aware_test_runner",
             }),
         ):
@@ -1397,7 +1477,6 @@ class ImpactManifestTests(unittest.TestCase):
         self.assertNotIn("full_suite", default_rule)
         self.assertEqual(
             [
-                "test_cases.test_ztp_container_runtime",
                 "test_cases.test_project_contracts",
                 "test_cases.test_v2_project_schema",
                 "test_cases.test_v2_generation_flow",
@@ -1411,10 +1490,8 @@ class ImpactManifestTests(unittest.TestCase):
         )
         self.assertEqual(
             [
-                "test_cases.test_ztp_container_runtime",
                 "test_cases.test_load_release_transaction",
                 "test_cases.test_project_contracts",
-                "test_cases.test_upload_package_contract",
                 "test_cases.test_v2_generation_flow",
                 "test_cases.test_v2_project_schema",
                 "test_cases.test_change_aware_test_runner",
@@ -1435,8 +1512,8 @@ class ImpactManifestTests(unittest.TestCase):
         self.assertIs(True, authority["complete_tracked_support"])
         for member in sorted(expected):
             with self.subTest(member=member):
-                required = {"test_p2p_selection_contract", "test_upload_package_contract",
-                            "test_ztp_container_runtime"}
+                required = {"test_p2p_selection_contract", "test_setup_link_spec_contract",
+                            "test_deployment_writer_lock"}
                 if member.endswith(".log"):
                     required.update(("test_ib_cvt_project_output", "test_load_ib_cvt",
                                      "test_p2p_selection_workflow", "test_load_release_transaction"))
@@ -1496,17 +1573,16 @@ class ImpactManifestTests(unittest.TestCase):
                     path = Path(directory) / "manifest.json"
                     path.write_text(json.dumps(manifest), encoding="utf-8")
                     deployment_authority = RUNNER.deployment_authority_paths(ROOT)
-                    self.assertIn(missing, deployment_authority)
-                    with self.assertRaisesRegex(
+                    with mock.patch.object(
+                        RUNNER, "deployment_authority_paths",
+                        return_value=deployment_authority | {missing},
+                    ), self.assertRaisesRegex(
                         RUNNER.ImpactError,
                         rf"^deployment authority paths are ungoverned: "
                         rf"{re.escape(missing)}$",
                     ):
                         RUNNER.load_and_validate_manifest(ROOT, path)
-                    with mock.patch.object(
-                        RUNNER, "deployment_authority_paths",
-                        return_value=deployment_authority - {missing},
-                    ), self.assertRaisesRegex(
+                    with self.assertRaisesRegex(
                         RUNNER.ImpactError,
                         rf"unbound-on-disk=.*{re.escape(Path(missing).name)}"
                         r".*full-suite proof",
@@ -1935,31 +2011,31 @@ class ImpactManifestTests(unittest.TestCase):
             self.assertEqual("enabled", document[0]["set"]["system"]["ntp"]["state"])
 
     def test_former_reexport_closure_detects_a_borrower_without_its_definer(self):
-        lifecycle = "test_cases.test_finished_project_lifecycle"
-        rehydrate = "test_cases.test_finished_project_rehydrate"
+        borrower = "test_cases.test_p2p_selection_workflow"
+        definer = "test_cases.test_load_release_transaction"
         toy = {
             "baseline_tests": [],
             "scripts": {"tools/x.py": "tools/x.py"},
-            "test_rules": [{"id": "x", "paths": ["tools/x.py"], "tests": [lifecycle]}],
+            "test_rules": [{"id": "x", "paths": ["tools/x.py"], "tests": [borrower]}],
             "workflows": [],
-            "path_rules": [{"paths": ["docs/y.md"], "tests": [lifecycle, rehydrate]}],
+            "path_rules": [{"paths": ["docs/y.md"], "tests": [borrower, definer]}],
         }
         self.assertEqual(
-            [("tools/x.py", lifecycle, rehydrate)],
+            [("tools/x.py", borrower, definer)],
             former_reexport_closure_violations(ROOT, toy, ["tools/x.py", "docs/y.md"]),
         )
         self.assertEqual(
-            [("test_rules", "x", lifecycle, rehydrate)], former_reexport_manifest_gaps(toy),
+            [("test_rules", "x", borrower, definer)], former_reexport_manifest_gaps(toy),
         )
         toy["path_rules"].append({"paths": ["docs/z.md"], "tests": [], "full_suite": True})
-        toy["baseline_tests"] = [lifecycle]
+        toy["baseline_tests"] = [borrower]
         self.assertEqual(
-            [("tools/x.py", lifecycle, rehydrate)],
+            [("tools/x.py", borrower, definer)],
             former_reexport_closure_violations(ROOT, toy, ["tools/x.py", "docs/z.md"]),
         )
         self.assertEqual(
-            [("baseline_tests", "baseline_tests", lifecycle, rehydrate),
-             ("test_rules", "x", lifecycle, rehydrate)],
+            [("baseline_tests", "baseline_tests", borrower, definer),
+             ("test_rules", "x", borrower, definer)],
             former_reexport_manifest_gaps(toy),
         )
 
@@ -2001,23 +2077,9 @@ class PrivateSubmoduleConsumersTests(unittest.TestCase):
         private_consumers: object = None,
         include_private_in_scripts: bool = False,
     ) -> tuple[Path, dict]:
-        for relative in (
-            "tools/sync-code.py",
-            "infra/docker/activate.py",
-            "tools/_package_common.py",
-        ):
-            path = root / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-        (root / "tools/sync-code.py").write_text(
-            "ROOT_CODE_PATTERNS = ()\n"
-            "def matching_files(root, patterns): return ()\n",
-            encoding="utf-8",
-        )
-        (root / "infra/docker/activate.py").write_text(
-            "def image_source_paths(root): return ()\n",
-            encoding="utf-8",
-        )
-        (root / "tools/_package_common.py").write_text(
+        path = root / "tools/_package_common.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
             "def deployment_archive_source_paths(root): return ()\n",
             encoding="utf-8",
         )
@@ -3290,7 +3352,7 @@ class ValidationTimingDiagnosticTests(unittest.TestCase):
 FROZEN_QUIET_MODULES = tuple("test_cases.test_" + name for name in (
     "backup_bounded_process_workflow", "collection_cycle_handoff_workflow",
     "collector_retrieval", "config_sync_authority",
-    "config_sync_authority_workflow", "docker_management_ssh_key",
+    "config_sync_authority_workflow",
     "cron_operator_identity",
     "eth_activity_cycle_handoff_workflow",
     # H2 retires its two whole quiet modules; it does not replace A6's retirement below.

@@ -29,7 +29,8 @@
         "test_cases.test_private_public_fixture_input",
         "test_cases.test_subprocess_timeout_evidence",
         "test_cases.test_source_tools_fixture_contract",
-        "test_cases.test_device_selector_census"
+        "test_cases.test_device_selector_census",
+        "test_cases.test_v3122_manual_slim"
       ]
     },
     {
@@ -37,49 +38,32 @@
       "description": "上传、下载、同步、诊断、密码更新和部署前门禁",
       "tests": [
         "test_cases.test_deployment_writer_lock",
-        "test_cases.test_deploy_upload_archive",
         "test_cases.test_diagnostic_bundle",
         "test_cases.test_download_cli_contract",
-        "test_cases.test_finished_bundle",
-        "test_cases.test_finish_deployment_interlock",
-        "test_cases.test_finish_project",
-        "test_cases.test_finish_transaction_state",
-        "test_cases.test_finished_project_import",
-        "test_cases.test_finished_project_lifecycle",
-        "test_cases.test_finished_project_rehydrate",
         "test_cases.test_import_from_download_target",
         "test_cases.test_password_update",
-        "test_cases.test_predeploy_test_gate",
-        "test_cases.test_project_image_bundle",
-        "test_cases.test_project_image_owned_guard",
         "test_cases.test_public_project_fixture_contract",
         "test_cases.test_public_project_fixture_workflow",
-        "test_cases.test_shared_artifact_bundle",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_reference_only_selector_workflow",
         "test_cases.test_initial_setup_latest_yaml_link_workflow",
-        "test_cases.test_finish_whitelist_workflow",
         "test_cases.test_os_image_download",
         "test_cases.test_v3116_wt2b1_day0_pkg",
-        "test_cases.test_v3116_wt2b2_load_sync_air"
+        "test_cases.test_v3116_wt2b2_load_sync_air",
+        "test_cases.test_v3122_offline_wheelhouse",
+        "test_cases.test_v3122_hotfix_doctor_download",
+        "test_cases.test_v3122_legacy_retire"
       ]
     },
     {
       "id": "deployment-runtime",
       "description": "宿主及容器部署、发布事务、Apache、DHCP 和服务运行时",
       "tests": [
-        "test_cases.test_image_context_safety",
         "test_cases.test_apache_publication_boundary",
         "test_cases.test_control_auth",
-        "test_cases.test_docker_destructive_confirmation",
-        "test_cases.test_docker_destructive_confirmation_workflow",
-        "test_cases.test_finish_docker_workflow",
-        "test_cases.test_finish_native_workflow",
         "test_cases.test_generation_report_contract",
         "test_cases.test_generation_report_workflow",
         "test_cases.test_http_port_contract",
         "test_cases.test_http_port_workflow",
-        "test_cases.test_docker_management_ssh_key",
         "test_cases.test_dhcp_optional_contract",
         "test_cases.test_dhcp_optional_workflow",
         "test_cases.test_req22_setup_contract",
@@ -107,7 +91,6 @@
         "test_cases.test_service_endpoint_convergence",
         "test_cases.test_ssh_key_preparation_contract",
         "test_cases.test_ssh_key_preparation_workflow",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_service_runtime",
         "test_cases.test_infra_setup_py",
         "test_cases.test_infra_setup_py_workflow",
@@ -231,7 +214,13 @@
         "test_cases.test_v3121_mk_auth_atomic",
         "test_cases.test_v3121_apache_alias_k4",
         "test_cases.test_v3121_day0_owner_lock",
-        "test_cases.test_v3121_worker_nonroot"
+        "test_cases.test_v3121_worker_nonroot",
+        "test_cases.test_v3122_setup_validate",
+        "test_cases.test_v3122_nvsw_bringup_relay",
+        "test_cases.test_v3122_nmx_setup",
+        "test_cases.test_v3122_generic_docker_deploy",
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3122_fb8_hardening"
       ]
     },
     {
@@ -298,7 +287,10 @@
         "test_cases.test_v3116_wt2a2_dual_render_air_bug03",
         "test_cases.test_v3116_wt2c_cfg_k16_bug07",
         "test_cases.test_v3116_realdata_hardening",
-        "test_cases.test_v3116_realdata_day0_hardening"
+        "test_cases.test_v3116_realdata_day0_hardening",
+        "test_cases.test_v3122_mk_project_loader",
+        "test_cases.test_v3122_spx_dualhash",
+        "test_cases.test_v3122_p2p_intra_rack"
       ]
     },
     {
@@ -378,7 +370,10 @@
         "test_cases.test_v3116_wt3d2_monitor_html",
         "test_cases.test_v3121_monitor_tpl_extract",
         "test_cases.test_v3121_retention_168h",
-        "test_cases.test_v3121_monitor_link_status_xlsx"
+        "test_cases.test_v3121_monitor_link_status_xlsx",
+        "test_cases.test_v3122_collector_cron",
+        "test_cases.test_v3122_miswire_attribution",
+        "test_cases.test_v3122_monitor_5in1"
       ]
     },
     {
@@ -398,7 +393,8 @@
         "test_cases.test_ztp_prefix_runtime_boundary",
         "test_cases.test_ztp_release_core_review",
         "test_cases.test_ztp_monitor_shared_module_move",
-        "test_cases.test_v3116_wt1c_runtime_mac_bug08"
+        "test_cases.test_v3116_wt1c_runtime_mac_bug08",
+        "test_cases.test_v3122_ztp_sn_provision"
       ]
     },
     {
@@ -495,7 +491,8 @@
         "test_cases.test_switch_status_hostname_workflow",
         "test_cases.test_wp7_three_profile_engine_workflow",
         "test_cases.test_v3116_wt3b_ib_sync",
-        "test_cases.test_v3116_wt3d1_switch_status_history"
+        "test_cases.test_v3116_wt3d1_switch_status_history",
+        "test_cases.test_v3122_cabletracker_p10"
       ]
     }
   ],
@@ -507,13 +504,14 @@
     ".github/workflows/tests.yml",
     ".gitignore",
     "AGENTS.md",
-    "Finished-projects/.gitignore",
-    "Finished-projects/README.txt",
+    "Dockerfile",
     "PUBLIC_REPOSITORY.md",
     "SECURITY.md",
+    "docker/logrotate-http-ztp.conf",
+    "docker/rsyslog-dhcp.conf",
+    "docker/supervisord.conf",
     "docs/README.md",
     "docs/architecture/README.md",
-    "docs/deployment/BUNDLE_WORKFLOWS.md",
     "docs/deployment/README.md",
     "docs/operations/README.md",
     "docs/reference/README.md",
@@ -522,9 +520,7 @@
     "examples/public-project/02-devices_config.csv.example",
     "examples/public-project/02-dhcp-subnet_config.csv.example",
     "index.html",
-    "infra/docker/README.md",
     "infra/infra-neutral.conf",
-    "requirements-container-top-level.lock",
     "requirements-dev.txt",
     "test_cases/audit_public_tree.py",
     "test_cases/REAL_ENVIRONMENT.md",
@@ -534,7 +530,6 @@
     "test_cases/public_project_fixture.py",
     "test_cases/splitter_profile_fixture.py",
     "test_cases/module_loader.py",
-    "test_cases/project_image_owned_guard_outer.py",
     "test_cases/run_monitor_authority_entrypoints.sh",
     "test_cases/run_related_tests.py",
     "test_cases/full_shard_plan.json",
@@ -558,17 +553,6 @@
     "DAY0-Prepare/template/99-output-ztp/.gitkeep",
     "DAY0-Prepare/template/laptop.pub",
     "DAY0-Prepare/template/mgmt-server.pub",
-    "infra/docker/.dockerignore",
-    "infra/docker/.gitignore",
-    "infra/docker/Dockerfile",
-    "infra/docker/Dockerfile.dockerignore",
-    "infra/docker/apache-ztp.conf",
-    "infra/docker/compose.yaml",
-    "infra/docker/container.env.example",
-    "infra/docker/logrotate-http-ztp.conf",
-    "infra/docker/rsyslog-dhcp.conf",
-    "infra/docker/runtime-contract.json",
-    "infra/docker/supervisord.conf",
     "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
     "ztp/config/cumulus/ar_profile_custom.conf",
     "ztp/config/cumulus/default.yaml",
@@ -628,7 +612,7 @@
     "test_cases/issue_tracker_template.py",
     "monitor/issue-tracker/engine.lock.json",
     "infra/dependencies.json",
-    "infra/docker/requirements-issue-tracker-engine.txt",
+    "infra/requirements-issue-tracker-engine.txt",
     "infra/requirements-ibsw-upgrade.txt",
     "infra/requirements-ibsw-upgrade-macos-cp39.txt",
     "infiniband/bringup/xdr-initial-setup/infra-neutral.conf",
@@ -662,7 +646,102 @@
     "monitor/templates/monitor_styles.css",
     "monitor/templates/topology_viewer.html",
     "test_cases/initial_setup_cache_file_fixture.py",
-    "test_cases/validation_unittest.py"
+    "test_cases/validation_unittest.py",
+    "ztp/tools/spx_config/profiles/leaf-5.17.json",
+    "ztp/tools/spx_config/profiles/leaf-5.18.json",
+    "ztp/tools/spx_config/profiles/nvue-schema-5.18.json",
+    "ztp/tools/spx_config/profiles/spine-5.17.json",
+    "ztp/tools/spx_config/profiles/spine-5.18.json",
+    "ztp/tools/spx_config/profiles/telemetry-5.18.json",
+    "ztp/tools/spx_config/site_network/inventory.ini",
+    "ztp/tools/spx_config/site_network/profiles/denver-v1.json",
+    "ztp/tools/spx_config/site_network/profiles/tainan-v1.json",
+    "ztp/tools/spx_config/site_network/templates/aaa.j2",
+    "ztp/tools/spx_config/site_network/templates/acl.j2",
+    "ztp/tools/spx_config/site_network/templates/bonding_ports.j2",
+    "ztp/tools/spx_config/site_network/templates/control.j2",
+    "ztp/tools/spx_config/site_network/templates/dhcp_relay.j2",
+    "ztp/tools/spx_config/site_network/templates/dhcp_server.j2",
+    "ztp/tools/spx_config/site_network/templates/dns.j2",
+    "ztp/tools/spx_config/site_network/templates/enable_routing_protocols.j2",
+    "ztp/tools/spx_config/site_network/templates/hostname.j2",
+    "ztp/tools/spx_config/site_network/templates/ipv6_neighbor_discovery.j2",
+    "ztp/tools/spx_config/site_network/templates/lo_port.j2",
+    "ztp/tools/spx_config/site_network/templates/mgmt_port.j2",
+    "ztp/tools/spx_config/site_network/templates/mlag.j2",
+    "ztp/tools/spx_config/site_network/templates/mlag_peerlink.j2",
+    "ztp/tools/spx_config/site_network/templates/ntp.j2",
+    "ztp/tools/spx_config/site_network/templates/qos.j2",
+    "ztp/tools/spx_config/site_network/templates/radius.j2",
+    "ztp/tools/spx_config/site_network/templates/roce.j2",
+    "ztp/tools/spx_config/site_network/templates/routing_configs.j2",
+    "ztp/tools/spx_config/site_network/templates/snmp.j2",
+    "ztp/tools/spx_config/site_network/templates/stp.j2",
+    "ztp/tools/spx_config/site_network/templates/svi_ports.j2",
+    "ztp/tools/spx_config/site_network/templates/switch_nvue_yaml_conf_template.j2",
+    "ztp/tools/spx_config/site_network/templates/swp_ports.j2",
+    "ztp/tools/spx_config/site_network/templates/syslog.j2",
+    "ztp/tools/spx_config/site_network/templates/tacacs.j2",
+    "ztp/tools/spx_config/site_network/templates/telemetry.j2",
+    "ztp/tools/spx_config/site_network/templates/timezone.j2",
+    "ztp/tools/spx_config/site_network/templates/vlans.j2",
+    "ztp/tools/spx_config/site_network/templates/vtep.j2",
+    "ztp/tools/spx_config/site_network/templates/vtep_anycast_mac.j2",
+    "ztp/tools/spx_config/templates/interfaces/loopback.j2",
+    "ztp/tools/spx_config/templates/interfaces/management.j2",
+    "ztp/tools/spx_config/templates/interfaces/switch_ports.j2",
+    "ztp/tools/spx_config/templates/lld.html.j2",
+    "ztp/tools/spx_config/templates/lld/routing_l3evpn.j2",
+    "ztp/tools/spx_config/templates/lld/routing_pure_l3.j2",
+    "ztp/tools/spx_config/templates/nvue-5.17.yaml.j2",
+    "ztp/tools/spx_config/templates/nvue-generated.yaml.j2",
+    "ztp/tools/spx_config/templates/qos/roce.j2",
+    "ztp/tools/spx_config/templates/routing/adaptive_routing.j2",
+    "ztp/tools/spx_config/templates/routing/bfd.j2",
+    "ztp/tools/spx_config/templates/routing/overlay.j2",
+    "ztp/tools/spx_config/templates/routing/policies.j2",
+    "ztp/tools/spx_config/templates/routing/tenants.j2",
+    "ztp/tools/spx_config/templates/routing/underlay.j2",
+    "ztp/tools/spx_config/templates/snippets/adaptive_routing.conf.j2",
+    "ztp/tools/spx_config/templates/system/accounts.j2",
+    "ztp/tools/spx_config/templates/system/base.j2",
+    "ztp/tools/spx_config/templates/system/lldp.j2",
+    "ztp/tools/spx_config/templates/system/ntp.j2",
+    "ztp/tools/spx_config/templates/system/snippets.j2",
+    "ztp/tools/spx_config/templates/telemetry/telemetry.j2",
+    "ztp/tools/spx_config/web/account.css",
+    "ztp/tools/spx_config/web/account.js",
+    "ztp/tools/spx_config/web/air-console.js",
+    "ztp/tools/spx_config/web/air-report.css",
+    "ztp/tools/spx_config/web/air-report.html",
+    "ztp/tools/spx_config/web/air-report.js",
+    "ztp/tools/spx_config/web/air-shell-page.js",
+    "ztp/tools/spx_config/web/air-shell.css",
+    "ztp/tools/spx_config/web/air-shell.html",
+    "ztp/tools/spx_config/web/air-topology.css",
+    "ztp/tools/spx_config/web/air-topology.js",
+    "ztp/tools/spx_config/web/air.css",
+    "ztp/tools/spx_config/web/air.js",
+    "ztp/tools/spx_config/web/app.js",
+    "ztp/tools/spx_config/web/appearance.css",
+    "ztp/tools/spx_config/web/clusters.css",
+    "ztp/tools/spx_config/web/examples/two-tier-pure-l3.yaml",
+    "ztp/tools/spx_config/web/examples/two-tier-small.yaml",
+    "ztp/tools/spx_config/web/examples/two-tier.yaml",
+    "ztp/tools/spx_config/web/g6-LICENSE.txt",
+    "ztp/tools/spx_config/web/g6-vendor.json",
+    "ztp/tools/spx_config/web/g6.min.js",
+    "ztp/tools/spx_config/web/index.html",
+    "ztp/tools/spx_config/web/nvidia-logo.svg",
+    "ztp/tools/spx_config/web/preferences.js",
+    "ztp/tools/spx_config/web/site-choices.js",
+    "ztp/tools/spx_config/web/site-network.css",
+    "ztp/tools/spx_config/web/site-network.js",
+    "ztp/tools/spx_config/web/style.css",
+    "ztp/tools/spx_config/web/translations.json",
+    "ztp/tools/spx_config/web/xterm-LICENSE.txt",
+    "ztp/tools/spx_config/web/xterm.css",
+    "ztp/tools/spx_config/web/xterm.js"
   ],
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": "DAY0-Prepare/01-a-setup.py",
@@ -670,13 +749,17 @@
     "DAY0-Prepare/11-load.py": "DAY0-Prepare/11-load.py",
     "DAY0-Prepare/12-ztp-monitor.py": "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py": "DAY0-Prepare/13-unload.py",
+    "docker/entrypoint.py": "docker/entrypoint.py",
+    "docker/healthcheck.py": "docker/healthcheck.py",
     "ethernet/bringup/bringup.py": "infiniband/bringup/bringup.py",
     "ethernet/monitor/analyze-tool": "tools/lldp-analyze-tool/analyze_lldp.py",
     "ethernet/monitor/cron.sh": "ethernet/monitor/cron.sh",
+    "ethernet/monitor/helper-host-info-collect.py": "ethernet/monitor/helper-host-info-collect.py",
     "ethernet/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
     "ethernet/monitor/post-collect.py": "ethernet/monitor/post-collect.py",
     "ethernet/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "ethernet/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
+    "host-tools/deploy.sh": "host-tools/deploy.sh",
     "infiniband/bringup/bringup.py": "infiniband/bringup/bringup.py",
     "infiniband/bringup/ndr/OS-CPLD-upgrade.sh": "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
     "infiniband/bringup/ndr/data-collect-IB.sh": "infiniband/bringup/ndr/data-collect-IB.sh",
@@ -700,16 +783,10 @@
     "infra/check_infra.py": "infra/check_infra.py",
     "infra/deploy_infra.py": "infra/deploy_infra.py",
     "infra/deps.py": "infra/deps.py",
-    "infra/docker/activate.py": "infra/docker/activate.py",
-    "infra/docker/deploy.sh": "infra/docker/deploy.sh",
-    "infra/docker/entrypoint.py": "infra/docker/entrypoint.py",
-    "infra/docker/healthcheck.py": "infra/docker/healthcheck.py",
-    "infra/docker/hostctl.py": "infra/docker/hostctl.py",
-    "infra/docker/hostlock.py": "infra/docker/hostlock.py",
-    "infra/docker/management_ssh_key.py": "infra/docker/management_ssh_key.py",
     "infra/infra-setup.py": "infra/infra-setup.py",
     "infra/infra-teardown.sh": "infra/infra-teardown.sh",
     "infra/ubuntu24_host.py": "infra/ubuntu24_host.py",
+    "monitor/collector-cron.py": "monitor/collector-cron.py",
     "monitor/generate-monitor-html.py": "monitor/generate-monitor-html.py",
     "monitor/issue-tracker/cabletracker/cabletracker_runner.py": "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
     "monitor/issue-tracker/cabletracker/ibdiagnet/__init__.py": "monitor/issue-tracker/cabletracker/ibdiagnet/__init__.py",
@@ -732,30 +809,30 @@
     "monitor/tools/switch_status_xlsx.py": "monitor/tools/switch_status_xlsx.py",
     "monitor/ztp-monitor-control.cgi": "monitor/ztp-monitor-control.cgi",
     "nvlink/bringup/bringup.py": "infiniband/bringup/bringup.py",
+    "nvlink/bringup/initial-setup/initial-setup.py": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+    "nvlink/bringup/nmx-setup/nmx-setup.py": "nvlink/bringup/nmx-setup/nmx-setup.py",
+    "nvlink/bringup/upgrade/upgrade.py": "infiniband/bringup/xdr-upgrade/upgrade.py",
     "nvlink/monitor/cron.sh": "ethernet/monitor/cron.sh",
     "nvlink/monitor/helper-info-collect.py": "tools/helper-info-collect.py",
     "nvlink/monitor/post-collect.py": "nvlink/monitor/post-collect.py",
     "nvlink/monitor/sw-info.sh": "ethernet/monitor/sw-info.sh",
     "nvlink/monitor/sw-link.sh": "ethernet/monitor/sw-link.sh",
     "tools/_package_common.py": "tools/_package_common.py",
+    "tools/bcm-device-sync.py": "tools/bcm-device-sync.py",
     "tools/bringup_family_ibsw.py": "tools/bringup_family_ibsw.py",
     "tools/bringup_family_ufm.py": "tools/bringup_family_ufm.py",
     "tools/bringup_state.py": "tools/bringup_state.py",
+    "tools/cli_args.py": "tools/cli_args.py",
     "tools/collect-ztp-diagnostics.py": "tools/collect-ztp-diagnostics.py",
     "tools/collection_archive.py": "tools/collection_archive.py",
     "tools/control-auth.py": "tools/control-auth.py",
     "tools/control_auth.py": "tools/control_auth.py",
     "tools/credentials_fd.py": "tools/credentials_fd.py",
     "tools/cumulus_aaa.py": "tools/cumulus_aaa.py",
-    "tools/deploy-shared-artifacts.py": "tools/deploy-shared-artifacts.py",
-    "tools/deploy-upload-archive.py": "tools/deploy-upload-archive.py",
     "tools/deployment_lock.py": "tools/deployment_lock.py",
-    "tools/deployment_prewrite_guard.py": "tools/deployment_prewrite_guard.py",
     "tools/device_identity.py": "tools/device_identity.py",
+    "tools/devices_csv.py": "tools/devices_csv.py",
     "tools/etc_hosts.py": "tools/etc_hosts.py",
-    "tools/finish-project.py": "tools/finish-project.py",
-    "tools/finished_bundle.py": "tools/finished_bundle.py",
-    "tools/finished_project_state.py": "tools/finished_project_state.py",
     "tools/fleet_distribution.py": "tools/fleet_distribution.py",
     "tools/fleet_engine.py": "tools/fleet_engine.py",
     "tools/fleet_fetch_helper.py": "tools/fleet_fetch_helper.py",
@@ -768,6 +845,8 @@
     "tools/helper-info-collect.py": "tools/helper-info-collect.py",
     "tools/helper-info-collect.sh": "tools/helper-info-collect.sh",
     "tools/hostname_ranges.py": "tools/hostname_ranges.py",
+    "tools/hotfix.py": "tools/hotfix.py",
+    "tools/http-doctor.py": "tools/http-doctor.py",
     "tools/ib_bringup_runtime_guard.py": "tools/ib_bringup_runtime_guard.py",
     "tools/ibdiagnet-analyze-tool/analyze.py": "tools/ibdiagnet-analyze-tool/analyze.py",
     "tools/ibdiagnet-analyze-tool/lib/__init__.py": "tools/ibdiagnet-analyze-tool/lib/__init__.py",
@@ -818,16 +897,13 @@
     "tools/os-image-download.py": "tools/os-image-download.py",
     "tools/os_image_transfer.py": "tools/os_image_transfer.py",
     "tools/p2p_project_rules.py": "tools/p2p_project_rules.py",
-    "tools/package-project-image.py": "tools/package-project-image.py",
-    "tools/package-shared-artifacts.py": "tools/package-shared-artifacts.py",
     "tools/password-update.py": "tools/password-update.py",
     "tools/project_contract.py": "tools/project_contract.py",
+    "tools/project_loader.py": "tools/project_loader.py",
     "tools/project_pointer.py": "tools/project_pointer.py",
-    "tools/rehydrate-finished.py": "tools/rehydrate-finished.py",
     "tools/ssh_key_preparation.py": "tools/ssh_key_preparation.py",
-    "tools/sync-code.py": "tools/sync-code.py",
     "tools/tar-for-download.py": "tools/tar-for-download.py",
-    "tools/tar-for-upload.py": "tools/tar-for-upload.py",
+    "tools/topology_miswire_attribution.py": "tools/topology_miswire_attribution.py",
     "tools/update-root-readme.py": "tools/update-root-readme.py",
     "tools/update-user-manual.py": "tools/update-user-manual.py",
     "tools/ztp_service_runtime.py": "tools/ztp_service_runtime.py",
@@ -854,6 +930,78 @@
     "ztp/tools/nvue_normalizer.py": "ztp/tools/nvue_normalizer.py",
     "ztp/tools/p2p_standardize.py": "ztp/tools/p2p_standardize.py",
     "ztp/tools/sample_links.py": "ztp/tools/sample_links.py",
+    "ztp/tools/spx_config/__init__.py": "ztp/tools/spx_config/__init__.py",
+    "ztp/tools/spx_config/addressing.py": "ztp/tools/spx_config/addressing.py",
+    "ztp/tools/spx_config/air_apply.py": "ztp/tools/spx_config/air_apply.py",
+    "ztp/tools/spx_config/air_bond_checks.py": "ztp/tools/spx_config/air_bond_checks.py",
+    "ztp/tools/spx_config/air_checks.py": "ztp/tools/spx_config/air_checks.py",
+    "ztp/tools/spx_config/air_control.py": "ztp/tools/spx_config/air_control.py",
+    "ztp/tools/spx_config/air_control_checks.py": "ztp/tools/spx_config/air_control_checks.py",
+    "ztp/tools/spx_config/air_control_config.py": "ztp/tools/spx_config/air_control_config.py",
+    "ztp/tools/spx_config/air_control_mlag.py": "ztp/tools/spx_config/air_control_mlag.py",
+    "ztp/tools/spx_config/air_control_terminals.py": "ztp/tools/spx_config/air_control_terminals.py",
+    "ztp/tools/spx_config/air_evidence.py": "ztp/tools/spx_config/air_evidence.py",
+    "ztp/tools/spx_config/air_http.py": "ztp/tools/spx_config/air_http.py",
+    "ztp/tools/spx_config/air_l3_checks.py": "ztp/tools/spx_config/air_l3_checks.py",
+    "ztp/tools/spx_config/air_multiplane.py": "ztp/tools/spx_config/air_multiplane.py",
+    "ztp/tools/spx_config/air_network.py": "ztp/tools/spx_config/air_network.py",
+    "ztp/tools/spx_config/air_ports.py": "ztp/tools/spx_config/air_ports.py",
+    "ztp/tools/spx_config/air_routes.py": "ztp/tools/spx_config/air_routes.py",
+    "ztp/tools/spx_config/air_runtime.py": "ztp/tools/spx_config/air_runtime.py",
+    "ztp/tools/spx_config/air_service.py": "ztp/tools/spx_config/air_service.py",
+    "ztp/tools/spx_config/air_shell.py": "ztp/tools/spx_config/air_shell.py",
+    "ztp/tools/spx_config/air_terminal_host.py": "ztp/tools/spx_config/air_terminal_host.py",
+    "ztp/tools/spx_config/air_terminal_update.py": "ztp/tools/spx_config/air_terminal_update.py",
+    "ztp/tools/spx_config/air_topology.py": "ztp/tools/spx_config/air_topology.py",
+    "ztp/tools/spx_config/air_transport.py": "ztp/tools/spx_config/air_transport.py",
+    "ztp/tools/spx_config/air_verification.py": "ztp/tools/spx_config/air_verification.py",
+    "ztp/tools/spx_config/baselines.py": "ztp/tools/spx_config/baselines.py",
+    "ztp/tools/spx_config/cli.py": "ztp/tools/spx_config/cli.py",
+    "ztp/tools/spx_config/commands.py": "ztp/tools/spx_config/commands.py",
+    "ztp/tools/spx_config/custom_settings.py": "ztp/tools/spx_config/custom_settings.py",
+    "ztp/tools/spx_config/customer_lld.py": "ztp/tools/spx_config/customer_lld.py",
+    "ztp/tools/spx_config/data_archive.py": "ztp/tools/spx_config/data_archive.py",
+    "ztp/tools/spx_config/excel_writer.py": "ztp/tools/spx_config/excel_writer.py",
+    "ztp/tools/spx_config/generator.py": "ztp/tools/spx_config/generator.py",
+    "ztp/tools/spx_config/hardware.py": "ztp/tools/spx_config/hardware.py",
+    "ztp/tools/spx_config/inputs.py": "ztp/tools/spx_config/inputs.py",
+    "ztp/tools/spx_config/lld.py": "ztp/tools/spx_config/lld.py",
+    "ztp/tools/spx_config/lld_workbook.py": "ztp/tools/spx_config/lld_workbook.py",
+    "ztp/tools/spx_config/mac.py": "ztp/tools/spx_config/mac.py",
+    "ztp/tools/spx_config/management.py": "ztp/tools/spx_config/management.py",
+    "ztp/tools/spx_config/models.py": "ztp/tools/spx_config/models.py",
+    "ztp/tools/spx_config/naming.py": "ztp/tools/spx_config/naming.py",
+    "ztp/tools/spx_config/network_modes/__init__.py": "ztp/tools/spx_config/network_modes/__init__.py",
+    "ztp/tools/spx_config/network_modes/common.py": "ztp/tools/spx_config/network_modes/common.py",
+    "ztp/tools/spx_config/network_modes/l3evpn.py": "ztp/tools/spx_config/network_modes/l3evpn.py",
+    "ztp/tools/spx_config/network_modes/pure_l3.py": "ztp/tools/spx_config/network_modes/pure_l3.py",
+    "ztp/tools/spx_config/nvset2yaml.py": "ztp/tools/spx_config/nvset2yaml.py",
+    "ztp/tools/spx_config/parameters.py": "ztp/tools/spx_config/parameters.py",
+    "ztp/tools/spx_config/planning.py": "ztp/tools/spx_config/planning.py",
+    "ztp/tools/spx_config/reference.py": "ztp/tools/spx_config/reference.py",
+    "ztp/tools/spx_config/routing.py": "ztp/tools/spx_config/routing.py",
+    "ztp/tools/spx_config/site_network/__init__.py": "ztp/tools/spx_config/site_network/__init__.py",
+    "ztp/tools/spx_config/site_network/__main__.py": "ztp/tools/spx_config/site_network/__main__.py",
+    "ztp/tools/spx_config/site_network/design.py": "ztp/tools/spx_config/site_network/design.py",
+    "ztp/tools/spx_config/site_network/engine.py": "ztp/tools/spx_config/site_network/engine.py",
+    "ztp/tools/spx_config/site_network/fields.py": "ztp/tools/spx_config/site_network/fields.py",
+    "ztp/tools/spx_config/site_network/inputs.py": "ztp/tools/spx_config/site_network/inputs.py",
+    "ztp/tools/spx_config/site_network/legacy.py": "ztp/tools/spx_config/site_network/legacy.py",
+    "ztp/tools/spx_config/site_network/model.py": "ztp/tools/spx_config/site_network/model.py",
+    "ztp/tools/spx_config/site_network/planning.py": "ztp/tools/spx_config/site_network/planning.py",
+    "ztp/tools/spx_config/site_network/render.py": "ztp/tools/spx_config/site_network/render.py",
+    "ztp/tools/spx_config/site_network/site_templates.py": "ztp/tools/spx_config/site_network/site_templates.py",
+    "ztp/tools/spx_config/site_network/store.py": "ztp/tools/spx_config/site_network/store.py",
+    "ztp/tools/spx_config/site_network/web.py": "ztp/tools/spx_config/site_network/web.py",
+    "ztp/tools/spx_config/target.py": "ztp/tools/spx_config/target.py",
+    "ztp/tools/spx_config/telemetry.py": "ztp/tools/spx_config/telemetry.py",
+    "ztp/tools/spx_config/templating.py": "ztp/tools/spx_config/templating.py",
+    "ztp/tools/spx_config/web_clusters.py": "ztp/tools/spx_config/web_clusters.py",
+    "ztp/tools/spx_config/web_identity.py": "ztp/tools/spx_config/web_identity.py",
+    "ztp/tools/spx_config/web_server.py": "ztp/tools/spx_config/web_server.py",
+    "ztp/tools/spx_config/yaml2nvset.py": "ztp/tools/spx_config/yaml2nvset.py",
+    "ztp/tools/spx_config/yaml_input.py": "ztp/tools/spx_config/yaml_input.py",
+    "ztp/tools/spx_integration.py": "ztp/tools/spx_integration.py",
     "ztp/tools/topology_rules.py": "ztp/tools/topology_rules.py"
   },
   "test_rules": [
@@ -863,13 +1011,13 @@
         "infra/deps.py"
       ],
       "tests": [
-        "test_cases.test_deps_table"
+        "test_cases.test_deps_table",
+        "test_cases.test_v3122_offline_wheelhouse"
       ]
     },
     {
       "id": "issue_tracker_engine_runtime_direct",
       "paths": [
-        "infra/docker/activate.py",
         "ethernet/monitor/cron.sh",
         "infiniband/monitor/cron.sh",
         "nvlink/monitor/cron.sh"
@@ -896,7 +1044,6 @@
         "DAY0-Prepare/13-unload.py"
       ],
       "tests": [
-        "test_cases.test_image_context_safety",
         "test_cases.test_ops_deployment_review",
         "test_cases.test_load_release_transaction",
         "test_cases.test_dhcp_optional_contract",
@@ -923,12 +1070,6 @@
         "test_cases.test_v2_project_schema",
         "test_cases.test_v2_generation_flow",
         "test_cases.test_ztp_service_runtime",
-        "test_cases.test_ztp_container_runtime",
-        "test_cases.test_docker_management_ssh_key",
-        "test_cases.test_docker_destructive_confirmation",
-        "test_cases.test_docker_destructive_confirmation_workflow",
-        "test_cases.test_finish_docker_workflow",
-        "test_cases.test_finish_native_workflow",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
         "test_cases.test_xlsx_zero_row_fail_closed",
         "test_cases.test_xlsx_zero_row_workflow",
@@ -941,7 +1082,9 @@
         "test_cases.test_load_operator_contract",
         "test_cases.test_load_permission_repair_contract",
         "test_cases.test_req22_setup_contract",
-        "test_cases.test_setup_operator_identity"
+        "test_cases.test_setup_operator_identity",
+        "test_cases.test_v3122_legacy_retire",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -957,13 +1100,13 @@
         "test_cases.test_ztp_group_handoff",
         "test_cases.test_ztp_group_handoff_display",
         "test_cases.test_ztp_service_runtime",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_monitor_watch_resilience",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
         "test_cases.test_ztp_collection_attribution",
         "test_cases.test_config_sync_authority_workflow",
         "test_cases.test_activate_project_contract",
-        "test_cases.test_manual_applied_config"
+        "test_cases.test_manual_applied_config",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -983,6 +1126,7 @@
         "infiniband/monitor/sw-link.sh",
         "infiniband/monitor/ufm-ibdiagnet.sh",
         "infiniband/monitor/ufm-info.sh",
+        "monitor/collector-cron.py",
         "nvlink/monitor/cron.sh",
         "nvlink/monitor/helper-info-collect.py",
         "nvlink/monitor/post-collect.py",
@@ -998,7 +1142,9 @@
         "test_cases.test_collector_publication",
         "test_cases.test_collector_retrieval",
         "test_cases.test_activate_project_contract",
-        "test_cases.test_cron_operator_identity"
+        "test_cases.test_cron_operator_identity",
+        "test_cases.test_v3122_collector_cron",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1032,7 +1178,8 @@
         "test_cases.test_ufm_setup_upgrade",
         "test_cases.test_ufm_ha_status_parity",
         "test_cases.test_ufm_node_selection",
-        "test_cases.test_ufm_hostname_rules"
+        "test_cases.test_ufm_hostname_rules",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1090,7 +1237,8 @@
       "tests": [
         "test_cases.test_infra_setup_py",
         "test_cases.test_infra_setup_py_workflow",
-        "test_cases.test_v3121_apache_alias_k4"
+        "test_cases.test_v3121_apache_alias_k4",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1100,13 +1248,6 @@
         "infra/check_infra.py",
         "infra/deploy_infra.py",
         "infra/deps.py",
-        "infra/docker/activate.py",
-        "infra/docker/deploy.sh",
-        "infra/docker/entrypoint.py",
-        "infra/docker/healthcheck.py",
-        "infra/docker/hostctl.py",
-        "infra/docker/hostlock.py",
-        "infra/docker/management_ssh_key.py",
         "infra/infra-setup.py",
         "infra/infra-teardown.sh",
         "infra/ubuntu24_host.py"
@@ -1119,32 +1260,21 @@
         "test_cases.test_req19_infra_log_contract",
         "test_cases.test_req19_infra_log_workflow",
         "test_cases.test_monitor_authority_entrypoints",
-        "test_cases.test_monitor_authority_semantic_workflow"
+        "test_cases.test_monitor_authority_semantic_workflow",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
       "id": "container_ztp_runtime",
       "paths": [
-        "tools/project_contract.py",
-        "infra/docker/activate.py",
-        "infra/docker/entrypoint.py",
-        "infra/docker/healthcheck.py",
-        "infra/docker/hostctl.py",
-        "infra/docker/hostlock.py",
-        "infra/docker/management_ssh_key.py",
-        "infra/docker/deploy.sh"
+        "tools/project_contract.py"
       ],
       "tests": [
-        "test_cases.test_image_context_safety",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_service_runtime",
         "test_cases.test_deployment_writer_lock",
         "test_cases.test_load_release_transaction",
         "test_cases.test_monitor_authority_entrypoints",
         "test_cases.test_monitor_authority_semantic_workflow",
-        "test_cases.test_docker_management_ssh_key",
-        "test_cases.test_docker_destructive_confirmation",
-        "test_cases.test_docker_destructive_confirmation_workflow",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
         "test_cases.test_reference_only_selector_workflow"
       ]
@@ -1188,75 +1318,30 @@
         "test_cases.test_ztp_monitor_watch_resilience",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
         "test_cases.test_activate_project_contract",
-        "test_cases.test_collection_lock_owner"
-      ]
-    },
-    {
-      "id": "finished_project_lifecycle",
-      "paths": [
-        "tools/finished_bundle.py",
-        "tools/finish-project.py",
-        "tools/finished_project_state.py",
-        "tools/rehydrate-finished.py"
-      ],
-      "tests": [
-        "test_cases.test_finished_bundle",
-        "test_cases.test_finish_deployment_interlock",
-        "test_cases.test_finish_project",
-        "test_cases.test_finish_transaction_state",
-        "test_cases.test_finished_project_import",
-        "test_cases.test_finished_project_lifecycle",
-        "test_cases.test_finished_project_rehydrate",
-        "test_cases.test_finish_whitelist_workflow"
+        "test_cases.test_collection_lock_owner",
+        "test_cases.test_v3122_monitor_5in1",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
       "id": "package_transfer_and_locking",
       "paths": [
         "tools/_package_common.py",
-        "tools/deploy-upload-archive.py",
         "tools/deployment_lock.py",
-        "tools/finished_project_state.py",
-        "tools/deployment_prewrite_guard.py",
         "tools/import-from-download.py",
-        "tools/sync-code.py",
-        "tools/tar-for-download.py",
-        "tools/tar-for-upload.py"
+        "tools/tar-for-download.py"
       ],
       "tests": [
         "test_cases.test_ops_deployment_review",
         "test_cases.test_deployment_writer_lock",
-        "test_cases.test_finish_deployment_interlock",
-        "test_cases.test_finish_transaction_state",
-        "test_cases.test_deploy_upload_archive",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_download_cli_contract",
-        "test_cases.test_finished_project_import",
-        "test_cases.test_finished_project_lifecycle",
         "test_cases.test_import_from_download_target",
         "test_cases.test_p2p_selection_contract",
         "test_cases.test_p2p_selection_workflow",
-        "test_cases.test_predeploy_test_gate",
         "test_cases.test_reference_only_selector_workflow",
         "test_cases.test_load_release_transaction",
-        "test_cases.test_finished_project_rehydrate"
-      ]
-    },
-    {
-      "id": "deployment_artifact_bundles",
-      "paths": [
-        "tools/deploy-shared-artifacts.py",
-        "tools/package-project-image.py",
-        "tools/package-shared-artifacts.py"
-      ],
-      "tests": [
-        "test_cases.test_project_image_bundle",
-        "test_cases.test_project_image_owned_guard",
-        "test_cases.test_shared_artifact_bundle",
-        "test_cases.test_deploy_upload_archive",
-        "test_cases.test_upload_package_contract",
-        "test_cases.test_load_release_transaction",
-        "test_cases.test_ztp_container_runtime"
+        "test_cases.test_v3122_hotfix_doctor_download",
+        "test_cases.test_v3122_legacy_retire"
       ]
     },
     {
@@ -1268,7 +1353,8 @@
         "test_cases.test_diagnostic_bundle",
         "test_cases.test_p2p_selection_contract",
         "test_cases.test_p2p_selection_workflow",
-        "test_cases.test_load_release_transaction"
+        "test_cases.test_load_release_transaction",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1282,7 +1368,6 @@
         "test_cases.test_monitor_authority_semantic_workflow",
         "test_cases.test_monitor_authority_entrypoints",
         "test_cases.test_apache_publication_boundary",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_v3121_mk_auth_atomic"
       ]
     },
@@ -1293,13 +1378,13 @@
       ],
       "tests": [
         "test_cases.test_ztp_service_runtime",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_load_release_transaction",
         "test_cases.test_monitor_stack_review",
         "test_cases.test_monitor_writer_quiesce",
         "test_cases.test_ztp_monitor_watch_resilience",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
-        "test_cases.test_req22_runtime_contract"
+        "test_cases.test_req22_runtime_contract",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1312,8 +1397,7 @@
         "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
         "tools/password-update.py",
-        "ztp/optimize/feedback.py",
-        "tools/deployment_prewrite_guard.py"
+        "ztp/optimize/feedback.py"
       ],
       "tests": [
         "test_cases.test_monitor_writer_quiesce"
@@ -1338,7 +1422,8 @@
       "tests": [
         "test_cases.test_generation_report_contract",
         "test_cases.test_generation_report_workflow",
-        "test_cases.test_load_operator_contract"
+        "test_cases.test_load_operator_contract",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1357,7 +1442,8 @@
         "tools/password-update.py"
       ],
       "tests": [
-        "test_cases.test_password_update"
+        "test_cases.test_password_update",
+        "test_cases.test_v3122_offline_wheelhouse"
       ]
     },
     {
@@ -1381,7 +1467,8 @@
       "tests": [
         "test_cases.test_splitter_profile_breakout",
         "test_cases.test_splitter_profile_breakout_workflow",
-        "test_cases.test_air_retained_servers_contract"
+        "test_cases.test_air_retained_servers_contract",
+        "test_cases.test_v3122_spx_dualhash"
       ]
     },
     {
@@ -1440,7 +1527,8 @@
         "test_cases.test_v2_project_schema",
         "test_cases.test_v2_generation_flow",
         "test_cases.test_reference_only_path_disposition",
-        "test_cases.test_project_pointer_contract"
+        "test_cases.test_project_pointer_contract",
+        "test_cases.test_v3122_manual_slim"
       ]
     },
     {
@@ -1492,7 +1580,7 @@
         "test_cases.test_backup_zero_target_contract",
         "test_cases.test_project_contracts",
         "test_cases.test_monitor_stack_review",
-        "test_cases.test_ztp_container_runtime"
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1645,7 +1733,8 @@
         "test_cases.test_ztp_applied_receipt",
         "test_cases.test_project_contracts",
         "test_cases.test_infra_check_and_manual_reset",
-        "test_cases.test_activate_project_contract"
+        "test_cases.test_activate_project_contract",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1673,7 +1762,8 @@
         "test_cases.test_project_contracts",
         "test_cases.test_terminal_l2_stp_generation",
         "test_cases.test_v2_project_schema",
-        "test_cases.test_v2_generation_flow"
+        "test_cases.test_v2_generation_flow",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -1686,7 +1776,9 @@
         "test_cases.test_bootstrap_config_fetch_workflow",
         "test_cases.test_ztp_applied_receipt",
         "test_cases.test_ztp_release_core_review",
-        "test_cases.test_ztp_prefix_runtime_boundary"
+        "test_cases.test_ztp_prefix_runtime_boundary",
+        "test_cases.test_v3122_ztp_sn_provision",
+        "test_cases.test_v3122_fb8_hardening"
       ]
     },
     {
@@ -1696,7 +1788,6 @@
         "DAY0-Prepare/11-load.py",
         "DAY0-Prepare/template/01-global.yaml",
         "infra/deploy_infra.py",
-        "infra/docker/activate.py",
         "monitor/ztp-monitor-control.cgi",
         "monitor/manual-ztp-control.cgi",
         "monitor/switch-collection-control.cgi",
@@ -1718,7 +1809,6 @@
         "DAY0-Prepare/01-a-setup.py",
         "DAY0-Prepare/11-load.py",
         "infra/deploy_infra.py",
-        "infra/docker/activate.py",
         "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
         "ztp/manual-ztp.py"
       ],
@@ -1776,7 +1866,8 @@
       ],
       "tests": [
         "test_cases.test_ib_cvt_project_output",
-        "test_cases.test_p10_unclassified_raw_links"
+        "test_cases.test_p10_unclassified_raw_links",
+        "test_cases.test_v3122_p2p_intra_rack"
       ]
     },
     {
@@ -1901,7 +1992,8 @@
         "test_cases.test_ibsw3_native_os_event_clock",
         "test_cases.test_native_os_fixture_timeout",
         "test_cases.test_ibsw_upgrade_layout_independence",
-        "test_cases.test_ibsw_upgrade_unversioned_workflow"
+        "test_cases.test_ibsw_upgrade_unversioned_workflow",
+        "test_cases.test_v3122_nvsw_bringup_relay"
       ]
     },
     {
@@ -1911,7 +2003,8 @@
         "tools/ibsw_upgrade_access.py"
       ],
       "tests": [
-        "test_cases.test_activate_project_contract"
+        "test_cases.test_activate_project_contract",
+        "test_cases.test_v3122_nvsw_bringup_relay"
       ]
     },
     {
@@ -1920,7 +2013,8 @@
         "tools/ibsw_upgrade_schedule.py"
       ],
       "tests": [
-        "test_cases.test_ibsw_upgrade_schedule"
+        "test_cases.test_ibsw_upgrade_schedule",
+        "test_cases.test_v3122_nvsw_bringup_relay"
       ]
     },
     {
@@ -2019,7 +2113,9 @@
         "test_cases.test_ibsw_upgrade_connection_drops",
         "test_cases.test_fleet_canary_routes",
         "test_cases.test_troot_checkscript_env_control",
-        "test_cases.test_ibsw_hostname_identity"
+        "test_cases.test_ibsw_hostname_identity",
+        "test_cases.test_v3122_nvsw_bringup_relay",
+        "test_cases.test_v3122_fb8_hardening"
       ]
     },
     {
@@ -2031,7 +2127,8 @@
         "test_cases.test_ibsw_entry",
         "test_cases.test_ibsw_upgrade_entry_runtime",
         "test_cases.test_ibsw_hostname_identity",
-        "test_cases.test_ibsw_upgrade_retirement"
+        "test_cases.test_ibsw_upgrade_retirement",
+        "test_cases.test_v3122_nvsw_bringup_relay"
       ]
     },
     {
@@ -2044,7 +2141,9 @@
       "tests": [
         "test_cases.test_issue_tracker_sync",
         "test_cases.test_issue_tracker_sync_workflow",
-        "test_cases.test_activate_project_contract"
+        "test_cases.test_activate_project_contract",
+        "test_cases.test_v3122_cabletracker_p10",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -2056,7 +2155,9 @@
         "test_cases.test_switch_status",
         "test_cases.test_switch_status_workflow",
         "test_cases.test_activate_project_contract",
-        "test_cases.test_monitor_hostname_rules"
+        "test_cases.test_monitor_hostname_rules",
+        "test_cases.test_v3122_monitor_5in1",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -2068,7 +2169,8 @@
       ],
       "tests": [
         "test_cases.test_issue_tracker_sync",
-        "test_cases.test_issue_tracker_sync_workflow"
+        "test_cases.test_issue_tracker_sync_workflow",
+        "test_cases.test_v3122_cabletracker_p10"
       ]
     },
     {
@@ -2097,7 +2199,8 @@
         "test_cases.test_initial_setup_network_diagnostics",
         "test_cases.test_initial_setup_cache_admission_output",
         "test_cases.test_initial_setup_cache_admission_mode_auto_workflow",
-        "test_cases.test_initial_setup_target_outcome_summary"
+        "test_cases.test_initial_setup_target_outcome_summary",
+        "test_cases.test_v3122_nvsw_bringup_relay"
       ]
     },
     {
@@ -2174,7 +2277,8 @@
       ],
       "tests": [
         "test_cases.test_device_identity",
-        "test_cases.test_v3116_mk1_identity"
+        "test_cases.test_v3116_mk1_identity",
+        "test_cases.test_v3122_mk_project_loader"
       ]
     },
     {
@@ -2192,7 +2296,8 @@
         "tools/inventory_subset.py"
       ],
       "tests": [
-        "test_cases.test_inventory_subset"
+        "test_cases.test_inventory_subset",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -2440,7 +2545,8 @@
         "monitor/generate-monitor-html.py"
       ],
       "tests": [
-        "test_cases.test_monitor_c4_contract"
+        "test_cases.test_monitor_c4_contract",
+        "test_cases.test_v3122_collector_cron"
       ]
     },
     {
@@ -2556,7 +2662,8 @@
         "monitor/generate-monitor-html.py"
       ],
       "tests": [
-        "test_cases.test_monitor_hostname_rules"
+        "test_cases.test_monitor_hostname_rules",
+        "test_cases.test_v3122_monitor_5in1"
       ]
     },
     {
@@ -2650,7 +2757,6 @@
     {
       "id": "q117_monitor_link_transfer_direct",
       "paths": [
-        "tools/sync-code.py",
         "tools/_package_common.py"
       ],
       "tests": [
@@ -2664,7 +2770,8 @@
         "tools/helper-info-collect.sh"
       ],
       "tests": [
-        "test_cases.test_helper_info_collect_full"
+        "test_cases.test_helper_info_collect_full",
+        "test_cases.test_v3122_nmx_setup"
       ]
     },
     {
@@ -2768,7 +2875,8 @@
         "tools/os_image_transfer.py"
       ],
       "tests": [
-        "test_cases.test_os_image_download"
+        "test_cases.test_os_image_download",
+        "test_cases.test_v3122_cli_unified"
       ]
     },
     {
@@ -2789,7 +2897,8 @@
         "tools/p2p_project_rules.py"
       ],
       "tests": [
-        "test_cases.test_v3116_mk2_p2p_std"
+        "test_cases.test_v3116_mk2_p2p_std",
+        "test_cases.test_v3122_p2p_intra_rack"
       ]
     },
     {
@@ -2913,10 +3022,6 @@
       "id": "v3116_wt2b2_load_sync_air_direct",
       "paths": [
         "DAY0-Prepare/11-load.py",
-        "tools/sync-code.py",
-        "tools/tar-for-upload.py",
-        "tools/package-shared-artifacts.py",
-        "tools/deploy-shared-artifacts.py",
         "infra/infra-setup.py",
         "tools/ssh_key_preparation.py"
       ],
@@ -2944,7 +3049,6 @@
         "ztp/backup/yaml-collect.py",
         "ztp/optimize/feedback.py",
         "tools/import-from-download.py",
-        "tools/finish-project.py",
         "tools/device_identity.py",
         "tools/hostname_ranges.py"
       ],
@@ -2987,7 +3091,8 @@
         "ztp/tools/p2p_standardize.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt3a_eth_analyzer"
+        "test_cases.test_v3116_wt3a_eth_analyzer",
+        "test_cases.test_v3122_miswire_attribution"
       ]
     },
     {
@@ -3001,7 +3106,8 @@
         "monitor/issue-tracker/issue-tracker-sync.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt3b_ib_sync"
+        "test_cases.test_v3116_wt3b_ib_sync",
+        "test_cases.test_v3122_miswire_attribution"
       ]
     },
     {
@@ -3058,7 +3164,8 @@
         "tools/project_contract.py"
       ],
       "tests": [
-        "test_cases.test_v3121_mk_bringup_state"
+        "test_cases.test_v3121_mk_bringup_state",
+        "test_cases.test_v3122_fb8_hardening"
       ]
     },
     {
@@ -3078,7 +3185,8 @@
         "monitor/tools/dot_to_html.py"
       ],
       "tests": [
-        "test_cases.test_v3121_monitor_tpl_extract"
+        "test_cases.test_v3121_monitor_tpl_extract",
+        "test_cases.test_v3122_miswire_attribution"
       ]
     },
     {
@@ -3091,10 +3199,6 @@
         "tools/deployment_lock.py",
         "tools/_package_common.py",
         "tools/tar-for-download.py",
-        "tools/tar-for-upload.py",
-        "tools/deploy-shared-artifacts.py",
-        "tools/deploy-upload-archive.py",
-        "tools/deployment_prewrite_guard.py",
         "ztp/backup/yaml-collect.py"
       ],
       "tests": [
@@ -3114,7 +3218,8 @@
         "tools/ibsw_upgrade_executor.py"
       ],
       "tests": [
-        "test_cases.test_v3121_bios_auto_update"
+        "test_cases.test_v3121_bios_auto_update",
+        "test_cases.test_v3122_fb8_hardening"
       ]
     },
     {
@@ -3147,7 +3252,8 @@
         "infra/deploy_infra.py"
       ],
       "tests": [
-        "test_cases.test_v3121_apache_alias_k4"
+        "test_cases.test_v3121_apache_alias_k4",
+        "test_cases.test_v3122_ztp_sn_provision"
       ]
     },
     {
@@ -3157,8 +3263,7 @@
         "monitor/manual-ztp-control.cgi",
         "monitor/switch-collection-control.cgi",
         "monitor/switch-collection-worker.py",
-        "monitor/ztp-monitor-control.cgi",
-        "tools/sync-code.py"
+        "monitor/ztp-monitor-control.cgi"
       ],
       "tests": [
         "test_cases.test_v3121_worker_nonroot"
@@ -3174,7 +3279,8 @@
         "tools/bringup_family_ufm.py"
       ],
       "tests": [
-        "test_cases.test_v3121_bringup_cli_workflow"
+        "test_cases.test_v3121_bringup_cli_workflow",
+        "test_cases.test_v3122_fb8_hardening"
       ]
     },
     {
@@ -3191,6 +3297,171 @@
       "tests": [
         "test_cases.test_v3121_retention_168h"
       ]
+    },
+    {
+      "id": "mk_22a1_devices_csv_direct",
+      "paths": [
+        "tools/devices_csv.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_mk_project_loader"
+      ]
+    },
+    {
+      "id": "mk_22a1_project_loader_direct",
+      "paths": [
+        "tools/project_loader.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_mk_project_loader"
+      ]
+    },
+    {
+      "id": "mk_22a1_cli_args_direct",
+      "paths": [
+        "tools/cli_args.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_mk_project_loader",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "wt_22_1a_setup_validate_and_nvlink_links_direct",
+      "paths": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "DAY0-Prepare/13-unload.py",
+        "nvlink/bringup/initial-setup/initial-setup.py",
+        "nvlink/bringup/upgrade/upgrade.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_setup_validate",
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_v3122_nvsw_bringup_relay"
+      ]
+    },
+    {
+      "id": "v3122_spx_fabricstudio_direct",
+      "paths": [
+        "ztp/tools/spx_integration.py",
+        "ztp/tools/spx_config/*.py",
+        "ztp/tools/spx_config/*/*.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_spx_dualhash"
+      ]
+    },
+    {
+      "id": "v3122_ztp_sn_provision_direct",
+      "paths": [
+        "DAY0-Prepare/11-load.py",
+        "infra/apache/boundary.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/templates/ztp-bootstrap.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3122_ztp_sn_provision",
+        "test_cases.test_v3122_spx_dualhash",
+        "test_cases.test_v3122_fb8_hardening"
+      ]
+    },
+    {
+      "id": "wt_22_1c_p2p_intra_rack_direct",
+      "paths": [
+        "ztp/tools/p2p_standardize.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_p2p_intra_rack"
+      ]
+    },
+    {
+      "id": "v3122_collector_cron_direct",
+      "paths": [
+        "monitor/collector-cron.py",
+        "ethernet/monitor/cron.sh",
+        "infiniband/monitor/cron.sh",
+        "nvlink/monitor/cron.sh",
+        "ethernet/monitor/sw-info.sh",
+        "infiniband/monitor/sw-info.sh",
+        "nvlink/monitor/sw-info.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3122_collector_cron",
+        "test_cases.test_collector_retrieval",
+        "test_cases.test_collector_inventory_pubkey",
+        "test_cases.test_cron_inventory_identity",
+        "test_cases.test_cron_operator_identity",
+        "test_cases.test_cron_device_selection",
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_device_selector_census"
+      ]
+    },
+    {
+      "id": "wt_22_1e_bcm_device_sync_direct",
+      "paths": [
+        "tools/bcm-device-sync.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_miswire_attribution",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "wt_22_1e_miswire_attribution_direct",
+      "paths": [
+        "tools/topology_miswire_attribution.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_miswire_attribution"
+      ]
+    },
+    {
+      "id": "wt_22_1g_hotfix_direct",
+      "paths": [
+        "tools/hotfix.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_hotfix_doctor_download",
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_v3122_fb8_hardening"
+      ]
+    },
+    {
+      "id": "wt_22_1g_http_doctor_direct",
+      "paths": [
+        "tools/http-doctor.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_hotfix_doctor_download",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "wt_22_2d_nmx_setup_direct",
+      "paths": [
+        "nvlink/bringup/nmx-setup/nmx-setup.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_nmx_setup",
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_device_selector_census"
+      ]
+    },
+    {
+      "id": "wt_22_3b_generic_docker_direct",
+      "paths": [
+        "docker/entrypoint.py",
+        "docker/healthcheck.py",
+        "host-tools/deploy.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3122_generic_docker_deploy",
+        "test_cases.test_all_script_entrypoints"
+      ]
     }
   ],
   "workflows": [
@@ -3198,15 +3469,11 @@
       "id": "deps_table_to_cron_image_and_code_copies",
       "members": [
         "infra/deps.py",
-        "infra/docker/activate.py",
         "ethernet/monitor/cron.sh",
         "infiniband/monitor/cron.sh",
         "nvlink/monitor/cron.sh",
         "infiniband/bringup/xdr-upgrade/upgrade.py",
         "infra/infra-setup.py",
-        "tools/tar-for-upload.py",
-        "tools/package-shared-artifacts.py",
-        "tools/deploy-shared-artifacts.py",
         "tools/ibsw_upgrade_observer.py",
         "DAY0-Prepare/11-load.py",
         "tools/fleet_ssh.py"
@@ -3221,7 +3488,6 @@
       "members": [
         "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
         "monitor/issue-tracker/format_precheck.py",
-        "infra/docker/activate.py",
         "ethernet/monitor/cron.sh",
         "infiniband/monitor/cron.sh",
         "nvlink/monitor/cron.sh"
@@ -3385,7 +3651,6 @@
         "DAY0-Prepare/11-load.py",
         "DAY0-Prepare/template/01-global.yaml",
         "infra/deploy_infra.py",
-        "infra/docker/activate.py",
         "monitor/ztp-monitor-control.cgi",
         "monitor/manual-ztp-control.cgi",
         "monitor/switch-collection-control.cgi",
@@ -3444,7 +3709,6 @@
         "DAY0-Prepare/01-a-setup.py",
         "DAY0-Prepare/11-load.py",
         "infra/deploy_infra.py",
-        "infra/docker/activate.py",
         "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
         "ztp/manual-ztp.py"
       ],
@@ -3473,12 +3737,6 @@
         "infra/infra-setup.py",
         "infra/ubuntu24_host.py",
         "infra/infra-teardown.sh",
-        "infra/docker/deploy.sh",
-        "infra/docker/hostlock.py",
-        "infra/docker/entrypoint.py",
-        "infra/docker/activate.py",
-        "infra/docker/healthcheck.py",
-        "infra/docker/hostctl.py",
         "tools/control_auth.py",
         "infra/apache/boundary.py"
       ],
@@ -3489,7 +3747,6 @@
         "test_cases.test_control_auth",
         "test_cases.test_monitor_stack_review",
         "test_cases.test_apache_publication_boundary",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_v3121_apache_alias_k4"
       ]
     },
@@ -3497,27 +3754,14 @@
       "id": "docker_management_ssh_key_lifecycle",
       "members": [
         ".dockerignore",
-        "infra/docker/Dockerfile.dockerignore",
-        "infra/docker/deploy.sh",
-        "infra/docker/entrypoint.py",
-        "infra/docker/hostctl.py",
-        "infra/docker/hostlock.py",
-        "infra/docker/management_ssh_key.py",
         "DAY0-Prepare/11-load.py",
         "tools/_package_common.py",
-        "tools/package-project-image.py",
         "tools/project_contract.py",
-        "tools/sync-code.py",
-        "tools/tar-for-upload.py",
         "tools/collect-ztp-diagnostics.py"
       ],
       "tests": [
-        "test_cases.test_docker_management_ssh_key",
         "test_cases.test_project_contracts",
-        "test_cases.test_ztp_container_runtime",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_diagnostic_bundle",
-        "test_cases.test_project_image_bundle",
         "test_cases.test_public_repository_contract",
         "test_cases.test_deployment_writer_lock",
         "test_cases.test_reference_only_selector_workflow"
@@ -3534,22 +3778,11 @@
         "infra/check_infra.py",
         "infra/deploy_infra.py",
         "infra/deps.py",
-        "infra/docker/activate.py",
-        "infra/docker/deploy.sh",
-        "infra/docker/entrypoint.py",
-        "infra/docker/healthcheck.py",
-        "infra/docker/hostctl.py",
-        "infra/docker/hostlock.py",
-        "infra/docker/management_ssh_key.py",
         "infra/infra-setup.py",
         "infra/infra-teardown.sh",
         "infra/ubuntu24_host.py",
         "tools/control-auth.py",
         "tools/deployment_lock.py",
-        "tools/finished_bundle.py",
-        "tools/finish-project.py",
-        "tools/finished_project_state.py",
-        "tools/rehydrate-finished.py",
         "ztp/config/cumulus/d-hostname2mac.py",
         "ztp/config/cumulus/template/90-c2-generate_configs.py",
         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
@@ -3565,13 +3798,7 @@
         "test_cases.test_apache_publication_boundary",
         "test_cases.test_flow_release_platform_matrix",
         "test_cases.test_terminal_l2_stp_generation",
-        "test_cases.test_v2_generation_flow",
-        "test_cases.test_finished_bundle",
-        "test_cases.test_finish_deployment_interlock",
-        "test_cases.test_finish_project",
-        "test_cases.test_finished_project_import",
-        "test_cases.test_finished_project_lifecycle",
-        "test_cases.test_finished_project_rehydrate"
+        "test_cases.test_v2_generation_flow"
       ]
     },
     {
@@ -3579,43 +3806,20 @@
       "members": [
         "DAY0-Prepare/01-a-setup.py",
         ".dockerignore",
-        "infra/docker/.dockerignore",
-        "infra/docker/Dockerfile",
-        "requirements-container-top-level.lock",
-        "infra/docker/Dockerfile.dockerignore",
-        "infra/docker/activate.py",
-        "infra/docker/deploy.sh",
-        "infra/docker/entrypoint.py",
-        "infra/docker/healthcheck.py",
-        "infra/docker/hostlock.py",
-        "infra/docker/hostctl.py",
         "DAY0-Prepare/11-load.py",
         "DAY0-Prepare/12-ztp-monitor.py",
         "DAY0-Prepare/13-unload.py",
         "tools/_package_common.py",
         "tools/control-auth.py",
         "tools/project_contract.py",
-        "tools/deploy-shared-artifacts.py",
-        "tools/deploy-upload-archive.py",
         "tools/deployment_lock.py",
-        "tools/deployment_prewrite_guard.py",
-        "tools/package-project-image.py",
-        "tools/package-shared-artifacts.py",
-        "tools/sync-code.py",
-        "tools/tar-for-upload.py",
         "tools/ztp_service_runtime.py",
         "monitor/switch-collection-worker.py",
         "monitor/manual-ztp-worker.py"
       ],
       "tests": [
-        "test_cases.test_image_context_safety",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_service_runtime",
         "test_cases.test_deployment_writer_lock",
-        "test_cases.test_deploy_upload_archive",
-        "test_cases.test_project_image_bundle",
-        "test_cases.test_shared_artifact_bundle",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_load_release_transaction",
         "test_cases.test_monitor_stack_review",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
@@ -3623,26 +3827,10 @@
       ]
     },
     {
-      "id": "docker_destructive_confirmation",
-      "members": [
-        "infra/docker/deploy.sh",
-        "infra/docker/hostlock.py",
-        "infra/docker/hostctl.py",
-        "DAY0-Prepare/13-unload.py"
-      ],
-      "tests": [
-        "test_cases.test_docker_destructive_confirmation",
-        "test_cases.test_docker_destructive_confirmation_workflow",
-        "test_cases.test_finish_docker_workflow",
-        "test_cases.test_finish_native_workflow"
-      ]
-    },
-    {
       "id": "ztp_monitor_watch_resilience",
       "members": [
         "DAY0-Prepare/11-load.py",
         "DAY0-Prepare/12-ztp-monitor.py",
-        "infra/docker/activate.py",
         "monitor/generate-monitor-html.py",
         "tools/ztp_service_runtime.py"
       ],
@@ -3784,7 +3972,6 @@
         "test_cases.test_collection_cycle_persistence",
         "test_cases.test_monitor_stack_review",
         "test_cases.test_project_contracts",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_http_identity_binding",
         "test_cases.test_ztp_group_handoff",
         "test_cases.test_ztp_group_handoff_display",
@@ -3834,7 +4021,6 @@
         "test_cases.test_backup_bounded_process_workflow",
         "test_cases.test_backup_bounded_delivery",
         "test_cases.test_monitor_stack_review",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_release_core_review"
       ]
     },
@@ -3863,46 +4049,24 @@
         "infra/check_infra.py",
         "infra/deploy_infra.py",
         "infra/deps.py",
-        "infra/docker/activate.py",
-        "infra/docker/deploy.sh",
-        "infra/docker/entrypoint.py",
-        "infra/docker/healthcheck.py",
-        "infra/docker/hostctl.py",
-        "infra/docker/hostlock.py",
-        "infra/docker/management_ssh_key.py",
         "infra/infra-setup.py",
         "infra/infra-teardown.sh",
         "infra/ubuntu24_host.py",
         "tools/_package_common.py",
         "tools/collect-ztp-diagnostics.py",
         "tools/control-auth.py",
-        "tools/deploy-shared-artifacts.py",
-        "tools/deploy-upload-archive.py",
         "tools/deployment_lock.py",
-        "tools/deployment_prewrite_guard.py",
         "tools/import-from-download.py",
-        "tools/package-project-image.py",
-        "tools/package-shared-artifacts.py",
-        "tools/sync-code.py",
-        "tools/tar-for-download.py",
-        "tools/tar-for-upload.py"
+        "tools/tar-for-download.py"
       ],
       "tests": [
         "test_cases.test_ops_deployment_review",
         "test_cases.test_deployment_writer_lock",
-        "test_cases.test_deploy_upload_archive",
-        "test_cases.test_project_image_bundle",
-        "test_cases.test_shared_artifact_bundle",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_download_cli_contract",
-        "test_cases.test_finished_project_import",
-        "test_cases.test_finished_project_lifecycle",
         "test_cases.test_import_from_download_target",
         "test_cases.test_diagnostic_bundle",
-        "test_cases.test_predeploy_test_gate",
         "test_cases.test_load_release_transaction",
         "test_cases.test_reference_only_selector_workflow",
-        "test_cases.test_finished_project_rehydrate",
         "test_cases.test_project_link_inputs_workflow"
       ]
     },
@@ -3995,17 +4159,6 @@
       ]
     },
     {
-      "id": "password_rotation_sync_preservation",
-      "members": [
-        "tools/password-update.py",
-        "tools/sync-code.py"
-      ],
-      "tests": [
-        "test_cases.test_password_update",
-        "test_cases.test_deployment_writer_lock"
-      ]
-    },
-    {
       "id": "ib_nvl_bringup_observability",
       "members": [
         "infiniband/bringup/bringup.py",
@@ -4090,8 +4243,7 @@
         "monitor/manual-ztp-worker.py",
         "DAY0-Prepare/12-ztp-monitor.py",
         "DAY0-Prepare/02-unsetup.py",
-        "tools/deployment_lock.py",
-        "tools/finished_project_state.py"
+        "tools/deployment_lock.py"
       ],
       "tests": [
         "test_cases.test_config_sync_authority_workflow"
@@ -4234,7 +4386,6 @@
       "tests": [
         "test_cases.test_topology_consistency",
         "test_cases.test_req7_ib_provenance_workflow",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_ib_post_collect",
         "test_cases.test_load_ib_cvt"
       ]
@@ -4245,7 +4396,6 @@
         "DAY0-Prepare/11-load.py",
         "tools/update-user-manual.py",
         "tools/_package_common.py",
-        "tools/sync-code.py",
         "test_cases/user_manual_contract.json",
         "user-manual.html"
       ],
@@ -4253,8 +4403,8 @@
         "test_cases.test_documentation_catalog",
         "test_cases.test_req9_manual_preservation_workflow",
         "test_cases.test_project_contracts",
-        "test_cases.test_upload_package_contract",
-        "test_cases.test_deployment_writer_lock"
+        "test_cases.test_deployment_writer_lock",
+        "test_cases.test_v3122_manual_slim"
       ]
     },
     {
@@ -4272,7 +4422,8 @@
         "test_cases.test_project_contracts",
         "test_cases.test_terminal_l2_stp_generation",
         "test_cases.test_reference_only_path_disposition",
-        "test_cases.test_reference_only_selector_workflow"
+        "test_cases.test_reference_only_selector_workflow",
+        "test_cases.test_v3122_manual_slim"
       ]
     },
     {
@@ -4280,7 +4431,6 @@
       "members": [
         "tools/ztp_service_runtime.py",
         "tools/deployment_lock.py",
-        "tools/finished_project_state.py",
         "DAY0-Prepare/01-a-setup.py",
         "DAY0-Prepare/02-unsetup.py",
         "DAY0-Prepare/11-load.py",
@@ -4290,7 +4440,6 @@
         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
         "tools/password-update.py",
         "ztp/optimize/feedback.py",
-        "tools/deployment_prewrite_guard.py",
         "tools/import-from-download.py",
         "tools/generation_report.py"
       ],
@@ -4432,9 +4581,7 @@
       "id": "ibsw225_setup_alias_consumer_derivation",
       "members": [
         "DAY0-Prepare/01-a-setup.py",
-        "tools/project_contract.py",
-        "infra/docker/activate.py",
-        "infra/docker/hostlock.py"
+        "tools/project_contract.py"
       ],
       "tests": [
         "test_cases.test_ibsw225_ib_alias_derivation_workflow"
@@ -4629,8 +4776,7 @@
       "members": [
         "DAY0-Prepare/11-load.py",
         "tools/ztp_service_runtime.py",
-        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
-        "infra/docker/activate.py"
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py"
       ],
       "tests": [
         "test_cases.test_generation_input_binding_workflow",
@@ -4682,8 +4828,6 @@
     {
       "id": "ib_analyzer_deploy_and_run",
       "members": [
-        "tools/sync-code.py",
-        "tools/tar-for-upload.py",
         "tools/_package_common.py",
         "tools/project_contract.py",
         "infiniband/monitor/post-collect.py",
@@ -4704,8 +4848,6 @@
         "tools/project_contract.py",
         "tools/_package_common.py",
         "tools/generation_report.py",
-        "tools/sync-code.py",
-        "tools/tar-for-upload.py",
         "tools/tar-for-download.py",
         "tools/collect-ztp-diagnostics.py",
         "monitor/switch-collection-worker.py",
@@ -4719,7 +4861,6 @@
         "infra/infra-teardown.sh",
         "infra/check_infra.py",
         "infra/deploy_infra.py",
-        "infra/docker/activate.py",
         "ztp/manual-ztp.py",
         "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
@@ -4744,12 +4885,8 @@
         "DAY0-Prepare/01-a-setup.py",
         "DAY0-Prepare/11-load.py",
         "tools/_package_common.py",
-        "tools/tar-for-upload.py",
-        "tools/sync-code.py",
-        "tools/deploy-upload-archive.py",
         "monitor/generate-monitor-html.py",
-        "monitor/tools/switch_collection_gate.py",
-        "infra/docker/activate.py"
+        "monitor/tools/switch_collection_gate.py"
       ],
       "tests": [
         "test_cases.test_independent_ib_csv_workflow"
@@ -4943,7 +5080,6 @@
     {
       "id": "sync_project_owner_operator",
       "members": [
-        "tools/sync-code.py",
         "tools/operator_identity.py",
         "DAY0-Prepare/11-load.py"
       ],
@@ -5073,14 +5209,9 @@
       "members": [
         "DAY0-Prepare/01-a-setup.py",
         "DAY0-Prepare/02-unsetup.py",
-        "infra/docker/activate.py",
         "tools/project_contract.py",
         "tools/project_pointer.py",
         "tools/_package_common.py",
-        "tools/tar-for-upload.py",
-        "tools/sync-code.py",
-        "tools/deploy-upload-archive.py",
-        "tools/deployment_prewrite_guard.py",
         "ztp/config/cumulus/d-hostname2mac.py"
       ],
       "tests": [
@@ -5223,19 +5354,6 @@
       ],
       "tests": [
         "test_cases.test_writer_retention_workflow"
-      ]
-    },
-    {
-      "id": "finish_whitelist_to_import_rehydrate",
-      "members": [
-        "tools/finish-project.py",
-        "tools/finished_bundle.py",
-        "tools/import-from-download.py",
-        "tools/rehydrate-finished.py",
-        "infra/docker/activate.py"
-      ],
-      "tests": [
-        "test_cases.test_finish_whitelist_workflow"
       ]
     },
     {
@@ -5422,18 +5540,6 @@
       ]
     },
     {
-      "id": "q117_helper_output_to_native_relay_verification",
-      "members": [
-        "tools/helper-info-collect.py",
-        "tools/project_contract.py",
-        "tools/_package_common.py",
-        "tools/deploy-upload-archive.py"
-      ],
-      "tests": [
-        "test_cases.test_deploy_upload_archive"
-      ]
-    },
-    {
       "id": "ntpb_site_to_switch_and_host",
       "members": [
         "tools/cumulus_aaa.py",
@@ -5568,8 +5674,7 @@
         "tools/load_record_store.py",
         "tools/deployment_lock.py",
         "tools/load-record.py",
-        "tools/project_pointer.py",
-        "tools/finished_project_state.py"
+        "tools/project_pointer.py"
       ],
       "tests": [
         "test_cases.test_load_record_reader"
@@ -5582,7 +5687,6 @@
         "tools/os_image_transfer.py",
         "DAY0-Prepare/11-load.py",
         "tools/deployment_lock.py",
-        "tools/deploy-shared-artifacts.py",
         "infiniband/bringup/xdr-upgrade/upgrade.py",
         "tools/ibsw_upgrade_contract.py",
         "tools/ibsw_device.py",
@@ -5655,9 +5759,7 @@
         "monitor/manual-ztp-control.cgi",
         "monitor/generate-monitor-html.py",
         "tools/project_contract.py",
-        "tools/_package_common.py",
-        "tools/sync-code.py",
-        "infra/docker/activate.py"
+        "tools/_package_common.py"
       ],
       "tests": [
         "test_cases.test_v3116_wt1d_httpctl"
@@ -5731,10 +5833,6 @@
       "id": "v3116_wt2b2_load_sync_air_workflow",
       "members": [
         "DAY0-Prepare/11-load.py",
-        "tools/sync-code.py",
-        "tools/tar-for-upload.py",
-        "tools/package-shared-artifacts.py",
-        "tools/deploy-shared-artifacts.py",
         "infra/deps.py",
         "infra/infra-setup.py",
         "tools/ssh_key_preparation.py"
@@ -5761,8 +5859,6 @@
         "ztp/backup/yaml-collect.py",
         "ztp/optimize/feedback.py",
         "tools/import-from-download.py",
-        "tools/finish-project.py",
-        "tools/finished_bundle.py",
         "tools/device_identity.py",
         "tools/hostname_ranges.py"
       ],
@@ -5932,10 +6028,6 @@
         "tools/deployment_lock.py",
         "tools/_package_common.py",
         "tools/tar-for-download.py",
-        "tools/tar-for-upload.py",
-        "tools/deploy-shared-artifacts.py",
-        "tools/deploy-upload-archive.py",
-        "tools/deployment_prewrite_guard.py",
         "ztp/backup/yaml-collect.py"
       ],
       "tests": [
@@ -6015,8 +6107,7 @@
         "monitor/ztp-monitor-control.cgi",
         "tools/control_auth.py",
         "tools/control-auth.py",
-        "tools/bringup_state.py",
-        "tools/sync-code.py"
+        "tools/bringup_state.py"
       ],
       "tests": [
         "test_cases.test_v3121_worker_nonroot",
@@ -6060,21 +6151,390 @@
       "tests": [
         "test_cases.test_v3121_retention_168h"
       ]
+    },
+    {
+      "id": "mk_22a1_foundation_workflow",
+      "members": [
+        "tools/devices_csv.py",
+        "tools/project_loader.py",
+        "tools/cli_args.py",
+        "tools/device_identity.py",
+        "tools/project_contract.py",
+        "tools/_package_common.py",
+        "infra/apache/boundary.py",
+        "infra/deps.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_mk_project_loader",
+        "test_cases.test_deps_table",
+        "test_cases.test_project_contracts",
+        "test_cases.test_v2_project_schema",
+        "test_cases.test_device_identity"
+      ]
+    },
+    {
+      "id": "wt_22_1a_day0_setup_validate_unload_workflow",
+      "members": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "DAY0-Prepare/13-unload.py",
+        "tools/project_loader.py",
+        "tools/devices_csv.py",
+        "tools/cli_args.py",
+        "tools/project_contract.py",
+        "nvlink/bringup/initial-setup/initial-setup.py",
+        "nvlink/bringup/upgrade/upgrade.py",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_setup_validate",
+        "test_cases.test_activate_project_unsetup_workflow",
+        "test_cases.test_activate_project_status_workflow",
+        "test_cases.test_unsetup_operator_crontab"
+      ]
+    },
+    {
+      "id": "v3122_fabricstudio_and_dualhash_workflow",
+      "members": [
+        "ztp/tools/spx_integration.py",
+        "ztp/tools/spx_config/*.py",
+        "ztp/tools/spx_config/*/*.py",
+        "DAY0-Prepare/11-load.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_spx_dualhash",
+        "test_cases.test_v2_generation_flow"
+      ]
+    },
+    {
+      "id": "v3122_ztp_sn_provision_workflow",
+      "members": [
+        "DAY0-Prepare/11-load.py",
+        "infra/apache/boundary.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/templates/ztp-bootstrap.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3122_ztp_sn_provision",
+        "test_cases.test_apache_publication_boundary",
+        "test_cases.test_ztp_applied_receipt",
+        "test_cases.test_bootstrap_config_fetch_contract"
+      ]
+    },
+    {
+      "id": "wt_22_1c_p2p_intra_rack_workflow",
+      "members": [
+        "ztp/tools/p2p_standardize.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "ztp/config/nvos/template/P2P/p2p-to-validation.py",
+        "tools/cli_args.py",
+        "tools/device_identity.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_p2p_intra_rack"
+      ]
+    },
+    {
+      "id": "v3122_collector_cron_and_probes_workflow",
+      "members": [
+        "monitor/collector-cron.py",
+        "ethernet/monitor/cron.sh",
+        "infiniband/monitor/cron.sh",
+        "nvlink/monitor/cron.sh",
+        "ethernet/monitor/sw-info.sh",
+        "ethernet/monitor/sw-link.sh",
+        "infiniband/monitor/ufm-info.sh",
+        "infiniband/monitor/ufm-ibdiagnet.sh",
+        "monitor/switch-collection-worker.py",
+        "tools/cli_args.py",
+        "tools/devices_csv.py",
+        "tools/hostname_ranges.py",
+        "tools/bringup_state.py",
+        "tools/collection_archive.py",
+        "tools/log_rotation.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_collector_cron",
+        "test_cases.test_collection_cycle_handoff_workflow",
+        "test_cases.test_ufm_monitor_cron_workflow",
+        "test_cases.test_v3121_retention_168h",
+        "test_cases.test_v3116_wt3c1_collect_point_a",
+        "test_cases.test_switch_status_workflow"
+      ]
+    },
+    {
+      "id": "wt_22_1e_req18_req26_topology_validation_workflow",
+      "members": [
+        "tools/bcm-device-sync.py",
+        "tools/topology_miswire_attribution.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/lldp-analyze-tool/build_report.py",
+        "tools/ibdiagnet-analyze-tool/analyze.py",
+        "tools/ibdiagnet-analyze-tool/lib/parsers/iblinkinfo.py",
+        "tools/ibdiagnet-analyze-tool/lib/topology.py",
+        "tools/ibdiagnet-analyze-tool/scripts/validate_ib_topology.py",
+        "monitor/tools/dot_to_html.py",
+        "tools/project_contract.py",
+        "tools/project_loader.py",
+        "tools/cli_args.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_miswire_attribution"
+      ]
+    },
+    {
+      "id": "wt_22_1f_offline_wheelhouse_and_password_workflow",
+      "members": [
+        "infra/deps.py",
+        "tools/password-update.py",
+        "tools/cli_args.py",
+        "tools/project_loader.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_offline_wheelhouse",
+        "test_cases.test_deps_table",
+        "test_cases.test_deps_table_workflow",
+        "test_cases.test_password_update"
+      ]
+    },
+    {
+      "id": "wt_22_1g_hotfix_doctor_download_workflow",
+      "members": [
+        "tools/hotfix.py",
+        "tools/http-doctor.py",
+        "tools/tar-for-download.py",
+        "tools/import-from-download.py",
+        "tools/_package_common.py",
+        "DAY0-Prepare/13-unload.py",
+        "monitor/manual-ztp-worker.py",
+        "monitor/switch-collection-worker.py",
+        "infra/deps.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_hotfix_doctor_download",
+        "test_cases.test_download_cli_contract",
+        "test_cases.test_import_from_download_target",
+        "test_cases.test_v3121_day0_owner_lock"
+      ]
+    },
+    {
+      "id": "wt_22_2a_monitor_5in1_switch_status_and_html_workflow",
+      "members": [
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py",
+        "tools/cli_args.py",
+        "tools/project_loader.py",
+        "tools/devices_csv.py",
+        "tools/topology_miswire_attribution.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_monitor_5in1",
+        "test_cases.test_v3121_monitor_link_status_xlsx",
+        "test_cases.test_v3121_monitor_tpl_extract"
+      ]
+    },
+    {
+      "id": "wt_22_2b_cabletracker_v30_three_sheet_sync_workflow",
+      "members": [
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "monitor/issue-tracker/format_precheck.py",
+        "monitor/issue-tracker/update-engine.py",
+        "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
+        "monitor/issue-tracker/switch-status.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/project_contract.py",
+        "tools/project_loader.py",
+        "tools/cli_args.py",
+        "tools/devices_csv.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_cabletracker_p10",
+        "test_cases.test_issue_tracker_sync",
+        "test_cases.test_issue_tracker_sync_workflow",
+        "test_cases.test_v3116_wt3b_ib_sync"
+      ]
+    },
+    {
+      "id": "wt_22_2c_nvsw_bringup_single_tier_relay_and_sn_gate_workflow",
+      "members": [
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.sh",
+        "nvlink/bringup/initial-setup/initial-setup.py",
+        "nvlink/bringup/upgrade/upgrade.py",
+        "tools/ibsw_device.py",
+        "tools/ibsw_upgrade_contract.py",
+        "tools/ibsw_upgrade_component.py",
+        "tools/ibsw_upgrade_executor.py",
+        "tools/ibsw_upgrade_observer.py",
+        "tools/ibsw_upgrade_schedule.py",
+        "tools/ibsw_upgrade_access.py",
+        "tools/devices_csv.py",
+        "tools/cli_args.py",
+        "tools/project_loader.py",
+        "ztp/tools/p2p_standardize.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_nvsw_bringup_relay"
+      ]
+    },
+    {
+      "id": "wt_22_2d_nmx_setup_and_project_files_workflow",
+      "members": [
+        "nvlink/bringup/nmx-setup/nmx-setup.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "tools/cli_args.py",
+        "tools/project_loader.py",
+        "tools/devices_csv.py",
+        "tools/device_identity.py",
+        "tools/hostname_ranges.py",
+        "tools/credentials_fd.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_nmx_setup",
+        "test_cases.test_v3122_setup_validate"
+      ]
+    },
+    {
+      "id": "wt_22_3a_legacy_retire_and_download_fb9_workflow",
+      "members": [
+        "DAY0-Prepare/11-load.py",
+        "tools/deployment_lock.py",
+        "monitor/generate-monitor-html.py",
+        "tools/import-from-download.py",
+        "tools/_package_common.py",
+        "tools/tar-for-download.py",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "infra/apache/boundary.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_legacy_retire",
+        "test_cases.test_v3122_hotfix_doctor_download",
+        "test_cases.test_download_cli_contract",
+        "test_cases.test_import_from_download_target",
+        "test_cases.test_v5r_page_lock_workflow"
+      ]
+    },
+    {
+      "id": "wt_22_3b_generic_docker_deploy_and_host_receipt_workflow",
+      "members": [
+        "host-tools/deploy.sh",
+        "docker/entrypoint.py",
+        "docker/healthcheck.py",
+        "infra/apache/boundary.py",
+        "infra/deps.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/13-unload.py",
+        "tools/tar-for-download.py",
+        "tools/import-from-download.py",
+        "tools/control-auth.py",
+        "tools/control_auth.py",
+        "tools/devices_csv.py",
+        "tools/cli_args.py",
+        "tools/ztp_service_runtime.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_generic_docker_deploy",
+        "test_cases.test_apache_publication_boundary",
+        "test_cases.test_download_cli_contract"
+      ]
+    },
+    {
+      "id": "wt_22_3c_cli_unification_pure_sn_monitor_and_post_collect_workflow",
+      "members": [
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "DAY0-Prepare/13-unload.py",
+        "ztp/backup/yaml-collect.py",
+        "ztp/manual-ztp.py",
+        "ztp/manual-reset.py",
+        "tools/collect-ztp-diagnostics.py",
+        "ethernet/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py",
+        "monitor/issue-tracker/switch-status.py",
+        "monitor/issue-tracker/issue-tracker-sync.py",
+        "tools/ztp_service_runtime.py",
+        "monitor/switch-collection-worker.py",
+        "monitor/manual-ztp-worker.py",
+        "ztp/optimize/feedback.py",
+        "tools/inventory_subset.py",
+        "tools/os-image-download.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "tools/generation_report.py",
+        "infra/check_infra.py",
+        "infra/deploy_infra.py",
+        "infra/infra-setup.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "tools/cli_args.py",
+        "tools/devices_csv.py",
+        "tools/project_contract.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3121_retention_168h",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "wt_22_3d_fb8_fb9_review_hardening_workflow",
+      "members": [
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py",
+        "ztp/templates/ztp-bootstrap.sh",
+        "tools/hotfix.py",
+        "tools/http-doctor.py",
+        "tools/ibsw_device.py",
+        "infiniband/bringup/xdr-upgrade/upgrade-component.sh",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "infiniband/bringup/bringup.py",
+        "ethernet/bringup/bringup.py",
+        "nvlink/bringup/bringup.py",
+        "tools/bringup_family_ibsw.py",
+        "tools/bringup_state.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_fb8_hardening"
+      ]
+    },
+    {
+      "id": "wt_22_4a_manual_slim_search_and_docs_workflow",
+      "members": [
+        "tools/update-user-manual.py",
+        "tools/cli_args.py",
+        "host-tools/deploy.sh",
+        "tools/hotfix.py",
+        "tools/http-doctor.py",
+        "tools/bcm-device-sync.py",
+        "nvlink/bringup/nmx-setup/nmx-setup.py",
+        "monitor/collector-cron.py"
+      ],
+      "tests": [
+        "test_cases.test_v3122_manual_slim",
+        "test_cases.test_documentation_catalog"
+      ]
     }
   ],
   "path_rules": [
     {
       "paths": [
         "infra/dependencies.json",
-        "infra/docker/requirements-issue-tracker-engine.txt",
+        "infra/requirements-issue-tracker-engine.txt",
         "infra/requirements-ibsw-upgrade.txt"
       ],
       "tests": [
         "test_cases.test_deps_table",
         "test_cases.test_deps_table_workflow",
         "test_cases.test_issue_tracker_engine_runtime",
-        "test_cases.test_ztp_container_runtime",
-        "test_cases.test_change_aware_test_runner"
+        "test_cases.test_change_aware_test_runner",
+        "test_cases.test_v3122_mk_project_loader"
       ]
     },
     {
@@ -6089,7 +6549,6 @@
     {
       "paths": [
         "user-manual.html",
-        "infra/docker/README.md",
         "monitor/issue-tracker/README.md",
         "test_cases/REAL_ENVIRONMENT.md",
         "test_cases/README.md"
@@ -6100,9 +6559,8 @@
     },
     {
       "paths": [
-        "infra/docker/Dockerfile",
+        "Dockerfile",
         "test_cases/run_related_tests.py",
-        "requirements-container-top-level.lock",
         "requirements-dev.txt",
         "tools/ibdiagnet-analyze-tool/requirements.txt"
       ],
@@ -6124,8 +6582,7 @@
         "test_cases/run_related_tests.py"
       ],
       "tests": [
-        "test_cases.test_change_aware_test_runner",
-        "test_cases.test_ztp_container_runtime"
+        "test_cases.test_change_aware_test_runner"
       ]
     },
     {
@@ -6145,21 +6602,11 @@
       ],
       "tests": [
         "test_cases.test_module_loader_contract",
-        "test_cases.test_image_context_safety",
         "test_cases.test_air_link_endpoint_contract",
         "test_cases.test_flow_release_platform_matrix",
         "test_cases.test_mlag_evpn_generation",
         "test_cases.test_qos_evpn_uplink_generation",
         "test_cases.test_cumulus_snippet_rendering"
-      ]
-    },
-    {
-      "paths": [
-        "test_cases/project_image_owned_guard_outer.py"
-      ],
-      "tests": [
-        "test_cases.test_project_image_owned_guard",
-        "test_cases.test_project_image_bundle"
       ]
     },
     {
@@ -6219,7 +6666,8 @@
       ],
       "tests": [
         "test_cases.test_req10c_auto_contract",
-        "test_cases.test_req14_active_provenance_workflow"
+        "test_cases.test_req14_active_provenance_workflow",
+        "test_cases.test_v3122_manual_slim"
       ]
     },
     {
@@ -6231,13 +6679,11 @@
         "PUBLIC_REPOSITORY.md",
         "SECURITY.md",
         "examples/public-project/*",
-        "requirements-container-top-level.lock",
         "requirements-dev.txt",
         "test_cases/audit_public_tree.py"
       ],
       "tests": [
         "test_cases.test_public_repository_contract",
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_change_aware_test_runner",
         "test_cases.test_reference_only_path_disposition",
         "test_cases.test_reference_only_selector_workflow",
@@ -6252,12 +6698,10 @@
         "user-manual.html",
         "docs/README.md",
         "docs/architecture/README.md",
-        "docs/deployment/BUNDLE_WORKFLOWS.md",
         "docs/deployment/README.md",
         "docs/operations/README.md",
         "docs/reference/README.md",
         "docs/validation/README.md",
-        "infra/docker/README.md",
         "*/README.md",
         "*/*/README.md",
         "*/*/*/README.md"
@@ -6266,21 +6710,8 @@
         "test_cases.test_documentation_catalog",
         "test_cases.test_req9_manual_preservation_workflow",
         "test_cases.test_project_contracts",
-        "test_cases.test_upload_package_contract",
-        "test_cases.test_deployment_writer_lock"
-      ]
-    },
-    {
-      "paths": [
-        ".dockerignore",
-        "infra/docker/.dockerignore",
-        "infra/docker/Dockerfile.dockerignore",
-        "infra/docker/Dockerfile"
-      ],
-      "tests": [
-        "test_cases.test_image_context_safety",
-        "test_cases.test_ztp_container_runtime",
-        "test_cases.test_docker_management_ssh_key"
+        "test_cases.test_deployment_writer_lock",
+        "test_cases.test_v3122_manual_slim"
       ]
     },
     {
@@ -6299,25 +6730,23 @@
     },
     {
       "paths": [
-        ".dockerignore",
-        "infra/docker/*"
+        ".dockerignore"
       ],
       "tests": [
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_ztp_service_runtime",
-        "test_cases.test_deployment_writer_lock",
-        "test_cases.test_upload_package_contract"
+        "test_cases.test_deployment_writer_lock"
       ]
     },
     {
       "paths": [
-        "Finished-projects/*"
+        ".dockerignore",
+        "Dockerfile",
+        "docker/logrotate-http-ztp.conf",
+        "docker/rsyslog-dhcp.conf",
+        "docker/supervisord.conf"
       ],
       "tests": [
-        "test_cases.test_finished_project_import",
-        "test_cases.test_finished_project_lifecycle",
-        "test_cases.test_public_repository_contract",
-        "test_cases.test_finished_project_rehydrate"
+        "test_cases.test_v3122_generic_docker_deploy"
       ]
     },
     {
@@ -6344,8 +6773,7 @@
         "tools/lldp-analyze-tool/04-lldp-device-aliases.json"
       ],
       "tests": [
-        "test_cases.test_topology_consistency",
-        "test_cases.test_upload_package_contract"
+        "test_cases.test_topology_consistency"
       ]
     },
     {
@@ -6359,10 +6787,8 @@
         "ztp/config/nvos/template/P2P/*.log"
       ],
       "tests": [
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_load_release_transaction",
         "test_cases.test_project_contracts",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_v2_generation_flow",
         "test_cases.test_v2_project_schema",
         "test_cases.test_setup_link_spec_contract"
@@ -6374,7 +6800,6 @@
         "DAY0-Prepare/template/02-devices_config.csv"
       ],
       "tests": [
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_project_contracts",
         "test_cases.test_service_endpoint_convergence",
         "test_cases.test_v2_project_schema",
@@ -6386,7 +6811,6 @@
         "ztp/config/cumulus/template/03-templates-j2/*.yaml.j2"
       ],
       "tests": [
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_project_contracts",
         "test_cases.test_v2_project_schema",
         "test_cases.test_v2_generation_flow",
@@ -6404,10 +6828,8 @@
         "ztp/config/nvos/default*.yaml"
       ],
       "tests": [
-        "test_cases.test_ztp_container_runtime",
         "test_cases.test_load_release_transaction",
         "test_cases.test_project_contracts",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_v2_generation_flow",
         "test_cases.test_v2_project_schema",
         "test_cases.test_change_aware_test_runner"
@@ -6613,7 +7035,6 @@
       ],
       "tests": [
         "test_cases.test_ib_analysis_domain",
-        "test_cases.test_upload_package_contract",
         "test_cases.test_project_contracts",
         "test_cases.test_ibdiagnet_analyzer_shipping_workflow"
       ]
@@ -6724,11 +7145,7 @@
       "tests": [
         "test_cases.test_p2p_selection_contract",
         "test_cases.test_setup_link_spec_contract",
-        "test_cases.test_upload_package_contract",
-        "test_cases.test_deploy_upload_archive",
-        "test_cases.test_deployment_writer_lock",
-        "test_cases.test_ztp_container_runtime",
-        "test_cases.test_image_context_safety"
+        "test_cases.test_deployment_writer_lock"
       ],
       "complete_tracked_support": true
     },
@@ -6914,22 +7331,6 @@
     },
     {
       "paths": [
-        "infra/docker/apache-ztp.conf"
-      ],
-      "tests": [
-        "test_cases.test_v3116_wt1d_httpctl"
-      ]
-    },
-    {
-      "paths": [
-        "infra/docker/rsyslog-dhcp.conf"
-      ],
-      "tests": [
-        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
-      ]
-    },
-    {
-      "paths": [
         "DAY0-Prepare/template/01-global.yaml",
         "DAY0-Prepare/template/README.txt",
         ".gitignore"
@@ -6994,6 +7395,15 @@
       ],
       "tests": [
         "test_cases.test_v3121_day0_owner_lock"
+      ]
+    },
+    {
+      "paths": [
+        "index.html",
+        "ztp/tools/spx_config/*"
+      ],
+      "tests": [
+        "test_cases.test_v3122_spx_dualhash"
       ]
     }
   ]
