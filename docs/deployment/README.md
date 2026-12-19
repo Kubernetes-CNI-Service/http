@@ -1,6 +1,6 @@
 # 部署模式与受控发布
 
-本指南给出 `v3.1.22` 管理服务器的两种受支持运行模式（**Native/systemd** 与 **Ubuntu 24.04 通用 Docker 容器**）、日常交付与热修闭环、以及存量 `/var/www/html` 管理服务器的 5 步安全人工迁移规范。
+本指南给出 `v3.1.23` 管理服务器的两种受支持运行模式（**Native/systemd** 与 **Ubuntu 24.04 通用 Docker 容器**）、日常交付与边部署边改运维闭环、以及存量 `/var/www/html` 管理服务器的 5 步安全人工迁移规范。
 
 ## 先选运行模式（CUX-01）
 
@@ -53,10 +53,11 @@ Linux `11-load.py` 必须显式声明 `--host-role=workstation` 或
 命令行声明不是物理角色证明，隔离 VM 和实际环境仍须按
 [`test_cases/REAL_ENVIRONMENT.md`](../../test_cases/REAL_ENVIRONMENT.md) 的 `TC-REAL-REQ16-HOST-ROLE-001` 验证。
 
-自 `v3.1.22` 起，代码交付、线上微修与项目备份封存统一收敛为以下清晰闭环：
-- **标准部署与更新**：通过已通过本机全量门禁（`run_related_tests.py --check --require-full`）的受控 `git clone` / Release 代码树加独立维护的 `DAY0-Prepare/<project>/` 项目输入目录交付（离线 Python 依赖支持 `python3 infra/deps.py install --target <target> --wheelhouse <dir>` 本地安装）；
+自 `v3.1.22` / `v3.1.23` 起，代码交付、边部署边改、线上微修与项目备份封存统一收敛为以下清晰闭环：
+- **标准部署与更新**：通过已通过本机全量门禁（`run_related_tests.py --check --require-full`）的受控 `git clone` / Release 代码树加独立维护的 `DAY0-Prepare/<project>/` 项目输入目录交付（离线 Python 依赖支持 `python3 infra/deps.py install --target <target> --wheelhouse <dir>` 本地安装）；`DAY0-Prepare/11-load.py` 支持 `--diff` 六类影响面只读预览、`--expected-input-digest` 摘要绑定及 Apache 配置未变零重启在途大文件保活；
+- **2 秒免 `sudo` 拓扑热刷新与 DOA/RMA 单机换机（`DYN-1` / `DYN-3`）**：微调 `p2p-rules`、别名或主机接口后直接运行 `python3 tools/topology_refresh.py -p <project>`（或 `11-load.py --refresh-topology`）2 秒本地刷新验证报告与 `monitor.html`；现场换机（`MAC` / `SN` / `MAC+SN`）使用 `sudo python3 tools/device_lifecycle.py replace --devices <expr> -p <project> --apply`（或 `sudo python3 DAY0-Prepare/11-load.py --replace-device <expr> -p <project>`）执行五步双端冻结幂等清障；
 - **Native 现场应急微修（`P5`）**：使用单入口 `sudo python3 tools/hotfix.py <待替换文件...> -p <project>`（先全批只读预检，再持锁备份至 `<状态根>/hotfix-backup/<YYYYMMDD_HHMMSS>/` 并原子替换，按静态四类消费者提示并在请求队列空闲时安全重启对应 worker）；
-- **全局只读体检（`REQ13`）**：运行 `python3 tools/http-doctor.py [--json]` 一屏核对活动根/项目是否欠 `load`、服务与常驻 worker 心跳、持续采集是否处于 `stopped`、持锁进程 `PID` 与 Python venv 健康度；
+- **全局只读体检与脚本运行自证黑匣子（`REQ13` / `REQ20` / `OBS-4`）**：运行 `python3 tools/http-doctor.py [--json]` 一屏核对活动根/项目分域漂移（独立固件升级、`issue-tracker`、`bcm`、`execution-trace` 改动免重跑 `load`）、DHCP 地址池余量、`st_blocks` 硬链去重真实占盘、服务与常驻 worker 心跳、持续采集状态、持锁进程 `PID` 与 Python venv 健康度；驻场排障可通过 `python3 tools/exec_trace.py on|off|status|report|export [--anonymize]` 管理 `200MB` 四池脱敏黑匣子；
 - **全景项目备份与结项封存（`REQ22-B` / `REQ27`）**：统一使用 `sudo python3 tools/tar-for-download.py [-p <project>] [--stop-services]` 一键产出 `0600` 权限的三大层 `<project>-<YYYYMMDD-HHMMSS>-download.tar.gz`（含 `DAY0-Prepare/<project>/` 全量输入与凭据物化、`runtime-tree/`、`service-snapshot/` 及 `archive-manifest.json` 逐文件 SHA-256 自证，支持 `import-from-download.py` 完整性校验导回）。
 
 ## Native/systemd 部署、权限与回执
@@ -134,9 +135,10 @@ sha256sum -c SHA256SUMS
 
 ### 2. 宿主侧极简 `load` 回执（`P4`）与容器备份/卸载（`archive` / `unload` / `down`）
 
-- **宿主 `load` 回执**：`deploy.sh load` 调用容器内 `11-load.py` 返回 `0` 且 `docker/healthcheck.py` 通过后，由宿主机 `deploy.sh` 将调用时的宿主 `cwd`、脱敏参数、项目路径与时间戳原子写入宿主私有状态文件 `~/.local/state/http-ztp/docker-load-receipt.json`（权限 `0600`，仅供操作员查看上次命令提示，不自动重放）；
-- **在线热备与结项静止封存**：`./host-tools/deploy.sh archive [-o /path/to/<project>-download.tar.gz]` 在宿主状态锁内调用容器 `tar-for-download.py` 产出 `0600` 归档（默认在线热备；结项下线追加 `--stop-services --yes` 先停容器内控制面与 worker 再静止打包，并在 `archive-manifest.json` 区分热备/停服标记）；
-- **安全卸载与移除容器**：`./host-tools/deploy.sh unload --expect-project <project> --yes` 仅卸除容器内活动运行态并保持容器存活；`./host-tools/deploy.sh down --yes` 仅停止并移除受管 `http-ztp` 容器，宿主项目目录与历史数据 100% 保留。
+- **宿主 `load` 回执与 worker 参数同源持久化（`K8`）**：`deploy.sh load` 调用容器内 `11-load.py` 返回 `0` 且 `docker/healthcheck.py`（依据显式 `mode` 与 `expected_services` 独立核验，冷启动有界轮询 `STARTING` 终态，`K6`）通过后，容器将 `worker_scope` 与轮询间隔原子写入 `/var/lib/http-ztp/runtime-env.json`（`0600`，跨 `deploy.sh restart` 自动恢复），同时宿主机 `deploy.sh` 将调用时的宿主 `cwd`、脱敏参数、项目路径与时间戳原子写入宿主私有状态文件 `~/.local/state/http-ztp/docker-load-receipt.json`（权限 `0600`，仅供操作员查看上次命令提示，不自动重放）；
+- **正式离线交付包与本地开发构建边界（`K4` / `K9`）**：正式交付目录包含根目录 `SHA256SUMS`（可附 `# image-id: sha256:<64hex>` 注释头或镜像归档包，亦可通过 `HTTP_ZTP_EXPECTED_IMAGE_ID` 指定；严格审计场景按 `--require-manifest` 门禁准则在动旧容器前先验 `SHA256SUMS` 与精确不可变镜像 ID），本地开发 `docker build --no-cache`（`Dockerfile` 独立提取并锁定 `passlib` 版本）则在启动前后 `docker inspect` 复核同一精确 `sha256:` ID；
+- **在线热备与结项静止封存（`K5` / `K7`）**：`./host-tools/deploy.sh archive [-o /path/to/<project>-download.tar.gz]` 在父进程全程持有的宿主独占锁内调用容器 `tar-for-download.py` 产出 `0600` 归档（默认在线热备；结项下线追加 `--stop-services --yes` 时，先在停服前完成宿主输出父目录、覆盖策略、磁盘空间与外链物化预检，验证真实全停状态后再流式写入 `archive-manifest.json` 标记）；
+- **安全卸载与移除容器**：`./host-tools/deploy.sh unload --expect-project <project> --yes` 仅卸除容器内活动运行态并保持容器存活；`./host-tools/deploy.sh down --yes` 仅停止并移除受管 `http-ztp` 容器（交互模式保留原终端 `stdin` 并二次复核容器 ID 与挂载项目未变），宿主项目目录与历史数据 100% 保留。
 
 ## 存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南（v3.1.18 `K4 MIGRATE` + `FB8/FB9-N5`）
 

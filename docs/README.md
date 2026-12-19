@@ -14,11 +14,10 @@
 
 ## 权威文档边界
 
-私有工作区的根 `README.md` 是跨模块概览和生成的模块文档索引；根 `USER_MANUAL.md` 是场景化
-操作入口。两者包含现场化说明，不属于公开仓库。模块 README 仍与实现放在同一目录，
-负责该模块参数和内部合同。测试治理以 [`AGENTS.md`](../AGENTS.md) 和
+根目录 [`user-manual.html`](../user-manual.html) 是直接维护、可离线浏览并支持搜索高亮的完整 `v3.1.23`
+用户手册；私有工作区的根 `README.md`/`USER_MANUAL.md` 如存在则包含现场化说明，不属于公开仓库。模块
+README 仍与实现放在同一目录，负责该模块参数和内部合同。测试治理以 [`AGENTS.md`](../AGENTS.md) 和
 [`test_cases/README.md`](../test_cases/README.md) 为准，公开发布边界以
 [`PUBLIC_REPOSITORY.md`](../PUBLIC_REPOSITORY.md) 和 [`SECURITY.md`](../SECURITY.md) 为准。
 
-不要复制模块 README 全文到根文档。`python3 tools/update-root-readme.py` 只生成去重链接索引；
-软链接 README 以真实目标为一项并显示兼容别名，历史 issue 详情只从所属 tracker 索引进入。
+不要复制模块 README 全文到根文档；软链接 README 以真实目标为准，历史 issue 详情只从所属 tracker 索引进入。
