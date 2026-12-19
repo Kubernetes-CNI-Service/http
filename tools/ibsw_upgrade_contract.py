@@ -623,13 +623,19 @@ def snapshot_inventory(csv_text: str, global_text: str, *, family: str = "ib") -
         if header is None:
             raise ValueError("CSV header required")
         layout = parse_device_csv_layout(header, schema)
+        bidx = layout.base_indices
+        hn_idx = bidx["hostname"]
+        type_idx = bidx["type"]
+        ip_idx = bidx["eth0_ip"]
+        mac_idx = bidx["eth0_mac"]
+        min_ib_width = max(hn_idx, type_idx, ip_idx, mac_idx) + 1
         ext_indices = dict(getattr(layout, "extension_indices", None) or {})
         has_source_metadata = bool(getattr(layout, "has_source_metadata", False))
         sn_idx = ext_indices.get("sn")
         for lineno, raw_row in enumerate(reader, 2):
             if not raw_row or all(not cell.strip() for cell in raw_row):
                 continue
-            row_type_probe = raw_row[1].strip().casefold() if len(raw_row) >= 2 else ""
+            row_type_probe = raw_row[type_idx].strip().casefold() if len(raw_row) > type_idx else ""
             if row_type_probe.startswith("server") and not has_source_metadata:
                 row = _devices_csv.pad_or_validate_csv_row(
                     raw_row, header_width=len(header), has_source_metadata=False, lineno=lineno,
@@ -637,9 +643,9 @@ def snapshot_inventory(csv_text: str, global_text: str, *, family: str = "ib") -
             else:
                 require_device_csv_row_width(raw_row, len(header), schema, lineno=lineno)
                 row = list(raw_row)
-            if len(row) < 2:
+            if len(row) <= type_idx:
                 raise ValueError("CSV type column required")
-            row_type = row[1].strip().casefold()
+            row_type = row[type_idx].strip().casefold()
             raw_sn = row[sn_idx].strip() if (sn_idx is not None and sn_idx < len(row)) else ""
             if row_type != family:
                 if raw_sn and raw_sn.casefold() not in _devices_csv.CSV_NA_WORDS:
@@ -649,15 +655,15 @@ def snapshot_inventory(csv_text: str, global_text: str, *, family: str = "ib") -
                             raise ValueError("duplicate IB target identity/address")
                         seen_sns.add(other_sn)
                 continue
-            if len(row) < 7:
+            if len(row) < min_ib_width:
                 raise ValueError("IB row must contain all necessary identity columns through eth0_mac")
-            hostname = row[0].strip()
+            hostname = row[hn_idx].strip()
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", hostname) or hostname.casefold() == "na":
                 raise ValueError("explicit safe expected hostname required")
             reasons = []
             address, mac, sn = None, "", ""
             missing = {"", "na", "n/a", "none", "null", "-"}
-            raw_address, raw_mac = row[3].strip(), row[6].strip()
+            raw_address, raw_mac = row[ip_idx].strip(), row[mac_idx].strip()
             if raw_address.casefold() in missing:
                 reasons.append("ETH0_IP_MISSING")
             else:

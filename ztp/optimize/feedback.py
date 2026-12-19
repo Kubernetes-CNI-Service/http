@@ -1481,7 +1481,11 @@ def read_format_header(script_dir, format_path=None):
         rows = list(csv.reader(f))
     if not rows:
         return list(FIXED_HEADER), 0
-    hdr = [col for col in rows[0] if col not in METADATA_COLS]
+    hdr = [
+        col for col in rows[0]
+        if col not in METADATA_COLS
+        and col.strip().casefold() not in devices_csv.REGISTERED_EXTENSION_COLUMNS
+    ]
     if "vrl" not in hdr:
         try:
             hdr.insert(hdr.index("peerlink_ports") + 1, "vrl")
@@ -3423,26 +3427,45 @@ def convert_one(input_value=None, output_value=None, format_path=None,
         print(f"基础信息   : {collected_csv}")
         with open(collected_csv, encoding="utf-8-sig") as f:
             lines = list(csv.reader(f))
-        raw_hdr = lines[0]
+        raw_hdr = [c.strip() for c in lines[0]]
+        hdr_lower = [c.casefold() for c in raw_hdr]
+        eth0_nm_idx = (
+            hdr_lower.index("eth0_ip") + 1
+            if "eth0_ip" in hdr_lower
+            and hdr_lower.index("eth0_ip") + 1 < len(hdr_lower)
+            and hdr_lower[hdr_lower.index("eth0_ip") + 1] == "netmask"
+            else None
+        )
+        eth1_nm_idx = (
+            hdr_lower.index("eth1_ip") + 1
+            if "eth1_ip" in hdr_lower
+            and hdr_lower.index("eth1_ip") + 1 < len(hdr_lower)
+            and hdr_lower[hdr_lower.index("eth1_ip") + 1] == "netmask"
+            else None
+        )
+        nm_positions = [i for i, c in enumerate(hdr_lower) if c == "netmask"]
+        if eth0_nm_idx is None and nm_positions:
+            eth0_nm_idx = nm_positions[0]
+        if eth1_nm_idx is None and len(nm_positions) > 1:
+            eth1_nm_idx = nm_positions[1]
         for line in lines[1:]:
-            row = dict(zip(raw_hdr, line))
-            # 两个 netmask 列：第5列(index4)=eth0 netmask, 第9列(index8)=eth1 netmask
-            h = row.get("hostname", "")
+            padded_line = list(line) + [""] * max(0, len(hdr_lower) - len(line))
+            row = dict(zip(hdr_lower, padded_line))
+            h = row.get("hostname", "").strip()
             row_type = str(row.get("type") or "eth").strip().casefold()
             if environment_scope == "air" and row_type != "air":
                 continue
             if environment_scope == "prod" and row_type == "air":
                 continue
-            nm_vals = [line[i] for i, c in enumerate(raw_hdr) if c == "netmask"]
             base_info[h] = {
                 "type":     row_type,
                 "template": (row.get("template") or NA).strip(),
                 "eth0_ip":  row.get("eth0_ip", NA),
-                "netmask":  nm_vals[0] if nm_vals else NA,
+                "netmask":  padded_line[eth0_nm_idx] if eth0_nm_idx is not None else NA,
                 "eth0_gw":  row.get("eth0_gw", NA),
                 "eth0_mac": row.get("eth0_mac", NA),
                 "eth1_ip":  row.get("eth1_ip", NA),
-                "eth1_nm":  nm_vals[1] if len(nm_vals) > 1 else NA,
+                "eth1_nm":  padded_line[eth1_nm_idx] if eth1_nm_idx is not None else NA,
                 "eth1_gw":  row.get("eth1_gw", NA),
                 "eth1_mac": row.get("eth1_mac", NA),
             }
@@ -3889,29 +3912,44 @@ def select_managed_comparison_sources(sources, requested_type):
 
 def _semantic_headers(header):
     """Give repeated devices_config columns stable comparison field names."""
-    try:
-        layout = parse_device_csv_layout(header, 2)
-    except ValueError:
-        layout = None
+    layout = None
+    for candidate_schema in (2, 1):
+        try:
+            layout = parse_device_csv_layout(header, candidate_schema)
+            break
+        except ValueError:
+            layout = None
     if layout is not None:
         result = [None] * len(header)
-        counts = {}
-        for index, column in enumerate(header[:len(DEVICE_BASE_COLUMNS)]):
-            counts[column] = counts.get(column, 0) + 1
-            occurrence = counts[column]
-            result[index] = (
-                column if occurrence == 1 else f"{column}[{occurrence}]"
-            )
-        for group_index, start in enumerate(
-                layout.vlan_group_starts, start=1):
-            for offset, column in enumerate(DEVICE_V2_VLAN_COLUMNS):
-                result[start + offset] = f"vlan[{group_index}].{column}"
-        for column, index in layout.fixed_indices.items():
-            result[index] = column
-        for group_index, start in enumerate(
-                layout.evpn_group_starts, start=1):
-            for offset, column in enumerate(DEVICE_V2_EVPN_COLUMNS):
-                result[start + offset] = f"evpn[{group_index}].{column}"
+        for key, index in layout.base_indices.items():
+            if key == "eth0_netmask":
+                result[index] = "netmask"
+            elif key == "eth1_netmask":
+                result[index] = "netmask[2]"
+            else:
+                result[index] = key
+        for ext_name, ext_index in layout.extension_indices.items():
+            result[ext_index] = ext_name
+        if layout.schema_version == 2:
+            for group_index, start in enumerate(
+                    layout.vlan_group_starts, start=1):
+                for offset, column in enumerate(DEVICE_V2_VLAN_COLUMNS):
+                    result[start + offset] = f"vlan[{group_index}].{column}"
+            for column, index in layout.fixed_indices.items():
+                result[index] = column
+            for group_index, start in enumerate(
+                    layout.evpn_group_starts, start=1):
+                for offset, column in enumerate(DEVICE_V2_EVPN_COLUMNS):
+                    result[start + offset] = f"evpn[{group_index}].{column}"
+        else:
+            for key, index in layout.v1_vlan_indices.items():
+                result[index] = "netmask[3]" if key == "svi_netmask" else key
+            for column, index in layout.fixed_indices.items():
+                result[index] = column
+            for group_index, start in enumerate(
+                    layout.evpn_group_starts, start=1):
+                for offset, column in enumerate(EVPN_GROUP_COLS):
+                    result[start + offset] = f"evpn[{group_index}].{column}"
         return result
 
     result = []
@@ -4095,8 +4133,9 @@ def read_comparison_csv(path):
         schema_v2 = False
     else:
         schema_v2 = True
+    hdr_folded = [str(c).strip().casefold() for c in rows[0]]
     try:
-        hostname_index = rows[0].index("hostname")
+        hostname_index = hdr_folded.index("hostname")
     except ValueError as exc:
         raise ValueError(f"CSV 缺少 hostname 列: {path}") from exc
 

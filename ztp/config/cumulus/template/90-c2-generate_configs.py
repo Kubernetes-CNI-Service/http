@@ -99,10 +99,12 @@ from project_contract import (
     AIR_UNCONNECTED_ENDPOINT,
     DEVICE_V1_EVPN_COLUMNS,
     DEVICE_V2_EVPN_COLUMNS,
+    DISAMBIGUATED_BASE_COLUMNS,
     detect_global_schema_version,
     normalize_redundancy_mac,
     normalize_v2_mlag_policy,
     normalize_v2_vrr_policy,
+    parse_device_base_header,
     parse_device_csv_layout,
     require_device_csv_row_width,
     resolve_device_config_method,
@@ -1466,13 +1468,17 @@ def _csv_build_vrfs(groups, bond_groups=None, *, schema_version=1):
 
 def _csv_collect_evpn_groups(
         row, group_count, hostname, errors, base=25, width=11, *,
-        schema_version=1, source_line=None):
+        schema_version=1, source_line=None, group_starts=None):
     """Parse all EVPN groups and append selector failures to CSV errors."""
     groups = []
     invalid = False
     last_vrf = None
     for group_idx in range(group_count):
-        start = base + group_idx * width
+        start = (
+            group_starts[group_idx]
+            if group_starts is not None and group_idx < len(group_starts)
+            else base + group_idx * width
+        )
         group_cols = list(row[start:start + width])
         # A later group can describe an L2-only VLAN/bond attachment and leave
         # evpn_vrf blank. Attach it to the preceding VRF internally; the VLAN
@@ -2958,11 +2964,23 @@ def _device_csv_header_context(header, schema_version):
 
 def _triage_device_csv_row(
         raw, lineno, header_width, schema_version, type_col,
-        errors, skipped_excluded, hostname_owners, *, method_index=None):
+        errors, skipped_excluded, hostname_owners, *,
+        method_index=None, base_indices=None, has_source_metadata=False):
     """Reject rows that cannot become ETH devices before parsing fields."""
+    bidx = base_indices or {name: idx for idx, name in enumerate(DISAMBIGUATED_BASE_COLUMNS)}
+    hn_col = bidx["hostname"]
+    tmpl_col = bidx["template"]
     row = [cell.strip() for cell in raw]
     if not any(row):
         return None
+    early_type = (
+        row[type_col].strip().lower()
+        if type_col is not None and len(row) > type_col
+        else ""
+    )
+    if early_type in _NO_EXECUTOR_CONFIG_TYPES and not has_source_metadata and len(raw) < header_width:
+        raw = list(raw) + [""] * (header_width - len(raw))
+        row = [cell.strip() for cell in raw]
     try:
         require_device_csv_row_width(
             raw, header_width, schema_version, lineno=lineno,
@@ -2973,10 +2991,11 @@ def _triage_device_csv_row(
     if len(row) < header_width:
         row.extend([""] * (header_width - len(row)))
     row.extend([""] * 47)
+    raw_hn = row[hn_col]
     row_type = (
         row[type_col].strip().lower()
         if type_col is not None and len(row) > type_col
-        else "ib" if row[0].strip().lower().startswith("ib") else "eth"
+        else "ib" if raw_hn.strip().lower().startswith("ib") else "eth"
     )
     if row_type in _NO_EXECUTOR_CONFIG_TYPES:
         skipped_excluded[row_type] = skipped_excluded.get(row_type, 0) + 1
@@ -2984,15 +3003,21 @@ def _triage_device_csv_row(
     config_method = None
     if method_index is not None:
         if len(raw) <= method_index:
-            errors.append(
-                f"  devices_config.csv 第 {lineno} 行 config_method 列缺失"
-            )
-            return None
-        try:
-            config_method = validate_device_config_method(row_type, row[method_index])
-        except ValueError as exc:
-            errors.append(f"  devices_config.csv 第 {lineno} 行 {row[0]} {exc}")
-            return None
+            if row_type == "eth_jump":
+                config_method = ""
+            else:
+                errors.append(
+                    f"  devices_config.csv 第 {lineno} 行 config_method 列缺失"
+                )
+                return None
+        elif row_type == "eth_jump" and row[method_index].strip().casefold() in {"", "na", "n/a", "-"}:
+            config_method = ""
+        else:
+            try:
+                config_method = validate_device_config_method(row_type, row[method_index])
+            except ValueError as exc:
+                errors.append(f"  devices_config.csv 第 {lineno} 行 {raw_hn} {exc}")
+                return None
     if _exclude_config_type(row_type):
         skipped_excluded[row_type] = skipped_excluded.get(row_type, 0) + 1
         return None
@@ -3002,9 +3027,9 @@ def _triage_device_csv_row(
         try:
             config_method = resolve_device_config_method(row_type)
         except ValueError as exc:
-            errors.append(f"  devices_config.csv 第 {lineno} 行 {row[0]} {exc}")
+            errors.append(f"  devices_config.csv 第 {lineno} 行 {raw_hn} {exc}")
             return None
-    hostname, csv_template = row[0], row[2]
+    hostname, csv_template = raw_hn, row[tmpl_col]
     if not hostname:
         if csv_template:
             errors.append(f"  行缺少必填字段: hostname={hostname!r}")
@@ -3027,26 +3052,27 @@ def _triage_device_csv_row(
     return row, row_type, hostname, csv_template, config_method
 
 
-def _populate_device_csv_interfaces(row, hostname, dev, mac_map):
+def _populate_device_csv_interfaces(row, hostname, dev, mac_map, *, base_indices=None):
     """Project one ETH CSV row's base interfaces and MAC collision owners."""
-    dev["eth0_ip"] = _csv_combine_ip(row[3], row[4])
-    dev["eth0_gw"] = row[5]
+    bidx = base_indices or {name: idx for idx, name in enumerate(DISAMBIGUATED_BASE_COLUMNS)}
+    dev["eth0_ip"] = _csv_combine_ip(row[bidx["eth0_ip"]], row[bidx["eth0_netmask"]])
+    dev["eth0_gw"] = row[bidx["eth0_gw"]]
     # Duplicate keys use the M4 spelling (I-018); setup already rejected unreadable values at the entry.
-    eth0_mac = device_identity.normalize_mac(row[6])
+    eth0_mac = device_identity.normalize_mac(row[bidx["eth0_mac"]])
     if eth0_mac:
         mac_map.setdefault(eth0_mac, []).append(hostname)
     eth1_valid = (
-        not _csv_na(row[7]) and not _csv_na(row[8])
-        and not _csv_na(row[9])
+        not _csv_na(row[bidx["eth1_ip"]]) and not _csv_na(row[bidx["eth1_netmask"]])
+        and not _csv_na(row[bidx["eth1_gw"]])
     )
     dev["has_eth1"] = eth1_valid
     if eth1_valid:
-        dev["eth1_ip"] = _csv_combine_ip(row[7], row[8])
-        dev["eth1_gw"] = row[9]
-    eth1_mac = device_identity.normalize_mac(row[10])
+        dev["eth1_ip"] = _csv_combine_ip(row[bidx["eth1_ip"]], row[bidx["eth1_netmask"]])
+        dev["eth1_gw"] = row[bidx["eth1_gw"]]
+    eth1_mac = device_identity.normalize_mac(row[bidx["eth1_mac"]])
     if eth1_mac:
         mac_map.setdefault(eth1_mac, []).append(hostname)
-    lo_ip = row[11]
+    lo_ip = row[bidx["lo_ip"]]
     if _csv_na(lo_ip):
         dev["lo_ip"] = lo_ip
     elif "/" not in lo_ip:
@@ -3113,22 +3139,32 @@ def _parse_v2_ordinary_vlan_groups(row, layout, hostname, lineno, errors):
     return None if invalid_ordinary else ordinary_groups
 
 
-def _apply_v1_simple_vlan_fields(row, hostname, dev, errors, port_errors):
+def _apply_v1_simple_vlan_fields(row, hostname, dev, errors, port_errors, *, v1_vlan_indices=None):
     """Apply legacy simple-template VLAN/SVI/VRR fields or reject the row."""
-    if not _csv_na(row[13]):
+    v1_idx = v1_vlan_indices or {
+        "vlan_id": 13, "svi_ip": 14, "svi_netmask": 15,
+        "vrr_ip": 16, "vrr_mac": 17, "vlan_ports": 18,
+    }
+    vid_col = v1_idx["vlan_id"]
+    svi_col = v1_idx["svi_ip"]
+    nm_col = v1_idx["svi_netmask"]
+    vrr_col = v1_idx["vrr_ip"]
+    vmac_col = v1_idx["vrr_mac"]
+    vp_col = v1_idx["vlan_ports"]
+    if not _csv_na(row[vid_col]):
         try:
-            vlan_id, vlan_spec, vlan_ids = _csv_parse_vlan_selector(row[13])
+            vlan_id, vlan_spec, vlan_ids = _csv_parse_vlan_selector(row[vid_col])
         except ValueError as exc:
             errors.append(f"  {hostname}: vlan_id: {exc}")
             return False
         dev["vlan_id"] = vlan_id
         dev["vlan_spec"] = vlan_spec
         dev["vlan_ids"] = vlan_ids
-    dev["svi_ip"] = _csv_combine_ip(row[14], row[15]) if not _csv_na(row[14]) else ""
-    dev["vrr_ip"] = _csv_combine_ip(row[16], row[15]) if not _csv_na(row[16]) else ""
+    dev["svi_ip"] = _csv_combine_ip(row[svi_col], row[nm_col]) if not _csv_na(row[svi_col]) else ""
+    dev["vrr_ip"] = _csv_combine_ip(row[vrr_col], row[nm_col]) if not _csv_na(row[vrr_col]) else ""
     dev["vrr_mac"] = (
-        _csv_normalize_redundancy_mac_field(row[17], label="vrr_mac")
-        if not _csv_na(row[17]) else ""
+        _csv_normalize_redundancy_mac_field(row[vmac_col], label="vrr_mac")
+        if not _csv_na(row[vmac_col]) else ""
     )
     if len(dev.get("vlan_ids", [])) > 1 and any((
             dev["svi_ip"], dev["vrr_ip"], dev["vrr_mac"])):
@@ -3156,7 +3192,7 @@ def _apply_v1_simple_vlan_fields(row, hostname, dev, errors, port_errors):
             "的 svi_ip 与 vrr_ip 不能相同"
         )
         return False
-    vp = row[18]
+    vp = row[vp_col]
     dev.setdefault("vlan_ports", [])
     if not _csv_na(vp) and "bond" not in vp.lower():
         dev["vlan_ports"] = _csv_expand_ports(vp)
@@ -3219,12 +3255,13 @@ def _parse_device_csv_bond_groups(
 def _apply_device_csv_vrfs(
         row, schema_version, template, hostname, lineno,
         evpn_group_count, evpn_base, evpn_width, ordinary_groups,
-        bond_groups, dev, errors):
+        bond_groups, dev, errors, *, evpn_group_starts=None):
     """Merge EVPN and ordinary VLAN groups, then keep v1 legacy backfill."""
     groups = _csv_collect_evpn_groups(
         row, evpn_group_count, hostname, errors,
         base=evpn_base, width=evpn_width,
         schema_version=schema_version, source_line=lineno,
+        group_starts=evpn_group_starts,
     )
     if groups is None:
         return False
@@ -3457,10 +3494,13 @@ def _ingest_device_csv_row(
         devices_data, dup_errs, port_errors, mac_map, source_lines,
         skipped_excluded, hostname_owners):
     """Apply one validated CSV row without owning the project-wide flow."""
+    layout = context["layout"]
     triaged = _triage_device_csv_row(
         raw, lineno, header_width, schema_version,
         context["type_col"], dup_errs, skipped_excluded, hostname_owners,
-        method_index=context["layout"].config_method_index,
+        method_index=layout.config_method_index,
+        base_indices=layout.base_indices,
+        has_source_metadata=layout.has_source_metadata,
     )
     if triaged is None:
         return
@@ -3487,17 +3527,20 @@ def _ingest_device_csv_row(
         if receipt:
             devices_data[hostname] = dev
         return
-    _populate_device_csv_interfaces(row, hostname, dev, mac_map)
+    _populate_device_csv_interfaces(
+        row, hostname, dev, mac_map, base_indices=layout.base_indices,
+    )
     ordinary_groups = []
     if schema_version == 2:
         ordinary_groups = _parse_v2_ordinary_vlan_groups(
-            row, context["layout"], hostname, lineno, dup_errs,
+            row, layout, hostname, lineno, dup_errs,
         )
         if ordinary_groups is None:
             return
     elif template in _SIMPLE_TEMPLATES:
         if not _apply_v1_simple_vlan_fields(
-                row, hostname, dev, dup_errs, port_errors):
+                row, hostname, dev, dup_errs, port_errors,
+                v1_vlan_indices=layout.v1_vlan_indices):
             return
     _apply_device_csv_bgp_fields(
         row, context["fixed"], hostname, dev, port_errors,
@@ -3512,7 +3555,7 @@ def _ingest_device_csv_row(
             row, schema_version, template, hostname, lineno,
             context["evpn_group_count"], context["evpn_base"],
             context["evpn_width"], ordinary_groups, bond_groups,
-            dev, dup_errs):
+            dev, dup_errs, evpn_group_starts=layout.evpn_group_starts):
         return
     devices_data[hostname] = dev
 
@@ -8390,11 +8433,12 @@ def _normalize_mac_ib(val):
         return val.lower()
 
 
-def _row_type_ib(row, type_col):
+def _row_type_ib(row, type_col, hn_col=0):
     """按 type 列判断设备类型；无 type 列时按主机名兜底。"""
     if type_col is not None and len(row) > type_col:
         return row[type_col].strip().lower()
-    return "ib" if row[_IB_COL_HOSTNAME].strip().lower().startswith("ib") else "eth"
+    raw_hn = row[hn_col] if hn_col < len(row) else ""
+    return "ib" if raw_hn.strip().lower().startswith("ib") else "eth"
 
 
 def _load_csv_ib():
@@ -8405,7 +8449,7 @@ def _load_csv_ib():
     _global_document, schema_version = _load_global_document()
 
     try:
-        f = open(_CSV_FILE, newline="", encoding="utf-8")
+        f = open(_CSV_FILE, newline="", encoding="utf-8-sig")
     except FileNotFoundError:
         print(f"[ERROR] 找不到配置文件：{_CSV_FILE}")
         sys.exit(1)
@@ -8420,22 +8464,35 @@ def _load_csv_ib():
             except ValueError as exc:
                 errors.append(f"  {exc}")
                 return devices, errors
-        if tuple(h_lower[:len(_EXPECTED_DEVICE_HEADER_PREFIX)]) != _EXPECTED_DEVICE_HEADER_PREFIX:
-            errors.append(
-                "  02-devices_config.csv 前 11 列顺序必须为："
-                + ",".join(_EXPECTED_DEVICE_HEADER_PREFIX)
-            )
+        try:
+            hdr_ctx = parse_device_base_header(h_lower, min_base_columns=11)
+        except ValueError as exc:
+            errors.append(f"  {exc}")
             return devices, errors
-        type_col = h_lower.index("type") if "type" in h_lower else None
-        if h_lower.count("config_method") > 1:
-            errors.append("  devices_config.csv config_method 列重复")
-            return devices, errors
-        method_col = h_lower.index("config_method") if "config_method" in h_lower else None
+        bidx = hdr_ctx["base_indices"]
+        ext_idx = hdr_ctx["extension_indices"]
+        hn_col = bidx["hostname"]
+        type_col = bidx.get("type")
+        eth0_ip_col = bidx["eth0_ip"]
+        eth0_pfx_col = bidx["eth0_netmask"]
+        eth0_gw_col = bidx["eth0_gw"]
+        eth0_mac_col = bidx["eth0_mac"]
+        eth1_ip_col = bidx["eth1_ip"]
+        eth1_pfx_col = bidx["eth1_netmask"]
+        eth1_gw_col = bidx["eth1_gw"]
+        eth1_mac_col = bidx["eth1_mac"]
+        min_ib_cols = eth1_mac_col + 1
+        method_col = ext_idx.get("config_method")
+        has_source_meta = bool(hdr_ctx["has_source_metadata"])
 
         for lineno, raw in enumerate(reader, start=2):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
+            early_type = _row_type_ib(row, type_col, hn_col)
+            if early_type in _NO_EXECUTOR_CONFIG_TYPES and not has_source_meta and len(raw) < len(header):
+                raw = list(raw) + [""] * (len(header) - len(raw))
+                row = [c.strip() for c in raw]
             try:
                 require_device_csv_row_width(
                     raw, len(header), schema_version, lineno=lineno,
@@ -8443,22 +8500,29 @@ def _load_csv_ib():
             except ValueError as exc:
                 errors.append(f"  {exc}")
                 continue
-            dev_type = _row_type_ib(row, type_col)
+            raw_hn = row[hn_col] if hn_col < len(row) else ""
+            dev_type = _row_type_ib(row, type_col, hn_col)
             if dev_type in _NO_EXECUTOR_CONFIG_TYPES:
                 skipped_excluded[dev_type] = skipped_excluded.get(dev_type, 0) + 1
                 continue
             config_method = None
             if method_col is not None:
                 if len(row) <= method_col:
-                    errors.append(f"  devices_config.csv 第 {lineno} 行 config_method 列缺失")
-                    continue
-                try:
-                    config_method = validate_device_config_method(dev_type, row[method_col])
-                except ValueError as exc:
-                    errors.append(
-                        f"  devices_config.csv 第 {lineno} 行 {row[0]} {exc}"
-                    )
-                    continue
+                    if dev_type == "eth_jump":
+                        config_method = ""
+                    else:
+                        errors.append(f"  devices_config.csv 第 {lineno} 行 config_method 列缺失")
+                        continue
+                elif dev_type == "eth_jump" and row[method_col].strip().casefold() in {"", "na", "n/a", "-"}:
+                    config_method = ""
+                else:
+                    try:
+                        config_method = validate_device_config_method(dev_type, row[method_col])
+                    except ValueError as exc:
+                        errors.append(
+                            f"  devices_config.csv 第 {lineno} 行 {raw_hn} {exc}"
+                        )
+                        continue
             if _exclude_config_type(dev_type):
                 skipped_excluded[dev_type] = skipped_excluded.get(dev_type, 0) + 1
                 continue
@@ -8469,27 +8533,27 @@ def _load_csv_ib():
                     config_method = resolve_device_config_method(dev_type)
                 except ValueError as exc:
                     errors.append(
-                        f"  devices_config.csv 第 {lineno} 行 {row[0]} {exc}"
+                        f"  devices_config.csv 第 {lineno} 行 {raw_hn} {exc}"
                     )
                     continue
-            if len(row) < _IB_NCOLS:
-                errors.append(f"  第 {lineno} 行列数不足（{len(row)} < {_IB_NCOLS}）：{raw}")
+            if len(row) < min_ib_cols:
+                errors.append(f"  第 {lineno} 行列数不足（{len(row)} < {min_ib_cols}）：{raw}")
                 continue
-            eth1_valid = (not _na_ib(row[_IB_COL_ETH1_IP])
-                          and not _na_ib(row[_IB_COL_ETH1_PFX])
-                          and not _na_ib(row[_IB_COL_ETH1_GW]))
+            eth1_valid = (not _na_ib(row[eth1_ip_col])
+                          and not _na_ib(row[eth1_pfx_col])
+                          and not _na_ib(row[eth1_gw_col]))
             devices.append({
                 "type":       dev_type,
-                "hostname":   row[_IB_COL_HOSTNAME],
+                "hostname":   row[hn_col],
                 "config_method": config_method,
-                "eth0_ip":    row[_IB_COL_ETH0_IP],
-                "eth0_pfx":   row[_IB_COL_ETH0_PFX],
-                "eth0_gw":    row[_IB_COL_ETH0_GW],
-                "eth0_mac":   _normalize_mac_ib(row[_IB_COL_ETH0_MAC]),
-                "eth1_ip":    row[_IB_COL_ETH1_IP]  if eth1_valid else "",
-                "eth1_pfx":   row[_IB_COL_ETH1_PFX] if eth1_valid else "",
-                "eth1_gw":    row[_IB_COL_ETH1_GW]  if eth1_valid else "",
-                "eth1_mac":   _normalize_mac_ib(row[_IB_COL_ETH1_MAC]),
+                "eth0_ip":    row[eth0_ip_col],
+                "eth0_pfx":   row[eth0_pfx_col],
+                "eth0_gw":    row[eth0_gw_col],
+                "eth0_mac":   _normalize_mac_ib(row[eth0_mac_col]),
+                "eth1_ip":    row[eth1_ip_col]  if eth1_valid else "",
+                "eth1_pfx":   row[eth1_pfx_col] if eth1_valid else "",
+                "eth1_gw":    row[eth1_gw_col]  if eth1_valid else "",
+                "eth1_mac":   _normalize_mac_ib(row[eth1_mac_col]),
                 "has_eth1":   eth1_valid,
             })
 

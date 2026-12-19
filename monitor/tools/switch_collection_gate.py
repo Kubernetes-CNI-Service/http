@@ -84,8 +84,8 @@ def active_project_identity(http_root: Path = HTTP_ROOT) -> str:
     return str(project)
 
 
-def _first_two_csv_fields(line: str) -> tuple[str, str]:
-    """Parse the first two RFC-4180 fields without adding a runtime import."""
+def _parse_csv_fields(line: str, max_fields: Optional[int] = None) -> list[str]:
+    """Parse RFC-4180 fields (optionally stopping after `max_fields`) without adding a runtime import."""
     fields: list[str] = []
     field: list[str] = []
     quoted = False
@@ -104,8 +104,8 @@ def _first_two_csv_fields(line: str) -> tuple[str, str]:
         elif character == ",":
             fields.append("".join(field))
             field = []
-            if len(fields) == 2:
-                return fields[0], fields[1]
+            if max_fields is not None and len(fields) == max_fields:
+                return fields
         elif character == '"':
             if field:
                 raise CollectionGateError("invalid quote in active inventory")
@@ -116,6 +116,12 @@ def _first_two_csv_fields(line: str) -> tuple[str, str]:
     if quoted:
         raise CollectionGateError("unterminated quote in active inventory")
     fields.append("".join(field))
+    return fields
+
+
+def _first_two_csv_fields(line: str) -> tuple[str, str]:
+    """Parse the first two RFC-4180 fields without adding a runtime import."""
+    fields = _parse_csv_fields(line, max_fields=2)
     if len(fields) < 2:
         raise CollectionGateError("active inventory row lacks hostname/type fields")
     return fields[0], fields[1]
@@ -252,16 +258,24 @@ def project_inventory_targets(project: str, scope: str) -> Optional[tuple[str, .
             if not lines:
                 raise CollectionGateError(f"active inventory is empty: {inventory}")
             header = tuple(
-                value.strip().casefold() for value in _first_two_csv_fields(lines[0])
+                value.strip().casefold() for value in _parse_csv_fields(lines[0])
             )
-            if header != ("hostname", "type"):
+            if (
+                len(header) < 2
+                or header[0] != "hostname"
+                or header.count("type") != 1
+            ):
                 raise CollectionGateError(
-                    f"active inventory must begin with hostname,type: {inventory}"
+                    f"active inventory must begin with hostname and contain type: {inventory}"
                 )
+            type_idx = header.index("type")
             for line in lines[1:]:
                 if not line.strip() or line.lstrip().startswith("#"):
                     continue
-                hostname, device_type = _first_two_csv_fields(line)
+                row_fields = _parse_csv_fields(line, max_fields=type_idx + 1)
+                if len(row_fields) <= type_idx:
+                    raise CollectionGateError("active inventory row lacks hostname/type fields")
+                hostname, device_type = row_fields[0], row_fields[type_idx]
                 hostname = hostname.strip()
                 device_type = device_type.strip().casefold()
                 if hostname and not hostname.startswith("#") and device_type in types:

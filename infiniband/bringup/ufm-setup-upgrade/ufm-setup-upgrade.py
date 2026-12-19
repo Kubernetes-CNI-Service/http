@@ -443,6 +443,38 @@ def jump_vlan_groups(row: list, header: list) -> list:
     return groups
 
 
+def _parse_ufm_csv_header(header: list) -> dict:
+    """Resolve physical indices for the 7 UFM core columns while allowing registered extensions (e.g. `sn`) anywhere."""
+    try:
+        from tools.devices_csv import parse_device_base_header as _parse_base
+        return _parse_base(header, min_base_columns=len(CSV_PREFIX))
+    except ModuleNotFoundError:
+        cols = tuple(clean(c).casefold() for c in header)
+        if not cols or any(not c for c in cols):
+            raise ValueError("表头包含空列名")
+        if cols[0] != "hostname":
+            raise ValueError("首列必须为 hostname")
+        exts = ("config_method", "sn")
+        body, phys, ext_idx = [], [], {}
+        for i, c in enumerate(cols):
+            if c in exts:
+                if c in ext_idx:
+                    raise ValueError(f"扩展列 {c} 重复")
+                ext_idx[c] = i
+            else:
+                body.append(c)
+                phys.append(i)
+        if tuple(body[:len(CSV_PREFIX)]) != CSV_PREFIX:
+            raise ValueError("前 7 个基础列必须是 " + ",".join(CSV_PREFIX))
+        if phys[4] != phys[3] + 1:
+            raise ValueError("eth0_ip 与 netmask 之间禁止插入扩展列")
+        keys = ("hostname", "type", "template", "eth0_ip", "eth0_netmask", "eth0_gw", "eth0_mac")
+        return {
+            "base_indices": {k: phys[i] for i, k in enumerate(keys)},
+            "extension_indices": ext_idx,
+        }
+
+
 def load_csv(path: Path, plan: Plan) -> None:
     errors = plan.errors
     try:
@@ -455,21 +487,42 @@ def load_csv(path: Path, plan: Plan) -> None:
         errors.append("ib.csv 是空文件")
         return
     header = [clean(item).casefold() for item in rows[0]]
-    if tuple(header[:len(CSV_PREFIX)]) != CSV_PREFIX:
-        errors.append("ib.csv 前 7 列必须是 " + ",".join(CSV_PREFIX))
+    try:
+        hdr_ctx = _parse_ufm_csv_header(header)
+    except ValueError as exc:
+        errors.append("ib.csv 前 7 列必须是 " + ",".join(CSV_PREFIX) + f"（{exc}）")
         return
+    bidx = hdr_ctx["base_indices"]
+    ext_idx = hdr_ctx["extension_indices"]
+    hn_col = bidx["hostname"]
+    type_col = bidx["type"]
+    eth0_ip_col = bidx["eth0_ip"]
+    eth0_mac_col = bidx["eth0_mac"]
+    sn_col = ext_idx.get("sn")
+    min_width = max(eth0_mac_col + 1, len(CSV_PREFIX))
+    seen_sns = {}
     for line, row in enumerate(rows[1:], 2):
         if not any(clean(item) for item in row):
             continue
-        row = list(row) + [""] * max(0, len(CSV_PREFIX) - len(row))
-        hostname, dev_type = clean(row[0]), clean(row[1]).casefold()
+        row = list(row) + [""] * max(0, min_width - len(row))
+        hostname, dev_type = clean(row[hn_col]), clean(row[type_col]).casefold()
         where = f"ib.csv 第 {line} 行 ({hostname or '?'})"
+        if sn_col is not None and sn_col < len(row) and usable(row[sn_col]):
+            try:
+                norm_sn = device_identity.normalize_sn(row[sn_col], allow_empty=True)
+            except ValueError:
+                norm_sn = ""
+            if norm_sn:
+                if norm_sn in seen_sns:
+                    errors.append(f"{where}: sn {norm_sn!r} 与 {seen_sns[norm_sn]} 重复")
+                else:
+                    seen_sns[norm_sn] = f"{hostname or '?'}（第 {line} 行）"
         if dev_type == "ufm":
             errors.append(f"{where}: type 应为 {UFM_TYPE}")
         elif dev_type == UFM_TYPE:
             plan.source_ufm_count += 1
             plan.ufm_hostnames.append(hostname)
-            node, problems = parse_node_row(row, header, line, where, errors)
+            node, problems = parse_node_row(row, header, line, where, errors, base_indices=bidx)
             if node:
                 plan.nodes.append(node)
             elif problems:
@@ -481,12 +534,12 @@ def load_csv(path: Path, plan: Plan) -> None:
         if hostname and login_rules.is_jump_type(dev_type):
             # I20 (B0-O1 (a)): eth0_ip, then each VLAN SVI address; a jump without any is unusable on its own
             candidates, issues = login_rules.jump_login_candidates(
-                hostname, eth0_ip=clean(row[3]), vlan_groups=jump_vlan_groups(row, header))
+                hostname, eth0_ip=clean(row[eth0_ip_col]), vlan_groups=jump_vlan_groups(row, header))
             if not candidates:
                 plan.transit_errors[first_label(hostname)] = f"{where}: " + "; ".join(
                     f"{issue.field} {issue.problem} {issue.value!r}" for issue in issues)
             plan.transits.setdefault(first_label(hostname), []).append(Transit(
-                hostname, dev_type, candidates[0].address if candidates else "", candidates, clean(row[6])))
+                hostname, dev_type, candidates[0].address if candidates else "", candidates, clean(row[eth0_mac_col])))
     names = {}
     for line_no, name in enumerate(plan.ufm_hostnames):   # I-007 rule 5: short names are unique
         if device_identity.short_key(name) in names:
@@ -533,17 +586,26 @@ def record_foreign_identities(plan: Plan, row: list, header: list, owner: str) -
             plan.foreign_macs.setdefault(mac, f"{owner} {column}")
 
 
-def parse_node_row(row: list, header: list, line: int, where: str, errors: list) -> tuple:
+def parse_node_row(row: list, header: list, line: int, where: str, errors: list, *, base_indices: dict | None = None) -> tuple:
     """(UfmNode, []) or (None, problems of this UFM). I-037 rule 1: eth0_ip/netmask, eth0_gw and eth0_mac through
     login_rules.check_eth0_inputs, plus the two UFM rules kept beside it (v3.1.6 指导 :1194): the gateway is not
     eth0_ip, an address with a prefix agrees with the netmask column. An invalid hostname stays a run error."""
-    hostname = clean(row[0])
+    bidx = base_indices or {
+        "hostname": 0, "type": 1, "template": 2,
+        "eth0_ip": 3, "eth0_netmask": 4, "eth0_gw": 5, "eth0_mac": 6,
+    }
+    hostname = clean(row[bidx["hostname"]])
     if not host.valid_hostname(hostname):
         errors.append(f"{where}: hostname 无效")
         return None, []
-    address, mask = clean(row[3]), clean(row[4]).lstrip("/")   # "/23" means 23, as before
-    eth0, issues = login_rules.check_eth0_inputs(hostname, mac=clean(row[6]), address=address, netmask=mask,
-                                                 gateway=clean(row[5]))
+    address, mask = clean(row[bidx["eth0_ip"]]), clean(row[bidx["eth0_netmask"]]).lstrip("/")   # "/23" means 23, as before
+    eth0, issues = login_rules.check_eth0_inputs(
+        hostname,
+        mac=clean(row[bidx["eth0_mac"]]),
+        address=address,
+        netmask=mask,
+        gateway=clean(row[bidx["eth0_gw"]]),
+    )
     problems = [f"{where}: {issue.field} {issue.value!r} {issue.problem}" for issue in issues if issue.blocking]
     if eth0 is not None and "/" in address and usable(mask):
         try:
@@ -553,7 +615,14 @@ def parse_node_row(row: list, header: list, line: int, where: str, errors: list)
             problems.append(f"{where}: netmask {mask!r} 无效")
     if eth0 is not None and eth0.gateway == str(eth0.address.ip):
         problems.append(f"{where}: eth0_gw {eth0.gateway} 与 eth0_ip 相同")
-    for index in range(len(CSV_PREFIX), len(row)):
+    allowed_ufm_cols = {
+        bidx[k]
+        for k in ("hostname", "type", "template", "eth0_ip", "eth0_netmask", "eth0_gw", "eth0_mac")
+        if k in bidx
+    }
+    for index in range(len(row)):
+        if index in allowed_ufm_cols:
+            continue
         if usable(row[index]):
             name = header[index] if index < len(header) else f"第 {index + 1} 列"
             if name.strip().casefold() == "sn":
@@ -2191,9 +2260,19 @@ def ib_switch_names(csv_path: Path) -> list:
     """The host names of ib.csv's type=ib rows, as written."""
     with csv_path.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.reader(handle))
-    return [row[0].strip() for row in rows[1:]
-            if len(row) > 1 and row[0].strip() and not row[0].lstrip().startswith("#")
-            and row[1].strip().lower() == "ib"]
+    if not rows:
+        return []
+    hdr = [clean(c).casefold() for c in rows[0]]
+    hn_idx = hdr.index("hostname") if "hostname" in hdr else 0
+    type_idx = hdr.index("type") if "type" in hdr else 1
+    return [
+        row[hn_idx].strip()
+        for row in rows[1:]
+        if len(row) > max(hn_idx, type_idx)
+        and row[hn_idx].strip()
+        and not row[hn_idx].lstrip().startswith("#")
+        and row[type_idx].strip().lower() == "ib"
+    ]
 
 
 def parse_ibswitches(text: str) -> list:

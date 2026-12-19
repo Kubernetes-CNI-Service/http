@@ -46,6 +46,7 @@ _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[3])
 if _REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, _REPOSITORY_ROOT)
 import tools.device_identity as device_identity
+from tools.project_contract import parse_device_base_header
 
 
 def _compress_hostnames(names):
@@ -199,11 +200,12 @@ def _csv_mac(value, lineno, field):
     except ValueError:
         raise ValueError(f"第 {lineno} 行 {field} 无效：{value!r}") from None
 
-def _row_type(row, type_col):
+def _row_type(row, type_col, hn_col=0):
     """按 type 列判断设备类型；无 type 列时按主机名兜底。"""
     if type_col is not None and len(row) > type_col:
         return row[type_col].strip().lower()
-    return "ib" if row[_COL_HOSTNAME].strip().lower().startswith("ib") else "eth"
+    raw_hn = row[hn_col] if hn_col < len(row) else ""
+    return "ib" if raw_hn.strip().lower().startswith("ib") else "eth"
 
 def load_csv(csv_file, *, switch_scope="all"):
     """Return only devices belonging to the selected publication family."""
@@ -220,26 +222,33 @@ def load_csv(csv_file, *, switch_scope="all"):
     devices = {}
     seen_full_hostnames = {}
     seen_scoped = set()
-    with open(csv_file, newline="", encoding="utf-8") as f:
+    with open(csv_file, newline="", encoding="utf-8-sig") as f:
         reader  = csv.reader(f)
         header  = next(reader, [])
         h_lower = [c.strip().lower() for c in header]
-        if tuple(h_lower[:_NCOLS]) != _EXPECTED_HEADER_PREFIX:
-            raise ValueError(
-                "devices_config.csv 前 11 列顺序必须为："
-                + ",".join(_EXPECTED_HEADER_PREFIX)
-            )
-        type_col = h_lower.index("type") if "type" in h_lower else None
-        if h_lower.count("sn") > 1:
-            raise ValueError("devices_config.csv sn 列重复")
-        sn_col = h_lower.index("sn") if "sn" in h_lower else None
+        hdr_ctx = parse_device_base_header(h_lower, min_base_columns=11)
+        bidx = hdr_ctx["base_indices"]
+        ext_idx = hdr_ctx["extension_indices"]
+        hn_col = bidx["hostname"]
+        type_col = bidx.get("type")
+        tmpl_col = bidx["template"]
+        eth0_ip_col = bidx["eth0_ip"]
+        eth0_pfx_col = bidx["eth0_netmask"]
+        eth0_gw_col = bidx["eth0_gw"]
+        eth0_mac_col = bidx["eth0_mac"]
+        eth1_ip_col = bidx["eth1_ip"]
+        eth1_pfx_col = bidx["eth1_netmask"]
+        eth1_gw_col = bidx["eth1_gw"]
+        eth1_mac_col = bidx["eth1_mac"]
+        min_ncols = eth1_mac_col + 1
+        sn_col = ext_idx.get("sn")
         seen_sns = {}
 
         for lineno, raw in enumerate(reader, start=2):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
-            raw_hostname = row[_COL_HOSTNAME]
+            raw_hostname = row[hn_col] if hn_col < len(row) else ""
             if sn_col is not None and sn_col < len(row):
                 try:
                     row_sn = device_identity.normalize_sn(row[sn_col], allow_empty=True)
@@ -264,13 +273,13 @@ def load_csv(csv_file, *, switch_scope="all"):
                         f"（与第 {prev_lineno} 行 {prev_hostname!r} 冲突）：{raw_hostname!r}"
                     )
                 seen_full_hostnames[full_hostname_key] = (lineno, raw_hostname)
-            dev_type = _row_type(row, type_col)
+            dev_type = _row_type(row, type_col, hn_col)
             # 服务器行（server_ufm 可能只到 eth0_mac）先跳过，再检查交换机行的列数。
             if dev_type in _SERVER_TYPES:
                 continue
-            if len(row) < _NCOLS:
+            if len(row) < min_ncols:
                 raise ValueError(
-                    f"第 {lineno} 行列数不足（{len(row)} < {_NCOLS}）"
+                    f"第 {lineno} 行列数不足（{len(row)} < {min_ncols}）"
                 )
             if dev_type == "eth_jump":
                 continue
@@ -279,8 +288,8 @@ def load_csv(csv_file, *, switch_scope="all"):
             if dev_type not in allowed:
                 continue
             hostname = raw_hostname
-            eth0_ip  = row[_COL_ETH0_IP]
-            eth0_pfx = row[_COL_ETH0_PFX]
+            eth0_ip  = row[eth0_ip_col]
+            eth0_pfx = row[eth0_pfx_col]
             if not hostname or _na(eth0_ip) or _na(eth0_pfx):
                 raise ValueError(
                     f"第 {lineno} 行缺少必填字段（hostname/eth0_ip/netmask）"
@@ -297,7 +306,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                 raise ValueError(f"第 {lineno} 行 hostname 重复：{hostname!r}")
             seen_scoped.add(scoped_key)
             hostname_key = hostname.casefold()
-            eth0_mac = _csv_mac(row[_COL_ETH0_MAC], lineno, "eth0_mac")
+            eth0_mac = _csv_mac(row[eth0_mac_col], lineno, "eth0_mac")
             identity_pending = not (eth0_mac or row_sn)
             if identity_pending and dev_type not in {"eth", "eth_spx", "spx", "ib", "nvl"}:
                 print(f"[WARN] 第 {lineno} 行 {dev_type} 设备 eth0_mac/sn 为空，跳过")
@@ -307,20 +316,20 @@ def load_csv(csv_file, *, switch_scope="all"):
                     f"[PENDING] 第 {lineno} 行 {hostname} 暂无 eth0_mac/sn；"
                     "保留 hostname YAML，但不发布 MAC/SN 链接"
                 )
-            eth1_valid = (not _na(row[_COL_ETH1_IP])
-                          and not _na(row[_COL_ETH1_PFX])
-                          and not _na(row[_COL_ETH1_GW]))
-            eth1_mac = _csv_mac(row[_COL_ETH1_MAC], lineno, "eth1_mac")
+            eth1_valid = (not _na(row[eth1_ip_col])
+                          and not _na(row[eth1_pfx_col])
+                          and not _na(row[eth1_gw_col]))
+            eth1_mac = _csv_mac(row[eth1_mac_col], lineno, "eth1_mac")
             devices[hostname_key] = {
                 "hostname":     hostname,
                 "dev_type":     dev_type,
-                "template":     row[2],
+                "template":     row[tmpl_col],
                 "eth0_ip_cidr": f"{eth0_ip}/{eth0_pfx}",
-                "eth0_gw":      row[_COL_ETH0_GW],
+                "eth0_gw":      row[eth0_gw_col],
                 "eth0_mac":     eth0_mac,
                 "has_eth1":     eth1_valid,
-                "eth1_ip_cidr": f"{row[_COL_ETH1_IP]}/{row[_COL_ETH1_PFX]}" if eth1_valid else "",
-                "eth1_gw":      row[_COL_ETH1_GW] if eth1_valid else "",
+                "eth1_ip_cidr": f"{row[eth1_ip_col]}/{row[eth1_pfx_col]}" if eth1_valid else "",
+                "eth1_gw":      row[eth1_gw_col] if eth1_valid else "",
                 "eth1_mac":     eth1_mac,
                 "sn":           row_sn,
                 "identity_pending": identity_pending,

@@ -1875,6 +1875,7 @@ def _validate_v2_mlag_project(global_path, csv_path):
             f"{hostname}.{field}"
         )
 
+    bidx = layout.base_indices
     for lineno, raw_row in enumerate(rows, start=2):
         if not raw_row or all(_vna(value) for value in raw_row):
             continue
@@ -1888,10 +1889,10 @@ def _validate_v2_mlag_project(global_path, csv_path):
         except ValueError:
             # The direct CSV validator owns the canonical width diagnostic.
             continue
-        row_type = row[_COL_TYPE].casefold() or "eth"
+        row_type = row[bidx["type"]].casefold() or "eth"
         if row_type not in {"eth", "eth_spx", "spx"}:
             continue
-        hostname = row[_COL_HOSTNAME]
+        hostname = row[bidx["hostname"]]
         if not hostname:
             continue
         if (layout.metadata_start < len(header)
@@ -1901,7 +1902,7 @@ def _validate_v2_mlag_project(global_path, csv_path):
                 "请删除 source_yaml_* 元数据后使用规范化 v2 字段"
             )
             continue
-        template = row[_COL_TEMPLATE]
+        template = row[bidx["template"]]
         if _vna(template):
             template = template_map.get(hostname.casefold(), "")
         template = template.strip().casefold()
@@ -1930,12 +1931,12 @@ def _validate_v2_mlag_project(global_path, csv_path):
         devices[hostname] = device
 
         add_owned(hostname, "eth0_ip", _v2_preflight_ip(
-            row[_COL_ETH0_IP], row[_COL_ETH0_NM],
+            row[bidx["eth0_ip"]], row[bidx["eth0_netmask"]],
         ))
         add_owned(hostname, "eth1_ip", _v2_preflight_ip(
-            row[_COL_ETH1_IP], row[_COL_ETH1_NM],
+            row[bidx["eth1_ip"]], row[bidx["eth1_netmask"]],
         ))
-        loopback = _v2_preflight_ip(row[_COL_LO_IP], loopback=True)
+        loopback = _v2_preflight_ip(row[bidx["lo_ip"]], loopback=True)
         device["loopback"] = loopback
         add_owned(hostname, "lo_ip", loopback)
 
@@ -2409,25 +2410,35 @@ def _validate_eth_csv(path):
             except ValueError as exc:
                 errors.append(f"  {exc}")
                 return errors, warnings
+            bidx = layout.base_indices
+            hn_col = bidx["hostname"]
+            type_col = bidx.get("type")
+            tmpl_col = bidx["template"]
+            eth0_ip_col = bidx["eth0_ip"]
+            eth0_nm_col = bidx["eth0_netmask"]
+            eth0_gw_col = bidx["eth0_gw"]
+            eth0_mac_col = bidx["eth0_mac"]
+            eth1_ip_col = bidx["eth1_ip"]
+            eth1_nm_col = bidx["eth1_netmask"]
+            eth1_gw_col = bidx["eth1_gw"]
+            eth1_mac_col = bidx["eth1_mac"]
+            lo_ip_col = bidx["lo_ip"]
             fixed_indices = layout.fixed_indices
             vrl_col = fixed_indices.get("vrl")
             evpn_group_width = 9 if schema_version == 2 else len(_EVPN_COLUMNS)
             evpn_starts = layout.evpn_group_starts
 
-            # type 列索引（不存在时视作 eth）
-            type_col = h_lower.index("type") if "type" in h_lower else None
-
             data_rows = list(_iter_csv_rows_with_start_line(reader))
             production_hostnames = []
             for _row_n, candidate in data_rows:
-                if not candidate or len(candidate) <= _COL_HOSTNAME:
+                if not candidate or len(candidate) <= hn_col:
                     continue
                 candidate_type = (
                     candidate[type_col].strip().casefold()
                     if type_col is not None and len(candidate) > type_col else "eth"
                 )
-                if candidate_type in _ETH_TYPES and candidate[_COL_HOSTNAME].strip():
-                    production_hostnames.append(candidate[_COL_HOSTNAME].strip())
+                if candidate_type in _ETH_TYPES and candidate[hn_col].strip():
+                    production_hostnames.append(candidate[hn_col].strip())
 
             # 按全局完整主机名及网络域分网短名去重（[t196u] & I-007 / v3.1.11 §6 P1-1 KEY）
             seen_full_hosts, seen_hosts, seen_eth0_mac, seen_sn = {}, {}, {}, {}
@@ -2441,7 +2452,7 @@ def _validate_eth_csv(path):
                 if not row or all(_vna(c) for c in row):
                     continue
 
-                hn = row[_COL_HOSTNAME].strip() if len(row) > _COL_HOSTNAME else ""
+                hn = row[hn_col].strip() if len(row) > hn_col else ""
                 try:
                     row = devices_csv.pad_or_validate_csv_row(
                         row,
@@ -2487,14 +2498,14 @@ def _validate_eth_csv(path):
                 is_jump = row_type in _JUMP_TYPES
 
                 # ── 共有字段校验（eth0、eth1 管理接口、MAC）────────────────────
-                if len(row) < _COL_ETH0_IP + 1:
-                    e(row_n, hn, f"列数不足（{len(row)} < {_COL_ETH0_IP+1}）")
+                if len(row) < eth0_ip_col + 1:
+                    e(row_n, hn, f"列数不足（{len(row)} < {eth0_ip_col + 1}）")
                     continue
 
-                eth0_ip_raw = row[_COL_ETH0_IP].strip()
-                eth0_nm     = row[_COL_ETH0_NM].strip()  if len(row) > _COL_ETH0_NM  else ""
-                eth0_gw     = row[_COL_ETH0_GW].strip()  if len(row) > _COL_ETH0_GW  else ""
-                eth0_mac    = row[_COL_ETH0_MAC].strip() if len(row) > _COL_ETH0_MAC else ""
+                eth0_ip_raw = row[eth0_ip_col].strip()
+                eth0_nm     = row[eth0_nm_col].strip()  if len(row) > eth0_nm_col  else ""
+                eth0_gw     = row[eth0_gw_col].strip()  if len(row) > eth0_gw_col  else ""
+                eth0_mac    = row[eth0_mac_col].strip() if len(row) > eth0_mac_col else ""
 
                 # 所有静态管理地址（含 eth_jump）按实际 IP 去重；只有匹配的生产/AIR
                 # 二元组可共享地址，前缀写法不同也不能绕过重复检测。
@@ -2526,9 +2537,16 @@ def _validate_eth_csv(path):
                 )
 
                 if is_jump:
+                    jump_skip = tuple(sorted({
+                        eth0_ip_col,
+                        eth0_nm_col,
+                        eth0_gw_col,
+                        eth0_mac_col,
+                        *layout.extension_indices.values(),
+                    }))
                     for message in _eth_jump_inventory_errors(
                         h_lower, row, _vna,
-                        skip_indices=(_COL_ETH0_IP, _COL_ETH0_NM, _COL_ETH0_GW, _COL_ETH0_MAC),
+                        skip_indices=jump_skip,
                         schema_version=schema_version,
                     ):
                         e(row_n, hn, message)
@@ -2631,10 +2649,7 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"eth0_gw 无效：'{eth0_gw}'")
                 else:
                     # ETH/SPX 设备
-                    peerlink_index = (
-                        fixed_indices["peerlink_ports"]
-                        if schema_version == 2 else _COL_PEERLINK
-                    )
+                    peerlink_index = fixed_indices["peerlink_ports"]
                     if len(row) < peerlink_index + 1:
                         e(row_n, hn, f"列数不足（{len(row)} < {peerlink_index+1}）")
                         continue
@@ -2661,10 +2676,10 @@ def _validate_eth_csv(path):
                         seen_eth0_mac[key] = row_n
 
                 # eth1（可选三元组）
-                eth1_ip  = row[_COL_ETH1_IP].strip()  if len(row) > _COL_ETH1_IP  else ""
-                eth1_nm  = row[_COL_ETH1_NM].strip()  if len(row) > _COL_ETH1_NM  else ""
-                eth1_gw  = row[_COL_ETH1_GW].strip()  if len(row) > _COL_ETH1_GW  else ""
-                eth1_mac = row[_COL_ETH1_MAC].strip()  if len(row) > _COL_ETH1_MAC else ""
+                eth1_ip  = row[eth1_ip_col].strip()  if len(row) > eth1_ip_col  else ""
+                eth1_nm  = row[eth1_nm_col].strip()  if len(row) > eth1_nm_col  else ""
+                eth1_gw  = row[eth1_gw_col].strip()  if len(row) > eth1_gw_col  else ""
+                eth1_mac = row[eth1_mac_col].strip() if len(row) > eth1_mac_col else ""
                 if not _vna(eth1_ip):
                     if not _valid_ip(eth1_ip):
                         e(row_n, hn, f"eth1_ip 无效：'{eth1_ip}'")
@@ -2680,7 +2695,7 @@ def _validate_eth_csv(path):
                     continue
 
                 # lo_ip
-                lo_raw = row[_COL_LO_IP].strip() if len(row) > _COL_LO_IP else ""
+                lo_raw = row[lo_ip_col].strip() if len(row) > lo_ip_col else ""
                 if not _vna(lo_raw):
                     lo_check = lo_raw if "/" in lo_raw else f"{lo_raw}/32"
                     if not _valid_ip_prefix(lo_check):
@@ -2717,7 +2732,7 @@ def _validate_eth_csv(path):
                             if not _valid_ip_prefix(combined):
                                 e(row_n, hn, f"VLAN[{group_index}].svi_ip 无效：'{svi_raw}/{netmask_raw}'")
                             elif (row_type in _ETH_TYPES
-                                  and row[_COL_TEMPLATE].strip().casefold() == "border"
+                                  and row[tmpl_col].strip().casefold() == "border"
                                   and v2_vrr_gateway_mode is not None):
                                 message = _v2_border_svi_plan_error(
                                     combined, v2_vrr_gateway_mode,
@@ -2781,7 +2796,7 @@ def _validate_eth_csv(path):
                             if not _valid_ip_prefix(combined):
                                 e(row_n, hn, f"EVPN[{group_index}].svi_ip 无效：'{svi_raw}/{netmask_raw}'")
                             elif (row_type in _ETH_TYPES
-                                  and row[_COL_TEMPLATE].strip().casefold() == "border"
+                                  and row[tmpl_col].strip().casefold() == "border"
                                   and v2_vrr_gateway_mode is not None):
                                 message = _v2_border_svi_plan_error(
                                     combined, v2_vrr_gateway_mode,
@@ -2803,35 +2818,45 @@ def _validate_eth_csv(path):
                         w(row_n, hn, message)
                     continue
 
+                v1_vlan = layout.v1_vlan_indices
+                vlan_id_col = v1_vlan.get("vlan_id", _COL_VLAN_ID)
+                svi_ip_col = v1_vlan.get("svi_ip", _COL_SVI_IP)
+                svi_nm_col = v1_vlan.get("svi_netmask", _COL_SVI_NM)
+                vrr_ip_col = v1_vlan.get("vrr_ip", _COL_VRR_IP)
+                vrr_mac_col = v1_vlan.get("vrr_mac", _COL_VRR_MAC)
+
                 # vlan_id
-                vlan_id_raw = row[_COL_VLAN_ID].strip() if len(row) > _COL_VLAN_ID else ""
+                vlan_id_raw = row[vlan_id_col].strip() if len(row) > vlan_id_col else ""
                 if not _vna(vlan_id_raw) and not _valid_vlan(vlan_id_raw):
                     e(row_n, hn, f"vlan_id 无效：'{vlan_id_raw}'")
 
                 # svi_ip / vrr_ip / vrr_mac（主 VRF）
-                svi_nm_main = row[_COL_SVI_NM].strip() if len(row) > _COL_SVI_NM else ""
-                for col, label in ((_COL_SVI_IP, "svi_ip"), (_COL_VRR_IP, "vrr_ip")):
+                svi_nm_main = row[svi_nm_col].strip() if len(row) > svi_nm_col else ""
+                for col, label in ((svi_ip_col, "svi_ip"), (vrr_ip_col, "vrr_ip")):
                     val = row[col].strip() if len(row) > col else ""
                     if not _vna(val):
                         combined = f"{val}/{svi_nm_main}" if not _vna(svi_nm_main) else val
                         if not _valid_ip_prefix(combined):
                             e(row_n, hn, f"{label} 无效：'{val}/{svi_nm_main}'")
-                vrr_mac_main = row[_COL_VRR_MAC].strip() if len(row) > _COL_VRR_MAC else ""
+                vrr_mac_main = row[vrr_mac_col].strip() if len(row) > vrr_mac_col else ""
                 if not _vna(vrr_mac_main) and not _valid_mac(vrr_mac_main):
                     e(row_n, hn, f"vrr_mac(主) 无效：'{vrr_mac_main}'")
 
                 # bgp_asn
-                bgp_asn = row[_COL_BGP_ASN].strip() if len(row) > _COL_BGP_ASN else ""
+                v1_bgp_col = fixed_indices.get("bgp_asn", _COL_BGP_ASN)
+                bgp_asn = row[v1_bgp_col].strip() if len(row) > v1_bgp_col else ""
                 if not _vna(bgp_asn) and not _valid_asn(bgp_asn):
                     e(row_n, hn, f"bgp_asn 无效：'{bgp_asn}'")
 
                 # bond_type
-                bond_type = row[_COL_BOND_TYPE].strip().lower() if len(row) > _COL_BOND_TYPE else ""
+                v1_btype_col = fixed_indices.get("bond_type", _COL_BOND_TYPE)
+                bond_type = row[v1_btype_col].strip().lower() if len(row) > v1_btype_col else ""
                 if not _vna(bond_type) and bond_type not in _VALID_BOND_TYPES:
                     w(row_n, hn, f"bond_type 未知：'{bond_type}'（允许：{', '.join(sorted(_VALID_BOND_TYPES))}）")
 
                 # bond_mac
-                bond_mac = row[_COL_BOND_MAC].strip() if len(row) > _COL_BOND_MAC else ""
+                v1_bmac_col = fixed_indices.get("bond_mac", _COL_BOND_MAC)
+                bond_mac = row[v1_bmac_col].strip() if len(row) > v1_bmac_col else ""
                 if not _vna(bond_mac) and not _valid_mac(bond_mac):
                     e(row_n, hn, f"bond_mac 无效：'{bond_mac}'")
 

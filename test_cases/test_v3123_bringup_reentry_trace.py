@@ -82,9 +82,17 @@ def _expand_short_sn_row_to_v2_template(short_row: str, template_cols: list[str]
     while len(parts) < 8:
         parts.append("")
     full = [""] * len(template_cols)
-    full[:7] = parts[:7]
-    sn_idx = template_cols.index("sn")
-    full[sn_idx] = parts[7]
+    for col_name, col_val in (
+        ("hostname", parts[0]),
+        ("type", parts[1]),
+        ("template", parts[2]),
+        ("eth0_ip", parts[3]),
+        ("eth0_gw", parts[5]),
+        ("eth0_mac", parts[6]),
+        ("sn", parts[7]),
+    ):
+        full[template_cols.index(col_name)] = col_val
+    full[template_cols.index("eth0_ip") + 1] = parts[4]
     return full
 
 

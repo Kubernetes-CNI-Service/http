@@ -131,6 +131,7 @@ from project_contract import (
     normalize_switch_yaml_file_policy,
     normalize_v2_mlag_policy,
     normalize_v2_vrr_policy,
+    parse_device_base_header,
     parse_device_csv_layout,
     require_device_csv_row_width,
     require_project_eligible,
@@ -2565,24 +2566,17 @@ def load_device_types(
                     parse_device_csv_layout(fields, schema_version)
                 except ValueError as exc:
                     raise LoadError(str(exc)) from exc
-            if tuple(fields[:len(DEVICE_HEADER_PREFIX)]) != DEVICE_HEADER_PREFIX:
-                raise LoadError(
-                    "devices_config.csv 前 11 列顺序必须为："
-                    + ",".join(DEVICE_HEADER_PREFIX)
-                )
+            try:
+                hdr_ctx = parse_device_base_header(fields, min_base_columns=len(DEVICE_HEADER_PREFIX))
+            except ValueError as exc:
+                raise LoadError(str(exc)) from exc
             for required in ("hostname", "type", "template", "eth0_ip"):
                 if required not in fields:
                     raise LoadError(f"devices_config.csv 缺少列：{required}")
-            if fields.count("config_method") > 1:
-                raise LoadError("devices_config.csv config_method 列重复")
-            if fields.count("sn") > 1:
-                raise LoadError("devices_config.csv sn 列重复")
-            method_index = fields.index("config_method") if "config_method" in fields else None
-            sn_index = fields.index("sn") if "sn" in fields else None
-            has_source_meta = any(
-                c in {"source_yaml_b64", "source_yaml_sha256", "source_fields_sha256"}
-                for c in fields
-            )
+            ext_idx = hdr_ctx["extension_indices"]
+            method_index = ext_idx.get("config_method")
+            sn_index = ext_idx.get("sn")
+            has_source_meta = bool(hdr_ctx["has_source_metadata"])
             types: set[str] = set()
             scoped_methods: dict[tuple[str, str], tuple[str, str]] = {}
             seen_full_hostnames: dict[str, tuple[int, str]] = {}
@@ -2667,15 +2661,21 @@ def load_device_types(
                     pass
                 elif method_index is not None:
                     if len(row) <= method_index:
-                        raise LoadError(
-                            f"devices_config.csv 第 {lineno} 行 {hostname} config_method 列缺失"
-                        )
-                    try:
-                        method = validate_device_config_method(kind, row[method_index])
-                    except ValueError as exc:
-                        raise LoadError(
-                            f"devices_config.csv 第 {lineno} 行 {hostname} {exc}"
-                        ) from exc
+                        if kind == "eth_jump":
+                            method = ""
+                        else:
+                            raise LoadError(
+                                f"devices_config.csv 第 {lineno} 行 {hostname} config_method 列缺失"
+                            )
+                    elif kind == "eth_jump" and str(row[method_index] or "").strip().casefold() in {"", "na", "n/a", "-"}:
+                        method = ""
+                    else:
+                        try:
+                            method = validate_device_config_method(kind, row[method_index])
+                        except ValueError as exc:
+                            raise LoadError(
+                                f"devices_config.csv 第 {lineno} 行 {hostname} {exc}"
+                            ) from exc
                 elif kind != "eth_jump":
                     try:
                         method = resolve_device_config_method(kind)
@@ -2724,9 +2724,13 @@ def load_device_types(
                         )
                     seen_eth0_mac.setdefault(mac_key, (lineno, kind))
                 if kind == "eth_jump":
+                    jump_skip = tuple(
+                        idx for idx in (fields.index("eth0_mac"), sn_index, method_index)
+                        if idx is not None
+                    )
                     inventory_errors = _eth_jump_inventory_errors(
                         fields, row, _device_csv_na,
-                        skip_indices=(fields.index("eth0_mac"),),
+                        skip_indices=jump_skip,
                         schema_version=schema_version,
                     )
                     if inventory_errors:
@@ -9641,7 +9645,7 @@ def _source_yaml_receipts(path: Path, schema_version: int) -> dict[str, bytes]:
                                              lineno=lineno)
                 row = [str(cell or "").strip() for cell in raw]
                 row.extend([""] * max(0, len(header) - len(row)))
-                hostname = row[0].casefold()
+                hostname = row[layout.base_indices["hostname"]].casefold()
                 if not hostname or hostname in receipts:
                     raise ValueError(f"duplicate/empty source receipt hostname: {hostname!r}")
                 encoded, source_sha, fields_sha = row[layout.metadata_start:len(header)]
@@ -14802,6 +14806,19 @@ def _render_candidate_yamls_readonly(
                 shutil.copy2(src_real, cumulus_sbx / item.name)
             elif src_real.is_dir():
                 shutil.copytree(src_real, cumulus_sbx / item.name)
+
+        nvos_src = (ZTP_DIR / "config/nvos").resolve()
+        nvos_sbx = sbx_dir / "ztp/config/nvos"
+        if nvos_src.is_dir():
+            nvos_sbx.mkdir(parents=True, exist_ok=True)
+            for item in nvos_src.iterdir():
+                if item.name in {"template", "latest_yaml", "generated"}:
+                    continue
+                src_real = item.resolve()
+                if src_real.is_file():
+                    shutil.copy2(src_real, nvos_sbx / item.name)
+                elif src_real.is_dir():
+                    shutil.copytree(src_real, nvos_sbx / item.name)
 
         for item in (cumulus_src / "template").iterdir():
             if item.name in {
