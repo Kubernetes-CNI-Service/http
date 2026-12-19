@@ -35,7 +35,6 @@ for _import_root in (ROOT, ROOT / "tools"):
         sys.path.insert(0, str(_import_root))
 
 from test_cases.module_loader import load_script  # noqa: E402
-from tools import finished_bundle as FINISHED_BUNDLE  # noqa: E402
 
 
 BACKUP = load_script(
@@ -49,10 +48,6 @@ FEEDBACK = load_script(
 IMPORTER = load_script(
     "wt2d_import_from_download_under_test",
     ROOT / "tools/import-from-download.py",
-)
-FINISH = load_script(
-    "wt2d_finish_project_under_test",
-    ROOT / "tools/finish-project.py",
 )
 
 MAC_FIXTURE = ROOT / "test_cases/fixtures/mac_spellings.tsv"
@@ -343,7 +338,7 @@ class F24BackupFirstUseHostKeyTests(unittest.TestCase):
 
 
 class C195TruncatedArchiveCliTests(unittest.TestCase):
-    """v3.1.15 §4.2 C195: truncated .tar.gz clean CLI exit 1 + finish-project wrapper."""
+    """v3.1.15 §4.2 C195: truncated .tar.gz clean CLI exit 1 without traceback or leftover review dir."""
 
     @staticmethod
     def _tar_gz_bytes(files: dict[str, bytes], root_name: str) -> bytes:
@@ -352,7 +347,7 @@ class C195TruncatedArchiveCliTests(unittest.TestCase):
             with tarfile.open(fileobj=gz, mode="w") as archive:
                 top = tarfile.TarInfo(root_name)
                 top.type = tarfile.DIRTYPE
-                top.mode = 0o700
+                top.mode = 0o755
                 archive.addfile(top)
                 for rel, payload in sorted(files.items()):
                     info = tarfile.TarInfo(f"{root_name}/{rel}")
@@ -366,61 +361,23 @@ class C195TruncatedArchiveCliTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory(prefix="wt2d-c195-") as tmp:
             root = Path(tmp).resolve()
-            before = root / "before"
-            after = root / "after"
-            source = root / "source"
-            for folder in (before, after, source):
-                folder.mkdir()
-            for folder in (before, after):
-                (folder / "01-global.yaml").write_bytes(b"common: {}\n")
-                (folder / "02-devices_config.csv").write_bytes(b"hostname,type\nleaf01,eth\n")
-            (source / "tool.py").write_bytes(b"# synthetic source\n")
-            source_manifest = root / "deployment-source-manifest.json"
-            source_manifest.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "files": [
-                            {
-                                "path": "tool.py",
-                                "type": "file",
-                                "target": None,
-                                "sha256": hashlib.sha256(
-                                    b"# synthetic source\n"
-                                ).hexdigest(),
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
+            complete_bytes = self._tar_gz_bytes(
+                {
+                    "01-global.yaml": b"common: {}\n" * 64,
+                    "02-devices_config.csv": b"hostname,type\nleaf01,eth\n" * 64,
+                },
+                "DAY0-Prepare/demo-site",
             )
-
-            complete = root / "complete-finished.tar.gz"
-            FINISHED_BUNDLE.create_finished_bundle(
-                project="demo-site",
-                transaction_id="tx-wt2d-c195",
-                runtime="native",
-                created_at="2026-12-17T06:00:00Z",
-                pre_stop_project=before,
-                post_stop_project=after,
-                deployment_source=source,
-                deployment_source_manifest=source_manifest,
-                host_state={"stopped": True},
-                deployment_footprint={"paths": []},
-                deletion_plan={"automatic_deletion": False},
-                output=complete,
-            )
-            truncated = root / "truncated-finished.tar.gz"
-            truncated.write_bytes(complete.read_bytes()[:140])
+            truncated = root / "truncated-download.tar.gz"
+            truncated.write_bytes(complete_bytes[:96])
 
             workspace = root / "workspace"
             day0 = workspace / "DAY0-Prepare"
             reviews = workspace / "reviews"
-            finished_root = workspace / "Finished-projects"
             day0.mkdir(parents=True)
 
             # Real subprocess CLI check (no uncaught traceback, exit 1, clean review dir)
-            for extra_args in (("--review-only",), ("--finish",), ()):
+            for extra_args in (("--review-only",), ()):
                 with self.subTest(extra_args=extra_args):
                     proc = subprocess.run(
                         [
@@ -445,7 +402,6 @@ class C195TruncatedArchiveCliTests(unittest.TestCase):
                     self.assertNotIn("Traceback", combined)
                     self.assertEqual([], list(reviews.iterdir()))
                     self.assertEqual([], list(day0.iterdir()))
-                    self.assertFalse(finished_root.exists())
 
             # Unrelated programming/control exceptions must NOT be swallowed
             for unrelated in (KeyboardInterrupt(), SystemExit(5), ValueError("bug")):
@@ -455,198 +411,6 @@ class C195TruncatedArchiveCliTests(unittest.TestCase):
                     self.assertRaises(type(unrelated)),
                 ):
                     IMPORTER.main([str(truncated)])
-
-    def test_import_cleans_temp_review_dir_when_nested_component_is_truncated(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory(prefix="wt2d-c195-nested-") as tmp:
-            root = Path(tmp).resolve()
-            good_nested = self._tar_gz_bytes({"keep.txt": b"hello\n"}, "project")
-            truncated_nested = good_nested[:48]
-            source_tar = self._tar_gz_bytes({"s.py": b"# ok\n"}, "source")
-            delta_tar = self._tar_gz_bytes({}, "delta")
-            delta_manifest = json.dumps(
-                {
-                    "schema_version": 1,
-                    "base_component": "pre-stop/project.tar.gz",
-                    "changes": [],
-                }
-            ).encode("utf-8") + b"\n"
-            runtime_bytes = b'{"stopped": true}\n'
-            footprint_bytes = b'{"paths": []}\n'
-            plan_json = b'{"automatic_deletion": false}\n'
-            plan_md = b"# plan\n"
-
-            components = {
-                "pre-stop/project.tar.gz": truncated_nested,
-                "pre-stop/deployment-source.tar.gz": source_tar,
-                "final-delta/delta.tar.gz": delta_tar,
-                "final-delta/delta-manifest.json": delta_manifest,
-                "host-state/runtime.json": runtime_bytes,
-                "deployment-footprint.json": footprint_bytes,
-                "deletion-plan.json": plan_json,
-                "deletion-plan.md": plan_md,
-            }
-            stages = {
-                "pre-stop/project.tar.gz": "pre-stop",
-                "pre-stop/deployment-source.tar.gz": "pre-stop",
-                "final-delta/delta.tar.gz": "final-delta",
-                "final-delta/delta-manifest.json": "final-delta",
-                "host-state/runtime.json": "host-state",
-                "deployment-footprint.json": "footprint",
-                "deletion-plan.json": "deletion-plan",
-                "deletion-plan.md": "deletion-plan",
-            }
-            component_rows = [
-                {
-                    "path": rel,
-                    "size": len(payload),
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "mode": 0o600,
-                    "schema_version": 1,
-                    "stage": stages[rel],
-                }
-                for rel, payload in sorted(components.items())
-            ]
-            identity_basis = {
-                "schema_version": 1,
-                "project": "demo-site",
-                "transaction_id": "tx-nested",
-                "runtime": "native",
-                "state": "FINISHED_BACKUP_VERIFIED_RUNTIME_STOPPED",
-                "components": component_rows,
-            }
-            content_sha = hashlib.sha256(
-                json.dumps(
-                    identity_basis,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=True,
-                ).encode("ascii")
-            ).hexdigest()
-            record_id = f"20261217T060000Z-{content_sha[:12]}"
-            manifest_bytes = (
-                json.dumps(
-                    {
-                        **identity_basis,
-                        "bundle_type": "http-ztp-finished",
-                        "created_at": "2026-12-17T06:00:00Z",
-                        "record_id": record_id,
-                        "content_sha256": content_sha,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                + b"\n"
-            )
-            all_files = {"bundle-manifest.json": manifest_bytes, **components}
-            sums = (
-                "\n".join(
-                    f"{hashlib.sha256(payload).hexdigest()}  {rel}"
-                    for rel, payload in sorted(all_files.items())
-                )
-                + "\n"
-            ).encode("ascii")
-            all_files["SHA256SUMS"] = sums
-
-            bundle = root / "nested-truncated.tar.gz"
-            with tarfile.open(bundle, "w:gz") as outer:
-                for dir_rel in (
-                    "http-ztp-finished",
-                    "http-ztp-finished/pre-stop",
-                    "http-ztp-finished/final-delta",
-                    "http-ztp-finished/host-state",
-                ):
-                    dinfo = tarfile.TarInfo(dir_rel)
-                    dinfo.type = tarfile.DIRTYPE
-                    dinfo.mode = 0o700
-                    outer.addfile(dinfo)
-                for rel, payload in sorted(all_files.items()):
-                    finfo = tarfile.TarInfo(f"http-ztp-finished/{rel}")
-                    finfo.mode = 0o600
-                    finfo.size = len(payload)
-                    outer.addfile(finfo, io.BytesIO(payload))
-
-            day0 = root / "DAY0-Prepare"
-            reviews = root / "reviews"
-            finished = root / "Finished-projects"
-            day0.mkdir()
-            err = io.StringIO()
-            out = io.StringIO()
-            with (
-                mock.patch.object(IMPORTER, "ROOT", root),
-                mock.patch.object(IMPORTER, "DAY0", day0),
-                mock.patch.object(IMPORTER, "FINISHED_ROOT", finished, create=True),
-                redirect_stdout(out),
-                redirect_stderr(err),
-            ):
-                rc = IMPORTER.main([str(bundle), "--review-root", str(reviews)])
-            self.assertEqual(1, rc, out.getvalue() + err.getvalue())
-            self.assertIn("[ERROR]", err.getvalue())
-            self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
-            self.assertEqual([], list(reviews.iterdir()))
-
-    def test_finish_project_bundled_pre_stop_inventory_wraps_archive_errors(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory(prefix="wt2d-finish-c195-") as tmp:
-            root = Path(tmp).resolve()
-            valid_inner = self._tar_gz_bytes({"01-global.yaml": b"a: 1\n"}, "project")
-
-            # 1) Valid bundle works cleanly
-            good_bundle = root / "good.tar.gz"
-            with tarfile.open(good_bundle, "w:gz") as outer:
-                info = tarfile.TarInfo("http-ztp-finished/pre-stop/project.tar.gz")
-                info.mode = 0o600
-                info.size = len(valid_inner)
-                outer.addfile(info, io.BytesIO(valid_inner))
-            inv = FINISH._bundled_pre_stop_inventory(good_bundle)
-            self.assertIn("01-global.yaml", inv)
-
-            # 2) Truncated outer .tar.gz -> FinishProjectError("finished bundle archive is unreadable or truncated")
-            trunc_outer = root / "trunc-outer.tar.gz"
-            trunc_outer.write_bytes(good_bundle.read_bytes()[:40])
-            with self.assertRaisesRegex(
-                FINISH.FinishProjectError,
-                "^finished bundle archive is unreadable or truncated$",
-            ):
-                FINISH._bundled_pre_stop_inventory(trunc_outer)
-
-            # 3) Truncated inner pre-stop/project.tar.gz -> same FinishProjectError
-            trunc_inner_bundle = root / "trunc-inner.tar.gz"
-            trunc_inner = valid_inner[:36]
-            with tarfile.open(trunc_inner_bundle, "w:gz") as outer:
-                info = tarfile.TarInfo("http-ztp-finished/pre-stop/project.tar.gz")
-                info.mode = 0o600
-                info.size = len(trunc_inner)
-                outer.addfile(info, io.BytesIO(trunc_inner))
-            with self.assertRaisesRegex(
-                FINISH.FinishProjectError,
-                "^finished bundle archive is unreadable or truncated$",
-            ):
-                FINISH._bundled_pre_stop_inventory(trunc_inner_bundle)
-
-            # 4) Corrupt non-gzip archive -> same FinishProjectError
-            corrupt = root / "corrupt.tar.gz"
-            corrupt.write_bytes(b"not-a-gzip-archive")
-            with self.assertRaisesRegex(
-                FINISH.FinishProjectError,
-                "^finished bundle archive is unreadable or truncated$",
-            ):
-                FINISH._bundled_pre_stop_inventory(corrupt)
-
-            # 5) Missing pre-stop component preserves specific FinishProjectError
-            empty_outer = root / "empty-outer.tar.gz"
-            with tarfile.open(empty_outer, "w:gz") as outer:
-                dinfo = tarfile.TarInfo("http-ztp-finished")
-                dinfo.type = tarfile.DIRTYPE
-                dinfo.mode = 0o700
-                outer.addfile(dinfo)
-            with self.assertRaisesRegex(
-                FINISH.FinishProjectError,
-                "^finished bundle has no pre-stop project archive$",
-            ):
-                FINISH._bundled_pre_stop_inventory(empty_outer)
 
 
 class C200FeedbackScandirPermissionTests(unittest.TestCase):
@@ -819,28 +583,6 @@ class C215BackupGitkeepRetentionTests(unittest.TestCase):
                     os.link(target, outside_link)
                 with self.assertRaises(BACKUP.BackupRetentionError):
                     BACKUP._scan_backup_tree(backup_root)
-
-    def test_finished_bundle_inventory_carries_whitelisted_gitkeep_and_skips_output_gitkeep(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory(prefix="wt2d-c215-finish-") as tmp:
-            proj = Path(tmp).resolve() / "demo"
-            (proj / "p2p-rules").mkdir(parents=True)
-            (proj / "99-output-backup").mkdir(parents=True, mode=0o700)
-            (proj / "01-global.yaml").write_bytes(b"common: {}\n")
-            (proj / "02-devices_config.csv").write_bytes(b"hostname,type\nleaf01,eth\n")
-            (proj / "p2p-rules/.gitkeep").write_bytes(EXPECTED_GITKEEP_BYTES)
-            (proj / "99-output-backup/.gitkeep").write_bytes(EXPECTED_GITKEEP_BYTES)
-
-            fd = os.open(proj, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                selected, rejected = FINISHED_BUNDLE.project_inventory_fd(fd)
-            finally:
-                os.close(fd)
-            self.assertIn("p2p-rules/.gitkeep", selected)
-            self.assertEqual("file", selected["p2p-rules/.gitkeep"]["type"])
-            self.assertEqual(65, selected["p2p-rules/.gitkeep"]["size"])
-            self.assertIn("99-output-backup", rejected)
 
 
 class Bug06VrfMgmtGatewayAndSnCmdTests(unittest.TestCase):

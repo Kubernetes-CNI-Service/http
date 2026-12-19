@@ -37,8 +37,6 @@ def load_module(name: str, path: Path):
 
 PACKAGE = load_module("ops_review_package_common", TOOLS / "_package_common.py")
 DOWNLOAD = load_module("ops_review_download", TOOLS / "tar-for-download.py")
-UPLOAD = load_module("ops_review_upload", TOOLS / "tar-for-upload.py")
-SYNC = load_module("ops_review_sync", TOOLS / "sync-code.py")
 IMPORTER = load_module(
     "ops_review_importer", TOOLS / "import-from-download.py"
 )
@@ -1576,63 +1574,8 @@ class SetupUnloadAndTransportTests(unittest.TestCase):
             for mutation in mutations.values():
                 mutation.assert_not_called()
 
-    def test_locked_deployment_rechecks_checksum_before_publication_marker(self):
-        digest = hashlib.sha256(b"payload").hexdigest()
-        args = SimpleNamespace(
-            remote_root="/var/www/html", no_sudo=False, runtime="native",
-            deployment_guard_source=(
-                ROOT / "tools/deployment_prewrite_guard.py"
-            ).read_text(encoding="utf-8"),
-            deployment_source_manifest_sha256="b" * 64,
-        )
-        command = UPLOAD.deployment_payload_command(args, "/tmp/payload.tar.gz", digest)
-        remote = __import__("shlex").split(command)
-        self.assertEqual(["sudo", "-n", "python3", "-"], remote[:4])
-        self.assertLess(len(command.encode("utf-8")), 4096)
-        script = args.deployment_guard_source
-        self.assertNotIn(script, command)
-        self.assertIn("O_NOFOLLOW", script)
-        self.assertIn("_write_sync_marker", script)
-        self.assertIn("_extract_archive_staging", script)
-        self.assertIn("_preflight_live_overlay", script)
-        self.assertEqual(digest, remote[remote.index("--archive-sha256") + 1])
-        self.assertEqual(
-            "b" * 64, remote[remote.index("--source-manifest-sha256") + 1],
-        )
 
-    def test_upload_host_validation_and_offline_jq_contract(self):
-        self.assertIn("jq", UPLOAD.REQUIRED_OFFLINE_PACKAGES)
-        with tempfile.TemporaryDirectory() as directory:
-            archive = Path(directory) / "payload.tar.gz"
-            archive.write_bytes(b"payload")
-            args = SimpleNamespace(
-                host="user@host;touch", remote_dir="/tmp", remote_root="/var/www/html",
-                upload_retries=3, transfer_timeout=3600, port=22,
-            )
-            with self.assertRaises(ValueError):
-                UPLOAD.upload(args, archive)
 
-    def test_broken_sync_marker_blocks_load_and_remote_marker_uses_type_gate(self):
-        with tempfile.TemporaryDirectory() as directory:
-            marker = Path(directory) / ".sync-code-in-progress"
-            marker.symlink_to("missing")
-            self.assertTrue(LOAD.sync_marker_present(marker))
-        args = SimpleNamespace(
-            remote_root="/var/www/html", dry_run=False, host="host", sudo=True,
-            port=22, identity=None,
-        )
-        completed = SimpleNamespace(returncode=0)
-        with mock.patch.object(SYNC.subprocess, "run", return_value=completed) as runner:
-            SYNC.set_remote_sync_marker(args, present=True)
-        command = runner.call_args.args[0]
-        self.assertEqual("host", command[-2])
-        remote = __import__("shlex").split(command[-1])
-        self.assertEqual(["sudo", "-n", "sh", "-c"], remote[:4])
-        self.assertEqual("sync-marker", remote[-2])
-        self.assertEqual("/var/www/html/.sync-code-in-progress", remote[-1])
-        marker_script = remote[4]
-        self.assertIn('[ -L "$marker" ]', marker_script)
-        self.assertIn("stat -Lc %h", marker_script)
 
     def test_infra_teardown_can_restore_setup_managed_hosts(self):
         teardown = (ROOT / "infra/infra-teardown.sh").read_text(encoding="utf-8")

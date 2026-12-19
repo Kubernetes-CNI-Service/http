@@ -53,14 +53,14 @@
         "util-linux",
         "whois"
       ],
-      "reason": "infra/docker/Dockerfile apt-get install block"
+      "reason": "Ubuntu 24.04 generic container Dockerfile apt-get install block"
     },
     "native-additions": {
       "packages": [
         "python3-venv",
         "rsync"
       ],
-      "reason": "needed natively (python3 -m venv for the two venvs, rsync for sync-code) but not yet installed by infra-setup.py; phase 2 adds them to infra-setup"
+      "reason": "needed natively (python3 -m venv for the managed venvs, rsync for file transfer) but not yet installed by infra-setup.py; phase 2 adds them to infra-setup"
     },
     "optional-services": {
       "packages": [
@@ -87,37 +87,6 @@
     }
   },
   "code_copies": [
-    {
-      "kind": "pins",
-      "path": "infra/docker/activate.py",
-      "set": "toplevel-5",
-      "symbol": "CONTAINER_TOPLEVEL_REQUIREMENTS"
-    },
-    {
-      "exact": true,
-      "kind": "import-map",
-      "path": "infra/docker/activate.py",
-      "set": "toplevel-5",
-      "symbol": "CONTAINER_TOPLEVEL_IMPORTS"
-    },
-    {
-      "kind": "names",
-      "path": "infra/docker/activate.py",
-      "symbol": "CONTAINER_TRANSITIVE_IMPORTS",
-      "target_field": "container.apt_python_modules"
-    },
-    {
-      "kind": "names",
-      "path": "infra/docker/activate.py",
-      "set_field": "issue-tracker-engine.import_probe",
-      "symbol": "ISSUE_TRACKER_ENGINE_IMPORTS"
-    },
-    {
-      "kind": "requirement-path",
-      "path": "infra/docker/activate.py",
-      "set": "issue-tracker-engine",
-      "symbol": "ISSUE_TRACKER_ENGINE_REQUIREMENTS"
-    },
     {
       "kind": "pins",
       "path": "test_cases/run_related_tests.py",
@@ -198,56 +167,6 @@
       "symbol": "MGMT_CACHE_PACKAGES"
     },
     {
-      "apt_sets": [
-        "base",
-        "common",
-        "ztp",
-        "optional-services"
-      ],
-      "kind": "apt",
-      "known_missing": [
-        "apache2-utils"
-      ],
-      "path": "tools/tar-for-upload.py",
-      "symbol": "REQUIRED_OFFLINE_PACKAGES"
-    },
-    {
-      "apt_sets": [
-        "base",
-        "common",
-        "ztp",
-        "optional-services"
-      ],
-      "kind": "apt",
-      "known_missing": [
-        "apache2-utils"
-      ],
-      "path": "tools/package-shared-artifacts.py",
-      "symbol": "REQUIRED_OFFLINE_PACKAGES"
-    },
-    {
-      "apt_sets": [
-        "base",
-        "common",
-        "ztp",
-        "optional-services"
-      ],
-      "kind": "apt",
-      "known_missing": [
-        "apache2-utils"
-      ],
-      "path": "tools/deploy-shared-artifacts.py",
-      "symbol": "REQUIRED_OFFLINE_PACKAGES"
-    },
-    {
-      "apt_sets": [
-        "container"
-      ],
-      "kind": "dockerfile-apt",
-      "path": "infra/docker/Dockerfile",
-      "symbol": "apt-get install"
-    },
-    {
       "kind": "venv-path",
       "path": "infiniband/bringup/xdr-upgrade/upgrade.py",
       "symbol": "_RUNTIME_VENV_PATHS",
@@ -275,7 +194,6 @@
     "wget": "wget"
   },
   "not_dependency_lists": {
-    "infra/requirements-issue-tracker-engine.txt": "Native pre-staged byte-identical copy of infra/docker/requirements-issue-tracker-engine.txt (becomes sole requirement_files entry when WT-22-3A retires infra/docker/*)",
     "monitor/issue-tracker/engine.lock.json": "sha256 of the copied CableTracker engine files, not a package list"
   },
   "platforms": {
@@ -813,14 +731,6 @@
     }
   },
   "requirement_files": {
-    "infra/docker/requirements-issue-tracker-engine.txt": {
-      "format": "hashed",
-      "platforms": [
-        "linux-cp312-x86_64",
-        "linux-cp312-aarch64"
-      ],
-      "set": "issue-tracker-engine"
-    },
     "infra/requirements-ibsw-upgrade-macos-cp39.txt": {
       "format": "hashed",
       "platforms": [
@@ -836,13 +746,13 @@
       ],
       "set": "ibsw-upgrade"
     },
-    "requirements-container-top-level.lock": {
+    "infra/requirements-issue-tracker-engine.txt": {
       "format": "hashed",
       "platforms": [
         "linux-cp312-x86_64",
         "linux-cp312-aarch64"
       ],
-      "set": "toplevel-5"
+      "set": "issue-tracker-engine"
     },
     "requirements-dev.txt": {
       "format": "pins",
@@ -890,7 +800,7 @@
         "ssh",
         "sshpass"
       ],
-      "installed_by": "infra/docker/Dockerfile",
+      "installed_by": "Dockerfile",
       "interpreter": "/opt/http-ztp/venv/bin/python",
       "kind": "container-venv",
       "platforms": [
@@ -1006,7 +916,7 @@
       "python_sets": [
         "issue-tracker-engine"
       ],
-      "requirements": "infra/docker/requirements-issue-tracker-engine.txt",
+      "requirements": "infra/requirements-issue-tracker-engine.txt",
       "system_site_packages": false
     },
     "venv-ibsw-upgrade": {

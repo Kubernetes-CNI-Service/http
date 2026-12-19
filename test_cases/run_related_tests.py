@@ -55,8 +55,8 @@ with _private_bytecode_namespace():
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "test_cases/script_test_manifest.json"
 DEFAULT_APPROVALS = ROOT / "test_cases/script_test_approved_hashes.json"
-CONTAINER_TOPLEVEL_LOCK = ROOT / "requirements-container-top-level.lock"
-CONTAINER_TOPLEVEL_LOCK_RELATIVE = "requirements-container-top-level.lock"
+CONTAINER_TOPLEVEL_LOCK = ROOT / "requirements-dev.txt"
+CONTAINER_TOPLEVEL_LOCK_RELATIVE = "requirements-dev.txt"
 CONTAINER_TOPLEVEL_REQUIREMENTS = (
     ("Jinja2", "3.1.6"),
     ("PyYAML", "6.0.3"),
@@ -72,10 +72,6 @@ ROOT_ENTRYPOINT_NOT_COVERED = (
     "NOT COVERED (requires Linux EUID 0 private namespace)"
 )
 VALIDATION_BASELINE_SKIP_IDS = (
-    "test_cases.test_docker_management_ssh_key.DockerManagementSshKeyWorkflowTests."
-    "test_real_deploy_entrypoint_drives_locked_helper_then_11_load",
-    "test_cases.test_image_context_safety.SyntheticDockerMembershipTests."
-    "test_copy_membership_with_each_independent_ignore_entrypoint",
     "test_cases.test_monitor_authority_entrypoints.MonitorAuthorityRootNamespaceScenario."
     "test_real_root_entrypoint_workflow",
     "test_cases.test_monitor_stack_review.ControlPlaneTests."
@@ -415,16 +411,8 @@ def _load_deployment_selector(root: Path, relative: str, module_name: str):
 
 
 def deployment_authority_paths(root: Path) -> set[str]:
-    """Load and combine the actual sync, image, and archive selectors."""
+    """Load and check the deployable archive source selector."""
     selectors = (
-        (
-            "tools/sync-code.py", "_impact_sync_selector",
-            lambda module: module.matching_files(root, module.ROOT_CODE_PATTERNS),
-        ),
-        (
-            "infra/docker/activate.py", "_impact_image_selector",
-            lambda module: module.image_source_paths(root),
-        ),
         (
             "tools/_package_common.py", "_impact_archive_selector",
             lambda module: module.deployment_archive_source_paths(root),

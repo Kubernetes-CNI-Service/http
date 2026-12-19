@@ -100,8 +100,6 @@ def public_archive_workspace(repository_root, package):
         with mock.patch.multiple(
             package, ROOT=root, DAY0=root / "DAY0-Prepare", TOOLS_DIR=root / "tools",
             MANIFEST=root / "ztp/.setup_manifest",
-            DEPLOYMENT_PREWRITE_GUARD=root / "tools/deployment_prewrite_guard.py",
-            DEPLOYMENT_SOURCE_MANIFEST_BUILDER=root / "infra/docker/activate.py",
         ):
             yield root
 

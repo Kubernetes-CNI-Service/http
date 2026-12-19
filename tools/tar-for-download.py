@@ -43,7 +43,9 @@ ROOT = operator_identity.resolve_http_root(__file__)
 ARCHIVE_MANIFEST_NAME = "archive-manifest.json"
 SYMLINK_MANIFEST_NAME = "symlink-manifest.json"
 PRIVATE_STATE_ENV = "HTTP_ZTP_PRIVATE_STATE_ROOT"
+DISABLE_HOST_SNAPSHOT_ENV = "HTTP_ZTP_DISABLE_HOST_SERVICE_SNAPSHOT"
 DEFAULT_SYSTEM_HOTFIX_ROOT = Path("/var/lib/http-ztp-hotfix")
+APACHE_SITES_ENABLED_DIR = Path("/etc/apache2/sites-enabled")
 CANONICAL_LOAD_RECORD_RE = re.compile(r"^(?:current_success\.json|attempt-[0-9a-f]{32}\.json)$")
 DEFAULT_HOST_SNAPSHOT_PATHS: dict[str, Path] = {
     "etc/dhcp/dhcpd.conf": Path("/etc/dhcp/dhcpd.conf"),
@@ -87,7 +89,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     cli_args.reject_retired_flag(
         parser,
-        ("--include-images", "--include-apps", "--include-firmware", "--max-file-size-mib"),
+        (
+            "--full-workspace",
+            "--include-images",
+            "--include-apps",
+            "--include-firmware",
+            "--max-file-size-mib",
+        ),
         replacement=None,
     )
     parser.add_argument(
@@ -134,9 +142,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             " 约束：仅允许替换普通文件，拒绝软链接或目录。"
         ),
     )
-    # Hidden Batch 1-2 compatibility for legacy test callers retired in WT-22-3A / .21 tests:
+    # Hidden compatibility for legacy --force callers:
     parser.add_argument("--force", dest="overwrite", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--full-workspace", dest="full_workspace", action="store_true", help=argparse.SUPPRESS)
     cli_args.add_yes_arg(parser)
 
     args = parser.parse_args(argv)
@@ -165,8 +172,6 @@ def validate_scope_options(args: argparse.Namespace) -> None:
         raise ValueError("--all-day0 不需要 --project；请删除 --project")
     if getattr(args, "stop_services", False) and getattr(args, "all_day0", False):
         raise ValueError("--stop-services 仅支持当前单个激活项目，不能与 --all-day0 同时使用")
-    if getattr(args, "stop_services", False) and getattr(args, "full_workspace", False):
-        raise ValueError("--stop-services 不能与兼容打包模式同时使用")
 
 
 def resolve_output(
@@ -390,12 +395,15 @@ def _collect_service_snapshot_files(
     notes: dict[str, list[dict[str, str]]],
 ) -> tuple[list[tuple[str, bytes, int]], str | None]:
     items: dict[str, tuple[bytes, int]] = {}
-    is_live_linux = sys.platform.startswith("linux") and (http_root / ".git").exists()
+    is_live_linux = (
+        sys.platform.startswith("linux")
+        and os.environ.get(DISABLE_HOST_SNAPSHOT_ENV, "").strip().casefold() not in {"1", "true", "yes"}
+    )
     path_map = dict(service_snapshot_paths) if service_snapshot_paths is not None else (
         dict(DEFAULT_HOST_SNAPSHOT_PATHS) if is_live_linux else {}
     )
     if service_snapshot_paths is None and is_live_linux:
-        apache_sites = Path("/etc/apache2/sites-enabled")
+        apache_sites = APACHE_SITES_ENABLED_DIR
         if apache_sites.is_dir():
             try:
                 for entry in sorted(apache_sites.iterdir()):
@@ -440,7 +448,7 @@ def _collect_service_snapshot_files(
         f"collected_at_utc: {datetime.now(timezone.utc).isoformat()}",
         f"http_root: {http_root}",
         f"euid: {os.geteuid()}",
-        f"git_head: {git_head or 'unavailable'}",
+        f"git_head: {git_head or 'unknown'}",
         f"git_status:\n{git_status}",
         f"managed_venvs: {', '.join(venvs) or 'none'}",
         f"hotfix_ledger:\n{chr(10).join(hf_lines) or 'none'}",
@@ -553,6 +561,9 @@ def create_day0_archive(
     assume_yes = bool(getattr(args, "yes", False))
     all_day0 = bool(getattr(args, "all_day0", False))
 
+    confirmed_real: Path | None = None
+    confirmed_dev_ino: tuple[int, int] | None = None
+    confirmed_operator_key: tuple[object, ...] | None = None
     if stop_services:
         backend = ztp_service_runtime.runtime_backend_from_environment(os.environ)
         if backend.name != "systemd" or Path("/.dockerenv").exists():
@@ -563,13 +574,26 @@ def create_day0_archive(
         if active_pre is None:
             raise ValueError("--stop-services 要求存在当前激活项目（DAY0-Prepare/activate-project）")
         target_pre = package_core.resolve_project(args.project, archival=True)
-        if target_pre.resolve() != active_pre.resolve():
+        confirmed_real = active_pre.resolve(strict=True)
+        target_real = target_pre.resolve(strict=True)
+        if target_real != confirmed_real:
             raise ValueError(
                 f"--stop-services 仅允许针对当前激活项目（当前激活：{active_pre.name}，请求：{target_pre.name}）"
             )
-        ident = operator_identity.resolve_operator(active_pre)
+        confirmed_stat = os.stat(confirmed_real, follow_symlinks=False)
+        if not stat.S_ISDIR(confirmed_stat.st_mode):
+            raise ValueError(f"当前激活项目不是实际目录：{confirmed_real}")
+        confirmed_dev_ino = (confirmed_stat.st_dev, confirmed_stat.st_ino)
+        ident = operator_identity.resolve_operator(confirmed_real)
         if ident.action == "refuse":
             raise PermissionError(ident.refusal or "当前身份无权操作活动项目")
+        confirmed_operator_key = (
+            ident.action,
+            getattr(ident.operator, "uid", None),
+            getattr(ident.operator, "gid", None),
+            confirmed_stat.st_uid,
+            confirmed_stat.st_gid,
+        )
         if not assume_yes:
             if not sys.stdin.isatty():
                 raise ValueError("非交互执行 --stop-services 必须显式传入 -y / --yes")
@@ -622,6 +646,70 @@ def create_day0_archive(
             return None
         return info
 
+    def _precheck_project_archive_inputs(proj_root: Path) -> tuple[int, int]:
+        """Inspect regular files and allowed external input symlinks before stopping services (`FB9-J5`)."""
+        materialized_bytes = 0
+        member_count = 0
+        for root_dir, dirnames, filenames in os.walk(proj_root, topdown=True, followlinks=False):
+            cur = Path(root_dir)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = cur / dname
+                rel_d = PurePosixPath(*dpath.relative_to(proj_root).parts)
+                if package_core.transfer_exclude_reason(PurePosixPath("DAY0-Prepare", proj_root.name, *rel_d.parts)):
+                    continue
+                if package_core.classify_project_entry(rel_d) in {
+                    "metadata", "legacy", "runtime-security", "transport-artifact",
+                    "finished project history link",
+                }:
+                    continue
+                if not dpath.is_symlink():
+                    kept_dirs.append(dname)
+                elif _is_external_symlink(dpath, proj_root) and package_core.is_allowed_project_input_link_path(rel_d):
+                    real_target = dpath.resolve(strict=True)
+                    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(real_target, flags)
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise ValueError(f"外部输入软链接目标不是普通文件：{dpath} -> {real_target}")
+                        if st.st_size > 0:
+                            os.read(fd, 1)
+                        materialized_bytes += int(st.st_size) + 512
+                        member_count += 1
+                    finally:
+                        os.close(fd)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                fpath = cur / fname
+                rel_f = PurePosixPath(*fpath.relative_to(proj_root).parts)
+                arc_p = PurePosixPath("DAY0-Prepare", proj_root.name, *rel_f.parts)
+                if package_core.transfer_exclude_reason(arc_p):
+                    continue
+                if package_core.classify_project_entry(rel_f) in {
+                    "metadata", "legacy", "runtime-security", "transport-artifact",
+                    "finished project history link",
+                }:
+                    continue
+                if fpath.is_symlink():
+                    if _is_external_symlink(fpath, proj_root) and package_core.is_allowed_project_input_link_path(rel_f):
+                        real_target = fpath.resolve(strict=True)
+                        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(real_target, flags)
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode):
+                                raise ValueError(f"外部输入软链接目标不是普通文件：{fpath} -> {real_target}")
+                            if st.st_size > 0:
+                                os.read(fd, 1)
+                            materialized_bytes += int(st.st_size) + 512
+                            member_count += 1
+                        finally:
+                            os.close(fd)
+                elif fpath.is_file():
+                    member_count += 1
+        return materialized_bytes, member_count
+
     def _build_locked_or_online(*, services_stopped: bool, lock_held: bool) -> Path:
         project = None if all_day0 else package_core.resolve_project(args.project, archival=True)
         if all_day0:
@@ -638,8 +726,35 @@ def create_day0_archive(
         except ValueError:
             current_active = None
         if lock_held and stop_services:
-            if current_active is None or project is None or current_active.resolve() != project.resolve():
-                raise ValueError("持锁复核失败：当前激活项目已变化，已中止停服封存")
+            if (
+                current_active is None
+                or project is None
+                or confirmed_real is None
+                or confirmed_dev_ino is None
+                or confirmed_operator_key is None
+            ):
+                raise ValueError("持锁复核失败：当前激活项目已缺失或变化，已中止停服封存")
+            cur_active_real = current_active.resolve(strict=True)
+            proj_real = project.resolve(strict=True)
+            cur_active_stat = os.stat(cur_active_real, follow_symlinks=False)
+            proj_stat = os.stat(proj_real, follow_symlinks=False)
+            if (
+                cur_active_real != confirmed_real
+                or proj_real != confirmed_real
+                or (cur_active_stat.st_dev, cur_active_stat.st_ino) != confirmed_dev_ino
+                or (proj_stat.st_dev, proj_stat.st_ino) != confirmed_dev_ino
+            ):
+                raise ValueError("持锁复核失败：当前激活项目或目录 inode 身份已变化，已中止停服封存")
+            ident_now = operator_identity.resolve_operator(cur_active_real)
+            now_key = (
+                ident_now.action,
+                getattr(ident_now.operator, "uid", None),
+                getattr(ident_now.operator, "gid", None),
+                cur_active_stat.st_uid,
+                cur_active_stat.st_gid,
+            )
+            if ident_now.action == "refuse" or now_key != confirmed_operator_key:
+                raise PermissionError(ident_now.refusal or "持锁复核失败：活动项目属主或操作员身份已变化，已中止停服封存")
 
         source = package_core.DAY0 if all_day0 else sources[0]
         label = "DAY0-Prepare-all" if all_day0 else sources[0].name
@@ -661,11 +776,24 @@ def create_day0_archive(
         )
 
         est_project_bytes = sum(package_core.directory_size(item) for item in sources)
-        est_extra_bytes = sum(len(b) for _, b, _ in runtime_files) + sum(len(b) for _, b, _ in snapshot_files)
+        materialized_link_bytes = 0
+        project_member_count = 0
+        for item in sources:
+            m_bytes, m_count = _precheck_project_archive_inputs(item)
+            materialized_link_bytes += m_bytes
+            project_member_count += m_count
+        total_member_count = project_member_count + len(runtime_files) + len(snapshot_files) + 16
+        manifest_json_overhead = total_member_count * 256 + 4096
+        est_extra_bytes = (
+            materialized_link_bytes
+            + sum(len(b) for _, b, _ in runtime_files)
+            + sum(len(b) for _, b, _ in snapshot_files)
+            + manifest_json_overhead
+        )
         check_free_disk_space(
             output_pre,
             est_project_bytes + est_extra_bytes,
-            file_count=len(runtime_files) + len(snapshot_files) + 64,
+            file_count=total_member_count,
             disk_usage_fn=disk_usage_fn,
         )
 
@@ -969,12 +1097,7 @@ def main(argv: Sequence[str] | None = None, **kwargs: object) -> int:
     try:
         args = parse_args(argv)
         validate_scope_options(args)
-        if getattr(args, "full_workspace", False):
-            if args.output is None:
-                args.output = default_output("http-air-full-workspace")
-            package_core.create_package(args, day0_all=True, artifact_kind="download")
-        else:
-            create_day0_archive(args, **kwargs)  # type: ignore[arg-type]
+        create_day0_archive(args, **kwargs)  # type: ignore[arg-type]
         return 0
     except (OSError, ValueError, RuntimeError, tarfile.TarError, deployment_lock.DeploymentLockError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

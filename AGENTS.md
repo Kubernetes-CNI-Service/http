@@ -53,13 +53,12 @@ PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B test_cases/run_related_tests.p
 PYTHONPYCACHEPREFIX=/tmp/http-test-pyc python3 -B test_cases/run_related_tests.py --check --require-full
 ```
 
-`sync-code.py` 与 `tar-for-upload.py` 只验证这份精确证明，绝不自行执行全量测试。证明缺失、
-过期、源码发生变化或执行环境不一致时，它们必须在任何打包、网络或远端写入前停止，并要求
-操作员先在当前工作树重新完成本机正式 load。Linux 管理服务器 load 与 macOS `--dry-run`
-不运行开发测试。不得提供或使用无条件跳过证明检查的发布参数。
+代码交付统一使用 `git clone` 配合项目目录与 `DAY0-Prepare/11-load.py`，线上单点微修使用
+`tools/hotfix.py`，项目全量备份、结项停服封存与排障快照统一使用 `tools/tar-for-download.py`。
+Linux 管理服务器 load 与 macOS `--dry-run` 不运行开发测试。不得提供或使用无条件跳过证明检查的发布参数。
 
 任何失败、未批准变更或 runner 安全检查错误都必须阻断发布。禁止通过删除、跳过、弱化测试，手工编辑批准 ledger，或让测试从当前实现复制结果来绕过失败。若需求确实改变，应先独立确认新合同并更新相应预期，再修正实现并重新运行测试。
 
 2026-09-28 的 REQ10C 窄例外已随 `--auto` 退役（v3.1.3）。`--validation-only` 仍只产生与普通发布证明严格区分的验证证明，要求全部通过、跳过集合不变，不授权最终生产发布。
 
-详细规则见 `test_cases/README.md` 和 `test_cases/CHANGE_AWARE_TESTING.md`。`test_cases/` 只属于开发与验证，不进入生产 upload/sync 包。
+详细规则见 `test_cases/README.md` 和 `test_cases/CHANGE_AWARE_TESTING.md`。`test_cases/` 只属于开发与验证，不进入生产运行发布物。

@@ -83,12 +83,15 @@ class ArchiveProjectSelectionTests(unittest.TestCase):
     def test_help_separates_local_download_import_from_remote_upload_deploy(self):
         guidance = IMPORTER.HELP_EPILOG
         self.assertIn("只用于把管理服务器的 download 项目数据带回本地", guidance)
-        self.assertIn("tools/tar-for-upload.py", guidance)
-        self.assertIn("--deploy", guidance)
-        self.assertIn("deployment_prewrite_guard.py", guidance)
+        self.assertIn("git clone", guidance)
+        self.assertIn("DAY0-Prepare/11-load.py", guidance)
+        self.assertIn("tools/hotfix.py", guidance)
         self.assertNotIn("直接把归档解压到 HTTP 根目录", guidance)
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            IMPORTER.parse_args(["project-download.tar.gz", "--deploy"])
+        for bad_flag in ("--deploy", "--finish"):
+            with self.subTest(bad_flag=bad_flag):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                    IMPORTER.parse_args(["project-download.tar.gz", bad_flag])
+                self.assertEqual(2, ctx.exception.code)
 
     def test_unique_project_is_automatic_but_multiple_projects_fail_closed(self):
         self.assertEqual(["one"], IMPORTER.select_projects(["one"]))

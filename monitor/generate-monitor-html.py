@@ -5784,9 +5784,8 @@ def _eth_plan_matches(directory, book):
 
 @contextmanager
 def _page_conversion_lock():
-    """Use LOAD's existing lock and finish gate; the page never creates deployment state."""
+    """Use LOAD's existing lock; the page never creates deployment state."""
     from deployment_lock import DeploymentLockError, acquire_lock_descriptor, release_lock_descriptor
-    from finished_project_state import FinishStateError, assert_writer_allowed
 
     try:
         descriptor = acquire_lock_descriptor(HTTP_ROOT, exclusive=True, create=False)
@@ -5799,10 +5798,6 @@ def _page_conversion_lock():
             raise DeploymentLockError("无权取得部署锁，本次不生成") from exc
         raise DeploymentLockError(f"部署锁异常：{exc}") from exc
     try:
-        try:
-            assert_writer_allowed()
-        except FinishStateError as exc:
-            raise DeploymentLockError("finish 事务未完成，本次不生成") from exc
         yield
     finally:
         release_lock_descriptor(descriptor)

@@ -30,7 +30,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 RUNNER_PATH = ROOT / "test_cases/run_related_tests.py"
 MANIFEST_PATH = ROOT / "test_cases/script_test_manifest.json"
-CONTAINER_TOPLEVEL_LOCK = ROOT / "requirements-container-top-level.lock"
+CONTAINER_TOPLEVEL_LOCK = ROOT / "requirements-dev.txt"
 EXPECTED_CONTAINER_TOPLEVEL_VERSIONS = sorted(
     (
         "Jinja2==3.1.6",
@@ -42,7 +42,7 @@ EXPECTED_CONTAINER_TOPLEVEL_VERSIONS = sorted(
     key=str.casefold,
 )
 CONTAINER_TOPLEVEL_LOCK_SUPPORT = {
-    "requirements-container-top-level.lock": hashlib.sha256(
+    "requirements-dev.txt": hashlib.sha256(
         CONTAINER_TOPLEVEL_LOCK.read_bytes()
     ).hexdigest(),
 }
@@ -92,7 +92,6 @@ RUNNER = load_runner()
 # module-alias borrower: that would add selections that never ran before.
 FORMER_REEXPORT_EDGES = (
     ("test_cases.test_p2p_selection_workflow", "test_cases.test_load_release_transaction"),
-    ("test_cases.test_finished_project_lifecycle", "test_cases.test_finished_project_rehydrate"),
 )
 
 
@@ -134,12 +133,6 @@ def load_repository_module(name: str, path: Path):
     return module
 
 
-SYNC = load_repository_module(
-    "change_aware_sync_authority", ROOT / "tools/sync-code.py",
-)
-ACTIVATE = load_repository_module(
-    "change_aware_image_authority", ROOT / "infra/docker/activate.py",
-)
 ARCHIVE = load_repository_module(
     "change_aware_archive_authority", ROOT / "tools/_package_common.py",
 )
@@ -260,7 +253,7 @@ class ImpactManifestTests(unittest.TestCase):
             self.assertEqual(0, RUNNER.main(["--list-suites"]))
         self.assertEqual(2, discover.call_count)
         self.assertEqual(
-            ["tools/sync-code.py", "infra/docker/activate.py", "tools/_package_common.py"],
+            ["tools/_package_common.py"],
             [call.args[1] for call in selectors.call_args_list],
         )
         self.assertEqual(before, ledger.read_bytes())
@@ -315,14 +308,10 @@ class ImpactManifestTests(unittest.TestCase):
         root: Path,
     ) -> tuple[set[str], set[str]]:
         nonce = hashlib.sha256(os.fspath(root).encode("utf-8")).hexdigest()[:12]
-        selected = {
-            f"SYNC-SELECTOR-{nonce}.opaque",
-            f"infra/docker/IMAGE-SELECTOR-{nonce}.opaque",
-            f"tools/ARCHIVE-SELECTOR-{nonce}.opaque",
-        }
+        archive_selected = f"tools/ARCHIVE-SELECTOR-{nonce}.opaque"
+        selected = {archive_selected}
         decoys = {
             f"SYNC-DECOY-{nonce}.opaque",
-            f"infra/docker/IMAGE-DECOY-{nonce}.opaque",
             f"tools/ARCHIVE-DECOY-{nonce}.opaque",
         }
         for relative in selected | decoys:
@@ -330,26 +319,8 @@ class ImpactManifestTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"sentinel: {relative}\n", encoding="utf-8")
 
-        sync_selected, image_selected, archive_selected = sorted(selected)
-
-        sync = root / "tools/sync-code.py"
-        sync.parent.mkdir(parents=True, exist_ok=True)
-        sync.write_text(
-            "from pathlib import Path\n"
-            "ROOT_CODE_PATTERNS = ('selector-owned-pattern',)\n"
-            "def matching_files(root, patterns):\n"
-            "    assert patterns == ROOT_CODE_PATTERNS\n"
-            f"    return (Path(root) / {sync_selected!r},)\n",
-            encoding="utf-8",
-        )
-        activate = root / "infra/docker/activate.py"
-        activate.parent.mkdir(parents=True, exist_ok=True)
-        activate.write_text(
-            "def image_source_paths(root):\n"
-            f"    return ({image_selected!r},)\n",
-            encoding="utf-8",
-        )
         package_selector = root / "tools/_package_common.py"
+        package_selector.parent.mkdir(parents=True, exist_ok=True)
         package_selector.write_text(
             "def deployment_archive_source_paths(root):\n"
             f"    return ({archive_selected!r},)\n",
@@ -399,28 +370,9 @@ class ImpactManifestTests(unittest.TestCase):
             (project / "p2p.xlsx").symlink_to("p2p-20260923.xlsx")
             required = (
                 ".dockerignore",
-                "infra/docker/Dockerfile",
-                "infra/docker/Dockerfile.dockerignore",
-                "infra/docker/compose.yaml",
-                "infra/docker/activate.py",
-                "infra/docker/entrypoint.py",
-                "infra/docker/healthcheck.py",
-                "infra/docker/hostctl.py",
-                "infra/docker/hostlock.py",
-                "infra/docker/management_ssh_key.py",
-                "infra/docker/deploy.sh",
-                "infra/docker/supervisord.conf",
-                "infra/docker/apache-ztp.conf",
-                "infra/docker/rsyslog-dhcp.conf",
-                "infra/docker/logrotate-http-ztp.conf",
-                "infra/docker/container.env.example",
                 "tools/_package_common.py",
-                "tools/deployment_prewrite_guard.py",
-                "tools/deploy-upload-archive.py",
                 "tools/deployment_lock.py",
-                "tools/tar-for-upload.py",
                 "tools/tar-for-download.py",
-                "tools/sync-code.py",
                 "tools/password-update.py",
                 "DAY0-Prepare/11-load.py",
                 "DAY0-Prepare/12-ztp-monitor.py",
@@ -448,21 +400,12 @@ class ImpactManifestTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f"candidate: {relative}\n", encoding="utf-8")
 
-            def write_manifest(destination: Path) -> Path:
-                destination.write_text(
-                    '{"schema_version":1,"files":[]}\n', encoding="ascii",
-                )
-                return destination
-
             with mock.patch.multiple(
                 ARCHIVE,
                 ROOT=root,
                 DAY0=day0,
                 MANIFEST=root / "ztp/.setup_manifest",
                 TOOLS_DIR=root / "tools",
-            ), mock.patch.object(
-                ARCHIVE, "write_deployment_source_manifest",
-                side_effect=write_manifest,
             ), redirect_stdout(io.StringIO()):
                 output = root / "archive.tar.gz"
                 args = type("Args", (), {
@@ -499,8 +442,6 @@ class ImpactManifestTests(unittest.TestCase):
 
     def test_runner_distinguishes_selector_load_errors_from_ungoverned_output(self):
         selector_paths = (
-            "tools/sync-code.py",
-            "infra/docker/activate.py",
             "tools/_package_common.py",
         )
         for relative in selector_paths:
@@ -594,16 +535,12 @@ class ImpactManifestTests(unittest.TestCase):
     def test_every_deployment_writer_source_is_governed(self):
         manifest = RUNNER.load_and_validate_manifest(ROOT, MANIFEST_PATH)
         governed = set(manifest["scripts"]) | set(manifest["tracked_support"])
-        native_root_sources = {
-            path.relative_to(ROOT).as_posix()
-            for path in SYNC.matching_files(ROOT, SYNC.ROOT_CODE_PATTERNS)
-        }
-        reusable_image_sources = set(ACTIVATE.image_source_paths(ROOT))
+        archive_sources = set(ARCHIVE.deployment_archive_source_paths(ROOT))
 
         self.assertLessEqual(
-            native_root_sources | reusable_image_sources,
+            archive_sources,
             governed,
-            "every byte selected by either deployment authority must invalidate "
+            "every byte selected by archive deployment authority must invalidate "
             "the local full-test approval when it changes",
         )
 
@@ -1074,7 +1011,6 @@ class ImpactManifestTests(unittest.TestCase):
                 "index.html",
                 "infra/docker/README.md",
                 "infra/infra-neutral.conf",
-                "requirements-container-top-level.lock",
                 "requirements-dev.txt",
                 "test_cases/audit_public_tree.py",
                 "test_cases/REAL_ENVIRONMENT.md",
@@ -2107,18 +2043,16 @@ class PrivateSubmoduleConsumersTests(unittest.TestCase):
                 '"""Fixture test."""\nimport unittest\n',
                 encoding="utf-8",
             )
-        (root / "requirements-container-top-level.lock").write_text(
+        (root / "requirements-dev.txt").write_text(
             "# fixture lock\n",
             encoding="utf-8",
         )
 
         scripts = {
             "ethernet/monitor/entry-b.py": "monitor/entry-b.py",
-            "infra/docker/activate.py": "infra/docker/activate.py",
             "monitor/entry-b.py": "monitor/entry-b.py",
             "tools/_package_common.py": "tools/_package_common.py",
             "tools/entry-a.py": "tools/entry-a.py",
-            "tools/sync-code.py": "tools/sync-code.py",
         }
         if include_private_in_scripts and isinstance(private_consumers, dict):
             for key in private_consumers:
@@ -2138,25 +2072,25 @@ class PrivateSubmoduleConsumersTests(unittest.TestCase):
                 {"id": "entry-b-alias-direct", "paths": ["ethernet/monitor/entry-b.py"], "tests": [self.ALIAS_DIRECT]},
                 {
                     "id": "selectors-direct",
-                    "paths": ["tools/sync-code.py", "infra/docker/activate.py", "tools/_package_common.py"],
+                    "paths": ["tools/_package_common.py"],
                     "tests": [self.BASE],
                 },
             ],
             "workflows": [
                 {
                     "id": "entry-a-workflow",
-                    "members": ["tools/entry-a.py", "tools/sync-code.py"],
+                    "members": ["tools/entry-a.py", "tools/_package_common.py"],
                     "tests": [self.WORKFLOW_A],
                 },
                 {
                     "id": "entry-b-workflow",
-                    "members": ["monitor/entry-b.py", "ethernet/monitor/entry-b.py", "infra/docker/activate.py", "tools/_package_common.py"],
+                    "members": ["monitor/entry-b.py", "ethernet/monitor/entry-b.py", "tools/_package_common.py"],
                     "tests": [self.WORKFLOW_B],
                 },
             ],
-            "tracked_support": ["requirements-container-top-level.lock"],
+            "tracked_support": ["requirements-dev.txt"],
             "path_rules": [
-                {"paths": ["requirements-container-top-level.lock"], "full_suite": True},
+                {"paths": ["requirements-dev.txt"], "full_suite": True},
             ],
         }
         if private_consumers is not None:
@@ -2373,7 +2307,7 @@ class InitialSetupJumpSupportContractsTests(unittest.TestCase):
     )
     BEFORE = b"# PUBLIC-WP9-JUMP-A\n"
     AFTER = b"# PUBLIC-WP9-JUMP-B\n"
-    LOCK = "requirements-container-top-level.lock"
+    LOCK = "requirements-dev.txt"
     LOCK_BYTES = b"# PUBLIC-WP9 lock only\n"
 
     def snapshot_fixture(self, root):
@@ -2907,7 +2841,7 @@ class ApprovalLedgerTests(unittest.TestCase):
         exact_versions = dict(RUNNER.CONTAINER_TOPLEVEL_REQUIREMENTS)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            lock = base / "requirements-container-top-level.lock"
+            lock = base / "requirements-dev.txt"
             original = CONTAINER_TOPLEVEL_LOCK.read_bytes()
             replacement = original + b"# post-snapshot replacement\n"
             lock.write_bytes(original)
@@ -2918,7 +2852,7 @@ class ApprovalLedgerTests(unittest.TestCase):
                 scripts={}, tests={},
                 support={
                     **CONTAINER_TOPLEVEL_LOCK_SUPPORT,
-                    "requirements-container-top-level.lock": original_hash,
+                    "requirements-dev.txt": original_hash,
                 },
             )
             approvals = base / "approved.json"
@@ -2973,14 +2907,14 @@ class ApprovalLedgerTests(unittest.TestCase):
         original_hash = hashlib.sha256(original).hexdigest()
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            lock = base / "requirements-container-top-level.lock"
+            lock = base / "requirements-dev.txt"
             lock.write_bytes(original)
             snapshot = RUNNER.Snapshot(
                 manifest_sha256="a" * 64,
                 scripts={}, tests={},
                 support={
                     **CONTAINER_TOPLEVEL_LOCK_SUPPORT,
-                    "requirements-container-top-level.lock": original_hash,
+                    "requirements-dev.txt": original_hash,
                 },
             )
             prior_payload = (

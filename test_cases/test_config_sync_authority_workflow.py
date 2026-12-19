@@ -32,8 +32,6 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
         from tools.deployment_lock import acquire_lock_descriptor, release_lock_descriptor
         unsetup = load_script("f02_unsetup_managed_writer_lock", ROOT / "DAY0-Prepare/02-unsetup.py")
         authority = unsetup.config_sync_authority
-        lock_module = sys.modules[unsetup.deployment_lock.__module__]
-        finish_module = sys.modules[lock_module.assert_writer_allowed.__module__]
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory).resolve() / "http"
             project = workspace / "DAY0-Prepare/demo"
@@ -72,7 +70,6 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                 for name, value in (("HTTP_BASE", str(workspace)), ("HERE", str(project.parent)), ("MANIFEST_FILE", str(manifest))):
                     stack.enter_context(mock.patch.object(unsetup, name, value))
                 stack.enter_context(mock.patch.object(authority, "_HTTP_ROOT", workspace, create=True))
-                stack.enter_context(mock.patch.object(finish_module, "FINISH_STATE_ROOT", workspace / "private-finish-state"))
                 stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
                 stack.enter_context(mock.patch.object(unsetup, "stop_native_ztp_monitors"))
                 for name in ("_known_ztp_project_links", "_known_workspace_links"):

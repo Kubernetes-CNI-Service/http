@@ -43,10 +43,6 @@ node_modules/
 !.env.sample
 cre.json
 *.service-account.json
-/infra/docker/container.env
-/infra/docker/.env
-/infra/docker/desired-state.json
-/infra/docker/runtime-state.json
 *.key
 *.pem
 *.p12
@@ -62,7 +58,6 @@ id_ecdsa*
 # Logs, locks, transient output and rebuildable runtime selections
 *.log
 *.lock
-!requirements-container-top-level.lock
 
 # Working design documents kept at repository root.  Sibling *.log files are
 # covered above by extension; a .md working document is not, so it is named

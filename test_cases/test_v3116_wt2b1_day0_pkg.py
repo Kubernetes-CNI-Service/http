@@ -45,7 +45,6 @@ UNSETUP = load_script("wt2b1_unsetup", ROOT / "DAY0-Prepare/02-unsetup.py")
 LOAD = load_script("wt2b1_load", ROOT / "DAY0-Prepare/11-load.py")
 DHCP = load_script("wt2b1_dhcp", ROOT / "ztp/config/isc-dhcp-server/c1-generate_dhcp.py")
 MANUAL = load_script("wt2b1_manual", ROOT / "ztp/manual-ztp.py")
-ACTIVATE = load_script("wt2b1_activate", ROOT / "infra/docker/activate.py")
 AUDIT = load_script("wt2b1_audit", ROOT / "test_cases/audit_public_tree.py")
 
 
@@ -401,36 +400,6 @@ class SubnetF20AndCsvF25AndC130Tests(unittest.TestCase):
                 SETUP._write_manifest(str(root / "DAY0-Prepare/proj"))
             self.assertEqual(["fchmod:0o644", "fsync"], events)
             self.assertEqual(0o644, stat.S_IMODE(manifest.stat().st_mode))
-
-    def test_uncapped_project_inputs_exceeding_misc_max_file_size_succeed_in_create_package(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp).resolve()
-            from test_cases import test_upload_package_contract as upload_contract
-            workspace, day0, project = (
-                upload_contract.UploadPackageContractTests._minimal_package_workspace(base)
-            )
-            # Write a >1.5 MiB devices CSV and linked ib.csv while max_file_size_mib=1!
-            big_csv = "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n" + (
-                "sw0001,eth,oob-leaf,192.0.2.11,24,192.0.2.1,02:00:00:00:00:01\n" * 26000
-            )
-            self.assertGreater(len(big_csv.encode("utf-8")), 1024 * 1024)
-            (project / "02-devices_config.csv").write_text(big_csv, encoding="utf-8")
-            ext_ib = base / "external-ib.csv"
-            ext_ib.write_text(big_csv, encoding="utf-8")
-            if os.path.lexists(project / "ib.csv"):
-                (project / "ib.csv").unlink()
-            (project / "ib.csv").symlink_to(ext_ib)
-            out = base / "upload-big-input.tar.gz"
-            args = upload_contract.UploadPackageContractTests._r22_package_args(project, out)
-            args.max_file_size_mib = 1
-            with mock.patch.multiple(
-                PACKAGE, ROOT=workspace, DAY0=day0,
-                MANIFEST=workspace / "ztp/.setup_manifest",
-                TOOLS_DIR=workspace / "tools",
-                write_deployment_source_manifest=upload_contract.UploadPackageContractTests._stable_source_manifest,
-            ), redirect_stdout(io.StringIO()):
-                PACKAGE.create_package(args, day0_all=False, artifact_kind="upload")
-            self.assertTrue(out.is_file())
 
     def test_archival_download_supports_incomplete_historical_projects_and_rejects_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:

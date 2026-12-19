@@ -43,7 +43,6 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
     def _unknown_cli(self, *, explicit_no, duplicate):
         """D3: real main, real select/readline on a pipe or /dev/null, real isolated project."""
         from contextlib import redirect_stdout, redirect_stderr
-        import finished_project_state
         import hashlib
         import io
         import os
@@ -96,7 +95,6 @@ class XlsxFailClosedWorkflowTests(unittest.TestCase):
             with stdin, mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "argv", argv), \
                     mock.patch.object(stdin, "readline", observe_read), \
                     mock.patch.object(cli, "HTTP_ROOT", root), mock.patch.object(cli, "_AUTO_YES", False), \
-                    mock.patch.object(finished_project_state, "FINISH_STATE_ROOT", root / "absent-finish"), \
                     mock.patch.object(cli, "stop_native_ztp_monitors"), \
                     redirect_stdout(out), redirect_stderr(err):
                 try:

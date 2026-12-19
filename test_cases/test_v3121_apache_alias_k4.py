@@ -270,9 +270,10 @@ class ApacheAliasBoundaryDirectTests(unittest.TestCase):
             (INFRA_DIR / "infra-setup.sh").exists(),
             "infra/infra-setup.sh must be retired from the repository in .18 K4",
         )
-        docker_apache = (INFRA_DIR / "docker/apache-ztp.conf").read_text(encoding="utf-8")
-        self.assertIn('<Directory "/var/www/html">', docker_apache)
-        self.assertIn("# HTTP-ZTP-PUBLIC-BOUNDARY-V2", docker_apache)
+        self.assertFalse(
+            (INFRA_DIR / "docker").exists(),
+            "legacy infra/docker/* retired in v3.1.22 WT-22-3A",
+        )
 
     def test_dynamic_http_root_renders_exact_alias_whitelist_for_operator_and_srv_layouts(self):
         for http_root in ("/home/opuser/http", "/srv/http-ztp"):
@@ -1226,21 +1227,25 @@ class PairedControlAuthAndHomeAclWorkflowTests(unittest.TestCase):
                         runtime_backend=systemd_backend, ztp_url_prefix="/custom/ztp-pub"
                     )
 
-            # 4) Legacy Docker static /var/www/html apache-ztp.conf MUST be rejected on Native (systemd),
-            #    while remaining accepted on container (supervisor) backend!
-            docker_static = (INFRA_DIR / "docker/apache-ztp.conf").read_bytes()
-            conf_file.write_bytes(docker_static)
+            # 4) Legacy static /var/www/html config is rejected on BOTH Native (systemd) and container (supervisor),
+            #    while dynamic boundary.py config for http_root passes on supervisor too!
+            legacy_static = b"# legacy /var/www/html static boundary\nDocumentRoot /var/www/html\n"
+            conf_file.write_bytes(legacy_static)
             with mock.patch.multiple(
                 load_mod,
                 HTTP_ROOT=http_root,
                 INFRA_DIR=http_root / "infra",
                 APACHE_PUBLIC_BOUNDARY_CONF=conf_file,
             ), redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(load_mod.LoadError, "不一致"):
-                    load_mod.verify_apache_publication_boundary(
-                        runtime_backend=systemd_backend, ztp_url_prefix="/ztp"
-                    )
-                load_mod.verify_apache_publication_boundary(runtime_backend=supervisor_backend)
+                for backend_obj in (systemd_backend, supervisor_backend):
+                    with self.assertRaisesRegex(load_mod.LoadError, "不一致"):
+                        load_mod.verify_apache_publication_boundary(
+                            runtime_backend=backend_obj, ztp_url_prefix="/ztp"
+                        )
+                conf_file.write_text(custom_cfg, encoding="utf-8")
+                load_mod.verify_apache_publication_boundary(
+                    runtime_backend=supervisor_backend, ztp_url_prefix="/custom/ztp-pub"
+                )
 
             # 5) Renderer exceptions (e.g. forbidden /root HTTP_ROOT or invalid prefix) surface as LoadError, never swallowed!
             conf_file.write_text(default_cfg, encoding="utf-8")

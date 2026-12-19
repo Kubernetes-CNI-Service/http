@@ -238,17 +238,6 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
                 self.assertFalse(any(pattern.search(path) for pattern in patterns))
 
     def test_setup_and_docker_share_exact_v2_authenticated_policy(self) -> None:
-        docker_config = APACHE_CONFIG.read_text(encoding="utf-8")
-        self.assertEqual(
-            APACHE_CONFIG_SHA256,
-            hashlib.sha256(docker_config.encode("utf-8")).hexdigest(),
-        )
-        self.assertIn("# HTTP-ZTP-PUBLIC-BOUNDARY-V2", docker_config)
-        self.assertEqual(
-            [DOCKER_CONTROL_USERS] * 3,
-            re.findall(r"^\s*Require user (.+)$", docker_config, re.MULTILINE),
-        )
-
         native_config = rendered_boundary("/home/operator/http")
         self.assertIn("# HTTP-ZTP-PUBLIC-BOUNDARY-V2", native_config)
         self.assertNotIn("HTTP-ZTP-PUBLIC-BOUNDARY-V1", native_config)
@@ -320,22 +309,22 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
                 self.assertTrue(any(pattern.search(basename) for pattern in patterns))
 
     def test_load_requires_exact_infra_managed_policy(self) -> None:
-        self.assertEqual(APACHE_CONFIG_SHA256, LOAD.APACHE_PUBLIC_BOUNDARY_SHA256)
-        docker_payload = APACHE_CONFIG.read_bytes()
         native_payload = rendered_boundary(LOAD.HTTP_ROOT, ztp_url_prefix="/ztp").encode("utf-8")
         supervisor = SimpleNamespace(name="supervisor")
         systemd = SimpleNamespace(name="systemd")
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "boundary.conf"
-            destination.write_bytes(docker_payload)
+            destination.write_bytes(b"# legacy static /var/www/html\n")
             with mock.patch.object(
                 LOAD, "APACHE_PUBLIC_BOUNDARY_CONF", destination,
             ), contextlib.redirect_stdout(io.StringIO()):
-                LOAD.verify_apache_publication_boundary(runtime_backend=supervisor)
                 with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
-                    LOAD.verify_apache_publication_boundary(runtime_backend=systemd)
+                    LOAD.verify_apache_publication_boundary(runtime_backend=supervisor, ztp_url_prefix="/ztp")
+                with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
+                    LOAD.verify_apache_publication_boundary(runtime_backend=systemd, ztp_url_prefix="/ztp")
 
                 destination.write_bytes(native_payload)
+                LOAD.verify_apache_publication_boundary(runtime_backend=supervisor, ztp_url_prefix="/ztp")
                 LOAD.verify_apache_publication_boundary(runtime_backend=systemd, ztp_url_prefix="/ztp")
                 destination.write_bytes(native_payload + b"# drift\n")
                 with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
@@ -684,10 +673,6 @@ class ApachePublicationBoundaryTests(unittest.TestCase):
         self.assertEqual(
             BOUNDARY.apache_public_boundary_sha256("/srv/http-ztp"),
             hashlib.sha256(native_boundary.encode("utf-8")).hexdigest(),
-        )
-        self.assertEqual(
-            APACHE_CONFIG_SHA256,
-            hashlib.sha256(APACHE_CONFIG.read_bytes()).hexdigest(),
         )
 
     def test_python_entry_validates_credentials_before_publishing_the_boundary(self) -> None:

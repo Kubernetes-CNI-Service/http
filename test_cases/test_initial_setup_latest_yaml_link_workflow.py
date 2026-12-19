@@ -173,7 +173,7 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
         unsetup = self.load_copied("d7_bridge_unsetup", "DAY0-Prepare/02-unsetup.py")
         origins = {"project_pointer": "tools/project_pointer.py", "project_contract": "tools/project_contract.py",
             "_package_common": "tools/_package_common.py", "deployment_lock": "tools/deployment_lock.py",
-            "finished_project_state": "tools/finished_project_state.py", "ztp_service_runtime": "tools/ztp_service_runtime.py",
+            "ztp_service_runtime": "tools/ztp_service_runtime.py",
             "ssh_key_preparation": "tools/ssh_key_preparation.py", "operator_identity": "tools/operator_identity.py",
             "sample_links": "ztp/tools/sample_links.py", "ztp.tools.config_sync_authority": "ztp/tools/config_sync_authority.py"}
         for name, relative in origins.items():
@@ -194,9 +194,6 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
             if name in sys.modules:
                 self.assertEqual([(root / name).resolve(strict=True)],
                                  [Path(path).resolve(strict=True) for path in sys.modules[name].__path__])
-        finish = sys.modules["finished_project_state"]
-        # Absent own state preserves the real no-pending branch; no host read.
-        self.stack.enter_context(mock.patch.object(finish, "FINISH_STATE_ROOT", self.base / "finish-state-not-created"))
         for module in list(sys.modules.values()):
             filename = getattr(module, "__file__", None)
             if filename and Path(filename).resolve().is_relative_to(root):
@@ -385,8 +382,8 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
         self.assertTrue(all(row.writer == "publisher" and row.published is False for row in publishers))
         self.assertEqual(2, self.events.count("unsetup-own-proc"))
 
-    def test_real_package_controlled_guard_main_deploy_and_lifecycle_exclude_host_alias(self):
-        contract, setup, _unsetup = self.load_tree(self.http)
+    def test_real_package_and_audit_exclude_host_alias(self):
+        contract, setup, unsetup = self.load_tree(self.http)
         self.setup(self.http, setup)
         self.assert_alias(self.http, resolves=False)
         package = sys.modules["_package_common"]
@@ -401,15 +398,6 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
             self.assertNotIn(ALIAS, names)
             self.assertIn("tools/project_contract.py", names)
             self.assertIn("tools/project_pointer.py", names)
-            manifest_body = uploaded.extractfile("./infra/docker/deployment-source-manifest.json").read()
-        sync = self.load_copied("d7_bridge_sync", "tools/sync-code.py")
-        self.bound_effects(sync)
-        with redirect_stdout(io.StringIO()):
-            jobs = sync.build_jobs(self.project, "/srv/PUBLIC-http")
-        ib = [job for job in jobs if job.label == "code:infiniband"]
-        self.assertEqual(1, len(ib))
-        self.assertIn("/bringup/xdr-initial-setup/latest_yaml", ib[0].excludes)
-        self.assertFalse(any((self.http / ALIAS) in job.sources for job in jobs))
         audit = load_script("d7_bridge_audit", ROOT / "test_cases/audit_public_tree.py")
         self.assertEqual(OLD_AUDIT_BRIDGES, set(audit.SETUP_RUNTIME_BRIDGES))
         self.assertFalse(audit.exact_setup_runtime_bridge(self.http, ALIAS, TEXT,
@@ -418,138 +406,13 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=15, env=self.env, check=False)
         self.assertNotEqual(0, indexed.returncode, "B alias is not a tracked public bridge")
-        installer = self.load_copied("d7_bridge_installer", "tools/deploy-upload-archive.py")
-        guard = self.load_copied("d7_bridge_guard", "tools/deployment_prewrite_guard.py")
-        self.bound_effects(installer)
-        self.bound_effects(guard)
-        live = self.base / "deployed"
-        live.mkdir(mode=0o700)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        manifest_digest = hashlib.sha256(manifest_body).hexdigest()
-        guard_bytes = (self.http / "tools/deployment_prewrite_guard.py").read_text()
-        real_archive, real_quiesce, real_stop = guard.run_locked_archive, guard.quiesce_for_source_update, guard.stop_native_ztp_monitors
-
-        def stop(root):
-            self.assertEqual(live, root)
-            self.assertEqual([], list(self.proc.iterdir()))
-            self.events.append("guard-own-proc")
-            return real_stop(root, proc_root=self.proc, kill=self.deny)
-
-        def which(name):
-            self.assertEqual("docker", name)
-            self.events.append("no-host-docker-probe")
-            return None
-
-        def quiesce(root, *, state_root, docker_requested, native_requested):
-            self.assertEqual(self.state, state_root)
-            self.assertIs(False, docker_requested)
-            self.assertIs(True, native_requested)
-            return real_quiesce(root, state_root=state_root, runner=self.deny, which=which,
-                                 docker_requested=docker_requested, native_requested=native_requested)
-
-        def archive_call(*args, **kwargs):
-            self.assertNotIn("state_root", kwargs)
-            return real_archive(*args, **kwargs, state_root=self.state)
-
-        def run_guard(command, *, env, archive_fd, guard_source):
-            self.assertEqual(self.env, env)
-            self.assertEqual(guard_bytes, guard_source)
-            self.assertEqual([sys.executable, "-", "--lock", str(live / ".deployment.lock"),
-                "--root", str(live), "--runtime", "native", "--archive-fd", str(archive_fd),
-                "--archive-sha256", digest, "--source-manifest-sha256", manifest_digest], list(command))
-            self.assertTrue(stat.S_ISREG(os.fstat(archive_fd).st_mode))
-            self.events.append("real-guard-main")
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                code = guard.main(command[2:])
-            return subprocess.CompletedProcess(command, code, out.getvalue().encode(), err.getvalue().encode())
-
-        with mock.patch.object(installer, "run_guard", run_guard), \
-                mock.patch.object(guard, "run_locked_archive", archive_call), \
-                mock.patch.object(guard, "quiesce_for_source_update", quiesce), \
-                mock.patch.object(guard, "stop_native_ztp_monitors", stop):
-            result = installer.deploy_archive(archive, root=live, runtime="native", verify_only=False,
-                installer_path=self.http / "tools/deploy-upload-archive.py", required_uid=os.getuid(),
-                python_executable=sys.executable, staging_parent=self.base, guard_environment=self.env)
-        self.assertEqual("PUBLIC-site", result.project)
-        self.assertFalse(os.path.lexists(live / ALIAS), "archive deployment must not carry the source host alias")
-        deployed_project = live / "DAY0-Prepare/PUBLIC-site"
-        copied, deployed_setup, deployed_unsetup = self.load_tree(live)
-        self.setup(live, deployed_setup)
-        self.assert_alias(live, resolves=False)
-        self.assertEqual(deployed_project, copied.active_project_dir(live))
-        self.unsetup(live, deployed_unsetup)
-        self.assert_alias(live, resolves=False)
-        self.assertIsNone(copied.active_project_dir(live))
-        self.setup(live, deployed_setup)
-        self.assert_alias(live, resolves=False)
-        release = self.publish(live)
-        self.assert_alias(live, resolves=True)
-        self.assertEqual(release, (live / ALIAS).resolve(strict=True))
-        self.assertEqual(1, self.events.count("real-source-manifest-child"))
-        self.assertEqual(1, self.events.count("real-guard-main"))
-        self.assertEqual(1, self.events.count("guard-own-proc"))
-        self.assertEqual(1, self.events.count("no-host-docker-probe"))
-
-
-    def test_upload_wrapper_keeps_both_local_proof_gates_and_excludes_setup_alias(self):
-        _contract, setup, _unsetup = self.load_tree(self.http)
-        self.setup(self.http, setup)
+        self.unsetup(self.http, unsetup)
         self.assert_alias(self.http, resolves=False)
-        package = sys.modules["_package_common"]
-        command = self.load_copied("d7_bridge_upload_wrapper", "tools/tar-for-upload.py")
-        self.assertIs(package, command.package_core)
-        self.assertEqual(self.http, command.ROOT)
-        self.bound_effects(command)
-        runner = command.PREDEPLOY_TEST_RUNNER
-        self.assertEqual(self.http / "test_cases/run_related_tests.py", runner)
-        runner.parent.mkdir(exist_ok=True)
-        original_runner = ROOT / "test_cases/run_related_tests.py"
-        shutil.copyfile(original_runner, runner)
-        self.assertEqual(original_runner.read_bytes(), runner.read_bytes())
-        actual_create = package.create_package
-        for label, statuses, events, message in (
-                ("missing", (5,), ["check"], "尚未打包"),
-                ("changed", (0, 5), ["check", "package", "check"], "打包后批准状态已变化")):
-            with self.subTest(label=label):
-                archive = self.base / ("PUBLIC-" + label + ".tar.gz")
-                observed = []
-                checks = iter(statuses)
-
-                def model_proof_check(argv, **kwargs):
-                    self.assertEqual([sys.executable, "-B", str(runner), "--check", "--require-full"], argv)
-                    self.assertEqual({"cwd": self.http, "shell": False, "check": False}, kwargs)
-                    observed.append("check")
-                    return mock.Mock(returncode=next(checks))
-
-                def create_local(args, **kwargs):
-                    self.assertEqual(archive, args.output)
-                    self.assertEqual({"day0_all": False, "artifact_kind": "upload"}, kwargs)
-                    observed.append("package")
-                    return actual_create(args, **kwargs)
-
-                stdout, stderr = io.StringIO(), io.StringIO()
-                with mock.patch.object(command, "subprocess", Facade(command.subprocess,
-                        run=model_proof_check, Popen=self.deny)), \
-                     mock.patch.object(package, "create_package", side_effect=create_local), \
-                     mock.patch.object(command, "upload", side_effect=self.deny), \
-                     redirect_stdout(stdout), redirect_stderr(stderr):
-                    code = command.main([str(self.project), "not-connected.invalid",
-                                         "--exclude-apps", "--output", str(archive)])
-                self.assertEqual(1, code)
-                self.assertEqual(events, observed)
-                self.assertIn(message, stderr.getvalue())
-                self.assertIn("远端未连接、未修改", stderr.getvalue())
-                if label == "missing":
-                    self.assertFalse(archive.exists())
-                else:
-                    with tarfile.open(archive, "r:gz") as uploaded:
-                        names = {row.name.removeprefix("./") for row in uploaded.getmembers()}
-                    self.assertNotIn(ALIAS, names)
-                    self.assertIn("tools/project_contract.py", names)
-                    self.assertIn("tools/project_pointer.py", names)
-                self.assertFalse((runner.parent / "script_test_approved_hashes.json").exists())
-                self.assert_no_unknown_effects()
+        self.assertIsNone(contract.active_project_dir(self.http))
+        self.setup(self.http, setup)
+        release = self.publish(self.http)
+        self.assert_alias(self.http, resolves=True)
+        self.assertEqual(release, (self.http / ALIAS).resolve(strict=True))
 
 
 class LatestYamlChildBoundaryTests(unittest.TestCase):

@@ -160,7 +160,10 @@ from deployment_lock import (
     release_lock_descriptor,
     resolve_lock_path,
 )
-from finished_project_state import FinishStateError
+try:
+    import cli_args as _cli_args
+except ImportError:
+    _cli_args = None
 
 _strict_yaml_document = safe_load_global_yaml
 from ztp_service_runtime import (
@@ -211,9 +214,7 @@ APACHE_PUBLIC_BOUNDARY_CONF = Path(
 NATIVE_APACHE_LISTENER_CONF = Path(
     "/etc/apache2/conf-enabled/http-ztp-listeners.conf"
 )
-APACHE_PUBLIC_BOUNDARY_SHA256 = (
-    "bc1cf579eeb4ce61012a0848353192cc06cb9a52cb4666e0556cc0d87106a1d9"
-)
+LEGACY_FINISH_PENDING_PATH = Path("/var/lib/http-ztp-finish/finish-pending.json")
 MANIFEST = ZTP_DIR / ".setup_manifest"
 DEPENDENCIES_JSON = INFRA_DIR / "dependencies.json"
 _DEFAULT_DEPLOYMENT_LOCK = resolve_lock_path(HTTP_ROOT, environ={})
@@ -1227,18 +1228,28 @@ def acquire_deployment_lock(*, exclusive: bool = True) -> int:
         lock_entered = True
         if descriptor is None:  # actual load never requests a dry-run lock
             raise DeploymentLockError("deployment lock descriptor is absent")
+        try:
+            LEGACY_FINISH_PENDING_PATH.lstat()
+        except OSError:
+            has_legacy_pending = False
+        else:
+            has_legacy_pending = True
+        if has_legacy_pending:
+            lock_context.__exit__(None, None, None)
+            lock_entered = False
+            raise LoadError(
+                f"检测到旧版遗留未结标记 {LEGACY_FINISH_PENDING_PATH}（finish-project 已在 v3.1.22 退役）；"
+                "请先运行 python3 tools/http-doctor.py 核查，确认服务与备份状态安全后手工清理该残留文件再重试 load"
+            )
         _DEPLOYMENT_LOCK_CONTEXTS[descriptor] = lock_context
         return descriptor
     except DeploymentLockError as exc:
         if lock_context is not None and lock_entered:
             lock_context.__exit__(type(exc), exc, exc.__traceback__)
-        # Owner 2026-10-27 scheme item 7 (问题文档 I-006): four causes, told apart by the shared lock's
-        # __cause__ (tools/deployment_lock.py unchanged).  Only a busy lock keeps the old text.
+        # Owner 2026-10-27 scheme item 7 (问题文档 I-006): causes told apart by the shared lock's __cause__.
         cause = exc.__cause__
         if isinstance(cause, BlockingIOError):
             message = "另一个 load 或人工 ZTP/重置操作正在使用部署 release；请等待其完成后重试"
-        elif isinstance(cause, FinishStateError):
-            message = f"部署锁拒绝写入：finish 事务尚未完成，请先按提示完成或恢复它：{exc}"
         elif isinstance(cause, OSError):
             reason = "没有权限" if isinstance(cause, PermissionError) else "系统错误"
             message = (
@@ -1382,7 +1393,7 @@ def print_macos_client_requirements(
     """Print tiered macOS client status and hints only for missing tools."""
     status = macos_client_requirement_status(**probe_overrides)
     printer("")
-    printer("── macOS 客户端依赖检查（load / tar-for-upload / sync-code）")
+    printer("── macOS 客户端依赖检查（load / tar-for-download）")
     python_mark = "[OK]" if status.python_supported else "[MISSING]"
     printer(
         f"{python_mark} Python 3.9+：当前 {status.python_version}"
@@ -4701,7 +4712,7 @@ def validate_runtime_options(
     if runtime_backend.name == "supervisor" and not args.skip_infra:
         raise LoadError(
             "Supervisor/container backend 必须使用 --skip-infra；"
-            "请由 infra/docker/deploy.sh 管理容器依赖，不能在容器内运行 host infra setup"
+            "请由 host-tools/deploy.sh 管理容器依赖，不能在容器内运行 host infra setup"
         )
 
 
@@ -13007,17 +13018,7 @@ def verify_apache_publication_boundary(
         ) from exc
     actual = hashlib.sha256(payload).hexdigest()
 
-    if backend.name == "supervisor":
-        if actual != APACHE_PUBLIC_BOUNDARY_SHA256:
-            raise LoadError(
-                "Apache 静态发布边界与当前容器版本不一致："
-                f"{APACHE_PUBLIC_BOUNDARY_CONF} sha256={actual}，"
-                f"期望={APACHE_PUBLIC_BOUNDARY_SHA256}"
-            )
-        ok(f"Apache 静态发布边界已验证：{APACHE_PUBLIC_BOUNDARY_CONF}")
-        return
-
-    if backend.name != "systemd":
+    if backend.name not in {"systemd", "supervisor"}:
         raise LoadError(f"不支持的 Apache 发布边界 runtime backend：{backend.name}")
 
     target_root = HTTP_ROOT if http_root is None else Path(http_root)
@@ -14264,10 +14265,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help=("本管理服务器可达的 ZTP 环境：auto 在交互终端询问；"
               "prod/air 仅采集指定环境"),
     )
-    monitor_environment.add_argument(
-        "--type", choices=("auto", "prod", "air"), dest="ztp_monitor_scope",
-        help="旧的 monitor-only 别名；等价于 --ztp-monitor-scope",
-    )
+    if _cli_args is not None:
+        _cli_args.reject_retired_flag(
+            parser,
+            "--type",
+            replacement="--ztp-monitor-scope（后台监控环境）或 --deployment-scope（主生成/部署环境）",
+            reason="11-load.py 旧参数 --type 已在 v3.1.22 退役拆分",
+        )
+    else:
+        _orig_parse_known = parser.parse_known_args
+
+        def _reject_retired_type(args=None, namespace=None):
+            eff = sys.argv[1:] if args is None else list(args)
+            head = []
+            for tok in eff:
+                if tok == "--":
+                    break
+                head.append(tok)
+            if "-h" not in head and "--help" not in head:
+                if "--type" in head or any(t.startswith("--type=") for t in head):
+                    parser.exit(
+                        2,
+                        f"{parser.prog}: error: 11-load.py 旧参数 --type 已在 v3.1.22 退役拆分"
+                        "（收到 --type）；请改用 --ztp-monitor-scope（后台监控环境）"
+                        "或 --deployment-scope（主生成/部署环境）\n",
+                    )
+            return _orig_parse_known(eff, namespace)
+
+        parser.parse_known_args = _reject_retired_type  # type: ignore[method-assign]
     parser.set_defaults(
         deployment_scope="all", switch_scope=None, ztp_monitor_scope="auto",
     )

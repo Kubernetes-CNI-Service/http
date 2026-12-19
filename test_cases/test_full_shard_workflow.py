@@ -344,11 +344,8 @@ class ShardFixture(unittest.TestCase):
     def build(self, *, plan=None, extra_epsilon=False, pre_ignored=False):
         self.write("test_cases/__init__.py", "")
         for relative in ("tools/project_contract.py", "test_cases/run_related_tests.py",
-                         "requirements-container-top-level.lock", "tools/project_pointer.py"):
+                         "requirements-dev.txt", "tools/project_pointer.py"):
             self.write(relative, (ROOT / relative).read_bytes())
-        self.write("tools/sync-code.py", "ROOT_CODE_PATTERNS = ()\n"
-                   "def matching_files(root, patterns): return ()\n")
-        self.write("infra/docker/activate.py", "def image_source_paths(root): return ()\n")
         self.write("tools/_package_common.py", "def deployment_archive_source_paths(root): return ()\n")
         self.write("test_cases/fixture_probe.py", PROBE)
         modules = {ALPHA: ALPHA_SOURCE, BETA: BETA_SOURCE, DELTA: DELTA_SOURCE, GAMMA: GAMMA_SOURCE}
@@ -361,9 +358,8 @@ class ShardFixture(unittest.TestCase):
         self.write(".gitignore", "ignored-out/\n__pycache__/\noutputs/\n")
         self.plan_bytes = (json.dumps(plan or fixture_plan(), indent=1) + "\n").encode("utf-8")
         self.write("test_cases/full_shard_plan.json", self.plan_bytes)
-        scripts = {p: p for p in ("tools/project_contract.py", "tools/sync-code.py",
-                                  "infra/docker/activate.py", "tools/_package_common.py", "tools/project_pointer.py")}
-        support = ["test_cases/run_related_tests.py", "requirements-container-top-level.lock",
+        scripts = {p: p for p in ("tools/project_contract.py", "tools/_package_common.py", "tools/project_pointer.py")}
+        support = ["test_cases/run_related_tests.py", "requirements-dev.txt",
                    "test_cases/full_shard_plan.json"]
         manifest = {
             "schema_version": 1, "baseline_tests": [ALPHA], "scripts": scripts,

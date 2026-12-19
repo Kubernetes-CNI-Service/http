@@ -168,8 +168,6 @@ EXEC_REVERIFY_CHILD = "\n".join((
     "import fcntl, os, sys",
     "sys.path.insert(0, sys.argv[1])",
     "from tools import deployment_lock as locks",
-    "finish = sys.modules[locks.assert_writer_allowed.__module__]",
-    "finish.FINISH_STATE_ROOT = locks.Path(sys.argv[2]).parent / 'PUBLIC-owned-absent-finish-state'",
     "path, fd = sys.argv[2], int(sys.argv[3])",
     "real, attempts = fcntl.flock, []",
     "def flock(descriptor, operation):",

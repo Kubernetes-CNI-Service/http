@@ -29,7 +29,7 @@ TOPLEVEL_REQUIREMENTS = (
     ("openpyxl", "3.1.5"),
     ("XlsxWriter", "3.2.9"),
 )
-TOPLEVEL_LOCK = ROOT / "requirements-container-top-level.lock"
+TOPLEVEL_LOCK = ROOT / "requirements-dev.txt"
 TOPLEVEL_WHEELS = (
     (
         "Jinja2",
@@ -1156,7 +1156,6 @@ class PublicRepositoryWorkflowContractTest(unittest.TestCase):
         authorities = (
             ROOT / "test_cases/REAL_ENVIRONMENT.md",
             ROOT / "docs/operations/README.md",
-            ROOT / "infra/docker/README.md",
         )
         fragments = (
             "N=3 is not proof of an attacker",

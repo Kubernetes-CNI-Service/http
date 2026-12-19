@@ -17,10 +17,8 @@ from typing import Iterator
 
 if __package__:
     from . import operator_identity as _operator_identity
-    from .finished_project_state import FinishStateError, assert_writer_allowed
 else:  # direct script import from the tools directory
     import operator_identity as _operator_identity
-    from finished_project_state import FinishStateError, assert_writer_allowed
 
 
 LOCK_FD_ENV = "HTTP_DEPLOYMENT_LOCK_FD"
@@ -232,14 +230,8 @@ def deployment_lock(
             fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise DeploymentLockError(_busy_lock_message(resolved_lock_path)) from exc
+    _ = finish_transaction_id
     try:
-        if not dry_run:
-            try:
-                assert_writer_allowed(
-                    finish_transaction_id=finish_transaction_id,
-                )
-            except FinishStateError as exc:
-                raise DeploymentLockError(str(exc)) from exc
         yield descriptor
     finally:
         if inherited:

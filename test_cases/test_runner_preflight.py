@@ -187,7 +187,7 @@ class PreflightFixture(unittest.TestCase):
                          "PF_CHILD_MARKER": str(self.marker)})
         self.write("test_cases/__init__.py", "")
         for relative in ("tools/project_contract.py", "test_cases/run_related_tests.py",
-                         "requirements-container-top-level.lock", "tools/project_pointer.py"):
+                         "requirements-dev.txt", "tools/project_pointer.py"):
             self.write(relative, (ROOT / relative).read_bytes())
         marker_test = (
             "import os, unittest\nfrom pathlib import Path\n"
@@ -199,14 +199,9 @@ class PreflightFixture(unittest.TestCase):
             self.write(name.replace(".", "/") + ".py", marker_test)
         # Finite selector fixtures: the real runner still imports and validates
         # each selector and their source/direct/workflow mappings.
-        self.write("tools/sync-code.py", "ROOT_CODE_PATTERNS = ()\n"
-                   "def matching_files(root, patterns): return ()\n")
-        self.write("infra/docker/activate.py",
-                   "def image_source_paths(root): return ()\n")
         self.write("tools/_package_common.py",
                    "def deployment_archive_source_paths(root): return ()\n")
-        scripts = {p: p for p in ("tools/project_contract.py", "tools/sync-code.py",
-                                  "infra/docker/activate.py", "tools/_package_common.py", "tools/project_pointer.py")}
+        scripts = {p: p for p in ("tools/project_contract.py", "tools/_package_common.py", "tools/project_pointer.py")}
         manifest = {
             "schema_version": 1, "baseline_tests": [D], "scripts": scripts,
             "test_suites": [
@@ -215,8 +210,8 @@ class PreflightFixture(unittest.TestCase):
             ],
             "test_rules": [{"id": "fixture-direct", "paths": list(scripts), "tests": [D]}],
             "workflows": [{"id": "fixture-workflow", "members": list(scripts), "tests": [D]}],
-            "tracked_support": ["test_cases/run_related_tests.py", "requirements-container-top-level.lock"],
-            "path_rules": [{"paths": ["test_cases/run_related_tests.py", "requirements-container-top-level.lock"],
+            "tracked_support": ["test_cases/run_related_tests.py", "requirements-dev.txt"],
+            "path_rules": [{"paths": ["test_cases/run_related_tests.py", "requirements-dev.txt"],
                             "full_suite": True}],
         }
         self.write("test_cases/script_test_manifest.json", json.dumps(manifest))

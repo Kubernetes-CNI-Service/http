@@ -19,9 +19,24 @@ import unittest
 from unittest import mock
 import zipfile
 
-from test_cases.test_upload_package_contract import REQUIRED_UPLOAD_SOURCES
 from test_cases import test_load_release_transaction as RELEASE_FIXTURE
 from test_cases.test_load_release_transaction import LOAD, MANUAL
+
+REQUIRED_UPLOAD_SOURCES = (
+    ".dockerignore",
+    "tools/_package_common.py",
+    "tools/deployment_lock.py",
+    "tools/tar-for-download.py",
+    "tools/password-update.py",
+    "DAY0-Prepare/11-load.py",
+    "DAY0-Prepare/12-ztp-monitor.py",
+    "DAY0-Prepare/13-unload.py",
+    "ztp/tools/nvue_normalizer.py",
+    "ztp/optimize/feedback.py",
+    "ztp/tools/sample_links.py",
+    "ztp/templates/ztp-bootstrap.sh",
+    "ztp/templates/ztp.json",
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -253,7 +268,6 @@ class P2PSelectionWorkflowTests(unittest.TestCase):
                 DAY0=day0,
                 MANIFEST=workspace / "ztp/.setup_manifest",
                 TOOLS_DIR=workspace / "tools",
-                write_deployment_source_manifest=source_manifest,
             ), contextlib.redirect_stdout(io.StringIO()):
                 self.package.create_package(args, day0_all=True, artifact_kind="upload")
             with tarfile.open(output, "r:gz") as archive:

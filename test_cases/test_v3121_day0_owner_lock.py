@@ -76,10 +76,6 @@ K4_MANAGED_SCRIPTS: tuple[str, ...] = (
     "tools/deployment_lock.py",
     "tools/_package_common.py",
     "tools/tar-for-download.py",
-    "tools/tar-for-upload.py",
-    "tools/deploy-shared-artifacts.py",
-    "tools/deploy-upload-archive.py",
-    "tools/deployment_prewrite_guard.py",
 )
 
 
@@ -151,10 +147,6 @@ LOAD_MOD = _load_script("v3121_wt1b_load", "DAY0-Prepare/11-load.py")
 UNLOAD_MOD = _load_script("v3121_wt1b_unload", "DAY0-Prepare/13-unload.py")
 PKG_COMMON = _load_script("v3121_wt1b_pkg_common", "tools/_package_common.py")
 TAR_DOWNLOAD = _load_script("v3121_wt1b_tar_download", "tools/tar-for-download.py")
-TAR_UPLOAD = _load_script("v3121_wt1b_tar_upload", "tools/tar-for-upload.py")
-DEPLOY_SHARED = _load_script("v3121_wt1b_deploy_shared", "tools/deploy-shared-artifacts.py")
-DEPLOY_UPLOAD = _load_script("v3121_wt1b_deploy_upload", "tools/deploy-upload-archive.py")
-PREWRITE_GUARD = _load_script("v3121_wt1b_prewrite_guard", "tools/deployment_prewrite_guard.py")
 YAML_COLLECT = _load_script("v3121_wt1b_yaml_collect", "ztp/backup/yaml-collect.py")
 DEPS_MOD = _load_script("v3121_wt1b_deps", "infra/deps.py")
 
@@ -182,7 +174,7 @@ class K4Day0AndPackagingOwnerLockDirectTests(unittest.TestCase):
         self.assertEqual(expected, LOAD_MOD.HTTP_ROOT.resolve())
         self.assertEqual(expected, UNLOAD_MOD.HTTP_ROOT.resolve())
         self.assertEqual(expected, PKG_COMMON.ROOT.resolve())
-        self.assertEqual(expected, TAR_UPLOAD.ROOT.resolve())
+        self.assertEqual(expected, TAR_DOWNLOAD.ROOT.resolve())
 
         # Native Apache listener config in 11-load.py renders dynamic HTTP_ROOT instead of /var/www/html.
         relocated = self.workdir / "home/opuser/http"
@@ -246,56 +238,7 @@ class K4Day0AndPackagingOwnerLockDirectTests(unittest.TestCase):
                 with self.assertRaises(deployment_lock.DeploymentLockError):
                     deployment_lock.acquire_lock_descriptor(bare_dir)
 
-    def test_packaging_installers_and_upload_wire_dynamic_roots_and_system_lock(self) -> None:
-        # tar-for-upload.py derives remote_root from SSH target user when --remote-root is omitted.
-        args_user = TAR_UPLOAD.parse_args(["site-a", "opuser@192.0.2.10", "--exclude-apps"])
-        self.assertEqual("/home/opuser/http", args_user.remote_root)
-
-        args_root = TAR_UPLOAD.parse_args(["site-a", "root@192.0.2.10", "--no-sudo", "--exclude-apps"])
-        self.assertEqual("/srv/http-ztp", args_root.remote_root)
-
-        # deployment_payload_command targets /run/http-ztp/deployment.lock by default.
-        args_user.deployment_guard_source = "print('ok')\n"
-        args_user.deployment_source_manifest_sha256 = "a" * 64
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(operator_identity.DEPLOYMENT_LOCK_ENV, None)
-            cmd = TAR_UPLOAD.deployment_payload_command(args_user, "/tmp/site-a-upload.tar.gz", "b" * 64)
-        self.assertIn("--lock /run/http-ztp/deployment.lock", cmd)
-        self.assertIn("--root /home/opuser/http", cmd)
-
-        # deploy-upload-archive.py and deploy-shared-artifacts.py resolve <HTTP_ROOT> from checkout or /srv/http-ztp standalone.
-        upload_parsed = DEPLOY_UPLOAD.parser().parse_args(["/tmp/example.tar.gz"])
-        shared_parsed = DEPLOY_SHARED.parser().parse_args(["/tmp/shared.tar.gz"])
-        self.assertEqual(ROOT.resolve(), upload_parsed.root.resolve())
-        self.assertEqual(ROOT.resolve(), shared_parsed.root.resolve())
-        self.assertEqual(
-            Path("/srv/http-ztp"),
-            DEPLOY_UPLOAD._default_installation_root(anchor=self.workdir / "standalone/deploy-upload-archive.py"),
-        )
-        self.assertEqual(
-            Path("/srv/http-ztp"),
-            DEPLOY_SHARED._default_installation_root(anchor=self.workdir / "standalone/deploy-shared-artifacts.py"),
-        )
-
-        # deployment_prewrite_guard accepts both <root>/.deployment.lock and /run/http-ztp/deployment.lock.
-        live_root = self.workdir / "home/opuser/http"
-        self.assertTrue(
-            PREWRITE_GUARD._is_accepted_deployment_lock_path(
-                live_root, Path("/run/http-ztp/deployment.lock"),
-            )
-        )
-        self.assertTrue(
-            PREWRITE_GUARD._is_accepted_deployment_lock_path(
-                live_root, live_root / ".deployment.lock",
-            )
-        )
-        self.assertFalse(
-            PREWRITE_GUARD._is_accepted_deployment_lock_path(
-                live_root, Path("/tmp/arbitrary-unrelated.lock"),
-            )
-        )
-
-    def test_direct_dependencies_json_read_in_load_upload_and_shared_artifacts(self) -> None:
+    def test_direct_dependencies_json_read_in_load(self) -> None:
         # 1. infra/deps.py check --target files remains 100% green on the live repo.
         table = DEPS_MOD.load_table(ROOT)
         report = DEPS_MOD.Report()
@@ -303,10 +246,9 @@ class K4Day0AndPackagingOwnerLockDirectTests(unittest.TestCase):
         bad_rows = [row for row in report.targets["files"] if row["status"] != "ok"]
         self.assertEqual([], bad_rows, f"deps.py check --target files reported problems: {bad_rows}")
 
-        # 2. Mutating a temporary dependencies.json immediately drives 11-load, tar-for-upload, and deploy-shared-artifacts.
+        # 2. Mutating a temporary dependencies.json immediately drives 11-load.
         mutated_table = json.loads((ROOT / "infra/dependencies.json").read_text(encoding="utf-8"))
         mutated_table["targets"]["local-test"]["commands"].append("sentinel-transfer-cmd")
-        mutated_table["apt_sets"]["common"]["packages"].append("sentinel-offline-pkg")
         mutated_path = self.workdir / "dependencies.json"
         mutated_path.write_text(json.dumps(mutated_table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -321,13 +263,6 @@ class K4Day0AndPackagingOwnerLockDirectTests(unittest.TestCase):
                 module_resolver=lambda _name: object(),
             )
         self.assertEqual(("sentinel-transfer-cmd",), status.missing_commands)
-
-        upload_pkgs = TAR_UPLOAD.required_offline_packages(mutated_path)
-        shared_pkgs = DEPLOY_SHARED.required_offline_packages(table_path=mutated_path)
-        self.assertIn("sentinel-offline-pkg", upload_pkgs)
-        self.assertIn("sentinel-offline-pkg", shared_pkgs)
-        self.assertNotIn("apache2-utils", upload_pkgs)
-        self.assertNotIn("apache2-utils", shared_pkgs)
 
 
 class K4CrossScriptSystemLockWorkflowTests(unittest.TestCase):
@@ -355,16 +290,6 @@ class K4CrossScriptSystemLockWorkflowTests(unittest.TestCase):
                         mock.patch.object(LOAD_MOD, "_DEFAULT_DEPLOYMENT_LOCK", LOAD_MOD.DEPLOYMENT_LOCK):
                     with self.assertRaisesRegex(LOAD_MOD.LoadError, "另一个 load"):
                         LOAD_MOD.acquire_deployment_lock(exclusive=True)
-
-                # deploy-shared-artifacts _deployment_lock fails fast against held system lock
-                with self.assertRaisesRegex(DEPLOY_SHARED.InstallError, "another deployment operation"):
-                    with DEPLOY_SHARED._deployment_lock(self.tree, os.getuid()):
-                        pass
-
-                # deployment_prewrite_guard safe_lock fails fast against held system lock
-                with self.assertRaises(PREWRITE_GUARD.GuardBusy):
-                    with PREWRITE_GUARD.safe_lock(self.sys_lock, wait_seconds=0):
-                        pass
 
                 # 02-unsetup main fails fast against held system lock
                 out = io.StringIO()
@@ -422,11 +347,6 @@ class K4CrossScriptSystemLockWorkflowTests(unittest.TestCase):
                 with self.assertRaises(deployment_lock.DeploymentLockError):
                     with deployment_lock.deployment_lock(self.tree):
                         pass
-                with self.assertRaises(PREWRITE_GUARD.GuardError):
-                    PREWRITE_GUARD._resolve_default_guard_lock(self.tree)
-                with self.assertRaises(PREWRITE_GUARD.GuardError):
-                    with PREWRITE_GUARD.safe_lock(Path(bad_override), wait_seconds=0):
-                        pass
                 with mock.patch.object(LOAD_MOD, "HTTP_ROOT", self.tree), \
                         mock.patch.object(LOAD_MOD, "_DEFAULT_DEPLOYMENT_LOCK", LOAD_MOD.DEPLOYMENT_LOCK):
                     with self.assertRaises(LOAD_MOD.LoadError):
@@ -439,12 +359,11 @@ class K4CrossScriptSystemLockWorkflowTests(unittest.TestCase):
         ready_marker = self.base / "guard.ready"
         release_marker = self.base / "guard.release"
         holder_code = (
-            "import importlib.util, os, sys, time\n"
+            "import sys, time\n"
             "from pathlib import Path\n"
-            f"spec = importlib.util.spec_from_file_location('g', {str(ROOT / 'tools/deployment_prewrite_guard.py')!r})\n"
-            "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\n"
-            f"lock_path = g._resolve_default_guard_lock(Path({str(self.tree)!r}))\n"
-            "with g.safe_lock(lock_path, wait_seconds=0):\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from tools import deployment_lock\n"
+            f"with deployment_lock.deployment_lock(Path({str(self.tree)!r})):\n"
             f"    Path({str(ready_marker)!r}).write_text('held', encoding='ascii')\n"
             "    deadline = time.monotonic() + 10.0\n"
             f"    while not Path({str(release_marker)!r}).exists() and time.monotonic() < deadline:\n"
