@@ -40,12 +40,31 @@ import threading
 import warnings
 
 VERSION = "ibsw-upgrade 2026-10-23"
-ENTRY = Path(__file__).resolve()
+_RAW_ENTRY = Path(os.path.abspath(__file__))
+ENTRY = _RAW_ENTRY.resolve()
 REPOSITORY = ENTRY.parents[3]
 TOOLS = REPOSITORY / "tools"
 for _root in (REPOSITORY, TOOLS):
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
+
+
+def _invocation_entry() -> Path:
+    if sys.argv and sys.argv[0]:
+        cand = Path(os.path.abspath(sys.argv[0]))
+        try:
+            if cand.exists() and cand.resolve() == ENTRY:
+                return cand
+        except OSError:
+            pass
+    return _RAW_ENTRY if _RAW_ENTRY.exists() else ENTRY
+
+
+def _launched_via_nvlink() -> bool:
+    if sys.argv and sys.argv[0]:
+        if "nvlink" in Path(os.path.abspath(sys.argv[0])).parts:
+            return True
+    return "nvlink" in _RAW_ENTRY.parts
 
 COMPONENTS = ("os", "bios", "cpld")
 EXIT_BAD_INPUT, EXIT_BUSY = 2, 75
@@ -226,6 +245,24 @@ class _Parser(argparse.ArgumentParser):
     option gets the closest real one) and the usage line, written to `out` (sys.stderr when None); no
     read-only-inspection prefix."""
 
+    _RETIRED_OPTIONS = {
+        "-v": "verbose flag -v/--verbose was retired in v3.1.22; standard clear output is always enabled",
+        "--verbose": "verbose flag -v/--verbose was retired in v3.1.22; standard clear output is always enabled",
+        "--force": "ambiguous --force was retired in v3.1.22; correct form: --allow-unhealthy (health-only override)",
+    }
+
+    def parse_known_args(self, args=None, namespace=None):
+        eff = list(sys.argv[1:] if args is None else args)
+        head = eff[:eff.index("--")] if "--" in eff else eff
+        if "-h" not in head and "--help" not in head:
+            for tok in head:
+                opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+                if opt in self._RETIRED_OPTIONS:
+                    usage = self.format_usage()
+                    print(f"ERROR: {self._RETIRED_OPTIONS[opt]}\n{usage}", end="", file=self.out or sys.stderr)
+                    raise _BadArguments(EXIT_BAD_INPUT)
+        return super().parse_known_args(eff, namespace)
+
     def error(self, message):
         import difflib
         import re
@@ -239,7 +276,7 @@ class _Parser(argparse.ArgumentParser):
             known = [option for action in self._actions if action.help != argparse.SUPPRESS
                      for option in action.option_strings]    # every real option, long forms too; never a hidden one
             unknown = dict.fromkeys(token.split("=", 1)[0] for token in message.split(": ", 1)[-1].split())
-            hints = [f"{close[0]} (upgrade.py has no {token})" for token in unknown    # 0.7: --apply gets no hint
+            hints = [f"{close[0]} (upgrade.py has no {token})" for token in unknown if token not in known    # 0.7: --apply gets no hint
                      for close in [[option for option in difflib.get_close_matches(token, known, cutoff=0.7)
                                     if option != token]] if close]    # a real option is never called missing
             form = ", ".join(hints) or "only the options in the usage line below (upgrade.py --help explains each)"
@@ -345,7 +382,7 @@ def _parse_credentials_fd(value):
 
 def parser(out=None):
     p = _Parser(prog="upgrade.py", allow_abbrev=False,
-                description="IB switch upgrade v2 (plan by default; --upgrade -y to change switches)")
+                description="IB/NVLink switch upgrade v2 (plan by default; --upgrade -y to change switches)")
     p.out = out
     mode = p.add_argument_group("mode")
     mode.add_argument("--plan", action="store_true", help="precheck and print the plan; never writes a switch (default)")
@@ -357,17 +394,26 @@ def parser(out=None):
     parts = p.add_argument_group("components (default: all three, in the order os -> bios -> cpld)")
     for name in COMPONENTS:
         parts.add_argument("--" + name, action="store_true", help=f"select {name.upper()}")
-    parts.add_argument("--all", "-A", action="store_true", help="select os, bios and cpld")
+    parts.add_argument("--all-components", dest="all", action="store_true", help="select os, bios and cpld")
+    parts.add_argument("--all", "-A", dest="all", action="store_true", help=argparse.SUPPRESS)
     parts.add_argument("--skip-canary", action="store_true", help="no canary switch per component")
-    parts.add_argument("--force", action="store_true", help="health-only override (the observation is still recorded)")
+    parts.add_argument("--allow-unhealthy", dest="force", action="store_true",
+                       help="health-only override (the observation is still recorded)")
     inputs = p.add_argument_group("inputs")
+    inputs.add_argument("--project-dir", dest="project_dir", metavar="DIR",
+                        help="project directory with 02-devices_config.csv and 01-global.yaml")
     inputs.add_argument("--project", help="project directory with 02-devices_config.csv and 01-global.yaml")
-    inputs.add_argument("--ib-csv", help="device CSV (default: project CSV or ib.csv next to this script)")
-    inputs.add_argument("--global", dest="global_path", help="01-global.yaml")
+    inputs.add_argument("--device-type", choices=("ib", "nvl"), default=None,
+                        help="filter switch family in CSV: ib (InfiniBand NVOS) or nvl (NVLink NVOS)")
+    inputs.add_argument("--devices-file", dest="ib_csv", metavar="PATH",
+                        help="device CSV file path (default: project CSV or ib.csv/nvsw.csv next to this script)")
+    inputs.add_argument("--ib-csv", dest="ib_csv", help="device CSV (default: project CSV or ib.csv next to this script)")
+    inputs.add_argument("--global-file", dest="global_path", metavar="FILE", help="01-global.yaml file path")
+    inputs.add_argument("--global", dest="global_path", help=argparse.SUPPRESS)
     inputs.add_argument("--devices", help="switches to work on, a comma list; each item is literal text with * "
                                           "(ew-leaf*), a digit range with both ends the same width (ew-leaf[001-039]) "
                                           "or a single-letter range, case-sensitive (ib-pod[a-d]); an item without "
-                                          "'.' is compared with the short host name (default: every IB row)")
+                                          "'.' is compared with the short host name (default: every IB/NVL row)")
     inputs.add_argument("--p2p", help="P2P XLSX/DOT/CSV with the eth0/mgmt links (default: p2p.xlsx in the project)")
     inputs.add_argument("--package-dir", help="override upgrade.package_dir")
     inputs.add_argument("--inventory-checked", action="store_true", help=argparse.SUPPRESS)
@@ -425,8 +471,29 @@ def _selected(args):
     return COMPONENTS if args.all or not picked else picked
 
 
+def _resolve_switch_family(args) -> tuple[str | None, str | None]:
+    via_nvlink = _launched_via_nvlink()
+    if args.device_type is not None:
+        if via_nvlink and args.device_type != "nvl":
+            return None, "nvlink/bringup/upgrade/upgrade.py only supports --device-type nvl"
+        return args.device_type, None
+    if via_nvlink:
+        return "nvl", None
+    if args.ib_csv and Path(args.ib_csv).name.casefold() == "nvsw.csv":
+        return "nvl", None
+    return "ib", None
+
+
 def _validate(args):
     problems = []
+    if getattr(args, "project_dir", None) and getattr(args, "project", None):
+        if os.path.abspath(args.project_dir) != os.path.abspath(args.project):
+            problems.append("cannot combine conflicting --project-dir and --project")
+    if getattr(args, "project_dir", None) and not getattr(args, "project", None):
+        args.project = args.project_dir
+    _fam, fam_problem = _resolve_switch_family(args)
+    if fam_problem:
+        problems.append(fam_problem)
     args.device_selector = None
     if args.devices is not None:            # R-003 (WP-8): the shared selector, before any project input is read
         from tools.hostname_ranges import SelectorError, parse_selector
@@ -588,11 +655,21 @@ def run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_facto
     return EXIT_BAD_INPUT
 
 
+def _identity_basis_label(device) -> str:
+    has_mac = bool(getattr(device, "mac", ""))
+    has_sn = bool(getattr(device, "sn", ""))
+    if has_mac and has_sn:
+        return "hostname+MAC+SN"
+    if has_sn:
+        return "hostname+SN"
+    return "hostname+MAC"
+
+
 def _pin_unknown_host_keys(args, devices, credentials, *, editor, run_id, connect, out):
     """v3.1.6 U7 (问题文件 §36.3; owner 11-20 P-06 (a)): before the run reads known_hosts, add the host key of
     each selected switch that has no entry at all (a pinned or @-marked address is never touched and never
     connected). The trust basis is the login: the presented key is written only after `hostname` and the eth0
-    MAC read over that session match the inventory; --plan only lists it. Returns (rows for
+    MAC/SN read over that session match the inventory; --plan only lists it. Returns (rows for
     host-key-pins.json, {hostname: reason} for the summary)."""
     import fleet_ssh as ssh
     import ibsw_device as ib
@@ -605,13 +682,18 @@ def _pin_unknown_host_keys(args, devices, credentials, *, editor, run_id, connec
                 continue
         except ssh.SshError:                    # a marker line: never an unknown key
             continue
+        basis = _identity_basis_label(device)
         row = dict(hostname=device.hostname, address=device.address, fingerprint=None)
         try:
             session, (key_type, blob, fingerprint) = connect(device, credentials)
             row["fingerprint"] = fingerprint
             with session:
                 identity = session.run("hostname; cat /sys/class/net/eth0/address")
-                ib.check_identity({"identity": (identity.rc, identity.stdout, identity.stderr)}, device)
+                id_items = {"identity": (identity.rc, identity.stdout, identity.stderr)}
+                if getattr(device, "sn", ""):
+                    platform = session.run("nv show platform")
+                    id_items["platform"] = (platform.rc, platform.stdout, platform.stderr)
+                ib.check_identity(id_items, device)
         except ssh.SshError as error:
             row.update(state="NOT_PINNED", reason="CONNECT_" + error.code)
         except ib.DeviceError as error:
@@ -619,7 +701,7 @@ def _pin_unknown_host_keys(args, devices, credentials, *, editor, run_id, connec
             if error.code == "DEVICE_IDENTITY_MISMATCH":
                 review[device.hostname] = error.code
         else:
-            row.update(key_type=key_type, basis="hostname+MAC")
+            row.update(key_type=key_type, basis=basis)
             if args.upgrade:                    # --upgrade --yes is the authorization
                 record = login_path.pin_unknown_host_key(device.address, key_type, blob, fingerprint, editor,
                                                          before_write=lambda: None, hostname=device.hostname,
@@ -630,7 +712,7 @@ def _pin_unknown_host_keys(args, devices, credentials, *, editor, run_id, connec
             else:
                 row["state"] = "WOULD_PIN"
         verb = {"PINNED": "pinned", "WOULD_PIN": "would pin"}.get(row["state"], "not pinned")
-        tail = "basis=hostname+MAC" if row["state"] != "NOT_PINNED" else row["reason"]
+        tail = f"basis={basis}" if row["state"] != "NOT_PINNED" else row["reason"]
         print(f"[HOSTKEY] {verb} {device.hostname} {device.address} {row['fingerprint'] or '-'} {tail}", file=out)
         rows.append(row)
     return rows, review
@@ -688,10 +770,14 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
     evidence = fleet_engine.Evidence(run_dir)
     print(f"[RUN] evidence: {run_dir.resolve()}", file=out, flush=True)
     evidence.write("plan.json", plan)
+    basis = _identity_basis_label(device)
+    exp_id = dict(hostname=device.hostname, eth0_mac=device.mac)
+    if getattr(device, "sn", ""):
+        exp_id["sn"] = device.sn
     record = dict(hostname=device.hostname, address=device.address, known_hosts=str(editor.path),
                   old_fingerprints=sorted(old), key_type=None, new_fingerprint=None,
-                  verification="operator-forced-unverified", basis="hostname+MAC",
-                  identity=dict(expected=dict(hostname=device.hostname, eth0_mac=device.mac), observed=None),
+                  verification="operator-forced-unverified", basis=basis,
+                  identity=dict(expected=exp_id, observed=None),
                   result="NOT_REFRESHED", reason=None, hint=REFRESH_HINT)
     edits = []                              # "removed" when D3 is about to remove the old lines, then "appended"
     phase = ["login"]                       # R-S3: "known_hosts" while the file is read or edited, else "login"
@@ -699,8 +785,18 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
     def check(session):
         identity = session.run("hostname; cat /sys/class/net/eth0/address")
         lines = identity.stdout.decode("ascii", "replace").splitlines() + ["", ""]
-        record["identity"]["observed"] = dict(hostname=lines[0].strip(), eth0_mac=lines[1].strip().lower())
-        ib.check_identity({"identity": (identity.rc, identity.stdout, identity.stderr)}, device)
+        obs_dict = dict(hostname=lines[0].strip(), eth0_mac=lines[1].strip().lower())
+        id_items = {"identity": (identity.rc, identity.stdout, identity.stderr)}
+        if getattr(device, "sn", ""):
+            platform = session.run("nv show platform")
+            id_items["platform"] = (platform.rc, platform.stdout, platform.stderr)
+            from ibsw_upgrade_contract import parse_platform_serial_number
+            try:
+                obs_dict["sn"] = parse_platform_serial_number(platform.stdout)
+            except ValueError:
+                obs_dict["sn"] = ""
+        record["identity"]["observed"] = obs_dict
+        ib.check_identity(id_items, device)
 
     def retry():                            # after D3 removed the old lines: append, read the pins again, log in again
         editor.append(device.address, record["key_type"], blob)
@@ -746,7 +842,7 @@ def _refresh_host_key(device, credentials, *, pins, editor, connect, open_pinned
     new, where = record["new_fingerprint"] or "-", f"{device.hostname} {device.address}"
     if record["result"] == "REFRESHED":
         print(f"[HOSTKEY] refreshed {where} {','.join(record['old_fingerprints'])} -> {new} "
-              f"known_hosts={editor.path} verification={record['verification']} basis=hostname+MAC", file=out)
+              f"known_hosts={editor.path} verification={record['verification']} basis={basis}", file=out)
     elif record["result"] == "UNCHANGED":
         print(f"[HOSTKEY] unchanged {where} {new} is already pinned; nothing was written", file=out)
     elif record["result"] == "NOT_VERIFIED":
@@ -798,8 +894,72 @@ def _read_credentials_pipe(fd, out, *, direct, scp_pull):
     return None
 
 
+def _nvsw_oob_relay_groups(p2p: Path, names: list[str], *, project: Path, csv_path: Path):
+    import fleet_distribution as dist
+    from tools import device_identity
+    from ztp.tools import p2p_standardize
+    aliases = device_identity.read_device_aliases(
+        project / device_identity.DEVICE_ALIASES_FILENAME,
+        allow_missing=True,
+        strict_header=True,
+    )
+    rules_dir = project / "p2p-rules"
+    inv_p = rules_dir / "01-inventory.log"
+    pm_p = rules_dir / "02-port-mapping.log"
+    sp_p = rules_dir / "03-splitter.log"
+    resolved = p2p_standardize.resolve_oob_bindings(
+        p2p,
+        names,
+        devices_csv_path=csv_path,
+        aliases=aliases,
+        inventory_path=inv_p if inv_p.is_file() else None,
+        port_map_path=pm_p if pm_p.is_file() else None,
+        splitter_path=sp_p if sp_p.is_file() else None,
+    )
+    groups: dict[str, str] = {}
+    unconfirmed: list[str] = []
+    for name in names:
+        binding = resolved.get(name)
+        if binding is not None and binding.relay_group:
+            groups[name] = binding.relay_group
+        else:
+            groups[name] = dist.UNKNOWN_GROUP
+            unconfirmed.append(name)
+    notes: list[str] = []
+    if unconfirmed:
+        from tools.hostname_ranges import compress
+        notes.append(
+            f"{len(unconfirmed)} switch(es) have no confirmed rack+OOB binding; pulling directly from server: "
+            + ", ".join(compress(unconfirmed))
+        )
+    return groups, notes
+
+
+def _compare_nvl_subset(subset_path: Path, master_path: Path) -> list:
+    from types import SimpleNamespace
+    from tools import devices_csv
+    if os.path.samefile(subset_path.resolve(), master_path.resolve()):
+        return []
+    cols = ("hostname", "type", "template", "eth0_ip", "eth0_netmask", "eth0_gw", "eth0_mac", "sn", "config_method")
+    sub_rows = {r.hostname.casefold(): r for r in devices_csv.read_columns(subset_path, columns=cols, types=("nvl",))}
+    mas_rows = {r.hostname.casefold(): r for r in devices_csv.read_columns(master_path, columns=cols, types=("nvl",))}
+    diffs = []
+    for key in sorted(set(sub_rows) | set(mas_rows)):
+        if key not in sub_rows:
+            diffs.append(SimpleNamespace(hostname=mas_rows[key].hostname, column="row", subset_value="MISSING", master_value="PRESENT", kind="missing_in_subset"))
+        elif key not in mas_rows:
+            diffs.append(SimpleNamespace(hostname=sub_rows[key].hostname, column="row", subset_value="PRESENT", master_value="MISSING", kind="extra_in_subset"))
+        else:
+            sr, mr = sub_rows[key], mas_rows[key]
+            for c in cols:
+                if sr[c] != mr[c]:
+                    diffs.append(SimpleNamespace(hostname=sr.hostname, column=c, subset_value=str(sr[c]), master_value=str(mr[c]), kind="value_mismatch"))
+    return diffs
+
+
 def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
          link_run=None, timings=None, home=None, presented_connector=None, stdout=None, _identity_project=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
         args = parser(out).parse_args(argv)
     except _BadArguments:                   # I-001: already written to `out`
@@ -811,6 +971,11 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         for problem in problems:
             print("ERROR: " + problem, file=out)
         return EXIT_BAD_INPUT
+    family, _ = _resolve_switch_family(args)
+    assert family in ("ib", "nvl")
+    head_tokens = raw_argv[:raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    if family == "nvl" and not any(t == "--relay-fanout" or t.startswith("--relay-fanout=") for t in head_tokens):
+        args.relay_fanout = 8
     fd_password = fd_scp_password = None
     if args.credentials_fd is not None:
         replies = _read_credentials_pipe(args.credentials_fd, out, direct=_direct_fd_mode(args),
@@ -853,45 +1018,67 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     selected = _selected(args)
     from project_contract import ActiveProjectPointerError, active_project_dir, yaml
     try:
-        project = (Path(args.project).resolve() if args.project else
-                   _identity_project if _identity_project is not None else active_project_dir(REPOSITORY))
-    except ActiveProjectPointerError as error:
+        if args.project:
+            project = Path(args.project).resolve()
+        elif _identity_project is not None:
+            project = _identity_project
+        else:
+            pf_cand = _invocation_entry().parent / "project-files"
+            if os.path.lexists(pf_cand):
+                import project_loader
+                project = project_loader.resolve_project_dir(caller_file=_invocation_entry(), http_root=REPOSITORY)
+            else:
+                project = active_project_dir(REPOSITORY)
+    except (ActiveProjectPointerError, ValueError) as error:
         print(f"ERROR: {error}", file=out)
         return EXIT_BAD_INPUT
     if project is None:
-        print("ERROR: no active project; run setup or use --project", file=out)
+        print("ERROR: no active project; run setup or use --project / --project-dir", file=out)
         return EXIT_BAD_INPUT
     args.project = str(project)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ") + "_upgrade_" + secrets.token_hex(16)
-    csv_path = args.ib_csv or (str(project / "ib.csv") if (project / "ib.csv").exists() else None)
+    subset_name = "nvsw.csv" if family == "nvl" else "ib.csv"
+    csv_path = args.ib_csv or (str(project / subset_name) if (project / subset_name).exists() else None)
     try:
         paths = plan_input_paths(str(ENTRY), cwd=os.getcwd(), run_id=run_id, project=args.project,
-                                 csv_path=csv_path, global_path=args.global_path)
+                                 csv_path=csv_path, global_path=args.global_path, family=family)
     except ValueError as error:
         reason = ("explicit project input cannot silently use foreign source" if
                   str(error) == "explicit project input cannot silently use foreign source" else "invalid input path")
         print(f"ERROR: {reason}: {csv_path or project}; {args.global_path or project}", file=out)
         return EXIT_BAD_INPUT
-    if not args.inventory_checked and (args.ib_csv or (project / "ib.csv").exists()):
-        from tools.inventory_subset import compare
+    if not args.inventory_checked and (args.ib_csv or (project / subset_name).exists()):
         master_csv = project / "02-devices_config.csv"
-        try:
-            mismatches = compare(paths.csv_path, master_csv)
-        except (OSError, UnicodeError, csv.Error, IndexError):
-            # M4's reader owns no CLI; malformed encoding/CSV rows are input
-            # errors at this boundary, not device or engine exceptions.
-            print(f"ERROR: cannot read or parse inventory comparison inputs: {paths.csv_path}; {master_csv}", file=out)
-            return EXIT_BAD_INPUT
-        for item in mismatches:
-            print(f"INVENTORY MISMATCH: {item.hostname}; {item.column}; ib.csv={item.subset_value}; "
-                  f"02={item.master_value}; {item.kind}", file=out)
-        if mismatches:
-            return EXIT_BAD_INPUT
+        if family == "nvl":
+            try:
+                mismatches = _compare_nvl_subset(Path(paths.csv_path), master_csv)
+            except (OSError, UnicodeError, csv.Error, ValueError, IndexError):
+                print(f"ERROR: cannot read or parse inventory comparison inputs: {paths.csv_path}; {master_csv}", file=out)
+                return EXIT_BAD_INPUT
+            for item in mismatches:
+                print(f"INVENTORY MISMATCH: {item.hostname}; {item.column}; nvsw.csv={item.subset_value}; "
+                      f"02={item.master_value}; {item.kind}", file=out)
+            if mismatches:
+                return EXIT_BAD_INPUT
+        else:
+            from tools.inventory_subset import compare
+            try:
+                mismatches = compare(paths.csv_path, master_csv)
+            except (OSError, UnicodeError, csv.Error, IndexError):
+                # M4's reader owns no CLI; malformed encoding/CSV rows are input
+                # errors at this boundary, not device or engine exceptions.
+                print(f"ERROR: cannot read or parse inventory comparison inputs: {paths.csv_path}; {master_csv}", file=out)
+                return EXIT_BAD_INPUT
+            for item in mismatches:
+                print(f"INVENTORY MISMATCH: {item.hostname}; {item.column}; ib.csv={item.subset_value}; "
+                      f"02={item.master_value}; {item.kind}", file=out)
+            if mismatches:
+                return EXIT_BAD_INPUT
     try:
         csv_text = Path(paths.csv_path).read_text(encoding="utf-8-sig")
         global_text = Path(paths.global_path).read_text(encoding="utf-8-sig")
-        inventory = snapshot_inventory(csv_text, global_text)
-        # I-007 rule 5 (H10a-O8 (a)): short names are unique over every IB row, checked before any selection
+        inventory = snapshot_inventory(csv_text, global_text, family=family)
+        # I-007 rule 5 (H10a-O8 (a)): short names are unique over every IB/NVL row, checked before any selection
         clashes = duplicate_short_names([device.hostname for device in inventory.devices + inventory.blocked_devices])
         snapshot = inventory
         if not clashes and args.device_selector is not None:
@@ -926,7 +1113,7 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
             policy_document["common"]["mgmt"]["http"]["address"] = endpoints[0].host
     try:
         policy = normalize_upgrade(policy_document, selected=selected, method="local" if args.method == "push" else
-                                   args.method, package_dir=args.package_dir)
+                                   args.method, package_dir=args.package_dir, family=family)
     except ValueError:
         print(f"ERROR: invalid upgrade configuration: {paths.global_path}", file=out)
         return EXIT_BAD_INPUT
@@ -988,17 +1175,26 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
 
     p2p = Path(args.p2p) if args.p2p else Path(paths.project or ENTRY.parent) / "p2p.xlsx"
     if p2p.is_file():
-        setup = dist._p2p_module()
-        try:
-            groups, notes = dist.oob_groups(p2p, names, module=setup)
-        except (setup.SetupError, setup.ET.ParseError, csv.Error, setup.zipfile.BadZipFile):
-            print(f"ERROR: invalid P2P input: {p2p}", file=out)
-            return EXIT_BAD_INPUT
+        if family == "nvl" and p2p.suffix.casefold() == ".xlsx":
+            try:
+                groups, notes = _nvsw_oob_relay_groups(p2p, names, project=Path(args.project), csv_path=Path(paths.csv_path))
+            except Exception:
+                print(f"ERROR: invalid P2P input: {p2p}", file=out)
+                return EXIT_BAD_INPUT
+        else:
+            setup = dist._p2p_module()
+            try:
+                groups, notes = dist.oob_groups(p2p, names, module=setup)
+            except (setup.SetupError, setup.ET.ParseError, csv.Error, setup.zipfile.BadZipFile):
+                print(f"ERROR: invalid P2P input: {p2p}", file=out)
+                return EXIT_BAD_INPUT
     elif args.p2p:
         print(f"ERROR: P2P input unreadable: {p2p}", file=out)
         return EXIT_BAD_INPUT
     else:
-        groups, notes = {name: dist.UNKNOWN_GROUP for name in names}, [f"no P2P file ({p2p}); every switch relays from any holder"]
+        msg = (f"no P2P file ({p2p}); switches pull directly from server"
+               if family == "nvl" else f"no P2P file ({p2p}); every switch relays from any holder")
+        groups, notes = {name: dist.UNKNOWN_GROUP for name in names}, [msg]
     for note in notes:
         print("[GROUPS] WARN " + note, file=out)
     sizes = {}
@@ -1197,10 +1393,13 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         relay_fanout=args.relay_fanout, relay_transfers=args.relay_transfers, method=args.method,
         progress_seconds=args.progress_seconds, password_given=password is not None,
         **({"timings": timings} if timings is not None else {}))
-    engine = ib.IbEngine(devices, ib.IbFamily(policy, push=args.method == "push"), ops, options, evidence,
-                         out=out,
-                         blocked_inputs=snapshot.blocked_devices, service_issues=service_issues,
-                         locked_inputs=locked_inputs, watched_inputs=watched_inputs, review_inputs=pin_review,
+    family_adapter = (ib.NvswFamily(policy, push=args.method == "push") if family == "nvl"
+                      else ib.IbFamily(policy, push=args.method == "push"))
+    engine_cls = ib.NvswEngine if family == "nvl" else ib.IbEngine
+    engine = engine_cls(devices, family_adapter, ops, options, evidence,
+                        out=out,
+                        blocked_inputs=snapshot.blocked_devices, service_issues=service_issues,
+                        locked_inputs=locked_inputs, watched_inputs=watched_inputs, review_inputs=pin_review,
             packages_ready=ops.bind_available_packages, routes_path=run_dir.parent / 'canary-routes.jsonl',
             former_roots=(run_dir.parent.parent / FORMER_RUN_DIRECTORY_NAME,))   # G9 recheck across the A6 rename
     interrupts = []
@@ -1270,17 +1469,23 @@ def main():
     # I-006 (v3.1.2 WP-10): before the runtime guard or any prompt, root re-runs as the operator (the owner of
     # the project directory); another account's run is refused.  No project (no --project, no pointer): unchanged.
     if not operator_identity.skips_identity(argv):
-        project = parser().parse_args(argv).project
+        parsed_pre = parser().parse_args(argv)
+        project = parsed_pre.project_dir or parsed_pre.project
         if project is None:
             from project_pointer import ActiveProjectPointerError, active_project_dir
             try:
-                project = active_project_dir(REPOSITORY)
-            except ActiveProjectPointerError as error:
+                pf_cand = _invocation_entry().parent / "project-files"
+                if os.path.lexists(pf_cand):
+                    import project_loader
+                    project = project_loader.resolve_project_dir(caller_file=_invocation_entry(), http_root=REPOSITORY)
+                else:
+                    project = active_project_dir(REPOSITORY)
+            except (ActiveProjectPointerError, ValueError) as error:
                 print(f"ERROR: {error}", file=sys.stderr)
                 return EXIT_BAD_INPUT
             if fd_direct:
                 if project is None:
-                    print("ERROR: no active project; run setup or use --project", file=sys.stderr)
+                    print("ERROR: no active project; run setup or use --project / --project-dir", file=sys.stderr)
                     return EXIT_BAD_INPUT
                 fd_active_project = project  # Run against the project whose operator is checked below.
         if project is not None:
@@ -1288,6 +1493,11 @@ def main():
             if identity.refusal is not None:
                 print("ERROR: " + identity.refusal, file=sys.stderr)
                 return EXIT_BAD_INPUT
+            child_argv = (
+                ["--device-type", "nvl", *argv]
+                if _launched_via_nvlink() and not any(a == "--device-type" or a.startswith("--device-type=") for a in argv)
+                else argv
+            )
             if operator_identity.needs_reexec(identity):
                 if fd_direct:
                     bootstrap = _fd_operator_bootstrap() if identity.operator is not None else None
@@ -1295,7 +1505,7 @@ def main():
                         print("ERROR: start the FD operation as the project operator; no descriptor sent across identity",
                               file=sys.stderr)
                         return EXIT_BAD_INPUT
-                    bound = ["--project", str(fd_active_project), *argv] if fd_active_project is not None else argv
+                    bound = ["--project", str(fd_active_project), *child_argv] if fd_active_project is not None else child_argv
                     try:
                         return operator_identity.run_as_operator(identity.operator, ENTRY, bound,
                                                                  interpreter=(bootstrap, "-I", "-B"),
@@ -1305,7 +1515,7 @@ def main():
                         return EXIT_BAD_INPUT
                     finally:
                         os.close(args.credentials_fd)
-                operator_identity.exec_as_operator(identity.operator, ENTRY, argv)
+                operator_identity.exec_as_operator(identity.operator, ENTRY, child_argv)
             if fd_direct and identity.action != "self":
                 # A root-parent marker suppresses a second switch; it is not proof we are the operator.
                 print("ERROR: start the FD operation as the project operator", file=sys.stderr)
@@ -1313,7 +1523,12 @@ def main():
             print(identity.banner, file=sys.stderr)
     if fd_direct:
         if _runtime_problems(metadata.version):
-            bound = ["--project", str(fd_active_project), *argv] if fd_active_project is not None else argv
+            child_argv = (
+                ["--device-type", "nvl", *argv]
+                if _launched_via_nvlink() and not any(a == "--device-type" or a.startswith("--device-type=") for a in argv)
+                else argv
+            )
+            bound = ["--project", str(fd_active_project), *child_argv] if fd_active_project is not None else child_argv
             return _run_fd_in_operator_venv(bound, args.credentials_fd)
     elif _reexec_in_runtime_venv(argv) == "NO_CANDIDATE":
         return EXIT_BAD_INPUT

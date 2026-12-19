@@ -20,13 +20,15 @@ import shlex
 from typing import Optional
 
 from project_contract import (
-    detect_global_schema_version, normalize_redundancy_mac,
+    DEFAULT_IBSW_PACKAGE_DIR,
+    detect_global_schema_version, normalize_ib_bios_package, normalize_redundancy_mac,
     parse_device_csv_layout, safe_load_global_yaml,
     require_device_csv_row_width, validate_service_endpoint,
     validate_optional_ib_upgrade,
     _ibsw_mapping as _mapping, _ibsw_version as _version,
     _ibsw_version_key as _version_key, _ibsw_file as _file,
     _ibsw_root as _root, _ibsw_subdir as _subdir, _ibsw_ib as _ib,
+    _ibsw_ssd_version as _ssd_version,
     _ibsw_cpld_targets as _cpld_targets,
     _ibsw_validate_upgrade as _validate_upgrade,
 )
@@ -37,7 +39,8 @@ import sys as _sys  # noqa: E402
 from pathlib import Path as _Path  # noqa: E402
 if str(_Path(__file__).resolve().parents[1]) not in _sys.path:
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
-from tools.device_identity import normalize_mac  # noqa: E402
+from tools.device_identity import normalize_mac, normalize_sn  # noqa: E402
+from tools import devices_csv as _devices_csv  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -374,6 +377,8 @@ class UpgradePolicy:
     os_stages: tuple[tuple[int, ...], ...] = ()
     bios_target_version: Optional[str] = None
     bios_auto_update: bool = False
+    family: str = "ib"
+    cpld_package: Optional[Package] = None
 
     @property
     def effective_bios_version(self) -> Optional[str]:
@@ -385,12 +390,134 @@ class UpgradePolicy:
     def has_bios_policy(self) -> bool:
         return self.effective_bios_version is not None
 
+    @property
+    def has_cpld_policy(self) -> bool:
+        if self.family == "nvl":
+            return self.cpld_package is not None and bool(self.cpld_targets)
+        return self.cpld_burn is not None and self.cpld_refresh is not None and bool(self.cpld_targets)
+
+
+def _nvl_family(document):
+    _mapping(document, "global")
+    switches = document.get("switches")
+    if not isinstance(switches, list):
+        raise ValueError("switches must be list")
+    seen = set()
+    nvl = None
+    for section in switches:
+        if not isinstance(section, dict) or len(section) != 1:
+            raise ValueError("switches entry must contain one family")
+        fam, config = next(iter(section.items()))
+        if fam in seen:
+            raise ValueError("duplicate switch family")
+        seen.add(fam)
+        _mapping(config, f"switches.{fam}")
+        if fam == "nvl":
+            nvl = config
+    return nvl
+
+
+def _parse_nvsw_cpld_targets(file: str, raw_targets: object = None, raw_version: object = None) -> tuple[tuple[str, str], ...]:
+    if not file.endswith((".vme", ".bin", ".fwpkg")):
+        raise ValueError("NVSW CPLD filename must end with .vme, .bin, or .fwpkg")
+    parsed: dict[str, str] = {}
+    for identifier, revision in re.findall(r"(CPLD[0-9]+)_(REV[0-9]+)", file):
+        if identifier in parsed and parsed[identifier] != revision:
+            raise ValueError("conflicting revision for repeated CPLD ID in filename")
+        parsed[identifier] = revision
+
+    explicit: dict[str, str] = {}
+    if raw_version is not None:
+        if not isinstance(raw_version, str) or not raw_version.strip():
+            raise ValueError("NVSW CPLD version must be non-empty string")
+        for token in re.split(r"[+;,\s]+", raw_version.strip()):
+            if not token:
+                continue
+            m = re.fullmatch(r"(CPLD[0-9]+)_(REV[0-9]+)", token)
+            if m is None:
+                raise ValueError("invalid NVSW CPLD target token")
+            if m.group(1) in explicit and explicit[m.group(1)] != m.group(2):
+                raise ValueError("conflicting NVSW CPLD target revision")
+            explicit[m.group(1)] = m.group(2)
+    if raw_targets is not None:
+        if isinstance(raw_targets, dict):
+            for k, v in raw_targets.items():
+                pair = f"{k}_{v}" if re.fullmatch(r"CPLD[0-9]+", str(k)) and re.fullmatch(r"REV[0-9]+", str(v)) else str(v)
+                m = re.fullmatch(r"(CPLD[0-9]+)_(REV[0-9]+)", pair)
+                if m is None:
+                    raise ValueError("invalid NVSW CPLD targets mapping entry")
+                if m.group(1) in explicit and explicit[m.group(1)] != m.group(2):
+                    raise ValueError("conflicting NVSW CPLD target revision")
+                explicit[m.group(1)] = m.group(2)
+        elif isinstance(raw_targets, list) and raw_targets:
+            for item in raw_targets:
+                m = re.fullmatch(r"(CPLD[0-9]+)_(REV[0-9]+)", str(item))
+                if m is None:
+                    raise ValueError("invalid NVSW CPLD targets list entry")
+                if m.group(1) in explicit and explicit[m.group(1)] != m.group(2):
+                    raise ValueError("conflicting NVSW CPLD target revision")
+                explicit[m.group(1)] = m.group(2)
+        else:
+            raise ValueError("NVSW CPLD targets must be mapping or non-empty list")
+
+    if parsed and explicit and parsed != explicit:
+        raise ValueError("NVSW CPLD filename and explicit targets conflict")
+    combined = explicit or parsed
+    if not combined:
+        raise ValueError("NVSW CPLD ID/revision targets required")
+    return tuple(sorted(combined.items()))
+
+
+def _validate_nvl_upgrade(nvl: dict, *, default_package_dir: Optional[str] = None):
+    final = _version(nvl.get("version"))
+    upgrade = _mapping(nvl.get("upgrade"), "nvl.upgrade", {"package_dir", "packages"})
+    fallback_root = DEFAULT_IBSW_PACKAGE_DIR if default_package_dir is None else default_package_dir
+    root = _root(upgrade.get("package_dir", fallback_root))
+    packages = _mapping(upgrade.get("packages"), "packages", {"os", "bios", "cpld", "ssd"})
+    validated: dict[str, object] = {}
+    if "os" in packages:
+        synthetic_ib = {"version": nvl.get("version"), "upgrade": {"package_dir": root, "packages": {"os": packages["os"]}}}
+        _, _, ib_os_val = _validate_upgrade(synthetic_ib, default_package_dir=fallback_root)
+        validated["os"] = ib_os_val["os"]
+        if "os_stages" in ib_os_val:
+            validated["os_stages"] = ib_os_val["os_stages"]
+    if "bios" in packages:
+        validated["bios"] = normalize_ib_bios_package(packages["bios"])
+    if "cpld" in packages:
+        raw_cpld = _mapping(packages["cpld"], "nvl.cpld")
+        if "burn" in raw_cpld or "refresh" in raw_cpld:
+            raise ValueError("NVSW CPLD uses single-entry CPLD1 whole-group package, not IB burn/refresh")
+        cpld = _mapping(raw_cpld, "nvl.cpld", {"sub_dir", "file", "version", "targets"})
+        subdir = _subdir(cpld.get("sub_dir", ""))
+        file = _file(cpld.get("file"))
+        targets = _parse_nvsw_cpld_targets(file, cpld.get("targets"), cpld.get("version"))
+        validated["cpld"] = (file, subdir, targets)
+    if "ssd" in packages:
+        ssd = _mapping(packages["ssd"], "ssd", {"version", "file", "sub_dir"})
+        validated["ssd"] = _ssd_version(ssd.get("version"))
+    return final, root, validated
+
+
+def validate_optional_nvl_upgrade(document: dict):
+    _mapping(document, "global")
+    switches = document.get("switches")
+    entries = switches if isinstance(switches, list) else (switches,)
+    declared = any(
+        isinstance(entry, dict) and isinstance(entry.get("nvl"), dict)
+        and "upgrade" in entry["nvl"]
+        for entry in entries
+    )
+    if not declared:
+        return None
+    return _validate_nvl_upgrade(_nvl_family(document))
+
 
 def load_global_text(text: str) -> dict:
     document = safe_load_global_yaml(text)
     if not isinstance(document, dict):
         raise ValueError("global must be mapping")
     validate_optional_ib_upgrade(document)
+    validate_optional_nvl_upgrade(document)
     return document
 
 
@@ -402,13 +529,15 @@ class InputPaths:
     output_path: str
 
 
-def plan_input_paths(entry, *, cwd, run_id, project=None, csv_path=None, global_path=None):
+def plan_input_paths(entry, *, cwd, run_id, project=None, csv_path=None, global_path=None, family="ib"):
     """Plan lexical locations only. No active-project lookup or filesystem IO.
 
     A future filesystem admission layer must pin actual descriptors, resolve
     managed aliases and enforce same-project identities before these paths are
     usable. Caller-supplied run_id is NOT proof of unique/exclusive creation.
     """
+    if family not in {"ib", "nvl"}:
+        raise ValueError("supported switch families: ib, nvl")
     if not isinstance(cwd, str) or not cwd.startswith("/"):
         raise ValueError("explicit absolute caller cwd required")
     if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", run_id):
@@ -420,7 +549,8 @@ def plan_input_paths(entry, *, cwd, run_id, project=None, csv_path=None, global_
     entry_dir = PurePosixPath(absolute(entry)).parent
     project_root = PurePosixPath(absolute(project)) if project is not None else None
     root = project_root or entry_dir
-    chosen_csv = PurePosixPath(absolute(csv_path)) if csv_path is not None else root / ("02-devices_config.csv" if project_root else "ib.csv")
+    default_local_csv = "nvsw.csv" if family == "nvl" else "ib.csv"
+    chosen_csv = PurePosixPath(absolute(csv_path)) if csv_path is not None else root / ("02-devices_config.csv" if project_root else default_local_csv)
     chosen_global = PurePosixPath(absolute(global_path)) if global_path is not None else root / "01-global.yaml"
     if project_root:
         for selected in (chosen_csv, chosen_global):
@@ -439,6 +569,21 @@ class InventoryDevice:
     hostname: str
     address: str
     mac: str
+    sn: str = ""
+
+    @property
+    def identity_mode(self) -> str:
+        if self.mac and self.sn:
+            return "mac+sn"
+        if self.mac:
+            return "mac"
+        if self.sn:
+            return "sn"
+        return "pending"
+
+    @property
+    def identity_token(self) -> str:
+        return self.mac if self.mac else f"SN:{self.sn}"
 
 
 @dataclass(frozen=True)
@@ -458,43 +603,60 @@ class InventorySnapshot:
     blocked_devices: tuple[InventoryInputIssue, ...] = ()
 
 
-def snapshot_inventory(csv_text: str, global_text: str) -> InventorySnapshot:
+def snapshot_inventory(csv_text: str, global_text: str, *, family: str = "ib") -> InventorySnapshot:
     """Freeze supplied text and target identities; never reopen source paths.
 
-    CSV identity fields describe expectations, not authenticated device facts.
-    legacy lists with no approved MAC authority are intentionally unsupported.
+    Integrates `tools/devices_csv.py` (REQ25) and lifts `ETH0_MAC_MISSING` when
+    a valid hardware `sn` is declared (`bool(eth0_mac or sn)`, REQ24 §8.2 #6).
     """
+    if family not in {"ib", "nvl"}:
+        raise ValueError("supported inventory families: ib, nvl")
     if not isinstance(csv_text, str) or not isinstance(global_text, str) or max(len(csv_text), len(global_text)) > 4 * 1024 * 1024:
         raise ValueError("bounded text inputs required")
     document = load_global_text(global_text)
     schema = detect_global_schema_version(document)
     devices, blocked_devices = [], []
-    seen_names, seen_addresses, seen_macs = set(), set(), set()
+    seen_names, seen_addresses, seen_macs, seen_sns = set(), set(), set(), set()
     try:
         reader = csv.reader(io.StringIO(csv_text), strict=True)
         header = next(reader, None)
         if header is None:
             raise ValueError("CSV header required")
-        parse_device_csv_layout(header, schema)
-        for lineno, row in enumerate(reader, 2):
-            if not row or all(not cell.strip() for cell in row):
+        layout = parse_device_csv_layout(header, schema)
+        ext_indices = dict(getattr(layout, "extension_indices", None) or {})
+        has_source_metadata = bool(getattr(layout, "has_source_metadata", False))
+        sn_idx = ext_indices.get("sn")
+        for lineno, raw_row in enumerate(reader, 2):
+            if not raw_row or all(not cell.strip() for cell in raw_row):
                 continue
-            require_device_csv_row_width(row, len(header), schema, lineno=lineno)
+            row_type_probe = raw_row[1].strip().casefold() if len(raw_row) >= 2 else ""
+            if row_type_probe.startswith("server") and not has_source_metadata:
+                row = _devices_csv.pad_or_validate_csv_row(
+                    raw_row, header_width=len(header), has_source_metadata=False, lineno=lineno,
+                )
+            else:
+                require_device_csv_row_width(raw_row, len(header), schema, lineno=lineno)
+                row = list(raw_row)
             if len(row) < 2:
                 raise ValueError("CSV type column required")
-            if row[1].strip().casefold() != "ib":
+            row_type = row[1].strip().casefold()
+            raw_sn = row[sn_idx].strip() if (sn_idx is not None and sn_idx < len(row)) else ""
+            if row_type != family:
+                if raw_sn and raw_sn.casefold() not in _devices_csv.CSV_NA_WORDS:
+                    other_sn = normalize_sn(raw_sn, allow_empty=True)
+                    if other_sn:
+                        if other_sn in seen_sns:
+                            raise ValueError("duplicate IB target identity/address")
+                        seen_sns.add(other_sn)
                 continue
             if len(row) < 7:
                 raise ValueError("IB row must contain all necessary identity columns through eth0_mac")
             hostname = row[0].strip()
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", hostname) or hostname.casefold() == "na":
                 raise ValueError("explicit safe expected hostname required")
-            # Only these two expected per-device field failures are isolated.
-            # Schema, shared sources and ambiguous duplicate identities remain
-            # batch refusals. Never invent a MAC or admit a malformed endpoint.
             reasons = []
-            address, mac = None, None
-            missing = {"", "na", "n/a", "none", "null"}
+            address, mac, sn = None, "", ""
+            missing = {"", "na", "n/a", "none", "null", "-"}
             raw_address, raw_mac = row[3].strip(), row[6].strip()
             if raw_address.casefold() in missing:
                 reasons.append("ETH0_IP_MISSING")
@@ -503,35 +665,50 @@ def snapshot_inventory(csv_text: str, global_text: str) -> InventorySnapshot:
                     address = validate_service_endpoint(raw_address, field="IB eth0_ip").host
                 except ValueError:
                     reasons.append("ETH0_IP_INVALID")
+            mac_invalid = False
             try:                                    # M4 first (v3.1.9 A6, O2): one MAC rule with setup and load
                 spelled = normalize_mac(raw_mac)
             except ValueError:
                 spelled = None
+                mac_invalid = True
                 reasons.append("ETH0_MAC_INVALID")
-            if spelled == "":
-                reasons.append("ETH0_MAC_MISSING")
-            elif spelled:
+            if spelled:
                 try:
                     mac = normalize_redundancy_mac(spelled, label="IB eth0_mac")
                 except ValueError:
+                    mac = ""
+                    mac_invalid = True
                     reasons.append("ETH0_MAC_INVALID")
+            sn_invalid = False
+            if raw_sn and raw_sn.casefold() not in missing:
+                try:
+                    sn = normalize_sn(raw_sn, allow_empty=False)
+                except ValueError:
+                    sn = ""
+                    sn_invalid = True
+                    reasons.append("SN_INVALID")
+            if not mac and not sn and not mac_invalid and not sn_invalid:
+                reasons.append("ETH0_MAC_MISSING")
             if (hostname.casefold() in seen_names
                     or (address is not None and address in seen_addresses)
-                    or (mac is not None and mac in seen_macs)):
+                    or (mac and mac in seen_macs)
+                    or (sn and sn in seen_sns)):
                 raise ValueError("duplicate IB target identity/address")
             seen_names.add(hostname.casefold())
             if address is not None:
                 seen_addresses.add(address)
-            if mac is not None:
+            if mac:
                 seen_macs.add(mac)
+            if sn:
+                seen_sns.add(sn)
             if reasons:
                 blocked_devices.append(InventoryInputIssue(hostname, lineno, tuple(reasons)))
             else:
-                devices.append(InventoryDevice(hostname, address, mac))
+                devices.append(InventoryDevice(hostname, address, mac, sn))
     except csv.Error as exc:
         raise ValueError("invalid CSV format; no legacy fallback") from exc
     if not devices and not blocked_devices:
-        raise ValueError("no IB targets")
+        raise ValueError(f"no {family.upper()} targets" if family == "nvl" else "no IB targets")
     return InventorySnapshot(csv_text, global_text, schema, tuple(devices), tuple(blocked_devices))
 
 
@@ -616,16 +793,24 @@ def _fixed_layout(module_file):
     return scripts
 
 
-def normalize_upgrade(document, *, selected, method, package_dir=None):
+def normalize_upgrade(document, *, selected, method, package_dir=None, family="ib"):
+    if family not in {"ib", "nvl"}:
+        raise ValueError("supported upgrade families: ib, nvl")
     if method not in {"local", "scp", "http"}:
         raise ValueError("supported transports: local, scp, http; no HTTPS")
     selected = tuple(selected)
     if not selected or len(set(selected)) != len(selected) or set(selected) - {"os", "bios", "cpld"}:
         raise ValueError("select explicit unique supported components")
-    ib = _ib(document)
-    if ib is None or "upgrade" not in ib:
-        raise ValueError("explicit IB upgrade policy required; no legacy constants")
-    final, default_root, validated = _validate_upgrade(ib)
+    if family == "nvl":
+        nvl = _nvl_family(document)
+        if nvl is None or "upgrade" not in nvl:
+            raise ValueError("explicit NVL upgrade policy required; no legacy constants")
+        final, default_root, validated = _validate_nvl_upgrade(nvl)
+    else:
+        ib = _ib(document)
+        if ib is None or "upgrade" not in ib:
+            raise ValueError("explicit IB upgrade policy required; no legacy constants")
+        final, default_root, validated = _validate_upgrade(ib)
     root = _root(package_dir) if package_dir is not None else default_root
     if set(selected) - set(validated):
         raise ValueError("selected component requires explicit policy")
@@ -661,16 +846,22 @@ def normalize_upgrade(document, *, selected, method, package_dir=None):
         else:
             bios = package(*bios_spec)
             bios_target_version = bios.version
-    burn = refresh = None
+    burn = refresh = cpld_pkg = None
     targets = ()
     if "cpld" in selected:
-        burn_file, refresh_file, subdir, targets = validated["cpld"]
-        burn = package(burn_file, None, subdir)
-        refresh = package(refresh_file, None, subdir)
+        if family == "nvl":
+            cpld_file, subdir, targets = validated["cpld"]
+            cpld_pkg = package(cpld_file, None, subdir)
+        else:
+            burn_file, refresh_file, subdir, targets = validated["cpld"]
+            burn = package(burn_file, None, subdir)
+            refresh = package(refresh_file, None, subdir)
     return UpgradePolicy(root, final, os, bios, burn, refresh, targets, validated.get("ssd"),
                          validated.get('os_stages',()) if 'os' in selected else (),
                          bios_target_version=bios_target_version,
-                         bios_auto_update=bios_auto_update)
+                         bios_auto_update=bios_auto_update,
+                         family=family,
+                         cpld_package=cpld_pkg)
 
 
 def ssd_check_from_firmware(expected_version, row, *, verification_basis):
@@ -777,7 +968,7 @@ def _parse_commands(text):
         if words[:2] != ("nv", "set") or len(words) < 4:
             holds.append("non-configuration command in export requires review")
             continue
-        group = re.fullmatch(r"(eth|ib|swp)([0-9]+)-([0-9]+)", words[3]) if words[:3] == ("nv", "set", "interface") else None
+        group = re.fullmatch(r"(eth|ib|swp|acp|fnm)([0-9]+)-([0-9]+)", words[3]) if words[:3] == ("nv", "set", "interface") else None
         if group and 0 <= int(group[2]) <= int(group[3]) <= 4096:
             # Bounded known range syntax, not an arbitrary NVUE expression.
             for number in range(int(group[2]), int(group[3])+1):
@@ -797,11 +988,15 @@ def _scalar_command_key(words):
         return words[:-1]
     if words[:3] == ("nv", "set", "system") and words[3:-1] in (
             ("config", "auto-save", "state"), ("ztp", "config-save"),
-            ("date-time", "timezone"), ("ssh-server", "state")):
+            ("date-time", "timezone"), ("ssh-server", "state"), ("cluster", "state")):
+        return words[:-1]
+    if words == ("nv", "set", "cluster", "state", "enabled") or words == ("nv", "set", "cluster", "state", "disabled"):
         return words[:-1]
     if (words[:3] == ("nv", "set", "interface")
-            and re.fullmatch(r"(?:eth|ib|swp)[0-9]+", words[3]) and words[4:-1] in (
-            ("link", "state"), ("type",), ("description",), ("ipv4", "gateway"), ("ipv4", "address"))):
+            and re.fullmatch(r"(?:eth|ib|swp|acp|fnm)[0-9]+", words[3]) and words[4:-1] in (
+            ("link", "state"), ("type",), ("description",),
+            ("ipv4", "gateway"), ("ipv4", "address"),
+            ("ip", "gateway"), ("ip", "address"))):
         return words[:-1]
     return None
 
@@ -853,6 +1048,54 @@ def firmware_table_has_bmc(stdout: bytes) -> bool:
         if name == "BMC":
             return True
     return False
+
+
+_READONLY_FIRMWARE_NAMES = frozenset({
+    "ASIC", "BMC", "FPGA", "SSD",
+    "EROT", "EROT-ASIC1", "EROT-ASIC2", "EROT-BMC", "EROT-CPU", "EROT-FPGA",
+})
+
+
+def parse_readonly_firmware_info(stdout: bytes) -> dict[str, str]:
+    """Read informational BMC/FPGA/ERoT/ASIC/SSD firmware versions (read-only in v3.1.22, never flashed)."""
+    lines = _documented_table_lines(stdout)
+    if len(lines) < 3:
+        raise ValueError("incomplete platform firmware table")
+    header = re.fullmatch(r"(Name) {2,}(Actual FW) {2,}(Part Number) {2,}(FW Source)", lines[0])
+    if header is None or not re.fullmatch(r"-{2,}(?: {2,}-{2,}){3}", lines[1]):
+        raise ValueError("unknown firmware columns/separator")
+    starts = tuple(header.start(index) for index in range(1, 5))
+    if tuple(match.start() for match in re.finditer(r"-+", lines[1])) != starts:
+        raise ValueError("firmware header/separator column boundaries disagree")
+    out: dict[str, str] = {}
+    for line in lines[2:]:
+        if len(line) <= starts[-1]:
+            raise ValueError("truncated firmware row")
+        name = line[starts[0]:starts[1]].strip(" ")
+        actual = line[starts[1]:starts[2]].strip(" ")
+        if (name in _READONLY_FIRMWARE_NAMES or name.startswith("EROT-")) and actual and actual not in {"N/A", "Not Specified"}:
+            out[name] = actual
+    return out
+
+
+def parse_platform_serial_number(stdout: bytes) -> str:
+    """Parse and validate `serial-number` from `nv show platform` (REQ24 §8.2 #6)."""
+    if type(stdout) is not bytes or not stdout or len(stdout) > 4 * 1024 * 1024:
+        raise ValueError("bounded platform stdout bytes required")
+    text = stdout.decode("ascii").replace("\r\n", "\n")
+    if re.search(r"[^\x20-\x7e\n]", text):
+        raise ValueError("binary/control bytes in platform output")
+    candidates: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip(" ")
+        if not line:
+            continue
+        match = re.fullmatch(r"serial-number {2,}(\S(?:.*\S)?)", line)
+        if match is not None:
+            candidates.append(match.group(1))
+    if len(candidates) != 1:
+        raise ValueError("missing or duplicate platform serial-number")
+    return normalize_sn(candidates[0], allow_empty=False)
 
 
 _EMPTY_IMAGE_TOKENS = frozenset({"none", "empty", "n/a", "-", "(empty)", "null", "unoccupied"})
@@ -931,14 +1174,15 @@ def parse_system_image_state(stdout: bytes) -> dict:
         return base_state(conflicts=("non-ascii system image output",))
     if re.search(r"[^\x20-\x7e\n]", text):
         return base_state(conflicts=("binary or control bytes in system image output",))
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
-    if not lines:
+    raw_lines = [line.rstrip() for line in text.split("\n") if line.strip()]
+    if not raw_lines:
         return base_state(conflicts=("empty system image output",))
 
     slots: dict[str, str] = {}
     slot_flags: dict[str, tuple[str, ...]] = {}
     empty_slots: set[str] = set()
     seen_slots: set[str] = set()
+    hierarchical_slots: set[str] = set()
     duplicate_slots: list[str] = []
     unknown_partitions: list[str] = []
     ambiguous_lines: list[str] = []
@@ -948,6 +1192,7 @@ def parse_system_image_state(stdout: bytes) -> dict:
     install_in_progress = False
     rollback_protected = False
     has_status_column = False
+    active_partition: Optional[tuple[str, str, dict[str, str]]] = None
 
     def record_slot(slot_id: str, raw_rest: str, source_line: str, *, is_table_row: bool = False) -> None:
         if slot_id not in _STANDARD_IMAGE_SLOTS:
@@ -1013,7 +1258,29 @@ def parse_system_image_state(stdout: bytes) -> dict:
         slots[slot_id] = version_text
         slot_flags[slot_id] = tuple(lowered_flags)
 
-    for stripped in lines:
+    def flush_active_partition() -> None:
+        nonlocal active_partition
+        if active_partition is None:
+            return
+        p_slot, p_line, p_children = active_partition
+        active_partition = None
+        if not p_children:
+            record_slot(p_slot, "", p_line, is_table_row=False)
+            return
+        if "build-id" not in p_children:
+            ambiguous_lines.append(p_line)
+            return
+        bid = p_children["build-id"]
+        if "version" in p_children and p_children["version"] not in {bid, bid.removeprefix("nvos-")}:
+            conflicts.append(f"conflicting build-id and version on partition {p_slot}")
+            ambiguous_lines.append(p_line)
+            return
+        record_slot(p_slot, bid, p_line, is_table_row=False)
+        if p_slot in slots:
+            hierarchical_slots.add(p_slot)
+
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
         lower = stripped.lower()
         matched_progress = any(
             token in lower
@@ -1025,9 +1292,23 @@ def parse_system_image_state(stdout: bytes) -> dict:
         if matched_rollback:
             rollback_protected = True
         if re.fullmatch(r"[=-]{2,}(?:\s+[=-]{2,})*", stripped):
+            flush_active_partition()
             continue
         if re.fullmatch(r"operational(?:\s+applied)?", stripped, re.I):
+            flush_active_partition()
             continue
+        if raw_line.startswith("  ") and active_partition is not None:
+            child_match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s*:\s*|\s{2,})(\S(?:.*\S)?)", stripped)
+            if child_match and child_match.group(1).lower() in {"build-id", "build-date", "version"}:
+                ckey = child_match.group(1).lower()
+                if ckey in active_partition[2]:
+                    ambiguous_lines.append(stripped)
+                else:
+                    active_partition[2][ckey] = child_match.group(2).strip()
+            else:
+                ambiguous_lines.append(stripped)
+            continue
+        flush_active_partition()
         header_match = re.fullmatch(
             r"(?:partition|slot|id)\s+(?:version|image)(?:\s+(status|state|flags|boot))?",
             stripped,
@@ -1036,6 +1317,13 @@ def parse_system_image_state(stdout: bytes) -> dict:
         if header_match:
             if header_match.group(1):
                 has_status_column = True
+            continue
+        issu_match = re.fullmatch(r"issu-status(?:\s*:\s*|\s+)(\S(?:.*\S)?)", stripped, re.I)
+        if issu_match:
+            issu_val = issu_match.group(1).strip().lower()
+            if issu_val in {"no-issu", "none", "idle", "n/a"} or matched_progress:
+                continue
+            ambiguous_lines.append(stripped)
             continue
         if re.fullmatch(
             r"(?:install(?:\s+status|\s+state)?|status|rollback(?:\s+protection|\s+state)?)\s*:\s*.+",
@@ -1068,13 +1356,19 @@ def parse_system_image_state(stdout: bytes) -> dict:
         )
         if slot_match:
             slot_id = slot_match.group(1) or slot_match.group(2)
-            record_slot(slot_id, slot_match.group(3) or "", stripped, is_table_row=False)
+            rest_body = (slot_match.group(3) or "").strip()
+            if not rest_body:
+                active_partition = (slot_id, stripped, {})
+            else:
+                record_slot(slot_id, rest_body, stripped, is_table_row=False)
             continue
         table_match = re.fullmatch(r"([0-9]+)\s+(\S.*)", stripped)
         if table_match:
             record_slot(table_match.group(1), table_match.group(2), stripped, is_table_row=True)
             continue
         ambiguous_lines.append(stripped)
+
+    flush_active_partition()
 
     def resolve_ref(raw_ref: str, label: str) -> Optional[str]:
         num_match = re.fullmatch(r"(?:(?:partition|slot)[- ]?)?([0-9]+)", raw_ref, re.I)
@@ -1109,6 +1403,18 @@ def parse_system_image_state(stdout: bytes) -> dict:
         next_boot: Optional[str] = None
     else:
         next_boot = resolved_next[0] if resolved_next else None
+
+    if current in _STANDARD_IMAGE_SLOTS and next_boot in _STANDARD_IMAGE_SLOTS and not conflicts:
+        for sid in hierarchical_slots:
+            if sid in slots and not slot_flags.get(sid):
+                inferred: list[str] = []
+                if sid == current:
+                    inferred.append("current")
+                if sid == next_boot:
+                    inferred.append("next")
+                if not inferred:
+                    inferred.append("standby")
+                slot_flags[sid] = tuple(inferred)
 
     if duplicate_slots:
         conflicts.append("duplicate system image slot declarations")
@@ -1265,7 +1571,12 @@ def plan_commands_restore(before: str, after: str, *, device: InventoryDevice,
     if not isinstance(device.hostname, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", device.hostname):
         raise ValueError("safe expected inventory hostname required")
     address = validate_service_endpoint(device.address, field="IB inventory IPv4").host
-    mac = normalize_redundancy_mac(device.mac, label="IB inventory MAC")
+    raw_sn = getattr(device, "sn", "") or ""
+    if not device.mac and not raw_sn:
+        raise ValueError("expected inventory eth0_mac or sn required")
+    mac = normalize_redundancy_mac(device.mac, label="IB inventory MAC") if device.mac else ""
+    sn = normalize_sn(raw_sn, allow_empty=False) if raw_sn else ""
+    id_token = mac if mac else f"SN:{sn}"
     difference = compare_commands(before, after)
     patch = "\n".join(difference.missing) + "\n" if difference.state == "REPAIR_REQUIRED" else ""
-    return CommandsRepairPlan((run_id, device.hostname, address, mac, stage), difference, patch)
+    return CommandsRepairPlan((run_id, device.hostname, address, id_token, stage), difference, patch)

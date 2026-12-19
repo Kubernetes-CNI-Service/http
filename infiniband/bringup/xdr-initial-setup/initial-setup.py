@@ -78,7 +78,7 @@ from contextlib import contextmanager
 from contextlib import redirect_stdout, redirect_stderr
 from contextvars import ContextVar
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Callable, Optional
 
 
@@ -87,7 +87,44 @@ IB_PORT_ALIASES = {"eth0", "mgmt", "management", "bmc"}
 DEFAULT_HOSTNAMES = {"", "nvos"}
 TRANSIT_DEVICE_TYPES = frozenset({"eth", "eth_spx", "spx", "ethernet", "eth_jump"})
 TARGET_CACHE_VERSION = 6
-_SELF_SOURCE_PATH = Path(__file__).resolve()
+_RAW_SELF_PATH = Path(os.path.abspath(__file__))
+_SELF_SOURCE_PATH = _RAW_SELF_PATH.resolve()
+_BUILTIN_REGISTERED_EXTENSION_COLUMNS = ("config_method", "sn")
+_BUILTIN_SOURCE_METADATA_COLUMNS = ("source_yaml_b64", "source_yaml_sha256", "source_fields_sha256")
+
+
+def _launched_via_nvlink() -> bool:
+    if sys.argv and sys.argv[0]:
+        if "nvlink" in Path(os.path.abspath(sys.argv[0])).parts:
+            return True
+    return "nvlink" in _RAW_SELF_PATH.parts
+
+
+def _resolve_target_device_type(args) -> str:
+    explicit = getattr(args, "device_type", None)
+    via_nvlink = _launched_via_nvlink()
+    if explicit is not None:
+        if via_nvlink and explicit != "nvl":
+            raise SetupError("nvlink/bringup/initial-setup/initial-setup.py only supports --device-type nvl")
+        return explicit
+    if via_nvlink:
+        return "nvl"
+    ib_csv = getattr(args, "ib_csv", None)
+    if ib_csv is not None and Path(ib_csv).name.casefold() == "nvsw.csv":
+        return "nvl"
+    proj_dir = getattr(args, "project_dir", None)
+    if ib_csv is None and proj_dir is not None:
+        p = Path(proj_dir).expanduser()
+        if (p / "nvsw.csv").exists() and not (p / "ib.csv").exists():
+            return "nvl"
+    if (
+        ib_csv is None
+        and proj_dir is None
+        and (Path.cwd() / "nvsw.csv").is_file()
+        and not (Path.cwd() / "ib.csv").is_file()
+    ):
+        return "nvl"
+    return "ib"
 MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
 DOT_LINK_RE = re.compile(
     r'^\s*"([^"]+)"\s*:\s*"([^"]+)"\s*--\s*'
@@ -296,6 +333,11 @@ def _run_as_operator_if_root(requests_help, *, _h4_parent_context=None):
     keep = [args.ib_initial_password_env]
     if args.factory_default_admin:
         keep.append("NVOS_FACTORY_DEFAULT_ADMIN_PASSWORD")
+    child_argv = (
+        ["--device-type", "nvl", *sys.argv[1:]]
+        if _launched_via_nvlink() and not any(a == "--device-type" or a.startswith("--device-type=") for a in sys.argv[1:])
+        else list(sys.argv[1:])
+    )
     if (_h4_parent_context is not None and sys.platform == "linux"
             and args.apply and args.execution_mode == "management"
             and project.parent == _h4_parent_context.fixture_root
@@ -305,7 +347,7 @@ def _run_as_operator_if_root(requests_help, *, _h4_parent_context=None):
         # confers a native host role or authorizes a hosts write.
         def launch(*, summary_path, run_id, summary_fd, pass_fds):
             return operator_identity.run_as_operator(
-                identity.operator, script, sys.argv[1:], keep=keep, pass_fds=pass_fds,
+                identity.operator, script, child_argv, keep=keep, pass_fds=pass_fds,
             )
 
         code, _verified = _run_owned_h4_handoff(
@@ -321,12 +363,12 @@ def _run_as_operator_if_root(requests_help, *, _h4_parent_context=None):
         if role is not None:
             def launch_h4(token, fds):
                 return operator_identity.run_as_operator(identity.operator, script,
-                    ["--_h4-receipt=" + token, *sys.argv[1:]], keep=keep, pass_fds=fds)
+                    ["--_h4-receipt=" + token, *child_argv], keep=keep, pass_fds=fds)
             status = _run_current_h4_parent(project, args, identity.operator.uid, role, launch_h4)
             if status is not None:
                 return status
     code = operator_identity.run_as_operator(
-        identity.operator, script, sys.argv[1:], keep=keep,
+        identity.operator, script, child_argv, keep=keep,
         pass_fds=() if args.credentials_fd is None else (args.credentials_fd,))
     # The operator's run has ended: 0, 1 FAILED, 2 (entry error or INCOMPLETE), 75 busy, 128+n on
     # signal n.  This version only exits with it; H4 (v3.1.10) adds the root-side hosts write here,
@@ -883,10 +925,11 @@ def _read_project_password_global(path: Path):
 
 
 class ProjectPasswordPolicy:
-    """Read-only same-project IB authority; cached cleartext never bypasses binding."""
-    def __init__(self, path: Path, user: str, *, target_password=None, interactive=True):
-        if type(interactive) is not bool or type(user) is not str or not valid_ssh_user(user):
+    """Read-only same-project IB/NVL authority; cached cleartext never bypasses binding."""
+    def __init__(self, path: Path, user: str, *, target_password=None, interactive=True, family: str = "ib"):
+        if family not in {"ib", "nvl"} or type(interactive) is not bool or type(user) is not str or not valid_ssh_user(user):
             raise SetupError("invalid IB password policy options")
+        self.family = family
         self.path = Path(os.path.abspath(path))
         self.binding, self.raw = _read_project_password_global(self.path)
         try:
@@ -896,10 +939,10 @@ class ProjectPasswordPolicy:
         sections = document.get("switches")
         if type(sections) is not list or any(type(item) is not dict for item in sections):
             raise SetupError("project global switches must be mappings in one list")
-        families = [item["ib"] for item in sections if "ib" in item]
+        families = [item[family] for item in sections if family in item]
         if len(families) != 1 or type(families[0]) is not dict:
-            raise SetupError("global must contain exactly one IB family mapping")
-        merged = _merged_global(document, "ib")
+            raise SetupError(f"global must contain exactly one {family.upper()} family mapping")
+        merged = _merged_global(document, family)
         current = merged
         for key in ("system", "aaa", "user", user, "password"):
             if type(current) is not dict or key not in current:
@@ -1628,7 +1671,24 @@ def eth_jump_login_address(row, indexes, hostname):
     return candidates[0]
 
 
-def load_devices(path: Path) -> tuple[dict[str, Device], dict[str, Device]]:
+def _validate_builtin_sn(raw_value: str) -> str:
+    cleaned = clean(raw_value)
+    if not cleaned or cleaned.casefold() in NA_VALUES:
+        return ""
+    upper = cleaned.upper()
+    if upper in {"TBD", "NONE", "NULL", "UNKNOWN", "PENDING", "DEFAULT"}:
+        raise SetupError(f"invalid placeholder serial number: {raw_value!r}")
+    if re.fullmatch(r"(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}|[0-9A-F]{12}", upper) and re.fullmatch(r"[0-9A-F:-]+", upper):
+        if ":" in upper or "-" in upper:
+            raise SetupError(f"MAC-shaped value rejected as serial number: {raw_value!r}")
+    if not re.fullmatch(r"[A-Z0-9_-]{4,32}", upper):
+        raise SetupError(f"invalid serial number syntax: {raw_value!r}")
+    return upper
+
+
+def load_devices(path: Path, *, target_type: str = "ib") -> tuple[dict[str, Device], dict[str, Device]]:
+    if target_type not in {"ib", "nvl"}:
+        raise SetupError(f"unsupported target device type: {target_type!r}")
     paths = _import_tools("tools.login_path")
     try:
         handle = path.open("r", encoding="utf-8-sig", newline="")
@@ -1637,56 +1697,100 @@ def load_devices(path: Path) -> tuple[dict[str, Device], dict[str, Device]]:
 
     ib_devices: dict[str, Device] = {}
     eth_devices: dict[str, Device] = {}
+    seen_sns: dict[str, str] = {}
     with handle:
         reader = csv.reader(handle)
         try:
             raw_header = next(reader)
         except StopIteration as exc:
             raise SetupError(f"device CSV is empty: {path}") from exc
+        norm_hdr = tuple(clean(col).casefold() for col in raw_header)
         indexes = header_indexes(raw_header)
-        if len(indexes.get("config_method", ())) > 1:
-            raise SetupError(
-                f"device CSV config_method duplicate column: {path}"
-            )
+        for ext_col in _BUILTIN_REGISTERED_EXTENSION_COLUMNS:
+            if len(indexes.get(ext_col, ())) > 1:
+                raise SetupError(f"device CSV {ext_col} duplicate column: {path}")
+        meta_start = len(norm_hdr)
+        for idx, cname in enumerate(norm_hdr):
+            if cname in _BUILTIN_SOURCE_METADATA_COLUMNS:
+                meta_start = idx
+                break
+        if meta_start < len(norm_hdr) and norm_hdr[meta_start:] != _BUILTIN_SOURCE_METADATA_COLUMNS:
+            raise SetupError(f"device CSV source metadata columns malformed: {path}")
+        has_source_metadata = meta_start < len(norm_hdr)
         required_headers = {"hostname", "type", "eth0_ip"}
         missing = sorted(required_headers - indexes.keys())
         if missing:
             raise SetupError(f"device CSV missing column(s): {', '.join(missing)}")
 
         for line_number, row in enumerate(reader, 2):
+            if not row or all(not clean(cell) for cell in row):
+                continue
+            if has_source_metadata and len(row) != len(norm_hdr):
+                raise SetupError(
+                    f"{path}:{line_number}: row width {len(row)} != {len(norm_hdr)} with source metadata"
+                )
             hostname = row_value(row, indexes, "hostname")
             dev_type = row_value(row, indexes, "type").casefold()
             config_method = row_value(row, indexes, "config_method").casefold()
-            if hostname and dev_type != "eth_jump" and "config_method" in indexes and not config_method:
+            raw_sn = row_value(row, indexes, "sn")
+            if raw_sn and raw_sn.casefold() not in NA_VALUES:
+                norm_sn = _validate_builtin_sn(raw_sn)
+                if norm_sn in seen_sns:
+                    raise SetupError(
+                        f"{path}:{line_number}: duplicate serial number {norm_sn} with {seen_sns[norm_sn]}"
+                    )
+                seen_sns[norm_sn] = hostname or f"line-{line_number}"
+            if hostname and dev_type not in {"eth_jump", "server_ufm"} and "config_method" in indexes and not config_method:
                 raise SetupError(
                     f"{path}:{line_number}: {hostname} config_method is empty"
                 )
-            if hostname and dev_type == "ib" and config_method not in {"", "initial-setup"}:
-                raise SetupError(
-                    f"{path}:{line_number}: {hostname} 声明 {config_method}，"
-                    "与当前 initial-setup 执行者不兼容"
-                )
-            if hostname and dev_type == "nvl" and config_method == "initial-setup":
-                raise SetupError(
-                    f"{path}:{line_number}: {hostname} 声明 initial-setup，"
-                    "但当前 NVL 执行者只支持 IB；拒绝静默跳过 NVL"
-                )
-            if (hostname and dev_type in TRANSIT_DEVICE_TYPES
-                    and config_method == "initial-setup"):
-                raise SetupError(
-                    f"{path}:{line_number}: {hostname} 声明 initial-setup，"
-                    "但此执行者仅将 Ethernet 设备作为 transit，不能将其配置计为成功"
-                )
-            if hostname and config_method and (
-                (dev_type == "eth_jump")
-                or (dev_type in TRANSIT_DEVICE_TYPES and config_method != "ztp")
-                or (dev_type == "nvl" and config_method != "ztp")
-            ):
-                raise SetupError(
-                    f"{path}:{line_number}: {hostname} config_method="
-                    f"{config_method} incompatible with initial-setup inventory binding"
-                )
-            if not hostname or dev_type not in ({"ib"} | TRANSIT_DEVICE_TYPES):
+            if target_type == "ib":
+                if hostname and dev_type == "ib" and config_method not in {"", "initial-setup"}:
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} 声明 {config_method}，"
+                        "与当前 initial-setup 执行者不兼容"
+                    )
+                if hostname and dev_type == "nvl" and config_method == "initial-setup":
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} 声明 initial-setup，"
+                        "但当前 NVL 执行者只支持 IB；拒绝静默跳过 NVL"
+                    )
+                if (hostname and dev_type in TRANSIT_DEVICE_TYPES
+                        and config_method == "initial-setup"):
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} 声明 initial-setup，"
+                        "但此执行者仅将 Ethernet 设备作为 transit，不能将其配置计为成功"
+                    )
+                if hostname and config_method and (
+                    (dev_type == "eth_jump")
+                    or (dev_type in TRANSIT_DEVICE_TYPES and config_method != "ztp")
+                    or (dev_type == "nvl" and config_method != "ztp")
+                ):
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} config_method="
+                        f"{config_method} incompatible with initial-setup inventory binding"
+                    )
+            else:
+                if hostname and dev_type == "nvl" and config_method not in {"", "ztp", "initial-setup"}:
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} config_method="
+                        f"{config_method} incompatible with NVSW initial-setup"
+                    )
+                if (hostname and dev_type in TRANSIT_DEVICE_TYPES
+                        and config_method == "initial-setup"):
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} 声明 initial-setup，"
+                        "但此执行者仅将 Ethernet 设备作为 transit，不能将其配置计为成功"
+                    )
+                if hostname and config_method and (
+                    (dev_type == "eth_jump")
+                    or (dev_type in TRANSIT_DEVICE_TYPES and config_method != "ztp")
+                ):
+                    raise SetupError(
+                        f"{path}:{line_number}: {hostname} config_method="
+                        f"{config_method} incompatible with initial-setup inventory binding"
+                    )
+            if not hostname or dev_type not in ({target_type} | TRANSIT_DEVICE_TYPES):
                 continue
             if not valid_hostname(hostname):
                 raise SetupError(f"{path}:{line_number}: invalid hostname {hostname!r}")
@@ -1711,7 +1815,7 @@ def load_devices(path: Path) -> tuple[dict[str, Device], dict[str, Device]]:
                         eth0_mac = normalize_mac(eth0_mac, field=f"{hostname}.eth0_mac")
                     except SetupError:
                         eth0_mac = ""
-                if dev_type == "ib":
+                if dev_type == target_type:
                     plan, input_issues = paths.check_eth0_inputs(hostname, mac=eth0_mac,
                         address=eth0_ip, netmask=netmask0, gateway=eth0_gateway)
                     # Keep a syntactically valid address even if another field is bad:
@@ -1758,14 +1862,14 @@ def load_devices(path: Path) -> tuple[dict[str, Device], dict[str, Device]]:
                 eth0_gateway, eth0_mac, eth1, eth1_gateway, login_interface,
                 input_issues, eth1_hints, jump_candidates,
             )
-            target_map = ib_devices if dev_type == "ib" else eth_devices
+            target_map = ib_devices if dev_type == target_type else eth_devices
             key = normalize_name(hostname)
             if key in ib_devices or key in eth_devices:
                 raise SetupError(f"duplicate device hostname in CSV: {hostname}")
             target_map[key] = device
 
     if not ib_devices:
-        raise SetupError(f"device CSV contains no type=ib devices: {path}")
+        raise SetupError(f"device CSV contains no type={target_type} devices: {path}")
     validate_ib_devices(ib_devices)
     jump_addresses = {candidate.address: device.hostname for device in eth_devices.values()
                       for candidate in device.jump_candidates}
@@ -1784,9 +1888,111 @@ def load_devices(path: Path) -> tuple[dict[str, Device], dict[str, Device]]:
     return ib_devices, eth_devices
 
 
-def parse_p2p(path: Path) -> list[Link]:
+def _is_intra_rack_sheet(name: str) -> bool:
+    return re.sub(r"[\s_-]+", "", clean(name).casefold()) == "intrarack"
+
+
+def _match_intra_rack_wildcard_pair(dev_pat: str, peer_pat: str, dev_short: str) -> Optional[str]:
+    token_re = re.compile(r"(\*|\{[A-Za-z_][A-Za-z0-9_]*\})")
+    dev_parts = token_re.split(dev_pat)
+    peer_parts = token_re.split(peer_pat)
+    dev_tokens = [p for i, p in enumerate(dev_parts) if i % 2 == 1]
+    peer_tokens = [p for i, p in enumerate(peer_parts) if i % 2 == 1]
+    if not dev_tokens or dev_tokens != peer_tokens:
+        raise SetupError(f"malformed Intra-Rack wildcard pair: {dev_pat!r} <-> {peer_pat!r}")
+    regex_parts = ["^"]
+    for idx, piece in enumerate(dev_parts):
+        if idx % 2 == 0:
+            regex_parts.append(re.escape(piece))
+        else:
+            regex_parts.append("(.+?)")
+    regex_parts.append("$")
+    compiled = re.compile("".join(regex_parts), re.I)
+    matches = []
+    # Check deterministic single match (reject ambiguous internal multi-split)
+    m = compiled.match(dev_short)
+    if m is None:
+        return None
+    captured = m.groups()
+    if any(not c for c in captured):
+        return None
+    out_parts = []
+    cap_idx = 0
+    for idx, piece in enumerate(peer_parts):
+        if idx % 2 == 0:
+            out_parts.append(piece)
+        else:
+            out_parts.append(captured[cap_idx])
+            cap_idx += 1
+    return "".join(out_parts)
+
+
+def _expand_intra_rack_links(raw_links: list[Link], target_devices: dict[str, Device]) -> list[Link]:
+    explicit_rows: list[Link] = []
+    wildcard_rows: list[Link] = []
+    for item in raw_links:
+        has_wc = any("*" in v or "{" in v or "}" in v for v in (item.left_device, item.right_device))
+        if has_wc:
+            wildcard_rows.append(item)
+        else:
+            explicit_rows.append(item)
+
+    expanded: list[Link] = []
+    matched_targets: set[str] = set()
+    used_tor_ports: dict[tuple[str, str], str] = {}
+
+    for link in explicit_rows:
+        for t_raw, t_port, peer_raw, peer_port in (
+            (link.left_device, link.left_port, link.right_device, link.right_port),
+            (link.right_device, link.right_port, link.left_device, link.left_port),
+        ):
+            if clean(t_port).casefold() not in IB_PORT_ALIASES:
+                continue
+            target = resolve_device(t_raw, target_devices)
+            if target is None:
+                continue
+            t_key = normalize_name(target.hostname)
+            if t_key in matched_targets:
+                raise SetupError(f"conflicting Intra-Rack explicit OOB rows for {target.hostname}")
+            tor_key = (normalize_name(peer_raw), cumulus_port_name(peer_port).casefold())
+            if tor_key in used_tor_ports and used_tor_ports[tor_key] != t_key:
+                raise SetupError(f"Intra-Rack OOB ToR port collision on {peer_raw}:{peer_port}")
+            used_tor_ports[tor_key] = t_key
+            matched_targets.add(t_key)
+            expanded.append(Link(target.hostname, t_port, peer_raw, peer_port))
+
+    for t_key, target in target_devices.items():
+        if t_key in matched_targets:
+            continue
+        short_name = target.hostname.split(".", 1)[0]
+        hits: list[tuple[str, str, str]] = []
+        for link in wildcard_rows:
+            for dev_pat, dev_port, peer_pat, peer_port in (
+                (link.left_device, link.left_port, link.right_device, link.right_port),
+                (link.right_device, link.right_port, link.left_device, link.left_port),
+            ):
+                if clean(dev_port).casefold() not in IB_PORT_ALIASES:
+                    continue
+                rendered_peer = _match_intra_rack_wildcard_pair(dev_pat, peer_pat, short_name)
+                if rendered_peer is not None:
+                    hits.append((dev_port, rendered_peer, peer_port))
+        if len(hits) > 1:
+            raise SetupError(f"ambiguous Intra-Rack wildcard match for {target.hostname}")
+        if len(hits) == 1:
+            dev_port, rendered_peer, peer_port = hits[0]
+            tor_key = (normalize_name(rendered_peer), cumulus_port_name(peer_port).casefold())
+            if tor_key in used_tor_ports and used_tor_ports[tor_key] != t_key:
+                raise SetupError(f"Intra-Rack OOB ToR port collision on {rendered_peer}:{peer_port}")
+            used_tor_ports[tor_key] = t_key
+            matched_targets.add(t_key)
+            expanded.append(Link(target.hostname, dev_port, rendered_peer, peer_port))
+
+    return expanded
+
+
+def parse_p2p(path: Path, *, target_devices: Optional[dict[str, Device]] = None) -> list[Link]:
     if path.suffix.casefold() == ".xlsx":
-        return parse_p2p_xlsx(path)
+        return parse_p2p_xlsx(path, target_devices=target_devices)
     try:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as exc:
@@ -1862,8 +2068,8 @@ def xlsx_column(reference: str) -> int:
     return result - 1
 
 
-def parse_p2p_xlsx(path: Path) -> list[Link]:
-    """Read source/destination name+port columns from an OOXML workbook."""
+def parse_p2p_xlsx(path: Path, *, target_devices: Optional[dict[str, Device]] = None) -> list[Link]:
+    """Read source/destination name+port columns from an OOXML workbook (including optional Intra-Rack)."""
     main_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
     package_rel_ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
@@ -1892,7 +2098,18 @@ def parse_p2p_xlsx(path: Path) -> list[Link]:
             for item in relationships.findall(f"{package_rel_ns}Relationship")
         }
         links: list[Link] = []
+        intra_rack_raw: list[Link] = []
+        saw_intra_rack = False
+        saw_valid_sheet = False
         for sheet in workbook.findall(f".//{main_ns}sheet"):
+            sheet_title = sheet.get("name", "")
+            is_intra = _is_intra_rack_sheet(sheet_title)
+            if is_intra:
+                if saw_intra_rack:
+                    raise SetupError(f"duplicate Intra-Rack worksheet in {path}")
+                saw_intra_rack = True
+                if target_devices is None:
+                    continue
             rel_id = sheet.get(f"{rel_ns}id", "")
             target = targets.get(rel_id, "").lstrip("/")
             sheet_path = target if target.startswith("xl/") else f"xl/{target}"
@@ -1915,7 +2132,7 @@ def parse_p2p_xlsx(path: Path) -> list[Link]:
                 rows.append(values)
             for header_index, row in enumerate(rows[:20]):
                 header = [re.sub(r"\s+", "", clean(value).casefold()) for value in row]
-                name_columns = [index for index, value in enumerate(header) if value == "name"]
+                name_columns = [index for index, value in enumerate(header) if value in {"name", "hostname"}]
                 if len(name_columns) < 2:
                     continue
                 left_name, right_name = name_columns[:2]
@@ -1930,15 +2147,31 @@ def parse_p2p_xlsx(path: Path) -> list[Link]:
                 right_port = find_port(right_name, len(header))
                 if left_port is None or right_port is None:
                     continue
+                saw_valid_sheet = True
+                dest_list = intra_rack_raw if is_intra else links
                 for data in rows[header_index + 1:]:
                     positions = (left_name, left_port, right_name, right_port)
                     if max(positions) >= len(data):
                         continue
                     values = [clean(data[index]) for index in positions]
                     if all(usable(value) for value in values):
-                        links.append(Link(*values))
+                        dest_list.append(Link(*values))
                 break
-    if not links:
+        if intra_rack_raw and target_devices is not None:
+            concrete_skeys = set()
+            for lk in links:
+                for nm, pt in ((lk.left_device, lk.left_port), (lk.right_device, lk.right_port)):
+                    if clean(pt).casefold() in IB_PORT_ALIASES:
+                        hit = resolve_device(nm, target_devices)
+                        if hit is not None:
+                            concrete_skeys.add(normalize_name(hit.hostname))
+            remaining_targets = {k: v for k, v in target_devices.items() if k not in concrete_skeys}
+            links.extend(_expand_intra_rack_links(intra_rack_raw, remaining_targets))
+    if not links and not saw_intra_rack and not saw_valid_sheet:
+        raise SetupError(
+            f"no worksheets with two name+port column groups found in {path}"
+        )
+    if not links and not saw_intra_rack:
         raise SetupError(
             f"no worksheets with two name+port column groups found in {path}"
         )
@@ -2035,7 +2268,49 @@ def device_to_dict(device: Device) -> dict[str, str]:
     }
 
 
-def _compare_inventory(ib_csv, project, *, checked_by_caller=False):
+def _compare_nvl_csv_bytes(subset_raw: bytes, master_raw: bytes) -> list:
+    def parse_map(raw: bytes) -> dict[str, dict[str, str]]:
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+        if not rows:
+            raise ValueError("empty CSV")
+        idx = header_indexes(rows[0])
+        if not {"hostname", "type", "eth0_ip"}.issubset(idx):
+            raise ValueError("missing required columns")
+        out: dict[str, dict[str, str]] = {}
+        for r in rows[1:]:
+            if not r or all(not clean(c) for c in r):
+                continue
+            dtype = row_value(r, idx, "type").casefold()
+            if dtype not in {"nvl", "eth_jump"}:
+                continue
+            h = row_value(r, idx, "hostname")
+            if not h:
+                raise IndexError("missing hostname")
+            out[normalize_name(h)] = {
+                "hostname": h,
+                "type": dtype,
+                "eth0_ip": row_value(r, idx, "eth0_ip"),
+                "netmask": row_value(r, idx, "netmask", 0),
+                "eth0_gw": row_value(r, idx, "eth0_gw"),
+                "eth0_mac": row_value(r, idx, "eth0_mac"),
+                "sn": row_value(r, idx, "sn"),
+            }
+        return out
+    sub_m, mas_m = parse_map(subset_raw), parse_map(master_raw)
+    diffs = []
+    for k in sorted(set(sub_m) | set(mas_m)):
+        if k not in sub_m:
+            diffs.append(SimpleNamespace(hostname=mas_m[k]["hostname"], column="row", subset_value="MISSING", master_value="PRESENT", kind="missing_in_subset"))
+        elif k not in mas_m:
+            diffs.append(SimpleNamespace(hostname=sub_m[k]["hostname"], column="row", subset_value="PRESENT", master_value="MISSING", kind="extra_in_subset"))
+        else:
+            for col in ("type", "eth0_ip", "netmask", "eth0_gw", "eth0_mac", "sn"):
+                if sub_m[k][col] != mas_m[k][col]:
+                    diffs.append(SimpleNamespace(hostname=sub_m[k]["hostname"], column=col, subset_value=sub_m[k][col], master_value=mas_m[k][col], kind="value_mismatch"))
+    return diffs
+
+
+def _compare_inventory(ib_csv, project, *, checked_by_caller=False, target_type="ib"):
     if checked_by_caller:
         return {"status": "checked_by_caller"}
     if project is not None:
@@ -2044,19 +2319,25 @@ def _compare_inventory(ib_csv, project, *, checked_by_caller=False):
         script = Path(__file__).resolve()
         if script.parts[-4:] != ("infiniband", "bringup", "xdr-initial-setup", "initial-setup.py"):
             raise SetupError(f"repository inventory master is unavailable for {script}; use --project-dir")
-        master = script.parents[3] / "infiniband" / "02-devices_config.csv"
+        area = "nvlink" if target_type == "nvl" else "infiniband"
+        master = script.parents[3] / area / "02-devices_config.csv"
     try:
         subset_raw, master_raw = ib_csv.read_bytes(), master.read_bytes()
-        mismatches = ([] if ib_csv.resolve() == master.resolve() else
-                      _import_tools("tools.inventory_subset").compare(ib_csv, master))
+        if ib_csv.resolve() == master.resolve():
+            mismatches = []
+        elif target_type == "nvl":
+            mismatches = _compare_nvl_csv_bytes(subset_raw, master_raw)
+        else:
+            mismatches = _import_tools("tools.inventory_subset").compare(ib_csv, master)
     except (OSError, ValueError, UnicodeError, csv.Error, IndexError) as error:
         reason = type(error).__name__
         if isinstance(error, OSError) and type(error.errno) is int:
             reason += f" errno={error.errno}"
         raise SetupError(f"cannot compare inventory CSV {ib_csv} and 02 {master}: "
                          + reason) from None
+    sub_label = "nvsw.csv" if target_type == "nvl" else "ib.csv"
     for row in mismatches:
-        print(f"INVENTORY MISMATCH: {row.hostname}; {row.column}; ib.csv={row.subset_value}; "
+        print(f"INVENTORY MISMATCH: {row.hostname}; {row.column}; {sub_label}={row.subset_value}; "
               f"02={row.master_value}; {row.kind}")
     if mismatches:
         raise SetupError(f"inventory mismatch: {ib_csv} and {master}")
@@ -2409,19 +2690,19 @@ def _ntp_rows(entries):
     return rows
 
 
-def _service_profile(tool: Path, *, neutral_dir: Optional[Path] = None) -> Optional[dict[str, object]]:
+def _service_profile(tool: Path, *, neutral_dir: Optional[Path] = None, family: str = "ib") -> Optional[dict[str, object]]:
     """The cached services from <tool>/01-global.yaml; neutral_dir holds infra-neutral.conf (None: tool)."""
     global_path = tool / "01-global.yaml"
     if not global_path.is_file():
         return None
     try:
         document = _global_yaml_subset(global_path.read_text(encoding="utf-8"))
-        merged = _merged_global(document, "ib")
+        merged = _merged_global(document, family)
     except (OSError, UnicodeError) as exc:
         raise SetupError(f"cannot read 01-global.yaml: {exc}") from exc
     system = merged.get("system")
     if not isinstance(system, dict):
-        raise SetupError("01-global.yaml IB system must be a mapping")
+        raise SetupError(f"01-global.yaml {family.upper()} system must be a mapping")
     neutral = _neutral_services(tool if neutral_dir is None else neutral_dir)
     output: dict[str, object] = {}
     for key, field, fallback in (
@@ -3054,20 +3335,22 @@ def load_target_cache(cache_path: Path, ib_csv: Path,
                       allow_baked_missing_global: bool = False,
                       input_snapshot=None,
                       _admission_out=None,
-                      public_key_dir: Optional[Path] = None
+                      public_key_dir: Optional[Path] = None,
+                      target_type: str = "ib",
                       ) -> Optional[tuple[int, list[Target]]]:
     return _load_target_cache(
         cache_path, ib_csv, p2p, public_key_tool=public_key_tool,
         validate_public_keys_with_ssh_keygen=validate_public_keys_with_ssh_keygen,
         allow_baked_missing_global=allow_baked_missing_global, input_snapshot=input_snapshot,
         _admission_out=_admission_out, public_key_dir=public_key_dir,
+        target_type=target_type,
     )
 
 
 def _load_target_cache(cache_path, ib_csv, p2p, *, public_key_tool=None,
                        validate_public_keys_with_ssh_keygen=False, allow_baked_missing_global=False,
                        input_snapshot=None, _admission_out=None, public_key_dir=None,
-                       expected_ib_csv_sha256=None):
+                       expected_ib_csv_sha256=None, target_type="ib"):
     if _admission_out is not None and (
         type(_admission_out) is not dict or _admission_out
     ):
@@ -3168,6 +3451,8 @@ def _load_target_cache(cache_path, ib_csv, p2p, *, public_key_tool=None,
                                   clean(item["ib_port_alias"]), route=route,
                                   source_attachment=facts["source_attachments"][ib.hostname]))
         if set(routes) != {target.ib.hostname for target in targets} or len(routes) != len(targets):
+            return None
+        if target_type and any(target.ib.dev_type != target_type for target in targets):
             return None
         candidate_count = int(payload["ib_candidate_count"])
         if candidate_count < len(targets) or not targets:
@@ -4363,9 +4648,11 @@ def ethernet_command_argv(argv: object) -> list[str]:
          lambda value: bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value))
          if "%" not in value else bool(re.fullmatch(
              r"[0-9A-Fa-f:]+%[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value))),
-        (("ssh-keygen", "-l", "-F", None, "-f", "/home/cumulus/.ssh/known_hosts"),
-         lambda value: _import_tools("tools.login_path")._host_key_address(value)),
     )
+    if (len(command) == 6 and command[:3] == ["ssh-keygen", "-l", "-F"] and command[4] == "-f"
+            and _import_tools("tools.login_path")._host_key_address(command[3])
+            and _is_valid_jump_known_hosts_path(command[5])):
+        return command
     if any(len(command) == len(pattern) and all(
             token == expected if expected is not None else validator(token)
             for token, expected in zip(command, pattern)) for pattern, validator in table):
@@ -4488,7 +4775,7 @@ def ib_command_argv(argv: object) -> list[str]:
         return command
     if len(command) == 7 and command[:3] == ["nv", "set", "interface"]:
         interface, family, operation, value = command[3:]
-        if interface not in {"eth0", "eth1", "eth0-1"} or family != "ipv4":
+        if interface not in {"eth0", "eth1", "eth0-1"} or family not in {"ipv4", "ip"}:
             raise SetupError(
                 "NVOS command is not allowed by the Network argv allowlist: "
                 + shlex.join(command)
@@ -5113,7 +5400,7 @@ def _direct_endpoint_for(target):
 def _validate_direct_endpoint(target, endpoint):
     paths = _import_tools("tools.login_path")
     if (type(target) is not Target or type(target.ib) is not Device
-            or target.ib.dev_type != "ib" or target.ethernet is not None
+            or target.ib.dev_type not in {"ib", "nvl"} or target.ethernet is not None
             or type(target.route) is not paths.Route or target.route.path != "direct"
             or target.route.jump is not None or type(endpoint) is not DirectEndpoint
             or type(endpoint.address) is not str):
@@ -5304,10 +5591,10 @@ def _direct_ipv4_after_network(target, endpoint, error, timeout, *, replay_safe)
 
 
 def validate_jump_target(target: Target) -> None:
-    """Bind a jump operation to one IB target and one supported transit."""
-    if target.ib.dev_type != "ib":
+    """Bind a jump operation to one IB/NVL target and one supported transit."""
+    if target.ib.dev_type not in {"ib", "nvl"}:
         raise SetupError(
-            f"{target.ib.hostname} is not a type=ib Network target"
+            f"{target.ib.hostname} is not a type=ib/nvl Network target"
         )
     if target.ethernet.dev_type not in TRANSIT_DEVICE_TYPES:
         raise SetupError(
@@ -5771,15 +6058,15 @@ def parse_nvue_state(output: str) -> DeviceState:
         if not line.startswith("nv set "):
             continue
         commands.append(line)
-        match = re.match(r"nv set interface eth0 ipv4 address (\S+)", line)
+        match = re.match(r"nv set interface eth0 (?:ipv4|ip) address (\S+)", line)
         if match:
             eth0.append(match.group(1))
             continue
-        match = re.match(r"nv set interface eth1 ipv4 address (\S+)", line)
+        match = re.match(r"nv set interface eth1 (?:ipv4|ip) address (\S+)", line)
         if match:
             eth1.append(match.group(1))
             continue
-        match = re.match(r"nv set interface (eth0-1|eth0|eth1) ipv4 gateway (\S+)", line)
+        match = re.match(r"nv set interface (eth0-1|eth0|eth1) (?:ipv4|ip) gateway (\S+)", line)
         if match:
             interface, gateway = match.groups()
             if interface in {"eth0", "eth0-1"}:
@@ -5865,8 +6152,34 @@ def _classify_managed_day0(device: Device, state: DeviceState) -> str:
     return "complete"
 
 def desired_commands(device: Device) -> list[list[str]]:
-    if device.dev_type != "ib":
-        raise SetupError("configuration commands require a type=ib device; transit is read-only")
+    if device.dev_type not in {"ib", "nvl"}:
+        raise SetupError("configuration commands require a type=ib/nvl device; transit is read-only")
+    if device.dev_type == "nvl":
+        commands = [["nv", "set", "interface", "eth0", "ip", "address", device.eth0_prefix]]
+        if (device.eth1_prefix and device.eth1_gateway
+                and device.eth1_gateway == device.eth0_gateway):
+            commands.append(["nv", "set", "interface", "eth0-1", "ip", "gateway", device.eth0_gateway])
+        else:
+            commands.append(["nv", "set", "interface", "eth0", "ip", "gateway", device.eth0_gateway])
+            if device.eth1_prefix and device.eth1_gateway:
+                commands.append(["nv", "set", "interface", "eth1", "ip", "gateway", device.eth1_gateway])
+        if device.eth1_prefix:
+            commands.extend([
+                ["nv", "set", "interface", "eth0-1", "link", "state", "up"],
+                ["nv", "set", "interface", "eth0-1", "type", "eth"],
+                ["nv", "set", "interface", "eth1", "ip", "address", device.eth1_prefix],
+            ])
+        else:
+            commands.extend([
+                ["nv", "set", "interface", "eth0", "link", "state", "up"],
+                ["nv", "set", "interface", "eth0", "type", "eth"],
+            ])
+        commands.extend([
+            ["nv", "set", "system", "hostname", device.hostname],
+            ["nv", "config", "apply", "-y"],
+            ["nv", "config", "save"],
+        ])
+        return commands
     commands = [["nv", "set", "interface", "eth0", "ipv4", "address", device.eth0_prefix]]
     if (device.eth1_prefix and device.eth1_gateway
             and device.eth1_gateway == device.eth0_gateway):
@@ -5983,26 +6296,28 @@ def _management_selector_location(readback: str) -> Optional[tuple[int, str, str
                 continue  # malformed quoting is refused by the readback; it names no member
             if (tokens[:3] == ["nv", "set", "interface"] and len(tokens) > 3
                     and _management_selector_ports(tokens[3]) is None):
-                field = tokens[4:6] if tokens[4:5] in (["ipv4"], ["link"]) else tokens[4:5]
+                field = tokens[4:6] if tokens[4:5] in (["ipv4"], ["ip"], ["link"]) else tokens[4:5]
                 return number, tokens[3], " ".join(field)
     return None
 
 
-def _management_ports_ready(current: str) -> bool:
-    """Both reserved ports are link-up and typed eth, read from actual NVUE tokens.
-
-    The readback parse is DEV's _management_network_facts (WP-1 difficulty 3); the
-    v15 whole-line match of eth0-1 is not kept.
-    """
+def _management_ports_ready(current: str, *, device: Optional[Device] = None) -> bool:
+    """Reserved port readiness read from actual NVUE tokens."""
+    if device is not None and device.dev_type == "nvl":
+        _, up_ports, eth_ports = _management_network_facts(current, dev_type="nvl")
+        req = frozenset({"eth0", "eth1"}) if device.eth1_prefix else frozenset({"eth0"})
+        return req.issubset(up_ports) and req.issubset(eth_ports)
     _, up_ports, eth_ports = _management_network_facts(current)
     both = frozenset({"eth0", "eth1"})
     return up_ports == both and eth_ports == both
 
 
-def _management_network_facts(current: str) -> tuple[DeviceState, frozenset[str], frozenset[str]]:
+def _management_network_facts(current: str, *, dev_type: str = "ib") -> tuple[DeviceState, frozenset[str], frozenset[str]]:
     """Project only actual NVUE tokens; do not grant configuration authority."""
     failed = False
     try:
+        if dev_type not in {"ib", "nvl"}:
+            raise SetupError("invalid management Network device type")
         if type(current) is not str or any(
                 ord(character) < 32 and character not in "\t\r\n"
                 or ord(character) == 127 for character in current):
@@ -6014,6 +6329,7 @@ def _management_network_facts(current: str) -> tuple[DeviceState, frozenset[str]
         hostnames: set[str] = set()
         links: dict[str, set[str]] = {"eth0": set(), "eth1": set()}
         types: dict[str, set[str]] = {"eth0": set(), "eth1": set()}
+        ip_families = {"ip"} if dev_type == "nvl" else {"ipv4"}
         for raw_line in current.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#"):
@@ -6040,15 +6356,15 @@ def _management_network_facts(current: str) -> tuple[DeviceState, frozenset[str]
             if not ports:
                 continue
             field = tokens[4:]
-            if not field or field == ["link"] or field == ["ipv4"]:
+            if not field or field == ["link"] or field in (["ipv4"], ["ip"]):
                 raise SetupError("truncated management Network interface fact")
-            if field[:2] == ["ipv4", "address"]:
+            if len(field) >= 2 and field[0] in ip_families and field[1] == "address":
                 if len(tokens) != 7 or len(ports) != 1:
                     raise SetupError("invalid management Network address fact")
                 address = ipaddress.IPv4Interface(tokens[6])
                 if str(address) != tokens[6]:
                     raise SetupError("noncanonical management Network address fact")
-            elif field[:2] == ["ipv4", "gateway"]:
+            elif len(field) >= 2 and field[0] in ip_families and field[1] == "gateway":
                 if len(tokens) != 7:
                     raise SetupError("invalid management Network gateway fact")
                 gateway = ipaddress.IPv4Address(tokens[6])
@@ -6067,8 +6383,12 @@ def _management_network_facts(current: str) -> tuple[DeviceState, frozenset[str]
         if len(hostnames) > 1 or any(
                 len(values) > 1 for values in (*links.values(), *types.values())):
             raise SetupError("contradictory management Network facts")
-        if any(values and values != {"up"} for values in links.values()):
-            raise SetupError("management Network link repair is not qualified")
+        if dev_type == "nvl":
+            if links["eth0"] and links["eth0"] != {"up"}:
+                raise SetupError("management Network link repair is not qualified")
+        else:
+            if any(values and values != {"up"} for values in links.values()):
+                raise SetupError("management Network link repair is not qualified")
         if any(values and values != {"eth"} for values in types.values()):
             raise SetupError("management Network type repair is not qualified")
         state = parse_nvue_state("\n".join(canonical))
@@ -6111,7 +6431,7 @@ def _management_network_commands(device: Device, current: str) -> list[list[str]
     failure_field = None
     try:
         if (type(device) is not Device or type(device.dev_type) is not str
-                or device.dev_type != "ib"
+                or device.dev_type not in {"ib", "nvl"}
                 or any(type(value) is not str for value in (
                     device.hostname, device.eth0_prefix, device.eth0_gateway,
                     device.eth1_prefix, device.eth1_gateway))
@@ -6126,33 +6446,35 @@ def _management_network_commands(device: Device, current: str) -> list[list[str]
                 or (device.eth1_gateway
                     and str(ipaddress.IPv4Address(device.eth1_gateway)) != device.eth1_gateway)):
             raise SetupError("invalid management Network secondary input")
-        state, up_ports, eth_ports = _management_network_facts(current)
+        state, up_ports, eth_ports = _management_network_facts(current, dev_type=device.dev_type)
         expected_name = normalize_name(device.hostname)
         actual_name = normalize_name(state.hostname)
         conflicts = management_conflicts(device, state)
         if conflicts:
             failure_field = conflicts[0][0]
             raise SetupError("management Network field conflicts")
+        ip_kw = "ip" if device.dev_type == "nvl" else "ipv4"
+        target_ports = ("eth0", "eth1") if (device.dev_type == "ib" or device.eth1_prefix) else ("eth0",)
         commands: list[list[str]] = []
         if device.eth0_prefix not in state.eth0_addresses:
-            commands.append(["nv", "set", "interface", "eth0", "ipv4", "address", device.eth0_prefix])
+            commands.append(["nv", "set", "interface", "eth0", ip_kw, "address", device.eth0_prefix])
         if device.eth1_prefix and device.eth1_prefix not in state.eth1_addresses:
-            commands.append(["nv", "set", "interface", "eth1", "ipv4", "address", device.eth1_prefix])
+            commands.append(["nv", "set", "interface", "eth1", ip_kw, "address", device.eth1_prefix])
         need_zero = device.eth0_gateway not in state.eth0_gateways
         need_one = bool(device.eth1_prefix and device.eth1_gateway) and device.eth1_gateway not in state.eth1_gateways
         shared_missing = (
             need_zero and need_one and device.eth0_gateway == device.eth1_gateway
         )
         if shared_missing:
-            commands.append(["nv", "set", "interface", "eth0-1", "ipv4", "gateway", device.eth0_gateway])
+            commands.append(["nv", "set", "interface", "eth0-1", ip_kw, "gateway", device.eth0_gateway])
         else:
             if need_zero:
-                commands.append(["nv", "set", "interface", "eth0", "ipv4", "gateway", device.eth0_gateway])
+                commands.append(["nv", "set", "interface", "eth0", ip_kw, "gateway", device.eth0_gateway])
             if need_one:
-                commands.append(["nv", "set", "interface", "eth1", "ipv4", "gateway", device.eth1_gateway])
+                commands.append(["nv", "set", "interface", "eth1", ip_kw, "gateway", device.eth1_gateway])
         for present, tail in (
                 (up_ports, ["link", "state", "up"]), (eth_ports, ["type", "eth"])):
-            missing = tuple(port for port in ("eth0", "eth1") if port not in present)
+            missing = tuple(port for port in target_ports if port not in present)
             if missing == ("eth0", "eth1"):
                 commands.append(["nv", "set", "interface", "eth0-1", *tail])
             elif missing:
@@ -6181,11 +6503,11 @@ def _management_network_commands(device: Device, current: str) -> list[list[str]
 
 
 def _verify_management_network_state(device: Device, current: str) -> DeviceState:
-    """Verify CSV membership and both reserved ports from actual readback."""
+    """Verify CSV membership and reserved ports from actual readback."""
     failed = False
     try:
         if (type(device) is not Device or type(device.dev_type) is not str
-                or device.dev_type != "ib"
+                or device.dev_type not in {"ib", "nvl"}
                 or any(type(value) is not str for value in (
                     device.hostname, device.eth0_prefix, device.eth0_gateway,
                     device.eth1_prefix, device.eth1_gateway))
@@ -6200,9 +6522,13 @@ def _verify_management_network_state(device: Device, current: str) -> DeviceStat
                 or (device.eth1_gateway
                     and str(ipaddress.IPv4Address(device.eth1_gateway)) != device.eth1_gateway)):
             raise SetupError("invalid management Network secondary input")
-        state, up_ports, eth_ports = _management_network_facts(current)
+        state, up_ports, eth_ports = _management_network_facts(current, dev_type=device.dev_type)
         verify_state(device, state)
-        if up_ports != frozenset({"eth0", "eth1"}) or eth_ports != frozenset({"eth0", "eth1"}):
+        if device.dev_type == "nvl":
+            req = frozenset({"eth0", "eth1"}) if device.eth1_prefix else frozenset({"eth0"})
+            if not req.issubset(up_ports) or not req.issubset(eth_ports):
+                raise SetupError("management Network reserved ports are not verified")
+        elif up_ports != frozenset({"eth0", "eth1"}) or eth_ports != frozenset({"eth0", "eth1"}):
             raise SetupError("management Network reserved ports are not verified")
         return state
     except (SetupError, ValueError):
@@ -6219,7 +6545,7 @@ def _verify_management_network_state(device: Device, current: str) -> DeviceStat
 
 def base_stage_needed(device: Device, state: DeviceState, force: bool) -> bool:
     # Patch is the default; --force remains the same fill-missing operation.
-    return force_day0_needed(device, state) or not _management_ports_ready(state.raw_commands)
+    return force_day0_needed(device, state) or not _management_ports_ready(state.raw_commands, device=device)
 
 
 def parse_ztp_status(output: str) -> dict[str, Optional[str]]:
@@ -6276,12 +6602,13 @@ def _validate_owned_pending(device: Device, output: str, *, services=None) -> in
     for port in ("eth0", "eth1", "eth0-1"):
         allowed.add(("nv", "set", "interface", port, "type", "eth"))
         allowed.add(("nv", "set", "interface", port, "link", "state", "up"))
+    ip_kw = "ip" if device.dev_type == "nvl" else "ipv4"
     for port, gateway in (
         ("eth0", device.eth0_gateway),
         ("eth1", device.eth1_gateway if device.eth1_prefix else ""),
     ):
         if gateway:
-            allowed.add(("nv", "set", "interface", port, "ipv4", "gateway", gateway))
+            allowed.add(("nv", "set", "interface", port, ip_kw, "gateway", gateway))
     if services is not None:
         for value in services.get("dns") or ():
             allowed.add(("nv", "set", "system", "dns", "server", value))
@@ -7291,8 +7618,32 @@ def _ib_host_key_failure(output, target, neighbor, *, local):
 _JUMP_KNOWN_HOSTS = "/home/cumulus/.ssh/known_hosts"
 
 
+def jump_known_hosts_path(eth_user: str) -> str:
+    """Resolve jump-host known_hosts path dynamically from strictly validated `--eth-user` (BUG-15)."""
+    if (
+        type(eth_user) is not str
+        or not eth_user
+        or eth_user != clean(eth_user)
+        or ".." in eth_user
+        or "/" in eth_user
+        or not valid_ssh_user(eth_user)
+    ):
+        raise SetupError(f"invalid --eth-user for jump known_hosts resolution: {eth_user!r}")
+    if eth_user == "root":
+        return "/root/.ssh/known_hosts"
+    return f"/home/{eth_user}/.ssh/known_hosts"
+
+
+def _is_valid_jump_known_hosts_path(value: object) -> bool:
+    return (
+        type(value) is str
+        and ".." not in value
+        and bool(re.fullmatch(r"/(?:root|home/[A-Za-z_][A-Za-z0-9._-]{0,63})/\.ssh/known_hosts", value))
+    )
+
+
 def _host_key_task_gate(task, change, *, eth_user, apply):
-    """Bind deletion to this admitted IB and the warning's original address."""
+    """Bind deletion to this admitted IB/NVL and the warning's original address."""
     validate_jump_target(task.target)
     validate_neighbor_boundary(task.neighbor)
     library = _import_tools("tools.login_path")
@@ -7312,9 +7663,12 @@ def _host_key_task_gate(task, change, *, eth_user, apply):
     if task.local:
         if change.location != "local" or pwd.getpwuid(os.getuid()).pw_name != eth_user:
             raise SetupError("local Leaf user/location differs; no entry removed")
-    elif (eth_user != "cumulus" or change.location != "jump"
-            or change.jump != task.target.ethernet.hostname or change.known_hosts_path != _JUMP_KNOWN_HOSTS):
-        raise SetupError("host-key change is outside this IB jump/apply scope; no entry removed")
+    else:
+        expected_known_hosts = jump_known_hosts_path(eth_user)
+        if (change.location != "jump"
+                or change.jump != task.target.ethernet.hostname
+                or change.known_hosts_path != expected_known_hosts):
+            raise SetupError("host-key change is outside this IB jump/apply scope; no entry removed")
 
 
 def remove_jump_known_hosts_entries(task, change, *, eth_user, apply, timeout, before_write=None):
@@ -7322,14 +7676,15 @@ def remove_jump_known_hosts_entries(task, change, *, eth_user, apply, timeout, b
     if task.local:
         raise SetupError("local Leaf removal must use its local known_hosts editor")
     _host_key_task_gate(task, change, eth_user=eth_user, apply=apply)
+    expected_known_hosts = jump_known_hosts_path(eth_user)
     check_task_cancelled()
     library = _import_tools("tools.login_path")
     rows = library.parse_known_host_fingerprints(run_on_ethernet(
         task.target.ethernet, eth_user, task.ethernet_password,
-        ["ssh-keygen", "-l", "-F", change.address, "-f", _JUMP_KNOWN_HOSTS], timeout))
+        ["ssh-keygen", "-l", "-F", change.address, "-f", expected_known_hosts], timeout))
     if not set(change.lines).issubset({row[0] for row in rows}):
         raise SetupError("Offending host-key lines differ from current lookup; no entry removed")
-    command = ["ssh-keygen", "-f", _JUMP_KNOWN_HOSTS, "-R", change.address]
+    command = ["ssh-keygen", "-f", expected_known_hosts, "-R", change.address]
     path = _jump_control_path_for(task.target.ethernet, local=False)
     if before_write is not None:
         before_write()
@@ -7340,7 +7695,7 @@ def remove_jump_known_hosts_entries(task, change, *, eth_user, apply, timeout, b
         if failure is not None:
             raise failure
         raise SetupError("jump host-key remove failed; no automatic replay")
-    old = any(line.strip() == "Original contents retained as " + _JUMP_KNOWN_HOSTS + ".old"
+    old = any(line.strip() == "Original contents retained as " + expected_known_hosts + ".old"
               for line in result.output.splitlines())
     return library.RemovalReceipt(tuple(row[0] for row in rows), old, None, None, None, None)
 
@@ -7353,9 +7708,10 @@ class JumpKnownHostsEditor:
     def fingerprints(self, address):
         if address != self.change.address:
             raise ValueError("host-key editor address differs from warning")
+        expected_known_hosts = jump_known_hosts_path(self.eth_user)
         return _import_tools("tools.login_path").parse_known_host_fingerprints(run_on_ethernet(
             self.task.target.ethernet, self.eth_user, self.task.ethernet_password,
-            ["ssh-keygen", "-l", "-F", address, "-f", _JUMP_KNOWN_HOSTS], self.timeout))
+            ["ssh-keygen", "-l", "-F", address, "-f", expected_known_hosts], self.timeout))
 
     def remove(self, address):
         if address != self.change.address:
@@ -7478,7 +7834,7 @@ def resolve_host_key_refresh_selector(value, ib_devices):
     try:
         selector = ranges.parse_selector(value, option="--refresh-host-key", allow_all=False)
         return frozenset(normalize_name(name) for name in ranges.select(selector,
-            [device.hostname for device in ib_devices.values() if device.dev_type == "ib"]))
+            [device.hostname for device in ib_devices.values() if device.dev_type in {"ib", "nvl"}]))
     except ranges.SelectorError as error:
         raise SetupError(str(error)) from None
 
@@ -7486,7 +7842,7 @@ def resolve_host_key_refresh_selector(value, ib_devices):
 def _refresh_management_host_key(change, device, address, *, apply,
                                  read_device_fingerprint, retry, operator_forced, host_key_records):
     """Local management gate; the authenticated link-local reader belongs to WP5."""
-    if device.dev_type != "ib":
+    if device.dev_type not in {"ib", "nvl"}:
         raise SetupError("host-key change requires IB --apply; no known_hosts entry removed")
     allowed = {str(ipaddress.IPv4Interface(prefix).ip)
                for prefix in (device.eth0_prefix, device.eth1_prefix) if prefix}
@@ -7510,8 +7866,8 @@ def _refresh_management_host_key(change, device, address, *, apply,
 def verify_management_direct_ssh(device: Device, interface: str, user: str,
                                  password: str, timeout: int, *, apply=False,
                                  read_device_fingerprint=None, operator_forced=False, host_key_records=None) -> None:
-    """Final read-only management-server -> IB check, with no configured proxy."""
-    if device.dev_type != "ib" or not valid_ssh_user(user):
+    """Final read-only management-server -> IB/NVL check, with no configured proxy."""
+    if device.dev_type not in {"ib", "nvl"} or not valid_ssh_user(user):
         raise SetupError("invalid IB target or user for management direct SSH")
     prefix = {"eth0": device.eth0_prefix, "eth1": device.eth1_prefix}.get(interface)
     if not prefix:
@@ -8554,20 +8910,31 @@ class _InstalledVersionAction(argparse.Action):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Initialize unconfigured NVOS switches through their Ethernet OOB peers.",
-        epilog="Never installs cron or stores new passwords."
+        description="Initialize unconfigured NVOS (IB/NVLink) switches through their Ethernet OOB peers.",
+        epilog="Never installs cron or stores new passwords.",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action=_InstalledVersionAction, version=_REPOSITORY_REVISION,
                         help="print the repository revision of this script without reading project inputs")
     parser.add_argument("--project-dir", type=Path,
-                        help=("read this project by its own names: ib.csv, p2p.xlsx (or its one *.xlsx), "
-                              "01-global.yaml, the non-empty *.pub at its root and "
-                              "infiniband/bringup/xdr-initial-setup/infra-neutral.conf; outputs stay under the "
-                              "current directory (default: CSV and P2P from the current directory, global, keys "
-                              "and neutral defaults from this script's directory)"))
+                        help=("为独立/离线工具显式指定读取输入的项目目录路径。"
+                              "取值格式：已存在的项目目录路径。"
+                              "未传时优先使用独立文件参数或入口同目录 project-files / activate-project。"
+                              "约束：显式传入时直接绑定该目录，不依赖先运行 01-a-setup.py "
+                              "(read ib.csv/nvsw.csv, p2p.xlsx, 01-global.yaml, *.pub, infra-neutral.conf)"))
     parser.add_argument(
-        "--ib-csv", type=Path,
-        help="device CSV (default: discover CSV in current directory)",
+        "--device-type", choices=("ib", "nvl"), default=None,
+        help=("按 02-devices_config.csv 的 type 列筛选目标设备类别。"
+              "可选值：ib（InfiniBand 交换机（NVOS））；nvl（NVLink 交换机（NVOS））。"
+              "未传时按入口路径（nvlink/ 默认 nvl，infiniband/ 默认 ib）或 nvsw.csv 自动识别。"
+              "约束：仅过滤设备类别；指定 prod/air 运行环境请使用 --scope。"),
+    )
+    parser.add_argument(
+        "--devices-file", "--ib-csv", dest="ib_csv", type=Path,
+        help=("显式指定设备清单 CSV 文件路径（如 02-devices_config.csv、ib.csv 或 nvsw.csv）。"
+              "取值格式：可读 CSV 文件路径 PATH。"
+              "未传时从当前绑定项目目录或当前工作目录自动定位设备清单。"
+              "约束：专表示 CSV 文件路径；按设备名筛选请用 --devices。"),
     )
     parser.add_argument(
         "--p2p", type=Path,
@@ -8602,20 +8969,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--connect-timeout", type=int, default=10,
                         help="SSH connect timeout seconds (default: 10)")
-    parser.add_argument("--max-workers", type=int, default=16,
-                        help="global worker cap, 1-16; count is ceil(ready IB/16), capped here")
+    parser.add_argument("--jobs", dest="max_workers", type=int, default=16,
+                        help=("指定单层并发执行工作线程/子进程上限。"
+                              "收编原 --max-workers 参数。"
+                              "取值格式：正整数（1-16）。默认值：16。"
+                              "约束：数值须在工具允许区间 1-16 内，按 ceil(ready/16) 封顶。"))
+    parser.add_argument("--max-workers", dest="max_workers", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--task-timeout", type=int, default=1800,
                         help="per-device deadline seconds, excluding coordinator prompts (default: 1800)")
     parser.add_argument("--plan", action="store_true",
                         help="show targets and all potential Network, Infra Services and key commands without connecting")
-    parser.add_argument("--verbose", action="store_true",
-                        help="print full device log blocks and phase events; default: compact progress and modular summary (full reports are always kept)")
+    parser.add_argument("--verbose", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--apply", action="store_true",
                         help="configure devices that pass the all-unconfigured check")
     parser.add_argument("--config-mode", choices=("patch", "replace"), default="patch",
                         help="patch missing configuration (default) or replace from the published host YAML")
-    parser.add_argument("--force", action="store_true",
-                        help="only complete missing Network fields; refuse conflicts")
+    parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--refresh-host-key", metavar="HOST[,HOST...]",
                         help="IB selector for operator-confirmed, otherwise unverifiable host-key refresh (with --apply)")
     parser.add_argument("--yes", action="store_true",
@@ -8639,7 +9008,7 @@ def parse_args() -> argparse.Namespace:
               "./xdr-initial-setup-logs/initial-setup-targets.json)"),
     )
     parser.add_argument(
-        "--generate-json", "--generate-json-only",
+        "--generate-json",
         dest="generate_json", action="store_true",
         help="validate inputs, generate target JSON/checksum, then exit",
     )
@@ -8661,6 +9030,16 @@ def parse_args() -> argparse.Namespace:
     # Kept so a former DEV user gets "do not put passwords in argv" instead of "unknown option".
     parser.add_argument("--ethernet-password", help=argparse.SUPPRESS)
     parser.add_argument("--_h4-receipt", help=argparse.SUPPRESS)
+
+    raw_argv = list(sys.argv[1:])
+    head = raw_argv[:raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    if "-h" not in head and "--help" not in head:
+        for tok in head:
+            opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+            if opt == "-v":
+                parser.exit(2, f"{parser.prog}: error: unrecognized arguments: -v (retired in v3.1.22)\n")
+            if opt == "--generate-json-only":
+                parser.exit(2, f"{parser.prog}: error: unrecognized arguments: --generate-json-only (use --generate-json)\n")
     return parser.parse_args()
 
 
@@ -9077,7 +9456,7 @@ def _ensure_ib_config_backup(target, endpoint, eth_user, ethernet_password, ib_u
 
 def automatic_worker_count(count: int, max_workers: int = 16) -> int:
     if type(count) is not int or count < 0 or type(max_workers) is not int or not 1 <= max_workers <= 16:
-        raise SetupError("ready count must be nonnegative; --max-workers must be in 1-16")
+        raise SetupError("ready count must be nonnegative; --jobs / --max-workers must be in 1-16")
     return min(max_workers, (count + 15) // 16) if count else 0
 
 
@@ -12303,6 +12682,7 @@ def main(*, method_cycle=None) -> int:
     global REPORT_HANDLE, _CONSOLE_VERBOSE, _CREDENTIALS_FD_MODE, _JUMP_SESSIONS
     _h4_receipt = _H4_CHILD_RECEIPT.get() if method_cycle is None else None
     args = parse_args()
+    target_type = _resolve_target_device_type(args)
     replace_mode = getattr(args, "config_mode", "patch") == "replace"
     replace_bindings = {}
     if replace_mode:
@@ -12362,12 +12742,35 @@ def main(*, method_cycle=None) -> int:
     hostname_ranges = _import_tools("tools.hostname_ranges")
     paths = _import_tools("tools.login_path")
     project = None
+    if (
+        args.project_dir is None
+        and args.ib_csv is None
+        and args.p2p is None
+        and method_cycle is None
+        and not any(
+            p.is_file() and p.suffix.casefold() == ".csv" and not p.name.startswith((".", "~$"))
+            for p in Path.cwd().iterdir()
+        )
+    ):
+        caller_parent = (
+            Path(os.path.abspath(sys.argv[0])).parent
+            if (sys.argv and sys.argv[0] and Path(os.path.abspath(sys.argv[0])).exists())
+            else _RAW_SELF_PATH.parent
+        )
+        pf_link = caller_parent / "project-files"
+        if os.path.lexists(pf_link):
+            if not pf_link.is_symlink():
+                raise SetupError(f"project-files must be a managed symlink: {pf_link}")
+            args.project_dir = pf_link
     if args.project_dir is not None:
         project = args.project_dir.expanduser().resolve(strict=True)
         if not project.is_dir():
             raise SetupError("--project-dir must be a directory")
         if args.ib_csv is None:
-            args.ib_csv = project / "ib.csv"  # the project's own IB inventory, never 02 (O8; v3.1.1 AP-c)
+            if target_type == "nvl":
+                args.ib_csv = (project / "nvsw.csv") if (project / "nvsw.csv").exists() else (project / "02-devices_config.csv")
+            else:
+                args.ib_csv = project / "ib.csv"  # the project's own IB inventory, never 02 (O8; v3.1.1 AP-c)
         if args.p2p is None:
             preferred = project / "p2p.xlsx"
             candidates = [path for path in sorted(project.glob("*.xlsx"))
@@ -12402,8 +12805,10 @@ def main(*, method_cycle=None) -> int:
     automatic_worker_count(0, args.max_workers)
     if not 1 <= args.task_timeout <= 86400:
         raise SetupError("--task-timeout must be in 1-86400 seconds")
+    preferred_csv = "nvsw.csv" if target_type == "nvl" else "ib.csv"
+    csv_label = "NVSW device CSV" if target_type == "nvl" else "IB device CSV"
     ib_csv_path = discover_input_file(
-        args.ib_csv, "ib.csv", ".csv", "IB device CSV"
+        args.ib_csv, preferred_csv, ".csv", csv_label
     )
     p2p_path = discover_input_file(
         args.p2p, "p2p.xlsx", ".xlsx", "P2P workbook"
@@ -12413,10 +12818,12 @@ def main(*, method_cycle=None) -> int:
     # Module layout selects code authority, not the physical execution role.
     # Resolve auto before any output. A cache supplies only already-qualified
     # source targets here; the original profile admission below still applies.
+    target_kw = {"target_type": target_type} if target_type != "ib" else {}
+    family_kw = {"family": target_type} if target_type != "ib" else {}
     leaf = False
     cold_inputs = None
     if args.execution_mode in {"ethernet", "auto"} and not args.generate_json:
-        role_cache = load_target_cache(args.target_cache.resolve(), ib_csv_path, p2p_path)
+        role_cache = load_target_cache(args.target_cache.resolve(), ib_csv_path, p2p_path, **target_kw)
         if args.execution_mode == "ethernet" and role_cache is None:
             raise SetupError(
                 "target cache is missing or invalid; regenerate version 6 on the management server"
@@ -12425,8 +12832,9 @@ def main(*, method_cycle=None) -> int:
         if role_cache is not None:
             role_targets = role_cache[1]
         else:
-            ib_devices, eth_devices = load_devices(ib_csv_path)
-            links = parse_p2p(p2p_path)
+            ib_devices, eth_devices = load_devices(ib_csv_path, **target_kw)
+            p2p_kw = {"target_devices": ib_devices} if target_type != "ib" else {}
+            links = parse_p2p(p2p_path, **p2p_kw)
             validate_p2p_links(links)
             role_targets = build_targets(links, ib_devices, eth_devices)
             cold_inputs = (ib_devices, role_targets)
@@ -12443,7 +12851,8 @@ def main(*, method_cycle=None) -> int:
             or (args.execution_mode == "auto" and not leaf)):
         inventory_check = _compare_inventory(ib_csv_path,
                                              method_cycle.project if method_cycle is not None else project,
-                                             checked_by_caller=args.inventory_checked)
+                                             checked_by_caller=args.inventory_checked,
+                                             **target_kw)
     selector_value = getattr(args, "refresh_host_key", None)
     role_csv_sha256 = None
     if ((args.execution_mode == "ethernet" or leaf) and not args.generate_json
@@ -12456,7 +12865,7 @@ def main(*, method_cycle=None) -> int:
             raise SetupError(f"cannot open device CSV {ib_csv_path}: {exc}") from exc
         role_csv_sha256 = hashlib.sha256(role_csv).hexdigest()
         if _load_target_cache(args.target_cache.resolve(), ib_csv_path, p2p_path,
-                              expected_ib_csv_sha256=role_csv_sha256) is None:
+                              expected_ib_csv_sha256=role_csv_sha256, **target_kw) is None:
             raise SetupError(
                 "target cache is missing or invalid; regenerate version 6 on the management server"
             )
@@ -12470,12 +12879,12 @@ def main(*, method_cycle=None) -> int:
         if missing:
             raise SetupError(f"device CSV missing column(s): {', '.join(missing)}")
         inventory_names = [name for row in rows
-                           if row_value(row, indexes, "type").casefold() == "ib"
+                           if row_value(row, indexes, "type").casefold() == target_type
                            and (name := row_value(row, indexes, "hostname"))]
         if not inventory_names:
-            raise SetupError(f"device CSV contains no type=ib devices: {ib_csv_path}")
+            raise SetupError(f"device CSV contains no type={target_type} devices: {ib_csv_path}")
     else:
-        inventory_devices = load_devices(ib_csv_path)[0]
+        inventory_devices = load_devices(ib_csv_path, **target_kw)[0]
         inventory_names = [device.hostname for device in inventory_devices.values()]
     devices_selector = getattr(args, "devices", None)
     try:
@@ -12522,14 +12931,14 @@ def main(*, method_cycle=None) -> int:
         # Typed/executor admission must precede report/cache/authority writes.
         method_cycle.admit_paths((ib_csv_path, p2p_path),
                                  (args.target_cache, args.report, args.snapshot_dir))
-        load_devices(ib_csv_path)
+        load_devices(ib_csv_path, **target_kw)
         with ib_csv_path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream)
             indexes = header_indexes(next(reader))
             if "config_method" not in indexes:
                 raise SetupError("managed initial-setup requires an explicit per-device config_method column")
             for line, row in enumerate(reader, 2):
-                if row_value(row, indexes, "type").casefold() == "ib" and row_value(row, indexes, "config_method").casefold() != "initial-setup":
+                if row_value(row, indexes, "type").casefold() == target_type and row_value(row, indexes, "config_method").casefold() != "initial-setup":
                     raise SetupError(f"{ib_csv_path}:{line}: managed IB config_method must be initial-setup")
     cache_path = args.target_cache.resolve()
     report_path = args.report.resolve()
@@ -12555,11 +12964,12 @@ def main(*, method_cycle=None) -> int:
         key_option, neutral_option = {}, {}
     key_dir = key_option.get("public_key_dir", tool / "publickey")
     if args.generate_json:
-        ib_devices, eth_devices = load_devices(ib_csv_path)
-        links = parse_p2p(p2p_path)
+        ib_devices, eth_devices = load_devices(ib_csv_path, **target_kw)
+        p2p_kw = {"target_devices": ib_devices} if target_type != "ib" else {}
+        links = parse_p2p(p2p_path, **p2p_kw)
         validate_p2p_links(links)
         targets = build_targets(links, ib_devices, eth_devices)
-        services = _service_profile(tool, **neutral_option)
+        services = _service_profile(tool, **family_kw, **neutral_option)
         public_keys = _public_key_profile(tool, **key_option)
         global_file = tool / "01-global.yaml"
         save_target_cache(
@@ -12629,6 +13039,7 @@ def main(*, method_cycle=None) -> int:
         public_key_tool=tool if source_inputs_available else None,
         validate_public_keys_with_ssh_keygen=args.execution_mode == "management",
         allow_baked_missing_global=args.execution_mode != "management",
+        **target_kw,
         **({"_admission_out": cache_admission_out} if cache_observe_profile else {}),
         **key_option, **selection_binding,
     )
@@ -12645,6 +13056,7 @@ def main(*, method_cycle=None) -> int:
                 cache_path, ib_csv_path, p2p_path, public_key_tool=tool,
                 validate_public_keys_with_ssh_keygen=True,
                 allow_baked_missing_global=False,
+                **target_kw,
                 **({"_admission_out": cache_admission_out} if cache_observe_profile else {}),
                 **key_option, **selection_binding,
             )
@@ -12662,12 +13074,13 @@ def main(*, method_cycle=None) -> int:
         if cold_inputs is not None:
             ib_devices, targets = cold_inputs
         else:
-            ib_devices, eth_devices = load_devices(ib_csv_path)
-            links = parse_p2p(p2p_path)
+            ib_devices, eth_devices = load_devices(ib_csv_path, **target_kw)
+            p2p_kw = {"target_devices": ib_devices} if target_type != "ib" else {}
+            links = parse_p2p(p2p_path, **p2p_kw)
             validate_p2p_links(links)
             targets = build_targets(links, ib_devices, eth_devices)
         ib_candidate_count = len(ib_devices)
-        services = _service_profile(tool, **neutral_option)
+        services = _service_profile(tool, **family_kw, **neutral_option)
         public_keys = _public_key_profile(tool, **key_option)
         global_file = tool / "01-global.yaml"
         cache_generated_candidate = (
@@ -12906,7 +13319,7 @@ def main(*, method_cycle=None) -> int:
                 strict_second_profile = _cache_profile_snapshot(services, public_keys)
                 if strict_first_profile != strict_second_profile:
                     raise SetupError("manual cache profile was not admitted together")
-                policy = ProjectPasswordPolicy(policy_path, args.ib_user, **policy_options)
+                policy = ProjectPasswordPolicy(policy_path, args.ib_user, **family_kw, **policy_options)
                 if (
                     policy.binding[0] != cache_payload["global"]
                     or policy.binding[3]
@@ -12919,7 +13332,7 @@ def main(*, method_cycle=None) -> int:
                 _ib_raise_phase_failure("project", *strict_failure)
             args._strict_cache = (cache_payload, ib_csv_path, p2p_path, policy_path)
     elif policy_path.is_file():
-        policy = ProjectPasswordPolicy(policy_path, args.ib_user, **policy_options)
+        policy = ProjectPasswordPolicy(policy_path, args.ib_user, **family_kw, **policy_options)
     replace_apply = replace_mode and args.apply
     if replace_apply:
         # Only the admitted management project can enter a write-capable path.
@@ -12989,10 +13402,11 @@ def main(*, method_cycle=None) -> int:
     records = {}
     # Routing is live evidence, never a cached success or a fabricated P2P link.
     # Read the same hash-pinned CSV even when static P2P target cache is reused.
-    _, transit_inventory = load_devices(ib_csv_path)
+    _, transit_inventory = load_devices(ib_csv_path, **target_kw)
     spine_inventory = select_spine_inventory(transit_inventory, args.oob_spines)
     cascade_ports = set()
-    for link in parse_p2p(p2p_path):
+    p2p_cascade_kw = {"target_devices": inventory_devices} if target_type != "ib" else {}
+    for link in parse_p2p(p2p_path, **p2p_cascade_kw):
         left = resolve_device(link.left_device, transit_inventory)
         right = resolve_device(link.right_device, transit_inventory)
         if left is not None and right is not None:

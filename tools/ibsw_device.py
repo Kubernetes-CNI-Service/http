@@ -10,6 +10,7 @@ shared lock or reads another switch's evidence.
 """
 from __future__ import annotations
 
+from collections import deque
 import base64
 from dataclasses import dataclass, field
 import hashlib
@@ -29,11 +30,12 @@ from pathlib import Path
 _REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPOSITORY_ROOT not in sys.path:
     sys.path.insert(0, _REPOSITORY_ROOT)
-from tools.device_identity import normalize_mac, same_device  # noqa: E402
+from tools.device_identity import normalize_mac, normalize_sn, same_device  # noqa: E402
 
 from ibsw_upgrade_access import _key_lines, _read_keys, _replace_keys, merge_authorized_keys, AccessHold
 from ibsw_upgrade_component import _bios_upgrade_needed, _cpld_upgrade_needed, compare_bios_versions, render_declared_step
 from ibsw_upgrade_contract import (compare_commands, decide_bios_auto_image_cleanup, firmware_table_has_bmc,
+                                   parse_platform_serial_number, parse_readonly_firmware_info,
                                    parse_readonly_query_data, parse_system_image_state, record_readonly_query,
                                    select_os_path, ssd_check_from_firmware, _documented_firmware_fields,
                                    _documented_table_lines, _version)
@@ -41,17 +43,22 @@ from ibsw_upgrade_executor import _owned_runner_bytes
 from ibsw_upgrade_observer import (_assess_component_health, _assess_component_versions, _is_nvos_initializing,
                                    _require_upgrade_health, _NativeObservationHold)
 from ibsw_upgrade_schedule import declared_step_key, select_os_canaries
+import fleet_distribution as dist
 import fleet_engine
 import fleet_ssh as ssh
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "infiniband/bringup/xdr-upgrade"
 CHECK_SCRIPT = (SCRIPTS / "ibsw-check.sh").read_bytes()
+CHECK_SCRIPT_WITH_PLATFORM = CHECK_SCRIPT.replace(
+    b'        item identity "$LIMIT" identity\n',
+    b'        item identity "$LIMIT" identity\n        item platform "$LIMIT" nv show platform\n',
+)
 FETCH_HELPER = (Path(__file__).resolve().parent / "fleet_fetch_helper.py").read_bytes()
 VERSION_ARGV = ("nv", "show", "system", "version")
 FIRMWARE_ARGV = ("nv", "show", "platform", "firmware")
 HEALTH_ARGV = ("nv", "show", "system", "health")
 PREINSTALL_STAGES = {
-    "PACKAGE_DOWNLOAD", "WAIT_DOWNLOAD_RECORD", "PACKAGE_READY", "IMAGE_FETCH", "BIOS_FETCH",
+    "PACKAGE_DOWNLOAD", "WAIT_DOWNLOAD_RECORD", "PACKAGE_READY", "IMAGE_FETCH", "BIOS_FETCH", "CPLD_FETCH",
     "BIOS_AUTO_PRECHECK", "BIOS_AUTO_UNINSTALL_IMAGE", "BIOS_AUTO_ENABLE",
 }
 CHECK_SECONDS = 300.0
@@ -69,16 +76,16 @@ class DeviceError(Exception):
 
 # ---------------------------------------------------------------- check script
 
-def run_check(session, mode, *args, timeout=CHECK_SECONDS):
+def run_check(session, mode, *args, timeout=CHECK_SECONDS, script=CHECK_SCRIPT):
     """Send ibsw-check.sh over stdin; {item: (rc, stdout, stderr)}. CHECK_INCOMPLETE names in its detail the
     first item of the mode, in the script's order, that did not come back (v3.1.9 A6P G2), e.g. `precheck: staged`;
     `IBSW_CHECK_END` when every item came back but the end marker did not."""
     command = "/bin/bash -s -- " + " ".join(shlex.quote(str(value)) for value in (mode, *args))
-    result = session.run(command, stdin=CHECK_SCRIPT, timeout=timeout)
+    result = session.run(command, stdin=script, timeout=timeout)
     lines = result.stdout.split(b"\n")
     if (not result.complete or result.rc != 0 or not lines or lines[0] != b"IBSW_CHECK_BEGIN " + mode.encode()
             or b"IBSW_CHECK_END ok" not in lines):
-        section = re.search(rb"^    " + re.escape(mode.encode()) + rb"\)\n(.*?);;", CHECK_SCRIPT, re.M | re.S)
+        section = re.search(rb"^    " + re.escape(mode.encode()) + rb"\)\n(.*?);;", script, re.M | re.S)
         expected = re.findall(rb"^\s*item (\S+) ", section[1], re.M) if section else []   # the script's own names
         returned = {line.split(b" ")[1] for line in lines
                     if line.startswith(b"IBSW_ITEM ") and len(line.split(b" ")) == 5}
@@ -94,6 +101,12 @@ def run_check(session, mode, *args, timeout=CHECK_SECONDS):
         decode = (lambda value: b"" if value == b"-" else base64.b64decode(value, validate=True))
         items[parts[1].decode("ascii")] = (int(parts[2]), decode(parts[3]), decode(parts[4]))
     return items
+
+
+def run_check_for_device(session, device, mode, *args, timeout=CHECK_SECONDS):
+    need_platform = bool(getattr(device, "sn", "")) and mode in ("precheck", "dispatch", "verify")
+    chosen = CHECK_SCRIPT_WITH_PLATFORM if need_platform else CHECK_SCRIPT
+    return run_check(session, mode, *args, timeout=timeout, script=chosen)
 
 
 def _text(items, name):
@@ -116,6 +129,7 @@ def raw_row(command, item):
 
 
 OBSERVED_READS = (("identity", "hostname; cat /sys/class/net/eth0/address"),
+                  ("platform", "nv show platform"),
                   ("boot_id", "cat /proc/sys/kernel/random/boot_id"), ("version", "nv show system version"),
                   ("firmware", "nv show platform firmware"), ("health", "nv show system health"))
 DIGEST_READS = (("config_show", "nv config show -o commands"), ("config_diff", "nv config diff -o commands"))
@@ -189,14 +203,32 @@ def check_identity(items, device):
     lines = out.decode("ascii", "replace").splitlines()
     if rc != 0 or err or len(lines) != 2:
         raise DeviceError("DEVICE_IDENTITY_QUERY_FAILED")
-    # I-007 rule 4 (v3.1.7 H10): the same device by short name, and the eth0 MAC stays the second condition;
-    # v3.1.9 A6 (O2, guide :268): both sides through M4, so every spelling of one MAC is equal
-    try:
-        same_mac = normalize_mac(lines[1]) == normalize_mac(device.mac) != ""
-    except ValueError:
-        same_mac = False
-    if not same_device(lines[0], device.hostname) or not same_mac:
+    if not same_device(lines[0], device.hostname):
         raise DeviceError("DEVICE_IDENTITY_MISMATCH")
+    exp_mac = getattr(device, "mac", "") or ""
+    exp_sn = getattr(device, "sn", "") or ""
+    if not exp_mac and not exp_sn:
+        raise DeviceError("DEVICE_IDENTITY_MISMATCH")
+    if exp_mac:
+        try:
+            same_mac = normalize_mac(lines[1]) == normalize_mac(exp_mac) != ""
+        except ValueError:
+            same_mac = False
+        if not same_mac:
+            raise DeviceError("DEVICE_IDENTITY_MISMATCH")
+    if exp_sn:
+        if "platform" not in items:
+            raise DeviceError("DEVICE_IDENTITY_QUERY_FAILED")
+        p_rc, p_out, p_err = items["platform"]
+        if p_rc != 0 or p_err:
+            raise DeviceError("DEVICE_IDENTITY_QUERY_FAILED")
+        try:
+            observed_sn = parse_platform_serial_number(p_out)
+            target_sn = normalize_sn(exp_sn, allow_empty=False)
+        except ValueError:
+            raise DeviceError("DEVICE_IDENTITY_MISMATCH") from None
+        if observed_sn != target_sn:
+            raise DeviceError("DEVICE_IDENTITY_MISMATCH")
 
 
 def _boot(items):
@@ -379,9 +411,12 @@ class AccessBackup:
     payload: bytes
 
     def document(self, device, management_key):
-        return dict(schema_version=1, hostname=device.hostname, address=device.address, mac=device.mac,
-                    uid=self.uid, home=self.home, management_key=management_key,
-                    authorized_keys_sha256=hashlib.sha256(self.payload).hexdigest())
+        doc = dict(schema_version=1, hostname=device.hostname, address=device.address, mac=device.mac,
+                   uid=self.uid, home=self.home, management_key=management_key,
+                   authorized_keys_sha256=hashlib.sha256(self.payload).hexdigest())
+        if getattr(device, "sn", ""):
+            doc["sn"] = device.sn
+        return doc
 
 
 def account(session, user):
@@ -733,7 +768,11 @@ def repair(session, device, before, after, difference, *, uid, switch_dir, recor
         if patch.state != "PASS" or patch.added:
             raise DeviceError("CONFIG_REPAIR_FAILED", "pending differs from the missing lines")
         identity = session.run("hostname; cat /sys/class/net/eth0/address")
-        check_identity({"identity": (identity.rc, identity.stdout, identity.stderr)}, device)
+        id_items = {"identity": (identity.rc, identity.stdout, identity.stderr)}
+        if getattr(device, "sn", ""):
+            platform = session.run("nv show platform", timeout=ssh.COMMAND_SECONDS)
+            id_items["platform"] = (platform.rc, platform.stdout, platform.stderr)
+        check_identity(id_items, device)
         query("nv config apply -y", LONG_COMMAND_SECONDS)
         query("nv config save", LONG_COMMAND_SECONDS)
         repaired = query("nv config show -o commands")
@@ -839,12 +878,19 @@ class LiveOps:
         informational SSD row of a final OS from the same firmware output (v3.1.6 U8; None otherwise)."""
         session, key_rejected = self._connect(device)
         with session:
-            items = run_check(session, "precheck", self.dir_for(device), *staged_names)
+            items = run_check_for_device(session, device, "precheck", self.dir_for(device), *staged_names)
         facts = facts_from(items, device)
         plan = plan_device(self.policy, self.selected, facts, available=self.available_packages)
         observed, code, admitted = health_state(facts.health_record, complete=facts.health_complete,
                                                 force=self.force_health)
         guard = facts.guard()
+        if self.policy.family == "nvl" and facts.firmware_record.returncode == 0 and not facts.firmware_record.stderr:
+            try:
+                ro_fw = parse_readonly_firmware_info(facts.firmware_record.stdout)
+            except ValueError:
+                ro_fw = {}
+            if ro_fw:
+                journal("readonly-firmware.json", dict(mode="READ_ONLY_NOT_FLASHED", versions=ro_fw))
         backup = None
         held = {component for component, _code in plan.issues}   # G1: a BIOS/CPLD issue holds only itself
         if upgrade and set(plan.needed) - held and held <= set(IbFamily.held_alone) and guard[0] is None:
@@ -937,7 +983,7 @@ class LiveOps:
         uploaded; a refusal is FAILED PASSWORD_PREWRITE_REJECTED, nothing written (v3.1.6 G6)."""
         session, _rejected = self._connect(device, password_fallback=False)
         with session:
-            items = run_check(session, "dispatch", self.dir_for(device), *staged)
+            items = run_check_for_device(session, device, "dispatch", self.dir_for(device), *staged)
             facts = facts_from(items, device)
             guard, where = facts.guard()
             if guard:
@@ -1107,7 +1153,7 @@ class LiveOps:
         repaired = False
         with session:
             restore_access(session, backup, self.creds.user, record_restore=record_restore)
-            items = run_check(session, "verify", timeout=VERIFY_SECONDS)
+            items = run_check_for_device(session, device, "verify", timeout=VERIFY_SECONDS)
             facts = facts_from(items, device)
             if facts.boot_id != boot_after:
                 return dict(state="REBOOTED", boot_id=facts.boot_id)
@@ -1139,7 +1185,7 @@ class LiveOps:
                                 version_at_target=version_at_target(self.policy, step, facts))
                 journal("repair-result.json", dict(state="REPAIRED", commands=rows))
                 repaired = True
-                items = run_check(session, "verify", timeout=VERIFY_SECONDS)
+                items = run_check_for_device(session, device, "verify", timeout=VERIFY_SECONDS)
                 facts = facts_from(items, device)
                 state, reason, _difference = assess(self.policy, step, facts, before=before,
                                                     baseline_health=baseline_health, force_health=self.force_health)
@@ -1334,3 +1380,373 @@ class IbEngine(fleet_engine.Engine):
                 self._step_done(dev, performed=False)
                 return
         super()._on_verify(dev, event)
+
+
+def _nvsw_physical_sort_key(hostname: str, order: int = 0) -> tuple:
+    short = str(hostname or "").strip().split(".", 1)[0].casefold()
+    parts = tuple((0, int(tok)) if tok.isdigit() else (1, tok) for tok in re.split(r"(\d+)", short) if tok)
+    return (parts, order)
+
+
+def _is_confirmed_rack_relay_group(group: str, members: list[str]) -> bool:
+    return (
+        isinstance(group, str)
+        and bool(group)
+        and group != dist.UNKNOWN_GROUP
+        and "@" in group
+        and not group.startswith("@")
+        and not group.endswith("@")
+        and len(members) >= 2
+    )
+
+
+class SingleTierRackRelayScheduler:
+    """Single-tier NVOS Rack relay scheduler (`Y22-3`, `< 10G` uplink).
+
+    Contract:
+      - Groups strictly by confirmed `<rack_id>@<oob_short_key>` (`@unknown` NEVER
+        enters any relay group and always pulls directly from `dist.SERVER`).
+      - Picks exactly 1 qualified first-hop switch per confirmed rack (lowest
+        physical index, e.g. `sw01`) to fetch & SHA-verify the NVOS image from
+        `dist.SERVER`.
+      - Remaining selected switches in that rack (up to `fanout=8` concurrent per
+        rack, `max_transfers=32` per session) SCP-pull from that single first-hop;
+        followers NEVER promote to 2nd-tier holders!
+      - If the first-hop fails or is unavailable, remaining switches in that rack
+        fall back directly to pulling from `dist.SERVER`.
+    """
+
+    def __init__(self, groups, gate, *, holders=(), fanout=8, max_transfers=32,
+                 retries=1, holder_failures=2):
+        if fanout < 1 or max_transfers < 1 or retries < 0 or holder_failures < 1:
+            raise ValueError("positive single-tier relay limits required")
+        self.gate = gate
+        self.fanout = fanout
+        self.max_transfers = max_transfers
+        self.retries = retries
+        self.holder_failures = holder_failures
+
+        held = set(holders)
+        self.groups: dict[str, list[str]] = {}
+        self.group_of: dict[str, str] = {}
+        self.is_rack_relay: dict[str, bool] = {}
+        self.first_hop: dict[str, str | None] = {}
+        self.first_hop_ready: dict[str, bool] = {}
+        self.first_hop_failed: dict[str, bool] = {}
+        self.first_hop_waiting: dict[str, bool] = {}
+        self.followers: dict[str, deque[str]] = {}
+        self.direct_queue: dict[str, deque[str]] = {}
+        self.staged_in_group: dict[str, list[str]] = {}
+
+        for group, raw_members in groups.items():
+            members = list(raw_members)
+            self.groups[group] = members
+            for host in members:
+                self.group_of[host] = group
+            self.staged_in_group[group] = [h for h in members if h in held]
+
+            if _is_confirmed_rack_relay_group(group, members):
+                ordered = [
+                    h for _idx, h in sorted(
+                        enumerate(members),
+                        key=lambda pair: _nvsw_physical_sort_key(pair[1], pair[0]),
+                    )
+                ]
+                prestaged_ordered = [h for h in ordered if h in held]
+                chosen_hop = prestaged_ordered[0] if prestaged_ordered else ordered[0]
+                hop_ready = chosen_hop in held
+                self.is_rack_relay[group] = True
+                self.first_hop[group] = chosen_hop
+                self.first_hop_ready[group] = hop_ready
+                self.first_hop_failed[group] = False
+                self.first_hop_waiting[group] = not hop_ready
+                self.followers[group] = deque(
+                    h for h in ordered if h != chosen_hop and h not in held
+                )
+                self.direct_queue[group] = deque()
+            else:
+                self.is_rack_relay[group] = False
+                self.first_hop[group] = None
+                self.first_hop_ready[group] = False
+                self.first_hop_failed[group] = True
+                self.first_hop_waiting[group] = False
+                self.followers[group] = deque()
+                self.direct_queue[group] = deque(h for h in members if h not in held)
+
+        self.load: dict[str, int] = {
+            hop: 0 for hop in self.first_hop.values() if hop is not None
+        }
+        self.active: dict[str, str] = {}
+        self.attempts: dict[str, int] = {}
+        self.source_failures: dict[str, int] = {}
+        self.failed: dict[str, str] = {}
+        self.draining: set[str] = set()
+        self.released: set[str] = set()
+        self.peer_disabled = False
+        self._drain()
+
+    def _promote_followers_to_direct_fallback(self, group: str) -> None:
+        self.first_hop_failed[group] = True
+        self.first_hop_waiting[group] = False
+        while self.followers[group]:
+            self.direct_queue[group].append(self.followers[group].popleft())
+
+    def assignments(self, now):
+        started = []
+        # 1) Confirmed rack first-hops pull from SERVER first
+        for group in self.groups:
+            if len(self.active) >= self.max_transfers:
+                break
+            if not self.is_rack_relay[group]:
+                continue
+            hop = self.first_hop[group]
+            if hop is not None and self.first_hop_waiting[group] and not self.first_hop_failed[group]:
+                if self.gate.available(now):
+                    self.first_hop_waiting[group] = False
+                    self.gate.start(now)
+                    self.active[hop] = dist.SERVER
+                    started.append((hop, dist.SERVER))
+
+        # 2) Ready first-hops serve their own rack's followers (1st-tier ONLY, <= fanout)
+        for group in self.groups:
+            if len(self.active) >= self.max_transfers:
+                break
+            if not self.is_rack_relay[group] or not self.first_hop_ready[group] or self.first_hop_failed[group]:
+                continue
+            hop = self.first_hop[group]
+            assert hop is not None
+            while (
+                self.followers[group]
+                and self.load[hop] < self.fanout
+                and len(self.active) < self.max_transfers
+            ):
+                rcv = self.followers[group].popleft()
+                self.active[rcv] = hop
+                self.load[hop] += 1
+                started.append((rcv, hop))
+
+        # 3) @unknown, single-switch groups, and direct-fallback followers pull directly from SERVER
+        for group in self.groups:
+            if len(self.active) >= self.max_transfers:
+                break
+            dq = self.direct_queue[group]
+            while dq and len(self.active) < self.max_transfers:
+                if not self.gate.available(now):
+                    break
+                rcv = dq.popleft()
+                self.gate.start(now)
+                self.active[rcv] = dist.SERVER
+                started.append((rcv, dist.SERVER))
+
+        self._drain()
+        return started
+
+    def finished(self, receiver, ok, *, error=dist.UNCLEAR, reason="DISTRIBUTION_FAILED", abandon=False):
+        source = self.active.pop(receiver)
+        group = self.group_of[receiver]
+        if source == dist.SERVER:
+            self.gate.finish()
+        else:
+            self.load[source] -= 1
+
+        hop = self.first_hop.get(group)
+        if ok:
+            if receiver not in self.staged_in_group[group]:
+                self.staged_in_group[group].append(receiver)
+            if receiver == hop:
+                self.first_hop_ready[group] = True
+            self._drain()
+            return
+
+        if abandon:
+            self.failed[receiver] = reason
+            if receiver == hop:
+                self._promote_followers_to_direct_fallback(group)
+            self._drain()
+            return
+
+        if receiver == hop:
+            self.attempts[receiver] = self.attempts.get(receiver, 0) + 1
+            if self.attempts[receiver] > self.retries:
+                self.failed[receiver] = reason
+                self._promote_followers_to_direct_fallback(group)
+            else:
+                self.first_hop_waiting[group] = True
+        elif source != dist.SERVER:
+            # Follower failed SCP from first-hop: fall back directly to SERVER (never 2nd-tier relay)
+            self.source_failures[source] = self.source_failures.get(source, 0) + 1
+            if error == dist.SOURCE or self.source_failures[source] >= self.holder_failures:
+                self._promote_followers_to_direct_fallback(group)
+            self.direct_queue[group].appendleft(receiver)
+        else:
+            self.attempts[receiver] = self.attempts.get(receiver, 0) + 1
+            if self.attempts[receiver] > self.retries:
+                self.failed[receiver] = reason
+            else:
+                self.direct_queue[group].appendleft(receiver)
+        self._drain()
+
+    def holder_lost(self, host):
+        group = self.group_of.get(host)
+        if group is not None and self.first_hop.get(group) == host:
+            self._promote_followers_to_direct_fallback(group)
+            self._drain()
+
+    def drop(self, host, reason="DROPPED"):
+        group = self.group_of.get(host)
+        if group is None:
+            return
+        if self.first_hop.get(group) == host and self.first_hop_waiting[group]:
+            self.failed[host] = reason
+            self._promote_followers_to_direct_fallback(group)
+        elif host in self.followers[group]:
+            self.followers[group].remove(host)
+            self.failed[host] = reason
+        elif host in self.direct_queue[group]:
+            self.direct_queue[group].remove(host)
+            self.failed[host] = reason
+        self._drain()
+
+    def _busy(self, group: str) -> bool:
+        return any(self.group_of[rcv] == group for rcv in self.active)
+
+    def _waiting_count(self, group: str) -> int:
+        return (
+            (1 if self.first_hop_waiting[group] else 0)
+            + len(self.followers[group])
+            + len(self.direct_queue[group])
+        )
+
+    def _drain(self):
+        for group in self.groups:
+            if self._waiting_count(group) == 0 and not self._busy(group):
+                self.draining.add(group)
+
+    def complete(self, group: str) -> bool:
+        return self._waiting_count(group) == 0 and not self._busy(group)
+
+    def serving(self, host: str) -> bool:
+        return any(src == host for src in self.active.values())
+
+    def releasable(self):
+        ready = []
+        for group, members in self.groups.items():
+            if group in self.released or not self.complete(group):
+                continue
+            if any(self.serving(h) for h in members):
+                continue
+            ready.append(group)
+        return ready
+
+    def release(self, group: str):
+        self.released.add(group)
+        return list(self.staged_in_group[group])
+
+    def done(self) -> bool:
+        return all(group in self.released for group in self.groups)
+
+    def snapshot(self):
+        active_holders = [
+            hop for grp, hop in self.first_hop.items()
+            if hop is not None and self.first_hop_ready[grp] and not self.first_hop_failed[grp]
+            and grp not in self.released
+        ]
+        waiting_total = sum(self._waiting_count(grp) for grp in self.groups)
+        return dict(
+            mode="relay",
+            transfers=len(self.active),
+            max_transfers=self.max_transfers,
+            holders=len(active_holders),
+            waiting=waiting_total,
+            failed=len(self.failed),
+            peer_disabled=self.peer_disabled,
+            groups={
+                grp: (
+                    len(self.staged_in_group[grp]),
+                    len(members),
+                    "released" if grp in self.released else "draining" if grp in self.draining else "",
+                )
+                for grp, members in self.groups.items()
+            },
+        )
+
+
+class NvswFamily(IbFamily):
+    """NVLink switch (NVOS nvl-sw): os -> bios -> single-entry CPLD1; OS single-tier Rack relay below 10G."""
+
+    name = "nvl-sw"
+
+    def packages(self, selected):
+        policy, wanted = self.policy, []
+        if "os" in selected:
+            wanted += list(policy.os)
+        if "bios" in selected and policy.bios:
+            wanted.append(policy.bios)
+        if "cpld" in selected and policy.cpld_package:
+            wanted.append(policy.cpld_package)
+        return wanted
+
+    def steps(self, plan, component, infos):
+        if component == "cpld":
+            if not plan.cpld:
+                return []
+            target = "+".join(name + "_" + version for name, version in self.policy.cpld_targets)
+            return [fleet_engine.StepPlan("cpld", 0, (infos[self.policy.cpld_package.path],), target)]
+        return super().steps(plan, component, infos)
+
+
+class NvswEngine(IbEngine):
+    """Fleet engine specialization for NVSW using Y22-3 SingleTierRackRelayScheduler below 10G."""
+
+    def _open_sessions(self, now):
+        if self.stopping or self.hold or self.phase_blocked:
+            return
+        for dev in sorted(self.devs.values(), key=lambda item: item.order):
+            if dev.state == "NEED_STAGE" and dev.category is None and not dev.canary:
+                if not dev.current.packages:
+                    self._staged(dev, "BIOS_AUTO_NO_PACKAGE")
+                elif dev.current.component == "bios" and dev.step_index > 0:
+                    dev.need_since = min(dev.need_since, now - self.options.later_hop_batch_seconds)
+
+        waiting = {}
+        for dev in self.devs.values():
+            if dev.state == "NEED_STAGE" and dev.category is None and not dev.canary:
+                waiting.setdefault(dev.current.key, []).append(dev)
+        for key, devs in waiting.items():
+            later_hop = any(dev.step_index > 0 for dev in devs)
+            if later_hop and now - min(dev.need_since for dev in devs) < self.options.later_hop_batch_seconds:
+                continue
+            names = [dev.host for dev in sorted(devs, key=lambda item: item.order)]
+            groups = dist.ordered_groups(self.options.groups, names)
+            staged = [
+                dev.host for dev in devs
+                if all(dev.facts.staged.get(info.file) == (info.size, info.sha256) for info in dev.current.packages)
+                and dev.step_index == 0
+            ]
+            relay = self.family.relay(key[0]) and self.options.link.mode == "relay"
+            window = 0
+            if relay:
+                scheduler = SingleTierRackRelayScheduler(
+                    groups, self.gate, holders=staged,
+                    fanout=self.options.relay_fanout,
+                    max_transfers=self.options.relay_transfers,
+                )
+            else:
+                window = self.options.link.window_seconds(len(names)) if self.family.relay(key[0]) else 0
+                scheduler = dist.DirectScheduler(
+                    {group: [h for h in hosts if h not in staged] for group, hosts in groups.items()},
+                    self.gate, window=window, now=now,
+                )
+                for host in staged:
+                    self._staged(self.devs[host], "PRE_STAGED")
+            session = fleet_engine.Session(key, names, scheduler, relay)
+            self.sessions.append(session)
+            for dev in devs:
+                dev.session = session
+                if dev.state == "NEED_STAGE":
+                    self._set(dev, "STAGING", session=list(key[1:]), relay=relay)
+            how = (
+                "single-tier rack relay" if relay else
+                f"direct, window {min(window, dist.MAX_WINDOW_SECONDS)} s, cap {self.gate.cap or 'none'}"
+            )
+            self.say(f"[DISTRIBUTE] {key[0]} {', '.join(Path(p).name for p in key[1:])}: {len(names)} switch(es), {how}")

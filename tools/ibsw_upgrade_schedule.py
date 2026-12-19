@@ -148,7 +148,10 @@ def declared_step_key(policy, component, package_index=0):
         elif package_index == 0 and policy.bios is not None:
             return "bios"
         raise ValueError("selected declared component candidate required")
-    if package_index == 0 and component == "cpld" and policy.cpld_burn is not None and policy.cpld_refresh is not None:
+    has_cpld = (policy.cpld_package is not None) if getattr(policy, "family", "ib") == "nvl" else (
+        policy.cpld_burn is not None and policy.cpld_refresh is not None
+    )
+    if package_index == 0 and component == "cpld" and has_cpld:
         return component
     raise ValueError("selected declared component candidate required")
 
