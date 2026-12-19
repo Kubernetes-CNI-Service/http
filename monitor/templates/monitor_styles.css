@@ -849,4 +849,21 @@ button.ztp-chip.ztp-chip-active { border-color:currentColor; box-shadow:0 0 0 1p
 .ztp-diagnosis { margin:0; max-width:320px; white-space:normal; text-align:center;
   color:#5f6872; line-height:1.35; }
 .ztp-empty td { padding:28px; text-align:center; color:#6c757d; }
+.unh-cell { position:relative; }
+.unh-badge { display:inline-block; padding:2px 7px; border-radius:4px; font-size:11px; font-weight:700; white-space:nowrap; }
+.unh-ok { background:#27ae60; color:#fff; }
+.unh-sw, .unh-crit { background:#e74c3c; color:#fff; }
+.unh-peer { background:#f39c12; color:#fff; }
+.unh-err { background:#fffbeb; color:#b45309; border:1px solid #f59e0b; }
+.unh-na { background:#e9edf1; color:#5f6872; }
+.unh-detail { margin-top:6px; padding:8px; background:#fff; border:1px solid #cbd5e1; border-radius:6px; text-align:left; font-size:11px; max-height:280px; overflow:auto; white-space:normal; }
+.unh-detail-meta { margin-bottom:5px; font-weight:600; color:#334155; }
+.unh-detail-tbl { border-collapse:collapse; width:100%; font-size:11px; font-family:monospace; }
+.unh-detail-tbl th, .unh-detail-tbl td { padding:3px 6px; border:1px solid #e2e8f0; text-align:left; white-space:nowrap; }
+.lst-tbl tr.lst-row .unh-detail-tbl td { padding:3px 6px; text-align:left; background:#fff; }
+.unh-detail-tbl th { background:#f1f5f9; color:#1e293b; font-weight:700; }
+.ufm-unhealthy-tag { display:inline-block; margin-left:4px; padding:1px 6px; border-radius:8px; font-size:10px; font-weight:700; cursor:help; }
+.ufm-unhealthy-tag.unh-link-self { background:#fee2e2; color:#991b1b; border:1px solid #fca5a5; }
+.ufm-unhealthy-tag.unh-link-peer { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }
+.status-desync-banner { margin:10px 0; padding:10px 14px; border:1px solid #dc2626; border-left:5px solid #dc2626; border-radius:5px; background:#fef2f2; color:#991b1b; font-size:12px; line-height:1.45; }
 .hidden { display:none !important; }
