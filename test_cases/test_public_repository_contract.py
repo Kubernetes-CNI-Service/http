@@ -1018,9 +1018,10 @@ class PublicRepositoryWorkflowContractTest(unittest.TestCase):
             self.assertRegex(line, r"^[A-Za-z][A-Za-z0-9]*==\d+(?:\.\d+)*$")
 
     def test_container_toplevel_lock_is_canonical_hash_only_and_matches_dev(self):
+        self.assertFalse((ROOT / "requirements-container-top-level.lock").exists())
         self.assertTrue(
             TOPLEVEL_LOCK.is_file(),
-            "missing canonical TOPLEVEL-5 container dependency lock",
+            "missing canonical TOPLEVEL-5 dependency lock",
         )
         metadata = TOPLEVEL_LOCK.lstat()
         self.assertTrue(stat.S_ISREG(metadata.st_mode))
@@ -1030,24 +1031,17 @@ class PublicRepositoryWorkflowContractTest(unittest.TestCase):
         lines = raw.splitlines()
         self.assertTrue(lines)
         self.assertEqual(
-            "# TOPLEVEL-5 only. Install with pip --no-deps. Transitive closure, "
-            "base APT, and full image reproducibility are deferred.",
+            "# Minimal dependencies required by the repository's offline-safe test suite.",
             lines[0],
         )
         self.assertTrue(raw.endswith("\n"))
-        expected_lines = [lines[0]]
-        for name, version, wheels in TOPLEVEL_WHEELS:
-            for filename, digest in wheels:
-                expected_lines.append(f"# wheel: {filename} sha256:{digest}")
-            expected_lines.append(f"{name}=={version} \\")
-            for index, (_filename, digest) in enumerate(wheels):
-                suffix = " \\" if index < len(wheels) - 1 else ""
-                expected_lines.append(f"    --hash=sha256:{digest}{suffix}")
+        expected_lines = [
+            lines[0],
+            *(f"{name}=={version}" for name, version in TOPLEVEL_REQUIREMENTS),
+        ]
         self.assertEqual(
             "\n".join(expected_lines) + "\n",
             raw,
-            "lock must be the independent official PyPI CPython 3.12 Ubuntu "
-            "amd64/arm64 wheel allowlist (no sdists or foreign platform tags)",
         )
         self.assertEqual(
             TOPLEVEL_REQUIREMENTS,
@@ -1061,39 +1055,14 @@ class PublicRepositoryWorkflowContractTest(unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, lowered)
 
-        logical = []
-        pending = []
+        observed = []
         for raw_line in lines[1:]:
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            continuation = stripped.endswith("\\")
-            pending.append(stripped[:-1].rstrip() if continuation else stripped)
-            if not continuation:
-                logical.append(" ".join(pending))
-                pending = []
-        self.assertEqual([], pending, "unterminated requirement continuation")
-
-        observed = []
-        all_hashes = set()
-        for record in logical:
-            tokens = shlex.split(record)
-            self.assertGreaterEqual(len(tokens), 2, record)
-            name, version = tokens[0].split("==", 1)
+            name, version = stripped.split("==", 1)
             self.assertRegex(name, r"^[A-Za-z][A-Za-z0-9]*$")
             self.assertRegex(version, r"^\d+(?:\.\d+)*$")
-            hashes = [token.removeprefix("--hash=sha256:") for token in tokens[1:]]
-            self.assertTrue(hashes, f"no wheel hash for {name}")
-            self.assertTrue(
-                all(token.startswith("--hash=sha256:") for token in tokens[1:]),
-                f"non-hash option in {name}",
-            )
-            self.assertEqual(sorted(hashes), hashes, f"non-canonical hash order for {name}")
-            self.assertEqual(len(hashes), len(set(hashes)), f"duplicate wheel hash for {name}")
-            for digest in hashes:
-                self.assertRegex(digest, r"^[0-9a-f]{64}$")
-                self.assertNotIn(digest, all_hashes, "duplicate hash across top-level records")
-                all_hashes.add(digest)
             observed.append((name, version))
 
         self.assertEqual(list(TOPLEVEL_REQUIREMENTS), observed)

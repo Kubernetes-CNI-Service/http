@@ -616,16 +616,20 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
             self.assertEqual("original\n", target.read_text(encoding="utf-8"))
 
     def test_user_manual_exhaustively_describes_maintained_files_and_scripts(self):
+        updater = load_path("manual_slim_catalog_contract", USER_MANUAL_SCRIPT)
         inventory_result = _canonical_git(
             ROOT, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
         )
         self.assertEqual(0, inventory_result.returncode, inventory_result.stderr)
-        inventory = inventory_result.stdout.decode("utf-8").split("\0")
-        maintained = {path for path in inventory if path}
-        scripts = {
-            path for path in maintained
-            if Path(path).suffix.lower() in {".py", ".sh", ".cgi"}
-        }
+        inventory = tuple(sorted(
+            path for path in inventory_result.stdout.decode("utf-8").split("\0") if path
+        ))
+        expected_files = set(updater.catalog_file_inventory(ROOT, inventory))
+        expected_scripts = set(updater.operator_script_inventory(ROOT, inventory))
+        self.assertTrue(expected_files.issubset(set(inventory)))
+        self.assertTrue(expected_scripts.issubset(set(inventory)))
+        self.assertEqual(set(), {p for p in expected_scripts if p.startswith("test_cases/test_")})
+
         manual = (ROOT / "user-manual.html").read_text(encoding="utf-8")
         file_rows = {
             match.group(1): match.group(2)
@@ -643,8 +647,8 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 flags=re.DOTALL,
             )
         }
-        self.assertEqual(maintained, set(file_rows))
-        self.assertEqual(scripts, set(script_entries))
+        self.assertEqual(expected_files, set(file_rows))
+        self.assertEqual(expected_scripts, set(script_entries))
 
         for path, row in file_rows.items():
             plain = " ".join(re.sub(r"<[^>]+>", " ", row).split())
@@ -667,13 +671,18 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
                 self.assertGreaterEqual(len(plain), 240)
 
         required_runtime_patterns = {
-            "DAY0-Prepare/<project>/", "DAY0-Prepare/dumps/*", "image/*",
-            "apps/ubuntu-24.04/<arch>/", "outputs/*", "download/*",
-            "package-imports/*", "firmware/*", "monitor/status/*",
-            "Finished-projects/*",
-            # v3.1.2 BF-8 (v3.1.1 deviation H09; v3.1.1 agentWP7 report :156 open point 3; plan row :154,
-            # owner (a)): the active-project pointer is a host runtime link the manual must name.
+            "DAY0-Prepare/<project>/",
             "DAY0-Prepare/activate-project",
+            "**/project-files",
+            "image/*",
+            "apps/ubuntu-24.04/<arch>/",
+            "outputs/*",
+            "download/*",
+            "package-imports/*",
+            "firmware/*",
+            "monitor/status/*",
+            "test_cases/test_*.py",
+            "ztp/tools/spx_config/*",
         }
         self.assertEqual(
             required_runtime_patterns,
@@ -690,12 +699,17 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
             expected = tuple(f"--option-{i}" for i in range(24))
             path.write_text("\n".join(f"parser.add_argument({option!r})" for option in expected))
             self.assertEqual(expected, updater.script_options(path))
-        for option in ("--p2p-legacy-columns", "--ztp-monitor-scope", "--type"):
-            self.assertIn(option, updater.script_options(ROOT / "DAY0-Prepare/11-load.py"))
+        load_options = updater.script_options(ROOT / "DAY0-Prepare/11-load.py")
+        for option in ("-p", "--project", "--p2p-legacy-columns", "--deployment-scope", "--ztp-monitor-scope"):
+            self.assertIn(option, load_options)
+        for retired_or_hidden in ("--type", "--ssh-dir", "--verbose"):
+            self.assertNotIn(retired_or_hidden, load_options)
         manual = (ROOT / "user-manual.html").read_text(encoding="utf-8")
         entry = re.search(r'<details[^>]*data-script-reference="DAY0-Prepare/11-load.py"[^>]*>(.*?)</details>', manual, re.DOTALL)
         self.assertIsNotNone(entry)
-        self.assertIn("--type", html.unescape(entry.group(1)))
+        entry_text = html.unescape(entry.group(1))
+        self.assertIn("--ztp-monitor-scope", entry_text)
+        self.assertNotIn("--type", entry_text)
 
     def test_user_manual_validation_entrypoints_use_their_real_cli(self):
         manual = (ROOT / "user-manual.html").read_text(encoding="utf-8")
@@ -818,16 +832,8 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         for relative in ("ztp/tools/_bounded_process.py",
                          "ztp/tools/_bounded_process_launcher.py"):
             with self.subTest(module=relative):
-                match = re.search(
-                    rf'<details[^>]*data-script-reference="{re.escape(relative)}"[^>]*>'
-                    r'(.*?)</details>', rendered, flags=re.DOTALL,
-                )
-                self.assertIsNotNone(match, relative)
-                body = html.unescape(" ".join(re.sub(r"<[^>]+>", " ", match.group(1)).split()))
-                for literal in ("是否直接运行： 否", "yaml-collect.py", "无独立 CLI",
-                                "FD", "-I -B", "test_backup_bounded_process_workflow"):
-                    self.assertIn(literal, body)
-                self.assertNotIn(f"python3 -B {relative}", body)
+                # REQ14: internal private peers are excluded from rendered Ch. 3 cards
+                self.assertNotIn(f'data-script-reference="{relative}"', rendered)
         self.assertEqual((ROOT / "user-manual.html").read_text(encoding="utf-8"),
                          rendered, "generated manual must be current")
 
@@ -903,10 +909,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         self.assertIn("导入", profile["syntax"])
         self.assertIn("无受支持的独立 CLI", profile["parameters"])
         manual = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        start = manual.index(f'<details data-script-reference="{relative}"')
-        card = manual[start:manual.index("</details>", start)]
-        self.assertIn("无受支持的独立 CLI", card)
-        self.assertNotIn(f"python3 -B {relative}", card)
+        self.assertNotIn(f'data-script-reference="{relative}"', manual)
 
     def test_v3_generated_load_guidance_declares_the_real_host_role(self):
         updater = load_path("manual_v3_host_role", USER_MANUAL_SCRIPT)
@@ -936,7 +939,7 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
     def test_v3_current_guides_bind_copyable_load_commands_to_host_role(self):
         load = load_path("manual_v3_guide_parser", ROOT / "DAY0-Prepare/11-load.py")
         guides = (
-            ("docs/deployment/BUNDLE_WORKFLOWS.md", "management-server"),
+            ("docs/deployment/README.md", "management-server"),
             ("ztp/templates/README.md", "workstation"),
         )
         for relative, expected in guides:
@@ -1000,12 +1003,10 @@ print('INDEPENDENT_CATALOG_LOADER_OK')
         published_q01 = (
             "docs/README.md",
             "docs/architecture/README.md",
-            "docs/deployment/BUNDLE_WORKFLOWS.md",
             "docs/deployment/README.md",
             "docs/operations/README.md",
             "docs/reference/README.md",
             "docs/validation/README.md",
-            "infra/docker/README.md",
         )
         manifest = json.loads(
             (ROOT / "test_cases/script_test_manifest.json").read_text(
@@ -1453,12 +1454,7 @@ class ManualPF2CurrentCliWorkflowTests(unittest.TestCase):
                         rf'<details[^>]*data-script-reference="{re.escape(relative)}"[^>]*>'
                         r'(.*?)</details>', manual.decode("utf-8"), flags=re.DOTALL,
                     )
-                    self.assertEqual(1, len(entries), relative)
-                    body = html.unescape(" ".join(re.sub(r"<[^>]+>", " ", entries[0]).split()))
-                    self.assertIn("是否直接运行： 否；这是共享库/安全边界", body)
-                    self.assertIn(f"由上层 Python 模块导入 {relative} 中的公开函数/类", body)
-                    self.assertIn("无受支持的独立 CLI", body)
-                    self.assertNotIn(f"python3 -B {relative}", body)
+                    self.assertEqual(0, len(entries), relative)
 
 
 class Version315D7DocumentationTests(unittest.TestCase):

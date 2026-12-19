@@ -2,39 +2,27 @@
 
 ## 一条端到端链路
 
-项目电脑维护公共源码和规划输入，通过受控 upload/sync 写入管理服务器。管理服务器在统一部署
-锁内完成项目激活、配置生成、parent/child release 校验和服务激活；交换机经 DHCP/HTTP 获取
-bootstrap 与专属配置；监控将设备和服务证据写回项目输出；download/import 只把项目数据带回
-项目电脑。代码下行和结果回流是两条不同的数据通道。
+项目电脑维护受管源码与站点规划输入（`DAY0-Prepare/<project>/`，支持内置模板、Fabric Studio `eth`+`spx` 双网离线引擎或 `import-configs/<net>/` 外部导入）；管理服务器在统一系统部署锁 `/run/http-ztp/deployment.lock` 内完成项目激活、配置生成、parent/child release 校验与服务收敛；交换机凭 `MAC`、硬件 `SN` 或 `MAC+SN` 双向互验经 DHCP/HTTP 获取 bootstrap 与专属配置；`monitor/collector-cron.py` 与 `tools/bcm-device-sync.py` 将设备、主机接口及拓扑校验结果写回项目输出（可选增量同步至在线 Google Sheet 三张业务表）；`tools/tar-for-download.py` / `tools/import-from-download.py` 将完整项目备份与诊断快照安全回流至本地审阅。代码交付与结果回流保持严格单向分离。
 
 ## 五类权威对象
 
 | 对象 | 权威位置 | 规则 |
 |---|---|---|
-| 公共源码 | 项目电脑工作树 | 通过测试门禁和受控 writer 部署，不由现场归档反向覆盖 |
-| 项目输入 | `DAY0-Prepare/<project>/` | setup/load 校验后使用，不与生成结果混放 |
-| 共享制品 | `image/`、`apps/`、firmware | 以大小、摘要、平台和元数据绑定，不接受空占位作为 payload |
-| 运行发布 | release manifest、MAC/latest 链接、DHCP staging | 只能由统一事务提交，失败保持旧代际或停止状态 |
-| 项目证据 | `99-output-*`、日志、报告 | 通过 download/import 回收，不进入 upload 覆盖路径 |
+| 公共源码 | 受控 Git 工作树 | 必须通过全量测试门禁（`--check --require-full`）；Native 应急微修统一经 `tools/hotfix.py` 备份并原子替换，不由现场下载包反向覆盖 |
+| 项目输入 | `DAY0-Prepare/<project>/` | 经 `01-a-setup.py --validate` 与 `11-load.py` 校验后消费；受管脚本目录通过单条 `project-files` 软链只读访问，严禁进入公开 Web 目录 |
+| 共享制品 | `image/`、`apps/`、`firmware/` | 以大小、摘要、平台和元数据绑定；通用 Docker 模式下双路径强制内核级 `:ro` 只读挂载 |
+| 运行发布 | release manifest、`MAC`/`sn-<SN>`/`latest` 链接与 `.id` 侧车、DHCP staging | 只能由统一事务原子提交；跨代或双键冲突立即拒绝，失败保持旧代际或安全停止状态 |
+| 项目证据 | `99-output-*`、`runtime-tree/`、`service-snapshot/` | 统一通过 `tools/tar-for-download.py`（含 `archive-manifest.json` SHA-256 自证）打包备份或结项封存 |
 
 ## 两种服务后端
 
-配置生成和 release 合同由公共生产代码共享，但服务生命周期只能选择一个后端：
+配置生成、`infra/apache/boundary.py` 公开白名单和 release 合同由公共生产代码共享，但服务生命周期只能选择一个后端：
 
-- Native/systemd：宿主运行 `11-load.py`、Apache、ISC DHCP、cron/systemd worker。
-- Docker/Supervisor：宿主只运行 `infra/docker/deploy.sh`，容器内由 Supervisor 管理五个业务服务。
+- **Native/systemd**：宿主运行 `DAY0-Prepare/11-load.py`、`13-unload.py`、Apache、ISC DHCP 及以代码树属主 `<operator>` 非 root 身份运行的常驻 worker；日常只读体检使用 `tools/http-doctor.py`，微修使用 `tools/hotfix.py`。
+- **通用 Docker 容器（Ubuntu 24.04 `linux/amd64`）**：宿主只运行 `host-tools/deploy.sh`（`up | load | status | health | restart | archive | unload | down | logs`），固定挂载宿主 `<project>` 目录（`<project>/{image,firmware}` 双路径 `:ro` 只读覆盖），容器内由 Supervisor 管理业务服务并由宿主维护 20 行极简 `docker-load-receipt.json` 回执。
 
-同一轮部署不得混用两套生命周期命令。容器不会修改宿主 NIC、Netplan 或路由，也不会启用宿主
-Apache/DHCP。详细选择和切换规则见[部署模式与受控发布](../deployment/README.md)。
+同一轮部署不得混用两套生命周期命令。通用容器绝不修改宿主 `/etc/hosts`、NIC/Netplan 或宿主原生服务。详细选择、挂载与迁移规则见[部署模式与受控发布](../deployment/README.md)。
 
 ## 身份与发布边界
 
-IP 是传输端点，不是设备或环境身份。Production/AIR 可能复用地址；发布和采集还要绑定 scope、
-hostname、完整 MAC、当前 release 和运行时 transport 接口。HTTP 静态边界只能减少误发布，
-不能替代调用者认证、ACL 或 TLS；生产控制入口的真实认证由受控 vhost/反向代理提供。
-
-源码更新、load/unload 和容器管理共用 `.deployment.lock`。任何源码 writer 必须先让受管容器
-安全静止，再写入完整来源清单并提交 ownership/activation 状态；手工覆盖 live 树会破坏这一
-因果链并被禁止。Docker writer 成功后还会提交 rebuild-required，下一步必须重新 deploy；
-`load` 只保留给没有 source write 且受管容器仍在运行的 inactive/quarantine 恢复事务。同一
-Service IP 在宿主接口间移动时使用 `reload-network → health → status`，不重新生成项目制品。
+IP 是传输端点，不是设备或环境身份。Production/AIR 可能复用地址；发布、bootstrap 与采集同时绑定 `--deployment-scope` / `--scope`、全局唯一 `hostname`、`eth0_mac` 与硬件 `sn`（双填强互验，不符报 `IDENTITY_MISMATCH` 零烧写退出）以及发布代际 `yaml_sha256`。HTTP `Alias` 白名单与角色鉴权（`nvis` 读写、`admin` 只读实拒 `POST`）共同收敛控制面边界；Basic HTTP 仅限隔离、ACL 保护的可信管理网，不等同于完成 TLS。

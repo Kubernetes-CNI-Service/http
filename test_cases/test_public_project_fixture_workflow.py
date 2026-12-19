@@ -40,12 +40,10 @@ EXPECTED_PRIVATE_SITE_PROJECT = "2026-12-vb-gb300"
 P0_DEFERRED_Q01_PATHS = (
     "docs/README.md",
     "docs/architecture/README.md",
-    "docs/deployment/BUNDLE_WORKFLOWS.md",
     "docs/deployment/README.md",
     "docs/operations/README.md",
     "docs/reference/README.md",
     "docs/validation/README.md",
-    "infra/docker/README.md",
 )
 P_V2_FORBIDDEN_PUBLIC_ROOTS = (
     "docs/v3/finished-project-lifecycle",
@@ -58,8 +56,8 @@ CURRENT_PRIVATE_PUBLIC_ROOTS = (
     "v3-requirements.md",
 )
 CURRENT_LIFECYCLE_PUBLIC_PATHS = (
-    "Finished-projects/.gitignore",
-    "Finished-projects/README.txt",
+    "Dockerfile",
+    "host-tools/deploy.sh",
 )
 P0_PUBLIC_OVERLAY = (
     "test_cases/public_project_fixture.py",
@@ -67,38 +65,35 @@ P0_PUBLIC_OVERLAY = (
     "test_cases/test_public_project_fixture_workflow.py",
     "test_cases/run_vm_validation.py",
     "test_cases/test_deployment_writer_lock.py",
-    "test_cases/test_deploy_upload_archive.py",
-    "test_cases/test_upload_package_contract.py",
+    "test_cases/test_download_cli_contract.py",
+    "test_cases/test_import_from_download_target.py",
+    "test_cases/test_v3122_hotfix_doctor_download.py",
     "examples/public-project/01-global.yaml.example",
     "examples/public-project/02-devices_config.csv.example",
     "examples/public-project/02-dhcp-subnet_config.csv.example",
     ".dockerignore",
-    "requirements-container-top-level.lock",
+    "Dockerfile",
+    "requirements-dev.txt",
     "user-manual.html",
-    "infra/docker/Dockerfile",
-    "infra/docker/Dockerfile.dockerignore",
-    "infra/docker/compose.yaml",
-    "infra/docker/activate.py",
-    "infra/docker/entrypoint.py",
-    "infra/docker/healthcheck.py",
-    "infra/docker/hostctl.py",
-    "infra/docker/hostlock.py",
-    "infra/docker/management_ssh_key.py",
-    "infra/docker/deploy.sh",
-    "infra/docker/supervisord.conf",
-    "infra/docker/apache-ztp.conf",
-    "infra/docker/rsyslog-dhcp.conf",
-    "infra/docker/logrotate-http-ztp.conf",
-    "infra/docker/container.env.example",
+    "docker/entrypoint.py",
+    "docker/healthcheck.py",
+    "docker/supervisord.conf",
+    "docker/rsyslog-dhcp.conf",
+    "docker/logrotate-http-ztp.conf",
+    "host-tools/deploy.sh",
     "tools/_package_common.py",
+    "tools/cli_args.py",
     "tools/control-auth.py",
-    "tools/deploy-upload-archive.py",
-    "tools/deployment_prewrite_guard.py",
+    "tools/control_auth.py",
     "tools/deployment_lock.py",
+    "tools/devices_csv.py",
+    "tools/hotfix.py",
+    "tools/http-doctor.py",
+    "tools/import-from-download.py",
+    "tools/operator_identity.py",
     "tools/password-update.py",
-    "tools/sync-code.py",
+    "tools/project_loader.py",
     "tools/tar-for-download.py",
-    "tools/tar-for-upload.py",
     "tools/update-user-manual.py",
     "tools/ztp_service_runtime.py",
     "DAY0-Prepare/11-load.py",
@@ -112,16 +107,16 @@ P0_PUBLIC_OVERLAY = (
     "ztp/templates/ztp.json",
 )
 EXACT_PACKAGING_TESTS = (
-    "test_cases.test_deployment_writer_lock.SyncDeploymentLockTests."
-    "test_sync_payload_covers_every_local_source_manifest_member",
-    "test_cases.test_deployment_writer_lock.SyncDeploymentLockTests."
-    "test_project_rsync_excludes_global_for_dedicated_merge",
-    "test_cases.test_deploy_upload_archive.RelayArchiveInstallerTests."
-    "test_real_packager_relay_copy_installer_and_embedded_guard_workflow",
-    "test_cases.test_upload_package_contract.UploadPackageContractTests."
-    "test_real_upload_archive_exactly_satisfies_packaged_source_manifest",
-    "test_cases.test_upload_package_contract.UploadPackageContractTests."
-    "test_relay_release_externalizes_project_switch_images",
+    "test_cases.test_public_project_fixture_contract.PublicProjectFixtureDirectTests."
+    "test_materializer_copies_exact_public_bytes_and_creates_valid_xlsx",
+    "test_cases.test_public_project_fixture_workflow.PublicProjectFixtureWorkflowTests."
+    "test_real_archive_uses_only_materialized_public_project_inputs",
+    "test_cases.test_download_cli_contract.DownloadCliContractTests."
+    "test_validated_final_archive_is_owner_only_0600_and_contains_manifest",
+    "test_cases.test_download_cli_contract.DownloadCliContractTests."
+    "test_insufficient_free_disk_space_aborts_with_zero_disk_writes",
+    "test_cases.test_download_cli_contract.DownloadCliContractTests."
+    "test_overwrite_replaces_existing_regular_file_while_default_refuses",
 )
 
 
@@ -781,9 +776,9 @@ def _public_upload_project():
             (root / directory).mkdir(mode=0o700)
         files = [
             item for item in P0_PUBLIC_OVERLAY
-            if item.startswith(("infra/docker/", "tools/", "DAY0-Prepare/", "ztp/"))
+            if item.startswith(("docker/", "host-tools/", "tools/", "DAY0-Prepare/", "ztp/"))
         ]
-        for item in (*files, ".dockerignore", "requirements-container-top-level.lock",
+        for item in (*files, ".dockerignore", "Dockerfile", "requirements-dev.txt",
                      "tools/project_contract.py", "tools/project_pointer.py"):
             source = ROOT / item
             if source.resolve(strict=True) != source or not source.is_file():
@@ -1088,12 +1083,10 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
             siblings = (
                 "docs/README.md.public-sibling",
                 "docs/architecture/README.md.public-sibling",
-                "docs/deployment/BUNDLE_WORKFLOWS.md.public-sibling",
                 "docs/deployment/README.md.public-sibling",
                 "docs/operations/README.md.public-sibling",
                 "docs/reference/README.md.public-sibling",
                 "docs/validation/README.md.public-sibling",
-                "infra/docker/README.md.public-sibling",
                 *(root + ".public-sibling" for root in P_V2_FORBIDDEN_PUBLIC_ROOTS),
             )
             for relative in siblings:

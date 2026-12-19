@@ -27,16 +27,11 @@ EXPECTED_PUBLIC_INPUTS = {
 EXPECTED_PRIVATE_SITE_PROJECT = "2026-12-vb-gb300"
 RUN_VM = ROOT / "test_cases/run_vm_validation.py"
 PACKAGING_METHODS = {
-    "test_cases/test_deployment_writer_lock.py": {
-        "test_sync_payload_covers_every_local_source_manifest_member",
-        "test_project_rsync_excludes_global_for_dedicated_merge",
+    "test_cases/test_public_project_fixture_contract.py": {
+        "test_materializer_copies_exact_public_bytes_and_creates_valid_xlsx",
     },
-    "test_cases/test_deploy_upload_archive.py": {
-        "test_real_packager_relay_copy_installer_and_embedded_guard_workflow",
-    },
-    "test_cases/test_upload_package_contract.py": {
-        "test_real_upload_archive_exactly_satisfies_packaged_source_manifest",
-        "test_relay_release_externalizes_project_switch_images",
+    "test_cases/test_public_project_fixture_workflow.py": {
+        "test_real_archive_uses_only_materialized_public_project_inputs",
     },
 }
 GOVERNED_PUBLIC_FIXTURE_SUPPORT = {
@@ -115,7 +110,7 @@ class PublicProjectFixtureDirectTests(unittest.TestCase):
                     self.assertIn("materialized_public_project", body)
                     self.assertNotIn(EXPECTED_PRIVATE_SITE_PROJECT, body)
                     seen.add((relative, method))
-        self.assertEqual(5, len(seen))
+        self.assertEqual(2, len(seen))
 
     def test_public_fixture_inputs_and_helper_are_governed_tracked_support(self):
         manifest = json.loads(
