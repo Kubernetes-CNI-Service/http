@@ -538,7 +538,13 @@ PATCH_MODE_HEX_1='70617463'
 PATCH_MODE_HEX_2='680a'
 PATCH_MODE_HEX="${PATCH_MODE_HEX_1}${PATCH_MODE_HEX_2}"
 FAILED_CFG_PATH=""
+DEV_SN=""
+ZTP_MATCHED_BY="default"
+ZTP_SELECTED_STEM=""
 log() { printf '%s\\n' "$*" >> "$TEST_LOG"; }
+verify_device_identity_precheck() { ZTP_MATCHED_BY="default"; ZTP_SELECTED_STEM=""; return 0; }
+verify_ztp_identity_precheck() { verify_device_identity_precheck "$@"; }
+verify_post_download_release_and_digest() { return 0; }
 begin_applied_config_attempt() { return 0; }
 prefetch_config_candidate() { printf 'default: true\\n' > "$2"; return 0; }
 ztp_config_curl() { return 1; }
@@ -611,11 +617,11 @@ class RetireIbToolJieContractTests(unittest.TestCase):
     def test_ib_tool_jie_tree_bridge_and_ignore_entries_are_retired(self):
         self.assertFalse(os.path.lexists(ROOT / "tools/ib-tool-Jie"))
         self.assertFalse(os.path.lexists(ROOT / "ztp/config/nvos/template/P2P/ib-tool-Jie"))
+        self.assertFalse(os.path.lexists(ROOT / "infra/docker"))
         for relative in (
             ".gitignore",
             ".dockerignore",
-            "infra/docker/.dockerignore",
-            "infra/docker/Dockerfile.dockerignore",
+            "Dockerfile",
             "infra/dependencies.json",
         ):
             with self.subTest(relative=relative):

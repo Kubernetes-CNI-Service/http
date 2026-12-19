@@ -127,22 +127,15 @@ ROOT_ABSOLUTE_EXECUTABLE_LITERALS = {
         "/bin/sh", "/usr/bin/env", "/usr/bin/ssh-keygen",
         "/usr/local/bin/brew",
     },
-    "infra/apache/boundary.py": {"/usr/bin/env"},
-    "infra/docker/activate.py": {
-        "/usr/bin/env", "/usr/bin/python3", "/usr/sbin/apache2ctl",
-        "/usr/sbin/dhcpd",
+    "docker/entrypoint.py": {
+        "/usr/bin/env", "/usr/bin/supervisord", "/usr/sbin/apache2ctl",
+        "/usr/sbin/dhcpd", "/usr/sbin/logrotate",
     },
-    "infra/docker/deploy.sh": {
-        "/usr/bin/env", "/usr/bin/python3", "/usr/bin/timeout",
-    },
-    "infra/docker/entrypoint.py": {"/usr/bin/env", "/usr/bin/supervisord"},
-    "infra/docker/healthcheck.py": {
+    "docker/healthcheck.py": {
         "/usr/bin/env", "/usr/sbin/apache2ctl", "/usr/sbin/dhcpd",
     },
-    "infra/docker/hostctl.py": {
-        "/usr/bin/env", "/usr/bin/python3", "/usr/sbin/logrotate",
-    },
-    "infra/docker/hostlock.py": {"/usr/bin/env", "/usr/bin/python3"},
+    "host-tools/deploy.sh": {"/usr/bin/env"},
+    "infra/apache/boundary.py": {"/usr/bin/env"},
     "infra/infra-setup.py": {
         "/bin/sh", "/usr/bin/env", "/usr/sbin/policy-rc.d",
     },
@@ -1366,9 +1359,9 @@ class MonitorAuthorityEntrypointRunnerContracts(unittest.TestCase):
         }
         self.assertEqual(ROOT_ABSOLUTE_EXECUTABLE_LITERALS, observed)
         self.assertNotEqual(
-            ROOT_ABSOLUTE_EXECUTABLE_LITERALS["infra/docker/hostlock.py"],
+            ROOT_ABSOLUTE_EXECUTABLE_LITERALS["docker/entrypoint.py"],
             absolute_executable_literals(
-                (ROOT / "infra/docker/hostlock.py").read_text(encoding="utf-8")
+                (ROOT / "docker/entrypoint.py").read_text(encoding="utf-8")
                 + '\nprobe = "/usr/bin/new-unreviewed-tool"\n'
             ),
             "a new literal absolute executable escaped the static inventory",

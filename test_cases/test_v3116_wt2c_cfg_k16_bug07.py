@@ -10,7 +10,7 @@ Covers:
 3. C209 (4448645): ztp-bootstrap.sh install_time_sync_helper list_routes()
    includes default VRF right after direct and deduplicates default when
    ip vrf show also lists it, keeping WT-1E MSN*/MQM*/MNV* routing intact.
-4. C205 (61fbd46): infra/docker/rsyslog-dhcp.conf escapes trailing $ as \\$ in
+4. C205 (61fbd46): docker/rsyslog-dhcp.conf escapes trailing $ as \\$ in
    all 7 ISC DHCP banner regexes without widening message filtering.
 5. C225 (b310d93) + K1-6 Risk E: --require-descriptions on 90-c2 and
    d-hostname2mac, fail-closed exit 1 on missing/symlink/corrupt _with_desc
@@ -55,7 +55,7 @@ ROOT = Path(__file__).resolve().parents[1]
 C2_PATH = ROOT / "ztp/config/cumulus/template/90-c2-generate_configs.py"
 D_PATH = ROOT / "ztp/config/cumulus/d-hostname2mac.py"
 BOOTSTRAP_PATH = ROOT / "ztp/templates/ztp-bootstrap.sh"
-RSYSLOG_DHCP_PATH = ROOT / "infra/docker/rsyslog-dhcp.conf"
+RSYSLOG_DHCP_PATH = ROOT / "docker/rsyslog-dhcp.conf"
 
 C2 = load_script("v3116_wt2c_90_c2", C2_PATH)
 PUBLISHER = load_script("v3116_wt2c_d_publisher", D_PATH)
@@ -284,18 +284,30 @@ class Wt2cF18BoundedOutputTests(unittest.TestCase):
             self.assertEqual(1, counters2["warned"])
             self.assertIn("[WARN] 020000001001.yaml", warn_buf.getvalue())
 
-            # Verbose mode prints per-device [LINK] and [SPX]
+            # Clean re-run creates symlink and .spx marker without per-device stdout noise;
+            # retired -v / --verbose flags fail closed with exit code 2.
             bad_link.unlink()
             (root / "020000001001.spx").unlink()
-            verbose_buf = io.StringIO()
-            with mock.patch.object(PUBLISHER, "_VERBOSE", True, create=True), \
-                    contextlib.redirect_stdout(verbose_buf):
-                ok3, _, _ = PUBLISHER._process_yaml_files(
+            clean_buf = io.StringIO()
+            with contextlib.redirect_stdout(clean_buf):
+                ok3, counters3, _ = PUBLISHER._process_yaml_files(
                     str(root), devices, {"eth", "eth_spx"},
                 )
             self.assertTrue(ok3)
-            self.assertIn("[LINK] 020000001001.yaml", verbose_buf.getvalue())
-            self.assertIn("[SPX] 020000001001.spx -> ExampleLeaf01", verbose_buf.getvalue())
+            self.assertEqual(1, counters3["linked"])
+            self.assertEqual(1, counters3["spx_written"])
+            self.assertEqual("ExampleLeaf01.yaml", os.readlink(root / "020000001001.yaml"))
+            self.assertEqual(
+                "eth_spx ExampleLeaf01\n",
+                (root / "020000001001.spx").read_text(encoding="utf-8"),
+            )
+            self.assertEqual("", clean_buf.getvalue())
+            for retired_flag in ("-v", "--verbose"):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ret_exc:
+                    PUBLISHER.main([retired_flag])
+                self.assertEqual(2, ret_exc.exception.code)
+                self.assertIn("已退役", err_buf.getvalue())
 
 
 class Wt2cC208GeneratedVrrGlobalStateTests(unittest.TestCase):

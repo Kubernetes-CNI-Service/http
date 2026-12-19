@@ -3,9 +3,9 @@
 
 ETH 走 ZTP、IB 用独立 ib.csv 的项目，每个用例在一份按 git 索引复制的临时工作区里依次运行真实脚本：
 setup（DAY0-Prepare/01-a-setup.py 子进程）→ load --dry-run（DAY0-Prepare/11-load.py 子进程）→ 打包
-（tools/_package_common.py::create_package，tar-for-upload 用的同一个函数）→ 服务器侧安装校验
-（tools/deploy-upload-archive.py::verify_inputs）→ 同步（tools/sync-code.py 的 rsync job，改为在本机目录之间
-执行）。读者（monitor/generate-monitor-html.py、monitor/tools/switch_collection_gate.py）从复制出的工作区加载。
+（tools/_package_common.py::create_package 与 tools/tar-for-download.py 子进程）→ 导入回合校验
+（tools/import-from-download.py 子进程）。读者（monitor/generate-monitor-html.py、
+monitor/tools/switch_collection_gate.py）从复制出的工作区加载。
 输入全部是合成数据；链接目标放在工作区外的 Work/ 目录，HOME 指向临时目录。
 
 预期的出处（不从实现反推）：
@@ -135,12 +135,42 @@ class IbInventorySandbox(LINK_INPUTS.LinkedProjectSandbox):
         """Load one production reader from the copied workspace, so its paths are the sandbox's."""
         return load_script(f"independent_ib_{name}_{id(self)}", self.http / relative)
 
-    def verify_upload(self, archive: Path):
-        installer = load_script(f"independent_ib_installer_{id(self)}",
-                                self.http / "tools/deploy-upload-archive.py")
-        return installer.verify_inputs(
-            archive, self.http / "tools/deploy-upload-archive.py", required_uid=os.getuid(),
+    def download_archive(self, archive: Path) -> subprocess.CompletedProcess:
+        state_root = self.base / "private-state"
+        state_root.mkdir(exist_ok=True, mode=0o700)
+        env = self.env()
+        env["HTTP_ZTP_DISABLE_HOST_SERVICE_SNAPSHOT"] = "1"
+        env["HTTP_ZTP_PRIVATE_STATE_ROOT"] = os.fspath(state_root)
+        return subprocess.run(
+            [
+                sys.executable, "-B",
+                os.fspath(self.http / "tools/tar-for-download.py"),
+                "-p", PROJECT, "-o", os.fspath(archive), "--overwrite",
+            ],
+            cwd=self.http, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=120, check=False,
         )
+
+    def import_download_into(self, archive: Path, target_name: str = "imported-site") -> Path:
+        review_root = self.base / f"review-{target_name}"
+        target_rel = f"DAY0-Prepare/{target_name}"
+        proc = subprocess.run(
+            [
+                sys.executable, "-B",
+                os.fspath(self.http / "tools/import-from-download.py"),
+                os.fspath(archive),
+                "--project", target_rel,
+                "--review-root", os.fspath(review_root),
+                "--yes",
+            ],
+            cwd=self.http, env=self.env(), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=120, check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"import-from-download failed ({proc.returncode}):\n{proc.stdout}")
+        return self.http / target_rel
 
 
 def archive_receipt_entries(archive: Path) -> dict:
@@ -183,12 +213,29 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
         self.assertTrue(members[member].isfile(), "ib.csv travels as a regular file")
         self.assertEqual(payload, LINK_INPUTS.archive_bytes(archive, member))
 
-    def assert_synced_regular(self, sandbox: IbInventorySandbox, payload: bytes) -> None:
-        target = sandbox.base / "sync-target"
-        sandbox.sync_project(target)
-        synced = target / REMOTE_ROOT.lstrip("/") / "DAY0-Prepare" / PROJECT / "ib.csv"
-        self.assertFalse(synced.is_symlink())
-        self.assertEqual(payload, synced.read_bytes())
+    def assert_download_and_import_roundtrip(
+        self,
+        sandbox: IbInventorySandbox,
+        payload: bytes,
+        *,
+        expect_materialized: bool,
+    ) -> None:
+        dl_archive = sandbox.base / "site-download.tar.gz"
+        dl = sandbox.download_archive(dl_archive)
+        self.assertEqual(0, dl.returncode, dl.stdout)
+        dl_members = LINK_INPUTS.archive_members(dl_archive)
+        dl_ib_key = f"DAY0-Prepare/{PROJECT}/ib.csv"
+        if f"./{dl_ib_key}" in dl_members:
+            dl_ib_key = f"./{dl_ib_key}"
+        self.assertIn(dl_ib_key, dl_members)
+        if expect_materialized:
+            self.assertTrue(dl_members[dl_ib_key].isfile())
+            self.assertEqual(payload, LINK_INPUTS.archive_bytes(dl_archive, dl_ib_key))
+        imported = sandbox.import_download_into(dl_archive)
+        imported_ib = imported / "ib.csv"
+        self.assertEqual(payload, imported_ib.read_bytes())
+        if expect_materialized:
+            self.assertFalse(imported_ib.is_symlink())
 
     def test_eth_ztp_project_with_its_own_ib_csv_reaches_readers_package_and_sync(self):
         sandbox = self.sandbox()
@@ -221,10 +268,7 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
         archive = self.package(sandbox)
         self.assert_packaged_regular(archive, sandbox.ib_inventory)
         self.assertNotIn("ib.csv", archive_receipt_entries(archive), "the receipt records links only")
-        # deploy-upload-archive accepts ib.csv in the project root (not an unknown file).
-        verified = sandbox.verify_upload(archive)
-        self.assertEqual(PROJECT, verified.project)
-        self.assert_synced_regular(sandbox, sandbox.ib_inventory)
+        self.assert_download_and_import_roundtrip(sandbox, sandbox.ib_inventory, expect_materialized=True)
 
     def test_default_link_outside_link_and_absent_ib_csv_all_package_and_sync(self):
         # (form, prepare the project before setup) -> expected bytes behind ib.csv.
@@ -254,8 +298,21 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
                  "sha256": LINK_INPUTS.sha256_bytes(sandbox.devices)},
                 archive_receipt_entries(archive).get("ib.csv"),
             )
-            self.assertEqual(PROJECT, sandbox.verify_upload(archive).project)
-            self.assert_synced_regular(sandbox, sandbox.devices)
+            self.assert_download_and_import_roundtrip(sandbox, sandbox.devices, expect_materialized=False)
+
+        with self.subTest(form="ib.csv -> outside file, materialized in download + import"):
+            sandbox = self.sandbox()
+            outside_direct = sandbox.work / "direct-ib.csv"
+            outside_direct.write_bytes(sandbox.ib_inventory)
+            link = sandbox.project / "ib.csv"
+            link.symlink_to(outside_direct)
+            setup = sandbox.setup()
+            self.assertEqual(0, setup.returncode, setup.stdout)
+            self.assertEqual(os.fspath(outside_direct), os.readlink(link))
+            self.assert_ib_inventory_flow(sandbox, sandbox.ib_inventory)
+            archive = self.package(sandbox)
+            self.assert_packaged_regular(archive, sandbox.ib_inventory)
+            self.assert_download_and_import_roundtrip(sandbox, sandbox.ib_inventory, expect_materialized=True)
 
         with self.subTest(form="ib.csv -> p2p/x.csv, p2p/ outside the project"):
             sandbox = self.sandbox()
@@ -280,8 +337,10 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
                  "sha256": LINK_INPUTS.sha256_bytes(sandbox.ib_inventory)},
                 archive_receipt_entries(archive).get("ib.csv"),
             )
-            self.assertEqual(PROJECT, sandbox.verify_upload(archive).project)
-            self.assert_synced_regular(sandbox, sandbox.ib_inventory)
+            dl_archive = sandbox.base / "chained-p2p-download.tar.gz"
+            dl = sandbox.download_archive(dl_archive)
+            self.assertEqual(0, dl.returncode, dl.stdout)
+            self.assertIn("[REHYDRATE-LIMIT]", dl.stdout)
 
         with self.subTest(form="absent (a project packaged without it): not a required member"):
             sandbox = self.sandbox()
@@ -291,9 +350,13 @@ class IndependentIbInventoryWorkflowTests(unittest.TestCase):
             archive = self.package(sandbox)
             members = LINK_INPUTS.archive_members(archive)
             self.assertNotIn(f"./DAY0-Prepare/{PROJECT}/ib.csv", members)
-            self.assertEqual(PROJECT, sandbox.verify_upload(archive).project)
-            upload = load_script(f"independent_ib_upload_{id(sandbox)}", sandbox.http / "tools/tar-for-upload.py")
-            upload.validate_uploaded_archive_for_deploy(archive, sandbox.project)
+            dl_archive = sandbox.base / "absent-ib-download.tar.gz"
+            dl = sandbox.download_archive(dl_archive)
+            self.assertEqual(0, dl.returncode, dl.stdout)
+            dl_names = {n.removeprefix("./") for n in LINK_INPUTS.archive_members(dl_archive)}
+            self.assertNotIn(f"DAY0-Prepare/{PROJECT}/ib.csv", dl_names)
+            imported = sandbox.import_download_into(dl_archive, target_name="imported-absent")
+            self.assertFalse(os.path.lexists(imported / "ib.csv"))
 
     def test_r22_refuses_an_ib_csv_changed_after_it_was_bound(self):
         def changed_before_publication(sandbox, path):
@@ -375,8 +438,8 @@ class IndependentIbInventoryDirectTests(unittest.TestCase):
     def test_packaging_lists_ib_csv_as_materialized_but_never_required(self):
         self.assertIn("ib.csv", PACKAGE.PROJECT_MATERIALIZED_INPUTS)
         self.assertNotIn("ib.csv", PACKAGE.PROJECT_DEPLOYMENT_INPUTS)
-        installer = load_script("independent_ib_installer_direct", ROOT / "tools/deploy-upload-archive.py")
-        self.assertNotIn("ib.csv", installer.CORE_INPUTS)
+        self.assertNotIn("ib.csv", PACKAGE.ARCHIVAL_CORE_INPUTS)
+        self.assertTrue(PACKAGE.is_allowed_project_input_link_path(Path("ib.csv")))
 
     def test_collection_gate_takes_ib_rows_from_ib_csv(self):
         gate = load_script("independent_ib_gate_direct", ROOT / "monitor/tools/switch_collection_gate.py")
@@ -395,56 +458,42 @@ class IndependentIbInventoryDirectTests(unittest.TestCase):
             with self.assertRaises(gate.CollectionGateError):
                 gate.project_inventory_targets(str(project), "prod")
 
-    def test_docker_activation_accepts_the_default_ib_csv_link_and_no_other_alias(self):
-        # Docker frozen (开发计划 :112, owner 2026-11-06): activation only follows the table's new target. The
-        # template default ib.csv -> 02-devices_config.csv (R-016 §10.2) is bound to 02; any other alias of
-        # ib.csv inside the project stays refused, so no target is laundered through it.
-        from test_cases import test_ztp_container_runtime as RUNTIME
-        activate = load_script("independent_ib_activate_direct", ROOT / "infra/docker/activate.py")
-        outcomes = {}
-        for form in ("regular file", "default link", "other alias"):
-            with tempfile.TemporaryDirectory(prefix="independent-ib-docker-") as temporary:
-                http_root = Path(temporary) / "html"
-                project = http_root / "DAY0-Prepare" / PROJECT
+    def test_setup_validate_accepts_default_link_and_aligned_subset_but_rejects_unaligned_or_dangling_alias(self):
+        setup_mod = load_script("independent_ib_setup_direct", ROOT / "DAY0-Prepare/01-a-setup.py")
+        master_text = (
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n"
+            "Leaf01,eth,oob,192.0.2.10,24,192.0.2.1,02:00:00:00:00:01\n"
+            "IB01,ib,NA,203.0.113.21,24,203.0.113.1,02:00:00:00:01:21\n"
+            "IB02,ib,NA,203.0.113.22,24,203.0.113.1,02:00:00:00:01:22\n"
+        )
+        aligned_subset = (
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n"
+            "IB01,ib,NA,203.0.113.21,24,203.0.113.1,02:00:00:00:01:21\n"
+        )
+        rogue_alias = (
+            "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n"
+            "ROGUE-IB99,ib,NA,203.0.113.99,24,203.0.113.1,02:00:00:00:01:99\n"
+        )
+        for form in ("default link", "aligned subset", "rogue alias", "dangling link"):
+            with self.subTest(form=form), tempfile.TemporaryDirectory(prefix="independent-ib-setup-") as temporary:
+                project = Path(temporary) / PROJECT
                 (project / "p2p").mkdir(parents=True)
-                (project / "02-dhcp-subnet_config.csv").write_text("network,netmask,interface\n", encoding="utf-8")
-                (project / "02-devices_config.csv").write_text("hostname,type\n", encoding="utf-8")
-                (project / "p2p/x.csv").write_text("hostname,type\n", encoding="utf-8")
+                (project / "02-devices_config.csv").write_text(master_text, encoding="utf-8")
                 if form == "default link":
                     (project / "ib.csv").symlink_to("02-devices_config.csv")
-                elif form == "other alias":
+                    setup_mod._check_ib_csv_subset_readonly(project)
+                elif form == "aligned subset":
+                    (project / "ib.csv").write_text(aligned_subset, encoding="utf-8")
+                    setup_mod._check_ib_csv_subset_readonly(project)
+                elif form == "rogue alias":
+                    (project / "p2p/x.csv").write_text(rogue_alias, encoding="utf-8")
                     (project / "ib.csv").symlink_to("p2p/x.csv")
-                (http_root / "DAY0-Prepare/activate-project").symlink_to(PROJECT)
-                for relative, (text, resolved_name, kind) in RUNTIME.REQUIRED_PUBLISHED_LINKS.items():
-                    resolved = project / resolved_name
-                    if kind == "dir":
-                        resolved.mkdir(parents=True, exist_ok=True)
-                    elif not os.path.lexists(resolved):
-                        resolved.parent.mkdir(parents=True, exist_ok=True)
-                        resolved.write_text("fixture\n", encoding="utf-8")
-                    link = http_root / relative
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(text)
-                for relative, (text, resolved_name) in RUNTIME.REQUIRED_DYNAMIC_P2P_LINKS.items():
-                    link = http_root / relative
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to(text)
-                    target = project / resolved_name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.suffix == ".xlsx":
-                        (project / "fixture-p2p.xlsx").write_text("fixture workbook\n", encoding="utf-8")
-                        target.symlink_to("fixture-p2p.xlsx")
-                    else:
-                        target.write_text("{}\n", encoding="utf-8")
-                (http_root / "infiniband/01-global.yaml").symlink_to("../DAY0-Prepare/activate-project/01-global.yaml")
-                settings = activate.Settings(project_name=PROJECT, scope="air", http_root=http_root)
-                try:
-                    outcomes[form] = activate.published_link_identity(settings)["infiniband/ib.csv"]["resolved"]
-                except activate.ActivationError as exc:
-                    outcomes[form] = f"refused: {exc}"
-        self.assertEqual(f"DAY0-Prepare/{PROJECT}/ib.csv", outcomes["regular file"])
-        self.assertEqual(f"DAY0-Prepare/{PROJECT}/02-devices_config.csv", outcomes["default link"])
-        self.assertTrue(outcomes["other alias"].startswith("refused: "), outcomes["other alias"])
+                    with self.assertRaisesRegex(ValueError, "ib\\.csv"):
+                        setup_mod._check_ib_csv_subset_readonly(project)
+                else:
+                    (project / "ib.csv").symlink_to("p2p/missing.csv")
+                    with self.assertRaisesRegex(ValueError, "ib\\.csv"):
+                        setup_mod._check_ib_csv_subset_readonly(project)
 
     def test_monitor_page_reads_the_ib_inventory_alias(self):
         page = load_script("independent_ib_page_direct", ROOT / "monitor/generate-monitor-html.py")
