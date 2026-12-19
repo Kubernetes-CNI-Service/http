@@ -51,7 +51,7 @@ class ProjectImageLoadCopyTests(unittest.TestCase):
         with mock.patch.object(TOOL, "HTTP_ROOT", self.http), mock.patch.object(os, "geteuid", return_value=0), \
                 mock.patch("socket.socket", side_effect=AssertionError("unexpected network")), \
                 redirect_stderr(report), redirect_stdout(report):
-            rc = TOOL.main(["--type", "eth", "--project", str(self.project), "--all-declared", *options])
+            rc = TOOL.main(["--component-type", "eth", "--project-dir", str(self.project), "--all-declared", *options])
         return rc, report.getvalue()
 
     def test_top_level_image_skips_fetch_and_is_the_actual_load_dry_run_source(self):
@@ -131,7 +131,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
 
     def invoke(self, family, *options, enabled=None):
         import json
-        cmd = ["--check", "--project", str(self.project), "--type", family, *options]
+        cmd = ["--check", "--project-dir", str(self.project), "--component-type", family, *options]
         if enabled is not None:
             self.site.write_text(json.dumps({"enabled": enabled if isinstance(enabled, dict) else {"spx": enabled}}))
             cmd.extend(["--catalog", str(self.site)])
@@ -174,7 +174,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
 
     def test_enabled_spx_rows_are_counted_once_across_two_requested_types(self):
         self.csv("spx")
-        rc, text = self.invoke("eth", "--type", "spx", enabled=True)
+        rc, text = self.invoke("eth", "--component-type", "spx", enabled=True)
         self.assertNotEqual(rc, 0)
         self.assertEqual(text.count("5.99.8"), 1)
         self.assertNotIn("5.12.0", text)
@@ -205,7 +205,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
     def test_missing_spx_declaration_keeps_ordinary_eth_for_joint_request(self):
         self.declarations("")
         self.csv("eth_spx")
-        rc, text = self.invoke("eth", "--type", "spx", enabled=True)
+        rc, text = self.invoke("eth", "--component-type", "spx", enabled=True)
         self.assertNotEqual(rc, 0)
         self.assertIn("switches.spx.version 未声明", text)
         self.assertEqual(text.count("cumulus-linux-5.12.0-mlx-amd64.bin"), 1)
@@ -265,7 +265,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
             self.assertFalse((self.http / "image").exists())
             link.unlink(); link.symlink_to("../public-project")
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                self.assertNotEqual(TOOL.main(["--check","--type","eth"]), 0)
+                self.assertNotEqual(TOOL.main(["--check","--component-type","eth"]), 0)
 
     def test_public_default_source_catalog_has_no_enable_switch_or_placeholder_urls(self):
         import ipaddress
@@ -311,7 +311,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
                     mock.patch.object(TOOL, "_network_inputs", side_effect=AssertionError("unexpected preflight")) as inputs, \
                     mock.patch("socket.socket", side_effect=AssertionError("unexpected socket")) as sock, \
                     redirect_stdout(report), redirect_stderr(report):
-                rc = TOOL.main(["--type", "eth", "--project", str(self.project), *options])
+                rc = TOOL.main(["--component-type", "eth", "--project-dir", str(self.project), *options])
                 self.assertEqual(rc, 1)
                 self.assertIn("cumulus-linux-5.12.0-mlx-amd64.bin：未找到，未登记该版本来源", report.getvalue())
                 inputs.assert_not_called()
@@ -363,7 +363,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
         (self.project / "nvos-amd64-25.03.1015.bin").symlink_to("not-a-payload")
         for options in ((), ("--all-declared",)):
             with self.subTest(options=options):
-                rc, text = self.invoke("nvl", "--type", "ib", *options, enabled={"nvl": True})
+                rc, text = self.invoke("nvl", "--component-type", "ib", *options, enabled={"nvl": True})
                 self.assertNotEqual(rc, 0)
                 self.assertIn("冲突", text)
                 self.assertIn("共用同一个文件", text)
@@ -518,7 +518,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
         scratch.mkdir(mode=0o700, exist_ok=True)
         src = self.http.parent / name
         ProjectImageLoadCopyTests.payload(self, src)
-        args = ["--project", str(self.project), "--type", family, "--import", str(src)]
+        args = ["--project-dir", str(self.project), "--component-type", family, "--import", str(src)]
         if enabled:
             self.site.write_text(json.dumps({"enabled": enabled}))
             args.extend(["--catalog", str(self.site)])
@@ -552,7 +552,7 @@ class ImageInventorySelectionTests(unittest.TestCase):
             f.write(b"x")
         self.site.write_text(json.dumps({kind:{version:{"max_bytes":limit}}}))
         state = self.http.parent / "owned-state"
-        cmd = ["--project", str(self.project), "--type", kind, "--catalog", str(self.site), "--import", str(src)]
+        cmd = ["--project-dir", str(self.project), "--component-type", kind, "--catalog", str(self.site), "--import", str(src)]
         target = self.http / "image" / name
         with mock.patch.object(TOOL,"HTTP_ROOT",self.http), mock.patch.object(TOOL,"STATE_ROOT",state), \
                 mock.patch.object(os,"geteuid",return_value=0), mock.patch("socket.socket",side_effect=AssertionError("offline only")), \
@@ -610,7 +610,7 @@ class LocalStagingTests(unittest.TestCase):
         with mock.patch.object(TOOL, "HTTP_ROOT", self.http), mock.patch.object(TOOL, "STATE_ROOT", self.private, create=True), \
                 mock.patch.object(os, "geteuid", return_value=0), mock.patch("socket.socket", side_effect=AssertionError("no network")), \
                 redirect_stdout(out), redirect_stderr(out):
-            rc = TOOL.main(["--project", str(project), "--all-declared", "--type", "eth", "--import", str(incoming)])
+            rc = TOOL.main(["--project-dir", str(project), "--all-declared", "--component-type", "eth", "--import", str(incoming)])
         return rc, out.getvalue(), self.http / "image" / name, incoming
 
     def test_local_import_publishes_noreplace_records_private_receipt_and_preserves_existing(self):
@@ -632,24 +632,17 @@ class LocalStagingTests(unittest.TestCase):
         self.assertEqual(ident, (dest.stat().st_ino, dest.stat().st_mtime_ns))
 
     def test_competing_writer_wins_real_noreplace_without_an_import_success_record(self):
-        import runpy
-        load = runpy.run_path
         observed = []
-        def load_defs(path, *args, **kwargs):
-            defs = load(path, *args, **kwargs)
-            if Path(path).name == "deploy-shared-artifacts.py":
-                real = defs["_rename_noreplace_at"]
-                def publish(srcfd, src, dstfd, name):
-                    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644, dir_fd=dstfd)
-                    try:
-                        os.write(fd, b"winner")
-                        observed.append(os.fstat(fd).st_ino)
-                    finally:
-                        os.close(fd)
-                    return real(srcfd, src, dstfd, name)
-                defs["_rename_noreplace_at"] = publish
-            return defs
-        with mock.patch.object(runpy, "run_path", side_effect=load_defs):
+        real = TOOL._rename_noreplace_at
+        def publish(srcfd, src, dstfd, name):
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644, dir_fd=dstfd)
+            try:
+                os.write(fd, b"winner")
+                observed.append(os.fstat(fd).st_ino)
+            finally:
+                os.close(fd)
+            return real(srcfd, src, dstfd, name)
+        with mock.patch.object(TOOL, "_rename_noreplace_at", side_effect=publish):
             rc, _, dest, _ = self.invoke_import()
         self.assertNotEqual(rc, 0)
         self.assertEqual(observed, [dest.stat().st_ino])
@@ -688,7 +681,7 @@ class LocalStagingTests(unittest.TestCase):
                                     "spx":{"5.99.8":{"url":"https://assets.example.test/" + name}}}))
         src = self.source.with_name(name); self.source.rename(src)
         (project / name).write_bytes(src.read_bytes())
-        cmd = ["--type","spx","--all-declared","--project",str(project),"--catalog",str(site)]
+        cmd = ["--component-type","spx","--all-declared","--project-dir",str(project),"--catalog",str(site)]
         with mock.patch.object(TOOL,"HTTP_ROOT",self.http), mock.patch.object(TOOL,"STATE_ROOT",self.private), \
                 mock.patch.object(os,"geteuid",return_value=0), mock.patch("socket.socket",side_effect=AssertionError("offline only")):
             out = io.StringIO()
@@ -709,12 +702,12 @@ class LocalStagingTests(unittest.TestCase):
         with mock.patch.object(TOOL,"HTTP_ROOT",self.http), mock.patch.object(TOOL,"STATE_ROOT",self.private), \
                 mock.patch.object(os,"geteuid",return_value=0), mock.patch("socket.socket",side_effect=AssertionError("offline only")), \
                 redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
-            args = ["--project",str(project),"--all-declared"]
+            args = ["--project-dir",str(project),"--all-declared"]
             wrong = incoming.with_name("unrelated.bin")
             self.assertNotEqual(TOOL.main([*args,"--import",str(wrong)]), 0)
             self.assertFalse((self.private/"records.jsonl").exists())
             self.assertEqual(TOOL.main([*args,"--import",str(incoming)]), 0)
-            self.assertEqual(TOOL.main([*args,"--type","ib","--type","eth","--import",str(incoming)]), 0)
+            self.assertEqual(TOOL.main([*args,"--component-type","ib","--component-type","eth","--import",str(incoming)]), 0)
             self.assertEqual([p.name for p in (self.http/"image").iterdir()], [name])
             self.assertEqual(json.loads((self.private/"records.jsonl").read_bytes())["key"], "eth:5.12.0")
 
@@ -741,7 +734,7 @@ class LocalStagingTests(unittest.TestCase):
                         mock.patch.object(os,"geteuid",return_value=0), mock.patch.object(Path,"read_text",read), \
                         mock.patch.object(TOOL,"_network_inputs",adapters), mock.patch("socket.socket",side_effect=AssertionError("offline only")), \
                         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                    self.assertNotEqual(TOOL.main(["--type","eth","--all-declared","--catalog",str(policy),"--project",str(project)]),0)
+                    self.assertNotEqual(TOOL.main(["--component-type","eth","--all-declared","--catalog",str(policy),"--project-dir",str(project)]),0)
                 adapters.assert_called_once_with(override or "192.0.2.53")
                 self.assertEqual(list(self.private.iterdir()), [])
 
@@ -761,7 +754,7 @@ class LocalStagingTests(unittest.TestCase):
                 if case=="duplicate": doc["switches"].append({"spx":{"version":"5.99.8"}})
                 (project/"01-global.yaml").write_text(json.dumps(doc))
                 policy.write_text(json.dumps({"enabled":{"spx":True,"ufm":True},"spx":{"5.99.8":{"file":name}}}))
-                args=["--all-declared"] if case=="all" else ["--type","eth","--type","spx"]
+                args=["--all-declared"] if case=="all" else ["--component-type","eth","--component-type","spx"]
                 # A separate ETH row keeps ETH applicable even when SPX is valid.
                 if case=="duplicate":
                     with (project/"02-devices_config.csv").open("a") as f:
@@ -770,7 +763,7 @@ class LocalStagingTests(unittest.TestCase):
                 with mock.patch.object(TOOL,"HTTP_ROOT",http), mock.patch.object(TOOL,"STATE_ROOT",state), \
                         mock.patch.object(os,"geteuid",return_value=0), mock.patch("socket.socket",side_effect=AssertionError("offline only")), \
                         redirect_stderr(capture),redirect_stdout(capture):
-                    rc=TOOL.main(["--project",str(project),"--catalog",str(policy),"--import",str(incoming),*args])
+                    rc=TOOL.main(["--project-dir",str(project),"--catalog",str(policy),"--import",str(incoming),*args])
                 if case in {"joint","all"}:
                     self.assertEqual(rc,0)
                     self.assertIn("未声明",capture.getvalue())
@@ -864,7 +857,7 @@ class LocalStagingTests(unittest.TestCase):
                     with guard, mock.patch.object(TOOL, "HTTP_ROOT", self.http), mock.patch.object(TOOL, "STATE_ROOT", self.private), \
                             mock.patch.object(os, "geteuid", return_value=0), mock.patch("socket.socket", side_effect=AssertionError("offline only")), \
                             redirect_stdout(io.StringIO()), redirect_stderr(err):
-                        rc = TOOL.main(["--project", str(project), "--type", "eth", "--all-declared", *opts])
+                        rc = TOOL.main(["--project-dir", str(project), "--component-type", "eth", "--all-declared", *opts])
                     self.assertNotEqual(rc, 0)
                     self.assertIn("额外硬链接", err.getvalue())
                     self.assertIn("核实", err.getvalue())
@@ -981,8 +974,8 @@ class LocalStagingTests(unittest.TestCase):
         with mock.patch.object(TOOL, "HTTP_ROOT", self.http), mock.patch.object(TOOL, "STATE_ROOT", self.private), \
                 mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(TOOL, "_network_inputs", return_value=adapters), \
                 mock.patch("socket.socket", side_effect=AssertionError("offline only")), redirect_stdout(out), redirect_stderr(out):
-            rc = TOOL.main(["--type", "eth", "--type", "spx", "--type", "ufm", "--all-declared",
-                            "--catalog", str(site), "--project", str(project)])
+            rc = TOOL.main(["--component-type", "eth", "--component-type", "spx", "--component-type", "ufm", "--all-declared",
+                            "--catalog", str(site), "--project-dir", str(project)])
         self.assertNotEqual(rc, 0)
         self.assertEqual(gets, [url])
         self.assertEqual((self.http / "image" / name).read_bytes(), body)
@@ -1031,8 +1024,8 @@ class LocalStagingTests(unittest.TestCase):
                     mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(TOOL, "_network_inputs", network), \
                     mock.patch("socket.socket", side_effect=AssertionError("no network")), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                return TOOL.main(["--type", "eth", "--type", "ib", "--all-declared",
-                                  "--catalog", str(site), "--project", str(project)])
+                return TOOL.main(["--component-type", "eth", "--component-type", "ib", "--all-declared",
+                                  "--catalog", str(site), "--project-dir", str(project)])
 
         fail_second = True
         self.assertNotEqual(invoke(), 0)
@@ -1074,7 +1067,7 @@ class LocalStagingTests(unittest.TestCase):
         def invoke(*opts):
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(out):
-                rc = TOOL.main(["--project",str(project),"--type","eth","--all-declared","--catalog",str(site),*opts])
+                rc = TOOL.main(["--project-dir",str(project),"--component-type","eth","--all-declared","--catalog",str(site),*opts])
             self.assertNotIn("public-synthetic-token", out.getvalue())
             return rc
         with ExitStack() as switches:
@@ -1187,7 +1180,7 @@ class LocalStagingTests(unittest.TestCase):
                 mock.patch.object(TOOL, "HTTP_ROOT", self.http), mock.patch.object(TOOL, "STATE_ROOT", self.private), \
                 mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(socket, "create_connection", dial), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            rc = TOOL.main(["--project", str(project), "--type", "eth", "--all-declared", "--catalog", str(catalog)])
+            rc = TOOL.main(["--project-dir", str(project), "--component-type", "eth", "--all-declared", "--catalog", str(catalog)])
             for future in peers: future.result(timeout=10)
         self.assertEqual(rc, 0); self.assertEqual(calls, endpoints)
         self.assertEqual(sni, [origin, origin, cdn]); self.assertEqual(requests, [(origin, "/" + name), (cdn, "/final")])
@@ -1412,7 +1405,7 @@ class UfmImageDeclarationTests(unittest.TestCase):
             report = io.StringIO()
             with mock.patch.object(TOOL, "SITE_CATALOG", path/"no-site"), mock.patch.object(os, "geteuid", return_value=0), \
                     mock.patch("socket.socket", side_effect=AssertionError("check must be offline")), redirect_stdout(report), redirect_stderr(report):
-                rc = TOOL.main(["--check", "--type", "ufm", "--all-declared", "--project", str(path)])
+                rc = TOOL.main(["--check", "--component-type", "ufm", "--all-declared", "--project-dir", str(path)])
             self.assertEqual(rc, 0)
             self.assertIn("关闭", report.getvalue())
             self.assertEqual(list(path.iterdir()), [])
@@ -1432,7 +1425,7 @@ class UfmImageDeclarationTests(unittest.TestCase):
             def run(*mode):
                 out = io.StringIO()
                 with redirect_stdout(out), redirect_stderr(out):
-                    rc = TOOL.main(["--type", "ufm", "--all-declared", "--project", str(project), "--catalog", str(policy), *mode])
+                    rc = TOOL.main(["--component-type", "ufm", "--all-declared", "--project-dir", str(project), "--catalog", str(policy), *mode])
                 return rc, out.getvalue()
             with mock.patch.object(TOOL, "HTTP_ROOT", http), mock.patch.object(TOOL, "STATE_ROOT", state), \
                     mock.patch.object(os, "geteuid", return_value=0), mock.patch("socket.socket", side_effect=AssertionError("offline only")):
@@ -1470,7 +1463,7 @@ class UfmImageDeclarationTests(unittest.TestCase):
                 with mock.patch.object(TOOL, "HTTP_ROOT", http, create=True), mock.patch.object(os, "geteuid", return_value=0), \
                         mock.patch("socket.socket", side_effect=AssertionError("check must be offline")), \
                         redirect_stdout(report), redirect_stderr(report):
-                    rc = TOOL.main(["--check", "--type", "ufm", "--all-declared", "--project", str(project), "--catalog", str(private)])
+                    rc = TOOL.main(["--check", "--component-type", "ufm", "--all-declared", "--project-dir", str(project), "--catalog", str(private)])
                 for mark in markers:
                     self.assertIn(mark, report.getvalue())
                 self.assertNotIn("private-marker", report.getvalue())
@@ -1499,7 +1492,7 @@ class UfmImageDeclarationTests(unittest.TestCase):
             report = io.StringIO()
             with redirect_stdout(report), redirect_stderr(report), mock.patch.object(os, "geteuid", return_value=0), \
                     mock.patch("socket.socket", side_effect=AssertionError("check must not open a socket")):
-                TOOL.main(["--check", "--type", "ufm", "--all-declared", "--project", str(p), "--catalog", str(site)])
+                TOOL.main(["--check", "--component-type", "ufm", "--all-declared", "--project-dir", str(p), "--catalog", str(site)])
             self.assertIn("ufm-appliance-2.6.1-8-omu.x86_64.tar", report.getvalue())
             self.assertEqual(list(p.iterdir()), [global_yaml])
             self.assertEqual(global_yaml.read_text(encoding="utf-8"), fixture)

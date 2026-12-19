@@ -27,11 +27,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "test_cases/script_test_manifest.json"
 SHARED = "tools/hostname_ranges.py"
+CLI_DICT = "tools/cli_args.py"
 MODULE = "tools.hostname_ranges"
 OPTIONS = ("--devices", "--node")
 P2PV = "ztp/config/nvos/template/P2P/p2p-to-validation.py"
 WHITELIST = {
-    P2PV: "--devices is the path of 02-devices_config.csv, renamed by K5",
+    P2PV: "--devices is a compatibility alias for --devices-file (02-devices_config.csv)",
 }
 # A bash case branch whose first pattern is --devices: "--devices)", "--devices=*)", "--devices|--x)".
 _BASH_BRANCH = re.compile(r"^[ \t]*\(?[ \t]*(--devices|--node)(=\*)?[ \t]*[|)]", re.M)
@@ -59,7 +60,7 @@ def census(root: Path, paths) -> dict:
     """{path: sorted options} for every file that defines --devices or --node without tools.hostname_ranges."""
     missing = {}
     for relative in sorted(set(paths)):
-        if relative == SHARED:
+        if relative in {SHARED, CLI_DICT}:
             continue
         text = (root / relative).read_text(encoding="utf-8")
         if relative.endswith(".py"):
@@ -101,12 +102,12 @@ class DeviceSelectorCensusTests(unittest.TestCase):
                               "a whitelisted file no longer defines --devices without the shared module: delete "
                               "its entry")
         tree = ast.parse((ROOT / P2PV).read_text(encoding="utf-8"))
-        helps = [keyword.value.value for node in ast.walk(tree) if isinstance(node, ast.Call)
-                 and any(isinstance(arg, ast.Constant) and arg.value == "--devices" for arg in node.args)
-                 for keyword in node.keywords if keyword.arg == "help" and isinstance(keyword.value, ast.Constant)]
-        self.assertEqual(len(helps), 1, helps)
-        self.assertIn("02-devices_config.csv", helps[0],
-                      "P2PV --devices is no longer the 02-devices_config.csv path (K5): delete its entry")
+        defs = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and any(isinstance(arg, ast.Constant) and arg.value in {"--devices", "--devices-file"} for arg in node.args)
+        ]
+        self.assertTrue(defs, "P2PV no longer defines --devices / --devices-file: update WHITELIST")
 
     def test_census_sees_loop_and_hand_written_definitions(self):
         # guide WP-11 (核对 B, B-M5): the census must not be green on a literal-only rule; synthetic files here

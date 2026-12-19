@@ -516,7 +516,11 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
     def test_link_ui_js_make_ctx_b4_collapse_csv_and_refresh_migration(self) -> None:
         node_bin = shutil.which("node")
         if node_bin is None:
-            for candidate in ("/opt/homebrew/bin/node", "/usr/local/bin/node"):
+            for candidate in (
+                "/opt/homebrew/bin/node",
+                "/usr/local/bin/node",
+                "/Applications/Codex.app/Contents/Resources/node",
+            ):
                 if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                     node_bin = candidate
                     break
@@ -524,16 +528,36 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
             return
 
         app_js = (ROOT / "monitor/templates/monitor_app.js").read_text(encoding="utf-8")
-        make_ctx_src = re.search(r"function makeCtx\(pfx\) \{.*?\n\}\n", app_js, flags=re.DOTALL).group(0)
-        norm_min_src = re.search(r"function normalizeLinkRefreshMinutes\(value\) \{.*?\n\}", app_js, flags=re.DOTALL).group(0)
-        self.assertIsNotNone(make_ctx_src)
-        self.assertIsNotNone(norm_min_src)
+        session_get_m = re.search(r"^function sessionGet\(key\) \{.*?\n\}\n", app_js, flags=re.DOTALL | re.MULTILINE)
+        session_set_m = re.search(r"^function sessionSet\(key, value\) \{.*?\n\}\n", app_js, flags=re.DOTALL | re.MULTILINE)
+        make_ctx_m = re.search(r"^function makeCtx\(pfx\) \{.*?\n\}\n", app_js, flags=re.DOTALL | re.MULTILINE)
+        norm_min_m = re.search(r"^function normalizeLinkRefreshMinutes\(value\) \{.*?\n\}", app_js, flags=re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(session_get_m)
+        self.assertIsNotNone(session_set_m)
+        self.assertIsNotNone(make_ctx_m)
+        self.assertIsNotNone(norm_min_m)
+        session_get_src = session_get_m.group(0)
+        session_set_src = session_set_m.group(0)
+        make_ctx_src = make_ctx_m.group(0)
+        norm_min_src = norm_min_m.group(0)
 
         driver = f"""
 const sessionStore = new Map();
 let sessionThrow = false;
-function sessionGet(k) {{ if (sessionThrow) throw new Error('blocked'); return sessionStore.get(k) ?? null; }}
-function sessionSet(k, v) {{ if (sessionThrow) throw new Error('blocked'); sessionStore.set(k, String(v)); }}
+global.window = {{
+  sessionStorage: {{
+    getItem(k) {{
+      if (sessionThrow) throw new Error('blocked');
+      return sessionStore.has(k) ? sessionStore.get(k) : null;
+    }},
+    setItem(k, v) {{
+      if (sessionThrow) throw new Error('blocked');
+      sessionStore.set(k, String(v));
+    }},
+  }},
+}};
+{session_get_src}
+{session_set_src}
 global.CSS = {{ escape: s => s }};
 const downloads = [];
 global.Blob = class Blob {{ constructor(parts) {{ this.text = parts.join(''); }} }};

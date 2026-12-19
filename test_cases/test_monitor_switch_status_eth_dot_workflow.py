@@ -25,7 +25,9 @@ FILES = ("monitor/generate-monitor-html.py", "monitor/tools/dot_to_html.py",
          "ztp/tools/config_sync_authority.py", "ztp/tools/topology_rules.py", "ztp/tools/ib_topology_provenance.py",
          "tools/project_contract.py", "tools/project_pointer.py", "tools/p2p_project_rules.py",
          "tools/device_identity.py", "tools/log_rotation.py", "tools/deployment_lock.py",
-         "tools/finished_project_state.py", "tools/ztp_service_runtime.py", "tools/operator_identity.py",
+         "tools/ztp_service_runtime.py", "tools/operator_identity.py",
+         "tools/cli_args.py", "tools/devices_csv.py", "tools/project_loader.py",
+         "tools/topology_miswire_attribution.py",
          "ethernet/monitor/post-collect.py", "tools/lldp-analyze-tool/analyze_lldp.py",
          "tools/lldp-analyze-tool/build_report.py", "tools/lldp-analyze-tool/04-lldp-device-aliases.json")
 
@@ -59,10 +61,6 @@ class EthernetPageProducts(unittest.TestCase):
         self.addCleanup(cache.stop)
         sys.modules.pop("_http_v5_eth_converter", None)
         self.page = load_module("w12_fixture_page", monitor/"generate-monitor-html.py")
-        import finished_project_state
-        state = mock.patch.object(finished_project_state,"FINISH_STATE_ROOT",self.root/"absent-finish-state")
-        state.start()
-        self.addCleanup(state.stop)
         self.leaves = tuple(self.paths["output"] / ("rack-links"+suffix) for suffix in
                            ("-lldpq.dot","-description-intent.json","-splitter-profiles.json"))
 
@@ -238,12 +236,9 @@ class EthernetPageProducts(unittest.TestCase):
         run = post.run_command
         def observed(command):
             if command[1] == str(post.HTML_GENERATOR):
-                # Only the machine-wide finish-state location is relocated. The same real
-                # page, argv, writer lock, project binding, renderer and files are used.
                 boot = ("import runpy,sys;from pathlib import Path;"
                         "s=sys.argv.pop(1);root=Path(s).resolve().parents[1];"
-                        "sys.path[:0]=[str(root/'tools'),str(root)];import finished_project_state as f;"
-                        "f.FINISH_STATE_ROOT=root/'absent-finish-state';sys.argv[0]=s;"
+                        "sys.path[:0]=[str(root/'tools'),str(root)];sys.argv[0]=s;"
                         "runpy.run_path(s,run_name='__main__')")
                 response = run([command[0],"-B","-c",boot,*command[1:]])
             else:
@@ -288,8 +283,6 @@ class EthernetPageProducts(unittest.TestCase):
             entry, dot, intent = sys.argv[4:7]
             sys.argv = [str(script)] + sys.argv[7:]
             sys.path[:0] = [str(root/"tools"), str(root)]
-            import finished_project_state as state
-            state.FINISH_STATE_ROOT = root/"absent-finish-state"
             if entry == "cli":
                 import ztp_service_runtime as services
                 services.stop_native_ztp_monitors = lambda *a: None

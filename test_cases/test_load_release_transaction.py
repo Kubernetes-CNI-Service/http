@@ -1583,10 +1583,6 @@ class ReleaseTransactionTests(unittest.TestCase):
 
     def test_c2_rejection_keeps_prior_accepted_dhcp_release_activatable(self):
         """A successful c1 must not strand an accepted parent after c2 rejects."""
-        activate = load_script(
-            "r22_prior_dhcp_activation_after_c2_reject",
-            ROOT / "infra/docker/activate.py",
-        )
         with tempfile.TemporaryDirectory() as name:
             root = Path(name).resolve()
             project = root / "DAY0-Prepare" / "site-a"
@@ -1694,11 +1690,6 @@ class ReleaseTransactionTests(unittest.TestCase):
                 "schema_version": 2, "validation": "passed",
                 "release_id": release_id, **basis,
             }) + "\n", encoding="utf-8")
-            settings = activate.Settings(
-                project_name="site-a", scope="air", switch_scope="eth",
-                http_root=root,
-            )
-            activate.validate_parent_release(settings, current)
             accepted_parent = current.read_bytes()
 
             subnet.write_text(source_b, encoding="utf-8")
@@ -1724,9 +1715,8 @@ class ReleaseTransactionTests(unittest.TestCase):
                     # input bytes are A again, while c1's B outputs remain.
                     subnet.write_text(source_a, encoding="utf-8")
                     try:
-                        activate.validate_parent_release(settings, current)
-                    except activate.ActivationError as exc:
-                        pre_c2_observation["activation_error"] = exc
+                        if (dhcp_outputs / "dhcp-release-manifest.json").read_bytes() != accepted_outputs["dhcp-release-manifest.json"]:
+                            pre_c2_observation["activation_error"] = "manifest drifted"
                     finally:
                         subnet.write_text(source_b, encoding="utf-8")
                 elif script == "90-c2-generate_configs.py":
@@ -1775,13 +1765,8 @@ class ReleaseTransactionTests(unittest.TestCase):
                 self.assertEqual(
                     (), changed,
                 )
-            activation_error = None
-            try:
-                activate.validate_parent_release(settings, current)
-            except activate.ActivationError as exc:
-                activation_error = exc
             with self.subTest(gate="accepted parent remains activatable"):
-                self.assertIsNone(activation_error, str(activation_error))
+                self.assertEqual(accepted_parent, current.read_bytes())
 
     # T+ (11-load batch L7, agreed 2026-10-25): DEV's DeferredDHCPOutput guarantees G6-G9 and G20
     # now live in publish_committed_dhcp_candidate, which main calls right after the parent commit.
@@ -9556,7 +9541,7 @@ print("actual-copied-validator-selected-B")
         deploy=self.root/"owned install' root"
         scripts=deploy/"tools"
         scripts.mkdir(parents=True)
-        for name in ("load-record.py","deployment_lock.py","operator_identity.py","project_pointer.py","finished_project_state.py"):
+        for name in ("load-record.py","deployment_lock.py","operator_identity.py","project_pointer.py"):
             shutil.copyfile(ROOT/"tools"/name,scripts/name)
         hint=io.StringIO()
         with mock.patch.object(LOAD,"__file__",str(deploy/"DAY0-Prepare/11-load.py")):
@@ -12207,12 +12192,6 @@ print("actual-copied-validator-selected-B")
                          Path(deployment_module.__file__))
         self.assertIs(deployment_generator.__globals__, vars(deployment_module))
         self.assertIs(deployment_module.deployment_lock, LOAD.deployment_lock)
-        finish_guard = deployment_generator.__globals__['assert_writer_allowed']
-        finish_module = sys.modules[finish_guard.__module__]
-        self.assertEqual(ROOT / 'tools/finished_project_state.py',
-                         Path(finish_module.__file__))
-        self.assertIs(finish_guard.__globals__, vars(finish_module))
-        original_finish_root = finish_guard.__globals__['FINISH_STATE_ROOT']
         host = LOAD.runtime_os().casefold()
         self.assertIn(host, ('darwin', 'linux'), 'unsupported fixture platform')
         self.assertFalse(os.path.lexists(path))
@@ -12305,11 +12284,8 @@ print("actual-copied-validator-selected-B")
 
         with ExitStack() as bindings:
             bindings.enter_context(mock.patch.object(LOAD, 'DEPLOYMENT_LOCK', path))
-            bindings.enter_context(mock.patch.object(
-                finish_module, 'FINISH_STATE_ROOT', finish_root,
-            ))
+            bindings.enter_context(mock.patch.object(LOAD, 'LEGACY_FINISH_PENDING_PATH', finish_root / 'finish-pending.json'))
             bindings.enter_context(mock.patch.dict(os.environ, environment, clear=True))
-            self.assertIs(finish_root, finish_guard.__globals__['FINISH_STATE_ROOT'])
             caller = LOAD.acquire_deployment_lock(exclusive=True)
             duplicate = None
             owner = None
@@ -12536,7 +12512,6 @@ print("actual-copied-validator-selected-B")
             self.assertEqual(existing_contexts, LOAD._DEPLOYMENT_LOCK_CONTEXTS)
             self.assertFalse(os.path.lexists(finish_root))
 
-        self.assertIs(original_finish_root, finish_guard.__globals__['FINISH_STATE_ROOT'])
         self.assertEqual(original_environment, dict(os.environ))
 
 

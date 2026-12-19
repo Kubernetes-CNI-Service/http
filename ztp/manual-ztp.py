@@ -65,7 +65,9 @@ from ztp.tools.nvue_normalizer import (
     normalize_nvue_selectors as _normalize_nvue_selectors,
 )
 from ztp.tools import config_sync_authority
+import tools.cli_args as cli_args
 import tools.device_identity as device_identity
+import tools.devices_csv as devices_csv
 import tools.hostname_ranges as hostname_ranges
 
 DAY0_ROOT = HTTP_ROOT / "DAY0-Prepare"
@@ -356,6 +358,15 @@ def read_devices(
     *,
     dhcp_leases: Path = Path("/var/lib/dhcp/dhcpd.leases"),
 ) -> list[dict]:
+    sn_by_host: dict[str, str] = {}
+    try:
+        for drow in devices_csv.read_columns(csv_path, strict_config_method=False):
+            sn_by_host[drow.hostname.casefold()] = drow.sn
+    except ValueError as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in ("sn", "全局唯一性冲突", "source metadata", "扩展列", "未知列")):
+            raise ManualZtpError(msg) from exc
+
     with csv_path.open(newline="", encoding="utf-8-sig", errors="replace") as stream:
         reader = csv.reader(stream)
         headers = next(reader, [])
@@ -370,9 +381,11 @@ def read_devices(
             raise ManualZtpError(
                 "02-devices_config.csv 中 eth0_ip 后必须紧跟 netmask 列"
             )
+        sn_col = normalized_headers.index("sn") if "sn" in normalized_headers else None
         rows = []
         seen_full_hostnames: dict[str, tuple[int, str]] = {}
         seen_hostnames: dict[tuple[str, str], tuple[int, str]] = {}
+        seen_sns: dict[str, tuple[int, str]] = {}
         for lineno, values in enumerate(reader, start=2):
             padded = values + [""] * max(0, len(headers) - len(values))
             row = dict(zip(headers, padded))
@@ -477,6 +490,19 @@ def read_devices(
                         candidate_identity[f"{address}|{label}"] = (
                             "eth0", eth0_mac_plain,
                         )
+            sn_val = sn_by_host.get(hostname.casefold(), "")
+            if sn_col is not None and not sn_val:
+                try:
+                    sn_val = device_identity.normalize_sn(padded[sn_col], allow_empty=True)
+                except ValueError as exc:
+                    raise ManualZtpError(f"{hostname} 的 sn 无效: {exc}") from exc
+            if sn_val:
+                if sn_val in seen_sns:
+                    prev_ln, prev_h = seen_sns[sn_val]
+                    raise ManualZtpError(
+                        f"02-devices_config.csv 第 {lineno} 行 {hostname} sn={sn_val!r} 与第 {prev_ln} 行 ({prev_h}) 重复"
+                    )
+                seen_sns[sn_val] = (lineno, hostname)
             rows.append({
                 "hostname": hostname,
                 "type": device_type,
@@ -484,7 +510,10 @@ def read_devices(
                 "ip": ip,
                 "mac": str(row.get("eth0_mac") or "").strip(),
                 "mac_plain": eth0_mac_plain,
+                "sn": sn_val,
+                "has_ztp_identity": bool(eth0_mac_plain or sn_val),
                 "identity_macs": identity_macs,
+                "csv_identity_macs": dict(identity_macs),
                 "candidate_identity": candidate_identity,
                 "configured_ips": configured_ips,
                 "candidates": list(dict.fromkeys(candidates)),
@@ -699,7 +728,11 @@ def published_mac_paths(project: Path, device: dict) -> list[Path]:
             device.get("identity_macs") or {"eth0": device.get("mac_plain")}
         ).values() if str(value or "")
     ))
-    return [latest / f"{mac}.yaml" for mac in macs] or [primary]
+    paths = [latest / f"{mac}.yaml" for mac in macs]
+    sn_val = str(device.get("sn") or "").strip().upper()
+    if sn_val and (not paths or os.path.lexists(latest / f"sn-{sn_val}.yaml")):
+        paths.append(latest / f"sn-{sn_val}.yaml")
+    return paths or [primary]
 
 
 def _json_object(path: Path, label: str) -> dict:
@@ -929,9 +962,11 @@ def validate_parent_release_binding(project: Path, device: dict) -> dict[str, st
         device.get("type") or ""
     ).casefold():
         raise ManualZtpError("设备 type 与统一 current-release inventory 不一致")
-    identity_macs = device.get("identity_macs") or {
-        "eth0": device.get("mac_plain") or "",
-    }
+    identity_macs = (
+        device.get("csv_identity_macs")
+        if "csv_identity_macs" in device
+        else (device.get("identity_macs") or {"eth0": device.get("mac_plain") or ""})
+    )
     for interface in ("eth0", "eth1"):
         actual_mac = normalize_mac(identity_macs.get(interface) or "")
         expected_mac = normalize_mac(inventory_device.get(f"{interface}_mac") or "")
@@ -939,6 +974,10 @@ def validate_parent_release_binding(project: Path, device: dict) -> dict[str, st
             raise ManualZtpError(
                 f"设备 {interface} MAC 与统一 current-release inventory 不一致"
             )
+    inv_sn = str(inventory_device.get("sn") or "").strip().upper()
+    dev_sn = str(device.get("sn") or "").strip().upper()
+    if inv_sn and dev_sn != inv_sn:
+        raise ManualZtpError("设备 SN 与统一 current-release inventory 不一致")
 
     binding = {
         "parent_release_id": str(parent.get("release_id") or ""),
@@ -1067,15 +1106,15 @@ def dedicated_yaml_ready(
         return False, f"当前 latest 缺少发布完成标记 {marker.name}"
     if not hostname_yaml.is_file() or hostname_yaml.is_symlink():
         return False, f"当前 latest 缺少专属配置 {hostname_yaml.name}"
-    if not str(device.get("mac_plain") or ""):
-        return False, "设备缺少 eth0 MAC，无法校验专属配置和 SSH 身份"
-    for mac_yaml in published_mac_paths(project, device):
-        if not mac_yaml.is_symlink():
-            return False, f"当前 latest 缺少 MAC 配置链接 {mac_yaml.name}"
+    if not str(device.get("mac_plain") or "") and not str(device.get("sn") or ""):
+        return False, "设备缺少 eth0 MAC 与 SN，无法校验专属配置和 SSH 身份"
+    for id_yaml in published_mac_paths(project, device):
+        if not id_yaml.is_symlink():
+            return False, f"当前 latest 缺少身份配置链接 {id_yaml.name}"
         try:
-            if mac_yaml.resolve(strict=True) != hostname_yaml.resolve(strict=True):
+            if id_yaml.resolve(strict=True) != hostname_yaml.resolve(strict=True):
                 return False, (
-                    f"MAC 配置 {mac_yaml.name} 未指向 {hostname_yaml.name}"
+                    f"身份配置 {id_yaml.name} 未指向 {hostname_yaml.name}"
                 )
         except OSError as exc:
             return False, f"无法验证专属配置链接: {exc}"
@@ -1453,6 +1492,48 @@ def _raw_text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _strip_sn_receipt_fields(returncode: int, stdout: str, device: dict) -> tuple[str, str]:
+    eff_mac = str(device.get("mac_plain") or device.get("_verified_live_mac") or "").strip()
+    expected_sn = str(device.get("sn") or "").strip().upper()
+    if returncode != 0 or "\n---\n" not in (stdout or ""):
+        return stdout, eff_mac
+    header, sep, raw_yaml = stdout.partition("\n---\n")
+    lines = header.splitlines()
+    if not lines or lines[0] != APPLIED_CONFIG_MAGIC:
+        return stdout, eff_mac
+    kept = [lines[0]]
+    seen_sn = ""
+    receipt_mac = ""
+    for ln in lines[1:]:
+        if "=" not in ln:
+            return stdout, eff_mac
+        k, v = ln.split("=", 1)
+        if k == "sn":
+            try:
+                seen_sn = device_identity.validate_serial_number(v)
+            except ValueError:
+                return "", eff_mac
+            if expected_sn and seen_sn != expected_sn:
+                return "", eff_mac
+            continue
+        if k == "matched_by":
+            if v not in {"mac", "sn", "default"}:
+                return "", eff_mac
+            continue
+        if k == "eth0_mac":
+            receipt_mac = normalize_mac(v)
+        kept.append(ln)
+    if not eff_mac and expected_sn and seen_sn == expected_sn and receipt_mac:
+        eff_mac = receipt_mac
+    if seen_sn and eff_mac:
+        kept = [
+            f"failed_source_name={eff_mac.replace(':', '').lower()}.mode"
+            if ln == f"failed_source_name=sn-{seen_sn}.mode" else ln
+            for ln in kept
+        ]
+    return "\n".join(kept) + sep + raw_yaml, eff_mac
+
+
 def collect_applied_config(
     client: "SshClient", device: dict, host: str,
 ) -> dict:
@@ -1461,8 +1542,9 @@ def collect_applied_config(
         device, host, APPLIED_CONFIG_HELPER,
         timeout=client.args.command_timeout,
     )
+    projected_stdout, eff_mac = _strip_sn_receipt_fields(result.returncode, result.stdout, device)
     return config_sync_authority.decode_applied_config(
-        result.returncode, result.stdout, device.get("mac_plain"),
+        result.returncode, projected_stdout, eff_mac,
         max_bytes=MAX_APPLIED_CONFIG_BYTES,
     )
 
@@ -2049,6 +2131,7 @@ def shutil_which(command: str) -> str | None:
 
 def connect_and_verify(client: SshClient, device: dict) -> tuple[str, str]:
     failures = []
+    expected_sn = str(device.get("sn") or "").strip().upper()
     for host, interface in device["candidates"]:
         identity_interface, expected_mac = (
             device.get("candidate_identity", {}).get(f"{host}|{interface}")
@@ -2058,8 +2141,11 @@ def connect_and_verify(client: SshClient, device: dict) -> tuple[str, str]:
             failures.append(f"{interface}:{host}=unsafe identity interface")
             continue
         remote = (
-            "printf '%s\\n%s\\n' \"$(hostname)\" "
-            f"\"$(cat /sys/class/net/{identity_interface}/address 2>/dev/null)\""
+            "printf '%s\\n%s\\n%s\\n' \"$(hostname)\" "
+            f"\"$(cat /sys/class/net/{identity_interface}/address 2>/dev/null)\" "
+            "\"$(sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}'); "
+            "[ -n \\\"$sn_v\\\" ] || sn_v=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}'); "
+            "printf '%s' \\\"$sn_v\\\")\""
         )
         try:
             result = client.run(device, host, remote, timeout=client.args.connect_timeout + 5)
@@ -2106,9 +2192,16 @@ def connect_and_verify(client: SshClient, device: dict) -> tuple[str, str]:
         lines = result.stdout.splitlines()
         actual_hostname = lines[0].strip() if lines else ""
         actual_mac = normalize_mac(lines[1] if len(lines) > 1 else "")
+        raw_sn = lines[2].strip() if len(lines) > 2 else ""
+        actual_sn = ""
+        if raw_sn:
+            try:
+                actual_sn = device_identity.normalize_sn(raw_sn, allow_empty=True)
+            except ValueError:
+                actual_sn = ""
         transitional = host in set(device.get("dynamic_lease_ips") or [])
         hostname_may_be_unconfigured = (
-            bool(device.get("mac_plain"))
+            bool(device.get("mac_plain") or expected_sn)
             and (bool(device.get("dynamic_dhcp")) or transitional)
         )
         if (actual_hostname.casefold() != device["hostname"].casefold()
@@ -2120,6 +2213,22 @@ def connect_and_verify(client: SshClient, device: dict) -> tuple[str, str]:
                 f"{interface}:{host}={identity_interface} MAC {actual_mac or 'unknown'}"
             )
             continue
+        if not expected_mac:
+            if not expected_sn or not actual_sn or actual_sn != expected_sn:
+                failures.append(
+                    f"{interface}:{host}=SN {raw_sn or 'unknown'} (expected {expected_sn})"
+                )
+                continue
+            if actual_mac:
+                device["_verified_live_mac"] = actual_mac
+                device.setdefault("candidate_identity", {})[f"{host}|{interface}"] = (
+                    identity_interface, actual_mac,
+                )
+        elif expected_sn and actual_sn and actual_sn != expected_sn:
+            failures.append(
+                f"{interface}:{host}=SN {actual_sn} != expected {expected_sn}"
+            )
+            continue
         return host, interface
     raise ManualZtpError(f"{device['hostname']} 身份校验失败: " + " | ".join(failures))
 
@@ -2127,26 +2236,53 @@ def connect_and_verify(client: SshClient, device: dict) -> tuple[str, str]:
 def collect_config_sync_live_state(
     client: SshClient, device: dict, host: str, interface: str,
 ) -> str:
-    """Bind post-apply identity and live YAML to one BatchMode SSH result.
-
-    A separate successful identity probe cannot authorize a later connection.
-    This read-only observation neither mutates configuration nor retries on a
-    different endpoint. The returned text excludes only the protocol header;
-    its exact bytes remain the live-state digest input.
-    """
+    """Bind post-apply identity and live YAML to one BatchMode SSH result."""
     if getattr(client.args, "ssh_password", None) is not False:
         raise ManualZtpError("同会话配置证明需要非交互 BatchMode 身份")
     if not isinstance(interface, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", interface):
         raise ManualZtpError("同会话配置证明的身份接口无效")
     identity_interface, expected_mac = (
         device.get("candidate_identity", {}).get(f"{host}|{interface}")
-        or ("eth0", str(device.get("mac_plain") or ""))
+        or ("eth0", str(device.get("mac_plain") or device.get("_verified_live_mac") or ""))
     )
     expected_mac = normalize_mac(expected_mac)
+    expected_sn = str(device.get("sn") or "").strip().upper()
     if (not isinstance(identity_interface, str)
             or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", identity_interface)
             or not re.fullmatch(r"[0-9a-f]{12}", expected_mac)):
         raise ManualZtpError("同会话配置证明缺少有效的设备 MAC/接口身份")
+    if expected_sn and not str(device.get("mac_plain") or ""):
+        remote = (
+            "printf 'HTTP_CONFIG_SYNC_LIVE_V1\\n%s\\n%s\\n%s\\n' \"$(hostname)\" "
+            f"\"$(cat /sys/class/net/{identity_interface}/address 2>/dev/null)\" "
+            "\"$(sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}'); "
+            "[ -n \\\"$sn_v\\\" ] || sn_v=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}'); "
+            "printf '%s' \\\"$sn_v\\\")\" "
+            "&& nv config show"
+        )
+        result = client.run(device, host, remote, timeout=client.args.command_timeout)
+        if result.returncode:
+            raise ManualZtpError("配置同步后同会话身份/live-state 读取失败")
+        output = result.stdout
+        if (not isinstance(output, str)
+                or len(output.encode("utf-8")) > MAX_APPLIED_CONFIG_BYTES):
+            raise ManualZtpError("配置同步后同会话观察格式或大小无效")
+        parts = output.split("\n", 4)
+        if len(parts) != 5 or parts[0] != "HTTP_CONFIG_SYNC_LIVE_V1":
+            raise ManualZtpError("配置同步后 live-state 缺少同连接身份证明")
+        hostname, mac, raw_sn, live_text = parts[1:]
+        try:
+            norm_sn = device_identity.normalize_sn(raw_sn, allow_empty=True)
+        except ValueError:
+            norm_sn = ""
+        if (hostname.casefold() != device["hostname"].casefold()
+                or norm_sn != expected_sn
+                or not re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", mac)
+                or normalize_mac(mac) != expected_mac):
+            raise ManualZtpError("配置同步后同连接设备身份已变更；不得晋升成功")
+        if not live_text.strip():
+            raise ManualZtpError("配置同步后同连接 live-state 为空；不得晋升成功")
+        return live_text
     remote = (
         "printf 'HTTP_CONFIG_SYNC_LIVE_V1\\n%s\\n%s\\n' \"$(hostname)\" "
         f"\"$(cat /sys/class/net/{identity_interface}/address 2>/dev/null)\" "
@@ -2954,51 +3090,128 @@ def trigger_one(
     return payload
 
 
-def parser(operation: str = "ztp") -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(
-        description="手工触发交换机 ZTP 或 NVUE factory-default 重置；位置参数支持具体 hostname 和通配符",
-    )
-    result.add_argument("selectors", nargs="+", metavar="DEVICE_OR_PATTERN")
-    action = result.add_mutually_exclusive_group()
-    action.add_argument(
-        "--operation", choices=("ztp", "reset", "renew", "time-sync"),
-        default="ztp",
-        help=(
-            "操作类型：ztp 重新执行配置；reset 执行平台安全恢复；"
-            "renew 重新进入 DHCP/ZTP；time-sync 仅调用固定时间同步 helper"
+_LOCKED_RESET_ENTRY = False
+_SINGLE_VALUE_FLAG_GROUPS = (
+    ("--operation",),
+    ("--url",),
+    ("-p", "--project"),
+    ("--dhcp-leases",),
+    ("--scope", "--air", "--prod"),
+    ("--device-type",),
+    ("--type",),
+    ("--devices",),
+    ("--identity",),
+    ("--connect-timeout",),
+    ("--command-timeout",),
+    ("--http-timeout",),
+    ("--origin",),
+    ("--operation-id",),
+    ("--trigger-id",),
+)
+
+
+def _reject_duplicate_single_value_flags(parser_obj: argparse.ArgumentParser, argv: list[str]) -> None:
+    head: list[str] = []
+    for tok in argv:
+        if tok == "--":
+            break
+        head.append(tok)
+    if "-h" in head or "--help" in head:
+        return
+    counts = {group: 0 for group in _SINGLE_VALUE_FLAG_GROUPS}
+    for tok in head:
+        opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+        for group in _SINGLE_VALUE_FLAG_GROUPS:
+            if opt in group:
+                counts[group] += 1
+                if counts[group] > 1:
+                    parser_obj.error(f"单值参数 {'/'.join(group)} 禁止重复传入多次")
+
+
+def parser(operation: str = "ztp", *, locked_reset: bool = False) -> argparse.ArgumentParser:
+    is_locked = locked_reset or bool(globals().get("_LOCKED_RESET_ENTRY"))
+    result = cli_args.create_parser(
+        prog="manual-reset.py" if is_locked else None,
+        description=(
+            "手工执行交换机平台安全恢复（Cumulus factory-default 重置 / NVOS system ztp force）"
+            if is_locked else
+            "手工触发交换机 ZTP、配置同步或 NVUE 恢复操作；支持位置参数或 --devices 表达式选择目标"
         ),
     )
-    action.add_argument(
-        "--replace-config", action="store_true",
-        help="预览并确认后，以 latest 专属 YAML 执行完整 nv config replace",
+    result.add_argument(
+        "selectors", nargs="*", metavar="DEVICE_OR_PATTERN",
+        help="目标设备名、短名或通配符模式。取值格式：非空主机名或范围模式。默认无（可改用 --devices）。约束：与 --devices 互斥。",
     )
-    result.set_defaults(url=None)
-    if operation != "reset":
-        result.add_argument(
-            "--url", help="显式覆盖 ZTP bootstrap URL；使用直接特权命令并询问 sudo 密码",
+    cli_args.add_devices_arg(
+        result, dest="devices",
+        help_extra="与位置参数 DEVICE_OR_PATTERN 互斥；预览可匹配多台，实际执行须唯一选定一台。",
+    )
+    if not is_locked:
+        action = result.add_mutually_exclusive_group()
+        action.add_argument(
+            "--operation", choices=("ztp", "reset", "renew", "time-sync"),
+            default="ztp",
+            help=(
+                "指定要执行的手工操作类型。可选值：ztp（重新执行 ZTP）；reset（平台安全恢复）；"
+                "renew（重新获取 DHCP 并进入 ZTP）；time-sync（仅调用固定时间同步 helper）。"
+                "默认值：ztp。约束：与 --replace-config 互斥；非 ztp 操作禁止搭配 --url。"
+            ),
         )
-    result.add_argument("-p", "--project", help="项目目录或 DAY0-Prepare 下的项目名；默认当前活动项目")
+        action.add_argument(
+            "--replace-config", action="store_true",
+            help=(
+                "预览并确认后以 latest 专属 YAML 执行完整 nv config replace。"
+                "取值格式：布尔开关。默认关闭。约束：与 --operation 及 --url 互斥。"
+            ),
+        )
+    else:
+        result.add_argument("--operation", choices=("reset",), default="reset", help=argparse.SUPPRESS)
+        result.set_defaults(replace_config=False)
+
+    result.set_defaults(url=None)
+    if operation != "reset" and not is_locked:
+        result.add_argument(
+            "--url",
+            help=(
+                "显式覆盖 Cumulus ZTP bootstrap URL。"
+                "取值格式：http(s)://... URL 字符串。默认按子网与项目配置自动推导。"
+                "约束：仅允许配合 --operation ztp 且仅限交互 CLI Cumulus 交换机。"
+            ),
+        )
+    cli_args.add_project_arg(result)
     result.add_argument(
         "--dhcp-leases", type=Path,
         default=Path("/var/lib/dhcp/dhcpd.leases"),
-        help="ISC DHCP lease 文件（用于解析 AIR-only 动态地址）",
+        help="ISC DHCP 租约文件路径。取值格式：普通文件路径。默认值：/var/lib/dhcp/dhcpd.leases。约束：用于解析动态过渡地址。",
     )
     environment = result.add_mutually_exclusive_group()
+    cli_args.add_scope_arg(environment, choices=("all", "prod", "air"), default=None, dest="scope")
     environment.add_argument(
-        "--type", default="all",
+        "--air", action="store_const", const="air", dest="scope",
+        help="仅筛选 AIR 仿真环境设备（等价于 --scope air）。取值格式：布尔开关。默认范围 all。约束：与 --prod/--scope 互斥。",
+    )
+    environment.add_argument(
+        "--prod", action="store_const", const="prod", dest="scope",
+        help="仅筛选 Production 生产环境设备（等价于 --scope prod）。取值格式：布尔开关。默认范围 all。约束：与 --air/--scope 互斥。",
+    )
+    cli_args.add_device_type_arg(
+        result,
+        choices=("eth", "eth_spx", "spx", "ib", "nvl", "air"),
+        default=None,
+        dest="device_type",
+    )
+    result.add_argument(
+        "--type",
+        dest="legacy_type",
+        default=None,
         choices=("all", "prod", "air", "ethernet", "eth", "eth_spx", "spx", "ib", "nvl"),
-        help="只从指定环境/设备类型中展开位置参数（默认 all）",
+        help=argparse.SUPPRESS,
     )
-    environment.add_argument(
-        "--air", action="store_const", const="air", dest="type",
-        help="只选 AIR 环境设备",
+    cli_args.add_yes_arg(result)
+    result.add_argument(
+        "--dry-run", action="store_true",
+        help="只展开并打印目标计划，不连接设备或获取排他锁。取值格式：布尔开关。默认关闭。约束：与 --preflight-only 互斥。",
     )
-    environment.add_argument(
-        "--prod", action="store_const", const="prod", dest="type",
-        help="只选 Production 环境设备",
-    )
-    result.add_argument("-y", "--yes", action="store_true", help="跳过执行前确认")
-    result.add_argument("--dry-run", action="store_true", help="只展开并打印目标，不连接设备")
     result.add_argument("--non-interactive", action="store_true", help=argparse.SUPPRESS)
     result.add_argument("--preflight-only", action="store_true", help=argparse.SUPPRESS)
     result.add_argument(
@@ -3015,41 +3228,44 @@ def parser(operation: str = "ztp") -> argparse.ArgumentParser:
     result.add_argument("--confirmed-bootstrap-url", default="", help=argparse.SUPPRESS)
     result.add_argument("--confirmed-bootstrap-source-ip", default="", help=argparse.SUPPRESS)
     result.add_argument("--confirmed-bootstrap-source-network", default="", help=argparse.SUPPRESS)
-    result.add_argument("--identity", type=Path, help="SSH 私钥")
-    result.add_argument("--ssh-password", action="store_true", help="交互输入 SSH 密码（需要 sshpass）")
+    result.add_argument(
+        "--identity", type=Path,
+        help="指定 SSH 私钥文件路径。取值格式：私钥文件路径。默认使用操作员 ~/.ssh/id_ed25519。约束：只读使用。",
+    )
+    result.add_argument(
+        "--ssh-password", action="store_true",
+        help="交互输入 SSH 密码登录（需安装 sshpass）。取值格式：布尔开关。默认使用免密公钥登录。约束：配置同步禁止密码模式。",
+    )
     result.add_argument(
         "--refresh-host-key", action="store_true",
         help=(
-            "高风险显式授权：仅交互 CLI 使用完整 hostname 精确选择一台 "
-            "Production 设备时，允许在确认设备确已 rebuild 后替换该地址的 SSH host key；"
-            "随后仍强制校验 hostname 和身份 MAC"
+            "显式授权在确认 Production 设备已重装后刷新对应 known_hosts 条目。"
+            "取值格式：布尔开关。默认关闭（主机密钥变化即阻断）。"
+            "约束：仅限交互 CLI 用完整 hostname 精确指定单台生产设备；重连后仍强制校验 hostname 与 MAC/SN。"
         ),
     )
-    if operation != "reset":
+    if operation != "reset" and not is_locked:
         sudo_auth = result.add_mutually_exclusive_group()
         sudo_auth.add_argument(
             "--sudo-password", dest="sudo_password", action="store_true",
-            help="兼容参数；仅显式 URL 有效，且显式 URL 已默认启用",
+            help="显式启用交互式 sudo 密码提示。取值格式：布尔开关。默认仅在指定 --url 时启用。约束：与 --no-sudo-password 互斥。",
         )
         sudo_auth.add_argument(
             "--no-sudo-password", dest="sudo_password", action="store_false",
-            help="兼容参数；无 URL 本就不询问，显式 URL 禁止使用",
+            help="显式禁用交互式 sudo 密码提示。取值格式：布尔开关。默认无 --url 时即免密。约束：指定 --url 时禁止使用。",
         )
         result.set_defaults(sudo_password=None)
     else:
         result.set_defaults(sudo_password=False)
-    result.add_argument(
-        "--connect-timeout", type=int, default=10,
-        help="SSH 建连超时（秒，默认 10）",
-    )
+    cli_args.add_connect_timeout_arg(result, default=10, dest="connect_timeout")
     result.add_argument(
         "--command-timeout", type=int, default=900,
-        help="设备命令超时（秒，默认 900）",
+        help="指定单次远端设备命令执行超时秒数。取值格式：正整数秒（>= 1）。默认值：900。约束：超时立即中止当前操作。",
     )
-    if operation != "reset":
+    if operation != "reset" and not is_locked:
         result.add_argument(
             "--http-timeout", type=int, default=10,
-            help="HTTP 请求超时（秒，默认 10）",
+            help="指定预检 ZTP bootstrap URL 的 HTTP 超时秒数。取值格式：正整数秒（>= 1）。默认值：10。约束：仅触发 ZTP 时生效。",
         )
     else:
         result.set_defaults(http_timeout=10)
@@ -3073,13 +3289,24 @@ def apply_sudo_policy(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    operation_hint = "ztp"
-    for index, value in enumerate(raw_argv[:-1]):
-        if value == "--operation" and raw_argv[index + 1] in {"ztp", "reset", "renew", "time-sync"}:
-            operation_hint = raw_argv[index + 1]
-    args = parser(operation_hint).parse_args(raw_argv)
+    arg_parser = parser("ztp")
+    _reject_duplicate_single_value_flags(arg_parser, raw_argv)
+    args = arg_parser.parse_args(raw_argv)
+    if args.selectors and args.devices:
+        arg_parser.error("位置参数 DEVICE_OR_PATTERN 与 --devices 互斥，禁止同时指定")
+    if not args.selectors and not args.devices:
+        arg_parser.error("必须通过位置参数 DEVICE_OR_PATTERN 或 --devices 指定目标交换机")
+    if args.devices:
+        args.selectors = [args.devices]
     if args.replace_config:
         args.operation = "replace-config"
+    if args.url and args.operation != "ztp":
+        arg_parser.error(f"--operation {args.operation}（或 --replace-config）不允许指定 --url")
+    if args.device_type and args.scope and args.scope == "air" and args.device_type != "air":
+        arg_parser.error("--scope air 不能与非 air 的 --device-type 同时使用")
+    if args.device_type and args.scope and args.scope == "prod" and args.device_type == "air":
+        arg_parser.error("--scope prod 不能与 --device-type air 同时使用")
+    args.type = args.device_type or args.scope or args.legacy_type or "all"
     # A no-URL CLI call and the GUI both use a root-owned, zero-argument
     # restricted helper.  Caller-controlled URLs deliberately require the
     # broader direct sudo path and therefore an interactive sudo password.
@@ -3135,11 +3362,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         unsafe_identity = [
             device["hostname"] for device in devices
-            if not device.get("mac_plain")
+            if not (device.get("mac_plain") or device.get("sn"))
         ]
         if unsafe_identity:
             raise ManualZtpError(
-                "以下设备缺少 eth0 MAC，无法严格校验 SSH 身份："
+                "以下设备缺少 eth0 MAC 与硬件序列号 SN，无法严格校验 SSH 身份："
                 + ", ".join(unsafe_identity)
                 + "。请先更新 02-devices_config.csv；"
                 + UNIFIED_LOAD_RECOVERY

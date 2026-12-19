@@ -556,7 +556,10 @@ def _native_monitor_project_from_argv(cmdline, expected_script):
         return None
 
     value_options = {
+        "-p": "project",
+        "--project": "project",
         "--since": "integer",
+        "--since-minutes": "integer",
         "--watch": "positive-integer",
         "--stall-warning-minutes": "positive-integer",
         "--output-dir": "path",
@@ -565,6 +568,7 @@ def _native_monitor_project_from_argv(cmdline, expected_script):
         "--dhcp-leases": "path",
         "--air-json": "path",
         "--ssh-timeout": "integer",
+        "--connect-timeout": "integer",
         "--jobs": "integer",
         "--scope": "scope",
         "--type": "scope",
@@ -580,17 +584,24 @@ def _native_monitor_project_from_argv(cmdline, expected_script):
     environment_options = {"--scope", "--type", "--air", "--prod"}
     seen = set()
     selected_environment = None
+    explicit_project = None
     positionals = []
     arguments = cmdline[script_index + 1:]
     index = 0
     while index < len(arguments):
         token = arguments[index]
-        if not token.startswith("--"):
+        if not token.startswith("-"):
             positionals.append(token)
             index += 1
             continue
         option, separator, attached_value = token.partition("=")
         if option in seen:
+            return None
+        if (option in {"--since", "--since-minutes"} and seen & {"--since", "--since-minutes"}):
+            return None
+        if (option in {"--ssh-timeout", "--connect-timeout"} and seen & {"--ssh-timeout", "--connect-timeout"}):
+            return None
+        if (option in {"-p", "--project"} and seen & {"-p", "--project"}):
             return None
         if option in environment_options:
             if selected_environment is not None:
@@ -609,7 +620,7 @@ def _native_monitor_project_from_argv(cmdline, expected_script):
             value = attached_value
         else:
             index += 1
-            if index >= len(arguments) or arguments[index].startswith("--"):
+            if index >= len(arguments) or arguments[index].startswith("-"):
                 return None
             value = arguments[index]
         if not value:
@@ -623,10 +634,16 @@ def _native_monitor_project_from_argv(cmdline, expected_script):
                 return None
         elif kind == "scope" and value not in {"all", "prod", "air"}:
             return None
+        elif kind == "project":
+            explicit_project = value
         seen.add(option)
         index += 1
     if seen.intersection({"--watch"}) != {"--watch"}:
         return None
+    if explicit_project is not None:
+        if positionals:
+            return None
+        return explicit_project
     if len(positionals) != 1:
         return None
     return positionals[0]

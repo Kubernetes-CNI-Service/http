@@ -436,12 +436,12 @@ class IbPostCollectRealAnalyzerWorkflowTest(unittest.TestCase):
                         "monitor/templates/monitor_styles.css", "monitor/templates/topology_viewer.html",
                         "infiniband/monitor/post-collect.py",
                         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
-                        "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py",
-                        "tools/project_contract.py", "tools/project_pointer.py", "tools/generation_report.py",
-                        "tools/log_rotation.py", "tools/deployment_lock.py", "tools/finished_project_state.py",
-                        "tools/ztp_service_runtime.py", "tools/operator_identity.py"):
+                        "ztp/tools/dynamic_air_inventory.py", "ztp/tools/config_sync_authority.py"):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / rel, root / rel)
+            (root / "tools").mkdir(parents=True, exist_ok=True)
+            for src_tool in (ROOT / "tools").glob("*.py"):
+                shutil.copy2(src_tool, root / "tools" / src_tool.name)
             for name in ("01-inventory.log", "02-port-mapping.log", "03-splitter.log"):
                 (nvos / name).rename(project / "p2p-rules" / name)
                 (nvos / name).symlink_to(active / "p2p-rules" / name)
@@ -489,12 +489,7 @@ class IbPostCollectRealAnalyzerWorkflowTest(unittest.TestCase):
                     (directory / d23).unlink()
 
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-            # Redirect only the location of finish state. The original writer gate, deployment lock,
-            # page CLI and converter all execute; no real /var/lib state is a fixture input.
-            boot = ("import pathlib,runpy,sys; "
-                    "sys.path.insert(0,str(pathlib.Path.cwd()/'tools')); import finished_project_state as state; "
-                    "state.FINISH_STATE_ROOT=pathlib.Path.cwd()/'absent-test-finish-state'; "
-                    "sys.argv=sys.argv[1:];")
+            boot = "import pathlib,runpy,sys; sys.argv=sys.argv[1:];"
             if d24 == "missing-openpyxl":
                 # Scope the unavailable dependency to the real page/CLI child processes.
                 # All other modules remain on the normal import path; no converter is substituted.
@@ -926,8 +921,9 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
                     shutil.copy2(prior_root / "ztp/config" / member, root / "ztp/config" / member)
             tool = root / "tools/ibdiagnet-analyze-tool"
             tool.mkdir(parents=True)
-            for tool_module in ("device_identity.py", "hostname_ranges.py"):
-                shutil.copy2(ROOT / "tools" / tool_module, root / "tools" / tool_module)
+            for tool_module in ("device_identity.py", "hostname_ranges.py", "cli_args.py", "devices_csv.py", "project_loader.py", "project_contract.py", "project_pointer.py"):
+                if (ROOT / "tools" / tool_module).is_file():
+                    shutil.copy2(ROOT / "tools" / tool_module, root / "tools" / tool_module)
             (tool / "analyze.py").symlink_to(ROOT / "tools/ibdiagnet-analyze-tool/analyze.py")
             project = root / "DAY0-Prepare/fabric-a"
             output = project / "99-output-p2p"
@@ -953,10 +949,12 @@ class IbPostCollectDeviceListChangeWorkflowTest(unittest.TestCase):
             (setup / "p2p.xlsx").symlink_to(project / "p2p.xlsx")
             (setup / "02-devices_config.csv").symlink_to(devices)   # setup's link beside the converter
             cvt = output / "fabric-blue-cvt.xlsx"
+            dev_flag = "--devices" if prior_root is not None else "--devices-file"
+            inv_flag = "--inventory" if prior_root is not None else "--inventory-rules"
             converted = subprocess.run(
                 [sys.executable, "-B", str(local_converter),
-                 "--output", str(cvt), "--devices", str(setup / "02-devices_config.csv"),
-                 "--inventory", str(setup / "01-inventory.log"),
+                 "--output", str(cvt), dev_flag, str(setup / "02-devices_config.csv"),
+                 inv_flag, str(setup / "01-inventory.log"),
                  "--port-map", str(setup / "02-port-mapping.log"),
                  "--splitter", str(setup / "03-splitter.log")],
                 cwd=setup, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "XLSX_TO_CSV_BASE_DIR": str(setup)},

@@ -33,9 +33,7 @@ def load_module(name: str, path: Path):
     return module
 
 
-SYNC = load_module("reference_only_sync", ROOT / "tools/sync-code.py")
 ARCHIVE = load_module("reference_only_archive", ROOT / "tools/_package_common.py")
-ACTIVATE = load_module("reference_only_activate", ROOT / "infra/docker/activate.py")
 RUNNER = load_module("reference_only_runner", ROOT / "test_cases/run_related_tests.py")
 
 
@@ -93,172 +91,7 @@ def directory_selected_by_package_filter(filter_, relative: str) -> bool:
 
 
 class ReferenceOnlySelectorWorkflowTests(unittest.TestCase):
-    def test_real_transfer_image_archive_and_runner_exclude_exact_reference_tree(self):
-        expected = set(CABLETRACKER_REFERENCE_PATHS)
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "upload.tar.gz"
-            archive_filter = package_filter(
-                ROOT, ROOT / "DAY0-Prepare/template", output,
-            )
-            archive_selected = {
-                relative for relative in expected
-                if selected_by_package_filter(archive_filter, relative)
-            }
 
-        cable_root = ROOT / "monitor/cabletracker-main"
-        transfer_selected = {
-            path.relative_to(ROOT).as_posix()
-            for path in SYNC.matching_files(cable_root, ("**/*", ".*"))
-        }
-        image_selected = set(ACTIVATE.image_source_paths(ROOT)) & expected
-        runner_selected = set(RUNNER.discover_source_scripts(ROOT)) & expected
-        self.assertEqual(
-            {
-                "archive": set(),
-                "transfer": set(),
-                "image": set(),
-                "runner": set(),
-            },
-            {
-                "archive": archive_selected,
-                "transfer": transfer_selected,
-                "image": image_selected,
-                "runner": runner_selected,
-            },
-        )
-
-        production = "monitor/generate-monitor-html.py"
-        self.assertIn(production, ACTIVATE.image_source_paths(ROOT))
-        self.assertIn(production, RUNNER.discover_source_scripts(ROOT))
-        self.assertIn(
-            ROOT / production,
-            SYNC.matching_files(ROOT / "monitor", ("*.py",)),
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            archive_filter = package_filter(
-                ROOT, ROOT / "DAY0-Prepare/template",
-                Path(directory) / "upload.tar.gz",
-            )
-            self.assertTrue(selected_by_package_filter(archive_filter, production))
-
-    def test_patched_central_reference_subtree_updates_all_real_consumers(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            project = root / "DAY0-Prepare/project"
-            project.mkdir(parents=True)
-            monitor = root / "monitor"
-            reference = monitor / "vendor-reference"
-            reference.mkdir(parents=True)
-            nondeployment = monitor / "qa-fixtures"
-            nondeployment.mkdir(parents=True)
-            sibling = monitor / "qa-fixtures-sibling"
-            sibling.mkdir(parents=True)
-            runtime = monitor / "runtime.py"
-            opaque = reference / "opaque.runtime.py"
-            fixture = nondeployment / "opaque.runtime.py"
-            sibling_runtime = sibling / "runtime.py"
-            runtime.write_text("RUNTIME = True\n", encoding="utf-8")
-            opaque.write_text("REFERENCE = True\n", encoding="utf-8")
-            fixture.write_text("FIXTURE = True\n", encoding="utf-8")
-            sibling_runtime.write_text("SIBLING = True\n", encoding="utf-8")
-
-            reference_subtrees = getattr(
-                CONTRACT, "REFERENCE_ONLY_SUBTREES", frozenset(),
-            ) | {"monitor/vendor-reference"}
-            with mock.patch.object(
-                CONTRACT, "REFERENCE_ONLY_SUBTREES", reference_subtrees,
-                create=True,
-            ), mock.patch.object(
-                CONTRACT,
-                "NON_DEPLOYMENT_DIR_NAMES",
-                getattr(CONTRACT, "NON_DEPLOYMENT_DIR_NAMES", frozenset())
-                | {"qa-fixtures"},
-                create=True,
-            ), mock.patch.object(SYNC, "ROOT", root), mock.patch.multiple(
-                ACTIVATE,
-                IMAGE_SOURCE_SCAN_ROOTS=("monitor",),
-                IMAGE_SOURCE_EXCLUDED_PREFIXES=(),
-                IMAGE_SOURCE_EXCLUDED_PATHS=frozenset(),
-            ):
-                archive_filter = package_filter(
-                    root, project, root / "upload.tar.gz",
-                )
-                selected = {
-                    "archive": selected_by_package_filter(
-                        archive_filter, "monitor/vendor-reference/opaque.runtime.py",
-                    ),
-                    "transfer": opaque in SYNC.matching_files(
-                        monitor, ("**/*.py",),
-                    ),
-                    "image": "monitor/vendor-reference/opaque.runtime.py"
-                    in ACTIVATE.image_source_paths(root),
-                    "runner": "monitor/vendor-reference/opaque.runtime.py"
-                    in RUNNER.discover_source_scripts(root),
-                }
-                nondeployment_selected = {
-                    "archive": selected_by_package_filter(
-                        archive_filter, "monitor/qa-fixtures/opaque.runtime.py",
-                    ),
-                    "transfer": fixture in SYNC.matching_files(
-                        monitor, ("**/*.py",),
-                    ),
-                    "image": "monitor/qa-fixtures/opaque.runtime.py"
-                    in ACTIVATE.image_source_paths(root),
-                    "runner": "monitor/qa-fixtures/opaque.runtime.py"
-                    in RUNNER.discover_source_scripts(root),
-                }
-                retained = {
-                    "archive": selected_by_package_filter(
-                        archive_filter, "monitor/runtime.py",
-                    ),
-                    "transfer": runtime in SYNC.matching_files(
-                        monitor, ("**/*.py",),
-                    ),
-                    "image": "monitor/runtime.py" in ACTIVATE.image_source_paths(root),
-                    "runner": "monitor/runtime.py"
-                    in RUNNER.discover_source_scripts(root),
-                }
-                sibling_retained = {
-                    "archive": selected_by_package_filter(
-                        archive_filter, "monitor/qa-fixtures-sibling/runtime.py",
-                    ),
-                    "transfer": sibling_runtime in SYNC.matching_files(
-                        monitor, ("**/*.py",),
-                    ),
-                    "image": "monitor/qa-fixtures-sibling/runtime.py"
-                    in ACTIVATE.image_source_paths(root),
-                    "runner": "monitor/qa-fixtures-sibling/runtime.py"
-                    in RUNNER.discover_source_scripts(root),
-                }
-                directory_headers = {
-                    "reference": directory_selected_by_package_filter(
-                        archive_filter, "monitor/vendor-reference",
-                    ),
-                    "nondeployment": directory_selected_by_package_filter(
-                        archive_filter, "monitor/qa-fixtures",
-                    ),
-                }
-
-            self.assertEqual(
-                {"archive": False, "transfer": False, "image": False, "runner": False},
-                selected,
-            )
-            self.assertEqual(
-                {"archive": False, "transfer": False, "image": False, "runner": False},
-                nondeployment_selected,
-            )
-            self.assertEqual(
-                {"archive": True, "transfer": True, "image": True, "runner": True},
-                retained,
-            )
-            self.assertEqual(
-                {"archive": True, "transfer": True, "image": True, "runner": True},
-                sibling_retained,
-            )
-            self.assertEqual(
-                {"reference": False, "nondeployment": False},
-                directory_headers,
-            )
 
     def test_manifest_audit_uses_central_reference_disposition(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -322,51 +155,6 @@ class ReferenceOnlySelectorWorkflowTests(unittest.TestCase):
                     self.fail(f"manifest audit did not use central disposition: {exc}")
             self.assertEqual(scripts, validated["scripts"])
 
-    def test_transfer_selector_classifies_a_symlinked_checkout_by_its_real_location(self):
-        # macOS names every TemporaryDirectory checkout through /var ->
-        # /private/var while sync-code.py's ROOT is resolved; the same tree
-        # must not be waved through as an external fixture under that name.
-        with tempfile.TemporaryDirectory() as directory:
-            holder = Path(directory)
-            workspace = holder / "real"
-            for relative in (
-                "AGENTS.md",
-                "LOCAL-NOTES.md",
-                "deploy.py",
-                "monitor/runtime.py",
-                "monitor/tests/fixture.py",
-            ):
-                path = workspace / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("VALUE = True\n", encoding="utf-8")
-            alias = holder / "alias"
-            alias.symlink_to(workspace, target_is_directory=True)
-
-            with mock.patch.object(SYNC, "ROOT", workspace.resolve()):
-                for scan, patterns, expected in (
-                    ("", ("*.md", "*.py"), ("AGENTS.md", "deploy.py")),
-                    ("monitor", ("**/*.py",), ("runtime.py",)),
-                ):
-                    with self.subTest(scan=scan or "."):
-                        self.assertEqual(
-                            {
-                                "resolved": tuple(
-                                    workspace.resolve() / scan / name
-                                    for name in expected
-                                ),
-                                "alias": tuple(
-                                    alias / scan / name for name in expected
-                                ),
-                            },
-                            {
-                                "resolved": SYNC.matching_files(
-                                    workspace.resolve() / scan, patterns,
-                                ),
-                                "alias": SYNC.matching_files(
-                                    alias / scan, patterns,
-                                ),
-                            },
-                        )
 
     def test_runner_authority_does_not_depend_on_checkout_path_spelling(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -387,9 +175,7 @@ class ReferenceOnlySelectorWorkflowTests(unittest.TestCase):
 
     def test_consumers_do_not_own_reference_prefix_tables(self):
         for relative in (
-            "tools/sync-code.py",
             "tools/_package_common.py",
-            "infra/docker/activate.py",
             "test_cases/run_related_tests.py",
         ):
             with self.subTest(relative=relative):

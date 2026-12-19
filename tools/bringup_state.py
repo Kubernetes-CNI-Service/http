@@ -483,11 +483,13 @@ def _resolve_ufm_cluster(
         secondary_host = next(h for h, r in explicit_by_host.items() if r == "secondary")
     else:
         matched = [h for h in hosts if _PRIMARY_UFM_LABEL_RE.search(h.split(".", 1)[0])]
-        if len(matched) == 1:
-            primary_host = matched[0]
-            secondary_host = hosts[1] if hosts[0] == primary_host else hosts[0]
-        else:
-            primary_host, secondary_host = hosts[0], hosts[1]
+        if len(matched) != 1:
+            raise DeviceStateError(
+                f"cannot determine paired UFM primary automatically from {hosts!r}: "
+                f"expected exactly 1 primary label match, got {len(matched)} ({matched})"
+            )
+        primary_host = matched[0]
+        secondary_host = hosts[1] if hosts[0] == primary_host else hosts[0]
 
     resolved_nodes = [
         (host, "primary" if host == primary_host else "secondary", reachable, init_reason)
@@ -1470,9 +1472,11 @@ class BringupStateStore:
         document: Mapping[str, object],
         *,
         mode: int = 0o600,
+        persist: bool = True,
     ) -> None:
         self.project_dir = Path(project_dir)
         self._mode = mode
+        self._persist = bool(persist)
         self._mutex = threading.RLock()
         self._doc = validate_device_state(document)
 
@@ -1515,6 +1519,11 @@ class BringupStateStore:
         with self._mutex:
             return write_device_state(self.project_dir, self._doc, mode=self._mode)
 
+    def enable_persistence(self) -> Path:
+        with self._mutex:
+            self._persist = True
+            return write_device_state(self.project_dir, self._doc, mode=self._mode)
+
     def set_stage_state(
         self,
         hostname: str,
@@ -1543,7 +1552,8 @@ class BringupStateStore:
                 last=last,
                 now=now,
             )
-            write_device_state(self.project_dir, self._doc, mode=self._mode)
+            if self._persist:
+                write_device_state(self.project_dir, self._doc, mode=self._mode)
             return copy.deepcopy(self._doc)
 
     def set_many_stage_states(
@@ -1570,7 +1580,8 @@ class BringupStateStore:
                     now=item.get("now", timestamp),  # type: ignore[arg-type]
                 )
             self._doc = working
-            write_device_state(self.project_dir, self._doc, mode=self._mode)
+            if self._persist:
+                write_device_state(self.project_dir, self._doc, mode=self._mode)
             return copy.deepcopy(self._doc)
 
     def ready_devices(

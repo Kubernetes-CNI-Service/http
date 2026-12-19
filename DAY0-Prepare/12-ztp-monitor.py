@@ -67,8 +67,11 @@ from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
 from ztp.tools.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
 from ztp.tools import config_sync_authority
 import operator_identity  # noqa: E402
+import tools.cli_args as cli_args  # noqa: E402
 import tools.device_identity as device_identity  # noqa: E402
+import tools.devices_csv as devices_csv  # noqa: E402
 import tools.hostname_ranges as hostname_ranges  # noqa: E402
+import tools.project_loader as project_loader  # noqa: E402
 
 
 ZTP_STATUS_DIR = HTTP_ROOT / "ztp" / "status"
@@ -186,6 +189,7 @@ ISSUE_REMEDIATIONS = {
     "HOSTNAME_NOT_OBTAINED": "从控制台核对设备身份与 hostname 命令可用性。",
     "HOSTNAME_MISMATCH": "核对连接 IP、项目清单 hostname 与实际设备是否属于同一台设备。",
     "MANAGEMENT_MAC_MISMATCH": "核对远端管理接口 MAC 与项目/DHCP 权威 MAC。",
+    "IDENTITY_MISMATCH": "核对交换机实测硬件序列号（SN）与 eth0 MAC 是否在 02-devices_config.csv 中对应同一台设备，修复后重跑 11-load.py。",
     "ZTP_TRANSIT_HOLDER_MAC_MISMATCH": "核对 transit IP 当前租约 holder 与远端接口 MAC。",
     "NETWORK_ERROR": "核对管理网络连通性和设备 SSH 服务后重试采集。",
     "SSH_TIMEOUT": "核对路由、防火墙和设备负载，再按报告地址重试 SSH。",
@@ -443,10 +447,30 @@ def read_devices(
     # csv.DictReader cannot preserve repeated column names.  This inventory has
     # repeated SVI/EVPN field groups, so retain the positional row as well as the
     # conventional last-value mapping.
+    # Validate extensible columns (`config_method`, `sn`, etc.) via `tools/devices_csv.py` (`REQ25` + `REQ24`).
+    sn_by_scoped_key: dict[tuple[str, str], str] = {}
+    has_identity_by_scoped_key: dict[tuple[str, str], bool] = {}
+    id_mode_by_scoped_key: dict[tuple[str, str], str] = {}
+    try:
+        ext_rows = devices_csv.read_columns(csv_path, strict_config_method=False)
+        for erow in ext_rows:
+            edom = _network_domain(erow.type)
+            eskey = (edom, device_identity.short_key(erow.hostname))
+            sn_by_scoped_key[eskey] = erow.sn
+            has_identity_by_scoped_key[eskey] = erow.has_ztp_identity
+            id_mode_by_scoped_key[eskey] = erow.identity_mode
+    except ValueError as exc:
+        # Preserve row-by-row diagnostics below when custom test headers are used;
+        # re-raise strict SN / duplicate / source-metadata errors from `devices_csv`.
+        msg = str(exc)
+        if any(tok in msg for tok in ("sn", "全局唯一性冲突", "source metadata", "扩展列", "未知列")):
+            raise
+
     merged_rows: dict[tuple[str, str], tuple[dict[str, str], list[str], list[str]]] = {}
     configuration_methods: dict[tuple[str, str], str] = {}
     seen_full_hostnames: dict[str, tuple[int, str]] = {}
     seen_scoped_rows: dict[tuple[str, str], tuple[int, str]] = {}
+    seen_sns: dict[str, tuple[int, str]] = {}
     with csv_path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
         headers = next(reader, [])
@@ -457,6 +481,13 @@ def read_devices(
         if len(method_columns) > 1:
             raise ValueError("devices_config.csv config_method 列重复")
         method_index = method_columns[0] if method_columns else None
+        sn_columns = [
+            index for index, name in enumerate(headers)
+            if name.strip().casefold() == "sn"
+        ]
+        if len(sn_columns) > 1:
+            raise ValueError("devices_config.csv sn 列重复")
+        sn_index = sn_columns[0] if sn_columns else None
         for lineno, values in enumerate(reader, 2):
             padded = values + [""] * max(0, len(headers) - len(values))
             row = dict(zip(headers, padded))
@@ -485,6 +516,17 @@ def read_devices(
                         f"与第 {prev_lineno} 行 {prev_hostname!r} 在 {domain} 网络域短名冲突"
                     )
                 seen_scoped_rows[scoped_key] = (lineno, raw_hostname)
+                if sn_index is not None:
+                    norm_sn = device_identity.normalize_sn(padded[sn_index], allow_empty=True)
+                    if norm_sn:
+                        if norm_sn in seen_sns:
+                            prev_ln, prev_h = seen_sns[norm_sn]
+                            raise ValueError(
+                                f"devices_config.csv 第 {lineno} 行 {raw_hostname!r} sn={norm_sn!r} "
+                                f"与第 {prev_ln} 行 {prev_h!r} 重复"
+                            )
+                        seen_sns[norm_sn] = (lineno, raw_hostname)
+                    sn_by_scoped_key.setdefault(scoped_key, norm_sn)
                 # server_ufm (like eth_jump) has no configuration executor here.
                 if kind not in {"eth_jump", "server_ufm"}:
                     declared = padded[method_index] if method_index is not None else None
@@ -578,6 +620,18 @@ def read_devices(
         for address in alternate_ssh_ips:
             if eth0_mac_plain:
                 candidate_identity[address] = ("eth0", eth0_mac_plain)
+        sn_value = sn_by_scoped_key.get(scoped_key, "")
+        has_ztp_identity = has_identity_by_scoped_key.get(
+            scoped_key, bool(eth0_mac_plain or sn_value)
+        )
+        identity_mode = id_mode_by_scoped_key.get(
+            scoped_key,
+            "mac+sn" if (eth0_mac_plain and sn_value)
+            else "mac" if eth0_mac_plain
+            else "sn" if sn_value
+            else "pending",
+        )
+        csv_identity_macs = dict(identity_macs)
         devices.append({
             "hostname": hostname,
             "type": device_type,
@@ -590,7 +644,12 @@ def read_devices(
             "mac": mac_display,
             "mac_plain": eth0_mac_plain,
             "eth1_mac": eth1_mac_display,
+            "sn": sn_value,
+            "csv_sn": sn_value,
+            "has_ztp_identity": has_ztp_identity,
+            "identity_mode": identity_mode,
             "identity_macs": identity_macs,
+            "csv_identity_macs": csv_identity_macs,
             "candidate_identity": candidate_identity,
             "ssh_user": ssh_user,
             "time_sync": {"status": "unknown", "detail": "尚未完成 SSH 身份校验"},
@@ -789,11 +848,33 @@ def parse_time(value: str) -> str:
 DHCP_EVENT_RE = re.compile(r"\b(DHCPDISCOVER|DHCPOFFER|DHCPREQUEST|DHCPACK|DHCPNAK)\b", re.I)
 MAC_RE = re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I)
 IP_RE = re.compile(r"\b(?:on|for|to|from)\s+(\d{1,3}(?:\.\d{1,3}){3})\b", re.I)
+NVOS_OPTION61_RE = re.compile(r"NVOS##(?:[^#\"\s]+##)?([A-Za-z0-9_-]{4,32})", re.I)
 RUNTIME_DHCP_MARKER = "ZTP_DHCP_EVENT_V1 "
 _DHCP_LINE_TIMESTAMP_RE = re.compile(
     r"^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)",
     re.I,
 )
+
+
+def _extract_dhcp_sn(line: str, fields: Optional[dict[str, str]] = None) -> str:
+    candidates: list[str] = []
+    if fields:
+        for key in ("serial", "sn", "client61", "uid"):
+            raw = str(fields.get(key) or "").strip().strip('"')
+            if raw:
+                m61 = NVOS_OPTION61_RE.search(raw)
+                candidates.append(m61.group(1) if m61 else raw)
+    m_line = NVOS_OPTION61_RE.search(line)
+    if m_line:
+        candidates.append(m_line.group(1))
+    for cand in candidates:
+        try:
+            norm = device_identity.normalize_sn(cand, allow_empty=True)
+            if norm:
+                return norm
+        except ValueError:
+            continue
+    return ""
 
 
 def normalize_runtime_dhcp_mac(value: str) -> str:
@@ -816,25 +897,26 @@ def parse_dhcp(text: str) -> list[dict[str, str]]:
     events: list[dict[str, str]] = []
     for line in text.splitlines():
         if RUNTIME_DHCP_MARKER in line:
-            fields = dict(re.findall(r"\b([a-zA-Z0-9_]+)=([^\s]+)", line))
+            fields = dict(re.findall(r'\b([a-zA-Z0-9_]+)=("[^"]*"|[^\s]+)', line))
             runtime_kind = {
                 "commit": "LEASE_COMMIT",
                 "release": "LEASE_RELEASE",
                 "expiry": "LEASE_EXPIRY",
-            }.get(str(fields.get("event") or "").casefold())
+            }.get(str(fields.get("event") or "").strip('"').casefold())
             if runtime_kind:
                 timestamp = ""
                 iso = _DHCP_LINE_TIMESTAMP_RE.match(line)
                 if iso:
                     timestamp = parse_time(iso.group(1))
-                raw_mac = str(fields.get("mac") or "")
-                raw_ip = str(fields.get("ip") or "")
+                raw_mac = str(fields.get("mac") or "").strip('"')
+                raw_ip = str(fields.get("ip") or "").strip('"')
                 events.append({
                     "kind": runtime_kind,
                     "mac_plain": normalize_runtime_dhcp_mac(raw_mac),
+                    "sn": _extract_dhcp_sn(line, fields),
                     "ip": raw_ip if raw_ip != "-" else "",
                     "timestamp": timestamp,
-                    "lease_state": str(fields.get("lease_state") or ""),
+                    "lease_state": str(fields.get("lease_state") or "").strip('"'),
                     "raw": line,
                 })
                 continue
@@ -850,6 +932,7 @@ def parse_dhcp(text: str) -> list[dict[str, str]]:
         events.append({
             "kind": event_match.group(1).upper(),
             "mac_plain": normalize_mac(mac_match.group(0)) if mac_match else "",
+            "sn": _extract_dhcp_sn(line),
             "ip": ip_match.group(1) if ip_match else "",
             "timestamp": timestamp,
             "raw": line,
@@ -1003,9 +1086,20 @@ def runtime_unknown_devices(
         log(f"[WARN] 未绑定 DHCP 设备解析失败：{exc}", file=sys.stderr)
         return rows
 
+    bound_sns: set[str] = set()
+    try:
+        for erow in devices_csv.read_columns(csv_path, strict_config_method=False):
+            if erow.sn:
+                bound_sns.add(erow.sn)
+    except Exception:
+        pass
+
     for item in discovered:
         mac_plain = str(item.get("mac_plain") or "")
         if not mac_plain:
+            continue
+        raw_item_sn = str(item.get("serial") or "").strip().upper()
+        if raw_item_sn and raw_item_sn in bound_sns:
             continue
         platform = str(item.get("platform") or "unknown").casefold()
         managed_ztp = platform in {"cumulus", "nvos"}
@@ -1162,6 +1256,7 @@ def apply_static_runtime_lease_fallbacks(
         return
 
     static_by_mac: dict[str, tuple[dict[str, Any], str]] = {}
+    static_by_sn: dict[str, tuple[dict[str, Any], str]] = {}
     for device in devices:
         if device.get("unbound_identity"):
             continue
@@ -1171,6 +1266,9 @@ def apply_static_runtime_lease_fallbacks(
         for interface, mac_plain in identities.items():
             if mac_plain:
                 static_by_mac[str(mac_plain)] = (device, str(interface))
+        sn_val = str(device.get("sn") or "").strip().upper()
+        if sn_val:
+            static_by_sn[sn_val] = (device, "eth0")
     same_environment_owners: dict[tuple[str, str], list[str]] = {}
     for device in devices:
         address = str(device.get("ip") or "")
@@ -1182,7 +1280,10 @@ def apply_static_runtime_lease_fallbacks(
         )
 
     for observed in observations:
-        matched = static_by_mac.get(str(observed.get("mac_plain") or ""))
+        obs_sn = str(observed.get("serial") or "").strip().upper()
+        matched = static_by_mac.get(str(observed.get("mac_plain") or "")) or (
+            static_by_sn.get(obs_sn) if obs_sn else None
+        )
         device, interface = matched if matched else (None, "")
         lease_ip = str(observed.get("ip") or "").strip()
         lease_state = str(observed.get("lease_state") or "").casefold()
@@ -1302,6 +1403,11 @@ APACHE_LATEST_YAML_MAC_RE = re.compile(
     r"(?P<mac>[0-9a-f]{12})\.yaml$",
     re.IGNORECASE,
 )
+APACHE_LATEST_YAML_SN_RE = re.compile(
+    r"^(?:/[A-Za-z0-9][A-Za-z0-9._~-]*)*/config/(?:cumulus|nvos)/latest_yaml/"
+    r"sn-(?P<sn>[A-Za-z0-9_-]{4,32})\.yaml$",
+    re.IGNORECASE,
+)
 
 
 def parse_apache(text: str) -> list[dict[str, Any]]:
@@ -1385,6 +1491,7 @@ def bind_apache_ztp_identities(
     searches a global AIR/Production inventory.
     """
     canonical_by_mac: dict[str, list[dict[str, Any]]] = {}
+    canonical_by_sn: dict[str, list[dict[str, Any]]] = {}
     holders_by_ip: dict[str, list[dict[str, Any]]] = {}
     for device in devices:
         in_scope = (
@@ -1409,7 +1516,7 @@ def bind_apache_ztp_identities(
             if (
                 address
                 and str(device.get("platform_family") or "").casefold()
-                == "cumulus"
+                in {"cumulus", "nvos"}
                 and str(device.get("lease_state") or "").casefold()
                 in {"active", "observed"}
             ):
@@ -1418,8 +1525,11 @@ def bind_apache_ztp_identities(
         eth0_mac = _canonical_eth0_mac(device)
         if eth0_mac:
             canonical_by_mac.setdefault(eth0_mac, []).append(device)
+        sn_key = str(device.get("sn") or "").strip().upper()
+        if sn_key:
+            canonical_by_sn.setdefault(sn_key, []).append(device)
 
-    accepted_requests: dict[str, list[tuple[str, dt.datetime]]] = {}
+    accepted_requests: dict[str, list[tuple[str, str, dt.datetime]]] = {}
     unreliable_request_time: set[str] = set()
     for event in apache_events:
         try:
@@ -1432,8 +1542,9 @@ def bind_apache_ztp_identities(
         ):
             continue
         request_path = str(event.get("path") or "").split("?", 1)[0]
-        match = APACHE_LATEST_YAML_MAC_RE.fullmatch(request_path)
-        if not match:
+        match_mac = APACHE_LATEST_YAML_MAC_RE.fullmatch(request_path)
+        match_sn = APACHE_LATEST_YAML_SN_RE.fullmatch(request_path) if match_mac is None else None
+        if not match_mac and not match_sn:
             continue
         address = str(event.get("ip") or "").strip()
         if not address:
@@ -1442,9 +1553,14 @@ def bind_apache_ztp_identities(
         if request_time is None:
             unreliable_request_time.add(address)
             continue
-        accepted_requests.setdefault(address, []).append((
-            match.group("mac").casefold(), request_time,
-        ))
+        if match_mac:
+            accepted_requests.setdefault(address, []).append((
+                "mac", match_mac.group("mac").casefold(), request_time,
+            ))
+        elif match_sn:
+            accepted_requests.setdefault(address, []).append((
+                "sn", match_sn.group("sn").upper(), request_time,
+            ))
 
     claims: dict[str, dict[str, Any]] = {}
     for address, holders in holders_by_ip.items():
@@ -1458,25 +1574,32 @@ def bind_apache_ztp_identities(
         if epoch_time is None:
             continue
         epoch_requests = [
-            (mac_plain, request_time)
-            for mac_plain, request_time in accepted_requests.get(address, [])
+            (req_kind, req_key, request_time)
+            for req_kind, req_key, request_time in accepted_requests.get(address, [])
             if request_time >= epoch_time
         ]
-        requested_macs = {mac_plain for mac_plain, _ in epoch_requests}
-        if len(requested_macs) != 1:
+        requested_keys = {(req_kind, req_key) for req_kind, req_key, _ in epoch_requests}
+        if len(requested_keys) != 1:
             continue
-        requested_mac = next(iter(requested_macs))
-        candidates = canonical_by_mac.get(requested_mac, [])
+        req_kind, req_key = next(iter(requested_keys))
+        candidates = (
+            canonical_by_mac.get(req_key, [])
+            if req_kind == "mac"
+            else canonical_by_sn.get(req_key, [])
+        )
         if len(candidates) != 1:
             continue
         device = candidates[0]
-        claim_time = max(request_time for _, request_time in epoch_requests)
+        if req_kind == "mac" and str(holder.get("platform_family") or "").casefold() != "cumulus":
+            continue
+        claim_time = max(request_time for _, _, request_time in epoch_requests)
         claim = {
             "ip": address,
             "device": device,
             "holder": holder,
             "holder_mac": holder_mac,
-            "requested_mac": requested_mac,
+            "requested_mac": req_key if req_kind == "mac" else holder_mac,
+            "requested_sn": req_key if req_kind == "sn" else "",
             "epoch_started_at": epoch_time.isoformat(timespec="seconds"),
             "claimed_at": claim_time.isoformat(timespec="seconds"),
         }
@@ -1508,21 +1631,33 @@ def bind_apache_ztp_identities(
             *device.get("ztp_transport_ips", []), address,
         ]))
         device.setdefault("ztp_transport_holders", {})[address] = holder_mac
-        device["ztp_transport_identity_source"] = "apache-mac-yaml"
+        device["ztp_transport_identity_source"] = (
+            "apache-sn-yaml" if req_kind == "sn" else "apache-mac-yaml"
+        )
+        # For pure-SN Cumulus switches booting on a temporary DHCP pool address,
+        # attach the verified pool IP as a DHCP transition SSH candidate while
+        # keeping the canonical CSV `eth0_ip` authoritative.
+        if req_kind == "sn" and address != str(device.get("ip") or "").strip():
+            device["ssh_ips"] = list(dict.fromkeys([
+                *device.get("ssh_ips", []), address,
+            ]))
+            device.setdefault("ssh_interfaces", {})[address] = "eth0(DHCP过渡)"
+            device["dynamic_lease_ips"] = list(dict.fromkeys([
+                *device.get("dynamic_lease_ips", []), address,
+            ]))
         # A configured eth0 management address is always authoritative.  The
         # front-panel/transit lease is eligible as a temporary SSH endpoint
-        # only when the inventory intentionally leaves eth0_ip empty.  Do not
-        # write it into device["ip"] or silently use it when a configured eth0
-        # address is merely unreachable.
+        # only when the inventory intentionally leaves eth0_ip empty.
         if not str(device.get("ip") or "").strip():
             device["ztp_transport_fallback"] = True
             device["ssh_ips"] = list(dict.fromkeys([
                 *device.get("ssh_ips", []), address,
             ]))
             device.setdefault("ssh_interfaces", {})[address] = "ZTP transit"
-            device.setdefault("candidate_identity", {})[address] = (
-                "eth0", requested_mac,
-            )
+            if req_kind == "mac":
+                device.setdefault("candidate_identity", {})[address] = (
+                    "eth0", req_key,
+                )
             issues = device.setdefault("issues", [])
             if not any(
                 issue.get("code") == "MANAGEMENT_VIA_ZTP_TRANSIT"
@@ -1692,7 +1827,11 @@ def _device_identity_mac_values(device: dict[str, Any]) -> set[str]:
 
 
 def _same_device_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    return bool(_device_identity_mac_values(left) & _device_identity_mac_values(right))
+    if _device_identity_mac_values(left) & _device_identity_mac_values(right):
+        return True
+    lsn = str(left.get("sn") or "").strip().upper()
+    rsn = str(right.get("sn") or "").strip().upper()
+    return bool(lsn and lsn == rsn)
 
 
 def collection_row_identity(device: dict[str, Any]) -> dict[str, Any]:
@@ -2048,20 +2187,20 @@ def persist_collection_attribution(
 def active_device_by_ip(
     devices: list[dict[str, Any]], dhcp_events: list[dict[str, str]]
 ) -> dict[str, dict[str, Any]]:
-    """Resolve a shared management IP to exactly one inventory row by DHCP MAC.
-
-    Production and AIR intentionally reuse management addresses.  IP therefore
-    identifies only the transport endpoint; the observed client MAC identifies
-    the environment.  Events are chronological, so the latest matching DHCP
-    interaction owns the address for this collection round.
-    """
+    """Resolve a shared management IP to exactly one inventory row by DHCP MAC or Option 61 SN."""
     mac_candidates: dict[str, list[dict[str, Any]]] = {}
+    sn_candidates: dict[str, list[dict[str, Any]]] = {}
     for device in devices:
         for mac_plain in _device_identity_mac_values(device):
             mac_candidates.setdefault(mac_plain, []).append(device)
+        sn_key = str(device.get("sn") or "").strip().upper()
+        if sn_key and not device.get("unbound_identity"):
+            sn_candidates.setdefault(sn_key, []).append(device)
     owners: dict[str, dict[str, Any]] = {}
     for event in dhcp_events:
         candidates = mac_candidates.get(event.get("mac_plain", ""), [])
+        if not candidates and event.get("sn"):
+            candidates = sn_candidates.get(event["sn"].upper(), [])
         if len(candidates) != 1:
             continue
         device = candidates[0]
@@ -2529,9 +2668,13 @@ def correlate_server_events(devices: list[dict[str, Any]], dhcp_events: list[dic
                             ] = None,
                             ) -> dict[str, dict[str, Any]]:
     mac_candidates: dict[str, list[dict[str, Any]]] = {}
+    sn_candidates: dict[str, list[dict[str, Any]]] = {}
     for device in devices:
         for mac_plain in _device_identity_mac_values(device):
             mac_candidates.setdefault(mac_plain, []).append(device)
+        sn_key = str(device.get("sn") or "").strip().upper()
+        if sn_key and not device.get("unbound_identity"):
+            sn_candidates.setdefault(sn_key, []).append(device)
     by_ip = _devices_by_ip(devices)
     identity_by_ip = _devices_by_ip(identity_devices or devices)
     owners = active_device_by_ip(identity_devices or devices, dhcp_events)
@@ -2544,8 +2687,10 @@ def correlate_server_events(devices: list[dict[str, Any]], dhcp_events: list[dic
             device = _http_claim_device(claim)
         else:
             candidates = mac_candidates.get(event["mac_plain"], [])
+            if not candidates and event.get("sn"):
+                candidates = sn_candidates.get(event["sn"].upper(), [])
             device = candidates[0] if len(candidates) == 1 else None
-            if device is None and not event["mac_plain"]:
+            if device is None and not event["mac_plain"] and not event.get("sn"):
                 ip_candidates = by_ip.get(event["ip"], [])
                 identity_candidates = identity_by_ip.get(event["ip"], [])
                 device = (ip_candidates[0]
@@ -2556,17 +2701,22 @@ def correlate_server_events(devices: list[dict[str, Any]], dhcp_events: list[dic
         device["events"].append({"source": "dhcp", **event})
         kind = event["kind"]
         if kind == "DHCPACK":
-            set_stage(device, "dhcp", "success", f"DHCPACK {event['ip']}", event["timestamp"])
+            sn_suffix = f" (Option 61 SN={event['sn']})" if event.get("sn") else ""
+            set_stage(device, "dhcp", "success", f"DHCPACK {event['ip']}{sn_suffix}", event["timestamp"])
         elif kind == "DHCPNAK":
             set_stage(device, "dhcp", "failed", "收到 DHCPNAK", event["timestamp"])
         else:
             set_stage(device, "dhcp", "running", kind, event["timestamp"])
     for event in apache_events:
+        request_path = str(event.get("path") or "").split("?", 1)[0]
+        sn_url_match = APACHE_LATEST_YAML_SN_RE.fullmatch(request_path)
         claim = http_claims.get(event["ip"])
         if claim is not None:
             if not _event_matches_http_claim(event, claim, source="apache"):
                 continue
             device = _http_claim_device(claim)
+        elif sn_url_match is not None and len(sn_candidates.get(sn_url_match.group("sn").upper(), [])) == 1:
+            device = sn_candidates[sn_url_match.group("sn").upper()][0]
         else:
             ip_candidates = by_ip.get(event["ip"], [])
             identity_candidates = identity_by_ip.get(event["ip"], [])
@@ -2625,6 +2775,13 @@ printf '__ETH0_MAC_END__\n'
 printf '__ETH1_MAC_BEGIN__\n'
 cat /sys/class/net/eth1/address 2>/dev/null || true
 printf '__ETH1_MAC_END__\n'
+printf '__SERIAL_NUMBER_BEGIN__\n'
+sn_probe=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}')
+if [ -z "$sn_probe" ]; then
+    sn_probe=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}')
+fi
+printf '%s\n' "$sn_probe"
+printf '__SERIAL_NUMBER_END__\n'
 printf '__INTERFACE_MACS_BEGIN__\n'
 for mac_file in /sys/class/net/*/address; do
     [ -f "$mac_file" ] || continue
@@ -2712,6 +2869,13 @@ printf '__ETH0_MAC_END__\n'
 printf '__ETH1_MAC_BEGIN__\n'
 cat /sys/class/net/eth1/address 2>/dev/null || true
 printf '__ETH1_MAC_END__\n'
+printf '__SERIAL_NUMBER_BEGIN__\n'
+sn_probe=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}')
+if [ -z "$sn_probe" ]; then
+    sn_probe=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}')
+fi
+printf '%s\n' "$sn_probe"
+printf '__SERIAL_NUMBER_END__\n'
 printf '__INTERFACE_MACS_BEGIN__\n'
 for mac_file in /sys/class/net/*/address; do
     [ -f "$mac_file" ] || continue
@@ -2767,7 +2931,80 @@ def parse_live_config_observation(text: str) -> dict[str, str]:
     return {"kind": "ok", "text": raw, "sha256": hashlib.sha256(payload).hexdigest()}
 
 
-def parse_applied_config_observation(text: str, device: dict[str, Any]) -> dict[str, Any]:
+def _strip_and_validate_sn_receipt_wire(
+    returncode: int,
+    payload: str,
+    device: dict[str, Any],
+    *,
+    live_eth0_mac: str = "",
+    live_serial: str = "",
+) -> tuple[str, str, Optional[str]]:
+    """Project `ZTP_APPLIED_CONFIG_V1` containing optional v3.1.22 `sn`/`matched_by` onto V1 `decode_applied_config`."""
+    expected_mac = str(device.get("mac_plain") or "").strip()
+    expected_sn = str(device.get("sn") or "").strip().upper()
+    norm_live_sn = ""
+    if live_serial:
+        try:
+            norm_live_sn = device_identity.normalize_sn(live_serial, allow_empty=True)
+        except ValueError:
+            norm_live_sn = ""
+    if not expected_mac and expected_sn and norm_live_sn == expected_sn and live_eth0_mac:
+        expected_mac = normalize_mac(live_eth0_mac)
+    if returncode != 0 or "\n---\n" not in payload or not payload.startswith(config_sync_authority.APPLIED_CONFIG_MAGIC + "\n"):
+        return payload, expected_mac, None
+
+    header, sep, raw_yaml = payload.partition("\n---\n")
+    kept_lines: list[str] = []
+    seen_sn: Optional[str] = None
+    seen_matched_by: Optional[str] = None
+    receipt_mac = ""
+    for idx, line in enumerate(header.splitlines()):
+        if idx == 0:
+            kept_lines.append(line)
+            continue
+        if "=" not in line:
+            return payload, expected_mac, None
+        key, val = line.split("=", 1)
+        if key == "sn":
+            if seen_sn is not None:
+                return payload, expected_mac, "duplicate receipt sn"
+            try:
+                seen_sn = device_identity.validate_serial_number(val)
+            except ValueError:
+                return payload, expected_mac, "invalid receipt sn"
+            continue
+        if key == "matched_by":
+            if seen_matched_by is not None or val not in {"mac", "sn", "default"}:
+                return payload, expected_mac, "invalid receipt matched_by"
+            seen_matched_by = val
+            continue
+        if key == "eth0_mac":
+            receipt_mac = normalize_mac(val)
+        kept_lines.append(line)
+
+    if expected_sn and seen_sn is not None and seen_sn != expected_sn:
+        return payload, expected_mac, "receipt sn disagrees with expected CSV sn"
+    if not expected_mac and expected_sn and seen_sn == expected_sn and receipt_mac:
+        expected_mac = receipt_mac
+    # Rewrite `failed_source_name=sn-<SN>.mode` -> `<eth0_mac>.mode` only after `sn` is verified
+    if seen_sn and expected_mac:
+        rewritten: list[str] = []
+        for ln in kept_lines:
+            if ln == f"failed_source_name=sn-{seen_sn}.mode":
+                rewritten.append(f"failed_source_name={expected_mac.replace(':', '').lower()}.mode")
+            else:
+                rewritten.append(ln)
+        kept_lines = rewritten
+    return "\n".join(kept_lines) + sep + raw_yaml, expected_mac, None
+
+
+def parse_applied_config_observation(
+    text: str,
+    device: dict[str, Any],
+    *,
+    live_eth0_mac: str = "",
+    live_serial: str = "",
+) -> dict[str, Any]:
     """Read source provenance from this connection, not a completion receipt.
 
     Decode through the same closed V1 contract as the manual reader. Failure
@@ -2787,9 +3024,14 @@ def parse_applied_config_observation(text: str, device: dict[str, Any]) -> dict[
     if (not separator or not re.fullmatch(r"0|[1-9][0-9]{0,2}", status)
             or int(status) > 255):
         return {**rejected, "reason": "applied-config-frame-invalid"}
+    projected_payload, eff_expected_mac, sn_err = _strip_and_validate_sn_receipt_wire(
+        int(status), payload, device, live_eth0_mac=live_eth0_mac, live_serial=live_serial,
+    )
+    if sn_err is not None:
+        return {**rejected, "reason": sn_err}
     try:
         return config_sync_authority.decode_applied_config(
-            int(status), payload, device.get("mac_plain"), max_bytes=MAX_APPLIED_CONFIG_BYTES,
+            int(status), projected_payload, eff_expected_mac, max_bytes=MAX_APPLIED_CONFIG_BYTES,
         )
     except UnicodeError:
         return {**rejected, "reason": "applied-config-frame-invalid-encoding"}
@@ -2822,7 +3064,35 @@ def monitor_identity_frame_valid(text: str) -> bool:
         )
         if len(framed) != 1:
             return False
+    sn_begin, sn_end = "__SERIAL_NUMBER_BEGIN__", "__SERIAL_NUMBER_END__"
+    if sn_begin in text or sn_end in text:
+        if text.count(sn_begin) != 1 or text.count(sn_end) != 1:
+            return False
+        sn_framed = re.findall(
+            rf"(?m)^{re.escape(sn_begin)}\n(?:([^\n]*)\n)?{re.escape(sn_end)}(?:\n|$)", text,
+        )
+        if len(sn_framed) != 1:
+            return False
     return True
+
+
+def _resolve_verified_pure_sn_mac(device: dict[str, Any], result: dict[str, Any]) -> str:
+    """REQ24: when CSV `eth0_mac` is empty and `sn` is configured, verify live `SN == expected_sn`
+    and bind the session's observed live `eth0` MAC without weakening dual-bound or MAC-bound rows."""
+    expected_sn = str(device.get("sn") or "").strip().upper()
+    if not expected_sn:
+        return ""
+    raw_remote_sn = str(result.get("remote_serial") or "").strip()
+    if not raw_remote_sn:
+        return ""
+    try:
+        actual_sn = device_identity.normalize_sn(raw_remote_sn, allow_empty=True)
+    except ValueError:
+        return ""
+    if actual_sn != expected_sn:
+        return ""
+    live_mac = normalize_mac(str(result.get("remote_eth0_mac") or ""))
+    return live_mac if re.fullmatch(r"[0-9a-f]{12}", live_mac) else ""
 
 
 def bind_monitor_live_observation(
@@ -2860,16 +3130,39 @@ def bind_monitor_live_observation(
         ipaddress.ip_address(address)
     except ValueError:
         return rejected
+
+    expected_sn = str(device.get("sn") or "").strip().upper()
+    raw_remote_sn = str(result.get("remote_serial") or "").strip()
+    if expected_sn and raw_remote_sn:
+        try:
+            norm_remote_sn = device_identity.normalize_sn(raw_remote_sn, allow_empty=True)
+        except ValueError:
+            return {**rejected, "reason": "inventory-sn-invalid"}
+        if norm_remote_sn and norm_remote_sn != expected_sn:
+            return {**rejected, "reason": "inventory-sn-mismatch"}
+
     candidates = device.get("candidate_identity", {})
     if not isinstance(candidates, dict):
         return rejected
+    pure_sn_live_mac = ""
+    if not device.get("csv_identity_macs") and not device.get("mac_plain") and expected_sn:
+        pure_sn_live_mac = _resolve_verified_pure_sn_mac(device, result)
+        if not pure_sn_live_mac:
+            return {**rejected, "reason": "inventory-sn-not-verified"}
+        device["mac_plain"] = pure_sn_live_mac
+        device["observed_eth0_mac"] = ":".join(pure_sn_live_mac[i : i + 2] for i in range(0, 12, 2))
+        device.setdefault("candidate_identity", {})[address] = ("eth0", pure_sn_live_mac)
+        candidates = device["candidate_identity"]
+
     if address in candidates:
         expected = candidates[address]
         if not isinstance(expected, (tuple, list)) or len(expected) != 2:
             return rejected
         interface, raw_expected = expected
-    elif address == device.get("ip"):
+    elif address == device.get("ip") or (pure_sn_live_mac and address in set(device.get("ssh_ips") or [])):
         interface, raw_expected = "eth0", device.get("mac_plain")
+        if pure_sn_live_mac:
+            device.setdefault("candidate_identity", {})[address] = ("eth0", pure_sn_live_mac)
     else:
         return rejected
     # These are the two explicit management identities collected by the
@@ -2915,9 +3208,11 @@ def bind_monitor_applied_source_observation(
         "source_receipt_verified": False, "hostname": "", "mac_plain": "",
         "raw_sha256": "", "source_fingerprint": "", "reason": "source-not-verified",
     }
-    if bind_monitor_live_observation(device, result)["batch_identity_verified"] is not True:
+    fresh_live = bind_monitor_live_observation(device, result)
+    if fresh_live["batch_identity_verified"] is not True:
         return {**rejected, "reason": "source-session-identity-not-verified"}
-    mac, remote_mac = device.get("mac_plain"), result.get("remote_eth0_mac")
+    mac = device.get("mac_plain") or fresh_live.get("mac_plain")
+    remote_mac = result.get("remote_eth0_mac")
     mac_pattern = r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12}"
     if (not isinstance(mac, str) or not re.fullmatch(mac_pattern, mac)
             or not isinstance(remote_mac, str) or not re.fullmatch(mac_pattern, remote_mac)
@@ -2936,14 +3231,21 @@ def bind_monitor_applied_source_observation(
     wire = (config_sync_authority.APPLIED_CONFIG_MAGIC + "\n"
             + "\n".join(key + "=" + value for key, value in sorted(source["receipt"].items()))
             + "\n---\n" + source["raw_yaml"])
+    projected_wire, eff_mac, sn_err = _strip_and_validate_sn_receipt_wire(
+        0, wire, device, live_eth0_mac=str(remote_mac), live_serial=str(result.get("remote_serial") or ""),
+    )
+    if sn_err is not None:
+        return {**rejected, "reason": sn_err}
     try:
-        checked = config_sync_authority.decode_applied_config(0, wire, mac, max_bytes=MAX_APPLIED_CONFIG_BYTES)
+        checked = config_sync_authority.decode_applied_config(
+            0, projected_wire, eff_mac or mac, max_bytes=MAX_APPLIED_CONFIG_BYTES,
+        )
     except (UnicodeError, ValueError, TypeError):
         return rejected
     if checked["trusted"] is not True or checked["fingerprint"] != source["fingerprint"]:
         return rejected
     return {**rejected, "source_receipt_verified": True, "hostname": device["hostname"],
-            "mac_plain": normalize_mac(mac), "raw_sha256": checked["receipt"]["raw_sha256"],
+            "mac_plain": normalize_mac(eff_mac or mac), "raw_sha256": checked["receipt"]["raw_sha256"],
             "source_fingerprint": checked["fingerprint"], "reason": ""}
 
 
@@ -3314,10 +3616,18 @@ def capture_monitor_method_input(project: Path, device: dict[str, Any], release:
             raise ValueError("method release device binding ambiguous")
         selected.append(matches[0])
     child, inventory = selected
-    macs = device.get("identity_macs") or {"eth0": device.get("mac_plain") or ""}
+    macs = (
+        device.get("csv_identity_macs")
+        if "csv_identity_macs" in device
+        else (device.get("identity_macs") or {"eth0": device.get("mac_plain") or ""})
+    )
     for interface in ("eth0", "eth1"):
         if normalize_mac(macs.get(interface) or "") != normalize_mac(inventory.get(interface + "_mac") or ""):
             raise ValueError("method current inventory MAC differs")
+    csv_sn = str(device.get("csv_sn") if "csv_sn" in device else (device.get("sn") or "")).strip().upper()
+    inv_sn = str(inventory.get("sn") or "").strip().upper()
+    if inv_sn and csv_sn != inv_sn:
+        raise ValueError("method current inventory SN differs")
     if child.get("config") != filename:
         raise ValueError("method current own YAML path differs")
     text = _method_release_text(project, relative / filename, operator_uid)
@@ -3656,6 +3966,14 @@ def collect_switch(device: dict[str, Any], timeout: int, identity: Optional[Path
         kind = "authentication_failed"
     elif "timed out" in lowered or "no route to host" in lowered:
         kind = "unreachable"
+    raw_remote_eth0_mac = (
+        marker(result["stdout"], "ETH0_MAC").splitlines()[0].strip()
+        if marker(result["stdout"], "ETH0_MAC") else ""
+    )
+    raw_remote_serial = (
+        marker(result["stdout"], "SERIAL_NUMBER").splitlines()[0].strip()
+        if marker(result["stdout"], "SERIAL_NUMBER") else ""
+    )
     return {
         "kind": kind, "returncode": result["returncode"], "stderr": stderr,
         "batch_mode_verified": kind == "ok" and bool(connected_ip),
@@ -3666,17 +3984,20 @@ def collect_switch(device: dict[str, Any], timeout: int, identity: Optional[Path
             else {"kind": "failed", "text": "", "sha256": ""}
         ),
         "applied_config_observation": parse_applied_config_observation(
-            result["stdout"] if result["returncode"] == 0 else "", device,
+            result["stdout"] if result["returncode"] == 0 else "",
+            device,
+            live_eth0_mac=raw_remote_eth0_mac,
+            live_serial=raw_remote_serial,
         ),
         "connected_ip": connected_ip,
         "attempt_errors": attempt_errors,
         "attempts": attempts,
         "remote_hostname": marker(result["stdout"], "HOSTNAME").splitlines()[0].strip()
         if marker(result["stdout"], "HOSTNAME") else "",
-        "remote_eth0_mac": marker(result["stdout"], "ETH0_MAC").splitlines()[0].strip()
-        if marker(result["stdout"], "ETH0_MAC") else "",
+        "remote_eth0_mac": raw_remote_eth0_mac,
         "remote_eth1_mac": marker(result["stdout"], "ETH1_MAC").splitlines()[0].strip()
         if marker(result["stdout"], "ETH1_MAC") else "",
+        "remote_serial": raw_remote_serial,
         "remote_interface_macs": parse_remote_interface_macs(
             marker(result["stdout"], "INTERFACE_MACS")
         ),
@@ -3912,6 +4233,27 @@ def analyze_switch(
             f"通过 {connected_ip} 登录后取得 hostname={remote_hostname!r}，"
             f"与 CSV hostname={device.get('hostname', '')!r} 不一致。",
         ))
+    expected_sn = str(device.get("sn") or "").strip().upper()
+    raw_remote_sn = str(result.get("remote_serial") or "").strip()
+    norm_remote_sn = ""
+    if raw_remote_sn:
+        try:
+            norm_remote_sn = device_identity.normalize_sn(raw_remote_sn, allow_empty=True)
+        except ValueError:
+            norm_remote_sn = ""
+    if expected_sn and not device.get("csv_identity_macs"):
+        if not norm_remote_sn or norm_remote_sn != expected_sn:
+            identity_errors.append((
+                "IDENTITY_MISMATCH",
+                f"通过 {connected_ip} 登录后取得硬件序列号 SN={raw_remote_sn or 'unknown'}；"
+                f"与清单期望 SN={expected_sn} 不一致。",
+            ))
+    elif expected_sn and norm_remote_sn and norm_remote_sn != expected_sn:
+        identity_errors.append((
+            "IDENTITY_MISMATCH",
+            f"通过 {connected_ip} 登录后取得硬件序列号 SN={norm_remote_sn}；"
+            f"与双绑清单期望 SN={expected_sn} 不一致。",
+        ))
     if expected_mac and len(matched_interfaces) != 1:
         observed = ", ".join(
             f"{name}={value or 'unknown'}" for name, value in remote_macs.items()
@@ -3921,7 +4263,7 @@ def analyze_switch(
             f"通过 {connected_ip} 登录后取得 {observed}；"
             f"与 DHCP/清单期望 {expected_interface} MAC={expected_mac} 不唯一匹配。",
         ))
-    if connected_ip in transit_addresses and len(transit_interfaces) != 1:
+    if connected_ip in transit_addresses and transit_holder_mac and len(transit_interfaces) != 1:
         observed = ", ".join(
             f"{name}={value}" for name, value in sorted(remote_interface_macs.items())
         ) or "未取得接口 MAC"
@@ -4126,9 +4468,27 @@ def analyze_switch(
             "NVOS bootstrap 不执行 Cumulus 镜像版本检查，按设计跳过",
             ztp_event_timestamp(log, r"NVOS provision complete", source_timezone),
         )
-    if "Load per-MAC config:" in log:
-        set_log_stage("config_http", "success", "交换机已下载专用 YAML",
-                      ztp_event_timestamp(log, r"Load per-MAC config:", source_timezone))
+    if any(tok in log for tok in ("Load per-MAC config:", "Load dedicated config:", "Load dedicated NVOS config:")):
+        set_log_stage(
+            "config_http", "success", "交换机已下载专用 YAML",
+            ztp_event_timestamp(
+                log, r"Load (?:per-MAC|dedicated(?: NVOS)?) config:", source_timezone,
+            ),
+        )
+    if "IDENTITY_MISMATCH" in log:
+        mismatch_time = ztp_event_timestamp(log, r"IDENTITY_MISMATCH", source_timezone) or observed_at
+        mismatch_lines = [
+            ln.strip() for ln in log.splitlines() if "IDENTITY_MISMATCH" in ln
+        ]
+        mismatch_detail = mismatch_lines[-1] if mismatch_lines else "ZTP 硬件序列号与 MAC 身份互验冲突"
+        set_log_stage("config_apply", "failed", "ZTP 身份互验失败 (IDENTITY_MISMATCH)", mismatch_time)
+        set_log_stage("complete", "failed", "ZTP 因 IDENTITY_MISMATCH 硬阻断退出", mismatch_time)
+        device["issues"].append({
+            "code": "IDENTITY_MISMATCH",
+            "severity": "failed",
+            "message": f"ZTP 身份互验失败并拒绝刷机：{mismatch_detail}",
+            "timestamp": mismatch_time,
+        })
     if "MAC cfg not found" in log:
         if "Default config:" in log and "patch and save complete" in log:
             missing_time = ztp_event_timestamp(log, r"MAC cfg not found", source_timezone)
@@ -5927,7 +6287,9 @@ def generate_monitor_html(script: Path, scope: str = "all") -> bool:
         return False
     command = [sys.executable, str(script)]
     if scope in {"air", "prod"}:
-        command += ["--type", scope]
+        script_text = script.read_text(encoding="utf-8", errors="replace")
+        scope_flag = "--scope" if "--scope" in script_text else "--type"
+        command += [scope_flag, scope]
     result = run_command(command, timeout=180)
     if result["returncode"] != 0:
         detail = result["stderr"].strip() or result["stdout"].strip()
@@ -7288,93 +7650,144 @@ def _positive_minutes(value: str) -> int:
     return parsed
 
 
+def _positive_seconds(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须是正整数秒数: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("必须 >= 1 秒（禁止 --watch 0）")
+    return parsed
+
+
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(
+    result = cli_args.create_parser(
         description="关联 DHCP、Apache 与交换机日志，生成逐设备 ZTP 进度报告",
         epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
     )
-    result.add_argument("project", help="项目名或项目目录")
-    result.add_argument("--since", type=int, default=1440, help="服务端日志观察窗口（分钟，默认 1440）")
-    result.add_argument("--watch", type=int, metavar="SECONDS", help="持续监控间隔；未指定则只运行一次")
+    cli_args.reject_retired_flag(result, "--exit-on-complete", replacement="--collect-on-complete")
+    cli_args.reject_retired_flag(result, "--ssh-timeout", replacement="--connect-timeout")
+
+    proj_group = result.add_mutually_exclusive_group()
+    proj_group.add_argument(
+        "project",
+        nargs="?",
+        default=None,
+        help="指定目标 DAY0 项目名或项目目录路径。取值格式：项目名或路径。默认自动解析活动项目。约束：与 -p/--project 互斥。",
+    )
+    cli_args.add_project_arg(result, dest="project_opt", mutex_group=proj_group)
+    cli_args.add_since_minutes_arg(result, default=1440, dest="since")
+    result.add_argument("--since", type=_positive_minutes, dest="since", help=argparse.SUPPRESS)
+    result.add_argument(
+        "--watch",
+        type=_positive_seconds,
+        metavar="SECONDS",
+        help="持续监控轮询间隔秒数。取值格式：正整数秒数（>= 1）。默认未传（单次运行即退）。约束：与 --devices 和 --offline 互斥。",
+    )
     result.add_argument(
         "--stall-warning-minutes", type=_positive_minutes,
         default=DEFAULT_STALL_WARNING_MINUTES, metavar="MINUTES",
-        help="最后一条可解析进度证据超过此时间时仅发出 warning（默认 60）",
+        help=f"进度停滞告警阈值分钟数。取值格式：正整数分钟（>= 1）。默认值：{DEFAULT_STALL_WARNING_MINUTES}。约束：仅输出 warning 不判失败。",
     )
-    result.add_argument("--output-dir", type=Path, help=f"报告根目录（默认 {ZTP_STATUS_DIR}）")
+    result.add_argument(
+        "--output-dir", type=Path,
+        help=f"指定报告输出根目录路径。取值格式：目录路径。默认写入项目 99-output-ztp（或 {ZTP_STATUS_DIR}）。约束：--devices 禁入正式发布目录。",
+    )
     result.add_argument(
         "--offline", action="store_true",
-        help="仅用显式本地证据做一次性分析；不读取 active runtime 或连接设备",
+        help="仅用显式本地证据做一次性离线分析。取值格式：布尔开关。默认关闭（在线读取）。约束：不连接交换机，禁配 --watch/--generate-html。",
     )
-    result.add_argument("--apache-log", type=Path, help="从指定文件读取 Apache 访问日志（测试/离线分析）")
-    result.add_argument("--dhcp-log", type=Path, help="从指定文件读取 DHCP 日志（测试/离线分析）")
+    result.add_argument(
+        "--apache-log", type=Path,
+        help="指定离线读取的 Apache 访问日志文件路径。取值格式：普通文件路径。默认在线读取系统日志。约束：仅配合 --offline 使用。",
+    )
+    result.add_argument(
+        "--dhcp-log", type=Path,
+        help="指定离线读取的 DHCP 日志文件路径。取值格式：普通文件路径。默认在线读取 journalctl/syslog。约束：仅配合 --offline 使用。",
+    )
     result.add_argument(
         "--dhcp-leases", type=Path,
-        help="ISC DHCP lease 文件（用于解析 AIR-only 动态地址）",
+        help="指定 ISC DHCP 租约文件路径。取值格式：普通文件路径。默认 /var/lib/dhcp/dhcpd.leases。约束：用于解析动态地址。",
     )
     result.add_argument(
         "--air-json", type=Path,
-        help="离线分析使用的显式 AIR inventory JSON",
+        help="指定离线分析使用的显式 AIR 拓扑 JSON 文件路径。取值格式：普通文件路径。默认读取活动项目 p2p-air.json。约束：仅配合 --offline。",
     )
-    result.add_argument("--no-ssh", action="store_true", help="只分析管理服务器日志，不连接交换机")
-    result.add_argument("--ssh-timeout", type=int, default=8, help="单次 SSH 连接超时秒数（默认 8）")
-    result.add_argument("--jobs", type=int, default=12, help="并发 SSH 数（默认 12）")
+    result.add_argument(
+        "--no-ssh", action="store_true",
+        help="只分析管理服务器 DHCP/Apache 日志，不向交换机发起 SSH 连接。取值格式：布尔开关。默认关闭。约束：--offline 模式必传。",
+    )
+    cli_args.add_connect_timeout_arg(result, default=8, dest="ssh_timeout")
+    cli_args.add_jobs_arg(result, default=12, dest="jobs")
     environment = result.add_mutually_exclusive_group()
     environment.add_argument(
         "--scope", choices=("all", "prod", "air"), dest="scope",
-        help="监控全部设备，或仅监控 Production/AIR",
+        help=cli_args.format_param_help(cli_args.CLI_PARAMETER_SPECS["scope"], choices=("all", "prod", "air"), default="all"),
     )
     environment.add_argument(
         "--type", choices=("all", "prod", "air"), dest="scope",
-        help="环境选择；等价于 --scope",
+        help=argparse.SUPPRESS,
     )
     environment.add_argument(
         "--air", action="store_const", const="air", dest="scope",
-        help="仅监控 AIR；等价于 --type air",
+        help="仅监控 AIR 仿真环境设备（等价于 --scope air）。取值格式：布尔开关。默认监控范围 all。约束：与 --prod/--scope 互斥。",
     )
     environment.add_argument(
         "--prod", action="store_const", const="prod", dest="scope",
-        help="仅监控 Production；等价于 --type prod",
+        help="仅监控 Production 生产环境设备（等价于 --scope prod）。取值格式：布尔开关。默认监控范围 all。约束：与 --air/--scope 互斥。",
     )
     result.set_defaults(scope="all")
-    result.add_argument(
-        "--devices", metavar="SELECTOR",
-        help="按设备名、短名、通配符或范围筛选本次监控设备（如 leaf[01-04]）",
+    cli_args.add_devices_arg(
+        result, dest="devices", metavar="EXPR",
+        help_extra="禁配 --watch、--generate-html 或完成交接；未传 --output-dir 时使用临时目录且零写入正式状态。",
     )
-    result.add_argument("--identity", type=Path, help="SSH 私钥路径")
-    result.add_argument("--initial-target-cache", type=Path, help="initial-setup 本轮输入 cache；需同时指定其余三项输入")
-    result.add_argument("--initial-device-csv", type=Path, help="initial-setup 原始设备 CSV")
-    result.add_argument("--initial-p2p", type=Path, help="initial-setup 原始 P2P 输入")
-    result.add_argument("--initial-tool-inputs", type=Path, help="项目内 initial-setup global/publickey 输入目录（不加载其代码）")
-    result.add_argument("--known-hosts", type=Path, default=Path.home() / ".ssh" / "known_hosts", help="SSH 已知主机文件（默认 ~/.ssh/known_hosts）")
+    result.add_argument(
+        "--identity", type=Path,
+        help="显式指定 SSH 私钥文件路径。取值格式：私钥文件路径。默认使用操作员 ~/.ssh/id_ed25519。约束：只读使用。",
+    )
+    result.add_argument(
+        "--initial-target-cache", type=Path,
+        help="initial-setup 本轮目标缓存文件路径。取值格式：文件路径。默认不启用。约束：须同时提供其余三项 --initial-* 参数。",
+    )
+    result.add_argument(
+        "--initial-device-csv", type=Path,
+        help="initial-setup 原始设备 CSV 路径。取值格式：CSV 路径。默认不启用。约束：配合 --initial-target-cache 使用。",
+    )
+    result.add_argument(
+        "--initial-p2p", type=Path,
+        help="initial-setup 原始 P2P 工作簿路径。取值格式：.xlsx 路径。默认不启用。约束：配合 --initial-target-cache 使用。",
+    )
+    result.add_argument(
+        "--initial-tool-inputs", type=Path,
+        help="项目内 initial-setup 输入目录路径。取值格式：目录路径。默认不启用。约束：只读配置与公钥，不加载代码。",
+    )
+    result.add_argument(
+        "--known-hosts", type=Path, default=Path.home() / ".ssh" / "known_hosts",
+        help="指定 SSH known_hosts 文件路径。取值格式：文件路径。默认值：~/.ssh/known_hosts。约束：仅用于主机指纹核验。",
+    )
     result.add_argument(
         "--generate-html", action="store_true",
-        help="每轮 ZTP 报告完成后运行 generate-monitor-html.py 刷新 monitor.html",
+        help="每轮 ZTP 报告完成后调用 generate-monitor-html.py 刷新监控页。取值格式：布尔开关。默认关闭。约束：禁配 --devices/--offline。",
     )
     result.add_argument(
         "--html-script", type=Path, default=DEFAULT_HTML_SCRIPT,
-        help=f"HTML 生成脚本路径（默认 {DEFAULT_HTML_SCRIPT}）",
+        help=f"指定 HTML 生成脚本路径。取值格式：脚本路径。默认值：{DEFAULT_HTML_SCRIPT}。约束：仅配合 --generate-html 生效。",
     )
     result.add_argument(
         "--collect-on-complete", action="store_true",
         dest="collect_on_complete",
-        help=("每个采集类型各自全部达到 100%% 后独立运行一次 cron.sh "
-              "并继续监控；失败仅重试该类型"),
-    )
-    result.add_argument(
-        "--exit-on-complete", action="store_true",
-        dest="collect_on_complete",
-        help="废弃别名；等价于 --collect-on-complete",
+        help=("各采集类型全部达到 100%% 后独立触发一轮交换机采集并继续监控。"
+              "取值格式：布尔开关。默认关闭。约束：与 --request-collection-on-complete 及 --devices 互斥。"),
     )
     result.add_argument(
         "--request-collection-on-complete", action="store_true",
         dest="request_collection_on_complete",
-        help=("每个采集类型各自全部达到 100%% 后，请求 switch-collection worker 运行一轮"
-              "（Docker 用；worker 负责采集、分析和刷新页面），等待结果，失败仅重试该类型"),
+        help=("各采集类型全部达到 100%% 后向 switch-collection-worker 提交采集请求。"
+              "取值格式：布尔开关。默认关闭。约束：与 --collect-on-complete 及 --devices 互斥。"),
     )
     result.add_argument(
         "--collector-timeout", type=int, default=1200, metavar="SECONDS",
-        help="完成交接时每个 cron 命令的最大运行时间（默认 1200 秒）",
+        help="完成交接触发单次采集命令的最大超时秒数。取值格式：正整数秒（>= 60）。默认值：1200。约束：仅完成交接启用时生效。",
     )
     return result
 
@@ -7443,6 +7856,8 @@ def _next_monitor_control_state(current: str = "running") -> str:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parser().parse_args(argv)
+    eff_project_arg = getattr(args, "project_opt", None) or getattr(args, "project", None)
+    args.project = eff_project_arg
     signal.signal(signal.SIGINT, monitor_signal_handler)
     signal.signal(signal.SIGTERM, monitor_signal_handler)
     pause_announced = False
@@ -7450,6 +7865,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         str, tuple[tuple[str, str, str], ...]
     ] = {}
     handoff_retry_after: dict[str, float] = {}
+    temp_devices_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+    if getattr(args, "devices", None) and args.output_dir is None and not args.offline:
+        temp_devices_dir = tempfile.TemporaryDirectory(prefix="ztp-monitor-devices-")
+        args.output_dir = Path(temp_devices_dir.name)
     output_root = args.output_dir or ZTP_STATUS_DIR
     watch_state_path: Path | None = None
     project: Path | None = None
@@ -7462,7 +7881,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     limiter = WatchFailureLogLimiter(args.watch or 5)
     operator = handoff = None
     try:
-        project = resolve_project(args.project)
+        if args.project:
+            project = resolve_project(args.project)
+        else:
+            project = project_loader.resolve_project_dir(caller_file=__file__, http_root=HERE.parent)
+            if not (project / "02-devices_config.csv").is_file():
+                raise FileNotFoundError(f"项目缺少 02-devices_config.csv: {project}")
         validate_monitor_mode(args, project)
         if not args.offline and os.environ.get(RUNTIME_BACKEND_ENV) != "supervisor":
             # I-006 (owner 2026-10-27: the identity check applies to the monitor too; design §4.3): the operator
@@ -7646,6 +8070,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         log(f"[ERROR] {_bounded_watch_message(exc)}", file=sys.stderr)
         return 2
     finally:
+        if temp_devices_dir is not None:
+            temp_devices_dir.cleanup()
         if not args.offline and not getattr(args, "devices", None):
             remove_own_pid_file(live_output_root(args) / "ztp-monitor.pid")
 

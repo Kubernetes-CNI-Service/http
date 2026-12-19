@@ -49,7 +49,6 @@ class FeedbackRealLockRecoveryWorkflowTests(unittest.TestCase):
     def exercise(self, *, invalid_pid):
         feedback = load_feedback()
         lock_module = sys.modules[feedback.deployment_lock.__module__]
-        finish_module = sys.modules[lock_module.assert_writer_allowed.__module__]
         runtime = sys.modules[feedback.stop_native_ztp_monitors.__module__]
         real_acquire = lock_module.acquire_lock_descriptor
         real_revalidate = feedback._revalidate_sample_plan
@@ -126,7 +125,6 @@ class FeedbackRealLockRecoveryWorkflowTests(unittest.TestCase):
             output, errors = io.StringIO(), io.StringIO()
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.object(feedback, '__file__', str(workspace / 'ztp/optimize/feedback.py')))
-                stack.enter_context(mock.patch.object(finish_module, 'FINISH_STATE_ROOT', finish))
                 stack.enter_context(mock.patch.dict(os.environ))
                 os.environ.pop('HTTP_DEPLOYMENT_LOCK_FD', None)
                 stack.enter_context(mock.patch.object(lock_module, 'acquire_lock_descriptor', acquire))

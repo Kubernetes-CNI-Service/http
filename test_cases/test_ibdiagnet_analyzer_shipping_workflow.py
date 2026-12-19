@@ -16,7 +16,9 @@ file the same run fails.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -25,17 +27,19 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 import xlsxwriter
 
-from test_cases import test_upload_package_contract as upload_contract
 from test_cases.test_ib_cvt_project_output import write_one_port_cvt_template
 from test_cases.test_ib_post_collect import ibdiagnet_archive
 from test_cases.test_project_contracts import load_module
+from test_cases.test_p2p_selection_workflow import REQUIRED_UPLOAD_SOURCES
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = load_module("ib_analyzer_shipping_package", ROOT / "tools/_package_common.py")
 ANALYZER = "tools/ibdiagnet-analyze-tool"
 PORT_PROFILES = ANALYZER + "/config/port_profiles.csv"
 RUN_ID = "20261107-0300-prod-0123456789abcdef"
@@ -57,9 +61,30 @@ class IbAnalyzerShippingWorkflowTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="ib-analyzer-shipping-")
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
-        self.workspace, self.day0, self.project = (
-            upload_contract.UploadPackageContractTests._minimal_package_workspace(self.base))
+        self.workspace = self.base / "http"
+        self.day0 = self.workspace / "DAY0-Prepare"
+        self.project = self.day0 / "customer"
+        self.project.mkdir(parents=True)
+        (self.project / "01-global.yaml").write_text(
+            "common:\n  mgmt:\n    dhcp-server:\n      status: disabled\n    ztp:\n      status: disabled\n",
+            encoding="utf-8",
+        )
+        (self.project / "02-devices_config.csv").write_text("hostname,type\nleaf01,ib\n", encoding="utf-8")
+        (self.project / "02-dhcp-subnet_config.csv").write_text(
+            "shared_network,subnet,netmask,range_start,range_end,routers,ztp_service_ip,cumulus_profile,nvos_ztp\n",
+            encoding="utf-8",
+        )
+        p2p_book = xlsxwriter.Workbook(str(self.project / "customer-P2P_v1.0.xlsx"))
+        p2p_sheet = p2p_book.add_worksheet("CL links")
+        p2p_sheet.write_row(0, 0, ("Name", "Port", "Name", "Port"))
+        p2p_sheet.write_row(1, 0, ("leaf01", "sw1p1", "server01", "mlx5_0"))
+        p2p_book.close()
+        (self.project / "p2p.xlsx").symlink_to("customer-P2P_v1.0.xlsx")
         workspace = self.workspace
+        for rel in REQUIRED_UPLOAD_SOURCES:
+            dst = workspace / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(f"# fixture {rel}\n", encoding="utf-8")
         sources = tracked("tools/ibdiagnet-analyze-tool", "tools/lldp-analyze-tool")
         sources += ["infiniband/monitor/post-collect.py", "ztp/tools/ib_topology_provenance.py",
                     "ztp/tools/topology_rules.py"]
@@ -78,11 +103,9 @@ class IbAnalyzerShippingWorkflowTest(unittest.TestCase):
         for link, target in TEMPLATE_LINKS.items():
             (workspace / link).parent.mkdir(parents=True, exist_ok=True)
             (workspace / link).symlink_to(target)
-        # sync-code.py syncs every code directory, DAY0-Prepare/template and the root lock file.
         for name in ("monitor", "ethernet", "infiniband", "nvlink"):
             (workspace / name).mkdir(exist_ok=True)
         (self.day0 / "template").mkdir()
-        (workspace / "requirements-container-top-level.lock").write_text("fixture\n", encoding="utf-8")
         self.output = self._planned_topology()
 
     def _planned_topology(self) -> Path:
@@ -153,44 +176,28 @@ class IbAnalyzerShippingWorkflowTest(unittest.TestCase):
         self.assertIn("port profile catalog not found", completed.stdout)
 
     def test_the_upload_package_tree_runs_the_ib_analyzer_with_its_port_profiles(self):
-        package = upload_contract.package
         output = self.base / "upload.tar.gz"
-        args = upload_contract.UploadPackageContractTests._r22_package_args(self.project, output)
-
-        def isolated_manifest(path):
-            # O10: the analyzer stays out of the deployment source manifest; not under test here.
-            path.write_text('{"schema_version":1,"files":[]}\n', encoding="ascii")
-            return path
-
-        with mock.patch.multiple(package, ROOT=self.workspace, DAY0=self.day0,
+        args = argparse.Namespace(
+            project=str(self.project),
+            output=output,
+            force=False,
+            max_file_size_mib=50,
+            include_images=False,
+            include_apps=False,
+            apps_platform=None,
+            apps_platforms=set(),
+            include_firmware=False,
+            exclude_project_images=False,
+        )
+        with mock.patch.multiple(PACKAGE, ROOT=self.workspace, DAY0=self.day0,
                                  MANIFEST=self.workspace / "ztp/.setup_manifest",
                                  TOOLS_DIR=self.workspace / "tools"), \
-                mock.patch.object(package, "write_deployment_source_manifest",
-                                  side_effect=isolated_manifest):
-            package.create_package(args, day0_all=False, artifact_kind="upload")
+                redirect_stdout(io.StringIO()):
+            PACKAGE.create_package(args, day0_all=False, artifact_kind="upload")
         tree = self.base / "upload-tree"
         tree.mkdir()
         with tarfile.open(output, "r:gz") as archive:
             archive.extractall(tree)
-        self._assert_shipped_analyzer_runs(tree)
-
-    def test_the_sync_tree_runs_the_ib_analyzer_with_its_port_profiles(self):
-        sync = load_module("ib_analyzer_shipping_sync", ROOT / "tools/sync-code.py")
-        with mock.patch.multiple(sync, ROOT=self.workspace, DAY0=self.day0), \
-                mock.patch.multiple(sync.project_contract, ROOT=self.workspace, DAY0=self.day0,
-                                    MANIFEST=self.workspace / "ztp/.setup_manifest"):
-            jobs = sync.build_jobs(self.project, "/var/www/html")
-        tree = self.base / "sync-tree"
-        for job in jobs:
-            destination = tree / job.remote_dir.removeprefix("/var/www/html").strip("/")
-            destination.mkdir(parents=True, exist_ok=True)   # sync-code.py: mkdir -p, then rsync
-            command = ["rsync", "-a"]
-            for pattern in job.excludes:
-                command += ["--exclude", pattern]
-            command += [os.fspath(source) + ("/" if source.is_dir() else "") for source in job.sources]
-            command.append(os.fspath(destination) + "/")
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
-            self.assertEqual(0, result.returncode, f"{job.label}: {result.stderr}")
         self._assert_shipped_analyzer_runs(tree)
 
 

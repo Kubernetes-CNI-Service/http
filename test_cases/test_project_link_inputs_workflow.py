@@ -47,8 +47,6 @@ from test_cases.module_loader import load_script
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples/public-project"
 PACKAGE = load_script("project_link_inputs_package", ROOT / "tools/_package_common.py")
-SYNC = load_script("project_link_inputs_sync", ROOT / "tools/sync-code.py")
-GUARD = load_script("project_link_inputs_guard", ROOT / "tools/deployment_prewrite_guard.py")
 PROJECT = "site"
 RECEIPT = "03-linked-inputs.json"
 REMOTE_ROOT = "/srv/http"
@@ -216,42 +214,6 @@ class LinkedProjectSandbox:
             PACKAGE.create_package(args, day0_all=False, artifact_kind="upload")
         return printed.getvalue()
 
-    def sync_jobs(self):
-        with mock.patch.multiple(
-            SYNC, ROOT=self.http, DAY0=self.http / "DAY0-Prepare",
-        ), mock.patch.multiple(
-            SYNC.project_contract, ROOT=self.http, DAY0=self.http / "DAY0-Prepare",
-            MANIFEST=self.http / "ztp/.setup_manifest",
-        ), redirect_stdout(io.StringIO()):
-            return SYNC.build_jobs(self.project, REMOTE_ROOT)
-
-    def sync_project(self, server: Path, labels=None) -> list[list[str]]:
-        """Run the project's rsync jobs exactly as built, but into a local directory."""
-        args = argparse.Namespace(
-            runtime="native", dry_run=False, sudo=False, host="sync-target",
-            port=22, identity=None,
-        )
-        executed = []
-        for job in self.sync_jobs():
-            if job.remote_dir != f"{REMOTE_ROOT}/DAY0-Prepare/{PROJECT}":
-                continue
-            if labels is not None and job.label not in labels:
-                continue
-            command = SYNC.rsync_command(job, args)
-            transport = command.index("-e")
-            del command[transport:transport + 2]
-            destination = server / job.remote_dir.lstrip("/")
-            destination.mkdir(parents=True, exist_ok=True)
-            expected_destination = f"{args.host}:{job.remote_dir}/"
-            if command[-1] != expected_destination:
-                raise AssertionError(f"unexpected rsync destination: {command[-1]}")
-            command[-1] = os.fspath(destination) + "/"
-            subprocess.run(
-                command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-            executed.append(command)
-        return executed
-
 
 def archive_members(path: Path) -> dict[str, tarfile.TarInfo]:
     with tarfile.open(path, "r:gz") as archive:
@@ -329,41 +291,6 @@ class ProjectLinkInputsWorkflowTests(unittest.TestCase):
             archive, "02-devices_config.csv", os.readlink(link), external, sandbox.devices,
         )
 
-        # The server may still hold the link an older transfer left behind;
-        # the write-prewrite guard replaces that leaf with the regular file.
-        server = sandbox.base / "server-html"
-        server_project = server / "DAY0-Prepare" / PROJECT
-        server_project.mkdir(parents=True)
-        victim = sandbox.base / "server-victim.csv"
-        victim.write_bytes(b"must stay untouched\n")
-        (server_project / "02-devices_config.csv").symlink_to(victim)
-        with redirect_stdout(io.StringIO()):
-            GUARD.apply_archive_overlay(
-                server, archive, sha256_bytes(archive.read_bytes()),
-                lock_path=server / ".deployment.lock",
-            )
-        landed = server_project / "02-devices_config.csv"
-        self.assertFalse(landed.is_symlink())
-        self.assertTrue(landed.is_file())
-        self.assertEqual(sandbox.devices, landed.read_bytes())
-        self.assertEqual(b"must stay untouched\n", victim.read_bytes())
-
-        target = sandbox.base / "sync-target"
-        synced_project = target / REMOTE_ROOT.lstrip("/") / "DAY0-Prepare" / PROJECT
-        synced_project.mkdir(parents=True)
-        (synced_project / "02-devices_config.csv").symlink_to(victim)
-        commands = sandbox.sync_project(target)
-        synced = synced_project / "02-devices_config.csv"
-        self.assertFalse(synced.is_symlink())
-        self.assertEqual(sandbox.devices, synced.read_bytes())
-        self.assertEqual(b"must stay untouched\n", victim.read_bytes())
-        self.assert_copy_links_jobs_are_single_file(sandbox, commands)
-        # WP-11: the project job itself excludes the link, so no sync ever puts
-        # the operator's (dangling-on-server) link back over the regular file.
-        sandbox.sync_project(target, labels={f"project:{PROJECT}"})
-        self.assertFalse(synced.is_symlink())
-        self.assertEqual(sandbox.devices, synced.read_bytes())
-
     def test_laptop_public_key_link_is_kept_by_setup_and_travels_as_a_regular_file(self):
         sandbox = self.sandbox()
         (sandbox.project / "02-devices_config.csv").write_bytes(sandbox.devices)
@@ -392,13 +319,6 @@ class ProjectLinkInputsWorkflowTests(unittest.TestCase):
         self.assertTrue(members[member].isfile())
         self.assertEqual(key, archive_bytes(archive, member))
         self.assert_receipt_entry(archive, "laptop.pub", link_text, external, key)
-
-        target = sandbox.base / "sync-target"
-        commands = sandbox.sync_project(target)
-        synced = target / REMOTE_ROOT.lstrip("/") / "DAY0-Prepare" / PROJECT / "laptop.pub"
-        self.assertFalse(synced.is_symlink())
-        self.assertEqual(key, synced.read_bytes())
-        self.assert_copy_links_jobs_are_single_file(sandbox, commands)
 
     def test_p2p_link_through_an_external_p2p_directory_passes_setup_load_and_package(self):
         sandbox = self.sandbox()
@@ -456,16 +376,6 @@ class ProjectLinkInputsWorkflowTests(unittest.TestCase):
             selected.read_bytes(),
         )
 
-        target = sandbox.base / "sync-target"
-        commands = sandbox.sync_project(target)
-        synced_project = target / REMOTE_ROOT.lstrip("/") / "DAY0-Prepare" / PROJECT
-        # Links into the operator's Work/ tree would dangle on the server, and
-        # server setup cannot treat a dangling p2p as the template directory.
-        self.assertFalse(os.path.lexists(synced_project / "p2p"))
-        self.assertFalse((synced_project / "p2p.xlsx").is_symlink())
-        self.assertEqual([], list(target.rglob("Other P2P_v9.0.xlsx")))
-        self.assert_copy_links_jobs_are_single_file(sandbox, commands)
-
     def test_missing_link_target_is_an_error_before_any_write(self):
         sandbox = self.sandbox()
         target = sandbox.work / "devices.csv"
@@ -491,9 +401,6 @@ class ProjectLinkInputsWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "02-devices_config.csv"):
             sandbox.package(output)
         self.assertFalse(output.parent.exists())
-
-        with self.assertRaisesRegex(ValueError, "02-devices_config.csv"):
-            sandbox.sync_jobs()
         self.assertFalse(os.path.lexists(target))
 
 

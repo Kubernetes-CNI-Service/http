@@ -99,7 +99,7 @@ FLAG_NAMES = {
     "--install-dhcp": "force_dhcp", "--download-doca": "force_doca", "--skip-doca": "skip_doca",
     "--enable-bluefield-nic": "force_bluefield", "--power-cycle": "force_power_cycle",
     "--mgmt": "mgmt", "--offline": "offline", "--defer-services": "defer_services",
-    "--recover-monitor-authority": "recover", "--apply": "apply", "--yes": "yes",
+    "--recover-monitor-authority": "recover", "--apply": "apply", "--yes": "yes", "-y": "yes",
 }
 
 CONTROL_AUTH_SOURCE_SHA256 = "1716f290e2a2ba8401c9f3ec9c05871ff65334220dad69f89f6dd4087529b2c1"
@@ -617,11 +617,14 @@ def parse_arguments(argv: list) -> dict:
         elif argument in ("-h", "--help"):
             sys.stdout.write(USAGE)
             raise SetupExit(0)
+        elif argument in ("-v", "--verbose"):
+            print(f"ERROR: 冗余详细日志开关 {argument} 已在 v3.1.22 统一移除", file=sys.stderr)
+            raise SetupExit(2)
         else:
             print(f"ERROR: Unknown option: {argument}", file=sys.stderr)
             sys.stderr.write(USAGE)
             raise SetupExit(2)
-    if options["recover"] and any(item not in ("--recover-monitor-authority", "--apply", "--yes")
+    if options["recover"] and any(item not in ("--recover-monitor-authority", "--apply", "--yes", "-y")
                                   for item in argv):
         print("ERROR: --recover-monitor-authority must be the only option.", file=sys.stderr)
         raise SetupExit(2)

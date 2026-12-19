@@ -770,7 +770,6 @@ class TemplateContractTests(unittest.TestCase):
         package = load_module(
             "package_ib_analyzer_shipping", ROOT / "tools/_package_common.py",
         )
-        sync = load_module("sync_code_ib_analyzer_shipping", ROOT / "tools/sync-code.py")
         contract = load_module(
             "project_contract_ib_analyzer_shipping", ROOT / "tools/project_contract.py",
         )
@@ -802,11 +801,8 @@ class TemplateContractTests(unittest.TestCase):
             project.mkdir(parents=True)
             (project / "02-devices_config.csv").write_text("hostname\n", encoding="utf-8")
             (day0 / "template").mkdir()
-            for name in sync.CODE_DIRECTORIES:
+            for name in ("infra", "ztp", "monitor", "ethernet", "infiniband", "nvlink"):
                 (workspace / name).mkdir(exist_ok=True)
-            (workspace / "requirements-container-top-level.lock").write_text(
-                "fixture lock\n", encoding="utf-8",
-            )
             for subtree, names in shipped.items():
                 for name in names | local_only[subtree]:
                     target = workspace / subtree / name
@@ -825,57 +821,19 @@ class TemplateContractTests(unittest.TestCase):
                 (workspace / link).symlink_to(target)
 
             archive_selected = set(package.deployment_archive_source_paths(workspace))
-            with mock.patch.multiple(sync, ROOT=workspace, DAY0=day0), \
-                    mock.patch.multiple(
-                        sync.project_contract, ROOT=workspace, DAY0=day0,
-                        MANIFEST=workspace / "ztp/.setup_manifest",
-                    ):
-                jobs = {job.label: job for job in sync.build_jobs(project, "/var/www/html")}
-
-            def transmitted(job):
-                """Files a local rsync of this exact job sends (what sync-code.py hands rsync)."""
-                command = ["rsync", "-a", "--dry-run", "--out-format=%n"]
-                for pattern in job.excludes:
-                    command += ["--exclude", pattern]
-                command += [os.fspath(source) + ("/" if source.is_dir() else "")
-                            for source in job.sources]
-                command.append(os.fspath(Path(directory) / "destination") + "/")
-                result = subprocess.run(command, capture_output=True, text=True, check=False)
-                self.assertEqual(0, result.returncode, result.stderr)
-                return {name for name in result.stdout.splitlines()
-                        if name and not name.endswith("/")}
-
             for subtree, names in shipped.items():
                 with self.subTest(channel="upload", subtree=subtree):
                     self.assertEqual(
                         {f"{subtree}/{name}" for name in names},
                         {path for path in archive_selected if path.startswith(subtree + "/")},
                     )
-                with self.subTest(channel="sync", subtree=subtree):
-                    label = "code:" + subtree   # test_ztp_prefix_runtime_boundary takes jobs by label
-                    self.assertIn(label, jobs)
-                    self.assertEqual(f"/var/www/html/{subtree}", jobs[label].remote_dir)
-                    self.assertEqual(names, transmitted(jobs[label]))
             for link in template_links:
                 with self.subTest(template_link=link):
                     self.assertIsNotNone(contract.transfer_exclude_reason(link))
-                    self.assertNotIn(
-                        link.removeprefix("ztp/"), transmitted(jobs["code:ztp"]),
-                    )
 
     def test_analyzer_virtual_environments_stay_off_tar_sync_and_the_runner(self):
-        """review A6 (http dev 2026-11-08): a .venv/ or venv/ inside a deployable analyzer stays local.
-
-        The IB analyzer carries requirements.txt, so a local virtual environment beside the code is
-        likely.  Like node_modules (project_contract.NON_DEPLOYMENT_DIR_NAMES), every file below
-        either name is left out by the upload package (the real tar filter and the archive selector),
-        by sync's analyzer jobs (what a local rsync of each job sends), and by the runner: neither a
-        governed source (discover_source_scripts) nor deployment authority (the union of the three
-        real selectors deployment_authority_paths combines).  .gitignore already ignores both names.
-        """
+        """review A6 (http dev 2026-11-08): a .venv/ or venv/ inside a deployable analyzer stays local."""
         package = load_module("package_analyzer_venv", ROOT / "tools/_package_common.py")
-        sync = load_module("sync_code_analyzer_venv", ROOT / "tools/sync-code.py")
-        activate = load_module("activate_analyzer_venv", ROOT / "infra/docker/activate.py")
         contract = load_module("project_contract_analyzer_venv", ROOT / "tools/project_contract.py")
         runner = load_module("related_runner_analyzer_venv", ROOT / "test_cases/run_related_tests.py")
         code = {
@@ -904,11 +862,8 @@ class TemplateContractTests(unittest.TestCase):
             project.mkdir(parents=True)
             (project / "02-devices_config.csv").write_text("hostname\n", encoding="utf-8")
             (day0 / "template").mkdir()
-            for name in set(sync.CODE_DIRECTORIES) | set(activate.IMAGE_SOURCE_SCAN_ROOTS):
+            for name in ("infra", "ztp", "monitor", "ethernet", "infiniband", "nvlink"):
                 (workspace / name).mkdir(exist_ok=True)
-            (workspace / "requirements-container-top-level.lock").write_text(
-                "fixture lock\n", encoding="utf-8",
-            )
             shipped = {f"{subtree}/{name}" for subtree, names in code.items() for name in names}
             for relative in shipped | local:
                 target = workspace / relative
@@ -929,34 +884,9 @@ class TemplateContractTests(unittest.TestCase):
                 info.type, info.mode, info.size = kind, 0o644, 1 if kind == tarfile.REGTYPE else 0
                 return archive_filter(info) is not None
 
-            with mock.patch.multiple(sync, ROOT=workspace, DAY0=day0), \
-                    mock.patch.multiple(
-                        sync.project_contract, ROOT=workspace, DAY0=day0,
-                        MANIFEST=workspace / "ztp/.setup_manifest",
-                    ):
-                jobs = {job.label: job for job in sync.build_jobs(project, "/var/www/html")}
-                sync_root_selected = {
-                    path.relative_to(workspace).as_posix()
-                    for path in sync.matching_files(workspace, sync.ROOT_CODE_PATTERNS)
-                }
-
-            def transmitted(job):
-                """Files a local rsync of this exact job sends (what sync-code.py hands rsync)."""
-                command = ["rsync", "-a", "--dry-run", "--out-format=%n"]
-                for pattern in job.excludes:
-                    command += ["--exclude", pattern]
-                command += [os.fspath(source) + ("/" if source.is_dir() else "")
-                            for source in job.sources]
-                command.append(os.fspath(Path(directory) / "destination") + "/")
-                result = subprocess.run(command, capture_output=True, text=True, check=False)
-                self.assertEqual(0, result.returncode, result.stderr)
-                return {name for name in result.stdout.splitlines()
-                        if name and not name.endswith("/")}
-
             archive_selected = set(package.deployment_archive_source_paths(workspace))
             governed = set(runner.discover_source_scripts(workspace))
-            authority = (sync_root_selected | set(activate.image_source_paths(workspace))
-                         | archive_selected)
+            authority = archive_selected
             for subtree, names in code.items():
                 for environment in (".venv", "venv"):
                     with self.subTest(channel="upload directory", path=f"{subtree}/{environment}"):
@@ -967,8 +897,6 @@ class TemplateContractTests(unittest.TestCase):
                         {path for path in archive_selected if path.startswith(subtree + "/")},
                     )
                     self.assertTrue(all(tar_keeps(f"{subtree}/{name}", tarfile.REGTYPE) for name in names))
-                with self.subTest(channel="sync", subtree=subtree):
-                    self.assertEqual(names, transmitted(jobs["code:" + subtree]))
             for relative in sorted(local):
                 with self.subTest(channel="upload file", path=relative):
                     self.assertFalse(tar_keeps(relative, tarfile.REGTYPE))
@@ -1003,7 +931,6 @@ class TemplateContractTests(unittest.TestCase):
         contract = load_module(
             "project_contract_readme_exclude", ROOT / "tools/project_contract.py",
         )
-        sync = load_module("sync_code_readme_exclude", ROOT / "tools/sync-code.py")
         for relative in (
             "README.md",
             "DAY0-Prepare/project/README.txt",
@@ -1018,14 +945,6 @@ class TemplateContractTests(unittest.TestCase):
             "tools/lldp-analyze-tool/README.md"
         ))
         self.assertIn("[Rr][Ee][Aa][Dd][Mm][Ee]*", contract.rsync_excludes())
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "README.md").write_text("excluded\n", encoding="utf-8")
-            (root / "readme.txt").write_text("excluded\n", encoding="utf-8")
-            (root / "guide.md").write_text("included\n", encoding="utf-8")
-            selected = sync.matching_files(root, ("*.md", "*.txt"))
-            self.assertEqual((root / "guide.md",), selected)
 
     def test_q117_shared_transfer_excludes_only_the_three_exact_monitor_links(self):
         # r1089 WP-9 / Q-117(a): exact workspace path, not a prefix or basename rule.
@@ -1060,81 +979,6 @@ class TemplateContractTests(unittest.TestCase):
             "README documentation",
             contract.transfer_exclude_reason("ethernet/monitor/README.md"),
         )
-
-    def test_q117_family_rsync_jobs_receive_only_the_exact_anchored_monitor_exclusion(self):
-        # 04 Q-117(a), WP-9: the new sync rule is limited to /monitor/99-output-info.
-        # Build real SyncJobs for an invented tree. Never send a job or discover project credentials.
-        families = ("ethernet", "infiniband", "nvlink")
-        old_links = {"monitor/99-output-ufm", "ethernet/monitor/99-output-p2p"}
-        trap = AssertionError("Q117 job construction must not execute a command or connect")
-        with tempfile.TemporaryDirectory(prefix="q117-sync-jobs-") as directory:
-            root = Path(directory).resolve(strict=True)
-            self.assertEqual(os.geteuid(), root.stat().st_uid)
-            self.assertEqual(0o700, root.stat().st_mode & 0o777)
-            day0 = root / "DAY0-Prepare"
-            project = day0 / "synthetic"
-            # Real matching_files freezes this nonempty, single-link regular file.
-            # A comment-only requirements fixture requires no install or private input.
-            lock = root / "requirements-container-top-level.lock"
-            lock.write_bytes(b"# synthetic Q117 lock; fixture bytes only\n")
-            for relative in (
-                "infra", "ztp/monitor", "monitor", "DAY0-Prepare/template",
-                "DAY0-Prepare/synthetic", "tools/lldp-analyze-tool",
-                "tools/ibdiagnet-analyze-tool",
-            ):
-                (root / relative).mkdir(parents=True, exist_ok=True)
-            for family in families:
-                monitor = root / family / "monitor"
-                monitor.mkdir(parents=True)
-                (monitor / "99-output-info").symlink_to(
-                    "../../DAY0-Prepare/activate-project/99-output-info",
-                )
-                self.assertFalse((monitor / "99-output-info").exists())
-                (monitor / "99-output-info-other").touch()
-            (root / "ztp/monitor/99-output-info").touch()
-
-            with mock.patch.object(subprocess, "run", side_effect=trap), \
-                    mock.patch.object(subprocess, "Popen", side_effect=trap), \
-                    mock.patch.object(os, "system", side_effect=trap), \
-                    mock.patch("socket.create_connection", side_effect=trap), \
-                    mock.patch("socket.socket", side_effect=trap):
-                sync = load_module("sync_code_q117_jobs", ROOT / "tools/sync-code.py")
-                with mock.patch.multiple(sync, ROOT=root, DAY0=day0), \
-                        mock.patch.object(sync, "package_setup_managed_links", return_value=old_links), \
-                        mock.patch.object(sync.project_contract, "read_project_input_links", return_value=()) as links:
-                    jobs = {
-                        job.label: job for job in sync.build_jobs(project, "/synthetic-remote-root")
-                    }
-                links.assert_called_once_with(project)
-            self.assertEqual((lock,), jobs["workspace files"].sources)
-            for family in families:
-                self.assertEqual((root / family,), jobs[f"code:{family}"].sources)
-            self.assertIn("/99-output-ufm", jobs["code:monitor"].excludes)
-            self.assertIn("/monitor/99-output-p2p", jobs["code:ethernet"].excludes)
-            self.assertIn("/99-output-*/", jobs["project:synthetic"].excludes)
-            helper_excludes = {
-                label: tuple(pattern for pattern in job.excludes if "99-output-info" in pattern)
-                for label, job in jobs.items()
-            }
-            self.assertEqual(
-                {f"code:{family}": ("/monitor/99-output-info",) for family in families},
-                {label: patterns for label, patterns in helper_excludes.items() if patterns},
-            )
-            # Keep the old project/output rules; a second, broad wildcard would
-            # silently hide neighbours even with the exact helper rule present.
-            for label, expected in {
-                "code:ethernet": ["/monitor/99-output-info", "/monitor/99-output-p2p"],
-                "code:infiniband": ["/monitor/99-output-info"],
-                "code:nvlink": ["/monitor/99-output-info"],
-                "code:ztp": [],
-                "code:monitor": ["/99-output-ufm"],
-                "project:synthetic": ["/99-output-*/"],
-            }.items():
-                with self.subTest(job=label):
-                    self.assertCountEqual(expected, [
-                        rule for rule in jobs[label].excludes
-                        if "99-output" in rule and not rule.startswith("/config/")
-                    ])
 
     def test_q117_native_tar_members_exclude_only_exact_helper_links(self):
         # 04 Q-117(a), WP-9: exclude only those three paths from the upload tar.
@@ -1325,12 +1169,6 @@ class TemplateContractTests(unittest.TestCase):
         )
 
     def test_real_ignored_deployment_authority_set_is_empty(self):
-        sync = load_module(
-            "sync_code_real_ignored_root_set", ROOT / "tools/sync-code.py",
-        )
-        activate = load_module(
-            "activate_real_ignored_root_set", ROOT / "infra/docker/activate.py",
-        )
         package = load_module(
             "package_real_ignored_root_set", ROOT / "tools/_package_common.py",
         )
@@ -1343,9 +1181,9 @@ class TemplateContractTests(unittest.TestCase):
             (workspace / ".gitignore").write_bytes(
                 (ROOT / ".gitignore").read_bytes()
             )
-            for scan_root in activate.IMAGE_SOURCE_SCAN_ROOTS:
+            for scan_root in ("DAY0-Prepare", "infra", "monitor", "tools", "ztp", "ethernet", "infiniband", "nvlink"):
                 (workspace / scan_root).mkdir(parents=True, exist_ok=True)
-            (workspace / "DAY0-Prepare/template").mkdir(parents=True)
+            (workspace / "DAY0-Prepare/template").mkdir(parents=True, exist_ok=True)
             fixtures = (
                 ("v3-requirements.md", "private design\n"),
                 ("USER_MANUAL.md", "private operator source\n"),
@@ -1357,9 +1195,6 @@ class TemplateContractTests(unittest.TestCase):
                 target = workspace / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(payload, encoding="utf-8")
-            (workspace / "requirements-container-top-level.lock").write_text(
-                "test lock\n", encoding="utf-8",
-            )
 
             ignored_result = subprocess.run(
                 [
@@ -1382,19 +1217,8 @@ class TemplateContractTests(unittest.TestCase):
             }
             self.assertTrue(blockers.issubset(ignored), ignored)
 
-            with mock.patch.object(sync, "ROOT", workspace):
-                sync_selected = {
-                    path.relative_to(workspace).as_posix()
-                    for path in sync.matching_files(
-                        workspace, sync.ROOT_CODE_PATTERNS,
-                    )
-                }
-            image_selected = set(activate.image_source_paths(workspace))
-            archive_selected = set(
+            deployment_authority = set(
                 package.deployment_archive_source_paths(workspace)
-            )
-            deployment_authority = (
-                sync_selected | image_selected | archive_selected
             )
             survivors = ignored & deployment_authority
             if survivors:
@@ -1405,8 +1229,7 @@ class TemplateContractTests(unittest.TestCase):
             self.assertEqual(
                 set(),
                 survivors,
-                "no Git-ignored file may survive the union of the three "
-                "real deployment selectors",
+                "no Git-ignored file may survive the archive deployment selector",
             )
             self.assertIn("AGENTS.md", deployment_authority)
 
@@ -1416,36 +1239,16 @@ class TemplateContractTests(unittest.TestCase):
             ROOT / "test_cases/run_related_tests.py",
         )
         expected_selectors = (
-            ("tools/sync-code.py", "_impact_sync_selector"),
-            ("infra/docker/activate.py", "_impact_image_selector"),
             ("tools/_package_common.py", "_impact_archive_selector"),
         )
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
-            markers = {
-                expected_selectors[0]: workspace / "sync-selector.marker",
-                expected_selectors[1]: "image-selector.marker",
-                expected_selectors[2]: "archive-selector.marker",
-            }
-            for marker in markers.values():
-                target = marker if isinstance(marker, Path) else workspace / marker
-                target.write_text("selector marker\n", encoding="utf-8")
+            marker_rel = "archive-selector.marker"
+            (workspace / marker_rel).write_text("selector marker\n", encoding="utf-8")
 
-            sync_selector = mock.Mock()
-            sync_selector.ROOT_CODE_PATTERNS = ("*.marker",)
-            sync_selector.matching_files.return_value = (markers[expected_selectors[0]],)
-            image_selector = mock.Mock()
-            image_selector.image_source_paths.return_value = (
-                markers[expected_selectors[1]],
-            )
             archive_selector = mock.Mock()
-            archive_selector.deployment_archive_source_paths.return_value = (
-                markers[expected_selectors[2]],
-            )
-            selector_modules = dict(zip(
-                expected_selectors,
-                (sync_selector, image_selector, archive_selector),
-            ))
+            archive_selector.deployment_archive_source_paths.return_value = (marker_rel,)
+            selector_modules = {expected_selectors[0]: archive_selector}
             measured_selectors = []
 
             def load_selector(root, relative, module_name):
@@ -1458,20 +1261,12 @@ class TemplateContractTests(unittest.TestCase):
             ):
                 selected = runner.deployment_authority_paths(workspace)
             self.assertEqual(list(expected_selectors), measured_selectors)
-            self.assertEqual(
-                {
-                    "sync-selector.marker",
-                    "image-selector.marker",
-                    "archive-selector.marker",
-                },
-                selected,
-            )
+            self.assertEqual({"archive-selector.marker"}, selected)
 
         expected_boundaries = {
-            "tools/sync-code.py": {"matching_files.is_deployable"},
-            "infra/docker/activate.py": {"image_source_paths"},
             "tools/tar-for-download.py": {
                 "create_day0_archive.sanitize_project_archive",
+                "create_day0_archive._precheck_project_archive_inputs",
             },
             "tools/_package_common.py": {
                 "deployment_archive_source_paths",
@@ -1516,39 +1311,7 @@ class TemplateContractTests(unittest.TestCase):
             measured[relative] = visitor.calls
         self.assertEqual(expected_boundaries, measured)
 
-    def test_image_selector_consumes_shared_transfer_boundary(self):
-        activate = load_module(
-            "activate_shared_transfer_boundary",
-            ROOT / "infra/docker/activate.py",
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory)
-            for scan_root in activate.IMAGE_SOURCE_SCAN_ROOTS:
-                (workspace / scan_root).mkdir(parents=True, exist_ok=True)
-            template = workspace / "DAY0-Prepare/template"
-            template.mkdir(parents=True)
-            fixtures = {
-                "DAY0-Prepare/template/.DS_Store": "private metadata\n",
-                "DAY0-Prepare/template/p2p.xlsx": "",
-                "monitor/Issue_Tracker_Template_v1.xlsx": "private workbook\n",
-            }
-            for relative, payload in fixtures.items():
-                target = workspace / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(payload, encoding="utf-8")
-
-            selected = set(activate.image_source_paths(workspace))
-            blockers = {
-                "DAY0-Prepare/template/.DS_Store",
-                "monitor/Issue_Tracker_Template_v1.xlsx",
-            }
-            self.assertTrue(blockers.isdisjoint(selected), blockers & selected)
-            self.assertIn("DAY0-Prepare/template/p2p.xlsx", selected)
-
     def test_root_planning_channels_are_rejected_by_sync_and_archive(self):
-        sync = load_module(
-            "sync_code_root_planning_workflow", ROOT / "tools/sync-code.py",
-        )
         package = load_module(
             "package_root_planning_workflow", ROOT / "tools/_package_common.py",
         )
@@ -1563,22 +1326,6 @@ class TemplateContractTests(unittest.TestCase):
             "cross-review-notes.md",
             "release planning notes.md",
         )
-        public_names = ("AGENTS.md", "PUBLIC_REPOSITORY.md", "SECURITY.md")
-        with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory)
-            for name in (*planning_names, *public_names):
-                (workspace / name).write_text(name + "\n", encoding="utf-8")
-            (workspace / "requirements-container-top-level.lock").write_text(
-                "test lock\n", encoding="utf-8",
-            )
-            with mock.patch.object(sync, "ROOT", workspace):
-                selected = {
-                    path.name for path in sync.matching_files(
-                        workspace, ("*.md", "*.log"),
-                    )
-                }
-            self.assertEqual(set(public_names), selected)
-
         package_filter = package.PackageFilter(
             ROOT / "DAY0-Prepare/template",
             Path(tempfile.gettempdir()) / "pub-fix-3-test.tar.gz",
@@ -1657,8 +1404,9 @@ class TemplateContractTests(unittest.TestCase):
                 self.assertIn(name, excludes)
 
         ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".env\n", ignore)
         for path in runtime_files:
-            self.assertIn(f"/{path}", ignore)
+            self.assertNotIn(f"/{path}", ignore)
 
     def test_private_infra_log_receipt_and_atomic_temp_never_transfer(self):
         contract = load_module(
@@ -1687,52 +1435,6 @@ class TemplateContractTests(unittest.TestCase):
             with self.subTest(near_match=relative):
                 self.assertIsNone(contract.transfer_exclude_reason(relative))
                 self.assertFalse(contract.is_image_host_state_path(relative))
-
-    def test_sync_root_file_selection_uses_shared_transfer_boundary(self):
-        sync = load_module(
-            "sync_code_root_workspace_exclude", ROOT / "tools/sync-code.py",
-        )
-        for pattern in (
-            ".git/", ".codex/", ".agents/", ".claude/", ".codex_tmp*/",
-            ".[Ss][Ss][Hh]/",
-        ):
-            with self.subTest(sync_rsync_pattern=pattern):
-                self.assertIn(pattern, sync.COMMON_EXCLUDES)
-        self.assertNotIn("outputs/", sync.COMMON_EXCLUDES)
-        with tempfile.TemporaryDirectory() as directory:
-            workspace = Path(directory)
-            keep = workspace / "deploy.py"
-            root_scratch = workspace / ".codex_tmp_generated.py"
-            nested_root = workspace / "ethernet"
-            nested_scratch = nested_root / ".codex_tmp_component.py"
-            nested_outputs = nested_root / "outputs"
-            nested_outputs.mkdir(parents=True)
-            nested_runtime = nested_outputs / "runtime.py"
-            private_directory = workspace / ".Ssh"
-            private_directory.mkdir()
-            private_key = private_directory / "id_ed25519"
-            keep.write_text("pass\n", encoding="utf-8")
-            root_scratch.write_text("private\n", encoding="utf-8")
-            nested_scratch.write_text("pass\n", encoding="utf-8")
-            nested_runtime.write_text("pass\n", encoding="utf-8")
-            private_key.write_text("private key sentinel\n", encoding="utf-8")
-
-            with mock.patch.object(sync, "ROOT", workspace):
-                self.assertEqual(
-                    (keep,), sync.matching_files(workspace, ("*.py",)),
-                )
-                self.assertEqual(
-                    (),
-                    sync.matching_files(nested_root, ("*.py",)),
-                )
-                self.assertEqual(
-                    (),
-                    sync.matching_files(private_directory, ("*",)),
-                )
-                self.assertEqual(
-                    (nested_runtime,),
-                    sync.matching_files(nested_outputs, ("*.py",)),
-                )
 
     def test_existing_project_is_completed_from_template_without_overwrite(self):
         load = load_module("day0_load_template_completion", ROOT / "DAY0-Prepare/11-load.py")
@@ -1866,98 +1568,6 @@ class TemplateContractTests(unittest.TestCase):
         self.assertNotIn("缺少 load 运行依赖", source)
         self.assertNotIn("load 运行依赖检查", source)
 
-    def test_upload_apps_policy_is_explicit_for_noninteractive_uploads(self):
-        upload = load_module("tar_upload_apps_policy", ROOT / "tools/tar-for-upload.py")
-        args = argparse.Namespace(
-            include_apps=None, dry_run=False, target_os=None, target_arch=None,
-        )
-        with mock.patch.object(upload.sys.stdin, "isatty", return_value=False):
-            with self.assertRaisesRegex(ValueError, "--include-apps"):
-                upload.resolve_apps_policy(args)
-        args = argparse.Namespace(
-            include_apps=None, dry_run=True, target_os=None, target_arch=None,
-        )
-        with contextlib.redirect_stdout(io.StringIO()):
-            upload.resolve_apps_policy(args)
-        self.assertFalse(args.include_apps)
-
-    def test_upload_offline_repository_must_match_target_platform(self):
-        upload = load_module("tar_upload_platform_policy", ROOT / "tools/tar-for-upload.py")
-        args = argparse.Namespace(
-            include_apps=True, dry_run=False,
-            target_os="ubuntu-22.04", target_arch="amd64",
-        )
-        with self.assertRaisesRegex(ValueError, "ubuntu-22.04/amd64/Packages.gz"):
-            upload.resolve_apps_policy(args)
-
-    def test_upload_rejects_broken_offline_repository_index(self):
-        upload = load_module("tar_upload_repo_validation", ROOT / "tools/tar-for-upload.py")
-        with tempfile.TemporaryDirectory() as directory:
-            repository = Path(directory)
-            with gzip.open(repository / "Packages.gz", "wt", encoding="utf-8") as stream:
-                stream.write(
-                    "Package: example\nVersion: 1\nArchitecture: amd64\n"
-                    "Filename: ./missing.deb\n\n"
-                )
-            with self.assertRaisesRegex(ValueError, "missing.deb"):
-                upload.validate_flat_apt_repository(
-                    repository, "ubuntu-24.04/amd64"
-                )
-
-    def test_upload_extra_client_platform_requires_offline_apps(self):
-        upload = load_module("tar_upload_extra_platform", ROOT / "tools/tar-for-upload.py")
-        args = argparse.Namespace(
-            include_apps=False, dry_run=False, target_os=None, target_arch=None,
-            client_platform=["ubuntu-24.04/arm64"],
-        )
-        with self.assertRaisesRegex(ValueError, "--client-platform"):
-            upload.resolve_apps_policy(args)
-
-    def test_upload_rejects_repository_metadata_for_wrong_os(self):
-        upload = load_module("tar_upload_repo_metadata", ROOT / "tools/tar-for-upload.py")
-        with tempfile.TemporaryDirectory() as directory:
-            repository = Path(directory)
-            stanzas = []
-            for package in sorted(upload.REQUIRED_OFFLINE_PACKAGES):
-                filename = f"{package}.deb"
-                (repository / filename).touch()
-                stanzas.append(
-                    f"Package: {package}\nVersion: 1\nArchitecture: amd64\n"
-                    f"Filename: ./{filename}\n"
-                )
-            with gzip.open(repository / "Packages.gz", "wt", encoding="utf-8") as stream:
-                stream.write("\n".join(stanzas))
-            (repository / "repository.meta").write_text(
-                "schema_version=1\nos_id=ubuntu\nos_version=22.04\n"
-                "architecture=amd64\n",
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(ValueError, "os_version=22.04"):
-                upload.validate_flat_apt_repository(
-                    repository, "ubuntu-24.04/amd64"
-                )
-
-    def test_upload_offline_repository_needs_only_flat_apt_repository(self):
-        upload = load_module("tar_upload_no_npm_cache", ROOT / "tools/tar-for-upload.py")
-        with tempfile.TemporaryDirectory() as directory:
-            repository = Path(directory)
-            stanzas = []
-            for package in sorted(upload.REQUIRED_OFFLINE_PACKAGES):
-                filename = f"{package}.deb"
-                (repository / filename).touch()
-                stanzas.append(
-                    f"Package: {package}\nVersion: 1\nArchitecture: amd64\n"
-                    f"Filename: ./{filename}\n"
-                )
-            with gzip.open(repository / "Packages.gz", "wt", encoding="utf-8") as stream:
-                stream.write("\n".join(stanzas))
-            (repository / "repository.meta").write_text(
-                "schema_version=1\nos_id=ubuntu\nos_version=24.04\n"
-                "architecture=amd64\n",
-                encoding="utf-8",
-            )
-            upload.validate_flat_apt_repository(repository, "ubuntu-24.04/amd64")
-
     def test_load_auto_infra_precedes_configuration_generation(self):
         source = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
         main = source.split("def main(", 1)[1]
@@ -2065,8 +1675,11 @@ class TemplateContractTests(unittest.TestCase):
             self.assertEqual("auto", air_load.ztp_monitor_scope)
             self.assertEqual("auto", prod_load.ztp_monitor_scope)
             self.assertEqual(
-                "prod", load.parse_args([str(project), "--type", "prod"]).ztp_monitor_scope
+                "prod", load.parse_args([str(project), "--ztp-monitor-scope", "prod"]).ztp_monitor_scope
             )
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx_type:
+                load.parse_args([str(project), "--type", "prod"])
+            self.assertEqual(2, ctx_type.exception.code)
 
     def test_air_only_topology_nodes_join_active_dhcp_lease_and_ack(self):
         resolver = load_module(
@@ -7320,41 +6933,6 @@ class TransferContractTests(unittest.TestCase):
             self.assertTrue(self.contract.is_manual_backup_name(name), name)
         self.assertFalse(self.contract.is_manual_backup_name("01-global.yaml"))
         self.assertFalse(self.contract.is_manual_backup_name("Customer IP Assignment.xlsx"))
-
-    def test_scoped_ubuntu_2404_repository_contract_uses_isolated_fixtures(self):
-        upload = load_module(
-            "tar_upload_scoped_repository_contract",
-            ROOT / "tools/tar-for-upload.py",
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for arch in ("amd64", "arm64"):
-                repository = root / f"ubuntu-24.04/{arch}"
-                repository.mkdir(parents=True)
-                stanzas = []
-                for package in sorted(upload.REQUIRED_OFFLINE_PACKAGES):
-                    filename = f"{package}_1_{arch}.deb"
-                    (repository / filename).write_bytes(b"fixture")
-                    stanzas.append(
-                        f"Package: {package}\nVersion: 1\n"
-                        f"Architecture: {arch}\nFilename: ./{filename}\n"
-                    )
-                packages = "\n".join(stanzas)
-                (repository / "Packages").write_text(
-                    packages, encoding="utf-8"
-                )
-                with gzip.open(
-                    repository / "Packages.gz", "wt", encoding="utf-8"
-                ) as stream:
-                    stream.write(packages)
-                (repository / "repository.meta").write_text(
-                    "schema_version=1\nos_id=ubuntu\nos_version=24.04\n"
-                    f"architecture={arch}\n",
-                    encoding="utf-8",
-                )
-                upload.validate_flat_apt_repository(
-                    repository, f"ubuntu-24.04/{arch}"
-                )
 
 
 class OptimizeFeedbackContractTests(unittest.TestCase):

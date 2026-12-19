@@ -31,24 +31,21 @@ from unittest import mock
 
 from test_cases.module_loader import load_script
 from test_cases.test_deps_table import LINUX_312, RETIRED_LISTS, run_deps, write_fake_python
-from test_cases.test_issue_tracker_engine_runtime import CONTAINER_PYTHON, cron_function
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = "infra/docker/requirements-issue-tracker-engine.txt"
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
+ENGINE = "infra/requirements-issue-tracker-engine.txt"
 IBSW = "infra/requirements-ibsw-upgrade.txt"
 IBSW_MACOS = "infra/requirements-ibsw-upgrade-macos-cp39.txt"
 TABLE = "infra/dependencies.json"
 NEW_FILES = ("infra/deps.py", TABLE, ENGINE, IBSW, IBSW_MACOS)
-INSTALL = ("/opt/http-ztp/venv/bin/python -m pip install --only-binary=:all: --no-deps --require-hashes "
-           "-r /opt/http-ztp/source-tree/")
-GATE = "/opt/http-ztp/venv/bin/python /opt/http-ztp/source-tree/infra/docker/activate.py "
 
 
 class DependencyTableWorkflowTests(unittest.TestCase):
     def test_installed_cabletracker_venv_is_the_engine_cron_selects(self):
         with tempfile.TemporaryDirectory(prefix="deps-cron-") as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             home = base / "home"
             home.mkdir()
             fake = write_fake_python(base)
@@ -63,61 +60,61 @@ class DependencyTableWorkflowTests(unittest.TestCase):
             recorder = base / "bin/python3"
             recorder.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_ARGS"\n', encoding="utf-8")
             recorder.chmod(0o755)
-            sync = base / "issue-tracker-sync.py"
+            sync = base / "monitor/issue-tracker/issue-tracker-sync.py"
+            sync.parent.mkdir(parents=True, exist_ok=True)
             sync.write_text("# placeholder\n", encoding="utf-8")
-            harness = "\n".join([
-                'log() { :; }',
-                f'ISSUE_TRACKER_SYNC="{sync}"',
-                cron_function().replace(CONTAINER_PYTHON, str(base / "no-image/venv/bin/python")),
-                "issue_tracker_sync ib",
-            ]) + "\n"
-            result = subprocess.run(["/bin/bash", "-c", harness], stdin=subprocess.DEVNULL, capture_output=True,
-                                    text=True, timeout=30,
-                                    env={"PATH": f"{base / 'bin'}:/usr/bin:/bin", "HOME": str(home),
-                                         "TEST_ARGS": str(base / "args")})
+            (base / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
+            driver = (
+                "import importlib.util, sys\n"
+                "from pathlib import Path\n"
+                "spec = importlib.util.spec_from_file_location('cc_wf', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "sys.modules[spec.name] = mod\n"
+                "spec.loader.exec_module(mod)\n"
+                "base_root = Path(sys.argv[2])\n"
+                "runner = mod.CollectorRun(mod.ParsedCollectorArgs(entry_path=str(base_root / 'ethernet/monitor/cron.sh')))\n"
+                "runner.log = lambda _m: None\n"
+                "runner.issue_tracker_sync('ib', container_python=str(base_root / 'no-image/venv/bin/python'))\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", driver, str(COLLECTOR_PY), str(base)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                env={"PATH": f"{base / 'bin'}:/usr/bin:/bin", "HOME": str(home), "TEST_ARGS": str(base / "args")},
+            )
             self.assertEqual(0, result.returncode, result.stderr)
             args = (base / "args").read_text(encoding="utf-8").splitlines()
             self.assertEqual(str(home / ".venvs/http/cabletracker/bin/python"),
                              args[args.index("--engine-python") + 1])
 
-    def test_image_installs_the_engine_list_before_its_gate_and_couples_it(self):
-        text = (ROOT / "infra/docker/Dockerfile").read_text(encoding="utf-8")
-        lines = text.splitlines()
-        engine_install = INSTALL + ENGINE
-        engine_gate = GATE + "verify-issue-tracker-engine-runtime"
-        for command in (engine_install, engine_gate):
-            self.assertEqual(1, text.count(command), command)
-            self.assertIn("    && " + command + " \\", lines)
-        toplevel = "-r /opt/http-ztp/source-tree/requirements-container-top-level.lock"
-        self.assertLess(text.index(toplevel), text.index(engine_install))
-        self.assertLess(text.index(engine_install), text.index(GATE + "verify-python-runtime "))
-        self.assertLess(text.index(GATE + "verify-python-runtime "), text.index(engine_gate))
-        # REQ7 retirement step 3b (2026-10-24): the engine list is the image's only Issue Tracker list; the two
-        # old REQ7 locks and their build-time gates are gone from the image and from activate.py.
-        for retired in (*RETIRED_LISTS, "verify-req7-python-runtime", "verify-req7-cable-python-runtime"):
-            self.assertNotIn(retired, text)
-        activate = load_script("deps_workflow_activate", ROOT / "infra/docker/activate.py")
-        [action] = [item for item in activate.parser()._actions if item.dest == "action"]
-        self.assertIn("verify-issue-tracker-engine-runtime", action.choices)
-        self.assertEqual([], sorted(choice for choice in action.choices if "req7" in choice))
-        self.assertEqual([], sorted(path for path in activate.IMAGE_COUPLED_SOURCE_PATHS if "req7" in path))
-        self.assertEqual(ENGINE, activate.ISSUE_TRACKER_ENGINE_REQUIREMENTS)
-        self.assertIn(ENGINE, activate.IMAGE_COUPLED_SOURCE_PATHS)
-        # The table itself and the native-only ibsw list are not image-coupled: editing them must not
-        # force an image rebuild.
-        self.assertNotIn(TABLE, activate.IMAGE_COUPLED_SOURCE_PATHS)
-        self.assertNotIn(IBSW, activate.IMAGE_COUPLED_SOURCE_PATHS)
-        self.assertNotIn(IBSW_MACOS, activate.IMAGE_COUPLED_SOURCE_PATHS)
-        image_paths = set(activate.image_source_paths(ROOT))
-        for relative in NEW_FILES:
-            self.assertIn(relative, image_paths)
+    def test_engine_list_and_table_cover_engine_imports_without_retired_locks(self):
+        deps = load_script("deps_workflow_engine_check", ROOT / "infra/deps.py")
+        table = deps.load_table(ROOT)
+        for retired in RETIRED_LISTS:
+            self.assertFalse((ROOT / retired).exists(), retired)
+            self.assertNotIn(retired, table["requirement_files"])
+        probe = tuple(table["python_sets"]["issue-tracker-engine"]["import_probe"])
+        third_party = ("google", "googleapiclient", "google_auth_httplib2", "httplib2", "httpx", "requests", "openai")
+        engine_modules = set()
+        for relative in (
+            "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
+            "monitor/issue-tracker/format_precheck.py",
+        ):
+            for node in ast.walk(ast.parse((ROOT / relative).read_bytes())):
+                if isinstance(node, ast.Import):
+                    engine_modules.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    engine_modules.add(node.module)
+        engine_modules = {name for name in engine_modules if name.split(".")[0] in third_party}
+        self.assertTrue(engine_modules)
+        for module in sorted(engine_modules):
+            self.assertTrue(any(entry == module or entry.startswith(module + ".") for entry in probe), module)
 
     def test_table_venv_paths_are_the_ones_cron_and_upgrade_use(self):
         deps = load_script("deps_workflow_deps", ROOT / "infra/deps.py")
         table = deps.load_table(ROOT)
         cabletracker = table["targets"]["venv-cabletracker"]
         self.assertEqual(ENGINE, cabletracker["requirements"])
-        self.assertIn("$HOME/" + cabletracker["path"][2:] + "/bin/python", cron_function())
+        self.assertIn(cabletracker["path"][2:] + "/bin/python", COLLECTOR_PY.read_text(encoding="utf-8"))
         upgrade_paths = deps.module_constant(ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py", "_RUNTIME_VENV_PATHS")
         self.assertEqual(table["targets"]["venv-ibsw-upgrade"]["path"], upgrade_paths[0])
         self.assertEqual(IBSW, table["targets"]["venv-ibsw-upgrade"]["requirements"])
@@ -132,11 +129,7 @@ class DependencyTableWorkflowTests(unittest.TestCase):
         self.assertEqual([], sorted(row["item"] for row in rows if "f01" in row["item"]),
                          "the retired f01 lock and pins are no longer checked (v3.1.10 H2, guide :412)")
         for expected in (
-            "infra/docker/activate.py::ISSUE_TRACKER_ENGINE_IMPORTS",
-            "infra/docker/activate.py::CONTAINER_TOPLEVEL_REQUIREMENTS",
-            "infra/docker/Dockerfile::apt-get install",
             "infra/infra-setup.py::MGMT_CACHE_PACKAGES",
-            "tools/tar-for-upload.py::REQUIRED_OFFLINE_PACKAGES",
             "tools/ibsw_upgrade_observer.py::SSH_RUNTIME_PINS",
             "infiniband/bringup/xdr-upgrade/upgrade.py::_RUNTIME_VENV_PATHS",
             "DAY0-Prepare/11-load.py::MACOS_GENERATION_MODULES",
@@ -198,18 +191,17 @@ def outside_optional_upgrade_commands(manual):
 
 
 class DependencyDocumentationTests(unittest.TestCase):
-    """The operator-facing statements that cron.sh, deps.py and the image actually implement."""
+    """The operator-facing statements that cron, deps.py and the manual actually implement."""
 
     def setUp(self):
         self.table = json.loads((ROOT / TABLE).read_text(encoding="ascii"))
-        self.docker = section((ROOT / "infra/docker/README.md").read_text(encoding="utf-8"), "### 镜像内 Python 依赖")
         self.card = section((ROOT / "test_cases/REAL_ENVIRONMENT.md").read_text(encoding="utf-8"),
                             "## TC-REAL-DEPS-ENGINE-IMAGE-001")
         self.issue_tracker = (ROOT / "monitor/issue-tracker/README.md").read_text(encoding="utf-8")
-        self.cron = cron_function()
+        self.collector_src = COLLECTOR_PY.read_text(encoding="utf-8")
 
     def test_the_native_engine_venv_belongs_to_the_user_who_runs_11_load(self):
-        # S1: setup and load install no crontab; the worker started by 11-load.py runs cron.sh.
+        # S1: setup and load install no crontab; the worker started by 11-load.py runs collector-cron.py.
         installed_by = self.table["targets"]["venv-cabletracker"]["installed_by"]
         self.assertIn("11-load.py", installed_by)
         self.assertNotIn("crontab", installed_by)
@@ -218,26 +210,10 @@ class DependencyDocumentationTests(unittest.TestCase):
                 self.assertIn("执行 11-load.py 的用户", text)
                 self.assertNotIn("运行 cron 的那个用户", text)
                 self.assertNotIn("crontab 运行", text)
-        self.assertIn("11-load.py", self.cron)
-        self.assertNotIn("the user this cron runs as", self.cron)
-
-    def test_every_docker_host_rebuilds_the_image_with_pypi_access_before_its_next_load(self):
-        # S3: activate.py is image-coupled and changed, so an old image refuses the new release.
-        for label, text in (("docker README", self.docker), ("card", self.card)):
-            with self.subTest(document=label):
-                self.assertIn("每台 Docker 主机", text)
-                self.assertIn("deploy.sh build", text)
-                self.assertIn("PyPI", text)
-                self.assertIn("拒绝", text)
-        self.assertNotIn("cron.sh 的在线同步会在 cronjob.log 里记 WARNING", self.docker)
-        self.assertNotIn("在此之前构建的镜像没有 httpx/openai，引擎在导入阶段失败，cron 只记 WARNING", self.card)
-        self.assertNotIn("older images lack", self.cron)
-        self.assertIn("rebuild", self.cron)
+        self.assertIn(".venvs/http/cabletracker/bin/python", self.collector_src)
+        self.assertNotIn("the user this cron runs as", self.collector_src)
 
     def test_full_proof_machine_no_longer_needs_the_ibsw_venv(self):
-        # v3.1.10 H2 (guide :418 "去掉 macOS ibsw-upgrade venv 前置"; OD-2 = A, 04 Q-124; 待owner决定 Q21 A: the
-        # macOS venv existed only for the F01 SDK identity tests): the formal proof on /usr/bin/python3 no longer
-        # asks for ~/.venvs/http/ibsw-upgrade.  upgrade.py keeps the venv (the native venv steps below).
         readme = (ROOT / "test_cases/README.md").read_text(encoding="utf-8")
         proof_manual = outside_optional_upgrade_commands(manual_hand_written())
         self.assertIsNotNone(proof_manual, "keep the separately labelled optional Native operator commands")
@@ -247,15 +223,13 @@ class DependencyDocumentationTests(unittest.TestCase):
                            "全量证明机器的前置条件", "@sdk_identity_test", "F01"):
                 with self.subTest(document=label, phrase=phrase):
                     self.assertNotIn(phrase, text)
-        # The dependency table and deps.py no longer tie the venv to F01 or the full proof.  (infra/docker/README.md
-        # is byte-pinned by test_ztp_container_runtime and Docker items wait for v3.1.22, so it is not edited here.)
         for relative in (TABLE, "infra/deps.py"):
             text = (ROOT / relative).read_text(encoding="utf-8")
             for phrase in ("F01", "full proof", "full-proof"):
                 with self.subTest(document=relative, phrase=phrase):
                     self.assertNotIn(phrase, text)
 
-    def test_manual_and_docker_readme_carry_the_native_venv_steps(self):
+    def test_manual_carries_the_native_venv_steps(self):
         # S6: the hand-written part of the user manual, not only the generated catalog.
         required = (
             "python3 infra/deps.py check",
@@ -265,10 +239,10 @@ class DependencyDocumentationTests(unittest.TestCase):
             "~/.venvs/http/ibsw-upgrade",
             "11-load.py",
         )
-        for label, text in (("user manual", manual_hand_written()), ("docker README", self.docker)):
-            for phrase in required:
-                with self.subTest(document=label, phrase=phrase):
-                    self.assertIn(phrase, text)
+        text = manual_hand_written()
+        for phrase in required:
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
 
 
 if __name__ == "__main__":

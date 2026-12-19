@@ -670,7 +670,7 @@ class MainFlowTests(unittest.TestCase):
         self.assertIn("already synced", text)
         self.assertEqual(1, len(self.engine_calls()))
 
-        code, text = self.run_main("--force")
+        code, text = self.run_main("--resync")
         self.assertEqual(0, code, text)
         self.assertEqual(2, len(self.engine_calls()))
 

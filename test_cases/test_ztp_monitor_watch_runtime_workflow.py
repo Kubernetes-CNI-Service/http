@@ -45,10 +45,6 @@ LOAD = load_script(
     "ztp_monitor_watch_workflow_load",
     ROOT / "DAY0-Prepare/11-load.py",
 )
-ACTIVATE = load_script(
-    "ztp_monitor_watch_workflow_activate",
-    ROOT / "infra/docker/activate.py",
-)
 HTML = load_script(
     "ztp_monitor_watch_workflow_html",
     ROOT / "monitor/generate-monitor-html.py",
@@ -301,35 +297,6 @@ class MonitorWatchRuntimeWorkflowTests(unittest.TestCase):
                     self.assertEqual("healthy", state["state"])
                     self.assertEqual(0, state["consecutive_failures"])
 
-    def test_permanent_failure_does_not_depend_on_backend_restart_policy(self):
-        supervisor = (ROOT / "infra/docker/supervisord.conf").read_text(
-            encoding="utf-8"
-        )
-        monitor_section = supervisor.split("[program:ztp-monitor]", 1)[1].split(
-            "[program:", 1,
-        )[0]
-        self.assertIn("autorestart=true", monitor_section)
-        self.assertIn("startsecs=3", monitor_section)
-        self.assertIn("startretries=3", monitor_section)
-        self.assertIn("stdout_logfile_maxbytes=20MB", monitor_section)
-        self.assertIn("stdout_logfile_backups=5", monitor_section)
-
-        native_source = (ROOT / "DAY0-Prepare/11-load.py").read_text(
-            encoding="utf-8"
-        )
-        native_start = native_source.split("def start_ztp_monitor(", 1)[1].split(
-            "\ndef ", 1,
-        )[0]
-        self.assertIn("start_new_session=True", native_start)
-        self.assertIn("ztp-monitor-background.log", native_source)
-        native_units = [
-            path for path in ROOT.rglob("*.service")
-            if "12-ztp-monitor.py" in path.read_text(
-                encoding="utf-8", errors="replace",
-            )
-        ]
-        self.assertFalse(native_units)
-        self.assertFalse(list(ROOT.rglob("*.timer")))
 
     def test_unhealthy_banner_preserves_and_labels_last_good_report(self):
         status = {
@@ -656,78 +623,8 @@ class MonitorWatchRuntimeWorkflowTests(unittest.TestCase):
             self.assertTrue(lock_file.exists())
             self.assertEqual(0o600, lock_file.stat().st_mode & 0o777)
 
-    def test_container_pid_writer_uses_the_same_shared_lock_protocol(self):
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "ztp-monitor.pid"
-            events = []
 
-            @contextmanager
-            def locked(path):
-                self.assertEqual(pid_file, path)
-                events.append("lock-enter")
-                yield
-                events.append("lock-exit")
 
-            runtime = SimpleNamespace(
-                monitor_pid_lock=locked,
-                write_monitor_pid_record_locked=lambda path, pid: events.append(
-                    ("publish", path, pid)
-                ),
-            )
-            with mock.patch.object(ACTIVATE.os, "chown", side_effect=lambda *_: events.append("chown")):
-                ACTIVATE._write_worker_pid(pid_file, runtime_backend=runtime)
-            self.assertEqual("lock-enter", events[0])
-            self.assertEqual(("publish", pid_file, os.getpid()), events[1])
-            self.assertEqual("chown", events[2])
-            self.assertEqual("lock-exit", events[3])
-
-    def test_container_pid_lock_failure_precedes_publish_and_chown(self):
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "ztp-monitor.pid"
-            publish = mock.Mock()
-
-            @contextmanager
-            def failed_lock(_path):
-                raise OSError("injected container PID lock failure")
-                yield
-
-            runtime = SimpleNamespace(
-                monitor_pid_lock=failed_lock,
-                write_monitor_pid_record_locked=publish,
-            )
-            with mock.patch.object(ACTIVATE.os, "chown") as chown, \
-                    self.assertRaises(OSError):
-                ACTIVATE._write_worker_pid(pid_file, runtime_backend=runtime)
-            publish.assert_not_called()
-            chown.assert_not_called()
-            self.assertFalse(pid_file.exists())
-
-    def test_container_post_replace_fsync_failure_has_no_pid_or_chown(self):
-        with tempfile.TemporaryDirectory() as directory:
-            pid_file = Path(directory) / "ztp-monitor.pid"
-            runtime_module = sys.modules[LOAD.monitor_pid_lock.__module__]
-            real_fsync = os.fsync
-            fsync_calls = 0
-
-            def fail_parent(descriptor):
-                nonlocal fsync_calls
-                fsync_calls += 1
-                if fsync_calls == 2:
-                    self.assertEqual(
-                        f"{os.getpid()}\n", pid_file.read_text(encoding="ascii"),
-                    )
-                    raise OSError("injected container PID parent fsync failure")
-                return real_fsync(descriptor)
-
-            with mock.patch.object(
-                runtime_module.os, "fsync", side_effect=fail_parent,
-            ), mock.patch.object(ACTIVATE.os, "chown") as chown, \
-                    self.assertRaises(OSError):
-                ACTIVATE._write_worker_pid(
-                    pid_file, runtime_backend=runtime_module,
-                )
-            chown.assert_not_called()
-            self.assertFalse(pid_file.exists())
 
 
 if __name__ == "__main__":

@@ -48,7 +48,10 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 if str(ROOT) not in sys.path:   # M4 by package name (P3b :162; v3.1.7 H10a-O9 (a))
     sys.path.insert(0, str(ROOT))
-from tools.device_identity import same_device, short_key  # noqa: E402
+from tools.device_identity import normalize_sn, same_device, short_key  # noqa: E402
+import tools.cli_args as cli_args  # noqa: E402
+import tools.devices_csv as devices_csv  # noqa: E402
+import tools.hostname_ranges as hostname_ranges  # noqa: E402
 from ztp_service_runtime import (  # noqa: E402
     RUNTIME_BACKEND_ENV,
     RuntimeContractError,
@@ -964,22 +967,75 @@ def device_in_scope(device: dict[str, Any], scope: str) -> bool:
     )
 
 
+def _csv_device_fallback_records(project: Path) -> list[dict[str, Any]]:
+    csv_path = project / "02-devices_config.csv"
+    if not csv_path.is_file():
+        return []
+    try:
+        rows = devices_csv.read_columns(csv_path, strict_config_method=False)
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if r.type in NON_SWITCH_TYPES:
+            continue
+        out.append({
+            "hostname": r.hostname,
+            "type": r.type,
+            "ip": r.eth0_ip,
+            "mac": r.eth0_mac,
+            "mac_plain": r.eth0_mac.replace(":", ""),
+            "sn": r.sn,
+            "unbound_identity": False,
+            "identity_pending": not r.has_ztp_identity,
+        })
+    return out
+
+
 def select_devices(
-    report: dict[str, Any], hostnames: list[str], scope: str,
+    report: dict[str, Any],
+    hostnames: list[str],
+    scope: str,
+    *,
+    project: Optional[Path] = None,
+    devices_expr: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     devices = [
-        item for item in report.get("devices", [])
+        dict(item) for item in report.get("devices", [])
         if isinstance(item, dict)
         and str(item.get("type") or "").strip().casefold() not in NON_SWITCH_TYPES
     ]
+    if project is not None:
+        csv_rows = _csv_device_fallback_records(project)
+        by_skey = {short_key(str(d.get("hostname") or "")): d for d in devices if d.get("hostname")}
+        for crow in csv_rows:
+            skey = short_key(crow["hostname"])
+            if skey in by_skey:
+                if crow.get("sn") and not by_skey[skey].get("sn"):
+                    by_skey[skey]["sn"] = crow["sn"]
+            else:
+                devices.append(crow)
+
+    scoped_devices = [item for item in devices if device_in_scope(item, scope)]
+    if devices_expr:
+        try:
+            selector = hostname_ranges.parse_selector(devices_expr, option="--devices")
+            matched_names = hostname_ranges.select(
+                selector, [str(item.get("hostname") or "") for item in scoped_devices if item.get("hostname")],
+            )
+        except hostname_ranges.SelectorError as exc:
+            raise DiagnosticError(str(exc)) from exc
+        if len(matched_names) > MAX_HOSTS:
+            raise DiagnosticError(f"--devices 最多选择 {MAX_HOSTS} 台交换机（当前匹配 {len(matched_names)} 台）")
+        hostnames = list(matched_names)
+
     selected = []
     for hostname in hostnames:
         if not SAFE_HOSTNAME.fullmatch(hostname):
             raise DiagnosticError(f"unsafe hostname: {hostname!r}")
         matches = [   # I-007 rules 4, 5 (N6): by short name, exactly one
-            item for item in devices
+            item for item in scoped_devices
             if same_device(str(item.get("hostname") or ""), hostname)
-            and device_in_scope(item, scope)
         ]
         if len(matches) != 1:
             raise DiagnosticError(
@@ -1417,6 +1473,9 @@ printf '__IDENTITY_BEGIN__\n'
 hostname -s 2>/dev/null || true
 cat /sys/class/net/eth0/address 2>/dev/null || true
 cat /sys/class/net/eth1/address 2>/dev/null || true
+sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}')
+[ -n "$sn_v" ] || sn_v=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}')
+printf '%s\n' "$sn_v"
 printf '__IDENTITY_END__\n'
 printf '__STATE_BEGIN__\n'
 date -Is 2>/dev/null || date
@@ -1615,11 +1674,12 @@ def collect_live_device(
         return
     device_type = str(device.get("type") or "").casefold()
     user = "admin" if device_type in {"ib", "nvl"} else "cumulus"
+    expected_sn = str(device.get("sn") or "").strip().upper()
     attempts = []
     for address in candidates:
         interface, expected_mac = _device_identity(device, address)
-        if not expected_mac:
-            builder.warn(f"{hostname}: no expected management MAC; live SSH refused")
+        if not expected_mac and not expected_sn:
+            builder.warn(f"{hostname}: no expected management MAC or SN; live SSH refused")
             return
         argv = [
             "ssh", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no",
@@ -1638,16 +1698,25 @@ def collect_live_device(
             "eth0": normalize_mac(identity_lines[1] if len(identity_lines) > 1 else ""),
             "eth1": normalize_mac(identity_lines[2] if len(identity_lines) > 2 else ""),
         }
+        raw_remote_sn = identity_lines[3].strip() if len(identity_lines) > 3 else ""
+        try:
+            remote_sn = normalize_sn(raw_remote_sn, allow_empty=True)
+        except ValueError:
+            remote_sn = ""
         exact_host = same_device(remote_hostname, hostname)
-        exact_mac = remote_macs.get(interface) == expected_mac
+        exact_mac = (remote_macs.get(interface) == expected_mac) if expected_mac else True
+        exact_sn = (bool(remote_sn) and remote_sn == expected_sn) if (not expected_mac and expected_sn) else (
+            (not remote_sn or remote_sn == expected_sn) if expected_sn else True
+        )
         attempts.append({
             "address": address, "interface": interface,
             "returncode": result["returncode"], "timed_out": result["timed_out"],
             "remote_hostname": remote_hostname,
             "remote_macs": remote_macs,
-            "hostname_match": exact_host, "mac_match": exact_mac,
+            "remote_sn": remote_sn,
+            "hostname_match": exact_host, "mac_match": exact_mac, "sn_match": exact_sn,
         })
-        if result["returncode"] != 0 or not exact_host or not exact_mac:
+        if result["returncode"] != 0 or not exact_host or not exact_mac or not exact_sn:
             continue
         base = f"devices/{safe_component(hostname)}"
         state_text = marker(result["output"], "STATE")
@@ -2103,62 +2172,91 @@ def create_archive(
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description="收集 ZTP/DHCP/Apache/monitor 安全脱敏排错包（只读）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例:\n"
-            "  sudo python3 tools/collect-ztp-diagnostics.py -p 2099-example-site --air\n"
+            "  sudo python3 tools/collect-ztp-diagnostics.py -p 2099-example-site --scope air\n"
             "  sudo python3 tools/collect-ztp-diagnostics.py -p 2099-example-site "
-            "--air --host SITE01-OOB-Leaf02\n"
-            "未指定 --host 时只收管理服务器证据；指定 host 才尝试只读 BatchMode SSH。"
+            "--scope prod --devices 'leaf[01-04]'\n"
+            "未指定 --host / --devices 时只收管理服务器证据；指定目标设备才尝试只读 BatchMode SSH。"
         ),
     )
-    parser.add_argument("-p", "--project", required=True, help="DAY0-Prepare 项目名或路径")
+    cli_args.reject_retired_flag(parser, "--type", replacement="--scope")
+    cli_args.reject_retired_flag(parser, "--since", replacement="--since-minutes")
+
+    cli_args.add_project_arg(parser, required=False)
     scope_group = parser.add_mutually_exclusive_group()
-    scope_group.add_argument("--air", action="store_true", help="AIR 环境")
-    scope_group.add_argument("--prod", action="store_true", help="Production 环境")
     scope_group.add_argument(
-        "--type", choices=("air", "prod"), dest="scope_type",
-        help="选择 AIR 或 Production 环境；等价于 --air 或 --prod",
+        "--air", action="store_true",
+        help="仅收集 AIR 仿真环境证据（等价于 --scope air）。取值格式：布尔开关。默认范围 all。约束：与 --prod/--scope 互斥。",
     )
-    parser.add_argument("--host", action="append", default=[], help="精确 hostname，可重复")
+    scope_group.add_argument(
+        "--prod", action="store_true",
+        help="仅收集 Production 生产环境证据（等价于 --scope prod）。取值格式：布尔开关。默认范围 all。约束：与 --air/--scope 互斥。",
+    )
+    scope_group.add_argument(
+        "--scope", choices=("air", "prod"), dest="scope_type",
+        help=cli_args.format_param_help(cli_args.CLI_PARAMETER_SPECS["scope"], choices=("air", "prod")),
+    )
+    parser.add_argument(
+        "--host", action="append", default=[],
+        help=f"指定精确目标交换机 hostname（可重复传入，上限 {MAX_HOSTS} 台）。取值格式：安全主机名字符串。默认不采远端设备。约束：与 --devices 互斥，需明确 --scope prod/air。",
+    )
+    cli_args.add_devices_arg(
+        parser, dest="devices",
+        help_extra=f"上限 {MAX_HOSTS} 台；与 --host 互斥，且必须明确指定 --scope prod 或 --scope air（或 --prod / --air）。",
+    )
     parser.add_argument(
         "--server-only", action="store_true",
-        help="即使指定 --host 也只抽取已有服务端证据，不进行 SSH",
+        help="即使指定 --host 或 --devices 也仅抽取本地服务端已有证据，不发起 SSH。取值格式：布尔开关。默认关闭。约束：纯本地只读。",
     )
-    parser.add_argument(
-        "--since-minutes", type=int, default=1440,
-        help="服务日志窗口，1..10080 分钟（默认 1440）",
+    cli_args.add_since_minutes_arg(
+        parser, default=1440, min_value=1, max_value=10080, dest="since_minutes",
     )
-    parser.add_argument(
-        "--output-dir", help="归档目录；默认 /var/tmp/ztp-diagnostics（必须在 DocumentRoot 外）",
+    cli_args.add_output_dir_arg(
+        parser, dest="output_dir",
+        help_extra="默认 /var/tmp/ztp-diagnostics（必须位于 Apache DocumentRoot 之外且权限 0700）。",
     )
     parser.add_argument(
         "--identity",
-        help=("可选 SSH 私钥路径；只读取，绝不打包（默认：操作员不是 root 时取操作员家目录的 "
-              ".ssh/id_ed25519，否则不指定）"),
+        help=("可选 SSH 私钥文件路径。取值格式：私钥路径。默认取操作员 ~/.ssh/id_ed25519（root 时不指定）。"
+              "约束：仅只读建连，绝不打包私钥内容。"),
     )
     parser.add_argument(
         "--known-hosts",
-        help=("只读 known_hosts；不会接受或删除 host key（默认：操作员家目录的 .ssh/known_hosts；"
-              "无法判定操作员时 /root/.ssh/known_hosts）"),
+        help=("只读 SSH known_hosts 文件路径。取值格式：文件路径。默认取操作员 ~/.ssh/known_hosts（回退 /root/.ssh/known_hosts）。"
+              "约束：严格校验主机指纹，不接受或删除条目。"),
     )
+    cli_args.add_json_arg(parser)
     args = parser.parse_args(argv)
-    if not 1 <= args.since_minutes <= 10080:
-        parser.error("--since-minutes 必须在 1..10080")
+    if args.host and args.devices:
+        parser.error("--host 与 --devices 互斥，禁止同时指定")
+    if args.devices:
+        try:
+            sel = hostname_ranges.parse_selector(args.devices, option="--devices", allow_all=False)
+            literal_est = [pat[0] for pat in sel.patterns if "[" not in pat[0] and "*" not in pat[0]]
+            if len(literal_est) > MAX_HOSTS:
+                parser.error(f"--devices 最多 {MAX_HOSTS} 台")
+        except hostname_ranges.SelectorError as exc:
+            parser.error(str(exc))
     if len(args.host) > MAX_HOSTS:
         parser.error(f"--host 最多 {MAX_HOSTS} 台")
     if len(args.host) != len(set(args.host)):
         parser.error("--host 不得重复")
     args.scope = "air" if args.air else "prod" if args.prod else args.scope_type or "all"
-    if args.host and args.scope == "all":
-        parser.error("指定 --host 时必须明确 --air 或 --prod")
+    if (args.host or args.devices) and args.scope == "all":
+        parser.error("指定 --host 或 --devices 时必须明确 --scope prod/air（或 --prod / --air）")
+    if not args.project:
+        try:
+            from tools import project_loader
+            resolved_proj = project_loader.resolve_project_dir(caller_file=__file__, http_root=ROOT)
+            args.project = str(resolved_proj)
+        except Exception as exc:
+            parser.error(f"未传 -p/--project 且无法解析当前激活项目：{exc}")
     # I-006 (owner 2026-10-27 scheme item 1): read the operator's ~/.ssh -- the switches trust the operator's key in
-    # way A.  The operator owns the active project.  Without it (a failed import of project_contract/PyYAML, an
-    # invalid pointer, no project, or an identity the rule refuses) the v3.1.1 defaults stay: this collector is
-    # for broken environments and must still start (http dev 2026-11-08).  Inside the Docker container (the
-    # supervisor backend deploy.sh sets) nothing changes: Docker stays v3.1.1 until stage 6 (owner 11-02).
+    # way A.  The operator owns the active project.
     known_hosts, identity = "/root/.ssh/known_hosts", None
     if os.environ.get(RUNTIME_BACKEND_ENV) != "supervisor":
         try:
@@ -2171,7 +2269,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             if resolution.refusal is not None:
                 print(f"[WARN] {resolution.refusal}；--known-hosts、--identity 用原默认值", file=sys.stderr)
             else:
-                print(f"[INFO] {resolution.banner}")
+                print(
+                    f"[INFO] {resolution.banner}",
+                    file=sys.stderr if getattr(args, "json", False) else sys.stdout,
+                )
                 if resolution.operator is not None:
                     ssh = Path(resolution.operator.home) / ".ssh"
                     known_hosts = str(ssh / "known_hosts")
@@ -2201,8 +2302,6 @@ def _main(argv: Optional[list[str]] = None) -> int:
             with _private_bound_child(output_root) as temporary:
                 with _private_bound_child(temporary, artifact_id) as staging:
                     builder = BundleBuilder(staging, artifact_id)
-                    # Like I-044's missing pointer: an invalid pointer, or a module the check cannot import, is
-                    # recorded as a warning and never a stop; without an active project there is no live SSH.
                     try:
                         active_project = runtime_active_project()
                     except ImportError as exc:
@@ -2212,16 +2311,27 @@ def _main(argv: Optional[list[str]] = None) -> int:
                         active_project = None
                         builder.warn(str(exc))
                     snapshot, report = load_latest_report(project)
-                    selected = select_devices(report, args.host, args.scope) if args.host else []
+                    selected = (
+                        select_devices(
+                            report,
+                            args.host,
+                            args.scope,
+                            project=project,
+                            devices_expr=getattr(args, "devices", None),
+                        )
+                        if (args.host or getattr(args, "devices", None))
+                        else []
+                    )
+                    selected_names = [str(item.get("hostname") or "") for item in selected]
                     collect_project_inputs(builder, project)
                     collect_runtime_files(builder, project)
                     collect_selected_published_configs(builder, selected, project)
-                    collect_selected_operation_metadata(builder, project, args.host)
+                    collect_selected_operation_metadata(builder, project, selected_names)
                     collect_server_commands(builder, args.since_minutes, project)
                     collect_public_key_fingerprints(builder)
                     collect_monitor_state(builder, project, snapshot, selected)
                     collect_switch_archives(
-                        builder, project, [str(item.get("hostname") or "") for item in selected],
+                        builder, project, selected_names,
                     )
                     if selected and not args.server_only:
                         if active_project != project:
@@ -2256,17 +2366,27 @@ def _main(argv: Optional[list[str]] = None) -> int:
                         "runtime_active_project_path": (
                             str(active_project) if active_project is not None else None
                         ),
-                        "scope": args.scope, "selected_hosts": args.host,
-                        "server_only": bool(args.server_only or not args.host),
+                        "scope": args.scope, "selected_hosts": selected_names,
+                        "server_only": bool(args.server_only or not selected_names),
                         "since_minutes": args.since_minutes,
                     })
                     digest = create_archive(
                         staging, destination, artifact_id, output_root=output_root,
                     )
             output_root.assert_name_bound()
-            print(f"[OK] 诊断包：{destination}")
-            print(f"[OK] SHA256：{digest}")
-            print(f"[INFO] 安全复制示例：scp root@<ztp-server>:{destination} .")
+            if getattr(args, "json", False):
+                print(json.dumps({
+                    "archive": str(destination),
+                    "sha256": digest,
+                    "project": project.name,
+                    "scope": args.scope,
+                    "selected_hosts": selected_names,
+                    "warnings": list(builder.warnings),
+                }, ensure_ascii=False))
+            else:
+                print(f"[OK] 诊断包：{destination}")
+                print(f"[OK] SHA256：{digest}")
+                print(f"[INFO] 安全复制示例：scp root@<ztp-server>:{destination} .")
             return 2 if builder.warnings else 0
     except (DiagnosticError, OSError, ValueError, tarfile.TarError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

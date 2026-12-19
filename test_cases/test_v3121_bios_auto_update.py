@@ -1071,7 +1071,17 @@ class TestReqBiosAutoWorkflows(unittest.TestCase):
         )
         device = contract.InventoryDevice("sw01", "192.0.2.71", "02:00:00:00:00:47")
 
-        def run_isolated_step(nv_body: str, *, permit_payload: bytes = b"UNINSTALL_APPROVED\n"):
+        def run_isolated_step(
+            nv_body: str,
+            *,
+            permit_payload: bytes = (
+                b"UNINSTALL_APPROVED\n"
+                b"current_slot=1\n"
+                b"current_version=nvos-25.02.8008\n"
+                b"target_slot=2\n"
+                b"target_version=nvos-25.02.7002\n"
+            ),
+        ):
             with tempfile.TemporaryDirectory(prefix="a1-step-") as tmp:
                 base = Path(tmp).resolve()
                 switch_dir = base / "home" / "admin"

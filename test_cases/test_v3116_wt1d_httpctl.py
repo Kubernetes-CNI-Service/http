@@ -306,12 +306,7 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
         )
 
     def test_all_three_apache_sources_and_sha_pins_match_byte_for_byte(self) -> None:
-        docker_text = APACHE.APACHE_CONFIG.read_text(encoding="utf-8")
         native_text = APACHE.rendered_python_boundary("/srv/http-ztp")
-
-        self.assertEqual(EXPECTED_NO_STORE_POLICY, docker_text)
-        self.assertEqual(EXPECTED_BOUNDARY_SHA256, LOAD.APACHE_PUBLIC_BOUNDARY_SHA256)
-        self.assertEqual(EXPECTED_BOUNDARY_SHA256, APACHE.APACHE_CONFIG_SHA256)
         self.assertIn("# HTTP-ZTP-PUBLIC-BOUNDARY-V2", native_text)
         self.assertEqual(5, native_text.count(NO_STORE_DIRECTIVE))
 
@@ -320,59 +315,39 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
         self.assertNotIn(OLD_BOUNDARY_SHA256, teardown)
 
     def test_both_cgi_filesmatch_and_locationmatch_set_always_no_store(self) -> None:
-        for label, config, expected_count in (
-            ("docker", APACHE.APACHE_CONFIG.read_text(encoding="utf-8"), 3),
-            ("native-boundary", APACHE.rendered_python_boundary("/srv/http-ztp"), 5),
+        config = APACHE.rendered_python_boundary("/srv/http-ztp")
+        page, files, urls, url_pattern = _control_blocks(config)
+        self.assertEqual(5, config.count(NO_STORE_DIRECTIVE))
+        for scope_name, block in (
+            ("monitor.html", page),
+            ("cgi-filesmatch", files),
+            ("control-locationmatch", urls),
         ):
-            with self.subTest(source=label):
-                page, files, urls, url_pattern = _control_blocks(config)
-                self.assertEqual(expected_count, config.count(NO_STORE_DIRECTIVE))
-                for scope_name, block in (
-                    ("monitor.html", page),
-                    ("cgi-filesmatch", files),
-                    ("control-locationmatch", urls),
-                ):
-                    with self.subTest(scope=scope_name):
-                        self.assertEqual(1, block.count(NO_STORE_DIRECTIVE))
-                        self.assertIn('AuthName "HTTP ZTP Monitor Control"', block)
-                        if label == "docker":
-                            self.assertIn("Require user nvis cumulus", block)
-                        else:
-                            self.assertIn("Require user nvis", block)
-                self.assertIn(
-                    '        AcceptPathInfo Off\n        Header always set Cache-Control "no-store"\n',
-                    files,
-                )
-                self.assertIn(
-                    '    AcceptPathInfo Off\n    Header always set Cache-Control "no-store"\n',
-                    urls,
-                )
-                for endpoint in ("ztp-monitor", "switch-collection", "manual-ztp"):
-                    for prefix in (
-                        f"/monitor/control/{endpoint}",
-                        f"/cgi-bin/{endpoint}-control",
-                    ):
-                        for suffix in ("", "/", "/extra"):
-                            self.assertIsNotNone(re.fullmatch(url_pattern, prefix + suffix))
+            with self.subTest(scope=scope_name):
+                self.assertEqual(1, block.count(NO_STORE_DIRECTIVE))
+                self.assertIn('AuthName "HTTP ZTP Monitor Control"', block)
+                self.assertIn("Require user nvis", block)
+        self.assertIn(
+            '        AcceptPathInfo Off\n        Header always set Cache-Control "no-store"\n',
+            files,
+        )
+        self.assertIn(
+            '    AcceptPathInfo Off\n    Header always set Cache-Control "no-store"\n',
+            urls,
+        )
+        for endpoint in ("ztp-monitor", "switch-collection", "manual-ztp"):
+            for prefix in (
+                f"/monitor/control/{endpoint}",
+                f"/cgi-bin/{endpoint}-control",
+            ):
+                for suffix in ("", "/", "/extra"):
+                    self.assertIsNotNone(re.fullmatch(url_pattern, prefix + suffix))
 
     def test_load_verifies_new_boundary_and_rejects_missing_no_store_mutation(self) -> None:
         from types import SimpleNamespace
 
         supervisor = SimpleNamespace(name="supervisor")
         systemd = SimpleNamespace(name="systemd")
-        target = EXPECTED_NO_STORE_POLICY.encode("utf-8")
-        missing_files = target.replace(
-            b'        AcceptPathInfo Off\n        Header always set Cache-Control "no-store"\n',
-            b"        AcceptPathInfo Off\n",
-        )
-        missing_urls = target.replace(
-            b'    AcceptPathInfo Off\n    Header always set Cache-Control "no-store"\n',
-            b"    AcceptPathInfo Off\n",
-        )
-        old = missing_files.replace(
-            b'    AcceptPathInfo Off\n    Header always set Cache-Control "no-store"\n',
-            b"    AcceptPathInfo Off\n",
-        )
         native_target = APACHE.rendered_python_boundary(
             LOAD.HTTP_ROOT, ztp_url_prefix="/ztp",
         ).encode("utf-8")
@@ -385,34 +360,21 @@ class ControlNoStoreHttpctlTests(unittest.TestCase):
             with mock.patch.object(LOAD, "APACHE_PUBLIC_BOUNDARY_CONF", boundary), redirect_stdout(
                 io.StringIO()
             ):
-                boundary.write_bytes(target)
-                LOAD.verify_apache_publication_boundary(runtime_backend=supervisor)
-                for label, bad_payload in (
-                    ("old-v2", old),
-                    ("missing-filesmatch-no-store", missing_files),
-                    ("missing-locationmatch-no-store", missing_urls),
-                    ("appended-drift", target + b"# drift\n"),
-                ):
-                    with self.subTest(mutation=label):
-                        boundary.write_bytes(bad_payload)
-                        with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
-                            LOAD.verify_apache_publication_boundary(runtime_backend=supervisor)
-
                 boundary.write_bytes(native_target)
-                LOAD.verify_apache_publication_boundary(
-                    runtime_backend=systemd, ztp_url_prefix="/ztp",
-                )
+                LOAD.verify_apache_publication_boundary(runtime_backend=supervisor, ztp_url_prefix="/ztp")
+                LOAD.verify_apache_publication_boundary(runtime_backend=systemd, ztp_url_prefix="/ztp")
                 for label, bad_payload in (
-                    ("docker-static-on-native", target),
+                    ("docker-static-legacy", EXPECTED_NO_STORE_POLICY.encode("utf-8")),
                     ("native-missing-locationmatch-no-store", native_missing_no_store),
                     ("native-appended-drift", native_target + b"# drift\n"),
                 ):
                     with self.subTest(mutation=label):
                         boundary.write_bytes(bad_payload)
-                        with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
-                            LOAD.verify_apache_publication_boundary(
-                                runtime_backend=systemd, ztp_url_prefix="/ztp",
-                            )
+                        for backend_obj in (supervisor, systemd):
+                            with self.assertRaisesRegex(LOAD.LoadError, "不一致"):
+                                LOAD.verify_apache_publication_boundary(
+                                    runtime_backend=backend_obj, ztp_url_prefix="/ztp",
+                                )
 
 
 class ExplicitHttpOnlyReverseConvergenceTests(unittest.TestCase):
@@ -1156,18 +1118,10 @@ class LoopbackControlGuardAndProxyTests(unittest.TestCase):
         )
 
         package_common = load_script("wt1d_package_common", ROOT / "tools/_package_common.py")
-        sync_code = load_script("wt1d_sync_code", ROOT / "tools/sync-code.py")
-        activate = load_script("wt1d_docker_activate", ROOT / "infra/docker/activate.py")
-
-        self.assertNotIn(
-            "tools/monitor-loopback-proxy.py",
-            activate.image_source_paths(ROOT),
-        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             project = root / "DAY0-Prepare" / "fixture"
             project.mkdir(parents=True)
-            (root / "requirements-container-top-level.lock").write_text("Jinja2==3.1.6\n", encoding="utf-8")
             (root / "tools/lldp-analyze-tool").mkdir(parents=True)
             (root / "tools/ibdiagnet-analyze-tool").mkdir(parents=True)
             for name in ("monitor-loopback-proxy.py", "control-auth.py"):
@@ -1186,17 +1140,6 @@ class LoopbackControlGuardAndProxyTests(unittest.TestCase):
                 )
                 self.assertIsNone(selector(tarfile.TarInfo("./tools/monitor-loopback-proxy.py")))
                 self.assertIsNotNone(selector(tarfile.TarInfo("./tools/control-auth.py")))
-            with mock.patch.multiple(
-                sync_code,
-                ROOT=root,
-                DAY0=root / "DAY0-Prepare",
-                CODE_DIRECTORIES=("tools",),
-                DAY0_CODE_DIRECTORIES=(),
-            ), mock.patch.object(sync_code, "package_setup_managed_links", return_value=set()):
-                jobs = sync_code.build_jobs(project, "/synthetic/remote")
-                sources = {str(source.relative_to(root)) for job in jobs for source in job.sources}
-                self.assertNotIn("tools/monitor-loopback-proxy.py", sources)
-                self.assertIn("tools/control-auth.py", sources)
 
 
 if __name__ == "__main__":

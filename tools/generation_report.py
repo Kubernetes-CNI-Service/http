@@ -759,21 +759,46 @@ def inspect_generation_report(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("inspect",))
-    parser.add_argument("project", type=Path)
-    parser.add_argument("--json", action="store_true", help="print validated JSON")
+    try:
+        from tools import cli_args
+    except ModuleNotFoundError:
+        import cli_args  # type: ignore[no-redef]
+
+    parser = cli_args.create_parser(description=__doc__)
+    parser.add_argument(
+        "action", choices=("inspect",),
+        help="执行只读公钥发布报告校验动作。可选值：inspect。必填位置参数。约束：只读无副作用。",
+    )
+    proj_group = parser.add_mutually_exclusive_group()
+    proj_group.add_argument(
+        "project", nargs="?", type=Path, default=None,
+        help="指定要校验的 DAY0 项目目录路径。取值格式：目录路径。默认可通过 --project-dir 或活动项目解析。约束：与 --project-dir 互斥。",
+    )
+    cli_args.add_project_dir_arg(parser, dest="project_dir", mutex_group=proj_group)
+    cli_args.add_json_arg(parser)
     parser.add_argument(
         "--published-dir", type=Path,
         default=Path(__file__).resolve().parents[1] / "ztp/config/publickey",
-        help="published public-key directory (default: governed ZTP path)",
+        help="指定已发布的公钥目录路径。取值格式：目录路径。默认值：<HTTP_ROOT>/ztp/config/publickey。约束：只读校验软链与指纹。",
     )
     args = parser.parse_args(argv)
+    target_project = Path(args.project_dir).expanduser() if args.project_dir is not None else args.project
+    if target_project is None:
+        try:
+            try:
+                from tools import project_loader
+            except ModuleNotFoundError:
+                import project_loader  # type: ignore[no-redef]
+            target_project = project_loader.resolve_project_dir(
+                caller_file=__file__, http_root=Path(__file__).resolve().parents[1],
+            )
+        except Exception as exc:
+            parser.exit(2, f"generation report invalid: {exc}\n")
     try:
         # The CLI has no host role: it checks the report by its own shape.  The single management record
         # passes only while no laptop key is published; otherwise the two ordered records are required.
         report = inspect_generation_report(
-            args.project, published_dir=args.published_dir, laptop_key_optional=True,
+            target_project, published_dir=args.published_dir, laptop_key_optional=True,
         )
     except GenerationReportError as exc:
         parser.exit(2, f"generation report invalid: {exc}\n")

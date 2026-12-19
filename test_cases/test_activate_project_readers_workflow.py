@@ -187,15 +187,12 @@ class PointerReadersWorkflowTests(unittest.TestCase):
         download = sandbox.download_archive(archive)
         self.assertEqual(0, download.returncode, download.stdout)
         self.assertEqual({"site-q"}, archive_projects(archive))
-        preview = sandbox.upload_preview("site-q")
-        self.assertEqual(0, preview.returncode, preview.stdout)
-        members = preview_members(preview.stdout)
-        self.assertIn("./DAY0-Prepare/site-q/01-global.yaml", members)
-        self.assertIn("./DAY0-Prepare/site-q/02-devices_config.csv", members)
-        self.assertFalse([name for name in members if name.startswith("./DAY0-Prepare/site-p")])
-        # R-016 §7: neither the pointer nor setup's pointer-form links travel.
-        for relative in ("DAY0-Prepare/activate-project", "ztp/status", "infra/logs", "infiniband/ib.csv"):
-            self.assertNotIn("./" + relative, members)
+        with tarfile.open(archive, "r:gz") as dl_tar:
+            dl_members = {n.removeprefix("./") for n in dl_tar.getnames()}
+        self.assertIn("DAY0-Prepare/site-q/01-global.yaml", dl_members)
+        self.assertIn("DAY0-Prepare/site-q/02-devices_config.csv", dl_members)
+        self.assertFalse([name for name in dl_members if name.startswith("DAY0-Prepare/site-p")])
+        self.assertNotIn("DAY0-Prepare/activate-project", dl_members)
 
         # An invalid pointer is reported with its reason; load leaves the repair to setup.
         sandbox.point("missing")
@@ -207,17 +204,6 @@ class PointerReadersWorkflowTests(unittest.TestCase):
         self.assertNotEqual(0, refused.returncode)
         self.assertIn("activate-project -> missing", refused.stdout)
         self.assertFalse((sandbox.base / "refused.tar.gz").exists())
-
-        # sync-code takes the project explicitly; its jobs still leave the pointer and the links out.
-        sandbox.point("site-q")
-        sync = sandbox.module("tools/sync-code.py", "readers_workflow_sync")
-        with redirect_stdout(io.StringIO()):
-            jobs = sync.build_jobs(site_q, REMOTE_ROOT)
-        sources = {source for job in jobs for source in job.sources}
-        self.assertNotIn(sandbox.pointer, sources)
-        excluded = {(job.label, pattern) for job in jobs for pattern in job.excludes}
-        for label, pattern in (("code:ztp", "/status"), ("code:infra", "/logs"), ("code:infiniband", "/ib.csv")):
-            self.assertIn((label, pattern), excluded)
 
     def test_generation_report_reads_each_key_link_through_the_pointer(self):
         sandbox = self.sandbox()

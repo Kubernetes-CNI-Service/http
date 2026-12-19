@@ -335,20 +335,16 @@ class LoadRootAndLockTests(M3.SystemdLoadMainFixture, unittest.TestCase):
         self.assertIn("exactly one hard link", message)
         self.assertNotIn("另一个 load", message)
 
-    def test_lock_unfinished_finish_transaction_reports_it(self) -> None:
-        # 方案第 7 条: a pending finish transaction is reported as such, with its own text.
-        self._lock_path()
-        locks = sys.modules[LOAD.deployment_lock.__module__]
-        pending = locks.FinishStateError(
-            "finish transaction is pending for project demo; owner=t1; "
-            "use finish-project.py resume --transaction-id t1"
-        )
-        with mock.patch.object(locks, "assert_writer_allowed", side_effect=pending):
+    def test_lock_legacy_finish_pending_marker_reports_cleanup_hint(self) -> None:
+        lock = self._lock_path()
+        legacy_pending = lock.with_name("finish-pending.json")
+        legacy_pending.write_text('{"project":"demo"}\n', encoding="utf-8")
+        with mock.patch.object(LOAD, "LEGACY_FINISH_PENDING_PATH", legacy_pending):
             with self.assertRaises(LOAD.LoadError) as caught:
                 LOAD.acquire_deployment_lock(exclusive=True)
         message = str(caught.exception)
-        self.assertIn("finish 事务尚未完成", message)
-        self.assertIn("finish-project.py resume --transaction-id t1", message)
+        self.assertIn("finish-pending.json", message)
+        self.assertIn("http-doctor.py", message)
         self.assertNotIn("另一个 load", message)
 
 

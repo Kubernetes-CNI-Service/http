@@ -932,10 +932,13 @@ class EthPostCollectUnverifiedAndDualOutputWorkflowTests(unittest.TestCase):
             "tools/device_identity.py",
             "tools/log_rotation.py",
             "tools/deployment_lock.py",
-            "tools/finished_project_state.py",
             "tools/ztp_service_runtime.py",
             "tools/collection_archive.py",
             "tools/operator_identity.py",
+            "tools/cli_args.py",
+            "tools/devices_csv.py",
+            "tools/project_loader.py",
+            "tools/topology_miswire_attribution.py",
         ):
             dst = self.root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -943,15 +946,6 @@ class EthPostCollectUnverifiedAndDualOutputWorkflowTests(unittest.TestCase):
 
         (self.root / "ethernet/monitor/analyze-tool").symlink_to(
             "../../tools/lldp-analyze-tool/analyze_lldp.py"
-        )
-
-        # Redirect FINISH_STATE_ROOT inside staged finished_project_state.py so host /var/lib is untouched.
-        fps = self.root / "tools/finished_project_state.py"
-        fps_text = fps.read_text(encoding="utf-8")
-        fps.write_text(
-            fps_text
-            + f"\nFINISH_STATE_ROOT = Path({str(self.root / 'absent-finish-state')!r})\n",
-            encoding="utf-8",
         )
 
         self.project = self.root / "DAY0-Prepare/site-eth"
@@ -1161,21 +1155,17 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
             "tools/device_identity.py",
             "tools/log_rotation.py",
             "tools/deployment_lock.py",
-            "tools/finished_project_state.py",
             "tools/ztp_service_runtime.py",
             "tools/collection_archive.py",
             "tools/operator_identity.py",
+            "tools/cli_args.py",
+            "tools/devices_csv.py",
+            "tools/project_loader.py",
+            "tools/topology_miswire_attribution.py",
         ):
             dst = self.root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, dst)
-
-        fps = self.root / "tools/finished_project_state.py"
-        fps.write_text(
-            fps.read_text(encoding="utf-8")
-            + f"\nFINISH_STATE_ROOT = Path({str(self.root / 'absent-finish-state')!r})\n",
-            encoding="utf-8",
-        )
 
         project = self.root / "DAY0-Prepare/site-nvl"
         nvsw_info_dir = project / "99-output-monitor/nvlink/nvsw-info"

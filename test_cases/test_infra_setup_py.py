@@ -119,10 +119,14 @@ SH_OPTIONAL = ["apache2", "apache2-utils", "ssl-cert", "isc-dhcp-server"]
 SH_MODULES = ["auth_basic", "authn_file", "authn_core", "authz_user", "authz_core", "env", "alias", "cgid",
               "headers"]
 SH_CONTROL_AUTH_SHA = hashlib.sha256(CONTROL_AUTH.read_bytes()).hexdigest()
-LOAD_BOUNDARY_SHA = re.search(
-    r'APACHE_PUBLIC_BOUNDARY_SHA256 = \(\s*"([0-9a-f]{64})"',
-    (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")).group(1)
-DOCKER_BOUNDARY = (ROOT / "infra/docker/apache-ztp.conf").read_text(encoding="utf-8")
+_BOUNDARY_SPEC = importlib.util.spec_from_file_location(
+    "_infra_setup_boundary_mod", ROOT / "infra/apache/boundary.py",
+)
+assert _BOUNDARY_SPEC is not None and _BOUNDARY_SPEC.loader is not None
+_BOUNDARY_MOD = importlib.util.module_from_spec(_BOUNDARY_SPEC)
+_BOUNDARY_SPEC.loader.exec_module(_BOUNDARY_MOD)
+DYNAMIC_BOUNDARY = _BOUNDARY_MOD.render_apache_public_boundary("/srv/http-ztp")
+LOAD_BOUNDARY_SHA = hashlib.sha256(DYNAMIC_BOUNDARY.encode("utf-8")).hexdigest()
 
 
 FAKE_TOOL = r'''#!{python}
@@ -660,7 +664,7 @@ class InfraSetupPySourceContracts(unittest.TestCase):
         self.assertIn('Alias "/ztp/ztp.json" "/srv/http-ztp/ztp/ztp.json"', native_boundary)
         self.assertEqual(
             LOAD_BOUNDARY_SHA,
-            hashlib.sha256(DOCKER_BOUNDARY.encode("utf-8")).hexdigest(),
+            hashlib.sha256(native_boundary.encode("utf-8")).hexdigest(),
         )
 
     def test_pins_and_package_tables_match_the_shell_script(self):
@@ -698,7 +702,7 @@ class InfraSetupPySourceContracts(unittest.TestCase):
         self.assertNotRegex(source, r"[\"'\[]git[\"' ]")
         for dependency in ("deployment.lock", "prewrite", "deployment-source-manifest", "project_contract",
                            "DEPLOYMENT_WRITER", "import yaml"):
-            self.assertNotIn(dependency, source.replace(DOCKER_BOUNDARY, ""))
+            self.assertNotIn(dependency, source)
 
 
 PY_USAGE = SH_USAGE.replace(

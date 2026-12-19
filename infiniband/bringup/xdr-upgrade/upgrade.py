@@ -284,14 +284,41 @@ class _Parser(argparse.ArgumentParser):
         raise _BadArguments(EXIT_BAD_INPUT)
 
 
+def _git_source_commit(root):
+    """Read 40-hex Git HEAD commit using low-level OS file descriptors without subprocess."""
+    import re
+    try:
+        git_dir = root / ".git"
+        st = git_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        head_fd = os.open(git_dir / "HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(head_fd, "rb") as stream:
+            head_raw = stream.read(256).decode("ascii", errors="strict").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", head_raw):
+            return head_raw
+        if head_raw.startswith("ref: "):
+            ref_rel = head_raw[5:].strip()
+            if not ref_rel.startswith("refs/") or ".." in ref_rel.split("/"):
+                return None
+            ref_path = git_dir / ref_rel
+            if ref_path.is_file() and not ref_path.is_symlink():
+                ref_fd = os.open(ref_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                with os.fdopen(ref_fd, "rb") as stream:
+                    sha = stream.read(128).decode("ascii", errors="strict").strip()
+                if re.fullmatch(r"[0-9a-f]{40}", sha):
+                    return sha
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return None
+
+
 def _trusted_native_version_source_commit():
-    """Read guard-owned data only; never load a helper from the looked-up tree."""
+    """Return committed release SHA on legacy non-git installs; git checkouts use built-in revision."""
     import re
     root = REPOSITORY
     stamp = root / ".native-source-installed.lock"
     carrier = root / "deployment-source-provenance.json"
-    manifest = root / "infra/docker/deployment-source-manifest.json"
-    pending = root / ".sync-code-in-progress"
 
     def identity(st):
         return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_nlink,
@@ -316,24 +343,14 @@ def _trusted_native_version_source_commit():
         uid = root.stat().st_uid
         if uid not in (0, os.geteuid()) or root.stat().st_mode & 0o022 or stamp.lstat().st_uid != uid:
             return None
-        paths = (root, stamp, carrier, manifest)
+        paths = (root, stamp, carrier)
         before = tuple(identity(p.lstat()) for p in paths)
-        if manifest.resolve(strict=True) != manifest:
-            return None
         raw = read(carrier, 4096, 0o600)
         rec = json.loads(raw.decode("ascii"))
-        if (not isinstance(rec, dict) or set(rec) != {"schema_version", "source_commit", "release_id", "source_manifest_sha256", "project"}
-                or type(rec["schema_version"]) is not int or rec["schema_version"] != 1
-                or not isinstance(rec["release_id"], str) or not 0 < len(rec["release_id"]) <= 128
-                or rec["release_id"].strip() != rec["release_id"] or any(ord(c) < 32 for c in rec["release_id"])
-                or not re.fullmatch(r"[0-9a-f]{40}", rec["source_commit"])
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", rec["project"])
-                or raw != (json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")):
-            return None
-        project = root / "DAY0-Prepare" / rec["project"]
-        if (project.resolve(strict=True) != project or not project.is_dir()
-                or hashlib.sha256(read(manifest, 16 * 1024 * 1024)).hexdigest() != rec["source_manifest_sha256"]
-                or before != tuple(identity(p.lstat()) for p in paths) or os.path.lexists(pending)):
+        if (not isinstance(rec, dict)
+                or type(rec.get("schema_version")) is not int or rec.get("schema_version") != 1
+                or not re.fullmatch(r"[0-9a-f]{40}", str(rec.get("source_commit") or ""))
+                or before != tuple(identity(p.lstat()) for p in paths)):
             return None
         return rec["source_commit"]
     except (OSError, ValueError, TypeError, RuntimeError):
@@ -344,7 +361,7 @@ def _legacy_native_version_installed():
     # A successful native install can explain "unknown", never a source SHA.
     root = REPOSITORY
     try:
-        if os.path.lexists(root / ".git") or os.path.lexists(root / ".sync-code-in-progress"):
+        if os.path.lexists(root / ".git"):
             return False
         stamp = (root / ".native-source-installed.lock").lstat()
     except OSError:

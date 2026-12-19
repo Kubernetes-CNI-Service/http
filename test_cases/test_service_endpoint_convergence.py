@@ -36,7 +36,6 @@ def load_module(name: str, relative: str):
 
 
 LOAD = load_module("service_endpoint_load", "DAY0-Prepare/11-load.py")
-ACTIVATE = load_module("service_endpoint_activate", "infra/docker/activate.py")
 SETUP = load_module("service_endpoint_setup", "DAY0-Prepare/01-a-setup.py")
 DHCP = load_module(
     "service_endpoint_dhcp",
@@ -105,42 +104,6 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
             with self.assertRaisesRegex(LOAD.LoadError, "common.mgmt.http.address"):
                 LOAD.load_global(global_yaml)
 
-    def test_f02_docker_rejects_missing_explicit_http_address_before_network(self):
-        template = yaml.safe_load(
-            (ROOT / "DAY0-Prepare/template/01-global.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        for absent_section in (False, True):
-            with self.subTest(absent_section=absent_section), \
-                    tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                project = root / "DAY0-Prepare" / "fixture"
-                project.mkdir(parents=True)
-                document = yaml.safe_load(yaml.safe_dump(template))
-                if absent_section:
-                    document["common"]["mgmt"].pop("http")
-                else:
-                    document["common"]["mgmt"]["http"].pop("address")
-                (project / "01-global.yaml").write_text(
-                    yaml.safe_dump(document), encoding="utf-8",
-                )
-                (project / "02-dhcp-subnet_config.csv").write_text(
-                    "shared_network,subnet,netmask,range_start,range_end,routers,"
-                    "ztp_service_ip,cumulus_profile,nvos_ztp\n",
-                    encoding="utf-8",
-                )
-                settings = ACTIVATE.Settings(
-                    project_name="fixture", scope="prod", http_root=root,
-                )
-                with mock.patch.object(
-                    ACTIVATE, "build_runtime_plan",
-                    side_effect=AssertionError("network snapshot before HTTP admission"),
-                ) as network, self.assertRaisesRegex(
-                    ACTIVATE.ActivationError, "common.mgmt.http.address",
-                ):
-                    ACTIVATE.observe_runtime(settings)
-                network.assert_not_called()
 
     def test_f02_dhcp_generator_rejects_missing_independent_http_address(self):
         document = yaml.safe_load(
@@ -381,109 +344,6 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
         for name in ("eno2", "dummy0"):
             self.assertIn(name, str(caught.exception))
 
-    def test_docker_http_owner_ceiling_precedes_runtime_writes(self):
-        document = yaml.safe_load(
-            (ROOT / "DAY0-Prepare/template/01-global.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        mgmt = document["common"]["mgmt"]
-        mgmt["http"]["address"] = "198.51.100.5"
-        mgmt["http"]["port"] = 80
-        mgmt["dhcp-server"]["status"] = "disabled"
-        mgmt["ztp"]["status"] = "disabled"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            project = root / "DAY0-Prepare" / "http-owner"
-            project.mkdir(parents=True)
-            (project / "01-global.yaml").write_text(
-                yaml.safe_dump(document), encoding="utf-8"
-            )
-            (project / "02-dhcp-subnet_config.csv").write_text(
-                "shared_network,subnet,netmask,range_start,range_end,routers,"
-                "ztp_service_ip,cumulus_profile,nvos_ztp\n",
-                encoding="utf-8",
-            )
-            selected = SimpleNamespace(endpoint_ips=(), listener_names=())
-            base_links = (
-                {"ifindex": 7, "ifname": "eno2", "flags": [
-                    "BROADCAST", "UP", "LOWER_UP"
-                ], "operstate": "UP", "link_type": "ether"},
-                {"ifindex": 8, "ifname": "eno3", "flags": [
-                    "BROADCAST", "UP", "LOWER_UP"
-                ], "operstate": "UP", "link_type": "ether"},
-            )
-            base_addresses = tuple({
-                "ifindex": index, "ifname": name,
-                "addr_info": [{"family": "inet", "local": "198.51.100.5",
-                               "prefixlen": 24, "scope": "global"}],
-            } for index, name in ((7, "eno2"), (8, "eno3")))
-            cases = (
-                ("allowed+allowed-no-ceiling", base_links, (), True),
-                ("allowed+allowed", base_links, ("eno2", "eno3"), True),
-                ("allowed+live-disallowed", base_links, ("eno2",), False),
-                ("allowed+down-disallowed", (
-                    base_links[0], {**base_links[1], "flags": ["BROADCAST"],
-                                    "operstate": "DOWN"}
-                ), ("eno2",), True),
-                ("no-eligible", (
-                    {**base_links[0], "flags": ["BROADCAST"],
-                     "operstate": "DOWN"},
-                    {**base_links[1], "flags": ["BROADCAST"],
-                     "operstate": "DOWN"},
-                ), ("eno2",), False),
-            )
-            expected_apache = None
-            for label, links, allowlist, should_pass in cases:
-                settings = ACTIVATE.Settings(
-                    project_name="http-owner", scope="prod", http_root=root,
-                    allowlist=allowlist,
-                )
-                with self.subTest(case=label), mock.patch.object(
-                    ACTIVATE, "build_runtime_plan",
-                    return_value=(selected, links, base_addresses, RUNTIME),
-                ), mock.patch.object(
-                    ACTIVATE, "runtime_plan_payload", return_value={},
-                ):
-                    if should_pass:
-                        _selected, _runtime, _payload, apache = (
-                            ACTIVATE.observe_runtime(settings)
-                        )
-                        self.assertEqual((), selected.endpoint_ips)
-                        self.assertEqual(
-                            ["Listen 198.51.100.5:80"],
-                            [line for line in apache.splitlines()
-                             if line.startswith("Listen ")],
-                        )
-                        if expected_apache is None:
-                            expected_apache = apache
-                        else:
-                            self.assertEqual(expected_apache, apache)
-                    else:
-                        with mock.patch.object(
-                            ACTIVATE, "ensure_runtime_directories"
-                        ) as ensure, mock.patch.object(
-                            ACTIVATE, "_atomic_write"
-                        ) as write:
-                            with self.assertRaises(ACTIVATE.ActivationError) as caught:
-                                ACTIVATE.prepare_runtime(settings)
-                            self.assertIn("eno2", str(caught.exception))
-                            self.assertIn("eno3", str(caught.exception))
-                            ensure.assert_not_called()
-                            write.assert_not_called()
-            settings = ACTIVATE.Settings(
-                project_name="http-owner", scope="prod", http_root=root,
-                allowlist=("eno2", "eno3"),
-            )
-            with mock.patch.object(
-                ACTIVATE, "build_runtime_plan",
-                return_value=(selected, tuple(reversed(base_links)),
-                              tuple(reversed(base_addresses)), RUNTIME),
-            ), mock.patch.object(ACTIVATE, "runtime_plan_payload", return_value={}):
-                _selected, _runtime, _payload, reversed_apache = (
-                    ACTIVATE.observe_runtime(settings)
-                )
-            self.assertEqual(expected_apache, reversed_apache)
 
     def test_shared_http_listener_merge_keeps_ztp_identity_independent(self):
         merge = CONTRACT.merge_http_listener_addresses
@@ -587,159 +447,7 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
             ):
                 self.assertFalse(LOAD.validate_management_host(settings))
 
-    def test_http_only_declared_address_renders_native_and_docker_without_ztp(self):
-        document = yaml.safe_load(
-            (ROOT / "DAY0-Prepare/template/01-global.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        mgmt = document["common"]["mgmt"]
-        mgmt["http"]["address"] = "198.51.100.5"
-        mgmt["http"]["port"] = 8080
-        mgmt["dhcp-server"]["status"] = "disabled"
-        mgmt["ztp"]["status"] = "disabled"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            project = root / "DAY0-Prepare" / "http-only"
-            project.mkdir(parents=True)
-            global_yaml = project / "01-global.yaml"
-            global_yaml.write_text(yaml.safe_dump(document), encoding="utf-8")
-            (project / "02-dhcp-subnet_config.csv").write_text(
-                "shared_network,subnet,netmask,range_start,range_end,routers,"
-                "ztp_service_ip,cumulus_profile,nvos_ztp\n",
-                encoding="utf-8",
-            )
-            native_settings = LOAD.load_global(global_yaml)
-            self.assertEqual((), native_settings.service_ips)
-            with self.subTest(backend="native"):
-                native = LOAD.render_native_apache_listener_config(
-                    getattr(
-                        native_settings, "http_listener_ips",
-                        native_settings.service_ips,
-                    ),
-                    port=native_settings.http_port,
-                )
-                self.assertEqual(
-                    ["Listen 198.51.100.5:8080"],
-                    [line for line in native.splitlines() if line.startswith("Listen ")],
-                )
-                self.assertNotIn("0.0.0.0", native)
 
-            docker_settings = ACTIVATE.Settings(
-                project_name="http-only", scope="prod", http_root=root
-            )
-            selected = SimpleNamespace(endpoint_ips=(), listener_names=())
-            links = ({
-                "ifindex": 7, "ifname": "eno2", "flags": [
-                    "BROADCAST", "UP", "LOWER_UP",
-                ], "operstate": "UP", "link_type": "ether",
-            },)
-            addresses = ({
-                "ifindex": 7, "ifname": "eno2", "addr_info": [{
-                    "family": "inet", "local": "198.51.100.5",
-                    "prefixlen": 24, "scope": "global",
-                }],
-            },)
-            with mock.patch.object(
-                ACTIVATE, "build_runtime_plan",
-                return_value=(selected, links, addresses, RUNTIME),
-            ), mock.patch.object(
-                ACTIVATE, "runtime_plan_payload", return_value={}
-            ):
-                _selected, _runtime, _payload, docker = ACTIVATE.observe_runtime(
-                    docker_settings
-                )
-            with self.subTest(backend="docker"):
-                self.assertEqual(
-                    ["Listen 198.51.100.5:8080"],
-                    [line for line in docker.splitlines() if line.startswith("Listen ")],
-                )
-                self.assertNotIn("0.0.0.0", docker)
-                self.assertEqual((), selected.endpoint_ips)
-                self.assertFalse(
-                    {"dhcpd", "ztp-monitor", "switch-collection", "manual-ztp"}
-                    & set(ACTIVATE.expected_services(selected, dhcp_status="disabled"))
-                )
-
-    def test_http_listener_uses_only_explicit_address_not_subnet_ztp_address(self):
-        document = yaml.safe_load(
-            (ROOT / "DAY0-Prepare/template/01-global.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        document["common"]["mgmt"]["http"]["port"] = 8080
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            project = root / "DAY0-Prepare" / "address-union"
-            project.mkdir(parents=True)
-            global_yaml = project / "01-global.yaml"
-            subnet_file = project / "02-dhcp-subnet_config.csv"
-            subnet_file.write_text(subnet_csv("192.0.2.10"), encoding="utf-8")
-            docker_settings = ACTIVATE.Settings(
-                project_name="address-union", scope="prod", http_root=root
-            )
-            links = (
-                {"ifindex": 7, "ifname": "eno2", "flags": [
-                    "BROADCAST", "UP", "LOWER_UP",
-                ], "operstate": "UP", "link_type": "ether"},
-                {"ifindex": 8, "ifname": "eno3", "flags": [
-                    "BROADCAST", "UP", "LOWER_UP",
-                ], "operstate": "UP", "link_type": "ether"},
-            )
-            addresses = (
-                {"ifindex": 7, "ifname": "eno2", "addr_info": [{
-                    "family": "inet", "local": "192.0.2.10",
-                    "prefixlen": 24, "scope": "global",
-                }]},
-                {"ifindex": 8, "ifname": "eno3", "addr_info": [{
-                    "family": "inet", "local": "198.51.100.5",
-                    "prefixlen": 24, "scope": "global",
-                }]},
-            )
-            for address, expected in (
-                ("192.0.2.10", {"Listen 192.0.2.10:8080"}),
-                ("198.51.100.5", {"Listen 198.51.100.5:8080"}),
-            ):
-                document["common"]["mgmt"]["http"]["address"] = address
-                global_yaml.write_text(
-                    yaml.safe_dump(document), encoding="utf-8"
-                )
-                settings = LOAD.apply_subnet_service_ips(
-                    LOAD.load_global(global_yaml), subnet_file
-                )
-                self.assertEqual(("192.0.2.10",), settings.service_ips)
-                with self.subTest(address=address, backend="native"):
-                    native = LOAD.render_native_apache_listener_config(
-                        getattr(settings, "http_listener_ips", settings.service_ips),
-                        port=settings.http_port,
-                    )
-                    lines = [
-                        line for line in native.splitlines()
-                        if line.startswith("Listen ")
-                    ]
-                    self.assertEqual(expected, set(lines))
-                    self.assertEqual(len(expected), len(lines))
-
-                selected = SimpleNamespace(
-                    endpoint_ips=("192.0.2.10",), listener_names=()
-                )
-                with mock.patch.object(
-                    ACTIVATE, "build_runtime_plan",
-                    return_value=(selected, links, addresses, RUNTIME),
-                ), mock.patch.object(
-                    ACTIVATE, "runtime_plan_payload", return_value={}
-                ):
-                    _selected, _runtime, _payload, docker = ACTIVATE.observe_runtime(
-                        docker_settings
-                    )
-                with self.subTest(address=address, backend="docker"):
-                    lines = [
-                        line for line in docker.splitlines()
-                        if line.startswith("Listen ")
-                    ]
-                    self.assertEqual(expected, set(lines))
-                    self.assertEqual(len(expected), len(lines))
-                    self.assertEqual(("192.0.2.10",), selected.endpoint_ips)
 
     def test_shared_endpoint_value_and_port_contract(self):
         endpoint = CONTRACT.validate_service_endpoint(
@@ -803,14 +511,6 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
         self.assertEqual("ServiceEndpoint", type(endpoints[0]).__name__)
         self.assertEqual("Listen 192.0.2.10:80", endpoints[0].listen_directive)
 
-    def test_apache_listener_carriers_reject_every_non_service_address(self):
-        for value in INVALID_SERVICE_ADDRESSES:
-            with self.subTest(renderer="native", value=value):
-                with self.assertRaises(LOAD.LoadError):
-                    LOAD.render_native_apache_listener_config((value,))
-            with self.subTest(renderer="container", value=value):
-                with self.assertRaises(ACTIVATE.ActivationError):
-                    ACTIVATE.render_apache_listener_config((value,))
 
     def test_subnet_service_ip_callers_share_the_rejection_boundary(self):
         for value in INVALID_SERVICE_ADDRESSES:
@@ -1037,31 +737,6 @@ class ServiceEndpointConvergenceTests(unittest.TestCase):
                     self.assertEqual(set(), DEPLOY._local_ipv4_addresses())
             run.assert_not_called()
 
-    def test_accepted_rendering_bytes_remain_the_existing_contract(self):
-        self.assertEqual(
-            LOAD.render_native_apache_listener_config(("192.0.2.10",)),
-            "# Generated by DAY0-Prepare/11-load.py; do not edit.\n"
-            "# Exact service-IP listeners only; wildcard binds are forbidden.\n"
-            "Listen 192.0.2.10:80\n\n"
-            "<VirtualHost 192.0.2.10:80>\n"
-            "    ServerName 192.0.2.10\n"
-            f"    DocumentRoot {LOAD.HTTP_ROOT}\n"
-            "    ErrorLog /var/log/apache2/error.log\n"
-            "    CustomLog /var/log/apache2/access.log combined\n"
-            "</VirtualHost>\n",
-        )
-        self.assertEqual(
-            ACTIVATE.render_apache_listener_config(("192.0.2.10",)),
-            "# Generated by /opt/http-ztp/activate.py; do not edit.\n"
-            "# Exact host-network listeners only; wildcard binds are forbidden.\n"
-            "Listen 192.0.2.10:80\n\n"
-            "<VirtualHost 192.0.2.10:80>\n"
-            "    ServerName 192.0.2.10\n"
-            "    DocumentRoot /var/www/html\n"
-            "    ErrorLog /var/log/apache2/error.log\n"
-            "    CustomLog /var/log/apache2/access.log combined\n"
-            "</VirtualHost>\n",
-        )
 
 
 if __name__ == "__main__":

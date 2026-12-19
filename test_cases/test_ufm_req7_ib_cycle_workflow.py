@@ -76,7 +76,7 @@ def make_real_cvt(root: Path, project: Path, reports: Path, test: unittest.TestC
     cvt = reports / "site-p2p-cvt.xlsx"
     converted = subprocess.run(
         [sys.executable, "-B", str(ROOT / "ztp/config/nvos/template/P2P/p2p-to-validation.py"),
-         "--output", str(cvt), "--inventory", str(converter / "01-inventory.log"),
+         "--output", str(cvt), "--inventory-rules", str(converter / "01-inventory.log"),
          "--port-map", str(converter / "02-port-mapping.log"),
          "--splitter", str(converter / "03-splitter.log")],
         cwd=converter, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "XLSX_TO_CSV_BASE_DIR": str(converter)},

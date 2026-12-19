@@ -38,7 +38,6 @@ def load_module(name: str, path: Path):
 
 PACKAGE = load_module("prefix_boundary_package", ROOT / "tools/_package_common.py")
 CONTRACT = sys.modules["project_contract"]
-SYNC = load_module("prefix_boundary_sync", ROOT / "tools/sync-code.py")
 UNLOAD = load_module("prefix_boundary_unload", ROOT / "DAY0-Prepare/13-unload.py")
 
 
@@ -142,36 +141,6 @@ class ZtpPrefixTransferBoundaryTests(unittest.TestCase):
             write_publication(root, "/published%2Fshadow/ztp")
             with self.assertRaisesRegex(ValueError, "unsafe custom ZTP prefix"):
                 CONTRACT.ztp_prefix_publication_relative(root)
-
-    def test_sync_consumes_runtime_link_set_and_common_marker_exclude(self):
-        project = ROOT / "DAY0-Prepare/template"
-        with mock.patch.object(
-            SYNC,
-            "package_setup_managed_links",
-            return_value={
-                "monitor/published/ztp",
-                "tools/lldp-analyze-tool/published/ztp",
-                "DAY0-Prepare/template/published/ztp",
-            },
-        ):
-            jobs = SYNC.build_jobs(project, "/var/www/html")
-        monitor = next(job for job in jobs if job.label == "code:monitor")
-        self.assertIn("/published/ztp", monitor.excludes)
-        self.assertIn(CONTRACT.ZTP_PREFIX_PUBLICATION_MARKER, monitor.excludes)
-        ztp = next(job for job in jobs if job.label == "code:ztp")
-        self.assertIn("/ztp.json", ztp.excludes)
-        self.assertNotIn("/templates/ztp.json", ztp.excludes)
-        self.assertTrue((ROOT / "ztp/templates/ztp.json").is_file())
-        lldp = next(
-            job for job in jobs if job.label == "code:tools/lldp-analyze-tool"
-        )
-        self.assertIn("/published/ztp", lldp.excludes)
-        template = next(job for job in jobs if job.label == "DAY0:template")
-        selected_project = next(
-            job for job in jobs if job.label == "project:template"
-        )
-        self.assertIn("/published/ztp", template.excludes)
-        self.assertIn("/published/ztp", selected_project.excludes)
 
 
 class ZtpPrefixUnloadBoundaryTests(unittest.TestCase):

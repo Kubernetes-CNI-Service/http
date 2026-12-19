@@ -1,5 +1,15 @@
 **
-# The curated source context is compared with the package-generated manifest.
+# Root Docker build context contract for the Ubuntu 24.04 linux/amd64 generic HTTP-ZTP image (v3.1.22 P2).
+.git/
+.git/**
+test_cases/
+test_cases/**
+DAY0-Prepare/*/
+
+!docker/
+!docker/**
+!host-tools/
+!host-tools/**
 !infra/
 !infra/**
 !monitor/
@@ -19,16 +29,39 @@
 !DAY0-Prepare/*.py
 !DAY0-Prepare/template/
 !DAY0-Prepare/template/**
+
+# Exclude SSH/public keys everywhere except neutral template placeholders (id_* keys remain denied below).
+**/*.[pP][uU][bB]
+!DAY0-Prepare/template/*.pub
+
 DAY0-Prepare/template/**/README*
 DAY0-Prepare/template/**/*.md
 
-# Runtime artifacts remain excluded even inside the neutral template.
+# Exclude retired legacy container assets, managed project-files links, outputs, archives, and media roots.
+infra/docker
+infra/docker/
+infra/docker/**
+**/project-files
+**/project-files/**
 **/99-output*
 **/99-output*/**
 **/*.lock
+!requirements-container-top-level.lock
 **/finished-history
 **/finished-history/**
-!requirements-container-top-level.lock
+*.tar.gz
+**/*.tar.gz
+image/*
+image/**
+firmware/*
+firmware/**
+apps/*/
+apps/**
+Finished-projects/
+test_cases/
+test_cases/**
+.git/
+.git/**
 
 # BEGIN generated image host-state denials
 DAY0-Prepare/.activate-project.*.tmp
@@ -308,7 +341,6 @@ ztp/ztp.json/**
 # END generated image host-state denials
 
 # Final case-insensitive credential vocabulary from project_contract.py.
-# Deny the .ssh directory entry as well as all descendants.
 **/[cC][rR][eE].[jJ][sS][oO][nN]
 **/[cC][rR][eE].[jJ][sS][oO][nN].*
 **/*.[sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]

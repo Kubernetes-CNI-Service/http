@@ -70,7 +70,9 @@ from tools.project_contract import (
     safe_load_yaml_preserving_mac,
 )
 from tools.deployment_lock import DeploymentLockError, deployment_lock
+import tools.cli_args as cli_args
 import tools.device_identity as device_identity
+import tools.devices_csv as devices_csv
 from tools.ztp_service_runtime import (
     RuntimeContractError,
     stop_native_ztp_monitors,
@@ -4699,58 +4701,66 @@ def _planned_authority(args, plan, inputs, prepared_sample):
 def main(argv=None, _global_writeback=None, _prepared_inputs=None,
          _held_lock_fd=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description=("将 NVUE YAML/采集归档转换成 CSV；也可对目录中的2到5个"
                      "配置来源执行逐设备、逐字段比较")
     )
+    cli_args.reject_retired_flag(parser, "--devices-config", replacement="--devices-file")
     parser.add_argument(
         "inputs", nargs="*", metavar="INPUT",
         help=("一个 YAML/INFO/目录/归档用于转换；2到5个来源用于比较；"
-              "包含2到5个来源的目录会自动进入比较模式"),
+              "包含2到5个来源的目录会自动进入比较模式。取值格式：文件或目录路径。默认取最新 *-backup/ 目录。约束：比较模式要求 2~5 个来源。"),
+    )
+    cli_args.add_output_file_arg(
+        parser, dest="output",
+        help_extra="仅用于单来源转换模式；比较模式请使用 --output-dir。",
+    )
+    cli_args.add_output_dir_arg(
+        parser, dest="output_dir",
+        help_extra="专用于比较模式输出来源 CSV 与时间戳报告；默认使用比较容器目录。",
     )
     parser.add_argument(
-        "-o", "--output",
-        help="单来源模式的输出 CSV；比较模式请使用 --output-dir",
+        "--compare", action="store_true",
+        help="强制按比较容器目录解析单个目录参数。取值格式：布尔开关。默认自动按来源数判定。约束：需目录内含 2~5 个来源。",
     )
-    parser.add_argument(
-        "--output-dir",
-        help="比较模式的来源 CSV 和时间戳报告输出目录；默认使用比较目录",
-    )
-    parser.add_argument("--compare", action="store_true",
-                        help="强制按比较容器解析单个目录参数")
     parser.add_argument(
         "--air", action="store_true",
-        help=("比较 AIR 数据：config-backup-air、monitor-air 和 generated；"
-              "等价于 --type air"),
+        help="仅比较/转换 AIR 仿真环境数据（等价于 --scope air）。取值格式：布尔开关。默认项目模式处理 all。约束：与 --prod 互斥。",
     )
     parser.add_argument(
         "--prod", action="store_true",
-        help="只处理 Production 数据；等价于 --type prod",
+        help="仅比较/转换 Production 生产环境数据（等价于 --scope prod）。取值格式：布尔开关。默认项目模式处理 all。约束：与 --air 互斥。",
+    )
+    cli_args.add_scope_arg(
+        parser, choices=("all", "prod", "air"), default=None, dest="comparison_type",
+        help_extra="项目/sample 模式默认 all（分别生成 prod 与 air 报告）。",
     )
     parser.add_argument(
         "--type", choices=("all", "prod", "air"), dest="comparison_type",
-        help=("自动比较的数据类型；sample/项目模式默认 all，分别生成 Production "
-              "与 AIR 报告；prod/air 只处理指定环境"),
-    )
-    parser.add_argument("--format", dest="format_path", help="显式指定 CSV 格式文件")
-    parser.add_argument(
-        "--devices-config", dest="devices_config_path",
-        help="显式指定用于补全 hostname/type/管理地址/MAC 的 devices_config CSV",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--global-config", dest="global_config_path",
-        help="显式指定用于补全缺失全局字段的 01-global.yaml/global.yaml",
+        "--format-file", "--format", dest="format_path",
+        help="显式指定输出 CSV 表头格式模板文件路径。取值格式：可读 CSV 文件路径。默认读取项目或内置模板。约束：单来源与比较模式通用。",
+    )
+    cli_args.add_devices_file_arg(
+        parser, dest="devices_config_path",
+        help_extra="用于补全 hostname/type/管理地址/MAC/SN 字段。",
+    )
+    parser.add_argument(
+        "--global-file", "--global-config", dest="global_config_path",
+        help="显式指定用于补全缺失全局字段或执行恢复的 01-global.yaml 路径。取值格式：可读 YAML 文件路径。默认自动发现项目配置。约束：配合 --recover-global-writeback-state 时必传。",
     )
     parser.add_argument(
         "--recover-global-writeback-state", action="store_true",
-        help=("人工验证后仅清除 published=true 且 live SHA 匹配的 writeback state；"
-              "必须同时显式指定 --global-config"),
+        help=("人工验证后仅清除 published=true 且 live SHA 匹配的 writeback 状态标记。"
+              "取值格式：布尔开关。默认关闭。约束：必须同时显式指定 --global-file / --global-config 且不可附带位置输入。"),
     )
     args = parser.parse_args(raw_argv)
     if args.air and args.comparison_type not in {None, "air"}:
-        parser.error("--air 不能与 --type prod 同时使用")
+        parser.error("--air 不能与 --scope prod 同时使用")
     if args.prod and args.comparison_type not in {None, "prod"}:
-        parser.error("--prod 不能与 --type air 同时使用")
+        parser.error("--prod 不能与 --scope air 同时使用")
     if args.air and args.prod:
         parser.error("--air 与 --prod 不能同时使用")
     requested_type = (
@@ -4879,10 +4889,10 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
         index = 0
         while index < len(raw_argv):
             token = raw_argv[index]
-            if token in {"--air", "--prod"} or token.startswith("--type="):
+            if token in {"--air", "--prod"} or token.startswith(("--type=", "--scope=")):
                 index += 1
                 continue
-            if token == "--type":
+            if token in {"--type", "--scope"}:
                 index += 2
                 continue
             if token.startswith("--output-dir="):
@@ -4897,7 +4907,7 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
         for environment in ("prod", "air"):
             print(f"\n{'=' * 20} {environment.upper()} 独立比较 {'=' * 20}\n")
             statuses.append(main(
-                forwarded + ["--type", environment, "--output-dir",
+                forwarded + ["--scope", environment, "--output-dir",
                              str(base_output / environment)],
                 _global_writeback=_global_writeback,
                 _prepared_inputs=_prepared_inputs,

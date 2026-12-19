@@ -345,35 +345,77 @@ def parse_image(stdout):
     return {"slots": slots, "slot_flags": slot_flags, "empty_slots": empty_slots, "current": cur, "next": nxt}, None
 
 permit_path = sys.argv[1]
-exp_cur = exp_ver = exp_target = None
+approved_header = False
+exp_cur = exp_ver = exp_target = exp_target_ver = ""
 if os.path.isfile(permit_path) and not os.path.islink(permit_path):
     with open(permit_path, "r", encoding="utf-8", errors="replace") as fh:
-        for raw_ln in fh:
+        for idx, raw_ln in enumerate(fh):
             ln = raw_ln.strip()
-            if ln.startswith("current_slot="):
+            if idx == 0 and ln == "UNINSTALL_APPROVED":
+                approved_header = True
+            elif ln.startswith("current_slot="):
                 exp_cur = ln.split("=", 1)[1].strip()
             elif ln.startswith("current_version="):
                 exp_ver = ln.split("=", 1)[1].strip()
             elif ln.startswith("target_slot="):
                 exp_target = ln.split("=", 1)[1].strip()
+            elif ln.startswith("target_version="):
+                exp_target_ver = ln.split("=", 1)[1].strip()
 
-if not (exp_cur and exp_ver and exp_target):
-    pre = subprocess.run(["nv", "show", "system", "image"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-    if pre.returncode != 0 or pre.stderr.strip():
-        sys.stderr.write(f"ERROR: pre-uninstall nv show system image failed (rc={pre.returncode})\n")
-        sys.exit(1)
-    pre_state, pre_err = parse_image(pre.stdout)
-    if pre_state is None:
-        sys.stderr.write(f"ERROR: pre-uninstall system image unsafe: {pre_err}\n")
-        sys.exit(1)
-    exp_cur = pre_state["current"]
-    exp_ver = pre_state["slots"][exp_cur]
-    exp_target = "2" if exp_cur == "1" else "1"
-    if exp_target in pre_state["slots"]:
-        tflags = pre_state["slot_flags"].get(exp_target, ())
-        if not any(f in STANDBY_FLAGS for f in tflags):
-            sys.stderr.write(f"ERROR: pre-uninstall partition {exp_target} lacks explicit standby status\n")
-            sys.exit(1)
+if (
+    not approved_header
+    or exp_cur not in STD_SLOTS
+    or exp_target not in STD_SLOTS
+    or exp_cur == exp_target
+    or not valid_ver(exp_ver)
+    or not valid_ver(exp_target_ver)
+):
+    sys.stderr.write("ERROR: incomplete or invalid image uninstall permit; refusing uninstall\n")
+    sys.exit(1)
+
+def emit_raw(buf):
+    if buf:
+        sys.stdout.buffer.write(buf if buf.endswith(b"\n") else buf + b"\n")
+        sys.stdout.buffer.flush()
+
+pre = subprocess.run(["nv", "show", "system", "image"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+if pre.returncode != 0 or pre.stderr.strip():
+    emit_raw(pre.stdout)
+    sys.stderr.write(f"ERROR: pre-uninstall nv show system image failed (rc={pre.returncode})\n")
+    sys.exit(1)
+pre_state, pre_err = parse_image(pre.stdout)
+if pre_state is None:
+    emit_raw(pre.stdout)
+    sys.stderr.write(f"ERROR: pre-uninstall system image unsafe: {pre_err}\n")
+    sys.exit(1)
+if (
+    pre_state["current"] != exp_cur
+    or pre_state["next"] != exp_cur
+    or pre_state["slots"].get(exp_cur) != exp_ver
+):
+    emit_raw(pre.stdout)
+    sys.stderr.write(
+        f"ERROR: pre-uninstall running slot/version drifted from permit "
+        f"(expected {exp_cur}={exp_ver}, got current={pre_state['current']} next={pre_state['next']} slots={pre_state['slots']})\n"
+    )
+    sys.exit(1)
+
+if exp_target in pre_state["empty_slots"] and exp_target not in pre_state["slots"] and len(pre_state["slots"]) == 1:
+    emit_raw(pre.stdout)
+    sys.exit(0)
+
+if pre_state["slots"].get(exp_target) != exp_target_ver:
+    emit_raw(pre.stdout)
+    sys.stderr.write(
+        f"ERROR: pre-uninstall standby partition {exp_target} version drifted from permit "
+        f"(expected {exp_target_ver}, got {pre_state['slots'].get(exp_target)!r})\n"
+    )
+    sys.exit(1)
+tflags = pre_state["slot_flags"].get(exp_target, ())
+if not any(f in STANDBY_FLAGS for f in tflags):
+    emit_raw(pre.stdout)
+    sys.stderr.write(f"ERROR: pre-uninstall partition {exp_target} lacks explicit standby status\n")
+    sys.exit(1)
 
 uninst = subprocess.run(["nv", "action", "uninstall", "system", "image", "force"], timeout=120)
 if uninst.returncode != 0:

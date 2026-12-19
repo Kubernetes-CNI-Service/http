@@ -3690,7 +3690,7 @@ def run_yaml_backup(password: str, scope: str, timeout: int, lock_wait: int) -> 
                 finally:
                     os.close(write_fd)
                 command = [
-                    sys.executable, str(YAML_BACKUP_SCRIPT), "-y", "--type",
+                    sys.executable, str(YAML_BACKUP_SCRIPT), "-y", "--scope",
                     _yaml_backup_scope(scope), "--password-fd", str(read_fd),
                 ]
                 result, cancelled = run_interruptible(
@@ -4222,7 +4222,7 @@ def collect(scope: str, timeout: int, lock_wait: int) -> bool:
             if not errors and run_result["summary"] is None:
                 html_command = [sys.executable, str(HTML_SCRIPT)]
                 if scope in {"air", "prod"}:
-                    html_command += ["--type", scope]
+                    html_command += ["--scope", scope]
                 result = subprocess.run(
                     html_command, cwd=HTTP_ROOT, text=True,
                     capture_output=True, timeout=180, check=False,
@@ -4332,8 +4332,18 @@ def handle_memory_request(message: dict, scope: str, timeout: int, lock_wait: in
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Switch Status independent collection worker")
-    result.add_argument("--scope", choices=("air", "prod", "all"))
+    desc = "Switch Status independent collection worker"
+    try:
+        import cli_args
+        result = cli_args.create_parser(description=desc)
+        cli_args.add_scope_arg(result, choices=("air", "prod", "all"), default=None, dest="scope")
+    except ImportError:
+        result = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+        result.add_argument(
+            "--scope", choices=("air", "prod", "all"), default=None, dest="scope",
+            help="目标部署环境。取值格式：air/prod/all。默认值：None。约束：后台常驻参数。",
+        )
+        result.add_argument("--type", choices=("air", "prod", "all"), dest="_retired_type", help=argparse.SUPPRESS)
     result.add_argument(
         "--internal-cycle", action="store_true", help=argparse.SUPPRESS,
     )
@@ -4343,9 +4353,18 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--internal-cycle-result-fd", type=int, help=argparse.SUPPRESS,
     )
-    result.add_argument("--poll", type=int, default=2)
-    result.add_argument("--timeout", type=int, default=3600)
-    result.add_argument("--lock-wait", type=int, default=600)
+    result.add_argument(
+        "--poll", type=int, default=2,
+        help="请求队列轮询间隔秒数。取值格式：正整数秒。默认值：2。约束：后台常驻服务参数。",
+    )
+    result.add_argument(
+        "--timeout", type=int, default=3600,
+        help="单轮采集最大超时秒数。取值格式：正整数秒。默认值：3600。约束：超时终止当前采集子进程。",
+    )
+    result.add_argument(
+        "--lock-wait", type=int, default=600,
+        help="等待采集串行门禁锁的超时秒数。取值格式：非负整数秒。默认值：600。约束：锁超时返回繁忙。",
+    )
     return result
 
 

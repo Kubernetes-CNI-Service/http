@@ -1380,7 +1380,16 @@ class IssueTrackerSyncCutoverTests(unittest.TestCase):
             "project_key": collection_cycle_project_key(str(self.project.resolve())),
             "environment": "prod",
             "collected_epoch": 1797465600.0,
+            "verified_state": "verified",
             "topology_verified": True,
+            "full_network_complete": True,
+            "subset": False,
+            "partial": False,
+            "failed_count": 0,
+            "planned_count": 1,
+            "planned_devices": ["leaf-a"],
+            "devices": ["leaf-a"],
+            "device_count": 1,
             "input": {"path": str(eth_archive.resolve()), "name": eth_archive.name, "sha256": sha256_file(eth_archive)},
             "dot": {"path": str(dot.resolve()), "name": dot.name, "sha256": sha256_file(dot)},
             "aliases": {"path": str(alias_path.resolve()), "sha256": sha256_file(alias_path), "all_verified": True},
@@ -1469,38 +1478,38 @@ class IssueTrackerSyncCutoverTests(unittest.TestCase):
             self.assertEqual([], gen_report_invocations)
 
     def test_nd_012_006_invalid_b_groups_and_missing_b_group_fail_closed_even_with_force(self):
-        # Subcase A: raw .tgz present in ufm-ibdiagnet, NO ib-status/latest-b.json -> refused (exit 2), even with --force
+        # Subcase A: raw .tgz present in ufm-ibdiagnet, NO ib-status/latest-b.json -> refused (exit 2), even with --resync
         ib_ctx = self._prepare_ib_b_group()
         ib_ctx["latest_b"].unlink()
-        for flags in (("--only", "ib"), ("--only", "ib", "--force")):
+        for flags in (("--only", "ib"), ("--only", "ib", "--resync")):
             rc, out = self._run_sync(*flags)
             self.assertEqual(2, rc, out)
             self.assertIn("ib-status", out)
             self.assertEqual([], self._read_calls())
 
-        # Subcase B: aliases all_verified=False -> refused even with --force
+        # Subcase B: aliases all_verified=False -> refused even with --resync
         ib_ctx = self._prepare_ib_b_group(all_verified=False)
-        for flags in (("--only", "ib"), ("--only", "ib", "--force")):
+        for flags in (("--only", "ib"), ("--only", "ib", "--resync")):
             rc, out = self._run_sync(*flags)
             self.assertEqual(2, rc, out)
             self.assertIn("all_verified", out)
             self.assertEqual([], self._read_calls())
 
-        # Subcase C: CVT SHA drift after B-group publication -> refused even with --force
+        # Subcase C: CVT SHA drift after B-group publication -> refused even with --resync
         ib_ctx = self._prepare_ib_b_group()
         ib_ctx["cvt"].write_bytes(ib_ctx["cvt"].read_bytes() + b"tampered")
-        rc, out = self._run_sync("--only", "ib", "--force")
+        rc, out = self._run_sync("--only", "ib", "--resync")
         self.assertEqual(2, rc, out)
         self.assertEqual([], self._read_calls())
 
-        # Subcase D: Payload SHA drift -> refused even with --force
+        # Subcase D: Payload SHA drift -> refused even with --resync
         ib_ctx = self._prepare_ib_b_group()
         ib_ctx["payload"].write_text("[]\n", encoding="utf-8")
-        rc, out = self._run_sync("--only", "ib", "--force")
+        rc, out = self._run_sync("--only", "ib", "--resync")
         self.assertIn(rc, (1, 2), out)
         self.assertEqual([], self._read_calls())
 
-        # Subcase E: Q-171 pre-template 6-role CVT sidecar in B-group -> refused even with --force
+        # Subcase E: Q-171 pre-template 6-role CVT sidecar in B-group -> refused even with --resync
         ib_ctx = self._prepare_ib_b_group()
         sc_obj = json.loads(ib_ctx["cvt_sidecar"].read_text(encoding="utf-8"))
         del sc_obj["sources"]["cvt_template"]
@@ -1508,19 +1517,19 @@ class IssueTrackerSyncCutoverTests(unittest.TestCase):
         rec = ib_ctx["receipt"]
         rec["cvt"]["provenance_sha256"] = sha256_file(ib_ctx["cvt_sidecar"])
         ib_ctx["latest_b"].write_text(json.dumps(rec) + "\n", encoding="utf-8")
-        rc, out = self._run_sync("--only", "ib", "--force")
+        rc, out = self._run_sync("--only", "ib", "--resync")
         self.assertEqual(2, rc, out)
         self.assertIn("重新 load", out)
         self.assertEqual([], self._read_calls())
 
-        # Subcase F: ETH B-group unverified / missing latest-b.json / forbidden display column -> refused even with --force
+        # Subcase F: ETH B-group unverified / missing latest-b.json / forbidden display column -> refused even with --resync
         eth_status = self.project / "99-output-monitor/ethernet/eth-status"
         eth_status.mkdir(mode=0o750, parents=True, exist_ok=True)
         write_tar_gz(self.project / "99-output-monitor/ethernet/eth-info/20261216-1200-prod.tar.gz", {"leaf-a.info": b"x\n"})
         dot = self.project / "99-output-p2p/site-lldpq.dot"
         dot.write_bytes(b'"leaf-a":"swp1" -- "leaf-z":"swp2"\n')
         # Missing latest-b.json when eth-status/ exists -> refused (exit 2)
-        rc, out = self._run_sync("--only", "eth", "--force")
+        rc, out = self._run_sync("--only", "eth", "--resync")
         self.assertEqual(2, rc, out)
         self.assertIn("eth-status", out)
         # Unverified ETH B-group -> refused (exit 2)
@@ -1532,6 +1541,12 @@ class IssueTrackerSyncCutoverTests(unittest.TestCase):
             "verified_state": "unverified",
             "topology_verified": False,
             "unverified_reason": "missing_expected_dot",
+            "full_network_complete": True,
+            "subset": False,
+            "partial": False,
+            "failed_count": 0,
+            "planned_count": 1,
+            "planned_devices": ["leaf-a"],
             "input": {
                 "path": str((self.project / "99-output-monitor/ethernet/eth-info/20261216-1200-prod.tar.gz").resolve()),
                 "name": "20261216-1200-prod.tar.gz",
@@ -1542,7 +1557,7 @@ class IssueTrackerSyncCutoverTests(unittest.TestCase):
             "payload": None,
         }
         (eth_status / "latest-b.json").write_text(json.dumps(unverified_eth_b) + "\n", encoding="utf-8")
-        rc, out = self._run_sync("--only", "eth", "--force")
+        rc, out = self._run_sync("--only", "eth", "--resync")
         self.assertEqual(2, rc, out)
         self.assertIn("unverified", out)
         self.assertEqual([], self._read_calls())

@@ -1018,6 +1018,18 @@ def _compute_eth_5input_provenance(
     host_ifaces = project / "04-host-interfaces.csv"
     if not rules_dir.is_dir() and not host_ifaces.is_file():
         return None
+    p2p_out = project / "99-output-p2p"
+    p2p_stem: str | None = None
+    p2p_link = project / "p2p.xlsx"
+    if p2p_link.is_file():
+        p2p_stem = p2p_link.resolve().stem
+    else:
+        for suf in ("-lldpq.dot", "-air.dot"):
+            if dot.name.endswith(suf):
+                p2p_stem = dot.name[: -len(suf)]
+                break
+    loc_candidate = (p2p_out / f"{p2p_stem}-location.json") if p2p_stem else None
+    eff_loc = loc_candidate if (loc_candidate is not None and loc_candidate.is_file()) else None
     from tools.project_contract import compute_eth_validation_provenance
     return compute_eth_validation_provenance(
         archive=archive,
@@ -1025,7 +1037,8 @@ def _compute_eth_5input_provenance(
         dot=dot,
         dot_sha256=dot_sha256,
         project_dir=project,
-        aliases_sha256=aliases_sha256,
+        aliases_sha256=aliases_sha256 or "missing",
+        location=eff_loc,
     )
 
 
@@ -1239,6 +1252,100 @@ def consume_ib_b_group(
     return source_input, inputs, circuits
 
 
+def _skey_eth_host(name: str) -> str:
+    return str(name or "").strip().split("|", 1)[0].strip().rstrip(".").split(".", 1)[0].casefold()
+
+
+def _strict_validate_eth_b_completeness(b_receipt: dict) -> set[str]:
+    """FB8/FB9-N7: enforce strict boolean/int types and planned_devices set consistency on `latest-b.json`."""
+    if b_receipt.get("full_network_complete") is not True:
+        raise SyncError(
+            f"ETH: latest-b.json full_network_complete must be strictly True "
+            f"(got {b_receipt.get('full_network_complete')!r})"
+        )
+    if b_receipt.get("subset") is not False:
+        raise SyncError(
+            f"ETH: latest-b.json subset must be strictly False (got {b_receipt.get('subset')!r})"
+        )
+    if b_receipt.get("partial") is not False:
+        raise SyncError(
+            f"ETH: latest-b.json partial must be strictly False (got {b_receipt.get('partial')!r})"
+        )
+    fc = b_receipt.get("failed_count")
+    if type(fc) is not int or fc != 0:
+        raise SyncError(
+            f"ETH: latest-b.json failed_count must be int 0 (got {fc!r})"
+        )
+    raw_pd = b_receipt.get("planned_devices")
+    if not isinstance(raw_pd, list) or not raw_pd:
+        raise SyncError("ETH: latest-b.json planned_devices must be a non-empty list of unique hostnames")
+    cleaned_pd: list[str] = []
+    seen_folded: set[str] = set()
+    for entry in raw_pd:
+        if not isinstance(entry, str) or not entry.strip():
+            raise SyncError(f"ETH: latest-b.json planned_devices contains invalid hostname {entry!r}")
+        trimmed = entry.strip()
+        folded = _skey_eth_host(trimmed)
+        if not folded or folded in seen_folded or trimmed in cleaned_pd:
+            raise SyncError(f"ETH: latest-b.json planned_devices contains duplicate hostname {entry!r}")
+        seen_folded.add(folded)
+        cleaned_pd.append(trimmed)
+
+    pc = b_receipt.get("planned_count")
+    if type(pc) is not int or pc != len(set(raw_pd)) or pc != len(cleaned_pd) or pc <= 0:
+        raise SyncError(
+            f"ETH: latest-b.json planned_count ({pc!r}) disagrees with unique planned_devices ({len(cleaned_pd)})"
+        )
+
+    if "devices" in b_receipt and b_receipt["devices"] is not None:
+        raw_devs = b_receipt["devices"]
+        if (
+            not isinstance(raw_devs, list)
+            or any(not isinstance(d, str) or not d.strip() for d in raw_devs)
+            or len({_skey_eth_host(d) for d in raw_devs}) != len(raw_devs)
+        ):
+            raise SyncError("ETH: latest-b.json devices must be a list of unique non-empty hostnames")
+        if {_skey_eth_host(d) for d in raw_devs} != seen_folded:
+            raise SyncError("ETH: latest-b.json devices set disagrees with planned_devices")
+        if "device_count" in b_receipt:
+            dc = b_receipt.get("device_count")
+            if type(dc) is not int or dc != len(raw_devs) or dc != pc:
+                raise SyncError("ETH: latest-b.json device_count disagrees with planned_count")
+    return seen_folded
+
+
+def _extract_bundled_daily_archive_if_present(
+    source_input: Path,
+    input_name: str,
+    expected_sha256: str,
+    scratch_dir: Path,
+) -> Path | None:
+    """FB9-J8: when `collection_archive.py` rolled `YYYYMMDD-HHMM-prod.tar.gz` into `YYYYMMDD-daily.tar.gz`
+    across UTC midnight, materialize and verify the exact SHA-256 member from the daily bundle."""
+    m = re.match(r"^(?P<date>\d{8})-", input_name)
+    if not m:
+        return None
+    daily_bundle = source_input.parent / f"{m.group('date')}-daily.tar.gz"
+    if not daily_bundle.is_file():
+        return None
+    try:
+        with tarfile.open(daily_bundle, "r:gz") as tf:
+            member = next((it for it in tf.getmembers() if it.isfile() and it.name == input_name), None)
+            if member is None:
+                return None
+            stream = tf.extractfile(member)
+            if stream is None:
+                return None
+            data = stream.read()
+    except (OSError, tarfile.TarError, EOFError):
+        return None
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        return None
+    restored = scratch_dir / input_name
+    restored.write_bytes(data)
+    return restored
+
+
 def consume_eth_b_group(
     domain: Domain,
     *,
@@ -1258,13 +1365,7 @@ def consume_eth_b_group(
     if b_receipt.get("environment") != domain.environment:
         raise SyncError(f"ETH: latest-b.json environment {b_receipt.get('environment')!r} != {domain.environment!r}")
 
-    if online and (
-        b_receipt.get("subset") is True
-        or b_receipt.get("partial") is True
-        or b_receipt.get("full_network_complete") is False
-        or int(b_receipt.get("failed_count") or 0) > 0
-    ):
-        raise SyncError("ETH: latest-b.json comes from a subset or partial collection round; refusing online sync")
+    planned_skeys = _strict_validate_eth_b_completeness(b_receipt)
 
     has_vs = "verified_state" in b_receipt
     has_tv = "topology_verified" in b_receipt
@@ -1290,104 +1391,122 @@ def consume_eth_b_group(
     source_input = Path(_string(input_entry.get("path"), "ETH B-group input.path"))
     input_name = _string(input_entry.get("name"), "ETH B-group input.name")
     expected_input_sha = _string(input_entry.get("sha256"), "ETH B-group input.sha256")
-    if not source_input.is_file() or source_input.name != input_name:
+    if source_input.name != input_name:
         raise SyncError(f"ETH: B-group input archive missing or mismatched: {source_input}")
-    actual_input_sha = sha256(source_input)
-    if actual_input_sha != expected_input_sha:
-        raise SyncError("ETH: B-group input archive SHA-256 mismatch")
-    if online:
-        _assert_full_collection_archive(source_input, "ETH")
 
-    try:
-        selected_dot = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
-            p2p, domain.environment
+    scratch_parent = output if (output is not None and output.is_dir()) else None
+    with tempfile.TemporaryDirectory(prefix=".eth-b-consume-", dir=scratch_parent) as consume_tmp:
+        eff_archive = source_input
+        if not eff_archive.is_file():
+            bundled = _extract_bundled_daily_archive_if_present(
+                source_input, input_name, expected_input_sha, Path(consume_tmp),
+            )
+            if bundled is None:
+                raise SyncError(f"ETH: B-group input archive missing or mismatched: {source_input}")
+            eff_archive = bundled
+
+        actual_input_sha = sha256(eff_archive)
+        if actual_input_sha != expected_input_sha:
+            raise SyncError("ETH: B-group input archive SHA-256 mismatch")
+        if online:
+            _assert_full_collection_archive(eff_archive, "ETH")
+
+        try:
+            selected_dot = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
+                p2p, domain.environment
+            )
+        except ValueError as exc:
+            raise SyncError(f"ETH: {exc}") from None
+
+        dot_entry = b_receipt.get("dot")
+        if not isinstance(dot_entry, dict):
+            raise SyncError("ETH: latest-b.json dot must be an object")
+        dot_path = Path(_string(dot_entry.get("path"), "ETH B-group dot.path"))
+        if dot_path.resolve() != selected_dot.resolve() or selected_dot.name != _string(dot_entry.get("name"), "ETH B-group dot.name"):
+            raise SyncError("ETH: latest-b.json DOT does not match current project's selected expected DOT")
+        dot_sha = sha256(selected_dot)
+        if dot_sha != _string(dot_entry.get("sha256"), "ETH B-group dot.sha256"):
+            raise SyncError("ETH: expected DOT SHA-256 drifted since latest-b.json was published")
+
+        alias_sha, _ = _verify_project_aliases(project, "ETH", b_receipt.get("aliases"))
+        live_prov = _compute_eth_5input_provenance(
+            project=project,
+            archive=eff_archive,
+            archive_sha256=actual_input_sha,
+            dot=selected_dot,
+            dot_sha256=dot_sha,
+            aliases_sha256=alias_sha,
         )
-    except ValueError as exc:
-        raise SyncError(f"ETH: {exc}") from None
 
-    dot_entry = b_receipt.get("dot")
-    if not isinstance(dot_entry, dict):
-        raise SyncError("ETH: latest-b.json dot must be an object")
-    dot_path = Path(_string(dot_entry.get("path"), "ETH B-group dot.path"))
-    if dot_path.resolve() != selected_dot.resolve() or selected_dot.name != _string(dot_entry.get("name"), "ETH B-group dot.name"):
-        raise SyncError("ETH: latest-b.json DOT does not match current project's selected expected DOT")
-    dot_sha = sha256(selected_dot)
-    if dot_sha != _string(dot_entry.get("sha256"), "ETH B-group dot.sha256"):
-        raise SyncError("ETH: expected DOT SHA-256 drifted since latest-b.json was published")
+        if "dedup_key" in b_receipt and b_receipt["dedup_key"] is not None:
+            dk = b_receipt["dedup_key"]
+            expected_core_dk = {
+                "collection_archive_sha256": actual_input_sha,
+                "dot_sha256": dot_sha,
+                "alias_snapshot_sha256": alias_sha,
+                "target_env": domain.environment,
+                "verified_state": verified_state,
+            }
+            allowed_extra_dk = {
+                "provenance_sha256",
+                "eth_validation_provenance_sha256",
+                "host_interfaces_sha256",
+                "rules_sha256",
+                "p2p_sha256",
+            }
+            if (
+                not isinstance(dk, dict)
+                or any(dk.get(k) != v for k, v in expected_core_dk.items())
+                or not set(dk).issubset(set(expected_core_dk) | allowed_extra_dk)
+            ):
+                raise SyncError("ETH: latest-b.json dedup_key disagrees with verified artifact digests")
 
-    alias_sha, _ = _verify_project_aliases(project, "ETH", b_receipt.get("aliases"))
-    live_prov = _compute_eth_5input_provenance(
-        project=project,
-        archive=source_input,
-        archive_sha256=actual_input_sha,
-        dot=selected_dot,
-        dot_sha256=dot_sha,
-        aliases_sha256=alias_sha,
-    )
+        rep_entry = b_receipt.get("report")
+        if rep_entry is not None:
+            if not isinstance(rep_entry, dict):
+                raise SyncError("ETH: latest-b.json report must be an object or null")
+            rep_path = Path(_string(rep_entry.get("path"), "ETH B-group report.path"))
+            if not rep_path.is_file() or sha256(rep_path) != _string(rep_entry.get("sha256"), "ETH B-group report.sha256"):
+                raise SyncError("ETH: B-group report XLSX missing or SHA-256 mismatch")
 
-    if "dedup_key" in b_receipt and b_receipt["dedup_key"] is not None:
-        dk = b_receipt["dedup_key"]
-        expected_core_dk = {
-            "collection_archive_sha256": actual_input_sha,
-            "dot_sha256": dot_sha,
-            "alias_snapshot_sha256": alias_sha,
-            "target_env": domain.environment,
-            "verified_state": verified_state,
-        }
-        allowed_extra_dk = {
-            "provenance_sha256",
-            "eth_validation_provenance_sha256",
-            "host_interfaces_sha256",
-            "rules_sha256",
-            "p2p_sha256",
-        }
+        pay_entry = b_receipt.get("payload")
+        if not isinstance(pay_entry, dict):
+            raise SyncError("ETH: latest-b.json payload must be an object")
+        pay_path = Path(_string(pay_entry.get("path"), "ETH B-group payload.path"))
+        expected_pay_sha = _string(pay_entry.get("sha256"), "ETH B-group payload.sha256")
+        if not pay_path.is_file():
+            raise SyncError(f"ETH: B-group payload JSON missing: {pay_path}")
+        pay_sha = sha256(pay_path)
+        if pay_sha != expected_pay_sha:
+            raise SyncError("ETH: B-group payload SHA-256 mismatch")
+        raw_doc = _read_strict_json(pay_path, "ETH B-group payload")
+        if isinstance(raw_doc, dict) and isinstance(raw_doc.get("interface_status"), dict):
+            payload_skeys = {_skey_eth_host(k) for k in raw_doc["interface_status"] if _skey_eth_host(k)}
+            if payload_skeys != planned_skeys:
+                raise SyncError("ETH: B-group payload interface_status device set disagrees with planned_devices")
+        if isinstance(raw_doc, dict) and isinstance(raw_doc.get("metadata"), dict):
+            col_sw = raw_doc["metadata"].get("collected_ethernet_switches")
+            if col_sw is not None and (type(col_sw) is not int or col_sw != len(planned_skeys)):
+                raise SyncError("ETH: B-group payload collected_ethernet_switches disagrees with planned_count")
+        wire_doc = _validate_wire_lldpq_document(raw_doc, collected_ep)
+
+        # REQ26: if `04-host-interfaces.csv` or `p2p-rules/*` changed on disk since `latest-b.json` was built,
+        # recompute `wire_doc` against the live 5 inputs so one-line edits trigger an immediate update!
+        doc_prov = wire_doc.get("provenance") if isinstance(wire_doc.get("provenance"), dict) else None
         if (
-            not isinstance(dk, dict)
-            or any(dk.get(k) != v for k, v in expected_core_dk.items())
-            or not set(dk).issubset(set(expected_core_dk) | allowed_extra_dk)
+            live_prov is not None
+            and doc_prov is not None
+            and doc_prov.get("provenance_sha256") != live_prov["provenance_sha256"]
+            and (project / "p2p-rules/01-inventory.log").is_file()
         ):
-            raise SyncError("ETH: latest-b.json dedup_key disagrees with verified artifact digests")
-
-    rep_entry = b_receipt.get("report")
-    if rep_entry is not None:
-        if not isinstance(rep_entry, dict):
-            raise SyncError("ETH: latest-b.json report must be an object or null")
-        rep_path = Path(_string(rep_entry.get("path"), "ETH B-group report.path"))
-        if not rep_path.is_file() or sha256(rep_path) != _string(rep_entry.get("sha256"), "ETH B-group report.sha256"):
-            raise SyncError("ETH: B-group report XLSX missing or SHA-256 mismatch")
-
-    pay_entry = b_receipt.get("payload")
-    if not isinstance(pay_entry, dict):
-        raise SyncError("ETH: latest-b.json payload must be an object")
-    pay_path = Path(_string(pay_entry.get("path"), "ETH B-group payload.path"))
-    expected_pay_sha = _string(pay_entry.get("sha256"), "ETH B-group payload.sha256")
-    if not pay_path.is_file():
-        raise SyncError(f"ETH: B-group payload JSON missing: {pay_path}")
-    pay_sha = sha256(pay_path)
-    if pay_sha != expected_pay_sha:
-        raise SyncError("ETH: B-group payload SHA-256 mismatch")
-    raw_doc = _read_strict_json(pay_path, "ETH B-group payload")
-    wire_doc = _validate_wire_lldpq_document(raw_doc, collected_ep)
-
-    # REQ26: if `04-host-interfaces.csv` or `p2p-rules/*` changed on disk since `latest-b.json` was built,
-    # recompute `wire_doc` against the live 5 inputs so one-line edits trigger an immediate update!
-    doc_prov = wire_doc.get("provenance") if isinstance(wire_doc.get("provenance"), dict) else None
-    if (
-        live_prov is not None
-        and doc_prov is not None
-        and doc_prov.get("provenance_sha256") != live_prov["provenance_sha256"]
-        and (project / "p2p-rules/01-inventory.log").is_file()
-    ):
-        scratch_parent = output if (output is not None and output.is_dir()) else None
-        with tempfile.TemporaryDirectory(prefix=".recompute-eth-", dir=scratch_parent) as work:
-            tmp_dest = Path(work) / "recomputed-eth-lldpq.json"
+            tmp_dest = Path(consume_tmp) / "recomputed-eth-lldpq.json"
             eff_log = log if log is not None else Log()
-            wire_doc = convert_eth(source_input, selected_dot, tmp_dest, Path(work), eff_log, project=project)
+            wire_doc = convert_eth(eff_archive, selected_dot, tmp_dest, Path(consume_tmp), eff_log, project=project)
             pay_sha = sha256(tmp_dest)
 
     inputs: dict[str, Any] = {
         "collected_epoch": collected_ep,
-        "input": {"name": source_input.name, "sha256": actual_input_sha},
+        "input": {"name": input_name, "sha256": actual_input_sha},
         "planned": {"name": selected_dot.name, "sha256": dot_sha},
         "payload_sha256": pay_sha,
         "alias_sha256": alias_sha,
@@ -2459,6 +2578,20 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
 
 
 def main(argv: Iterable[str] | None = None) -> int:
+    if argv is None:
+        raw_cli = sys.argv[1:]
+        try:
+            from tools import cli_args
+            cli_args.reject_retired_flag(
+                raw_cli, "--force", replacement="--resync", prog="issue-tracker-sync.py",
+            )
+        except ModuleNotFoundError:
+            if "-h" not in raw_cli and "--help" not in raw_cli:
+                if "--force" in raw_cli or any(a.startswith("--force=") for a in raw_cli):
+                    sys.stderr.write(
+                        "issue-tracker-sync.py: error: 参数 --force 已退役，请改用 --resync\n"
+                    )
+                    raise SystemExit(2)
     args = parse_args(argv)
     log = Log()
     explicit_proj = args.project_dir or args.project

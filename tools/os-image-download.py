@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Check, import or fetch operator-registered OS images; never run LOAD or upgrades."""
+from __future__ import annotations
+
 import argparse
 from contextlib import ExitStack, contextmanager
+import ctypes
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -302,9 +306,56 @@ def _import_image(source, name, kind, version, *, size_limit=None):
         return _commit_staged(stage, name, kind, version, load)
 
 
+def _rename_noreplace_at(
+    source_descriptor: int, source_name: str,
+    destination_descriptor: int, destination_name: str,
+) -> None:
+    """Atomically publish one inode between two held directory identities without overwriting."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = None
+    if sys.platform.startswith("linux"):
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is not None:
+            renameat2.argtypes = (
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            )
+            renameat2.restype = ctypes.c_int
+            result = renameat2(
+                source_descriptor, os.fsencode(source_name),
+                destination_descriptor, os.fsencode(destination_name), 1,
+            )
+    elif sys.platform == "darwin":
+        renameatx = getattr(libc, "renameatx_np", None)
+        if renameatx is not None:
+            renameatx.argtypes = (
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            )
+            renameatx.restype = ctypes.c_int
+            result = renameatx(
+                source_descriptor, os.fsencode(source_name),
+                destination_descriptor, os.fsencode(destination_name), 0x00000004,
+            )
+    if result == 0:
+        return
+    if result not in {None, 0}:
+        number = ctypes.get_errno()
+        if number not in {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP}:
+            raise OSError(number, os.strerror(number), destination_name)
+    os.link(
+        source_name, destination_name,
+        src_dir_fd=source_descriptor, dst_dir_fd=destination_descriptor,
+        follow_symlinks=False,
+    )
+    try:
+        os.unlink(source_name, dir_fd=source_descriptor)
+    except BaseException:
+        os.unlink(destination_name, dir_fd=destination_descriptor)
+        raise
+
+
 def _commit_staged(stage, name, kind, version, load):
     from tools.deployment_lock import deployment_lock, DeploymentLockError
-    publish = runpy.run_path(str(Path(__file__).resolve().with_name("deploy-shared-artifacts.py")))["_rename_noreplace_at"]
+    publish = _rename_noreplace_at
     path = stage["path"]
     try:
         with deployment_lock(HTTP_ROOT), ExitStack() as resources:
@@ -935,28 +986,99 @@ def _switch_selection(args):
     return max(rc, _download_batch(site, pending))
 
 
+_COMPONENT_TYPE_CHOICES = ("all", "os", "cumulus", "nvos", "bios", "cpld", "ufm", "ib", "eth", "spx", "nvl")
+
+
+def _expand_component_types(raw_types: list[str] | None) -> list[str]:
+    if not raw_types:
+        return ["all"]
+    expanded: list[str] = []
+    for item in raw_types:
+        if item == "all":
+            expanded.append("all")
+        elif item == "os":
+            expanded.extend(("eth", "spx", "ib", "nvl"))
+        elif item == "cumulus":
+            expanded.extend(("eth", "spx"))
+        elif item == "nvos":
+            expanded.extend(("ib", "nvl"))
+        elif item in {"bios", "cpld"}:
+            # Switch firmware packages live under firmware/, not OS image check; skip gracefully
+            continue
+        else:
+            expanded.append(item)
+    return list(dict.fromkeys(expanded))
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="检查项目声明的缺失 OS 包；不触发 load、升级或部署。")
-    parser.add_argument("--type", choices=("ib", "eth", "spx", "nvl", "ufm", "all"), action="append", help="按设备或组件类型筛选检查范围（可重复指定）")
-    parser.add_argument("--project", type=Path, help="指定项目目录（默认读取当前活动项目）")
-    parser.add_argument("--all-declared", action="store_true", help="检查项目配置中声明的全部镜像类型（含默认关闭项）")
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from tools import cli_args
+
+    parser = cli_args.create_parser(description="检查项目声明的缺失 OS 包；不触发 load、升级或部署。")
+    cli_args.reject_retired_flag(parser, "--type", replacement="--component-type")
+    comp_help = cli_args.format_param_help(
+        cli_args.CLI_PARAMETER_SPECS["component_type"],
+        choices=_COMPONENT_TYPE_CHOICES,
+        help_extra="可重复指定多次。",
+    )
+    parser.add_argument(
+        "--component-type",
+        dest="type",
+        choices=_COMPONENT_TYPE_CHOICES,
+        action="append",
+        help=comp_help,
+    )
+    proj_group = parser.add_mutually_exclusive_group()
+    cli_args.add_project_dir_arg(parser, dest="project_dir", mutex_group=proj_group)
+    cli_args.add_project_arg(parser, dest="project_opt", mutex_group=proj_group)
+    parser.add_argument(
+        "--all-declared", action="store_true",
+        help="检查项目配置中声明的全部镜像类型（含默认关闭项）。取值格式：布尔开关。默认仅按启用与设备表筛选。约束：只读检查/导入范围。",
+    )
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--deployment-scope", choices=("all", "prod", "air"), default="all", help="指定部署范围（all/prod/air）")
-    scope.add_argument("--prod", dest="deployment_scope", action="store_const", const="prod", help="仅针对生产（prod）范围检查")
-    scope.add_argument("--air", dest="deployment_scope", action="store_const", const="air", help="仅针对仿真（air）范围检查")
-    parser.add_argument("--switch", dest="switch_scope", choices=("eth", "ib", "nvl"), help="限定交换机网络族（eth/ib/nvl）")
+    scope.add_argument(
+        "--deployment-scope", choices=("all", "prod", "air"), default="all",
+        help=cli_args.format_param_help(cli_args.CLI_PARAMETER_SPECS["deployment_scope"], choices=("all", "prod", "air"), default="all"),
+    )
+    scope.add_argument(
+        "--prod", dest="deployment_scope", action="store_const", const="prod",
+        help="仅针对生产环境（等价于 --deployment-scope prod）。取值格式：布尔开关。默认 all。约束：与 --air/--deployment-scope 互斥。",
+    )
+    scope.add_argument(
+        "--air", dest="deployment_scope", action="store_const", const="air",
+        help="仅针对 AIR 仿真环境（等价于 --deployment-scope air）。取值格式：布尔开关。默认 all。约束：与 --prod/--deployment-scope 互斥。",
+    )
+    parser.add_argument(
+        "--switch", dest="switch_scope", choices=("eth", "ib", "nvl"),
+        help="限定交换机网络族。可选值：eth；ib；nvl。默认不限定。约束：仅筛选对应网络族镜像。",
+    )
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--check", action="store_true", help="只报告；不联网、不写入")
-    action.add_argument("--import", dest="import_path", type=Path, help="从本地已下载文件或目录校验并导入缺失镜像")
-    parser.add_argument("--catalog", type=Path, help="显式指定镜像来源目录 JSON 文件路径")
+    action.add_argument(
+        "--check", action="store_true",
+        help="只报告本地镜像与来源状态，不联网下载也不写入。取值格式：布尔开关。默认关闭。约束：与 --import 互斥。",
+    )
+    action.add_argument(
+        "--import", dest="import_path", type=Path,
+        help="从本地已下载文件校验并原子导入缺失镜像。取值格式：本地文件路径。默认关闭。约束：与 --check 互斥。",
+    )
+    parser.add_argument(
+        "--catalog", type=Path,
+        help=f"显式指定镜像来源目录 JSON 文件路径。取值格式：可读 JSON 路径。默认 {SITE_CATALOG}。约束：仅读取白名单与摘要。",
+    )
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("需要 root 身份执行镜像检查", file=sys.stderr)
         return 2
+    raw_proj = args.project_dir or args.project_opt
+    if raw_proj is not None:
+        from tools import project_loader
+        cand = Path(raw_proj).expanduser()
+        args.project = cand if (cand.is_absolute() or cand.exists()) else (HTTP_ROOT / "DAY0-Prepare" / raw_proj)
+    else:
+        args.project = None
     if args.project is None:
-        root = str(Path(__file__).resolve().parents[1])
-        if root not in sys.path:
-            sys.path.insert(0, root)
         from tools.project_pointer import active_project_dir, ActiveProjectPointerError
         try:
             args.project = active_project_dir(HTTP_ROOT)
@@ -964,11 +1086,11 @@ def main(argv=None):
             print("活动项目指针无效或项目不可用", file=sys.stderr)
             return 2
         if args.project is None:
-            print("没有活动项目，请明确指定 --project", file=sys.stderr)
+            print("没有活动项目，请明确指定 --project-dir", file=sys.stderr)
             return 2
     if args.catalog is None and os.path.lexists(SITE_CATALOG):
         args.catalog = SITE_CATALOG
-    args.type = args.type or ["all"]
+    args.type = _expand_component_types(args.type)
     try:
         return _switch_selection(args)
     except OSError:

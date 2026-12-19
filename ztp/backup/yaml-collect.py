@@ -63,7 +63,15 @@ if ZTP_TOOLS_DIR not in sys.path:
     sys.path.insert(0, ZTP_TOOLS_DIR)
 from environment_probe import detect_environment
 from dynamic_air_inventory import dynamic_air_devices, static_air_lease_fallbacks
+try:
+    import tools.cli_args as cli_args
+except ModuleNotFoundError:
+    cli_args = None
 import tools.device_identity as device_identity
+try:
+    import tools.devices_csv as devices_csv
+except ModuleNotFoundError:
+    devices_csv = None
 
 DEFAULT_ETH_USER = "cumulus"
 DEFAULT_IB_USER  = "admin"
@@ -1513,8 +1521,19 @@ def load_devices_csv(path):
       eth1_ip,  eth1_pfx, eth1_gw, eth1_mac
     type 列可放在表头任意位置。
     """
+    sn_by_host = {}
+    if devices_csv is not None:
+        try:
+            for drow in devices_csv.read_columns(path, strict_config_method=False):
+                sn_by_host[drow.hostname.casefold()] = drow.sn
+        except ValueError as exc:
+            msg = str(exc)
+            if any(tok in msg for tok in ("sn", "全局唯一性冲突", "source metadata", "扩展列", "未知列")):
+                raise
+
     devices = []
     seen_hostnames = {}
+    seen_sns = {}
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, [])
@@ -1525,6 +1544,7 @@ def load_devices_csv(path):
                 + ",".join(_EXPECTED_DEVICE_CORE_PREFIX)
             )
         type_col = h_lower.index("type") if "type" in h_lower else None
+        sn_col = h_lower.index("sn") if "sn" in h_lower else None
         svi_cols = [i for i, name in enumerate(h_lower) if name == "svi_ip"]
         eth1_col = h_lower.index("eth1_ip") if "eth1_ip" in h_lower else None
         if eth1_col is not None and tuple(h_lower[eth1_col:eth1_col + 4]) != (
@@ -1609,6 +1629,17 @@ def load_devices_csv(path):
             else:
                 fmt = _fallback_fmt(hostname)
 
+            sn_val = sn_by_host.get(hostname_key, "")
+            if sn_col is not None and not sn_val and len(row) > sn_col:
+                sn_val = device_identity.normalize_sn(row[sn_col], allow_empty=True)
+            if sn_val:
+                if sn_val in seen_sns:
+                    raise ValueError(
+                        f"{os.path.basename(path)} 第 {lineno} 行 [{hostname}] sn={sn_val!r} "
+                        f"与第 {seen_sns[sn_val]} 行重复"
+                    )
+                seen_sns[sn_val] = lineno
+
             devices.append({
                 "hostname": hostname,
                 "fmt":      fmt,
@@ -1616,6 +1647,7 @@ def load_devices_csv(path):
                 "eth0_pfx": _col(4),
                 "eth0_gw":  _col(5),
                 "eth0_mac": _mac_col(6, "eth0_mac"),
+                "sn":       sn_val,
                 "eth1_ip":  eth1_ip,
                 "eth1_pfx": _col(eth1_col + 1) if eth1_col is not None else "",
                 "eth1_gw":  _col(eth1_col + 2) if eth1_col is not None else "",
@@ -2953,18 +2985,46 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
             log.append(f"######## End of info collection for {hostname}")
             return log, result
         if dev.get("dynamic_dhcp") or transitional:
-            actual_mac, mac_err, mac_rc = _ssh(
-                user, password, target,
-                "cat /sys/class/net/eth0/address 2>/dev/null",
-                project_output=project_output, scope=_ENVIRONMENT,
-            )
-            expected_mac = normalize_mac(dev["eth0_mac"])
-            observed_mac = normalize_mac(actual_mac)
-            if mac_rc != 0 or not expected_mac or observed_mac != expected_mac:
-                detail = _compact_error(mac_err) or actual_mac.strip() or "MAC 读取失败"
+            expected_mac = normalize_mac(dev.get("eth0_mac"))
+            expected_sn = str(dev.get("sn") or "").strip().upper()
+            if expected_mac:
+                actual_mac, mac_err, mac_rc = _ssh(
+                    user, password, target,
+                    "cat /sys/class/net/eth0/address 2>/dev/null",
+                    project_output=project_output, scope=_ENVIRONMENT,
+                )
+                observed_mac = normalize_mac(actual_mac)
+                if mac_rc != 0 or observed_mac != expected_mac:
+                    detail = _compact_error(mac_err) or actual_mac.strip() or "MAC 读取失败"
+                    log.append(
+                        f"[ERROR] 动态地址身份不匹配：通过 {target} 期望 eth0 MAC "
+                        f"{dev['eth0_mac']}，实际 {detail}；跳过"
+                    )
+                    log.append(f"######## End of info collection for {hostname}")
+                    return log, result
+            elif expected_sn:
+                actual_sn_raw, sn_err, sn_rc = _ssh(
+                    user, password, target,
+                    "sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}'); "
+                    "[ -n \"$sn_v\" ] || sn_v=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}'); "
+                    "printf '%s\\n' \"$sn_v\"",
+                    project_output=project_output, scope=_ENVIRONMENT,
+                )
+                try:
+                    observed_sn = device_identity.normalize_sn(actual_sn_raw, allow_empty=True)
+                except ValueError:
+                    observed_sn = ""
+                if sn_rc != 0 or not observed_sn or observed_sn != expected_sn:
+                    detail = _compact_error(sn_err) or actual_sn_raw.strip() or "SN 读取失败"
+                    log.append(
+                        f"[ERROR] 动态地址身份不匹配：通过 {target} 期望硬件序列号 SN "
+                        f"{expected_sn}，实际 {detail}；跳过"
+                    )
+                    log.append(f"######## End of info collection for {hostname}")
+                    return log, result
+            else:
                 log.append(
-                    f"[ERROR] 动态地址身份不匹配：通过 {target} 期望 eth0 MAC "
-                    f"{dev['eth0_mac']}，实际 {detail}；跳过"
+                    f"[ERROR] 动态地址身份不匹配：{hostname} 缺少预期 eth0 MAC 与 SN；跳过"
                 )
                 log.append(f"######## End of info collection for {hostname}")
                 return log, result
@@ -3211,25 +3271,29 @@ def _parse_args(argv):
     index = 0
     while index < len(argv):
         arg = argv[index]
-        if arg == "-y":
+        if arg in ("-v", "--verbose"):
+            raise ValueError(f"冗余详细日志开关 {arg} 已在 v3.1.22 统一移除")
+        elif arg in ("-y", "--yes"):
             auto_yes = True
         elif arg == "--air":
             select_environment("air", "--air")
         elif arg == "--prod":
             select_environment("prod", "--prod")
-        elif arg == "--type":
+        elif arg in ("--scope", "--type"):
+            opt_label = arg
             index += 1
             if index >= len(argv):
-                raise ValueError("--type 需要 auto/prod/air")
+                raise ValueError(f"{opt_label} 需要 auto/prod/air")
             value = argv[index].lower()
             if value not in {"auto", "prod", "air"}:
-                raise ValueError("--type 只支持 auto/prod/air")
-            select_environment(value, f"--type {value}")
-        elif arg.startswith("--type="):
-            value = arg.split("=", 1)[1].lower()
+                raise ValueError(f"{opt_label} 只支持 auto/prod/air")
+            select_environment(value, f"{opt_label} {value}")
+        elif arg.startswith("--scope=") or arg.startswith("--type="):
+            opt_label, raw_val = arg.split("=", 1)
+            value = raw_val.lower()
             if value not in {"auto", "prod", "air"}:
-                raise ValueError("--type 只支持 auto/prod/air")
-            select_environment(value, f"--type={value}")
+                raise ValueError(f"{opt_label} 只支持 auto/prod/air")
+            select_environment(value, f"{opt_label}={value}")
         elif arg == "--password-fd":
             index += 1
             if index >= len(argv):
@@ -3259,6 +3323,18 @@ def _inventory_paths(script_dir, environment):
 
 def main():
     global _AUTO_YES, _ENVIRONMENT
+    if cli_args is not None:
+        cli_args.reject_retired_flag(
+            sys.argv[1:], ("-v", "--verbose"), replacement=None, prog="yaml-collect.py",
+        )
+        cli_args.reject_retired_flag(
+            sys.argv[1:], "--type", replacement="--scope", prog="yaml-collect.py",
+        )
+    elif "-h" not in sys.argv[1:] and "--help" not in sys.argv[1:]:
+        for retired in ("-v", "--verbose", "--type"):
+            if retired in sys.argv[1:] or any(a.startswith(f"{retired}=") for a in sys.argv[1:]):
+                sys.stderr.write(f"yaml-collect.py: error: 参数 {retired} 已退役\n")
+                sys.exit(2)
     try:
         migration_command = _parse_retention_inventory_command(sys.argv[1:])
     except ValueError as exc:
@@ -3296,7 +3372,7 @@ def main():
                 os.close(password_fd)
             except OSError:
                 pass
-        print("""usage: yaml-collect.py [-y] [--air | --prod | --type auto|prod|air]
+        print("""usage: yaml-collect.py [-y | --yes] [--air | --prod | --scope auto|prod|air]
        yaml-collect.py --prepare-retention-migration-inventory PATH \\
          --legacy-environment BATCH=prod|air [...]
        yaml-collect.py --approve-retention-migration-inventory PATH \\
@@ -3305,8 +3381,8 @@ def main():
 读取 setup 链接的 devices_config.csv，优先使用 SSH 公钥，必要时提示输入各类型
 设备的共享密码，并把配置备份到带 prod/air 来源标记的时间戳目录。
 
-默认从同 IP 设备的实际 hostname/eth0 MAC 自动判断当前可达环境；--type
-prod/air 可显式限定，--air/--prod 分别是 --type air/prod 的短写。输出始终标记为
+默认从同 IP 设备的实际 hostname/eth0 MAC 自动判断当前可达环境；--scope
+prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。输出始终标记为
 <timestamp>-prod-backup 或 <timestamp>-air-backup。""")
         return
 
@@ -3324,7 +3400,7 @@ prod/air 可显式限定，--air/--prod 分别是 --type air/prod 的短写。�
             _ENVIRONMENT, probe_details = detect_environment(prod_csv)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             print(f"[ERROR] 无法自动判断当前可达环境：{exc}")
-            print("        请检查 SSH 公钥，或用 --type prod / --type air 明确指定")
+            print("        请检查 SSH 公钥，或用 --scope prod / --scope air 明确指定")
             sys.exit(1)
         print(f"[OK] 自动识别当前可达环境：{_ENVIRONMENT.upper()}")
         for item in probe_details:

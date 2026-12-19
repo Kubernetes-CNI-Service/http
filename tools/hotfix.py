@@ -354,7 +354,15 @@ def inspect_worker_busy_state(
     return {"state": "idle", "request_ids": [], "reason": "无在途监控依赖任务"}
 
 
-def _atomic_swap_preserving_meta(target: Path, payload: bytes, *, mode: int, uid: int, gid: int) -> None:
+def _atomic_swap_preserving_meta(
+    target: Path,
+    payload: bytes,
+    *,
+    mode: int,
+    uid: int,
+    gid: int,
+    on_replaced: Callable[[], None] | None = None,
+) -> None:
     tmp_name = f".hotfix-{target.name}-{secrets.token_hex(8)}.tmp"
     parent_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     fd = -1
@@ -376,6 +384,8 @@ def _atomic_swap_preserving_meta(target: Path, payload: bytes, *, mode: int, uid
         os.close(fd)
         fd = -1
         os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        if on_replaced is not None:
+            on_replaced()
         os.fsync(parent_fd)
     except BaseException:
         if fd >= 0:
@@ -387,6 +397,19 @@ def _atomic_swap_preserving_meta(target: Path, payload: bytes, *, mode: int, uid
         raise
     finally:
         os.close(parent_fd)
+
+
+def _verify_target_matches_original(item: Mapping[str, object]) -> bool:
+    try:
+        cur_bytes, cur_st = _read_regular_nofollow(Path(str(item["target_path"])), "回滚复核目标文件")
+    except (HotfixError, OSError):
+        return False
+    return (
+        cur_bytes == item["old_bytes"]
+        and stat.S_IMODE(cur_st.st_mode) == int(item["old_mode"])
+        and cur_st.st_uid == int(item["old_uid"])
+        and cur_st.st_gid == int(item["old_gid"])
+    )
 
 
 def _read_matching_load_receipt(project: Path | None) -> list[str] | None:
@@ -530,23 +553,32 @@ def main(
                 fs_atomic.atomic_write_bytes(b_file, bytes(it["old_bytes"]), mode=0o600)
             fs_atomic.atomic_write_json(event_path, event_doc, mode=0o600)
 
-            swapped: list[dict[str, object]] = []
+            attempted: list[dict[str, object]] = []
+            replaced_targets: list[str] = []
+            persisted_targets: list[str] = []
             try:
                 for idx, it in enumerate(items):
+                    t_rel = str(it["target_rel"])
                     if mid_swap_hook is not None:
-                        mid_swap_hook(idx, str(it["target_rel"]))
+                        mid_swap_hook(idx, t_rel)
+                    attempted.append(it)
                     _atomic_swap_preserving_meta(
                         Path(it["target_path"]),
                         bytes(it["new_bytes"]),
                         mode=int(it["old_mode"]),
                         uid=int(it["old_uid"]),
                         gid=int(it["old_gid"]),
+                        on_replaced=lambda _rel=t_rel: replaced_targets.append(_rel),
                     )
-                    swapped.append(it)
+                    persisted_targets.append(t_rel)
             except BaseException as swap_exc:
-                rb_ok = True
-                for done in reversed(swapped):
-                    b_src = backup_dir / "files" / str(done["target_rel"])
+                rollback_sync_failed: set[str] = set()
+                replaced_set = set(replaced_targets)
+                for done in reversed(attempted):
+                    d_rel = str(done["target_rel"])
+                    if d_rel not in replaced_set and _verify_target_matches_original(done):
+                        continue
+                    b_src = backup_dir / "files" / d_rel
                     try:
                         _atomic_swap_preserving_meta(
                             Path(done["target_path"]),
@@ -556,8 +588,22 @@ def main(
                             gid=int(done["old_gid"]),
                         )
                     except OSError:
-                        rb_ok = False
-                event_doc["state"] = "rolled_back" if rb_ok else "rollback_failed"
+                        rollback_sync_failed.add(d_rel)
+
+                unrestored_targets: list[str] = []
+                for chk in items:
+                    c_rel = str(chk["target_rel"])
+                    if c_rel in rollback_sync_failed or not _verify_target_matches_original(chk):
+                        unrestored_targets.append(c_rel)
+
+                rb_ok = len(unrestored_targets) == 0
+                event_doc["replaced_targets"] = list(replaced_targets)
+                event_doc["persisted_targets"] = list(persisted_targets)
+                if rb_ok:
+                    event_doc["state"] = "rolled_back"
+                else:
+                    event_doc["state"] = "rollback_failed"
+                    event_doc["unrestored_targets"] = unrestored_targets
                 event_doc["error"] = str(swap_exc)
                 event_doc["completed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
                 fs_atomic.atomic_write_json(event_path, event_doc, mode=0o600)
@@ -565,6 +611,8 @@ def main(
                     f"替换中途失败，{'已从备份完整回滚本批文件' if rb_ok else '回滚异常，请立即运行 http-doctor.py 核查'}：{swap_exc}"
                 ) from swap_exc
 
+            event_doc["replaced_targets"] = list(replaced_targets)
+            event_doc["persisted_targets"] = list(persisted_targets)
             event_doc["state"] = "completed"
             event_doc["completed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
             fs_atomic.atomic_write_json(event_path, event_doc, mode=0o600)

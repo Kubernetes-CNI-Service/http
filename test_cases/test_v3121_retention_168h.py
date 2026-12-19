@@ -849,28 +849,33 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             "ztp/tools/topology_rules.py",
             "ztp/tools/ib_topology_provenance.py",
             "ztp/tools/p2p_standardize.py",
-            "tools/project_contract.py",
-            "tools/project_pointer.py",
-            "tools/operator_identity.py",
-            "tools/p2p_project_rules.py",
-            "tools/device_identity.py",
-            "tools/hostname_ranges.py",
-            "tools/log_rotation.py",
-            "tools/deployment_lock.py",
-            "tools/finished_project_state.py",
-            "tools/ztp_service_runtime.py",
-            "tools/collection_archive.py",
-            "tools/cli_args.py",
-            "tools/devices_csv.py",
-            "tools/project_loader.py",
-            "tools/topology_miswire_attribution.py",
             "monitor/collector-cron.py",
         ):
             dst = root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, dst)
 
+        (root / "tools").mkdir(parents=True, exist_ok=True)
+        for src_tool in (ROOT / "tools").glob("*.py"):
+            shutil.copy2(src_tool, root / "tools" / src_tool.name)
+
         shutil.copytree(ROOT / "monitor/templates", root / "monitor/templates")
+
+        # Inject controllable clock (`FAKE_UTC_EPOCH`) into staged `tools/collection_archive.py`
+        # so retention rotation is 100% deterministic on any calendar date and across UTC midnight!
+        staged_arch = root / "tools/collection_archive.py"
+        arch_src = staged_arch.read_text(encoding="utf-8")
+        self.assertIn("now = now or datetime.now(timezone.utc)", arch_src)
+        staged_arch.write_text(
+            arch_src.replace(
+                "now = now or datetime.now(timezone.utc)",
+                "now = now or (datetime.fromtimestamp(int(os.environ['FAKE_UTC_EPOCH']), tz=timezone.utc) "
+                "if os.environ.get('FAKE_UTC_EPOCH', '').strip().lstrip('-').isdigit() "
+                "else datetime.now(timezone.utc))",
+                1,
+            ),
+            encoding="utf-8",
+        )
 
         source_cron = CRON_SH.read_text(encoding="utf-8")
         patched_cron = source_cron.replace(
@@ -883,31 +888,24 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             for name in ("cron.sh", "sw-info.sh", "sw-link.sh"):
                 (root / area / "monitor" / name).symlink_to(f"../../ethernet/monitor/{name}")
 
-        # Redirect FINISH_STATE_ROOT inside staged finished_project_state.py.
-        fps = root / "tools/finished_project_state.py"
-        fps.write_text(
-            fps.read_text(encoding="utf-8")
-            + f"\nFINISH_STATE_ROOT = Path({str(root / 'absent-finish-state')!r})\n",
-            encoding="utf-8",
-        )
-
-        # Optional blocking wrapper around real analyze_lldp.py to test R4 Round 1 blocking!
+        # Optional blocking wrapper around real analyze_lldp.py to test R4 / FB9-J8 Round 1 blocking!
         real_analyzer = root / "tools/lldp-analyze-tool/analyze_lldp.py"
         shutil.move(str(real_analyzer), str(root / "tools/lldp-analyze-tool/real_analyze_lldp.py"))
         _write_exec(
             real_analyzer,
             f"#!{sys.executable}\n"
-            "# Delegate wrapper: Path(__file__).with_name(\"build_report.py\"), --payload-json, --collected-epoch, --location-json, read_device_aliases\n"
+            "# Delegate wrapper: Path(__file__).with_name(\"build_report.py\"), --project-dir, --payload-json, --collected-epoch, --location-json, read_device_aliases\n"
             "import json, os, subprocess, sys, time\n"
             "from pathlib import Path\n"
             "log_file = os.environ.get('ANALYZER_EVENT_LOG')\n"
             "hold_file = os.environ.get('ANALYZER_HOLD_ROUND1')\n"
+            "hold_substr = os.environ.get('ANALYZER_HOLD_SUBSTR') or '0100-prod'\n"
             "entered_file = os.environ.get('ANALYZER_ENTERED_ROUND1')\n"
             "arch = sys.argv[sys.argv.index('--archive') + 1] if '--archive' in sys.argv else ''\n"
             "t_start = time.time_ns()\n"
             "if log_file:\n"
             "    open(log_file, 'a', encoding='utf-8').write(json.dumps({'event': 'enter', 'archive': os.path.basename(arch), 'ts': t_start}) + '\\n')\n"
-            "if hold_file and os.path.exists(hold_file) and '0100-prod' in os.path.basename(arch):\n"
+            "if hold_file and os.path.exists(hold_file) and hold_substr in os.path.basename(arch):\n"
             "    if entered_file:\n"
             "        Path(entered_file).write_text(str(os.getpid()), encoding='utf-8')\n"
             "    deadline = time.monotonic() + 60.0\n"
@@ -1072,16 +1070,17 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
         status_dir = self.project / "99-output-monitor/ethernet/eth-status"
         lock_file = status_dir / ".post-collect.lock"
         pending_file = status_dir / ".pending-round.json"
+        inflight_file = status_dir / ".inflight-round.json"
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if not pending_file.exists():
+            if not pending_file.exists() and not inflight_file.exists():
                 if not lock_file.exists():
                     return
                 fd = os.open(lock_file, os.O_RDWR)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     fcntl.flock(fd, fcntl.LOCK_UN)
-                    if not pending_file.exists():
+                    if not pending_file.exists() and not inflight_file.exists():
                         return
                 except BlockingIOError:
                     pass
@@ -1222,7 +1221,11 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             for line in (self.base / "switch-status-calls.jsonl").read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        eth_sw_calls = [c for c in sw_calls if "--type" in c and c[c.index("--type") + 1] == "eth"]
+        eth_sw_calls = [
+            c for c in sw_calls
+            if ("--device-type" in c and c[c.index("--device-type") + 1] == "eth")
+            or ("--type" in c and c[c.index("--type") + 1] == "eth")
+        ]
         self.assertEqual(2, len(eth_sw_calls), eth_sw_calls)
 
         # 4) Verify final device status: leaf01 Online @ 03:00Z, unselected leaf02 preserved Online @ 01:00Z, 0 problem rows!
@@ -1535,6 +1538,98 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
         self.assertEqual(2, w_err.returncode)
         calls_after = len((self.base / "switch-status-calls.jsonl").read_text(encoding="utf-8").splitlines())
         self.assertEqual(calls_before + 1, calls_after, "Worker-context analyzer failure must still publish ETH switch status!")
+
+    def test_fb9_j8_cross_utc_midnight_2359_to_0001_concurrent_archive_and_drain(self) -> None:
+        """FB9-J8 + FB8-N9: `23:59 -> 00:01` cross-UTC-day daily bundling unlinks `20261218-2359-prod.tar.gz`
+        while background `post-collect --drain` is still in flight; pinned hardlink completes cleanly with 0 FileNotFoundError!"""
+        ep_2359 = int(datetime(2026, 12, 18, 23, 59, tzinfo=timezone.utc).timestamp())
+        ep_0001 = int(datetime(2026, 12, 19, 0, 1, tzinfo=timezone.utc).timestamp())
+
+        hold_file = self.base / "hold-2359"
+        entered_file = self.base / "entered-2359"
+        hold_file.write_text("hold\n", encoding="utf-8")
+        eth_info = self.project / "99-output-monitor/ethernet/eth-info"
+        status_dir = self.project / "99-output-monitor/ethernet/eth-status"
+
+        try:
+            # 1) 23:59Z full 2/2 round collects `20261218-2359-prod.tar.gz` and blocks at analyzer entry!
+            r_2359 = subprocess.run(
+                ["/bin/bash", str(self.root / "ethernet/monitor/cron.sh"), "--prod"],
+                cwd=self.root / "ethernet/monitor",
+                env=self._cron_env(
+                    utc_epoch=ep_2359,
+                    extra={
+                        "ANALYZER_HOLD_ROUND1": str(hold_file),
+                        "ANALYZER_HOLD_SUBSTR": "2359-prod",
+                        "ANALYZER_ENTERED_ROUND1": str(entered_file),
+                    },
+                ),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, r_2359.returncode, r_2359.stdout + r_2359.stderr)
+
+            deadline = time.monotonic() + 10.0
+            while not entered_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(entered_file.is_file(), "Background --drain did not enter 23:59 round")
+            self.assertTrue((status_dir / ".inflight-round.json").is_file(), "FB8-N9 .inflight-round.json must exist during active drain!")
+
+            # 2) 00:01Z next-UTC-day subset round runs `collection_archive.py`, bundling `20261218-2359-prod.tar.gz`
+            #    into `20261218-daily.tar.gz` and UNLINKING the loose `eth-info/20261218-2359-prod.tar.gz`!
+            r_0001 = subprocess.run(
+                ["/bin/bash", str(self.root / "ethernet/monitor/cron.sh"), "--prod", "--devices", "leaf01"],
+                cwd=self.root / "ethernet/monitor",
+                env=self._cron_env(utc_epoch=ep_0001),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, r_0001.returncode, r_0001.stdout + r_0001.stderr)
+
+            # Confirm UTC midnight daily rollup genuinely unlinked the loose 23:59 archive WHILE 23:59 drain is still held!
+            self.assertTrue((eth_info / "20261218-daily.tar.gz").is_file())
+            self.assertFalse((eth_info / "20261218-2359-prod.tar.gz").exists())
+        finally:
+            hold_file.unlink(missing_ok=True)
+
+        # 3) Release 23:59 drain -> completes via pinned hardlink with ZERO FileNotFoundError and cleans up `.inflight-*`!
+        self._wait_drain_idle()
+        self.assertFalse((status_dir / ".inflight-round.json").exists())
+        self.assertEqual([], list(status_dir.glob(".inflight-archive*")))
+
+        latest_b = json.loads((status_dir / "latest-b.json").read_text(encoding="utf-8"))
+        self.assertEqual("20261218-2359-prod.tar.gz", latest_b["input"]["name"])
+        self.assertTrue(latest_b["full_network_complete"])
+        self.assertTrue(
+            (self.project / "99-output-p2p/20261218-2359-prod-ethernet-topology-validation.xlsx").is_file()
+        )
+        post_log = (status_dir / "post-collect.log").read_text(encoding="utf-8")
+        self.assertIn("[ISSUE-TRACKER-SYNC] starting issue-tracker-sync", post_log)
+        self.assertIn("[ISSUE-TRACKER-SYNC] finished issue-tracker-sync", post_log)
+        self.assertNotIn("20261218-2359-prod.tar.gz': [Errno 2]", post_log)
+        self.assertNotIn("disappeared before analysis", post_log)
+
+        # And `issue-tracker-sync.py --only eth --convert-only` ALSO succeeds cleanly against bundled 23:59 `latest-b.json`!
+        sync_res = subprocess.run(
+            [
+                sys.executable, "-B",
+                str(self.root / "monitor/issue-tracker/issue-tracker-sync.py"),
+                "--project-dir", str(self.project), "--only", "eth", "--convert-only",
+            ],
+            cwd=self.root,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(0, sync_res.returncode, sync_res.stdout + sync_res.stderr)
 
 
 if __name__ == "__main__":

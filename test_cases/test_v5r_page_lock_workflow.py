@@ -19,8 +19,6 @@ BUSY = "另一个 load 或人工 ZTP/重置操作正在使用部署 release；�
 
 def child(root, action, signal_fd=-1, release_fd=-1):
     sys.path[:0] = [str(root / "tools"), str(root)]
-    import finished_project_state
-    finished_project_state.FINISH_STATE_ROOT = root / "absent-finish-state"
     if action == "load":
         load = eth.load_module("v5r_load_w4", root / "DAY0-Prepare/11-load.py")
         return load.main(["--host-role=workstation", str(root / "outside-DAY0")])
@@ -84,8 +82,7 @@ class PageVersusLoad(unittest.TestCase):
             if action == "busy-page":
                 # Start only the real page: importing this test module would preload the ETH fixture converter.
                 boot = ("import runpy,sys; from pathlib import Path; root=Path(sys.argv[1]);"
-                        "sys.path[:0]=[str(root/'tools'),str(root)]; import finished_project_state as state;"
-                        "state.FINISH_STATE_ROOT=root/'absent-finish-state';"
+                        "sys.path[:0]=[str(root/'tools'),str(root)];"
                         "sys.argv=[str(root/'monitor/generate-monitor-html.py'),'--prod'];"
                         "runpy.run_path(sys.argv[0],run_name='__main__');"
                         "print('D10 loaded:', '_http_v5_eth_converter' in sys.modules,"
@@ -206,8 +203,6 @@ import fcntl, json, os, runpy, sys
 from pathlib import Path
 root = Path.cwd()
 sys.path[:0] = [str(root / 'tools'), str(root)]
-import finished_project_state as state
-state.FINISH_STATE_ROOT = root / 'absent-finish-state'
 lock = (root / '.deployment.lock').stat()
 events = []
 def observe(event, args):
@@ -356,24 +351,6 @@ class PageLockRefusalReasons(unittest.TestCase):
         self.assertFalse(self.lock.exists())
         self.assertNotIn("_http_v5_ib_converter", sys.modules)
 
-    def test_real_pending_marker_reports_finish_and_releases_the_lock(self):
-        import fcntl
-        import finished_project_state
-        from unittest import mock
-        from test_cases.test_finish_deployment_interlock import FinishDeploymentInterlockTests
-
-        # Only the authority identity is mapped to this ordinary test account;
-        # the pending file, original validator and independent flock are real.
-        marker = FinishDeploymentInterlockTests()._pending(finished_project_state.FINISH_STATE_ROOT)
-        identity = marker.stat()
-        before = marker.read_bytes()
-        with mock.patch.object(finished_project_state, "_required_owner_uid", return_value=identity.st_uid), \
-             mock.patch.object(finished_project_state, "_required_owner_gid", return_value=identity.st_gid):
-            self.assertEqual("finish 事务未完成，本次不生成", self.reason())
-        self.assertEqual(before, marker.read_bytes())
-        with self.lock.open("r+") as independent:
-            fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
 
 class CronPageOwnership(unittest.TestCase):
     def run_arm(self, manual):
@@ -416,14 +393,11 @@ class CronPageOwnership(unittest.TestCase):
         for module in ("yaml","openpyxl","et_xmlfile"):
             package=importlib.import_module(module)
             (site/module).symlink_to(Path(package.__file__).resolve().parent,target_is_directory=True)
-        # Observe fixed names only; never substitute converter or lock state. Keep finish authority private.
+        # Observe fixed names only; never substitute converter or lock state.
         (site/"sitecustomize.py").write_text(
             "import atexit,sys\nfrom pathlib import Path\n"
             "root=Path(__file__).resolve().parents[1]\n"
             "if sys.argv and Path(sys.argv[0]).absolute()==root/'monitor/generate-monitor-html.py':\n"
-            " if (root/'tools/finished_project_state.py').is_file():\n"
-            "  sys.path.insert(0,str(root/'tools')); import finished_project_state as f\n"
-            "  f.FINISH_STATE_ROOT=root/'absent-finish-state'\n"
             " def witness(event,args):\n"
             "  if event=='open' and isinstance(args[0],str) and Path(args[0]).name in "
             "('b-xlsx_to_dot.py','p2p-to-validation.py','.deployment.lock'):\n"

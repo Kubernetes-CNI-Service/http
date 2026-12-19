@@ -70,6 +70,7 @@ class DownloadCliContractTests(unittest.TestCase):
             ["--overw"],
             ["-v"],
             ["--verbose"],
+            ["--full-workspace"],
             ["--include-images"],
             ["--include-apps"],
             ["--include-firmware"],

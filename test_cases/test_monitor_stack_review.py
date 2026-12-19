@@ -1573,15 +1573,15 @@ class MonitorEvidenceAndModeContractTests(unittest.TestCase):
         canonical = self.monitor.parser().parse_args([
             "project", "--collect-on-complete",
         ])
-        legacy = self.monitor.parser().parse_args([
-            "project", "--exit-on-complete",
-        ])
         self.assertTrue(canonical.collect_on_complete)
-        self.assertTrue(legacy.collect_on_complete)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit) as cm:
+            self.monitor.parser().parse_args(["project", "--exit-on-complete"])
+        self.assertEqual(2, cm.exception.code)
+        self.assertIn("--collect-on-complete", err.getvalue())
         help_text = self.monitor.parser().format_help()
         self.assertIn("--collect-on-complete", help_text)
-        self.assertIn("--exit-on-complete", help_text)
-        self.assertIn("废弃别名", help_text)
+        self.assertNotIn("--exit-on-complete", help_text)
         self.assertIn("USER_MANUAL.md", help_text)
 
     def test_stall_warning_requires_last_evidence_and_never_marks_failure(self):
@@ -4479,7 +4479,7 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertEqual(600, captured["cooldown_seconds"])
         self.assertEqual(7, captured["lock_wait_seconds"])
         self.assertEqual("backup", captured["lane"])
-        self.assertEqual("prod", captured["command"][captured["command"].index("--type") + 1])
+        self.assertEqual("prod", captured["command"][captured["command"].index("--scope") + 1])
 
     def test_continuous_modes_run_one_job_each_and_keep_backup_password_in_memory(self):
         secret = "sentinel"
