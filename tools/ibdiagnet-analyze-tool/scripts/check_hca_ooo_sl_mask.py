@@ -45,9 +45,10 @@ MASK_COLS = ["OOOSLMask", "AdaptiveTimeoutSLMask"]
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Audit IB port OOOSLMask / AdaptiveTimeoutSLMask values."
+        description="Audit IB port OOOSLMask / AdaptiveTimeoutSLMask values.",
+        allow_abbrev=False,
     )
     p.add_argument(
         "-i", "--ibdiagnet", required=True, metavar="FOLDER",
@@ -57,7 +58,7 @@ def parse_args() -> argparse.Namespace:
         "-o", "--output", required=True, metavar="FILE",
         help="Output Excel (.xlsx) file path.",
     )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 # ─── DataFrame builder ───────────────────────────────────────────────────────

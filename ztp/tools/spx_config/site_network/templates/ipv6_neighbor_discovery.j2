@@ -1,0 +1,102 @@
+{#
+  IPv6 Neighbor Discovery (ND) / Router Advertisement (RA).
+
+  Rendered INSIDE an existing interface `ipv6:` block (10-space base indent), so
+  the same include is reused by both swp_ports.j2 and svi_ports.j2.
+
+  Required caller variables:
+    nd_cfg          - the ipv6_nd dict from inventory (interface or VLAN)
+    nd_fallback_ip6 - prefix key used when the prefix key is omitted
+                      (typically ip6 / vrr_vip6 on an SVI, or ipv6 on a swp)
+
+  Optional group var:
+    ipv6_nd_defaults - merged UNDER the per-interface/VLAN ipv6_nd (commons.yaml)
+
+  Value style: every on/off field accepts a boolean (true -> enabled,
+  false -> disabled) OR the literal string (`enabled` / `disabled`) which is
+  passed through unchanged. This keeps both the boolean and string inventories
+  working.
+
+  Supported ipv6_nd shapes (all keys optional):
+
+    ipv6_nd: {}                              # uses ipv6_nd_defaults only
+
+    ipv6_nd:                                 # rich / boolean style
+      state: true                            # neighbor-discovery state
+      mtu: 9000                              # neighbor-discovery mtu
+      ra:                                    # 'ra' or 'router_advertisement'
+        state: true
+        lifetime: 1800
+        interval: 60000                      # optional
+        hop_limit: 64                        # optional
+        managed_config: true
+        other_config: false
+      prefix:
+        2a0b:92c0:1:109::/64:                # NVUE-style, keyed by prefix
+          autoconfig: false
+          off_link: true
+          router_address: false              # optional
+
+    ipv6_nd:                                 # flat style (string values)
+      prefix: 2001:db8::/64                  # string prefix key (or omit -> fallback)
+      autoconfig: enabled
+      off_link: disabled
+      router_advertisement:
+        lifetime: 1800
+        managed_config: disabled
+        other_config: disabled
+        state: enabled
+#}
+{% set onoff = {true: 'enabled', false: 'disabled'} %}
+{% set nd = nd_cfg %}
+{% if ipv6_nd_defaults is defined %}
+{% set nd = ipv6_nd_defaults | combine(nd_cfg, recursive=True) %}
+{% endif %}
+{% set ra = nd.ra | default(nd.router_advertisement) | default({}) %}
+{% set def_autoconfig = onoff.get(nd.autoconfig, nd.autoconfig) if nd.autoconfig is defined else 'enabled' %}
+{% set def_off_link = onoff.get(nd.off_link, nd.off_link) if nd.off_link is defined else 'disabled' %}
+{% set nd_prefixes = [] %}
+{% if nd.prefix is defined and nd.prefix != None %}
+{% if nd.prefix is mapping %}
+{% if 'autoconfig' in nd.prefix or 'off_link' in nd.prefix or 'router_address' in nd.prefix %}
+{% set _ = nd_prefixes.append((nd_fallback_ip6, nd.prefix)) %}
+{% else %}
+{% for pk, popts in nd.prefix.items() %}
+{% set _ = nd_prefixes.append((pk, popts)) %}
+{% endfor %}
+{% endif %}
+{% else %}
+{% set _ = nd_prefixes.append((nd.prefix, {})) %}
+{% endif %}
+{% elif nd_fallback_ip6 is defined and nd_fallback_ip6 %}
+{% set _ = nd_prefixes.append((nd_fallback_ip6, {})) %}
+{% endif %}
+          neighbor-discovery:
+{% if nd.state is defined %}
+            state: {{ onoff.get(nd.state, nd.state) }}
+{% endif %}
+{% if nd.mtu is defined and nd.mtu != None %}
+            mtu: {{ nd.mtu }}
+{% endif %}
+{% for pk, popts in nd_prefixes %}
+{% if loop.first %}
+            prefix:
+{% endif %}
+              {{ pk }}:
+                autoconfig: {{ onoff.get(popts.autoconfig, popts.autoconfig) if popts.autoconfig is defined else def_autoconfig }}
+                off-link: {{ onoff.get(popts.off_link, popts.off_link) if popts.off_link is defined else def_off_link }}
+{% if popts.router_address is defined %}
+                router-address: {{ onoff.get(popts.router_address, popts.router_address) }}
+{% endif %}
+{% endfor %}
+            router-advertisement:
+              state: {{ onoff.get(ra.state, ra.state) if ra.state is defined else 'enabled' }}
+              lifetime: {{ ra.lifetime | default(1800) }}
+              managed-config: {{ onoff.get(ra.managed_config, ra.managed_config) if ra.managed_config is defined else 'disabled' }}
+              other-config: {{ onoff.get(ra.other_config, ra.other_config) if ra.other_config is defined else 'disabled' }}
+{% if ra.interval is defined and ra.interval != None %}
+              interval: {{ ra.interval }}
+{% endif %}
+{% if ra.hop_limit is defined and ra.hop_limit != None %}
+              hop-limit: {{ ra.hop_limit }}
+{% endif %}

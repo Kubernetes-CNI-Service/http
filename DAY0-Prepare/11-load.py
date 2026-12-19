@@ -115,13 +115,16 @@ from project_contract import (
     ActiveProjectPointerError,
     PublicationPlan,
     ServiceEndpoint,
+    SWITCH_CONFIG_FAMILIES,
     SWITCH_CREDENTIAL_FAMILY_ORDER,
     SWITCH_CREDENTIAL_PATHS,
     SWITCH_SCHEMA_FAMILIES,
     active_project_dir,
     detect_global_schema_version,
     device_visible_urls,
+    normalize_fabricstudio_web_url,
     normalize_issue_tracker_policy,
+    normalize_switch_yaml_file_policy,
     normalize_v2_mlag_policy,
     normalize_v2_vrr_policy,
     parse_device_csv_layout,
@@ -356,50 +359,143 @@ def _import_root_alias_identity(root: Path) -> tuple[int, int, str | None]:
     )
 
 
-def select_import_config_set(project: Path, selector: str) -> ImportConfigSelection:
-    """Freeze the newest named set, or one explicitly named set, by dirfd."""
-    if selector and not _import_set_name(selector):
-        raise LoadError("--import-configs accepts one YYYYMMDD_HHMMSS name only")
-    root = project / "import-configs"
-    root_fd = -1
-    directory_fd = -1
+def _spx_integration():
+    name = "_http_spx_integration_for_load"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    candidate = ZTP_DIR / "tools/spx_integration.py"
+    if not candidate.is_file():
+        candidate = HTTP_ROOT / "ztp/tools/spx_integration.py"
+    if not candidate.is_file():
+        candidate = Path(__file__).resolve().parents[1] / "ztp/tools/spx_integration.py"
+    spec = importlib.util.spec_from_file_location(name, candidate)
+    if spec is None or spec.loader is None:
+        raise LoadError(f"cannot load spx_integration module: {candidate}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        alias_identity = _import_root_alias_identity(root)
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        root_stat = os.fstat(root_fd)
-        if not stat.S_ISDIR(root_stat.st_mode):
-            raise LoadError("import-configs target is not a directory")
-        eligible = tuple(sorted(name for name in os.listdir(root_fd)
-                                if _import_set_name(name)))
-        if not eligible:
-            raise LoadError("import-configs has no YYYYMMDD_HHMMSS configuration set")
-        selected = selector or eligible[-1]
-        if selected not in eligible:
-            raise LoadError(f"import-configs configuration set is missing: {selected}")
-        entry = os.stat(selected, dir_fd=root_fd, follow_symlinks=False)
-        if not stat.S_ISDIR(entry.st_mode):
-            raise LoadError("selected import-configs set must be a real directory")
-        directory_fd = os.open(
-            selected, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=root_fd,
-        )
-        opened = os.fstat(directory_fd)
-        if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
-            raise LoadError("selected import-configs set changed during opening")
-        if alias_identity != _import_root_alias_identity(root):
-            raise LoadError("import-configs alias changed during selection")
-        return ImportConfigSelection(
-            name=selected, root_fd=root_fd, directory_fd=directory_fd,
-            root_path=root, root_alias_identity=alias_identity,
-            root_identity=(root_stat.st_dev, root_stat.st_ino),
-            directory_identity=(opened.st_dev, opened.st_ino),
-            eligible_names=eligible, automatic=not bool(selector),
-        )
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def select_import_config_set(
+    project: Path,
+    selector: str,
+    *,
+    network: str | None = None,
+    configured_dir: str | None = None,
+) -> ImportConfigSelection:
+    """Freeze the newest named set, explicit set, or flat YAML dir by dirfd (`P1`)."""
+    net = str(network or "eth").strip().casefold()
+    if net not in SWITCH_CONFIG_FAMILIES:
+        raise LoadError(f"unsupported import-configs network: {network!r}")
+
+    def _open_selected(root_dir: Path, child_name: str, eligible_list: tuple[str, ...], auto_flag: bool) -> ImportConfigSelection:
+        r_fd = -1
+        d_fd = -1
+        try:
+            alias_id = _import_root_alias_identity(root_dir)
+            r_fd = os.open(root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            r_stat = os.fstat(r_fd)
+            if not stat.S_ISDIR(r_stat.st_mode):
+                raise LoadError("import-configs target is not a directory")
+            if child_name == ".":
+                d_fd = os.dup(r_fd)
+                opened = os.fstat(d_fd)
+            else:
+                entry = os.stat(child_name, dir_fd=r_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(entry.st_mode):
+                    raise LoadError("selected import-configs set must be a real directory")
+                d_fd = os.open(
+                    child_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=r_fd,
+                )
+                opened = os.fstat(d_fd)
+                if (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino):
+                    raise LoadError("selected import-configs set changed during opening")
+            if alias_id != _import_root_alias_identity(root_dir):
+                raise LoadError("import-configs alias changed during selection")
+            return ImportConfigSelection(
+                name=root_dir.name if child_name == "." else child_name,
+                root_fd=r_fd,
+                directory_fd=d_fd,
+                root_path=root_dir,
+                root_alias_identity=alias_id,
+                root_identity=(r_stat.st_dev, r_stat.st_ino),
+                directory_identity=(opened.st_dev, opened.st_ino),
+                eligible_names=eligible_list,
+                automatic=auto_flag,
+            )
+        except BaseException:
+            if d_fd >= 0:
+                os.close(d_fd)
+            if r_fd >= 0:
+                os.close(r_fd)
+            raise
+
+    try:
+        # Path-like selector or configured_dir (supports relative/absolute batch container or flat YAML dir)
+        explicit_dir_str = configured_dir
+        batch_selector = selector
+        if selector and not _import_set_name(selector):
+            if "/" in selector or selector.startswith(".") or (project / selector).is_dir() or Path(selector).is_dir():
+                explicit_dir_str = selector
+                batch_selector = ""
+            else:
+                raise LoadError("--import-configs accepts a YYYYMMDD_HHMMSS batch name or valid directory path")
+
+        candidate_roots: list[Path] = []
+        if explicit_dir_str:
+            p_cand = Path(explicit_dir_str)
+            resolved_cand = p_cand if p_cand.is_absolute() else (project / p_cand)
+            candidate_roots.append(resolved_cand)
+            if explicit_dir_str == f"import-configs/{net}":
+                candidate_roots.append(project / "import-configs")
+        else:
+            net_root = project / "import-configs" / net
+            flat_root = project / "import-configs"
+            if net_root.exists():
+                candidate_roots.append(net_root)
+            if network is None or not net_root.exists():
+                candidate_roots.append(flat_root)
+
+        last_err: Exception | None = None
+        for root in candidate_roots:
+            if not os.path.lexists(root):
+                continue
+            try:
+                _import_root_alias_identity(root)
+                probe_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    entries = sorted(os.listdir(probe_fd))
+                finally:
+                    os.close(probe_fd)
+                eligible = tuple(n for n in entries if _import_set_name(n))
+                flat_yamls = tuple(n for n in entries if n.endswith(".yaml") and n != "default.yaml")
+                if batch_selector:
+                    if batch_selector in eligible:
+                        return _open_selected(root, batch_selector, eligible, False)
+                    continue
+                if eligible:
+                    return _open_selected(root, eligible[-1], eligible, True)
+                if flat_yamls and root != (project / "import-configs"):
+                    return _open_selected(root, ".", (), False)
+                if flat_yamls and explicit_dir_str:
+                    return _open_selected(root, ".", (), False)
+            except (OSError, LoadError) as exc:
+                last_err = exc
+                continue
+
+        if batch_selector:
+            raise LoadError(f"import-configs configuration set is missing: {batch_selector}")
+        if last_err is not None and isinstance(last_err, LoadError):
+            raise last_err
+        raise LoadError("import-configs has no YYYYMMDD_HHMMSS configuration set")
     except (OSError, LoadError) as exc:
-        if directory_fd >= 0:
-            os.close(directory_fd)
-        if root_fd >= 0:
-            os.close(root_fd)
         if isinstance(exc, LoadError):
             raise
         raise LoadError(f"cannot select import-configs source: {exc}") from exc
@@ -452,12 +548,16 @@ def _require_import_selection_binding(selected: ImportConfigSelection) -> None:
                 or (root.st_dev, root.st_ino) != selected.root_identity
                 or (named_root.st_dev, named_root.st_ino) != selected.root_identity):
             raise LoadError("import-configs root target changed during load")
-        child = os.stat(selected.name, dir_fd=selected.root_fd, follow_symlinks=False)
         held = os.fstat(selected.directory_fd)
-        if (not stat.S_ISDIR(child.st_mode)
-                or (child.st_dev, child.st_ino) != selected.directory_identity
-                or (held.st_dev, held.st_ino) != selected.directory_identity):
-            raise LoadError("selected import-configs directory changed during load")
+        if selected.root_identity == selected.directory_identity and not selected.eligible_names:
+            if (held.st_dev, held.st_ino) != selected.directory_identity:
+                raise LoadError("selected import-configs directory changed during load")
+        else:
+            child = os.stat(selected.name, dir_fd=selected.root_fd, follow_symlinks=False)
+            if (not stat.S_ISDIR(child.st_mode)
+                    or (child.st_dev, child.st_ino) != selected.directory_identity
+                    or (held.st_dev, held.st_ino) != selected.directory_identity):
+                raise LoadError("selected import-configs directory changed during load")
         if selected.automatic:
             names = tuple(sorted(name for name in os.listdir(selected.root_fd)
                                  if _import_set_name(name)))
@@ -477,26 +577,49 @@ def _import_member_owner(metadata: os.stat_result) -> tuple[int, ...]:
             metadata.st_mtime_ns, metadata.st_ctime_ns)
 
 
+_ACTIVE_IMPORT_CREDENTIALS_MAP: Mapping[str, str] | None = None
+
+
 def preflight_import_configs(
-    selected: ImportConfigSelection, devices_file: Path,
+    selected: ImportConfigSelection,
+    devices_file: Path,
+    *,
+    network: str = "eth",
+    separate_spx: bool = False,
+    global_data: Mapping[str, object] | None = None,
+    credentials_map: Mapping[str, str] | None = None,
 ) -> ImportedConfigSnapshot:
-    """Read only fd-bound input bytes and reject an incomplete foreign set."""
+    """Read only fd-bound input bytes, enforce R22-4 credentials, and preserve raw bytes."""
     publisher = _import_publisher_module()
+    net = str(network or "eth").strip().casefold()
+    if net not in SWITCH_CONFIG_FAMILIES:
+        raise LoadError(f"unsupported import network: {network!r}")
+    pub_scope = "eth" if net in {"eth", "spx"} else net
+    if net == "eth":
+        allowed_types = {"eth", "eth_spx"} if separate_spx else {"eth", "eth_spx", "spx"}
+        family_label = "Cumulus"
+    elif net == "spx":
+        allowed_types = {"spx"}
+        family_label = "SPX Cumulus"
+    else:
+        allowed_types = {net}
+        family_label = f"NVOS ({net})"
     try:
         _require_import_selection_binding(selected)
-        devices = publisher.load_csv(str(devices_file), switch_scope="eth")
+        devices = publisher.load_csv(str(devices_file), switch_scope=pub_scope)
         names = tuple(sorted(os.listdir(selected.directory_fd)))
         if not names or len(names) > 10000:
             raise LoadError("import-configs set is empty or exceeds the member limit")
         expected_devices = {
             str(device["hostname"]).casefold(): device
             for device in devices.values()
-            if device["dev_type"] in {"eth", "eth_spx", "spx"}
+            if device["dev_type"] in allowed_types
         }
         expected = set(expected_devices)
         if not expected:
-            raise LoadError("import-configs has no Cumulus devices in the CSV")
+            raise LoadError(f"import-configs has no {family_label} devices in the CSV")
         copied: list[tuple[str, bytes]] = []
+        parsed_docs: list[tuple[str, object]] = []
         identities: list[tuple[str, int, int, int, int, int]] = []
         original_owners: dict[str, tuple[int, ...]] = {}
         seen: set[str] = set()
@@ -509,7 +632,7 @@ def preflight_import_configs(
             host = name[:-5].casefold()
             device = expected_devices.get(host)
             if host in seen or host not in expected or device is None:
-                raise LoadError(f"import-configs contains an unknown/duplicate Cumulus host: {name!r}")
+                raise LoadError(f"import-configs contains an unknown/duplicate {family_label} host: {name!r}")
             if name != f"{device['hostname']}.yaml":
                 raise LoadError(f"import-configs member has noncanonical hostname case: {name!r}")
             metadata = os.stat(name, dir_fd=selected.directory_fd, follow_symlinks=False)
@@ -545,15 +668,16 @@ def preflight_import_configs(
             try:
                 document = publisher._strict_yaml_load(io.StringIO(data.decode("utf-8")))
             except (UnicodeError, yaml.YAMLError) as exc:
-                raise LoadError(f"invalid imported Cumulus YAML {name!r}: {exc}") from exc
+                raise LoadError(f"invalid imported {family_label} YAML {name!r}: {exc}") from exc
             _reject_import_yaml_nulls(document)
             checks = [("eth0", device["eth0_ip_cidr"], device["eth0_gw"])]
             if device["eth1_mac"]:
                 checks.append(("eth1", device["eth1_ip_cidr"], device["eth1_gw"]))
             for iface, cidr, gateway in checks:
                 if not publisher._check_iface(document, name, iface, cidr, gateway):
-                    raise LoadError(f"imported Cumulus YAML address differs from CSV: {name!r} {iface}")
+                    raise LoadError(f"imported {family_label} YAML address differs from CSV: {name!r} {iface}")
             copied.append((name, data))
+            parsed_docs.append((name, document))
             identities.append(identity)
             original_owners[name] = _import_member_owner(metadata)
             seen.add(host)
@@ -566,8 +690,23 @@ def preflight_import_configs(
                 sys.path.insert(0, str(HTTP_ROOT))
             import tools.hostname_ranges as _hostname_ranges
             missing_names = [str(expected_devices[key]["hostname"]) for key in missing]
-            raise LoadError("import-configs is missing Cumulus hosts: "
+            raise LoadError(f"import-configs is missing {family_label} hosts: "
                             + ", ".join(_hostname_ranges.compress(missing_names)))
+        eff_global_data = global_data
+        if eff_global_data is None and (devices_file.parent / "01-global.yaml").is_file():
+            eff_global_data = _load_global_document(devices_file.parent / "01-global.yaml")
+        if eff_global_data is not None:
+            spx_mod = _spx_integration()
+            eff_creds = credentials_map if credentials_map is not None else _ACTIVE_IMPORT_CREDENTIALS_MAP
+            try:
+                spx_mod.verify_external_yaml_credentials(
+                    family=net,
+                    global_data=eff_global_data,
+                    parsed_documents=parsed_docs,
+                    credentials_map=eff_creds,
+                )
+            except spx_mod.SpxIntegrationError as exc:
+                raise LoadError(str(exc)) from exc
         # Parsing is an input read boundary, not authority to keep using an
         # earlier list or a detached directory. Qualify the complete original
         # set again after the last parser/checker has returned.
@@ -599,10 +738,15 @@ def preflight_import_configs(
 def assert_import_source_unchanged(
     selected: ImportConfigSelection, snapshot: ImportedConfigSnapshot,
     devices_file: Path,
+    *,
+    network: str = "eth",
+    separate_spx: bool = False,
 ) -> None:
     """Recheck alias, chosen dir, set inventory and bytes before publication."""
     try:
-        again = preflight_import_configs(selected, devices_file)
+        again = preflight_import_configs(
+            selected, devices_file, network=network, separate_spx=separate_spx,
+        )
         if again != snapshot:
             raise LoadError("import-configs member identity or bytes changed during load")
     except OSError as exc:
@@ -611,17 +755,19 @@ def assert_import_source_unchanged(
 
 def publish_imported_output(
     snapshot: ImportedConfigSnapshot, output_root: Path, timestamp: str,
+    *, dir_suffix: str = "",
 ) -> Path:
-    """Commit one entirely new, fsynced Cumulus source directory."""
+    """Commit one entirely new, fsynced Cumulus/NVOS source directory."""
     if not _import_set_name(timestamp):
         raise LoadError("imported output timestamp is invalid")
+    target_dirname = f"{timestamp}{dir_suffix}"
     try:
         alias_before = _import_root_alias_identity(output_root)
         root_fd = os.open(output_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as exc:
         raise LoadError(f"Cumulus output root is absent: {exc}") from exc
-    output = output_root / timestamp
-    stage_name = f".{timestamp}.import.{secrets.token_hex(16)}"
+    output = output_root / target_dirname
+    stage_name = f".{target_dirname}.import.{secrets.token_hex(16)}"
     stage_fd = -1
     created = False
     committed = False
@@ -734,7 +880,7 @@ def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_ve
                     continue
                 prefix = "bond" if bond else "swp"
                 pattern = (
-                    r"([1-9][0-9]*)(?:-([1-9][0-9]*))?" if peerlink else
+                    r"([1-9][0-9]*)(?:-([1-9][0-9]*))?(?:s([0-7])(?:-([0-7]))?)?" if peerlink else
                     r"([0-9]+)(?:-([0-9]+))?(?:s([0-9]+)(?:-([0-9]+))?)?"
                 )
                 match = re.fullmatch(prefix + pattern, token)
@@ -742,7 +888,7 @@ def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_ve
                     return False
                 if int(match.group(2) or match.group(1)) < int(match.group(1)):
                     return False
-                if not peerlink and match.group(3) is not None:
+                if match.group(3) is not None:
                     if int(match.group(4) or match.group(3)) < int(match.group(3)):
                         return False
         return True
@@ -875,6 +1021,8 @@ class GlobalSettings:
     schema_version: int = GLOBAL_SCHEMA_VERSION
     http_port: int = 80
     http_address: str | None = None
+    yaml_file_policies: dict[str, dict[str, object]] | None = None
+    fabricstudio_web_url: str | None = None
 
     @property
     def service_ips(self) -> tuple[str, ...]:
@@ -2076,6 +2224,8 @@ def load_global(
     try:
         schema_version = detect_global_schema_version(data)
         normalize_issue_tracker_policy(data)
+        yaml_file_policies = _spx_integration().normalize_global_yaml_file_policies(data)
+        fabricstudio_web_url = normalize_fabricstudio_web_url(data)
     except ValueError as exc:
         raise LoadError(str(exc)) from exc
     if "schema_version" not in data:
@@ -2149,7 +2299,7 @@ def load_global(
         if not isinstance(entry, dict) or len(entry) != 1:
             raise LoadError("global.switches 每项必须只包含一种设备类型")
         kind, config = next(iter(entry.items()))
-        if kind not in SWITCH_SCHEMA_FAMILIES:
+        if kind not in SWITCH_CONFIG_FAMILIES:
             raise LoadError(f"global.switches 包含未知设备类型：{kind}")
         if not isinstance(config, dict):
             raise LoadError(f"switches.{kind} 必须是 mapping")
@@ -2190,6 +2340,8 @@ def load_global(
         schema_version=schema_version,
         http_port=http_port,
         http_address=http_address,
+        yaml_file_policies=yaml_file_policies,
+        fabricstudio_web_url=fabricstudio_web_url,
     )
 
 
@@ -2218,6 +2370,17 @@ def find_placeholder_password_sections(
         if not isinstance(item, dict) or len(item) != 1:
             raise LoadError(f"global.switches[{index}] 必须只包含一种设备类型")
         family, config = next(iter(item.items()))
+        if family == "spx":
+            if family in values:
+                raise LoadError("global.switches 包含重复设备类型：spx")
+            if isinstance(config, dict) and "system" in config:
+                node_spx: object = config
+                for key in SWITCH_CREDENTIAL_PATHS["eth"]:
+                    node_spx = node_spx.get(key) if isinstance(node_spx, dict) else None
+                values["spx"] = node_spx
+            else:
+                values["spx"] = None
+            continue
         if family not in SWITCH_SCHEMA_FAMILIES:
             raise LoadError(
                 f"switch credential contract does not cover schema family: {family}"
@@ -2395,18 +2558,32 @@ def load_device_types(
                     raise LoadError(f"devices_config.csv 缺少列：{required}")
             if fields.count("config_method") > 1:
                 raise LoadError("devices_config.csv config_method 列重复")
+            if fields.count("sn") > 1:
+                raise LoadError("devices_config.csv sn 列重复")
             method_index = fields.index("config_method") if "config_method" in fields else None
+            sn_index = fields.index("sn") if "sn" in fields else None
+            has_source_meta = any(
+                c in {"source_yaml_b64", "source_yaml_sha256", "source_fields_sha256"}
+                for c in fields
+            )
             types: set[str] = set()
             scoped_methods: dict[tuple[str, str], tuple[str, str]] = {}
             seen_full_hostnames: dict[str, tuple[int, str]] = {}
             seen_hostnames: dict[tuple[str, str], tuple[int, str]] = {}
             seen_eth0_addr: dict[str, tuple[int, str]] = {}
             seen_eth0_mac: dict[str, tuple[int, str]] = {}
+            seen_sns: dict[str, tuple[int, str]] = {}
             eth1_hints: list[str] = []
             rows = 0
             for lineno, raw_row in _iter_csv_rows_with_start_line(reader):
                 if not any(str(value or "").strip() for value in raw_row):
                     continue
+                early_kind = (
+                    str(raw_row[fields.index("type")] or "").strip().casefold()
+                    if fields.index("type") < len(raw_row) else ""
+                )
+                if early_kind in SERVER_TYPES and not has_source_meta and len(raw_row) < len(fields):
+                    raw_row = list(raw_row) + [""] * (len(fields) - len(raw_row))
                 try:
                     require_device_csv_row_width(
                         raw_row, len(fields), schema_version, lineno=lineno,
@@ -2416,6 +2593,21 @@ def load_device_types(
                 row = list(raw_row)
                 rows += 1
                 hostname = str(row[fields.index("hostname")] or "").strip()
+                if sn_index is not None and sn_index < len(row):
+                    try:
+                        sn_norm = device_identity.normalize_sn(str(row[sn_index] or ""), allow_empty=True)
+                    except ValueError as exc:
+                        raise LoadError(
+                            f"devices_config.csv 第 {lineno} 行 {hostname} sn 无效：{exc}"
+                        ) from exc
+                    if sn_norm:
+                        prev_sn = seen_sns.get(sn_norm)
+                        if prev_sn is not None:
+                            raise LoadError(
+                                f"devices_config.csv 第 {lineno} 行 {hostname} sn={sn_norm!r} "
+                                f"与第 {prev_sn[0]} 行 {prev_sn[1]} 重复"
+                            )
+                        seen_sns[sn_norm] = (lineno, hostname)
                 kind = str(row[fields.index("type")] or "").strip().casefold()
                 template = str(row[fields.index("template")] or "").strip()
                 raw_address = str(row[fields.index("eth0_ip")] or "").strip()
@@ -3705,10 +3897,15 @@ def expected_images(
     )
     expected: dict[str, str] = {}
     if image_device_types & {"eth", "eth_spx", "spx"}:
-        version = settings.versions.get("eth")
-        if not version:
-            raise LoadError("devices CSV 有 eth/eth_spx/spx，但 global 缺少 switches.eth.version")
-        expected["eth"] = f"cumulus-linux-{version}-mlx-amd64.bin"
+        spx_ver = settings.versions.get("spx")
+        eth_ver = settings.versions.get("eth")
+        has_non_spx_eth = bool(image_device_types & {"eth", "eth_spx"})
+        if has_non_spx_eth or not (spx_ver and "spx" in image_device_types):
+            if not eth_ver:
+                raise LoadError("devices CSV 有 eth/eth_spx/spx，但 global 缺少 switches.eth.version")
+            expected["eth"] = f"cumulus-linux-{eth_ver}-mlx-amd64.bin"
+        if "spx" in image_device_types and spx_ver and spx_ver != eth_ver:
+            expected["spx"] = f"cumulus-linux-{spx_ver}-mlx-amd64.bin"
     for kind in ("ib", "nvl"):
         if kind not in image_device_types:
             continue
@@ -4240,13 +4437,31 @@ def validate_shared_artifact_receipts(
     return selected_receipt
 
 
+_CUMULUS_MLX_IMAGE_RE = re.compile(
+    r"^cumulus-linux-(?P<version>[0-9]+\.[0-9]+\.[0-9]+)-mlx-amd64\.bin$"
+)
+
+
+def _cumulus_vx_companion_names(expected_name: str) -> tuple[str, ...]:
+    """Return AIR Cumulus VX image names corresponding to a Cumulus MLX image (`BUG-13`)."""
+    m = _CUMULUS_MLX_IMAGE_RE.fullmatch(expected_name)
+    if m is None:
+        return ()
+    ver = m.group("version")
+    return (
+        f"cumulus-linux-{ver}-vx-amd64.bin",
+        f"cumulus-linux-{ver}-mlx-vx.bin",
+    )
+
+
 def prepare_images(
     project: Path, expected: dict[str, str], *, dry_run: bool = False, quiet: bool = False,
+    deployment_scope: str = "all",
 ) -> dict[str, Path]:
     expected_names = {
         candidate
         for filename in expected.values()
-        for candidate in _image_filename_candidates(filename)
+        for candidate in (*_image_filename_candidates(filename), *_cumulus_vx_companion_names(filename))
     }
     project_bins = sorted(project.glob("*.bin"))
     # Preserve zero-byte files in historical customer projects, but do not use
@@ -4273,26 +4488,51 @@ def prepare_images(
     resolved: dict[str, Path] = {}
     copy_pairs: dict[Path, Path] = {}
     resolution_cache: dict[str, tuple[Path, bool]] = {}
+    vx_companions_copied: list[Path] = []
     for kind, filename in expected.items():
         cached = resolution_cache.get(filename)
         if cached is not None:
             resolved[kind] = cached[0]
             continue
-        candidate_names = _image_filename_candidates(filename)
+        base_candidates = _image_filename_candidates(filename)
+        vx_candidates = _cumulus_vx_companion_names(filename)
+        # BUG-13: In AIR-only scope, prefer Cumulus VX image if present, falling back to MLX image.
+        candidate_groups: list[tuple[str, ...]] = (
+            [vx_candidates, base_candidates]
+            if (deployment_scope == "air" and vx_candidates)
+            else [base_candidates]
+        )
         try:
-            payloads: list[tuple[str, str, Path]] = []
-            for candidate in candidate_names:
-                for origin, root in (("project", project), ("shared", IMAGE_DIR)):
-                    path = root / candidate
-                    if not _image_has_payload(path, candidate):
-                        continue
-                    payloads.append((candidate, origin, path))
+            selected_payloads: list[tuple[str, str, Path]] = []
+            chosen_group = base_candidates
+            for grp in candidate_groups:
+                grp_payloads: list[tuple[str, str, Path]] = []
+                for candidate in grp:
+                    for origin, root in (("project", project), ("shared", IMAGE_DIR)):
+                        path = root / candidate
+                        if not _image_has_payload(path, candidate):
+                            continue
+                        grp_payloads.append((candidate, origin, path))
+                if grp_payloads:
+                    selected_payloads = grp_payloads
+                    chosen_group = grp
+                    break
+            # Also stage any VX companion image present in `project` into `IMAGE_DIR` (for `all` / `prod`).
+            if vx_candidates and chosen_group != vx_candidates:
+                for vx_name in vx_candidates:
+                    p_vx = project / vx_name
+                    s_vx = IMAGE_DIR / vx_name
+                    if _image_has_payload(p_vx, vx_name) and not _image_has_payload(s_vx, vx_name):
+                        copy_pairs[s_vx] = p_vx
+                        vx_companions_copied.append(s_vx)
+            payloads = selected_payloads
+            candidate_names = (*vx_candidates, *base_candidates) if (deployment_scope == "air" and vx_candidates) else base_candidates
             if not payloads:
                 if len(candidate_names) == 1:
                     message = f"缺少 {kind} {candidate_names[0]}"
                 else:
                     message = (
-                        f"缺少 {kind} NVOS 镜像：接受 " + " 或 ".join(candidate_names)
+                        f"缺少 {kind} 镜像：接受 " + " 或 ".join(candidate_names)
                     )
                 shared_candidates = " 或 ".join(
                     f"image/{candidate}" for candidate in candidate_names
@@ -4315,7 +4555,7 @@ def prepare_images(
 
             selected: Path | None = None
             project_has_payload = any(origin == "project" for _name, origin, _path in payloads)
-            for candidate in candidate_names:
+            for candidate in chosen_group:
                 shared_image = IMAGE_DIR / candidate
                 project_image = project / candidate
                 if any(path == shared_image for _name, _origin, path in payloads):
@@ -4323,8 +4563,6 @@ def prepare_images(
                     break
                 if any(path == project_image for _name, _origin, path in payloads):
                     copy_pairs[shared_image] = project_image
-                    # A dry-run must validate the existing source.  The shared
-                    # destination is only a projected path until the real copy.
                     selected = project_image if dry_run else shared_image
                     break
             assert selected is not None
@@ -5125,34 +5363,49 @@ def render_ztp_runtime(
                 http_endpoint, f"/{filename}", prefix=settings.ztp_prefix,
                 channel="bootstrap-manual-oob",
             )
+    spx_version = settings.versions.get("spx")
+    spx_separate = bool(spx_version and eth_version and spx_version != eth_version)
     for filename, address in scripts:
-        script = ZTP_DIR / filename
-
-        rendered = render_bootstrap_script_text(
-            template_text, address=http_endpoint.host, port=settings.http_port,
-            prefix=settings.ztp_prefix, manual_urls=manual_urls,
-            upgrade_enabled=upgrade_enabled, key_names=key_names,
-            eth_version=eth_version, script_name=script.name,
-        )
-        try:
-            display_script = script.relative_to(HTTP_ROOT)
-        except ValueError:
-            display_script = script
-        if dry_run:
-            print(f"[DRY] 将从模板生成 {display_script}")
-            continue
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{script.name}.", dir=script.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(rendered)
-                stream.flush()
-                os.fchmod(stream.fileno(), 0o755)
-                os.fsync(stream.fileno())
-            os.replace(temporary, script)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-        print(f"[UPDATE] {display_script}（来自 templates/ztp-bootstrap.sh）")
+        render_targets = [(ZTP_DIR / filename, eth_version, manual_urls)]
+        if spx_separate:
+            spx_filename = filename.replace("ztp-bootstrap_", "ztp-bootstrap_spx_", 1)
+            spx_manual = {
+                "ztp-bootstrap_oob.sh": (
+                    service_url(http_endpoint, "/ztp-bootstrap_spx_oob.sh", prefix=settings.ztp_prefix, channel="bootstrap-manual-oob")
+                    if "ztp-bootstrap_oob.sh" in manual_urls else ""
+                ),
+                "ztp-bootstrap_oobofoob.sh": (
+                    service_url(http_endpoint, "/ztp-bootstrap_spx_oobofoob.sh", prefix=settings.ztp_prefix, channel="bootstrap-manual-oobofoob")
+                    if "ztp-bootstrap_oobofoob.sh" in manual_urls else ""
+                ),
+            }
+            render_targets.append((ZTP_DIR / spx_filename, spx_version, spx_manual))
+        for script, target_ver, eff_manual_urls in render_targets:
+            rendered = render_bootstrap_script_text(
+                template_text, address=http_endpoint.host, port=settings.http_port,
+                prefix=settings.ztp_prefix, manual_urls=eff_manual_urls,
+                upgrade_enabled=upgrade_enabled, key_names=key_names,
+                eth_version=target_ver, script_name=script.name,
+            )
+            try:
+                display_script = script.relative_to(HTTP_ROOT)
+            except ValueError:
+                display_script = script
+            if dry_run:
+                print(f"[DRY] 将从模板生成 {display_script}")
+                continue
+            descriptor, temporary = tempfile.mkstemp(prefix=f".{script.name}.", dir=script.parent)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(rendered)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o755)
+                    os.fsync(stream.fileno())
+                os.replace(temporary, script)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            print(f"[UPDATE] {display_script}（来自 templates/ztp-bootstrap.sh）")
 
     if prod_oob_ips:
         json_template = ZTP_DIR / "templates" / "ztp.json"
@@ -8763,8 +9016,10 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
             eth1_mac_col = header.index("eth1_mac")
         except ValueError as exc:
             raise LoadError(f"统一 release 无法读取设备身份列：{exc}") from exc
+        sn_col = header.index("sn") if "sn" in header else None
         seen_full: set[str] = set()
         seen: set[tuple[str, str]] = set()
+        seen_sns: dict[str, str] = {}
         for lineno, row in enumerate(reader, 2):
             row = [str(item or "").strip() for item in row]
             if not any(row):
@@ -8778,6 +9033,21 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
             # Server rows are not release devices; a server_ufm row may stop
             # after eth0_mac, so skip them before the identity-width check.
             device_type = row[type_col].casefold() if type_col < len(row) else ""
+            if sn_col is not None and sn_col < len(row):
+                try:
+                    row_sn = device_identity.normalize_sn(row[sn_col], allow_empty=True)
+                except ValueError as exc:
+                    raise LoadError(
+                        f"统一 release：devices_config.csv 第 {lineno} 行 sn 无效：{exc}"
+                    ) from exc
+                if row_sn:
+                    if row_sn in seen_sns:
+                        raise LoadError(
+                            f"统一 release：sn={row_sn!r} 重复（{seen_sns[row_sn]} / {raw_hostname}）"
+                        )
+                    seen_sns[row_sn] = raw_hostname
+            else:
+                row_sn = ""
             if device_type in SERVER_TYPES:
                 continue
             if max(hostname_col, type_col, eth0_mac_col, eth1_mac_col) >= len(row):
@@ -8801,6 +9071,7 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
             seen.add(key)
             eth0_mac = _normalized_mac(row[eth0_mac_col])
             eth1_mac = _normalized_mac(row[eth1_mac_col])
+            has_identity = bool(eth0_mac or row_sn)
             records.append({
                 "hostname": hostname,
                 "hostname_key": hostname.casefold(),
@@ -8808,7 +9079,8 @@ def _release_inventory(path: Path) -> list[dict[str, object]]:
                 "type": device_type,
                 "eth0_mac": eth0_mac,
                 "eth1_mac": eth1_mac,
-                "identity_state": "managed" if eth0_mac else "identity_pending",
+                "sn": row_sn,
+                "identity_state": "managed" if has_identity else "identity_pending",
                 "identity_source": "devices_config",
             })
     return records
@@ -9004,6 +9276,13 @@ def _validate_manifest_devices(
                 f"{label} {inventory['hostname']} MAC 漂移："
                 f"manifest={sorted(manifest_macs)} current={sorted(expected_macs)}"
             )
+        expected_sn = str(inventory.get("sn") or "").strip().upper()
+        manifest_sn = str(item.get("sn") or "").strip().upper()
+        if (expected_sn or "sn" in item) and manifest_sn != expected_sn:
+            raise LoadError(
+                f"{label} {inventory['hostname']} SN 漂移："
+                f"manifest={manifest_sn!r} current={expected_sn!r}"
+            )
         expected_state = str(inventory["identity_state"])
         actual_state = str(item.get("identity_state") or "")
         if actual_state != expected_state:
@@ -9028,6 +9307,11 @@ def _validate_child_artifacts(
     if not isinstance(rows, list):
         raise LoadError(f"{label}.devices 必须是 list")
     expected_links: dict[str, str] = {}
+    expected_sn_links: dict[str, str] = {}
+    expected_id_sidecars: dict[str, tuple[str, str]] = {}  # stem -> (hostname, sn)
+    check_id_sidecars = ("id_sidecars" in manifest) or any(
+        isinstance(r, dict) and r.get("sn") for r in rows
+    )
     for item in rows:
         if not isinstance(item, dict):
             raise LoadError(f"{label}.devices 包含非 object 元素")
@@ -9049,42 +9333,64 @@ def _validate_child_artifacts(
         expected_hash = str(item.get("config_sha256") or "").strip().casefold()
         if not expected_hash or _sha256_path(config_path) != expected_hash:
             raise LoadError(f"{label} 专属 YAML hash 漂移：{config_path}")
+        raw_sn = str(item.get("sn") or "").strip()
+        sn_norm = ""
+        if raw_sn:
+            try:
+                sn_norm = device_identity.validate_serial_number(raw_sn)
+            except ValueError as exc:
+                raise LoadError(f"{label} {hostname} manifest 包含无效 SN：{raw_sn!r}") from exc
+            sn_link_name = f"sn-{sn_norm}.yaml"
+            sn_owner = expected_sn_links.get(sn_link_name)
+            if sn_owner is not None and sn_owner != config_name:
+                raise LoadError(
+                    f"{label} SN 链接 {sn_link_name} 同时属于 {sn_owner} 和 {config_name}"
+                )
+            expected_sn_links[sn_link_name] = config_name
+            expected_id_sidecars[f"sn-{sn_norm}"] = (hostname, sn_norm)
         for value in item.get("macs") or []:
             mac = _normalized_mac(value)
             if not mac:
                 raise LoadError(f"{label} {hostname} manifest 包含无效 MAC：{value!r}")
-            link_name = mac.replace(":", "") + ".yaml"
+            stem = mac.replace(":", "")
+            link_name = stem + ".yaml"
             owner = expected_links.get(link_name)
             if owner is not None and owner != config_name:
                 raise LoadError(
                     f"{label} MAC 链接 {link_name} 同时属于 {owner} 和 {config_name}"
                 )
             expected_links[link_name] = config_name
+            expected_id_sidecars[stem] = (hostname, sn_norm)
 
-    for link_name, config_name in expected_links.items():
-        link_path = release_dir / link_name
-        if not link_path.is_symlink():
-            raise LoadError(f"{label} MAC YAML 链接缺失：{link_path}")
-        target = os.readlink(link_path)
-        if Path(target).is_absolute() or Path(target).name != target or target != config_name:
-            raise LoadError(
-                f"{label} MAC YAML 链接目标错误：{link_path} -> {target!r}，"
-                f"应为 {config_name!r}"
-            )
-        try:
-            resolved = link_path.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise LoadError(f"{label} MAC YAML 链接不可解析：{link_path}: {exc}") from exc
-        if resolved != (release_dir / config_name).resolve(strict=True):
-            raise LoadError(f"{label} MAC YAML 链接逃逸发布目录：{link_path}")
+    for kind_label, link_map in (("MAC", expected_links), ("SN", expected_sn_links)):
+        for link_name, config_name in link_map.items():
+            link_path = release_dir / link_name
+            if not link_path.is_symlink():
+                raise LoadError(f"{label} {kind_label} YAML 链接缺失：{link_path}")
+            target = os.readlink(link_path)
+            if Path(target).is_absolute() or Path(target).name != target or target != config_name:
+                raise LoadError(
+                    f"{label} {kind_label} YAML 链接目标错误：{link_path} -> {target!r}，"
+                    f"应为 {config_name!r}"
+                )
+            try:
+                resolved = link_path.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise LoadError(f"{label} {kind_label} YAML 链接不可解析：{link_path}: {exc}") from exc
+            if resolved != (release_dir / config_name).resolve(strict=True):
+                raise LoadError(f"{label} {kind_label} YAML 链接逃逸发布目录：{link_path}")
 
     actual_links: set[str] = set()
+    actual_sn_links: set[str] = set()
     for path in release_dir.iterdir():
-        if not re.fullmatch(r"[0-9A-Fa-f]{12}\.yaml", path.name):
-            continue
-        if not path.is_symlink():
-            raise LoadError(f"{label} MAC YAML 入口不是软链接：{path}")
-        actual_links.add(path.name)
+        if re.fullmatch(r"[0-9A-Fa-f]{12}\.yaml", path.name):
+            if not path.is_symlink():
+                raise LoadError(f"{label} MAC YAML 入口不是软链接：{path}")
+            actual_links.add(path.name)
+        elif re.fullmatch(r"sn-[A-Za-z0-9_-]+\.yaml", path.name):
+            if not path.is_symlink():
+                raise LoadError(f"{label} SN YAML 入口不是软链接：{path}")
+            actual_sn_links.add(path.name)
     if actual_links != set(expected_links):
         missing = sorted(set(expected_links) - actual_links)
         extra = sorted(actual_links - set(expected_links))
@@ -9092,6 +9398,30 @@ def _validate_child_artifacts(
             f"{label} MAC YAML 链接集合漂移：missing={missing or 'none'}，"
             f"extra={extra or 'none'}"
         )
+    if actual_sn_links != set(expected_sn_links):
+        missing_sn = sorted(set(expected_sn_links) - actual_sn_links)
+        extra_sn = sorted(actual_sn_links - set(expected_sn_links))
+        raise LoadError(
+            f"{label} SN YAML 链接集合漂移：missing={missing_sn or 'none'}，"
+            f"extra={extra_sn or 'none'}"
+        )
+    if check_id_sidecars:
+        release_id_str = str(manifest.get("release_id") or "").strip()
+        for stem, (exp_host, exp_sn) in expected_id_sidecars.items():
+            id_path = release_dir / f"{stem}.id"
+            if id_path.is_symlink() or not id_path.is_file():
+                raise LoadError(f"{label} 身份侧车缺失或不是普通文件：{id_path}")
+            try:
+                id_obj = json.loads(id_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise LoadError(f"{label} 身份侧车 JSON 无效：{id_path}: {exc}") from exc
+            if (not isinstance(id_obj, dict)
+                    or set(id_obj) != {"schema_version", "generation", "hostname", "expected_mac", "expected_sn"}
+                    or id_obj.get("schema_version") != 1
+                    or id_obj.get("generation") != release_id_str
+                    or id_obj.get("hostname") != exp_host
+                    or id_obj.get("expected_sn") != exp_sn):
+                raise LoadError(f"{label} 身份侧车内容与当前 release 不一致：{id_path}")
 
     if label == "cumulus":
         default_name = str(manifest.get("effective_default") or "").strip()
@@ -9688,7 +10018,11 @@ def validate_and_publish_release(
             actual_mac = _normalized_mac(row.get("mac"))
             if actual_mac != expected["mac"]:
                 raise LoadError(f"DHCP release {key} MAC 与当前 CSV 不一致")
-            expected_state = "identified" if expected["mac"] else "identity_pending"
+            exp_sn = str(expected.get("sn") or "") if key[2] == "eth0" else ""
+            act_sn = str(row.get("sn") or "")
+            if (exp_sn or "sn" in row) and act_sn != exp_sn:
+                raise LoadError(f"DHCP release {key} SN 与当前 CSV 不一致")
+            expected_state = "identified" if (expected["mac"] or exp_sn) else "identity_pending"
             if row.get("identity_state") != expected_state:
                 raise LoadError(
                     f"DHCP release {key} identity_state={row.get('identity_state')!r}，"
@@ -9843,6 +10177,7 @@ def validate_and_publish_release(
             "type": item["type"],
             "eth0_mac": item["eth0_mac"] or None,
             "eth1_mac": item["eth1_mac"] or None,
+            **({"sn": item["sn"]} if item.get("sn") else {}),
             "identity_state": item["identity_state"],
             "identity_source": item.get("identity_source", "devices_config"),
         } for item in inventory],
@@ -10392,6 +10727,78 @@ def verify_ib_cvt(source_identities: dict[str, str] | None = None) -> dict[str, 
         raise LoadError(f"IB CVT 校验失败：{exc}") from exc
 
 
+def _validate_mixed_version_pure_sn_cumulus_gate(
+    devices_file: Path, subnet_file: Path, settings: GlobalSettings, deployment_scope: str,
+) -> None:
+    """Reject mixed-Cumulus-version ETH+SPX shared production subnet with pure-SN Cumulus devices (`REQ24`)."""
+    if deployment_scope == "air":
+        return
+    eth_ver = str(settings.versions.get("eth") or "").strip()
+    spx_ver = str(settings.versions.get("spx") or "").strip()
+    if not (eth_ver and spx_ver and eth_ver != spx_ver):
+        return
+    subnets: list[ipaddress.IPv4Network] = []
+    with _snapshot_subnet_input_stream(_open_subnet_input_file(subnet_file)) as stream:
+        reader = csv.DictReader(stream)
+        _prepare_subnet_reader(reader)
+        for row in reader:
+            if not any(str(v or "").strip() for v in row.values()):
+                continue
+            try:
+                net = ipaddress.IPv4Network(
+                    f"{str(row['subnet']).strip()}/{str(row['netmask']).strip()}", strict=True,
+                )
+            except (KeyError, ValueError):
+                continue
+            subnets.append(net)
+    if not subnets:
+        return
+    with devices_file.open(newline="", encoding="utf-8-sig") as f:
+        csv_reader = csv.reader(f)
+        hdr = [str(c or "").strip().casefold() for c in next(csv_reader, [])]
+        if "hostname" not in hdr or "type" not in hdr or "eth0_ip" not in hdr or "eth0_mac" not in hdr:
+            return
+        h_idx = hdr.index("hostname")
+        t_idx = hdr.index("type")
+        ip_idx = hdr.index("eth0_ip")
+        mac_idx = hdr.index("eth0_mac")
+        sn_idx = hdr.index("sn") if "sn" in hdr else None
+        by_subnet: dict[str, list[tuple[str, str, str, str]]] = {}
+        for row in csv_reader:
+            if not any(str(c or "").strip() for c in row):
+                continue
+            kind = str(row[t_idx] if t_idx < len(row) else "").strip().casefold()
+            if kind not in {"eth", "eth_spx", "spx"}:
+                continue
+            host = str(row[h_idx] if h_idx < len(row) else "").strip()
+            ip_str = str(row[ip_idx] if ip_idx < len(row) else "").strip().split("/", 1)[0]
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_str)
+            except ValueError:
+                continue
+            mac_val = _normalized_mac(row[mac_idx] if mac_idx < len(row) else "")
+            sn_val = (
+                device_identity.normalize_sn(str(row[sn_idx]), allow_empty=True)
+                if sn_idx is not None and sn_idx < len(row) else ""
+            )
+            for net in subnets:
+                if ip_obj in net:
+                    by_subnet.setdefault(str(net), []).append((host, kind, mac_val, sn_val))
+                    break
+    for net_str, entries in by_subnet.items():
+        has_eth = any(k in {"eth", "eth_spx"} for _h, k, _m, _s in entries)
+        has_spx = any(k == "spx" for _h, k, _m, _s in entries)
+        if not (has_eth and has_spx):
+            continue
+        pure_sn_hosts = [h for h, _k, m, s in entries if s and not m]
+        if pure_sn_hosts:
+            raise LoadError(
+                f"生产子网 {net_str} 同时混用不同目标 Cumulus 版本的 eth({eth_ver}) 与 spx({spx_ver}) 设备"
+                f"（未知 MAC 不下发默认启动 URL），禁止在该子网配置未填 eth0_mac 的纯 SN Cumulus 设备："
+                f"{', '.join(pure_sn_hosts)}；请补齐 eth0_mac，或拆分子网 / 统一版本"
+            )
+
+
 def generate_configs(
     device_types: frozenset[str], *, install_dhcp: bool, dry_run: bool = False,
     selected_project: Path | None = None,
@@ -10412,6 +10819,8 @@ def generate_configs(
     import_selection: ImportConfigSelection | None = None,
     import_devices_file: Path | None = None,
     import_output_timestamp: str | None = None,
+    yaml_file_policies: Mapping[str, Mapping[str, object]] | None = None,
+    credentials_map: Mapping[str, str] | None = None,
 ) -> DerivedInventory | None:
     if dhcp_candidate_dir is not None and not dhcp_enabled:
         raise LoadError("DHCP disabled generation cannot accept a DHCP candidate")
@@ -10542,33 +10951,151 @@ def generate_configs(
         output_root = template_dir / "99-output"
         eth_pattern = re.compile(r"\d{8}_\d{6}")
         eth_before: dict[str, tuple[int, int]] | None = None
-        if imported_configs is None:
+        eth_policy = (yaml_file_policies or {}).get("eth", {"source": "built-in"})
+        spx_policy = (yaml_file_policies or {}).get("spx", {"source": "built-in", "presence": "absent"})
+        eth_src = str(eth_policy.get("source") or "built-in")
+        spx_separate_src = (
+            "spx" in device_types
+            and (spx_policy.get("presence") != "absent" or str(spx_policy.get("source") or "built-in") != "built-in")
+        )
+        spx_src = str(spx_policy.get("source") or "built-in") if spx_separate_src else eth_src
+        needs_builtin_eth = (
+            (eth_src == "built-in" and bool(device_types & ({"eth", "eth_spx"} if spx_separate_src else {"eth", "eth_spx", "spx"})))
+            or (spx_separate_src and spx_src == "built-in" and "spx" in device_types)
+            or ("air" in device_types and deployment_scope != "prod")
+        )
+
+        if imported_configs is not None and not yaml_file_policies:
+            if (deployment_scope != "prod" or selected_switch != "eth"
+                    or import_selection is None or import_devices_file is None
+                    or import_output_timestamp is None):
+                raise LoadError("import-configs requires Production Cumulus source authority")
             if not dry_run:
-                eth_before = _snapshot_generated_directories(output_root, eth_pattern)
-            run(
-                [sys.executable, "90-c2-generate_configs.py", "--branch", "eth", "-y",
-                 "--presentation-context", "load-parent",
-                 *scope_args, *switch_args, *effective_options],
-                cwd=template_dir, dry_run=dry_run,
-                expected_global_sha256=(source_identities or {}).get("global"),
-            )
-        elif (deployment_scope != "prod" or selected_switch != "eth"
-              or import_selection is None or import_devices_file is None
-              or import_output_timestamp is None):
-            raise LoadError("import-configs requires Production Cumulus source authority")
-        if not dry_run:
-            if imported_configs is None:
-                assert eth_before is not None
-                generated = _select_generated_directory(
-                    output_root, eth_pattern, eth_before,
-                )
-            else:
                 assert_import_source_unchanged(
                     import_selection, imported_configs, import_devices_file,
                 )
                 generated = publish_imported_output(
                     imported_configs, output_root, import_output_timestamp,
                 )
+        else:
+            generated = None
+            if needs_builtin_eth:
+                if not dry_run:
+                    eth_before = _snapshot_generated_directories(output_root, eth_pattern)
+                run(
+                    [sys.executable, "90-c2-generate_configs.py", "--branch", "eth", "-y",
+                     "--presentation-context", "load-parent",
+                     *scope_args, *switch_args, *effective_options],
+                    cwd=template_dir, dry_run=dry_run,
+                    expected_global_sha256=(source_identities or {}).get("global"),
+                )
+                if not dry_run:
+                    assert eth_before is not None
+                    generated = _select_generated_directory(
+                        output_root, eth_pattern, eth_before,
+                    )
+
+            if not dry_run and (eth_src != "built-in" or (spx_separate_src and spx_src != "built-in")):
+                if selected_project is None:
+                    raise LoadError("Fabric Studio / external 配置源要求绑定项目目录")
+                spx_mod = _spx_integration()
+                publisher = _import_publisher_module()
+                eff_csv = derived_path if derived_path is not None else (selected_project / "02-devices_config.csv")
+                loaded_devs = publisher.load_csv(str(eff_csv), switch_scope="eth")
+                global_doc = _load_global_document(selected_project / "01-global.yaml")
+                aliases = device_identity.read_device_aliases(
+                    selected_project / device_identity.DEVICE_ALIASES_FILENAME,
+                    allow_missing=True,
+                    known_canonicals=[d["hostname"] for d in loaded_devs.values()],
+                    strict_header=True,
+                )
+                ts_now = import_output_timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+                if generated is None:
+                    output_root.mkdir(parents=True, exist_ok=True)
+                    generated = output_root / ts_now
+                    generated.mkdir(parents=True, exist_ok=True)
+                else:
+                    generated = Path(_select_cumulus_description_publication(generated))
+
+                sub_families: list[tuple[str, Mapping[str, object], set[str]]] = []
+                if spx_separate_src:
+                    if device_types & {"eth", "eth_spx"}:
+                        sub_families.append(("eth", eth_policy, {"eth", "eth_spx"}))
+                    if "spx" in device_types:
+                        sub_families.append(("spx", spx_policy, {"spx"}))
+                else:
+                    sub_families.append(("eth", eth_policy, {"eth", "eth_spx", "spx"}))
+
+                for fam_name, fam_pol, fam_types in sub_families:
+                    src_kind = str(fam_pol.get("source") or "built-in")
+                    if src_kind == "built-in":
+                        continue
+                    fam_devs = {k: v for k, v in loaded_devs.items() if v.get("dev_type") in fam_types}
+                    if not fam_devs:
+                        continue
+                    if src_kind == "fabricstudio":
+                        switches_list = global_doc.get("switches", [])
+                        ver_map = {
+                            k: str(v.get("version") or "").strip()
+                            for it in (switches_list if isinstance(switches_list, list) else ())
+                            if isinstance(it, dict) and len(it) == 1
+                            for k, v in it.items() if isinstance(v, dict)
+                        }
+                        target_ver = ver_map.get(fam_name) or ver_map.get("eth")
+                        try:
+                            rendered_map = spx_mod.generate_fabricstudio_candidates(
+                                project_dir=selected_project,
+                                family=fam_name,
+                                yaml_file_policy=fam_pol,
+                                global_data=global_doc,
+                                expected_devices=fam_devs,
+                                aliases=aliases,
+                                target_version=target_ver,
+                            )
+                        except spx_mod.SpxIntegrationError as exc:
+                            raise LoadError(str(exc)) from exc
+                        for fname, fbytes in rendered_map.items():
+                            (generated / fname).write_bytes(fbytes)
+                    elif src_kind == "external":
+                        sel_arg = str(fam_pol.get("cli_selector") or "")
+                        cfg_dir = str(fam_pol.get("dir") or "") if not sel_arg else None
+                        with select_import_config_set(
+                            selected_project, sel_arg, network=fam_name, configured_dir=cfg_dir,
+                        ) as ext_sel:
+                            ext_snap = preflight_import_configs(
+                                ext_sel, eff_csv,
+                                network=fam_name,
+                                separate_spx=spx_separate_src,
+                                global_data=global_doc,
+                                credentials_map=credentials_map,
+                            )
+                            for fname, fbytes in ext_snap.files:
+                                (generated / fname).write_bytes(fbytes)
+
+                # If AIR full-pair YAML directory also exists, sync non-built-in Production YAMLs (with AIR hostname)
+                air_dir = output_root / f"{generated.name.removesuffix('_with_desc')}_air"
+                if air_dir.is_dir():
+                    for air_dev in loaded_devs.values():
+                        if air_dev.get("dev_type") != "air":
+                            continue
+                        matched_prod = publisher._match_air_production_device(
+                            air_dev["hostname"], loaded_devs, allow_missing=True,
+                        )
+                        if matched_prod is None:
+                            continue
+                        prod_yaml = generated / f"{matched_prod['hostname']}.yaml"
+                        air_yaml = air_dir / f"{air_dev['hostname']}.yaml"
+                        if prod_yaml.is_file() and air_yaml.is_file():
+                            p_doc = publisher._strict_yaml_load(prod_yaml.read_text(encoding="utf-8"))
+                            for item in (p_doc if isinstance(p_doc, list) else [p_doc]):
+                                if isinstance(item, dict) and isinstance(item.get("set"), dict) and isinstance(item["set"].get("system"), dict):
+                                    item["set"]["system"]["hostname"] = air_dev["hostname"]
+                            air_yaml.write_text(
+                                yaml.safe_dump(p_doc, sort_keys=False, allow_unicode=True, default_flow_style=False, width=120),
+                                encoding="utf-8",
+                            )
+
+        if not dry_run:
             if not generated:
                 raise LoadError("Cumulus 生成器执行成功但没有找到输出目录")
             publish = _select_cumulus_description_publication(generated)
@@ -10631,6 +11158,12 @@ def generate_configs(
             for kind in ("ib", "nvl")
             if kind in device_types
         }
+        nvos_ext_kinds = {
+            kind for kind in ("ib", "nvl")
+            if kind in device_types
+            and str(((yaml_file_policies or {}).get(kind) or {}).get("source") or "built-in") == "external"
+        }
+        nvos_builtin_kinds = {kind for kind in ("ib", "nvl") if kind in device_types} - nvos_ext_kinds
         nvos_before = (
             {
                 kind: _snapshot_generated_directories(output_root, pattern)
@@ -10639,24 +11172,56 @@ def generate_configs(
             if not dry_run
             else {}
         )
-        run(
-            [sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",
-             "--presentation-context", "load-parent",
-             *scope_args, *switch_args],
-            cwd=template_dir, dry_run=dry_run,
-            expected_global_sha256=(source_identities or {}).get("global"),
-        )
+        if nvos_builtin_kinds:
+            run(
+                [sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",
+                 "--presentation-context", "load-parent",
+                 *scope_args, *switch_args],
+                cwd=template_dir, dry_run=dry_run,
+                expected_global_sha256=(source_identities or {}).get("global"),
+            )
         if not dry_run:
             kinds = []
+            shared_nvos_ts: str | None = None
+            built_dirs: dict[str, Path] = {}
             for kind in ("ib", "nvl"):
-                if kind not in device_types:
+                if kind not in nvos_builtin_kinds:
                     continue
                 directory = _select_generated_directory(
                     output_root, nvos_patterns[kind], nvos_before[kind],
                 )
                 if not directory:
                     raise LoadError(f"NVOS 生成器执行成功但没有找到 {kind} 输出目录")
-                kinds.append(directory)
+                built_dirs[kind] = directory
+                shared_nvos_ts = directory.name.rsplit("-", 1)[0]
+            if shared_nvos_ts is None:
+                shared_nvos_ts = import_output_timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+            for kind in ("ib", "nvl"):
+                if kind not in device_types:
+                    continue
+                if kind in nvos_ext_kinds:
+                    if selected_project is None:
+                        raise LoadError(f"NVOS ({kind}) external 配置源要求绑定项目目录")
+                    pol = (yaml_file_policies or {})[kind]
+                    sel_arg = str(pol.get("cli_selector") or "")
+                    cfg_dir = str(pol.get("dir") or "") if not sel_arg else None
+                    global_doc = _load_global_document(selected_project / "01-global.yaml")
+                    output_root.mkdir(parents=True, exist_ok=True)
+                    with select_import_config_set(
+                        selected_project, sel_arg, network=kind, configured_dir=cfg_dir,
+                    ) as ext_sel:
+                        ext_snap = preflight_import_configs(
+                            ext_sel, selected_project / "02-devices_config.csv",
+                            network=kind,
+                            global_data=global_doc,
+                            credentials_map=credentials_map,
+                        )
+                        ext_dir = publish_imported_output(
+                            ext_snap, output_root, shared_nvos_ts, dir_suffix=f"-{kind}",
+                        )
+                    kinds.append(ext_dir)
+                else:
+                    kinds.append(built_dirs[kind])
             run(
                 [sys.executable, "d-hostname2mac.py", "-y",
                  "--presentation-context", "load-parent", *scope_args,
@@ -12131,7 +12696,7 @@ def verify_published_files(
         if addresses:
             _nonempty_file(ZTP_DIR / BOOTSTRAP_BY_ROLE[role], f"{role} bootstrap")
     for kind, image in images.items():
-        platform = "cumulus" if kind == "eth" else "nvos"
+        platform = "cumulus" if kind in {"eth", "spx"} else "nvos"
         published = image if dry_run else ZTP_DIR / "image" / platform / image.name
         _nonempty_file(published, f"HTTP 镜像发布文件 {published.name}")
     ok("公钥与 HTTP 发布文件检查通过：" + ", ".join(runtime_keys))
@@ -12478,21 +13043,30 @@ def verify_apache_publication_boundary(
     renderer = getattr(boundary_mod, "render_apache_public_boundary", None)
     validate_prefix_fn = getattr(boundary_mod, "validate_ztp_url_prefix", None)
     read_prefix_fn = getattr(boundary_mod, "read_ztp_url_prefix_from_global", None)
+    read_spx_fn = getattr(boundary_mod, "read_spx_bootstrap_from_global", None)
     if not callable(renderer) or not callable(validate_prefix_fn) or not callable(read_prefix_fn):
         raise LoadError(f"Native Apache 边界渲染器接口不完整：{boundary_file}")
 
     try:
-        if ztp_url_prefix is not None:
-            effective_prefix = validate_prefix_fn(ztp_url_prefix)
-        elif (INFRA_DIR / "01-global.yaml").is_file():
-            effective_prefix = read_prefix_fn(INFRA_DIR / "01-global.yaml")
+        global_probe: Path | None = None
+        if (INFRA_DIR / "01-global.yaml").is_file():
+            global_probe = INFRA_DIR / "01-global.yaml"
         else:
             active_proj = operator_identity.active_project(target_root)
             if active_proj is not None and (active_proj / "01-global.yaml").is_file():
-                effective_prefix = read_prefix_fn(active_proj / "01-global.yaml")
-            else:
-                effective_prefix = "/ztp"
-        rendered_boundary = renderer(bound_root, ztp_url_prefix=effective_prefix)
+                global_probe = active_proj / "01-global.yaml"
+
+        if ztp_url_prefix is not None:
+            effective_prefix = validate_prefix_fn(ztp_url_prefix)
+        elif global_probe is not None:
+            effective_prefix = read_prefix_fn(global_probe)
+        else:
+            effective_prefix = "/ztp"
+
+        extra_boundary_kwargs: dict[str, object] = {}
+        if callable(read_spx_fn) and global_probe is not None and read_spx_fn(global_probe):
+            extra_boundary_kwargs["spx_bootstrap"] = True
+        rendered_boundary = renderer(bound_root, ztp_url_prefix=effective_prefix, **extra_boundary_kwargs)
         if isinstance(rendered_boundary, str):
             rendered_boundary = rendered_boundary.encode("utf-8")
     except Exception as exc:
@@ -13277,6 +13851,9 @@ def validate_inputs(
             devices_file, settings.schema_version, switch_scope=switch_scope,
             methods_out=device_methods,
         )
+        _validate_mixed_version_pure_sn_cumulus_gate(
+            devices_file, subnet_file, settings, deployment_scope,
+        )
     except LoadError as exc:
         validation_errors.append(str(exc))
     p2p_choice = {} if receipt_effective is not None else None
@@ -13314,6 +13891,7 @@ def validate_inputs(
                     deployment_scope=deployment_scope, switch_scope=switch_scope,
                 ),
                 dry_run=True, quiet=True,
+                **({"deployment_scope": deployment_scope} if deployment_scope != "all" else {}),
             )
         except LoadError as exc:
             validation_errors.append(str(exc))
@@ -13401,6 +13979,7 @@ def validate_inputs(
                 deployment_scope=deployment_scope, switch_scope=switch_scope,
             ),
             dry_run=args.dry_run,
+            **({"deployment_scope": deployment_scope} if deployment_scope != "all" else {}),
         )
     ok(
         f"输入检查通过：types={','.join(sorted(device_types))}，"
@@ -13575,7 +14154,18 @@ def update_passwords_before_load(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("project", help="DAY0-Prepare 下的部署项目目录或其绝对路径")
+    parser.add_argument(
+        "project", nargs="?", default=None,
+        help="DAY0-Prepare 下的部署项目目录或其绝对路径（亦可通过 -p/--project 指定）",
+    )
+    parser.add_argument(
+        "-p", "--project", dest="project_opt", default=None,
+        help="指定本次操作的 DAY0 项目名称或目录路径（与位置参数 project 互斥）",
+    )
+    parser.add_argument(
+        "-y", "--yes", action="store_true", dest="yes",
+        help="自动确认受支持的交互提示（非交互批处理模式）",
+    )
     parser.add_argument(
         "--host-role", choices=("workstation", "management-server"),
         help="Linux 必须显式声明本机角色；Darwin 默认为 workstation",
@@ -13585,9 +14175,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="明确选择项目根目录或 p2p/ 下的非空普通 XLSX（name.xlsx 或 p2p/name.xlsx）",
     )
     parser.add_argument(
-        "--import-configs", nargs="?", const="", metavar="YYYYMMDD_HHMMSS",
-        help=("从项目 import-configs/ 下导入 Cumulus 配置；无值选择最新命名目录，"
-              "带值则选择指定的时间戳目录"),
+        "--import-configs", nargs="?", const="", metavar="BATCH_OR_DIR",
+        help=("单次临时覆盖配置来源为 external（不改写 01-global.yaml）；无值选择最新命名批次，"
+              "带值选择指定 YYYYMMDD_HHMMSS 批次或目录"),
+    )
+    parser.add_argument(
+        "--import-network", choices=("eth", "spx", "ib", "nvl"), default=None,
+        help="配合 --import-configs 指定本次外部导入的网络族（eth|spx|ib|nvl；默认 eth）",
+    )
+    parser.add_argument(
+        "--credentials-fd", type=int, default=None, metavar="FD",
+        help="R22-4 非交互外部 YAML 异盐双向验密时读取预期明文密码的文件描述符",
     )
     parser.add_argument(
         "--p2p-legacy-columns", action="store_true",
@@ -13637,8 +14235,9 @@ def _build_parser() -> argparse.ArgumentParser:
               "不指定时交互确认，默认启动"),
     )
     parser.add_argument(
-        "--ztp-monitor-interval", type=int, default=DEFAULT_ZTP_MONITOR_INTERVAL,
-        metavar="SECONDS", help="后台 ZTP 监控间隔（默认 30 秒，最小 5 秒）",
+        "--monitor-interval", "--ztp-monitor-interval",
+        dest="ztp_monitor_interval", type=int, default=DEFAULT_ZTP_MONITOR_INTERVAL,
+        metavar="SECONDS", help="后台 ZTP 监控轮询间隔（默认 30 秒，最小 5 秒）",
     )
     deployment = parser.add_mutually_exclusive_group()
     deployment.add_argument(
@@ -13685,7 +14284,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = _build_parser()
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    pos_proj = getattr(args, "project", None)
+    opt_proj = getattr(args, "project_opt", None)
+    if pos_proj is not None and opt_proj is not None:
+        parser.error("位置参数 project 与 -p/--project 不能同时传入")
+    if opt_proj is not None:
+        args.project = opt_proj
+    elif pos_proj is None:
+        active = active_project_dir(HTTP_ROOT)
+        if active is None:
+            parser.error("缺少项目参数：请传入 <project> 或 -p/--project，或先运行 01-a-setup.py 激活项目")
+        args.project = str(active)
+    if getattr(args, "import_network", None) is not None and getattr(args, "import_configs", None) is None:
+        parser.error("--import-network 必须与 --import-configs 同时使用")
+    return args
 
 
 def actual_run_command(requested_argv: list[str]) -> list[str]:
@@ -13890,12 +14503,15 @@ def main(
         switch_scope = validate_switch_scope_options(args, deployment_scope)
         args.deployment_scope = deployment_scope
         args.switch_scope = switch_scope
-        if (import_selector is not None
-                and (deployment_scope != "prod" or switch_scope != "eth")):
-            raise LoadError(
-                "--import-configs 首批仅支持 --prod --switch eth；"
-                "不得隐式混入 AIR/NVOS 生成"
-            )
+        import_network = getattr(args, "import_network", None)
+        if import_selector is not None:
+            eff_imp_net = str(import_network or "eth").strip().casefold()
+            allowed_sw = {"all", "eth"} if eff_imp_net in {"eth", "spx"} else {"all", eff_imp_net}
+            if deployment_scope != "prod" or (import_network is None and switch_scope != "eth") or (import_network is not None and switch_scope not in allowed_sw):
+                raise LoadError(
+                    "--import-configs 首批仅支持 --prod 部署范围且与目标 --switch 范围匹配；"
+                    "不得隐式混入 AIR 生成"
+                )
         if host_os.casefold() == "darwin":
             macos_requirements = print_macos_client_requirements(
                 update_passwords=bool(getattr(args, "update_passwords", False)),
@@ -14020,7 +14636,17 @@ def main(
                 failure_phase = "HTTP public source access prewrite gate"
                 require_http_project_source_access(project, identity=load_identity)
 
-        if import_selector is not None:
+        global _ACTIVE_IMPORT_CREDENTIALS_MAP
+        credentials_map: dict[str, str] | None = None
+        if getattr(args, "credentials_fd", None) is not None:
+            spx_mod_early = _spx_integration()
+            try:
+                credentials_map = spx_mod_early.read_credentials_fd(int(args.credentials_fd))
+            except spx_mod_early.SpxIntegrationError as exc:
+                raise LoadError(str(exc)) from exc
+        _ACTIVE_IMPORT_CREDENTIALS_MAP = credentials_map
+
+        if import_selector is not None and getattr(args, "import_network", None) is None:
             if not project.is_dir() or not _meaningful_entries(project):
                 raise LoadError("--import-configs requires an initialized project")
             failure_phase = "外部 Cumulus 配置只读前置闸门"
@@ -14030,6 +14656,9 @@ def main(
             )
             if receipt_attempt is not None:
                 receipt_effective["import_source_timestamp"] = import_snapshot.source_name
+        elif import_selector is not None:
+            if not project.is_dir() or not _meaningful_entries(project):
+                raise LoadError("--import-configs requires an initialized project")
         if (
             local_services_supported
             and runtime_backend_instance.name == "systemd"
@@ -14478,11 +15107,51 @@ def main(
                     "import_devices_file": project / "02-devices_config.csv",
                     "import_output_timestamp": import_output_timestamp,
                 })
+            raw_yaml_policies = getattr(inputs.settings, "yaml_file_policies", None) or {}
+            has_custom_yaml_policy = (
+                getattr(args, "import_network", None) is not None
+                or any(
+                    isinstance(p, Mapping) and str(p.get("source") or "built-in") != "built-in"
+                    for p in raw_yaml_policies.values()
+                )
+            )
+            if has_custom_yaml_policy:
+                spx_mod_gen = _spx_integration()
+                eff_policies = spx_mod_gen.resolve_effective_yaml_file_policies(
+                    _load_global_document(inputs.global_file),
+                    cli_import_configs=import_selector,
+                    cli_import_network=getattr(args, "import_network", None),
+                )
+                generation_options["yaml_file_policies"] = eff_policies
+                if credentials_map is not None:
+                    generation_options["credentials_map"] = credentials_map
+                if import_output_timestamp is not None:
+                    generation_options["import_output_timestamp"] = import_output_timestamp
             generated_inventory = generate_configs(
                 inputs.device_types,
                 deployment_lock_descriptor=deployment_lock_descriptor,
                 **generation_options,
             )
+            fs_web_url = getattr(inputs.settings, "fabricstudio_web_url", None)
+            if not args.dry_run and fs_web_url and (HTTP_ROOT / "index.html").is_file():
+                spx_mod_idx = _spx_integration()
+                rendered_idx = spx_mod_idx.render_index_html_text(
+                    (HTTP_ROOT / "index.html").read_text(encoding="utf-8"),
+                    fs_web_url,
+                )
+                out_idx = project / "99-output-ztp/index.html"
+                out_idx.parent.mkdir(parents=True, exist_ok=True)
+                out_idx.write_text(rendered_idx, encoding="utf-8")
+                cumulus_latest = ZTP_DIR / "config/cumulus/latest_yaml"
+                if cumulus_latest.is_dir():
+                    fs_sidecar = cumulus_latest.resolve() / "fabricstudio_web.id"
+                    fs_sidecar.write_text(
+                        json.dumps(
+                            {"fabricstudio_web_url": fs_web_url, "schema_version": 1},
+                            ensure_ascii=True, sort_keys=True,
+                        ) + "\n",
+                        encoding="utf-8",
+                    )
             if isinstance(generated_inventory, DerivedInventory):
                 inputs = replace(inputs,
                     effective_devices_file=generated_inventory.path,
@@ -14924,6 +15593,8 @@ def main(
             release_deployment_lock(deployment_lock_descriptor)
         except BaseException as cleanup_exc:
             final_cleanup_errors.append(("部署锁释放", cleanup_exc))
+        finally:
+            _ACTIVE_IMPORT_CREDENTIALS_MAP = None
         if import_selection is not None:
             try:
                 import_selection.close()

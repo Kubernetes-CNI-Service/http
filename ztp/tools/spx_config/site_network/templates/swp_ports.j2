@@ -1,0 +1,510 @@
+{#
+Sample YAML config:
+
+# swp ports
+- set:
+    interface:
+      swp1:
+        description: CONNECTED TO SERVER
+        link:
+          mtu: 9000
+          speed: 100G
+          auto-negotiate: off
+        type: swp
+
+# breakout ports
+- set:
+    interface:
+      swp1:
+        link:
+          breakout: 4x25G
+        type: swp
+
+# l3 ports
+- set:
+    interface:
+      swp1:
+        ip:
+          address:
+            172.16.100.1/30: {}
+          vrf: RED
+        type: swp
+
+# l3 sub interface
+
+- set:
+    interface:
+      swp32s0.100:
+        base-interface: swp32s0
+        description: oob transit v100
+        ip:
+          address:
+            1.1.1.1/24: {}
+          vrf: oob
+        type: sub
+        vlan: 100
+
+# l2 access ports
+- set:
+    interface:
+      swp1:
+        bridge:
+          domain:
+            br_default:
+              access: 10
+              stp:
+                admin-edge: enabled
+                bpdu-filter: enabled
+                bpdu-guard: enabled
+        type: swp
+
+# l2 trunk ports
+- set:
+    interface:
+      swp1:
+        bridge:
+          domain:
+            br_default:
+              vlan:
+                '10': {}
+                '20': {}
+        type: swp
+
+- set:
+    interface:
+      swp1:
+        bridge:
+          domain:
+            br_default:
+              vlan:
+                all: {}
+        type: swp
+
+# storm control (5.15)
+- set:
+    interface:
+      swp1:
+        link:
+          storm-control:
+            broadcast: 400
+            multicast: 500
+            unknown-unicast: 1000
+        type: swp
+
+Sample host_vars config:
+
+interfaces:
+  # Breakout port configuration
+  swp1:
+    breakout: 2x               # 2x, 4x, etc.
+    lanes: 2                   # optional, lanes-per-port
+
+    # lanes: Specifies SerDes lanes per sub-port.
+    #
+    # 800G ports (SN5600 Spectrum-4) have 8 lanes total (8x100G PAM4):
+    #   - 1x800G: 8 lanes (no breakout)
+    #   - 2x400G: 4 lanes each → breakout: 2x, lanes: 4
+    #   - 4x200G: 2 lanes each → breakout: 4x, lanes: 2
+    #   - 8x100G: 1 lane each  → breakout: 8x, lanes: 1
+    #
+    # 400G ports (SN4600 Spectrum-3) have 8 lanes total (8x50G PAM4):
+    #   - 1x400G: 8 lanes (no breakout)
+    #   - 2x200G: 4 lanes each → breakout: 2x, lanes: 4
+    #   - 4x100G: 2 lanes each → breakout: 4x, lanes: 2
+    #
+    # NOTE: 8x BREAKOUT RESTRICTIONS:
+    # Ports are organized in pairs sharing SerDes lanes. Using 8x breakout
+    # (e.g., 8x100G) consumes all lanes and DISABLES the adjacent port.
+    # Example: swp1 configured as 8x100G → swp2 becomes unavailable.
+    # Use 2x or 4x breakout modes to avoid losing neighboring ports.
+    #
+    # Default values work for most cases, only specify for special scenarios.
+
+  # L3 routed port (IPv4, IPv6, or dual-stack)
+  swp1s0:
+    description: "Uplink to Spine"
+    ip: 10.254.0.1/31          # optional IPv4 address
+    ipv6: 2001:db8:254::1/127  # optional IPv6 address (can be used with or without ip:)
+    mtu: 9216
+    adaptive_routing: true     # enable adaptive routing (compute fabric only)
+    pfc_watchdog: true         # optional, overrides group-level pfc_watchdog default
+    telemetry: true            # enable telemetry (compute fabric only)
+
+  # L3 routed host/compute port with IPv6 ND/RA (rendered by ipv6_neighbor_discovery.j2)
+  # The prefix key defaults to the interface ipv6 when omitted.
+  swp1s1:
+    description: to_gpu-bf3-compute
+    ipv6: 2606:ec80:1:101::2/64
+    vrf: ipvrf-tenant
+    ipv6_nd:
+      state: true              # interface ipv6 neighbor-discovery state enabled
+      mtu: 9000
+      ra:
+        state: true
+        lifetime: 1800
+        managed_config: true
+        other_config: false
+      prefix:
+        2606:ec80:1:101::/64:
+          autoconfig: false
+          off_link: true
+
+  # EVPN-MH uplink tracking is automatic when evpn_mh is defined.
+  # Set evpn_mh_uplink: false to keep a specific routed/BGP fabric port
+  # from being marked as an EVPN multihoming uplink.
+  swp2s0:
+    description: "Special Routed Port"
+    ip: 10.254.0.3/31
+    evpn_mh_uplink: false
+
+  # L2 access port (references sw_port_profiles)
+  swp10:
+    description: "Server Port"
+    sw_port_profile: SERVER_ACCESS
+    mtu: 9000
+    speed: 100G
+
+  # Override interface link MAC address
+  swp11:
+    description: "Switch Interconnect"
+    sw_port_profile: ACCESS_VLAN_1000
+    link_mac: 00:02:00:00:00:05
+
+  # L2 trunk port
+  swp20:
+    sw_port_profile: UPLINK_TRUNK_ALL
+
+  # Storm Control - limit broadcast/multicast/unknown-unicast traffic (pps)
+  swp25:
+    description: "Server with Storm Control"
+    sw_port_profile: SERVER_ACCESS
+    storm_control:
+      broadcast: 400           # packets per second
+      multicast: 500           # packets per second
+      unknown_unicast: 1000    # packets per second
+
+  # FEC control (off, rs, baser, auto)
+  swp28:
+    description: "100G-DR1 Optics"
+    speed: 100G
+    link_fec: 'off'
+
+  # Port with link state down
+  swp30:
+    link_state: false
+    link_autoneg: false
+
+  # L3 sub-interface (IPv4, IPv6, or dual-stack). Never VLAN 1: nv set accepts
+  # it but nv config apply rejects it on any interface type (measured on 5.16.5).
+  swp32s0:
+    subinterfaces:
+      100:
+        description: oob transit v100
+        ip: 1.1.1.1/24
+        ipv6: 2001:db8:100::1/64   # optional, IPv6 sub-interface address
+        vrf: oob
+        vlan: 100
+
+TRUNK_WITH_NATIVE:
+  sw_port_mode: trunk
+  trunk_allowed_vlan_range: 100-200
+  trunk_untagged: 100
+
+# Liste ile trunk (native VLAN ile)
+TRUNK_LIST_WITH_NATIVE:
+  sw_port_mode: trunk
+  trunk_allowed_vlan_list: [100, 200, 300]
+  trunk_untagged: 100
+
+# All VLANs trunk (native VLAN ile)
+TRUNK_ALL_WITH_NATIVE:
+  sw_port_mode: trunk
+  trunk_allowed_vlan_all: true
+  trunk_untagged: 1
+
+#}
+{% if interfaces is defined %}
+      # generated by swp_ports.j2
+    {% for interface in interfaces %}
+      {% set data = interfaces[interface] %}
+      {{ interface }}:
+      {# PORT: DESCRIPTION #}
+      {% if
+        interfaces[interface].description is defined
+        and interfaces[interface].description != None
+      %}
+        description: {{ interfaces[interface].description | to_json }}
+      {% endif %}
+      {# PORT: L2 BRIDGING #}
+      {% if interfaces[interface].bridge_member | default(false) and interfaces[interface].sw_port_profile is not defined %}
+        bridge:
+          domain:
+            br_default: {}
+      {% endif %}
+      {% if
+        interfaces[interface].sw_port_profile is defined
+        and interfaces[interface].sw_port_profile != None
+        and interfaces[interface].sw_port_profile in sw_port_profiles
+      %}
+        {% set sw_profile = interfaces[interface].sw_port_profile %}
+        {% set sw_port_settings = sw_port_profiles[sw_profile] %}
+        bridge:
+          domain:
+            br_default:
+            {% if sw_port_settings.sw_port_mode == "access" %}
+              access: {{ sw_port_settings.access_vlan }}
+            {% elif
+              sw_port_settings.sw_port_mode == "trunk"
+              and sw_port_settings.trunk_allowed_vlan_all is defined
+              and sw_port_settings.trunk_allowed_vlan_all
+            %}
+            {% if sw_port_settings.trunk_untagged is defined %}
+              untagged: {{ sw_port_settings.trunk_untagged }}
+            {% endif %}
+              vlan:
+                all: {}
+            {% elif
+              sw_port_settings.sw_port_mode == "trunk"
+              and sw_port_settings.trunk_allowed_vlan_range is defined
+            %}
+            {% if sw_port_settings.trunk_untagged is defined %}
+              untagged: {{ sw_port_settings.trunk_untagged }}
+            {% endif %}
+              vlan:
+                {{ sw_port_settings.trunk_allowed_vlan_range }}: {}
+            {% elif
+              sw_port_settings.sw_port_mode == "trunk"
+              and sw_port_settings.trunk_allowed_vlan_list is defined
+            %}
+            {% if sw_port_settings.trunk_untagged is defined %}
+              untagged: {{ sw_port_settings.trunk_untagged }}
+            {% endif %}
+              vlan:
+              {% for vlan in sw_port_settings.trunk_allowed_vlan_list %}
+                '{{ vlan }}': {}
+              {% endfor %}
+            {% endif %}
+            {% if
+              (sw_port_settings.stp_portadminedge is defined and sw_port_settings.stp_portadminedge)
+              or (sw_port_settings.stp_portautoedge is defined and sw_port_settings.stp_portautoedge)
+              or (sw_port_settings.stp_portautoedgedisable is defined and sw_port_settings.stp_portautoedgedisable)
+              or (sw_port_settings.stp_portbpdufilter is defined and sw_port_settings.stp_portbpdufilter)
+              or (sw_port_settings.stp_bpduguard is defined and sw_port_settings.stp_bpduguard)
+            %}
+              {# PORT: STP #}
+              stp:
+              {% if sw_port_settings.stp_portadminedge is defined and sw_port_settings.stp_portadminedge %}
+                admin-edge: enabled
+              {% endif %}
+              {% if sw_port_settings.stp_portautoedge is defined and sw_port_settings.stp_portautoedge %}
+                auto-edge: enabled
+              {% elif sw_port_settings.stp_portautoedgedisable is defined and sw_port_settings.stp_portautoedgedisable %}
+                auto-edge: disabled
+              {% endif %}
+              {% if sw_port_settings.stp_bpduguard is defined and sw_port_settings.stp_bpduguard %}
+                bpdu-guard: enabled
+              {% endif %}
+              {% if sw_port_settings.stp_portbpdufilter is defined and sw_port_settings.stp_portbpdufilter %}
+                bpdu-filter: enabled
+              {% endif %}
+            {% endif %}
+      {% endif %}
+      {# PORT: IPv4 #}
+      {% if interfaces[interface].ip is defined and interfaces[interface].ip != None %}
+        ipv4:
+          address:
+            {{ interfaces[interface].ip }}: {}
+      {% endif %}
+      {# PORT: IPv6 (address and/or neighbor-discovery) #}
+      {% if (interfaces[interface].ipv6 is defined and interfaces[interface].ipv6 != None) or interfaces[interface].ipv6_nd is defined %}
+        ipv6:
+        {% if interfaces[interface].ipv6 is defined and interfaces[interface].ipv6 != None %}
+          address:
+            {{ interfaces[interface].ipv6 }}: {}
+        {% endif %}
+        {% if interfaces[interface].ipv6_nd is defined %}
+        {% set nd_fallback_ip6 = interfaces[interface].ipv6 %}
+        {% set nd_cfg = interfaces[interface].ipv6_nd %}
+        {% include "ipv6_neighbor_discovery.j2" %}
+        {% endif %}
+      {% endif %}
+      {# PORT: VRF #}
+      {% if interfaces[interface].vrf is defined and interfaces[interface].vrf != None %}
+        vrf: {{ interfaces[interface].vrf }}
+      {% endif %}
+      {# PORT: ADAPTIVE ROUTING #}
+      {% if interfaces[interface].adaptive_routing is defined and interfaces[interface].adaptive_routing %}
+        router:
+          adaptive-routing:
+            state: enabled
+      {% endif %}
+      {% if
+        interfaces[interface].mtu is defined
+        or interfaces[interface].speed is defined
+        or interfaces[interface].link_mac is defined
+        or interfaces[interface].link_autoneg is defined
+        or interfaces[interface].link_fec is defined
+        or interfaces[interface].link_state is defined
+        or interfaces[interface].breakout is defined
+        or interfaces[interface].storm_control is defined
+      %}
+        link:
+        {# PORT: MTU #}
+        {% if interfaces[interface].mtu is defined and interfaces[interface].mtu != None %}
+          mtu: {{ interfaces[interface].mtu }}
+        {% endif %}
+        {# PORT: SPEED #}
+        {% if interfaces[interface].speed is defined and interfaces[interface].speed != None %}
+          speed: {{ interfaces[interface].speed }}
+        {% endif %}
+        {# PORT: LINK MAC ADDRESS #}
+        {% if interfaces[interface].link_mac is defined and interfaces[interface].link_mac != None %}
+          mac-address: {{ interfaces[interface].link_mac }}
+        {% endif %}
+        {# PORT: LINK_AUTONEG #}
+        {% if interfaces[interface].link_autoneg is defined and not interfaces[interface].link_autoneg %}
+          auto-negotiate: off
+        {% endif %}
+        {# PORT: FEC (off, rs, baser, auto) #}
+        {% if interfaces[interface].link_fec is defined and interfaces[interface].link_fec != None %}
+          fec: '{{ interfaces[interface].link_fec }}'
+        {% endif %}
+        {# PORT: BREAKOUT #}
+        {% if interfaces[interface].lanes is defined %}
+          breakout:
+            {{ interfaces[interface].breakout }}:
+              lanes-per-port: '{{ interfaces[interface].lanes }}'
+        {% elif interfaces[interface].breakout is defined %}
+          breakout:
+            {{ interfaces[interface].breakout }}: {}
+        {% endif %}
+        {# PORT: LINKSTATE #}
+        {% if interfaces[interface].link_state is defined and interfaces[interface].link_state != None %}
+          state:
+        {% if interfaces[interface].link_state %}
+            up: {}
+        {% else %}
+            down: {}
+        {% endif %}
+        {% endif %}
+        {# PORT: STORM CONTROL #}
+        {% if interfaces[interface].storm_control is defined and interfaces[interface].storm_control != None %}
+          storm-control:
+          {% if interfaces[interface].storm_control.broadcast is defined %}
+            broadcast: {{ interfaces[interface].storm_control.broadcast }}
+          {% endif %}
+          {% if interfaces[interface].storm_control.multicast is defined %}
+            multicast: {{ interfaces[interface].storm_control.multicast }}
+          {% endif %}
+          {% if interfaces[interface].storm_control.unknown_unicast is defined %}
+            unknown-unicast: {{ interfaces[interface].storm_control.unknown_unicast }}
+          {% endif %}
+        {% endif %}
+      {% endif %}
+      {# Compute-fabric port-level QoS/telemetry. Skip breakout PARENT interfaces #}
+      {% if (inventory_hostname in groups['compute_spine'] or inventory_hostname in groups['compute_leaf'] or inventory_hostname in groups['compute_super_spine']) and interfaces[interface].breakout is not defined %}
+      {% set pfc_watchdog_enabled = false %}
+      {% if interfaces[interface].pfc_watchdog is defined %}
+        {% set pfc_watchdog_enabled = interfaces[interface].pfc_watchdog %}
+      {% elif pfc_watchdog is defined and pfc_watchdog.state is defined %}
+        {% set pfc_watchdog_enabled = pfc_watchdog.state %}
+      {% endif %}
+      {# PORT: PFC WATCHDOG #}
+      {% if pfc_watchdog_enabled %}
+        qos:
+          pfc-watchdog:
+            state: enable
+      {% endif %}
+      {# PORT: TELEMETRY (Spectrum-X RA v2.1.3 §6.1 / §6.3) #}
+      {# Per-port histogram defaults: TC 0/3/6 (egress), PG 0/1 (ingress),  #}
+      {# counter tx-byte/rx-byte. Override via per_port_telemetry group_var. #}
+      {% if interfaces[interface].telemetry is defined and interfaces[interface].telemetry %}
+        {% set ppt = per_port_telemetry if per_port_telemetry is defined and per_port_telemetry != None else {} %}
+        {% set ppt_bw_gauge = ppt.bw_gauge if ppt.bw_gauge is defined else true %}
+        {% set ppt_egress_tcs = ppt.egress_traffic_classes if ppt.egress_traffic_classes is defined else [0, 3, 6] %}
+        {% set ppt_ingress_pgs = ppt.ingress_priority_groups if ppt.ingress_priority_groups is defined else [0, 1] %}
+        {% set ppt_counters = ppt.counters if ppt.counters is defined else ['tx-byte', 'rx-byte'] %}
+        telemetry:
+        {% if ppt_bw_gauge %}
+          bw-gauge:
+            state: enabled
+        {% endif %}
+          histogram:
+        {% if ppt_egress_tcs | length > 0 %}
+            egress-buffer:
+              traffic-class:
+        {% for tc in ppt_egress_tcs %}
+                '{{ tc }}': {}
+        {% endfor %}
+        {% endif %}
+        {% if ppt_ingress_pgs | length > 0 %}
+            ingress-buffer:
+              priority-group:
+        {% for pg in ppt_ingress_pgs %}
+                '{{ pg }}': {}
+        {% endfor %}
+        {% endif %}
+        {% if ppt_counters | length > 0 %}
+            counter:
+        {% for ctr in ppt_counters %}
+              {{ ctr }}: {}
+        {% endfor %}
+        {% endif %}
+      {% endif %}
+      {% endif %}
+        type: swp
+
+      {# PORT: L3 Sub-Interface #}
+      {# nv set and nv config diff accept vlan 1 here, but nv config apply #}
+      {# rejects a sub-interface on VLAN 1 on any interface type (5.16.5) #}
+      {% if data.subinterfaces is defined %}
+        {% for vid, sub in data.subinterfaces.items() %}
+      {{ interface }}.{{ vid }}:
+        base-interface: {{ interface }}
+        {% if sub.description is defined and sub.description != None %}
+        description: {{ sub.description | to_json }}
+        {% endif %}
+        {% if sub.ip is defined and sub.ip != None %}
+        ipv4:
+          address:
+            {{ sub.ip }}: {}
+        {% endif %}
+        {% if sub.ipv6 is defined and sub.ipv6 != None %}
+        ipv6:
+          address:
+            {{ sub.ipv6 }}: {}
+        {% endif %}
+        {% if sub.vrf is defined and sub.vrf != None %}
+        vrf: {{ sub.vrf }}
+        {% endif %}
+        type: sub
+        {# Defaults to the key so an omitted `vlan` cannot render empty #}
+        vlan: {{ sub.vlan | default(vid) }}
+        {% endfor %}
+      {% endif %}
+
+      {# PORT: EVPN MH UPLINK TRACKING (default on, opt-out with evpn_mh_uplink: false) #}
+      {% if evpn_mh is defined and evpn_mh != none and (interfaces[interface].evpn_mh_uplink is not defined or interfaces[interface].evpn_mh_uplink != false) %}
+        {% set mh = namespace(uplink=false) %}
+        {% if interfaces[interface].ip is defined and '10.254' in interfaces[interface].ip %}
+          {% set mh.uplink = true %}
+        {% elif vrfs.default.bgp.bgp_profile is defined %}
+          {% set bgp_pf = vrfs.default.bgp.bgp_profile %}
+          {# Match routing_configs.j2: scoped device peers augment the profile. #}
+          {% set profile_peer_groups = bgp_profiles[bgp_pf].peer_groups | default({}) %}
+          {% set host_peer_groups = vrfs.default.bgp.peer_groups | default({}) %}
+          {% set bgp_peer_groups = profile_peer_groups | combine(host_peer_groups, recursive=True) %}
+          {% for peer_group in bgp_peer_groups if bgp_peer_groups[peer_group].peers is defined and bgp_peer_groups[peer_group].peers != none %}
+            {% if interface in bgp_peer_groups[peer_group].peers %}
+              {% set mh.uplink = true %}
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+        {% if mh.uplink %}
+        evpn:
+          multihoming:
+            uplink: enabled
+        {% endif %}
+      {% endif %}
+    {% endfor %}
+{% endif %}

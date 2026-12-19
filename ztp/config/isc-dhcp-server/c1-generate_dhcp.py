@@ -104,6 +104,26 @@ _CUMULUS_BOOTSTRAP_BY_PROFILE = {
     "oob": "ztp-bootstrap_oob.sh",
     "oobofoob": "ztp-bootstrap_oobofoob.sh",
 }
+_SPX_BOOTSTRAP_BY_PROFILE = {
+    "oob": "ztp-bootstrap_spx_oob.sh",
+    "oobofoob": "ztp-bootstrap_spx_oobofoob.sh",
+}
+
+
+def _spx_version_differs_from_eth(versions):
+    if not isinstance(versions, dict):
+        return False
+    eth_ver = str(versions.get("eth") or "").strip()
+    spx_ver = str(versions.get("spx") or "").strip()
+    return bool(spx_ver and eth_ver and spx_ver != eth_ver)
+
+
+def _is_host_declared(rec):
+    if rec.get("identity_pending"):
+        return False
+    if rec.get("sn_only") and str(rec.get("type") or "").casefold() not in {"ib", "nvl"}:
+        return False
+    return True
 
 # ── 交互 ──────────────────────────────────────────────────────────────────────
 
@@ -155,7 +175,7 @@ def _validate_ztp_url_prefix(value):
 
 
 def load_project_global(path, *, include_ztp_status=False,
-                        include_dhcp_status=False):
+                        include_dhcp_status=False, include_versions=False):
     """Read the URL prefix and authoritative input schema from global YAML."""
     if yaml is None:
         raise ValueError("缺少 PyYAML，无法读取 01-global.yaml")
@@ -213,6 +233,14 @@ def load_project_global(path, *, include_ztp_status=False,
             ).host
         port_value = http_policy.get("port", 80)
         schema_version = detect_global_schema_version(data)
+        versions = {}
+        switches_list = data.get("switches")
+        if isinstance(switches_list, list):
+            for entry in switches_list:
+                if isinstance(entry, dict) and len(entry) == 1:
+                    fam, cfg = next(iter(entry.items()))
+                    if isinstance(cfg, dict) and cfg.get("version"):
+                        versions[str(fam)] = str(cfg["version"]).strip()
     except (OSError, yaml.YAMLError) as exc:
         raise ValueError(f"01-global.yaml 无法读取：{exc}") from exc
     except (KeyError, TypeError) as exc:
@@ -225,7 +253,9 @@ def load_project_global(path, *, include_ztp_status=False,
     result = (_validate_ztp_url_prefix(value), schema_version, port, http_address)
     if include_ztp_status:
         result = (*result, ztp_enabled)
-    return (*result, dhcp_enabled) if include_dhcp_status else result
+    if include_dhcp_status:
+        result = (*result, dhcp_enabled)
+    return (*result, versions) if include_versions else result
 
 
 def load_ztp_url_prefix(path):
@@ -261,15 +291,47 @@ def load_csv(path, schema_version=1):
         type_col = h_lower.index("type") if "type" in h_lower else None
         if h_lower.count("config_method") > 1:
             raise ValueError("devices_config.csv config_method 列重复")
+        if h_lower.count("sn") > 1:
+            raise ValueError("devices_config.csv sn 列重复")
         method_col = h_lower.index("config_method") if "config_method" in h_lower else None
+        sn_col = h_lower.index("sn") if "sn" in h_lower else None
+        has_source_meta = any(
+            c in {"source_yaml_b64", "source_yaml_sha256", "source_fields_sha256"}
+            for c in h_lower
+        )
+        seen_csv_sns = {}
 
         for lineno, raw in enumerate(reader, start=2):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
+            early_fmt = (
+                row[type_col].strip().lower()
+                if type_col is not None and len(row) > type_col
+                else _fallback_fmt(row[0])
+            )
+            if early_fmt in _SERVER_TYPES and not has_source_meta and len(raw) < len(header):
+                raw = list(raw) + [""] * (len(header) - len(raw))
+                row = [c.strip() for c in raw]
             require_device_csv_row_width(
                 raw, len(header), schema_version, lineno=lineno,
             )
+            row_sn = ""
+            if sn_col is not None and sn_col < len(row):
+                try:
+                    row_sn = device_identity.normalize_sn(row[sn_col], allow_empty=True)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{os.path.basename(path)} 第 {lineno} 行 {row[0]} sn 无效：{exc}"
+                    ) from exc
+                if row_sn:
+                    if row_sn in seen_csv_sns:
+                        prev_line, prev_host = seen_csv_sns[row_sn]
+                        raise ValueError(
+                            f"{os.path.basename(path)} 第 {lineno} 行 {row[0]} sn={row_sn!r} "
+                            f"与第 {prev_line} 行 {prev_host} 重复"
+                        )
+                    seen_csv_sns[row_sn] = (lineno, row[0])
             if type_col is not None and len(row) > type_col:
                 fmt = row[type_col].strip().lower()
                 if fmt not in _CSV_TYPES:
@@ -313,6 +375,7 @@ def load_csv(path, schema_version=1):
                 "hostname": row[0],
                 "ip":       row[3],
                 "mac":      row[6],
+                "sn":       row_sn,
                 "type":     fmt,
                 "config_method": method,
                 "iface":    "eth0",
@@ -324,6 +387,7 @@ def load_csv(path, schema_version=1):
                     "hostname": row[0],
                     "ip":       row[7],
                     "mac":      row[10],
+                    "sn":       "",
                     "type":     fmt,
                     "config_method": method,
                     "iface":    "eth1",
@@ -824,6 +888,7 @@ def validate(all_records):
     seen_hn_iface    = {}
     seen_ips         = {}
     seen_macs        = {}
+    seen_sns         = {}
     valid            = []
     eth_prod_records = [
         r for r in all_records
@@ -892,13 +957,33 @@ def validate(all_records):
             else:
                 seen_ips[ip_key] = rec
 
-        # MAC 未知是受支持的 staged-onboarding 状态，而不是输入错误。
-        # 该记录保留在发布清单中，但绝不能写入 ISC DHCP host declaration，
-        # 也不能由脚本按行序或 IP 猜测它对应哪个匿名客户端。
+        sn_raw = str(rec.get("sn") or "").strip()
+        sn_norm = ""
+        if sn_raw:
+            try:
+                sn_norm = device_identity.normalize_sn(sn_raw, allow_empty=True)
+            except ValueError as exc:
+                errors.append(f"  {src} [{hostname}]：SN 格式无效 {sn_raw!r} ({exc})")
+                continue
+            if sn_norm and iface_key == "eth0":
+                if sn_norm in seen_sns:
+                    errors.append(
+                        f"  {src} [{hostname}]：SN {sn_norm} 与 {seen_sns[sn_norm]} 重复"
+                    )
+                    continue
+                seen_sns[sn_norm] = src
+
+        # MAC 未知且无 SN 时是受支持的 staged-onboarding 状态；
+        # 若填写了有效 SN（REQ24），设备进入 identified 状态（NVOS 走 Option 61，Cumulus 走子网 range）。
         if mac_missing:
             rec["mac_norm"] = ""
-            rec["identity_pending"] = True
-            rec["pending_reason"] = "mac_missing"
+            rec["sn_norm"] = sn_norm
+            if sn_norm and iface_key == "eth0":
+                rec["identity_pending"] = False
+                rec["sn_only"] = True
+            else:
+                rec["identity_pending"] = True
+                rec["pending_reason"] = "mac_missing"
             valid.append(rec)
             continue
 
@@ -912,6 +997,8 @@ def validate(all_records):
         seen_macs[mac] = src
 
         rec["mac_norm"] = mac
+        rec["sn_norm"] = sn_norm
+        rec["sn_only"] = False
         valid.append(rec)
 
     return valid, errors
@@ -963,19 +1050,17 @@ def validate_records_against_subnets(records, subnets):
     return errors
 
 
-def plan_dhcp_assignments(records, subnets):
-    """Select fixed, transit-dynamic, or pending behavior for each interface.
-
-    The only reliable way to decide whether ``fixed-address`` is usable by this
-    DHCP server is membership of the planned IP in one of the non-overlapping
-    networks from ``02-subnet_config.csv``.  A known MAC whose final address is
-    outside every served network remains a *known host* but deliberately has no
-    ``fixed-address``; the active relay/interface chooses a transit range.  The
-    device's YAML later moves it to its final management address.
-    """
+def plan_dhcp_assignments(records, subnets, *, versions=None):
+    """Select fixed, transit-dynamic, SN-dynamic, or pending behavior for each interface."""
     errors = []
+    subnet_by_net = {str(item["_network"]): item for item in subnets if "_network" in item}
+    spx_diff = _spx_version_differs_from_eth(versions or {})
+
     for rec in records:
         rec.pop("served_subnet", None)
+        rec.pop("option61_sn", None)
+        rec.pop("_host_provision_url", None)
+        rec.pop("_host_bootfile_name", None)
         ip_text = str(rec.get("ip") or "").strip()
         address = None
         if ip_text and ip_text.upper() != "NA" and valid_ip(ip_text):
@@ -983,8 +1068,6 @@ def plan_dhcp_assignments(records, subnets):
         matches = [item for item in subnets
                    if address is not None and address in item["_network"]]
         if len(matches) > 1:
-            # load_subnet_csv() normally rejects this first; keep this function
-            # safe when called directly by tests or future tooling.
             errors.append(
                 f"  {rec['src']} [{rec['hostname']}/{rec['iface']}]："
                 f"计划 IP {ip_text} 同时匹配多个 DHCP subnet"
@@ -1004,8 +1087,30 @@ def plan_dhcp_assignments(records, subnets):
                     )
                     continue
 
+        rec_type = str(rec.get("type") or "").strip().casefold()
         if rec.get("identity_pending"):
             rec["dhcp_assignment"] = "identity_pending"
+        elif rec.get("sn_only"):
+            if rec_type in {"ib", "nvl"}:
+                rec["option61_sn"] = rec["sn_norm"]
+                if not matches:
+                    rec["dhcp_assignment"] = "transit_dynamic"
+                    rec["transit_reason"] = (
+                        "planned_ip_missing" if address is None
+                        else "planned_ip_outside_served_subnets"
+                    )
+                else:
+                    rec["dhcp_assignment"] = "fixed"
+                    rec["_host_bootfile_name"] = matches[0].get("bootfile_name") or ""
+            else:
+                if not matches or not str(matches[0].get("range_start") or "").strip() or not str(matches[0].get("range_end") or "").strip():
+                    errors.append(
+                        f"  {rec['src']} [{rec['hostname']}/{rec['iface']}]："
+                        "纯 SN Cumulus 设备需通过所属 DHCP 子网动态池 range 获取临时引导 IP，"
+                        "但计划 IP 未匹配到含有效动态 range 的 DHCP 子网"
+                    )
+                    continue
+                rec["dhcp_assignment"] = "dynamic_range"
         elif rec.get("dynamic"):
             rec["dhcp_assignment"] = "dynamic_known"
         elif not matches:
@@ -1016,6 +1121,43 @@ def plan_dhcp_assignments(records, subnets):
             )
         else:
             rec["dhcp_assignment"] = "fixed"
+
+    # Evaluate per-subnet ETH vs SPX version mixing & REQ24 pure-SN Cumulus hard gate.
+    for subnet in subnets:
+        net_str = str(subnet.get("_network") or "")
+        if not net_str:
+            continue
+        sub_recs = [r for r in records if r.get("served_subnet") == net_str]
+        has_eth = any(str(r.get("type") or "").casefold() in {"eth", "eth_spx"} for r in sub_recs)
+        has_spx = any(str(r.get("type") or "").casefold() == "spx" for r in sub_recs)
+        mixed_ver = bool(has_eth and has_spx and spx_diff)
+        subnet["_mixed_cumulus_versions"] = mixed_ver
+        subnet["_spx_only_distinct_version"] = bool(has_spx and not has_eth and spx_diff)
+
+        if mixed_ver:
+            for r in sub_recs:
+                rtype = str(r.get("type") or "").casefold()
+                if rtype in {"eth", "eth_spx", "spx"} and r.get("sn_only"):
+                    errors.append(
+                        f"  {r['src']} [{r['hostname']}/{r['iface']}]："
+                        f"生产子网 {net_str} 同时包含不同目标 Cumulus 版本的 eth({versions['eth']}) "
+                        f"与 spx({versions['spx']}) 设备（未知 MAC 不下发默认启动 URL），"
+                        "硬门禁拒绝未填 eth0_mac 的纯 SN Cumulus 设备；请补齐 eth0_mac，或拆分子网/统一版本"
+                    )
+
+    if spx_diff:
+        for rec in records:
+            if not _is_host_declared(rec):
+                continue
+            rtype = str(rec.get("type") or "").casefold()
+            sub = subnet_by_net.get(rec.get("served_subnet") or "")
+            if sub is None:
+                continue
+            if rtype == "spx" and sub.get("spx_provision_url"):
+                rec["_host_provision_url"] = sub["spx_provision_url"]
+            elif rtype in {"eth", "eth_spx"} and sub.get("_mixed_cumulus_versions") and sub.get("cumulus_provision_url"):
+                rec["_host_provision_url"] = sub["cumulus_provision_url"]
+
     return errors
 
 
@@ -1155,7 +1297,7 @@ def _assign_dhcp_host_labels(family_records, *, owned_families, reserved_labels=
         for family in ("eth", "ib", "nvl")
         if family in owned_families
         for rec in family_records.get(family, ())
-        if not rec.get("identity_pending")
+        if _is_host_declared(rec)
     ]
     label_map = _resolve_dhcp_host_labels(
         owned_decls, reserved_labels=reserved_labels,
@@ -1166,7 +1308,7 @@ def _assign_dhcp_host_labels(family_records, *, owned_families, reserved_labels=
             assigned[family] = list(recs)
             continue
         assigned[family] = [
-            rec if rec.get("identity_pending")
+            rec if not _is_host_declared(rec)
             else {**rec, "_dhcp_label": label_map[id(rec)]}
             for rec in recs
         ]
@@ -1175,12 +1317,12 @@ def _assign_dhcp_host_labels(family_records, *, owned_families, reserved_labels=
 
 def write_hosts(path, records, *, directory_fd=None):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    declarations = [r for r in records if not r.get("identity_pending")]
+    declarations = [r for r in records if _is_host_declared(r)]
     label_map = _resolve_dhcp_host_labels(declarations)
     order_key = lambda r: (
         str(r.get("hostname") or "").casefold(),
         str(r.get("iface") or "").casefold(),
-        str(r.get("mac_norm") or ""),
+        str(r.get("mac_norm") or r.get("sn_norm") or ""),
     )
     production = sorted(
         (r for r in declarations if str(r.get("type") or "").casefold() != "air"),
@@ -1199,16 +1341,26 @@ def write_hosts(path, records, *, directory_fd=None):
             for r in grouped:
                 dhcp_label = label_map[id(r)]
                 f.write(f"host {dhcp_label} {{\n")
-                f.write(f"        hardware ethernet {r['mac_norm']};\n")
+                if r.get("mac_norm"):
+                    f.write(f"        hardware ethernet {r['mac_norm']};\n")
+                elif r.get("option61_sn"):
+                    f.write(f'        option dhcp-client-identifier "NVOS##{r["option61_sn"]}";\n')
                 if r.get("dhcp_assignment") == "fixed":
                     f.write(f"        fixed-address {r['ip'].strip()};\n")
                 f.write(f"        option host-name \"{r['hostname']}\";\n")
+                if r.get("_host_provision_url"):
+                    f.write('        if substring(option vendor-class-identifier, 0, 7) = "cumulus"\n')
+                    f.write('          or substring(option vendor-class-identifier, 0, 7) = "Cumulus" {\n')
+                    f.write(f'                option cumulus-provision-url "{r["_host_provision_url"]}";\n')
+                    f.write("        }\n")
+                if r.get("option61_sn") and r.get("_host_bootfile_name"):
+                    f.write(f'        option bootfile-name "{r["_host_bootfile_name"]}";\n')
                 f.write("}\n\n")
         f.write(
             f"##### Production {len(production)} entries; "
             f"AIR {len(air)} entries\n"
         )
-    pending = len(records) - len(declarations)
+    pending = sum(1 for r in records if r.get("identity_pending"))
     suffix = f"，identity_pending {pending} 条未声明" if pending else ""
     print(f"[OK] {os.path.basename(path)}：{len(declarations)} 条记录{suffix}")
 
@@ -1247,7 +1399,7 @@ def write_release_manifest(
                 item.get("type", ""),
             )):
         device_type = rec.get("type", "").casefold()
-        devices.append({
+        dev_entry = {
             "hostname": rec["hostname"],
             "type": device_type,
             "platform": "nvos" if device_type in {"ib", "nvl"} else "cumulus",
@@ -1260,7 +1412,7 @@ def write_release_manifest(
             ),
             "pending_reason": rec.get("pending_reason"),
             "dhcp_assignment": rec.get("dhcp_assignment"),
-            "host_declared": not rec.get("identity_pending"),
+            "host_declared": _is_host_declared(rec),
             "fixed_address": (
                 (rec.get("ip") or "").strip()
                 if rec.get("dhcp_assignment") == "fixed" else None
@@ -1268,7 +1420,10 @@ def write_release_manifest(
             "served_subnet": rec.get("served_subnet"),
             "transit_reason": rec.get("transit_reason"),
             "source": rec.get("src"),
-        })
+        }
+        if rec.get("sn_norm"):
+            dev_entry["sn"] = rec["sn_norm"]
+        devices.append(dev_entry)
     subnet_items = [{
         "shared_network": item["shared_network"],
         "network": str(item["_network"]),
@@ -1611,7 +1766,7 @@ def _prepare_dhcp_output_transaction(*, family_records, switch_scope):
     for family in ("eth", "ib", "nvl"):
         if family in owned_families:
             declaration_counts[family] = sum(
-                not item.get("identity_pending") for item in family_records[family]
+                _is_host_declared(item) for item in family_records[family]
             )
         else:
             declaration_counts[family] = _count_preserved_host_declarations(
@@ -1894,7 +2049,7 @@ def _prepare_private_dhcp_candidate(
             for family in ("eth", "ib", "nvl"):
                 if family in owned:
                     counts[family] = sum(
-                        not row.get("identity_pending")
+                        _is_host_declared(row)
                         for row in family_records[family]
                     )
                 else:
@@ -1911,9 +2066,14 @@ def _prepare_private_dhcp_candidate(
                 owned_families=owned,
                 reserved_labels=preserved_labels,
             )
+            nvos_sn_recs = [
+                r for r in scoped_records
+                if r.get("option61_sn") and r.get("dhcp_assignment") == "fixed"
+            ]
             write_dhcpd_conf(
                 os.path.join(candidate_path, "dhcpd.conf"), subnets,
                 directory_fd=candidate_fd,
+                nvos_sn_records=nvos_sn_recs,
             )
             for family in ("eth", "ib", "nvl"):
                 filename = f"dhcpd_{family}.hosts"
@@ -1966,8 +2126,8 @@ def _prepare_private_dhcp_candidate(
 # ── Subnet 配置 ───────────────────────────────────────────────────────────────
 
 def load_subnet_csv(path, ztp_prefix, port=80, *, http_address=None,
-                    ztp_enabled=None):
-    """Read declarative subnet rows and derive the two platform ZTP URLs."""
+                    ztp_enabled=None, spx_separate_bootstrap=False):
+    """Read declarative subnet rows and derive the platform ZTP URLs."""
     if ztp_enabled is not None and type(ztp_enabled) is not bool:
         raise ValueError("global ZTP status must be an explicit boolean")
     ztp_prefix = _validate_ztp_url_prefix(ztp_prefix)
@@ -2064,6 +2224,14 @@ def load_subnet_csv(path, ztp_prefix, port=80, *, http_address=None,
                     prefix=ztp_prefix, channel="dhcp-provision-url",
                 )
                 if service_address is not None and profile in _CUMULUS_BOOTSTRAP_BY_PROFILE else ""
+            )
+            row["spx_provision_url"] = (
+                service_url(
+                    http_endpoint,
+                    f"/{_SPX_BOOTSTRAP_BY_PROFILE[profile]}",
+                    prefix=ztp_prefix, channel="dhcp-provision-url",
+                )
+                if spx_separate_bootstrap and service_address is not None and profile in _SPX_BOOTSTRAP_BY_PROFILE else ""
             )
             row["bootfile_name"] = (
                 service_url(
@@ -2223,7 +2391,7 @@ def _dhcp_lease_event_lines(indent="    "):
     return result
 
 
-def write_dhcpd_conf(path, subnets, *, directory_fd=None):
+def write_dhcpd_conf(path, subnets, *, directory_fd=None, nvos_sn_records=()):
     """根据 subnet 列表生成 dhcpd.conf，并按客户端平台互斥下发 ZTP。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -2236,12 +2404,31 @@ def write_dhcpd_conf(path, subnets, *, directory_fd=None):
         "authoritative;",
         "",
     ]
-    if any(s.get("cumulus_provision_url") for s in subnets):
+    if any(s.get("cumulus_provision_url") or s.get("spx_provision_url") for s in subnets):
         lines.extend([
             "# ZTP of Cumulus switches",
             "option cumulus-provision-url code 239 = text;",
             "",
         ])
+
+    # REQ24: NVOS pure-SN Option 61 (`NVOS##<Product>##<SN>`) class declarations
+    nvos_sn_by_subnet = {}
+    for rec in sorted(nvos_sn_records or (), key=lambda r: str(r.get("sn_norm") or "")):
+        sn_val = str(rec.get("sn_norm") or "").strip().upper()
+        served = str(rec.get("served_subnet") or "")
+        if not sn_val or not served:
+            continue
+        cls_name = f"nvos-sn-{sn_val}"
+        sfx = f"##{sn_val}"
+        lines.extend([
+            f'class "{cls_name}" {{',
+            '  match if (substring(option dhcp-client-identifier, 0, 6) = "NVOS##"',
+            '            or substring(option dhcp-client-identifier, 1, 6) = "NVOS##")',
+            f'       and suffix(option dhcp-client-identifier, {len(sfx)}) = "{sfx}";',
+            "}",
+            "",
+        ])
+        nvos_sn_by_subnet.setdefault(served, []).append((cls_name, rec))
 
     # 每个三层 subnet 使用独立的 shared-network。禁止名称重复，避免 ISC DHCP
     # 把多个地址池视为同一二层广播域并跨 subnet 分配地址。
@@ -2253,13 +2440,38 @@ def write_dhcpd_conf(path, subnets, *, directory_fd=None):
                 f"shared_network={network_name} 重复；每个三层 subnet 必须使用独立名称"
             )
         seen_networks.add(network_name)
+        net_key = str(s.get("_network") or "")
+        sn_entries = nvos_sn_by_subnet.get(net_key, ())
         lines.append(f"shared-network {network_name} {{")
         lines.append(f"  subnet {s['subnet']} netmask {s['netmask']} {{")
-        lines.append(f"    range {s['range_start']} {s['range_end']};")
+        if sn_entries:
+            lines.append("    pool {")
+            for cls_name, _rec in sn_entries:
+                lines.append(f'      deny members of "{cls_name}";')
+            lines.append(f"      range {s['range_start']} {s['range_end']};")
+            lines.append("    }")
+            for cls_name, rec in sn_entries:
+                ip_fixed = rec["ip"].strip()
+                lines.append("    pool {")
+                lines.append(f'      allow members of "{cls_name}";')
+                lines.append(f"      range {ip_fixed} {ip_fixed};")
+                lines.append(f'      option host-name "{rec["hostname"]}";')
+                if s.get("bootfile_name"):
+                    lines.append(f'      option bootfile-name "{s["bootfile_name"]}";')
+                lines.append("    }")
+        else:
+            lines.append(f"    range {s['range_start']} {s['range_end']};")
         lines.append(f"    option routers {s['routers']};")
         lines.extend(_dhcp_packet_log_lines())
         lines.extend(_dhcp_lease_event_lines())
-        cumulus_url = s.get("cumulus_provision_url", "")
+        if s.get("_mixed_cumulus_versions"):
+            # P1: Mixed ETH + SPX subnet with different Cumulus versions:
+            # known MACs get per-host URLs in dhcpd_eth.hosts; unknown MACs get lease WITHOUT default-url.
+            cumulus_url = ""
+        elif s.get("_spx_only_distinct_version") and s.get("spx_provision_url"):
+            cumulus_url = s["spx_provision_url"]
+        else:
+            cumulus_url = s.get("cumulus_provision_url", "")
         nvos_bootfile = s.get("bootfile_name", "")
         # Platform branches are mutually exclusive.  Unknown fingerprints get
         # a normal lease but no ZTP boot instruction.  Identity (known/unknown)
@@ -2339,15 +2551,16 @@ def main():
     if any(arg in ("-h", "--help") for arg in args):
         print(__doc__.strip())
         return
-    if "-y" in args:
+    if "-y" in args or "--yes" in args:
         _AUTO_YES = True
-        args = [a for a in args if a != "-y"]
+        args = [a for a in args if a not in ("-y", "--yes")]
     deployment_scope = "all"
     switch_scope = "all"
     inventory_output = None
     inventory_only = False
     preserve_input_csv = False
     candidate_dir = None
+    explicit_devices_csv = None
     remaining = []
     index = 0
     while index < len(args):
@@ -2357,6 +2570,14 @@ def main():
             if index >= len(args):
                 raise ValueError("--inventory-output requires a new file path")
             inventory_output = args[index]
+        elif argument.startswith("--devices-file=") or argument.startswith("--csv="):
+            explicit_devices_csv = argument.split("=", 1)[1]
+        elif argument in ("--devices-file", "--csv"):
+            index += 1
+            if index >= len(args):
+                print("[ERROR] --devices-file requires a CSV path", file=sys.stderr)
+                sys.exit(2)
+            explicit_devices_csv = args[index]
         elif argument == "--inventory-only":
             inventory_only = True
         elif argument == "--preserve-input-csv":
@@ -2424,9 +2645,10 @@ def main():
         print(f"[ERROR] 找不到 {os.path.basename(SUBNET_CSV)}")
         sys.exit(1)
     try:
-        ztp_prefix, schema_version, http_port, http_address, ztp_enabled, dhcp_enabled = (
+        ztp_prefix, schema_version, http_port, http_address, ztp_enabled, dhcp_enabled, global_versions = (
             load_project_global(
                 GLOBAL_YAML, include_ztp_status=True, include_dhcp_status=True,
+                include_versions=True,
             )
         )
     except ValueError as exc:
@@ -2440,14 +2662,16 @@ def main():
     subnets = load_subnet_csv(
         SUBNET_CSV, ztp_prefix, port=http_port, http_address=http_address,
         ztp_enabled=ztp_enabled,
+        spx_separate_bootstrap=_spx_version_differs_from_eth(global_versions),
     )
     if dhcp_enabled is True and not subnets:
         print("[ERROR] DHCP enabled 但 subnet CSV 是空表；不得生成空 DHCP 配置")
         sys.exit(1)
     print(f"  已加载 {len(subnets)} 条 subnet 配置\n")
 
-    csv_files = [DEVICES_CSV]
-    if not os.path.isfile(DEVICES_CSV):
+    active_devices_csv = explicit_devices_csv or DEVICES_CSV
+    csv_files = [active_devices_csv]
+    if not os.path.isfile(active_devices_csv):
         print("[ERROR] 当前目录下未找到 02-devices_config.csv 文件")
         sys.exit(1)
 
@@ -2538,7 +2762,7 @@ def main():
     )
     valid_records, errors = validate(selected_records)
     errors.extend(validate_records_against_subnets(valid_records, subnets))
-    errors.extend(plan_dhcp_assignments(valid_records, subnets))
+    errors.extend(plan_dhcp_assignments(valid_records, subnets, versions=global_versions))
 
     if errors:
         print("\n[ERROR] 发现以下问题，请修正后重新运行：")
@@ -2609,7 +2833,11 @@ def main():
             try:
                 stage = transaction["stage"]
                 targets = transaction["targets"]
-                write_dhcpd_conf(stage["conf"], subnets)
+                nvos_sn_recs = [
+                    r for r in scoped_records
+                    if r.get("option61_sn") and r.get("dhcp_assignment") == "fixed"
+                ]
+                write_dhcpd_conf(stage["conf"], subnets, nvos_sn_records=nvos_sn_recs)
                 _candidate_mode(stage["conf"], targets["conf"])
                 family_records = _assign_dhcp_host_labels(
                     {

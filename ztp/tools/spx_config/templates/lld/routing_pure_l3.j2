@@ -1,0 +1,13 @@
+<section id="routing"><h2>4. Pure L3 / Underlay BGP</h2>
+<p>Host 和交换机互联均使用 {{ "IPv6" if underlay_family.name == "ipv6" else "IPv4" }}，Host 接口属于 default VRF。每条 /{{ underlay_family.fabric_prefix_length }} 链路建立 numbered eBGP；Leaf 使用 underlay_spine，Spine 使用 underlay_leaf，remote-as external。Leaf ASN = 4200000000 + leaf_id，Two-tier Spine ASN = 4201000000。</p>
+<p>{% if not report.get('ra_2_4') %}BFD default：detect-multiplier 3，min-rx / min-tx 300ms。Graceful Restart full，三个 GR 计时器均为 180 秒。Leaf forwarding resource-mode half。{% endif %}各设备启用 aspath-ignore，ECMP 使用设备的 Underlay 参数。Leaf advertisement-delay 为 30 秒。保留 AR 与按链路方向应用的 W-ECMP 策略。</p>
+{% if underlay_family.name == "ipv6" %}<p>IPv6 Underlay peer-group 入向应用 <code>set_ipv6_gua</code>，优先使用全局 IPv6 下一跳。IPv4 unicast AF 关闭，Router ID 使用 lo 的 IPv4 /32。</p>{% endif %}
+<p>Pure L3 使用 default VRF 的单一路由域；无 EVPN Overlay、VXLAN、VTEP、Tenant VNI 或 RD。</p></section>
+<section id="host-policies"><h2>Host 路由发布与汇总</h2>
+<p>Leaf 使用 <code>host_subnets_and_lo</code>：rule 10 允许所属 Rail 的 host_subnets prefix-list（/{{ host_family.rail_prefix_length }}–/{{ host_family.host_prefix_length }}），rule 20 仅允许 lo。default VRF 的 connected 重分发只发布本机 Host 子网和 Loopback，排除 {{ underlay_family.fabric_pool }} 的交换机 P2P。Spine 使用 <code>lo_to_bgp</code>，仅发布 Loopback。</p>
+<p>default VRF 启用 <code>aggregate-route &lt;prefix&gt; summary-only enabled</code>。每台 Leaf 的汇总限制在对应 SU/Rail /{{ host_family.summary_length }} 内；单 Leaf 使用 /{{ host_family.summary_length }}，同 Rail 多 Leaf 时按归属拆分，不覆盖其他 Leaf 已分配的 Host。完整范围见 <a href="host-aggregates.csv">Host 汇总规划</a>。</p></section>
+<section id="unreachability"><h2>DC PIC 与 BGP–LLDP</h2>
+<p>依照 RA 4.4.3，所有交换机在 default VRF 的 {{ underlay_family.unicast }} 启用 nhg-per-origin；Leaf 启用 advertise-origin。Spine convergence-wait：establish-wait-time 15 秒、time 30 秒。</p>
+{{ table(['Leaf','VRF','eBGP ECMP 上限','Advertisement delay（秒）',underlay_family.unreachability ~ ' 状态','本机 Host 跟踪范围'],tenant_routing) }}
+<p>启用 BGP–LLDP 时，所有交换机及 Underlay peer-group 启用 {{ underlay_family.unreachability }}。Leaf 启用 advertise-origin、export-lldp、LLDP unreachable-prefix TLV 和 max-limit 100000；interfaces-match 仅覆盖本机 Host 汇总，不跟踪上联或 Loopback。有效开关以各设备配置为准。</p>
+<p>主机侧需部署 DOCA XPlane；本次只输出主机 IP/MAC 规划。互联线缆长度：{{ report.interconnect_cable_length.status }}。超过 100m 时需要按实际长度单独设计 PFC cable-length/profile；当前不自动套用未确认的长线缆参数。</p></section>

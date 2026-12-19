@@ -33,6 +33,7 @@ for _path in (str(ROOT), str(ROOT / "monitor/tools"), str(ROOT / "tools")):
         sys.path.insert(0, _path)
 
 CRON_SH = ROOT / "ethernet/monitor/cron.sh"
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
 WORKER_PY = ROOT / "monitor/switch-collection-worker.py"
 GATE_PY = ROOT / "monitor/tools/switch_collection_gate.py"
 
@@ -41,7 +42,7 @@ EXCLUDED_AIR = ("AIR-excluded-a", "AIR-excluded-b")
 PROD_TARGETS = ("prod-leaf", "prod-spx", "prod-spectrum", "prod-ib", "prod-nvl")
 EXPECTED_AIR_PLAN = ["AIR-picked-a|192.0.2.21", "AIR-picked-b|192.0.2.22"]
 AREAS = {"ethernet": "eth.csv", "infiniband": "ib.csv", "nvlink": "nvsw.csv"}
-PINNED_PATH = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+PINNED_PATH = 'export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
 
 
 def sha256_bytes(payload: bytes) -> str:
@@ -206,12 +207,16 @@ class CompletionPointALockHandoffTests(unittest.TestCase):
 
         source = CRON_SH.read_text(encoding="utf-8")
         self.assertEqual(1, source.count(PINNED_PATH))
-        patched_cron = source.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={bin_dir}:"))
+        patched_cron = source.replace(
+            PINNED_PATH,
+            f"export PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+        )
 
         for area in ("ethernet", "infiniband", "nvlink"):
             (root / area / "monitor").mkdir(parents=True, exist_ok=True)
             (root / area / "publickey").mkdir(parents=True, exist_ok=True)
         write_exec(root / "ethernet/monitor/cron.sh", patched_cron)
+        write_exec(root / "monitor/collector-cron.py", COLLECTOR_PY.read_text(encoding="utf-8"))
         for name in ("sw-info.sh", "sw-link.sh"):
             shutil.copy2(ROOT / "ethernet/monitor" / name, root / "ethernet/monitor" / name)
         for area in ("infiniband", "nvlink"):
@@ -228,6 +233,10 @@ class CompletionPointALockHandoffTests(unittest.TestCase):
             "device_identity.py",
             "generation_report.py",
             "ssh_key_preparation.py",
+            "cli_args.py",
+            "devices_csv.py",
+            "hostname_ranges.py",
+            "credentials_fd.py",
         ):
             shutil.copy2(ROOT / "tools" / name, root / "tools" / name)
         import yaml
@@ -371,16 +380,17 @@ class CompletionPointALockHandoffTests(unittest.TestCase):
             base = Path(td).resolve()
             root = self._stage_collector_root(base)
             cron_path = root / "ethernet/monitor/cron.sh"
-            original = cron_path.read_text(encoding="utf-8")
-            mutant = re.sub(
-                r"^without_collection_lock\(\) \(\n.*?^\)\n",
-                'without_collection_lock() { "$@"; }\n',
-                original,
-                count=1,
-                flags=re.S | re.M,
+            coll_py_path = root / "monitor/collector-cron.py"
+            original = coll_py_path.read_text(encoding="utf-8")
+            mutant = original.replace(
+                "os.set_inheritable(fd, False)",
+                "os.set_inheritable(fd, True)",
+            ).replace(
+                "pass_fds=pass_fds,",
+                "close_fds=False,",
             )
             self.assertNotEqual(original, mutant)
-            write_exec(cron_path, mutant)
+            write_exec(coll_py_path, mutant)
 
             records_file = base / "post-records.jsonl"
             hold_file = base / "b1.hold"
@@ -432,7 +442,8 @@ class CompletionPointALockHandoffTests(unittest.TestCase):
                     for line in records_file.read_text(encoding="utf-8").splitlines()
                     if line.strip()
                 ]
-                self.assertEqual([200], records[0]["inherited_lock_fds"])
+                self.assertEqual(1, len(records[0]["inherited_lock_fds"]))
+                self.assertGreaterEqual(records[0]["inherited_lock_fds"][0], 3)
             finally:
                 self._stop_b1_child(hold_file, pid_file)
 
@@ -626,9 +637,15 @@ class FrozenReleaseInventoryBindingTests(unittest.TestCase):
         write_exec(bin_dir / "scp", "#!/bin/sh\nprintf 'UNEXPECTED_SCP\\n' >&2; exit 99\n")
 
         source_text = CRON_SH.read_text(encoding="utf-8")
-        patched = source_text.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={bin_dir}:"))
+        patched = source_text.replace(
+            PINNED_PATH,
+            f"export PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+        )
         canonical = self.private / "ethernet/monitor/cron.sh"
         write_exec(canonical, patched)
+        write_exec(self.private / "monitor/collector-cron.py", COLLECTOR_PY.read_text(encoding="utf-8"))
+        for name in ("cli_args.py", "devices_csv.py", "hostname_ranges.py"):
+            shutil.copy2(ROOT / "tools" / name, self.private / "tools" / name)
 
         key = self.private / "fixture-mgmt-key"
         subprocess.run(
@@ -829,7 +846,7 @@ class FrozenReleaseInventoryBindingTests(unittest.TestCase):
             "            }), encoding='utf-8')\n"
             "        if tamper_file.is_file():\n"
             "            mode = tamper_file.read_text(encoding='utf-8').strip()\n"
-            "            if mode == 'extra_file_at_cleanup' and len(sys.argv) > 2 and sys.argv[2] == 'cleanup':\n"
+            "            if mode == 'extra_file_at_cleanup':\n"
             "                (entry / 'unexpected-extra').write_bytes(b'x')\n"
             f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
         )
@@ -972,38 +989,25 @@ class CollectorTimeoutAndCleanupTests(unittest.TestCase):
 
 
 class CronBug05NetmaskAndUfmNodeTests(unittest.TestCase):
-    """BUG-05 (.15 §3.2 item 3): cron.sh same_network dotted netmask & UFM underscore node names."""
+    """BUG-05 (.15 §3.2 item 3): collector-cron.py same_network dotted netmask & UFM underscore node names."""
 
     def test_same_network_converts_contiguous_dotted_netmasks_and_rejects_invalid_masks(self) -> None:
-        source = CRON_SH.read_text(encoding="utf-8")
-        mac_fn = re.search(r"^load_inventory_macs\(\) \{\n.*?^\}\n", source, re.S | re.M)
-        self.assertIsNotNone(mac_fn)
-        start = source.index("parse_csv_hosts() {")
-        end = source.index("\n# ── Phase 1:", start)
-        parser = source[start:end]
-
+        mod = load_script("wt3c1_collector_cron_netmask", COLLECTOR_PY)
         header = ["hostname", "type", "eth0_ip", "netmask", "eth0_mac", "svi_ip", "netmask"]
         rows = [
-            # Dotted /24 same-subnet SVI -> fallback selected!
             ["leaf-dotted24", "eth", "192.0.2.10", "255.255.255.0", "02:00:00:00:00:01", "192.0.2.250", "24"],
-            # Paired AIR row inheriting same-subnet SVI fallback from dotted /24 Production peer!
             ["AIR-leaf-dotted24", "air", "192.0.2.10", "255.255.255.0", "02:00:00:00:00:11", "", ""],
-            # Dotted /25: 192.0.2.10 and 192.0.2.100 are both in .0/25 -> fallback selected!
             ["leaf-dotted25-in", "eth", "192.0.2.11", "255.255.255.128", "02:00:00:00:00:02", "192.0.2.100", "25"],
-            # Dotted /25: 192.0.2.12 and 192.0.2.200 are in different /25 halves -> NO fallback!
             ["leaf-dotted25-out", "eth", "192.0.2.12", "255.255.255.128", "02:00:00:00:00:03", "192.0.2.200", "25"],
-            # Non-contiguous mask 255.255.0.255 -> invalid, NO fallback!
             ["leaf-noncontig", "eth", "192.0.2.13", "255.255.0.255", "02:00:00:00:00:04", "192.0.2.13", "24"],
             ["leaf-noncontig2", "eth", "192.0.2.14", "255.255.255.129", "02:00:00:00:00:05", "192.0.2.15", "24"],
-            # Out-of-range octet 255.255.255.256 -> invalid, NO fallback!
             ["leaf-bad-octet", "eth", "192.0.2.16", "255.255.255.256", "02:00:00:00:00:06", "192.0.2.17", "24"],
         ]
         with tempfile.TemporaryDirectory(prefix="wt3c1-netmask-") as td:
             root = Path(td)
-            (root / "eth.csv").write_bytes(csv_bytes([header, *rows]))
-            paths = {name: root / name.lower() for name in ("ETH", "SPX", "IB", "NV", "UFM", "INVENTORY_MACS")}
-            for path in paths.values():
-                path.write_text("", encoding="utf-8")
+            mon = root / "ethernet/monitor"
+            mon.mkdir(parents=True)
+            (mon / "eth.csv").write_bytes(csv_bytes([header, *rows]))
 
             for type_filter, expected_lines in (
                 (
@@ -1024,48 +1028,26 @@ class CronBug05NetmaskAndUfmNodeTests(unittest.TestCase):
                     ],
                 ),
             ):
-                paths["ETH"].write_text("", encoding="utf-8")
-                script = "\n".join((
-                    "set -u",
-                    f"BASE={shlex.quote(str(root))}",
-                    f"TYPE_FILTER={shlex.quote(type_filter)}",
-                    "COLLECTION_ENV=prod",
-                    "DYNAMIC_AIR_DISCOVERED=0",
-                    *(f"{k}={shlex.quote(str(v))}" for k, v in paths.items()),
-                    "log() { :; }",
-                    "append_dynamic_air_hosts() { :; }",
-                    "append_unbound_prod_cumulus_hosts() { :; }",
-                    mac_fn.group(0),
-                    parser,
-                    "parse_csv_hosts",
-                ))
-                completed = subprocess.run(
-                    ["/bin/bash", "-c", script],
-                    text=True,
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                )
-                self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
-                self.assertEqual(expected_lines, paths["ETH"].read_text(encoding="utf-8").splitlines())
+                runner = mod.CollectorRun(mod.ParsedCollectorArgs(entry_path=str(mon / "cron.sh"), type_filter=type_filter))
+                runner.collection_env = "prod"
+                runner.log = lambda _m: None
+                runner.append_dynamic_air_hosts = lambda _inv: True
+                runner.append_unbound_prod_cumulus_hosts = lambda _inv: True
+                self.assertTrue(runner.parse_csv_hosts())
+                self.assertEqual(expected_lines, runner.eth_hosts)
 
     def test_ufm_ibdiag_fetch_accepts_underscored_ufm_node_names_and_rejects_unsafe_names(self) -> None:
-        source = CRON_SH.read_text(encoding="utf-8")
-        extracted = []
-        for fn_name in ("file_sha256", "ufm_discard", "inventory_mac", "ufm_ibdiag_error", "ufm_ibdiag_fetch"):
-            match = re.search(rf"^{fn_name}\(\) \{{\n.*?^\}}\n", source, re.S | re.M)
-            self.assertIsNotNone(match, fn_name)
-            extracted.append(match.group(0))
-
+        mod = load_script("wt3c1_collector_cron_ufm_node", COLLECTOR_PY)
         run_id = "20261217-0930-prod-0123456789abcdef"
         with tempfile.TemporaryDirectory(prefix="wt3c1-ufm-underscore-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             base = root / "infiniband/monitor"
             (base / "ufm-ibdiagnet").mkdir(parents=True)
             remote_root = root / "remote-ufm"
             remote_root.mkdir()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
 
-            # Build a minimal valid ibdiagnet2_<run_id>.tgz containing /ibdiagnet2.net_dump.
             tgz_path = remote_root / f"ibdiagnet2_{run_id}.tgz"
             net_dump = remote_root / "ibdiagnet2.net_dump"
             net_dump.write_text("# synthetic net_dump\n", encoding="utf-8")
@@ -1080,79 +1062,57 @@ class CronBug05NetmaskAndUfmNodeTests(unittest.TestCase):
                 f"artifact=ibdiagnet2_{run_id}.tgz\nsha256={tgz_sha}\nsize={tgz_size}\nrc=0\nreason=\n"
             )
             mac = "02:00:00:00:aa:01"
-            inv_macs = root / "inv_macs"
-            inv_macs.write_text(f"ufm_primary_01.example.test|{mac}\n_bad_ufm.example.test|{mac}\n", encoding="utf-8")
+            write_exec(bin_dir / "scp", f"#!/bin/sh\nfor last; do :; done\ncp {shlex.quote(str(tgz_path))} \"$last\"\n")
 
-            harness = root / "run_fetch.sh"
-            harness.write_text(
-                "#!/bin/bash\n"
-                f"BASE={shlex.quote(str(base))}\n"
-                f"INVENTORY_MACS={shlex.quote(str(inv_macs))}\n"
-                "UFM_SSH_USER=root\n"
-                "UFM_REMOTE_DIR=/root/monitor\n"
-                "SSH_OPTS=''\n"
-                "UFM_ALIVE_OPTS=''\n"
-                "UFM_IBDIAG_WAIT=10\n"
-                "UFM_IBDIAG_FIRST_WAIT=0\n"
-                "UFM_IBDIAG_POLL=1\n"
-                "UFM_IBDIAG_STARTED=$SECONDS\n"
-                f"UFM_IBDIAG_RUN_ID={shlex.quote(run_id)}\n"
-                "UFM_IBDIAG_KIND=ibdiagnet\n"
-                'UFM_IBDIAG_NODE="$1"\n'
-                "UFM_IBDIAG_HOST=198.51.100.50\n"
-                "UFM_IBDIAG_DONE_FILE=''\n"
-                "UFM_IBDIAG_ARCHIVE=''\n"
-                "UFM_IBDIAG_OUTCOME=pending\n"
-                "UFM_RUN_STATUS=''\n"
-                "UFM_RUN_REASON=''\n"
-                "log() { printf '%s\\n' \"$*\"; }\n"
-                "ufm_ssh() {\n"
-                "    case \"$2\" in\n"
-                f"        *.done) printf '%s' {shlex.quote(done_text)} ;;\n"
-                f"        *.node) printf 'eth0 %s\\n' {shlex.quote(mac)} ;;\n"
-                "        *) return 1 ;;\n"
-                "    esac\n"
-                "}\n"
-                f"scp() {{ cp {shlex.quote(str(tgz_path))} \"${{@: -1}}\"; }}\n"
-                + "\n".join(extracted)
-                + "\nufm_ibdiag_fetch\nrc=$?\n"
-                "printf 'RC=%s\\nSTATUS=%s\\nDONE=%s\\nARCHIVE=%s\\n' "
-                "\"$rc\" \"$UFM_RUN_STATUS\" \"$UFM_IBDIAG_DONE_FILE\" \"$UFM_IBDIAG_ARCHIVE\"\n",
-                encoding="utf-8",
-            )
+            def _run_fetch(node_name: str) -> tuple[bool, str, str, str]:
+                old_path = os.environ.get("PATH", "/usr/bin:/bin")
+                os.environ["PATH"] = f"{bin_dir}:{old_path}"
+                try:
+                    runner = mod.CollectorRun(mod.ParsedCollectorArgs(entry_path=str(base / "cron.sh")))
+                    runner.ssh_opts = []
+                    runner.log = lambda _m: None
+                    runner.inventory_macs = {
+                        "ufm_primary_01.example.test": mac,
+                        "_bad_ufm.example.test": mac,
+                    }
+                    runner.ufm_ibdiag_wait = 10
+                    runner.ufm_ibdiag_first_wait = 0
+                    runner.ufm_ibdiag_poll = 1
+                    runner.ufm_ibdiag_started = time.monotonic()
+                    runner.ufm_ibdiag_run_id = run_id
+                    runner.ufm_ibdiag_kind = "ibdiagnet"
+                    runner.ufm_ibdiag_node = node_name
+                    runner.ufm_ibdiag_host = "198.51.100.50"
+                    runner.ufm_ibdiag_outcome = "pending"
 
-            # Positive: underscored UFM hostname ufm_primary_01.example.test MUST succeed and write both .done & .tgz!
-            ok = subprocess.run(
-                ["/bin/bash", str(harness), "ufm_primary_01.example.test"],
-                text=True,
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
-            self.assertEqual(0, ok.returncode, ok.stdout + ok.stderr)
-            kv = dict(line.split("=", 1) for line in ok.stdout.splitlines() if "=" in line)
-            self.assertEqual("0", kv["RC"], ok.stdout)
-            self.assertEqual("ok", kv["STATUS"], ok.stdout)
+                    def _fake_ufm_ssh(_host: str, cmd: str) -> subprocess.CompletedProcess[str]:
+                        if cmd.endswith(".done"):
+                            return subprocess.CompletedProcess(["ssh"], 0, done_text, "")
+                        if cmd.endswith(".node"):
+                            return subprocess.CompletedProcess(["ssh"], 0, f"eth0 {mac}\n", "")
+                        return subprocess.CompletedProcess(["ssh"], 1, "", "")
+
+                    runner.ufm_ssh = _fake_ufm_ssh  # type: ignore[method-assign]
+                    ok = runner.ufm_ibdiag_fetch()
+                    return ok, runner.ufm_run_status, runner.ufm_ibdiag_done_file, runner.ufm_ibdiag_archive
+                finally:
+                    os.environ["PATH"] = old_path
+
+            ok_flag, status, done_f, arch_f = _run_fetch("ufm_primary_01.example.test")
+            self.assertTrue(ok_flag)
+            self.assertEqual("ok", status)
             expected_done = base / f"ufm-ibdiagnet/{run_id}_ufm_primary_01_ibdiagnet2.done"
             expected_tgz = base / f"ufm-ibdiagnet/{run_id}_ufm_primary_01_ibdiagnet2.tgz"
-            self.assertEqual(str(expected_done), kv["DONE"])
-            self.assertEqual(str(expected_tgz), kv["ARCHIVE"])
+            self.assertEqual(str(expected_done), done_f)
+            self.assertEqual(str(expected_tgz), arch_f)
             self.assertTrue(expected_done.is_file())
             self.assertTrue(expected_tgz.is_file())
 
-            # Negative: leading underscore _bad_ufm MUST still be rejected!
-            bad = subprocess.run(
-                ["/bin/bash", str(harness), "_bad_ufm.example.test"],
-                text=True,
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
-            bad_kv = dict(line.split("=", 1) for line in bad.stdout.splitlines() if "=" in line)
-            self.assertEqual("1", bad_kv["RC"], bad.stdout)
-            self.assertEqual("failed", bad_kv["STATUS"], bad.stdout)
-            self.assertEqual("", bad_kv["DONE"])
-            self.assertEqual("", bad_kv["ARCHIVE"])
+            bad_ok, bad_status, bad_done, bad_arch = _run_fetch("_bad_ufm.example.test")
+            self.assertFalse(bad_ok)
+            self.assertEqual("failed", bad_status)
+            self.assertEqual("", bad_done)
+            self.assertEqual("", bad_arch)
 
 
 if __name__ == "__main__":

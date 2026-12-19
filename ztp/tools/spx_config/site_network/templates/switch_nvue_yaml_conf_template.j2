@@ -1,0 +1,105 @@
+- set:
+  {% include "acl.j2" %}
+    system:
+      {% include "syslog.j2" %}
+      {% include "hostname.j2" %}
+      {% include "timezone.j2" %}
+      {% include "aaa.j2" %}
+    {% if tacacs is defined and tacacs.state is defined and tacacs.state %}
+      {% include "tacacs.j2" %}
+    {% endif %}
+    {% if radius is defined and radius.state is defined and radius.state %}
+      {% include "radius.j2" %}
+    {% endif %}
+      {% include "telemetry.j2" %}
+      {% include "control.j2" %}
+    {% if snmp is defined %}
+      {% include "snmp.j2" %}
+    {% endif %}
+    {% if ntp is defined %}
+      {% include "ntp.j2" %}
+    {% endif %}
+    {% if dns is defined %}
+      {% include "dns.j2" %}
+    {% endif %}
+    {% if mlag is defined and vtep is defined and vtep.vtep_anycast_ip is defined %}
+      global:
+        {% include "vtep_anycast_mac.j2" %}
+    {% endif %}
+  {% if dhcp_relay is defined or dhcp_relay6 is defined %}
+    service:
+      {% include "dhcp_relay.j2" %}
+  {% endif %}
+  {% if vlan_unique is defined or stp is defined or vlan_templates is defined or bridge_default | default(false) %}
+    bridge:
+      domain:
+        br_default:{% if vlan_unique is not defined and stp is not defined and vlan_templates is not defined %} {}{% endif %}
+
+          {% if vlan_unique is defined or vlan_templates is defined %}
+            {% include "vlans.j2" %}
+          {% endif %}
+          {% if stp is defined %}
+            {% include "stp.j2" %}
+          {% endif %}
+  {% endif %}
+  {% if
+    mgmt_ip is defined
+    or lo_ip is defined
+    or lo_ipv6 is defined
+    or interfaces is defined
+    or bonds is defined
+    or mlag is defined
+    or vlans is defined
+    or vlan_templates is defined
+  %}
+    interface:
+      {% include "mgmt_port.j2" %}
+      {% include "lo_port.j2" %}
+      {% include "swp_ports.j2" %}
+      {% include "mlag_peerlink.j2" %}
+      {% include "bonding_ports.j2" %}
+      {% include "svi_ports.j2" %}
+  {% endif %}
+  {% if mlag is defined %}
+    mlag:
+      {% include "mlag.j2" %}
+  {% endif %}
+  {% if
+    vrr is defined
+    or vlan_templates is defined
+    or (vrfs is defined and vrfs.default is defined and vrfs.default.bgp is defined)
+  %}
+    router:
+    {% include "enable_routing_protocols.j2" %}
+  {% endif %}
+
+  {% if vrfs is defined %}
+    vrf:
+      {% include "routing_configs.j2" %}
+  {% endif %}
+
+  {% if vtep is defined %}
+    evpn:
+      state: enabled
+      dad:
+        state: enabled
+        mac-move-threshold: 10
+        move-window: 180
+        duplicate-action:
+          freeze:
+            duration: permanent
+    {% if evpn_mh is defined and evpn_mh != None %}
+      multihoming:
+        state: enabled
+    {% endif %}
+    nve:
+      {% include "vtep.j2" %}
+  {% endif %}
+  {% if qos is defined and qos.state %}
+    qos:
+      {% include "qos.j2" %}
+  {% endif %}
+  {% if qos_roce is defined and qos_roce.state %}
+    qos:
+      {% include "roce.j2" %}
+  {% endif %}

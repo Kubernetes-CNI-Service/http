@@ -62,6 +62,53 @@ MAX_LOCATION_JSON_BYTES: int = 16 * 1024 * 1024
 LOCATION_JSON_SCHEMA: str = "p2p-device-locations-v1"
 LOCATION_JSON_SCHEMA_VERSION: int = 1
 
+INTRA_RACK_SHEET_NAME: str = "Intra-Rack"
+INTRA_RACK_SCHEMA: str = "p2p-intra-rack-v1"
+INTRA_RACK_SCHEMA_VERSION: int = 1
+
+DEFAULT_OOB_MANAGEMENT_PORTS: frozenset[str] = frozenset({
+    "eth0",
+    "mgmt",
+    "mgmt0",
+    "management",
+    "oob",
+    "oob0",
+    "bmc",
+    "ipmi",
+    "idrac",
+    "ilo",
+    "imm",
+    "rf0",
+})
+
+NAMED_LOCATION_WILDCARD_TOKENS: frozenset[str] = frozenset({
+    "rack",
+    "pod",
+    "su",
+    "row",
+    "hall",
+    "dh",
+    "floor",
+    "room",
+    "site",
+    "loc",
+    "zone",
+    "cluster",
+    "unit",
+})
+
+_SINGLE_SEGMENT_WILDCARD_TOKENS: frozenset[str] = frozenset({
+    "rack",
+    "pod",
+    "su",
+    "row",
+    "hall",
+    "dh",
+    "floor",
+    "room",
+    "unit",
+})
+
 # ── Frozen `.11 §5.1` constants ──────────────────────────────────────────────
 
 AUXILIARY_SHEET_NAMES: frozenset[str] = frozenset({"tan fabric", "oob fabric", "oob plan"})
@@ -82,6 +129,7 @@ EXCEL_ERROR_TOKENS: frozenset[str] = frozenset({
 
 METADATA_SHEET_NAMES: frozenset[str] = frozenset({
     "basicdata",
+    "intra-rack",
     "dc floor layout",
     "nodes",
     "server profile",
@@ -252,6 +300,53 @@ class P2PStandardizedModel:
 DeviceLocationEntry = LocationRecord
 LocationMap = Mapping[str, LocationRecord]
 StandardizedWorkbook = P2PStandardizedModel
+
+
+@dataclass(frozen=True)
+class IntraRackRule:
+    sheet: str
+    row: int
+    is_wildcard: bool
+    src_pattern: str
+    src_port: str
+    dst_pattern: str
+    dst_port: str
+    src_rack: str = ""
+    dst_rack: str = ""
+    wildcard_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class IntraRackSheetModel:
+    workbook_path: Path
+    workbook_sha256: str
+    sheet_name: Optional[str]
+    status: str                   # "loaded" | "missing_sheet" | "empty_sheet"
+    explicit_rules: tuple[IntraRackRule, ...]
+    wildcard_rules: tuple[IntraRackRule, ...]
+    diagnostics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ResolvedOobBinding:
+    device: str
+    device_short_key: str
+    resolution_status: str                # "matched" | "missing_sheet" | "unmatched_device"
+    connection_mode: str                  # "oob_bound" | "direct_fallback"
+    fallback_direct: bool                 # True ONLY for missing_sheet/unmatched_device; False when matched
+    binding_source: Optional[str] = None  # "intra_rack_explicit" | "intra_rack_wildcard" | "p2p_concrete" | None
+    device_port: str = ""
+    resolved_device_port: str = ""
+    oob_device: str = ""
+    canonical_oob_device: str = ""
+    oob_short_key: str = ""
+    oob_port: str = ""
+    resolved_oob_port: str = ""
+    rack_id: str = ""
+    captured_tokens: Mapping[str, str] = MappingProxyType({})
+    relay_group: Optional[str] = None
+    sheet: Optional[str] = None
+    row: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -2152,12 +2247,24 @@ def standardize_p2p_workbook(
         if scope == "eth" and not any(
             s.strip().upper().startswith(_ETH_SHEET_PREFIXES)
             and s.strip().casefold() not in METADATA_SHEET_NAMES
+            and not is_intra_rack_sheet_name(s)
             for s in wb.sheetnames
         ):
             print("WARNING: no TAN/OOB sheets found in xlsx", file=sys.stderr)
 
         for idx, sheet_name in enumerate(wb.sheetnames):
             stripped_cf = sheet_name.strip().casefold()
+            if is_intra_rack_sheet_name(sheet_name):
+                sheet_summaries_by_index[idx] = SheetParseSummary(
+                    sheet=sheet_name,
+                    status="skipped_unmatched",
+                    header_row=None,
+                    selected_name_label="",
+                    row_count=0,
+                    confidence=0.0,
+                    reason="reserved Intra-Rack worksheet",
+                )
+                continue
             if stripped_cf in METADATA_SHEET_NAMES:
                 sheet_summaries_by_index[idx] = SheetParseSummary(
                     sheet=sheet_name,
@@ -2737,14 +2844,1459 @@ def write_all_links_report_csv(model: P2PStandardizedModel, output_path: Path) -
     _atomic_write_regular_bytes(Path(output_path), buf.getvalue().encode("utf-8"), mode=0o644)
 
 
+# ── `P11 Intra-Rack`: wildcard capture/substitution, explicit override & OOB resolver ─
+
+
+_VALID_TEMPLATE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_STAR_NAMED_TOKEN_RE = re.compile(r"^\*([A-Za-z][A-Za-z0-9_]*)\*")
+_EXPLICIT_RACK_SEG_RE = re.compile(r"^r(?:ack)?[0-9]+[a-z]?$", re.IGNORECASE)
+_LOCATION_HIERARCHY_SEG_RE = re.compile(r"^(?:dh|hall|pod|su|row)[0-9]+[a-z]?$", re.IGNORECASE)
+
+
+def is_intra_rack_sheet_name(sheet_name: object) -> bool:
+    """Return True when `sheet_name` designates the reserved `Intra-Rack` worksheet."""
+    normalized = re.sub(r"[\s_-]+", "-", _clean_cell(sheet_name)).strip("-").casefold()
+    return normalized == "intra-rack"
+
+
+@dataclass(frozen=True)
+class _ParsedIntraRackTemplate:
+    raw: str
+    tokens: tuple[tuple[str, str], ...]
+    is_wildcard: bool
+    pos_count: int
+    named_tokens: tuple[str, ...]
+    named_set: frozenset[str]
+    canonical_signature: str
+    has_dot_in_literals: bool
+
+
+def _parse_intra_rack_template(raw_pattern: str, *, context: str) -> _ParsedIntraRackTemplate:
+    pattern = _clean_cell(raw_pattern)
+    if not pattern or classify_cell_token(pattern) != "real":
+        raise ConversionError(f"{context}: empty or placeholder Intra-Rack endpoint {raw_pattern!r}")
+    if any(ch.isspace() for ch in pattern):
+        raise ConversionError(f"{context}: whitespace is not allowed in Intra-Rack endpoint {pattern!r}")
+
+    tokens: list[tuple[str, str]] = []
+    pos_count = 0
+    named_list: list[str] = []
+    idx = 0
+    length = len(pattern)
+
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "{":
+            close = pattern.find("}", idx + 1)
+            if close < 0:
+                raise ConversionError(f"{context}: unbalanced '{{' in Intra-Rack template {pattern!r}")
+            ident = pattern[idx + 1 : close]
+            if not _VALID_TEMPLATE_IDENT_RE.fullmatch(ident):
+                raise ConversionError(
+                    f"{context}: invalid named wildcard {{{ident}}} in Intra-Rack template {pattern!r}"
+                )
+            norm_ident = ident.casefold()
+            tokens.append(("named", norm_ident))
+            if norm_ident not in named_list:
+                named_list.append(norm_ident)
+            idx = close + 1
+        elif ch == "}":
+            raise ConversionError(f"{context}: unbalanced '}}' in Intra-Rack template {pattern!r}")
+        elif ch == "*":
+            if idx + 1 < length and pattern[idx + 1] == "*":
+                raise ConversionError(
+                    f"{context}: adjacent '**' wildcards are ambiguous in Intra-Rack template {pattern!r}"
+                )
+            star_match = _STAR_NAMED_TOKEN_RE.match(pattern[idx:])
+            if star_match is not None and star_match.group(1).casefold() in NAMED_LOCATION_WILDCARD_TOKENS:
+                end_idx = idx + star_match.end()
+                if end_idx < length and pattern[end_idx] == "*":
+                    raise ConversionError(
+                        f"{context}: adjacent '**' wildcards are ambiguous in Intra-Rack template {pattern!r}"
+                    )
+                norm_ident = star_match.group(1).casefold()
+                tokens.append(("named", norm_ident))
+                if norm_ident not in named_list:
+                    named_list.append(norm_ident)
+                idx = end_idx
+            else:
+                tokens.append(("pos", str(pos_count)))
+                pos_count += 1
+                idx += 1
+        else:
+            start = idx
+            while idx < length and pattern[idx] not in "*{}":
+                idx += 1
+            tokens.append(("lit", pattern[start:idx]))
+
+    for left_tok, right_tok in zip(tokens, tokens[1:]):
+        if left_tok[0] != "lit" and right_tok[0] != "lit":
+            raise ConversionError(
+                f"{context}: adjacent wildcards without literal delimiter in Intra-Rack template {pattern!r}"
+            )
+
+    is_wildcard = any(kind != "lit" for kind, _val in tokens)
+    if is_wildcard and not any(
+        ch.isalnum() for kind, val in tokens if kind == "lit" for ch in val
+    ):
+        raise ConversionError(
+            f"{context}: Intra-Rack wildcard template {pattern!r} lacks a fixed device-role anchor"
+        )
+
+    sig_parts: list[str] = []
+    has_dot = False
+    for kind, val in tokens:
+        if kind == "lit":
+            sig_parts.append(val.casefold())
+            if "." in val:
+                has_dot = True
+        elif kind == "pos":
+            sig_parts.append("*")
+        else:
+            sig_parts.append(f"{{{val}}}")
+
+    return _ParsedIntraRackTemplate(
+        raw=pattern,
+        tokens=tuple(tokens),
+        is_wildcard=is_wildcard,
+        pos_count=pos_count,
+        named_tokens=tuple(named_list),
+        named_set=frozenset(named_list),
+        canonical_signature="".join(sig_parts),
+        has_dot_in_literals=has_dot,
+    )
+
+
+def _render_intra_rack_template(
+    tpl: _ParsedIntraRackTemplate,
+    pos_caps: Mapping[int, str],
+    named_caps: Mapping[str, str],
+) -> str:
+    parts: list[str] = []
+    for kind, val in tpl.tokens:
+        if kind == "lit":
+            parts.append(val)
+        elif kind == "pos":
+            parts.append(pos_caps[int(val)])
+        else:
+            parts.append(named_caps[val])
+    return "".join(parts)
+
+
+def _valid_wildcard_fragment(
+    fragment: str,
+    *,
+    kind: str,
+    token_name: str,
+    at_start: bool,
+    at_end: bool,
+    prev_ends_hyphen: bool,
+    next_starts_hyphen: bool,
+    allow_dots: bool,
+) -> bool:
+    if not fragment or "--" in fragment:
+        return False
+    if not any(ch.isalnum() for ch in fragment):
+        return False
+    for ch in fragment:
+        if ch.isalnum() or ch in "_-":
+            continue
+        if allow_dots and ch == ".":
+            continue
+        return False
+    if (at_start or prev_ends_hyphen) and fragment.startswith("-"):
+        return False
+    if (at_end or next_starts_hyphen) and fragment.endswith("-"):
+        return False
+    if kind == "named" and token_name in _SINGLE_SEGMENT_WILDCARD_TOKENS:
+        if "-" in fragment or "." in fragment:
+            return False
+    return True
+
+
+def _derive_template_rack_id(
+    target_label: str,
+    spans: Sequence[tuple[int, int, str, str]],
+    row_rack: str,
+) -> str:
+    if row_rack:
+        return row_rack.strip().casefold()
+    base_label = target_label.split(".", 1)[0]
+    seg_bounds: list[tuple[int, int, str]] = []
+    cursor = 0
+    for seg in base_label.split("-"):
+        end = cursor + len(seg)
+        if seg:
+            seg_bounds.append((cursor, end, seg.casefold()))
+        cursor = end + 1
+
+    if not seg_bounds:
+        return ""
+
+    touched_indices: list[int] = []
+    for seg_idx, (s_lo, s_hi, _seg_cf) in enumerate(seg_bounds):
+        for w_lo, w_hi, _kind, _val in spans:
+            ov_lo = max(s_lo, w_lo)
+            ov_hi = min(s_hi, w_hi)
+            if ov_lo < ov_hi and any(ch.isalnum() for ch in base_label[ov_lo:ov_hi]):
+                touched_indices.append(seg_idx)
+                break
+
+    if not touched_indices:
+        return ""
+
+    first_touched = touched_indices[0]
+    prefix_locs = [
+        seg_bounds[idx][2]
+        for idx in range(first_touched)
+        if _LOCATION_HIERARCHY_SEG_RE.fullmatch(seg_bounds[idx][2])
+    ]
+    touched_segs = [seg_bounds[idx][2] for idx in touched_indices]
+    return "-".join([*prefix_locs, *touched_segs])
+
+
+def _derive_explicit_rack_id(device_name: str, row_rack: str) -> str:
+    if row_rack:
+        return row_rack.strip().casefold()
+    skey = device_identity.short_key(device_name)
+    if not skey:
+        return ""
+    segs = [seg for seg in skey.split("-") if seg]
+    rack_positions = [idx for idx, seg in enumerate(segs) if _EXPLICIT_RACK_SEG_RE.fullmatch(seg)]
+    if len(rack_positions) != 1:
+        return ""
+    r_idx = rack_positions[0]
+    loc_parts = [seg for seg in segs[:r_idx] if _LOCATION_HIERARCHY_SEG_RE.fullmatch(seg)]
+    loc_parts.append(segs[r_idx])
+    return "-".join(loc_parts)
+
+
+def _enumerate_template_matches(
+    tpl: _ParsedIntraRackTemplate,
+    candidate_name: str,
+) -> tuple[str, list[tuple[dict[int, str], dict[str, str], tuple[tuple[int, int, str, str], ...]]]]:
+    cleaned = _clean_cell(candidate_name).rstrip(".")
+    if not cleaned:
+        return "", []
+    target = cleaned if tpl.has_dot_in_literals else cleaned.split(".", 1)[0]
+    target_cf = target.casefold()
+    n_tokens = len(tpl.tokens)
+    t_len = len(target)
+    matches: list[tuple[dict[int, str], dict[str, str], tuple[tuple[int, int, str, str], ...]]] = []
+
+    def _search(
+        tok_idx: int,
+        pos_in_str: int,
+        pos_caps: dict[int, str],
+        named_caps: dict[str, str],
+        spans: list[tuple[int, int, str, str]],
+    ) -> None:
+        if len(matches) > 4:
+            return
+        if tok_idx == n_tokens:
+            if pos_in_str == t_len:
+                matches.append((dict(pos_caps), dict(named_caps), tuple(spans)))
+            return
+
+        kind, val = tpl.tokens[tok_idx]
+        if kind == "lit":
+            if target_cf.startswith(val.casefold(), pos_in_str):
+                _search(tok_idx + 1, pos_in_str + len(val), pos_caps, named_caps, spans)
+            return
+
+        prev_ends_hyphen = (
+            tok_idx > 0
+            and tpl.tokens[tok_idx - 1][0] == "lit"
+            and tpl.tokens[tok_idx - 1][1].endswith("-")
+        )
+        next_starts_hyphen = (
+            tok_idx + 1 < n_tokens
+            and tpl.tokens[tok_idx + 1][0] == "lit"
+            and tpl.tokens[tok_idx + 1][1].startswith("-")
+        )
+
+        if kind == "named" and val in named_caps:
+            prev_val = named_caps[val]
+            if target_cf.startswith(prev_val.casefold(), pos_in_str):
+                end_pos = pos_in_str + len(prev_val)
+                _search(
+                    tok_idx + 1,
+                    end_pos,
+                    pos_caps,
+                    named_caps,
+                    [*spans, (pos_in_str, end_pos, kind, val)],
+                )
+            return
+
+        candidate_ends: list[int] = []
+        if tok_idx == n_tokens - 1:
+            if pos_in_str < t_len:
+                candidate_ends.append(t_len)
+        else:
+            next_lit_cf = tpl.tokens[tok_idx + 1][1].casefold()
+            search_from = pos_in_str + 1
+            while search_from <= t_len - len(next_lit_cf):
+                found = target_cf.find(next_lit_cf, search_from)
+                if found < 0:
+                    break
+                candidate_ends.append(found)
+                search_from = found + 1
+
+        for end_pos in candidate_ends:
+            frag = target[pos_in_str:end_pos]
+            if not _valid_wildcard_fragment(
+                frag,
+                kind=kind,
+                token_name=val,
+                at_start=(pos_in_str == 0),
+                at_end=(end_pos == t_len),
+                prev_ends_hyphen=prev_ends_hyphen,
+                next_starts_hyphen=next_starts_hyphen,
+                allow_dots=tpl.has_dot_in_literals,
+            ):
+                continue
+            next_pos = dict(pos_caps)
+            next_named = dict(named_caps)
+            if kind == "pos":
+                next_pos[int(val)] = frag
+            else:
+                next_named[val] = frag
+            _search(
+                tok_idx + 1,
+                end_pos,
+                next_pos,
+                next_named,
+                [*spans, (pos_in_str, end_pos, kind, val)],
+            )
+
+    _search(0, 0, {}, {}, [])
+    return target, matches
+
+
+def _match_and_substitute_intra_rack_pair(
+    src_tpl: _ParsedIntraRackTemplate,
+    dst_tpl: _ParsedIntraRackTemplate,
+    candidate_name: str,
+    *,
+    row_rack: str = "",
+    context: str = "",
+) -> Optional[tuple[str, str, dict[str, str]]]:
+    target, matches = _enumerate_template_matches(src_tpl, candidate_name)
+    if not matches:
+        return None
+
+    outcomes: dict[tuple[str, str], tuple[str, str, dict[str, str]]] = {}
+    for pos_caps, named_caps, spans in matches:
+        rendered_peer = _render_intra_rack_template(dst_tpl, pos_caps, named_caps)
+        rack_id = _derive_template_rack_id(target, spans, row_rack)
+        cap_map: dict[str, str] = {f"*{idx}": frag for idx, frag in sorted(pos_caps.items())}
+        for k, frag in sorted(named_caps.items()):
+            cap_map[k] = frag
+        outcomes[(rendered_peer.casefold(), rack_id)] = (rendered_peer, rack_id, cap_map)
+
+    if len(outcomes) > 1:
+        raise ConversionError(
+            f"{context or 'Intra-Rack'}: ambiguous wildcard capture for device {candidate_name!r} "
+            f"against {src_tpl.raw!r} <-> {dst_tpl.raw!r}"
+        )
+    return next(iter(outcomes.values()))
+
+
+def _instantiate_template_probes(tpl: _ParsedIntraRackTemplate) -> tuple[str, ...]:
+    variants = (
+        ("pod01", "01"),
+        ("pod01-r01", "01"),
+        ("r01", "r01"),
+        ("dh1-pod01-r01", "01"),
+    )
+    probes: list[str] = []
+    for pos_sample, rack_sample in variants:
+        parts: list[str] = []
+        for idx, (kind, val) in enumerate(tpl.tokens):
+            if kind == "lit":
+                parts.append(val)
+            elif kind == "pos":
+                prev_lit = tpl.tokens[idx - 1][1].casefold() if idx > 0 and tpl.tokens[idx - 1][0] == "lit" else ""
+                if prev_lit.endswith("-r") or prev_lit == "r":
+                    parts.append("01")
+                else:
+                    parts.append(pos_sample if idx <= 1 else f"seg{idx}")
+            else:
+                if val == "rack":
+                    prev_lit = tpl.tokens[idx - 1][1].casefold() if idx > 0 and tpl.tokens[idx - 1][0] == "lit" else ""
+                    parts.append("01" if prev_lit.endswith("r") else rack_sample)
+                elif val in {"pod", "su"}:
+                    parts.append("pod01")
+                elif val == "row":
+                    parts.append("row01")
+                else:
+                    parts.append(f"{val}01")
+        probe = "".join(parts)
+        if probe not in probes:
+            probes.append(probe)
+    return tuple(probes)
+
+
+def _templates_can_overlap(
+    tpl_a: _ParsedIntraRackTemplate,
+    tpl_b: _ParsedIntraRackTemplate,
+) -> bool:
+    if tpl_a.canonical_signature == tpl_b.canonical_signature:
+        return True
+    probes: list[str] = [
+        *_instantiate_template_probes(tpl_a),
+        *_instantiate_template_probes(tpl_b),
+    ]
+    lead_a = tpl_a.tokens[0][1] if tpl_a.tokens and tpl_a.tokens[0][0] == "lit" else ""
+    lead_b = tpl_b.tokens[0][1] if tpl_b.tokens and tpl_b.tokens[0][0] == "lit" else ""
+    tail_a = tpl_a.tokens[-1][1] if tpl_a.tokens and tpl_a.tokens[-1][0] == "lit" else ""
+    tail_b = tpl_b.tokens[-1][1] if tpl_b.tokens and tpl_b.tokens[-1][0] == "lit" else ""
+    longer_lead = lead_a if len(lead_a) >= len(lead_b) else lead_b
+    longer_tail = tail_a if len(tail_a) >= len(tail_b) else tail_b
+    for mid in ("pod01-r01", "r01", "01"):
+        cand = f"{longer_lead}{mid}{longer_tail}".replace("--", "-")
+        if cand and cand not in probes:
+            probes.append(cand)
+
+    for probe in probes:
+        _, hits_a = _enumerate_template_matches(tpl_a, probe)
+        if not hits_a:
+            continue
+        _, hits_b = _enumerate_template_matches(tpl_b, probe)
+        if hits_b:
+            return True
+    return False
+
+
+def _default_tor_port_key(raw_port: str) -> str:
+    cleaned = _clean_cell(raw_port)
+    return f"swp{cleaned}" if cleaned.isdigit() else cleaned.casefold()
+
+
+def _normalize_management_port_set(
+    management_ports: Optional[Iterable[str]],
+) -> Optional[frozenset[str]]:
+    if management_ports is None:
+        return None
+    normalized = frozenset(_clean_cell(p).casefold() for p in management_ports if _clean_cell(p))
+    return normalized
+
+
+@dataclass(frozen=True)
+class _CompiledIntraRackRule:
+    public: IntraRackRule
+    src_tpl: _ParsedIntraRackTemplate
+    dst_tpl: _ParsedIntraRackTemplate
+
+
+def _choose_intra_rack_name_label(
+    sheet_name: str,
+    sheet_rows: Sequence[tuple[int, Mapping[int, str]]],
+    layout: _DetectedSheetLayout,
+    known_short_keys: set[str],
+) -> str:
+    if len(layout.src_side.names) <= 1 and len(layout.dst_side.names) <= 1:
+        return _name_header_key(layout.header_values.get(layout.src_side.names[-1], ""))
+    if not known_short_keys:
+        return _name_header_key(layout.header_values.get(layout.src_side.names[-1], ""))
+
+    scores: Counter[str] = Counter()
+    for side in (layout.src_side, layout.dst_side):
+        if len(side.names) <= 1:
+            continue
+        for col in side.names:
+            key = _name_header_key(layout.header_values.get(col, ""))
+            if not key:
+                continue
+            col_hits = 0
+            for rno, vals in sheet_rows:
+                if rno <= layout.header_row_1based:
+                    continue
+                cell_text = vals.get(col, "")
+                if classify_cell_token(cell_text) != "real":
+                    continue
+                if any(ch in cell_text for ch in "*{}"):
+                    try:
+                        tpl = _parse_intra_rack_template(cell_text, context=f"{sheet_name}!{rno}")
+                    except ConversionError:
+                        continue
+                    if any(_enumerate_template_matches(tpl, sk)[1] for sk in known_short_keys):
+                        col_hits += 1
+                elif device_identity.short_key(cell_text) in known_short_keys:
+                    col_hits += 1
+            scores[key] += col_hits
+
+    if scores and max(scores.values()) > 0:
+        best = max(scores.values())
+        winners = sorted(k for k, v in scores.items() if v == best)
+        if len(winners) > 1:
+            raise ConversionError(
+                f"02-devices_config.csv names match several Intra-Rack columns equally in {sheet_name!r}: {winners}"
+            )
+        return winners[0]
+    return _name_header_key(layout.header_values.get(layout.src_side.names[-1], ""))
+
+
+def _resolve_explicit_intra_rack_name(
+    raw_name: str,
+    *,
+    csv_candidates: Sequence[tuple[str, str]],
+    aliases: Optional[DeviceAliasSnapshot],
+    preferred_network: Optional[str],
+    context: str,
+) -> tuple[str, str]:
+    canon, _net, _method, _conf, diag = match_endpoint_device(
+        raw_name,
+        csv_candidates=csv_candidates,
+        aliases=aliases,
+        preferred_network=preferred_network,
+    )
+    if diag and "ambiguous" in diag.casefold():
+        raise ConversionError(f"{context}: {diag}")
+    eff = canon or _clean_cell(raw_name)
+    skey = device_identity.short_key(eff)
+    if not skey:
+        raise ConversionError(f"{context}: invalid device name {raw_name!r}")
+    return eff, skey
+
+
+def _extract_intra_rack_compiled_from_bytes(
+    workbook_path: Path,
+    raw_bytes: bytes,
+    workbook_sha256: str,
+    *,
+    csv_candidates: Sequence[tuple[str, str]],
+    aliases: Optional[DeviceAliasSnapshot],
+    mgmt_ports: Optional[frozenset[str]],
+) -> tuple[IntraRackSheetModel, tuple[_CompiledIntraRackRule, ...], tuple[_CompiledIntraRackRule, ...]]:
+    try:
+        wb_raw = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=False)
+    except Exception as exc:
+        raise ConversionError(f"failed to open workbook {workbook_path} for Intra-Rack: {exc}") from exc
+
+    formula_coords: list[tuple[int, int, str]] = []
+    try:
+        matched_sheets = [name for name in wb_raw.sheetnames if is_intra_rack_sheet_name(name)]
+        if not matched_sheets:
+            empty_model = IntraRackSheetModel(
+                workbook_path=workbook_path,
+                workbook_sha256=workbook_sha256,
+                sheet_name=None,
+                status="missing_sheet",
+                explicit_rules=(),
+                wildcard_rules=(),
+                diagnostics=("Intra-Rack worksheet not found in workbook",),
+            )
+            return empty_model, (), ()
+        if len(matched_sheets) > 1:
+            raise ConversionError(
+                f"multiple Intra-Rack worksheets in {workbook_path}: {matched_sheets!r}"
+            )
+        sheet_name = matched_sheets[0]
+        ws_raw = wb_raw[sheet_name]
+        for rno, row_vals in enumerate(ws_raw.iter_rows(values_only=True), start=1):
+            if not row_vals:
+                continue
+            for c_idx, val in enumerate(row_vals):
+                if isinstance(val, str) and val.strip().startswith("="):
+                    formula_coords.append((rno, c_idx + 1, val.strip()))
+    finally:
+        wb_raw.close()
+
+    if formula_coords:
+        rno, col1, expr = formula_coords[0]
+        raise ConversionError(
+            f"Intra-Rack sheet {sheet_name!r} row {rno} col {col1}: formulas are not allowed ({expr!r})"
+        )
+
+    wb = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        ws = wb[sheet_name]
+        sheet_rows: list[tuple[int, dict[int, str]]] = []
+        for row_number, raw_row in enumerate(ws.iter_rows(values_only=True), start=1):
+            if not raw_row:
+                continue
+            vals: dict[int, str] = {}
+            for col_idx, cell_val in enumerate(raw_row):
+                cleaned = _clean_cell(cell_val)
+                if cleaned:
+                    vals[col_idx] = cleaned
+            if vals:
+                sheet_rows.append((row_number, vals))
+    finally:
+        wb.close()
+
+    if not sheet_rows:
+        empty_sheet_model = IntraRackSheetModel(
+            workbook_path=workbook_path,
+            workbook_sha256=workbook_sha256,
+            sheet_name=sheet_name,
+            status="empty_sheet",
+            explicit_rules=(),
+            wildcard_rules=(),
+            diagnostics=(f"Intra-Rack worksheet {sheet_name!r} is empty",),
+        )
+        return empty_sheet_model, (), ()
+
+    layout = _detect_sheet_layout(sheet_rows)
+    if layout is None:
+        raise ConversionError(
+            f"Intra-Rack worksheet {sheet_name!r} has no valid Source/Destination Name+Port header row"
+        )
+
+    known_short_keys: set[str] = {device_identity.short_key(h) for _n, h in csv_candidates}
+    if aliases is not None:
+        for canon in aliases.canonical_to_aliases:
+            sk = device_identity.short_key(canon)
+            if sk:
+                known_short_keys.add(sk)
+        for al_tok in aliases.alias_to_canonical:
+            sk = device_identity.short_key(al_tok)
+            if sk:
+                known_short_keys.add(sk)
+
+    label = _choose_intra_rack_name_label(sheet_name, sheet_rows, layout, known_short_keys)
+    src_name_col = _side_name_column(layout.src_side, layout.header_values, label)
+    dst_name_col = _side_name_column(layout.dst_side, layout.header_values, label)
+    src_port_col = layout.src_side.port
+    dst_port_col = layout.dst_side.port
+    _sf, src_rack_col, _su = _location_columns(layout.header_values, layout.src_side.names[0])
+    _df, dst_rack_col, _du = _location_columns(layout.header_values, layout.dst_side.names[0])
+
+    explicit_compiled: list[_CompiledIntraRackRule] = []
+    wildcard_compiled: list[_CompiledIntraRackRule] = []
+    diagnostics: list[str] = []
+
+    for row_number, vals in sheet_rows:
+        if row_number <= layout.header_row_1based:
+            continue
+        raw_s_dev = vals.get(src_name_col, "")
+        raw_s_port = vals.get(src_port_col, "")
+        raw_d_dev = vals.get(dst_name_col, "")
+        raw_d_port = vals.get(dst_port_col, "")
+
+        if not any((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
+            continue
+
+        if classify_cell_token(raw_s_dev) != "real" and len(layout.src_side.names) > 1:
+            for alt_col in layout.src_side.names:
+                alt_val = vals.get(alt_col, "")
+                if classify_cell_token(alt_val) == "real":
+                    raw_s_dev = alt_val
+                    break
+        if classify_cell_token(raw_d_dev) != "real" and len(layout.dst_side.names) > 1:
+            for alt_col in layout.dst_side.names:
+                alt_val = vals.get(alt_col, "")
+                if classify_cell_token(alt_val) == "real":
+                    raw_d_dev = alt_val
+                    break
+
+        ctx = f"{sheet_name}!{row_number}"
+        src_ep, src_err = classify_raw_endpoint(
+            raw_s_dev,
+            raw_s_port,
+            rack=vals.get(src_rack_col, "") if src_rack_col is not None else "",
+        )
+        dst_ep, dst_err = classify_raw_endpoint(
+            raw_d_dev,
+            raw_d_port,
+            rack=vals.get(dst_rack_col, "") if dst_rack_col is not None else "",
+        )
+        if src_ep.state != "real" or dst_ep.state != "real":
+            detail = src_err or dst_err or f"incomplete endpoint ({raw_s_dev!r}:{raw_s_port!r} <-> {raw_d_dev!r}:{raw_d_port!r})"
+            raise ConversionError(f"Intra-Rack {ctx}: {detail}")
+
+        for p_label, p_val in (("source port", src_ep.raw_port), ("destination port", dst_ep.raw_port)):
+            if any(ch in p_val for ch in "*{}") or any(ch.isspace() for ch in p_val):
+                raise ConversionError(
+                    f"Intra-Rack {ctx}: wildcards or spaces are not allowed in {p_label} {p_val!r}"
+                )
+
+        src_tpl = _parse_intra_rack_template(src_ep.raw_device, context=f"Intra-Rack {ctx} source")
+        dst_tpl = _parse_intra_rack_template(dst_ep.raw_device, context=f"Intra-Rack {ctx} destination")
+
+        if src_tpl.is_wildcard != dst_tpl.is_wildcard:
+            raise ConversionError(
+                f"Intra-Rack {ctx}: asymmetric wildcard row ({src_tpl.raw!r} <-> {dst_tpl.raw!r}); "
+                "both endpoints must carry matching location wildcards or both must be concrete hostnames"
+            )
+
+        if src_tpl.is_wildcard:
+            if src_tpl.pos_count != dst_tpl.pos_count or src_tpl.named_set != dst_tpl.named_set:
+                raise ConversionError(
+                    f"Intra-Rack {ctx}: mismatched wildcard tokens between {src_tpl.raw!r} and {dst_tpl.raw!r}"
+                )
+            if src_tpl.canonical_signature == dst_tpl.canonical_signature:
+                raise ConversionError(
+                    f"Intra-Rack {ctx}: wildcard template connects identical pattern {src_tpl.raw!r} to itself"
+                )
+            tok_names = tuple(
+                [*(f"*{i}" for i in range(src_tpl.pos_count)), *src_tpl.named_tokens]
+            )
+            rule = IntraRackRule(
+                sheet=sheet_name,
+                row=row_number,
+                is_wildcard=True,
+                src_pattern=src_ep.raw_device,
+                src_port=src_ep.raw_port,
+                dst_pattern=dst_ep.raw_device,
+                dst_port=dst_ep.raw_port,
+                src_rack=src_ep.rack,
+                dst_rack=dst_ep.rack,
+                wildcard_tokens=tok_names,
+            )
+            wildcard_compiled.append(_CompiledIntraRackRule(rule, src_tpl, dst_tpl))
+        else:
+            if device_identity.short_key(src_ep.raw_device) == device_identity.short_key(dst_ep.raw_device):
+                raise ConversionError(
+                    f"Intra-Rack {ctx}: explicit row connects device {src_ep.raw_device!r} to itself"
+                )
+            rule = IntraRackRule(
+                sheet=sheet_name,
+                row=row_number,
+                is_wildcard=False,
+                src_pattern=src_ep.raw_device,
+                src_port=src_ep.raw_port,
+                dst_pattern=dst_ep.raw_device,
+                dst_port=dst_ep.raw_port,
+                src_rack=src_ep.rack,
+                dst_rack=dst_ep.rack,
+                wildcard_tokens=(),
+            )
+            explicit_compiled.append(_CompiledIntraRackRule(rule, src_tpl, dst_tpl))
+
+    # Validate explicit rules: no duplicate/conflicting target device management links or ToR port collisions
+    seen_explicit_dev: dict[str, tuple[int, str, str]] = {}
+    seen_explicit_tor_port: dict[tuple[str, str], tuple[int, str]] = {}
+    seen_explicit_pairs: dict[frozenset[tuple[str, str]], int] = {}
+
+    for comp in explicit_compiled:
+        r = comp.public
+        ctx = f"{r.sheet}!{r.row}"
+        s_canon, s_skey = _resolve_explicit_intra_rack_name(
+            r.src_pattern,
+            csv_candidates=csv_candidates,
+            aliases=aliases,
+            preferred_network=None,
+            context=ctx,
+        )
+        d_canon, d_skey = _resolve_explicit_intra_rack_name(
+            r.dst_pattern,
+            csv_candidates=csv_candidates,
+            aliases=aliases,
+            preferred_network=None,
+            context=ctx,
+        )
+        if s_skey == d_skey:
+            raise ConversionError(
+                f"Intra-Rack {ctx}: explicit row resolves both sides to the same device {s_canon!r}"
+            )
+        wire_pair = frozenset({
+            (s_skey, _default_tor_port_key(r.src_port)),
+            (d_skey, _default_tor_port_key(r.dst_port)),
+        })
+        if wire_pair in seen_explicit_pairs:
+            raise ConversionError(
+                f"Intra-Rack {ctx}: duplicate explicit row (first seen at row {seen_explicit_pairs[wire_pair]})"
+            )
+        seen_explicit_pairs[wire_pair] = r.row
+
+        orientations = (
+            (s_skey, r.src_port, d_skey, r.dst_port),
+            (d_skey, r.dst_port, s_skey, r.src_port),
+        )
+        for dev_skey, dev_port, tor_skey, tor_port in orientations:
+            if mgmt_ports is not None and dev_port.casefold() not in mgmt_ports:
+                continue
+            prev_dev = seen_explicit_dev.get(dev_skey)
+            if prev_dev is not None:
+                prev_row, prev_tor, prev_tport = prev_dev
+                raise ConversionError(
+                    f"Intra-Rack {ctx}: conflicting explicit OOB bindings for {dev_skey!r} "
+                    f"(row {prev_row} -> {prev_tor}:{prev_tport} vs row {r.row} -> {tor_skey}:{tor_port})"
+                )
+            seen_explicit_dev[dev_skey] = (r.row, tor_skey, tor_port)
+
+            tor_key = (tor_skey, _default_tor_port_key(tor_port))
+            prev_tor_use = seen_explicit_tor_port.get(tor_key)
+            if prev_tor_use is not None and prev_tor_use[1] != dev_skey:
+                raise ConversionError(
+                    f"Intra-Rack {ctx}: explicit OOB ToR port collision on {tor_skey}:{tor_port} "
+                    f"(used by both {prev_tor_use[1]!r} at row {prev_tor_use[0]} and {dev_skey!r} at row {r.row})"
+                )
+            seen_explicit_tor_port[tor_key] = (r.row, dev_skey)
+
+    # Validate wildcard rules: no duplicate/overlapping device templates and no colliding ToR port bindings
+    mgmt_wildcard_sides: list[tuple[int, _ParsedIntraRackTemplate, str, _ParsedIntraRackTemplate, str]] = []
+    for comp in wildcard_compiled:
+        r = comp.public
+        orientations_w = (
+            (comp.src_tpl, r.src_port, comp.dst_tpl, r.dst_port),
+            (comp.dst_tpl, r.dst_port, comp.src_tpl, r.src_port),
+        )
+        matched_any_mgmt = False
+        for dev_tpl, dev_port, peer_tpl, peer_port in orientations_w:
+            if mgmt_ports is not None and dev_port.casefold() not in mgmt_ports:
+                continue
+            matched_any_mgmt = True
+            mgmt_wildcard_sides.append((r.row, dev_tpl, dev_port, peer_tpl, peer_port))
+        if not matched_any_mgmt and mgmt_ports is not None:
+            diagnostics.append(
+                f"Intra-Rack {r.sheet}!{r.row}: neither port ({r.src_port!r}, {r.dst_port!r}) is in management_ports"
+            )
+
+    for idx_a in range(len(mgmt_wildcard_sides)):
+        row_a, dev_a, _dport_a, peer_a, pport_a = mgmt_wildcard_sides[idx_a]
+        for idx_b in range(idx_a + 1, len(mgmt_wildcard_sides)):
+            row_b, dev_b, _dport_b, peer_b, pport_b = mgmt_wildcard_sides[idx_b]
+            if row_a == row_b:
+                continue
+            if _templates_can_overlap(dev_a, dev_b):
+                raise ConversionError(
+                    f"Intra-Rack {sheet_name}: conflicting/overlapping wildcard templates at rows "
+                    f"{row_a} ({dev_a.raw!r}) and {row_b} ({dev_b.raw!r})"
+                )
+            if (
+                peer_a.canonical_signature == peer_b.canonical_signature
+                and _default_tor_port_key(pport_a) == _default_tor_port_key(pport_b)
+            ):
+                raise ConversionError(
+                    f"Intra-Rack {sheet_name}: wildcard ToR port collision on {peer_a.raw!r}:{pport_a} "
+                    f"between rows {row_a} ({dev_a.raw!r}) and {row_b} ({dev_b.raw!r})"
+                )
+
+    if csv_candidates:
+        for _net, cand_host in csv_candidates:
+            hit_rows = [
+                row_w
+                for row_w, dev_w, _dp_w, _peer_w, _pp_w in mgmt_wildcard_sides
+                if _enumerate_template_matches(dev_w, cand_host)[1]
+            ]
+            if len(hit_rows) > 1:
+                raise ConversionError(
+                    f"Intra-Rack {sheet_name}: device {cand_host!r} matches multiple wildcard rows {hit_rows}"
+                )
+
+    status = "loaded" if (explicit_compiled or wildcard_compiled) else "empty_sheet"
+    model = IntraRackSheetModel(
+        workbook_path=workbook_path,
+        workbook_sha256=workbook_sha256,
+        sheet_name=sheet_name,
+        status=status,
+        explicit_rules=tuple(c.public for c in explicit_compiled),
+        wildcard_rules=tuple(c.public for c in wildcard_compiled),
+        diagnostics=tuple(diagnostics),
+    )
+    return model, tuple(explicit_compiled), tuple(wildcard_compiled)
+
+
+def extract_intra_rack_sheet(
+    workbook_path: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+    devices_csv_path: Optional[Path] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+    management_ports: Optional[Iterable[str]] = DEFAULT_OOB_MANAGEMENT_PORTS,
+) -> IntraRackSheetModel:
+    """Parse and validate the optional `Intra-Rack` worksheet in `p2p.xlsx` (`P11`).
+
+    - Missing sheet returns `IntraRackSheetModel(..., status='missing_sheet')`.
+    - Duplicate `Intra-Rack` tabs, missing headers on non-empty sheets, asymmetric/malformed
+      wildcards, overlapping wildcard templates, and ToR port collisions raise `ConversionError`.
+    """
+    path, raw_bytes, digest = _read_verified_xlsx_bytes(
+        workbook_path, expected_sha256=expected_sha256
+    )
+    csv_candidates = _load_csv_device_candidates(devices_csv_path)
+    mgmt_ports = _normalize_management_port_set(management_ports)
+    model, _exp, _wild = _extract_intra_rack_compiled_from_bytes(
+        path,
+        raw_bytes,
+        digest,
+        csv_candidates=csv_candidates,
+        aliases=aliases,
+        mgmt_ports=mgmt_ports,
+    )
+    return model
+
+
+def _extract_concrete_p2p_oob_rows_from_bytes(
+    raw_bytes: bytes,
+    *,
+    csv_candidates: Sequence[tuple[str, str]],
+    aliases: Optional[DeviceAliasSnapshot],
+    mgmt_ports: frozenset[str],
+) -> list[tuple[str, int, str, str, str, str, str, str]]:
+    """Extract `(sheet, row, dev_skey, dev_port, oob_raw, oob_port, dev_rack, oob_rack)` from ordinary P2P sheets."""
+    known_short_keys: set[str] = {device_identity.short_key(h) for _n, h in csv_candidates}
+    if aliases is not None:
+        for canon in aliases.canonical_to_aliases:
+            sk = device_identity.short_key(canon)
+            if sk:
+                known_short_keys.add(sk)
+        for al_tok in aliases.alias_to_canonical:
+            sk = device_identity.short_key(al_tok)
+            if sk:
+                known_short_keys.add(sk)
+
+    parsed_sheets: list[tuple[str, list[tuple[int, dict[int, str]]], _DetectedSheetLayout]] = []
+    wb = openpyxl.load_workbook(BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        for sheet_name in wb.sheetnames:
+            stripped_cf = sheet_name.strip().casefold()
+            if is_intra_rack_sheet_name(sheet_name) or stripped_cf in METADATA_SHEET_NAMES:
+                continue
+            ws = wb[sheet_name]
+            sheet_rows: list[tuple[int, dict[int, str]]] = []
+            for row_number, raw_row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if not raw_row:
+                    continue
+                vals: dict[int, str] = {}
+                for col_idx, cell_val in enumerate(raw_row):
+                    cleaned = _clean_cell(cell_val)
+                    if cleaned:
+                        vals[col_idx] = cleaned
+                if vals:
+                    sheet_rows.append((row_number, vals))
+            layout = _detect_sheet_layout(sheet_rows)
+            if layout is not None:
+                parsed_sheets.append((sheet_name, sheet_rows, layout))
+    finally:
+        wb.close()
+
+    if not parsed_sheets:
+        return []
+
+    chosen_labels = _choose_multi_name_label(parsed_sheets, known_short_keys)
+    results: list[tuple[str, int, str, str, str, str, str, str]] = []
+
+    for sheet_name, sheet_rows, layout in parsed_sheets:
+        label = chosen_labels.get(sheet_name, "")
+        src_name_col = _side_name_column(layout.src_side, layout.header_values, label)
+        dst_name_col = _side_name_column(layout.dst_side, layout.header_values, label)
+        src_port_col = layout.src_side.port
+        dst_port_col = layout.dst_side.port
+        _sf, src_rack_col, _su = _location_columns(layout.header_values, layout.src_side.names[0])
+        _df, dst_rack_col, _du = _location_columns(layout.header_values, layout.dst_side.names[0])
+
+        for row_number, vals in sheet_rows:
+            if row_number <= layout.header_row_1based:
+                continue
+            raw_s_dev = vals.get(src_name_col, "")
+            raw_s_port = vals.get(src_port_col, "")
+            raw_d_dev = vals.get(dst_name_col, "")
+            raw_d_port = vals.get(dst_port_col, "")
+            if not any((raw_s_dev, raw_s_port, raw_d_dev, raw_d_port)):
+                continue
+            if classify_cell_token(raw_s_dev) != "real" and len(layout.src_side.names) > 1:
+                for alt_col in layout.src_side.names:
+                    alt_val = vals.get(alt_col, "")
+                    if classify_cell_token(alt_val) == "real":
+                        raw_s_dev = alt_val
+                        break
+            if classify_cell_token(raw_d_dev) != "real" and len(layout.dst_side.names) > 1:
+                for alt_col in layout.dst_side.names:
+                    alt_val = vals.get(alt_col, "")
+                    if classify_cell_token(alt_val) == "real":
+                        raw_d_dev = alt_val
+                        break
+
+            src_ep, _ = classify_raw_endpoint(
+                raw_s_dev,
+                raw_s_port,
+                rack=vals.get(src_rack_col, "") if src_rack_col is not None else "",
+            )
+            dst_ep, _ = classify_raw_endpoint(
+                raw_d_dev,
+                raw_d_port,
+                rack=vals.get(dst_rack_col, "") if dst_rack_col is not None else "",
+            )
+            if src_ep.state != "real" or dst_ep.state != "real":
+                continue
+
+            s_is_mgmt = src_ep.raw_port.casefold() in mgmt_ports
+            d_is_mgmt = dst_ep.raw_port.casefold() in mgmt_ports
+            if not s_is_mgmt and not d_is_mgmt:
+                continue
+
+            s_canon, _sn, _sm, _sc, s_diag = match_endpoint_device(
+                src_ep.raw_device, csv_candidates=csv_candidates, aliases=aliases
+            )
+            d_canon, _dn, _dm, _dc, d_diag = match_endpoint_device(
+                dst_ep.raw_device, csv_candidates=csv_candidates, aliases=aliases
+            )
+            if (s_diag and "ambiguous" in s_diag.casefold()) or (d_diag and "ambiguous" in d_diag.casefold()):
+                raise ConversionError(f"{sheet_name}!{row_number}: {s_diag or d_diag}")
+
+            s_skey = device_identity.short_key(s_canon or src_ep.raw_device)
+            d_skey = device_identity.short_key(d_canon or dst_ep.raw_device)
+            if s_is_mgmt:
+                results.append((
+                    sheet_name, row_number, s_skey, src_ep.raw_port,
+                    dst_ep.raw_device, dst_ep.raw_port, src_ep.rack, dst_ep.rack,
+                ))
+            if d_is_mgmt:
+                results.append((
+                    sheet_name, row_number, d_skey, dst_ep.raw_port,
+                    src_ep.raw_device, src_ep.raw_port, dst_ep.rack, src_ep.rack,
+                ))
+    return results
+
+
+def resolve_oob_bindings(
+    workbook_path: Path,
+    devices: Iterable[str],
+    *,
+    expected_sha256: Optional[str] = None,
+    devices_csv_path: Optional[Path] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+    inventory_path: Optional[Path] = None,
+    port_map_bytes: Optional[bytes] = None,
+    port_map_path: Optional[Path] = None,
+    splitter_path: Optional[Path] = None,
+    include_p2p_oob: bool = True,
+    management_ports: Optional[Iterable[str]] = DEFAULT_OOB_MANAGEMENT_PORTS,
+) -> dict[str, ResolvedOobBinding]:
+    """Resolve per-device OOB ToR switch+port bindings from `p2p.xlsx` (`Intra-Rack` + concrete P2P).
+
+    Precedence & fail-closed contract (`P11` §4.2):
+    1. Concrete OOB rows (`Intra-Rack` explicit non-wildcard rows and optional concrete P2P OOB rows;
+       conflicts between concrete sources raise `ConversionError`).
+    2. `Intra-Rack` location-fragment wildcard templates (`nvlsw-*-r*rack*-sw01` <-> `eth-*-r*rack*-tor01`;
+       duplicate/overlapping wildcard hits or multi-split ambiguity raise `ConversionError`).
+    3. Missing `Intra-Rack` sheet (`resolution_status='missing_sheet'`) or unmatched device
+       (`resolution_status='unmatched_device'`) sets `fallback_direct=True` ONLY for that device.
+       Any resolved OOB binding keeps `fallback_direct=False` and preserves its exact OOB switch+port
+       even if the OOB switch is absent from `02-devices_config.csv`.
+    """
+    path, raw_bytes, digest = _read_verified_xlsx_bytes(
+        workbook_path, expected_sha256=expected_sha256
+    )
+    requested_devices = list(devices)
+    csv_candidates = _load_csv_device_candidates(devices_csv_path)
+    mgmt_ports = _normalize_management_port_set(management_ports)
+
+    intra_model, explicit_compiled, wildcard_compiled = _extract_intra_rack_compiled_from_bytes(
+        path,
+        raw_bytes,
+        digest,
+        csv_candidates=csv_candidates,
+        aliases=aliases,
+        mgmt_ports=mgmt_ports,
+    )
+
+    inventory_sections: tuple[topology_rules.InventorySection, ...] = (
+        topology_rules.load_inventory_sections(inventory_path)
+        if inventory_path is not None and Path(inventory_path).is_file()
+        else ()
+    )
+    port_direct, port_switch = _load_port_map(port_map_bytes, port_map_path)
+    explicit_exact, explicit_default = _load_explicit_splitters(splitter_path)
+    has_explicit_splitter_file = splitter_path is not None and Path(splitter_path).is_file()
+
+    # Index concrete P2P OOB links when enabled
+    p2p_concrete_by_skey: dict[str, tuple[str, int, str, str, str, str]] = {}
+    if include_p2p_oob:
+        eff_p2p_mgmt = mgmt_ports if mgmt_ports is not None else DEFAULT_OOB_MANAGEMENT_PORTS
+        for (
+            p_sheet, p_row, p_dev_skey, p_dev_port, p_oob_raw, p_oob_port, p_dev_rack, _p_oob_rack
+        ) in _extract_concrete_p2p_oob_rows_from_bytes(
+            raw_bytes,
+            csv_candidates=csv_candidates,
+            aliases=aliases,
+            mgmt_ports=eff_p2p_mgmt,
+        ):
+            prev_p2p = p2p_concrete_by_skey.get(p_dev_skey)
+            p_oob_canon, p_oob_skey = _resolve_explicit_intra_rack_name(
+                p_oob_raw,
+                csv_candidates=csv_candidates,
+                aliases=aliases,
+                preferred_network="eth",
+                context=f"{p_sheet}!{p_row}",
+            )
+            if prev_p2p is not None:
+                prev_sh, prev_rn, _pdp, prev_oob_raw, prev_oob_port, _prk = prev_p2p
+                _, prev_oob_skey = _resolve_explicit_intra_rack_name(
+                    prev_oob_raw,
+                    csv_candidates=csv_candidates,
+                    aliases=aliases,
+                    preferred_network="eth",
+                    context=f"{prev_sh}!{prev_rn}",
+                )
+                if (prev_oob_skey, _default_tor_port_key(prev_oob_port)) != (
+                    p_oob_skey,
+                    _default_tor_port_key(p_oob_port),
+                ):
+                    raise ConversionError(
+                        f"conflicting concrete P2P OOB bindings for {p_dev_skey!r}: "
+                        f"{prev_sh}!{prev_rn} ({prev_oob_raw}:{prev_oob_port}) vs "
+                        f"{p_sheet}!{p_row} ({p_oob_canon}:{p_oob_port})"
+                    )
+            else:
+                p2p_concrete_by_skey[p_dev_skey] = (
+                    p_sheet, p_row, p_dev_port, p_oob_raw, p_oob_port, p_dev_rack
+                )
+
+    # Index Intra-Rack explicit rules by canonical device short_key
+    explicit_by_skey: dict[str, tuple[str, int, str, str, str, str]] = {}
+    for comp in explicit_compiled:
+        r = comp.public
+        ctx = f"{r.sheet}!{r.row}"
+        s_canon, s_skey = _resolve_explicit_intra_rack_name(
+            r.src_pattern, csv_candidates=csv_candidates, aliases=aliases, preferred_network=None, context=ctx
+        )
+        d_canon, d_skey = _resolve_explicit_intra_rack_name(
+            r.dst_pattern, csv_candidates=csv_candidates, aliases=aliases, preferred_network=None, context=ctx
+        )
+        for dev_skey, dev_port, peer_raw, peer_port, dev_rack in (
+            (s_skey, r.src_port, r.dst_pattern, r.dst_port, r.src_rack),
+            (d_skey, r.dst_port, r.src_pattern, r.src_port, r.dst_rack),
+        ):
+            if mgmt_ports is not None and dev_port.casefold() not in mgmt_ports:
+                continue
+            explicit_by_skey[dev_skey] = (r.sheet, r.row, dev_port, peer_raw, peer_port, dev_rack)
+
+    # Collect splitter inference inputs across Intra-Rack rules & concrete OOB rows
+    splitter_endpoints: list[tuple[str, str, str]] = []
+    if inventory_sections and port_switch:
+        for comp in (*explicit_compiled, *wildcard_compiled):
+            r = comp.public
+            for pat_str, port_str in ((r.src_pattern, r.src_port), (r.dst_pattern, r.dst_port)):
+                probe_name = (
+                    _instantiate_template_probes(
+                        _parse_intra_rack_template(pat_str, context=f"{r.sheet}!{r.row}")
+                    )[0]
+                    if any(ch in pat_str for ch in "*{}")
+                    else pat_str
+                )
+                dtype = topology_rules.resolve_inventory_device_type(probe_name, inventory_sections)
+                if dtype != "unknown":
+                    splitter_endpoints.append((pat_str, port_str, dtype))
+        for _sh, _rn, _dp, oob_raw, oob_port, _rk in p2p_concrete_by_skey.values():
+            dtype = topology_rules.resolve_inventory_device_type(oob_raw, inventory_sections)
+            if dtype != "unknown":
+                splitter_endpoints.append((oob_raw, oob_port, dtype))
+
+    inferred_splitters, _sp_warns = _infer_splitter_profiles(
+        splitter_endpoints,
+        port_direct,
+        port_switch,
+        explicit_exact,
+        explicit_default,
+    )
+
+    def _resolve_oob_switch_and_ports(
+        *,
+        dev_display: str,
+        raw_dev_port: str,
+        raw_oob_dev: str,
+        raw_oob_port: str,
+        oob_template_raw: str,
+        context: str,
+    ) -> tuple[str, str, str, str, str]:
+        oob_canon, _onet, _omethod, _oconf, oob_diag = match_endpoint_device(
+            raw_oob_dev,
+            csv_candidates=csv_candidates,
+            aliases=aliases,
+            preferred_network="eth",
+        )
+        if oob_diag and "ambiguous" in oob_diag.casefold():
+            raise ConversionError(f"{context}: {oob_diag}")
+        final_oob_canon = oob_canon or raw_oob_dev
+        oob_skey = device_identity.short_key(final_oob_canon)
+
+        dev_dtype = (
+            topology_rules.resolve_inventory_device_type(dev_display, inventory_sections)
+            if inventory_sections
+            else "unknown"
+        )
+        oob_dtype = (
+            topology_rules.resolve_inventory_device_type(final_oob_canon, inventory_sections)
+            if inventory_sections
+            else "unknown"
+        )
+        if oob_dtype == "unknown" and inventory_sections and final_oob_canon != raw_oob_dev:
+            oob_dtype = topology_rules.resolve_inventory_device_type(raw_oob_dev, inventory_sections)
+
+        local_inferred = dict(inferred_splitters)
+        if oob_template_raw:
+            base_p = raw_oob_port.partition("/")[0]
+            tpl_split = inferred_splitters.get((oob_template_raw.casefold(), base_p))
+            if tpl_split is not None:
+                local_inferred[(final_oob_canon.casefold(), base_p)] = tpl_split
+                local_inferred[(raw_oob_dev.casefold(), base_p)] = tpl_split
+
+        resolved_dev_port = _resolve_endpoint_port(
+            raw_device=dev_display,
+            canonical_device=dev_display,
+            raw_port=raw_dev_port,
+            device_type=dev_dtype,
+            protocol=_protocol_from_device_type(dev_dtype),
+            port_direct=port_direct,
+            port_switch=port_switch,
+            explicit_exact=explicit_exact,
+            explicit_default=explicit_default,
+            inferred_splitters=local_inferred,
+            server_ib_resolved={},
+            has_explicit_splitter_file=has_explicit_splitter_file,
+        )
+        if resolved_dev_port == raw_dev_port and raw_dev_port.casefold() in {"mgmt", "management"}:
+            resolved_dev_port = "eth0"
+
+        resolved_tor_port = _resolve_endpoint_port(
+            raw_device=raw_oob_dev,
+            canonical_device=final_oob_canon,
+            raw_port=raw_oob_port,
+            device_type=oob_dtype,
+            protocol="eth",
+            port_direct=port_direct,
+            port_switch=port_switch,
+            explicit_exact=explicit_exact,
+            explicit_default=explicit_default,
+            inferred_splitters=local_inferred,
+            server_ib_resolved={},
+            has_explicit_splitter_file=has_explicit_splitter_file,
+        )
+        if resolved_tor_port == raw_oob_port and raw_oob_port.isdigit():
+            resolved_tor_port = f"swp{raw_oob_port}"
+
+        return final_oob_canon, oob_skey, resolved_dev_port, resolved_tor_port
+
+    bindings: dict[str, ResolvedOobBinding] = {}
+    used_tor_ports: dict[tuple[str, str], tuple[str, str]] = {}
+
+    # Pre-seed concrete ToR port claims so even single-device wildcard queries fail closed
+    # if a concrete explicit/P2P row already claimed the same OOB ToR port for another device.
+    for c_dev_skey, (c_sh, c_rn, c_dp, c_oob_raw, c_oob_port, _crk) in (
+        *p2p_concrete_by_skey.items(),
+        *explicit_by_skey.items(),
+    ):
+        _c_oob_canon, c_oob_skey, _c_res_dp, c_res_tp = _resolve_oob_switch_and_ports(
+            dev_display=c_dev_skey,
+            raw_dev_port=c_dp,
+            raw_oob_dev=c_oob_raw,
+            raw_oob_port=c_oob_port,
+            oob_template_raw="",
+            context=f"{c_sh}!{c_rn}",
+        )
+        c_tor_key = (c_oob_skey, c_res_tp.casefold())
+        prev_concrete = used_tor_ports.get(c_tor_key)
+        if prev_concrete is not None and prev_concrete[0] != c_dev_skey:
+            raise ConversionError(
+                f"OOB ToR port collision on {_c_oob_canon}:{c_res_tp}: "
+                f"bound to both {prev_concrete[1]!r} and {c_dev_skey!r}"
+            )
+        used_tor_ports[c_tor_key] = (c_dev_skey, c_dev_skey)
+
+    for raw_query in requested_devices:
+        cleaned_query = _clean_cell(raw_query)
+        dev_canon, _dnet, _dmethod, _dconf, dev_diag = match_endpoint_device(
+            cleaned_query,
+            csv_candidates=csv_candidates,
+            aliases=aliases,
+        )
+        if dev_diag and "ambiguous" in dev_diag.casefold():
+            raise ConversionError(f"ambiguous target device {raw_query!r}: {dev_diag}")
+        eff_dev = dev_canon or cleaned_query
+        dev_skey = device_identity.short_key(eff_dev)
+        if not dev_skey:
+            raise ConversionError(f"invalid target device name: {raw_query!r}")
+
+        exp_hit = explicit_by_skey.get(dev_skey)
+        p2p_hit = p2p_concrete_by_skey.get(dev_skey)
+
+        if exp_hit is not None and p2p_hit is not None:
+            e_sh, e_rn, _edp, e_oob_raw, e_oob_port, _erk = exp_hit
+            p_sh, p_rn, _pdp, p_oob_raw, p_oob_port, _prk = p2p_hit
+            _, e_oob_sk = _resolve_explicit_intra_rack_name(
+                e_oob_raw, csv_candidates=csv_candidates, aliases=aliases, preferred_network="eth", context=f"{e_sh}!{e_rn}"
+            )
+            _, p_oob_sk = _resolve_explicit_intra_rack_name(
+                p_oob_raw, csv_candidates=csv_candidates, aliases=aliases, preferred_network="eth", context=f"{p_sh}!{p_rn}"
+            )
+            if (e_oob_sk, _default_tor_port_key(e_oob_port)) != (p_oob_sk, _default_tor_port_key(p_oob_port)):
+                raise ConversionError(
+                    f"conflicting concrete OOB bindings for {eff_dev!r}: "
+                    f"{p_sh}!{p_rn} ({p_oob_raw}:{p_oob_port}) vs {e_sh}!{e_rn} ({e_oob_raw}:{e_oob_port})"
+                )
+
+        if exp_hit is not None or p2p_hit is not None:
+            chosen = exp_hit if exp_hit is not None else p2p_hit
+            assert chosen is not None
+            c_sheet, c_row, c_dev_port, c_oob_raw, c_oob_port, c_dev_rack = chosen
+            source_kind = "intra_rack_explicit" if exp_hit is not None else "p2p_concrete"
+            oob_canon, oob_skey, res_dev_port, res_oob_port = _resolve_oob_switch_and_ports(
+                dev_display=eff_dev,
+                raw_dev_port=c_dev_port,
+                raw_oob_dev=c_oob_raw,
+                raw_oob_port=c_oob_port,
+                oob_template_raw="",
+                context=f"{c_sheet}!{c_row}",
+            )
+            rack_id = _derive_explicit_rack_id(eff_dev, c_dev_rack)
+            relay_grp = f"{rack_id}@{oob_skey}" if (rack_id and oob_skey) else None
+            tor_key = (oob_skey, res_oob_port.casefold())
+            prev_use = used_tor_ports.get(tor_key)
+            if prev_use is not None and prev_use[0] != dev_skey:
+                raise ConversionError(
+                    f"OOB ToR port collision on {oob_canon}:{res_oob_port}: "
+                    f"bound to both {prev_use[1]!r} and {eff_dev!r}"
+                )
+            used_tor_ports[tor_key] = (dev_skey, eff_dev)
+            bindings[raw_query] = ResolvedOobBinding(
+                device=eff_dev,
+                device_short_key=dev_skey,
+                resolution_status="matched",
+                connection_mode="oob_bound",
+                fallback_direct=False,
+                binding_source=source_kind,
+                device_port=c_dev_port,
+                resolved_device_port=res_dev_port,
+                oob_device=c_oob_raw,
+                canonical_oob_device=oob_canon,
+                oob_short_key=oob_skey,
+                oob_port=c_oob_port,
+                resolved_oob_port=res_oob_port,
+                rack_id=rack_id,
+                captured_tokens=MappingProxyType({}),
+                relay_group=relay_grp,
+                sheet=c_sheet,
+                row=c_row,
+            )
+            continue
+
+        # Try Intra-Rack wildcard templates
+        wildcard_matches: list[tuple[IntraRackRule, str, str, str, str, dict[str, str], str]] = []
+        for comp in wildcard_compiled:
+            r = comp.public
+            ctx = f"{r.sheet}!{r.row}"
+            for dev_tpl, dev_port, peer_tpl, peer_port, dev_rack in (
+                (comp.src_tpl, r.src_port, comp.dst_tpl, r.dst_port, r.src_rack),
+                (comp.dst_tpl, r.dst_port, comp.src_tpl, r.src_port, r.dst_rack),
+            ):
+                if mgmt_ports is not None and dev_port.casefold() not in mgmt_ports:
+                    continue
+                matched_pair = _match_and_substitute_intra_rack_pair(
+                    dev_tpl,
+                    peer_tpl,
+                    eff_dev,
+                    row_rack=dev_rack,
+                    context=ctx,
+                )
+                if matched_pair is not None:
+                    rendered_peer, rack_id, cap_dict = matched_pair
+                    wildcard_matches.append((
+                        r, dev_port, rendered_peer, peer_port, rack_id, cap_dict, peer_tpl.raw
+                    ))
+
+        if len(wildcard_matches) > 1:
+            rows_hit = [item[0].row for item in wildcard_matches]
+            raise ConversionError(
+                f"ambiguous Intra-Rack wildcard match for {eff_dev!r}: matched rows {rows_hit}"
+            )
+
+        if len(wildcard_matches) == 1:
+            w_rule, w_dev_port, w_oob_raw, w_oob_port, w_rack_id, w_caps, w_peer_tpl_raw = wildcard_matches[0]
+            oob_canon, oob_skey, res_dev_port, res_oob_port = _resolve_oob_switch_and_ports(
+                dev_display=eff_dev,
+                raw_dev_port=w_dev_port,
+                raw_oob_dev=w_oob_raw,
+                raw_oob_port=w_oob_port,
+                oob_template_raw=w_peer_tpl_raw,
+                context=f"{w_rule.sheet}!{w_rule.row}",
+            )
+            relay_grp = f"{w_rack_id}@{oob_skey}" if (w_rack_id and oob_skey) else None
+            tor_key = (oob_skey, res_oob_port.casefold())
+            prev_use = used_tor_ports.get(tor_key)
+            if prev_use is not None and prev_use[0] != dev_skey:
+                raise ConversionError(
+                    f"OOB ToR port collision on {oob_canon}:{res_oob_port}: "
+                    f"bound to both {prev_use[1]!r} and {eff_dev!r}"
+                )
+            used_tor_ports[tor_key] = (dev_skey, eff_dev)
+            bindings[raw_query] = ResolvedOobBinding(
+                device=eff_dev,
+                device_short_key=dev_skey,
+                resolution_status="matched",
+                connection_mode="oob_bound",
+                fallback_direct=False,
+                binding_source="intra_rack_wildcard",
+                device_port=w_dev_port,
+                resolved_device_port=res_dev_port,
+                oob_device=w_oob_raw,
+                canonical_oob_device=oob_canon,
+                oob_short_key=oob_skey,
+                oob_port=w_oob_port,
+                resolved_oob_port=res_oob_port,
+                rack_id=w_rack_id,
+                captured_tokens=MappingProxyType(dict(w_caps)),
+                relay_group=relay_grp,
+                sheet=w_rule.sheet,
+                row=w_rule.row,
+            )
+            continue
+
+        fallback_status = (
+            "missing_sheet" if intra_model.status == "missing_sheet" else "unmatched_device"
+        )
+        bindings[raw_query] = ResolvedOobBinding(
+            device=eff_dev,
+            device_short_key=dev_skey,
+            resolution_status=fallback_status,
+            connection_mode="direct_fallback",
+            fallback_direct=True,
+            binding_source=None,
+            sheet=intra_model.sheet_name,
+            row=None,
+        )
+
+    return bindings
+
+
+def resolve_device_oob_binding(
+    workbook_path: Path,
+    device_name: str,
+    *,
+    expected_sha256: Optional[str] = None,
+    devices_csv_path: Optional[Path] = None,
+    aliases: Optional[DeviceAliasSnapshot] = None,
+    inventory_path: Optional[Path] = None,
+    port_map_bytes: Optional[bytes] = None,
+    port_map_path: Optional[Path] = None,
+    splitter_path: Optional[Path] = None,
+    include_p2p_oob: bool = True,
+    management_ports: Optional[Iterable[str]] = DEFAULT_OOB_MANAGEMENT_PORTS,
+) -> ResolvedOobBinding:
+    """Single-device convenience wrapper around `resolve_oob_bindings`."""
+    return resolve_oob_bindings(
+        workbook_path,
+        (device_name,),
+        expected_sha256=expected_sha256,
+        devices_csv_path=devices_csv_path,
+        aliases=aliases,
+        inventory_path=inventory_path,
+        port_map_bytes=port_map_bytes,
+        port_map_path=port_map_path,
+        splitter_path=splitter_path,
+        include_p2p_oob=include_p2p_oob,
+        management_ports=management_ports,
+    )[device_name]
+
+
 __all__ = [
     "ALL_LINKS_CSV_HEADERS",
     "AUXILIARY_SHEET_NAMES",
     "BLANK_OR_ERROR_TOKENS",
     "ConversionError",
+    "DEFAULT_OOB_MANAGEMENT_PORTS",
     "DeviceLocationEntry",
     "EXCEL_ERROR_TOKENS",
     "INTENTIONAL_EMPTY_TOKENS",
+    "INTRA_RACK_SCHEMA",
+    "INTRA_RACK_SCHEMA_VERSION",
+    "INTRA_RACK_SHEET_NAME",
+    "IntraRackRule",
+    "IntraRackSheetModel",
     "LOCATION_JSON_SCHEMA",
     "LOCATION_JSON_SCHEMA_VERSION",
     "LocationMap",
@@ -2754,8 +4306,10 @@ __all__ = [
     "MAX_XLSX_UNCOMPRESSED_BYTES",
     "MAX_XLSX_XML_BYTES",
     "METADATA_SHEET_NAMES",
+    "NAMED_LOCATION_WILDCARD_TOKENS",
     "P2PStandardizedModel",
     "RawEndpoint",
+    "ResolvedOobBinding",
     "SheetParseSummary",
     "StandardizedEndpoint",
     "StandardizedLinkRow",
@@ -2763,11 +4317,15 @@ __all__ = [
     "classify_cell_token",
     "classify_raw_endpoint",
     "extract_basicdata_locations",
+    "extract_intra_rack_sheet",
+    "is_intra_rack_sheet_name",
     "lookup_device_location",
     "match_endpoint_device",
     "natural_location_sort_key",
     "normalize_su_pod",
     "read_location_json",
+    "resolve_device_oob_binding",
+    "resolve_oob_bindings",
     "standardize_p2p_workbook",
     "strip_location_prefixes",
     "validate_xlsx_archive",

@@ -31,32 +31,37 @@ from test_cases.test_monitor_c4_contract import (
 )
 
 
-def original_cron_parts():
-    source = (ROOT / "ethernet/monitor/cron.sh").read_text()
-    function = re.search(r"(?ms)^archive_collection_dir\(\) \{\n.*?^\}", source)
-    if function is None:
-        raise AssertionError("original archive function is missing")
-    anchor = "    # Merge all .link files into one CSV; keep only the first header line\n"
-    start = source.index(anchor)
-    end = source.index('    LINK_ARCHIVE="${dir}.tar.gz"', start)
-    # Original merge, no-clobber publication, temporary removal and archive call.
-    return function.group(0), source[start:end]
+def _run_collector_archive_step(directory: Path, env: dict, *, links: bool) -> subprocess.CompletedProcess[str]:
+    driver = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('c4_cc', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "runner = mod.CollectorRun(mod.ParsedCollectorArgs(network_override='nvlink'))\n"
+        "d = Path(sys.argv[2])\n"
+        "if sys.argv[3] == '1':\n"
+        "    if runner.merge_link_files_to_csv(d) is None:\n"
+        "        raise SystemExit(1)\n"
+        "if not runner.archive_collection_dir(d, '[C4]'):\n"
+        "    raise SystemExit(1)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", driver, str(ROOT / "monitor/collector-cron.py"), str(directory), "1" if links else "0"],
+        cwd=directory.parent, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=20, check=False,
+    )
 
 
 def archive_original(test, directory, env, *, links):
-    function, merge = original_cron_parts()
-    script = ("set -eu\nlog() { printf '%s\\n' \"$*\"; }\n" + function +
-              "\nc4_merge_original() {\nlocal dir=\"$1\"\n" + merge + "\n}\n" +
-              ('c4_merge_original "$1"\n' if links else 'archive_collection_dir "$1" "[C4]"\n'))
-    completed = subprocess.run(["/bin/bash", "-c", script, "c4-owned-archive", str(directory)],
-                               cwd=directory.parent, env=env, stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=20, check=False)
+    completed = _run_collector_archive_step(directory, env, links=links)
     test.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
     test.assertTrue(Path(str(directory) + ".tar.gz").is_file())
     test.assertFalse(directory.exists(), "original successful archive cleanup was not reached")
     if links:
         test.assertTrue(Path(str(directory) + ".csv").is_file())
-    return function, merge
+    return None, None
 
 
 def write_inventory(project, hosts):
@@ -187,14 +192,7 @@ class MonitorC4RealWorkflow(unittest.TestCase):
                 # a same-minute batch must not overwrite the published CSV or archive.
                 link_batch.mkdir()
                 (link_batch / "public-retry.link").write_bytes(before)
-                function, merge = original_cron_parts()
-                retry = subprocess.run(
-                    ["/bin/bash", "-c", "log(){ :; };\n" + function +
-                     "\nc4_merge_original() {\nlocal dir=\"$1\"\n" + merge +
-                     "\n}\nc4_merge_original \"$1\"\n",
-                     "c4-owned-no-clobber", str(link_batch)],
-                    cwd=root, env=env, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=20, check=False)
+                retry = _run_collector_archive_step(link_batch, env, links=True)
                 self.assertEqual(1, retry.returncode, retry.stdout + retry.stderr)
                 self.assertEqual(before, csv_path.read_bytes())
                 self.assertEqual(archive_before, Path(str(link_batch) + ".tar.gz").read_bytes())

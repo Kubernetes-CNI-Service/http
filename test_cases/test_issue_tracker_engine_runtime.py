@@ -228,11 +228,7 @@ class ActivateEngineRuntimeTests(unittest.TestCase):
             self.assertTrue(any(entry == module or entry.startswith(module + ".") for entry in EXPECTED_IMPORTS), module)
 
 
-def cron_function() -> str:
-    text = CRON.read_text(encoding="utf-8")
-    match = re.search(r"^issue_tracker_sync\(\) \{\n.*?^\}\n", text, re.S | re.M)
-    assert match is not None
-    return match.group(0)
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
 
 
 class CronEngineSelectionTests(unittest.TestCase):
@@ -243,33 +239,46 @@ class CronEngineSelectionTests(unittest.TestCase):
         fake = self.base / "bin/python3"
         fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_ARGS"\nexit "${FAKE_RC:-0}"\n', encoding="utf-8")
         fake.chmod(0o755)
-        self.sync = self.base / "issue-tracker-sync.py"
+        self.sync = self.base / "monitor/issue-tracker/issue-tracker-sync.py"
+        self.sync.parent.mkdir(parents=True, exist_ok=True)
         self.sync.write_text("# placeholder\n", encoding="utf-8")
+        (self.base / "ethernet/monitor").mkdir(parents=True, exist_ok=True)
         self.container = self.base / "image/venv/bin/python"
 
     def tearDown(self):
         self.temporary.cleanup()
 
     def run_function(self, home=None, rc=0, domains=("eth",)) -> tuple:
-        function = cron_function()
-        self.assertEqual(2, function.count(CONTAINER_PYTHON))
-        calls = []
-        for domain in domains:
-            calls += [f"issue_tracker_sync {domain}", f'cat "$TEST_ARGS" >> "$TEST_ARGS.all"']
-        harness = "\n".join([
-            'log() { printf "%s\\n" "$*" >> "$TEST_LOG"; }',
-            f'ISSUE_TRACKER_SYNC="{self.sync}"',
-            function.replace(CONTAINER_PYTHON, str(self.container)),
-            *calls,
-        ]) + "\n"
+        driver = (
+            "import importlib.util, os, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('cc_eng', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "base_root = Path(sys.argv[2])\n"
+            "container_py = sys.argv[3]\n"
+            "domains = sys.argv[4:]\n"
+            "runner = mod.CollectorRun(mod.ParsedCollectorArgs(entry_path=str(base_root / 'ethernet/monitor/cron.sh')))\n"
+            "logs = []\n"
+            "runner.log = logs.append\n"
+            "all_args = []\n"
+            "for dom in domains:\n"
+            "    runner.issue_tracker_sync(dom, container_python=container_py)\n"
+            "    all_args.extend(Path(os.environ['TEST_ARGS']).read_text(encoding='utf-8').splitlines())\n"
+            "Path(os.environ['TEST_ARGS'] + '.all').write_text(''.join(x + '\\n' for x in all_args), encoding='utf-8')\n"
+            "Path(os.environ['TEST_LOG']).write_text(''.join(x + '\\n' for x in logs), encoding='utf-8')\n"
+        )
         env = {"PATH": f"{self.base / 'bin'}:/usr/bin:/bin", "TEST_ARGS": str(self.base / "args"),
                "TEST_LOG": str(self.base / "log"), "FAKE_RC": str(rc)}
         if home is not None:
             env["HOME"] = str(home)
         for stale in ("args.all", "log"):
             (self.base / stale).unlink(missing_ok=True)
-        result = subprocess.run(["/bin/bash", "-c", harness], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=30)
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(COLLECTOR_PY), str(self.base), str(self.container), *domains],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
         self.assertEqual(0, result.returncode, result.stderr)
         args = (self.base / "args").read_text(encoding="utf-8").splitlines()
         log = (self.base / "log").read_text(encoding="utf-8")
@@ -359,11 +368,12 @@ class CronEngineSelectionTests(unittest.TestCase):
                 self.assertIn(line, log)
 
     def test_all_cron_entry_paths_carry_the_same_function(self):
+        wrapper = CRON.read_text(encoding="utf-8")
         for relative in ("ethernet/monitor/cron.sh", "infiniband/monitor/cron.sh", "nvlink/monitor/cron.sh"):
-            text = (ROOT / relative).read_text(encoding="utf-8")
-            self.assertIn(cron_function(), text, relative)
-        self.assertIn("$HOME/.venvs/http/cabletracker/bin/python", cron_function())
-        self.assertNotIn("keeps the engine's Google/OpenAI client libraries in its venv", cron_function())
+            self.assertEqual(wrapper, (ROOT / relative).read_text(encoding="utf-8"), relative)
+        py_src = COLLECTOR_PY.read_text(encoding="utf-8")
+        self.assertIn(".venvs/http/cabletracker/bin/python", py_src)
+        self.assertNotIn("keeps the engine's Google/OpenAI client libraries in its venv", py_src)
 
 
 if __name__ == "__main__":

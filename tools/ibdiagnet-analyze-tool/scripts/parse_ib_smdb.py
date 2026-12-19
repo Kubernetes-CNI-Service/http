@@ -57,10 +57,18 @@ SM_STATE_MAP = {
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Parse OpenSM smdb dump for SM / switch / HCA / link inventory."
+        description="Parse OpenSM smdb dump for SM / switch / HCA / link inventory.",
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                p.exit(2, f"{p.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     p.add_argument(
         "-l", "--opensm-logs", required=True, metavar="FOLDER",
         help="OpenSM logs folder (snapshot X) — must contain opensm-smdb.dump.",
@@ -74,11 +82,7 @@ def parse_args() -> argparse.Namespace:
         help="OpenSM logs folder (snapshot Y) — must contain opensm-smdb.dump. "
              "Enables comparison mode.",
     )
-    p.add_argument(
-        "-v", "--verbose", action="store_true",
-        help="Print detailed change lists in comparison mode.",
-    )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _resolve_smdb(folder: Path, flag: str) -> Path:
@@ -734,7 +738,7 @@ def main() -> int:
         totals_x = {k: len(v) for k, v in frames_x.items()}
         totals_y = {k: len(v) for k, v in frames_y.items()}
 
-        print_compare_summary(diffs, totals_x, totals_y, args.verbose, CHANGE_COLS)
+        print_compare_summary(diffs, totals_x, totals_y, False, CHANGE_COLS)
         _write_compare_workbook(out, frames_x, frames_y, diffs)
     else:
         print_single_snapshot_summary(

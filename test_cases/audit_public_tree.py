@@ -356,6 +356,65 @@ SYNTHETIC_MAC_LITERAL_EXCEPTIONS = {
     "ztp/optimize/feedback.py": frozenset({b"00:00:5e:00:01:06"}),
 }
 
+# Owner 2026-12-17 zero-modification rule (v3.1.22 P1): `ztp/tools/spx_config/`
+# is copied byte-for-byte unmodified from `fabricstudio-main.tar.gz`.  Only these
+# exact whole-file SHA-256 digests and exact sample-comment/JS line numbers may
+# pass `cleartext-credential` / `non-synthetic-mac`; any 1-byte edit or copy fails.
+VENDORED_SPX_CONFIG_LINE_EXCEPTIONS: dict[str, tuple[str, frozenset[tuple[str, int]]]] = {
+    "ztp/tools/spx_config/site_network/templates/bonding_ports.j2": (
+        "e868f453647bcbeec643e722f1998c363ff4ff39e3989a729c79478d821b8f15",
+        frozenset({("non-synthetic-mac", 112)}),
+    ),
+    "ztp/tools/spx_config/site_network/templates/dhcp_server.j2": (
+        "350e8d1abbc409549d82be056f2f5b2a492a690d87e29017efa3a5ffdd9e67bb",
+        frozenset({("non-synthetic-mac", 8), ("non-synthetic-mac", 20), ("non-synthetic-mac", 39)}),
+    ),
+    "ztp/tools/spx_config/site_network/templates/mlag.j2": (
+        "90af96b75b064fa71b73729aabe38c71f4e5d3e8ee83ddec00b1379825300e37",
+        frozenset({("non-synthetic-mac", 17)}),
+    ),
+    "ztp/tools/spx_config/site_network/templates/radius.j2": (
+        "d4ba1066951ed33f5199c167525bd1c293973eb6707723f42fae942c4c05e0a9",
+        frozenset({
+            ("cleartext-credential", 12), ("cleartext-credential", 17),
+            ("cleartext-credential", 33), ("cleartext-credential", 38),
+        }),
+    ),
+    "ztp/tools/spx_config/site_network/templates/svi_ports.j2": (
+        "6f62f8a0f9a574df4b059578fc94552b7051f7aeedf8b2b087186d8b91fc44bf",
+        frozenset({
+            ("non-synthetic-mac", 14), ("non-synthetic-mac", 40),
+            ("non-synthetic-mac", 67), ("non-synthetic-mac", 100),
+            ("non-synthetic-mac", 113),
+        }),
+    ),
+    "ztp/tools/spx_config/site_network/templates/swp_ports.j2": (
+        "5308e846abe6dcb2f18241e8b7583d0e8e670f9bd04546631d76b9c295b8f687",
+        frozenset({("non-synthetic-mac", 171)}),
+    ),
+    "ztp/tools/spx_config/site_network/templates/tacacs.j2": (
+        "e5bf097c81fb3eb8dd199d825e450350d4762ec030ead20f02e2059979bac404",
+        frozenset({
+            ("cleartext-credential", 12), ("cleartext-credential", 17),
+            ("cleartext-credential", 33), ("cleartext-credential", 38),
+        }),
+    ),
+    "ztp/tools/spx_config/site_network/templates/vtep_anycast_mac.j2": (
+        "5af82b41add1cebd583e94ff037565e019601d664d6148cbaf1c1d7cc7b4b079",
+        frozenset({
+            ("non-synthetic-mac", 7), ("non-synthetic-mac", 13), ("non-synthetic-mac", 17),
+        }),
+    ),
+    "ztp/tools/spx_config/web/account.js": (
+        "a5519ab737461fb211f04f57e65fb33739fa0637f63210c436c6660d5dd93b6f",
+        frozenset({("cleartext-credential", 124), ("cleartext-credential", 144)}),
+    ),
+    "ztp/tools/spx_config/web/g6.min.js": (
+        "3e091a94fd08994a383ff34bfba256bb8e382e4be4042197a206d2ecc0957331",
+        frozenset({("non-synthetic-mac", 60)}),
+    ),
+}
+
 VRR_MAC_FIELD_RE = re.compile(
     rb"(?i)(?:base[_-]?mac|vrr[_-]?mac|mac-address|hwaddress)"
 )
@@ -738,6 +797,12 @@ def unquoted_value_is_python_name(
 def scan_content(relative: str, data: bytes) -> list[Finding]:
     _validate_factory_verifier_authority()
     python_names = python_name_positions(relative, data)
+    vendored_pin = VENDORED_SPX_CONFIG_LINE_EXCEPTIONS.get(relative)
+    vendored_allowed_lines: frozenset[tuple[str, int]] = (
+        vendored_pin[1]
+        if vendored_pin is not None and hashlib.sha256(data).hexdigest() == vendored_pin[0]
+        else frozenset()
+    )
     findings: list[Finding] = []
     lines_with_endings = data.splitlines(keepends=True)
     factory_file_changed = (
@@ -803,6 +868,7 @@ def scan_content(relative: str, data: bytes) -> list[Finding]:
                 and b"{{" not in value
                 and b"${" not in value
                 and not value.startswith(b"$")
+                and ("cleartext-credential", line_number) not in vendored_allowed_lines
             ):
                 findings.append(
                     Finding(
@@ -815,6 +881,7 @@ def scan_content(relative: str, data: bytes) -> list[Finding]:
         if (
             PurePosixPath(relative).suffix.lower() not in DOCUMENTATION_SUFFIXES
             and relative != "test_cases/audit_public_tree.py"
+            and ("non-synthetic-mac", line_number) not in vendored_allowed_lines
         ):
             mac_matches = [
                 match

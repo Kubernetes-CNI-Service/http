@@ -1,0 +1,20 @@
+<section id="routing"><h2>4. Underlay BGP 与 EVPN Overlay</h2>
+<p>Leaf ASN = 4200000000 + leaf_id；Two-tier Spine 共享 ASN 4201000000。Underlay 使用各条 /31 端点的 numbered eBGP；Leaf 端 peer-group 为 underlay_spine，Spine 端为 underlay_leaf；remote-as external。</p>
+<p>每 Plane 选用实际 Spine ID {{ report.overlay_spines | join('、') }} 建立 Overlay。Leaf 与选中 Spine 双向建立 loopback eBGP EVPN；peer-group overlay，remote-as external，update-source lo。TTL 默认 2，公共参数覆盖后的实际值逐邻居列于下表。</p>
+{{ table(['Plane','本端设备','本端 Lo','对端 Lo','邻居描述','Remote AS','源接口','TTL'],overlay) }}
+<p>VTEP 复用全局唯一 Loopback。{% if not report.get('ra_2_4') %}Underlay 使用 BFD default：detect-multiplier 3，收发间隔均为 300ms；BGP Graceful Restart 为 full，restart / path-selection-deferral / stale-routes 均为 180 秒。Leaf forwarding resource-mode 为 half。{% endif %}L3EVPN 的 30 秒 advertisement-delay 放在各静态 Tenant VRF。各设备启用 aspath-ignore，ECMP 有效参数见第 6 节。保留 Weighted ECMP 和 Adaptive Routing，Overlay BFD 为 3×1000ms。Underlay 每条链路的实际端点见第 7 节。</p></section>
+<section id="host-policies"><h2>Host 路由发布策略</h2>
+<p>Host 的直连路由在各 Tenant VRF 内通过 <code>redistribute connected route-map host_subnets</code> 发布。route-map 与 {{ host_family.name | upper }} prefix-list 均命名为 <code>host_subnets</code>。</p>
+{% set rails = namespace(rows=[]) %}
+{% for rail in range(plan.rail_count) %}
+{% set rails.rows = rails.rows + [[rail,host_family.rail_subnet(rail),'/' ~ host_family.rail_prefix_length ~ '–/' ~ host_family.host_prefix_length]] %}
+{% endfor %}
+{{ table(['Rail','host_subnets 基础网段','允许前缀长度'], rails.rows) }}
+<p>每台 Leaf 的名单允许所属 Rail 的 /{{ host_family.rail_prefix_length }} 至 /{{ host_family.host_prefix_length }}；重分发仅取本机、本 VRF 的直连路由。Underlay Loopback 使用独立的 lo_to_bgp。</p>
+<p>Tenant VRF 配置 <code>aggregate-route &lt;prefix&gt; summary-only enabled</code>。每个 SU/Rail 的汇总上限为 /{{ host_family.summary_length }}。多 Leaf 或多 Tenant 共用同一范围时，按 Host 归属拆分，避免覆盖其他 Leaf 或 Tenant 的已分配 Host。<a href="host-aggregates.csv">下载逐设备、逐 Tenant 汇总规划</a>。</p></section>
+
+<section id="unreachability"><h2>Tenant 收敛参数与 BGP–LLDP</h2>
+{{ table(['Leaf','Tenant','eBGP ECMP 上限','Advertisement delay（秒）',host_family.name | upper ~ ' 不可达通知','本机 Host 跟踪范围'],tenant_routing) }}
+<p>默认启用交换机侧 BGP–LLDP。Leaf 允许 LLDP unreachable-prefix TLV、max-limit 100000。各 Tenant 启用 {{ host_family.unreachability }}、export-lldp 和 EVPN 不可达路由广告。有本机 Host 的 Tenant 使用本机汇总配置 interfaces-match。Spine 通过 Overlay EVPN 会话传递信息。</p>
+<p><strong>主机依赖：DOCA XPlane 需由主机侧配合部署和验证。</strong>本阶段仅记录依赖，不生成或执行主机配置。未验证主机配合前，不能把交换机候选配置视为端到端功能验收通过。该机制不覆盖所有上联同时失效、强制重启等情况。</p>
+<p>互联线缆长度状态：<code>{{ report.interconnect_cable_length.status }}</code>。长度尚未确认或超过 100m 时，需要另行核对 L3EVPN PFC 缓冲设计；本生成器不自动套用 Pure L3 长线缆参数。</p></section>

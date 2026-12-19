@@ -1,0 +1,46 @@
+{#
+Sample YAML config (5.15):
+
+- set:
+    nve:
+      vxlan:
+        arp-nd-suppress: enabled
+        decapsulation:
+          dscp:
+            action: preserve
+        state: enabled
+        encapsulation:
+          dscp:
+            action: copy
+        mlag:
+          shared-address: 10.1.1.12
+        source:
+          address: 10.1.1.1
+
+Sample host_vars config:
+
+vtep:
+  state: true                  # enables VXLAN VTEP
+  vtep_anycast_ip: 10.1.1.12/32  # optional, shared VTEP IP for an MLAG pair
+
+# Note: source address is automatically derived from lo_ip.
+# When vtep_anycast_ip is set (MLAG pair), nve.vxlan.mlag.shared-address is added.
+
+#}
+{% if vtep is defined and vtep.state %}
+      vxlan:
+        arp-nd-suppress: enabled
+        decapsulation:
+          dscp:
+            action: preserve
+        encapsulation:
+          dscp:
+            action: copy
+        state: enabled
+        {% if mlag is defined and vtep.vtep_anycast_ip is defined and vtep.vtep_anycast_ip != None %}
+        mlag:
+          shared-address: {{ vtep.vtep_anycast_ip | ansible.utils.ipaddr("address") }}
+        {% endif %}
+        source:
+          address: {{ lo_ip | ansible.utils.ipaddr("address") }}
+{% endif %}

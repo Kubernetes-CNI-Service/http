@@ -1,0 +1,18 @@
+{# Global BGP / GR and default VRF routing. Overlay-only paths are owned by
+   overlay.j2; both fragments are merged into one BGP mapping. #}
+{% set default_vrf = config.vrf.default %}
+{% set bgp = default_vrf.router.bgp %}
+{% set underlay_bgp = (bgp | without_keys(['neighbor', 'peer-group', 'address-family']))
+    | merge_config({
+        'neighbor': bgp.neighbor | neighbors_for('overlay', exclude=true),
+        'peer-group': bgp['peer-group'] | without_keys(['overlay']),
+        'address-family': bgp['address-family'] | without_keys(['l2vpn-evpn'])
+    }) %}
+{% set underlay_vrf = (default_vrf | without_keys(['router'])) | merge_config({
+    'router': (default_vrf.router | without_keys(['bgp']))
+        | merge_config({'bgp': underlay_bgp})
+}) %}
+{% set output.config = output.config | merge_config({
+    'router': config.router | without_keys(['adaptive-routing', 'bfd', 'policy']),
+    'vrf': {'default': underlay_vrf}
+}) %}

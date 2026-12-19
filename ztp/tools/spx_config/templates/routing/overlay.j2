@@ -1,0 +1,13 @@
+{# EVPN / NVE, Loopback neighbors and the overlay peer-group. Non-participating
+   Spines have no overlay peers, EVPN AF or NVE paths to emit. #}
+{% set bgp = config.vrf.default.router.bgp %}
+{% set overlay_bgp = {
+    'neighbor': bgp.neighbor | neighbors_for('overlay'),
+    'peer-group': bgp['peer-group'] | only_keys(['overlay']),
+    'address-family': bgp['address-family'] | only_keys(['l2vpn-evpn'])
+} %}
+{% set output.config = output.config | merge_config(
+    (config | only_keys(['evpn', 'nve'])) | merge_config({
+        'vrf': {'default': {'router': {'bgp': overlay_bgp}}}
+    })
+) %}

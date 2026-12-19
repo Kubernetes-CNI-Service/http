@@ -1,0 +1,9 @@
+{# Hostname, API, SSH, forwarding resources, ACLs and other system settings. #}
+{% set system = config.system | without_keys(['config', 'ntp', 'lldp', 'telemetry', 'aaa']) %}
+{% set system = system | merge_config({
+    'config': config.system.config | without_keys(['snippet'])
+}) %}
+{% set output.config = output.config | merge_config(
+    (config | without_keys(['system', 'interface', 'router', 'vrf', 'qos', 'evpn', 'nve']))
+    | merge_config({'system': system})
+) %}

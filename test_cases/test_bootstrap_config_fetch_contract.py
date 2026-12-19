@@ -139,6 +139,10 @@ def run_bootstrap_fetch(
         printf 'sleep:%s\n' "$*" >> "$EVENTS"
         exit 0
     """)
+    _write_executable(fake_bin, "decode-syseeprom", """
+        #!/bin/sh
+        printf 'Product Name         0x21   6 SN5600\\nSerial Number        0x23  12 MT2401XZ0031\\n'
+    """)
     _write_executable(fake_bin, "nv", """
         #!/bin/sh
         printf 'nv:%s\n' "$*" >> "$EVENTS"
@@ -206,6 +210,23 @@ def run_bootstrap_fetch(
                 if [ -n "$write_out" ]; then printf '%s' "$code"; fi
                 if [ "$code" = 000 ]; then exit 28; fi
                 exit 22
+                ;;
+            */release.id)
+                code=200
+                body='{"generation":"g1","schema_version":1}\n'
+                ;;
+            */020000000031.id)
+                if [ "$RESPONSE_CODES" = 404 ]; then
+                    code=404
+                    body=
+                else
+                    code=200
+                    body='{"expected_mac":"02:00:00:00:00:31","expected_sn":"","generation":"g1","hostname":"leaf31","schema_version":1}\n'
+                fi
+                ;;
+            */sn-*.id|*/sn-*.yaml)
+                code=404
+                body=
                 ;;
             *.mode) code=200; body='patch\n' ;;
             *.spx) code=404; body= ;;

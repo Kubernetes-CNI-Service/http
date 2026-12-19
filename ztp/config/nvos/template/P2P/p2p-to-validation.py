@@ -328,6 +328,10 @@ def _sheet_header_display_pair(archive: zipfile.ZipFile, part_by_sheet: dict[str
     return label, label
 
 
+def is_intra_rack_sheet_name(sheet_name: object) -> bool:
+    return re.sub(r"[\s_-]+", "-", clean(sheet_name)).strip("-").casefold() == "intra-rack"
+
+
 def _extract_ib_links_stdlib(
     input_path: Path, devices_path: Path, device_names: Optional[set[str]]
 ) -> tuple[list[ExtractedLink], int, list[tuple[str, int]], str]:
@@ -338,6 +342,8 @@ def _extract_ib_links_stdlib(
             validate_xlsx_archive(archive)
             shared_strings = load_shared_strings(archive)
             for sheet_name, part in workbook_sheets(archive):
+                if is_intra_rack_sheet_name(sheet_name):
+                    continue
                 if not CL_CS_RE.search(sheet_name):
                     continue
                 rows = read_sheet_rows(archive, part, shared_strings)
@@ -1401,7 +1407,10 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
     }
     for role, leaf in (("inventory", "01-inventory.log"), ("port_map", "02-port-mapping.log"),
                        ("splitter", "03-splitter.log"), ("cvt_template", "cvt-template.xlsx")):
-        given = getattr(args, role, None)
+        if role == "inventory":
+            given = getattr(args, "inventory_rules", None) or getattr(args, "inventory", None)
+        else:
+            given = getattr(args, role, None)
         member = Path(given) if given else rules_dir / leaf
         if project is not None:
             if member != rules_dir / leaf:
@@ -1416,7 +1425,7 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
     # it (ib.csv is the same file) leaves the CVT valid, and the CVT keeps the name column chosen here. Its
     # sha256 and that column are kept as advisory fields (never verified) so the IB closed loop can say the
     # list changed and which column the CVT uses (http dev 2026-11-27, Codex LC316-066).
-    requested = getattr(args, "devices", None)
+    requested = getattr(args, "devices_file", None) or getattr(args, "devices", None)
     devices_path = Path(requested) if requested else (project or script_dir) / "02-devices_config.csv"
     # R-014: bind the selected project's *entry*. Its operator-owned CSV link
     # may legitimately resolve to a regular input outside the project.
@@ -1474,8 +1483,9 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
         inv = source_paths["inventory"]
         hint_project = project
         # No --project: edit only through setup's exact managed bridge, never
-        # a stand-alone --inventory, working copy, or arbitrary symlink.
+        # a stand-alone --inventory / --inventory-rules, working copy, or arbitrary symlink.
         if (hint_project is None and not getattr(args, "inventory", None)
+                and not getattr(args, "inventory_rules", None)
                 and script_dir == Path(__file__).resolve().parent and inv.is_symlink()
                 and os.readlink(inv) == "../../../../../DAY0-Prepare/activate-project/p2p-rules/01-inventory.log"):
             from tools.project_pointer import active_project_dir
@@ -1560,38 +1570,133 @@ def convert(args: argparse.Namespace) -> tuple[Path, int, int, list[tuple[str, i
     return (build.path, *build.summary)
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Convert XLSX sheets whose names contain CL or CS to one CVT workbook.",
-    )
+def _get_cli_args():
+    try:
+        from tools import cli_args
+        return cli_args
+    except ImportError:
+        return None
+
+
+def _non_empty_cli_value(flag: str):
+    def _validator(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            raise argparse.ArgumentTypeError(f"{flag} 不能为空字符串")
+        return text
+    return _validator
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    cli_mod = _get_cli_args()
+    desc = "Convert XLSX sheets whose names contain CL or CS to one CVT workbook."
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+
+    if cli_mod is not None:
+        parser = cli_mod.create_parser(description=desc)
+        cli_mod.reject_retired_flag(parser, "--xlsx-output", "-o / --output")
+    else:
+        parser = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+        head: list[str] = []
+        for tok in effective_argv:
+            if tok == "--":
+                break
+            head.append(tok)
+        if "-h" not in head and "--help" not in head:
+            retired_fallback = {
+                "-v": "冗余详细日志开关 -v/--verbose 已在 v3.1.22 统一移除；默认输出标准清晰日志（收到 -v）",
+                "--verbose": "冗余详细日志开关 -v/--verbose 已在 v3.1.22 统一移除；默认输出标准清晰日志（收到 --verbose）",
+                "--xlsx-output": "重复输出参数 --xlsx-output 已统一为 -o / --output（收到 --xlsx-output）；请改用 -o / --output",
+            }
+            for tok in head:
+                opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+                if opt in retired_fallback:
+                    parser.exit(2, f"{parser.prog}: error: {retired_fallback[opt]}\n")
+
     parser.add_argument(
-        "-o", "--output", "--xlsx-output",
+        "-o", "--output",
         dest="output",
-        help="output CVT workbook path; default: output-p2p/<source-workbook>-cvt.xlsx",
+        type=_non_empty_cli_value("--output"),
+        metavar="FILE",
+        help="指定生成的单个 CVT 工作簿输出路径。取值格式：.xlsx 文件路径 FILE。默认行为：output-p2p/<source-workbook>-cvt.xlsx。约束：DAY0-Prepare 内仅允许发布至所选项目的 99-output-p2p/<stem>-cvt.xlsx。",
     )
     parser.add_argument(
-        "--fabric-id", default="",
-        help="FabricId written to Nodes/DC Floor Layout; default: blank",
-    )
-    parser.add_argument("--project", help="DAY0 项目名或绝对路径；从该项目读取输入并发布 CVT")
-    parser.add_argument("--inventory", help="设备清单日志路径")
-    parser.add_argument("--report-only-inventory-hints", action="store_true",
-                        help="report unknown endpoints without appending project rule comments (CVT comparison)")
-    parser.add_argument("--expect-inventory-sha256", metavar="SHA256",
-                        help="require the exact input rules read by this load's preceding conversion")
-    parser.add_argument("--port-map", help="端口映射日志路径")
-    parser.add_argument("--splitter", help="分线器日志路径")
-    parser.add_argument(
-        "--devices", default=None,
-        help="02-devices_config.csv used to find the P2P device-name column (not recorded in the CVT "
-             "provenance); default: 02-devices_config.csv beside this script when present",
+        "--fabric-id",
+        default="",
+        help="写入 CVT Nodes 与 DC Floor Layout 表的 FabricId 标识。取值格式：字符串。默认行为：留空字符串。约束：仅填充输出单元格，不改变拓扑链路匹配。",
     )
     parser.add_argument(
-        "--expect-p2p-sha256", type=lambda value: value if re.fullmatch(r"[0-9a-f]{64}", value)
+        "-p", "--project",
+        dest="project",
+        type=_non_empty_cli_value("--project"),
+        metavar="PROJECT",
+        help="指定本次操作的 DAY0 项目名称（位于 DAY0-Prepare/<project>）或项目目录绝对路径。取值格式：非空项目名或目录路径。默认行为：未传时读取脚本所在目录受管软链输入。约束：传 --project 时规则文件须来自该项目 p2p-rules/。",
+    )
+    parser.add_argument(
+        "--inventory-rules",
+        dest="inventory_rules",
+        default=None,
+        type=_non_empty_cli_value("--inventory-rules"),
+        metavar="PATH",
+        help="指定拓扑设备角色分类规则文件（01-inventory.log）路径。取值格式：可读规则文件路径 PATH。默认行为：未传时读取项目 p2p-rules/01-inventory.log 或同目录 01-inventory.log。约束：不可与兼容别名 --inventory 传入不同路径。",
+    )
+    parser.add_argument(
+        "--inventory",
+        dest="inventory",
+        default=None,
+        metavar="PATH",
+        help="设备清单规则文件（01-inventory.log）路径（兼容旧参数；新脚本请优先使用 --inventory-rules）。取值格式：可读规则文件路径 PATH。默认行为：读取同目录或项目 01-inventory.log。约束：不可与 --inventory-rules 传冲突值。",
+    )
+    parser.add_argument(
+        "--report-only-inventory-hints",
+        action="store_true",
+        help="仅报告未归类端点而不向项目 01-inventory.log 追加建议注释（供临时 CVT 对照使用）。取值格式：布尔开关。默认行为：关闭。约束：不修改项目规则文件字节。",
+    )
+    parser.add_argument(
+        "--expect-inventory-sha256",
+        metavar="SHA256",
+        help="校验 01-inventory.log 必须与本次 11-load 前序转换读取的字节摘要完全一致。取值格式：64 位小写十六进制 SHA-256。默认行为：不额外比对前序摘要。约束：不一致时立即阻断转换。",
+    )
+    parser.add_argument(
+        "--port-map",
+        metavar="PATH",
+        help="指定端口名称映射规则日志（02-port-mapping.log）路径。取值格式：可读规则文件路径 PATH。默认行为：读取项目 p2p-rules/02-port-mapping.log 或同目录文件。约束：传 --project 时须来自所选项目。",
+    )
+    parser.add_argument(
+        "--splitter",
+        metavar="PATH",
+        help="指定分线器配置规则日志（03-splitter.log）路径。取值格式：可读规则文件路径 PATH。默认行为：读取项目 p2p-rules/03-splitter.log 或同目录文件。约束：传 --project 时须来自所选项目。",
+    )
+    parser.add_argument(
+        "--devices-file",
+        dest="devices_file",
+        default=None,
+        type=_non_empty_cli_value("--devices-file"),
+        metavar="PATH",
+        help="显式指定设备清单 CSV 文件路径（如 02-devices_config.csv），用于判定 P2P 设备名列。取值格式：可读 CSV 文件路径 PATH。默认行为：读取项目或脚本同目录 02-devices_config.csv（若存在）。约束：仅写入 advisory，不纳入 CVT 强制 provenance 角色。",
+    )
+    parser.add_argument(
+        "--devices",
+        default=None,
+        metavar="PATH",
+        help="02-devices_config.csv used to find the P2P device-name column (deprecated alias of --devices-file; not recorded in verified CVT provenance); default: 02-devices_config.csv beside this script when present",
+    )
+    parser.add_argument(
+        "--expect-p2p-sha256",
+        type=lambda value: value if re.fullmatch(r"[0-9a-f]{64}", value)
         else parser.error("--expect-p2p-sha256 needs 64 lowercase hex digits"),
-        help="only convert when p2p.xlsx has exactly these bytes (11-load.py passes the validated P2P)",
+        help="要求输入 p2p.xlsx 的 SHA-256 必须严格匹配指定摘要（由 11-load.py 传入已验真工作簿摘要）。取值格式：64 位小写十六进制字符串。默认行为：不校验外部指定摘要。约束：格式非法以 2 退出，摘要不符拒绝发布 CVT。",
     )
-    return parser.parse_args()
+    ns = parser.parse_args(effective_argv)
+    if ns.devices_file and ns.devices and Path(ns.devices_file) != Path(ns.devices):
+        parser.error("--devices-file 与兼容别名 --devices 不能同时指定不同路径；请统一使用 --devices-file")
+    if ns.inventory_rules and ns.inventory and Path(ns.inventory_rules) != Path(ns.inventory):
+        parser.error("--inventory-rules 与兼容别名 --inventory 不能同时指定不同路径；请统一使用 --inventory-rules")
+    if ns.devices_file and not ns.devices:
+        ns.devices = ns.devices_file
+    if ns.inventory_rules and not ns.inventory:
+        ns.inventory = ns.inventory_rules
+    return ns
 
 
 def main() -> int:

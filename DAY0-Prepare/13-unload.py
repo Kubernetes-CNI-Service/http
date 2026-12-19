@@ -25,6 +25,7 @@ TOOLS_DIR = HERE.parent / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 import operator_identity  # noqa: E402
+import cli_args  # noqa: E402
 HTTP_ROOT = operator_identity.resolve_http_root(__file__)
 ZTP_DIR = HTTP_ROOT / "ztp"
 from project_contract import (  # noqa: E402
@@ -159,6 +160,7 @@ def active_project() -> Path | None:
 def resolve_project(argument: str | None) -> Path | None:
     if not argument:
         return active_project()
+    current_active = active_project()
     candidate = Path(argument)
     if not candidate.is_absolute():
         # Accept the same project forms as setup/load: either a bare project
@@ -167,11 +169,24 @@ def resolve_project(argument: str | None) -> Path | None:
         if parts and parts[0] == HERE.name:
             candidate = Path(*parts[1:])
         candidate = HERE / candidate
-    candidate = candidate.resolve()
+    if current_active is None:
+        raise UnloadError(
+            f"当前没有激活的项目（DAY0-Prepare/activate-project 不存在），"
+            f"与请求卸载的项目 {candidate.name!r} 不一致；未停止任何服务"
+        )
     if not candidate.is_dir():
-        raise UnloadError(f"项目目录不存在：{candidate}")
+        raise UnloadError(
+            f"项目目录不存在：{candidate.resolve(strict=False)}"
+            f"（当前激活项目为 {current_active.name}）；未停止任何服务"
+        )
+    candidate = candidate.resolve()
     if not _inside(candidate, HERE):
         raise UnloadError(f"项目必须位于 {HERE} 内：{candidate}")
+    if candidate != current_active.resolve():
+        raise UnloadError(
+            f"请求卸载的项目 {candidate.name} 与当前激活项目 {current_active.name} 不一致；"
+            "拒绝执行且未停止任何服务"
+        )
     return candidate
 
 
@@ -519,34 +534,69 @@ def confirm(args: argparse.Namespace, project: Path | None) -> bool:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description=__doc__,
         epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
     )
-    parser.add_argument("project", nargs="?", help="活动项目名/目录；默认取 DAY0-Prepare/activate-project 指向的项目")
-    parser.add_argument("-y", "--yes", action="store_true", help="不询问，直接执行")
-    parser.add_argument("--dry-run", action="store_true", help="只显示将执行的动作")
     parser.add_argument(
-        "--stop-only", action="store_true",
-        help="只停止受管服务；保留 DHCP/publication/setup 链接和所有项目数据",
+        "project",
+        nargs="?",
+        help=(
+            "可选位置项目名或目录路径；传入时必须与 DAY0-Prepare/activate-project 当前激活项目一致。"
+            "取值格式：DAY0 项目名或目录路径。默认取当前激活项目。约束：与 --expect-project 互斥。"
+        ),
+    )
+    cli_args.add_expect_project_arg(parser)
+    cli_args.add_yes_arg(parser)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只预览将执行的停止与卸载动作，不实际停止服务或修改文件。取值格式：布尔开关。默认关闭。约束：不要求 root。",
     )
     parser.add_argument(
-        "--finish-transaction", metavar="ID",
-        help="仅供 finish-project.py：绑定同一 durable finish-pending transaction",
+        "--stop-only",
+        action="store_true",
+        help=(
+            "只停止受管 ZTP/监控/Apache/DHCP 服务，保留 DHCP 配置、publication、setup 链接与项目数据。"
+            "取值格式：布尔开关。默认关闭（执行完整卸载）。"
+            "约束：不能与 --force-dhcp、--clear-ztp-status 或 --teardown-infra 组合。"
+        ),
     )
     parser.add_argument(
-        "--force-dhcp", action="store_true",
-        help="即使 /etc/dhcp 文件与当前输出不同也删除（可能删除非 load 配置）",
+        "--finish-transaction",
+        metavar="ID",
+        help=(
+            "绑定同一 durable finish-pending 事务标识。"
+            "取值格式：事务 ID 字符串。默认不绑定。约束：仅允许与 --stop-only 组合使用。"
+        ),
     )
     parser.add_argument(
-        "--clear-ztp-status", action="store_true",
-        help="清空当前项目 99-output-ztp 监控历史（不可恢复）",
+        "--force-dhcp",
+        action="store_true",
+        help=(
+            "即使 /etc/dhcp 文件与当前 load 输出不一致也强制删除。"
+            "取值格式：布尔开关。默认保留不一致的 /etc/dhcp 文件。约束：可能删除非 load 配置，不可与 --stop-only 组合。"
+        ),
     )
     parser.add_argument(
-        "--teardown-infra", action="store_true",
-        help="执行 infra-teardown.sh，回滚配置并卸载 infra 记录的软件",
+        "--clear-ztp-status",
+        action="store_true",
+        help=(
+            "额外清空当前项目 99-output-ztp 监控状态历史。"
+            "取值格式：布尔开关。默认保留状态历史。约束：删除不可恢复，不可与 --stop-only 组合。"
+        ),
+    )
+    parser.add_argument(
+        "--teardown-infra",
+        action="store_true",
+        help=(
+            "额外调用 infra-teardown.sh 回滚基础设施配置并卸载记录的软件包。"
+            "取值格式：布尔开关。默认不回滚 infra。约束：仅支持 systemd 后端，不可与 --stop-only 组合。"
+        ),
     )
     args = parser.parse_args(argv)
+    if args.project is not None and args.expect_project is not None:
+        parser.error("位置参数 project 与 --expect-project 不能同时指定")
     if args.stop_only and (
         args.force_dhcp or args.clear_ztp_status or args.teardown_infra
     ):
@@ -561,8 +611,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    expected_arg = (
+        args.expect_project
+        if getattr(args, "expect_project", None) is not None
+        else args.project
+    )
     try:
-        project = resolve_project(args.project)
+        project = resolve_project(expected_arg)
         if not args.dry_run and os.geteuid() != 0:
             raise UnloadError("实际 unload 必须使用 root/sudo 执行；--dry-run 不要求 root")
         runtime_backend = service_runtime_backend()
@@ -593,8 +648,9 @@ def main(argv: list[str] | None = None) -> int:
         ) as lock_descriptor:
             if not args.dry_run:
                 # Confirmation intentionally happens before locking; re-resolve
-                # after acquisition so no stale active-project snapshot is used.
-                project = resolve_project(args.project)
+                # and re-verify active-project match inside the held lock (including
+                # inherited lock FD) BEFORE stopping any service (FB3-03).
+                project = resolve_project(expected_arg)
                 if not args.stop_only:
                     unmanaged = unmanaged_dhcp_runtime_files()
                     if unmanaged and not args.force_dhcp:

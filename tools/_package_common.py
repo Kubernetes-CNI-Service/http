@@ -1229,15 +1229,59 @@ def archive_project_linked_entries(
     return tuple(linked)
 
 
+ARCHIVE_ALLOWED_ROOT_LINK_PATTERNS: tuple[str, ...] = (
+    "02-devices_config.csv",
+    "ib.csv",
+    "nvsw.csv",
+    "04-device-aliases.csv",
+    "04-host-interfaces.csv",
+    "04-air-mini-devices.txt",
+    "*.pub",
+    "p2p.xlsx",
+    "*[Pp]2[Pp]*.xlsx",
+)
+ARCHIVE_ALLOWED_SUBDIR_SUFFIXES: dict[str, frozenset[str]] = {
+    "fabricstudio": frozenset({".yaml", ".yml", ".xlsx", ".json", ".ini"}),
+    "import-configs": frozenset({".yaml", ".yml"}),
+}
+
+
+def is_allowed_project_input_link_path(relative: PurePosixPath | str) -> bool:
+    """Return True when *relative* names a project input eligible for external-symlink materialization."""
+    rel = PurePosixPath(relative)
+    parts = rel.parts
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        return False
+    if len(parts) == 1:
+        name = parts[0]
+        if name in {"01-global.yaml", "02-dhcp-subnet_config.csv", MANAGEMENT_PUBKEY_MARKER}:
+            return False
+        return any(fnmatch.fnmatchcase(name, pat) for pat in ARCHIVE_ALLOWED_ROOT_LINK_PATTERNS)
+    top = parts[0]
+    if top == "p2p" and len(parts) == 2:
+        return rel.suffix.casefold() == ".xlsx"
+    if top == "p2p-rules" and len(parts) == 2:
+        return parts[1] in PROJECT_P2P_RULE_UPLOAD_NAMES or parts[1] == "cvt-template.xlsx"
+    if top in ARCHIVE_ALLOWED_SUBDIR_SUFFIXES:
+        return rel.suffix.casefold() in ARCHIVE_ALLOWED_SUBDIR_SUFFIXES[top]
+    return False
+
+
 def format_archive_rehydration_notices(
     project: Path,
     *,
     missing_core: tuple[str, ...],
     linked_entries: tuple[str, ...] = (),
     rehydrate_issues: tuple[tuple[str, str], ...] = (),
+    materialized_links: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
-    """Format per-project rehydration/import limitation notices for .21 download archives (R5 + FB7 B3)."""
+    """Format per-project rehydration/import limitation notices for download archives (R5 + FB7 B3 + REQ22-B)."""
     notices: list[str] = []
+    if materialized_links:
+        notices.append(
+            f"[REHYDRATE-LIMIT] {project.name} 已物化允许的项目输入外链（{', '.join(materialized_links)} -> symlink-manifest.json）："
+            "经 import-from-download.py 导回时恢复为普通文件而非原始外部软链。"
+        )
     if rehydrate_issues:
         rendered_items = [f"{rel_path}（{reason}）" for rel_path, reason in rehydrate_issues]
         notices.append(

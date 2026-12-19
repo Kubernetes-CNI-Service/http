@@ -19,17 +19,26 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Iterable
+import warnings
 
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from deployment_lock import DeploymentLockError, deployment_lock
-from project_contract import (
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import cli_args  # noqa: E402
+from deployment_lock import DeploymentLockError, deployment_lock  # noqa: E402
+from project_contract import (  # noqa: E402
+    SWITCH_CONFIG_FAMILIES,
     SWITCH_CREDENTIAL_FAMILY_ORDER,
     SWITCH_CREDENTIAL_PATHS,
 )
-from ztp_service_runtime import RuntimeContractError, stop_native_ztp_monitors
+import project_loader  # noqa: E402
+from ztp_service_runtime import RuntimeContractError, stop_native_ztp_monitors  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,12 +142,15 @@ def _switch_sections(root: Node) -> dict[str, Node]:
     if not isinstance(switches_node, SequenceNode):
         raise PasswordUpdateError("global YAML 的 switches 必须是 list")
     sections: dict[str, Node] = {}
+    seen_config_families: set[str] = set()
     for index, item in enumerate(switches_node.value, 1):
         for key, value in _mapping_items(item, f"switches[{index}]").items():
+            if key in SWITCH_CONFIG_FAMILIES:
+                if key in seen_config_families:
+                    raise PasswordUpdateError(f"switches 中 {key} 平台定义重复")
+                seen_config_families.add(key)
             if key not in SECTION_ORDER:
                 continue
-            if key in sections:
-                raise PasswordUpdateError(f"switches 中 {key} 平台定义重复")
             sections[key] = value
     return sections
 
@@ -356,9 +368,150 @@ def validate_plaintext_password(
             raise PasswordUpdateError(f"密码不能包含账户名 {account}")
 
 
+_CRYPT_SALT_ALPHABET = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_CRYPT_SALT_LEN = 16
+_LIBCRYPT_FALLBACK_LOCK = threading.Lock()
+LINUX_LIBCRYPT_CANDIDATES = (
+    Path("/lib/x86_64-linux-gnu/libcrypt.so.1"),
+    Path("/lib/aarch64-linux-gnu/libcrypt.so.1"),
+    Path("/usr/lib/x86_64-linux-gnu/libcrypt.so.1"),
+    Path("/usr/lib/aarch64-linux-gnu/libcrypt.so.1"),
+    Path("/lib64/libcrypt.so.1"),
+    Path("/usr/lib64/libcrypt.so.1"),
+    Path("/lib/libcrypt.so.1"),
+    Path("/usr/lib/libcrypt.so.1"),
+)
+
+
+class _CryptData(ctypes.Structure):
+    """8-byte aligned, zero-initialized 128 KiB `struct crypt_data` workspace."""
+
+    _fields_ = [("_words", ctypes.c_uint64 * (LIBXCRYPT_WORKSPACE_SIZE // 8))]
+
+
+def _ascii_password_bytes(password: str) -> bytes:
+    if not isinstance(password, str):
+        raise PasswordUpdateError("密码必须是字符串")
+    try:
+        password_bytes = password.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise PasswordUpdateError("密码必须是可打印 ASCII 字符") from exc
+    if b"\x00" in password_bytes:
+        raise PasswordUpdateError("密码不能包含 NUL 字符")
+    return password_bytes
+
+
+def _random_crypt_salt(length: int = _CRYPT_SALT_LEN) -> str:
+    return "".join(secrets.choice(_CRYPT_SALT_ALPHABET) for _ in range(length))
+
+
 def _mkpasswd_executable() -> str | None:
     """Resolve the preferred Ubuntu whois backend, if one is available."""
     return shutil.which("mkpasswd")
+
+
+def _openssl_executable() -> str | None:
+    """Resolve optional openssl CLI fallback for SHA-512 `$6$` hashing."""
+    return shutil.which("openssl")
+
+
+def _passlib_sha512_crypt():
+    """Return `passlib.hash.sha512_crypt` when installed, without DeprecationWarning noise."""
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            from passlib.hash import sha512_crypt  # type: ignore[import-not-found]
+    except (ImportError, AttributeError):
+        return None
+    return sha512_crypt if hasattr(sha512_crypt, "verify") else None
+
+
+def _stdlib_crypt_module():
+    """Return stdlib `crypt` on Python < 3.13 when present and usable."""
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            import crypt as stdlib_crypt
+    except ImportError:
+        return None
+    return stdlib_crypt if callable(getattr(stdlib_crypt, "crypt", None)) else None
+
+
+def _load_linux_libcrypt():
+    """Load system `libcrypt.so.1` on Linux (`BUG-16`, offline Python 3.9–3.13 compatible)."""
+    if platform.system() != "Linux":
+        return None
+    candidates: list[Path] = list(LINUX_LIBCRYPT_CANDIDATES)
+    for base_dir in (Path("/lib"), Path("/usr/lib")):
+        try:
+            for extra in sorted(base_dir.glob("*-linux-gnu/libcrypt.so.1")):
+                if extra not in candidates:
+                    candidates.append(extra)
+        except OSError:
+            continue
+    rtld_mode = getattr(ctypes, "RTLD_LOCAL", 0)
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            meta = resolved.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size <= 0:
+            continue
+        if meta.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            continue
+        try:
+            return ctypes.CDLL(str(resolved), mode=rtld_mode, use_errno=True)
+        except OSError:
+            continue
+    try:
+        return ctypes.CDLL("libcrypt.so.1", mode=rtld_mode, use_errno=True)
+    except OSError:
+        return None
+
+
+def _call_posix_libcrypt(library, password_bytes: bytes, setting_bytes: bytes) -> str:
+    """Invoke `crypt_r` (thread-safe preferred) or fallback `crypt` with strict NULL/`*` checks."""
+    crypt_r = getattr(library, "crypt_r", None)
+    crypt_fn = getattr(library, "crypt", None) if crypt_r is None else None
+    if crypt_r is None and crypt_fn is None:
+        raise PasswordUpdateError("libcrypt.so.1 缺少 crypt_r/crypt 能力")
+
+    password_buffer = ctypes.create_string_buffer(password_bytes)
+    workspace = _CryptData() if crypt_r is not None else None
+    try:
+        try:
+            if crypt_r is not None:
+                crypt_r.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p)
+                crypt_r.restype = ctypes.c_char_p
+                assert workspace is not None
+                raw = crypt_r(password_buffer, setting_bytes, ctypes.byref(workspace))
+            else:
+                assert crypt_fn is not None
+                crypt_fn.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+                crypt_fn.restype = ctypes.c_char_p
+                with _LIBCRYPT_FALLBACK_LOCK:
+                    raw = crypt_fn(password_buffer, setting_bytes)
+        except (AttributeError, OSError, TypeError, ctypes.ArgumentError) as exc:
+            raise PasswordUpdateError("调用 libcrypt.so.1 crypt_r/crypt 失败") from exc
+
+        if not raw:
+            raise PasswordUpdateError("libcrypt.so.1 crypt_r/crypt 返回 NULL 空指针")
+        raw_bytes = bytes(raw)
+        if raw_bytes.startswith(b"*"):
+            raise PasswordUpdateError("libcrypt.so.1 拒绝所请求的哈希算法或盐参数")
+        try:
+            return raw_bytes.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise PasswordUpdateError("libcrypt.so.1 返回了非 ASCII 密码哈希") from exc
+    finally:
+        ctypes.memset(password_buffer, 0, ctypes.sizeof(password_buffer))
+        if workspace is not None:
+            ctypes.memset(ctypes.byref(workspace), 0, ctypes.sizeof(workspace))
 
 
 def _validate_libxcrypt_candidate(candidate: Path, cellar_root: Path) -> Path:
@@ -507,12 +660,7 @@ def _hash_password_mkpasswd(password: str, method: str, executable: str) -> str:
 def _hash_password_libxcrypt(password: str, method: str, path: Path) -> str:
     """Hash and verify via Homebrew libxcrypt reentrant APIs on macOS."""
     prefixes = {"sha-512": b"$6$", "yescrypt": b"$y$"}
-    try:
-        password_bytes = password.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise PasswordUpdateError("密码必须是可打印 ASCII 字符") from exc
-    if b"\x00" in password_bytes:
-        raise PasswordUpdateError("密码不能包含 NUL 字符")
+    password_bytes = _ascii_password_bytes(password)
 
     library = _load_libxcrypt(path)
     password_buffer = ctypes.create_string_buffer(password_bytes)
@@ -579,39 +727,241 @@ def _hash_password_libxcrypt(password: str, method: str, path: Path) -> str:
             ctypes.memset(buffer, 0, ctypes.sizeof(buffer))
 
 
+def _hash_password_passlib(password: str, handler) -> str:
+    """Hash and verify `$6$` SHA-512 crypt via `passlib.hash.sha512_crypt`."""
+    _ascii_password_bytes(password)
+    try:
+        output = handler.using(rounds=5000).hash(password)
+    except Exception as exc:
+        raise PasswordUpdateError("passlib 无法生成 SHA-512 crypt 密码哈希") from exc
+    output = _validate_backend_hash(output, "sha-512", "passlib")
+    try:
+        ok = bool(handler.verify(password, output))
+    except Exception:
+        ok = False
+    if not ok:
+        raise PasswordUpdateError("passlib 生成结果的反向校验失败")
+    return output
+
+
+def _try_hash_password_stdlib_crypt(password: str, crypt_mod) -> str | None:
+    """Try stdlib `crypt.crypt` for `$6$`; return None when OS `crypt` lacks SHA-512."""
+    _ascii_password_bytes(password)
+    salt = _random_crypt_salt()
+    setting = f"$6${salt}$"
+    try:
+        generated = crypt_mod.crypt(password, setting)
+    except Exception:
+        return None
+    if not isinstance(generated, str) or not generated.startswith(setting) or len(generated) <= len(setting):
+        return None
+    output = _validate_backend_hash(generated, "sha-512", "stdlib crypt")
+    verified = crypt_mod.crypt(password, output)
+    if not isinstance(verified, str) or not hmac.compare_digest(verified, output):
+        raise PasswordUpdateError("stdlib crypt 生成结果的反向校验失败")
+    return output
+
+
+def _hash_password_linux_libcrypt(password: str, library) -> str:
+    """Hash and verify `$6$` SHA-512 crypt via `libcrypt.so.1` (`crypt_r` / `crypt`)."""
+    password_bytes = _ascii_password_bytes(password)
+    salt = _random_crypt_salt()
+    setting_bytes = f"$6${salt}$".encode("ascii")
+    output = _call_posix_libcrypt(library, password_bytes, setting_bytes)
+    output = _validate_backend_hash(output, "sha-512", "libcrypt.so.1")
+    verified = _call_posix_libcrypt(library, password_bytes, output.encode("ascii"))
+    if not hmac.compare_digest(verified, output):
+        raise PasswordUpdateError("libcrypt.so.1 生成结果的反向校验失败")
+    return output
+
+
+def _try_hash_password_openssl(password: str, executable: str, *, salt: str | None = None) -> str | None:
+    """Try `openssl passwd -6 -salt <salt> -stdin`; return None if OpenSSL/LibreSSL lacks `-6`."""
+    _ascii_password_bytes(password)
+    eff_salt = salt if salt is not None else _random_crypt_salt()
+    command = [executable, "passwd", "-6", "-salt", eff_salt, "-stdin"]
+    try:
+        completed = subprocess.run(
+            command,
+            input=password + "\n",
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    output = _validate_backend_hash(completed.stdout.strip(), "sha-512", "openssl")
+    if salt is None:
+        verify_out = _try_hash_password_openssl(password, executable, salt=eff_salt)
+        if verify_out is None or not hmac.compare_digest(verify_out, output):
+            raise PasswordUpdateError("openssl 生成结果的反向校验失败")
+    return output
+
+
 def _missing_hash_backend_error() -> PasswordUpdateError:
     return PasswordUpdateError(
         "未找到可用密码哈希后端：Ubuntu 24.04 请安装 whois 包提供的 "
-        "mkpasswd；macOS 请运行 brew install libxcrypt"
+        "mkpasswd（SHA-512 亦支持离线 libcrypt.so.1 / passlib / openssl）；"
+        "macOS 请运行 brew install libxcrypt"
     )
 
 
+def _select_sha512_fallback_backend() -> tuple[str, object] | None:
+    """Resolve an offline SHA-512 `$6$` backend when `mkpasswd` and Homebrew `libxcrypt` are absent."""
+    passlib_handler = _passlib_sha512_crypt()
+    if passlib_handler is not None:
+        return ("passlib", passlib_handler)
+    crypt_mod = _stdlib_crypt_module()
+    if crypt_mod is not None:
+        probe = _try_hash_password_stdlib_crypt("http-mkpasswd-capability-probe", crypt_mod)
+        if probe is not None:
+            return ("stdlib-crypt", crypt_mod)
+    linux_lib = _load_linux_libcrypt()
+    if linux_lib is not None:
+        return ("libcrypt.so.1", linux_lib)
+    openssl_exe = _openssl_executable()
+    if openssl_exe is not None:
+        probe = _try_hash_password_openssl("http-mkpasswd-capability-probe", openssl_exe)
+        if probe is not None:
+            return (openssl_exe, openssl_exe)
+    return None
+
+
 def hash_password(password: str, method: str) -> str:
-    """Hash with preferred mkpasswd or the fixed macOS Homebrew libxcrypt."""
+    """Hash with preferred mkpasswd, Homebrew libxcrypt, or offline SHA-512 `$6$` fallbacks."""
     if method not in {"sha-512", "yescrypt"}:
         raise PasswordUpdateError(f"不支持的密码哈希算法: {method}")
     executable = _mkpasswd_executable()
     if executable:
         return _hash_password_mkpasswd(password, method, executable)
     library_path = _homebrew_libxcrypt_path()
-    if library_path is None:
-        raise _missing_hash_backend_error()
-    return _hash_password_libxcrypt(password, method, library_path)
+    if library_path is not None:
+        return _hash_password_libxcrypt(password, method, library_path)
+    if method == "sha-512":
+        passlib_handler = _passlib_sha512_crypt()
+        if passlib_handler is not None:
+            return _hash_password_passlib(password, passlib_handler)
+        crypt_mod = _stdlib_crypt_module()
+        if crypt_mod is not None:
+            out = _try_hash_password_stdlib_crypt(password, crypt_mod)
+            if out is not None:
+                return out
+        linux_lib = _load_linux_libcrypt()
+        if linux_lib is not None:
+            return _hash_password_linux_libcrypt(password, linux_lib)
+        openssl_exe = _openssl_executable()
+        if openssl_exe is not None:
+            out = _try_hash_password_openssl(password, openssl_exe)
+            if out is not None:
+                return out
+    raise _missing_hash_backend_error()
+
+
+def verify_password(password: str, expected_hash: str) -> bool:
+    """Constant-time verification of `password` against a `$6$` SHA-512 or `$y$` yescrypt hash."""
+    password_bytes = _ascii_password_bytes(password)
+    if not isinstance(expected_hash, str):
+        raise PasswordUpdateError("预期密码哈希必须是字符串")
+    if expected_hash.startswith("$6$"):
+        method = "sha-512"
+    elif expected_hash.startswith("$y$"):
+        method = "yescrypt"
+    else:
+        raise PasswordUpdateError("仅支持校验 $6$ (SHA-512 crypt) 或 $y$ (yescrypt) 密码哈希")
+    expected = _validate_backend_hash(expected_hash, method, "expected_hash")
+
+    library_path = _homebrew_libxcrypt_path()
+    if library_path is not None:
+        library = _load_libxcrypt(library_path)
+        pw_buf = ctypes.create_string_buffer(password_bytes)
+        ws_buf = ctypes.create_string_buffer(LIBXCRYPT_WORKSPACE_SIZE)
+        try:
+            computed_raw = library.crypt_rn(pw_buf, expected.encode("ascii"), ws_buf, LIBXCRYPT_WORKSPACE_SIZE)
+            computed = bytes(computed_raw).decode("ascii") if computed_raw else ""
+        except (UnicodeDecodeError, TypeError):
+            computed = ""
+        finally:
+            ctypes.memset(pw_buf, 0, ctypes.sizeof(pw_buf))
+            ctypes.memset(ws_buf, 0, ctypes.sizeof(ws_buf))
+        return hmac.compare_digest(computed, expected)
+
+    if method == "sha-512":
+        passlib_handler = _passlib_sha512_crypt()
+        if passlib_handler is not None:
+            try:
+                return bool(passlib_handler.verify(password, expected))
+            except Exception as exc:
+                raise PasswordUpdateError("passlib 校验密码哈希失败") from exc
+        crypt_mod = _stdlib_crypt_module()
+        if crypt_mod is not None:
+            try:
+                cand = crypt_mod.crypt(password, expected)
+            except Exception:
+                cand = None
+            if isinstance(cand, str) and cand.startswith("$6$"):
+                return hmac.compare_digest(cand, expected)
+
+    linux_lib = _load_linux_libcrypt()
+    if linux_lib is not None:
+        try:
+            computed = _call_posix_libcrypt(linux_lib, password_bytes, expected.encode("ascii"))
+        except PasswordUpdateError:
+            return False
+        return hmac.compare_digest(computed, expected)
+
+    if method == "sha-512":
+        body = expected[len("$6$"):]
+        salt_spec, _sep, _checksum = body.rpartition("$")
+        executable = _mkpasswd_executable()
+        if executable and salt_spec:
+            env = os.environ.copy()
+            env.pop("MKPASSWD_OPTIONS", None)
+            completed = subprocess.run(
+                [executable, "--method=sha-512", f"--salt={salt_spec}", "--password-fd=0"],
+                input=password + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            if completed.returncode == 0:
+                return hmac.compare_digest(completed.stdout.strip(), expected)
+        openssl_exe = _openssl_executable()
+        if openssl_exe and salt_spec and not salt_spec.startswith("rounds="):
+            cand = _try_hash_password_openssl(password, openssl_exe, salt=salt_spec)
+            if cand is not None:
+                return hmac.compare_digest(cand, expected)
+
+    raise _missing_hash_backend_error()
 
 
 def validate_hash_backend(sections: Iterable[str]) -> str:
     """Prove all selected methods before reading an operator secret."""
     selected = _selected_sections(sections)
+    methods = tuple(dict.fromkeys(HASH_METHODS[section][0] for section in selected))
     executable = _mkpasswd_executable()
     library_path = None if executable else _homebrew_libxcrypt_path()
-    if executable is None and library_path is None:
-        raise _missing_hash_backend_error()
-    methods = tuple(dict.fromkeys(HASH_METHODS[section][0] for section in selected))
+    backend_label: str | None = (
+        executable if executable is not None else (str(library_path) if library_path is not None else None)
+    )
+    if backend_label is None:
+        if "yescrypt" in methods:
+            raise _missing_hash_backend_error()
+        fallback = _select_sha512_fallback_backend()
+        if fallback is None:
+            raise _missing_hash_backend_error()
+        backend_label = fallback[0]
     for method in methods:
         # This fixed public value is only a capability probe. It verifies the
         # backend without touching an operator password or printing any hash.
         hash_password("http-mkpasswd-capability-probe", method)
-    return executable if executable is not None else str(library_path)
+    return backend_label
 
 
 def _read_regular_snapshot(path: Path) -> FileSnapshot:
@@ -755,25 +1105,39 @@ def update_global_file(
 
 
 def resolve_global_file(
-    value: str, *, root: Path = ROOT, day0: Path = DAY0,
+    value: str | None = None,
+    *,
+    root: Path = ROOT,
+    day0: Path | None = None,
+    caller_file: str | Path = __file__,
 ) -> Path:
-    """Resolve a project name/path to a safe, regular 01-global.yaml."""
+    """Resolve an explicit or active project (`REQ19` / `REQ23`) to a safe, regular 01-global.yaml."""
     root = Path(root).resolve(strict=True)
-    day0 = Path(day0).resolve(strict=True)
-    raw = Path(value).expanduser()
-    if raw.is_absolute():
-        candidate = raw
+    effective_day0 = Path(day0).resolve(strict=True) if day0 is not None else (root / "DAY0-Prepare").resolve(strict=True)
+    if value is None:
+        try:
+            candidate = project_loader.resolve_project_dir(
+                cli_project=None,
+                caller_file=caller_file,
+                http_root=root,
+            )
+        except project_loader.ProjectResolutionError as exc:
+            raise PasswordUpdateError(str(exc)) from exc
     else:
-        direct = root / raw
-        candidate = direct if direct.is_dir() else day0 / raw
+        raw = Path(value).expanduser()
+        if raw.is_absolute():
+            candidate = raw
+        else:
+            direct = root / raw
+            candidate = direct if direct.is_dir() else effective_day0 / raw
     try:
         project = candidate.resolve(strict=True)
-        project.relative_to(day0)
+        project.relative_to(effective_day0)
     except (OSError, ValueError) as exc:
         raise PasswordUpdateError(
-            f"项目必须位于 {day0} (DAY0-Prepare) 下: {candidate}"
+            f"项目必须位于 {effective_day0} (DAY0-Prepare) 下: {candidate}"
         ) from exc
-    if project == day0 or project.name == "template" or not project.is_dir():
+    if project == effective_day0 or project.name == "template" or not project.is_dir():
         raise PasswordUpdateError(f"不是可更新的 DAY0 项目目录: {project}")
     devices = project / DEVICES_FILENAME
     try:
@@ -841,18 +1205,24 @@ def _hashes_for_sections(
 
 
 def rotate_project_passwords(
-    project: str | Path,
+    project: str | Path | None = None,
     *,
     platform: str = "all",
     same_password: bool = False,
     dry_run: bool = False,
     root: Path = ROOT,
-    day0: Path = DAY0,
+    day0: Path | None = DAY0,
+    caller_file: str | Path = __file__,
     lock_already_held: bool = False,
     reader=None,
 ) -> UpdateResult:
     """Prompt, hash, and update one project for the CLI or the load workflow."""
-    global_file = resolve_global_file(str(project), root=root, day0=day0)
+    global_file = resolve_global_file(
+        None if project is None else str(project),
+        root=root,
+        day0=day0,
+        caller_file=caller_file,
+    )
     sections = _sections_from_platform(platform)
     # Reject missing fields, duplicate keys, aliases, or incompatible NVOS
     # hardening before asking the operator to disclose any password.
@@ -886,35 +1256,59 @@ def rotate_project_passwords(
         hashes.clear()
 
 
+def selected_cli_project(args: argparse.Namespace) -> str | None:
+    """Return the resolved CLI project selector (`-p/--project` or positional `project_pos`, else None)."""
+    flag_val = getattr(args, "project", None)
+    pos_val = getattr(args, "project_pos", None)
+    return flag_val if flag_val is not None else pos_val
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description=(
             "交互式生成 Cumulus SHA-512 crypt 与 NVOS yescrypt 密码哈希，"
             "并原子更新项目 01-global.yaml"
         ),
     )
-    parser.add_argument(
-        "project",
-        help="DAY0-Prepare 下的项目名，或项目目录路径",
+    proj_group = parser.add_mutually_exclusive_group()
+    cli_args.add_project_arg(parser, dest="project", mutex_group=proj_group)
+    proj_group.add_argument(
+        "project_pos",
+        nargs="?",
+        default=None,
+        metavar="project",
+        type=cli_args._non_empty_expr("project"),
+        help=(
+            "可选历史位置参数：DAY0-Prepare 下的项目名或项目目录路径。"
+            "取值格式：非空字符串。未传时按三级优先级读取同目录 project-files 或 DAY0-Prepare/activate-project。"
+            "约束：严禁与 -p / --project 同时传入。"
+        ),
     )
     parser.add_argument(
         "--platform",
-        choices=("all", "cumulus", "ib", "nvl", "nvos"),
+        choices=("all", "cumulus", "eth", "spx", "ib", "nvl", "nvos"),
         default="all",
         help=(
-            "更新范围；默认 all，分别提示 Cumulus、NVOS IB、NVOS NVLink "
-            "三套密码；nvos 同时选择 IB 和 NVLink"
+            "指定密码哈希更新平台范围。可选值：all（Cumulus+IB+NVLink 全部）、cumulus/eth/spx（Cumulus Linux 共享 eth AAA）、"
+            "ib（NVOS IB）、nvl（NVOS NVLink）、nvos（同时选择 IB 与 NVLink）。默认值：all。"
+            "约束：单平台选择不可配合 --same-password。"
         ),
     )
     parser.add_argument(
         "--same-password",
         action="store_true",
-        help="为所选多个系统只提示一次，并使用同一个明文密码",
+        help=(
+            "为所选多个交换机系统只交互输入一次明文密码并分别独立加盐生成哈希。取值格式：布尔开关。"
+            "默认关闭（按每个系统分别提示输入）。约束：仅当所选平台包含 2 个及以上系统时可用。"
+        ),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="完成输入、哈希与 YAML 校验，但不写文件",
+        help=(
+            "完成项目定位、密码策略校验、哈希生成自检与 YAML AST 校验，但不修改磁盘文件。取值格式：布尔开关。"
+            "默认关闭。约束：不停服、不覆盖 01-global.yaml。"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -923,6 +1317,8 @@ def _sections_from_platform(platform: str) -> tuple[str, ...]:
     selections = {
         "all": SECTION_ORDER,
         "cumulus": ("eth",),
+        "eth": ("eth",),
+        "spx": ("eth",),
         "ib": ("ib",),
         "nvl": ("nvl",),
         "nvos": ("ib", "nvl"),
@@ -937,7 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         result = rotate_project_passwords(
-            args.project,
+            selected_cli_project(args),
             platform=args.platform,
             same_password=args.same_password,
             dry_run=args.dry_run,

@@ -30,12 +30,15 @@ UFMS = {
 }
 MGMT = ("mgmt01.example.test", "198.51.101.140", "02:00:00:00:03:01")
 VIP = "198.51.101.133"
+RAW_PINNED_PATH = 'export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
 PINNED_PATH = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-# The owner timing (wait a minute, then every 5 s), shortened in the staged copy only.
-TIMING = {"RETRIEVE_FIRST_WAIT=60": "RETRIEVE_FIRST_WAIT=1", "RETRIEVE_POLL=5 ": "RETRIEVE_POLL=1 ",
+# The owner timing (v3.1.22 REQ16: 15 s / 10 s for switches & UFM info), shortened in the staged copy only.
+TIMING = {"DEFAULT_RETRIEVE_FIRST_WAIT = 15": "DEFAULT_RETRIEVE_FIRST_WAIT = 1",
+          "DEFAULT_RETRIEVE_POLL = 10": "DEFAULT_RETRIEVE_POLL = 1",
           # owner 2026-10-22: 5 minutes / 30 s / 17 minutes for ibdiagnet and iblinkinfo
-          "UFM_IBDIAG_FIRST_WAIT=300": "UFM_IBDIAG_FIRST_WAIT=1", "UFM_IBDIAG_POLL=30": "UFM_IBDIAG_POLL=1",
-          "UFM_IBDIAG_WAIT=1020": "UFM_IBDIAG_WAIT=60"}
+          "DEFAULT_UFM_IBDIAG_FIRST_WAIT = 300": "DEFAULT_UFM_IBDIAG_FIRST_WAIT = 1",
+          "DEFAULT_UFM_IBDIAG_POLL = 30": "DEFAULT_UFM_IBDIAG_POLL = 1",
+          "DEFAULT_UFM_IBDIAG_WAIT = 1020": "DEFAULT_UFM_IBDIAG_WAIT = 60"}
 
 _CUSTODY_FD = "FAKE_UFM_CUSTODY_FD"
 _REMOTE_CLEANUP_SECONDS = 10
@@ -214,7 +217,11 @@ class _RemoteSessionCustodian:
         release_reader = release_writer = writer_reader = writer = None
         try:
             size, = struct.unpack("!I", _receive_exact(request, 4))
-            if not 0 < size <= os.sysconf("SC_ARG_MAX"):
+            try:
+                arg_max = os.sysconf("SC_ARG_MAX")
+            except PermissionError:
+                arg_max = 262144
+            if not 0 < size <= arg_max:
                 raise RuntimeError("invalid synthetic UFM request size")
             payload = json.loads(_receive_exact(request, size))
             command, cwd, env = payload["command"], Path(payload["cwd"]), payload["env"]
@@ -436,13 +443,16 @@ class UfmCronCase(unittest.TestCase):
                             f'if [ "$#" -eq 0 ]; then set -- {template}; fi\n'
                             'exec /usr/bin/mktemp "$@"\n')
         source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        self.assertEqual(source.count(PINNED_PATH), 1)
+        self.assertEqual(source.count(RAW_PINNED_PATH), 1)
         staged = self.mkdir("ethernet/monitor") / "cron.sh"
-        source = source.replace(PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={self.bin}:"))
-        for line, short in TIMING.items():
-            self.assertEqual(source.count(line), 1, line)
-            source = source.replace(line, short)
+        source = source.replace(RAW_PINNED_PATH, PINNED_PATH.replace("PATH=", f"PATH={self.bin}:"))
         staged.write_text(source, encoding="utf-8")
+        staged.chmod(0o755)
+        coll_src = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
+        for line, short in TIMING.items():
+            self.assertEqual(coll_src.count(line), 1, line)
+            coll_src = coll_src.replace(line, short)
+        self.write_exec(self.mkdir("monitor") / "collector-cron.py", coll_src)
         monitor = self.mkdir("infiniband/monitor")
         (monitor / "cron.sh").symlink_to("../../ethernet/monitor/cron.sh")
         # the page generator cron.sh calls at the end: records how it was called
@@ -456,7 +466,10 @@ class UfmCronCase(unittest.TestCase):
         shutil.copy(ROOT / "infiniband/monitor/ufm-ibdiagnet.sh", monitor / "ufm-ibdiagnet.sh")
         # the IB closed loop: the real post-collect, a stand-in analyzer, the setup output link and a CVT
         shutil.copy(ROOT / "infiniband/monitor/post-collect.py", monitor / "post-collect.py")
-        for module in ("log_rotation.py", "collection_archive.py"):   # cronjob.log and the data retention
+        for module in (
+            "log_rotation.py", "collection_archive.py", "cli_args.py", "devices_csv.py",
+            "device_identity.py", "hostname_ranges.py", "project_contract.py", "project_pointer.py",
+        ):
             shutil.copy(ROOT / "tools" / module, self.mkdir("tools") / module)
         self.analyzed = self.root / "analyzed.jsonl"
         tool = self.mkdir("tools/ibdiagnet-analyze-tool")
@@ -1281,8 +1294,11 @@ class UfmCronFabricModeAndRetentionTest(UfmCronCase):
         self.assertFalse(real.with_name("cronjob.log.1.gz").exists())
 
     def test_a_run_that_finds_the_previous_one_still_running_says_so_and_skips(self):
-        self.write_exec(self.bin / "flock", "#!/bin/sh\nexit 1\n")   # the lock is held
-        result = self.run_cron()
+        import fcntl
+        lock_path = self.root / "infiniband/monitor/cron.lock"
+        with open(lock_path, "w", encoding="utf-8") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_cron()
         self.assertEqual(result.returncode, 1)
         self.assertIn("上一轮采集仍在运行", result.stderr)
         self.assertIn("本轮跳过", result.stderr)

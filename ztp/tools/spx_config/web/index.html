@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Spectrum-X Fabric Studio</title><script src="/assets/preferences.js"></script><link rel="stylesheet" href="/assets/style.css"><link rel="stylesheet" href="/assets/clusters.css"><link rel="stylesheet" href="/assets/appearance.css"><link rel="stylesheet" href="/assets/air.css"><link rel="stylesheet" href="/assets/account.css"><link rel="stylesheet" href="/assets/air-topology.css"><script defer src="/assets/g6.min.js"></script><script defer src="/assets/air-topology.js"></script><script defer src="/assets/account.js"></script><script defer src="/assets/air.js"></script><link rel="stylesheet" href="/assets/site-network.css"><script defer src="/assets/site-choices.js"></script><script defer src="/assets/site-network.js"></script><script defer src="/assets/app.js"></script></head>
+<body>
+<aside class="sidebar">
+  <a class="brand nvidia-brand" href="/" aria-label="Fabric Studio 首页" data-i18n-aria-label="Fabric Studio 首页"><span class="nvidia-mark"><img src="/assets/nvidia-logo.svg" alt="NVIDIA" width="36" height="24"></span><span class="studio-name">FABRIC STUDIO</span></a>
+  <div class="workspace-label">SPECTRUM-X WORKSPACE</div>
+  <nav aria-label="主导航" data-i18n-aria-label="主导航">
+    <button class="nav-item" data-tab="clusters"><span class="nav-icon">◈</span><span data-i18n="Cluster 管理">Cluster 管理</span><span id="cluster-count" class="nav-count">0</span></button>
+    <button class="nav-item active" data-tab="design"><span class="nav-icon">▦</span><span data-i18n="E-W 规划">E-W 规划</span></button>
+    <button class="nav-item" data-tab="site-network"><span class="nav-icon" aria-hidden="true">▤</span><span data-i18n="Control 网络">Control 网络</span></button>
+    <button class="nav-item" data-tab="jobs"><span class="nav-icon">≡</span><span data-i18n="任务记录">任务记录</span><span id="job-count" class="nav-count">0</span></button>
+    <button class="nav-item" data-tab="baseline"><span class="nav-icon">◫</span><span data-i18n="历史基线">历史基线</span></button>
+    <button class="nav-item" data-tab="air"><span class="nav-icon">◇</span><span data-i18n="AIR 仿真">AIR 仿真</span></button>
+  </nav>
+  <div class="sidebar-note"><span class="local-dot"></span><span data-i18n="本地工作空间">本地工作空间</span><p class="fabric-context">Two-tier · IPv4 · L3EVPN</p></div>
+</aside>
+<main>
+  <header class="topbar"><span><span data-i18n="网络设计">网络设计 </span><span class="breadcrumb">/</span> Spectrum-X</span><div class="topbar-actions"><label class="language-control"><span class="sr-only" data-i18n="界面语言">界面语言</span><select id="language-select" aria-label="界面语言" data-i18n-aria-label="界面语言"><option value="zh">中文</option><option value="en">English</option></select></label><button class="button secondary theme-toggle" id="theme-toggle" type="button" aria-pressed="false"><span aria-hidden="true">◐</span><span id="theme-label">深色主题</span></button><span class="environment"><strong class="fabric-context">SN5610</strong> <span data-i18n="本地生成">本地生成</span></span></div></header>
+  <div id="message" class="message global-message" role="alert" hidden></div>
+  <section id="design-view" class="view">
+    <div class="page-heading"><div><div class="eyebrow">FABRIC DESIGN</div><h1 data-i18n="构建你的 Fabric">构建你的 Fabric</h1><p data-i18n="从集群规模到设备配置，沿用同一套地址与路由规则。">从集群规模到设备配置，沿用同一套地址与路由规则。</p></div><div class="heading-actions"><button class="button secondary" id="upload-btn" data-i18n="导入 YAML">导入 YAML</button><button class="button secondary" id="upload-lld-btn" data-i18n="导入 Excel LLD">导入 Excel LLD</button><button class="button secondary" id="save-yaml" data-i18n="导出 YAML">导出 YAML</button></div></div>
+    <input type="file" id="lld-file" accept=".xlsx" hidden><input type="file" id="yaml-file" accept=".yaml,.yml" hidden>
+    <section class="panel cluster-context" aria-label="当前 Cluster" data-i18n-aria-label="当前 Cluster">
+      <div class="cluster-context-heading"><h2><span data-i18n="当前 Cluster">当前 Cluster </span><span id="cluster-revision" class="tag">未保存</span></h2><span id="cluster-save-state">保存规划后保留版本历史；生成时自动保存。</span></div>
+      <div class="cluster-controls">
+        <label><span data-i18n="切换 Cluster">切换 Cluster</span><select id="active-cluster"><option value="" data-i18n="未保存的规划">未保存的规划</option></select></label>
+        <label><span data-i18n="Cluster 名称">Cluster 名称</span><input id="cluster-name" maxlength="80" placeholder="例如 SPX-Cluster-01" data-i18n-placeholder="例如 SPX-Cluster-01"></label>
+        <label><span data-i18n="说明">说明</span><input id="cluster-description" maxlength="2000" placeholder="可选：用途、机房或 SU 范围" data-i18n-placeholder="可选：用途、机房或 SU 范围"></label>
+        <button class="button primary" id="save-cluster" data-i18n="保存规划">保存规划</button>
+        <button class="button secondary" id="new-cluster" data-i18n="新建 Cluster">新建 Cluster</button>
+        <button class="button secondary" id="cluster-history" data-i18n="版本历史">版本历史</button>
+      </div>
+    </section>
+    <div class="design-layout">
+    <div class="design-main">
+      <div class="editor-toolbar"><div class="segmented" role="group" aria-label="输入方式" data-i18n-aria-label="输入方式"><button id="form-mode" class="selected" data-i18n="参数表单">参数表单</button><button id="yaml-mode" data-i18n="YAML 编辑">YAML 编辑</button></div><label class="preset-label"><span data-i18n="模板">模板</span><select id="preset"><option value="current" data-i18n="当前四 Plane 规划">当前四 Plane 规划</option><option value="small" data-i18n="小规模验证示例">小规模验证示例</option></select></label></div>
+      <form id="design-form">
+        <section class="panel target-panel"><div class="section-heading"><div><h2 data-i18n="部署目标">部署目标</h2><p data-i18n="按 RA、设备平台和软件版本选择兼容的配置逻辑。">按 RA、设备平台和软件版本选择兼容的配置逻辑。</p></div><span class="tag">SUPPORTED</span></div><div class="fields three">
+<label><span data-i18n="RA 版本">RA 版本</span><select name="ra_version"><option value="2.3.2">2.3.2</option></select></label>
+<label><span data-i18n="GPU 平台">GPU 平台</span><select name="platform"><option value="GB300">GB300</option></select></label>
+<label><span data-i18n="交换机型号">交换机型号</span><select name="model"><option value="SN5610">SN5610</option></select></label>
+<label><span data-i18n="Cumulus 版本">Cumulus 版本</span><select name="cumulus_version"><option value="5.18.3">5.18.3</option><option value="5.18.2">5.18.2</option></select></label>
+<label><span data-i18n="网络模式">网络模式</span><select name="network_mode"><option value="l3evpn">L3EVPN</option><option value="pure_l3">Pure L3</option></select></label>
+<label><span data-i18n="Underlay 地址族">Underlay 地址族</span><select name="underlay_address_family"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option></select></label>
+<label><span data-i18n="Overlay 地址族">Overlay 地址族</span><select name="overlay_address_family"><option value="ipv4">IPv4</option><option value="ipv6" data-i18n="IPv6（尚未实现）">IPv6（尚未实现）</option></select></label>
+<label><span data-i18n="Host–Leaf 地址族">Host–Leaf 地址族</span><select name="host_address_family"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option></select></label>
+</div><div class="inline-note"><span data-i18n="规划模板">规划模板</span>：<strong id="planning-template-name">GB300-2.3.2-L3EVPN-U-IPV4-O-IPV4</strong></div><div id="network-support-note" class="inline-note" aria-live="polite"></div></section>
+        <section class="panel"><div class="section-heading"><span class="section-number">01</span><div><h2 data-i18n="集群规模">集群规模</h2><p data-i18n="数量均按每个 Plane 计算，Host 为各 Plane 共享的物理节点。">数量均按每个 Plane 计算，Host 为各 Plane 共享的物理节点。</p></div><span class="tag">Two-tier</span></div>
+          <div class="fields three">
+            <label><span data-i18n="Plane 数">Plane 数</span><select name="plane_count"><option value="2" data-i18n="2 Plane">2 Plane</option><option value="4" data-i18n="4 Plane">4 Plane</option></select></label>
+            <label><span data-i18n="每 Plane SU 数">每 Plane SU 数</span><input name="su_count" type="number" min="1" max="64" required></label>
+            <label><span data-i18n="每 Plane Spine 数">每 Plane Spine 数</span><input name="spine_count" type="number" min="2" max="128" required></label>
+            <label><span data-i18n="每 SU Rail 数">每 SU Rail 数</span><input name="rail_count" type="number" min="1" max="4" required></label>
+            <label><span data-i18n="每 Rail Leaf 数">每 Rail Leaf 数</span><input name="leaves_per_rail" type="number" min="1" max="256" required></label>
+            <label><span data-i18n="每 Plane Leaf 总数">每 Plane Leaf 总数</span><input name="leaf_count" type="number" readonly><span class="field-help" data-i18n="SU × Rail × 每 Rail Leaf">SU × Rail × 每 Rail Leaf</span></label>
+            <label><span data-i18n="每 Leaf Host 数">每 Leaf Host 数</span><input name="hosts_per_leaf" type="number" min="1" max="128" placeholder="可选：按每台 Leaf 指定" data-i18n-placeholder="可选：按每台 Leaf 指定"><span class="field-help" id="host-count-hint"></span></label>
+            <label><span data-i18n="每 SU Host 数">每 SU Host 数</span><input name="hosts_per_su" type="number" min="1" max="128" required><span class="field-help" data-i18n="填写每 Leaf Host 数时自动计算；留空则按每 SU 均分。">填写每 Leaf Host 数时自动计算；留空则按每 SU 均分。</span></label>
+            <label><span data-i18n="每 Rack Host 数">每 Rack Host 数</span><input name="hosts_per_rack" type="number" min="1" max="128" required></label>
+
+          </div>
+        </section>
+        <section class="panel"><div class="section-heading"><span class="section-number">02</span><div><h2 data-i18n="端口与连接">端口与连接</h2><p data-i18n="Host 与交换机互联的 Breakout 可独立设置。">Host 与交换机互联的 Breakout 可独立设置。</p></div></div>
+          <div class="fields three">
+            <label><span data-i18n="Host 下联 Breakout">Host 下联 Breakout</span><select name="host_breakout"><option value="2">2 × 400G</option><option value="4">4 × 200G</option></select></label>
+            <label><span data-i18n="Leaf–Spine Breakout">Leaf–Spine Breakout</span><select name="fabric_breakout"><option value="2">2 × 400G</option><option value="4">4 × 200G</option></select></label>
+            <label><span data-i18n="Spine 下联物理端口">Spine 下联物理端口</span><select name="spine_downlink_ports"><option value="32">swp1–32</option><option value="64" data-i18n="swp1–64（全部）">swp1–64（全部）</option></select></label>
+            <label><span data-i18n="每对 Leaf–Spine 链路">每对 Leaf–Spine 链路</span><input name="links_per_pair" placeholder="auto" autocomplete="off"><span class="field-help" data-i18n="auto 或正整数">auto 或正整数</span></label>
+            <label><span data-i18n="Overlay Spine ID">Overlay Spine ID</span><input name="overlay_spines" placeholder="auto"><span class="field-help" data-i18n="auto 或两个 ID，如 0,1">auto 或两个 ID，如 0,1</span></label>
+            <label><span data-i18n="互联线缆长度">互联线缆长度</span><select name="interconnect_cable_length_status"><option value="unconfirmed" data-i18n="待确认">待确认</option><option value="within_100m" data-i18n="全部不超过 100m">全部不超过 100m</option><option value="over_100m" data-i18n="存在超过 100m 链路">存在超过 100m 链路</option></select></label>
+          </div>
+          <div class="inline-note" data-i18n="Leaf swp1–32 下联 Host，swp33–64 上联 Spine；同一 Plane 内全互联。">Leaf swp1–32 下联 Host，swp33–64 上联 Spine；同一 Plane 内全互联。</div>
+        </section>
+        <section class="panel"><div class="section-heading"><span class="section-number">03</span><div><h2 data-i18n="Tenant 与业务">Tenant 与业务</h2><p data-i18n="默认 Tenant 接收未被其他 Host ID 范围匹配的节点。">默认 Tenant 接收未被其他 Host ID 范围匹配的节点。</p></div><button type="button" class="text-button" id="add-tenant" data-i18n="＋ 添加 Tenant">＋ 添加 Tenant</button></div>
+          <div class="table-scroll"><table class="tenant-table"><thead><tr><th data-i18n="VRF 名称">VRF 名称</th><th>L3VNI</th><th data-i18n="Host 起始 ID">Host 起始 ID</th><th data-i18n="Host 结束 ID">Host 结束 ID</th><th data-i18n="默认">默认</th><th></th></tr></thead><tbody id="tenants"></tbody></table></div>
+        </section>
+        <details class="panel advanced"><summary><span data-i18n="编号与公共参数">编号与公共参数</span><span data-i18n="Loopback、ASN、ECMP、MAC 与 RoCE">Loopback、ASN、ECMP、MAC 与 RoCE</span></summary><div class="fields three">
+          <label><span data-i18n="Leaf ID 起始值">Leaf ID 起始值</span><input name="leaf_id_start" type="number" min="0" required></label>
+          <label><span data-i18n="Spine ID 起始值">Spine ID 起始值</span><input name="spine_id_start" type="number" min="0" max="127" required></label>
+          <label><span data-i18n="SU ID 起始值">SU ID 起始值</span><input name="su_id_start" type="number" min="0" max="63" required></label>
+          <label><span data-i18n="Loopback 偏移">Loopback 偏移</span><input name="loopback_offset" type="number" min="0" max="16382" required></label>
+          <label><span data-i18n="管理 IPv4 网段">管理 IPv4 网段</span><input name="management_subnet" placeholder="192.168.100.0/22" autocomplete="off"><span class="field-help" data-i18n="留空使用 DHCP；静态地址按 Loopback 顺序分配。">留空使用 DHCP；静态地址按 Loopback 顺序分配。</span></label>
+          <label><span data-i18n="管理网关">管理网关</span><input name="management_gateway" placeholder="192.168.100.1" autocomplete="off"><span class="field-help" data-i18n="与网段同时填写；支持在 LLD Switches 逐台覆盖。">与网段同时填写；支持在 LLD Switches 逐台覆盖。</span></label>
+          <label><span data-i18n="Host–Leaf 网段">Host–Leaf 网段</span><input name="host_address_pool" autocomplete="off" spellcheck="false"><span class="field-help" data-i18n="留空使用默认网段">留空使用默认网段</span></label>
+          <label><span data-i18n="Leaf–Spine 网段">Leaf–Spine 网段</span><input name="fabric_address_pool" autocomplete="off" spellcheck="false"><span class="field-help" data-i18n="留空使用默认网段">留空使用默认网段</span></label>
+          <label><span data-i18n="Loopback 网段">Loopback 网段</span><input name="loopback_pool" autocomplete="off" spellcheck="false"><span class="field-help" data-i18n="留空使用默认网段">留空使用默认网段</span></label>
+          <label><span data-i18n="每 Plane Loopback 子网前缀长度">每 Plane Loopback 子网前缀长度</span><input name="loopback_plane_prefix" type="number" min="1" max="30" step="1" placeholder="24"><span class="field-help" data-i18n="留空按全局顺序分配；填写后从 Loopback 总网段为每个 Plane 划分子网。">留空按全局顺序分配；填写后从 Loopback 总网段为每个 Plane 划分子网。</span></label>
+          <label><span data-i18n="Underlay ECMP">Underlay ECMP</span><select name="bgp_multipaths" required><option value="64">64</option><option value="128">128</option><option value="256">256</option></select><span class="field-help" data-i18n="默认按上联数量计算；修改 ECMP 时两处同步。">默认按上联数量计算；修改 ECMP 时两处同步。</span></label>
+          <label><span data-i18n="Tenant ECMP">Tenant ECMP</span><select name="tenant_bgp_multipaths" required><option value="64">64</option><option value="128">128</option><option value="256">256</option></select><span class="field-help" data-i18n="默认使用本设备 Underlay ECMP 的实际值。">默认使用本设备 Underlay ECMP 的实际值。</span></label>
+          <label><span data-i18n="Fabric MTU">Fabric MTU</span><input name="mtu" type="number" min="1500" max="9216" required></label>
+          <label><span data-i18n="Overlay TTL">Overlay TTL</span><input name="overlay_ttl" type="number" min="2" max="255" required></label>
+          <label><span data-i18n="NTP 服务器">NTP 服务器</span><input name="ntp_servers" placeholder="多个地址以逗号分隔" data-i18n-placeholder="多个地址以逗号分隔"></label>
+          <label class="checkbox-label"><input name="roce_enabled" type="checkbox"><span data-i18n="启用 RoCE">启用 RoCE</span></label>
+          <label class="checkbox-label"><input name="bgp_lldp_enabled" type="checkbox"><span data-i18n="启用 BGP–LLDP">启用 BGP–LLDP</span></label>
+          <label class="checkbox-label"><input name="telemetry_enabled" type="checkbox"><span data-i18n="包含 Telemetry 配置">包含 Telemetry 配置</span></label>
+          <label class="checkbox-label"><input name="mac_enabled" type="checkbox"><span data-i18n="生成静态 MAC 规划">生成静态 MAC 规划</span></label>
+        </div></details>
+        <details class="panel advanced" id="naming-panel"><summary><span data-i18n="设备命名模板">设备命名模板</span><span data-i18n="按角色定义，支持单设备覆盖">按角色定义，支持单设备覆盖</span></summary>
+          <p class="naming-description" data-i18n="模板留空沿用默认规则；单设备改名优先于模板。命名不改变设备 ID、IP、ASN 或 MAC。">模板留空沿用默认规则；单设备改名优先于模板。命名不改变设备 ID、IP、ASN 或 MAC。</p>
+          <h3 data-i18n="自定义命名变量">自定义命名变量</h3>
+          <p class="field-help" data-i18n="填写 site、cluster_code 等固定值；值留空时不保存。设备编号由拓扑自动计算。">填写 site、cluster_code 等固定值；值留空时不保存。设备编号由拓扑自动计算。</p>
+          <div class="table-scroll"><table class="naming-variable-table"><thead><tr><th data-i18n="命名变量">命名变量</th><th data-i18n="变量值">变量值</th><th data-i18n="操作">操作</th></tr></thead><tbody id="naming-variables"></tbody></table></div>
+          <button type="button" class="text-button" id="add-naming-variable" data-i18n="＋ 添加命名变量">＋ 添加命名变量</button>
+          <p class="field-help" data-i18n="支持 {name}、{id:02d} 补零，以及 {plane_id+1}、{host_in_rack+1:02d} 编号偏移。先偏移再补零，仅影响名称；点击下方变量可插入模板。">支持 {name}、{id:02d} 补零，以及 {plane_id+1}、{host_in_rack+1:02d} 编号偏移。先偏移再补零，仅影响名称；点击下方变量可插入模板。</p>
+          <div class="naming-template-grid">
+            <div class="naming-template-field"><label><span data-i18n="Host 命名模板">Host 命名模板</span><textarea name="naming_template_host" rows="2" maxlength="256" spellcheck="false" placeholder="gb-su{su_id:02d}-r{rack_id:02d}-h{host_in_rack:02d}"></textarea><span class="field-help" data-i18n="rack_id 是 SU 内机柜编号。global_rack_id 按 SU 顺序在整个 Cluster 内从 0 连续编号。">rack_id 是 SU 内机柜编号。global_rack_id 按 SU 顺序在整个 Cluster 内从 0 连续编号。</span></label><div class="naming-fields" id="naming-fields-host"></div></div>
+            <div class="naming-template-field"><label><span data-i18n="Leaf 命名模板">Leaf 命名模板</span><textarea name="naming_template_leaf" rows="2" maxlength="256" spellcheck="false" placeholder="leaf-p{plane_id}-su{su_id:02d}-r{rail_id}-{leaf_in_rail}"></textarea><span class="field-help" data-i18n="rail_id 是 Rail 编号，leaf_in_rail 是该 Rail 内的 Leaf 序号。">rail_id 是 Rail 编号，leaf_in_rail 是该 Rail 内的 Leaf 序号。</span></label><div class="naming-fields" id="naming-fields-leaf"></div></div>
+            <div class="naming-template-field"><label><span data-i18n="Spine 命名模板">Spine 命名模板</span><textarea name="naming_template_spine" rows="2" maxlength="256" spellcheck="false" placeholder="spine-p{plane_id}-s{spine_id:02d}"></textarea></label><div class="naming-fields" id="naming-fields-spine"></div></div>
+            <div class="naming-template-field"><label><span data-i18n="Super Spine 命名模板（预留）">Super Spine 命名模板（预留）</span><textarea name="naming_template_superspine" rows="2" maxlength="256" spellcheck="false" placeholder="ssp-p{plane_id}-g{ssp_group_id:02d}-s{superspine_id:02d}"></textarea><span class="field-help" data-i18n="可保存命名规则；当前 Three-tier 尚未实现，不生成 Super Spine 设备。">可保存命名规则；当前 Three-tier 尚未实现，不生成 Super Spine 设备。</span></label><div class="naming-fields" id="naming-fields-superspine"></div></div>
+          </div>
+          <div class="naming-preview-actions"><button type="button" class="button secondary" id="preview-naming" data-i18n="更新命名预览">更新命名预览</button><button type="button" class="text-button" id="reset-naming-templates" data-i18n="恢复默认命名模板">恢复默认命名模板</button></div>
+          <p id="naming-preview-status" role="status" aria-live="polite"></p><div id="naming-preview-error" class="message" role="alert" hidden></div>
+          <div class="table-scroll" id="naming-preview-table" hidden><table><thead><tr><th data-i18n="角色">角色</th><th data-i18n="固定设备标识">固定设备标识</th><th data-i18n="模板生成名">模板生成名</th><th data-i18n="最终设备名称">最终设备名称</th><th data-i18n="来源">来源</th></tr></thead><tbody id="naming-preview-rows"></tbody></table></div>
+          <p class="field-help" id="naming-override-count" hidden></p><p class="field-help" id="naming-ssp-example" hidden></p>
+        </details>
+        <details class="panel advanced"><summary><span data-i18n="账号与公共命令">账号与公共命令</span><span data-i18n="可选，合并到生成文件">可选，合并到生成文件</span></summary>
+          <div class="fields three">
+            <label class="checkbox-label"><input name="login_enabled" type="checkbox"><span data-i18n="配置本地登录密码">配置本地登录密码</span></label>
+            <label><span data-i18n="登录用户名">登录用户名</span><input name="login_username" maxlength="32" autocomplete="off" placeholder="cumulus"></label>
+            <label><span data-i18n="新登录密码">新登录密码</span><input name="login_password" type="password" autocomplete="new-password" minlength="6" maxlength="256"><span id="login-password-status" class="field-help" role="status"></span></label>
+          </div>
+          <p class="field-help" data-i18n="登录用户使用 system-admin 角色；密码保存为哈希。留空保留已保存的密码，支持单设备覆盖。">登录用户使用 system-admin 角色；密码保存为哈希。留空保留已保存的密码，支持单设备覆盖。</p>
+          <button type="button" id="clear-login-password" class="text-button" data-i18n="清除公共密码设置">清除公共密码设置</button>
+          <div class="fields">
+            <label class="checkbox-label"><input name="common_nv_set_enabled" type="checkbox"><span data-i18n="追加公共 nv set 命令">追加公共 nv set 命令</span></label>
+            <label><span data-i18n="公共 nv set 命令">公共 nv set 命令</span><textarea name="common_nv_set" rows="7" spellcheck="false" placeholder="nv set system date-time timezone Asia/Shanghai"></textarea></label>
+          </div>
+          <p class="field-help" data-i18n="每行一条完整 nv set，自动转换并合并到 NVUE YAML 和命令脚本；后写覆盖前写，无需配套脚本。不支持的命令会标出行号。">每行一条完整 nv set，自动转换并合并到 NVUE YAML 和命令脚本；后写覆盖前写，无需配套脚本。不支持的命令会标出行号。</p>
+        </details>
+      </form>
+      <section class="panel yaml-panel" id="yaml-panel" hidden><div class="yaml-heading"><h2 data-i18n="YAML 配置">YAML 配置</h2><span data-i18n="支持 defaults / roles / devices 完整参数">支持 defaults / roles / devices 完整参数</span></div><label class="sr-only" for="yaml-editor" data-i18n="YAML 配置内容">YAML 配置内容</label><textarea id="yaml-editor" spellcheck="false"></textarea></section>
+      <section class="panel generation-panel"><div class="section-heading"><span class="section-number">04</span><div><h2 data-i18n="选择输出范围">选择输出范围</h2><p data-i18n="样本沿用全局编号，后续全量生成不会改变地址。">样本沿用全局编号，后续全量生成不会改变地址。</p></div></div><div class="generation-row"><label><span data-i18n="输出范围">输出范围</span><select id="scope"><option value="sample" data-i18n="首个 SU 的 Leaf ＋ 1 台 Spine">首个 SU 的 Leaf ＋ 1 台 Spine</option><option value="plane" data-i18n="单个 Plane 全部设备">单个 Plane 全部设备</option><option value="all" data-i18n="所有 Plane 全量配置">所有 Plane 全量配置</option></select></label><label>Plane<select id="output-plane"><option value="0">Plane 0</option></select></label><button type="button" class="button secondary" id="validate-btn" data-i18n="校验规划">校验规划</button><button type="button" class="button primary" id="generate-btn"><span data-i18n="生成配置包">生成配置包 </span><span>↗</span></button></div><div class="output-description" data-i18n="输出 nv set、NVUE YAML、HTML LLD、IP / ASN、接线及 MAC 规划表。">输出 nv set、NVUE YAML、HTML LLD、IP / ASN、接线及 MAC 规划表。</div></section>
+      <section id="active-job" class="panel" aria-live="polite" hidden></section>
+      <section class="panel device-panel"><div class="section-heading"><div><h2><span data-i18n="设备规划预览">设备规划预览 </span><span id="device-count" class="count-label"></span></h2><p data-i18n="Loopback 全集群唯一；对应位置的 Leaf ID 与 ASN 跨 Plane 相同。">Loopback 全集群唯一；对应位置的 Leaf ID 与 ASN 跨 Plane 相同。</p></div><input id="device-search" class="search" placeholder="搜索设备、IP 或 ASN" aria-label="搜索设备" data-i18n-placeholder="搜索设备、IP 或 ASN" data-i18n-aria-label="搜索设备"></div><div class="table-scroll"><table><thead><tr><th data-i18n="设备名称">设备名称</th><th data-i18n="角色">角色</th><th>Plane</th><th>SU / Rail</th><th>ASN</th><th>Loopback</th><th data-i18n="管理 IP">管理 IP</th><th data-i18n="管理网关">管理网关</th><th data-i18n="操作">操作</th></tr></thead><tbody id="device-rows"><tr><td colspan="9" class="empty" data-i18n="校验规划后显示设备清单">校验规划后显示设备清单</td></tr></tbody></table></div><div class="pagination"><span id="page-label"></span><div><button class="button small secondary" id="prev-page" data-i18n="上一页">上一页</button><button class="button small secondary" id="next-page" data-i18n="下一页">下一页</button></div></div></section>
+    </div>
+    <aside class="design-summary"><div class="summary-heading"><span data-i18n="设计总览">设计总览</span><span id="validation-state" class="validation-state">待校验</span></div><div class="summary-total"><strong id="total-devices">—</strong><span data-i18n="交换机 / 全集群">交换机 / 全集群</span></div><div class="summary-metrics"><div><strong id="total-leaves">—</strong><span data-i18n="Leaf">Leaf</span></div><div><strong id="total-spines">—</strong><span data-i18n="Spine">Spine</span></div><div><strong id="physical-hosts">—</strong><span data-i18n="物理 Host">物理 Host</span></div><div><strong id="exported-devices">—</strong><span data-i18n="本次输出">本次输出</span></div></div><div class="summary-section"><h3 data-i18n="单 Leaf 端口使用">单 Leaf 端口使用</h3><div class="usage-label"><span data-i18n="Host 下联">Host 下联</span><strong id="host-usage">—</strong></div><progress id="host-progress" max="128" value="0"></progress><div class="usage-label"><span data-i18n="Spine 上联">Spine 上联</span><strong id="uplink-usage">—</strong></div><progress id="uplink-progress" max="64" value="0"></progress><div class="bandwidth"><span data-i18n="下联 / 上联带宽">下联 / 上联带宽</span><strong id="bandwidth">—</strong></div></div><div class="summary-section"><h3 data-i18n="地址规划">地址规划</h3><div class="address-item"><span>Host–Leaf</span><code id="host-address-pool">—</code></div><div class="address-item"><span>Leaf–Spine</span><code id="fabric-address-pool">—</code></div><div class="address-item"><span>Loopback</span><code id="loopback-pool">—</code></div><div id="loopback-plane-subnets"></div><p class="summary-note"><span data-i18n="Host / P2P 跨 Plane 复用。">Host / P2P 跨 Plane 复用。</span><br><span data-i18n="Loopback、VTEP、RD 独立。">Loopback、VTEP、RD 独立。</span></p></div><div class="summary-section warnings" id="warnings"></div><p class="summary-footer" data-i18n="配置在本地离线生成。设备端验证仍需在匹配版本的实验环境完成。">配置在本地离线生成。设备端验证仍需在匹配版本的实验环境完成。</p></aside>
+    </div>
+  </section>
+  <section id="clusters-view" class="view" hidden><div class="page-heading"><div><div class="eyebrow">CLUSTER WORKSPACE</div><h1 data-i18n="Cluster 管理">Cluster 管理</h1><p data-i18n="独立保存每个集群的规划、版本与生成记录。">独立保存每个集群的规划、版本与生成记录。</p></div><button class="button primary" id="create-cluster-btn" data-i18n="＋ 创建 Cluster">＋ 创建 Cluster</button></div>
+    <p class="cluster-address-note" data-i18n="Cluster 之间独立规划。需要互通时，请分别设置 SU、Spine ID 和 Loopback 偏移。">Cluster 之间独立规划。需要互通时，请分别设置 SU、Spine ID 和 Loopback 偏移。</p>
+    <div id="clusters-list" class="cluster-list"></div>
+    <section id="cluster-history-panel" class="panel" hidden><div class="section-heading"><div><h2 id="history-title">规划版本历史</h2><p data-i18n="恢复旧版会创建新版本，已有版本和生成文件继续保留。">恢复旧版会创建新版本，已有版本和生成文件继续保留。</p></div></div><div class="table-scroll"><table><thead><tr><th data-i18n="版本">版本</th><th data-i18n="保存时间">保存时间</th><th data-i18n="名称 / 规模">名称 / 规模</th><th data-i18n="来源">来源</th><th data-i18n="操作">操作</th></tr></thead><tbody id="revision-rows"></tbody></table></div><div id="revision-preview" hidden><h3 id="revision-preview-title"></h3><pre id="revision-yaml"></pre></div></section>
+  </section>
+  <section id="jobs-view" class="view" hidden><div class="page-heading"><div><div class="eyebrow">GENERATION HISTORY</div><h1 data-i18n="任务记录">任务记录</h1><p data-i18n="每次生成固定到对应 Cluster 版本，输入和输出持续保留。">每次生成固定到对应 Cluster 版本，输入和输出持续保留。</p></div><button class="button secondary" id="refresh-jobs" data-i18n="刷新">刷新</button></div><div class="history-toolbar"><label>Cluster<select id="job-cluster-filter"><option value="" data-i18n="所有 Cluster 与历史任务">所有 Cluster 与历史任务</option><option value="unassigned" data-i18n="未归属的历史任务">未归属的历史任务</option></select></label><span id="job-history-count"></span></div>
+    <div class="jobs-bulk-actions"><label class="job-select-all"><input type="checkbox" id="select-all-jobs"><span data-i18n="全选筛选结果（所有页）">全选筛选结果（所有页）</span></label><span id="selected-job-count" role="status" aria-live="polite"></span><button type="button" class="text-button" id="clear-job-selection" data-i18n="清除选择" disabled>清除选择</button><button type="button" class="button danger" id="delete-selected-jobs" disabled></button></div>
+    <div id="jobs-list" class="job-list"></div><div class="pagination"><span id="jobs-page-label"></span><div><button class="button small secondary" id="jobs-prev" data-i18n="上一页">上一页</button><button class="button small secondary" id="jobs-next" data-i18n="下一页">下一页</button></div></div></section>
+  <section id="baseline-view" class="view" hidden><div class="page-heading"><div><div class="eyebrow">PRESERVED VERSION</div><h1 data-i18n="历史基线">历史基线</h1><p data-i18n="Web 开发前的命令行版本与已完成的全量设计归档。">Web 开发前的命令行版本与已完成的全量设计归档。</p></div><span class="tag">v0.1.0-cli</span></div><div class="panel baseline-description"><h2 data-i18n="当前版本已独立保留">当前版本已独立保留</h2><p><code>main</code><span data-i18n="保存 CLI 基线，"> 保存 CLI 基线，</span><code>codex/web-ui</code><span data-i18n="用于 Web 开发。原始配置生成命令仍然可用。"> 用于 Web 开发。原始配置生成命令仍然可用。</span></p><div class="baseline-stats"><span><strong>4</strong> Plane</span><span><strong>416</strong> Leaf</span><span><strong>252</strong> Spine</span><span><strong>3,276</strong><span data-i18n="物理 Host"> 物理 Host</span></span></div><p data-i18n="以下为此前生成的审阅文件，不随表单修改更新。新任务提供精简 LLD 和可回导 Excel；以下旧文件继续作为历史基线保留。">以下为此前生成的审阅文件，不随表单修改更新。新任务提供精简 LLD 和可回导 Excel；以下旧文件继续作为历史基线保留。</p></div><div id="baseline-files" class="baseline-files"></div></section>
+  <section id="site-network-view" class="view" hidden>
+    <div class="message" id="site-error" role="alert" hidden></div>
+    <div id="site-directory">
+      <header class="page-heading">
+        <div><h1 data-i18n="Control 网络">Control 网络</h1></div>
+        <div class="heading-actions"><button id="site-import-new" type="button" class="button secondary" data-i18n="导入 Inventory">导入 Inventory</button><button id="site-new" type="button" class="button primary" data-i18n="新建站点">新建站点</button></div>
+      </header>
+      <section class="panel" id="site-directory-panel">
+        <div class="site-panel-head"><h2><span data-i18n="站点列表">站点列表</span> <span id="site-site-count" class="site-count"></span></h2>
+          <div class="heading-actions"><label class="site-search"><span class="sr-only" data-i18n="搜索站点名称">搜索站点名称</span><input id="site-directory-search" type="search" autocomplete="off" data-i18n-placeholder="搜索站点名称" placeholder="搜索站点名称"></label>
+            <select id="site-directory-filter" aria-label="校验状态" data-i18n-aria-label="校验状态">
+              <option value="" data-i18n="全部状态">全部状态</option>
+              <option value="succeeded" data-i18n="已通过">已通过</option>
+              <option value="pending" data-i18n="待校验">待校验</option>
+              <option value="active" data-i18n="校验中">校验中</option>
+              <option value="failed" data-i18n="失败">失败</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll" id="site-directory-table" data-i18n-aria-label="站点列表" aria-label="站点列表"></div>
+      </section>
+      <button id="site-show-legacy" type="button" class="text-button" data-i18n="查看旧版上传任务">查看旧版上传任务</button>
+    </div>
+    <div id="site-editor" hidden>
+      <div class="site-editor-heading">
+        <div class="site-banner">
+          <button id="site-back" type="button" class="text-button site-back" data-i18n="‹ 所有站点">‹ 所有站点</button>
+          <div id="site-search-box"><label class="site-search"><span class="sr-only" data-i18n="在站点内搜索设备、IP、VLAN…">在站点内搜索设备、IP、VLAN…</span><input id="site-global-search" type="search" autocomplete="off" data-i18n-placeholder="在站点内搜索设备、IP、VLAN…" placeholder="在站点内搜索设备、IP、VLAN…"></label>
+            <div id="site-search-results" hidden></div>
+          </div>
+        </div>
+        <header class="site-panel-head">
+          <div class="site-title"><h1 id="site-title"></h1><span id="site-revision" class="tag"></span>
+            <span id="site-current" aria-live="polite"></span>
+            <button id="site-return-latest" class="text-button" type="button" data-i18n="返回最新版" hidden>返回最新版</button>
+          </div>
+          <div id="site-actions" class="heading-actions">
+            <details id="site-files"><summary class="button secondary">Excel</summary><div>
+              <button id="site-import" type="button" class="button secondary" data-i18n="导入 Excel">导入 Excel</button>
+              <a id="site-lld" download class="button secondary" data-i18n="设计版 LLD">设计版 LLD</a>
+              <a id="site-customer-lld" download class="button secondary" data-i18n="客户版 LLD">客户版 LLD</a>
+              <small data-i18n="下载内容来自已保存的版本">下载内容来自已保存的版本</small>
+            </div></details>
+            <button id="site-save" type="button" class="button secondary" data-i18n="保存规划">保存规划</button><button id="site-validate" type="button" class="button secondary" data-i18n="校验整站">校验整站</button><button id="site-generate" type="button" class="button primary" data-i18n="生成整站配置">生成整站配置</button>
+          </div>
+        </header>
+        <nav class="site-tabs" id="site-sections" data-i18n-aria-label="Fabric 配置" aria-label="Fabric 配置" hidden>
+          <button type="button" data-site-section="overview" data-i18n="站点总览">站点总览</button>
+          <button type="button" data-site-section="inventory" data-i18n="交换机">交换机</button>
+          <button type="button" data-site-section="cabling" data-i18n="接线与端口">接线与端口</button>
+          <button type="button" data-site-section="networks" data-i18n="VLAN 与 VRF">VLAN 与 VRF</button>
+          <button type="button" data-site-section="routing" data-i18n="路由与策略">路由与策略</button>
+          <button type="button" data-site-section="profiles" data-i18n="公共配置">公共配置</button>
+          <button type="button" data-site-section="versions" data-i18n="版本管理">版本管理</button>
+          <button type="button" data-site-section="delivery" data-i18n="校验与交付">校验与交付</button>
+        </nav>
+      </div>
+      <nav id="site-subnav" data-i18n-aria-label="配置表" aria-label="配置表" hidden></nav>
+      <div id="site-overview" hidden></div>
+      <section id="site-policy" class="panel" hidden>
+        <div class="section-heading"><div><h2 data-i18n="站点默认与角色覆盖">站点默认与角色覆盖</h2></div></div>
+        <div class="site-table-toolbar"><label><span data-i18n="参数作用范围">参数作用范围</span><select id="site-policy-role"></select></label><div id="site-template-pin" aria-live="polite"></div>
+          <div class="heading-actions"><button id="site-template-save" class="button secondary" type="button" data-i18n="保存为模板">保存为模板</button><button id="site-template-upgrade" class="button secondary" type="button" data-i18n="预览模板升级">预览模板升级</button></div></div>
+        <form id="site-policy-form"><div class="site-fields" id="site-policy-fields"></div><div class="site-actions"><button class="button secondary" data-i18n="应用到草稿">应用到草稿</button></div></form>
+      </section>
+      <section class="panel" id="site-rules" hidden>
+        <h2 data-i18n="地址与 ASN 分配规则">地址与 ASN 分配规则</h2>
+          <form id="site-rules-form"><div class="site-fields"><label><span data-i18n="管理网段">管理网段</span><input name="management_pool" placeholder="192.0.2.0/24"></label>
+            <label><span data-i18n="IPv6 管理网段">IPv6 管理网段</span><input name="management_pool6" placeholder="2001:db8:1::/64"></label>
+            <label><span data-i18n="Loopback 地址池">Loopback 地址池</span><input name="loopback_pool" placeholder="198.51.100.0/24"></label>
+            <label><span data-i18n="起始 ASN">起始 ASN</span><input name="asn_start" type="number" min="1" max="4294967295"></label></div><div class="site-actions"><button class="button secondary" data-i18n="应用到草稿">应用到草稿</button></div>
+          </form>
+
+      </section>
+      <section id="site-settings-panel" class="panel" hidden><h2 data-i18n="站点设置">站点设置</h2><label><span data-i18n="设备组继承规则">设备组继承规则</span><textarea id="site-group-contract" rows="9" spellcheck="false"></textarea></label><label class="checkbox-label"><input id="site-descriptions" type="checkbox"><span data-i18n="接口描述包含对端端口">接口描述包含对端端口</span></label></section>
+      <section class="panel" id="site-table-panel" hidden>
+        <div class="site-panel-head"><h2 id="site-grid-title"></h2>
+          <div class="heading-actions"><button type="button" class="button small secondary" id="site-columns-toggle"></button><button id="site-paste" type="button" class="button small secondary" data-i18n="粘贴新行">粘贴新行</button><button id="site-add-row" type="button" class="button small primary" data-i18n="添加记录">添加记录</button></div>
+        </div>
+        <div class="site-table-toolbar">
+          <label class="site-search"><span class="sr-only" data-i18n="搜索当前表">搜索当前表</span><input id="site-table-filter" type="search" autocomplete="off" data-i18n-placeholder="搜索当前表" placeholder="搜索当前表"></label>
+          <label id="site-vrf-filter-label" hidden><span>VRF</span><select id="site-vrf-filter"></select></label>
+          <label id="site-role-filter-label" hidden><span data-i18n="设备角色">设备角色</span><select id="site-role-filter"></select></label>
+          <label id="site-device-filter-label" hidden><span data-i18n="交换机">交换机</span><select id="site-device-filter"></select></label>
+          <label id="site-subnet-filter-label" hidden><span data-i18n="管理网段">管理网段</span><input id="site-subnet-filter" placeholder="192.0.2.0/24"></label>
+          <button type="button" id="site-reset-filters" class="text-button" data-i18n="清空筛选">清空筛选</button>
+        </div>
+        <div id="site-grid-tools" class="site-grid-tools" hidden>
+          <label class="site-inline-check"><input id="site-select-filtered" type="checkbox"><span data-i18n="选择筛选结果">选择筛选结果</span></label>
+          <span id="site-row-count" aria-live="polite"></span>
+          <button type="button" id="site-bulk" class="button small secondary" data-i18n="批量编辑">批量编辑</button>
+          <button type="button" id="site-allocate" class="button small secondary" data-i18n="按规则分配">按规则分配</button>
+          <button type="button" id="site-clear-selected" class="text-button" data-i18n="清除选择">清除选择</button>
+        </div>
+        <div id="site-table" class="table-scroll site-scroll"></div>
+        <div class="pagination"><span id="site-page-count"></span><div><button type="button" id="site-prev" class="button small secondary" data-i18n="上一页">上一页</button><button type="button" id="site-next" class="button small secondary" data-i18n="下一页">下一页</button></div></div>
+      </section>
+      <section id="site-version-card" class="panel" hidden>
+        <div class="site-panel-head"><h2 data-i18n="版本管理">版本管理</h2><button id="site-rename" type="button" class="button small secondary" data-i18n="重命名站点">重命名站点</button></div>
+        <div class="site-table-toolbar"><label><span data-i18n="规划版本">规划版本</span><select id="site-version-picker"></select></label><label><span data-i18n="对比版本">对比版本</span><select id="site-compare-picker"></select></label><button type="button" id="site-compare" class="button secondary" data-i18n="查看差异">查看差异</button></div>
+        <div class="site-scroll table-scroll" id="site-version-list"></div>
+      </section>
+      <div id="site-delivery" hidden>
+        <section class="panel" id="site-report" hidden>
+          <div class="site-panel-head"><h2 id="site-report-title" data-i18n="整站校验报告">整站校验报告</h2>
+            <div class="heading-actions" id="site-report-actions"></div>
+          </div>
+          <div id="site-metrics" class="site-metrics"></div>
+          <div id="site-issue-tools" class="site-table-toolbar">
+            <label class="site-search"><span class="sr-only" data-i18n="搜索设备、工作表或说明">搜索设备、工作表或说明</span><input id="site-issue-search" type="search" autocomplete="off" data-i18n-placeholder="搜索设备、工作表或说明" placeholder="搜索设备、工作表或说明"></label>
+            <select id="site-severity" data-i18n-aria-label="级别" aria-label="级别">
+              <option value="" data-i18n="全部级别">全部级别</option>
+              <option value="error" data-i18n="错误">错误</option>
+              <option value="warning" data-i18n="提示">提示</option>
+            </select>
+          </div>
+          <div id="site-diagnostics" class="table-scroll site-scroll"></div>
+        </section>
+        <section class="panel">
+          <div class="site-panel-head"><h2 data-i18n="站点任务记录">站点任务记录</h2>
+            <label class="site-inline-check" id="site-jobs-scope"><input type="checkbox" id="site-current-jobs"><span data-i18n="仅看所选版本">仅看所选版本</span></label>
+          </div>
+          <div id="site-history" class="table-scroll site-scroll"></div>
+        </section>
+      </div>
+    </div>
+    <dialog id="site-name-dialog" aria-labelledby="site-name-title"><form id="site-name-form"><div class="dialog-heading"><h2 id="site-name-title"></h2><button type="button" class="text-button" data-site-close="site-name-dialog" data-i18n="取消">取消</button></div><label><span data-i18n="站点名称">站点名称</span><input id="site-name" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,79}" placeholder="Denver"></label><label id="site-create-source-label"><span data-i18n="规划来源">规划来源</span><select id="site-create-source"></select></label><p id="site-name-error" class="message" role="alert" hidden></p><div class="site-actions"><button id="site-name-submit" class="button primary" type="submit" data-i18n="确认">确认</button></div></form></dialog>
+    <dialog id="site-row-dialog" aria-labelledby="site-row-title"><form id="site-row-form"><div class="dialog-heading"><h2 id="site-row-title"></h2><button type="button" class="text-button" data-site-close="site-row-dialog" data-i18n="取消">取消</button></div><div id="site-row-related" class="site-grid-tools" hidden></div><div id="site-row-fields" class="site-fields"></div><p id="site-row-error" class="message" role="alert" hidden></p><details class="site-options" id="site-extra-fields"><summary data-i18n="其他字段">其他字段</summary><div id="site-row-advanced" class="site-fields"></div></details><div class="site-actions"><button type="submit" class="button primary" data-i18n="应用到草稿">应用到草稿</button><button id="site-remove-row" type="button" class="button secondary" data-i18n="移除此行">移除此行</button></div></form></dialog>
+    <dialog id="site-bulk-dialog" aria-labelledby="site-bulk-title"><form id="site-bulk-form">
+      <div class="dialog-heading"><h2 id="site-bulk-title"></h2><button type="button" class="text-button" data-site-close="site-bulk-dialog" data-i18n="取消">取消</button></div>
+      <div class="site-fields"><label><span data-i18n="字段">字段</span><select id="site-bulk-column"></select></label>
+        <label id="site-bulk-mode-label"><span data-i18n="更新方式">更新方式</span><select id="site-bulk-mode"><option value="set" data-i18n="填写新值">填写新值</option><option value="clear" data-i18n="清除或恢复继承">清除或恢复继承</option></select></label></div>
+      <div id="site-bulk-input"></div><p id="site-bulk-error" class="message" role="alert" hidden></p>
+      <div class="site-actions"><button class="button primary" id="site-bulk-preview" data-i18n="预览变更">预览变更</button></div>
+    </form></dialog>
+    <dialog id="site-diff-dialog" aria-labelledby="site-diff-title">
+      <div class="dialog-heading"><h2 id="site-diff-title"></h2><button type="button" class="text-button" data-site-close="site-diff-dialog" data-i18n="关闭">关闭</button></div>
+      <div id="site-diff-content"></div><div class="site-actions"><button type="button" class="button primary" id="site-diff-apply" data-i18n="应用到草稿" hidden>应用到草稿</button></div>
+    </dialog>
+    <dialog id="site-template-dialog" aria-labelledby="site-template-title"><form id="site-template-form">
+      <div class="dialog-heading"><h2 id="site-template-title" data-i18n="保存为模板">保存为模板</h2><button type="button" class="text-button" data-site-close="site-template-dialog" data-i18n="取消">取消</button></div>
+      <label><span data-i18n="模板名称">模板名称</span><input id="site-template-name" maxlength="80" required></label>
+      <p id="site-template-error" class="message" role="alert" hidden></p><div class="site-actions"><button class="button primary" data-i18n="保存模板版本">保存模板版本</button></div>
+    </form></dialog>
+    <dialog id="site-paste-dialog" aria-labelledby="site-paste-title"><form id="site-paste-form"><div class="dialog-heading"><h2 id="site-paste-title" data-i18n="批量粘贴">批量粘贴</h2><button type="button" class="text-button" data-site-close="site-paste-dialog" data-i18n="取消">取消</button></div><p id="site-paste-columns"></p><label><span data-i18n="粘贴制表符分隔的数据，省略表头。">粘贴制表符分隔的数据，省略表头。</span><textarea id="site-paste-data" rows="8" required></textarea></label><div class="site-actions"><button class="button primary" data-i18n="应用到草稿">应用到草稿</button></div><p id="site-paste-error" role="alert"></p></form></dialog>
+    <dialog id="site-import-dialog" aria-labelledby="site-import-title"><form id="site-import-form"><div class="dialog-heading"><h2 id="site-import-title" data-i18n="导入 Excel">导入 Excel</h2><button type="button" class="text-button" data-site-close="site-import-dialog" data-i18n="取消">取消</button></div>
+      <div class="site-fields"><label id="site-import-name-field"><span data-i18n="站点名称">站点名称</span><input id="site-import-name" maxlength="80" placeholder="TaiNan"></label><label><span data-i18n="现有 Inventory 或设计版 LLD">现有 Inventory 或设计版 LLD</span><input id="site-import-file" type="file" accept=".xlsx" required></label></div>
+      <details class="site-options"><summary data-i18n="可选站点设置">可选站点设置</summary><div class="site-fields"><label><span>inventory.ini</span><input id="site-import-contract" type="file" accept=".ini"></label><label><span>cluster.yaml</span><input id="site-import-settings" type="file" accept=".yaml,.yml"></label></div></details>
+      <div id="site-import-preview" class="site-scroll table-scroll"></div><p id="site-import-error" role="alert" hidden></p><div class="site-actions"><button type="submit" id="site-preview-import" class="button secondary" data-i18n="预览导入">预览导入</button><button type="button" id="site-apply-import" class="button primary" data-i18n="导入规划" hidden>导入规划</button></div>
+    </form></dialog>
+  </section>
+  <footer class="app-footer">Spectrum-X Fabric Studio<span class="fabric-context">GB300 · SN5610 · RA 2.3.2 / 2.4</span></footer>
+</main>
+<dialog id="delete-cluster-dialog" aria-labelledby="delete-cluster-title"><form id="delete-cluster-form">
+  <div class="dialog-heading"><h2 id="delete-cluster-title"></h2><button type="button" class="text-button" id="close-delete-cluster" aria-label="关闭" data-i18n-aria-label="关闭">×</button></div>
+  <p id="delete-cluster-name" class="delete-cluster-name"></p>
+  <p id="delete-cluster-scope" class="field-help"></p>
+  <p data-i18n="将永久删除此集群、全部规划版本、关联任务、配置、LLD 和日志。">将永久删除此集群、全部规划版本、关联任务、配置、LLD 和日志。</p>
+  <p id="delete-cluster-draft" class="field-help" data-i18n="当前打开的规划和未保存修改也会清除。" hidden>当前打开的规划和未保存修改也会清除。</p>
+  <div id="delete-cluster-error" class="message" role="alert" hidden></div>
+  <p id="delete-cluster-progress" role="status" aria-live="polite" data-i18n="正在删除集群和关联文件…" hidden>正在删除集群和关联文件…</p>
+  <div class="dialog-actions"><button type="button" class="text-button" id="refresh-delete-cluster" data-i18n="刷新状态">刷新状态</button><button type="button" class="button secondary" id="cancel-delete-cluster" data-i18n="取消">取消</button><button type="submit" class="button danger" id="confirm-delete-cluster" data-i18n="删除集群">删除集群</button></div>
+</form></dialog>
+<dialog id="delete-job-dialog" aria-labelledby="delete-job-title"><form id="delete-job-form">
+  <div class="dialog-heading"><h2 id="delete-job-title"></h2><button type="button" class="text-button" id="close-delete-job" aria-label="关闭" data-i18n-aria-label="关闭">×</button></div>
+  <p id="delete-job-summary" class="field-help"></p>
+  <ul id="delete-job-list" hidden></ul>
+  <p data-i18n="将永久删除所选任务的记录、配置、LLD 和日志。集群规划及所有版本历史保留。">将永久删除所选任务的记录、配置、LLD 和日志。集群规划及所有版本历史保留。</p>
+  <p class="field-help" data-i18n="删除后，所选任务的 Excel LLD 无法再回导；可从原规划版本重新生成。">删除后，所选任务的 Excel LLD 无法再回导；可从原规划版本重新生成。</p>
+  <div id="delete-job-error" class="message" role="alert" hidden></div><p id="delete-job-progress" role="status" aria-live="polite" hidden></p>
+  <div class="dialog-actions"><button type="button" class="button secondary" id="cancel-delete-job" data-i18n="取消">取消</button><button type="submit" class="button danger" id="confirm-delete-job"></button></div>
+</form></dialog>
+<dialog id="create-cluster-dialog"><form id="create-cluster-form"><div class="dialog-heading"><div><div class="eyebrow">NEW CLUSTER</div><h2 data-i18n="创建 Cluster">创建 Cluster</h2></div><button type="button" class="text-button" id="close-cluster-dialog" aria-label="关闭" data-i18n-aria-label="关闭">×</button></div><label><span data-i18n="Cluster 名称">Cluster 名称</span><input id="new-cluster-name" maxlength="80" required></label><label><span data-i18n="说明">说明</span><textarea id="new-cluster-description" maxlength="2000" rows="2" placeholder="可选：用途、机房或 SU 范围" data-i18n-placeholder="可选：用途、机房或 SU 范围"></textarea></label><label><span data-i18n="集群模板">集群模板</span><select id="new-cluster-source"><option value="draft" data-i18n="使用当前编辑的规划">使用当前编辑的规划</option><option value="current" data-i18n="当前四 Plane 示例">当前四 Plane 示例</option><option value="small" data-i18n="小规模验证示例">小规模验证示例</option></select></label><div id="cluster-template-preview" class="template-preview" aria-live="polite"></div><div id="cluster-dialog-error" class="message" role="alert" hidden></div><div class="dialog-actions"><button type="button" class="button secondary" id="cancel-cluster-dialog" data-i18n="取消">取消</button><button type="submit" class="button primary" id="confirm-create-cluster" data-i18n="创建并打开">创建并打开</button></div></form></dialog>
+<dialog id="device-edit-dialog" aria-labelledby="device-edit-title"><form id="device-edit-form">
+  <div class="dialog-heading"><h2 id="device-edit-title"></h2><button type="button" class="text-button" id="close-device-edit" aria-label="关闭" data-i18n-aria-label="关闭">×</button></div>
+  <p id="device-edit-meta" class="field-help"></p>
+  <p class="field-help" data-i18n="单台修改覆盖公共及角色参数。应用后更新草稿，保存规划后用于生成配置。">单台修改覆盖公共及角色参数。应用后更新草稿，保存规划后用于生成配置。</p>
+  <label><span data-i18n="设备名称">设备名称</span><input id="device-hostname" required maxlength="63" autocomplete="off"></label>
+  <div id="device-edit-fields" class="fields"></div>
+  <div id="device-edit-error" class="message" role="alert" hidden></div><p id="device-edit-saving" role="status" data-i18n="正在校验单设备修改…" hidden>正在校验单设备修改…</p>
+  <div class="dialog-actions"><button type="button" class="text-button" id="reset-device-parameters" data-i18n="恢复参数继承">恢复参数继承</button><button type="button" class="button secondary" id="cancel-device-edit" data-i18n="取消">取消</button><button type="submit" class="button primary" id="apply-device-edit" data-i18n="应用到规划">应用到规划</button></div>
+</form></dialog>
+<dialog id="lld-import-dialog"><div class="dialog-heading"><h2 data-i18n="Excel 回导预览">Excel 回导预览</h2><button class="text-button" id="close-lld-import" aria-label="关闭" data-i18n-aria-label="关闭">×</button></div><p id="lld-import-summary"></p><p class="field-help" data-i18n="保存后创建新规划版本；原有版本和生成文件继续保留。">保存后创建新规划版本；原有版本和生成文件继续保留。</p><div class="table-scroll"><table><thead><tr><th data-i18n="字段">字段</th><th data-i18n="原值">原值</th><th data-i18n="新值">新值</th></tr></thead><tbody id="lld-import-rows"></tbody></table></div><div id="lld-import-error" class="message" role="alert" hidden></div><div class="dialog-actions"><button class="button secondary" id="cancel-lld-import" data-i18n="取消">取消</button><button class="button primary" id="confirm-lld-import" data-i18n="保存为新版本">保存为新版本</button></div></dialog>
+<dialog id="lld-progress-dialog" aria-labelledby="lld-progress-title" aria-describedby="lld-progress-description" aria-busy="true">
+  <div class="lld-progress-heading"><span class="lld-progress-spinner" aria-hidden="true"></span><h2 id="lld-progress-title" tabindex="-1"></h2></div>
+  <p id="lld-progress-file"></p>
+  <ol id="lld-progress-steps"></ol>
+  <div class="lld-progress-status"><strong id="lld-progress-stage" role="status" aria-live="polite"></strong><span id="lld-progress-percent"></span></div>
+  <progress id="lld-progress-bar" max="100" aria-labelledby="lld-progress-stage"></progress>
+  <p id="lld-progress-description"></p><p id="lld-progress-elapsed"></p>
+</dialog>
+</body></html>

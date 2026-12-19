@@ -1,0 +1,5 @@
+{# Global BFD and named underlay / overlay profiles. Peer-group bindings stay
+   beside their respective BGP peer-groups in underlay.j2 / overlay.j2. #}
+{% set output.config = output.config | merge_config({
+    'router': config.router | only_keys(['bfd'])
+}) %}

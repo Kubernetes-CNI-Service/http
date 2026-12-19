@@ -50,6 +50,7 @@ import glob
 import ctypes
 import errno
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -83,6 +84,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 from project_contract import (
     SETUP_ZTP_MAPPINGS, SETUP_WORKSPACE_INPUT_MAPPINGS,
+    PROJECT_FILES_LINK_DIRS, PROJECT_FILES_LINK_NAME, project_files_link_target,
     infra_log_root_lock, infra_log_pending_state_names,
     P2P_INPUT_PATHS, P2P_OUTPUT_PATHS, P2P_AIR_PATH,
     BRINGUP_OUTPUT_SPECS, BRINGUP_INPUT_SPECS, BRINGUP_IMAGE_LINKS,
@@ -93,8 +95,11 @@ from project_contract import (
     active_project_dir, pointer_link_specs,
     pointer_link_target, setup_dynamic_link_patterns,
     detect_global_schema_version,
+    normalize_bcm_policy,
+    normalize_fabricstudio_web_url,
     normalize_issue_tracker_policy,
     normalize_redundancy_mac,
+    normalize_switch_yaml_file_policy,
     normalize_v2_mlag_policy,
     normalize_v2_vrr_policy,
     parse_device_csv_layout,
@@ -103,10 +108,12 @@ from project_contract import (
     safe_load_global_yaml,
     validate_cumulus_dns_domain,
     validate_dhcp_subnet_placements,
+    validate_optional_ib_upgrade,
     validate_service_endpoint,
     validate_ztp_url_prefix,
     v2_vrr_ipv4_plan,
 )
+import cli_args
 from deployment_lock import LOCK_FD_ENV, DeploymentLockError, deployment_lock
 from project_pointer import assert_p2p_source_snapshot, p2p_source_snapshot
 from _package_common import (
@@ -126,7 +133,10 @@ import ssh_key_preparation as ssh_keys
 # M4 needs the repository root and the package name (P3b :162); tools/ stays for the flat imports above.
 if HTTP_BASE not in sys.path:
     sys.path.insert(0, HTTP_BASE)
+import tools.cumulus_aaa as cumulus_aaa
 import tools.device_identity as device_identity
+import tools.devices_csv as devices_csv
+import tools.project_loader as project_loader
 ZTP          = os.path.normpath(os.path.join(HERE, "..", "ztp"))
 TEMPLATE_DIR = os.path.join(HERE, "template")                # DAY0-Prepare/template/
 IMAGE_DIR    = os.path.join(HTTP_BASE, "image")               # 项目无关的共享系统镜像
@@ -1125,15 +1135,16 @@ def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_ve
                     continue
                 prefix = "bond" if bond else "swp"
                 pattern = (
-                    r"([1-9][0-9]*)(?:-([1-9][0-9]*))?" if peerlink else
-                    r"([0-9]+)(?:-([0-9]+))?(?:s([0-9]+)(?:-([0-9]+))?)?"
+                    r"([1-9][0-9]*)(?:-([1-9][0-9]*))?(?:s([0-9]+)(?:-s?([0-9]+))?)?"
+                    if peerlink else
+                    r"([0-9]+)(?:-([0-9]+))?(?:s([0-9]+)(?:-s?([0-9]+))?)?"
                 )
                 match = re.fullmatch(prefix + pattern, token)
                 if match is None:
                     return False
                 if int(match.group(2) or match.group(1)) < int(match.group(1)):
                     return False
-                if not peerlink and match.group(3) is not None:
+                if match.group(3) is not None:
                     if int(match.group(4) or match.group(3)) < int(match.group(3)):
                         return False
         return True
@@ -1205,19 +1216,21 @@ def _eth_jump_inventory_errors(fields, row, is_na, *, skip_indices=(), schema_ve
 
 
 _V2_PEERLINK_PORT_TOKEN_RE = re.compile(
-    r"^swp([1-9]\d*)(?:-([1-9]\d*))?$"
+    r"^swp([1-9]\d*)(?:-([1-9]\d*))?(?:s(\d+)(?:-s?(\d+))?)?$"
 )
 _MAX_V2_PEERLINK_PORTS = 4096
 
 
 def _expand_v2_peerlink_ports(spec):
-    """Expand one strict slash-separated schema-v2 peerlink port list."""
+    """Expand one strict slash-separated schema-v2 peerlink port list (including BUG-12 breakout subports)."""
     value = str(spec or "").strip()
     if not value:
         return []
 
     members = []
     seen = set()
+    seen_plain_parents = set()
+    seen_subport_parents = {}
     for raw_token in value.split("/"):
         token = raw_token.strip()
         if not token:
@@ -1225,25 +1238,92 @@ def _expand_v2_peerlink_ports(spec):
         match = _V2_PEERLINK_PORT_TOKEN_RE.fullmatch(token)
         if match is None:
             raise ValueError(
-                "peerlink_ports 仅支持 swpN 或 swpN-M，以 / 分隔："
+                "peerlink_ports 仅支持 swpN、swpN-M 或分拆子口 swpNsM（如 swp63s0/swp64s0），以 / 分隔："
                 f"{token!r}"
             )
         start = int(match.group(1))
         end = int(match.group(2) or start)
         if end < start:
             raise ValueError(f"peerlink_ports 范围倒序：{token!r}")
-        if len(members) + end - start + 1 > _MAX_V2_PEERLINK_PORTS:
+        lane_start = int(match.group(3)) if match.group(3) is not None else None
+        lane_end = (
+            int(match.group(4))
+            if match.group(4) is not None
+            else lane_start
+        )
+        if lane_start is not None and lane_end < lane_start:
+            raise ValueError(f"peerlink_ports 子口范围倒序：{token!r}")
+        lane_span = 1 if lane_start is None else (lane_end - lane_start + 1)
+        token_count = (end - start + 1) * lane_span
+        if len(members) + token_count > _MAX_V2_PEERLINK_PORTS:
             raise ValueError(
                 "peerlink_ports 展开后接口数量超过安全上限 "
                 f"{_MAX_V2_PEERLINK_PORTS}"
             )
         for number in range(start, end + 1):
-            member = f"swp{number}"
-            if member in seen:
-                raise ValueError(f"peerlink_ports 接口重复：{member}")
-            seen.add(member)
-            members.append(member)
+            parent = f"swp{number}"
+            if lane_start is None:
+                if parent in seen:
+                    raise ValueError(f"peerlink_ports 接口重复：{parent}")
+                if parent in seen_subport_parents:
+                    raise ValueError(
+                        f"peerlink_ports 物理母口与分拆子口冲突：{parent} 与 {seen_subport_parents[parent]}"
+                    )
+                seen.add(parent)
+                seen_plain_parents.add(parent)
+                members.append(parent)
+            else:
+                if parent in seen_plain_parents:
+                    raise ValueError(
+                        f"peerlink_ports 物理母口与分拆子口冲突：{parent} 与 {parent}s{lane_start}"
+                    )
+                for lane in range(lane_start, lane_end + 1):
+                    member = f"{parent}s{lane}"
+                    if member in seen:
+                        raise ValueError(f"peerlink_ports 接口重复：{member}")
+                    seen.add(member)
+                    seen_subport_parents.setdefault(parent, member)
+                    members.append(member)
     return members
+
+
+def _peerlink_vs_bond_conflict_errors(peerlink_members, bond_ports_raw):
+    """BUG-12: Check exact or parent/subport conflicts between peerlink_ports and bond_ports."""
+    if not peerlink_members or _vna(bond_ports_raw):
+        return []
+    pl_set = set(peerlink_members)
+    pl_plain = {m for m in pl_set if "s" not in m[3:]}
+    pl_sub_parents = {}
+    for m in pl_set:
+        sub_m = re.fullmatch(r"(swp\d+)s\d+", m)
+        if sub_m:
+            pl_sub_parents.setdefault(sub_m.group(1), m)
+
+    bond_swps = set()
+    for grp in str(bond_ports_raw).split("|"):
+        if _vna(grp):
+            continue
+        try:
+            bnames = _v2_expand_bond_names(grp, allow_compact=True)
+        except ValueError:
+            continue
+        for bname in bnames:
+            if re.fullmatch(r"bond\d+(?:b\d+)+", bname) or re.fullmatch(r"(?:bond\d+){2,}", bname):
+                bond_swps.update(f"swp{num}" for num in re.findall(r"\d+", bname))
+            else:
+                bond_swps.add(bname.replace("bond", "swp", 1))
+
+    errs = []
+    exact_overlap = sorted(pl_set & bond_swps)
+    if exact_overlap:
+        errs.append("peerlink_ports 与 bond_ports 物理成员重复：" + ",".join(exact_overlap))
+    for swp in sorted(bond_swps):
+        sub_m = re.fullmatch(r"(swp\d+)s\d+", swp)
+        if sub_m and sub_m.group(1) in pl_plain:
+            errs.append(f"peerlink_ports 物理母口 {sub_m.group(1)} 与 bond_ports 分拆子口 {swp} 冲突")
+        elif sub_m is None and swp in pl_sub_parents:
+            errs.append(f"peerlink_ports 分拆子口 {pl_sub_parents[swp]} 与 bond_ports 物理母口 {swp} 冲突")
+    return errs
 
 
 def _valid_ip(s, allow_prefix=False):
@@ -1799,13 +1879,15 @@ def _validate_v2_mlag_project(global_path, csv_path):
         if not raw_row or all(_vna(value) for value in raw_row):
             continue
         try:
-            require_device_csv_row_width(
-                raw_row, len(header), 2, lineno=lineno,
+            row = devices_csv.pad_or_validate_csv_row(
+                raw_row,
+                header_width=len(header),
+                has_source_metadata=(layout.metadata_start < len(header)),
+                lineno=lineno,
             )
         except ValueError:
             # The direct CSV validator owns the canonical width diagnostic.
             continue
-        row = [str(value).strip() for value in raw_row]
         row_type = row[_COL_TYPE].casefold() or "eth"
         if row_type not in {"eth", "eth_spx", "spx"}:
             continue
@@ -2207,6 +2289,46 @@ def _iter_csv_rows_with_start_line(reader):
         yield start_line, row
 
 
+def _validate_row_extensions(row, row_n, hn, row_type, eth0_mac_raw, layout, seen_sn, report_error):
+    """REQ25 + REQ24: 校验尾部命名扩展列（config_method、sn 全局唯一性及 IB initial-setup eth0_mac 依赖）。"""
+    ext_indices = getattr(layout, "extension_indices", {}) or {}
+    cfg_method = ""
+    if "config_method" in ext_indices:
+        raw_cm = row[ext_indices["config_method"]]
+        try:
+            cfg_method = devices_csv._normalize_config_method_cell(
+                raw_cm, row_type, declared_in_header=True, strict_declared=False,
+            )
+        except ValueError as exc:
+            report_error(row_n, hn, f"config_method 无效：{exc}")
+
+    if "sn" in ext_indices:
+        raw_sn = row[ext_indices["sn"]]
+        try:
+            sn_norm = device_identity.normalize_sn(raw_sn, allow_empty=True)
+        except ValueError as exc:
+            report_error(row_n, hn, f"sn 无效：{exc}")
+        else:
+            if sn_norm:
+                prev = seen_sn.get(sn_norm)
+                if prev is not None:
+                    report_error(
+                        row_n,
+                        hn,
+                        f"sn={sn_norm!r} 全局唯一性冲突（首次在行{prev[0]} [{prev[1]}]）",
+                    )
+                else:
+                    seen_sn[sn_norm] = (row_n, hn)
+
+    if row_type == "ib" and cfg_method == "initial-setup" and not _eth_mac(eth0_mac_raw):
+        report_error(
+            row_n,
+            hn,
+            "config_method=initial-setup 依赖带外 EUI-64 链路本地地址盲登，必须填写 eth0_mac"
+            "（仅填 sn 无法推导 EUI-64，请补齐 eth0_mac 或改用 ztp）",
+        )
+
+
 def _validate_eth_csv(path):
     """逐行校验统一设备 CSV；server/air 仅校验各自消费流程所需字段。
 
@@ -2308,7 +2430,7 @@ def _validate_eth_csv(path):
                     production_hostnames.append(candidate[_COL_HOSTNAME].strip())
 
             # 按全局完整主机名及网络域分网短名去重（[t196u] & I-007 / v3.1.11 §6 P1-1 KEY）
-            seen_full_hosts, seen_hosts, seen_eth0_mac = {}, {}, {}
+            seen_full_hosts, seen_hosts, seen_eth0_mac, seen_sn = {}, {}, {}, {}
             # IP -> [(row, hostname, type)]. One matching production/AIR pair
             # may intentionally share an address; every other duplicate stays
             # invalid, including a third row using the same address.
@@ -2321,8 +2443,11 @@ def _validate_eth_csv(path):
 
                 hn = row[_COL_HOSTNAME].strip() if len(row) > _COL_HOSTNAME else ""
                 try:
-                    require_device_csv_row_width(
-                        row, len(header), schema_version, lineno=row_n,
+                    row = devices_csv.pad_or_validate_csv_row(
+                        row,
+                        header_width=len(header),
+                        has_source_metadata=(layout.metadata_start < len(header)),
+                        lineno=row_n,
                     )
                 except ValueError as exc:
                     e(row_n, hn or "?", str(exc))
@@ -2395,6 +2520,10 @@ def _validate_eth_csv(path):
                         previous.append((row_n, hn, row_type))
                     except ValueError:
                         pass  # 各设备类型分支负责输出更具体的格式错误。
+
+                _validate_row_extensions(
+                    row, row_n, hn, row_type, eth0_mac, layout, seen_sn, e,
+                )
 
                 if is_jump:
                     for message in _eth_jump_inventory_errors(
@@ -2605,11 +2734,16 @@ def _validate_eth_csv(path):
                     peerlink_raw = row[
                         fixed_indices["peerlink_ports"]
                     ].strip()
+                    peerlink_members = []
                     if not _vna(peerlink_raw):
                         try:
-                            _expand_v2_peerlink_ports(peerlink_raw)
+                            peerlink_members = _expand_v2_peerlink_ports(peerlink_raw)
                         except ValueError as exc:
                             e(row_n, hn, str(exc))
+                    for conflict_msg in _peerlink_vs_bond_conflict_errors(
+                        peerlink_members, row[fixed_indices["bond_ports"]],
+                    ):
+                        e(row_n, hn, conflict_msg)
 
                     if vrl_col is not None:
                         vrl_value = row[vrl_col].strip().casefold()
@@ -3134,8 +3268,29 @@ def _validate_global_common(path):
                     )
                 except ValueError as exc:
                     errors.append(f"  common.mgmt.http.address 无效：{exc}")
+            if "fabricstudio_web_url" in http_policy:
+                try:
+                    normalize_fabricstudio_web_url(data)
+                except ValueError as exc:
+                    errors.append(f"  {exc}")
+        common_mapping = data.get("common")
+        mgmt_mapping = common_mapping.get("mgmt") if isinstance(common_mapping, dict) else None
+        if isinstance(mgmt_mapping, dict):
+            if "issue-tracker" in mgmt_mapping:
+                try:
+                    normalize_issue_tracker_policy(data)
+                except ValueError as exc:
+                    errors.append(f"  {exc}")
+            if "bcm" in mgmt_mapping:
+                try:
+                    normalize_bcm_policy(data)
+                except ValueError as exc:
+                    errors.append(f"  {exc}")
     except Exception as ex:
-        errors.append(f"  YAML 语法错误：{ex}")
+        hint = ""
+        if "expected alphabetic or numeric character" in str(ex):
+            hint = "（提示：锁定密码 '*' 必须加引号，Cumulus 写 \"'*'\"，NVOS 写 '*'，不能写成裸 *）"
+        errors.append(f"  YAML 语法错误：{ex}{hint}")
         return errors, warnings, None, None
     return errors, warnings, data, schema_version
 
@@ -3148,14 +3303,34 @@ def _validate_global_yaml(path, section_key="eth"):
     errors, warnings, data, schema_version = _validate_global_common(path)
     if data is None:
         return errors, warnings
+    root_data = data
     try:
-        # Support merged format: switches list with eth/ib/nvl sections
+        # Support merged format: switches list with eth/spx/ib/nvl sections
         if "switches" in data:
             section = next((s[section_key] for s in data["switches"]
                             if isinstance(s, dict) and section_key in s), None)
             if section is None:
                 errors.append(f"  合并格式缺少 '{section_key}' 部分")
                 return errors, warnings
+            if isinstance(section, dict) and "yaml-file" in section:
+                try:
+                    normalize_switch_yaml_file_policy(root_data, family=section_key)
+                except ValueError as exc:
+                    errors.append(f"  {exc}")
+            if section_key == "eth" and isinstance(root_data.get("switches"), list):
+                has_spx = any(
+                    isinstance(s, dict) and "spx" in s for s in root_data["switches"]
+                )
+                if has_spx:
+                    try:
+                        normalize_switch_yaml_file_policy(root_data, family="spx")
+                    except ValueError as exc:
+                        errors.append(f"  {exc}")
+            if section_key == "ib" and isinstance(section, dict) and "upgrade" in section:
+                try:
+                    validate_optional_ib_upgrade(root_data)
+                except ValueError as exc:
+                    errors.append(f"  {exc}")
             common = data.get("common", {}).get("switch", {})
             if common:
                 import copy
@@ -3688,6 +3863,523 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
     return warnings
 
 
+def _scan_p2p_unknown_devices(wb, proj_dir, *, max_samples=15):
+    """REQ12: 预扫 p2p.xlsx 设备名与 p2p-rules/01-inventory.log，提取落入 unknown 分类的设备样本（纯只读）。"""
+    empty_result = {
+        "count": 0,
+        "samples": [],
+        "compressed": [],
+        "by_sheet": {},
+        "inventory_rules": None,
+    }
+    if not proj_dir or not wb.sheetnames:
+        return empty_result, []
+
+    project_path = Path(proj_dir)
+    warnings = []
+    inv_sections = ()
+    inv_used = None
+    try:
+        import ztp.tools.topology_rules as _topology_rules
+        proj_inv = project_path / "p2p-rules" / "01-inventory.log"
+        tmpl_inv = Path(TEMPLATE_DIR) / "p2p-rules" / "01-inventory.log"
+        inv_source = proj_inv if proj_inv.is_file() else (tmpl_inv if tmpl_inv.is_file() else None)
+        if inv_source is not None:
+            inv_used = os.fspath(inv_source)
+            inv_sections = _topology_rules.load_inventory_sections(inv_source)
+    except Exception as exc:
+        warnings.append(f"  p2p-rules/01-inventory.log 读取失败：{exc}")
+        return empty_result, warnings
+
+    aliases = None
+    alias_file = project_path / device_identity.DEVICE_ALIASES_FILENAME
+    try:
+        aliases = device_identity.read_device_aliases(alias_file, allow_missing=True)
+    except Exception:
+        aliases = None
+
+    known_tokens = set()
+    csv_path = project_path / "02-devices_config.csv"
+    try:
+        if csv_path.is_file():
+            with open(csv_path, newline="", encoding="utf-8-sig") as stream:
+                reader = csv.reader(stream)
+                hdr = [str(c or "").strip().casefold() for c in next(reader, [])]
+                hn_col = hdr.index("hostname") if "hostname" in hdr else _COL_HOSTNAME
+                for r in reader:
+                    if r and len(r) > hn_col and r[hn_col].strip():
+                        known_tokens.add(device_identity.short_key(r[hn_col]))
+                        known_tokens.add(device_identity.normalize_alias_token(r[hn_col]))
+    except Exception:
+        pass
+    if aliases is not None:
+        known_tokens.update(aliases.alias_to_canonical.keys())
+        known_tokens.update(aliases.canonical_to_aliases.keys())
+    known_tokens.discard("")
+
+    role_cache = {}
+
+    def _classify_role(dev_name):
+        cached = role_cache.get(dev_name)
+        if cached is not None:
+            return cached
+        if not inv_sections:
+            role_cache[dev_name] = "unknown"
+            return "unknown"
+        role = _topology_rules.resolve_inventory_device_type(dev_name, inv_sections)
+        if role != "unknown" or aliases is None:
+            role_cache[dev_name] = role
+            return role
+        for tok in (device_identity.normalize_alias_token(dev_name), device_identity.short_key(dev_name)):
+            if not tok:
+                continue
+            canon = aliases.alias_to_canonical.get(tok)
+            if canon:
+                cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
+                if cand_role != "unknown":
+                    role_cache[dev_name] = cand_role
+                    return cand_role
+            for mapped in aliases.canonical_to_aliases.get(tok, ()):
+                cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
+                if cand_role != "unknown":
+                    role_cache[dev_name] = cand_role
+                    return cand_role
+        role_cache[dev_name] = "unknown"
+        return "unknown"
+
+    unknown_ordered = []
+    unknown_seen = set()
+    by_sheet = {}
+
+    for sheet_name in wb.sheetnames:
+        folded_sheet = sheet_name.strip().casefold()
+        if folded_sheet in _P2P_AUXILIARY_SHEETS:
+            continue
+        ws = wb[sheet_name]
+        all_rows = list(ws.iter_rows(values_only=True))
+        if not all_rows:
+            continue
+        detected = _detect_p2p_sheet_endpoint_sides(all_rows[:25])
+        if detected is None:
+            continue
+        data_start, header_row, (src_names, src_port), (dst_names, dst_port) = detected
+        data_rows = all_rows[data_start:]
+        src_col = _choose_p2p_side_name_col(src_names, header_row, data_rows[:200], known_tokens)
+        dst_col = _choose_p2p_side_name_col(dst_names, header_row, data_rows[:200], known_tokens)
+
+        sheet_unknown = []
+        sheet_seen = set()
+        for row in data_rows:
+            if not row or all(cell is None for cell in row):
+                continue
+            if len(row) > 1 and _p2p_cell_text(row[1]).casefold() == "#n/a":
+                continue
+            for dev_col, port_col in ((src_col, src_port), (dst_col, dst_port)):
+                dev = _p2p_cell_text(row[dev_col]) if dev_col < len(row) else ""
+                port = _p2p_cell_text(row[port_col]) if port_col < len(row) else ""
+                if not dev or "*" in dev:
+                    continue
+                if dev.casefold() in _P2P_EMPTY_DEVICE_TOKENS or port.casefold() in _P2P_EMPTY_DEVICE_TOKENS:
+                    continue
+                if not device_identity.short_key(dev):
+                    continue
+                if _classify_role(dev) == "unknown":
+                    key = dev.casefold()
+                    if key not in sheet_seen:
+                        sheet_seen.add(key)
+                        sheet_unknown.append(dev)
+                    if key not in unknown_seen:
+                        unknown_seen.add(key)
+                        unknown_ordered.append(dev)
+        if sheet_unknown:
+            by_sheet[sheet_name] = sheet_unknown[:max_samples]
+
+    samples = unknown_ordered[:max_samples]
+    compressed = _compress_host_list(unknown_ordered) if unknown_ordered else []
+    if unknown_ordered:
+        more = f" 等共 {len(unknown_ordered)} 台" if len(unknown_ordered) > len(samples) else f"（共 {len(unknown_ordered)} 台）"
+        warnings.append(
+            f"  [UNKNOWN-ROLE] P2P 拓扑中有设备在 01-inventory.log 落入 unknown 分类"
+            f"样本：{', '.join(samples)}{more}；请核对设备命名或在 p2p-rules/01-inventory.log 补充规则"
+        )
+    return {
+        "count": len(unknown_ordered),
+        "samples": samples,
+        "compressed": compressed,
+        "by_sheet": by_sheet,
+        "inventory_rules": inv_used,
+    }, warnings
+
+
+def _validate_global_aaa_and_project_refs(global_data, proj_dir, families):
+    """REQ12: 检查 01-global.yaml 锁定密码引号/哈希格式及 yaml-file/issue-tracker/bcm 引用文件状态。"""
+    errors, warnings = [], []
+    if not isinstance(global_data, dict):
+        return errors, warnings
+
+    project_path = Path(proj_dir)
+    switches = global_data.get("switches", [])
+    sections_by_fam = {}
+    if isinstance(switches, list):
+        for entry in switches:
+            if isinstance(entry, dict) and len(entry) == 1:
+                fam, cfg = next(iter(entry.items()))
+                if isinstance(cfg, dict):
+                    sections_by_fam[fam] = cfg
+
+    # 1) Cumulus (eth / spx) 锁定密码引号与哈希检查
+    for fam in ("eth", "spx"):
+        if fam == "eth" and "eth" not in families and "eth" not in sections_by_fam:
+            continue
+        sec = sections_by_fam.get(fam)
+        if not isinstance(sec, dict):
+            continue
+        sys_node = sec.get("system")
+        aaa_node = sys_node.get("aaa") if isinstance(sys_node, dict) else None
+        users_node = aaa_node.get("user") if isinstance(aaa_node, dict) else None
+        if not isinstance(users_node, dict):
+            continue
+        try:
+            decoded_users = cumulus_aaa.normalized_eth_users(users_node)
+        except ValueError as exc:
+            errors.append(f"  switches.{fam}.system.aaa.user 无效：{exc}")
+            continue
+        for uname, raw_acc in users_node.items():
+            if not isinstance(raw_acc, dict) or "hashed-password" not in raw_acc:
+                continue
+            raw_hp = raw_acc["hashed-password"]
+            if raw_hp == "*":
+                errors.append(
+                    f"  switches.{fam}.system.aaa.user.{uname}.hashed-password 写成了单层引号 '*'；"
+                    "Cumulus 锁定密码必须写为双层引号 \"'*'\"（否则渲染后变成非法裸 *），"
+                    "或运行 tools/password-update.py 写入加密哈希"
+                )
+                continue
+            dec_hp = decoded_users.get(uname, {}).get("hashed-password", "")
+            if dec_hp in {"*", "!", "!!"}:
+                warnings.append(
+                    f"  switches.{fam}.system.aaa.user.{uname}.hashed-password 仍为默认锁定占位符 {dec_hp!r}；"
+                    "正式部署前请通过 tools/password-update.py 生成密码哈希"
+                )
+            elif not str(dec_hp).startswith("$"):
+                errors.append(
+                    f"  switches.{fam}.system.aaa.user.{uname}.hashed-password 必须是加密哈希（如 $6$... / $y$...）"
+                    "或锁定占位符 \"'*'\"，禁止填写明文密码"
+                )
+
+    # 2) NVOS (ib / nvl) admin.password 检查
+    for fam in ("ib", "nvl"):
+        if fam not in families:
+            continue
+        sec = sections_by_fam.get(fam)
+        if not isinstance(sec, dict):
+            continue
+        sys_node = sec.get("system")
+        aaa_node = sys_node.get("aaa") if isinstance(sys_node, dict) else None
+        users_node = aaa_node.get("user") if isinstance(aaa_node, dict) else None
+        admin_node = users_node.get("admin") if isinstance(users_node, dict) else None
+        if not isinstance(admin_node, dict):
+            continue
+        present_pw_keys = [k for k in ("password", "hashed-password") if k in admin_node]
+        if "hashed-password" in present_pw_keys:
+            errors.append(f"  switches.{fam}.system.aaa.user.admin 应使用 password 字段而非 hashed-password")
+        if "password" in admin_node:
+            raw_pw = admin_node["password"]
+            if not isinstance(raw_pw, str) or not raw_pw.strip():
+                errors.append(f"  switches.{fam}.system.aaa.user.admin.password 必须是非空字符串")
+            elif raw_pw in {"'*'", '"*"'}:
+                errors.append(
+                    f"  switches.{fam}.system.aaa.user.admin.password 包含多余内层引号 {raw_pw!r}；"
+                    "NVOS 锁定密码直接写 '*' 即可"
+                )
+            elif raw_pw.strip() in {"*", "!"}:
+                warnings.append(
+                    f"  switches.{fam}.system.aaa.user.admin.password 仍为默认锁定占位符 {raw_pw.strip()!r}；"
+                    "正式部署前请通过 tools/password-update.py 生成密码哈希"
+                )
+            elif not raw_pw.strip().startswith("$"):
+                errors.append(
+                    f"  switches.{fam}.system.aaa.user.admin.password 必须是加密哈希（如 $6$...）或锁定值 '*'，禁止填写明文密码"
+                )
+
+    # 3) yaml-file 全族检查与 fabricstudio 输入文件核查
+    if "switches" in global_data:
+        try:
+            yf_policies = normalize_switch_yaml_file_policy(global_data)
+        except ValueError as exc:
+            errors.append(f"  {exc}")
+        else:
+            for fam, pol in yf_policies.items():
+                if pol["source"] == "fabricstudio" and pol.get("input"):
+                    inp_path = project_path / str(pol["input"])
+                    if not inp_path.is_file():
+                        errors.append(
+                            f"  switches.{fam}.yaml-file.input 指定的文件不存在：{pol['input']}"
+                        )
+                    for opt_key in ("cluster_config", "group_contract"):
+                        if pol.get(opt_key) and not (project_path / str(pol[opt_key])).is_file():
+                            errors.append(
+                                f"  switches.{fam}.yaml-file.{opt_key} 指定的文件不存在：{pol[opt_key]}"
+                            )
+
+    # 4) issue-tracker enabled 时核验 cre.json 文件与 0600 权限
+    try:
+        it_pol = normalize_issue_tracker_policy(global_data)
+    except ValueError:
+        it_pol = None
+    if isinstance(it_pol, dict) and it_pol.get("status") == "enabled":
+        cred_name = it_pol.get("credentials") or "cre.json"
+        cred_path = project_path / cred_name
+        if not os.path.lexists(cred_path):
+            errors.append(f"  common.mgmt.issue-tracker 已启用，但项目缺少凭据文件 {cred_name}")
+        else:
+            st = cred_path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                errors.append(f"  {cred_name} 必须是单硬链接普通文件（严禁软链接）")
+            elif stat.S_IMODE(st.st_mode) != 0o600:
+                errors.append(
+                    f"  {cred_name} 权限必须为 0600（当前 {oct(stat.S_IMODE(st.st_mode))}）"
+                )
+
+    # 5) bcm enabled 时核验客户端证书/私钥文件
+    try:
+        bcm_pol = normalize_bcm_policy(global_data)
+    except ValueError:
+        bcm_pol = None
+    if isinstance(bcm_pol, dict) and bcm_pol.get("status") == "enabled":
+        for attr, require_0600 in (("cert", False), ("key", True)):
+            fname = bcm_pol.get(attr)
+            if not fname:
+                continue
+            fpath = project_path / str(fname)
+            if not os.path.lexists(fpath):
+                warnings.append(f"  common.mgmt.bcm 已启用，但项目下尚未放置 {fname}")
+            else:
+                st = fpath.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    errors.append(f"  BCM {attr} 文件 {fname} 必须是单硬链接普通文件")
+                elif require_0600 and (stat.S_IMODE(st.st_mode) & 0o077):
+                    errors.append(
+                        f"  BCM 私钥 {fname} 权限过宽（当前 {oct(stat.S_IMODE(st.st_mode))}，须为 0600）"
+                    )
+
+    return errors, warnings
+
+
+def _check_ib_csv_subset_readonly(project_path):
+    """纯内存校验项目 ib.csv 与主表 02-devices_config.csv 的设备行对齐，不写任何临时文件。"""
+    ib_csv = project_path / "ib.csv"
+    master_csv = project_path / "02-devices_config.csv"
+    if not os.path.lexists(ib_csv) or not master_csv.is_file():
+        return
+    try:
+        resolved_ib = ib_csv.resolve(strict=True)
+        resolved_master = master_csv.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"项目 ib.csv 软链接无效或目标缺失：{ib_csv}") from exc
+    if os.path.samefile(resolved_ib, resolved_master):
+        return
+    ib_rows = devices_csv.read_columns(resolved_ib.read_text(encoding="utf-8-sig"))
+    master_rows = devices_csv.read_columns(resolved_master.read_text(encoding="utf-8-sig"))
+    master_by_host = {r.hostname.casefold(): r for r in master_rows}
+    compare_cols = ("type", "eth0_ip", "eth0_netmask", "eth0_gw", "eth0_mac", "sn")
+    for ib_r in ib_rows:
+        m_r = master_by_host.get(ib_r.hostname.casefold())
+        if m_r is None:
+            raise ValueError(
+                f"项目 ib.csv 第 {ib_r.lineno} 行 [{ib_r.hostname}] 未在 02-devices_config.csv 中登记"
+            )
+        for col in compare_cols:
+            if getattr(ib_r, col) != getattr(m_r, col):
+                raise ValueError(
+                    f"项目 ib.csv 与 02-devices_config.csv 不一致（第 {ib_r.lineno} 行 [{ib_r.hostname}] {col}）"
+                )
+
+
+def _read_devices_tolerant_for_validate(csv_path, schema_version):
+    """通过 devices_csv.read_columns 读取结构化设备行；若部分行报错则逐行降级提取其余合法行以便继续跨表检查。"""
+    try:
+        csv_text = Path(csv_path).read_text(encoding="utf-8-sig")
+    except Exception:
+        return []
+    try:
+        return devices_csv.read_columns(csv_text, schema_version=schema_version)
+    except ValueError:
+        pass
+    try:
+        raw_records = list(devices_csv._iter_physical_csv_records(csv_text))
+    except Exception:
+        return []
+    if not raw_records:
+        return []
+    _, hdr = raw_records[0]
+    recovered = []
+    for lineno, raw_row in raw_records[1:]:
+        if not raw_row or all(_vna(c) for c in raw_row):
+            continue
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(hdr)
+        w.writerow(raw_row)
+        try:
+            one = devices_csv.read_columns(buf.getvalue(), schema_version=schema_version)
+        except ValueError:
+            continue
+        if one:
+            row_item = one[0]
+            object.__setattr__(row_item, "lineno", lineno)
+            recovered.append(row_item)
+    return recovered
+
+
+def _extract_cumulus_target_versions(global_data):
+    """提取 switches[].eth.version 与可选独立 switches[].spx.version（未配置 spx 时继承 eth 版本）。"""
+    if not isinstance(global_data, dict):
+        return "", ""
+    switches = global_data.get("switches", [])
+    if not isinstance(switches, list):
+        return "", ""
+    eth_ver = ""
+    spx_ver = ""
+    has_spx = False
+    for entry in switches:
+        if not isinstance(entry, dict) or len(entry) != 1:
+            continue
+        fam, cfg = next(iter(entry.items()))
+        if not isinstance(cfg, dict):
+            continue
+        if fam == "eth" and cfg.get("version") is not None:
+            eth_ver = str(cfg["version"]).strip()
+        elif fam == "spx":
+            has_spx = True
+            if cfg.get("version") is not None:
+                spx_ver = str(cfg["version"]).strip()
+    if not has_spx or not spx_ver:
+        spx_ver = eth_ver
+    return eth_ver, spx_ver
+
+
+def _validate_subnet_coverage_and_mixed_spx(
+    proj_dir,
+    global_data,
+    *,
+    schema_version=2,
+    dhcp_enabled=None,
+    check_ip_coverage=True,
+):
+    """REQ12 + REQ24: 核验交换机 eth0_ip 子网覆盖率，并拦截同生产子网 ETH/SPX 异版本 + 纯 SN Cumulus 冲突。"""
+    errors, warnings = [], []
+    csv_path = Path(proj_dir) / "02-devices_config.csv"
+    subnet_path = Path(proj_dir) / "02-dhcp-subnet_config.csv"
+    if not csv_path.is_file() or not subnet_path.is_file():
+        return errors, warnings
+
+    parsed_subnets = []
+    try:
+        text = subnet_path.read_text(encoding="utf-8-sig")
+        if text.strip():
+            reader = csv.DictReader(text.splitlines())
+            if reader.fieldnames:
+                reader.fieldnames = [str(f or "").strip() for f in reader.fieldnames]
+                for row in reader:
+                    if not row or None in row:
+                        continue
+                    sub = str(row.get("subnet") or "").strip()
+                    nm = str(row.get("netmask") or "").strip()
+                    if not sub or not nm:
+                        continue
+                    try:
+                        net = ipaddress.IPv4Network(f"{sub}/{nm}", strict=False)
+                    except ValueError:
+                        continue
+                    rs = str(row.get("range_start") or "").strip()
+                    re_ = str(row.get("range_end") or "").strip()
+                    has_valid_range = False
+                    try:
+                        ip_s = ipaddress.IPv4Address(rs)
+                        ip_e = ipaddress.IPv4Address(re_)
+                        has_valid_range = ip_s in net and ip_e in net and ip_s <= ip_e
+                    except ValueError:
+                        has_valid_range = False
+                    parsed_subnets.append({
+                        "shared_network": str(row.get("shared_network") or "").strip() or str(net),
+                        "network": net,
+                        "cumulus_profile": str(row.get("cumulus_profile") or "").strip().casefold(),
+                        "nvos_ztp": str(row.get("nvos_ztp") or "").strip().casefold(),
+                        "has_valid_range": has_valid_range,
+                    })
+    except OSError:
+        return errors, warnings
+
+    dev_rows = _read_devices_tolerant_for_validate(csv_path, schema_version)
+    if not dev_rows:
+        return errors, warnings
+
+    switch_types = {"eth", "eth_spx", "spx", "ib", "nvl", "air"}
+    prod_cumulus_by_subnet = {idx: [] for idx in range(len(parsed_subnets))}
+
+    for dev in dev_rows:
+        if dev.type not in switch_types:
+            continue
+        if not dev.eth0_ip or dev.eth0_ip.casefold() == "dhcp-client":
+            continue
+        try:
+            ip_obj = ipaddress.IPv4Address(dev.eth0_ip)
+        except ValueError:
+            continue
+
+        matched_indices = [
+            idx for idx, s in enumerate(parsed_subnets) if ip_obj in s["network"]
+        ]
+        if check_ip_coverage and (dhcp_enabled is not False or parsed_subnets):
+            if not matched_indices:
+                errors.append(
+                    f"  行{dev.lineno} [{dev.hostname}] (type={dev.type}) eth0_ip={dev.eth0_ip} "
+                    "未被 02-dhcp-subnet_config.csv 中任何子网覆盖"
+                )
+            else:
+                cov = parsed_subnets[matched_indices[0]]["network"]
+                if cov.prefixlen <= 30 and ip_obj in (cov.network_address, cov.broadcast_address):
+                    errors.append(
+                        f"  行{dev.lineno} [{dev.hostname}] eth0_ip={dev.eth0_ip} "
+                        f"是子网 {cov} 的网络地址或广播地址，不可用作交换机管理 IP"
+                    )
+                if dev.type in {"eth", "eth_spx", "spx"} and dev.sn and not dev.eth0_mac:
+                    s_info = parsed_subnets[matched_indices[0]]
+                    if not s_info["has_valid_range"]:
+                        errors.append(
+                            f"  行{dev.lineno} [{dev.hostname}] 仅配置 sn 未填 eth0_mac，"
+                            f"但所属子网 {s_info['shared_network']} ({cov}) 缺少有效的动态地址池 range"
+                        )
+
+        if dev.type in {"eth", "eth_spx", "spx"}:
+            for idx in matched_indices:
+                prod_cumulus_by_subnet[idx].append(dev)
+
+    # REQ24 硬门禁：同生产子网混用目标 Cumulus 版本不同的 eth/eth_spx 与独立 spx，且存在无 eth0_mac 的纯 sn Cumulus 设备
+    eth_ver, spx_ver = _extract_cumulus_target_versions(global_data)
+    if eth_ver and spx_ver and eth_ver != spx_ver:
+        for idx, members in prod_cumulus_by_subnet.items():
+            if not members:
+                continue
+            eth_hosts = [d for d in members if d.type in {"eth", "eth_spx"}]
+            spx_hosts = [d for d in members if d.type == "spx"]
+            sn_only_hosts = [d.hostname for d in members if d.sn and not d.eth0_mac]
+            if eth_hosts and spx_hosts and sn_only_hosts:
+                s_info = parsed_subnets[idx]
+                errors.append(
+                    f"  [REQ24 子网冲突] 生产 DHCP 子网 {s_info['shared_network']} ({s_info['network']}) "
+                    f"同时包含 Cumulus 版本不同的 eth/eth_spx（{eth_ver}）与独立 spx（{spx_ver}）交换机"
+                    f"（此时 DHCP 对未知 MAC 不下发默认启动 URL），但子网内存在未填 eth0_mac 的纯 sn 设备："
+                    f"{', '.join(sn_only_hosts)}。"
+                    "请执行以下任一操作修复：① 为这些设备补齐 eth0_mac；"
+                    "② 将 eth 与 spx 拆分子网（划分至不同 DHCP 子网）；"
+                    "③ 统一 eth 与 spx 的目标 Cumulus 版本"
+                )
+
+    return errors, warnings
+
+
 def _validate_xlsx(path, proj_dir=None):
     """检查 xlsx 文件能否被正常打开，并按分网 short_key + 04-device-aliases.csv 交叉核对 CSV。"""
     errors, warnings = [], []
@@ -3810,6 +4502,20 @@ def _validate_project(proj_dir, *, expected_r22_source=None):
         print(_c(RED, f"  [ERR] {exc}"))
         return False
 
+    # REQ24 同生产子网异版本 ETH+SPX 纯 SN 冲突硬门禁
+    if global_data is not None and os.path.isfile(csv_path):
+        _run(
+            "REQ24 同子网异版本 ETH/SPX 纯 SN 门禁",
+            csv_path,
+            lambda _path: _validate_subnet_coverage_and_mixed_spx(
+                proj_dir,
+                global_data,
+                schema_version=_schema_version or 2,
+                dhcp_enabled=dhcp_enabled,
+                check_ip_coverage=False,
+            ),
+        )
+
     def _empty_artifact(label, kind="占位文件"):
         message = f"{label} 大小为 0（{kind}）"
         if _STRICT:
@@ -3886,20 +4592,20 @@ def _validate_project(proj_dir, *, expected_r22_source=None):
         return True  # 只有警告，继续
 
     if _FORCE:
-        print(_c(YELLOW, "  --force 模式：忽略错误，强行继续…"))
+        print(_c(YELLOW, "  --allow-validation-warnings (--force) 模式：忽略错误，强行继续…"))
         return True
 
     if _DRY_RUN:
-        print(_c(RED, "  --dry-run 校验失败：请修复错误，或明确使用 --force 绕过"))
+        print(_c(RED, "  --dry-run 校验失败：请修复错误，或明确使用 --allow-validation-warnings (--force) 绕过"))
         return False
 
     if _AUTO_YES:
-        # -y 仅自动确认无害操作；校验错误必须用 --force 才能绕过
-        print(_c(RED, "  -y 模式不忽略校验错误，请加 --force 强行继续或修复后重试"))
+        # -y 仅自动确认无害操作；校验错误必须用 --allow-validation-warnings / --force 才能绕过
+        print(_c(RED, "  -y 模式不忽略校验错误，请加 --allow-validation-warnings (--force) 强行继续或修复后重试"))
         return False
 
     if not sys.stdin.isatty():
-        print(_c(RED, "  非交互终端拒绝绕过校验；请修复输入或显式使用 --force"))
+        print(_c(RED, "  非交互终端拒绝绕过校验；请修复输入或显式使用 --allow-validation-warnings (--force)"))
         return False
     try:
         ans = input("  发现错误，仍要继续创建软链接？[y/N] ").strip().lower()
@@ -3984,6 +4690,45 @@ OUTPUT_DIRS = [
     "99-output-ztp",
     "99-output-infra",
 ]
+
+IMPORT_CONFIGS_SUBDIRS = (
+    "import-configs/eth",
+    "import-configs/spx",
+    "import-configs/ib",
+    "import-configs/nvl",
+)
+
+
+def _prepare_import_configs_dirs(proj_dir):
+    """P1 §1.1: 为项目建立 import-configs/{eth,spx,ib,nvl} 四族骨架子目录（不穿过指向项目外的软链）。"""
+    global _LINK_ERRORS
+    parent = os.path.join(proj_dir, "import-configs")
+    if os.path.lexists(parent) and not os.path.isdir(parent):
+        print(_c(RED, "  [ERROR] import-configs 与项目中的非目录路径冲突"))
+        _LINK_ERRORS += 1
+        return
+    if _safe_target_path(proj_dir, parent) is None:
+        return
+    for subdir in IMPORT_CONFIGS_SUBDIRS:
+        target = os.path.join(proj_dir, subdir)
+        if os.path.lexists(target) and not os.path.isdir(target):
+            print(_c(RED, f"  [ERROR] {subdir} 与项目中的非目录路径冲突"))
+            _LINK_ERRORS += 1
+            continue
+        _prepare_project_dir(proj_dir, target)
+
+
+def _process_project_files_links():
+    """REQ19: 在 PROJECT_FILES_LINK_DIRS 中每个已存在的非软链目录下建立/刷新 project-files 相对软链。"""
+    pairs = []
+    for link_dir in PROJECT_FILES_LINK_DIRS:
+        dir_path = os.path.join(HTTP_BASE, link_dir)
+        if os.path.islink(dir_path) or not os.path.isdir(dir_path):
+            continue
+        link_path = os.path.join(dir_path, PROJECT_FILES_LINK_NAME)
+        pairs.append((link_path, project_files_link_target(link_dir)))
+    if pairs:
+        _reconcile_links(pairs)
 
 
 def _preflight_infra_log_filesystems(source, destination):
@@ -4620,6 +5365,7 @@ def _setup_impl(proj_dir, *, server_delegated=False):
         else:
             os.makedirs(path, exist_ok=True)
             print(_c(GREEN, f"  [MKDIR] {d}/"))
+    _prepare_import_configs_dirs(proj_dir)
     # What the table says preparation makes (R-016 §3.4 "prepared"): directories and empty output files.
     for row in SETUP_LINK_SPECS:
         if row.base != "project" or row.role != "prepared":
@@ -4690,8 +5436,9 @@ def _setup_impl(proj_dir, *, server_delegated=False):
     if not _switch_active_project(proj_dir, server_delegated=server_delegated):
         sys.exit(1)
     # R16-13: what follows the switch, by the target project's real path.
-    print("\n── 切换之后：公钥链接、发布指针、共享镜像、optimize、旧链接、infra/logs ──")
+    print("\n── 切换之后：公钥链接、project-files、发布指针、共享镜像、optimize、旧链接、infra/logs ──")
     _process_pubkeys(proj_dir)
+    _process_project_files_links()
     _process_latest_yaml(proj_dir)
     _process_bin_files()
     _process_bringup_image_links()
@@ -5229,6 +5976,36 @@ def _print_active_status():
     print(_c(GREEN, "[OK] activate-project 与链接规格表一致"))
 
 
+def _print_active_status_json():
+    """--status --json: emit structured read-only active project status."""
+    report = inspect_active_project()
+    project = report["project"]
+    usage = None
+    usage_error = None
+    if project is not None:
+        try:
+            usage = measure_output_usage(project)
+        except ValueError as exc:
+            usage_error = str(exc)
+    payload = {
+        "mode": "status",
+        "ok": len(report["problems"]) == 0,
+        "project": project.name if project is not None else None,
+        "project_dir": os.fspath(project) if project is not None else None,
+        "pointer": report["pointer"],
+        "links": report["links"],
+        "shared": report["shared"],
+        "inputs": report["inputs"],
+        "listed": report["listed"],
+        "problems": report["problems"],
+        "output_usage": usage,
+    }
+    if usage_error:
+        payload["output_usage_warning"] = usage_error
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return 0 if payload["ok"] else 1
+
+
 def check_template():
     """R-016 §4.6 (B 方案): which fixed names of the link table template carries, by class.
 
@@ -5246,12 +6023,32 @@ def check_template():
     return report
 
 
-def _print_template_check():
+def _print_template_check(as_json=False):
     """--check-template: print check_template(); 0 when template has every required name, else 1."""
     if os.path.islink(TEMPLATE_DIR) or not os.path.isdir(TEMPLATE_DIR):
+        if as_json:
+            sys.stdout.write(json.dumps({
+                "mode": "check-template",
+                "ok": False,
+                "template_dir": TEMPLATE_DIR,
+                "error": f"template 不是真实目录：{TEMPLATE_DIR}",
+            }, ensure_ascii=False, indent=2) + "\n")
+            return 1
         print(_c(RED, f"[ERROR] template 不是真实目录：{TEMPLATE_DIR}"))
         return 1
     report = check_template()
+    missing = sorted(name for name, present in report["required"].items() if not present)
+    if as_json:
+        sys.stdout.write(json.dumps({
+            "mode": "check-template",
+            "ok": len(missing) == 0,
+            "template_dir": TEMPLATE_DIR,
+            "required": report["required"],
+            "prepared": report["prepared"],
+            "optional": report["optional"],
+            "missing_required": missing,
+        }, ensure_ascii=False, indent=2) + "\n")
+        return 0 if not missing else 1
     titles = {"required": "必需（缺了是错误）", "prepared": "准备步骤建（setup 会建，template 可以没有）",
               "optional": "可选（允许缺）"}
     for role, names in report.items():
@@ -5261,7 +6058,6 @@ def _print_template_check():
                 print(f"  [OK] {name}" if present else _c(RED, f"  [MISSING] {name}"))
             elif not present:
                 print(f"  [ABSENT] {name}")
-    missing = sorted(name for name, present in report["required"].items() if not present)
     if missing:
         print(_c(RED, f"[ERROR] template 缺必需项：{', '.join(missing)}"))
         return 1
@@ -5280,8 +6076,286 @@ def _print_project_list():
         print("  " + format_output_usage(item["project"], item["output_usage"]))
 
 
+def _print_project_list_json():
+    projects = discover_projects()
+    payload = {
+        "mode": "list-projects",
+        "ok": True,
+        "projects": [
+            {
+                "name": item["name"],
+                "project_dir": os.fspath(item["project"]),
+                "active": item["active"],
+                "output_usage": item["output_usage"],
+            }
+            for item in projects
+        ],
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _select_p2p_readonly(project_path, p2p_file=None):
+    """纯只读定位项目 P2P XLSX 工作簿（绝不移动、归档或改写任何文件）。"""
+    canonical = project_path / "p2p.xlsx"
+    if p2p_file is None and canonical.is_file() and canonical.stat().st_size > 0:
+        return canonical
+    return select_project_p2p_source(project_path, p2p_file)
+
+
+def validate_project_static(proj_dir, *, p2p_file=None, switch_scope=None, strict=False):
+    """REQ12: 纯只读、免锁、零磁盘写入静态体检器，单遍汇总返回全部错误与警告。"""
+    project_path = Path(proj_dir).resolve()
+    errors = []
+    warnings = []
+    checks = []
+
+    def _add_check(section, errs, warns):
+        clean_e = list(dict.fromkeys(str(m).strip() for m in errs if str(m).strip()))
+        clean_w = list(dict.fromkeys(str(m).strip() for m in warns if str(m).strip()))
+        checks.append({
+            "section": section,
+            "ok": len(clean_e) == 0,
+            "errors": clean_e,
+            "warnings": clean_w,
+        })
+        errors.extend(clean_e)
+        warnings.extend(clean_w)
+
+    prev_scope = _SWITCH_SCOPE
+    try:
+        globals()["_SWITCH_SCOPE"] = frozenset({switch_scope}) if switch_scope else None
+
+        # 1) 项目输入链接校验
+        try:
+            read_project_input_links(project_path)
+            _add_check("input_links", [], [])
+        except (OSError, ValueError) as exc:
+            _add_check("input_links", [str(exc)], [])
+
+        csv_path = project_path / "02-devices_config.csv"
+        global_path = project_path / "01-global.yaml"
+        subnet_path = project_path / "02-dhcp-subnet_config.csv"
+        families = _switch_families(os.fspath(csv_path))
+
+        # 2) 01-global.yaml 语法、schema、锁定密码引号及 v3.1.22 新块契约
+        global_data = None
+        schema_version = 2
+        dhcp_enabled = None
+        ztp_enabled = None
+        if not global_path.is_file():
+            _add_check("01-global.yaml", [f"缺少必需全局配置文件：{global_path}"], [])
+        else:
+            g_errs, g_warns, global_data, detected_schema = _validate_global_common(os.fspath(global_path))
+            if detected_schema is not None:
+                schema_version = detected_schema
+            if global_data is not None:
+                for fam in ("eth", "ib", "nvl"):
+                    if fam in families:
+                        fe, fw = _validate_global_yaml(os.fspath(global_path), section_key=fam)
+                        if fe[:len(g_errs)] == g_errs:
+                            fe = fe[len(g_errs):]
+                        if fw[:len(g_warns)] == g_warns:
+                            fw = fw[len(g_warns):]
+                        g_errs.extend(fe)
+                        g_warns.extend(fw)
+                aaa_e, aaa_w = _validate_global_aaa_and_project_refs(global_data, project_path, families)
+                g_errs.extend(aaa_e)
+                g_warns.extend(aaa_w)
+                try:
+                    mgmt = global_data["common"]["mgmt"]
+                    raw_d = str(mgmt["dhcp-server"]["status"] or "").strip().casefold()
+                    raw_z = str(mgmt["ztp"]["status"] or "").strip().casefold()
+                    if raw_d not in {"enabled", "disabled"}:
+                        g_errs.append("common.mgmt.dhcp-server.status 必须是 enabled 或 disabled")
+                    if raw_z not in {"enabled", "disabled"}:
+                        g_errs.append("common.mgmt.ztp.status 必须是 enabled 或 disabled")
+                    if raw_d in {"enabled", "disabled"} and raw_z in {"enabled", "disabled"}:
+                        dhcp_enabled = raw_d == "enabled"
+                        ztp_enabled = raw_z == "enabled"
+                        if not dhcp_enabled and ztp_enabled:
+                            g_errs.append("DHCP disabled + ZTP enabled 是非法组合")
+                except (KeyError, TypeError, AttributeError):
+                    g_errs.append("01-global.yaml 缺少 common.mgmt.dhcp-server.status 或 common.mgmt.ztp.status")
+            _add_check("01-global.yaml", g_errs, g_warns)
+
+        # 3) 02-dhcp-subnet_config.csv 语法与地址规划
+        if not os.path.lexists(subnet_path):
+            _add_check("02-dhcp-subnet_config.csv", [f"缺少必需 DHCP 子网配置文件：{subnet_path}"], [])
+        else:
+            s_errs, s_warns = _validate_subnet_csv(
+                subnet_path, dhcp_enabled=dhcp_enabled, ztp_enabled=ztp_enabled,
+            )
+            _add_check("02-dhcp-subnet_config.csv", s_errs, s_warns)
+
+        # 4) 02-devices_config.csv（含短行补齐、BUG-12、REQ24 SN/initial-setup、ib.csv 对齐、别名表、子网覆盖及同子网异版本冲突）
+        if not csv_path.is_file():
+            _add_check("02-devices_config.csv", [f"缺少必需设备清单文件：{csv_path}"], [])
+        else:
+            d_errs, d_warns = _validate_eth_csv(os.fspath(csv_path))
+            if "eth" in families and global_path.is_file() and schema_version == 2:
+                mlag_e, mlag_w = _validate_v2_mlag_project(os.fspath(global_path), os.fspath(csv_path))
+                d_errs.extend(mlag_e)
+                d_warns.extend(mlag_w)
+            try:
+                _check_ib_csv_subset_readonly(project_path)
+            except ValueError as exc:
+                d_errs.append(str(exc))
+            alias_file = project_path / device_identity.DEVICE_ALIASES_FILENAME
+            if alias_file.is_file():
+                try:
+                    device_identity.read_device_aliases(alias_file, allow_missing=True, strict_header=True)
+                except ValueError as exc:
+                    d_errs.append(f"{device_identity.DEVICE_ALIASES_FILENAME} 无效：{exc}")
+            cov_e, cov_w = _validate_subnet_coverage_and_mixed_spx(
+                project_path,
+                global_data,
+                schema_version=schema_version,
+                dhcp_enabled=dhcp_enabled,
+                check_ip_coverage=True,
+            )
+            d_errs.extend(cov_e)
+            d_warns.extend(cov_w)
+            _add_check("02-devices_config.csv", d_errs, d_warns)
+
+        # 5) SSH 公钥文件
+        pub_e, pub_w = [], []
+        unused_empty = _unused_empty_pubkeys(os.fspath(project_path))
+        for pub in sorted(glob.glob(os.path.join(os.fspath(project_path), "*.pub"))):
+            label = os.path.basename(pub)
+            if os.path.getsize(pub) == 0:
+                if pub in unused_empty:
+                    pub_w.append(f"{label} 大小为 0（未使用的旧占位文件）")
+                elif strict:
+                    pub_e.append(f"{label} 大小为 0（占位文件）")
+                else:
+                    pub_w.append(f"{label} 大小为 0（占位文件）")
+            else:
+                pe, pw = _validate_pubkey(pub)
+                pub_e.extend(f"{label}: {m.strip()}" for m in pe)
+                pub_w.extend(f"{label}: {m.strip()}" for m in pw)
+        _add_check("ssh_pubkeys", pub_e, pub_w)
+
+        # 6) p2p.xlsx 与 01-inventory.log 交叉检查及 unknown 样本高亮
+        p2p_unknown = {
+            "count": 0,
+            "samples": [],
+            "compressed": [],
+            "by_sheet": {},
+            "inventory_rules": None,
+        }
+        p2p_e, p2p_w = [], []
+        try:
+            selected_p2p = _select_p2p_readonly(project_path, p2p_file)
+        except (OSError, P2PSelectionError) as exc:
+            p2p_e.append(f"P2P 选择失败：{exc}")
+            selected_p2p = None
+        if selected_p2p is not None:
+            if selected_p2p.stat().st_size == 0:
+                msg = f"p2p.xlsx → {selected_p2p.name} 大小为 0（占位文件）"
+                (p2p_e if strict else p2p_w).append(msg)
+            else:
+                try:
+                    import openpyxl
+                    wb = openpyxl.load_workbook(selected_p2p, read_only=True, data_only=True)
+                    try:
+                        if not wb.sheetnames:
+                            p2p_w.append(f"{selected_p2p.name}: xlsx 无工作表")
+                        else:
+                            p2p_w.extend(_cross_check_p2p_workbook_against_csv(wb, project_path))
+                            p2p_unknown, unk_warns = _scan_p2p_unknown_devices(wb, project_path)
+                            p2p_w.extend(unk_warns)
+                    finally:
+                        wb.close()
+                except ImportError:
+                    p2p_w.append("openpyxl 未安装，跳过 xlsx 检查")
+                except Exception as exc:
+                    p2p_e.append(f"xlsx 读取失败（{selected_p2p.name}）：{exc}")
+        _add_check("p2p.xlsx", p2p_e, p2p_w)
+    finally:
+        globals()["_SWITCH_SCOPE"] = prev_scope
+
+    return {
+        "mode": "validate",
+        "ok": len(errors) == 0,
+        "project": project_path.name,
+        "project_dir": os.fspath(project_path),
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+        "p2p_unknown_devices": p2p_unknown,
+        "checks": checks,
+    }
+
+
+def _run_validate_mode(args):
+    """执行 REQ12 --validate 只读体检，支持文本与 --json 双输出格式。"""
+    as_json = bool(getattr(args, "json", False))
+    try:
+        resolved_proj = project_loader.resolve_project_dir(
+            cli_project=args.project,
+            caller_file=__file__,
+            http_root=HTTP_BASE,
+        )
+    except project_loader.ProjectResolutionError as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({
+                "mode": "validate",
+                "ok": False,
+                "project": args.project,
+                "project_dir": None,
+                "error_count": 1,
+                "warning_count": 0,
+                "errors": [str(exc)],
+                "warnings": [],
+                "p2p_unknown_devices": {"count": 0, "samples": [], "compressed": [], "by_sheet": {}, "inventory_rules": None},
+                "checks": [],
+            }, ensure_ascii=False, indent=2) + "\n")
+        else:
+            print(_c(RED, f"[ERROR] {exc}"))
+        return 1
+
+    report = validate_project_static(
+        resolved_proj,
+        p2p_file=getattr(args, "p2p_file", None),
+        switch_scope=getattr(args, "switch_scope", None),
+        strict=bool(getattr(args, "strict", False)),
+    )
+    if as_json:
+        sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        return 0 if report["ok"] else 1
+
+    print(f"── REQ12 项目静态体检（纯只读）：{report['project']} ({report['project_dir']}) ──")
+    for chk in report["checks"]:
+        sec = chk["section"]
+        if chk["errors"] or chk["warnings"]:
+            color = RED if chk["errors"] else YELLOW
+            print(_c(color, f"  [{sec}]"))
+            for item in chk["errors"]:
+                print(_c(RED, f"    [ERR] {item}"))
+            for item in chk["warnings"]:
+                print(_c(YELLOW, f"    [WRN] {item}"))
+        else:
+            print(_c(GREEN, f"  [OK]  {sec}"))
+
+    unk = report["p2p_unknown_devices"]
+    if unk["count"] > 0:
+        print(_c(
+            YELLOW,
+            f"\n  [HIGHLIGHT] p2p.xlsx 落入 unknown 分类设备共 {unk['count']} 台"
+            f"（样本：{', '.join(unk['samples'])}）",
+        ))
+
+    if report["ok"]:
+        suffix = f"（含 {report['warning_count']} 个警告）" if report["warning_count"] else ""
+        print(_c(GREEN, f"\n[OK] 静态体检通过，0 个错误{suffix}"))
+        return 0
+    print(_c(RED, f"\n[FAIL] 静态体检发现 {report['error_count']} 个错误、{report['warning_count']} 个警告"))
+    return 1
+
+
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(
+    parser = cli_args.create_parser(
         description=("校验并激活一个 DAY0 项目：让 DAY0-Prepare/activate-project 指向它，并核对树里经这个指针的"
                      "固定链接（R-016）。分 6 步，每一步都能重复执行，出了问题就重跑：校验不通过以 2 退出、"
                      "什么都不改；准备目标项目出错以 1 退出、不切换；之后的错误以 1 退出、已经切换。"
@@ -5290,55 +6364,117 @@ def _parse_args(argv=None):
         epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
     )
     parser.add_argument(
-        "project", nargs="?",
-        help="DAY0-Prepare 的直接子目录：项目名或它的绝对路径；必须是真实目录，不能是 template",
+        "project_pos",
+        nargs="?",
+        metavar="project",
+        help=(
+            "DAY0-Prepare 的直接子目录（项目名或目录路径）。"
+            "取值格式：真实目录名或路径（不能是 template）。"
+            "未传时只读 --validate 默认检查当前激活项目。约束：与 -p/--project 互斥。"
+        ),
     )
+    cli_args.add_project_arg(parser, dest="project_opt")
     discovery = parser.add_mutually_exclusive_group()
     discovery.add_argument(
-        "--status", action="store_true",
-        help="只读、不拿锁：报告 activate-project 指针、链接规格表逐行状态和项目派生内容；有问题时退出码 1",
+        "--status",
+        action="store_true",
+        help="只读、不拿锁：报告 activate-project 指针、链接规格表逐行状态和项目派生内容。取值格式：布尔开关。默认关闭。约束：有问题时退出码 1，可配合 --json。",
     )
     discovery.add_argument(
-        "--check-template", action="store_true",
-        help="只读：假设 activate-project 指向 template，检查 template 有没有规格表里的固定名；缺必需项时退出码 1",
+        "--check-template",
+        action="store_true",
+        help="只读：检查 DAY0-Prepare/template 是否具备链接规格表要求的全部必需固定名。取值格式：布尔开关。默认关闭。约束：缺必需项时退出码 1，可配合 --json。",
     )
     discovery.add_argument(
-        "--list-projects", action="store_true",
-        help="只读列出满足完整项目合同的项目",
+        "--list-projects",
+        action="store_true",
+        help="只读列出满足完整项目合同的 DAY0 项目及输出目录占用。取值格式：布尔开关。默认关闭。约束：不修改任何文件，可配合 --json。",
+    )
+    discovery.add_argument(
+        "--validate",
+        action="store_true",
+        help=(
+            "REQ12 纯只读静态体检：一次性检查 01-global.yaml、02-devices_config.csv、02-dhcp-subnet_config.csv、"
+            "同子网异版本纯 SN 冲突与 p2p.xlsx unknown 样本。"
+            "取值格式：布尔开关。默认关闭（省略项目名时自动检查当前激活项目）。"
+            "约束：不抢部署锁、不跑单测、不改磁盘文件；存在错误时返回非零退出码，可配合 --json。"
+        ),
+    )
+    cli_args.add_json_arg(
+        parser,
+        help_extra="仅适用于 --status、--check-template、--list-projects、--validate 四种只读模式。",
     )
     parser.add_argument(
-        "--create", action="store_true",
-        help="只从模板初始化一个不存在的项目并退出，不创建或切换运行时链接",
+        "--create",
+        action="store_true",
+        help="只从模板初始化一个尚不存在的新项目并退出，不创建或切换运行时链接。取值格式：布尔开关。默认关闭。约束：目标目录已存在时报错退出。",
     )
     parser.add_argument(
-        "--host-role", choices=("workstation", "management-server"),
-        help="Linux 必须显式声明本机角色；Darwin 默认为 workstation",
+        "--host-role",
+        choices=("workstation", "management-server"),
+        help="声明当前主机角色。可选值：workstation（工作站）；management-server（管理服务器）。Darwin 默认 workstation；Linux 写入操作必须显式指定。约束：只读检查无需此参数。",
     )
-    parser.add_argument("-y", "--yes", action="store_true", dest="auto_yes",
-                        help="从另一个项目切换过来时不再询问；发布指针（latest、latest_yaml）替换也不询问")
-    parser.add_argument(
-        "--confirm-project-switch", action="store_true",
-                        help="同 -y/--yes 的跨项目切换确认；load 使用",
+    cli_args.add_yes_arg(
+        parser,
+        dest="auto_yes",
+        help_extra="跨项目切换和发布指针（latest、latest_yaml）替换时不再交互询问。",
     )
-    parser.add_argument("--force", action="store_true",
-                        help="校验错误降为警告，照样准备目标项目并切换（独立于 -y）")
-    parser.add_argument("--strict", action="store_true",
-                        help="把空公钥、XLSX 和共享镜像占位视为错误")
-    parser.add_argument("--no-upgrade", action="store_true",
-                        help="不检查或发布升级镜像；load --no-upgrade 委派时使用")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="只显示操作，不创建项目、文件、目录或链接")
-    parser.add_argument("--p2p-file",
-                        help="项目根目录或 p2p/ 下的 P2P XLSX 文件名，多个工作簿时明确选择 P2P 源")
     parser.add_argument(
-        "--switch", choices=("eth", "ib", "nvl"), dest="switch_scope",
-        help="只严格校验所选设备族的 global 配置；不给时按 CSV 里出现的设备类型推断",
+        "--confirm-project-switch",
+        action="store_true",
+        help="确认跨项目切换（同 -y/--yes 的切换授权语义，供 11-load.py 委派调用）。取值格式：布尔开关。默认关闭。约束：不跳过输入校验错误。",
+    )
+    parser.add_argument(
+        "--allow-validation-warnings",
+        action="store_true",
+        dest="allow_validation_warnings",
+        help=(
+            "允许在存在非致命输入校验告警/可绕过校验问题时继续准备目标项目并切换链接。"
+            "取值格式：布尔开关。默认关闭（遇校验错误以 2 退出）。约束：独立于 -y/--yes，不可用于只读模式。"
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        dest="legacy_force",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="将 0 字节空公钥、空 XLSX 与空共享镜像占位文件视为错误而非警告。取值格式：布尔开关。默认关闭。约束：部署上线前严格核验时启用。",
+    )
+    parser.add_argument(
+        "--no-upgrade",
+        action="store_true",
+        help="跳过检查与发布 http/image 共享升级镜像（供 load --no-upgrade 委派使用）。取值格式：布尔开关。默认检查并发布镜像。约束：仅影响共享镜像链接步骤。",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只预览将执行的目录、文件与软链接操作，不实际写入磁盘。取值格式：布尔开关。默认关闭。约束：不修改任何项目或仓库状态。",
+    )
+    parser.add_argument(
+        "--p2p-file",
+        help="指定项目根目录或 p2p/ 子目录下的 P2P XLSX 工作簿文件名。取值格式：XLSX 文件名字符串。默认自动选择唯一或最新工作簿。约束：存在多份工作簿消除歧义时使用。",
+    )
+    parser.add_argument(
+        "--switch",
+        choices=("eth", "ib", "nvl"),
+        dest="switch_scope",
+        help="只严格校验指定交换机网络族的 global 配置段。可选值：eth；ib；nvl。默认按 02-devices_config.csv 中实际出现的设备类型推断。约束：不影响 common 公共段校验。",
     )
     arguments = sys.argv[1:] if argv is None else argv
     if any(item == "--csv-dir" or item.startswith("--csv-dir=") for item in arguments):
         parser.error("--csv-dir 已退役（R-016 Q1）：在项目里建 02-devices_config.csv → 外部文件 的链接代替"
                      "（R-014 第 3 条）")
     args = parser.parse_args(argv)
+    if args.project_pos is not None and args.project_opt is not None:
+        parser.error("位置参数 project 与 -p/--project 不能同时指定")
+    args.project = args.project_opt if args.project_opt is not None else args.project_pos
+    args.force = bool(args.allow_validation_warnings or args.legacy_force)
+    args.allow_validation_warnings = args.force
+
     if args.status or args.list_projects or args.check_template:
         if args.project is not None or any((
             args.create, args.auto_yes, args.confirm_project_switch,
@@ -5346,8 +6482,17 @@ def _parse_args(argv=None):
             args.host_role, getattr(args, "no_upgrade", False), getattr(args, "switch_scope", None),
         )):
             parser.error("--status/--list-projects/--check-template 是独立只读动作，不能组合变更参数")
-    elif args.project is None:
-        parser.error("必须指定 project，或使用 --status/--list-projects/--check-template")
+    elif args.validate:
+        if any((
+            args.create, args.auto_yes, args.confirm_project_switch,
+            args.force, args.dry_run, args.host_role, getattr(args, "no_upgrade", False),
+        )):
+            parser.error("--validate 是纯只读静态体检动作，不能组合变更参数")
+    else:
+        if args.json:
+            parser.error("--json 仅支持只读模式（--status / --check-template / --list-projects / --validate）")
+        if args.project is None:
+            parser.error("必须指定 project（或 -p/--project），或使用 --status/--list-projects/--check-template/--validate")
     return args
 
 
@@ -5463,6 +6608,7 @@ def _main_locked(args):
                 if handing:
                     _hand_to_operator(proj_dir, [""])   # so the operator's child can write in it
             _initialize_project_from_template(proj_dir)
+            _prepare_import_configs_dirs(proj_dir)
             _prepare_laptop_public_key(proj_dir)
             if _DRY_RUN:
                 print(_c(
@@ -5515,17 +6661,30 @@ def main(argv=None):
     global _SWITCH_SCOPE, _NO_UPGRADE, _LAPTOP_KEY_OPTIONAL
 
     args = _parse_args(argv)
+    use_json = bool(getattr(args, "json", False))
+    if getattr(args, "validate", False):
+        return _run_validate_mode(args)
     if getattr(args, "check_template", False):
-        return _print_template_check()
+        return _print_template_check(as_json=True) if use_json else _print_template_check()
     if getattr(args, "status", False) or getattr(args, "list_projects", False):
         try:
             if getattr(args, "status", False):
+                if use_json:
+                    return _print_active_status_json()
                 _print_active_status()
             else:
-                _print_project_list()
+                if use_json:
+                    _print_project_list_json()
+                else:
+                    _print_project_list()
             return 0
         except (OSError, RuntimeError, ValueError) as exc:
-            print(_c(RED, f"[ERROR] 只读项目发现失败：{exc}"))
+            if use_json:
+                sys.stdout.write(
+                    json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2) + "\n"
+                )
+            else:
+                print(_c(RED, f"[ERROR] 只读项目发现失败：{exc}"))
             return 1
     # Resolve role before acquiring a writer lock, creating a project, or
     # entering either the ordinary or the private delegated key path.

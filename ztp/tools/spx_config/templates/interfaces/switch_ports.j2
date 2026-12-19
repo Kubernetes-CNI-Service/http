@@ -1,0 +1,6 @@
+{# Breakout groups and switch ports, including IP, MAC, VRF, MTU, speed,
+   state, PFC watchdog, port telemetry and switch-link AR enablement.
+   Python has already determined Host / fabric ownership and peer descriptions. #}
+{% set output.config = output.config | merge_config({
+    'interface': config.interface | without_keys(['eth0', 'lo'])
+}) %}

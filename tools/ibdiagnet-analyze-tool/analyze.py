@@ -341,8 +341,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Analyze an ibdiagnet snapshot or iblinkinfo log against a CVT workbook, "
             "or batch-analyze all supported inputs in a directory. With no arguments "
             "via infiniband/monitor/analyze-tool, use the active project's 99-output-p2p."
-        )
+        ),
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                parser.exit(2, f"{parser.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     parser.add_argument(
         "inputs", nargs="*", metavar="INPUT",
         help=(

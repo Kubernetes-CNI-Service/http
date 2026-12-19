@@ -269,21 +269,17 @@ class SharedModuleCallerTests(unittest.TestCase):
         self.assertEqual([], leaks)
 
     def test_cron_helper_paths_resolve_to_the_moved_modules(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        base = ROOT / "ethernet/monitor"
-        expected = {
-            "V2_EMITTER": "monitor/tools/collection_v2_emitter.py",
-            "DYNAMIC_AIR_HELPER": "ztp/tools/dynamic_air_inventory.py",
-            "DHCP_RUNTIME_HELPER": "ztp/tools/dhcp_runtime_inventory.py",
-        }
-        for name, relative in expected.items():
-            with self.subTest(variable=name):
-                match = re.search(r"^" + name + r"=\$\{BASE\}/([^\s]+)$", source, re.MULTILINE)
-                self.assertIsNotNone(match, f"{name} is not set from BASE")
-                self.assertEqual(ROOT / relative, Path(os.path.normpath(base / match.group(1))))
-        probes = re.findall(r'python3 "\$\{BASE\}/([^"]*environment_probe\.py)"', source)
-        self.assertEqual(1, len(probes))
-        self.assertEqual(ROOT / "ztp/tools/environment_probe.py", Path(os.path.normpath(base / probes[0])))
+        source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
+        expected = (
+            "monitor/tools/collection_v2_emitter.py",
+            "ztp/tools/dynamic_air_inventory.py",
+            "ztp/tools/dhcp_runtime_inventory.py",
+            "ztp/tools/environment_probe.py",
+        )
+        for relative in expected:
+            with self.subTest(helper=relative):
+                self.assertIn(f'self.http_root / "{relative}"', source)
+                self.assertTrue((ROOT / relative).is_file())
 
 
 class SharedModuleBoundaryTests(unittest.TestCase):

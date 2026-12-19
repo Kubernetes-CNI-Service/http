@@ -64,9 +64,10 @@ def _parse_path(s: str) -> list[int]:
     return tokens
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Trace a hop-by-hop InfiniBand path from a source HCA."
+        description="Trace a hop-by-hop InfiniBand path from a source HCA.",
+        allow_abbrev=False,
     )
     p.add_argument(
         "-s", "--src-guid", required=True, metavar="GUID",
@@ -82,7 +83,7 @@ def parse_args() -> argparse.Namespace:
         "-i", "--ibdiagnet", required=True, metavar="FOLDER",
         help="Path to ibdiagnet2 dump folder (NDR or XDR auto-detected).",
     )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────

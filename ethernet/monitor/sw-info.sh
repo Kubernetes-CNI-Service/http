@@ -86,6 +86,14 @@ ETH_CMDS=(
     "clagctl"
     "nv show evpn multihoming esi"
     "nv show vrf default router bgp neighbor"
+    "ip -d link show"
+    "ip -j -d link show"
+    "bridge fdb show"
+    "bridge -j fdb show"
+    "ip neigh show"
+    "ip -j neigh show"
+    "ip vrf list"
+    "lldpcli -f json show neighbors details"
 )
 
 # IB-only commands (NVOS / Q*)
@@ -96,6 +104,8 @@ IB_CMDS=(
 # NV-only commands (NVOS / MNV*)
 NV_CMDS=(
     "nv show ib device"
+    "nv show platform environment leakage"
+    "nv show cluster apps running"
 )
 
 # ── Build final command list ──────────────────────────────────────────────────
@@ -133,6 +143,42 @@ SEP
     # in cmd and expanding ${cmd} makes bash treat it as an executable name.
     LC_ALL=C bash -c "${cmd}" >> "$OUT" 2>&1
 done
+
+if [[ "$SW_TYPE" == "ETH" ]]; then
+    while IFS= read -r vrf_name; do
+        [[ "$vrf_name" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+        cat <<SEP >> "$OUT"
+
+####################################################
+# Execute Command: ip -j neigh show vrf ${vrf_name}
+####################################################
+SEP
+        LC_ALL=C ip -j neigh show vrf "${vrf_name}" >> "$OUT" 2>&1
+    done < <(
+        {
+            LC_ALL=C ip -o link show type vrf 2>/dev/null \
+                | awk -F': ' 'NF>=2 { sub(/@.*/, "", $2); print $2 }'
+            LC_ALL=C ip vrf list 2>/dev/null \
+                | awk 'NR>2 && $1 !~ /^-/ && NF>=1 { print $1 }'
+        } | awk 'NF && !seen[$0]++'
+    )
+
+    BONDING_DIR="${PROC_NET_BONDING_DIR:-/proc/net/bonding}"
+    if [[ -d "$BONDING_DIR" ]]; then
+        for bond_file in "${BONDING_DIR}"/*; do
+            [[ -f "$bond_file" && -r "$bond_file" ]] || continue
+            bond_name="${bond_file##*/}"
+            [[ "$bond_name" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+            cat <<SEP >> "$OUT"
+
+####################################################
+# Execute Command: cat /proc/net/bonding/${bond_name}
+####################################################
+SEP
+            LC_ALL=C cat -- "$bond_file" >> "$OUT" 2>&1
+        done
+    fi
+fi
 
 cat <<FOOT >> "$OUT"
 

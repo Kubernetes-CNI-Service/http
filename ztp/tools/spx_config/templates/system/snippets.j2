@@ -1,0 +1,6 @@
+{# Snippet contents are resolved into the model before configuration rendering.
+   The shared AR source is snippets/adaptive_routing.conf.j2.
+   commands.py extracts this same mapping for nv config patch. #}
+{% set output.config = output.config | merge_config({
+    'system': {'config': config.system.config | only_keys(['snippet'])}
+}) %}

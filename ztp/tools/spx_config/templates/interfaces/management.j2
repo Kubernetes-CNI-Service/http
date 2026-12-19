@@ -1,0 +1,4 @@
+{# Management eth0: Python resolves static IP/gateway or the legacy DHCP profile. #}
+{% set output.config = output.config | merge_config({
+    'interface': config.interface | only_keys(['eth0'])
+}) %}

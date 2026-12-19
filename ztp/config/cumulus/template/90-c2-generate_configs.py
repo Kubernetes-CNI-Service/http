@@ -164,9 +164,12 @@ def generation_parser(branch):
         epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
         allow_abbrev=False,
     )
-    parser.add_argument("-y", action="store_true", dest="auto_yes", help="自动确认受支持的交互提示")
     parser.add_argument(
-        "--verbose", action="store_true",
+        "-y", "--yes", action="store_true", dest="auto_yes",
+        help="自动确认受支持的交互提示（非交互批处理模式）",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true",
         help="输出逐设备成功明细；默认仅显示有界进度与汇总",
     )
     parser.add_argument(
@@ -182,8 +185,11 @@ def generation_parser(branch):
         "--presentation-context", choices=("standalone", "load-parent"),
         default="standalone", help="仅操作说明上下文；不改变校验、发布或服务权限",
     )
+    parser.add_argument(
+        "--devices-file", "--csv", dest="csv_file",
+        help="读取指定设备清单 CSV 文件路径，而非项目默认 02-devices_config.csv",
+    )
     if branch == "eth":
-        parser.add_argument("--csv", dest="csv_file", help="读取指定设备 CSV，而非项目默认文件")
         parser.add_argument("--verify", action="store_true", help="校验生成结果与参考配置的差异")
         parser.add_argument("--fail-on-diff", action="store_true", help="校验发现配置差异时返回失败")
         parser.add_argument(
@@ -3598,15 +3604,19 @@ def _bond_sort_key(name: str) -> list:
 
 
 def _expand_swp_range(spec: str) -> list:
-    """Expand a strict slash-separated list of ``swpN``/``swpN-M`` tokens."""
+    """Expand a strict slash-separated list of ``swpN``/``swpN-M``/``swpNsK`` tokens (`BUG-12`)."""
     value = str(spec or '').strip()
     if not value:
         return []
 
     members = []
     seen = set()
+    plain_parents = set()
+    breakout_parents = set()
     max_members = 4096
-    token_pattern = re.compile(r'^swp([1-9]\d*)(?:-([1-9]\d*))?$')
+    token_pattern = re.compile(
+        r'^swp([1-9]\d*)(?:-([1-9]\d*))?(?:s([0-7])(?:-([0-7]))?)?$'
+    )
     for raw_token in value.split('/'):
         token = raw_token.strip()
         if not token:
@@ -3614,24 +3624,51 @@ def _expand_swp_range(spec: str) -> list:
         match = token_pattern.fullmatch(token)
         if match is None:
             raise ValueError(
-                "peerlink_ports 仅支持 swpN 或 swpN-M，以 / 分隔："
+                "peerlink_ports 仅支持 swpN、swpN-M 或分拆子口 swpNs0..7，以 / 分隔："
                 f"{token!r}"
             )
         start = int(match.group(1))
         end = int(match.group(2) or start)
         if end < start:
             raise ValueError(f"peerlink_ports 范围倒序：{token!r}")
-        if len(members) + end - start + 1 > max_members:
-            raise ValueError(
-                "peerlink_ports 展开后接口数量超过安全上限 "
-                f"{max_members}"
-            )
-        for number in range(start, end + 1):
-            member = f"swp{number}"
-            if member in seen:
-                raise ValueError(f"peerlink_ports 接口重复：{member}")
-            seen.add(member)
-            members.append(member)
+        sub_raw = match.group(3)
+        if sub_raw is not None:
+            sub_start = int(sub_raw)
+            sub_end = int(match.group(4) if match.group(4) is not None else sub_start)
+            if sub_end < sub_start:
+                raise ValueError(f"peerlink_ports 子口范围倒序：{token!r}")
+            count_add = (end - start + 1) * (sub_end - sub_start + 1)
+            if len(members) + count_add > max_members:
+                raise ValueError(
+                    "peerlink_ports 展开后接口数量超过安全上限 "
+                    f"{max_members}"
+                )
+            for number in range(start, end + 1):
+                parent = f"swp{number}"
+                if parent in plain_parents:
+                    raise ValueError(f"peerlink_ports 物理口与分拆子口冲突：{parent}")
+                breakout_parents.add(parent)
+                for sub in range(sub_start, sub_end + 1):
+                    member = f"{parent}s{sub}"
+                    if member in seen:
+                        raise ValueError(f"peerlink_ports 接口重复：{member}")
+                    seen.add(member)
+                    members.append(member)
+        else:
+            if len(members) + end - start + 1 > max_members:
+                raise ValueError(
+                    "peerlink_ports 展开后接口数量超过安全上限 "
+                    f"{max_members}"
+                )
+            for number in range(start, end + 1):
+                member = f"swp{number}"
+                if member in breakout_parents:
+                    raise ValueError(f"peerlink_ports 物理口与分拆子口冲突：{member}")
+                plain_parents.add(member)
+                if member in seen:
+                    raise ValueError(f"peerlink_ports 接口重复：{member}")
+                seen.add(member)
+                members.append(member)
     return members
 
 
@@ -3738,6 +3775,32 @@ def _device_bridge_vlan_selectors(device):
     if not vlan_ids and device.get("vlan_id") is not None:
         add(device["vlan_id"])
     return [_compress_vlan_ids(vlan_ids)] if vlan_ids else []
+
+
+def _check_peerlink_port_conflicts(peerlink_members, other_ports):
+    """Reject duplicate or parent/breakout-subport conflicts with peerlink_ports (`BUG-12`)."""
+    if not peerlink_members:
+        return
+    peer_set = set(peerlink_members)
+    peer_plain = {p for p in peer_set if re.fullmatch(r'swp\d+', p)}
+    peer_sub_parents = {
+        f"swp{m.group(1)}"
+        for p in peer_set
+        for m in [re.match(r'^swp(\d+)s(\d+)$', p)]
+        if m is not None
+    }
+    for other in other_ports:
+        if not isinstance(other, str) or other == 'peerlink.4094':
+            continue
+        if other in peer_set:
+            raise ValueError(f"peerlink_ports 接口与其他业务端口重复冲突：{other}")
+        m_sub = re.match(r'^swp(\d+)s(\d+)$', other)
+        if m_sub:
+            parent = f"swp{m_sub.group(1)}"
+            if parent in peer_plain:
+                raise ValueError(f"peerlink_ports 物理口 {parent} 与业务分拆子口 {other} 冲突")
+        elif other in peer_sub_parents:
+            raise ValueError(f"peerlink_ports 分拆子口父接口 {other} 与非分拆业务口冲突")
 
 
 def preprocess_device(dev: dict) -> dict:
@@ -3906,6 +3969,19 @@ def preprocess_device(dev: dict) -> dict:
         )
         pp = dev.get('peerlink_ports', '') or ''
         dev['peerlink_member_list'] = _expand_swp_range(pp) if pp else []
+        _check_peerlink_port_conflicts(
+            dev['peerlink_member_list'],
+            [*direct_port_vlans.keys(), *dev.get('bgp_neighbors', [])],
+        )
+        for pm in dev['peerlink_member_list']:
+            m_pm = re.match(r'^swp(\d+)s(\d+)$', pm)
+            if m_pm and f"swp{m_pm.group(1)}" in (dev.get('splitter_profiles') or {}):
+                p_name = f"swp{m_pm.group(1)}"
+                p_sub = int(m_pm.group(2))
+                count, lanes = _breakout_info(dev, p_name, p_sub)
+                dev['parent_swps'].setdefault(p_name, {
+                    'breakout': count, 'lanes': lanes, 'subs': list(range(count)),
+                })
         return dev
 
     computed_bonds = []
@@ -4041,6 +4117,25 @@ def preprocess_device(dev: dict) -> dict:
 
     pp = dev.get('peerlink_ports', '') or ''
     dev['peerlink_member_list'] = _expand_swp_range(pp) if pp else []
+    bond_member_ports = []
+    for cb in computed_bonds:
+        if cb.get('type') == 'localbond':
+            bond_member_ports.extend(cb.get('members') or ())
+        elif cb.get('member'):
+            bond_member_ports.append(cb['member'])
+    _check_peerlink_port_conflicts(
+        dev['peerlink_member_list'],
+        [*direct_port_vlans.keys(), *bond_member_ports, *dev.get('bgp_neighbors', [])],
+    )
+    for pm in dev['peerlink_member_list']:
+        m_pm = re.match(r'^swp(\d+)s(\d+)$', pm)
+        if m_pm and f"swp{m_pm.group(1)}" in (dev.get('splitter_profiles') or {}):
+            p_name = f"swp{m_pm.group(1)}"
+            p_sub = int(m_pm.group(2))
+            count, lanes = _breakout_info(dev, p_name, p_sub)
+            parent_swps.setdefault(p_name, {
+                'breakout': count, 'lanes': lanes, 'subs': list(range(count)),
+            })
 
     return dev
 
@@ -4306,7 +4401,11 @@ def _attach_splitter_profiles(devices, *, known_hostnames=None):
     """Refresh cached model authority, but do not alter source-YAML receipts."""
     def has_breakout(value):
         if isinstance(value, str):
-            return re.fullmatch(r"(?:swp|bond)[0-9]+s[0-9]+", value) is not None
+            return any(
+                re.fullmatch(r"(?:swp|bond)[0-9]+(?:-[0-9]+)?s[0-9]+(?:-[0-9]+)?", tok.strip()) is not None
+                for tok in re.split(r"[/|]", value)
+                if tok.strip()
+            )
         if isinstance(value, list):
             return any(has_breakout(item) for item in value)
         if isinstance(value, dict):
@@ -4994,6 +5093,47 @@ def _interface_fragments(document):
             if isinstance(config, dict):
                 result.setdefault(str(raw_name), []).append(config)
     return result
+
+
+def _inject_peerlink_breakout_parents(document, device_vars):
+    """Ensure breakout parent `swpN` declarations exist when `peerlink_ports` uses `swpNsK` (`BUG-12`)."""
+    pp = str(device_vars.get("peerlink_ports") or "").strip()
+    profiles = device_vars.get("splitter_profiles") or {}
+    if not pp or not isinstance(profiles, dict) or not profiles:
+        return False
+    members = _expand_swp_range(pp)
+    parent_maxsub = {}
+    for member in members:
+        m = re.match(r"^swp(\d+)s(\d+)$", member)
+        if m:
+            p_name = f"swp{m.group(1)}"
+            parent_maxsub[p_name] = max(parent_maxsub.get(p_name, 0), int(m.group(2)))
+    if not parent_maxsub:
+        return False
+    docs = document if isinstance(document, list) else [document]
+    if not docs or not isinstance(docs[0], dict) or not isinstance(docs[0].get("set"), dict):
+        return False
+    iface = docs[0]["set"].setdefault("interface", {})
+    if not isinstance(iface, dict):
+        return False
+    changed = False
+    for p_name, max_sub in sorted(parent_maxsub.items(), key=lambda x: _bond_sort_key(x[0])):
+        if p_name not in profiles:
+            continue
+        count, lanes = _breakout_info(device_vars, p_name, max_sub)
+        existing = iface.get(p_name)
+        if not (isinstance(existing, dict) and isinstance(existing.get("link"), dict) and "breakout" in existing["link"]):
+            iface[p_name] = {
+                "link": {"breakout": {f"{count}x": {"lanes-per-port": lanes}}},
+                "type": "swp",
+            }
+            changed = True
+        for sub_idx in range(count):
+            child = f"{p_name}s{sub_idx}"
+            if child not in iface:
+                iface[child] = {"link": {"state": {"down": {}}}, "type": "swp"}
+                changed = True
+    return changed
 
 
 def _policy_template_class(template):
@@ -6252,7 +6392,11 @@ def generate_all(
                 evpn_uplink_injected = False
                 redundancy_policy_normalized = False
                 vrr_global_injected = False
+                peerlink_breakout_injected = False
                 if not source_yaml_receipt:
+                    peerlink_breakout_injected = _inject_peerlink_breakout_parents(
+                        rendered_doc, device_vars,
+                    )
                     vrr_global_injected = _inject_generated_vrr_global_state(rendered_doc)
                     docker_config_normalized = _normalize_management_docker_config(
                         rendered_doc,
@@ -6347,6 +6491,7 @@ def generate_all(
                 continue
             if (removed_nulls or vrl_injected or docker_config_normalized
                     or dhcp_relay_injected or vrr_global_injected
+                    or peerlink_breakout_injected
                     or terminal_l2_stp_injected or qos_injected
                     or evpn_uplink_injected or redundancy_policy_normalized):
                 rendered = _dump_generated_yaml(rendered_doc)

@@ -68,9 +68,9 @@ _IBLINK_SWITCH_PLAIN_HDR_RE = re.compile(
     r"^Switch:\s+\S+\s+(.+?):\s*$", re.IGNORECASE
 )
 _IBLINK_LINE_RE = re.compile(
-    r"^\s*\d+\s+(\S+)\[[^\]]*\]\s*==\(\s*(.*?)\s*\)==>", re.IGNORECASE
+    r"^\s*\d+\s+(\S+)\[([^\]]*)\]\s*==\(\s*(.*?)\s*\)==>", re.IGNORECASE
 )
-_IBLINK_REMOTE_PORT_RE = re.compile(r"\)==>\s*(?:\d+\s+)?([^\s\[]*)\s*\[[^\]]*\]")
+_IBLINK_REMOTE_PORT_RE = re.compile(r"\)==>\s*(?:\d+\s+)?([^\s\[]*)\s*\[([^\]]*)\]")
 _QUOTED_RE = re.compile(r'"([^"]*)"')
 _CABLE_HEADER_RE = re.compile(r"^Port=\d+\s+.*?Port Name=(.+?)\s*$", re.IGNORECASE)
 _PM_HEADER_RE = re.compile(
@@ -376,16 +376,23 @@ def normalize_switch_port(value: object) -> str:
     """Translate common switch aliases to NVOS physical port names."""
     value = port_alias(value)
     lower = value.casefold()
-    if lower == "fnm":
-        return "FNM1"
-    if lower == "fnm1":
+    if lower in {"fnm", "fnm1"} or re.fullmatch(r"fnm1pl\d+", lower):
         return "FNM1"
     match = re.fullmatch(r"(\d+)\s*/\s*(\d+)", value)
     if match:
         return f"sw{int(match.group(1))}p{int(match.group(2))}"
-    match = re.fullmatch(r"sw(\d+)p(\d+)", lower)
+    match_q2 = re.fullmatch(r"(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", value)
+    if match_q2:
+        return f"sw{int(match_q2.group(2))}p{int(match_q2.group(3))}"
+    match_q2s = re.fullmatch(r"(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", value)
+    if match_q2s:
+        cage, p_num, sp = int(match_q2s.group(2)), int(match_q2s.group(3)), int(match_q2s.group(4))
+        return f"sw{cage}p{(p_num - 1) * 2 + sp if sp > 1 else p_num}"
+    match = re.fullmatch(r"sw([a-z]?\d+)p(\d+)(?:pl\d+)?", lower)
     if match:
-        return f"sw{int(match.group(1))}p{int(match.group(2))}"
+        cage_raw = match.group(1)
+        cage_norm = f"{cage_raw[0].upper()}{int(cage_raw[1:])}" if cage_raw[0].isalpha() else str(int(cage_raw))
+        return f"sw{cage_norm}p{int(match.group(2))}"
     return value
 
 
@@ -1381,7 +1388,8 @@ def _endpoint_key(node: Any, port: Any) -> str:
 
 
 def _port_lookup_keys(resolve_dev: Callable[[object], str], node: str, port: str,
-                      ib_to_phys: Mapping[tuple[str, str], str] | None = None) -> list[str]:
+                      ib_to_phys: Mapping[tuple[str, str], str] | None = None,
+                      switch_description: str = "") -> list[str]:
     resolved_node = resolve_dev(node)
     raw_node = device_key(node)
     candidates: list[str] = []
@@ -1396,7 +1404,7 @@ def _port_lookup_keys(resolve_dev: Callable[[object], str], node: str, port: str
             if mapped_phys and port_key(mapped_phys) not in port_variants:
                 port_variants.append(port_key(mapped_phys))
     if p_raw.isdigit():
-        sw_port = port_key(ib_port_to_switch_port(p_raw))
+        sw_port = port_key(ib_port_to_switch_port(p_raw, switch_description=switch_description))
         if sw_port and sw_port not in port_variants:
             port_variants.append(sw_port)
 
@@ -1427,6 +1435,7 @@ def _parse_iblinkinfo_observations(
     planes_seen: set[int] = set()
     run_ts: float | None = None
     current_node = ""
+    current_sw_desc = ""
     current_plane = 1
 
     for line in lines:
@@ -1441,6 +1450,7 @@ def _parse_iblinkinfo_observations(
         hdr = _IBLINK_SWITCH_HDR_RE.match(stripped_nl)
         if hdr:
             current_node = clean_text(hdr.group(1))
+            current_sw_desc = stripped_nl
             current_plane = int(hdr.group(2))
             planes_seen.add(current_plane)
             continue
@@ -1449,11 +1459,13 @@ def _parse_iblinkinfo_observations(
             sw_desc = clean_text(plain_hdr.group(1))
             sw_name, asic = _parse_switch_name_asic(sw_desc)
             current_node = clean_text(sw_name)
+            current_sw_desc = sw_desc
             current_plane = int(asic[1:]) if asic.upper().startswith("U") and asic[1:].isdigit() else 1
             planes_seen.add(current_plane)
             continue
         if line.startswith(("CA:", "Router:")):
             current_node = ""
+            current_sw_desc = ""
             continue
         if not current_node:
             continue
@@ -1461,20 +1473,24 @@ def _parse_iblinkinfo_observations(
         if not local:
             continue
         local_port_token = clean_text(local.group(1))
-        state = clean_text(local.group(2))
+        local_ext_hint = clean_text(local.group(2))
+        state = clean_text(local.group(3))
         rem_port_m = _IBLINK_REMOTE_PORT_RE.search(line)
         desc_m = _QUOTED_RE.search(line)
         desc = clean_text(desc_m.group(1)) if desc_m else ""
         if SHARP_AN in desc:
             continue
         raw_rem_port = clean_text(rem_port_m.group(1)) if rem_port_m else ""
+        rem_ext_hint = clean_text(rem_port_m.group(2)) if rem_port_m else ""
         if desc:
             sw_m = re.match(r"^MF0;([^:]+):", desc, re.IGNORECASE)
             if sw_m:
                 remote_node = clean_text(sw_m.group(1))
-                remote_port = raw_rem_port
-                if remote_port.isdigit():
-                    # Keep raw port if numeric, also handled by port equivalence
+                if rem_ext_hint:
+                    remote_port = ib_port_to_switch_port(raw_rem_port, switch_description=desc, bracket_hint=rem_ext_hint)
+                elif raw_rem_port.isdigit():
+                    remote_port = ib_port_to_switch_port(raw_rem_port, switch_description=desc)
+                else:
                     remote_port = raw_rem_port
             else:
                 h_node, h_port = split_hca_desc(desc)
@@ -1497,12 +1513,16 @@ def _parse_iblinkinfo_observations(
         )
         rnode = resolve_dev(current_node)
         keys_to_store = {_endpoint_key(rnode, local_port_token), _endpoint_key(current_node, local_port_token)}
-        if local_port_token.isdigit():
-            swp = ib_port_to_switch_port(local_port_token)
+        if local_port_token.isdigit() or local_ext_hint:
+            swp = ib_port_to_switch_port(
+                local_port_token,
+                switch_description=current_sw_desc,
+                bracket_hint=local_ext_hint,
+            )
             if swp:
                 keys_to_store.add(_endpoint_key(rnode, swp))
                 keys_to_store.add(_endpoint_key(current_node, swp))
-        else:
+        if not local_port_token.isdigit():
             norm_lp = normalize_switch_port(local_port_token)
             keys_to_store.add(_endpoint_key(rnode, norm_lp))
             keys_to_store.add(_endpoint_key(current_node, norm_lp))
@@ -1738,7 +1758,13 @@ def _max_ber_metric(records: Sequence[_WirePortRuntime], attr: str) -> float | N
     return max(avail) if avail else None
 
 
-def _ports_match_equivalent(observed_port: str, expected_port: str, *, peer_is_switch: bool) -> bool:
+def _ports_match_equivalent(
+    observed_port: str,
+    expected_port: str,
+    *,
+    peer_is_switch: bool,
+    peer_model: str = "",
+) -> bool:
     obs_k = port_key(observed_port)
     exp_k = port_key(expected_port)
     if not obs_k or not exp_k:
@@ -1750,9 +1776,9 @@ def _ports_match_equivalent(observed_port: str, expected_port: str, *, peer_is_s
         exp_norm = port_key(normalize_switch_port(expected_port))
         if obs_norm == exp_norm:
             return True
-        if obs_k.isdigit() and port_key(ib_port_to_switch_port(obs_k)) == exp_norm:
+        if obs_k.isdigit() and port_key(ib_port_to_switch_port(obs_k, switch_description=peer_model)) == exp_norm:
             return True
-        if exp_k.isdigit() and obs_norm == port_key(ib_port_to_switch_port(exp_k)):
+        if exp_k.isdigit() and obs_norm == port_key(ib_port_to_switch_port(exp_k, switch_description=peer_model)):
             return True
     return False
 
@@ -1765,6 +1791,7 @@ def _topology_matches(
     resolve_dev: Callable[[object], str],
     *,
     peer_is_switch: bool,
+    peer_model: str = "",
 ) -> tuple[bool, bool]:
     by_plane = _unique_by_plane(observations)
     if len(by_plane) != expected_planes:
@@ -1775,7 +1802,9 @@ def _topology_matches(
         for obs in by_plane.values()
     )
     port_match = all(
-        obs.active and _ports_match_equivalent(obs.remote_port, remote_port, peer_is_switch=peer_is_switch)
+        obs.active and _ports_match_equivalent(
+            obs.remote_port, remote_port, peer_is_switch=peer_is_switch, peer_model=peer_model,
+        )
         for obs in by_plane.values()
     )
     return node_match, port_match
@@ -1857,8 +1886,10 @@ def _evaluate_cvt_circuits(
         a_prof_port, a_runtime_port = _resolve_cvt_profile_port(cvt_meta, link.a_node, link.a_port)
         z_prof_port, z_runtime_port = _resolve_cvt_profile_port(cvt_meta, link.z_node, link.z_port)
 
-        a_keys = _port_lookup_keys(resolve_dev, link.a_node, a_runtime_port, ib_to_phys)
-        z_keys = _port_lookup_keys(resolve_dev, link.z_node, z_runtime_port, ib_to_phys)
+        a_model = a_node_info.model if a_node_info else ""
+        z_model = z_node_info.model if z_node_info else ""
+        a_keys = _port_lookup_keys(resolve_dev, link.a_node, a_runtime_port, ib_to_phys, switch_description=a_model)
+        z_keys = _port_lookup_keys(resolve_dev, link.z_node, z_runtime_port, ib_to_phys, switch_description=z_model)
 
         a_observations = _lookup_first(topology_obs, a_keys, [])
         z_observations = _lookup_first(topology_obs, z_keys, [])
@@ -1880,10 +1911,12 @@ def _evaluate_cvt_circuits(
         a_is_sw = bool(a_node_info and is_switch_type(a_node_info.node_type))
 
         node_match, port_match = _topology_matches(
-            a_observations, link.z_node, z_runtime_port, expected_planes, resolve_dev, peer_is_switch=z_is_sw
+            a_observations, link.z_node, z_runtime_port, expected_planes, resolve_dev,
+            peer_is_switch=z_is_sw, peer_model=z_model,
         )
         z_node_match, z_port_match = _topology_matches(
-            z_observations, link.a_node, a_runtime_port, expected_planes, resolve_dev, peer_is_switch=a_is_sw
+            z_observations, link.a_node, a_runtime_port, expected_planes, resolve_dev,
+            peer_is_switch=a_is_sw, peer_model=a_model,
         )
         forward_up = _topology_is_up(a_observations, expected_planes)
 
@@ -2531,3 +2564,215 @@ def compare_cvt_payloads(
         "attributed_improvements": attributed_improvements,
         "unexplained_diffs": unexplained_diffs,
     }
+
+
+def _load_attribution_module() -> Any:
+    """Load `tools/topology_miswire_attribution.py` even under isolated `sys.path`, with safe fallback."""
+    try:
+        from tools import topology_miswire_attribution as mod
+        return mod
+    except ImportError:
+        pass
+    import importlib.util
+    from pathlib import Path as _Path
+    import sys as _sys
+
+    candidate = _Path(__file__).resolve().parents[2] / "topology_miswire_attribution.py"
+    if candidate.is_file():
+        mod_name = "_shared_topology_miswire_attribution"
+        existing = _sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, candidate)
+        if spec is not None and spec.loader is not None:
+            loaded = importlib.util.module_from_spec(spec)
+            _sys.modules[mod_name] = loaded
+            spec.loader.exec_module(loaded)
+            return loaded
+    return None
+
+
+def attribute_ib_compare_result(
+    compared: CompareResult,
+    *,
+    planned: pd.DataFrame | None = None,
+    aliases: Any = None,
+) -> dict[str, Any]:
+    """Run `REQ18` miswire attribution over IB `CompareResult` (`Miswired`, `Missing`, `Undefined`)."""
+    mod = _load_attribution_module()
+    n_mis = len(compared.miswired) if compared.miswired is not None else 0
+    n_miss = len(compared.missing) if compared.missing is not None else 0
+    if mod is None or (n_mis == 0 and n_miss == 0):
+        return {
+            "miswired_cols": ([""] * n_mis, [""] * n_mis, [""] * n_mis),
+            "missing_cols": ([""] * n_miss, [""] * n_miss, [""] * n_miss),
+            "by_src_endpoint": {},
+            "metadata": {"schema": "topology-miswire-attribution-v1", "counts": {}, "groups": []},
+        }
+
+    names: list[object] = []
+    if planned is not None:
+        for col in ("SrcDevice", "DstDevice"):
+            if col in planned.columns:
+                names.extend(planned[col].tolist())
+    for frame, cols in (
+        (compared.matching, ("SrcDevice", "DstDevice")),
+        (compared.miswired, ("SrcDevice", "Expected_DstDevice")),
+        (compared.missing, ("SrcDevice", "Expected_DstDevice")),
+    ):
+        if frame is not None and not frame.empty:
+            for col in cols:
+                if col in frame.columns:
+                    names.extend(frame[col].tolist())
+    resolve_dev = _build_device_key_resolver_from_names(names, aliases=aliases)
+
+    miswired_inputs = []
+    if compared.miswired is not None and not compared.miswired.empty:
+        for idx, (_, row) in enumerate(compared.miswired.iterrows()):
+            src_d = clean_text(row.get("SrcDevice"))
+            src_p = clean_text(row.get("SrcPort"))
+            exp_d = clean_text(row.get("Expected_DstDevice"))
+            exp_p = clean_text(row.get("Expected_DstPort"))
+            act_d = clean_text(row.get("Actual_DstDevice"))
+            act_p = clean_text(row.get("Actual_DstPort"))
+            src_sw = is_switch_type(row.get("SrcType")) or not row.get("SrcType")
+            dst_sw = is_switch_type(row.get("DstType"))
+            miswired_inputs.append(
+                mod.MiswiredEdgeInput(
+                    index=idx,
+                    src_device=src_d,
+                    src_port=src_p,
+                    src_key_device=resolve_dev(src_d),
+                    src_key_port=port_key(normalize_switch_port(src_p) if src_sw else src_p),
+                    exp_dst_device=exp_d,
+                    exp_dst_port=exp_p,
+                    exp_dst_key_device=resolve_dev(exp_d),
+                    exp_dst_key_port=port_key(normalize_switch_port(exp_p) if dst_sw else exp_p),
+                    act_dst_device=act_d,
+                    act_dst_port=act_p,
+                    act_dst_key_device=resolve_dev(act_d),
+                    act_dst_key_port=port_key(normalize_switch_port(act_p)),
+                    is_sw_sw=bool(src_sw and dst_sw),
+                    b_collected=True,
+                    evidence_confidence="per_port",
+                )
+            )
+
+    missing_inputs = []
+    if compared.missing is not None and not compared.missing.empty:
+        for idx, (_, row) in enumerate(compared.missing.iterrows()):
+            src_d = clean_text(row.get("SrcDevice"))
+            src_p = clean_text(row.get("SrcPort"))
+            exp_d = clean_text(row.get("Expected_DstDevice"))
+            exp_p = clean_text(row.get("Expected_DstPort"))
+            src_sw = is_switch_type(row.get("SrcType")) or not row.get("SrcType")
+            dst_sw = is_switch_type(row.get("DstType"))
+            missing_inputs.append(
+                mod.MissingEdgeInput(
+                    index=idx,
+                    src_device=src_d,
+                    src_port=src_p,
+                    src_key_device=resolve_dev(src_d),
+                    src_key_port=port_key(normalize_switch_port(src_p) if src_sw else src_p),
+                    exp_dst_device=exp_d,
+                    exp_dst_port=exp_p,
+                    exp_dst_key_device=resolve_dev(exp_d),
+                    exp_dst_key_port=port_key(normalize_switch_port(exp_p) if dst_sw else exp_p),
+                    is_sw_sw=bool(src_sw and dst_sw),
+                    can_pair_spare=True,
+                )
+            )
+
+    undefined_inputs = []
+    if compared.undefined is not None and not compared.undefined.empty:
+        for idx, (_, row) in enumerate(compared.undefined.iterrows()):
+            src_d = clean_text(row.get("SrcDevice"))
+            src_p = clean_text(row.get("SrcPort"))
+            act_d = clean_text(row.get("DstDevice"))
+            act_p = clean_text(row.get("DstPort"))
+            undefined_inputs.append(
+                mod.UndefinedEdgeInput(
+                    index=idx,
+                    src_device=src_d,
+                    src_port=src_p,
+                    src_key_device=resolve_dev(src_d),
+                    src_key_port=port_key(normalize_switch_port(src_p)),
+                    act_dst_device=act_d,
+                    act_dst_port=act_p,
+                    act_dst_key_device=resolve_dev(act_d),
+                    act_dst_key_port=port_key(normalize_switch_port(act_p)),
+                )
+            )
+
+    summary = mod.attribute_topology_anomalies(
+        miswired=miswired_inputs,
+        missing=missing_inputs,
+        undefined=undefined_inputs,
+    )
+
+    by_src_ep: dict[tuple[str, str], tuple[str, str, str]] = {}
+    mis_groups, mis_actions, mis_patterns = [], [], []
+    for item in miswired_inputs:
+        attr = summary.miswired.get(item.index, mod.RowAttribution())
+        mis_groups.append(attr.fix_group)
+        mis_actions.append(attr.suggested_action)
+        mis_patterns.append(attr.pattern)
+        if attr.pattern:
+            by_src_ep[(item.src_key_device, item.src_key_port)] = (
+                attr.fix_group, attr.suggested_action, attr.pattern,
+            )
+
+    miss_groups, miss_actions, miss_patterns = [], [], []
+    for item in missing_inputs:
+        attr = summary.missing.get(item.index, mod.RowAttribution())
+        miss_groups.append(attr.fix_group)
+        miss_actions.append(attr.suggested_action)
+        miss_patterns.append(attr.pattern)
+        if attr.pattern:
+            by_src_ep[(item.src_key_device, item.src_key_port)] = (
+                attr.fix_group, attr.suggested_action, attr.pattern,
+            )
+
+    return {
+        "miswired_cols": (mis_groups, mis_actions, mis_patterns),
+        "missing_cols": (miss_groups, miss_actions, miss_patterns),
+        "by_src_endpoint": by_src_ep,
+        "metadata": summary.to_metadata_dict(),
+    }
+
+
+def enrich_cvt_circuits_with_attribution(
+    circuits: list[dict[str, Any]],
+    plan: PlanResult,
+    compared: CompareResult,
+    *,
+    aliases: Any = None,
+) -> None:
+    """Attach optional `fix_group`, `suggested_action`, and `miswire_pattern` onto IB CVT circuits."""
+    if not circuits or plan.cvt_data is None:
+        return
+    attr_info = attribute_ib_compare_result(compared, planned=plan.links, aliases=aliases)
+    by_ep = attr_info["by_src_endpoint"]
+    if not by_ep:
+        return
+    resolve_dev = _build_device_key_resolver_from_names(
+        [n.name for n in plan.cvt_data.nodes.values()], aliases=aliases,
+    )
+    for circuit in circuits:
+        for ep_key in ("a_endpoint", "z_endpoint"):
+            ep = circuit.get(ep_key) or {}
+            node_name = clean_text(ep.get("node"))
+            port_name = clean_text(ep.get("rdma_name") or ep.get("port"))
+            if not node_name or not port_name:
+                continue
+            lookup = (resolve_dev(node_name), port_key(normalize_switch_port(port_name)))
+            hit = by_ep.get(lookup)
+            if hit is not None:
+                fg, sa, pat = hit
+                if fg:
+                    circuit["fix_group"] = fg
+                if sa:
+                    circuit["suggested_action"] = sa
+                if pat:
+                    circuit["miswire_pattern"] = pat
+                break

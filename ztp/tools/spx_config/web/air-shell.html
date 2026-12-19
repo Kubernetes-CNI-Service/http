@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AIR Shell · Fabric Studio</title>
+<script src="/assets/preferences.js"></script><link rel="stylesheet" href="/assets/style.css"><link rel="stylesheet" href="/assets/appearance.css"><link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/air-shell.css">
+<script defer src="/assets/xterm.js"></script><script defer src="/assets/air-console.js"></script><script defer src="/assets/air-shell-page.js"></script></head>
+<body class="air-shell-page">
+<header class="shell-header"><a href="/#air" class="shell-brand" target="_blank" rel="noopener"><img src="/assets/nvidia-logo.svg" alt="NVIDIA" width="32" height="24"><span>FABRIC STUDIO <small>AIR CONSOLE</small></span></a>
+<div class="shell-tools"><label class="language-control"><span class="sr-only" data-i18n="界面语言">界面语言</span><select id="language-select"><option value="zh">中文</option><option value="en">English</option></select></label><button type="button" class="button secondary" id="theme-toggle"><span id="theme-label">深色主题</span></button></div></header>
+<div class="shell-workspace"><div class="shell-heading"><div><p id="shell-simulation">NVIDIA AIR</p><h1 id="shell-node">Shell</h1><p id="shell-metadata"></p></div><div class="shell-actions"><button type="button" class="button secondary" id="shell-font-smaller" aria-label="减小字体" data-i18n-aria-label="减小字体">A−</button><button type="button" class="button secondary" id="shell-font-larger" aria-label="增大字体" data-i18n-aria-label="增大字体">A+</button><button type="button" class="button secondary" id="shell-reconnect" data-i18n="重新连接">重新连接</button><button type="button" class="button secondary" id="shell-disconnect" disabled data-i18n="断开连接">断开连接</button></div></div>
+<div class="shell-frame"><div class="shell-statusbar"><span id="shell-state" class="shell-state" data-state="connecting"></span><p id="shell-status" role="status" aria-live="polite"></p><span>SSH / xterm</span></div><div id="shell-terminal" class="shell-terminal"></div></div>
+<footer class="shell-footer"><span data-i18n="每个页面独立连接；关闭页面即断开。">每个页面独立连接；关闭页面即断开。</span><a href="/#air" target="_blank" rel="noopener" data-i18n="返回 AIR 管理">返回 AIR 管理</a></footer></div>
+</body></html>

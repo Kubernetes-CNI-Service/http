@@ -1,0 +1,4 @@
+{# Loopback / Host prefix-lists, redistribution route-maps and W-ECMP policies. #}
+{% set output.config = output.config | merge_config({
+    'router': config.router | only_keys(['policy'])
+}) %}

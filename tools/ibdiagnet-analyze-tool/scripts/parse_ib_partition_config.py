@@ -53,10 +53,18 @@ MGMT_PKEY = "0x7fff"
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Audit HCA partition membership from partitions.conf + opensm-smdb.dump."
+        description="Audit HCA partition membership from partitions.conf + opensm-smdb.dump.",
+        allow_abbrev=False,
     )
+    eff_argv = sys.argv[1:] if argv is None else list(argv)
+    if "-h" not in eff_argv and "--help" not in eff_argv:
+        for tok in eff_argv:
+            if tok == "--":
+                break
+            if tok in {"-v", "--verbose"}:
+                p.exit(2, f"{p.prog}: error: -v/--verbose 已在 v3.1.22 统一移除（收到 {tok}）\n")
     p.add_argument("-c", "--opensm-config", required=True, metavar="FOLDER",
                    help="OpenSM config folder (snapshot X) — must contain partitions.conf.")
     p.add_argument("-l", "--opensm-logs", required=True, metavar="FOLDER",
@@ -68,9 +76,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--compare-logs", metavar="FOLDER",
                    help="OpenSM logs folder (snapshot Y) — required when --compare-config "
                         "is set; no implicit fallback to -l.")
-    p.add_argument("--verbose", "-v", action="store_true",
-                   help="Print detailed per-row change lists in comparison mode.")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _resolve_required_file(folder: Path, filename: str, flag: str) -> Path:
@@ -556,7 +562,7 @@ def main() -> int:
             change_cols=["Membership"],
         )
 
-        print_compare(partitions_x, partitions_y, df_x, df_y, cfg_diff, args.verbose)
+        print_compare(partitions_x, partitions_y, df_x, df_y, cfg_diff, False)
         _write_compare_workbook(
             Path(args.output),
             df_x, df_y, partitions_diff,

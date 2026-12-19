@@ -1,0 +1,3 @@
+{# Lossless RoCE, PFC buffers / thresholds and traffic-pool allocation.
+   Interface PFC watchdog settings are emitted with switch_ports.j2. #}
+{% set output.config = output.config | merge_config(config | only_keys(['qos'])) %}

@@ -1,0 +1,5 @@
+{# Tenant VRFs: VNI / RD, Host redistribution, local summary routes,
+   EVPN type-5 export, multipaths and BGP-LLDP unreachability advertisement. #}
+{% set output.config = output.config | merge_config({
+    'vrf': config.vrf | without_keys(['default'])
+}) %}

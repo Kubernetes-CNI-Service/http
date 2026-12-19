@@ -1,19 +1,19 @@
 """Direct contracts for the collectors' management-key binding.
 
-Owner 2026-11-04 (R-016 详细设计 v1.1 §0.1 and §13「公钥（cron.sh）」: 「按照默认处理」; §5.2): cron.sh
-reads <type>/publickey/mgmt-server.pub, setup's per-key link through DAY0-Prepare/activate-project
-(§3.2), never the directory an inventory link resolves into: an inventory may be a user link to a file
-outside the project (R-014 第 3 条; §11 v1.1 fixtures「02-devices_config.csv → 外部文件」and
-「ib.csv → p2p/x.csv」).  Each published entrypoint reads its own network's directory, and the
-MGMT_PUBKEY_FILE environment value is not trusted.  The link texts come from the spec table's own rule
-(project_contract.pointer_link_target), never from cron.sh.
+Owner 2026-11-04 (R-016 详细设计 v1.1 §0.1 and §13「公钥（cron.sh）」: 「按照默认处理」; §5.2): collector-cron.py
+(invoked via <type>/monitor/cron.sh) reads <type>/publickey/mgmt-server.pub, setup's per-key link through
+DAY0-Prepare/activate-project (§3.2), never the directory an inventory link resolves into: an inventory may
+be a user link to a file outside the project (R-014 第 3 条). Each published entrypoint reads its own network's
+directory, and the MGMT_PUBKEY_FILE environment value is not trusted.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Dict, Optional
 import unittest
@@ -23,6 +23,7 @@ from tools.project_contract import pointer_link_target
 
 ROOT = Path(__file__).resolve().parents[1]
 COLLECTOR = ROOT / "ethernet/monitor/cron.sh"
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
 INVENTORIES = {
     "ethernet": "eth.csv",
     "infiniband": "ib.csv",
@@ -35,22 +36,26 @@ MISSING_KEY = "active project mgmt-server.pub is missing"
 
 
 def _preflight_harness_source() -> str:
-    """Return the real collector's BASE and public-key preflight with probes."""
-    source = COLLECTOR.read_text(encoding="utf-8")
-    base_line = next(
-        line for line in source.splitlines()
-        if line.startswith('BASE=$(cd "$(dirname "${BASH_SOURCE[0]}")"')
-    )
-    start = source.index("# Shared public key deployed to all switch types.")
-    end = source.index("# Compression is enabled for SSH and SCP.", start)
-    preflight = source[start:end]
+    """Return a wrapper invoking the real collector-cron.py preflight with `--entry-path`."""
     return (
         "#!/bin/bash\n"
         "set -u\n"
-        f"{base_line}\n"
-        f"{preflight}"
-        "printf 'MGMT_PUBKEY_FILE=%s\\n' \"$MGMT_PUBKEY_FILE\"\n"
-        "printf 'SSH_KEY=%s\\n' \"$SSH_KEY\"\n"
+        f"exec {sys.executable!r} -B - \"${{BASH_SOURCE[0]}}\" {str(COLLECTOR_PY)!r} <<'PY'\n"
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "entry, fallback_py = sys.argv[1], Path(sys.argv[2])\n"
+        "root = Path(entry).parent.resolve().parents[1]\n"
+        "cand = root / 'monitor/collector-cron.py'\n"
+        "spec = importlib.util.spec_from_file_location('collector_preflight', cand if cand.is_file() else fallback_py)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "parsed = mod.parse_collector_argv(['--entry-path', entry])\n"
+        "runner = mod.CollectorRun(parsed)\n"
+        "runner.read_worker_context_and_preflight()\n"
+        "print(f'MGMT_PUBKEY_FILE={runner.base.parent / \"publickey/mgmt-server.pub\"}')\n"
+        "print(f'SSH_KEY={runner.ssh_key}')\n"
+        "PY\n"
     )
 
 
@@ -68,10 +73,11 @@ def _management_key(root: Path, comment: str) -> str:
 
 
 def stage_collector_tree(root: Path) -> dict[str, Path]:
-    """Stage setup's pointer layout around the real preflight: two projects with distinct management
-    keys, DAY0-Prepare/activate-project -> site, each network's inventory and public-key links."""
+    """Stage setup's pointer layout around the real collector-cron.py preflight."""
+    (root / "monitor").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(COLLECTOR_PY, root / "monitor/collector-cron.py")
     canonical = root / "ethernet/monitor/cron.sh"
-    canonical.parent.mkdir(parents=True)
+    canonical.parent.mkdir(parents=True, exist_ok=True)
     canonical.write_text(_preflight_harness_source(), encoding="utf-8")
     canonical.chmod(0o755)
     projects = {}
@@ -99,7 +105,6 @@ def stage_collector_tree(root: Path) -> dict[str, Path]:
         publickey.mkdir()
         (publickey / "mgmt-server.pub").symlink_to(
             pointer_link_target(f"{area}/publickey/mgmt-server.pub", "mgmt-server.pub"))
-    # Valid foreign-category inventories beside the entrypoints: the key never follows an inventory.
     (root / "infiniband/monitor/eth.csv").symlink_to("../../ethernet/eth.csv")
     (root / "nvlink/monitor/eth.csv").symlink_to("../../ethernet/eth.csv")
     (root / "nvlink/monitor/ib.csv").symlink_to("../../infiniband/ib.csv")
@@ -112,6 +117,9 @@ def run_preflight(
     *,
     environment: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
+    if not (root / "monitor/collector-cron.py").is_file():
+        (root / "monitor").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(COLLECTOR_PY, root / "monitor/collector-cron.py")
     return subprocess.run(
         ["bash", str(root / area / "monitor/cron.sh")],
         cwd=root,
@@ -124,7 +132,7 @@ def run_preflight(
 
 
 def preflight_values(completed: subprocess.CompletedProcess[str]) -> dict[str, str]:
-    return dict(line.split("=", 1) for line in completed.stdout.splitlines())
+    return dict(line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line)
 
 
 def key_fields(project: Path) -> str:
@@ -168,7 +176,6 @@ class CollectorInventoryPubkeyDirectTests(unittest.TestCase):
             self.assertEqual(key_fields(projects[PROJECT]), values["SSH_KEY"])
 
     def test_an_inventory_linked_outside_the_project_does_not_move_the_key(self):
-        # R-016 §11 v1.1: the two realpath fixtures; the key stays the active project's.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             projects = stage_collector_tree(root)

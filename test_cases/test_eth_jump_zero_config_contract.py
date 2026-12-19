@@ -163,83 +163,50 @@ class EthJumpZeroConfigContractTests(unittest.TestCase):
             self.assertIn(command, guidance)
 
     def test_collector_parser_leaves_all_four_lanes_empty_for_jump(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        start = source.index("parse_csv_hosts() {")
-        end = source.index("\n# ── Phase 1", start)
-        parser = source[start:end]
+        collector_mod = load_script("jump_contract_collector_cron", ROOT / "monitor/collector-cron.py")
         cases = {
-            "eth.csv": ("", "ethernet", "eth", "eth_spx", "spx", "air"),
-            "ib.csv": ("", "ib"),
-            "nvsw.csv": ("", "nvl"),
+            ("ethernet", "eth.csv"): ("", "ethernet", "eth", "eth_spx", "spx", "air"),
+            ("infiniband", "ib.csv"): ("", "ib"),
+            ("nvlink", "nvsw.csv"): ("", "nvl"),
         }
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            for csv_name, filters in cases.items():
+            for (area, csv_name), filters in cases.items():
                 for type_filter in filters:
                     with self.subTest(csv=csv_name, type_filter=type_filter):
+                        mon = root / area / "monitor"
+                        mon.mkdir(parents=True, exist_ok=True)
                         for old in ("eth.csv", "ib.csv", "nvsw.csv"):
-                            (root / old).unlink(missing_ok=True)
-                        write_devices(root / csv_name, [jump_row()])
-                        outputs = [root / item for item in ("ETH", "SPX", "IB", "NV")]
-                        for output in outputs:
-                            output.write_text("", encoding="utf-8")
-                        harness = "\n".join((
-                            "set -u",
-                            f"BASE={str(root)!r}",
-                            f"TYPE_FILTER={type_filter!r}",
-                            "COLLECTION_ENV=prod",
-                            "DYNAMIC_AIR_DISCOVERED=0",
-                            *(f"{key}={str(path)!r}" for key, path in zip(
-                                ("ETH", "SPX", "IB", "NV"), outputs
-                            )),
-                            "log() { :; }",
-                            "append_dynamic_air_hosts() { :; }",
-                            "append_unbound_prod_cumulus_hosts() { :; }",
-                            parser,
-                            "parse_csv_hosts",
-                        ))
-                        completed = subprocess.run(
-                            ["bash", "-c", harness], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            check=False,
+                            (mon / old).unlink(missing_ok=True)
+                        write_devices(mon / csv_name, [jump_row()])
+                        runner = collector_mod.CollectorRun(
+                            collector_mod.ParsedCollectorArgs(entry_path=str(mon / "cron.sh"), type_filter=type_filter)
                         )
-                        self.assertEqual(1, completed.returncode, completed.stderr)
-                        self.assertTrue(all(path.read_bytes() == b"" for path in outputs))
+                        runner.collection_env = "prod"
+                        runner.log = lambda _m: None
+                        runner.append_dynamic_air_hosts = lambda _inv: True
+                        runner.append_unbound_prod_cumulus_hosts = lambda _inv: True
+                        self.assertFalse(runner.parse_csv_hosts())
+                        self.assertEqual([], runner.eth_hosts + runner.spx_hosts + runner.ib_hosts + runner.nv_hosts)
 
     def test_collector_parser_rejects_jump_as_a_type_filter(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        start = source.index("parse_csv_hosts() {")
-        end = source.index("\n# ── Phase 1", start)
-        parser = source[start:end]
-        for csv_name in ("eth.csv", "ib.csv", "nvsw.csv"):
+        collector_mod = load_script("jump_contract_collector_reject", ROOT / "monitor/collector-cron.py")
+        for area, csv_name in (("ethernet", "eth.csv"), ("infiniband", "ib.csv"), ("nvlink", "nvsw.csv")):
             with self.subTest(csv=csv_name), tempfile.TemporaryDirectory() as name:
-                root = Path(name)
-                write_devices(root / csv_name, [jump_row()])
-                outputs = [root / item for item in ("ETH", "SPX", "IB", "NV")]
-                for output in outputs:
-                    output.write_text("", encoding="utf-8")
-                harness = "\n".join((
-                    f"BASE={str(root)!r}",
-                    "TYPE_FILTER=eth_jump",
-                    "COLLECTION_ENV=prod",
-                    "DYNAMIC_AIR_DISCOVERED=0",
-                    *(f"{key}={str(path)!r}" for key, path in zip(
-                        ("ETH", "SPX", "IB", "NV"), outputs
-                    )),
-                    "log() { printf '%s\\n' \"$*\" >&2; }",
-                    "append_dynamic_air_hosts() { :; }",
-                    "append_unbound_prod_cumulus_hosts() { :; }",
-                    parser,
-                    "parse_csv_hosts",
-                ))
-                completed = subprocess.run(
-                    ["bash", "-c", harness], text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    check=False,
+                mon = Path(name) / area / "monitor"
+                mon.mkdir(parents=True)
+                write_devices(mon / csv_name, [jump_row()])
+                logs = []
+                runner = collector_mod.CollectorRun(
+                    collector_mod.ParsedCollectorArgs(entry_path=str(mon / "cron.sh"), type_filter="eth_jump")
                 )
-                self.assertEqual(1, completed.returncode)
-                self.assertIn("incompatible", completed.stderr)
-                self.assertTrue(all(path.read_bytes() == b"" for path in outputs))
+                runner.collection_env = "prod"
+                runner.log = logs.append
+                runner.append_dynamic_air_hosts = lambda _inv: True
+                runner.append_unbound_prod_cumulus_hosts = lambda _inv: True
+                self.assertFalse(runner.parse_csv_hosts())
+                self.assertTrue(any("incompatible" in m for m in logs), logs)
+                self.assertEqual([], runner.eth_hosts + runner.spx_hosts + runner.ib_hosts + runner.nv_hosts)
 
     def test_safe_row_is_admitted_by_both_phase_c_schema_gates(self):
         with tempfile.TemporaryDirectory() as name:

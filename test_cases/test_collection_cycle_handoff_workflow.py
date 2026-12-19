@@ -1214,9 +1214,15 @@ print(json.dumps({'first':record(),'nested_status':child.returncode,
             shutil.copy2(ROOT / "tools" / name, tools / name)
         # v3.1.7 H10 WP-7: the ztp inventory helpers import M4 by package name (guide 2.2 #10).
         shutil.copy2(ROOT / "tools/device_identity.py", tools / "device_identity.py")
+        for name in ("cli_args.py", "devices_csv.py", "hostname_ranges.py", "credentials_fd.py"):
+            shutil.copy2(ROOT / "tools" / name, tools / name)
         shutil.copy2(
             ROOT / "monitor/switch-collection-worker.py",
             monitor / "switch-collection-worker.py",
+        )
+        shutil.copy2(
+            ROOT / "monitor/collector-cron.py",
+            monitor / "collector-cron.py",
         )
         (monitor / "tools").mkdir()   # R-039: the shared monitor modules live in monitor/tools/
         shutil.copy2(

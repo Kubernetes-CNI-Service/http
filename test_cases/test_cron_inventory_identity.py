@@ -1,15 +1,8 @@
-"""Direct tests for cron.sh's inventory MAC rule and key-preparation failure reasons (I-018, v3.1.6 C1).
-
-The shell functions are cut out of the real ethernet/monitor/cron.sh and run with a fake ssh, as in
-TemplateContractTests.test_dynamic_air_monitor_accepts_default_hostname_only_after_mac_match. The MAC
-expectations are read from the shared fixture test_cases/fixtures/mac_spellings.tsv (P3b §2.1); this
-module never imports tools/ (v3.1.6 guide C1-O9: the comparison with tools/device_identity.py is the
-workflow test_cron_mac_rule_workflow)."""
+"""Direct tests for collector-cron.py's inventory MAC rule and key-preparation failure reasons (I-018, v3.1.6 C1)."""
 
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -17,18 +10,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CRON = ROOT / "ethernet/monitor/cron.sh"
+COLLECTOR_PY = ROOT / "monitor/collector-cron.py"
 MAC_SPELLINGS = ROOT / "test_cases/fixtures/mac_spellings.tsv"
-
-
-def functions(*names):
-    source = CRON.read_text(encoding="utf-8")
-    bodies = []
-    for name in names:
-        match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", source, re.S | re.M)
-        assert match, name
-        bodies.append(match.group(0))
-    return "\n".join(bodies)
 
 
 def mac_spellings():
@@ -37,59 +20,75 @@ def mac_spellings():
     return [tuple(row.split("\t", 1)) for row in rows[1:]]
 
 
-# A fake ssh: FAKE_HOSTS has "ip<TAB>mode<TAB>hostname<TAB>eth0 MAC" rows; mode "ok" runs the remote
-# command here (HOME is the test directory), "auth" refuses the key, "down" cannot connect.
-FAKE_SSH = r'''
-log() { printf '[log] %s\n' "$*"; }
-create_ssh_askpass_helper() { echo "unexpected password prompt" >&2; return 1; }
-ssh() {
-    local remote="${!#}" target="${@: -2:1}" ip mode name mac
-    ip=${target#*@}
-    printf '%s\n' "$ip" >> "$SSH_CALLS"
-    IFS=$'\t' read -r mode name mac < <(awk -F'\t' -v ip="$ip" '$1 == ip { print $2 "\t" $3 "\t" $4 }' "$FAKE_HOSTS")
-    case "$mode" in
-        auth) echo "admin@${ip}: Permission denied (publickey,password)." >&2; return 255 ;;
-        down) echo "ssh: connect to host ${ip} port 22: Connection timed out" >&2; return 255 ;;
-    esac
-    (
-        hostname() { printf '%s\n' "$name"; }
-        cat() {
-            if [[ "$1" == "/sys/class/net/eth0/address" ]]; then
-                printf '%s\n' "$mac"
-            else
-                command cat "$@"
-            fi
-        }
-        eval "$remote"
-    )
+FAKE_SSH_BIN = r'''#!/bin/bash
+remote="${!#}"
+target="${@: -2:1}"
+ip="${target#*@}"
+printf '%s\n' "$ip" >> "$SSH_CALLS"
+IFS=$'\t' read -r mode name mac < <(awk -F'\t' -v ip="$ip" '$1 == ip { print $2 "\t" $3 "\t" $4 }' "$FAKE_HOSTS")
+case "$mode" in
+    auth) echo "admin@${ip}: Permission denied (publickey,password)." >&2; exit 255 ;;
+    down) echo "ssh: connect to host ${ip} port 22: Connection timed out" >&2; exit 255 ;;
+esac
+hostname() { printf '%s\n' "$name"; }
+cat() {
+    if [[ "$1" == "/sys/class/net/eth0/address" ]]; then
+        printf '%s\n' "$mac"
+    else
+        command cat "$@"
+    fi
 }
-SSH_OPTS=''
-SSH_PASSWORD_OPTS=''
-MAX_PARALLEL=8
-ASKPASS_FILE=''
-SSH_KEY='ssh-ed25519 AAAATEST monitor-test'
+eval "$remote"
 '''
 
-PREPARE_ONE = r'''
-load_inventory_macs "$TEST_CSV"
-PREPARED_ENTRY=''
-prepare_ssh_host_resilient "$TEST_ENTRY" admin "$TEST_ROOT/remote" ''
-printf '__RC__=%s\n__PREPARED__=%s\n' "$?" "$PREPARED_ENTRY"
+DRIVER_PY = r'''import importlib.util, os, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("cc_inv_id", os.environ["COLLECTOR_PY"])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+
+action = sys.argv[1]
+if action == "load_macs":
+    macs = mod.load_inventory_macs_dict(os.environ["TEST_CSV"])
+    Path(os.environ["INVENTORY_MACS"]).write_text(
+        "".join(f"{k}|{v}\n" for k, v in macs.items()), encoding="utf-8"
+    )
+    sys.exit(0)
+
+args = mod.ParsedCollectorArgs(network_override="infiniband")
+runner = mod.CollectorRun(args)
+runner.ssh_key = "ssh-ed25519 AAAATEST monitor-test"
+runner.ssh_opts = []
+runner.log = lambda msg: print(f"[log] {msg}", flush=True)
+runner.create_ssh_askpass_helper = lambda: (print("unexpected password prompt", file=sys.stderr) or False)
+runner.inventory_macs = mod.load_inventory_macs_dict(os.environ["TEST_CSV"])
+runner.dynamic_identities = [
+    l for l in Path(os.environ["DYNAMIC_AIR_IDENTITIES"]).read_text(encoding="utf-8").splitlines() if l.strip()
+]
+
+if action == "prepare_one":
+    rc, prepared, reason, console_text = runner.prepare_ssh_host_resilient(
+        os.environ["TEST_ENTRY"], "admin", os.path.join(os.environ["TEST_ROOT"], "remote"), []
+    )
+    runner._emit_console_records(console_text)
+    print(f"__RC__={rc}\n__PREPARED__={prepared}")
+elif action == "deploy":
+    hosts = [
+        l for l in Path(os.environ["TEST_HOSTS"]).read_text(encoding="utf-8").splitlines() if l.strip()
+    ]
+    ok, surviving = runner.deploy_ssh_keys(
+        hosts, os.environ["TEST_LABEL"], "admin", os.path.join(os.environ["TEST_ROOT"], "remote"),
+        failure_sink=os.environ.get("KEY_FAILURE_SINK", "result"),
+    )
+    Path(os.environ["TEST_HOSTS"]).write_text("".join(f"{r}\n" for r in surviving), encoding="utf-8")
+    Path(os.environ["DEVICE_FAILURES"]).write_text(
+        "".join(f"{h}\t{op}\t{rsn}\n" for h, op, rsn in runner.device_failures), encoding="utf-8"
+    )
+    print(f"__RC__={0 if ok else 1}")
 '''
 
-DEPLOY = r'''
-load_inventory_macs "$TEST_CSV"
-deploy_ssh_keys "$TEST_HOSTS" "$TEST_LABEL" admin "$TEST_ROOT/remote"
-printf '__RC__=%s\n' "$?"
-'''
-
-KEY_FUNCTIONS = ("valid_host_entry", "hosts_file_has_entries", "hosts_file_entry_count",
-                 "record_device_failure", "load_inventory_macs", "inventory_mac", "prepare_ssh_host_resilient",
-                 "prepare_ssh_batch_resilient", "key_device_kind", "deploy_ssh_keys")
-
-# The eight outcomes of key preparation and the reason each one keeps (v3.1.6 guide C1-O4: the seven
-# phrases prepare_ssh_host_resilient already prints, plus "eth0_mac not recognised").
-# name, entry, ssh mode, remote hostname, remote eth0 MAC, CSV eth0_mac, runtime identity row
 OUTCOMES = (
     ("sw-a", "sw-a|192.0.2.300", "ok", "sw-a", "", "", ""),
     ("sw-b", "sw-b|192.0.2.12|192.0.2.999", "ok", "sw-b", "", "", ""),
@@ -117,6 +116,12 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        ssh_bin = self.bin_dir / "ssh"
+        ssh_bin.write_text(FAKE_SSH_BIN, encoding="utf-8")
+        ssh_bin.chmod(0o755)
+        (self.root / "home").mkdir()
         self.csv = self.root / "inventory.csv"
         self.hosts = self.root / "fake-hosts.tsv"
         self.calls = self.root / "ssh-calls"
@@ -126,23 +131,30 @@ class CronInventoryIdentityTests(unittest.TestCase):
         for path in (self.hosts, self.calls, self.identities, self.failures, self.inventory_macs):
             path.write_text("", encoding="utf-8")
 
-    def run_shell(self, body, *names, **env):
-        harness = self.root / "harness.sh"
-        # The real function bodies run in this shell. Scope bare BSD mktemp to the fixture.
-        owned_tmp = ('mktemp() { if [ "$#" -eq 0 ]; then set -- "${TEST_ROOT:?}/cron.XXXXXXXXXX"; fi; '
-                     '/usr/bin/mktemp "$@"; }\n') if sys.platform == "darwin" else ""
-        harness.write_text("#!/bin/bash\n" + owned_tmp + functions(*names) + FAKE_SSH + body, encoding="utf-8")
-        environment = dict(os.environ, TEST_ROOT=str(self.root), TEST_CSV=str(self.csv), HOME=str(self.root / "home"),
-                           FAKE_HOSTS=str(self.hosts), SSH_CALLS=str(self.calls),
-                           DYNAMIC_AIR_IDENTITIES=str(self.identities), DEVICE_FAILURES=str(self.failures),
-                           INVENTORY_MACS=str(self.inventory_macs), **env)
-        # No terminal on any stream: the password prompt is never offered (as under cron).
-        return subprocess.run(["bash", str(harness)], cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=60, check=False)
+    def run_driver(self, action: str, **env):
+        environment = dict(
+            os.environ,
+            PATH=f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            COLLECTOR_PY=str(COLLECTOR_PY),
+            TEST_ROOT=str(self.root),
+            TEST_CSV=str(self.csv),
+            HOME=str(self.root / "home"),
+            FAKE_HOSTS=str(self.hosts),
+            SSH_CALLS=str(self.calls),
+            DYNAMIC_AIR_IDENTITIES=str(self.identities),
+            DEVICE_FAILURES=str(self.failures),
+            INVENTORY_MACS=str(self.inventory_macs),
+            **env,
+        )
+        return subprocess.run(
+            [sys.executable, "-B", "-c", DRIVER_PY, action],
+            cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
 
     def load_macs(self, csv_text):
         self.csv.write_bytes(csv_text.encode("utf-8"))
-        result = self.run_shell('load_inventory_macs "$TEST_CSV"\n', "load_inventory_macs")
+        result = self.run_driver("load_macs")
         self.assertEqual(result.returncode, 0, result)
         return self.inventory_macs.read_text(encoding="utf-8").splitlines()
 
@@ -153,8 +165,7 @@ class CronInventoryIdentityTests(unittest.TestCase):
         name, ip = entry.split("|")[:2]
         self.csv.write_text(f"hostname,type,eth0_ip,eth0_mac\n{name},ib,{ip},{csv_mac}\n", encoding="utf-8")
         self.write_hosts([(ip, "ok", remote_hostname, remote_mac)])
-        return self.run_shell(PREPARE_ONE, "valid_host_entry", "load_inventory_macs", "inventory_mac",
-                              "prepare_ssh_host_resilient", TEST_ENTRY=entry)
+        return self.run_driver("prepare_one", TEST_ENTRY=entry)
 
     def deploy(self, rows, label, sink):
         lines = ["hostname,type,eth0_ip,eth0_mac"]
@@ -167,8 +178,7 @@ class CronInventoryIdentityTests(unittest.TestCase):
         hosts = self.root / "hosts"
         hosts.write_text("".join(entry + "\n" for _n, entry, *_rest in rows), encoding="utf-8")
         self.failures.write_text("", encoding="utf-8")
-        return self.run_shell(DEPLOY, *KEY_FUNCTIONS, TEST_HOSTS=str(hosts), TEST_LABEL=label,
-                              KEY_FAILURE_SINK=sink)
+        return self.run_driver("deploy", TEST_HOSTS=str(hosts), TEST_LABEL=label, KEY_FAILURE_SINK=sink)
 
     def recorded_reasons(self):
         reasons = {}
@@ -179,19 +189,17 @@ class CronInventoryIdentityTests(unittest.TestCase):
         return reasons
 
     def test_load_inventory_macs_follows_the_shared_fixture(self):
-        # P3b §2.1 (设计/P3b设备身份规则.md :46-65); 问题文档 I-018 验收 :1123
         spellings = mac_spellings()
         rows = ["hostname,type,eth0_ip,eth0_mac"]
         rows += [f"dev{index:02d},ib,192.0.2.{index},{text}" for index, (text, _expected) in enumerate(spellings, 1)]
         expected = []
         for index, (_text, wanted) in enumerate(spellings, 1):
             if wanted == "MISSING":
-                continue   # an empty or NA cell stays "no MAC": no row at all
+                continue
             expected.append(f"dev{index:02d}|{'invalid' if wanted == 'INVALID' else wanted}")
         self.assertEqual(self.load_macs("\n".join(rows) + "\n"), expected)
 
     def test_crlf_and_missing_mac_column(self):
-        # 问题文档 I-018 期望 2 :1107「MAC 栏为空时，行为保持现在这样」; a CRLF inventory is read the same way
         crlf = ("hostname,type,eth0_ip,eth0_mac\r\n"
                 "dev01,ib,192.0.2.1,02:00:00:00:00:01\r\n"
                 "dev02,ib,192.0.2.2,02-AB-CD-EF-00-02\r\n"
@@ -203,7 +211,6 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.assertEqual(self.load_macs(without_column), [], "no eth0_mac column: every device has no MAC")
 
     def test_unrecognised_mac_rejects_before_any_ssh(self):
-        # 问题文档 I-018 期望 2 :1107; v3.1.6 guide WP-8 第 2 条 (:1416)
         result = self.prepare_one("sw-f|192.0.2.16", "02:00:00:00:16", "sw-f", "02:00:00:00:00:16")
         self.assertIn("__RC__=11", result.stdout, result)
         self.assertIn("[KEY][ETH0-MAC-INVALID] sw-f (192.0.2.16): eth0_mac not recognised", result.stderr)
@@ -211,7 +218,6 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.assertIn("__PREPARED__=\n", result.stdout)
 
     def test_missing_mac_still_checks_the_hostname(self):
-        # 问题文档 I-018 期望 2 :1107「MAC 栏为空时，行为保持现在这样」(exit 42 path)
         rejected = self.prepare_one("sw-d|192.0.2.14", "", "other-d", "02:00:00:00:00:14")
         self.assertIn("__RC__=11", rejected.stdout, rejected)
         self.assertIn("[KEY][HOSTNAME-MISMATCH][ERROR] 192.0.2.14: CSV=sw-d, switch=other-d", rejected.stdout)
@@ -223,7 +229,6 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.assertIn("__PREPARED__=sw-d|192.0.2.14", accepted.stdout)
 
     def test_identity_mismatch_is_not_tagged_unreachable(self):
-        # 问题文档 I-018 期望 4 :1117「身份不符的标签不用 UNREACHABLE」; guide WP-8 第 2 条 (:1416)
         hostname = self.prepare_one("sw-d|192.0.2.14", "", "other-d", "02:00:00:00:00:14")
         mac = self.prepare_one("sw-e|192.0.2.15", "02:00:00:00:00:15", "sw-e", "02:00:00:00:00:99")
         for result, phrase in ((hostname, "hostname identity mismatch"),
@@ -235,7 +240,6 @@ class CronInventoryIdentityTests(unittest.TestCase):
             self.assertIn(phrase, result.stderr)
 
     def test_each_failure_keeps_its_own_reason(self):
-        # 问题文档 I-018 期望 4 :1117「汇总和结果 JSON 保留每台的具体原因 … 不再统一写成「认证或连接失败」」
         switches = self.deploy(OUTCOMES, "IB", "result")
         self.assertIn("__RC__=0", switches.stdout, switches)
         self.assertEqual(self.recorded_reasons(), EXPECTED_REASONS)
@@ -244,15 +248,15 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.assertEqual(self.failures.read_text(encoding="utf-8"), "", "a UFM never joins the switch result")
         logged = {}
         for line in ufm.stdout.splitlines():
-            match = re.fullmatch(r"\[log\] \[KEY\] ERROR: UFM (\S+): (.+)", line)
-            if match:
-                logged[match.group(1)] = match.group(2)
+            if line.startswith("[log] [KEY] ERROR: UFM "):
+                rest = line[len("[log] [KEY] ERROR: UFM "):]
+                dev, rsn = rest.split(": ", 1)
+                logged[dev] = rsn
         self.assertEqual(logged, EXPECTED_REASONS)
         for result in (switches, ufm):
             self.assertNotIn("authentication or transport", result.stdout + result.stderr)
 
     def test_auth_failures_moved_without_a_terminal_say_authentication(self):
-        # 问题文档 I-018 期望 4 :1117 (认证失败); guide WP-8 第 4 条 (:1418)
         refused = [row for row in OUTCOMES if row[0] == "sw-g"]
         result = self.deploy(refused, "IB", "result")
         self.assertIn("no interactive terminal for password authentication", result.stdout, result)
@@ -260,10 +264,6 @@ class CronInventoryIdentityTests(unittest.TestCase):
         self.assertEqual(self.recorded_reasons(), {"sw-g": "authentication rejected"})
 
     def test_missing_mac_compares_short_names_both_sides(self):
-        # v3.1.7 H10 WP-2. 问题文档 I-007 规则 4 :425「是不是同一台设备」, 规则 6 :429「统一的取短名方法」,
-        # :451「与之字节相同」, :513「每个改动点至少一条用例，覆盖四种组合」; I-018 期望 5 :1118
-        # 「主机名核对时两边都只比短名，按」. No MAC: the four combinations of full/short and case all pass,
-        # and PREPARED_ENTRY keeps the CSV value as written (cron.sh writes "<CSV name>|<login address>").
         combinations = (
             ("CSV full name, switch short name", "sw-k.site01.example.test", "sw-k"),
             ("CSV short name, switch short name", "sw-k", "sw-k"),
@@ -279,7 +279,6 @@ class CronInventoryIdentityTests(unittest.TestCase):
                 self.assertNotIn("HOSTNAME-MISMATCH", result.stdout + result.stderr)
 
     def test_missing_mac_different_short_names_still_rejected(self):
-        # v3.1.7 H10 WP-2. 问题文档 :425「是不是同一台设备」; v3.1.6 guide :1048 (exit 42 path kept)
         for csv_name, switch_name in (("sw-k.site01.example.test", "sw-m"),
                                       ("sw-k", "sw-m.site01.example.test"),
                                       ("sw-k.site01.example.test", "sw-k1.site01.example.test")):
