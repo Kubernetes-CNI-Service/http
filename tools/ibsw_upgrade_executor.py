@@ -88,7 +88,8 @@ def _preinstall_failure_phase(binding, exit_code, files):
         if type(stdout) is not bytes or len(stdout)>512*1024:
             return None
         node=binding['node']
-        header=json.dumps((binding['run_id'],node['hostname'],node['address'],node['mac'],
+        id_tok=node.get('mac') or f"SN:{node['sn']}"
+        header=json.dumps((binding['run_id'],node['hostname'],node['address'],id_tok,
             binding['component'],binding['target_version']),ensure_ascii=True,separators=(',',':')).encode('ascii')+b'\n'
         footer=f'IBSW_EXECUTION_RC={exit_code} IBSW_ACTIVATION_STATE=UNKNOWN\n'.encode('ascii')
         if (not stdout.startswith(header) or not stdout.endswith(footer)
@@ -253,7 +254,7 @@ def _component_package_snapshot(policy, component, index):
         else:
             packages = () if policy.bios is None else (policy.bios,)
     elif component == "cpld":
-        packages = (policy.cpld_burn, policy.cpld_refresh)
+        packages = (policy.cpld_package,) if policy.family == "nvl" else (policy.cpld_burn, policy.cpld_refresh)
     else:
         raise ValueError("fixed supported component required")
     return tuple(_package_source_snapshot(policy.package_dir,package) for package in packages)

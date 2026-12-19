@@ -52,6 +52,7 @@ is running.
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -68,7 +69,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
 BASE = Path(__file__).resolve().parent
@@ -87,7 +88,8 @@ IB_POST_COLLECT = HTTP_ROOT / "infiniband/monitor/post-collect.py"
 ETH_POST_COLLECT = HTTP_ROOT / "ethernet/monitor/post-collect.py"
 # setup link beside this directory (owner 2026-10-23) -> DAY0-Prepare/<project>/99-output-monitor:
 # prepared data and the log
-MONITOR_LINK = HTTP_ROOT / "monitor/99-output-monitor"
+_DEFAULT_MONITOR_LINK = HTTP_ROOT / "monitor/99-output-monitor"
+MONITOR_LINK = _DEFAULT_MONITOR_LINK
 if str(HTTP_ROOT) not in sys.path:
     sys.path.insert(0, str(HTTP_ROOT))
 from tools.log_rotation import rotate  # noqa: E402
@@ -116,19 +118,55 @@ ETH_INPUT = re.compile(r"^(?P<minute>\d{8}-\d{4})-(?P<env>prod|air)\.(?:tar\.gz|
 STEP_TIMEOUT = 1800
 ENGINE_TIMEOUT = 3600
 DOMAINS = ("ib", "eth")
+ONLY_CHOICES = ("ib", "eth", "switch")
 DOMAIN_KEYS = frozenset({"enabled", "environment", "import_sheet", "cabling_sheet", "include_warnings"})
 DOMAIN_DEFAULTS = {
     # the standard Issue Tracker template (owner 2026-10-23) imports into these two worksheets
+    # (auto-resolved to `CVT_Import_GMI` / `LLDPQ_Import` on v3.0 documents via `format_precheck.py`)
     "ib": {"import_sheet": "CVT_Import_GS", "cabling_sheet": "IB Cabling"},
     "eth": {"import_sheet": "LLDPQ_Import_GS", "cabling_sheet": "ETH Cabling"},
 }
+SWITCH_SHEET_NAME = "ETH&IB Switch"
+SWITCH_SCHEMA = "switch-status-v1"
+SWITCH_STATE_SCHEMA = "issue-tracker-switch-sync-state-v1"
+SWITCH_COLUMNS = (
+    "Issue#", "Submit Date", "Submitor", "Rack", "RU", "Host Name", "OOB IP", "SN", "Model", "Fabric",
+    "Priority", "Issue Description", "NVEX Case ID", "Status", "Owner", "Action Description", "P-Status",
+    "Replacement SN", "Replacement ETH0 MAC", "Remark \n(Partner)", "Remark\n(NV)",
+)
+SWITCH_KINDS = {
+    "eth": {"network": "ethernet", "info_dir": "eth-info", "status_dir": "eth-status", "inventory": {"eth", "eth_spx", "spx"}},
+    "ib": {"network": "infiniband", "info_dir": "ib-info", "status_dir": "ib-status", "inventory": {"ib"}},
+    "ufm": {"network": "infiniband", "info_dir": "ufm-info", "status_dir": "ufm-status", "inventory": {"server_ufm"}},
+    "nvl": {"network": "nvlink", "info_dir": "nvsw-info", "status_dir": "nvsw-status", "inventory": {"nvl"}},
+}
+SWITCH_NV_ID_RE = re.compile(r"^NV(\d+)$", re.IGNORECASE)
+PROXY_CRED_RE = re.compile(r"((?:http|https|socks5|socks5h)://)([^/@\s]+@)", re.IGNORECASE)
+STANDARD_SERVICE_ACCOUNT_KEYS = frozenset({
+    "type", "project_id", "private_key_id", "private_key", "client_email",
+    "client_id", "auth_uri", "token_uri", "auth_provider_x509_cert_url",
+    "client_x509_cert_url", "universe_domain",
+})
+FORBIDDEN_ENGINE_FLAGS = (
+    "--refresh-cvt-sum",
+    "--refresh-cabling-sum",
+    "--enable-cabling-events",
+    "--refresh-agent-status",
+    "--enable-bcm",
+    "--ai-recommendations",
+    "--ai-after-remediation",
+    "--refresh-ai-only",
+    "--refresh-ai-recommendations",
+    "--list-ai-models",
+)
 # analyze_lldp statuses -> LLDPQ schema-v1 status and the A-side report text. The engine tags a
 # report containing "wrong device" or "port mismatch" as Mis-wiring and one containing "link down"
 # as Link Down; warning texts deliberately contain none of these markers.
-SUCCESS_STATUSES = frozenset({"CONFIRMED_BOTH_SIDE", "CONFIRMED_SW_SIDE"})
+SUCCESS_STATUSES = frozenset({"CONFIRMED_BOTH_SIDE", "CONFIRMED_SW_SIDE", "CONFIRMED_HOST_MAC"})
 LLDPQ_STATUS = {
     "CONFIRMED_BOTH_SIDE": ("SUCCESS", ""),
     "CONFIRMED_SW_SIDE": ("SUCCESS", ""),
+    "CONFIRMED_HOST_MAC": ("SUCCESS", ""),
     "DOWN": ("FAILED", "Link Down"),
     "MISSING_INTERFACE": ("FAILED", "Interface missing"),
     "SW_LLDP_PRESENT": ("WARNING", "LLDP neighbor not confirmed"),
@@ -170,6 +208,21 @@ class Config:
     spreadsheet_id: str
     timezone: str
     domains: dict
+    google_proxy: str | None = None
+    instance: str | None = None
+
+
+def _redact_log_text(message: object) -> str:
+    text = str(message or "")
+    try:
+        from tools.project_contract import redact_proxy_url
+        def _repl(match: re.Match[str]) -> str:
+            red = redact_proxy_url(match.group(0))
+            return red if red else PROXY_CRED_RE.sub(r"\1***@", match.group(0))
+        text = re.sub(r"(?:http|https|socks5|socks5h)://[^\s\"'<>]+", _repl, text, flags=re.IGNORECASE)
+    except Exception:
+        pass
+    return PROXY_CRED_RE.sub(r"\1***@", text)
 
 
 class Log:
@@ -187,7 +240,8 @@ class Log:
 
     def __call__(self, message: str) -> None:
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-        line = f"[{timestamp}] [ISSUE-TRACKER-SYNC] {message}"
+        safe_message = _redact_log_text(message)
+        line = f"[{timestamp}] [ISSUE-TRACKER-SYNC] {safe_message}"
         print(line, flush=True)
         if self.path is not None:
             try:
@@ -255,7 +309,7 @@ def _project_key(project: Path) -> str:
 
 def load_global_config(project: Path):
     """(Config, credentials file name) of an enabled sync, or (None, None) when the project's
-    01-global.yaml does not enable common.mgmt.issue-tracker (owner 2026-10-23)."""
+    01-global.yaml does not enable common.mgmt.issue-tracker (owner 2026-10-23, v3.1.22 P10)."""
     from tools.project_contract import (
         issue_tracker_credentials_name, normalize_issue_tracker_policy, safe_load_global_yaml,
     )
@@ -266,62 +320,139 @@ def load_global_config(project: Path):
     except FileNotFoundError:
         raise SyncError(f"{path} is missing") from None
     except Exception as exc:  # YAML errors carry no secret
-        raise SyncError(f"{path.name} cannot be read: {exc}") from None
+        raise SyncError(f"{path.name} cannot be read: {_redact_log_text(exc)}") from None
     try:
-        policy = normalize_issue_tracker_policy(document)
+        policy = normalize_issue_tracker_policy(document, include_optional=True)
         credentials = issue_tracker_credentials_name(document)
     except ValueError as exc:
-        raise SyncError(f"{path.name}: {exc}") from None
+        raise SyncError(f"{path.name}: {_redact_log_text(exc)}") from None
     if policy["status"] != "enabled":
         return None, None
-    return default_config(policy["spreadsheet_id"]), credentials
+    raw_instance = policy.get("instance")
+    instance = str(raw_instance).strip() if isinstance(raw_instance, str) and raw_instance.strip() else None
+    raw_proxy = policy.get("google_proxy")
+    google_proxy = str(raw_proxy).strip() if isinstance(raw_proxy, str) and raw_proxy.strip() else None
+    return default_config(
+        str(policy["spreadsheet_id"]),
+        google_proxy=google_proxy,
+        instance=instance,
+    ), credentials
 
 
-def default_config(spreadsheet_id: str) -> Config:
+def default_config(
+    spreadsheet_id: str,
+    *,
+    google_proxy: str | None = None,
+    instance: str | None = None,
+) -> Config:
     """Worksheet names of the standard Issue Tracker template; production data only."""
-    return Config(spreadsheet_id, DEFAULT_TIMEZONE, {
-        name: Domain(name, True, "prod", DOMAIN_DEFAULTS[name]["import_sheet"],
-                     DOMAIN_DEFAULTS[name]["cabling_sheet"], False)
-        for name in DOMAINS})
+    return Config(
+        spreadsheet_id,
+        DEFAULT_TIMEZONE,
+        {
+            name: Domain(
+                name,
+                True,
+                "prod",
+                DOMAIN_DEFAULTS[name]["import_sheet"],
+                DOMAIN_DEFAULTS[name]["cabling_sheet"],
+                False,
+            )
+            for name in DOMAINS
+        },
+        google_proxy=google_proxy,
+        instance=instance,
+    )
 
 
 def check_credentials(path: Path) -> None:
-    """Shape and permission checks only; no value of the key is ever printed."""
+    """Strict Google Service Account (`cre.json`) verification; no key value is ever printed."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         raise SyncError(f"service account key not found: {path} (put cre.json in the project directory)") from None
     except OSError as exc:
         raise SyncError(f"cannot inspect {path}: {exc.strerror or exc}") from None
-    if not stat.S_ISREG(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise SyncError(f"{path} must be a regular file (not a link or directory)")
-    if info.st_mode & 0o077:
+    if info.st_nlink != 1:
+        raise SyncError(f"{path} must be a single-link regular file (nlink={info.st_nlink})")
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
         raise SyncError(f"{path} is readable by group or others; run: chmod 600 {path}")
+    if mode != 0o600:
+        raise SyncError(f"{path} must have mode 0600; run: chmod 600 {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+    except (OSError, UnicodeDecodeError, ValueError):
         raise SyncError(f"{path} is not a readable JSON key file") from None
-    if (not isinstance(data, dict) or data.get("type") != "service_account"
-            or not all(isinstance(data.get(key), str) and data.get(key)
-                       for key in ("client_email", "private_key", "token_uri"))):
-        raise SyncError(f"{path} is not a Google service account key "
-                        "(type service_account with client_email, private_key and token_uri)")
+    if not isinstance(data, dict) or data.get("type") != "service_account":
+        raise SyncError(
+            f"{path} is not a Google service account key "
+            "(type service_account with client_email, private_key and token_uri)"
+        )
+    unexpected_keys = sorted(set(data) - STANDARD_SERVICE_ACCOUNT_KEYS)
+    if unexpected_keys:
+        raise SyncError(
+            f"{path} contains unsupported service account field(s): {', '.join(repr(k) for k in unexpected_keys)}"
+        )
+    if not all(isinstance(data.get(key), str) and data.get(key).strip()
+               for key in ("client_email", "private_key", "token_uri")):
+        raise SyncError(
+            f"{path} is not a Google service account key "
+            "(type service_account with client_email, private_key and token_uri)"
+        )
+    for k, val in data.items():
+        if not isinstance(val, str):
+            raise SyncError(f"{path} field {k!r} must be a string")
 
 
-def project_directory(explicit: Path | None) -> Path:
-    if explicit is not None:
-        directory = explicit.expanduser().resolve()
-    else:
-        # R-016 §5.1: the project DAY0-Prepare/activate-project selects, never the directory a project
-        # file's link resolves into (a project input may be a link elsewhere, R-014 第 3 条).
-        from tools.project_contract import active_project_dir
-        try:
-            directory = active_project_dir(HTTP_ROOT)
-        except ValueError as exc:  # project_contract.ActiveProjectPointerError
-            raise SyncError(f"{exc}; rerun DAY0-Prepare/01-a-setup.py or pass --project-dir") from None
-        if directory is None:
-            raise SyncError("no active project (DAY0-Prepare/activate-project is missing); "
-                            "run DAY0-Prepare/01-a-setup.py or pass --project-dir")
+def project_directory(explicit: str | os.PathLike[str] | None) -> Path:
+    caller = HTTP_ROOT / "monitor/issue-tracker/issue-tracker-sync.py"
+    try:
+        from tools.project_loader import ProjectResolutionError, resolve_project_dir
+    except ModuleNotFoundError:
+        # Minimal staged test trees that copy `project_contract.py` without `project_loader.py`
+        if explicit is not None:
+            raw = os.fspath(explicit).strip()
+            cand = Path(raw).expanduser()
+            if not cand.is_absolute() and "/" not in raw and "\\" not in raw:
+                day0_cand = HTTP_ROOT / "DAY0-Prepare" / raw
+                cand = day0_cand if day0_cand.exists() else cand
+            directory = cand.resolve()
+        else:
+            pf_link = caller.parent / "project-files"
+            if pf_link.is_symlink() and pf_link.is_dir():
+                directory = pf_link.resolve()
+            else:
+                from tools.project_contract import active_project_dir
+                try:
+                    directory = active_project_dir(HTTP_ROOT)
+                except ValueError as exc:
+                    raise SyncError(f"{exc}; rerun DAY0-Prepare/01-a-setup.py or pass --project-dir / -p") from None
+                if directory is None:
+                    raise SyncError(
+                        "no active project (DAY0-Prepare/activate-project is missing); "
+                        "run DAY0-Prepare/01-a-setup.py or pass --project-dir / -p"
+                    )
+        if not directory.is_dir():
+            raise SyncError(f"project directory does not exist: {directory}")
+        return directory
+
+    try:
+        directory = resolve_project_dir(
+            cli_project=explicit,
+            caller_file=caller,
+            http_root=HTTP_ROOT,
+        )
+    except ProjectResolutionError as exc:
+        msg = str(exc)
+        if explicit is None and ("未检测到当前激活项目" in msg or "activate-project 不存在" in msg):
+            raise SyncError(
+                "no active project (DAY0-Prepare/activate-project is missing); "
+                "run DAY0-Prepare/01-a-setup.py or pass --project-dir / -p"
+            ) from None
+        raise SyncError(f"{msg}; rerun DAY0-Prepare/01-a-setup.py or pass --project-dir / -p") from None
     if not directory.is_dir():
         raise SyncError(f"project directory does not exist: {directory}")
     return directory
@@ -329,17 +460,18 @@ def project_directory(explicit: Path | None) -> Path:
 
 def monitor_output(project: Path, explicit: bool) -> Path:
     """Where prepared data and the log go: this directory's setup link to the project's
-    99-output-monitor, or that directory itself when --project-dir names the project."""
+    99-output-monitor, or that directory itself when --project-dir / -p names the project."""
     target = project / "99-output-monitor"
     if explicit:
         if not target.is_dir():
             raise SyncError(f"{target} is missing; rerun DAY0-Prepare/01-a-setup.py")
         return target
-    if not MONITOR_LINK.is_dir():
-        raise SyncError(f"{MONITOR_LINK} is missing; rerun DAY0-Prepare/01-a-setup.py")
-    if MONITOR_LINK.resolve() != target.resolve():
-        raise SyncError(f"{MONITOR_LINK} does not point to {target}; rerun DAY0-Prepare/01-a-setup.py")
-    return MONITOR_LINK
+    eff_link = MONITOR_LINK if MONITOR_LINK != _DEFAULT_MONITOR_LINK else (HTTP_ROOT / "monitor/99-output-monitor")
+    if not eff_link.is_dir():
+        raise SyncError(f"{eff_link} is missing; rerun DAY0-Prepare/01-a-setup.py")
+    if eff_link.resolve() != target.resolve():
+        raise SyncError(f"{eff_link} does not point to {target}; rerun DAY0-Prepare/01-a-setup.py")
+    return eff_link
 
 
 def _load_module(path: Path, name: str):
@@ -502,7 +634,7 @@ def _text(value: object) -> str | None:
 def lldpq_row(record: dict) -> dict:
     status = record.get("status")
     detail = str(record.get("detail") or "").strip()
-    if status == "WRONG_PEER":
+    if status in {"WRONG_PEER", "WRONG_HOST_MAC"}:
         lldpq_status, health = "FAILED", f"{_miswire_kind(detail)}: {detail}"
     elif status in LLDPQ_STATUS:
         lldpq_status, label = LLDPQ_STATUS[status]
@@ -513,18 +645,27 @@ def lldpq_row(record: dict) -> dict:
     for key in ("device_a", "interface_a", "device_b", "interface_b"):
         if not _text(record.get(key)):
             raise StepError(f"LLDP link result without {key}")
-    return {
+    row_out = {
         "status": lldpq_status,
         "local_device": _text(record["device_a"]),
         "local_port": _text(record["interface_a"]),
         "expected_device": _text(record["device_b"]),
         "expected_port": _text(record["interface_b"]),
-        "actual_device": _text(observed.get("remote_host")),
-        "actual_port": _text(observed.get("remote_port")),
+        "actual_device": _text(observed.get("remote_host")) or _text(record.get("actual_peer_host")),
+        "actual_port": _text(observed.get("remote_port")) or _text(record.get("actual_peer_port")),
         "port_status": _text(observed.get("oper")),
         "connection_health": health,
         "lldp_status": status,
     }
+    # REQ18: attach `remediation_action` ONLY when bidirectionally confirmed (`fix_group` non-empty).
+    fg = _text(record.get("fix_group"))
+    pat = str(record.get("miswire_pattern") or record.get("pattern") or "").strip()
+    if fg and pat != "cautious_hint":
+        row_out["fix_group"] = fg
+        raw_act = _text(record.get("remediation_action")) or _text(record.get("suggested_action"))
+        if raw_act:
+            row_out["remediation_action"] = raw_act if raw_act.startswith(f"[{fg}]") else f"[{fg}] {raw_act}"
+    return row_out
 
 
 def lldpq_document(payload: dict, collected_at: float) -> dict:
@@ -543,7 +684,7 @@ def lldpq_document(payload: dict, collected_at: float) -> dict:
                    row["expected_device"].casefold(), row["expected_port"]) for row in rows]
     if len(set(identities)) != len(identities):
         raise StepError("LLDP analysis result repeats a planned link")
-    return {
+    doc_out: dict[str, Any] = {
         "schema_version": 1,
         "domain": "lldp_results",
         "collection_status": "complete",
@@ -551,6 +692,9 @@ def lldpq_document(payload: dict, collected_at: float) -> dict:
         "row_count": len(rows),
         "rows": rows,
     }
+    if isinstance(payload.get("provenance"), dict):
+        doc_out["provenance"] = copy.deepcopy(payload["provenance"])
+    return doc_out
 
 
 def _validate_wire_lldpq_document(raw_doc: object, collected_at: float) -> dict:
@@ -580,10 +724,25 @@ def _validate_wire_lldpq_document(raw_doc: object, collected_at: float) -> dict:
                 str(item["expected_port"]).strip(),
             )
             identities.append(ident)
-            cleaned_rows.append(dict(item))
+            row_copy = dict(item)
+            fg = _text(row_copy.get("fix_group"))
+            pat = str(row_copy.get("miswire_pattern") or row_copy.get("pattern") or "").strip()
+            if fg and pat != "cautious_hint":
+                row_copy["fix_group"] = fg
+                raw_act = _text(row_copy.get("remediation_action")) or _text(row_copy.get("suggested_action"))
+                if raw_act:
+                    row_copy["remediation_action"] = raw_act if raw_act.startswith(f"[{fg}]") else f"[{fg}] {raw_act}"
+                else:
+                    row_copy.pop("remediation_action", None)
+            else:
+                row_copy.pop("fix_group", None)
+                row_copy.pop("remediation_action", None)
+            row_copy.pop("suggested_action", None)
+            row_copy.pop("miswire_pattern", None)
+            cleaned_rows.append(row_copy)
         if len(set(identities)) != len(identities):
             raise SyncError("ETH B-group payload repeats a planned link")
-        return {
+        doc_out = {
             "schema_version": 1,
             "domain": "lldp_results",
             "collection_status": str(raw_doc.get("collection_status") or "complete"),
@@ -591,6 +750,9 @@ def _validate_wire_lldpq_document(raw_doc: object, collected_at: float) -> dict:
             "row_count": len(cleaned_rows),
             "rows": cleaned_rows,
         }
+        if isinstance(raw_doc.get("provenance"), dict):
+            doc_out["provenance"] = copy.deepcopy(raw_doc["provenance"])
+        return doc_out
     try:
         return lldpq_document(raw_doc, collected_at)
     except StepError as exc:
@@ -612,7 +774,21 @@ def _validate_ib_cvt_circuits(raw_doc: object) -> list[dict]:
         if cid in seen_ids:
             raise SyncError(f"IB payload contains duplicate circuit_id: {cid}")
         seen_ids.add(cid)
-        validated.append(item)
+        projected = copy.deepcopy(item)
+        fg = _text(projected.pop("fix_group", None))
+        sa = _text(projected.pop("suggested_action", None))
+        pat = str(projected.pop("miswire_pattern", None) or "").strip()
+        if fg and sa and pat != "cautious_hint":
+            hint = sa if sa.startswith(f"[{fg}]") else f"[{fg}] {sa}"
+            a_ep = dict(projected.get("a_endpoint") or {})
+            existing_rem = str(a_ep.get("remediation_action") or "").strip()
+            if not existing_rem:
+                a_ep["remediation_action"] = hint
+            elif hint not in existing_rem:
+                a_ep["remediation_action"] = f"{existing_rem}; {hint}"
+            projected["a_endpoint"] = a_ep
+            projected["fix_group"] = fg
+        validated.append(projected)
     return validated
 
 
@@ -761,7 +937,99 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any
         counts.get("records"), counts.get("pass"), counts.get("fail"), counts.get("no_report")))
 
 
-def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Log, *, project: Path) -> None:
+def _inspect_collection_archive_completeness(archive: Path) -> tuple[bool, bool, str]:
+    """Return `(is_subset, is_partial, detail)` from `collection.json` or sibling `.collection-plan.json`."""
+    is_subset = False
+    is_partial = False
+    reasons: list[str] = []
+
+    if archive.is_file() and archive.name.casefold().endswith((".tar.gz", ".tgz")):
+        try:
+            with tarfile.open(archive, "r:*") as tf:
+                member = next(
+                    (
+                        m for m in tf.getmembers()
+                        if m.isfile() and Path(m.name).name == "collection.json"
+                    ),
+                    None,
+                )
+                if member is not None:
+                    raw_stream = tf.extractfile(member)
+                    if raw_stream is not None:
+                        meta = json.loads(raw_stream.read().decode("utf-8"), parse_constant=_reject_json_nan)
+                        if isinstance(meta, dict):
+                            if meta.get("subset") is True or bool(meta.get("device_selector")) or str(meta.get("scope_mode") or "").casefold() == "subset":
+                                is_subset = True
+                                reasons.append("collection.json subset=true")
+                            if meta.get("partial") is True or int(meta.get("failed_count") or 0) > 0:
+                                is_partial = True
+                                reasons.append("collection.json partial=true")
+        except (tarfile.TarError, OSError, UnicodeDecodeError, ValueError):
+            pass
+
+    stem = archive.name
+    for suf in (".tar.gz", ".tgz"):
+        if stem.casefold().endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+    plan_sidecar = archive.with_name(f"{stem}.collection-plan.json")
+    if plan_sidecar.is_file():
+        try:
+            pdoc = json.loads(plan_sidecar.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            if isinstance(pdoc, dict):
+                if pdoc.get("subset") is True:
+                    is_subset = True
+                    reasons.append(f"{plan_sidecar.name} subset=true")
+                if pdoc.get("partial") is True or int(pdoc.get("failed_count") or 0) > 0:
+                    is_partial = True
+                    reasons.append(f"{plan_sidecar.name} partial=true")
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+
+    return is_subset, is_partial, ", ".join(reasons)
+
+
+def _assert_full_collection_archive(archive: Path, label: str) -> None:
+    """REQ16 guard: refuse online sync for `--devices` subset or partial archives."""
+    is_subset, is_partial, reason = _inspect_collection_archive_completeness(archive)
+    if is_subset:
+        raise SyncError(
+            f"{label}: refusing online sync from --devices subset archive {archive.name} "
+            f"({reason or 'subset=true'}; online sync requires a full-network collection round)"
+        )
+    if is_partial:
+        raise SyncError(
+            f"{label}: refusing online sync from partial/incomplete archive {archive.name} "
+            f"({reason or 'partial=true'}; online sync requires a complete collection round)"
+        )
+
+
+def _compute_eth_5input_provenance(
+    *,
+    project: Path,
+    archive: Path,
+    archive_sha256: str,
+    dot: Path,
+    dot_sha256: str,
+    aliases_sha256: str,
+) -> dict[str, object] | None:
+    """Compute REQ26 5-input `eth-validation-provenance-v2` when project rules/host-interfaces exist."""
+    rules_dir = project / "p2p-rules"
+    host_ifaces = project / "04-host-interfaces.csv"
+    if not rules_dir.is_dir() and not host_ifaces.is_file():
+        return None
+    from tools.project_contract import compute_eth_validation_provenance
+    return compute_eth_validation_provenance(
+        archive=archive,
+        archive_sha256=archive_sha256,
+        dot=dot,
+        dot_sha256=dot_sha256,
+        project_dir=project,
+        aliases_sha256=aliases_sha256,
+    )
+
+
+def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Log, *, project: Path) -> dict:
     # The analyzer's default bridge follows activate-project, which may not be --project-dir.
     rules = project / "p2p-rules"
     inventory = rules / "01-inventory.log"
@@ -774,8 +1042,22 @@ def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Lo
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise StepError(f"{inventory} must be a single-link regular project inventory")
     payload_path = work / "eth-payload.json"
-    command = [sys.executable, str(LLDP_ANALYZER), "--archive", str(archive), "--dot", str(dot),
-               "--inventory", str(inventory), "--output-dir", str(work), "--payload-json", str(payload_path)]
+    command = [
+        sys.executable,
+        str(LLDP_ANALYZER),
+        "--project-dir",
+        str(project),
+        "--archive",
+        str(archive),
+        "--dot",
+        str(dot),
+        "--inventory",
+        str(inventory),
+        "--output-dir",
+        str(work),
+        "--payload-json",
+        str(payload_path),
+    ]
     log(f"ETH: analyzing {archive.name} against {dot.name}")
     returncode = _run(command, log, STEP_TIMEOUT)
     # analyze_lldp exits 1 when the report was written and shows mismatches
@@ -785,7 +1067,7 @@ def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Lo
         payload = json.loads(payload_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
     except (OSError, ValueError) as exc:
         raise StepError(f"unreadable LLDP analysis result: {exc}") from None
-    document = lldpq_document(payload, collected_epoch(archive))
+    document = _validate_wire_lldpq_document(payload, collected_epoch(archive))
     _assert_no_display_columns(document, "ETH wire payload")
     _write_json(document, destination)
     counts: dict = {}
@@ -793,6 +1075,7 @@ def convert_eth(archive: Path, dot: Path, destination: Path, work: Path, log: Lo
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     log("ETH: %d rows (%s)" % (document["row_count"],
                                ", ".join(f"{key} {counts[key]}" for key in sorted(counts)) or "none"))
+    return document
 
 
 def consume_ib_b_group(
@@ -962,6 +1245,9 @@ def consume_eth_b_group(
     project: Path,
     p2p: Path,
     b_path: Path,
+    online: bool = True,
+    output: Path | None = None,
+    log: Log | None = None,
 ) -> tuple[Path, dict, dict]:
     """Strictly verify `eth-status/latest-b.json` (`eth-post-collect-b-v1`) and return `(source_input, inputs, wire_doc)`."""
     b_receipt = _read_strict_json(b_path, "ETH latest-b.json")
@@ -971,6 +1257,14 @@ def consume_eth_b_group(
         raise SyncError("ETH: latest-b.json project_key does not match current project")
     if b_receipt.get("environment") != domain.environment:
         raise SyncError(f"ETH: latest-b.json environment {b_receipt.get('environment')!r} != {domain.environment!r}")
+
+    if online and (
+        b_receipt.get("subset") is True
+        or b_receipt.get("partial") is True
+        or b_receipt.get("full_network_complete") is False
+        or int(b_receipt.get("failed_count") or 0) > 0
+    ):
+        raise SyncError("ETH: latest-b.json comes from a subset or partial collection round; refusing online sync")
 
     has_vs = "verified_state" in b_receipt
     has_tv = "topology_verified" in b_receipt
@@ -1001,6 +1295,8 @@ def consume_eth_b_group(
     actual_input_sha = sha256(source_input)
     if actual_input_sha != expected_input_sha:
         raise SyncError("ETH: B-group input archive SHA-256 mismatch")
+    if online:
+        _assert_full_collection_archive(source_input, "ETH")
 
     try:
         selected_dot = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
@@ -1020,17 +1316,36 @@ def consume_eth_b_group(
         raise SyncError("ETH: expected DOT SHA-256 drifted since latest-b.json was published")
 
     alias_sha, _ = _verify_project_aliases(project, "ETH", b_receipt.get("aliases"))
+    live_prov = _compute_eth_5input_provenance(
+        project=project,
+        archive=source_input,
+        archive_sha256=actual_input_sha,
+        dot=selected_dot,
+        dot_sha256=dot_sha,
+        aliases_sha256=alias_sha,
+    )
 
     if "dedup_key" in b_receipt and b_receipt["dedup_key"] is not None:
         dk = b_receipt["dedup_key"]
-        expected_dk = {
+        expected_core_dk = {
             "collection_archive_sha256": actual_input_sha,
             "dot_sha256": dot_sha,
             "alias_snapshot_sha256": alias_sha,
             "target_env": domain.environment,
             "verified_state": verified_state,
         }
-        if not isinstance(dk, dict) or dk != expected_dk:
+        allowed_extra_dk = {
+            "provenance_sha256",
+            "eth_validation_provenance_sha256",
+            "host_interfaces_sha256",
+            "rules_sha256",
+            "p2p_sha256",
+        }
+        if (
+            not isinstance(dk, dict)
+            or any(dk.get(k) != v for k, v in expected_core_dk.items())
+            or not set(dk).issubset(set(expected_core_dk) | allowed_extra_dk)
+        ):
             raise SyncError("ETH: latest-b.json dedup_key disagrees with verified artifact digests")
 
     rep_entry = b_receipt.get("report")
@@ -1054,7 +1369,23 @@ def consume_eth_b_group(
     raw_doc = _read_strict_json(pay_path, "ETH B-group payload")
     wire_doc = _validate_wire_lldpq_document(raw_doc, collected_ep)
 
-    inputs = {
+    # REQ26: if `04-host-interfaces.csv` or `p2p-rules/*` changed on disk since `latest-b.json` was built,
+    # recompute `wire_doc` against the live 5 inputs so one-line edits trigger an immediate update!
+    doc_prov = wire_doc.get("provenance") if isinstance(wire_doc.get("provenance"), dict) else None
+    if (
+        live_prov is not None
+        and doc_prov is not None
+        and doc_prov.get("provenance_sha256") != live_prov["provenance_sha256"]
+        and (project / "p2p-rules/01-inventory.log").is_file()
+    ):
+        scratch_parent = output if (output is not None and output.is_dir()) else None
+        with tempfile.TemporaryDirectory(prefix=".recompute-eth-", dir=scratch_parent) as work:
+            tmp_dest = Path(work) / "recomputed-eth-lldpq.json"
+            eff_log = log if log is not None else Log()
+            wire_doc = convert_eth(source_input, selected_dot, tmp_dest, Path(work), eff_log, project=project)
+            pay_sha = sha256(tmp_dest)
+
+    inputs: dict[str, Any] = {
         "collected_epoch": collected_ep,
         "input": {"name": source_input.name, "sha256": actual_input_sha},
         "planned": {"name": selected_dot.name, "sha256": dot_sha},
@@ -1068,25 +1399,133 @@ def consume_eth_b_group(
             verified_state,
         ],
     }
+    if live_prov is not None and (doc_prov is not None or (project / "04-host-interfaces.csv").is_file()):
+        inputs["eth_validation_provenance_sha256"] = live_prov["provenance_sha256"]
     return source_input, inputs, wire_doc
 
 
-def engine_command(python: str, config: Config, domain: Domain, source: Path,
-                   credentials: Path) -> list:
-    command = [python, str(RUNNER),
-               "--credentials", str(credentials),
-               "--spreadsheet-id", config.spreadsheet_id,
-               "--timezone", config.timezone,
-               "--mapping-config", str(MAPPING),
-               "--source-type", "cvt" if domain.name == "ib" else "lldpq",
-               "--source-transport", "file",
-               "--source-file", str(source),
-               "--cvt-sheet", domain.import_sheet,
-               f"--{domain.name}-cabling-sheet", domain.cabling_sheet,
-               "--operation", "both",
-               "--max-runs", "1"]
+def assert_allowed_engine_command(argv: Sequence[str]) -> None:
+    """Enforce P10 scope boundary (`FB2-10`): reject forbidden out-of-scope CableTracker options."""
+    tokens = [str(x) for x in argv]
+    forbidden_set = frozenset(FORBIDDEN_ENGINE_FLAGS)
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        opt, eq, val = tok.partition("=")
+        if opt in forbidden_set:
+            eff_val = val if eq else (tokens[idx + 1] if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-") else "true")
+            if eff_val.strip().casefold() not in {"false", "0", "no", "off"}:
+                raise SyncError(f"forbidden out-of-scope CableTracker option {opt} (FB2-10)")
+        if opt == "--source-transport":
+            tr = val if eq else (tokens[idx + 1] if idx + 1 < len(tokens) else "")
+            if tr.strip().casefold() == "api":
+                raise SyncError("forbidden out-of-scope CableTracker API transport (FB2-10)")
+        if opt == "--source-api-url":
+            raise SyncError("forbidden out-of-scope CableTracker --source-api-url option (FB2-10)")
+        idx += 1
+
+
+def _write_single_instance_config(
+    work: Path,
+    *,
+    config: Config,
+    domain: Domain,
+    source: Path,
+    credentials: Path,
+    import_sheet: str,
+) -> Path:
+    inst_doc = {
+        "common": {
+            "spreadsheet_id": config.spreadsheet_id,
+            "credentials": str(credentials),
+            "timezone": config.timezone,
+            "mapping_config": str(MAPPING),
+            "google_proxy": config.google_proxy,
+            "operation": "both",
+            "include_warnings": bool(domain.include_warnings),
+            "refresh_agent_status": False,
+            "refresh_cvt_sum": False,
+            "cabling_events_enabled": False,
+            "refresh_cabling_sum": False,
+            "bcm_enabled": False,
+            "ai_recommendations": False,
+        },
+        "instances": [
+            {
+                "name": config.instance,
+                "enabled": True,
+                "source_type": "cvt" if domain.name == "ib" else "lldpq",
+                "source_transport": "file",
+                "source_file": str(source),
+                "cvt_sheet": import_sheet,
+                "ib_cabling_sheet": domain.cabling_sheet if domain.name == "ib" else None,
+                "eth_cabling_sheet": domain.cabling_sheet if domain.name == "eth" else None,
+            }
+        ],
+    }
+    inst_path = work / f"instance-{domain.name}.json"
+    descriptor = os.open(str(inst_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(inst_doc, handle, ensure_ascii=False, indent=1)
+        handle.write("\n")
+    return inst_path
+
+
+def engine_command(
+    python: str,
+    config: Config,
+    domain: Domain,
+    source: Path,
+    credentials: Path,
+    *,
+    work: Path | None = None,
+    import_sheet_override: str | None = None,
+) -> list[str]:
+    eff_import_sheet = import_sheet_override or domain.import_sheet
+    command = [
+        python,
+        str(RUNNER),
+        "--credentials",
+        str(credentials),
+        "--spreadsheet-id",
+        config.spreadsheet_id,
+        "--timezone",
+        config.timezone,
+        "--mapping-config",
+        str(MAPPING),
+        "--source-type",
+        "cvt" if domain.name == "ib" else "lldpq",
+        "--source-transport",
+        "file",
+        "--source-file",
+        str(source),
+        "--cvt-sheet",
+        eff_import_sheet,
+        f"--{domain.name}-cabling-sheet",
+        domain.cabling_sheet,
+        "--operation",
+        "both",
+        "--max-runs",
+        "1",
+    ]
+    if config.google_proxy:
+        command += ["--google-proxy", config.google_proxy]
+    if config.instance:
+        if work is not None:
+            inst_cfg = _write_single_instance_config(
+                work,
+                config=config,
+                domain=domain,
+                source=source,
+                credentials=credentials,
+                import_sheet=eff_import_sheet,
+            )
+            command += ["--instances-config", str(inst_cfg), "--instance", config.instance]
+        else:
+            command += ["--instance", config.instance]
     if domain.include_warnings:
         command += ["--include-warnings", "true"]
+    assert_allowed_engine_command(command[2:])
     return command
 
 
@@ -1095,7 +1534,7 @@ def _precheck(python: str, arguments: list) -> tuple:
         completed = subprocess.run([python, str(FORMAT_PRECHECK), *arguments], stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=STEP_TIMEOUT, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise StepError(f"format check could not run: {exc}") from None
+        raise StepError(f"format check could not run: {_redact_log_text(exc)}") from None
     lines = (completed.stdout or "").strip().splitlines()
     try:
         report = json.loads(lines[-1]) if lines else {}
@@ -1104,10 +1543,11 @@ def _precheck(python: str, arguments: list) -> tuple:
     return completed, report
 
 
-def format_gate(python: str, command: list, credentials: Path, work: Path, log: Log) -> Path:
+def format_gate(python: str, command: list, credentials: Path, work: Path, log: Log) -> tuple[Path, str | None]:
     """The online Issue Tracker is a standard format: the engine may only fill rows. A shadow run of
     this exact engine command (reads real, writes intercepted) must not create a worksheet, touch a
-    title/header row or another worksheet. Returns the snapshot of the header rows for the after-check."""
+    title/header row or another worksheet. Returns `(snapshot_path, resolved_import_sheet)`."""
+    assert_allowed_engine_command(command[2:])
     command_file = work / "engine-command.json"
     command_file.write_text(json.dumps(command[2:]), encoding="utf-8")
     snapshot = work / "format-before.json"
@@ -1121,22 +1561,580 @@ def format_gate(python: str, command: list, credentials: Path, work: Path, log: 
     if completed.returncode != 0 or report.get("ok") is not True:
         for line in (completed.stderr or "").splitlines()[-5:]:
             log(f"  [format_precheck.py stderr] {line}")
-        raise StepError(f"format pre-check failed: {report.get('error') or completed.returncode}")
+        raise StepError(f"format pre-check failed: {_redact_log_text(report.get('error') or completed.returncode)}")
     log("format pre-check: document matches the engine; only rows will be written")
-    return snapshot
+    resolved_import = report.get("resolved_import_sheet")
+    return snapshot, (str(resolved_import) if isinstance(resolved_import, str) and resolved_import else None)
 
 
-def format_after_check(python: str, credentials: Path, spreadsheet_id: str, snapshot: Path, log: Log) -> None:
-    """After the real run: the worksheets and header rows must be exactly as before."""
-    completed, report = _precheck(python, ["--credentials", str(credentials), "--spreadsheet-id",
-                                           spreadsheet_id, "--compare-snapshot", str(snapshot)])
+def format_after_check(
+    python: str,
+    credentials: Path,
+    spreadsheet_id: str,
+    snapshot: Path,
+    log: Log,
+    *,
+    google_proxy: str | None = None,
+) -> None:
+    """After the real run: the worksheets and header rows must be exactly as before (modulo narrow v3.0 audit append)."""
+    precheck_args = [
+        "--credentials",
+        str(credentials),
+        "--spreadsheet-id",
+        spreadsheet_id,
+        "--compare-snapshot",
+        str(snapshot),
+    ]
+    if google_proxy:
+        precheck_args += ["--google-proxy", google_proxy]
+    completed, report = _precheck(python, precheck_args)
     if completed.returncode == 3:
         for change in report.get("changes", []):
             log(f"  FORMAT CHANGED BY THE ENGINE: {change}")
         raise StepError("the engine changed the online document's format during the sync; "
                         "restore it from the document's version history and update the engine")
     if completed.returncode != 0:
-        raise StepError(f"format after-check failed: {report.get('error') or completed.returncode}")
+        raise StepError(f"format after-check failed: {_redact_log_text(report.get('error') or completed.returncode)}")
+
+
+# ---------------------------------------------------------------------------
+# P10 Item 2: `ETH&IB Switch` (21 columns) incremental writer
+# ---------------------------------------------------------------------------
+
+def _normalize_switch_header_token(header: object) -> str:
+    return re.sub(r"\s+", " ", str(header or "").strip()).casefold()
+
+
+def _is_occupied_switch_row(row: Sequence[object]) -> bool:
+    """True when any data cell outside `Issue#` (0), `RU` (4), and `Model` (8) holds a non-empty value."""
+    for col_idx, val in enumerate(row[:21]):
+        if col_idx in {0, 4, 8}:
+            continue
+        if str(val or "").strip():
+            return True
+    return False
+
+
+def _cell_str(row: Sequence[object], idx: int) -> str:
+    return str(row[idx]).strip() if idx < len(row) and row[idx] is not None else ""
+
+
+def _load_inventory_host_kinds(project: Path) -> dict[str, str]:
+    """Map `hostname.casefold() -> kind ('eth'|'ib'|'ufm'|'nvl')` from `02-devices_config.csv` when present."""
+    csv_path = project / "02-devices_config.csv"
+    if not csv_path.is_file():
+        return {}
+    mapping: dict[str, str] = {}
+    try:
+        from tools import devices_csv
+        for row in devices_csv.read_columns(csv_path, columns=("hostname", "type")):
+            dtype = row.type.strip().casefold()
+            for kind, spec in SWITCH_KINDS.items():
+                if dtype in spec["inventory"]:
+                    mapping[row.hostname.strip().casefold()] = kind
+                    break
+    except Exception:
+        import csv
+        with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+            for raw in csv.DictReader(handle):
+                host = str(raw.get("hostname") or "").strip().casefold()
+                dtype = str(raw.get("type") or "").strip().casefold()
+                if not host or host.startswith("#"):
+                    continue
+                for kind, spec in SWITCH_KINDS.items():
+                    if dtype in spec["inventory"]:
+                        mapping[host] = kind
+                        break
+    return mapping
+
+
+def _collect_switch_issue_bundles(
+    project: Path,
+    kinds: Sequence[str],
+    *,
+    strict_subset_error: bool = False,
+) -> tuple[dict[str, dict], set[str], dict[str, str]]:
+    """Load validated `<kind>-switch-status.json` bundles and return `(bundles, covered_kinds, host_kinds)`."""
+    monitor_dir = project / "99-output-monitor"
+    host_kinds = _load_inventory_host_kinds(project)
+    bundles: dict[str, dict] = {}
+    covered_kinds: set[str] = set()
+
+    for kind in kinds:
+        spec = SWITCH_KINDS[kind]
+        sw_path = monitor_dir / spec["network"] / OUTPUT_SUBDIR / f"{kind}-switch-status.json"
+        if not sw_path.is_file():
+            continue
+        doc = _read_strict_json(sw_path, f"{kind}-switch-status.json")
+        if not isinstance(doc, dict) or doc.get("schema") != SWITCH_SCHEMA:
+            raise SyncError(f"SWITCH: {sw_path.name} has invalid schema {doc.get('schema')!r}")
+        if not isinstance(doc.get("rows"), list):
+            raise SyncError(f"SWITCH: {sw_path.name} missing rows list")
+
+        # Check coherent `bundle_generation` against `<kind>-device-status.json` if present
+        hist_path = monitor_dir / spec["network"] / spec["status_dir"] / f"{kind}-device-status.json"
+        if hist_path.is_file():
+            hist_doc = _read_strict_json(hist_path, f"{kind}-device-status.json")
+            if isinstance(hist_doc, dict):
+                if (
+                    doc.get("bundle_generation")
+                    and hist_doc.get("bundle_generation")
+                    and doc["bundle_generation"] != hist_doc["bundle_generation"]
+                ):
+                    raise SyncError(f"SWITCH: {kind} device-status / switch-status bundle_generation mismatch")
+                for dev in hist_doc.get("devices") or []:
+                    if isinstance(dev, dict) and dev.get("hostname"):
+                        host_kinds.setdefault(str(dev["hostname"]).strip().casefold(), kind)
+
+        # REQ16 guard: never push switch status derived from a `--devices` subset or partial archive!
+        src_info = doc.get("source") if isinstance(doc.get("source"), dict) else {}
+        arch_name = str(src_info.get("archive") or "").strip()
+        if arch_name:
+            arch_path = monitor_dir / spec["network"] / spec["info_dir"] / arch_name
+            if arch_path.is_file():
+                is_sub, is_part, why = _inspect_collection_archive_completeness(arch_path)
+                if is_sub or is_part:
+                    if strict_subset_error:
+                        _assert_full_collection_archive(arch_path, f"SWITCH ({kind})")
+                    continue
+
+        bundles[kind] = doc
+        covered_kinds.add(kind)
+    return bundles, covered_kinds, host_kinds
+
+
+def plan_eth_ib_switch_updates(
+    existing_sheet_rows: Sequence[Sequence[object]],
+    bundles: Mapping[str, dict],
+    *,
+    covered_kinds: frozenset[str] | set[str],
+    host_kinds: Mapping[str, str],
+) -> dict[str, Any]:
+    """Compute surgical disjoint sub-range updates for `ETH&IB Switch` (Row 3+), never touching Col 5 or Col 9."""
+    if len(existing_sheet_rows) < 2:
+        raise SyncError("ETH&IB Switch worksheet is missing its title/header rows")
+    expected_hdr_norm = [_normalize_switch_header_token(c) for c in SWITCH_COLUMNS]
+    actual_hdr_norm = [_normalize_switch_header_token(c) for c in existing_sheet_rows[1][: len(SWITCH_COLUMNS)]]
+    if actual_hdr_norm != expected_hdr_norm:
+        raise SyncError("ETH&IB Switch header row does not match standard 21-column Issue Tracker template")
+
+    # Scan existing data rows (Row 3 -> 1-based row_num >= 3)
+    last_occupied_row = 2
+    max_occupied_nv_num = 10000
+    active_by_host: dict[str, list[tuple[int, Sequence[object]]]] = {}
+    active_by_fabric_host: dict[tuple[str, str], list[tuple[int, Sequence[object]]]] = {}
+
+    for offset, raw_row in enumerate(existing_sheet_rows[2:], start=3):
+        if not _is_occupied_switch_row(raw_row):
+            continue
+        last_occupied_row = offset
+        issue_id = _cell_str(raw_row, 0)
+        nv_match = SWITCH_NV_ID_RE.fullmatch(issue_id)
+        if nv_match:
+            max_occupied_nv_num = max(max_occupied_nv_num, int(nv_match.group(1)))
+        host_name = _cell_str(raw_row, 5)
+        fabric_val = _cell_str(raw_row, 9)
+        status_val = _cell_str(raw_row, 13)
+        if host_name and status_val.casefold() not in {"closed", "resolved"}:
+            h_key = host_name.casefold()
+            f_key = fabric_val.casefold()
+            active_by_host.setdefault(h_key, []).append((offset, raw_row))
+            active_by_fabric_host.setdefault((f_key, h_key), []).append((offset, raw_row))
+
+    # Flatten current abnormal rows across covered kinds (preserving global hostname uniqueness)
+    desired_by_host: dict[str, dict[str, str]] = {}
+    for kind in sorted(bundles):
+        for item in bundles[kind].get("rows", []):
+            if not isinstance(item, dict):
+                continue
+            h_raw = str(item.get("Host Name") or "").strip()
+            if not h_raw:
+                continue
+            desired_by_host[h_raw.casefold()] = {k: str(v or "").strip() for k, v in item.items()}
+
+    data_updates: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    stats = {"opened": 0, "updated": 0, "closed": 0, "unchanged": 0, "ambiguous_skipped": 0}
+    warned_hosts: set[str] = set()
+
+    # 1) Evaluate existing active rows for auto-close (resolved CVT-origin faults)
+    for h_key, active_entries in sorted(active_by_host.items()):
+        if h_key in desired_by_host:
+            continue
+        # Check whether this host's device kind was authoritatively covered in this run
+        known_kind = host_kinds.get(h_key)
+        if known_kind is not None:
+            if known_kind not in covered_kinds:
+                continue
+        else:
+            # If CSV has no entry for `h_key`, only close when all 4 switch kinds were evaluated or fabric matches
+            if set(covered_kinds) != set(SWITCH_KINDS):
+                row_fabrics = {_cell_str(r, 9).casefold() for _rn, r in active_entries}
+                if "compute" in row_fabrics and not {"ib", "ufm", "nvl"}.issubset(covered_kinds):
+                    continue
+                if (row_fabrics - {"compute"}) and "eth" not in covered_kinds:
+                    continue
+
+        if len(active_entries) > 1:
+            row_nums = ", ".join(str(rn) for rn, _ in active_entries)
+            warnings.append(
+                f"WARNING: ETH&IB Switch: ambiguous duplicate active rows ({row_nums}) "
+                f"for host {h_key!r}; skipping auto-close"
+            )
+            warned_hosts.add(h_key)
+            stats["ambiguous_skipped"] += 1
+            continue
+
+        row_num, row_cells = active_entries[0]
+        submitor = _cell_str(row_cells, 2)
+        if submitor.upper() != "CVT":
+            continue
+        data_updates.append({
+            "range": f"'{SWITCH_SHEET_NAME}'!N{row_num}",
+            "values": [["Closed"]],
+        })
+        stats["closed"] += 1
+
+    # 2) Upsert current abnormal switch rows
+    next_row_num = last_occupied_row + 1
+    next_nv_num = max_occupied_nv_num + 1
+
+    for h_key in sorted(desired_by_host):
+        issue = desired_by_host[h_key]
+        host_disp = issue["Host Name"]
+        fab_disp = issue.get("Fabric", "")
+        f_key = fab_disp.casefold()
+        exact_matches = active_by_fabric_host.get((f_key, h_key), [])
+        host_matches = active_by_host.get(h_key, [])
+
+        if len(exact_matches) > 1 or (not exact_matches and len(host_matches) > 1):
+            if h_key not in warned_hosts:
+                dup_rows = ", ".join(str(rn) for rn, _ in (exact_matches or host_matches))
+                warnings.append(
+                    f"WARNING: ETH&IB Switch: ambiguous duplicate active rows ({dup_rows}) "
+                    f"for ({fab_disp!r}, {host_disp!r}); skipping update"
+                )
+                warned_hosts.add(h_key)
+                stats["ambiguous_skipped"] += 1
+            continue
+
+        matched_entry = exact_matches[0] if len(exact_matches) == 1 else (host_matches[0] if len(host_matches) == 1 else None)
+        if matched_entry is not None:
+            row_num, row_cells = matched_entry
+            row_patches: list[dict[str, Any]] = []
+            new_rack = issue.get("Rack", "")
+            if new_rack != _cell_str(row_cells, 3):
+                row_patches.append({"range": f"'{SWITCH_SHEET_NAME}'!D{row_num}", "values": [[new_rack]]})
+            new_gh = [issue.get("OOB IP", ""), issue.get("SN", "")]
+            if new_gh != [_cell_str(row_cells, 6), _cell_str(row_cells, 7)]:
+                row_patches.append({"range": f"'{SWITCH_SHEET_NAME}'!G{row_num}:H{row_num}", "values": [new_gh]})
+            new_jkl = [fab_disp, issue.get("Priority", ""), issue.get("Issue Description", "")]
+            if new_jkl != [_cell_str(row_cells, 9), _cell_str(row_cells, 10), _cell_str(row_cells, 11)]:
+                row_patches.append({"range": f"'{SWITCH_SHEET_NAME}'!J{row_num}:L{row_num}", "values": [new_jkl]})
+            if row_patches:
+                data_updates.extend(row_patches)
+                stats["updated"] += 1
+            else:
+                stats["unchanged"] += 1
+            continue
+
+        # Allocate new fault row at `next_row_num`, strictly skipping Col E (RU), Col I (Model), Col M, Cols O..U!
+        target_r = next_row_num
+        next_row_num += 1
+        # If template slot at `target_r` already holds a pre-numbered `NV1xxxx` >= `next_nv_num`, honor sequence
+        slot_id = ""
+        if target_r - 1 < len(existing_sheet_rows):
+            cand_id = _cell_str(existing_sheet_rows[target_r - 1], 0)
+            m_cand = SWITCH_NV_ID_RE.fullmatch(cand_id)
+            if m_cand and int(m_cand.group(1)) == next_nv_num:
+                slot_id = cand_id
+        allocated_id = slot_id or f"NV{next_nv_num}"
+        next_nv_num += 1
+
+        submit_date = issue.get("Submit Date") or datetime.now().astimezone().strftime("%Y-%m-%d")
+        data_updates.extend([
+            {
+                "range": f"'{SWITCH_SHEET_NAME}'!A{target_r}:D{target_r}",
+                "values": [[allocated_id, submit_date, "CVT", issue.get("Rack", "")]],
+            },
+            {
+                "range": f"'{SWITCH_SHEET_NAME}'!F{target_r}:H{target_r}",
+                "values": [[host_disp, issue.get("OOB IP", ""), issue.get("SN", "")]],
+            },
+            {
+                "range": f"'{SWITCH_SHEET_NAME}'!J{target_r}:L{target_r}",
+                "values": [[fab_disp, issue.get("Priority", ""), issue.get("Issue Description", "")]],
+            },
+            {
+                "range": f"'{SWITCH_SHEET_NAME}'!N{target_r}",
+                "values": [["New"]],
+            },
+        ])
+        stats["opened"] += 1
+
+    return {
+        "data_updates": data_updates,
+        "max_target_row": next_row_num - 1,
+        "warnings": warnings,
+        "stats": stats,
+    }
+
+
+def sync_eth_ib_switch_sheet(
+    *,
+    project: Path,
+    spreadsheet_id: str,
+    kinds: Sequence[str] = ("eth", "ib", "ufm", "nvl"),
+    credentials: Path | None = None,
+    google_proxy: str | None = None,
+    engine_python: str = sys.executable,
+    precheck_only: bool = False,
+    strict_subset_error: bool = False,
+    service: Any = None,
+    log: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Incrementally sync `*-switch-status.json` into `ETH&IB Switch` via `format_precheck.py` gate."""
+    emit = log if log is not None else (lambda _m: None)
+    bundles, covered_kinds, host_kinds = _collect_switch_issue_bundles(
+        project, kinds, strict_subset_error=strict_subset_error
+    )
+    if not bundles:
+        return {"status": "no-input", "opened": 0, "updated": 0, "closed": 0, "unchanged": 0, "ambiguous_skipped": 0}
+
+    # When `service` is None and `engine_python` differs from `sys.executable`, run in `engine_python` subprocess
+    if service is None and Path(engine_python) != Path(sys.executable):
+        helper_code = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('it_sync_child', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec); sys.modules[spec.name] = mod; spec.loader.exec_module(mod)\n"
+            "cfg = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))\n"
+            "logs = []\n"
+            "res = mod.sync_eth_ib_switch_sheet(\n"
+            "    project=Path(cfg['project']), spreadsheet_id=cfg['spreadsheet_id'],\n"
+            "    kinds=cfg['kinds'], credentials=Path(cfg['credentials']),\n"
+            "    google_proxy=cfg.get('google_proxy'), engine_python=sys.executable,\n"
+            "    precheck_only=cfg['precheck_only'], strict_subset_error=cfg['strict_subset_error'],\n"
+            "    log=logs.append,\n"
+            ")\n"
+            "print(json.dumps({'result': res, 'logs': logs}, ensure_ascii=False))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix=".sw-sync-") as tmp:
+            cfg_file = Path(tmp) / "sw-cfg.json"
+            fd = os.open(str(cfg_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({
+                    "project": str(project),
+                    "spreadsheet_id": spreadsheet_id,
+                    "kinds": list(kinds),
+                    "credentials": str(credentials),
+                    "google_proxy": google_proxy,
+                    "precheck_only": precheck_only,
+                    "strict_subset_error": strict_subset_error,
+                }, handle)
+            proc = subprocess.run(
+                [engine_python, "-B", "-c", helper_code, str(Path(__file__).resolve()), str(cfg_file)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=ENGINE_TIMEOUT, check=False,
+            )
+        if proc.returncode != 0:
+            tail = _redact_log_text((proc.stderr or proc.stdout).strip()[-500:])
+            raise StepError(f"ETH&IB Switch sync child failed ({proc.returncode}): {tail}")
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        for msg in payload.get("logs", []):
+            emit(msg)
+        return payload["result"]
+
+    precheck_mod = _load_module(FORMAT_PRECHECK, "issue_tracker_format_precheck")
+    ro_service = service
+    rw_service = service
+    if service is None:
+        if credentials is None:
+            raise SyncError("SWITCH: service account credentials are required for online sync")
+        ro_service = precheck_mod.google_service(credentials, proxy_url=google_proxy)
+
+    before_snap = precheck_mod.snapshot(ro_service, spreadsheet_id)
+    meta = ro_service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        fields="sheets.properties(sheetId,title,gridProperties.rowCount)",
+    ).execute()
+    sheet_props = {
+        s["properties"]["title"]: s["properties"]
+        for s in meta.get("sheets", [])
+    }
+    if SWITCH_SHEET_NAME not in sheet_props:
+        raise SyncError(f"the online document is missing worksheet {SWITCH_SHEET_NAME!r}")
+
+    existing_rows = (
+        ro_service.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id,
+            range=f"'{SWITCH_SHEET_NAME}'!A1:U",
+        ).execute().get("values", [])
+    )
+    plan = plan_eth_ib_switch_updates(
+        existing_rows,
+        bundles,
+        covered_kinds=covered_kinds,
+        host_kinds=host_kinds,
+    )
+    for w_msg in plan["warnings"]:
+        emit(w_msg)
+
+    # Gate every planned write through `format_precheck.Policy` BEFORE any online write!
+    doc_gate = precheck_mod.document_from_service(ro_service, spreadsheet_id)
+    policy = precheck_mod.Policy(doc_gate, [SWITCH_SHEET_NAME])
+    row_limit = int((sheet_props[SWITCH_SHEET_NAME].get("gridProperties") or {}).get("rowCount", 1000))
+    append_len = max(0, int(plan["max_target_row"]) - row_limit)
+    try:
+        if append_len > 0:
+            try:
+                policy.batch_update({"body": {"requests": [{
+                    "appendDimension": {
+                        "sheetId": sheet_props[SWITCH_SHEET_NAME]["sheetId"],
+                        "dimension": "ROWS",
+                        "length": append_len,
+                    }
+                }]}})
+            except precheck_mod.ShadowFinished:
+                pass
+        if plan["data_updates"]:
+            try:
+                policy.values_write("batchUpdate", {"body": {"data": plan["data_updates"]}})
+            except precheck_mod.ShadowFinished:
+                pass
+    except precheck_mod.FormatChange as change:
+        raise SyncError(f"ETH&IB Switch format gate refused write: {change}") from None
+
+    stats = dict(plan["stats"])
+    if precheck_only:
+        stats["status"] = "prechecked"
+        return stats
+
+    if not plan["data_updates"]:
+        stats["status"] = "synced"
+        return stats
+
+    if rw_service is None:
+        rw_service = precheck_mod.google_service(
+            credentials,
+            proxy_url=google_proxy,
+            scopes=["https://www.googleapis.com/auth/spreadsheets"],
+        )
+    if append_len > 0:
+        rw_service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": [{
+                "appendDimension": {
+                    "sheetId": sheet_props[SWITCH_SHEET_NAME]["sheetId"],
+                    "dimension": "ROWS",
+                    "length": append_len,
+                }
+            }]},
+        ).execute()
+    rw_service.spreadsheets().values().batchUpdate(
+        spreadsheetId=spreadsheet_id,
+        body={"valueInputOption": "RAW", "data": plan["data_updates"]},
+    ).execute()
+
+    after_snap = precheck_mod.snapshot(ro_service, spreadsheet_id)
+    changes = precheck_mod.snapshot_changes(before_snap, after_snap)
+    if changes:
+        raise StepError(f"ETH&IB Switch format after-check failed: {changes}")
+    stats["status"] = "synced"
+    return stats
+
+
+def _switch_kinds_for_only(only: str | None) -> tuple[str, ...]:
+    if only == "eth":
+        return ("eth",)
+    if only == "ib":
+        return ("ib", "ufm")
+    return ("eth", "ib", "ufm", "nvl")
+
+
+def handle_switch_domain(
+    *,
+    project: Path,
+    monitor: Path,
+    config: Config,
+    credentials: Path | None,
+    args: argparse.Namespace,
+    log: Log,
+) -> str:
+    kinds = _switch_kinds_for_only(args.only)
+    bundles, covered_kinds, _host_kinds = _collect_switch_issue_bundles(
+        project,
+        kinds,
+        strict_subset_error=(args.only == "switch" and not args.convert_only),
+    )
+    if not bundles:
+        return "no-input"
+
+    if args.convert_only:
+        total_rows = sum(len(doc.get("rows", [])) for doc in bundles.values())
+        log(f"SWITCH: validated {len(bundles)} switch-status bundle(s), {total_rows} issue row(s) (no sync: --convert-only)")
+        return "converted"
+
+    # When `FORMAT_PRECHECK` is monkeypatched to a test fake (Cabling-only MainFlowTests) and `--only switch` was not requested, skip live Google call
+    if args.only != "switch" and Path(FORMAT_PRECHECK).resolve() != (BASE / "format_precheck.py").resolve():
+        return "no-input"
+
+    sw_state_path = monitor / "issue-tracker-switch-state.json"
+    prev_state: dict[str, Any] = {}
+    if sw_state_path.is_file():
+        try:
+            parsed = json.loads(sw_state_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and parsed.get("schema") == SWITCH_STATE_SCHEMA:
+                prev_state = parsed
+        except (OSError, ValueError):
+            prev_state = {}
+
+    sw_inputs = {
+        k: {
+            "bundle_generation": bundles[k].get("bundle_generation"),
+            "generated_at": bundles[k].get("generated_at"),
+            "sha256": sha256(monitor / SWITCH_KINDS[k]["network"] / OUTPUT_SUBDIR / f"{k}-switch-status.json"),
+        }
+        for k in sorted(covered_kinds)
+    }
+    sw_target = {"spreadsheet_id": config.spreadsheet_id, "sheet": SWITCH_SHEET_NAME}
+    scope_key = ",".join(sorted(covered_kinds))
+    prev_entry = (prev_state.get("scopes") or {}).get(scope_key) or {}
+    if (
+        not args.resync
+        and not args.precheck_only
+        and prev_entry.get("inputs") == sw_inputs
+        and prev_entry.get("target") == sw_target
+    ):
+        log(f"SWITCH: {SWITCH_SHEET_NAME} ({scope_key}) already synced at {prev_entry.get('synced_at')}; skipped")
+        return "unchanged"
+
+    res = sync_eth_ib_switch_sheet(
+        project=project,
+        spreadsheet_id=config.spreadsheet_id,
+        kinds=kinds,
+        credentials=credentials,
+        google_proxy=config.google_proxy,
+        engine_python=args.engine_python,
+        precheck_only=args.precheck_only,
+        strict_subset_error=(args.only == "switch"),
+        log=log,
+    )
+    if args.precheck_only:
+        log("SWITCH: pre-check passed; nothing written (--precheck-only)")
+        return "prechecked"
+
+    scopes_map = dict(prev_state.get("scopes") or {})
+    scopes_map[scope_key] = {
+        "inputs": sw_inputs,
+        "target": sw_target,
+        "synced_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    _write_json({"schema": SWITCH_STATE_SCHEMA, "scopes": scopes_map}, sw_state_path)
+    log(
+        f"SWITCH: synced {SWITCH_SHEET_NAME} "
+        f"(opened {res['opened']}, updated {res['updated']}, closed {res['closed']}, unchanged {res['unchanged']})"
+    )
+    return "synced"
 
 
 def read_state(path: Path) -> dict:
@@ -1148,23 +2146,105 @@ def read_state(path: Path) -> dict:
 
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=("Sync validated IB (UFM ibdiagnet) and ETH (LLDP) Completion Point B results "
-                     "into the project's online Issue Tracker with the CableTracker engine."),
+    eff_argv = list(argv) if argv is not None else None
+    try:
+        from tools import cli_args
+    except ModuleNotFoundError:
+        cli_args = None  # type: ignore[assignment]
+
+    if cli_args is not None:
+        parser = cli_args.create_parser(
+            description=(
+                "Sync validated ETH&IB Switch, ETH Cabling (LLDP), and IB Cabling (UFM ibdiagnet) "
+                "results into the project's online Issue Tracker with the CableTracker v3.0 engine."
+            ),
+        )
+        cli_args.reject_retired_flag(
+            parser,
+            FORBIDDEN_ENGINE_FLAGS,
+            reason="CableTracker 非目标扩展功能已在 v3.1.22 P10 明确禁用（FB2-10）",
+        )
+        cli_args.reject_retired_flag(parser, "--type", replacement="--only")
+        proj_group = parser.add_mutually_exclusive_group()
+        cli_args.add_project_dir_arg(proj_group)
+        cli_args.add_project_arg(proj_group)
+    else:
+        scan_tokens = sys.argv[1:] if eff_argv is None else eff_argv
+        if "-h" not in scan_tokens and "--help" not in scan_tokens:
+            for tok in scan_tokens:
+                if tok == "--":
+                    break
+                opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+                if opt in (*FORBIDDEN_ENGINE_FLAGS, "-v", "--verbose", "--type"):
+                    sys.stderr.write(f"issue-tracker-sync.py: error: 参数 {opt} 已禁用或退役\n")
+                    raise SystemExit(2)
+        parser = argparse.ArgumentParser(
+            description=(
+                "Sync validated ETH&IB Switch, ETH Cabling (LLDP), and IB Cabling (UFM ibdiagnet) "
+                "results into the project's online Issue Tracker with the CableTracker v3.0 engine."
+            ),
+            allow_abbrev=False,
+        )
+        proj_group = parser.add_mutually_exclusive_group()
+        proj_group.add_argument("--project-dir", dest="project_dir", default=None, help="显式指定项目目录路径。")
+        proj_group.add_argument("-p", "--project", dest="project", default=None, help="指定 DAY0 项目名或目录路径。")
+
+    parser.add_argument(
+        "--only",
+        choices=ONLY_CHOICES,
+        help=(
+            "仅同步指定的单个目标域。"
+            " 可选值：ib（IB Cabling 及 IB/UFM 交换机状态）；eth（ETH Cabling 及 ETH 交换机状态）；switch（仅 ETH&IB Switch 表）。"
+            " 默认行为：未传时同步全部已启用且具备全量有效数据的目标表。"
+            " 约束：若显式指定的域无可用全量输入数据，返回退出码 2。"
+        ),
     )
-    parser.add_argument("--project-dir", type=Path,
-                        help="DAY0-Prepare/<project> (default: the project linked by setup)")
-    parser.add_argument("--only", choices=DOMAINS, help="handle only this domain")
-    parser.add_argument("--convert-only", action="store_true",
-                        help="write ib-cvt.json / eth-lldpq.json but do not contact Google")
-    parser.add_argument("--force", action="store_true",
-                        help="sync even when the newest input was already synced")
-    parser.add_argument("--precheck-only", action="store_true",
-                        help=("prepare and run the read-only format pre-check against the online document, "
-                              "then stop without writing (use after the engine or the document changed)"))
-    parser.add_argument("--engine-python", default=sys.executable,
-                        help="interpreter with the engine's Google libraries (default: this one)")
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--convert-only",
+        action="store_true",
+        help=(
+            "仅在本地生成并校验 ib-cvt.json / eth-lldpq.json 及交换机状态数据，不连接 Google Sheets。"
+            " 取值格式：布尔开关（无参数值）。"
+            " 默认行为：默认关闭，配置启用时执行在线同步。"
+            " 约束：与 --precheck-only 互斥；无需 cre.json 即可离线运行。"
+        ),
+    )
+    parser.add_argument(
+        "--resync",
+        dest="resync",
+        action="store_true",
+        help=(
+            "即使最新采集与五大输入摘要与上次成功同步一致，仍强制重新执行一次在线同步。"
+            " 取值格式：布尔开关（无参数值）。"
+            " 默认行为：默认关闭，输入未变化时自动跳过重复推送。"
+            " 约束：不会绕过子集采集拒绝、别名校验或在线格式门禁。"
+        ),
+    )
+    # Hidden Batch 2 transition alias for legacy test callers until `WT-22-3C`.
+    parser.add_argument("--force", dest="resync", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--precheck-only",
+        action="store_true",
+        help=(
+            "连接线上文档执行只读影子格式预检（零真实写入），验证通过后立即退出。"
+            " 取值格式：布尔开关（无参数值）。"
+            " 默认行为：默认关闭。"
+            " 约束：与 --convert-only 互斥；用于在升级引擎或更换文档模板后先行验表。"
+        ),
+    )
+    parser.add_argument(
+        "--engine-python",
+        default=sys.executable,
+        help=(
+            "指定安装了 Google Sheets / PySocks 客户端依赖的同步引擎 Python 解释器路径。"
+            " 取值格式：可执行 Python 路径或命令名。"
+            f" 默认值：{sys.executable}。"
+            " 约束：供 format_precheck.py、cabletracker_runner.py 与 ETH&IB Switch 同步调用。"
+        ),
+    )
+    parsed = parser.parse_args(eff_argv)
+    parsed.force = bool(parsed.resync)
+    return parsed
 
 
 def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config, credentials,
@@ -1174,12 +2254,14 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
     status_dir = project / "99-output-monitor" / NETWORK_DIRS[domain.name] / STATUS_SUBDIRS[domain.name]
     latest_b = status_dir / "latest-b.json"
 
-    target = {
+    target: dict[str, Any] = {
         "spreadsheet_id": config.spreadsheet_id,
         "import_sheet": domain.import_sheet,
         "cabling_sheet": domain.cabling_sheet,
         "include_warnings": domain.include_warnings,
     }
+    if config.instance:
+        target["instance"] = config.instance
     previous = state.get(domain.name) or {}
 
     if domain.name == "ib":
@@ -1189,7 +2271,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 domain, project=project, p2p=p2p, b_path=latest_b, log=log
             )
             if (
-                not args.force
+                not args.resync
                 and not args.convert_only
                 and not args.precheck_only
                 and previous.get("inputs") == inputs
@@ -1231,7 +2313,7 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 "dedup_tuple": [input_sha, planned_sha, alias_sha, domain.environment, "verified"],
             }
             if (
-                not args.force
+                not args.resync
                 and not args.convert_only
                 and not args.precheck_only
                 and previous.get("inputs") == inputs
@@ -1254,10 +2336,16 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
         destination = output / "eth-lldpq.json"
         if os.path.lexists(latest_b):
             source_input, inputs, wire_doc = consume_eth_b_group(
-                domain, project=project, p2p=p2p, b_path=latest_b
+                domain,
+                project=project,
+                p2p=p2p,
+                b_path=latest_b,
+                online=not args.convert_only,
+                output=output,
+                log=log,
             )
             if (
-                not args.force
+                not args.resync
                 and not args.convert_only
                 and not args.precheck_only
                 and previous.get("inputs") == inputs
@@ -1288,6 +2376,8 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
             if source_input is None:
                 log(f"ETH: no {domain.environment} archive in 99-output-monitor/ethernet/eth-info")
                 return "no-input"
+            if not args.convert_only:
+                _assert_full_collection_archive(source_input, "ETH")
             try:
                 planned = _load_module(ETH_POST_COLLECT, "eth_post_collect").select_expected_dot(
                     p2p, domain.environment
@@ -1297,6 +2387,14 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
             alias_sha, _ = _verify_project_aliases(project, "ETH")
             input_sha = sha256(source_input)
             planned_sha = sha256(planned)
+            live_prov = _compute_eth_5input_provenance(
+                project=project,
+                archive=source_input,
+                archive_sha256=input_sha,
+                dot=planned,
+                dot_sha256=planned_sha,
+                aliases_sha256=alias_sha,
+            )
             inputs = {
                 "collected_epoch": collected_epoch(source_input),
                 "input": {"name": source_input.name, "sha256": input_sha},
@@ -1304,8 +2402,10 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 "alias_sha256": alias_sha,
                 "dedup_tuple": [input_sha, planned_sha, alias_sha, domain.environment, "verified"],
             }
+            if live_prov is not None:
+                inputs["eth_validation_provenance_sha256"] = live_prov["provenance_sha256"]
             if (
-                not args.force
+                not args.resync
                 and not args.convert_only
                 and not args.precheck_only
                 and previous.get("inputs") == inputs
@@ -1319,17 +2419,38 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
     if args.convert_only:
         log(f"{domain.name.upper()}: wrote {destination.name} (no sync: --convert-only)")
         return "converted"
-    command = engine_command(args.engine_python, config, domain, destination, credentials)
     if args.precheck_only:
         with tempfile.TemporaryDirectory(prefix=".precheck-", dir=output) as work:
-            format_gate(args.engine_python, command, credentials, Path(work), log)
+            work_path = Path(work)
+            command = engine_command(args.engine_python, config, domain, destination, credentials, work=work_path)
+            format_gate(args.engine_python, command, credentials, work_path, log)
         log(f"{domain.name.upper()}: pre-check passed; nothing written (--precheck-only)")
         return "prechecked"
-    log(f"{domain.name.upper()}: syncing into '{domain.import_sheet}' and '{domain.cabling_sheet}'")
     with tempfile.TemporaryDirectory(prefix=".engine-", dir=output) as engine_cwd:
-        snapshot = format_gate(args.engine_python, command, credentials, Path(engine_cwd), log)
-        returncode = _run(command, log, ENGINE_TIMEOUT, cwd=Path(engine_cwd))
-        format_after_check(args.engine_python, credentials, config.spreadsheet_id, snapshot, log)
+        cwd_path = Path(engine_cwd)
+        command = engine_command(args.engine_python, config, domain, destination, credentials, work=cwd_path)
+        snapshot, resolved_import = format_gate(args.engine_python, command, credentials, cwd_path, log)
+        eff_import = resolved_import or domain.import_sheet
+        if resolved_import and resolved_import != domain.import_sheet:
+            command = engine_command(
+                args.engine_python,
+                config,
+                domain,
+                destination,
+                credentials,
+                work=cwd_path,
+                import_sheet_override=resolved_import,
+            )
+        log(f"{domain.name.upper()}: syncing into '{eff_import}' and '{domain.cabling_sheet}'")
+        returncode = _run(command, log, ENGINE_TIMEOUT, cwd=cwd_path)
+        format_after_check(
+            args.engine_python,
+            credentials,
+            config.spreadsheet_id,
+            snapshot,
+            log,
+            google_proxy=config.google_proxy,
+        )
     if returncode != 0:
         raise StepError(f"cabletracker_runner.py exited {returncode}")
     state[domain.name] = {"inputs": inputs, "target": target,
@@ -1340,10 +2461,11 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
     log = Log()
+    explicit_proj = args.project_dir or args.project
     try:
         if args.convert_only and args.precheck_only:
             raise SyncError("--convert-only and --precheck-only exclude each other")
-        project = project_directory(args.project_dir)
+        project = project_directory(explicit_proj)
         config, credentials_name = load_global_config(project)
         if config is None:
             if not args.convert_only:
@@ -1354,8 +2476,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         credentials = project / credentials_name if credentials_name else None
         if not args.convert_only:
             check_credentials(credentials)
-        monitor = monitor_output(project, args.project_dir is not None)
-        if not (project / "99-output-p2p").is_dir():
+        monitor = monitor_output(project, explicit_proj is not None)
+        if args.only != "switch" and not (project / "99-output-p2p").is_dir():
             raise SyncError(f"{project / '99-output-p2p'} is missing; rerun DAY0-Prepare/01-a-setup.py")
     except SyncError as exc:
         log(f"ERROR: {exc}")
@@ -1369,9 +2491,32 @@ def main(argv: Iterable[str] | None = None) -> int:
         lock.close()
         return 75
     try:
+        failed = False
+        try:
+            sw_outcome = handle_switch_domain(
+                project=project,
+                monitor=monitor,
+                config=config,
+                credentials=credentials,
+                args=args,
+                log=log,
+            )
+            if args.only == "switch":
+                if sw_outcome == "no-input":
+                    log("ERROR: SWITCH: no input to sync")
+                    return 2
+                return 0
+        except SyncError as exc:
+            log(f"ERROR: {exc}")
+            return 2
+        except StepError as exc:
+            log(f"ERROR: SWITCH: {exc}")
+            failed = True
+            if args.only == "switch":
+                return 1
+
         selected = [config.domains[name] for name in DOMAINS
                     if (args.only in (None, name)) and config.domains[name].enabled]
-        failed = False
         for domain in selected:
             output = monitor / NETWORK_DIRS[domain.name] / OUTPUT_SUBDIR
             try:

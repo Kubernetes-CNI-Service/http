@@ -2045,16 +2045,31 @@ function handleListSwitchTypeKey(event, header) {
 }
 
 // ── Tab1: 子类折叠 ───────────────────────────────────────────────────────────
+function _syncNestedCatCollapsedVisibility() {
+  const stack = [];
+  Array.from(document.getElementById('lst-body')?.children || []).forEach(row => {
+    if (row.classList.contains('lst-env') || row.classList.contains('lst-sec')) {
+      stack.length = 0;
+      return;
+    }
+    if (row.classList.contains('lst-cat')) {
+      const depth = Number(row.dataset.locDepth || 0);
+      while (stack.length && stack[stack.length - 1].depth >= depth) stack.pop();
+      const parentClosed = stack.some(item => item.collapsed);
+      row.classList.toggle('cat-hidden', parentClosed);
+      stack.push({depth, collapsed: parentClosed || row.classList.contains('collapsed')});
+      return;
+    }
+    if (row.classList.contains('lst-row') || row.classList.contains('lst-role')) {
+      const hiddenByCat = stack.some(item => item.collapsed);
+      row.classList.toggle('cat-hidden', hiddenByCat);
+    }
+  });
+}
+
 function toggleCat(tr) {
   tr.classList.toggle('collapsed');
-  const hide = tr.classList.contains('collapsed');
-  let sib = tr.nextElementSibling;
-  while (sib && !sib.classList.contains('lst-cat') && !sib.classList.contains('lst-sec') &&
-         !sib.classList.contains('lst-env')) {
-    if (sib.classList.contains('lst-row') || sib.classList.contains('lst-role'))
-      sib.classList.toggle('cat-hidden', hide);
-    sib = sib.nextElementSibling;
-  }
+  _syncNestedCatCollapsedVisibility();
 }
 
 
@@ -2064,6 +2079,11 @@ const SWITCH_VIEWS = __SWITCH_VIEWS__;
 const SWITCH_GROUP_BUTTONS = __SWITCH_GROUP_BUTTONS__;
 const SWITCH_BUCKETS = __SWITCH_BUCKETS__;
 const SWITCH_BUCKET_LABELS = __SWITCH_BUCKET_LABELS__;
+const SWITCH_FAMILY_COLUMNS = __SWITCH_FAMILY_COLUMNS__;
+const SWITCH_RECLASS_META = __SWITCH_RECLASS_META__;
+const SWITCH_COLS_KEY_PREFIX = 'network-monitor:switch-cols:';
+const SWITCH_MANUAL_RECLASS_KEY = 'network-monitor:manual-reclass:'
+  + (typeof MANUAL_ZTP_INTENTS_KEY === 'string' ? MANUAL_ZTP_INTENTS_KEY.slice(27) : '');
 let switchState = {view: 'pie', q: '', pie: '', btn: {}};
 
 function switchGroupExists(group) {
@@ -2149,6 +2169,21 @@ function switchSectionHasVisibleRow(header, stopClasses) {
   return false;
 }
 
+function switchCatHasVisibleRow(cat) {
+  const myDepth = Number(cat.dataset.locDepth || 0);
+  let sibling = cat.nextElementSibling;
+  while (sibling && !sibling.classList.contains('lst-sec') && !sibling.classList.contains('lst-env')) {
+    if (sibling.classList.contains('lst-cat')) {
+      const sibDepth = Number(sibling.dataset.locDepth || 0);
+      if (sibDepth <= myDepth) break;
+    } else if (sibling.classList.contains('lst-row') && !sibling.classList.contains('hidden')) {
+      return true;
+    }
+    sibling = sibling.nextElementSibling;
+  }
+  return false;
+}
+
 function applySwitchFilters() {
   const q = switchState.q.trim().toLowerCase();
   const search = document.getElementById('eth-search');
@@ -2166,8 +2201,7 @@ function applySwitchFilters() {
   });
   const filtering = !!(q || switchState.pie || Object.keys(switchState.btn).length);
   document.querySelectorAll('#lst-body tr.lst-cat').forEach(cat => {
-    cat.classList.toggle('hidden',
-      filtering && !switchSectionHasVisibleRow(cat, ['lst-cat', 'lst-sec', 'lst-env']));
+    cat.classList.toggle('hidden', filtering && !switchCatHasVisibleRow(cat));
   });
   document.querySelectorAll('#lst-body tr.lst-sec').forEach(section => {
     const group = section.dataset.group || '';
@@ -2292,10 +2326,287 @@ function copyCpld(button) {
   copySwitchText(button.closest('td')?.dataset.cpldFull || '');
 }
 
+// ── P7-1: 分类型显示列菜单（7 个公共固定列不可隐藏，localStorage 独立持久化）────
+function defaultFamilyVisibleSet(family) {
+  const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
+  return new Set(
+    specs.filter(col => col.fixed || col.default !== false).map(col => col.key)
+  );
+}
+
+function loadFamilyVisibleColumns(family) {
+  const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
+  const defaults = defaultFamilyVisibleSet(family);
+  const raw = storageGet(SWITCH_COLS_KEY_PREFIX + family);
+  if (!raw) return defaults;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return defaults;
+    const validKeys = new Set(specs.map(col => col.key));
+    const chosen = new Set(parsed.filter(k => validKeys.has(k)));
+    specs.forEach(col => { if (col.fixed) chosen.add(col.key); });
+    return chosen;
+  } catch (_error) {
+    return defaults;
+  }
+}
+
+function saveFamilyVisibleColumns(family, visibleSet) {
+  storageSet(SWITCH_COLS_KEY_PREFIX + family, JSON.stringify(Array.from(visibleSet)));
+}
+
+function applyFamilyColumns(family) {
+  const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
+  if (!specs.length) return;
+  const visible = loadFamilyVisibleColumns(family);
+  const middleKeys = [];
+  let inMiddle = false;
+  specs.forEach(col => {
+    if (col.key === 'serial') { inMiddle = true; return; }
+    if (col.key === 'upgrade') { inMiddle = false; return; }
+    if (inMiddle) middleKeys.push(col.key);
+  });
+  const visibleMiddleCount = Math.max(1, middleKeys.filter(k => visible.has(k)).length);
+
+  document.querySelectorAll(`#lst-body tr.lst-repeat-head[data-family="${family}"] th[data-col]`).forEach(th => {
+    th.classList.toggle('sw-col-hidden', !visible.has(th.dataset.col));
+  });
+  document.querySelectorAll(`#lst-body tr.lst-row[data-family="${family}"]`).forEach(row => {
+    const missCell = row.querySelector('td.lst-miss-summary');
+    if (missCell) {
+      missCell.colSpan = visibleMiddleCount;
+      return;
+    }
+    const tds = row.children || row.querySelectorAll('td');
+    specs.forEach((col, idx) => {
+      if (tds[idx]) tds[idx].classList.toggle('sw-col-hidden', !visible.has(col.key));
+    });
+  });
+  document.querySelectorAll(`.sw-col-picker[data-family="${family}"] input[data-col]`).forEach(inp => {
+    const colSpec = specs.find(c => c.key === inp.dataset.col);
+    inp.checked = colSpec?.fixed ? true : visible.has(inp.dataset.col);
+  });
+}
+
+function toggleSwitchColumn(checkbox) {
+  const picker = checkbox?.closest?.('.sw-col-picker');
+  const family = picker?.dataset?.family;
+  const colKey = checkbox?.dataset?.col;
+  if (!family || !colKey) return;
+  const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
+  const spec = specs.find(c => c.key === colKey);
+  if (!spec || spec.fixed) {
+    checkbox.checked = true;
+    return;
+  }
+  const visible = loadFamilyVisibleColumns(family);
+  if (checkbox.checked) visible.add(colKey);
+  else visible.delete(colKey);
+  specs.forEach(c => { if (c.fixed) visible.add(c.key); });
+  saveFamilyVisibleColumns(family, visible);
+  applyFamilyColumns(family);
+}
+
+function resetSwitchColumns(button) {
+  const picker = button?.closest?.('.sw-col-picker');
+  const family = picker?.dataset?.family;
+  if (!family) return;
+  try { window.localStorage.removeItem(SWITCH_COLS_KEY_PREFIX + family); } catch (_error) { /* ignore */ }
+  applyFamilyColumns(family);
+}
+
+function initSwitchColumnPickers() {
+  ['eth', 'ib', 'nvl'].forEach(family => applyFamilyColumns(family));
+  document.addEventListener('click', event => {
+    document.querySelectorAll('details.sw-col-picker[open]').forEach(picker => {
+      if (!picker.contains(event.target)) picker.removeAttribute('open');
+    });
+  });
+}
+
+// ── P7-4: 未归类已登记设备浏览器本地手工归类（不改后端与饼图统计）────────────
+function loadManualReclassMap() {
+  const raw = storageGet(SWITCH_MANUAL_RECLASS_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (_error) {
+    return {};
+  }
+}
+
+function saveManualReclassMap(map) {
+  storageSet(SWITCH_MANUAL_RECLASS_KEY, JSON.stringify(map));
+}
+
+function isValidManualReclass(hostname, group, cat) {
+  const devMeta = SWITCH_RECLASS_META?.eligible_devices?.[hostname];
+  if (!devMeta) return false;
+  const expectedGroup = `${devMeta.env}-${devMeta.family}`;
+  if (group !== expectedGroup) return false;
+  const allowed = Array.isArray(SWITCH_RECLASS_META?.allowed_subclasses?.[group])
+    ? SWITCH_RECLASS_META.allowed_subclasses[group]
+    : [];
+  return allowed.some(item => item.cat === cat);
+}
+
+function setManualReclassification(hostname, cat) {
+  const devMeta = SWITCH_RECLASS_META?.eligible_devices?.[hostname];
+  if (!devMeta) return;
+  const group = `${devMeta.env}-${devMeta.family}`;
+  const map = loadManualReclassMap();
+  if (!cat) {
+    delete map[hostname];
+  } else if (isValidManualReclass(hostname, group, cat)) {
+    map[hostname] = {group, cat};
+  } else {
+    return;
+  }
+  saveManualReclassMap(map);
+  applyManualReclassifications();
+  applySwitchFilters();
+}
+
+function resetManualReclassification(hostname) {
+  setManualReclassification(hostname, '');
+}
+
+function _ensureManualTargetCatRow(tbody, env, family, group, cat, catLabel) {
+  let existingCat = Array.from(tbody.querySelectorAll('tr.lst-cat')).find(
+    r => r.dataset.group === group && r.dataset.cat === cat
+  );
+  if (existingCat) return existingCat;
+
+  let groupSec = Array.from(tbody.querySelectorAll('tr.lst-sec.lst-grp')).find(
+    r => r.dataset.group === group
+  );
+  if (!groupSec) return null;
+  let insertBeforeNode = groupSec.nextElementSibling;
+  while (
+    insertBeforeNode
+    && !insertBeforeNode.classList.contains('lst-sec')
+    && !insertBeforeNode.classList.contains('lst-env')
+  ) {
+    insertBeforeNode = insertBeforeNode.nextElementSibling;
+  }
+  const catTr = document.createElement('tr');
+  catTr.className = 'lst-cat lst-manual-cat';
+  catTr.dataset.group = group;
+  catTr.dataset.cat = cat;
+  catTr.dataset.manualCat = '1';
+  catTr.onclick = () => toggleCat(catTr);
+  const td = document.createElement('td');
+  td.colSpan = Number(groupSec.cells?.[0]?.colSpan || 27);
+  td.textContent = `${catLabel}（手工归类）`;
+  catTr.appendChild(td);
+  tbody.insertBefore(catTr, insertBeforeNode);
+  return catTr;
+}
+
+function applyManualReclassifications() {
+  const tbody = document.getElementById('lst-body');
+  if (!tbody || !SWITCH_RECLASS_META?.eligible_devices) return;
+  const map = loadManualReclassMap();
+
+  document.querySelectorAll('#lst-body tr.lst-row[data-reclass-eligible="1"]').forEach(row => {
+    const host = row.dataset.hostname || '';
+    const devMeta = SWITCH_RECLASS_META.eligible_devices[host];
+    if (!devMeta) return;
+    const group = `${devMeta.env}-${devMeta.family}`;
+    const options = SWITCH_RECLASS_META.allowed_subclasses?.[group] || [];
+    if (!options.length) return;
+
+    row._origNextSibling ??= row.nextElementSibling;
+    row._origParent ??= row.parentNode;
+
+    const entry = map[host];
+    const validAssigned = entry && isValidManualReclass(host, entry.group, entry.cat) ? entry : null;
+
+    if (validAssigned) {
+      const optObj = options.find(o => o.cat === validAssigned.cat);
+      const targetCatRow = _ensureManualTargetCatRow(
+        tbody, devMeta.env, devMeta.family, group, validAssigned.cat, optObj?.label || validAssigned.cat
+      );
+      if (targetCatRow) {
+        let afterCat = targetCatRow.nextElementSibling;
+        while (afterCat && afterCat.classList.contains('lst-row')) {
+          afterCat = afterCat.nextElementSibling;
+        }
+        tbody.insertBefore(row, afterCat);
+        row.dataset.env = devMeta.env;
+        row.dataset.family = devMeta.family;
+        row.dataset.group = group;
+        row.dataset.cat = validAssigned.cat;
+        row.dataset.manualReclass = '1';
+      }
+    } else if (row.dataset.manualReclass === '1') {
+      if (row._origParent) {
+        row._origParent.insertBefore(row, row._origNextSibling || null);
+      }
+      delete row.dataset.env;
+      delete row.dataset.family;
+      delete row.dataset.group;
+      delete row.dataset.cat;
+      delete row.dataset.manualReclass;
+    }
+
+    const hnCell = row.querySelector('td.lst-hn');
+    if (hnCell) {
+      let ctrl = hnCell.querySelector('.sw-reclass-ctrl');
+      if (!ctrl) {
+        ctrl = document.createElement('span');
+        ctrl.className = 'sw-reclass-ctrl';
+        hnCell.appendChild(ctrl);
+      }
+      ctrl.textContent = '';
+      if (validAssigned) {
+        const badge = document.createElement('span');
+        badge.className = 'sw-manual-badge';
+        badge.textContent = '手工';
+        ctrl.appendChild(badge);
+      }
+      const sel = document.createElement('select');
+      sel.className = 'sw-reclass-select';
+      sel.title = '浏览器本地手工归类（不修改后端与饼图统计）';
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = validAssigned ? '切换子类…' : '手工归类…';
+      sel.appendChild(defOpt);
+      options.forEach(opt => {
+        const o = document.createElement('option');
+        o.value = opt.cat;
+        o.textContent = opt.label;
+        if (validAssigned?.cat === opt.cat) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.onchange = () => setManualReclassification(host, sel.value);
+      ctrl.appendChild(sel);
+      if (validAssigned) {
+        const rst = document.createElement('button');
+        rst.type = 'button';
+        rst.className = 'sw-reclass-reset';
+        rst.textContent = '恢复自动';
+        rst.onclick = () => resetManualReclassification(host);
+        ctrl.appendChild(rst);
+      }
+    }
+  });
+
+  // Clean up empty dynamically created manual cat rows
+  document.querySelectorAll('#lst-body tr.lst-manual-cat').forEach(catRow => {
+    const next = catRow.nextElementSibling;
+    if (!next || !next.classList.contains('lst-row')) catRow.remove();
+  });
+  ['eth', 'ib', 'nvl'].forEach(family => applyFamilyColumns(family));
+}
+
 function initSwitchStatus() {
   document.querySelectorAll('#lst-body tr.lst-row').forEach((row, index) => {
     row.dataset.order = String(index);
   });
+  initSwitchColumnPickers();
+  applyManualReclassifications();
   const fromHash = tabFromLocation() === 'eth' ? parseSwitchHash(window.location.hash) : null;
   const stored = storageGet(SWITCH_VIEW_KEY);
   // An old 'card' preference (R-027 removed the card view) falls back to the pie view.
@@ -2515,8 +2826,8 @@ function downloadSwitchStatusXlsx() {
 function makeCtx(pfx) {
   const sessionKey = 'network-monitor:link-ui:' + pfx;
   const allProbs = pfx === 'nvl'
-    ? ['down', 'ber', 'flap']
-    : ['down', 'ber', 'flap', 'temp'];
+    ? ['down', 'ber', 'signal', 'flap']
+    : ['down', 'ber', 'signal', 'flap', 'temp'];
   let badge = null;
   let activeProbs = new Set(allProbs);
   let showMode = 'problems';

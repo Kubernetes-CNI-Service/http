@@ -212,20 +212,41 @@ def monitor_parser():
 
 def project_directory(explicit: Path | None) -> Path:
     if explicit is not None:
-        directory = explicit.expanduser().resolve()
+        directory = Path(explicit).expanduser().resolve()
     else:
-        # R-016 §5.1: the project DAY0-Prepare/activate-project selects, never the directory a project
-        # file's link resolves into (a project input may be a link elsewhere, R-014 第 3 条).
+        # REQ19 Tier 2 -> Tier 3: check `monitor/issue-tracker/project-files` symlink first (cross-checked
+        # against `DAY0-Prepare/activate-project` when present), then fall back to `activate-project`.
         if str(HTTP_ROOT / "tools") not in sys.path:
             sys.path.insert(0, str(HTTP_ROOT / "tools"))
         from project_contract import active_project_dir
-        try:
-            directory = active_project_dir(HTTP_ROOT)
-        except ValueError as exc:  # project_contract.ActiveProjectPointerError
-            raise InputError(f"{exc}; rerun DAY0-Prepare/01-a-setup.py or pass --project-dir") from None
+        pf_link = BASE / "project-files"
+        directory = None
+        if os.path.lexists(pf_link):
+            if not pf_link.is_symlink():
+                raise InputError(f"refusing non-symlink project-files at {pf_link}")
+            try:
+                pf_target = pf_link.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise InputError(f"dangling project-files link {pf_link}: {exc}") from None
+            if os.path.lexists(HTTP_ROOT / "DAY0-Prepare/activate-project"):
+                try:
+                    active_dir = active_project_dir(HTTP_ROOT)
+                except ValueError as exc:
+                    raise InputError(f"{exc}; rerun DAY0-Prepare/01-a-setup.py or pass --project-dir") from None
+                if active_dir is None or active_dir.resolve(strict=True) != pf_target:
+                    raise InputError(
+                        f"cross-project mismatch between {pf_link} and DAY0-Prepare/activate-project; "
+                        "rerun DAY0-Prepare/01-a-setup.py"
+                    )
+            directory = pf_target
         if directory is None:
-            raise InputError("no active project (DAY0-Prepare/activate-project is missing); "
-                             "run DAY0-Prepare/01-a-setup.py or pass --project-dir")
+            try:
+                directory = active_project_dir(HTTP_ROOT)
+            except ValueError as exc:  # project_contract.ActiveProjectPointerError
+                raise InputError(f"{exc}; rerun DAY0-Prepare/01-a-setup.py or pass --project-dir") from None
+            if directory is None:
+                raise InputError("no active project (DAY0-Prepare/activate-project is missing); "
+                                 "run DAY0-Prepare/01-a-setup.py or pass --project-dir")
     if not (directory / "99-output-monitor").is_dir():
         raise InputError(f"{directory / '99-output-monitor'} is missing; rerun DAY0-Prepare/01-a-setup.py")
     return directory
@@ -237,7 +258,11 @@ def read_inventory(path: Path) -> list[dict]:
     with path.open(newline="", encoding="utf-8-sig", errors="replace") as stream:
         rows = []
         for row in csv.DictReader(stream):
-            row = {str(key or "").strip().lower(): str(value or "").strip() for key, value in row.items()}
+            row = {
+                str(key).strip().lower(): str(value or "").strip()
+                for key, value in row.items()
+                if key is not None
+            }
             if row.get("hostname") and not row["hostname"].startswith("#"):
                 rows.append(row)
     return rows
@@ -493,13 +518,51 @@ def ufm_health_issue(info: dict, *, hardware: bool) -> dict | None:
     return None
 
 
+def _archive_subset_planned(archive: Path | None) -> set[str] | None:
+    """If `archive` carries `collection.json` with `subset: true`, return its planned device names."""
+    if archive is None or not archive.is_file():
+        return None
+    try:
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = next(
+                (
+                    item for item in bundle.getmembers()
+                    if Path(item.name).name == "collection.json" and item.size <= 262144
+                ),
+                None,
+            )
+            if member is None:
+                return None
+            stream = bundle.extractfile(member)
+            if stream is None:
+                return None
+            meta = json.loads(stream.read().decode("utf-8"), parse_constant=_reject_json_nan)
+    except (OSError, EOFError, tarfile.TarError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("subset") is not True:
+        return None
+    raw_list = meta.get("planned_devices")
+    if not isinstance(raw_list, list) or not raw_list:
+        return None
+    names = {
+        entry.split("|", 1)[0].strip().casefold()
+        for entry in raw_list
+        if isinstance(entry, str) and entry.split("|", 1)[0].strip() and not entry.lstrip().startswith("#")
+    }
+    return names or None
+
+
 def device_issues(info: dict, *, ufm: bool) -> list[dict]:
     issues = []
     hardware = False
+    is_nvl = str(info.get("sw_type") or "").upper() in {"NVL", "NVLINK"}
+    absent_states = {"n/a", "na", "absent", "not present", "not-present", "none", "-", "removed"}
     for component in info.get("inventory_components") or []:
         kind = component.get("type")
         state = str(component.get("state") or "")
         if kind in ("psu", "fan") and state != "ok":
+            if is_nvl and state.strip().casefold() in absent_states and int(info.get(f"{kind}_ok") or 0) == 0:
+                continue
             hardware = True
             issues.append(dict(kind=kind, component=component.get("name", ""), state=state, priority="High",
                                text=f'{component.get("name", kind.upper())}: state={state}'))
@@ -507,6 +570,22 @@ def device_issues(info: dict, *, ufm: bool) -> list[dict]:
         issue = temperature_issue(sensor)
         if issue is not None:
             issues.append(issue)
+    if str(info.get("leakage_status") or "").casefold() == "leak":
+        bad_sensors = [
+            f"{s.get('name') or 'sensor'}={s.get('state') or 'leak'}"
+            for s in (info.get("leakage_sensors") or [])
+            if isinstance(s, dict) and str(s.get("state") or "").strip().casefold() not in {"", "ok"}
+        ]
+        detail_txt = ", ".join(bad_sensors) if bad_sensors else "non-ok sensor"
+        issues.append(
+            dict(
+                kind="leakage",
+                component="leakage",
+                state="leak",
+                priority="Critical",
+                text=f"Leakage sensor alert: {detail_txt}",
+            )
+        )
     health = str(info.get("health") or "").casefold()
     if ufm:
         issue = ufm_health_issue(info, hardware=hardware)
@@ -1517,19 +1596,110 @@ def _emit_terminal_status_lists(kind: str, history_document: dict) -> None:
         say(f"{kind}: physical identity changed, reset history ({len(rma_hosts)}): {format_host_list(rma_hosts)}")
 
 
+def _normalize_device_type_choices(raw_types: Iterable[str] | None) -> list[str] | None:
+    if not raw_types:
+        return None
+    normalized: list[str] = []
+    for item in raw_types:
+        mapped = "ufm" if item == "server_ufm" else item
+        if mapped not in normalized:
+            normalized.append(mapped)
+    return normalized
+
+
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("--project-dir", type=Path, help="DAY0-Prepare/<project> (default: setup's monitor link)")
-    parser.add_argument("--type", dest="types", action="append", choices=sorted(TYPES),
-                        help="device type; repeat for several (default: all)")
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        cli_args = _load_tool_module("cli_args")
+    except (ImportError, InputError):
+        cli_args = None
+
+    allowed_device_types = ("eth", "ib", "ufm", "server_ufm", "nvl")
+    desc = __doc__.split("\n\n", 1)[0]
+    if cli_args is not None:
+        parser = cli_args.create_parser(description=desc)
+        cli_args.add_project_dir_arg(parser)
+        dev_help = cli_args.format_param_help(
+            cli_args.CLI_PARAMETER_SPECS["device_type"],
+            choices=allowed_device_types,
+            help_extra="可重复传入多次以指定多个类别（server_ufm 等价于 ufm）；未传时默认处理全部四类（eth/ib/ufm/nvl）。",
+        )
+        parser.add_argument(
+            "--device-type",
+            dest="types",
+            action="append",
+            choices=allowed_device_types,
+            help=dev_help,
+        )
+        cli_args.add_scope_arg(
+            parser,
+            choices=("prod", "air"),
+            default=None,
+            dest="environment",
+            help_extra="未传时默认 prod（或自动识别 --archive 内 collection.json 声明的环境）。",
+        )
+    else:
+        if "-h" not in effective_argv and "--help" not in effective_argv:
+            for retired in ("-v", "--verbose"):
+                if retired in effective_argv:
+                    sys.stderr.write(f"switch-status.py: error: 参数 {retired} 已退役\n")
+                    raise SystemExit(2)
+        parser = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+        parser.add_argument(
+            "--project-dir",
+            type=Path,
+            help="显式指定读取输入的 DAY0 项目目录路径。取值格式：目录路径。默认读取活动项目。约束：需含 99-output-monitor。",
+        )
+        parser.add_argument(
+            "--device-type",
+            dest="types",
+            action="append",
+            choices=allowed_device_types,
+            help="筛选目标设备类别（可选值：eth/ib/ufm/server_ufm/nvl；可重复传入；默认全部）。",
+        )
+        parser.add_argument(
+            "--scope",
+            dest="environment",
+            choices=("prod", "air"),
+            help="指定采集环境范围（可选值：prod/air；默认 prod 或按归档环境自动识别）。",
+        )
+
+    # Hidden Batch 2 compatibility aliases for switch-collection-worker.py / post-collect.py until WT-22-3C.
+    parser.add_argument(
+        "--type",
+        dest="types",
+        action="append",
+        choices=allowed_device_types,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--environment",
+        dest="environment",
+        choices=("prod", "air"),
+        help=argparse.SUPPRESS,
+    )
+
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--archive", type=Path, help="this collection's exact archive (one --type)")
-    source.add_argument("--no-archive", action="store_true",
-                        help="this collection returned nothing of the type (one --type, needs --planned)")
-    parser.add_argument("--planned", type=Path, help="devices planned for this collection, one name per line")
-    parser.add_argument("--environment", choices=("prod", "air"),
-                        help="collection environment scope (default: prod, or archive's declared environment)")
-    return parser.parse_args(argv)
+    source.add_argument(
+        "--archive",
+        type=Path,
+        help="指定本轮精确采集归档 .tar.gz 路径。取值格式：可读 .tar.gz 文件路径。默认自动读取各类型最新归档。约束：与 --no-archive 互斥，且仅允许搭配单个 --device-type。",
+    )
+    source.add_argument(
+        "--no-archive",
+        action="store_true",
+        help="声明本轮该设备类型未采回任何归档文件。取值格式：布尔开关。默认关闭。约束：与 --archive 互斥，仅允许搭配单个 --device-type 且必须同时提供 --planned。",
+    )
+    parser.add_argument(
+        "--planned",
+        type=Path,
+        help="指定本轮计划采集设备名单文件路径。取值格式：每行一个主机名的普通文件或计划 JSON。默认预期清单内该类型全部设备。约束：拒绝符号链接。",
+    )
+    parsed = parser.parse_args(effective_argv)
+    if parsed.project_dir is not None and not isinstance(parsed.project_dir, Path):
+        parsed.project_dir = Path(parsed.project_dir)
+    parsed.types = _normalize_device_type_choices(parsed.types)
+    return parsed
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -1537,7 +1707,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     types = args.types or list(TYPES)
     try:
         if (args.archive is not None or args.no_archive) and len(types) != 1:
-            raise InputError("--archive and --no-archive belong to exactly one --type")
+            raise InputError("--archive and --no-archive belong to exactly one --device-type")
         if args.no_archive and args.planned is None:
             raise InputError("--no-archive needs --planned")
         if args.archive is not None and not args.archive.is_file():
@@ -1576,13 +1746,14 @@ def main(argv: Iterable[str] | None = None) -> int:
                 if archive is None:
                     say(f"{kind}: no {spec['info_dir']} archive; skipped")
                     continue
+            eff_planned = planned if planned is not None else _archive_subset_planned(archive)
             issue_rel = Path("99-output-monitor") / spec["network"] / OUTPUT_SUBDIR / f"{kind}-switch-status.json"
             hist_rel = history_relative_path(kind, environment=environment)
-            if planned is not None and environment == "prod":
+            if eff_planned is not None and environment == "prod":
                 read_coherent_bundle(project, kind, environment=environment)
             previous_issues = (
                 previous_reports(project / issue_rel, kind)
-                if (planned is not None and environment == "prod")
+                if (eff_planned is not None and environment == "prod")
                 else []
             )
             previous_history = read_previous_history(
@@ -1597,7 +1768,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 project_name=project.name,
                 environment=environment,
                 inventory=inventory,
-                planned=planned,
+                planned=eff_planned,
                 archive=archive,
                 zone=zone,
                 previous_issues=previous_issues,

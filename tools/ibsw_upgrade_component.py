@@ -15,7 +15,7 @@ import shlex
 from urllib.parse import urlsplit
 import math
 
-from ibsw_upgrade_contract import InventoryDevice, UpgradePolicy, _cpld_targets, _file, _root, select_os_path
+from ibsw_upgrade_contract import InventoryDevice, UpgradePolicy, _cpld_targets, _file, _root, normalize_sn, select_os_path
 from project_contract import normalize_redundancy_mac, validate_service_endpoint
 
 
@@ -168,7 +168,13 @@ def _validate_plan(policy, device, run_id, method, switch_dir):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", device.hostname):
         raise ValueError("safe inventory hostname required")
     validate_service_endpoint(device.address, field="IB inventory IPv4")
-    normalize_redundancy_mac(device.mac, label="IB inventory MAC")
+    raw_sn = getattr(device, "sn", "") or ""
+    if not device.mac and not raw_sn:
+        raise ValueError("inventory eth0_mac or sn required")
+    if device.mac:
+        normalize_redundancy_mac(device.mac, label="IB inventory MAC")
+    if raw_sn:
+        normalize_sn(raw_sn, allow_empty=False)
     return _root(switch_dir)
 
 
@@ -188,6 +194,25 @@ def _package_url(package, method):
     return url
 
 
+_NVSW_BODY_OS = """prepare_package "$IBSW_LOCAL_PACKAGE" "$IBSW_PACKAGE_URL" "${IBSW_SCP_PACKAGE_PATH:-}"
+printf '%s\\n' 'IBSW_STAGE=IMAGE_FETCH'
+nv action fetch system image "file://${IBSW_LOCAL_PACKAGE}"
+install_requested=true
+printf '%s\\n' 'IBSW_STAGE=INSTALL_REQUESTED'
+nv action install system image files "$IBSW_PACKAGE_FILE" reboot no
+nv action reboot system
+"""
+
+_NVSW_BODY_CPLD = """prepare_package "$IBSW_LOCAL_PACKAGE" "$IBSW_PACKAGE_URL" "${IBSW_SCP_PACKAGE_PATH:-}"
+printf '%s\\n' 'IBSW_STAGE=CPLD_FETCH'
+nv action fetch platform firmware CPLD1 "file://${IBSW_LOCAL_PACKAGE}"
+install_requested=true
+printf '%s\\n' 'IBSW_COMPONENT_STAGE=CPLD1_INSTALL_REQUESTED'
+printf '%s\\n' 'IBSW_STAGE=INSTALL_REQUESTED'
+nv action install platform firmware CPLD1 files "$IBSW_PACKAGE_FILE" force skip-version-check
+"""
+
+
 def _render(policy, device, *, run_id, method, switch_dir, component,
             package, target_version, refresh=None, effect="REBOOT_EXPECTED",
             section=None, uninstall_nonrunning_image=False):
@@ -203,10 +228,11 @@ def _render(policy, device, *, run_id, method, switch_dir, component,
         url = _package_url(package, method)
         package_file = package.file
         local_package = str(Path(switch_dir) / package.file)
-    binding = (run_id, device.hostname, device.address, device.mac, component, target_version)
+    id_token = device.mac if device.mac else f"SN:{device.sn}"
+    binding = (run_id, device.hostname, device.address, id_token, component, target_version)
     values = {
         "IBSW_RUN_ID": run_id,
-        "IBSW_COMPONENT": chosen_section,
+        "IBSW_COMPONENT": component if chosen_section in ("nvl_os", "nvl_cpld") else chosen_section,
         "IBSW_METHOD": method,
         "IBSW_PACKAGE_FILE": package_file,
         "IBSW_PACKAGE_URL": url,
@@ -241,6 +267,8 @@ def _render(policy, device, *, run_id, method, switch_dir, component,
     sections["os"], remainder = remainder.split("# IBSW_BODY_BIOS\n", 1)
     sections["bios"], remainder = remainder.split("# IBSW_BODY_CPLD\n", 1)
     sections["cpld"], sections["bios_auto"] = remainder.split("# IBSW_BODY_BIOS_AUTO\n", 1)
+    sections["nvl_os"] = _NVSW_BODY_OS
+    sections["nvl_cpld"] = _NVSW_BODY_CPLD
     return RenderedStep(header + common + sections[chosen_section], target_version, binding, effect)
 
 
@@ -252,8 +280,9 @@ def render_os_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: st
     if not remaining:
         return None
     package = remaining[0]
+    os_section = "nvl_os" if policy.family == "nvl" else "os"
     return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
-                   component="os", package=package, target_version=package.version)
+                   component="os", section=os_section, package=package, target_version=package.version)
 
 
 def render_declared_step(policy, device, *, component, package_index=0,
@@ -268,8 +297,9 @@ def render_declared_step(policy, device, *, component, package_index=0,
     stage = declared_step_key(policy, component, package_index)
     if component == "os":
         package = policy.os[package_index]
+        os_section = "nvl_os" if policy.family == "nvl" else "os"
         return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
-                       component=component, package=package, target_version=package.version)
+                       component=component, section=os_section, package=package, target_version=package.version)
     if stage == "bios_auto":
         return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
                        component="bios" if component == "bios" else "bios_auto",
@@ -281,6 +311,10 @@ def render_declared_step(policy, device, *, component, package_index=0,
                        component="bios", section="bios", package=policy.bios,
                        target_version=policy.effective_bios_version)
     target = "+".join(identifier + "_" + revision for identifier, revision in policy.cpld_targets)
+    if policy.family == "nvl":
+        return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
+                       component=component, section="nvl_cpld", package=policy.cpld_package,
+                       target_version=target, effect="POWER_CYCLE_EXPECTED")
     return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
                    component=component, package=policy.cpld_burn, refresh=policy.cpld_refresh,
                    target_version=target, effect="POWER_CYCLE_EXPECTED")
@@ -374,11 +408,15 @@ def _bios_upgrade_needed(policy, current_bios):
 def render_cpld_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: str,
                      current_slots: tuple[tuple[str, str, str], ...], method: str,
                      switch_dir: str = "/home/admin"):
-    """One BURN/REFRESH bundle plan; slot observations are not attestation."""
+    """One BURN/REFRESH bundle plan (IB) or single-entry CPLD1 whole-group plan (NVSW)."""
     _validate_plan(policy, device, run_id, method, switch_dir)
     if not _cpld_upgrade_needed(policy, current_slots):
         return None
     target_version = "+".join(identifier + "_" + revision for identifier, revision in policy.cpld_targets)
+    if policy.family == "nvl":
+        return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
+                       component="cpld", section="nvl_cpld", package=policy.cpld_package,
+                       target_version=target_version, effect="POWER_CYCLE_EXPECTED")
     return _render(policy, device, run_id=run_id, method=method, switch_dir=switch_dir,
                    component="cpld", package=policy.cpld_burn, refresh=policy.cpld_refresh,
                    target_version=target_version, effect="POWER_CYCLE_EXPECTED")
@@ -386,12 +424,16 @@ def render_cpld_step(policy: UpgradePolicy, device: InventoryDevice, *, run_id: 
 
 def _cpld_upgrade_needed(policy, current_slots):
     """Reuse the original no-downgrade comparator, not compatibility approval."""
-    if policy.cpld_burn is None or policy.cpld_refresh is None or not policy.cpld_targets:
-        raise ValueError("selected complete CPLD pair policy required")
-    burn = _cpld_targets(policy.cpld_burn.file, "BURN")
-    refresh = _cpld_targets(policy.cpld_refresh.file, "REFRESH")
-    if burn != refresh or burn[1] != policy.cpld_targets:
-        raise ValueError("CPLD BURN/REFRESH FUI and targets must match")
+    if policy.family == "nvl":
+        if policy.cpld_package is None or not policy.cpld_targets:
+            raise ValueError("selected NVSW CPLD single-package policy required")
+    else:
+        if policy.cpld_burn is None or policy.cpld_refresh is None or not policy.cpld_targets:
+            raise ValueError("selected complete CPLD pair policy required")
+        burn = _cpld_targets(policy.cpld_burn.file, "BURN")
+        refresh = _cpld_targets(policy.cpld_refresh.file, "REFRESH")
+        if burn != refresh or burn[1] != policy.cpld_targets:
+            raise ValueError("CPLD BURN/REFRESH FUI and targets must match")
     if not isinstance(current_slots, tuple) or not current_slots:
         raise ValueError("CPLD slot observations required for no-downgrade selection")
     seen_slots, seen_ids = set(), set()
@@ -412,6 +454,8 @@ def _cpld_upgrade_needed(policy, current_slots):
         if current > target:
             raise ValueError("CPLD slot is newer than target; entire bundle downgrade forbidden")
         needed |= current < target
+    if policy.family == "nvl" and not {"CPLD1", "CPLD2", "CPLD3"}.issubset(seen_slots):
+        raise ValueError("NVSW CPLD1..3 slot observations incomplete")
     if seen_ids != set(targets):
         raise ValueError("CPLD target revision observations incomplete")
     return needed

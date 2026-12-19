@@ -371,15 +371,34 @@ def _connect_for_completion(leaf, deadline):
             time.sleep(min(2.0, _remaining(deadline)))
 
 
-def _validate_identity(leaf, identity):
+def _validate_identity(leaf, identity, platform=None):
+    from ibsw_upgrade_contract import normalize_sn, parse_platform_serial_number
     stdout, stderr, status, complete = identity
     if not complete or status != 0 or stderr:
         raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_QUERY_FAILED")
     lines = stdout.decode("ascii").splitlines()
-    if (len(lines) != 2 or lines[0].casefold() != leaf.node.hostname.casefold()
-            or not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", lines[1])
-            or lines[1].lower() != leaf.node.mac):
+    if len(lines) != 2 or lines[0].casefold() != leaf.node.hostname.casefold():
         raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_MISMATCH")
+    exp_mac = getattr(leaf.node, "mac", "") or ""
+    exp_sn = getattr(leaf.node, "sn", "") or ""
+    if not exp_mac and not exp_sn:
+        raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_MISMATCH")
+    if exp_mac:
+        if (not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", lines[1])
+                or lines[1].lower() != exp_mac.lower()):
+            raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_MISMATCH")
+    if exp_sn:
+        if platform is None:
+            raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_QUERY_FAILED")
+        p_out, p_err, p_rc, p_done = platform
+        if not p_done or p_rc != 0 or p_err:
+            raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_QUERY_FAILED")
+        try:
+            obs_sn = parse_platform_serial_number(p_out)
+        except ValueError:
+            raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_MISMATCH") from None
+        if obs_sn != normalize_sn(exp_sn, allow_empty=False):
+            raise _NativeObservationHold(reason_code="DEVICE_IDENTITY_MISMATCH")
 
 
 def _assess_component_versions(policy, dispatch, os_record, firmware_record):
@@ -513,7 +532,8 @@ def _validate_component_execution_log(leaf, scope, dispatch, stdout, stderr):
     if (type(stdout) is not bytes or type(stderr) is not bytes
             or not stdout or len(stdout) + len(stderr) > 2 * _MAX_QUERY_BYTES):
         raise ValueError("original complete component log required")
-    binding = (scope.run_id, leaf.node.hostname, leaf.node.address, leaf.node.mac,
+    id_tok = getattr(leaf.node, "mac", "") or f"SN:{getattr(leaf.node, 'sn', '')}"
+    binding = (scope.run_id, leaf.node.hostname, leaf.node.address, id_tok,
                dispatch.component, dispatch.target_version)
     header = json.dumps(binding,ensure_ascii=True,separators=(",",":")).encode("ascii") + b"\n"
     footer = (b"IBSW_EXECUTION_RC=0 IBSW_ACTIVATION_STATE=UNKNOWN\nIBSW_EXPECTED_EFFECT="

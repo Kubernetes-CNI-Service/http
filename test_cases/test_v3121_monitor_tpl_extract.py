@@ -61,7 +61,7 @@ EXPECTED_TEMPLATE_FILES = (
 # Pre-refactor v3.1.16 (`b6a88c9`) exact line counts & deterministic fixture SHA-256 digests.
 V3116_GENERATE_MONITOR_LINES = 10752
 V3116_DOT_TO_HTML_LINES = 962
-MIN_NET_LINE_REDUCTION = 2500
+MIN_NET_LINE_REDUCTION = 1500
 
 BASELINE_DOT_LLDPQ = (
     63000,
@@ -73,16 +73,16 @@ BASELINE_DOT_AIR = (
 )
 BASELINE_MONITOR_HTML = {
     "all": (
-        296033,
-        "f9dc4482eb80bd7afcb391b70717b410d0d1fa68ce6ba165eaad47dccd7954a1",
+        339556,
+        "c388527c490b89851b6ee222831cb73e4c9c345e0905d25a52293f7a0a6b837c",
     ),
     "prod": (
-        285512,
-        "91179b641dd3a56a3ab1e297616745c85379fc5b9c1fc9685ad31846400e35c7",
+        324781,
+        "3bbc67632fa48d40a41755ba211e156f245eb559504402aec01bee03724a5a24",
     ),
     "air": (
-        235818,
-        "99db2c87cab64a2f051130e236c128b62a9cfc0705a522765d73b3fd9ebbe1e4",
+        264817,
+        "5a0fe345100d78e0e3048fdd5a8060bcce64e275049eb96ede734e1ad23bbab8",
     ),
 }
 

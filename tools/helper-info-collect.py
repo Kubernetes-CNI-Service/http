@@ -11,7 +11,7 @@ wherever operators run it.  Run through a link, it uses that directory:
 
 Selection: items are `group` or `group.item` (see --list); --commands "CMD" (repeatable) runs a
 command line of your own on every selected device as an extra item (cmd.1, cmd.2, ...), with or
-without items.  Devices default to the family's types; --type, --devices (hostname glob) or --all
+without items.  Devices default to the family's types; --device-type, --devices (hostname glob) or --all
 choose others; --devices takes the same patterns as the other scripts (comma list of names,
 `*`, digit ranges such as leaf[001-039], letter ranges such as pod[a-d]).
 
@@ -38,7 +38,7 @@ Each run writes, under 99-output-info/:
   info-<time>-<selection>.log          commands, timings and ssh errors
   full-<time>-<scope>/<host>.out       a full run: the exact output of the items sent
   full-<time>-<scope>/meta.json        tool, selection, devices and every item's facts
-  (scope: all, the --type value with + for commas, else the family's types; -dev with --devices)
+  (scope: all, the --device-type value with + for commas, else the family's types; -dev with --devices)
 Raw full samples hold password hashes and keys: they stay in the project's 99-output-info.
 
 A helper script (owner 2026-11-11 rule, condition 1 narrowed 2026-11-21): nothing in the
@@ -772,7 +772,8 @@ def split_output(text, token):
 
 def run_device(device, items, args, password, log, full=False):
     family = TYPE_FAMILY.get(device["type"])     # None for non-switch rows such as server_ufm
-    target = device.get("eth0_ip") or device["hostname"]
+    raw_ip = (device.get("eth0_ip") or "").strip()
+    target = raw_ip if raw_ip.casefold() not in MAC_NA else device["hostname"]
     user = args.user or TYPE_USER.get(device["type"]) or (FAMILIES[family]["user"] if family else OTHER_USER)
     token = "@@INFO-" + secrets.token_hex(6)
     script = build_script(items, device["type"], family, token, args, full)
@@ -961,22 +962,47 @@ def sha256_file(path):
 
 
 # ------------------------------------------------------------------ main
+def _reject_retired_verbose(argv):
+    head = []
+    for tok in argv:
+        if tok == "--":
+            break
+        head.append(tok)
+    if "-h" in head or "--help" in head:
+        return
+    for tok in head:
+        opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+        if opt in ("-v", "--verbose"):
+            sys.stderr.write(
+                f"{Path(sys.argv[0]).name}: error: 冗余详细日志开关 -v/--verbose 已在 v3.1.22 统一移除；默认输出标准清晰日志（收到 {opt}）\n"
+            )
+            raise SystemExit(2)
+
+
 def main():
+    _reject_retired_verbose(sys.argv[1:])
     started_at = datetime.now(timezone.utc)
     family, entry_dir = entry_context()
     items_file = Path(__file__).resolve().with_suffix(".sh")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     epilog=__doc__.split("\n\n", 1)[1])
+                                     epilog=__doc__.split("\n\n", 1)[1],
+                                     allow_abbrev=False)
     parser.add_argument("selection", nargs="?", help="comma-separated group or group.item (see --list)")
     parser.add_argument("--list", action="store_true", help="list groups and items, then exit")
     parser.add_argument("--full", action="store_true",
                         help="every full-* group: all read-only sample commands for each device's type")
     parser.add_argument("--commands", action="append", metavar="CMD",
                         help="run this command line on each device as item cmd.N (repeatable)")
-    parser.add_argument("--csv", help="inventory CSV (default: the family CSV in the current directory)")
-    parser.add_argument("--type", help="comma-separated CSV types (default: the family's types)")
-    parser.add_argument("--devices", help="devices by name, * and [start-end] ranges, as in the other scripts")
+    parser.add_argument("--devices-file", dest="devices_file", metavar="PATH",
+                        help="inventory CSV file path (default: the family CSV in the current directory, "
+                             "else 02-devices_config.csv)")
+    parser.add_argument("--csv", dest="legacy_csv", help=argparse.SUPPRESS)
+    parser.add_argument("--device-type", dest="device_type", metavar="TYPE[,TYPE...]",
+                        help="comma-separated CSV device types (default: the family's types)")
+    parser.add_argument("--type", dest="legacy_type", help=argparse.SUPPRESS)
+    parser.add_argument("--devices", metavar="EXPR",
+                        help="devices by name, * and [start-end] ranges, as in the other scripts")
     parser.add_argument("--all", action="store_true", help="every device in the CSV")
     parser.add_argument("--user", help="SSH user (default: cumulus for eth and eth_jump, admin for ib/nvl, "
                                        "root for other types)")
@@ -989,6 +1015,16 @@ def main():
     parser.add_argument("--items", default=str(items_file), help=argparse.SUPPRESS)
     parser.add_argument("--ssh", default="ssh", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.devices_file is not None and args.legacy_csv is not None:
+        parser.error("--devices-file cannot be combined with --csv")
+    if args.device_type is not None and args.legacy_type is not None:
+        parser.error("--device-type cannot be combined with --type")
+    args.csv = args.devices_file if args.devices_file is not None else args.legacy_csv
+    args.type = args.device_type if args.device_type is not None else args.legacy_type
+    args.device_type = args.type
+    if args.jobs < 1:
+        parser.error("--jobs needs a positive integer")
 
     try:
         selector = parse_selector(args.devices) if args.devices is not None else None  # '' is an error, as in M4
@@ -1037,7 +1073,7 @@ def main():
     if not csv_path.is_file() and not args.csv:
         csv_path = Path.cwd() / "02-devices_config.csv"
     if not csv_path.is_file():
-        raise SystemExit(f"ERROR: inventory not found: {csv_path} (use --csv)")
+        raise SystemExit(f"ERROR: inventory not found: {csv_path} (use --devices-file)")
     try:
         devices = choose_devices(read_inventory(csv_path), args, family, selector)
     except SelectorError as exc:
@@ -1128,7 +1164,8 @@ def main():
             "collector_host": socket.gethostname(),
             "operator": {"uid": os.getuid(), "user": getpass.getuser()},
             "entry_family": family, "argv": sys.argv[1:],
-            "selection": {"full": args.full, "type": args.type, "devices": args.devices, "all": args.all,
+            "selection": {"full": args.full, "type": args.type, "device_type": args.device_type,
+                          "devices": args.devices, "all": args.all,
                           "items": [f"{i['group']}.{i['item']}" for i in chosen]},
             "inventory": {"path": str(csv_path.resolve()), "sha256": sha256_file(csv_path),
                           "selected_rows": len(devices)},

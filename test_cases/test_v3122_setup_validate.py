@@ -88,6 +88,7 @@ def _copy_indexed_tree(dest: Path) -> None:
         "DAY0-Prepare/13-unload.py",
         "nvlink/bringup/initial-setup/initial-setup.py",
         "nvlink/bringup/upgrade/upgrade.py",
+        "nvlink/bringup/nmx-setup/nmx-setup.py",
     ):
         src = ROOT / rel_str
         dst = dest / rel_str
@@ -274,8 +275,8 @@ class Req19ProjectFilesLifecycleWorkflowTests(unittest.TestCase):
         )
 
     def test_setup_creates_project_files_links_and_import_configs_and_unsetup_cleans_all(self) -> None:
-        # In Batch 1 nvlink/bringup/nmx-setup does not exist yet; setup must NOT create it.
-        self.assertFalse((self.http / "nvlink/bringup/nmx-setup").exists())
+        # In Batch 2+ (WT-22-2D), nvlink/bringup/nmx-setup/nmx-setup.py is tracked, so all 13 dirs exist!
+        self.assertTrue((self.http / "nvlink/bringup/nmx-setup/nmx-setup.py").is_file())
 
         res_a = self._run("DAY0-Prepare/01-a-setup.py", "--host-role=workstation", "--no-upgrade", "-y", "-p", "site-alpha")
         self.assertEqual(0, res_a.returncode, res_a.stdout + res_a.stderr)
@@ -284,15 +285,11 @@ class Req19ProjectFilesLifecycleWorkflowTests(unittest.TestCase):
         for fam in ("eth", "spx", "ib", "nvl"):
             self.assertTrue((self.proj_a / "import-configs" / fam).is_dir(), fam)
 
-        # REQ19: existing non-symlink dirs in PROJECT_FILES_LINK_DIRS get relative project-files;
-        # absent nmx-setup stays absent!
-        self.assertFalse((self.http / "nvlink/bringup/nmx-setup").exists())
-        expected_present = [
-            d for d in project_contract.PROJECT_FILES_LINK_DIRS if d != "nvlink/bringup/nmx-setup"
-        ]
-        self.assertEqual(12, len(expected_present))
+        # REQ19: all 13 existing non-symlink dirs in PROJECT_FILES_LINK_DIRS (including nvlink/bringup/nmx-setup)
+        # automatically receive relative project-files!
+        self.assertEqual(13, len(project_contract.PROJECT_FILES_LINK_DIRS))
         manifest_lines = set((self.http / "ztp/.setup_manifest").read_text(encoding="utf-8").splitlines()[1:])
-        for link_dir in expected_present:
+        for link_dir in project_contract.PROJECT_FILES_LINK_DIRS:
             pf = self.http / link_dir / "project-files"
             with self.subTest(link_dir=link_dir):
                 self.assertTrue(pf.is_symlink(), f"missing {pf}")
@@ -301,15 +298,21 @@ class Req19ProjectFilesLifecycleWorkflowTests(unittest.TestCase):
                 # R-016 Q5: .setup_manifest records table + shared + dynamic links only, not project-files
                 self.assertNotIn(os.fspath(self.http.resolve() / link_dir / "project-files"), manifest_lines)
 
-        # Tier 2 resolution via project_loader works from a script inside any linked directory
-        resolved = project_loader.resolve_project_dir(
-            caller_file=self.http / "nvlink/bringup/bringup.py",
-            http_root=self.http,
-        )
-        self.assertEqual(self.proj_a.resolve(), resolved)
+        # Tier 2 resolution via project_loader works from nmx-setup.py and bringup.py
+        for entry_rel in ("nvlink/bringup/bringup.py", "nvlink/bringup/nmx-setup/nmx-setup.py"):
+            resolved = project_loader.resolve_project_dir(
+                caller_file=self.http / entry_rel,
+                http_root=self.http,
+            )
+            self.assertEqual(self.proj_a.resolve(), resolved)
 
-        # If nvlink/bringup/nmx-setup exists as a real directory (Batch 2+) AND another entry is a symlink dir,
-        # setup links real nmx-setup while skipping any symlinked directory, and switches cleanly to site-beta!
+        # Absent directory in PROJECT_FILES_LINK_DIRS stays absent (setup never mkdirs missing script dirs),
+        # and restoring it links project-files cleanly when switching to site-beta!
+        shutil.rmtree(self.http / "nvlink/bringup/nmx-setup")
+        res_absent = self._run("DAY0-Prepare/01-a-setup.py", "--host-role=workstation", "--no-upgrade", "-y", "--project", "site-beta")
+        self.assertEqual(0, res_absent.returncode, res_absent.stdout + res_absent.stderr)
+        self.assertFalse((self.http / "nvlink/bringup/nmx-setup").exists())
+
         (self.http / "nvlink/bringup/nmx-setup").mkdir(parents=True)
         res_b = self._run("DAY0-Prepare/01-a-setup.py", "--host-role=workstation", "--no-upgrade", "-y", "--project", "site-beta")
         self.assertEqual(0, res_b.returncode, res_b.stdout + res_b.stderr)
