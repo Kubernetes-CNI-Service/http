@@ -1,0 +1,1253 @@
+#!/usr/bin/env python3
+"""2s Sudo-Free Topology & Host Validation Baseline Hot Refresh (`v3.1.23 DYN-1`).
+
+Implements:
+1. Unified CLI via `tools/cli_args.py` (`allow_abbrev=False`, zero `-v/--verbose`, `--help` zero side effects)
+   supporting `[-p/--project PROJECT] [--scope auto|all|prod|air] [--json]`.
+2. Frozen cross-lane API for `DAY0-Prepare/11-load.py --refresh-topology` (`WT-23-1B`):
+   `run_topology_refresh(*, project=None, scope="auto", as_json=False, argv=None) -> int` and `main(argv=None) -> int`.
+3. Lazy fail-open `exec_trace.install_entrypoint_trace(__file__, argv)` integration (`ET-2`).
+4. Normal operator execution (zero `sudo` required): acquires `.topology-refresh.lock` + `.report-writer.lock`,
+   re-runs P2P standardization & conversions (`99-output-p2p/` `*-cvt.xlsx`, `*-lldpq.dot` / `*-air.dot`,
+   `*-location.json`), re-signs `ib_topology_provenance.py` sidecar, and updates `active-topology-snapshot.json`
+   for live `switch-collection-worker.py` reload without touching `/etc/dhcp`, Apache, `latest_yaml/`, or
+   `current-release.json`.
+5. Locates newest qualified ETH / IB / NVL collection archives on disk and runs local analyzers +
+   `generate-monitor-html.py` to refresh `.xlsx`/`.json` validation reports and `monitor.html` in ~1-2s,
+   while NEVER invoking `issue-tracker-sync.py` online ticket sync.
+6. Validation vs Configuration Drift Boundary: detects drift in `04-device-aliases.csv` Col 3 (`Generator Name`)
+   or config-affecting `p2p.xlsx` switch link/port/breakout inputs relative to `current-release.json` and emits
+   explicit `[CONFIG-DRIFT-NOTICE]` in terminal output + `"config_drift_notice": true` in `--json` output.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import csv
+from datetime import datetime, timezone
+import errno
+import fcntl
+import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+import zipfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+HTTP_ROOT = SCRIPT_DIR.parent
+if str(HTTP_ROOT) not in sys.path:
+    sys.path.insert(0, str(HTTP_ROOT))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from tools import (  # noqa: E402
+    cli_args,
+    device_identity,
+    p2p_project_rules,
+    project_contract,
+    project_loader,
+    project_pointer,
+)
+
+ACTIVE_TOPOLOGY_SNAPSHOT_NAME = "active-topology-snapshot.json"
+ACTIVE_TOPOLOGY_SNAPSHOT_SCHEMA = "http-active-topology-snapshot-v1"
+TOPOLOGY_REFRESH_SCHEMA = "http-topology-refresh-v1"
+CONFIG_DRIFT_MARKER = "[CONFIG-DRIFT-NOTICE]"
+
+IB_ARCHIVE_NAME_RE = re.compile(
+    r"^(?P<stem>(?P<run_id>\d{8}-\d{4}-(?P<env>prod|air)-[0-9a-f]{16})_(?P<node>[A-Za-z0-9][A-Za-z0-9_-]*))"
+    r"_(?P<file>ibdiagnet2\.tgz|iblinkinfo\.log)$"
+)
+CL_CS_SHEET_RE = re.compile(r"CL|CS", re.IGNORECASE)
+
+HELP_EPILOG = """
+示例：
+  # 免 sudo 热刷新当前激活项目的拓扑转换产物、验证报告与 monitor.html
+  python3 tools/topology_refresh.py
+
+  # 指定项目与运行域并以结构化 JSON 输出刷新摘要（含配置漂移检测）
+  python3 tools/topology_refresh.py -p <project> --scope prod --json
+"""
+
+
+class TopologyRefreshError(RuntimeError):
+    """Raised when topology or validation baseline refresh fails validation or I/O checks."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_json(target: Path, payload: object, *, mode: int = 0o640) -> None:
+    if os.path.lexists(target) and target.is_symlink():
+        raise TopologyRefreshError(f"拒绝写入软链接目标：{target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    tmp = target.parent / f".{target.name}.{secrets.token_hex(10)}.tmp"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(tmp, flags, 0o600)
+    replaced = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(tmp, target)
+        replaced = True
+    finally:
+        if not replaced:
+            tmp.unlink(missing_ok=True)
+
+
+def _install_entrypoint_trace(
+    argv: Sequence[str] | None = None,
+    *,
+    project_dir: Path | None = None,
+    http_root: Path | None = None,
+) -> None:
+    try:
+        import exec_trace
+        eff_argv = list(sys.argv if argv is None else argv)
+        exec_trace.install_entrypoint_trace(
+            __file__,
+            eff_argv,
+            project_dir=project_dir,
+            periodic=False,
+            http_root=http_root or HTTP_ROOT,
+        )
+    except Exception:
+        pass
+
+
+@contextmanager
+def _trace_stage(name: str, **meta: object):
+    try:
+        import exec_trace
+    except Exception:
+        yield
+        return
+    with exec_trace.stage(name, **meta):
+        yield
+
+
+def _record_trace_subprocess(
+    cmd: Sequence[str],
+    *,
+    returncode: int | None,
+    elapsed_ms: int,
+    timed_out: bool = False,
+    error: BaseException | str | None = None,
+    name: str | None = None,
+) -> None:
+    try:
+        import exec_trace
+        exec_trace.record_subprocess(
+            cmd,
+            returncode=returncode,
+            elapsed_ms=elapsed_ms,
+            timed_out=timed_out,
+            error=error,
+            name=name,
+        )
+    except Exception:
+        pass
+
+
+def _load_script_module(cache_prefix: str, script_path: Path):
+    resolved = script_path.resolve(strict=True)
+    mod_name = f"{cache_prefix}_{abs(hash(os.fspath(resolved)))}"
+    existing = sys.modules.get(mod_name)
+    if existing is not None and Path(getattr(existing, "__file__", "")).resolve(strict=False) == resolved:
+        return existing
+    spec = spec_from_file_location(mod_name, resolved)
+    if spec is None or spec.loader is None:
+        raise TopologyRefreshError(f"无法加载转换/分析模块：{resolved}")
+    module = module_from_spec(spec)
+    prev_sys_path = list(sys.path)
+    sys.modules[mod_name] = module
+    try:
+        if str(resolved.parent) not in sys.path:
+            sys.path.insert(0, str(resolved.parent))
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    finally:
+        sys.path[:] = prev_sys_path
+    return module
+
+
+@contextmanager
+def _acquire_refresh_locks(out_p2p_dir: Path):
+    """Hold `.topology-refresh.lock` (`LOCK_EX`) + `.report-writer.lock` (`LOCK_EX` -> `LOCK_SH`)."""
+    st = out_p2p_dir.lstat() if os.path.lexists(out_p2p_dir) else None
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode)):
+        raise TopologyRefreshError(f"项目 99-output-p2p 必须是真实目录：{out_p2p_dir}")
+    out_p2p_dir.mkdir(parents=True, exist_ok=True)
+
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    topo_lock = out_p2p_dir / ".topology-refresh.lock"
+    report_lock = out_p2p_dir / ".report-writer.lock"
+
+    topo_fd = os.open(topo_lock, open_flags, 0o600)
+    report_fd = -1
+    try:
+        if not stat.S_ISREG(os.fstat(topo_fd).st_mode):
+            raise TopologyRefreshError(f"拓扑刷新锁不是普通文件：{topo_lock}")
+        fcntl.flock(topo_fd, fcntl.LOCK_EX)
+        report_fd = os.open(report_lock, open_flags, 0o600)
+        if not stat.S_ISREG(os.fstat(report_fd).st_mode):
+            raise TopologyRefreshError(f"报告写锁不是普通文件：{report_lock}")
+        fcntl.flock(report_fd, fcntl.LOCK_EX)
+
+        def _downgrade_report_lock_to_shared() -> None:
+            # Allow local child `post-collect.py` (`LOCK_SH`) to run without self-deadlock while
+            # keeping `.topology-refresh.lock` (`LOCK_EX`) held across the entire refresh!
+            fcntl.flock(report_fd, fcntl.LOCK_SH)
+
+        yield _downgrade_report_lock_to_shared
+    finally:
+        if report_fd >= 0:
+            try:
+                fcntl.flock(report_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(report_fd)
+        try:
+            fcntl.flock(topo_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(topo_fd)
+
+
+def _validate_aliases_and_host_interfaces(ctx: project_loader.ProjectContext) -> dict[str, object]:
+    fatal_reasons = {
+        "invalid_header",
+        "wrong_column_count",
+        "empty_field",
+        "alias_collides_canonical",
+        "alias_conflicts_owner",
+        "generator_conflicts_owner",
+    }
+    bad_diags = [d for d in ctx.aliases.diagnostics if d.reason in fatal_reasons]
+    if bad_diags:
+        first = bad_diags[0]
+        raise TopologyRefreshError(
+            f"04-device-aliases.csv 校验未通过（第 {first.lineno} 行 [{first.reason}]：{first.message}）"
+        )
+
+    host_csv = ctx.project_dir / project_contract.HOST_INTERFACES_FILENAME
+    host_info: dict[str, object] = {"path": None, "state": "missing", "sha256": None, "row_count": 0}
+    if os.path.lexists(host_csv):
+        hst = host_csv.lstat()
+        if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
+            raise TopologyRefreshError(f"{project_contract.HOST_INTERFACES_FILENAME} 必须是普通文件：{host_csv}")
+        raw_text = host_csv.read_text(encoding="utf-8-sig")
+        row_cnt = 0
+        if raw_text.strip():
+            reader = csv.DictReader(
+                line for line in raw_text.splitlines() if line.strip() and not line.lstrip().startswith("#")
+            )
+            fields = {str(f or "").strip().casefold() for f in (reader.fieldnames or ())}
+            if not {"hostname", "interface", "mac"}.issubset(fields):
+                raise TopologyRefreshError(
+                    f"{host_csv.name} 缺少必需表头列（至少需含 hostname, interface, mac）"
+                )
+            for _row in reader:
+                row_cnt += 1
+        host_info = {
+            "path": str(host_csv.resolve()),
+            "state": "present",
+            "sha256": _sha256_file(host_csv),
+            "row_count": row_cnt,
+        }
+    return host_info
+
+
+def _resolve_effective_scope(
+    requested_scope: str,
+    ctx: project_loader.ProjectContext,
+    current_release_doc: Mapping[str, object] | None,
+) -> tuple[str, tuple[str, ...]]:
+    norm = str(requested_scope or "auto").strip().casefold()
+    if norm not in {"auto", "all", "prod", "air"}:
+        raise ValueError(f"无效的 --scope 值：{requested_scope!r}（允许 auto|all|prod|air）")
+
+    if norm in {"prod", "air"}:
+        return norm, (norm,)
+    if norm == "all":
+        return "all", ("prod", "air")
+
+    # Auto-detect from project inventory and existing release/topology state
+    has_prod = any(
+        d.type in {"eth", "eth_spx", "spx", "ib", "server_ufm", "nvl"} for d in ctx.devices
+    )
+    has_air = any(d.type == "air" for d in ctx.devices) or (
+        (ctx.project_dir / "99-output-p2p/p2p-air.json").is_file()
+        or (ctx.project_dir / "03-air-topology-policy.json").is_file()
+    )
+    if isinstance(current_release_doc, Mapping):
+        rel_scope = str(current_release_doc.get("deployment_scope") or "").strip().casefold()
+        if rel_scope == "air" and not has_prod:
+            return "air", ("air",)
+        if rel_scope == "all" and has_air:
+            return "all", ("prod", "air")
+    if has_prod and has_air:
+        return "all", ("prod", "air")
+    if has_air and not has_prod:
+        return "air", ("air",)
+    return "prod", ("prod",)
+
+
+def _inspect_workbook_sheet_kinds(workbook_path: Path) -> tuple[bool, bool, list[str]]:
+    """Return `(has_eth_candidate_sheets, has_ib_cl_cs_sheets, sheet_names)` via pure stdlib ZIP/XML."""
+    from xml.etree import ElementTree as ET
+
+    try:
+        with zipfile.ZipFile(workbook_path, "r") as zf:
+            wb_xml = zf.read("xl/workbook.xml")
+        root_el = ET.fromstring(wb_xml)
+        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        names = [
+            str(el.attrib.get("name") or "")
+            for el in root_el.findall(f"{ns}sheets/{ns}sheet")
+            if el.attrib.get("name")
+        ]
+    except Exception as exc:
+        raise TopologyRefreshError(f"无法读取 P2P 工作簿 {workbook_path}: {exc}") from exc
+
+    metadata_names = {
+        "basicdata", "intra-rack", "dc floor layout", "nodes",
+        "server profile", "summary", "readme", "cover",
+    }
+    has_ib = any(
+        CL_CS_SHEET_RE.search(n) and n.strip().casefold() not in metadata_names
+        for n in names
+    )
+    has_eth = any(
+        not CL_CS_SHEET_RE.search(n) and n.strip().casefold() not in metadata_names
+        for n in names
+    )
+    return has_eth, has_ib, names
+
+
+def _operator_safe_publication_owner(target: Path, parent: Path) -> tuple[int, int, int]:
+    parent_st = parent.lstat()
+    euid = os.geteuid()
+    egid = os.getegid()
+    try:
+        old = target.lstat()
+        mode = stat.S_IMODE(old.st_mode)
+        uid, gid = (old.st_uid, old.st_gid) if euid in (0, old.st_uid) else (euid, egid)
+    except FileNotFoundError:
+        mode = 0o640
+        uid, gid = (parent_st.st_uid, parent_st.st_gid) if euid in (0, parent_st.st_uid) else (euid, egid)
+    return uid, gid, mode
+
+
+def _read_previous_snapshot(out_p2p: Path) -> dict[str, object] | None:
+    snap_path = out_p2p / ACTIVE_TOPOLOGY_SNAPSHOT_NAME
+    if not snap_path.is_file() or snap_path.is_symlink():
+        return None
+    try:
+        loaded = json.loads(snap_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except Exception:
+        return None
+
+
+def _read_current_release_readonly(project_dir: Path) -> tuple[dict[str, object] | None, os.stat_result | None]:
+    rel_path = project_dir / "99-output-ztp/current-release.json"
+    if not os.path.lexists(rel_path):
+        return None, None
+    try:
+        st = rel_path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None, None
+        doc = json.loads(rel_path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            return doc, st
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _snapshot_eth_config_artifacts(out_p2p: Path) -> dict[str, str]:
+    """Capture SHA-256 digests of ETH config-affecting P2P outputs in `99-output-p2p`."""
+    digests: dict[str, str] = {}
+    for suffix in ("-lldpq.dot", "-splitter-profiles.json", "-description-intent.json"):
+        for candidate in sorted(out_p2p.glob(f"*{suffix}")):
+            if candidate.is_file() and not candidate.is_symlink():
+                digests[candidate.name] = _sha256_file(candidate)
+    return digests
+
+
+def _refresh_project_topology_artifacts(
+    *,
+    ctx: project_loader.ProjectContext,
+    http_root: Path,
+    effective_scope: str,
+    log_sink: io.StringIO,
+) -> dict[str, object]:
+    project_dir = ctx.project_dir
+    out_p2p = project_dir / "99-output-p2p"
+    p2p_entry = project_dir / "p2p.xlsx"
+
+    result: dict[str, object] = {
+        "p2p": None,
+        "lldpq_dot": None,
+        "air_dot": None,
+        "splitter_profiles": None,
+        "description_intent": None,
+        "ib_cvt": None,
+        "ib_cvt_provenance": None,
+        "location_json": None,
+    }
+    if not os.path.lexists(p2p_entry):
+        return result
+
+    workbook_binding = None
+    if p2p_entry.is_symlink():
+        try:
+            workbook_binding = project_pointer.bound_project_workbook(project_dir)
+            selected_p2p = p2p_entry.resolve(strict=True)
+        except Exception as exc:
+            raise TopologyRefreshError(f"项目 p2p.xlsx 绑定无效：{exc}") from exc
+    else:
+        st_p2p = p2p_entry.lstat()
+        if not stat.S_ISREG(st_p2p.st_mode):
+            raise TopologyRefreshError(f"项目 p2p.xlsx 不是有效工作簿：{p2p_entry}")
+        selected_p2p = p2p_entry.resolve(strict=True)
+
+    p2p_sha = _sha256_file(selected_p2p)
+    stem = selected_p2p.stem
+    result["p2p"] = {
+        "name": selected_p2p.name,
+        "resolved_path": str(selected_p2p),
+        "sha256": p2p_sha,
+    }
+
+    has_eth_sheets, has_ib_sheets, _sheets = _inspect_workbook_sheet_kinds(selected_p2p)
+
+    # 1) IB/NVL CVT conversion + `ib_topology_provenance.py` re-signing (sudo-free, zero ZTP touch)
+    ib_conv_path = http_root / "ztp/config/nvos/template/P2P/p2p-to-validation.py"
+    if has_ib_sheets and ib_conv_path.is_file():
+        ib_mod = _load_script_module("_http_dyn1_ib_converter", ib_conv_path)
+        cvt_target = out_p2p / f"{stem}-cvt.xlsx"
+        ns = argparse.Namespace(
+            project=str(project_dir) if workbook_binding is not None else None,
+            output=None if workbook_binding is not None else str(cvt_target),
+            fabric_id="",
+            expect_p2p_sha256=p2p_sha,
+            report_only_inventory_hints=True,
+            devices_file=None,
+            devices=None,
+            inventory_rules=None,
+            inventory=None,
+            port_map=None,
+            splitter=None,
+            expect_inventory_sha256=None,
+        )
+        prev_base_env = os.environ.get("XLSX_TO_CSV_BASE_DIR")
+        os.environ["XLSX_TO_CSV_BASE_DIR"] = str(project_dir)
+        try:
+            with redirect_stdout(log_sink), redirect_stderr(log_sink):
+                build = ib_mod.build_cvt(ns)
+                ib_mod.publish_cvt_build(build, publication_owner=_operator_safe_publication_owner)
+        except Exception as exc:
+            raise TopologyRefreshError(f"IB CVT 转换失败：{exc}") from exc
+        finally:
+            if prev_base_env is None:
+                os.environ.pop("XLSX_TO_CSV_BASE_DIR", None)
+            else:
+                os.environ["XLSX_TO_CSV_BASE_DIR"] = prev_base_env
+
+        from ztp.tools import ib_topology_provenance
+        cvt_prov_doc = ib_topology_provenance.read_cvt_provenance(cvt_target)
+        cvt_sidecar = ib_topology_provenance.sidecar_path(cvt_target)
+        result["ib_cvt"] = {
+            "path": str(cvt_target),
+            "sha256": str(cvt_prov_doc["cvt_sha256"]),
+            "provenance_path": str(cvt_sidecar),
+            "provenance_sha256": _sha256_file(cvt_sidecar),
+        }
+        result["ib_cvt_provenance"] = str(cvt_sidecar)
+
+    # 2) Ethernet DOT + description-intent + splitter-profiles (+ optional AIR DOT in 99-output-p2p)
+    eth_conv_path = http_root / "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"
+    if has_eth_sheets and eth_conv_path.is_file():
+        eth_mod = _load_script_module("_http_dyn1_eth_converter", eth_conv_path)
+        port_map = p2p_project_rules.read_project_port_map(http_root, project=project_dir)
+        air_policy = eth_mod.project_air_topology_policy(project_dir)
+        rules_dir = project_dir / "p2p-rules"
+        air_tpl_override = None
+        if not (rules_dir / "air-template-no-oob.json").is_file():
+            seed_air = http_root / "DAY0-Prepare/template/p2p-rules/air-template-no-oob.json"
+            if seed_air.is_file():
+                air_tpl_override = str(seed_air)
+        paths = eth_mod.required_input_paths(
+            project_map=port_map,
+            air_template=air_tpl_override,
+            air_link_policy=air_policy,
+        )
+        if not Path(paths[4]).is_file():
+            seed_dot = http_root / "DAY0-Prepare/template/p2p-rules/lldpq-template.dot"
+            if seed_dot.is_file():
+                paths[4] = str(seed_dot)
+
+        if workbook_binding is None:
+            raise TopologyRefreshError("ETH P2P 转换要求项目 p2p.xlsx 软链接指向工作簿文件")
+
+        dot_target = out_p2p / f"{stem}-lldpq.dot"
+        try:
+            with redirect_stdout(log_sink), redirect_stderr(log_sink):
+                parsed_policy = (
+                    eth_mod.load_air_topology_policy(
+                        air_policy, project_root=project_dir, require_mini_sampling=False
+                    )
+                    if air_policy
+                    else None
+                )
+                analysis = eth_mod.analyze_p2p_workbook(
+                    paths, port_map, workbook_binding, update_hints=False
+                )
+                xlsx_p, inv_p, map_p, air_tpl_p, dot_tpl_p, dev_csv_p = paths[:6]
+                dot_bytes, desc_intent, ztp_bmc_eps, _edge_cnt = eth_mod.render_lldpq_products(
+                    analysis,
+                    air_topology_policy=parsed_policy,
+                    stem=stem,
+                    dot_template=dot_tpl_p,
+                    xlsx_path=xlsx_p,
+                )
+                intent_bytes = eth_mod._write_description_intent(dot_target, desc_intent, bytes_only=True)
+                split_bytes = eth_mod._write_splitter_profiles(
+                    dot_target,
+                    analysis[4],
+                    xlsx_p,
+                    inv_p,
+                    map_p,
+                    expected_hashes=analysis[-1],
+                    dot_bytes=dot_bytes,
+                )
+
+                def _guard() -> None:
+                    project_pointer.assert_project_workbook_bound(project_dir, workbook_binding)
+                    if eth_mod._splitter_source_hashes(xlsx_p, inv_p, map_p) != analysis[-1]:
+                        raise ValueError("P2P splitter inputs changed during topology_refresh")
+
+                eth_mod.publish_lldpq_products(dot_target, (dot_bytes, intent_bytes, split_bytes), _guard)
+
+                if effective_scope in {"all", "air"} and Path(air_tpl_p).is_file():
+                    air_dot_target = out_p2p / f"{stem}-air.dot"
+                    air_json_target = out_p2p / "p2p-air.json"
+                    (_srows, recs, inv_pats, t_order, sp_profs, p_dir, p_sw, _shashes) = analysis
+                    inf_inv = eth_mod._complete_splitter_interface_inventory(
+                        recs, sp_profs, inv_pats, t_order, p_dir, p_sw
+                    )
+                    cfg_inv = eth_mod._configured_bond_member_inventory(dev_csv_p)
+                    req_unconn = eth_mod._merge_port_inventories(inf_inv, cfg_inv)
+                    eth_mod.generate_air_dot(
+                        str(dot_target),
+                        str(air_dot_target),
+                        inv_pats,
+                        t_order,
+                        os_version=getattr(eth_mod, "_AIR_DEFAULT_OS_VERSION", "5.18.0"),
+                        template_file=air_tpl_p,
+                        ztp_bmc_endpoints=ztp_bmc_eps,
+                        required_unconnected_ports=req_unconn,
+                        air_topology_policy=parsed_policy,
+                    )
+                    if air_dot_target.is_file() and eth_mod._AIR_NODE_RE.search(
+                        air_dot_target.read_text(encoding="utf-8")
+                    ) is not None:
+                        eth_mod.generate_air_json(
+                            str(air_dot_target),
+                            str(air_json_target),
+                            air_tpl_p,
+                            lldpq_file=str(dot_target),
+                            air_topology_policy=parsed_policy,
+                            document_name=f"{stem}-air",
+                        )
+                        result["air_dot"] = {
+                            "path": str(air_dot_target),
+                            "sha256": _sha256_file(air_dot_target),
+                        }
+                    elif air_dot_target.is_file():
+                        air_dot_target.unlink(missing_ok=True)
+        except Exception as exc:
+            raise TopologyRefreshError(f"Ethernet DOT 拓扑转换失败：{exc}") from exc
+
+        intent_path = Path(eth_mod._description_intent_path(dot_target))
+        split_path = Path(eth_mod._splitter_profiles_path(dot_target))
+        result["lldpq_dot"] = {"path": str(dot_target), "sha256": _sha256_file(dot_target)}
+        result["description_intent"] = {"path": str(intent_path), "sha256": _sha256_file(intent_path)}
+        result["splitter_profiles"] = {"path": str(split_path), "sha256": _sha256_file(split_path)}
+
+    # 3) BasicData `<stem>-location.json` standardization
+    from ztp.tools import p2p_standardize
+    try:
+        loc_payload = p2p_standardize.extract_basicdata_locations(
+            selected_p2p,
+            expected_sha256=p2p_sha,
+            devices_csv_path=project_dir / "02-devices_config.csv",
+            aliases=ctx.aliases,
+        )
+        loc_target = out_p2p / f"{stem}-location.json"
+        p2p_standardize.write_location_json(loc_target, loc_payload)
+        result["location_json"] = {"path": str(loc_target), "sha256": _sha256_file(loc_target)}
+    except Exception as exc:
+        raise TopologyRefreshError(f"BasicData 位置 JSON 生成失败：{exc}") from exc
+
+    return result
+
+
+def _evaluate_config_drift(
+    *,
+    ctx: project_loader.ProjectContext,
+    current_release_doc: Mapping[str, object] | None,
+    current_release_stat: os.stat_result | None,
+    prev_snapshot: Mapping[str, object] | None,
+    pre_eth_artifacts: Mapping[str, str],
+    post_eth_artifacts: Mapping[str, str],
+    p2p_info: Mapping[str, object] | None,
+) -> tuple[bool, dict[str, object], dict[str, object]]:
+    """Evaluate config-affecting drift vs `current-release.json` without modifying `current-release.json`.
+
+    Returns `(drift_detected, drift_details, updated_release_baselines)`.
+    """
+    prev_baselines: dict[str, object] = {}
+    if isinstance(prev_snapshot, Mapping) and isinstance(prev_snapshot.get("release_baselines"), dict):
+        prev_baselines = dict(prev_snapshot["release_baselines"])
+
+    if current_release_doc is None:
+        return (
+            False,
+            {
+                "release_id": None,
+                "release_status": "unreleased",
+                "reasons": [],
+            },
+            prev_baselines,
+        )
+
+    release_id = str(current_release_doc.get("release_id") or "unknown")
+    current_gen_map = {
+        str(canon): str(gen)
+        for canon, gen in sorted(ctx.aliases.display_generators.items())
+    }
+
+    # Resolve baseline Generator Name map for `release_id`
+    baseline_entry = prev_baselines.get(release_id)
+    if isinstance(current_release_doc.get("generator_aliases"), Mapping):
+        baseline_gen_map = {
+            str(k): str(v) for k, v in sorted(current_release_doc["generator_aliases"].items())
+        }
+        baseline_eth_artifacts = (
+            dict(baseline_entry.get("eth_artifacts", {}))
+            if isinstance(baseline_entry, Mapping) and isinstance(baseline_entry.get("eth_artifacts"), Mapping)
+            else dict(pre_eth_artifacts)
+        )
+    elif isinstance(baseline_entry, Mapping) and isinstance(baseline_entry.get("generator_map"), Mapping):
+        baseline_gen_map = {
+            str(k): str(v) for k, v in sorted(baseline_entry["generator_map"].items())
+        }
+        baseline_eth_artifacts = (
+            dict(baseline_entry["eth_artifacts"])
+            if isinstance(baseline_entry.get("eth_artifacts"), Mapping)
+            else dict(pre_eth_artifacts)
+        )
+    else:
+        aliases_file = ctx.project_dir / device_identity.DEVICE_ALIASES_FILENAME
+        if (
+            aliases_file.is_file()
+            and current_release_stat is not None
+            and aliases_file.lstat().st_mtime_ns <= current_release_stat.st_mtime_ns
+        ):
+            baseline_gen_map = dict(current_gen_map)
+        else:
+            baseline_gen_map = {}
+        baseline_eth_artifacts = dict(pre_eth_artifacts) if pre_eth_artifacts else dict(post_eth_artifacts)
+
+    prev_baselines[release_id] = {
+        "generator_map": baseline_gen_map,
+        "eth_artifacts": baseline_eth_artifacts,
+    }
+
+    reasons: list[str] = []
+    changed_generators: dict[str, dict[str, str | None]] = {}
+    if current_gen_map != baseline_gen_map:
+        reasons.append("generator_name_changed")
+        for key in sorted(set(current_gen_map) | set(baseline_gen_map)):
+            if current_gen_map.get(key) != baseline_gen_map.get(key):
+                changed_generators[key] = {
+                    "release": baseline_gen_map.get(key),
+                    "current": current_gen_map.get(key),
+                }
+
+    rel_inputs = current_release_doc.get("inputs") if isinstance(current_release_doc.get("inputs"), Mapping) else {}
+    release_p2p_sha = str(rel_inputs.get("p2p") or "") if isinstance(rel_inputs, Mapping) else ""
+    current_p2p_sha = str((p2p_info or {}).get("sha256") or "")
+
+    components = (
+        current_release_doc.get("components")
+        if isinstance(current_release_doc.get("components"), Mapping)
+        else {}
+    )
+    has_eth_switches = (
+        isinstance(components, Mapping) and "cumulus" in components
+    ) or any(d.type in {"eth", "eth_spx", "spx", "air"} for d in ctx.devices)
+
+    if release_p2p_sha and current_p2p_sha and current_p2p_sha != release_p2p_sha and has_eth_switches:
+        if not baseline_eth_artifacts or post_eth_artifacts != baseline_eth_artifacts:
+            reasons.append("p2p_switch_config_inputs_changed")
+
+    # Also detect breakout profile drift against `splitter_provenance` if recorded in `current-release.json`
+    cumulus_comp = components.get("cumulus") if isinstance(components, Mapping) else None
+    sp_prov = cumulus_comp.get("splitter_provenance") if isinstance(cumulus_comp, Mapping) else None
+    if isinstance(sp_prov, Mapping) and isinstance(sp_prov.get("generator_profiles"), Mapping):
+        split_files = sorted((ctx.project_dir / "99-output-p2p").glob("*-splitter-profiles.json"))
+        if split_files:
+            try:
+                split_doc = json.loads(split_files[-1].read_text(encoding="utf-8"))
+                cur_profs: dict[str, dict[str, str]] = {}
+                for entry in split_doc.get("profiles", []):
+                    if isinstance(entry, dict) and entry.get("device") and entry.get("parent") and entry.get("profile"):
+                        cur_profs.setdefault(str(entry["device"]).casefold(), {})[str(entry["parent"])] = str(entry["profile"])
+                for host_key, exp_map in sp_prov["generator_profiles"].items():
+                    if cur_profs.get(str(host_key).casefold(), {}) != exp_map:
+                        if "p2p_switch_config_inputs_changed" not in reasons:
+                            reasons.append("p2p_switch_config_inputs_changed")
+                        break
+            except Exception:
+                pass
+
+    drift_detected = bool(reasons)
+    details: dict[str, object] = {
+        "release_id": release_id,
+        "release_status": "drifted" if drift_detected else "clean",
+        "reasons": reasons,
+        "changed_generator_names": changed_generators,
+        "p2p_sha256_release": release_p2p_sha or None,
+        "p2p_sha256_current": current_p2p_sha or None,
+    }
+    if drift_detected:
+        details["notice"] = (
+            f"{CONFIG_DRIFT_MARKER} 检测到影响交换机配置生成的输入相对发布基线 ({release_id}) 已变更 "
+            f"({', '.join(reasons)})；本地验证报告与 monitor.html 已刷新，待执行 DAY0-Prepare/11-load.py 更新配置发布物。"
+        )
+    return drift_detected, details, prev_baselines
+
+
+def _publish_active_topology_snapshot(
+    *,
+    ctx: project_loader.ProjectContext,
+    effective_scope: str,
+    topo_artifacts: Mapping[str, object],
+    host_ifaces_info: Mapping[str, object],
+    release_baselines: Mapping[str, object],
+) -> Path:
+    project_dir = ctx.project_dir
+    out_p2p = project_dir / "99-output-p2p"
+    rules_dir = project_dir / "p2p-rules"
+
+    def _opt_sha(p: Path) -> str | None:
+        return _sha256_file(p) if p.is_file() and not p.is_symlink() else None
+
+    snapshot_doc = {
+        "schema": ACTIVE_TOPOLOGY_SNAPSHOT_SCHEMA,
+        "schema_version": 1,
+        "refreshed_at": _utc_now_iso(),
+        "project": project_dir.name,
+        "project_key": project_contract.collection_cycle_project_key(str(project_dir.resolve())),
+        "scope": effective_scope,
+        "p2p": topo_artifacts.get("p2p"),
+        "p2p_rules": {
+            "inventory_sha256": _opt_sha(rules_dir / "01-inventory.log"),
+            "port_mapping_sha256": _opt_sha(rules_dir / "02-port-mapping.log"),
+            "splitter_sha256": _opt_sha(rules_dir / "03-splitter.log"),
+        },
+        "device_aliases": {
+            "path": str(ctx.aliases.path) if ctx.aliases.path is not None else None,
+            "state": ctx.aliases.state,
+            "sha256": ctx.aliases.sha256,
+        },
+        "host_interfaces": dict(host_ifaces_info),
+        "artifacts": {
+            "lldpq_dot": topo_artifacts.get("lldpq_dot"),
+            "air_dot": topo_artifacts.get("air_dot"),
+            "splitter_profiles": topo_artifacts.get("splitter_profiles"),
+            "description_intent": topo_artifacts.get("description_intent"),
+            "location_json": topo_artifacts.get("location_json"),
+            "ib_cvt": topo_artifacts.get("ib_cvt"),
+        },
+        "release_baselines": dict(release_baselines),
+    }
+    target = out_p2p / ACTIVE_TOPOLOGY_SNAPSHOT_NAME
+    _atomic_write_json(target, snapshot_doc, mode=0o640)
+    return target
+
+
+def _run_local_post_collect(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    label: str,
+) -> subprocess.CompletedProcess[str]:
+    child_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HTTP_ZTP_ETH_HANDOFF": "foreground",
+        "HTTP_TOPOLOGY_REFRESH_LOCAL_ONLY": "1",
+        "HTTP_TOPOLOGY_REFRESH_DEFER_HTML": "1",
+    }
+    t0 = time.monotonic()
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _record_trace_subprocess(cmd, returncode=124, elapsed_ms=elapsed_ms, timed_out=True, error=exc, name=label)
+        raise TopologyRefreshError(f"{label} 执行超时（>{exc.timeout}s）") from exc
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    _record_trace_subprocess(cmd, returncode=completed.returncode, elapsed_ms=elapsed_ms, name=label)
+    if completed.returncode != 0:
+        tail = "\n".join((completed.stderr or completed.stdout or "").splitlines()[-12:])
+        raise TopologyRefreshError(f"{label} 返回退出码 {completed.returncode}：\n{tail}")
+    return completed
+
+
+def _refresh_local_validation_reports(
+    *,
+    ctx: project_loader.ProjectContext,
+    http_root: Path,
+    target_envs: Sequence[str],
+) -> dict[str, list[dict[str, object]]]:
+    project_dir = ctx.project_dir
+    reports: dict[str, list[dict[str, object]]] = {"eth": [], "ib": [], "nvl": []}
+
+    # 1) Ethernet archives (`99-output-monitor/ethernet/eth-info`)
+    eth_post_script = http_root / "ethernet/monitor/post-collect.py"
+    eth_info_dir = project_dir / "99-output-monitor/ethernet/eth-info"
+    eth_status_dir = project_dir / "99-output-monitor/ethernet/eth-status"
+    if eth_post_script.is_file() and eth_info_dir.is_dir():
+        eth_mod = _load_script_module("_http_dyn1_eth_post", eth_post_script)
+        for env_name in target_envs:
+            try:
+                newest_arch, _inf_env = eth_mod.discover_newest_eth_archive(eth_info_dir, env_name)
+            except ValueError:
+                continue
+            _run_local_post_collect(
+                [
+                    sys.executable,
+                    "-B",
+                    str(eth_post_script),
+                    "--archive",
+                    str(newest_arch),
+                    "--scope",
+                    env_name,
+                    "--project-dir",
+                    str(project_dir),
+                    "--status-dir",
+                    str(eth_status_dir),
+                    "--no-p2p-convert",
+                ],
+                cwd=http_root,
+                label=f"eth-post-collect({env_name})",
+            )
+            reports["eth"].append({
+                "environment": env_name,
+                "archive": str(newest_arch),
+                "latest_b": str(eth_status_dir / "latest-b.json") if (eth_status_dir / "latest-b.json").is_file() else None,
+            })
+
+    # 2) InfiniBand UFM ibdiagnet / iblinkinfo snapshots (`99-output-monitor/infiniband/ufm-ibdiagnet`)
+    ib_post_script = http_root / "infiniband/monitor/post-collect.py"
+    ib_arch_dir = project_dir / "99-output-monitor/infiniband/ufm-ibdiagnet"
+    ib_status_dir = project_dir / "99-output-monitor/infiniband/ib-status"
+    if ib_post_script.is_file() and ib_arch_dir.is_dir():
+        for env_name in target_envs:
+            candidates = [
+                p
+                for p in ib_arch_dir.iterdir()
+                if p.is_file()
+                and (m := IB_ARCHIVE_NAME_RE.fullmatch(p.name)) is not None
+                and m.group("env") == env_name
+            ]
+            if not candidates:
+                continue
+            newest_ib = max(candidates, key=lambda p: (p.name[:13], p.stat().st_mtime_ns, p.name))
+            _run_local_post_collect(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ib_post_script),
+                    "--archive",
+                    str(newest_ib),
+                    "--project-dir",
+                    str(project_dir),
+                    "--status-dir",
+                    str(ib_status_dir),
+                ],
+                cwd=http_root,
+                label=f"ib-post-collect({env_name})",
+            )
+            reports["ib"].append({
+                "environment": env_name,
+                "archive": str(newest_ib),
+                "latest_b": str(ib_status_dir / "latest-b.json") if (ib_status_dir / "latest-b.json").is_file() else None,
+            })
+
+    # 3) NVLink switch archives (`99-output-monitor/nvlink/nvsw-info`)
+    nvl_post_script = http_root / "nvlink/monitor/post-collect.py"
+    nvl_info_dir = project_dir / "99-output-monitor/nvlink/nvsw-info"
+    nvl_status_dir = project_dir / "99-output-monitor/nvlink/nvl-status"
+    if nvl_post_script.is_file() and nvl_info_dir.is_dir():
+        nvl_mod = _load_script_module("_http_dyn1_nvl_post", nvl_post_script)
+        for env_name in target_envs:
+            try:
+                newest_nvl, _inf_env = nvl_mod.discover_newest_nvl_archive(nvl_info_dir, env_name)
+            except ValueError:
+                continue
+            _run_local_post_collect(
+                [
+                    sys.executable,
+                    "-B",
+                    str(nvl_post_script),
+                    "--archive",
+                    str(newest_nvl),
+                    "--scope",
+                    env_name,
+                    "--project-dir",
+                    str(project_dir),
+                    "--status-dir",
+                    str(nvl_status_dir),
+                    "--no-p2p-convert",
+                ],
+                cwd=http_root,
+                label=f"nvl-post-collect({env_name})",
+            )
+            reports["nvl"].append({
+                "environment": env_name,
+                "archive": str(newest_nvl),
+                "latest_b": str(nvl_status_dir / "latest-b.json") if (nvl_status_dir / "latest-b.json").is_file() else None,
+            })
+
+    return reports
+
+
+def _refresh_monitor_html(
+    *,
+    ctx: project_loader.ProjectContext,
+    http_root: Path,
+    effective_scope: str,
+    log_sink: io.StringIO,
+) -> Path | None:
+    html_script = http_root / "monitor/generate-monitor-html.py"
+    if not html_script.is_file():
+        return None
+
+    project_dir = ctx.project_dir
+    try:
+        active_proj = project_contract.active_project_dir(http_root)
+    except Exception:
+        active_proj = None
+
+    mon_p2p_link = http_root / "monitor/99-output-p2p"
+    is_active_bound = (
+        active_proj is not None
+        and active_proj.resolve() == project_dir.resolve()
+        and mon_p2p_link.is_dir()
+        and mon_p2p_link.resolve() == (project_dir / "99-output-p2p").resolve()
+    )
+
+    if is_active_bound:
+        cmd = [
+            sys.executable,
+            "-B",
+            str(html_script),
+            "--scope",
+            effective_scope,
+            "--no-p2p-convert",
+        ]
+        _run_local_post_collect(cmd, cwd=http_root, label="generate-monitor-html")
+        out_html = http_root / "monitor/monitor.html"
+        return out_html if out_html.is_file() else None
+
+    # Standalone / non-active project `-p <proj>`: render into `<project>/99-output-monitor/monitor.html`
+    # so the active project's `<http_root>/monitor/monitor.html` is never overwritten!
+    mon_out_root = project_dir / "99-output-monitor"
+    mon_out_root.mkdir(parents=True, exist_ok=True)
+    target_html = mon_out_root / "monitor.html"
+    html_mod = _load_script_module("_http_dyn1_html_generator", html_script)
+
+    eth_mon = mon_out_root / "ethernet"
+    ib_mon = mon_out_root / "infiniband"
+    nvl_mon = mon_out_root / "nvlink"
+    nvl_status = (
+        nvl_mon / "nvl-status"
+        if (nvl_mon / "nvl-status").is_dir() or not (nvl_mon / "nvsw-status").is_dir()
+        else nvl_mon / "nvsw-status"
+    )
+    overrides = {
+        "GLOBAL_FILE": project_dir / "01-global.yaml",
+        "DEVICES_CSV": project_dir / "02-devices_config.csv",
+        "P2P_OUTPUT_DIR": project_dir / "99-output-p2p",
+        "P2P_INPUT_LINK": project_dir / "p2p.xlsx",
+        "ZTP_STATUS_DIR": project_dir / "99-output-ztp",
+        "ETH_MON_DIR": eth_mon,
+        "IB_MON_DIR": ib_mon,
+        "NV_MON_DIR": nvl_mon,
+        "ETH_INFO_DIR": eth_mon / "eth-info",
+        "ETH_STATUS_DIR": eth_mon / "eth-status",
+        "SPX_LINK_DIR": eth_mon / "spx-link",
+        "IB_INFO_DIR": ib_mon / "ib-info",
+        "IB_STATUS_DIR": ib_mon / "ib-status",
+        "IBL_LINK_DIR": ib_mon / "ib-link",
+        "UFM_INFO_DIR": ib_mon / "ufm-info",
+        "UFM_STATUS_DIR": ib_mon / "ufm-status",
+        "NV_INFO_DIR": nvl_mon / "nvsw-info",
+        "NV_STATUS_DIR": nvl_status,
+        "NVL_LINK_DIR": nvl_mon / "nvsw-link",
+        "_DEFAULT_STATUS_DIRS": {
+            "eth": eth_mon / "eth-status",
+            "ib": ib_mon / "ib-status",
+            "ufm": ib_mon / "ufm-status",
+            "nvl": nvl_status,
+        },
+        "OUTPUT": target_html,
+        "LOG_FILE": mon_out_root / "generate-monitor.log",
+        "GENERATION_LOCK": mon_out_root / ".generate-monitor-html.lock",
+    }
+    saved: dict[str, object] = {}
+    for attr, val in overrides.items():
+        if hasattr(html_mod, attr):
+            saved[attr] = getattr(html_mod, attr)
+            setattr(html_mod, attr, val)
+    try:
+        with redirect_stdout(log_sink), redirect_stderr(log_sink):
+            html_mod.main(effective_scope, convert_p2p=False)
+    finally:
+        for attr, old_val in saved.items():
+            setattr(html_mod, attr, old_val)
+    return target_html if target_html.is_file() else None
+
+
+def run_topology_refresh(
+    *,
+    project: str | Path | None = None,
+    scope: str = "auto",
+    as_json: bool = False,
+    argv: list[str] | None = None,
+    http_root: str | Path | None = None,
+) -> int:
+    """Execute sudo-free topology & host validation baseline hot refresh (`DYN-1`)."""
+    started_mono = time.monotonic()
+    root = Path(http_root).resolve() if http_root is not None else HTTP_ROOT.resolve()
+    eff_argv = list(argv) if argv is not None else [str(Path(__file__).resolve())]
+
+    try:
+        resolved_proj = project_loader.resolve_project_dir(
+            cli_project=project,
+            caller_file=__file__ if http_root is None else str(root / "tools/topology_refresh.py"),
+            http_root=root,
+        )
+        _install_entrypoint_trace(eff_argv, project_dir=resolved_proj, http_root=root)
+
+        with _trace_stage("load_and_validate_inputs", project=resolved_proj.name):
+            ctx = project_loader.load_project_context(
+                cli_project=resolved_proj,
+                http_root=root,
+                allow_missing_subnets=True,
+            )
+            host_ifaces_info = _validate_aliases_and_host_interfaces(ctx)
+            rel_doc, rel_stat = _read_current_release_readonly(ctx.project_dir)
+            effective_scope, target_envs = _resolve_effective_scope(scope, ctx, rel_doc)
+
+        out_p2p = ctx.project_dir / "99-output-p2p"
+        log_sink = io.StringIO()
+
+        with _acquire_refresh_locks(out_p2p) as downgrade_report_lock:
+            prev_snapshot = _read_previous_snapshot(out_p2p)
+            pre_eth_artifacts = _snapshot_eth_config_artifacts(out_p2p)
+
+            with _trace_stage("convert_p2p_and_provenance", scope=effective_scope):
+                topo_artifacts = _refresh_project_topology_artifacts(
+                    ctx=ctx,
+                    http_root=root,
+                    effective_scope=effective_scope,
+                    log_sink=log_sink,
+                )
+                post_eth_artifacts = _snapshot_eth_config_artifacts(out_p2p)
+                drift_notice, drift_details, updated_baselines = _evaluate_config_drift(
+                    ctx=ctx,
+                    current_release_doc=rel_doc,
+                    current_release_stat=rel_stat,
+                    prev_snapshot=prev_snapshot,
+                    pre_eth_artifacts=pre_eth_artifacts,
+                    post_eth_artifacts=post_eth_artifacts,
+                    p2p_info=topo_artifacts.get("p2p") if isinstance(topo_artifacts.get("p2p"), Mapping) else None,
+                )
+                snap_file = _publish_active_topology_snapshot(
+                    ctx=ctx,
+                    effective_scope=effective_scope,
+                    topo_artifacts=topo_artifacts,
+                    host_ifaces_info=host_ifaces_info,
+                    release_baselines=updated_baselines,
+                )
+
+            # Downgrade `.report-writer.lock` `LOCK_EX -> LOCK_SH` while keeping `.topology-refresh.lock` `LOCK_EX`
+            downgrade_report_lock()
+
+            with _trace_stage("recompute_validation_reports", scope=effective_scope):
+                validation_reports = _refresh_local_validation_reports(
+                    ctx=ctx,
+                    http_root=root,
+                    target_envs=target_envs,
+                )
+
+            with _trace_stage("refresh_monitor_html", scope=effective_scope):
+                html_path = _refresh_monitor_html(
+                    ctx=ctx,
+                    http_root=root,
+                    effective_scope=effective_scope,
+                    log_sink=log_sink,
+                )
+
+        elapsed_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        payload = {
+            "schema": TOPOLOGY_REFRESH_SCHEMA,
+            "schema_version": 1,
+            "ok": True,
+            "project": ctx.project_dir.name,
+            "project_dir": str(ctx.project_dir),
+            "scope": effective_scope,
+            "target_environments": list(target_envs),
+            "elapsed_ms": elapsed_ms,
+            "topology_artifacts": {
+                **topo_artifacts,
+                "active_topology_snapshot": str(snap_file),
+            },
+            "validation_reports": validation_reports,
+            "monitor_html": str(html_path) if html_path is not None else None,
+            "issue_tracker_sync_invoked": False,
+            "config_drift_notice": drift_notice,
+            "config_drift_details": drift_details,
+        }
+
+        if as_json:
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stdout.write(
+                f"[OK] 拓扑与验证基准热刷新完成：project={ctx.project_dir.name}, "
+                f"scope={effective_scope}, elapsed={elapsed_ms}ms\n"
+            )
+            if topo_artifacts.get("lldpq_dot"):
+                sys.stdout.write(f"  - ETH DOT      : {topo_artifacts['lldpq_dot']['path']}\n")  # type: ignore[index]
+            if topo_artifacts.get("ib_cvt"):
+                sys.stdout.write(f"  - IB CVT       : {topo_artifacts['ib_cvt']['path']}\n")  # type: ignore[index]
+            if topo_artifacts.get("location_json"):
+                sys.stdout.write(f"  - Location JSON: {topo_artifacts['location_json']['path']}\n")  # type: ignore[index]
+            sys.stdout.write(
+                f"  - Reports      : eth={len(validation_reports['eth'])}, "
+                f"ib={len(validation_reports['ib'])}, nvl={len(validation_reports['nvl'])}\n"
+            )
+            if html_path is not None:
+                sys.stdout.write(f"  - Monitor HTML : {html_path}\n")
+            if drift_notice:
+                sys.stdout.write(f"{drift_details['notice']}\n")
+        return 0
+    except ValueError as exc:
+        if as_json:
+            err_doc = {
+                "schema": TOPOLOGY_REFRESH_SCHEMA,
+                "schema_version": 1,
+                "ok": False,
+                "error": str(exc),
+            }
+            sys.stdout.write(json.dumps(err_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stderr.write(f"ERROR: {exc}\n")
+        return 2 if isinstance(exc, project_loader.ProjectResolutionError) is False and "--scope" in str(exc) else 1
+    except Exception as exc:
+        if as_json:
+            err_doc = {
+                "schema": TOPOLOGY_REFRESH_SCHEMA,
+                "schema_version": 1,
+                "ok": False,
+                "error": str(exc),
+            }
+            sys.stdout.write(json.dumps(err_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = cli_args.create_parser(
+        description=(
+            "免 sudo 2 秒拓扑转换与连线验证基准热刷新工具（重签 99-output-p2p/ DOT/CVT/location.json "
+            "与 worker 快照，并基于磁盘最新采集归档本地更新验证报告与 monitor.html，零服务中断、不触碰 latest_yaml）。"
+        ),
+        epilog=HELP_EPILOG,
+    )
+    cli_args.reject_retired_flag(parser, "--type", "--scope")
+    cli_args.add_project_arg(parser)
+    cli_args.add_scope_arg(parser, choices=("auto", "all", "prod", "air"), default="auto")
+    cli_args.add_json_arg(parser)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    _install_entrypoint_trace(["topology_refresh.py", *effective_argv], http_root=HTTP_ROOT)
+    args = build_parser().parse_args(effective_argv)
+    return run_topology_refresh(
+        project=args.project,
+        scope=args.scope or "auto",
+        as_json=bool(args.json),
+        argv=["topology_refresh.py", *effective_argv],
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
