@@ -2507,11 +2507,11 @@ class TemplateContractTests(unittest.TestCase):
             dynamic = html.make_missing_switch("AIR-EXAMPLE-Unknown01", "ETH")
             dynamic["dynamic_dhcp"] = True
             self.assertIsNone(subclass(dynamic))
-            cron_source = (ROOT / "ethernet/monitor/cron.sh").read_text(
+            cron_source = (ROOT / "monitor/collector-cron.py").read_text(
                 encoding="utf-8",
             )
             self.assertIn("--include-static-transitions", cron_source)
-            self.assertIn('address_source" == "dhcp-lease-transition"', cron_source)
+            self.assertIn('addr_source == "dhcp-lease-transition"', cron_source)
 
     def test_static_promotion_clears_old_default_success_without_incrementing_round(self):
         monitor = load_module(
@@ -4485,10 +4485,13 @@ class TemplateContractTests(unittest.TestCase):
             "infiniband/monitor/cron.sh",
             "nvlink/monitor/cron.sh",
         ):
-            source = (ROOT / relative).read_text(encoding="utf-8")
-            self.assertIn("--wait-lock", source)
-            self.assertIn('flock "${lock_args[@]}" 200', source)
-            self.assertIn("LOCK_WAIT=0", source)
+            shim = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("monitor/collector-cron.py", shim)
+            self.assertIn("--entry-path", shim)
+        collector_source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
+        self.assertIn("--wait-lock", collector_source)
+        self.assertIn("fcntl.flock", collector_source)
+        self.assertIn("lock_wait: int = 0", collector_source)
 
     def test_switch_stop_boundaries_preserve_continuous_work_until_drain(self):
         source = (ROOT / "monitor/switch-collection-worker.py").read_text(encoding="utf-8")
@@ -4689,179 +4692,131 @@ class TemplateContractTests(unittest.TestCase):
             self.assertTrue((root / "fixed-data").is_dir())
 
     def test_monitor_ssh_preparation_cannot_consume_host_list_stdin(self):
-        script = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
+        script = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
         self.assertIn(
-            'output=$(ssh -n $ssh_options "${user}@${candidate}" "$remote_command" 2>&1)',
+            '["ssh", "-n", *ssh_options, f"{user}@{candidate}", remote_command]',
             script,
         )
+        self.assertIn("stdin=subprocess.DEVNULL", script)
 
     def test_dynamic_air_monitor_accepts_default_hostname_only_after_mac_match(self):
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-
-        def shell_function(name):
-            start = source.index(f"{name}() {{")
-            end = source.index("\n}\n", start) + 3
-            return source[start:end]
-
-        harness_source = "\n".join((
-            "#!/bin/bash",
-            shell_function("valid_host_entry"),
-            shell_function("prepare_ssh_host_resilient"),
-            r'''
-ssh() {
-    local remote="${!#}"
-    hostname() { printf '%s\n' "$FAKE_HOSTNAME"; }
-    cat() {
-        if [[ "$1" == "/sys/class/net/eth0/address" ]]; then
-            printf '%s\n' "$FAKE_MAC"
-        else
-            command cat "$@"
-        fi
-    }
-    eval "$remote"
-}
-SSH_KEY='ssh-ed25519 AAAATEST monitor-test'
-PREPARED_ENTRY=''
-prepare_ssh_host_resilient 'AIR-EXAMPLE-FW01|192.0.2.21' cumulus "$TEST_ROOT/monitor" ''
-result=$?
-printf '__RC__=%s\n__PREPARED__=%s\n' "$result" "$PREPARED_ENTRY"
-exit 0
-''',
-        ))
+        collector = load_module(
+            "collector_cron_air_mac_match", ROOT / "monitor/collector-cron.py",
+        )
 
         def run_case(identity, actual_hostname, actual_mac):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                identities = root / "dynamic-identities"
-                identities.write_text(identity, encoding="utf-8")
-                harness = root / "harness.sh"
-                harness.write_text(harness_source, encoding="utf-8")
-                environment = os.environ.copy()
-                environment.update({
-                    "DYNAMIC_AIR_IDENTITIES": str(identities),
-                    "FAKE_HOSTNAME": actual_hostname,
-                    "FAKE_MAC": actual_mac,
-                    "TEST_ROOT": str(root),
-                    "HOME": str(root / "home"),
-                })
-                return subprocess.run(
-                    ["bash", str(harness)], env=environment, cwd=root,
-                    capture_output=True, text=True, check=False,
+                bin_dir = root / "bin"
+                bin_dir.mkdir(parents=True)
+                fake_ssh = bin_dir / "ssh"
+                fake_ssh.write_text(
+                    "#!/bin/bash\n"
+                    'remote="${!#}"\n'
+                    'hostname() { printf "%s\\n" "$FAKE_HOSTNAME"; }\n'
+                    'cat() { if [[ "$1" == "/sys/class/net/eth0/address" ]]; then printf "%s\\n" "$FAKE_MAC"; else command cat "$@"; fi; }\n'
+                    'eval "$remote"\n',
+                    encoding="utf-8",
                 )
+                fake_ssh.chmod(0o755)
+                args = collector.parse_collector_argv(
+                    ["--entry-path", str(ROOT / "ethernet/monitor/cron.sh"), "--air"]
+                )
+                runner = collector.CollectorRun(args)
+                runner.ssh_key = "ssh-ed25519 AAAATEST monitor-test"
+                runner.dynamic_identities = [
+                    line.strip() for line in identity.splitlines() if line.strip()
+                ]
+                old_env = os.environ.copy()
+                try:
+                    os.environ["PATH"] = f"{bin_dir}:{old_env.get('PATH', '')}"
+                    os.environ["FAKE_HOSTNAME"] = actual_hostname
+                    os.environ["FAKE_MAC"] = actual_mac
+                    os.environ["HOME"] = str(root / "home")
+                    return runner.prepare_ssh_host_resilient(
+                        "AIR-EXAMPLE-FW01|192.0.2.21", "cumulus", str(root / "monitor"), ()
+                    )
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
 
-        accepted = run_case(
+        rc_ok, prepared, _reason, text_ok = run_case(
             "AIR-EXAMPLE-FW01|02:00:00:00:00:21|dhcp-lease\n",
             "cumulus", "02:00:00:00:00:21",
         )
-        self.assertIn("__RC__=0", accepted.stdout, accepted)
-        self.assertIn("__PREPARED__=AIR-EXAMPLE-FW01|192.0.2.21", accepted.stdout)
-        self.assertIn("MAC-VERIFIED-HOSTNAME-TRANSITION", accepted.stdout)
+        self.assertEqual(0, rc_ok, text_ok)
+        self.assertEqual("AIR-EXAMPLE-FW01|192.0.2.21", prepared)
+        self.assertIn("MAC-VERIFIED-HOSTNAME-TRANSITION", text_ok)
 
-        wrong_mac = run_case(
+        rc_bad_mac, _prep2, _r2, text_bad_mac = run_case(
             "AIR-EXAMPLE-FW01|02:00:00:00:00:21|dhcp-lease\n",
             "cumulus", "02:00:00:00:00:99",
         )
-        self.assertIn("__RC__=11", wrong_mac.stdout, wrong_mac)
-        self.assertIn("ETH0-MAC-MISMATCH", wrong_mac.stdout)
+        self.assertEqual(11, rc_bad_mac, text_bad_mac)
+        self.assertIn("ETH0-MAC-MISMATCH", text_bad_mac)
 
-        ordinary_device = run_case("", "cumulus", "02:00:00:00:00:21")
-        self.assertIn("__RC__=11", ordinary_device.stdout, ordinary_device)
-        self.assertIn("HOSTNAME-MISMATCH", ordinary_device.stdout)
-
-        self.assertIn('>> "$DYNAMIC_AIR_IDENTITIES"', source)
+        rc_ord, _prep3, _r3, text_ord = run_case("", "cumulus", "02:00:00:00:00:21")
+        self.assertEqual(11, rc_ord, text_ord)
+        self.assertIn("HOSTNAME-MISMATCH", text_ord)
 
     def test_air_monitor_target_inherits_same_subnet_production_svi(self):
-        script = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        parser = re.search(
-            r"if awk -F',' '(.*?)\n    ' mode=\"\$mode\"", script, re.S,
+        collector = load_module(
+            "collector_cron_svi_inherit", ROOT / "monitor/collector-cron.py",
         )
-        self.assertIsNotNone(parser)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            inventory = root / "eth.csv"
-            inventory.write_text(
+            mon_dir = root / "ethernet/monitor"
+            mon_dir.mkdir(parents=True)
+            (mon_dir / "eth.csv").write_text(
                 "hostname,type,eth0_ip,netmask,svi_ip,netmask\n"
                 "EXAMPLE-Leaf03,eth,192.0.2.150,26,192.0.2.145,26\n"
                 "AIR-EXAMPLE-Site-Leaf03,air,192.0.2.150,26,NA,NA\n",
                 encoding="utf-8",
             )
-            outputs = {name: root / name for name in ("eth", "spx", "ib", "nv")}
-            result = subprocess.run([
-                "awk", "-F,", parser.group(1), "mode=eth", "filter=air",
-                f"eth_file={outputs['eth']}", f"spx_file={outputs['spx']}",
-                f"ib_file={outputs['ib']}", f"nv_file={outputs['nv']}",
-                str(inventory),
-            ], capture_output=True, text=True, check=False)
-            self.assertEqual(0, result.returncode, result.stderr)
+            args = collector.parse_collector_argv(
+                ["--entry-path", str(mon_dir / "cron.sh"), "--air"]
+            )
+            runner = collector.CollectorRun(args)
+            runner.base = mon_dir
+            runner.area = "ethernet"
+            runner.append_dynamic_air_hosts = lambda _csv: True
+            self.assertTrue(runner.parse_csv_hosts())
             self.assertEqual(
-                "AIR-EXAMPLE-Site-Leaf03|192.0.2.150|192.0.2.145\n",
-                outputs["eth"].read_text(encoding="utf-8"),
+                ["AIR-EXAMPLE-Site-Leaf03|192.0.2.150|192.0.2.145"],
+                runner.eth_hosts,
             )
 
     def test_ethernet_cron_closes_loop_with_exact_archive(self):
-        script = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        archive_assignment = 'ETH_ARCHIVE="${dir}.tar.gz"'
-        post_command = 'python3 "$POST_COLLECT"'
-        self.assertIn(archive_assignment, script)
-        self.assertIn('--archive "$ETH_ARCHIVE"', script)
-        self.assertIn('--environment "${COLLECTION_ENV:-prod}"', script)
-        self.assertLess(script.index(archive_assignment), script.index(post_command))
+        script = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
+        archive_check = "if self.eth_archive:"
+        post_command = "[_python_bin(), str(post_collect), \"--archive\", self.eth_archive, post_env_flag, env_scope]"
+        self.assertIn(archive_check, script)
+        self.assertIn(post_command, script)
+        self.assertLess(script.index(archive_check), script.index(post_command))
         self.assertIn(
-            'python3 "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}"',
+            "[_python_bin(), str(html_generator), html_flag, env_scope]",
             script,
         )
-        # Owner 2026-10-21: publish whatever this run collected (info/link archives or UFM data),
-        # even when another part of the run failed.
-        self.assertIn('elif [[ -n "$INFO_ARCHIVE$LINK_ARCHIVE" ]] || (( UFM_COLLECTED )); then', script)
+        self.assertIn(
+            "elif self.info_archive or self.link_archive or self.ufm_collected:",
+            script,
+        )
 
     def test_ethernet_cron_scopes_no_p2p_convert_to_manual_sudo_argv(self):
         """V5-T01 r3 D21 source contract; do not execute cron, sudo, or the recorders."""
-        source = (ROOT / "ethernet/monitor/cron.sh").read_text(encoding="utf-8")
-        logical = re.sub(r"[ \t]*\\[ \t]*\n[ \t]*", " ", source)
-        _, section, dispatch = logical.partition('\nif [[ -n "$ETH_ARCHIVE" ]]; then\n')
+        source = (ROOT / "monitor/collector-cron.py").read_text(encoding="utf-8")
+        _, section, dispatch = source.partition("        if self.eth_archive:\n")
         self.assertTrue(section, "the Ethernet dispatch must start from this run's archive")
-        ib_nv = 'elif [[ -n "$INFO_ARCHIVE$LINK_ARCHIVE" ]] || (( UFM_COLLECTED )); then'
+        ib_nv = "        elif self.info_archive or self.link_archive or self.ufm_collected:\n"
         eth_branch, section, page_branch = dispatch.partition(ib_nv)
         self.assertTrue(section, "IB/NV/UFM use the page fallback, not the Ethernet analyzer")
-        page_branch, section, _ = page_branch.partition("\n# Switch status ")
-        self.assertTrue(section, "page refresh precedes the independent switch-status stage")
-
-        def body_lines(text):
-            return [line.strip() for line in text.splitlines()
-                    if line.strip() and not line.lstrip().startswith("#")]
-
-        # The shared sudo wrapper supplies no policy flag; it forwards the exact leaf arguments.
-        self.assertIn('local command=(python3 -B "$program" "$@")', body_lines(logical))
-        self.assertIn('post_args=(--archive "$ETH_ARCHIVE" --environment "${COLLECTION_ENV:-prod}")',
-                      body_lines(eth_branch))
-        self.assertIn('post_args+=(--worker-context-fd 0)', body_lines(eth_branch))
-        self.assertEqual([
-            'with_report_writer "$eth_reports" python3 "$POST_COLLECT" "${post_args[@]}" '
-            '<&"$WORKER_CONTEXT_FD" || post_rc=$?',
-            'with_report_writer "$eth_reports" python3 "$POST_COLLECT" "${post_args[@]}" || post_rc=$?',
-        ], [line for line in body_lines(eth_branch) if 'python3 "$POST_COLLECT"' in line])
-        self.assertIn('elif ! with_report_writer "${BASE}/99-output-p2p" python3 "$POST_COLLECT" '
-                      '--archive "$UFM_IBDIAG_ARCHIVE"; then', body_lines(page_branch))
-        self.assertIn('elif ! python3 "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}"; then',
-                      body_lines(page_branch))
-
-        expected = [
-            'with_report_writer "$eth_reports" run_root_step ETH-CLOSED-LOOP "$POST_COLLECT" '
-            '--archive "$ETH_ARCHIVE" --environment "${COLLECTION_ENV:-prod}" --no-p2p-convert || post_rc=$?',
-            'run_root_step MONITOR-HTML "$HTML_GENERATOR" --type "${COLLECTION_ENV:-prod}" '
-            '--no-p2p-convert || page_rc=$?',
-        ]
-        actual_flagged = [line for line in body_lines(logical) if "--no-p2p-convert" in line]
-        self.assertEqual([], [line for line in actual_flagged if line not in expected],
-                         "no unattended, worker or shared sudo argument may inherit the manual flag")
-        for role, branch, command in zip(("ETH-CLOSED-LOOP", "MONITOR-HTML"),
-                                         (eth_branch, page_branch), expected):
-            with self.subTest(role=role):
-                operator = re.search(r"^    if \(\( CRON_COLLECT_ONLY \)\); then\n(.*?)^    elif ",
-                                     branch, re.M | re.S)
-                self.assertIsNotNone(operator, "the sudo call must stay inside the manual operator branch")
-                self.assertEqual([command], [line for line in body_lines(operator.group(1))
-                                             if "run_root_step " in line])
+        self.assertEqual(2, source.count('"--no-p2p-convert"'))
+        self.assertIn("if self.cron_collect_only:", eth_branch)
+        self.assertIn('"ETH-CLOSED-LOOP"', eth_branch)
+        self.assertIn('"--no-p2p-convert"', eth_branch)
+        self.assertIn('post_args.extend(["--worker-context-fd", "0"])', eth_branch)
+        self.assertIn("if self.cron_collect_only:", page_branch)
+        self.assertIn('self.run_root_step("MONITOR-HTML", html_generator, html_flag, env_scope, "--no-p2p-convert")', page_branch)
 
     def test_ethernet_post_collect_accepts_mismatch_report_and_refreshes_scope(self):
         module = load_module(

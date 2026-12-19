@@ -607,9 +607,12 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         )
 
         # 2) Check Miswired_Links: Expected_DstDevice_Alias MUST be expected peer's aliases, NEVER actual rogue-host!
+        # v3.1.22 REQ18 appends ['Fix_Group', 'Suggested_Action'] to Miswired_Links & Missing_Links;
+        # v3.1.22 REQ26 routes up non-LLDP host ports lacking host-interface/FDB proof (swp4) to Undefined_Links.
+        expected_attributed_headers = EXPECTED_RESULT_HEADERS + ["Fix_Group", "Suggested_Action"]
         miswired = _read_sheet_rows(report, "Miswired_Links")
-        self.assertEqual(EXPECTED_RESULT_HEADERS, miswired[0])
-        self.assertEqual(3, len(miswired))
+        self.assertEqual(expected_attributed_headers, miswired[0])
+        self.assertEqual(2, len(miswired))
         mis_by_iface = {row[4]: row for row in miswired[1:]}
         self.assertEqual("SU10", mis_by_iface["swp3"][0])
         self.assertEqual("SW_LLDP_PRESENT", mis_by_iface["swp3"][2])
@@ -617,12 +620,10 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         self.assertEqual("gpu-srv02", mis_by_iface["swp3"][8])
         self.assertEqual("ExpectedGPU02-Primary, ExpectedGPU02-Secondary", mis_by_iface["swp3"][9])
         self.assertNotIn("Rogue-Alias", mis_by_iface["swp3"][9])
-        # Auto-section alias on gpu-srv03
-        self.assertEqual("Auto-Compute-03", mis_by_iface["swp4"][9])
 
         # 3) Check Missing_Links: POD1 source location & empty alias string when peer leaf02 has no valid alias
         missing = _read_sheet_rows(report, "Missing_Links")
-        self.assertEqual(EXPECTED_RESULT_HEADERS, missing[0])
+        self.assertEqual(expected_attributed_headers, missing[0])
         self.assertEqual(2, len(missing))
         # Ordered pair for SW-SW: leaf02 (SU2) < spine01 (POD1), so Device A is leaf02 -> SU2, Expected Device B is spine01 -> ""
         self.assertEqual("DOWN", missing[1][2])
@@ -632,11 +633,15 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         undefined = _read_sheet_rows(report, "Undefined_Links")
         self.assertEqual(EXPECTED_UNDEFINED_HEADERS, undefined[0])
         self.assertNotIn("Expected_DstDevice_Alias", undefined[0])
+        self.assertEqual(3, len(undefined))
+        undef_by_iface = {row[2]: row for row in undefined[1:]}
         self.assertEqual(
             ["Core", "core01", "swp99", "up", "mystery-peer", "eth1",
              "local interface is Up but absent from the expected DOT"],
-            undefined[1],
+            undef_by_iface["swp99"],
         )
+        self.assertEqual("leaf10", undef_by_iface["swp4"][1])
+        self.assertIn("gpu-srv03:eth0", undef_by_iface["swp4"][6])
 
         # 5) Check Summary status counts (proving status_column=2 / row[2], NOT row[1]!)
         summary_rows = _read_sheet_rows(report, "Summary")
@@ -644,12 +649,11 @@ class UnifiedAliasesLocationAndXlsxReportTests(unittest.TestCase):
         self.assertEqual(2, summary_map["Matching Links"])
         self.assertEqual(1, summary_map["CONFIRMED_BOTH_SIDE"])
         self.assertEqual(1, summary_map["CONFIRMED_SW_SIDE"])
-        self.assertEqual(2, summary_map["Miswired Links"])
+        self.assertEqual(1, summary_map["Miswired Links"])
         self.assertEqual(1, summary_map["SW_LLDP_PRESENT"])
-        self.assertEqual(1, summary_map["NO_LLDP"])
         self.assertEqual(1, summary_map["Missing Links"])
         self.assertEqual(1, summary_map["DOWN"])
-        self.assertEqual(1, summary_map["Undefined Links"])
+        self.assertEqual(2, summary_map["Undefined Links"])
         self.assertEqual("FAIL", summary_map["Validation Result"])
         # Alias CSV diagnostics with physical line numbers surfaced in warnings
         summary_notes = {str(r[0]): str(r[2]) for r in summary_rows[1:] if len(r) > 2}

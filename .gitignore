@@ -177,6 +177,8 @@ core.*
 /ztp/ztp.json
 /ztp/ztp-bootstrap_oob.sh
 /ztp/ztp-bootstrap_oobofoob.sh
+/ztp/ztp-bootstrap_spx_oob.sh
+/ztp/ztp-bootstrap_spx_oobofoob.sh
 
 # Active project inputs and setup-managed links
 /ethernet/eth.csv
