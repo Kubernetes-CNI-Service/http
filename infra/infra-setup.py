@@ -3112,6 +3112,40 @@ def capture_decision(helper: object, operation: str, result_parent: Path) -> str
     return ""
 
 
+def _install_trace_quiet(argv: list) -> None:
+    head = argv[: argv.index("--")] if "--" in argv else argv
+    if any(tok in ("-h", "--help", "--version") for tok in head):
+        return
+    try:
+        repo_cand = SCRIPT_DIR.parent
+        tools_cand = repo_cand / "tools"
+        if not (tools_cand / "exec_trace.py").is_file():
+            return
+        added_paths: list[str] = []
+        for p in (str(repo_cand), str(tools_cand)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+                added_paths.append(p)
+        try:
+            try:
+                from tools import exec_trace as _et
+            except Exception:
+                import exec_trace as _et  # type: ignore[no-redef]
+            http_root = repo_cand if (repo_cand / "DAY0-Prepare").is_dir() else None
+            eff_argv = [SCRIPT_PATH, *(str(x) for x in argv)]
+            if "unittest" in sys.modules:
+                pol = _et.resolve_trace_policy(caller_file=SCRIPT_PATH, http_root=http_root)
+                if pol.get("mode") == "off":
+                    return
+            _et.install_entrypoint_trace(SCRIPT_PATH, eff_argv, http_root=http_root)
+        finally:
+            for p in added_paths:
+                if p in sys.path:
+                    sys.path.remove(p)
+    except Exception:
+        pass
+
+
 def main(argv: list | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -3121,6 +3155,7 @@ def main(argv: list | None = None) -> int:
     if options["apply"] and not options["yes"] and (options["non_interactive"] or not stdin_is_tty()):
         print("ERROR: --apply 需要在交互终端确认第一次改动；非交互运行请同时加 --yes", file=sys.stderr)
         return 1
+    _install_trace_quiet(argv)
     setup = InfraSetup(options)
 
     def terminate(signum, _frame):

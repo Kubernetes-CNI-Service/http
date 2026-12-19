@@ -25,12 +25,26 @@ import time
 from types import MappingProxyType
 from typing import Callable
 
-STATE_SCHEMA_VERSION = 1
+LEGACY_STATE_SCHEMA_VERSION = 1
+STATE_SCHEMA_VERSION = 2
+SUPPORTED_STATE_SCHEMA_VERSIONS = (LEGACY_STATE_SCHEMA_VERSION, STATE_SCHEMA_VERSION)
 BRINGUP_OUTPUT_DIRNAME = "99-output-bringup"
 DEVICE_STATE_FILENAME = "device-state.json"
 BRINGUP_LOCK_FILENAME = ".bringup.lock"
 MAX_STATE_FILE_BYTES = 16 * 1024 * 1024
 MAX_REASON_CHARS = 1024
+MAX_TARGET_VERSION_CHARS = 256
+
+IDENTITY_MODES = ("mac", "sn", "mac+sn", "ip_only")
+BOUND_UFM_ROLES = ("primary", "secondary", None)
+
+try:
+    if __package__:
+        from . import device_identity as _device_identity
+    else:
+        import device_identity as _device_identity
+except ImportError:  # pragma: no cover
+    _device_identity = None  # type: ignore[assignment]
 
 FAMILY_IB = "ib"
 FAMILY_UFM = "ufm"
@@ -373,6 +387,170 @@ def _validate_config_mode(value: object) -> str:
     return value
 
 
+def _normalize_mac_value(value: object) -> str:
+    if value is None:
+        return ""
+    if type(value) is not str:
+        raise DeviceStateError("eth0_mac must be string")
+    if _device_identity is not None:
+        try:
+            return _device_identity.normalize_mac(value)
+        except ValueError as exc:
+            raise DeviceStateError(f"invalid eth0_mac {value!r}: {exc}") from exc
+    cleaned = value.strip()
+    if cleaned.casefold() in {"", "na", "n/a", "none", "null", "tbd", "-"}:
+        return ""
+    hex_only = re.sub(r"[.:-]", "", cleaned)
+    if len(hex_only) != 12 or not re.fullmatch(r"[0-9A-Fa-f]{12}", hex_only):
+        raise DeviceStateError(f"invalid eth0_mac: {value!r}")
+    low = hex_only.lower()
+    return ":".join(low[i : i + 2] for i in range(0, 12, 2))
+
+
+def _normalize_sn_value(value: object) -> str:
+    if value is None:
+        return ""
+    if type(value) is not str:
+        raise DeviceStateError("sn must be string")
+    if _device_identity is not None:
+        try:
+            return _device_identity.normalize_sn(value, allow_empty=True)
+        except ValueError as exc:
+            raise DeviceStateError(f"invalid sn {value!r}: {exc}") from exc
+    cleaned = value.strip()
+    if cleaned.casefold() in {"", "na", "n/a", "-"}:
+        return ""
+    upper = cleaned.upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{4,32}", upper):
+        raise DeviceStateError(f"invalid sn: {value!r}")
+    return upper
+
+
+def derive_identity_mode(eth0_mac: str, sn: str) -> str:
+    """Derive canonical v2 `identity_mode` (`mac` | `sn` | `mac+sn` | `ip_only`) from normalized keys."""
+    if eth0_mac and sn:
+        return "mac+sn"
+    if eth0_mac:
+        return "mac"
+    if sn:
+        return "sn"
+    return "ip_only"
+
+
+def make_bound_identity(
+    *,
+    eth0_mac: object = "",
+    sn: object = "",
+    ufm_role: object = None,
+    family: str = FAMILY_IB,
+    identity_mode: object = None,
+) -> dict[str, object]:
+    """Construct and validate a device-level `bound_identity` record (`schema_version: 2`)."""
+    norm_family = _normalize_family(family)
+    norm_mac = _normalize_mac_value(eth0_mac)
+    norm_sn = _normalize_sn_value(sn)
+    eff_role = None if ufm_role == "standalone" else ufm_role
+    if norm_family == FAMILY_IB:
+        if eff_role is not None:
+            raise DeviceStateError("IB device bound_identity.ufm_role must be null")
+    else:
+        if eff_role not in BOUND_UFM_ROLES:
+            raise DeviceStateError(f"invalid bound_identity.ufm_role: {ufm_role!r}")
+
+    derived_mode = derive_identity_mode(norm_mac, norm_sn)
+    if identity_mode is None:
+        eff_mode = derived_mode
+    else:
+        if type(identity_mode) is not str:
+            raise DeviceStateError("bound_identity.identity_mode must be string")
+        mapped_mode = "ip_only" if identity_mode.strip().casefold() == "pending" else identity_mode.strip()
+        if mapped_mode not in IDENTITY_MODES:
+            raise DeviceStateError(f"unsupported bound_identity.identity_mode: {identity_mode!r}")
+        eff_mode = mapped_mode
+
+    return {
+        "identity_mode": eff_mode,
+        "eth0_mac": norm_mac,
+        "sn": norm_sn,
+        "ufm_role": eff_role,
+    }
+
+
+def _normalize_bound_identity(
+    raw_bound: object,
+    *,
+    family: str,
+    ufm_role_hint: object = None,
+) -> dict[str, object]:
+    if not isinstance(raw_bound, Mapping):
+        raise DeviceStateError("bound_identity must be mapping")
+    allowed_keys = {"identity_mode", "eth0_mac", "sn", "ufm_role"}
+    if set(raw_bound.keys()) - allowed_keys:
+        raise DeviceStateError("bound_identity contains unsupported fields")
+    hint_role = ufm_role_hint if ufm_role_hint in {"primary", "secondary"} else None
+    raw_ufm_role = raw_bound.get("ufm_role", hint_role if family == FAMILY_UFM else None)
+    if family == FAMILY_UFM:
+        if ufm_role_hint in {"primary", "secondary"} and raw_ufm_role not in {None, ufm_role_hint}:
+            raise DeviceStateError(
+                f"bound_identity.ufm_role {raw_ufm_role!r} disagrees with UFM role {ufm_role_hint!r}"
+            )
+        if ufm_role_hint == "standalone" and raw_ufm_role is not None:
+            raise DeviceStateError("single-node UFM bound_identity.ufm_role must be null")
+        eff_ufm_role = hint_role if raw_ufm_role is None else raw_ufm_role
+    else:
+        eff_ufm_role = raw_ufm_role
+    return make_bound_identity(
+        eth0_mac=raw_bound.get("eth0_mac", ""),
+        sn=raw_bound.get("sn", ""),
+        ufm_role=eff_ufm_role,
+        family=family,
+        identity_mode=raw_bound.get("identity_mode"),
+    )
+
+
+def _is_bound_identity_self_complete(bound: Mapping[str, object]) -> bool:
+    """Check `identity_mode`-aware completeness without requiring `eth0_mac` on pure-SN devices."""
+    mode = str(bound.get("identity_mode") or "ip_only")
+    mac = str(bound.get("eth0_mac") or "")
+    sn = str(bound.get("sn") or "")
+    if mode == "sn":
+        return bool(sn)
+    if mode == "mac":
+        return bool(mac)
+    if mode == "mac+sn":
+        return bool(mac and sn)
+    if mode == "ip_only":
+        return True
+    return False
+
+
+def _validate_target_version(value: object) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise DeviceStateError("completed_target_version must be string or null")
+    if "\x00" in value or len(value) > MAX_TARGET_VERSION_CHARS:
+        raise DeviceStateError("completed_target_version exceeds bounds or contains NUL")
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _validate_component_evidence(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise DeviceStateError("verified_component_evidence must be mapping or null")
+    return copy.deepcopy(dict(value))
+
+
+def _stage_versions_match(family: str, stage: str, completed_ver: str, desired_ver: str) -> bool:
+    left = completed_ver.strip()
+    right = desired_ver.strip()
+    if family == FAMILY_IB and stage == "os":
+        return left.replace("-", ".").casefold() == right.replace("-", ".").casefold()
+    return left.casefold() == right.casefold()
+
+
 def _make_stage_entry(
     state: str,
     *,
@@ -383,6 +561,10 @@ def _make_stage_entry(
     mode: str | None = None,
     peer_blocked: bool = False,
     last: Mapping[str, object] | None = None,
+    completed_target_version: str | None = None,
+    verified_component_evidence: Mapping[str, object] | None = None,
+    recheck_required: bool = False,
+    include_v2_fields: bool = True,
 ) -> dict[str, object]:
     entry: dict[str, object] = {
         "state": state,
@@ -397,6 +579,14 @@ def _make_stage_entry(
         entry["peer_blocked"] = True
     if last is not None:
         entry["last"] = dict(last)
+    if include_v2_fields:
+        entry["completed_target_version"] = completed_target_version
+        entry["verified_component_evidence"] = (
+            copy.deepcopy(dict(verified_component_evidence))
+            if verified_component_evidence is not None
+            else None
+        )
+        entry["recheck_required"] = bool(recheck_required)
     return entry
 
 
@@ -523,6 +713,10 @@ def create_initial_device_state(
         reachable = True
         init_reason = ""
         in_scope = True
+        raw_mac: object = ""
+        raw_sn: object = ""
+        raw_id_mode: object = None
+        raw_bound: object = None
         if isinstance(item, str):
             host = _validate_hostname(item, "IB hostname")
         elif isinstance(item, Mapping):
@@ -536,12 +730,26 @@ def create_initial_device_state(
                     raise DeviceStateError("IB in_scope flag must be boolean")
                 in_scope = item["in_scope"]
             init_reason = _validate_reason(item.get("reason"))
+            raw_mac = item.get("eth0_mac", "")
+            raw_sn = item.get("sn", "")
+            raw_id_mode = item.get("identity_mode")
+            raw_bound = item.get("bound_identity")
         else:
             raise DeviceStateError("invalid IB device specification")
         folded = host.casefold()
         if folded in seen_folded:
             raise DeviceStateError(f"duplicate device hostname: {host}")
         seen_folded.add(folded)
+        bound = (
+            _normalize_bound_identity(raw_bound, family=FAMILY_IB)
+            if raw_bound is not None
+            else make_bound_identity(
+                eth0_mac=raw_mac,
+                sn=raw_sn,
+                family=FAMILY_IB,
+                identity_mode=raw_id_mode,
+            )
+        )
         first_state = STATE_READY if reachable else STATE_NOT_READY
         stages = {
             stage: _make_stage_entry(
@@ -554,16 +762,42 @@ def create_initial_device_state(
         devices[host] = {
             "family": FAMILY_IB,
             "in_scope": in_scope,
+            "bound_identity": bound,
             "stages": stages,
         }
 
-    ufm_nodes, ufm_cluster = _resolve_ufm_cluster(ufm_devices, ufm_roles)
+    ufm_raw_list = list(ufm_devices)
+    ufm_meta_by_folded: dict[str, Mapping[str, object]] = {}
+    for item in ufm_raw_list:
+        if isinstance(item, Mapping) and isinstance(item.get("hostname"), str):
+            ufm_meta_by_folded[item["hostname"].strip().casefold()] = item
+
+    ufm_nodes, ufm_cluster = _resolve_ufm_cluster(ufm_raw_list, ufm_roles)
     is_single_ufm = ufm_cluster["mode"] == "single"
     for host, role, reachable, init_reason in ufm_nodes:
         folded = host.casefold()
         if folded in seen_folded:
             raise DeviceStateError(f"duplicate device hostname across families: {host}")
         seen_folded.add(folded)
+        raw_meta = ufm_meta_by_folded.get(folded, {})
+        ufm_in_scope = True
+        if "in_scope" in raw_meta:
+            if type(raw_meta["in_scope"]) is not bool:
+                raise DeviceStateError("UFM in_scope flag must be boolean")
+            ufm_in_scope = raw_meta["in_scope"]
+        bound_ufm = (
+            _normalize_bound_identity(
+                raw_meta["bound_identity"], family=FAMILY_UFM, ufm_role_hint=role
+            )
+            if raw_meta.get("bound_identity") is not None
+            else make_bound_identity(
+                eth0_mac=raw_meta.get("eth0_mac", ""),
+                sn=raw_meta.get("sn", ""),
+                ufm_role=role if role in {"primary", "secondary"} else None,
+                family=FAMILY_UFM,
+                identity_mode=raw_meta.get("identity_mode"),
+            )
+        )
         first_state = STATE_READY if reachable else STATE_NOT_READY
         stages = {}
         for idx, stage in enumerate(UFM_STAGES):
@@ -576,13 +810,15 @@ def create_initial_device_state(
                     STATE_FINISHED,
                     updated_at=timestamp,
                     reason=SINGLE_NODE_HA_REASON,
+                    verified_component_evidence={"status": "single_node_not_required"},
                 )
             else:
                 stages[stage] = _make_stage_entry(STATE_NOT_READY, updated_at=timestamp)
         devices[host] = {
             "family": FAMILY_UFM,
             "role": role,
-            "in_scope": True,
+            "in_scope": ufm_in_scope,
+            "bound_identity": bound_ufm,
             "stages": stages,
         }
 
@@ -797,8 +1033,9 @@ def validate_device_state(document: object) -> dict[str, object]:
         raise DeviceStateError(f"unsupported top-level fields: {sorted(unknown_top)}")
 
     schema_version = document.get("schema_version")
-    if type(schema_version) is not int or schema_version != STATE_SCHEMA_VERSION:
+    if type(schema_version) is not int or schema_version not in SUPPORTED_STATE_SCHEMA_VERSIONS:
         raise DeviceStateError(f"unsupported schema_version: {schema_version!r}")
+    is_v2_doc = schema_version == STATE_SCHEMA_VERSION
 
     updated_at = utc_now_iso(document.get("updated_at"))
     run_id = document.get("run_id")
@@ -824,7 +1061,7 @@ def validate_device_state(document: object) -> dict[str, object]:
         seen_folded.add(folded)
         if not isinstance(raw_entry, Mapping):
             raise DeviceStateError(f"device entry for {host} must be mapping")
-        allowed_dev = {"family", "role", "in_scope", "stages"}
+        allowed_dev = {"family", "role", "in_scope", "bound_identity", "stages"}
         if set(raw_entry.keys()) - allowed_dev:
             raise DeviceStateError(f"device {host} contains unsupported fields")
 
@@ -832,6 +1069,27 @@ def validate_device_state(document: object) -> dict[str, object]:
         in_scope = raw_entry.get("in_scope", True)
         if type(in_scope) is not bool:
             raise DeviceStateError(f"device {host} in_scope must be boolean")
+
+        role: str | None = None
+        if family == FAMILY_UFM:
+            raw_role = raw_entry.get("role")
+            if type(raw_role) is not str or raw_role not in UFM_ROLES:
+                raise DeviceStateError(f"invalid UFM role {raw_role!r} for {host}")
+            role = raw_role
+        elif "role" in raw_entry and raw_entry["role"] is not None:
+            raise DeviceStateError(f"IB device {host} must not declare UFM role")
+
+        raw_bound = raw_entry.get("bound_identity")
+        norm_bound: dict[str, object] | None = None
+        if raw_bound is not None:
+            norm_bound = _normalize_bound_identity(
+                raw_bound, family=family, ufm_role_hint=role
+            )
+        elif is_v2_doc:
+            norm_bound = make_bound_identity(
+                family=family,
+                ufm_role=role if (family == FAMILY_UFM and role in {"primary", "secondary"}) else None,
+            )
 
         expected_stages = FAMILY_STAGES[family]
         raw_stages = raw_entry.get("stages")
@@ -852,6 +1110,9 @@ def validate_device_state(document: object) -> dict[str, object]:
                 "mode",
                 "peer_blocked",
                 "last",
+                "completed_target_version",
+                "verified_component_evidence",
+                "recheck_required",
             }
             if set(raw_stage.keys()) - allowed_stage:
                 raise DeviceStateError(f"device {host}.{stage_name} has unsupported fields")
@@ -877,6 +1138,15 @@ def validate_device_state(document: object) -> dict[str, object]:
             raw_last = raw_stage.get("last")
             if raw_last is not None and not isinstance(raw_last, Mapping):
                 raise DeviceStateError("stage last record must be mapping or null")
+            completed_ver = _validate_target_version(raw_stage.get("completed_target_version"))
+            comp_evidence = _validate_component_evidence(raw_stage.get("verified_component_evidence"))
+            recheck_req = raw_stage.get("recheck_required", False)
+            if type(recheck_req) is not bool:
+                raise DeviceStateError("recheck_required must be boolean")
+            has_any_v2_stage_key = any(
+                k in raw_stage
+                for k in ("completed_target_version", "verified_component_evidence", "recheck_required")
+            )
             normalized_stages[stage_name] = _make_stage_entry(
                 state,
                 updated_at=stage_ts,
@@ -886,6 +1156,10 @@ def validate_device_state(document: object) -> dict[str, object]:
                 mode=mode,
                 peer_blocked=peer_blocked,
                 last=raw_last,
+                completed_target_version=completed_ver,
+                verified_component_evidence=comp_evidence,
+                recheck_required=recheck_req,
+                include_v2_fields=(is_v2_doc or has_any_v2_stage_key),
             )
 
         dev_record: dict[str, object] = {
@@ -893,14 +1167,12 @@ def validate_device_state(document: object) -> dict[str, object]:
             "in_scope": in_scope,
             "stages": normalized_stages,
         }
+        if norm_bound is not None:
+            dev_record["bound_identity"] = norm_bound
         if family == FAMILY_UFM:
-            role = raw_entry.get("role")
-            if type(role) is not str or role not in UFM_ROLES:
-                raise DeviceStateError(f"invalid UFM role {role!r} for {host}")
+            assert role is not None
             dev_record["role"] = role
             ufm_by_host[host] = dev_record
-        elif "role" in raw_entry and raw_entry["role"] is not None:
-            raise DeviceStateError(f"IB device {host} must not declare UFM role")
 
         normalized_devices[host] = dev_record
 
@@ -961,7 +1233,7 @@ def validate_device_state(document: object) -> dict[str, object]:
                     )
 
     normalized_doc: dict[str, object] = {
-        "schema_version": STATE_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "updated_at": updated_at,
         "run_id": run_id,
         "config_mode": config_mode,
@@ -1025,16 +1297,26 @@ def load_device_state(project_dir: str | os.PathLike[str]) -> dict[str, object] 
     return validate_device_state(decoded)
 
 
+def _upgrade_doc_to_v2_envelope(document: Mapping[str, object]) -> dict[str, object]:
+    """Ensure document carries `schema_version: 2` and normalized v2 device/stage keys."""
+    validated = validate_device_state(document)
+    if validated["schema_version"] == STATE_SCHEMA_VERSION:
+        return validated
+    upgraded = copy.deepcopy(validated)
+    upgraded["schema_version"] = STATE_SCHEMA_VERSION
+    return validate_device_state(upgraded)
+
+
 def write_device_state(
     project_dir: str | os.PathLike[str],
     document: Mapping[str, object],
     *,
     mode: int = 0o600,
 ) -> Path:
-    """Atomically write validated device-state.json via same-dir temp + fsync + os.replace."""
+    """Atomically write validated v2 device-state.json via same-dir temp + fsync + os.replace."""
     if type(mode) is not int or (mode & 0o022) != 0 or (mode & 0o600) != 0o600:
         raise DeviceStateError(f"unsafe file mode for device-state.json: {oct(mode) if type(mode) is int else mode!r}")
-    validated = validate_device_state(document)
+    validated = _upgrade_doc_to_v2_envelope(document)
     payload = (json.dumps(validated, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     resolved_dir = _ensure_bringup_dir(project_dir)
@@ -1099,10 +1381,14 @@ def update_stage_state(
     next_at: object = _UNSET,
     mode: str | None = None,
     last: Mapping[str, object] | None = _UNSET,
+    completed_target_version: object = _UNSET,
+    verified_component_evidence: object = _UNSET,
+    recheck_required: object = _UNSET,
+    bound_identity: object = _UNSET,
     now: str | int | float | datetime | None = None,
 ) -> dict[str, object]:
-    """Return a validated updated document after transitioning one device stage and reconciling gates."""
-    working = validate_device_state(document)
+    """Return a validated updated v2 document after transitioning one device stage and reconciling gates."""
+    working = _upgrade_doc_to_v2_envelope(document)
     validated_host = _validate_hostname(hostname)
     devices = working["devices"]
     assert isinstance(devices, dict)
@@ -1146,6 +1432,11 @@ def update_stage_state(
                     "finish config and upgrade"
                 )
 
+    if bound_identity is not _UNSET and bound_identity is not None:
+        dev["bound_identity"] = _normalize_bound_identity(
+            bound_identity, family=family, ufm_role_hint=dev.get("role")
+        )
+
     timestamp = utc_now_iso(now)
     stage_entry = dev["stages"][stage]
     stage_entry["state"] = state
@@ -1178,6 +1469,21 @@ def update_stage_state(
             stage_entry["last"] = dict(last)
         else:
             raise DeviceStateError("last must be mapping or None")
+
+    if completed_target_version is not _UNSET:
+        stage_entry["completed_target_version"] = _validate_target_version(completed_target_version)
+
+    if verified_component_evidence is not _UNSET:
+        stage_entry["verified_component_evidence"] = _validate_component_evidence(
+            verified_component_evidence
+        )
+
+    if recheck_required is not _UNSET:
+        if type(recheck_required) is not bool:
+            raise DeviceStateError("recheck_required must be boolean")
+        stage_entry["recheck_required"] = recheck_required
+    elif state == STATE_FINISHED:
+        stage_entry["recheck_required"] = False
 
     reconcile_stage_gates(working, now=timestamp)
     return validate_device_state(working)
@@ -1221,12 +1527,14 @@ def ready_devices_for_stage(
 
 
 def is_device_completed(device_entry: Mapping[str, object]) -> bool:
-    """Return True iff every stage of *device_entry* is finished."""
+    """Return True iff every stage of *device_entry* is finished and does not require recheck."""
     stages = device_entry.get("stages")
     if not isinstance(stages, Mapping) or not stages:
         return False
     return all(
-        isinstance(item, Mapping) and item.get("state") == STATE_FINISHED
+        isinstance(item, Mapping)
+        and item.get("state") == STATE_FINISHED
+        and not bool(item.get("recheck_required", False))
         for item in stages.values()
     )
 
@@ -1259,36 +1567,177 @@ def reconcile_for_rerun(
     config_mode: str = "patch",
     factory_reset_devices: Iterable[str] = (),
     retry_manual_devices: Iterable[str] = (),
+    ib_devices: Iterable[str | Mapping[str, object]] | None = None,
+    ufm_devices: Iterable[str | tuple[str, str] | Mapping[str, object]] | None = None,
+    ufm_roles: Mapping[str, str] | None = None,
+    device_identities: Mapping[str, Mapping[str, object]] | None = None,
+    target_versions: Mapping[str, str | None] | None = None,
     now: str | int | float | datetime | None = None,
 ) -> dict[str, object]:
-    """Reconcile interrupted in-progress stages, manual retries, or replace-mode re-entry (§5.5)."""
-    working = validate_device_state(document)
+    """Reconcile legacy v1 -> v2 state, DOA/RMA identity swaps, version bumps, and interrupted stages (§6)."""
+    validated_in = validate_device_state(document)
+    was_v1 = validated_in["schema_version"] == LEGACY_STATE_SCHEMA_VERSION
+    prev_devices_raw = copy.deepcopy(validated_in["devices"])
+    assert isinstance(prev_devices_raw, dict)
+
     validated_mode = _validate_config_mode(config_mode)
     timestamp = utc_now_iso(now)
+
+    working = _upgrade_doc_to_v2_envelope(validated_in)
     working["config_mode"] = validated_mode
+
+    ident_by_folded: dict[str, Mapping[str, object]] = {}
+    if device_identities is not None:
+        if not isinstance(device_identities, Mapping):
+            raise DeviceStateError("device_identities must be mapping")
+        for raw_h, spec in device_identities.items():
+            h = _validate_hostname(raw_h, "device_identities hostname")
+            if not isinstance(spec, Mapping):
+                raise DeviceStateError(f"device_identities[{h!r}] must be mapping")
+            ident_by_folded[h.casefold()] = spec
+
+    if ib_devices is not None or ufm_devices is not None:
+        ib_list = list(ib_devices) if ib_devices is not None else []
+        ufm_list = list(ufm_devices) if ufm_devices is not None else []
+        for item in (*ib_list, *ufm_list):
+            if isinstance(item, Mapping) and isinstance(item.get("hostname"), str):
+                fk = item["hostname"].strip().casefold()
+                if fk not in ident_by_folded and ("eth0_mac" in item or "sn" in item):
+                    ident_by_folded[fk] = item
+        fresh = create_initial_device_state(
+            ib_devices=ib_list,
+            ufm_devices=ufm_list,
+            ufm_roles=ufm_roles,
+            config_mode=validated_mode,
+            now=timestamp,
+        )
+        merged_devs = dict(working["devices"])  # type: ignore[arg-type]
+        for f_host, f_entry in fresh["devices"].items():  # type: ignore[union-attr]
+            existing_key = next(
+                (eh for eh in merged_devs if eh.casefold() == f_host.casefold()),
+                None,
+            )
+            if existing_key is not None:
+                merged_devs[existing_key]["in_scope"] = f_entry["in_scope"]
+                if f_entry["family"] == FAMILY_UFM:
+                    merged_devs[existing_key]["role"] = f_entry["role"]
+            else:
+                merged_devs[f_host] = f_entry
+        working["devices"] = merged_devs
+        if ufm_devices is not None:
+            working["ufm_cluster"] = fresh["ufm_cluster"]
+
+    norm_targets: dict[str, str | None] | None = None
+    if target_versions is not None:
+        if not isinstance(target_versions, Mapping):
+            raise DeviceStateError("target_versions must be mapping")
+        norm_targets = {
+            str(k): _validate_target_version(v)
+            for k, v in target_versions.items()
+        }
 
     factory_set = {_validate_hostname(h).casefold() for h in factory_reset_devices}
     retry_manual_set = {_validate_hostname(h).casefold() for h in retry_manual_devices}
     is_single_ufm = working["ufm_cluster"]["mode"] == "single"  # type: ignore[index]
+    ufm_upgrade_bumped = False
 
     devices = working["devices"]
     assert isinstance(devices, dict)
     for host, entry in devices.items():
         folded = host.casefold()
-        family = entry["family"]
+        family = str(entry["family"])
         stage_names = FAMILY_STAGES[family]
         stages = entry["stages"]
+        assert isinstance(stages, dict)
 
-        if folded in factory_set:
+        prev_raw = next(
+            (pv for ph, pv in prev_devices_raw.items() if ph.casefold() == folded),
+            None,
+        )
+        is_newly_added = prev_raw is None
+        prev_bound = prev_raw.get("bound_identity") if isinstance(prev_raw, Mapping) else None
+        expected_ufm_role = (
+            entry.get("role")
+            if family == FAMILY_UFM and entry.get("role") in {"primary", "secondary"}
+            else None
+        )
+
+        is_rma_replaced = False
+        identity_was_complete = True
+
+        if folded in ident_by_folded:
+            ident_spec = ident_by_folded[folded]
+            csv_mac = _normalize_mac_value(ident_spec.get("eth0_mac", ""))
+            csv_sn = _normalize_sn_value(ident_spec.get("sn", ""))
+            new_bound = make_bound_identity(
+                eth0_mac=csv_mac,
+                sn=csv_sn,
+                ufm_role=expected_ufm_role,
+                family=family,
+            )
+            if isinstance(prev_bound, Mapping):
+                b_mac = _normalize_mac_value(prev_bound.get("eth0_mac", ""))
+                b_sn = _normalize_sn_value(prev_bound.get("sn", ""))
+                mac_changed = bool(csv_mac and b_mac and csv_mac != b_mac)
+                sn_changed = bool(csv_sn and b_sn and csv_sn != b_sn)
+                disjoint_swap = (
+                    (bool(b_mac) and not b_sn and not csv_mac and bool(csv_sn))
+                    or (bool(b_sn) and not b_mac and not csv_sn and bool(csv_mac))
+                )
+                is_rma_replaced = mac_changed or sn_changed or disjoint_swap
+
+                expected_mode = str(new_bound["identity_mode"])
+                role_ok = prev_bound.get("ufm_role") == expected_ufm_role
+                mode_ok = prev_bound.get("identity_mode") == expected_mode
+                if expected_mode == "sn":
+                    # Pure-SN requires ONLY sn (never eth0_mac)!
+                    keys_ok = bool(csv_sn) and b_sn == csv_sn
+                elif expected_mode == "mac":
+                    keys_ok = bool(csv_mac) and b_mac == csv_mac
+                elif expected_mode == "mac+sn":
+                    keys_ok = bool(csv_mac and csv_sn) and b_mac == csv_mac and b_sn == csv_sn
+                else:
+                    keys_ok = True
+                identity_was_complete = (not was_v1) and role_ok and mode_ok and keys_ok
+            else:
+                identity_was_complete = False
+            entry["bound_identity"] = new_bound
+        else:
+            if isinstance(prev_bound, Mapping):
+                norm_b = _normalize_bound_identity(
+                    prev_bound, family=family, ufm_role_hint=entry.get("role")
+                )
+                entry["bound_identity"] = norm_b
+                identity_was_complete = (not was_v1) and _is_bound_identity_self_complete(norm_b)
+            else:
+                entry["bound_identity"] = make_bound_identity(
+                    family=family, ufm_role=expected_ufm_role
+                )
+                identity_was_complete = not was_v1
+
+        if is_newly_added:
+            continue
+
+        # Smart Re-Entry Rule 1: Factory reset or DOA/RMA hardware identity change -> reset ONLY this device!
+        if folded in factory_set or is_rma_replaced:
+            rma_reason = (
+                "hardware identity changed in inventory (DOA/RMA re-entry)"
+                if is_rma_replaced and folded not in factory_set
+                else ""
+            )
             for idx, sname in enumerate(stage_names):
                 if family == FAMILY_UFM and sname == "ha" and is_single_ufm:
                     stages[sname] = _make_stage_entry(
-                        STATE_FINISHED, updated_at=timestamp, reason=SINGLE_NODE_HA_REASON
+                        STATE_FINISHED,
+                        updated_at=timestamp,
+                        reason=SINGLE_NODE_HA_REASON,
+                        verified_component_evidence={"status": "single_node_not_required"},
                     )
                 else:
                     stages[sname] = _make_stage_entry(
                         STATE_READY if idx == 0 else STATE_NOT_READY,
                         updated_at=timestamp,
+                        reason=rma_reason if idx == 0 else "",
                     )
             continue
 
@@ -1326,6 +1775,90 @@ def reconcile_for_rerun(
                 st["next_at"] = None
                 st["updated_at"] = timestamp
                 reset_downstream = True
+
+        # Smart Re-Entry Rule 2: Target version bump in 01-global.yaml (os / bios / cpld / UFM upgrade)
+        if norm_targets is not None:
+            for idx, sname in enumerate(stage_names):
+                desired_ver: str | None = None
+                if family == FAMILY_IB and sname in {"os", "bios", "cpld"}:
+                    desired_ver = norm_targets.get(sname)
+                elif family == FAMILY_UFM and sname == "upgrade":
+                    desired_ver = (
+                        norm_targets.get("ufm_upgrade")
+                        if "ufm_upgrade" in norm_targets
+                        else norm_targets.get("upgrade")
+                    )
+                if desired_ver is None:
+                    continue
+                st = stages[sname]
+                if st["state"] != STATE_FINISHED:
+                    continue
+                done_ver = st.get("completed_target_version")
+                ev_map = st.get("verified_component_evidence")
+                was_unconfigured = (
+                    str(st.get("reason") or "").startswith("not configured")
+                    or (isinstance(ev_map, Mapping) and ev_map.get("status") == "not_configured")
+                )
+                if (
+                    isinstance(done_ver, str)
+                    and not _stage_versions_match(family, sname, done_ver, desired_ver)
+                ) or (done_ver is None and not was_v1 and was_unconfigured):
+                    old_label = done_ver or "unconfigured"
+                    st["state"] = STATE_READY
+                    st["attempts"] = 0
+                    st["next_at"] = None
+                    st["completed_target_version"] = None
+                    st["verified_component_evidence"] = None
+                    st["recheck_required"] = False
+                    st["reason"] = f"target version changed ({old_label} -> {desired_ver})"
+                    st["updated_at"] = timestamp
+                    for dname in stage_names[idx + 1 :]:
+                        if family == FAMILY_UFM and dname == "ha" and is_single_ufm:
+                            continue
+                        stages[dname]["recheck_required"] = True
+                        stages[dname]["updated_at"] = timestamp
+                    if family == FAMILY_UFM and not is_single_ufm:
+                        ufm_upgrade_bumped = True
+                    break
+
+        # Conservative v1 -> v2 / incomplete-binding recheck flag on remaining finished stages
+        for sname in stage_names:
+            if family == FAMILY_UFM and sname == "ha" and is_single_ufm:
+                stages[sname]["recheck_required"] = False
+                if stages[sname].get("verified_component_evidence") is None:
+                    stages[sname]["verified_component_evidence"] = {
+                        "status": "single_node_not_required"
+                    }
+                continue
+            st = stages[sname]
+            if st["state"] != STATE_FINISHED:
+                continue
+            desired_ver_chk: str | None = None
+            if norm_targets is not None:
+                if family == FAMILY_IB and sname in {"os", "bios", "cpld"}:
+                    desired_ver_chk = norm_targets.get(sname)
+                elif family == FAMILY_UFM and sname == "upgrade":
+                    desired_ver_chk = (
+                        norm_targets.get("ufm_upgrade")
+                        if "ufm_upgrade" in norm_targets
+                        else norm_targets.get("upgrade")
+                    )
+            missing_ver_binding = (
+                desired_ver_chk is not None
+                and (
+                    st.get("completed_target_version") is None
+                    or st.get("verified_component_evidence") is None
+                )
+            )
+            missing_v1_evidence = was_v1 and st.get("verified_component_evidence") is None
+            if was_v1 or not identity_was_complete or missing_ver_binding or missing_v1_evidence:
+                st["recheck_required"] = True
+
+    if ufm_upgrade_bumped and not is_single_ufm:
+        for _uhost, uentry in devices.items():
+            if uentry["family"] == FAMILY_UFM:
+                uentry["stages"]["ha"]["recheck_required"] = True
+                uentry["stages"]["collect"]["recheck_required"] = True
 
     reconcile_stage_gates(working, now=timestamp)
     return validate_device_state(working)
@@ -1445,7 +1978,7 @@ def summarize_device_state(
         }
 
     return {
-        "schema_version": STATE_SCHEMA_VERSION,
+        "schema_version": int(validated["schema_version"]),  # type: ignore[arg-type]
         "running": bool(running),
         "run_id": validated.get("run_id"),
         "updated_at": validated["updated_at"],
@@ -1517,11 +2050,13 @@ class BringupStateStore:
 
     def save(self) -> Path:
         with self._mutex:
+            self._doc = _upgrade_doc_to_v2_envelope(self._doc)
             return write_device_state(self.project_dir, self._doc, mode=self._mode)
 
     def enable_persistence(self) -> Path:
         with self._mutex:
             self._persist = True
+            self._doc = _upgrade_doc_to_v2_envelope(self._doc)
             return write_device_state(self.project_dir, self._doc, mode=self._mode)
 
     def set_stage_state(
@@ -1536,6 +2071,10 @@ class BringupStateStore:
         next_at: object = _UNSET,
         mode: str | None = None,
         last: Mapping[str, object] | None = _UNSET,
+        completed_target_version: object = _UNSET,
+        verified_component_evidence: object = _UNSET,
+        recheck_required: object = _UNSET,
+        bound_identity: object = _UNSET,
         now: str | int | float | datetime | None = None,
     ) -> dict[str, object]:
         with self._mutex:
@@ -1550,6 +2089,10 @@ class BringupStateStore:
                 next_at=next_at,
                 mode=mode,
                 last=last,
+                completed_target_version=completed_target_version,
+                verified_component_evidence=verified_component_evidence,
+                recheck_required=recheck_required,
+                bound_identity=bound_identity,
                 now=now,
             )
             if self._persist:
@@ -1577,6 +2120,10 @@ class BringupStateStore:
                     next_at=item.get("next_at", _UNSET),
                     mode=item.get("mode"),  # type: ignore[arg-type]
                     last=item.get("last", _UNSET),  # type: ignore[arg-type]
+                    completed_target_version=item.get("completed_target_version", _UNSET),
+                    verified_component_evidence=item.get("verified_component_evidence", _UNSET),
+                    recheck_required=item.get("recheck_required", _UNSET),
+                    bound_identity=item.get("bound_identity", _UNSET),
                     now=item.get("now", timestamp),  # type: ignore[arg-type]
                 )
             self._doc = working

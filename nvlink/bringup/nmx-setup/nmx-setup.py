@@ -846,6 +846,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 csv_path = project_dir / "02-devices_config.csv"
             else:
                 csv_path = project_dir / "nvsw.csv"
+        try:
+            try:
+                from tools import exec_trace as _et
+            except Exception:
+                import exec_trace as _et  # type: ignore[no-redef]
+            eff_argv = list(sys.argv) if argv is None else [__file__, *(str(x) for x in argv)]
+            if "unittest" not in sys.modules or _et.resolve_trace_policy(
+                project_dir=project_dir, caller_file=__file__
+            ).get("mode") != "off":
+                _et.install_entrypoint_trace(__file__, eff_argv, project_dir=project_dir)
+        except Exception:
+            pass
         if not csv_path.is_file():
             raise FileNotFoundError(f"未找到设备清单文件：{csv_path}")
         all_nvl = devices_csv.read_columns(csv_path, types=("nvl",))

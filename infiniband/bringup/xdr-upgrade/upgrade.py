@@ -1053,6 +1053,20 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
         print("ERROR: no active project; run setup or use --project / --project-dir", file=out)
         return EXIT_BAD_INPUT
     args.project = str(project)
+    try:
+        eff_av = list(sys.argv) if argv is None else [__file__, *(str(x) for x in argv)]
+        head_av = eff_av[1 : eff_av.index("--")] if "--" in eff_av[1:] else eff_av[1:]
+        if not any(tok in {"-h", "--help", "--version"} for tok in head_av):
+            try:
+                from tools import exec_trace as _et
+            except Exception:
+                import exec_trace as _et  # type: ignore[no-redef]
+            if "unittest" not in sys.modules or _et.resolve_trace_policy(
+                project_dir=project, caller_file=__file__, http_root=REPOSITORY
+            ).get("mode") != "off":
+                _et.install_entrypoint_trace(__file__, eff_av, project_dir=project, http_root=REPOSITORY)
+    except Exception:
+        pass
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ") + "_upgrade_" + secrets.token_hex(16)
     subset_name = "nvsw.csv" if family == "nvl" else "ib.csv"
     csv_path = args.ib_csv or (str(project / subset_name) if (project / subset_name).exists() else None)

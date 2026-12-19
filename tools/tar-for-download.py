@@ -1093,10 +1093,36 @@ def create_day0_archive(
             ) from exc
 
 
+def _install_trace_quiet(argv: Sequence[str] | None, *, project_arg: str | Path | None = None) -> None:
+    eff_argv = list(sys.argv) if argv is None else [__file__, *(str(x) for x in argv)]
+    head = eff_argv[1 : eff_argv.index("--")] if "--" in eff_argv[1:] else eff_argv[1:]
+    if any(tok in {"-h", "--help", "--version"} for tok in head):
+        return
+    try:
+        try:
+            from tools import exec_trace as _et
+        except Exception:
+            import exec_trace as _et  # type: ignore[no-redef]
+        if project_arg is not None and str(project_arg) not in eff_argv:
+            eff_argv = [eff_argv[0], "-p", str(project_arg), *eff_argv[1:]]
+        if "unittest" in sys.modules:
+            pol = _et.resolve_trace_policy(
+                cli_project=str(project_arg) if project_arg is not None else None,
+                caller_file=__file__,
+                http_root=ROOT,
+            )
+            if pol.get("mode") == "off":
+                return
+        _et.install_entrypoint_trace(__file__, eff_argv, http_root=ROOT)
+    except Exception:
+        pass
+
+
 def main(argv: Sequence[str] | None = None, **kwargs: object) -> int:
     try:
         args = parse_args(argv)
         validate_scope_options(args)
+        _install_trace_quiet(argv, project_arg=getattr(args, "project", None))
         create_day0_archive(args, **kwargs)  # type: ignore[arg-type]
         return 0
     except (OSError, ValueError, RuntimeError, tarfile.TarError, deployment_lock.DeploymentLockError) as exc:

@@ -470,6 +470,19 @@ def main(
             if proj_ident.action == "refuse":
                 raise HotfixError(proj_ident.refusal or "当前用户无权操作活动项目")
 
+        try:
+            try:
+                from tools import exec_trace as _et
+            except Exception:
+                import exec_trace as _et  # type: ignore[no-redef]
+            eff_argv = list(sys.argv) if argv is None else [__file__, *(str(x) for x in argv)]
+            if "unittest" not in sys.modules or _et.resolve_trace_policy(
+                project_dir=active_proj, caller_file=__file__, http_root=root
+            ).get("mode") != "off":
+                _et.install_entrypoint_trace(__file__, eff_argv, project_dir=active_proj, http_root=root)
+        except Exception:
+            pass
+
         items: list[dict[str, object]] = []
         seen_targets: set[str] = set()
         for spec in args.files:

@@ -673,6 +673,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             caller_file=__file__,
             http_root=REPO_ROOT,
         )
+        try:
+            try:
+                from tools import exec_trace as _et
+            except Exception:
+                import exec_trace as _et  # type: ignore[no-redef]
+            eff_argv = list(sys.argv) if argv is None else [__file__, *(str(x) for x in argv)]
+            if "unittest" not in sys.modules or _et.resolve_trace_policy(
+                project_dir=project_dir, caller_file=__file__, http_root=REPO_ROOT
+            ).get("mode") != "off":
+                _et.install_entrypoint_trace(__file__, eff_argv, project_dir=project_dir, http_root=REPO_ROOT)
+        except Exception:
+            pass
         target_csv = project_dir / HOST_INTERFACES_FILENAME
         if os.path.lexists(target_csv) and target_csv.is_symlink():
             raise BcmSyncError(f"拒绝软链接目标文件：{target_csv}")
