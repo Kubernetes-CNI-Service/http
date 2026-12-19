@@ -39,6 +39,7 @@ from fnmatch import fnmatchcase
 from http.cookiejar import MozillaCookieJar
 from http.client import IncompleteRead
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import unquote, urlparse
@@ -239,6 +240,7 @@ TRACKING_STATUS_EXISTING = "Existing"
 TRACKING_STATUS_MISSING = "Missing"
 INSTANCE_HEADER = "Instance"
 LEGACY_INSTANCE_HEADER = "CVT Instance"
+CABLING_AUDIT_HEADERS = ["Cabling Result", "Cabling Reason"]
 
 
 def normalize_instance_headers(headers: list[Any]) -> list[Any]:
@@ -472,7 +474,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--google-proxy",
-        help="Optional HTTP proxy for Google authentication and Sheets API, e.g. http://127.0.0.1:7890.",
+        help=("Optional HTTP or SOCKS5 proxy for Google authentication and Sheets API, "
+              "e.g. http://127.0.0.1:7890 or socks5h://127.0.0.1:1080. "
+              "socks5 uses local DNS; socks5h uses proxy DNS."),
     )
     parser.add_argument(
         "--timeout",
@@ -527,7 +531,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--source-type", default="cvt",
-        help="Report adapter: cvt or lldpq. LLDPQ currently supports local JSON files only.",
+        help="Report adapter: cvt or lldpq (JSON file or API).",
     )
     parser.add_argument(
         "--source-transport", choices=("api", "file"),
@@ -536,7 +540,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--source-api-url",
         help=("API base URL only, e.g. https://127.0.0.1:39443 (no endpoint path). "
-              "CVT login, report and Agent paths are appended automatically."),
+              "Source-specific report paths are appended automatically."),
     )
     parser.add_argument(
         "--cable-api-host",
@@ -557,7 +561,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cable-api-report-path",
         default="/cablevalidation/report/circuits",
-        help="Circuits report API path (default: /cablevalidation/report/circuits).",
+        help="Report API path (CVT default: /cablevalidation/report/circuits; LLDPQ: /lldp_results/export_json).",
     )
     parser.add_argument(
         "--cable-api-username",
@@ -996,7 +1000,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "With --cable-report, compare Circuit ID values already in the target "
-            "sheet and add a Tracking Status column: New, Existing, or Missing."
+            "sheet and track New/Existing. Full API snapshots remove absent links; other reports retain Missing."
         ),
     )
     parser.add_argument(
@@ -2025,8 +2029,8 @@ def resolve_source_settings(
     if require_input and transport == "file" and not file_path:
         raise ValueError("--source-transport file requires --source-file (or a legacy report file).")
     if source_type == "lldpq":
-        if api_url or (require_input and transport != "file"):
-            raise ValueError("LLDPQ currently supports source_transport=file only; API authentication is not implemented.")
+        if require_input and transport == "api" and not api_url:
+            raise ValueError("LLDPQ API requires --source-api-url (HTTP(S) base URL).")
         if getattr(args, "json_field_map", None) or getattr(args, "json_records_path", None):
             raise ValueError("LLDPQ uses its built-in adapter; do not set --json-field-map or --json-records-path.")
         if getattr(args, "refresh_agent_status", False):
@@ -2166,7 +2170,22 @@ def cvt_headers(args: argparse.Namespace) -> list[str]:
             headers.append(TRACKING_STATUS_HEADER)
     if INSTANCE_HEADER not in headers:
         headers.append(INSTANCE_HEADER)
-    return headers
+    return [h for h in headers if h not in CABLING_AUDIT_HEADERS] + CABLING_AUDIT_HEADERS
+
+
+def selected_import_headers(args: argparse.Namespace) -> list[str]:
+    """Diagnostics are tool-owned output, not JSON paths or optional source fields."""
+    headers = parse_columns(args.cvt_columns, cvt_headers(args), "--columns")
+    return [h for h in headers if h not in CABLING_AUDIT_HEADERS] + CABLING_AUDIT_HEADERS
+
+
+def reset_import_audit(values: list[list[Any]], updating: bool) -> list[list[Any]]:
+    headers = [h for h in values[0] if h not in CABLING_AUDIT_HEADERS]
+    table = project_columns(values, headers)
+    state = ["Pending", "Cabling evaluation pending"] if updating else [
+        "Skipped", "Import-only operation; Cabling not evaluated",
+    ]
+    return [headers + CABLING_AUDIT_HEADERS] + [row + state for row in table[1:]]
 
 
 def add_instance_column(values: list[list[Any]], instance_name: str | None) -> list[list[Any]]:
@@ -2386,18 +2405,18 @@ def cvt_endpoint_url(args: argparse.Namespace, path: str) -> str:
 
 
 def fetch_cable_api_document(args: argparse.Namespace) -> Any:
-    """CVT transport: authenticate and collect JSON without interpreting records."""
+    """Dispatch report transport without changing the source document format."""
     settings = resolve_source_settings(args)
-    if settings.source_type != "cvt":
-        raise ValueError("Only CVT API authentication is implemented; use a local LLDPQ report file.")
+    if settings.transport != "api":
+        raise ValueError("API collection requires source_transport=api.")
+    if settings.source_type == "lldpq":
+        return fetch_lldpq_api_document(args)
     password = os.getenv(args.cable_api_password_env)
     if not args.cable_api_username or not password:
         raise ValueError(
             "Set CABLE_API_USERNAME and CABLE_API_PASSWORD (or pass --cable-api-username "
             "and --cable-api-password-env) before importing from the cable API."
         )
-    if settings.transport != "api":
-        raise ValueError("API collection requires source_transport=api.")
     login_url = cvt_endpoint_url(args, args.cable_api_login_path)
     report_url = cvt_endpoint_url(args, args.cable_api_report_path)
     try:
@@ -2413,8 +2432,10 @@ def fetch_cable_api_document(args: argparse.Namespace) -> Any:
                 report_url,
                 verify=not args.cable_api_insecure_tls,
                 timeout=args.timeout,
+                allow_redirects=False,
             )
             report_response.raise_for_status()
+            validate_report_response(report_response)
             circuits = report_response.json()
     except RequestException as error:
         raise ValueError(f"Cable API request failed: {error}") from error
@@ -2423,11 +2444,75 @@ def fetch_cable_api_document(args: argparse.Namespace) -> Any:
     return circuits
 
 
-def load_cable_api_report(args: argparse.Namespace) -> list[list[Any]]:
+def fetch_lldpq_api_document(args: argparse.Namespace) -> Any:
+    """Read a public LLDPQ JSON export; do not send CVT credentials or cookies."""
+    path = args.cable_api_report_path
+    if path == "/cablevalidation/report/circuits":
+        path = "/lldp_results/export_json"
+    url = cvt_endpoint_url(args, path)
+    try:
+        with requests.Session() as session:
+            # Do not pick up ambient .netrc credentials or a Google-only proxy.
+            session.trust_env = False
+            response = session.get(
+                url, verify=not args.cable_api_insecure_tls,
+                timeout=args.timeout, allow_redirects=False,
+            )
+            if 300 <= response.status_code < 400:
+                raise ValueError(
+                    "LLDPQ API redirected instead of returning JSON; configure the direct "
+                    "export URL. LLDPQ API authentication is not implemented."
+                )
+            response.raise_for_status()
+            validate_report_response(response)
+            return response.json()
+    except RequestException as error:
+        raise ValueError(f"LLDPQ API request failed: {error}") from error
+    except ValueError as error:
+        raise ValueError(f"LLDPQ API did not return a valid JSON export: {error}") from error
+
+
+def validate_report_response(response: Any) -> None:
+    """Never interpret a redirect, partial HTTP response or paginated page as a snapshot."""
+    if response.status_code != 200 or "Content-Range" in response.headers or "next" in response.links:
+        raise RequestException(f"Incomplete report response (HTTP {response.status_code}); Import not updated.")
+
+
+def load_cable_api_report(args: argparse.Namespace, *, for_import: bool = True) -> list[list[Any]]:
+    args._full_api_snapshot = False
     settings = resolve_source_settings(args)
-    return normalize_report_values(
-        fetch_cable_api_document(args), SOURCE_ADAPTERS[settings.source_type](), args.include_healthy,
-    )
+    document = fetch_cable_api_document(args)
+    if settings.source_type == "cvt":
+        if not isinstance(document, list):
+            raise ValueError("CVT report must be an array of circuits.")
+        ids = set()
+        for index, row in enumerate(document, 1):
+            cid = row.get("circuit_id") if isinstance(row, dict) else None
+            if not isinstance(cid, str) or not cid.strip() or cid != cid.strip() or cid in ids:
+                raise ValueError(f"Invalid or duplicate CVT circuit_id at record {index}; Import not updated.")
+            if "status" not in row or (row["status"] is not None and not isinstance(row["status"], str)):
+                raise ValueError(f"Invalid CVT status at record {index}; Import not updated.")
+            if any(row.get(k) is not None and not isinstance(row[k], dict)
+                   for k in ("a_endpoint", "z_endpoint")):
+                raise ValueError(f"Invalid CVT endpoint at record {index}; Import not updated.")
+            ids.add(cid)
+    table = normalize_report_values(document, SOURCE_ADAPTERS[settings.source_type](), args.include_healthy)
+    if not for_import:
+        return table
+    if len(table) < 2:
+        raise ValueError("Empty API report; previous Import preserved.")
+    # Only known, unfiltered export endpoints are authoritative for disappearance.
+    paths = {"/cablevalidation/report/circuits"}
+    if settings.source_type == "lldpq":
+        paths.add("/lldp_results/export_json")  # the CVT default is translated by the transport
+    full_snapshot = args.include_healthy and args.cable_api_report_path.rstrip("/") in paths
+    if not full_snapshot and should_clear_cvt_on_start(args):
+        raise ValueError("Fresh start requires a full API report; previous Import preserved.")
+    if full_snapshot and getattr(args, "cvt_columns", None):
+        if "Circuit ID" not in selected_import_headers(args):
+            raise ValueError("Full API Import requires Circuit ID in --columns; previous Import preserved.")
+    args._full_api_snapshot = full_snapshot
+    return table
 
 
 def agent_timestamp(value: Any, timezone_name: str = DEFAULT_TIMEZONE) -> str:
@@ -2744,9 +2829,10 @@ def collect_bcm_status_for_cycle(
 
 
 def compare_report_to_existing(
-    report_values: list[list[Any]], existing_values: list[list[Any]]
+    report_values: list[list[Any]], existing_values: list[list[Any]], *, snapshot: bool = False,
+    missing_rows: list[list[Any]] | None = None,
 ) -> list[list[Any]]:
-    """Merge current and prior reports by Circuit ID, retaining resolved circuits."""
+    """Track by Circuit ID; authoritative snapshots keep disappeared circuits off-sheet."""
     existing_values = strip_timestamp_row(existing_values)
     report_headers, report_rows = report_values[0], report_values[1:]
     circuit_index = report_headers.index("Circuit ID")
@@ -2812,13 +2898,21 @@ def compare_report_to_existing(
         circuit_id = str(row[circuit_index])
         current_circuit_ids.add(circuit_id)
         old_row = existing_by_circuit.get(circuit_id)
+        if snapshot and old_row and old_row.get(TRACKING_STATUS_HEADER) in {
+            TRACKING_STATUS_MISSING, "Resolved", "已消失",
+        }:
+            old_row = None  # Reappearance after an observed absence starts a new streak.
         tracking_status = TRACKING_STATUS_EXISTING if old_row is not None else TRACKING_STATUS_NEW
         current_status = row[status_index] if status_index >= 0 and status_index < len(row) else ""
         result.append(output_row(row, tracking_status, next_status_cycles(old_row, current_status)))
 
-    for circuit_id, old_row in existing_by_circuit.items():
-        if circuit_id not in current_circuit_ids:
-            result.append(output_row(old_row, TRACKING_STATUS_MISSING, old_row.get(STATUS_CYCLES_HEADER, "")))
+    absent = missing_rows if snapshot else result
+    if absent is not None:
+        if snapshot:
+            absent.append(output_headers)
+        for circuit_id, old_row in existing_by_circuit.items():
+            if circuit_id not in current_circuit_ids:
+                absent.append(output_row(old_row, TRACKING_STATUS_MISSING, old_row.get(STATUS_CYCLES_HEADER, "")))
     return result
 
 
@@ -2842,10 +2936,21 @@ def join_present(*values: Any) -> str:
     return "; ".join(unique_values)
 
 
+def ber_exceeds_threshold(value: Any, threshold: Decimal) -> bool:
+    """Compare scientific notation exactly; missing/non-finite readings are not evidence."""
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return False
+    return number.is_finite() and number > threshold
+
+
 def issue_type(
     *reports: Any,
     port_statuses: tuple[Any, ...] = (),
     ber_statuses: tuple[Any, ...] = (),
+    effective_bers: tuple[Any, ...] = (),
+    symbol_bers: tuple[Any, ...] = (),
 ) -> str:
     """Classify raw CVT reports into remediation-friendly issue categories."""
     text = " ".join(str(report or "").casefold() for report in reports)
@@ -2863,11 +2968,17 @@ def issue_type(
     ):
         categories.append("Link Down")
     classification = "; ".join(categories) if categories else "Others"
-    has_poor_ber = any(
-        str(status or "").strip().casefold() == "poor"
-        for status in ber_statuses
+    has_abnormal_ber = any(
+        str(status or "").strip().casefold() not in {"", "good"}
+        and (
+            (index < len(effective_bers)
+             and ber_exceeds_threshold(effective_bers[index], Decimal("1.5E-12")))
+            or (index < len(symbol_bers)
+                and ber_exceeds_threshold(symbol_bers[index], Decimal("1.5E-254")))
+        )
+        for index, status in enumerate(ber_statuses)
     )
-    if classification in {"Bad Signal", "Others"} and has_poor_ber:
+    if classification in {"Bad Signal", "Others"} and has_abnormal_ber:
         return "PoorBER"
     return classification
 
@@ -2933,6 +3044,8 @@ def case_values_from_observations(
                 a_report, z_report,
                 port_statuses=(link.a.port_status, link.z.port_status),
                 ber_statuses=(link.a.ber_status, link.z.ber_status),
+                effective_bers=(link.a.effective_ber, link.z.effective_ber),
+                symbol_bers=(link.a.symbol_ber, link.z.symbol_ber),
             ),
             "Local SU Number": link.a.su, "Local Rack": link.a.rack,
             "Local RU": link.a.ru, "Local Device": link.a.node,
@@ -3311,6 +3424,14 @@ def normalize_whitelist_filter_type(value: Any) -> str:
     )
 
 
+class WhitelistFilters(dict):
+    """Keep rule provenance without changing the existing dict-of-sets contract."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.origins: dict[tuple[str, str], list[int]] = defaultdict(list)
+
+
 def whitelist_filters_from_sheet(
     values: list[list[Any]], instance_name: str = "",
 ) -> dict[str, set[str]]:
@@ -3337,7 +3458,7 @@ def whitelist_filters_from_sheet(
     instance_index = positions.get(INSTANCE_HEADER.casefold())
 
     current_instance = instance_name.strip().casefold()
-    filters: dict[str, set[str]] = {}
+    filters = WhitelistFilters()
     for row_number, row in enumerate(values[header_row_index + 1:], start=header_row_index + 2):
         instance_rule = (
             str(row[instance_index]).strip()
@@ -3381,6 +3502,7 @@ def whitelist_filters_from_sheet(
         )
         if rule:
             filters.setdefault(filter_type, set()).add(rule)
+            filters.origins[(filter_type, rule)].append(row_number)
     return filters
 
 
@@ -3785,8 +3907,10 @@ def cvt_su_whitelist_keys(
     return keys
 
 
-def signal_stats_note(value_for_header: Any, row: list[Any]) -> str:
-    """Render the useful A/Z optical and BER telemetry for a Link Down record."""
+def signal_stats_note(
+    value_for_header: Any, row: list[Any], *, include_temperature: bool = False,
+) -> str:
+    """Render A/Z optical and BER telemetry, plus temperature for anomalous ports."""
     fields = (
         ("RX Power", "RX Power Lanes (dBm)", "dBm"),
         ("TX Power", "TX Power Lanes (dBm)", "dBm"),
@@ -3801,9 +3925,17 @@ def signal_stats_note(value_for_header: Any, row: list[Any]) -> str:
             value = str(value_for_header(row, f"{side} {suffix}") or "").strip()
             if value:
                 stats[label] = f"{label}: {value}{unit if unit else ''}"
+        if include_temperature:
+            raw_temperature = value_for_header(row, f"{side} Module Temperature (C)")
+            temperature = "" if raw_temperature is None else str(raw_temperature).strip()
+            # Keep both endpoint labels even when the source has no temperature.
+            # Numeric zero is a real reading, not missing data.
+            stats["Module Temperature"] = (
+                f"Module Temperature: {temperature} °C" if temperature else "Module Temperature:"
+            )
         if stats:
             lines = [f"{side} side:"]
-            for label in ("RX Power", "TX Power"):
+            for label in ("RX Power", "TX Power", "Module Temperature"):
                 if label in stats:
                     lines.append(f"  {stats[label]}")
             ber_line = ", ".join(
@@ -3823,22 +3955,30 @@ def cvt_mismatch_note_updates_by_remediation_key(
     cvt_values: list[list[Any]],
     custom_nic_by_actual_port: dict[str, str] | None = None,
     port_mapping: dict[str, str] | None = None,
-) -> dict[tuple[str, str, str], str | None]:
-    """Return automatic operational Notes; discovered Z endpoints are separate columns."""
+) -> dict[tuple[str, str, str, str, str], str | None]:
+    """Return current Notes keyed by instance and complete expected A/Z endpoints."""
     if not cvt_values:
         return {}
+    cvt_values = normalize_instance_table(cvt_values)
     index_by_header = {header: index for index, header in enumerate(cvt_values[0])}
 
     def value(row: list[Any], header: str) -> str:
         index = index_by_header.get(header)
-        return str(row[index]).strip() if index is not None and index < len(row) else ""
+        raw = row[index] if index is not None and index < len(row) else None
+        return "" if raw is None else str(raw).strip()
 
-    note_updates: dict[tuple[str, str, str], str | None] = {}
+    note_updates: dict[tuple[str, str, str, str, str], str | None] = {}
     for row in cvt_values[1:]:
+        # Retained history must never supply diagnostics for a current link,
+        # even when it shares the same A endpoint (or the complete link key).
+        if value(row, "Tracking Status") in {TRACKING_STATUS_MISSING, "Resolved", "已消失"}:
+            continue
         instance = value(row, INSTANCE_HEADER)
         local_node = value(row, "A Node")
-        local_port = mapped_port_name(value(row, "A Port"), port_mapping)
-        if not local_node or not local_port:
+        local_port = str(mapped_port_name(value(row, "A Port"), port_mapping)).strip()
+        z_node = value(row, "Z Node")
+        z_port = str(mapped_port_name(value(row, "Z Port"), port_mapping)).strip()
+        if not all((local_node, local_port, z_node, z_port)):
             continue
         reports = f"{value(row, 'A Report')} {value(row, 'Z Report')}".casefold()
         link_down = any(marker in reports for marker in (
@@ -3849,14 +3989,14 @@ def cvt_mismatch_note_updates_by_remediation_key(
         ))
         note = ""
         if link_down or bad_signal:
-            note = signal_stats_note(value, row)
+            note = signal_stats_note(value, row, include_temperature="anomalous-port" in reports)
         recommended_action = join_present(
             value(row, "A Recommended Action"), value(row, "Z Recommended Action")
         )
         if recommended_action:
             note = "\n\n".join(part for part in (note, f"Recommended action:\n{recommended_action}") if part)
         # No new diagnostic/action means retain the previous useful Notes.
-        note_updates[(instance, local_node, local_port)] = note or None
+        note_updates[(instance, local_node, local_port, z_node, z_port)] = note or None
     return note_updates
 
 
@@ -3994,13 +4134,15 @@ def refresh_existing_remediation_rows(
     rows: list[list[Any]],
     eligible: Callable[[list[Any]], bool],
     latest_rows_by_key: dict[tuple[str, str, str], list[Any]],
+    current_rows_by_link: dict[tuple[str, str, str, str, str], list[Any]],
     latest_statuses: dict[tuple[str, str, str], str],
     latest_link_types: dict[tuple[str, str, str], str],
     source_rows: dict[tuple[str, str, str], Any],
-    note_updates: dict[tuple[str, str, str], str | None],
+    note_updates: dict[tuple[str, str, str, str, str], str | None],
     hw_issue_devices: set[str],
     timezone_name: str,
     reported_by: str = "CVT",
+    full_snapshot: bool = False,
 ) -> None:
     """Refresh active rows from the latest CVT snapshot before matching new faults."""
     idx = REMEDIATION_INDEX
@@ -4019,6 +4161,8 @@ def refresh_existing_remediation_rows(
         key = remediation_key(row)
         if key is None:
             continue
+        # Capture identity before the existing Pass refresh can change endpoints.
+        note_key = remediation_match_key(row)
         latest_status = latest_statuses.get(key, "")
         if str(row[idx["Reported by"]]).strip().casefold() != reported_by.casefold():
             if key in latest_rows_by_key:
@@ -4028,29 +4172,43 @@ def refresh_existing_remediation_rows(
             else:
                 row[idx["CVT"]] = latest_status
             continue
-        if key in source_rows:
-            row[idx["Source"]] = source_rows[key]
-        if key in latest_link_types:
-            row[idx["Link Type"]] = latest_link_types[key]
-        if latest_status.casefold() == "pass" and key in latest_rows_by_key:
-            latest_row = latest_rows_by_key[key]
+        workflow = str(row[idx["Status"]]).strip().casefold()
+        listed_hw = has_listed_node(row, hw_issue_devices)
+        latest_row = latest_rows_by_key.get(key)
+        if workflow == "hw issue" or listed_hw:
+            # A hardware ticket is device-wide. Only a current observation of
+            # this exact link can confirm recovery, not a Pass on a reused port.
+            latest_row = current_rows_by_link.get(note_key) if note_key else None
+            latest_status = str(latest_row[idx["CVT"]] or "").strip() if latest_row is not None else ""
+            if latest_row is not None:
+                for field in ("Source", "Link Type"):
+                    row[idx[field]] = latest_row[idx[field]]
+        elif (full_snapshot and latest_status.casefold() == "pass" and note_key and latest_row is not None
+                and remediation_match_key(latest_row) != note_key):
+            # Reusing an A port for a different Z endpoint is not evidence
+            # that the old physical link passed or its Case should close.
+            continue
+        else:
+            if key in source_rows:
+                row[idx["Source"]] = source_rows[key]
+            if key in latest_link_types:
+                row[idx["Link Type"]] = latest_link_types[key]
+        passed = latest_status.casefold() == "pass"
+        if passed and latest_row is not None:
             for field in pass_refresh_fields:
                 row[idx[field]] = latest_row[idx[field]]
         row[idx["CVT"]] = latest_status
-        if has_listed_node(row, hw_issue_devices):
-            row[idx["Status"]] = "HW Issue"
-        elif str(row[idx["Status"]]).strip().casefold() == "hw issue":
-            row[idx["Status"]] = "New"
-        if (
-            latest_status.casefold() == "pass"
-            and str(row[idx["Status"]]).strip().casefold() == "new"
-        ):
+        if passed and workflow in {"new", "hw issue"}:
             row[idx["Status"]] = "Closed"
             row[idx["Date Closed"]] = current_datetime(timezone_name)
+        elif not passed and listed_hw:
+            row[idx["Status"]] = "HW Issue"
+        elif workflow == "hw issue":
+            row[idx["Status"]] = "New"
         # The closing cycle retains the last diagnosis even if the Pass report
         # still carries telemetry/recommendations. Later Closed rows are frozen.
-        if str(row[idx["Status"]]).strip().casefold() != "closed" and key in note_updates:
-            row[idx["Notes"]] = merge_mismatch_note(row[idx["Notes"]], note_updates[key])
+        if str(row[idx["Status"]]).strip().casefold() != "closed" and note_key in note_updates:
+            row[idx["Notes"]] = merge_mismatch_note(row[idx["Notes"]], note_updates[note_key])
 
 
 def merge_active_cabling_case(
@@ -4081,13 +4239,6 @@ def merge_active_cabling_case(
         merged[idx["Status"]] = "HW Issue"
     elif str(merged[idx["Status"]]).strip().casefold() == "hw issue":
         merged[idx["Status"]] = "New"
-    if (
-        str(merged[idx["CVT"]]).casefold() == "pass"
-        and str(merged[idx["Reported by"]]).strip().casefold() == reported_by.casefold()
-        and str(merged[idx["Status"]]).strip().casefold() == "new"
-    ):
-        merged[idx["Status"]] = "Closed"
-        merged[idx["Date Closed"]] = current_datetime(timezone_name)
     merged[idx["CVT"]] = latest_status
     if str(merged[idx["Status"]]).strip().casefold() != "closed":
         merged[idx["Notes"]] = merge_mismatch_note(merged[idx["Notes"]], note_update)
@@ -4096,6 +4247,38 @@ def merge_active_cabling_case(
             current_datetime(timezone_name),
         )
     return merged
+
+
+def close_missing_lldpq_cases(
+    rows: list[list[Any]], observations: list[LinkObservation],
+    eligible: Callable[[list[Any]], bool], port_mapping: dict[str, str] | None,
+    timezone_name: str,
+) -> None:
+    """Close absent full link identities only after a fresh LLDPQ import succeeds."""
+    missing_keys, present_keys = set(), set()
+    for link in observations:
+        key = (
+            str(link.instance).strip(), str(link.a.node).strip(),
+            mapped_port_name(link.a.port, port_mapping), str(link.z.node).strip(),
+            mapped_port_name(link.z.port, port_mapping),
+        )
+        if not all(key[1:]):
+            continue
+        target = missing_keys if link.tracking_status == TRACKING_STATUS_MISSING else present_keys
+        target.add(key)
+    missing_keys.difference_update(present_keys)
+    idx = REMEDIATION_INDEX
+    closed_at = current_datetime(timezone_name)
+    for row in rows:
+        if not eligible(row) or str(row[idx["Reported by"]]).strip().casefold() != "lldpq":
+            continue
+        if remediation_match_key(row) not in missing_keys:
+            continue
+        row[idx["Status"]] = "Closed"
+        row[idx["Date Closed"]] = closed_at
+        row[idx["CVT"]] = TRACKING_STATUS_MISSING
+        reason = f"Automatically closed: link missing from successful LLDPQ report ({closed_at})"
+        row[idx["Notes"]] = "\n".join(part for part in (str(row[idx["Notes"]] or "").rstrip(), reason) if part)
 
 
 def upsert_remediation_values(
@@ -4116,6 +4299,9 @@ def upsert_remediation_values(
     bcm_host_patterns: list[str] | tuple[str, ...] | None = None,
     bcm_gate_stats: Counter[str] | None = None,
     reported_by: str = "CVT",
+    close_missing_lldpq: bool = False,
+    missing_lldpq_rows: list[list[Any]] | None = None,
+    full_snapshot: bool = False,
 ) -> list[list[Any]]:
     """Upsert Fail records by local device/port and preserve operator-maintained fields."""
     idx = REMEDIATION_INDEX
@@ -4123,13 +4309,19 @@ def upsert_remediation_values(
     hw_issue_fault_ids = hw_issue_fault_ids or {}
     whitelist_filters = whitelist_filters or {}
     observations = observations_from_import_table(cvt_values)
-    current_rows = map_remediation_ports(
+    new_case_rows = map_remediation_ports(
         case_values_from_observations(
             observations, min_cycles, include_warnings, timezone_name=timezone_name,
             reported_by=reported_by,
         ),
         port_mapping,
     )[1:]
+    # Debounce only new Case admission. Active matches must receive the latest
+    # fault details even when a status transition has reset Status Cycles.
+    new_case_keys = {
+        key for row in new_case_rows
+        if (key := remediation_match_key(row)) is not None
+    }
     latest_rows = map_remediation_ports(
         case_values_from_observations(
             observations, min_cycles, include_warnings, include_all_current=True,
@@ -4165,6 +4357,19 @@ def upsert_remediation_values(
             return False
         return include_closed or str(row[idx["Status"]]).strip().casefold() != "closed"
 
+    if close_missing_lldpq and reported_by.casefold() == "lldpq":
+        closure_observations = observations
+        historical_exclusions = set()
+        if missing_lldpq_rows and len(missing_lldpq_rows) > 1:
+            # Historical evidence is for closure and its whitelist gate only.
+            # Never expose it to Notes, case admission, or physical Source row lookups.
+            historical_exclusions = cvt_su_whitelist_keys(missing_lldpq_rows, whitelist_filters, port_mapping)
+            closure_observations = observations + observations_from_import_table(missing_lldpq_rows)
+        close_missing_lldpq_cases(
+            output_rows, closure_observations,
+            lambda row: eligible_existing_row(row) and remediation_key(row) not in historical_exclusions,
+            port_mapping, timezone_name,
+        )
     normalize_existing_remediation_metadata(output_rows, eligible_existing_row, reported_by)
     migrate_legacy_fault_ids(output_rows, eligible_existing_row, identifier, reported_by)
     # Refresh HW markers before a Pass can close/freeze the row. In particular,
@@ -4184,10 +4389,19 @@ def upsert_remediation_values(
         key: row for row in latest_rows
         if (key := remediation_key(row)) is not None
     }
+    current_rows_by_link = {}
+    for row in latest_rows:
+        link_key = remediation_match_key(row)
+        # Conflicting current observations are not confirmation of recovery.
+        if link_key and (
+            link_key not in current_rows_by_link or str(row[idx["CVT"]]).strip().casefold() != "pass"
+        ):
+            current_rows_by_link[link_key] = row
     refresh_existing_remediation_rows(
         output_rows,
         eligible_existing_row,
         latest_rows_by_key,
+        current_rows_by_link,
         latest_statuses,
         latest_link_types,
         source_rows,
@@ -4195,6 +4409,7 @@ def upsert_remediation_values(
         hw_issue_devices,
         timezone_name,
         reported_by,
+        full_snapshot,
     )
 
     # One active Case represents one physical link lifecycle. Issue Type changes
@@ -4207,7 +4422,10 @@ def upsert_remediation_values(
         if key:
             active_indices_by_key[key].append(index)
 
-    for current_row in current_rows:
+    eligible_statuses = {"Fail", "Warning"} if include_warnings else {"Fail"}
+    for current_row in latest_rows:
+        if current_row[idx["CVT"]] not in eligible_statuses:
+            continue
         match_key = remediation_match_key(current_row)
         local_key = remediation_key(current_row)
         if match_key is None or local_key is None:
@@ -4215,8 +4433,12 @@ def upsert_remediation_values(
         if is_whitelisted(current_row):
             continue
         merged = current_row.copy()
+        listed_hw = has_listed_node(current_row, hw_issue_devices)
+        case_status = current_rows_by_link[match_key][idx["CVT"]] if listed_hw else latest_statuses.get(local_key, "")
         active_indices = active_indices_by_key.get(match_key, [])
         if not active_indices:
+            if match_key not in new_case_keys:
+                continue
             bcm_decision = bcm_new_case_gate.get(match_key)
             if bcm_decision:
                 if bcm_gate_stats is not None:
@@ -4226,12 +4448,12 @@ def upsert_remediation_values(
             # No active Case represents this full A/Z link. Closed history is
             # retained and a new fault lifecycle receives a new NV ID.
             merged[idx["Fault ID"]] = next(identifier)
-            merged[idx["CVT"]] = latest_statuses.get(local_key, "")
-            if has_listed_node(merged, hw_issue_devices):
+            merged[idx["CVT"]] = case_status
+            if listed_hw:
                 merged[idx["Status"]] = "HW Issue"
-            if local_key in mismatch_note_updates:
+            if match_key in mismatch_note_updates:
                 merged[idx["Notes"]] = merge_mismatch_note(
-                    merged[idx["Notes"]], mismatch_note_updates[local_key]
+                    merged[idx["Notes"]], mismatch_note_updates[match_key]
                 )
             output_rows.append(merged)
             active_indices_by_key[match_key] = [len(output_rows) - 1]
@@ -4240,7 +4462,7 @@ def upsert_remediation_values(
         for active_index in active_indices:
             output_rows[active_index] = merge_active_cabling_case(
                 output_rows[active_index], current_row,
-                latest_statuses.get(local_key, ""), mismatch_note_updates.get(local_key),
+                case_status, mismatch_note_updates.get(match_key),
                 hw_issue_devices, timezone_name,
                 reported_by,
             )
@@ -4423,19 +4645,35 @@ def prepare_timestamp_row(
     return len(preview) > 1 and has_nonempty_header([preview[1]])
 
 
-def ensure_table_headers(service: Any, spreadsheet_id: str, sheet_name: str, headers: list[str]) -> None:
+def ensure_sheet_column_capacity(service: Any, spreadsheet_id: str, sheet_name: str, width: int) -> None:
+    """Grow the grid at its end, without shifting data, filters or manual columns."""
+    sheets = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id, fields="sheets.properties(sheetId,title,gridProperties.columnCount)",
+    ).execute().get("sheets", [])
+    props = next(s["properties"] for s in sheets if s["properties"]["title"] == sheet_name)
+    count = props["gridProperties"]["columnCount"]
+    if count < width:
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [{
+            "appendDimension": {"sheetId": props["sheetId"], "dimension": "COLUMNS", "length": width - count},
+        }]}).execute()
+
+
+def ensure_table_headers(service: Any, spreadsheet_id: str, sheet_name: str, headers: list[str],
+                         *, preserve_trailing: bool = False) -> None:
     """Write row-2 headers and clear stale trailing header cells from older schemas."""
     current = service.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id, range=f"{quoted_sheet_name(sheet_name)}!2:2"
     ).execute().get("values", [])
     current_headers = current[0] if current else []
     normalize_instance_headers(current_headers)  # Reject ambiguous ownership before writing.
-    if current_headers != headers:
+    if (current_headers[:len(headers)] if preserve_trailing else current_headers) != headers:
+        if len(headers) > len(current_headers) and any(h in headers for h in CABLING_AUDIT_HEADERS):
+            ensure_sheet_column_capacity(service, spreadsheet_id, sheet_name, len(headers))
         service.spreadsheets().values().update(
             spreadsheetId=spreadsheet_id, range=f"{quoted_sheet_name(sheet_name)}!A2", valueInputOption="RAW",
             body={"values": [headers]},
         ).execute()
-        if len(current_headers) > len(headers):
+        if not preserve_trailing and len(current_headers) > len(headers):
             first_stale = sheet_column_name(len(headers))
             last_stale = sheet_column_name(len(current_headers) - 1)
             service.spreadsheets().values().clear(
@@ -4456,13 +4694,31 @@ def build_sheets_service(credentials: Any, proxy_url: str | None, timeout: int) 
             ),
             cache_discovery=False,
         )
-    proxy = urlparse(proxy_url)
-    if proxy.scheme != "http" or not proxy.hostname:
-        raise ValueError("--google-proxy must be an HTTP URL, e.g. http://127.0.0.1:7890.")
+    proxy_error = (
+        "--google-proxy must be an http://, socks5:// or socks5h:// proxy URL "
+        "with a valid host and port (1-65535), without a path, query or fragment."
+    )
+    try:
+        proxy = urlparse(proxy_url)
+        port = proxy.port
+        if (
+            proxy.scheme not in {"http", "socks5", "socks5h"} or not proxy.hostname
+            or proxy.path not in {"", "/"} or proxy.params
+            or "?" in proxy_url or "#" in proxy_url or "\\" in proxy_url
+            or any(char.isspace() for char in proxy_url)
+            or proxy.netloc.endswith(":")
+            or (port is not None and not 1 <= port <= 65535)
+        ):
+            raise ValueError(proxy_error)
+    except ValueError:
+        # Do not echo a URL that may contain proxy credentials.
+        raise ValueError(proxy_error) from None
     proxy_info = httplib2.ProxyInfo(
-        proxy_type=httplib2.socks.PROXY_TYPE_HTTP,
+        proxy_type=(httplib2.socks.PROXY_TYPE_HTTP if proxy.scheme == "http"
+                    else httplib2.socks.PROXY_TYPE_SOCKS5),
         proxy_host=proxy.hostname,
-        proxy_port=proxy.port or 80,
+        proxy_port=port if port is not None else (80 if proxy.scheme == "http" else 1080),
+        proxy_rdns=proxy.scheme != "socks5",
         proxy_user=unquote(proxy.username) if proxy.username else None,
         proxy_pass=unquote(proxy.password) if proxy.password else None,
     )
@@ -4808,7 +5064,7 @@ def bounded_sheet_range(
 
 def cvt_table_range(args: argparse.Namespace, start_row: int | None = None) -> str:
     """Return the configured CVT table range without requesting unused ZZ columns."""
-    headers = parse_columns(args.cvt_columns, cvt_headers(args), "--columns")
+    headers = selected_import_headers(args)
     return bounded_sheet_range(args.cvt_sheet, len(headers), start_row)
 
 
@@ -5068,6 +5324,21 @@ def build_sparse_remediation_plan(
         live_sheet_row, live_row = live_entry
         old_status = row_value(initial_row, "Status")
         new_status = row_value(desired_row, "Status")
+        if str(new_status).strip().casefold() == "closed" and str(old_status).strip().casefold() != "closed":
+            reporter = str(row_value(initial_row, "Reported by")).strip().casefold()
+            strict_lifecycle = (
+                str(old_status).strip().casefold() == "hw issue"
+                or (reporter == "lldpq" and row_value(desired_row, "CVT") == TRACKING_STATUS_MISSING)
+            )
+            if (str(row_value(live_row, "Reported by")).strip().casefold() != reporter
+                    or remediation_match_key(live_row) != remediation_match_key(initial_row)
+                    or (strict_lifecycle and (
+                        row_value(live_row, "Status") != old_status
+                        or row_value(live_row, "Date Closed") != row_value(initial_row, "Date Closed")
+                    ))):
+                # A concurrent edit revoked the identity, ownership or lifecycle used to close this Case.
+                concurrent_status_skips += 1
+                continue
         status_conflict = (
             new_status != old_status and row_value(live_row, "Status") != old_status
         )
@@ -5311,6 +5582,7 @@ def persist_cabling_values(
         )
         result.setdefault("concurrentStatusSkips", 0)
         result.setdefault("newRows", max(0, len(desired_values) - 1))
+        result["appendedFaultIds"] = [str(row[REMEDIATION_INDEX["Fault ID"]]) for row in desired_values[1:]]
         return result
 
     data, concurrent_status_skips, missing_row_skips, new_row_count = (
@@ -5334,6 +5606,14 @@ def persist_cabling_values(
     response["concurrentStatusSkips"] = concurrent_status_skips
     response["missingRowSkips"] = missing_row_skips
     response["newRows"] = new_row_count
+    live_ids = {str(row[REMEDIATION_INDEX["Fault ID"]]).strip()
+                for _, row in remediation_rows_with_sheet_numbers(live_raw, args.remediation_header_mapping)}
+    initial_count = len(remediation_rows_with_sheet_numbers(initial_raw, args.remediation_header_mapping))
+    response["appendedFaultIds"] = [
+        str(row[REMEDIATION_INDEX["Fault ID"]]).strip()
+        for row in desired_values[1 + initial_count:]
+        if str(row[REMEDIATION_INDEX["Fault ID"]]).strip() not in live_ids
+    ]
     return response
 
 
@@ -5509,7 +5789,11 @@ def build_cabling_event_plan(
                 original_issue = event_cell(original, "Issue Type") or record["issue_type"]
                 cvt_closed = (
                     managed_reporter(record["reported_by"]) is not None
-                    and record["cvt"].casefold() == "pass"
+                    and (
+                        record["cvt"].casefold() == "pass"
+                        or (record["reported_by"].casefold() == "lldpq"
+                            and record["cvt"] == TRACKING_STATUS_MISSING)
+                    )
                     and bool(record["date_closed"])
                 )
                 append_rows.append(event_row(
@@ -7453,9 +7737,12 @@ class CablingPolicy:
     timezone_name: str = DEFAULT_TIMEZONE
     bcm_host_patterns: tuple[str, ...] = DEFAULT_BCM_HOST_PATTERNS
     reported_by: str = "CVT"
+    close_missing_lldpq: bool = False
+    missing_lldpq_rows: list[list[Any]] | None = None
+    full_snapshot: bool = False
 
     @classmethod
-    def from_args(cls, args: argparse.Namespace) -> CablingPolicy:
+    def from_args(cls, args: argparse.Namespace, family: str | None = None) -> CablingPolicy:
         patterns = getattr(args, "bcm_host_patterns", None)
         return cls(
             min_cycles=args.min_cycles, include_warnings=args.include_warnings,
@@ -7463,6 +7750,9 @@ class CablingPolicy:
             fault_id_start=args.fault_id_start, timezone_name=args.timezone_name,
             bcm_host_patterns=tuple(DEFAULT_BCM_HOST_PATTERNS if patterns is None else patterns),
             reported_by=source_reporter(args),
+            close_missing_lldpq=getattr(args, "_lldpq_import_succeeded", False),
+            missing_lldpq_rows=getattr(args, "_missing_lldpq_rows", None) if family != "ib" else None,
+            full_snapshot=getattr(args, "_full_api_snapshot", False),
         )
 
 
@@ -7484,6 +7774,223 @@ class CablingUpdatePlan:
 
     values: list[list[Any]]
     bcm_gate_stats: Counter[str]
+
+
+@dataclass
+class CablingDiagnostic:
+    result: str
+    reason: str
+    planned_ids: tuple[str, ...] = ()
+
+
+def cabling_audit_key(headers: list[Any], row: list[Any]) -> tuple[str, ...]:
+    """Identity plus report revision; never attach reasons by mutable row number."""
+    positions = {h: i for i, h in enumerate(normalize_instance_headers(headers))}
+    return tuple(str(row[positions[h]]) if h in positions and positions[h] < len(row) else ""
+                 for h in ("Circuit ID", INSTANCE_HEADER, "A Node", "A Port", "Z Node", "Z Port",
+                           "Status", STATUS_CYCLES_HEADER, TRACKING_STATUS_HEADER,
+                           "A Report", "Z Report"))
+
+
+def whitelist_diagnostic_reasons(
+    link: LinkObservation, row: list[Any], filters: dict[str, set[str]],
+) -> list[str]:
+    candidates = {
+        WHITELIST_FILTER_DEVICE: remediation_nodes(row),
+        WHITELIST_FILTER_ERROR: (str(row[REMEDIATION_INDEX["Error"]]),),
+        WHITELIST_FILTER_A_SU: (str(link.a.su),),
+        WHITELIST_FILTER_Z_SU: (str(link.z.su),),
+    }
+    reasons = []
+    for kind, rules in filters.items():
+        for rule in sorted(rules):
+            matched = [v for v in candidates.get(kind, ()) if v and whitelist_rule_matches(v, rule)]
+            if matched:
+                rows = getattr(filters, "origins", {}).get((kind, rule), [])
+                location = f" (row {', '.join(map(str, rows))})" if rows else ""
+                reasons.append(f"Whitelist{location}: {kind} = {rule}; matched {', '.join(matched)}")
+    return reasons
+
+
+def explain_cabling_plan(
+    snapshot: CablingSnapshot, policy: CablingPolicy, references: CablingReferences,
+    desired: list[list[Any]],
+) -> dict[tuple[str, ...], CablingDiagnostic]:
+    """Explain the existing policy without making admission decisions or consuming IDs."""
+    table = normalize_instance_table(snapshot.observations)
+    links = observations_from_import_table(table)
+    existing = prepare_existing_remediation_rows(snapshot.existing_cases, references.port_mapping)
+    before: dict[Any, list[list[Any]]] = defaultdict(list)
+    after: dict[Any, list[list[Any]]] = defaultdict(list)
+    idx = REMEDIATION_INDEX
+    for row in existing:
+        before[remediation_match_key(row)].append(row)
+    for row in desired[1:]:
+        after[remediation_match_key(row)].append(row)
+    bcm = bcm_new_case_gate_by_link(table, references.bcm_statuses,
+                                   references.port_mapping, policy.bcm_host_patterns)
+    selected_patterns = compile_bcm_host_patterns(policy.bcm_host_patterns)
+    diagnostics = {}
+    for raw, link in zip(table[1:], links):
+        if not link.circuit_id:
+            continue
+        audit_key = cabling_audit_key(table[0], raw)
+        if policy.instance_name and link.instance != policy.instance_name:
+            continue
+        if link.tracking_status in {TRACKING_STATUS_MISSING, "Resolved", "已消失"}:
+            diagnostics[audit_key] = CablingDiagnostic(
+                "Skipped", f"Tracking Status = {link.tracking_status}; no new Case"
+                + ("; LLDPQ missing closure evaluated separately" if policy.close_missing_lldpq else ""),
+            )
+            continue
+        row = map_remediation_ports(case_values_from_observations(
+            [link], include_all_current=True, reported_by=policy.reported_by,
+            timezone_name=policy.timezone_name,
+        ), references.port_mapping)[1]
+        key = remediation_match_key(row)
+        active = [r for r in before.get(key, []) if str(r[idx["Status"]]).strip().casefold() != "closed"] if key else []
+        whitelist = whitelist_diagnostic_reasons(link, row, references.whitelist_filters)
+        if active:
+            ids = ", ".join(str(r[idx["Fault ID"]]) for r in active)
+            diagnostics[audit_key] = CablingDiagnostic(
+                "Filtered" if whitelist else "Existing",
+                " | ".join(whitelist + [f"Matched active case {ids}; no new Case"]),
+            )
+            continue
+        reasons = []
+        result = "Skipped"
+        if link.status == "Warning" and not policy.include_warnings:
+            reasons.append("Warning inclusion disabled")
+        elif link.status not in {"Fail", "Warning"}:
+            reasons.append(f"Status = {link.status or 'empty'}; no new Case")
+        if key is None:
+            reasons.append("Missing endpoint identity (A/Z Node/Port)")
+        if link.status in {"Fail", "Warning"}:
+            if link.status_cycles < policy.min_cycles:
+                reasons.append(f"Status Cycles {link.status_cycles} < min_cycles {policy.min_cycles}")
+                if not reasons[:-1]:
+                    result = "Pending"
+            if whitelist:
+                reasons.extend(whitelist)
+                result = "Filtered"
+            decision = bcm.get(key)
+            if decision not in {None, "allowed", "bypassed"}:
+                for ep in (link.a, link.z):
+                    host = normalize_bcm_hostname(ep.node)
+                    if str(ep.node_type).casefold() != "host" or not any(p.search(host) for p in selected_patterns):
+                        continue
+                    status = (references.bcm_statuses or {}).get(host)
+                    if not status or not str(status).strip():
+                        reasons.append(f"BCM: host {host} not found or status unavailable")
+                    elif str(status).strip().casefold() != "up":
+                        reasons.append(f"BCM: host {host} status = {status}")
+                result = "Filtered"
+        if reasons:
+            diagnostics[audit_key] = CablingDiagnostic(result, " | ".join(reasons))
+            continue
+        old_ids = {str(r[idx["Fault ID"]]) for r in before.get(key, [])}
+        created = tuple(str(r[idx["Fault ID"]]) for r in after.get(key, [])
+                        if str(r[idx["Fault ID"]]) not in old_ids)
+        diagnostics[audit_key] = CablingDiagnostic(
+            "Pending", "Cabling write pending" if created else "No Case planned; inspect runner logs", created,
+        )
+    return diagnostics
+
+
+def finish_cabling_diagnostics(
+    diagnostics: dict[tuple[str, ...], CablingDiagnostic], result: dict[str, Any] | None,
+    failed: bool = False,
+) -> None:
+    confirmed = set((result or {}).get("appendedFaultIds", []))
+    for item in diagnostics.values():
+        if failed and (item.planned_ids or item.result == "Existing"):
+            item.result, item.reason = "Error", "Cabling write failed; outcome unconfirmed, see runner logs"
+        elif item.planned_ids:
+            if all(fault_id in confirmed for fault_id in item.planned_ids):
+                item.result, item.reason = "Added", "Created " + ", ".join(item.planned_ids)
+            else:
+                item.result, item.reason = "Pending", "New Case not confirmed (possible concurrent ID conflict); retry next cycle"
+        elif item.result == "Existing" and result and (
+            result.get("missingRowSkips") or result.get("concurrentStatusSkips")
+        ):
+            item.reason += "; concurrent edits detected in target, some updates may have been skipped"
+
+
+def write_cabling_diagnostics(
+    service: Any, args: argparse.Namespace, current_raw: list[list[Any]] | None = None,
+) -> None:
+    """Re-read identities before writing only the two tool-owned diagnostic columns."""
+    state = getattr(args, "_cabling_audit", None)
+    if state is None:
+        return
+    repository = GoogleSheetsRepository(service, args.spreadsheet_id)
+    raw = current_raw if current_raw is not None else repository.read(
+        bounded_sheet_range(args.cvt_sheet, state["width"])
+    )
+    table = strip_timestamp_row(raw)
+    if not table or any(h not in table[0] for h in CABLING_AUDIT_HEADERS):
+        raise ValueError("Import diagnostic headers changed during Cabling update")
+    start = 3 if raw and is_timestamp_row(raw[0], IMPORT_TIMESTAMP_PREFIX) else 2
+    counts: Counter[str] = Counter()
+    data = []
+    for header, field_name in zip(CABLING_AUDIT_HEADERS, ("result", "reason")):
+        column = table[0].index(header)
+        old, new = [], []
+        for row in table[1:]:
+            previous = row[column] if column < len(row) else ""
+            item = state["items"].get(cabling_audit_key(table[0], row))
+            old.append([previous])
+            new.append([getattr(item, field_name) if item else previous])
+            if item and field_name == "result":
+                counts[item.result] += 1
+        for change in table_value_delta(args.cvt_sheet, old, new, 1, start):
+            change["range"] = re.sub(r"!A(\d+):A(\d+)$",
+                lambda m: f"!{sheet_column_name(column)}{m[1]}:{sheet_column_name(column)}{m[2]}", change["range"])
+            data.append(change)
+    persist_value_delta(repository, data, "RAW")
+    LOGGER.info("Cabling admission summary instance=%s sheet=%s counts=%s",
+                getattr(args, "instance_name", "") or "single", args.cvt_sheet, dict(counts))
+
+
+def start_cabling_diagnostics(
+    service: Any, args: argparse.Namespace, targets: list[tuple[str | None, str]],
+) -> None:
+    """Upgrade old Import headers in-place, reset stale outcomes, cover disabled targets."""
+    repository = GoogleSheetsRepository(service, args.spreadsheet_id)
+    preview = repository.read(f"{quoted_sheet_name(args.cvt_sheet)}!1:2")
+    header_row = 2 if preview and is_timestamp_row(preview[0], IMPORT_TIMESTAMP_PREFIX) else 1
+    if len(preview) < header_row or "Circuit ID" not in preview[header_row - 1]:
+        raise ValueError("Import must contain Circuit ID before Cabling diagnostics can be written")
+    headers = list(preview[header_row - 1])
+    if any(headers.count(h) > 1 for h in CABLING_AUDIT_HEADERS):
+        raise ValueError("Duplicate Cabling diagnostic columns in Import")
+    missing = [h for h in CABLING_AUDIT_HEADERS if h not in headers]
+    if missing:
+        ensure_sheet_column_capacity(service, args.spreadsheet_id, args.cvt_sheet, len(headers) + len(missing))
+        repository.update(f"{quoted_sheet_name(args.cvt_sheet)}!{sheet_column_name(len(headers))}{header_row}",
+                          [missing], "RAW")
+        headers.extend(missing)
+    raw = repository.read(bounded_sheet_range(args.cvt_sheet, len(headers)))
+    table = strip_timestamp_row(raw)
+    items = {}
+    for row in table[1:]:
+        positions = dict(zip(table[0], row))
+        if not positions.get("Circuit ID"):
+            continue  # Only manual columns may remain on a pruned row.
+        family = protocol_family(positions.get("Protocol", ""))
+        available = any(f is None or f == family for f, _ in targets)
+        item = CablingDiagnostic("Pending", "Cabling evaluation pending") if available else CablingDiagnostic(
+            "Skipped", f"{family.upper()} Cabling target not configured",
+        )
+        owner = str(getattr(args, "instance_name", "") or "")
+        if owner and str(positions.get(INSTANCE_HEADER, "")) != owner:
+            continue
+        items[cabling_audit_key(table[0], row)] = item
+    args._cabling_audit = {"items": items, "width": len(headers)}
+    cache = getattr(args, "_instance_read_cache", None)
+    if cache is not None:
+        cache[("import", cvt_table_range(args))] = raw
+    write_cabling_diagnostics(service, args, current_raw=raw)
 
 
 def read_cabling_snapshot(
@@ -7528,6 +8035,9 @@ def plan_cabling_update(
         bcm_host_patterns=policy.bcm_host_patterns,
         bcm_gate_stats=bcm_gate_stats,
         reported_by=policy.reported_by,
+        close_missing_lldpq=policy.close_missing_lldpq,
+        missing_lldpq_rows=policy.missing_lldpq_rows,
+        full_snapshot=policy.full_snapshot,
     )
     return CablingUpdatePlan(values, bcm_gate_stats)
 
@@ -7567,7 +8077,8 @@ def refresh_remediation(
         custom_nics, port_mapping, hw_devices, hw_fault_ids, whitelist_filters,
         bcm_host_statuses,
     )
-    plan = plan_cabling_update(snapshot, CablingPolicy.from_args(args), references, identifier)
+    policy = CablingPolicy.from_args(args, family)
+    plan = plan_cabling_update(snapshot, policy, references, identifier)
     values, bcm_gate_stats = plan.values, plan.bcm_gate_stats
     if bcm_host_statuses is not None:
         LOGGER.info(
@@ -7586,14 +8097,22 @@ def refresh_remediation(
     # An empty current fault report must never overwrite historical records.
     if len(values) == 1 and len(snapshot.existing_cases) > 1:
         return None
-    result = sparse_remediation_update(
-        service,
-        args,
-        snapshot.existing_raw,
-        values,
-        selected_canonical,
-        selected_headers,
-    )
+    audit = getattr(args, "_cabling_audit", None)
+    diagnostics = explain_cabling_plan(
+        snapshot, policy, references, values,
+    ) if audit is not None else {}
+    try:
+        result = sparse_remediation_update(
+            service, args, snapshot.existing_raw, values, selected_canonical, selected_headers,
+        )
+    except Exception:
+        finish_cabling_diagnostics(diagnostics, None, failed=True)
+        if audit is not None:
+            audit["items"].update(diagnostics)
+        raise
+    finish_cabling_diagnostics(diagnostics, result)
+    if audit is not None:
+        audit["items"].update(diagnostics)
     if getattr(args, "enable_cabling_events", False):
         with timed_step(
             "cabling_events",
@@ -7698,6 +8217,8 @@ def cvt_sum_fail_bucket(row: list[Any], positions: dict[str, int]) -> str:
         cell("Z Report"),
         port_statuses=(cell("A Port Status"), cell("Z Port Status")),
         ber_statuses=(cell("A BER Status"), cell("Z BER Status")),
+        effective_bers=(cell("A Effective BER"), cell("Z Effective BER")),
+        symbol_bers=(cell("A Symbol BER"), cell("Z Symbol BER")),
     )
     categories = {
         value.strip().casefold()
@@ -7884,7 +8405,7 @@ def load_cvt_sum_source(args: argparse.Namespace) -> list[list[Any]]:
         )
     scoped = copy.copy(args)
     scoped.include_healthy = True
-    return load_cable_api_report(scoped)
+    return load_cable_api_report(scoped, for_import=False)
 
 
 def has_non_summary_work(args: argparse.Namespace) -> bool:
@@ -8150,23 +8671,39 @@ def refresh_remediation_targets(
     bcm_host_statuses: dict[str, str] | None = None,
 ) -> list[tuple[str, dict[str, Any] | None]]:
     """Refresh all configured protocol Cabling sheets with one shared Fault ID sequence."""
-    identifier = shared_fault_id_generator(service, args, remediation_targets)
+    start_cabling_diagnostics(service, args, remediation_targets)
     results: list[tuple[str, dict[str, Any] | None]] = []
-    for family, sheet_name in remediation_targets:
-        scoped = cabling_args(args, sheet_name)
-        with timed_step(
-            "cabling_update",
-            instance=getattr(args, "instance_name", "") or "single",
-            sheet=sheet_name,
-            protocol=family or "all",
-        ):
-            result = refresh_remediation(
-                service, scoped, include_ai=False, family=family,
-                identifier=identifier,
-                remediation_device_sets=remediation_device_sets,
-                bcm_host_statuses=bcm_host_statuses,
-            )
-        results.append((sheet_name, result))
+    failed = False
+    try:
+        identifier = shared_fault_id_generator(service, args, remediation_targets) if remediation_targets else None
+        for family, sheet_name in remediation_targets:
+            scoped = cabling_args(args, sheet_name)
+            with timed_step(
+                "cabling_update",
+                instance=getattr(args, "instance_name", "") or "single",
+                sheet=sheet_name,
+                protocol=family or "all",
+            ):
+                result = refresh_remediation(
+                    service, scoped, include_ai=False, family=family,
+                    identifier=identifier,
+                    remediation_device_sets=remediation_device_sets,
+                    bcm_host_statuses=bcm_host_statuses,
+                )
+            results.append((sheet_name, result))
+    except Exception:
+        failed = True
+        for item in args._cabling_audit["items"].values():
+            if item.reason == "Cabling evaluation pending":
+                item.result, item.reason = "Error", "Cabling evaluation interrupted; see runner logs"
+        raise
+    finally:
+        try:
+            write_cabling_diagnostics(service, args)
+        except Exception:
+            if not failed:
+                raise
+            LOGGER.exception("Could not publish Cabling diagnostics; prior Pending values may remain")
     return results
 
 
@@ -8259,11 +8796,12 @@ def prepare_cvt_import_sheet(service: Any, args: argparse.Namespace) -> str:
             service, args.spreadsheet_id, args.cvt_sheet, IMPORT_TIMESTAMP_PREFIX,
             timezone_name=args.timezone_name,
         )
-        headers = parse_columns(args.cvt_columns, cvt_headers(args), "--columns")
+        headers = selected_import_headers(args)
         ensure_cvt_node_type_columns(service, args, headers)
-        ensure_table_headers(service, args.spreadsheet_id, args.cvt_sheet, headers)
+        ensure_table_headers(service, args.spreadsheet_id, args.cvt_sheet, headers,
+                             preserve_trailing=getattr(args, "_full_api_snapshot", False))
         args.data_start_row = 3 if header_exists else 2
-        if should_clear_cvt_on_start(args):
+        if should_clear_cvt_on_start(args) and not getattr(args, "_full_api_snapshot", False):
             GoogleSheetsRepository(service, args.spreadsheet_id).clear(cvt_table_range(args, 3))
             LOGGER.info("Fresh start cleared CVT data sheet=%s", args.cvt_sheet)
     return args.cvt_sheet
@@ -8273,20 +8811,36 @@ def prepare_cvt_import_sheet(service: Any, args: argparse.Namespace) -> str:
 class ImportUpdatePlan:
     target_range: str
     values: list[list[Any]]
+    missing_lldpq_rows: list[list[Any]] | None = None
 
 
 def plan_cvt_import(
     args: argparse.Namespace, values: list[list[Any]], existing_values: list[list[Any]],
 ) -> ImportUpdatePlan:
     """Compute tracking/cycles and projection without reading or writing Sheets."""
+    snapshot = getattr(args, "_full_api_snapshot", False)
+    missing = [] if snapshot and source_reporter(args) == "LLDPQ" and args.refresh_remediation else None
     if args.compare_existing:
-        values = compare_report_to_existing(values, existing_values)
+        if snapshot:
+            old = strip_timestamp_row(existing_values)
+            if old and INSTANCE_HEADER in old[0]:
+                owner = old[0].index(INSTANCE_HEADER)
+                expected = getattr(args, "instance_name", "") or ""
+                if any(len(row) > owner and str(row[owner] or "").strip() not in {"", expected}
+                       for row in old[1:]):
+                    raise ValueError("Import contains other instances; refusing to replace its data.")
+            if should_clear_cvt_on_start(args):
+                existing_values = []  # Reset cycles, but don't clear the sheet before the write.
+        values = compare_report_to_existing(values, existing_values, snapshot=snapshot, missing_rows=missing)
         values = add_instance_column(values, getattr(args, "instance_name", None))
+        if missing:
+            missing = add_instance_column(missing, getattr(args, "instance_name", None))
     if has_import_report(args):
+        values = reset_import_audit(values, bool(args.refresh_remediation or args.remediation_from_cvt))
         values = project_columns(
-            values, parse_columns(args.cvt_columns, cvt_headers(args), "--columns")
+            values, selected_import_headers(args)
         )[1:]
-    return ImportUpdatePlan(f"{args.cvt_sheet}!A3", values)
+    return ImportUpdatePlan(f"{args.cvt_sheet}!A3", values, missing)
 
 
 def write_cvt_import(
@@ -8305,7 +8859,7 @@ def write_cvt_import(
         plan = plan_cvt_import(args, values, existing_values)
     with timed_step("cvt_sheet_write", instance=instance, sheet=args.cvt_sheet, rows=len(plan.values)):
         if args.compare_existing and has_import_report(args):
-            width = len(parse_columns(args.cvt_columns, cvt_headers(args), "--columns"))
+            width = len(selected_import_headers(args))
             previous = strip_timestamp_row(existing_values)
             delta = table_value_delta(args.cvt_sheet, previous[1:], plan.values, width)
             # A heavily changed/reordered table may be cheaper as one rectangle.
@@ -8316,6 +8870,14 @@ def write_cvt_import(
             if len(json.dumps(delta)) > len(json.dumps(dense)):
                 delta = dense
             result = persist_value_delta(repository, delta, args.value_input_option)
+            old_count = max(0, len(previous) - 1)
+            if getattr(args, "_full_api_snapshot", False) and old_count > len(plan.values):
+                # Delta and dense writes both stop at the last desired row. Clear
+                # only leftover managed values, after the new body write succeeds.
+                first = 3 + len(plan.values)
+                last = 2 + old_count
+                repository.clear(f"{quoted_sheet_name(args.cvt_sheet)}!A{first}:{sheet_column_name(width - 1)}{last}")
+                LOGGER.info("Cleared trailing Import data sheet=%s rows=%d", args.cvt_sheet, last - first + 1)
             result["updatedRange"] = f"{args.cvt_sheet} sparse update"
             LOGGER.info(
                 "Import write plan sheet=%s full_cells=%s sent_cells=%s "
@@ -8327,6 +8889,7 @@ def write_cvt_import(
             )
         else:
             result = repository.update(plan.target_range, plan.values, args.value_input_option)
+    args._missing_lldpq_rows = plan.missing_lldpq_rows
     return result, plan.target_range
 
 
@@ -8346,9 +8909,14 @@ def refresh_auxiliary_status(
 
 
 def run_single_instance(args: argparse.Namespace) -> int:
+    # Never carry a successful collection permit into another cycle/instance.
+    args._lldpq_import_succeeded = False
+    args._full_api_snapshot = False
+    args._missing_lldpq_rows = None
     args._cvt_sum_source_values = None
     args._inventory_locations = None
     args._instance_read_cache = {}
+    args._cabling_audit = None
     # Compose passes an empty string for an unset optional proxy; the AI client
     # expects None rather than an empty URL.
     args.ai_proxy = args.ai_proxy or None
@@ -8448,6 +9016,12 @@ def run_single_instance(args: argparse.Namespace) -> int:
             ))
         else:
             result, target_range = write_cvt_import(service, args, source_values)
+            args._lldpq_import_succeeded = (
+                source_values is not None and args.compare_existing
+                and resolve_source_settings(args).source_type == "lldpq"
+                and not args.failures_only
+                and (resolve_source_settings(args).transport == "file" or args._full_api_snapshot)
+            )
         if args.refresh_remediation:
             remediation_results.extend(refresh_remediation_targets(
                 service, args, remediation_targets, remediation_device_sets,
