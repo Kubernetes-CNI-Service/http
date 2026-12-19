@@ -24,43 +24,36 @@ summary 与绑定的主清单、IB 子清单。退出 0 或 2 都只取本次 `v
 缺声明、权限不符或运行中被调换时不应改 hosts。不要把父命令成功当作 hosts 已写。
 验证按[现场卡 TC-REAL-H4-ETC-HOSTS-001](../../test_cases/REAL_ENVIRONMENT.md#tc-real-h4-etc-hosts-001)。
 
-Docker 首次部署优先用参数化 `init` 原子生成私有配置；AIR mini 示例为：
+通用 Docker 容器首次部署通过宿主入口 `host-tools/deploy.sh` 完成（自动核验根目录 `SHA256SUMS`、操作员 UID 与双路径 `:ro` 制品挂载）：
 
 ```bash
-sudo ./infra/docker/deploy.sh init --project <project> --scope air --mini
-sudo ./infra/docker/deploy.sh doctor
+./host-tools/deploy.sh up --project-dir /path/to/<project> --deployment-scope prod
+./host-tools/deploy.sh load --deployment-scope prod --start-services --start-ztp-monitor
+./host-tools/deploy.sh status --json
 ```
 
-无 Internet 的目标服务器应在联网、同架构构建端先执行
-`sudo ./infra/docker/deploy.sh image-export /root/http-ztp-generic-<arch>`，并在项目电脑另行生成
-Docker upload release；需要 switch image、offline apps 或 firmware 时再生成 shared-artifact bundle。
-这些目录分别执行 `sha256sum --check SHA256SUMS`。目标端先由 upload installer verify/apply
-archive，再只执行一次 `docker load --input http-ztp-ubuntu-24.04.tar`，最后使用
-`image-metadata.json` 中的完整 image ID 执行 `deploy-preloaded`。不得手工解压到 live root。
-`build-export` 只是 `image-export` 的兼容别名；两者只生成 generic image 三件套，不改变服务容器
-生命周期。四类制品的完整流程见
-[《四类交付制品与 2026-12 部署流程》](../deployment/BUNDLE_WORKFLOWS.md)。
+无 Internet 的目标服务器先将预构建的 Ubuntu 24.04 `linux/amd64` 镜像包与同版代码目录整体传输至目标主机，执行 `sha256sum --check SHA256SUMS` 与 `docker load`，再使用 `host-tools/deploy.sh up --project-dir ...` 启动容器（不得手工向容器只读路径改写文件）。完整部署与 5 步旧树迁移流程见
+[《部署模式与受控发布》](../deployment/README.md)。
 
 ## 生命周期速查
 
-Monitor 运维入口是 `/monitor/monitor.html`。首次访问使用 `nvis` 或 `cumulus` 登录；页面后续
+Monitor 运维入口是 `/monitor/monitor.html`。首次访问使用 `nvis`（读写控制）或 `admin`（只读查看，旧 `cumulus` 网页账号在 `infra-setup.py --mgmt --apply` 时自动迁移为 `admin`）登录；页面后续
 刷新、采集、暂停和手工 ZTP 请求都在同一 `/monitor/` protection path 自动复用凭据，不再提示
 第二次登录，但 Apache 会继续认证每个控制请求。Native 使用
-`/usr/local/lib/http-ztp/control-auth.py rotate --user USER`，Docker 使用
-`infra/docker/deploy.sh rotate-auth USER` 轮换；不得把密码放入 argv、env、日志或项目文件。
+`/usr/local/lib/http-ztp/control-auth.py rotate --user USER` 轮换口令；不得把密码放入 argv、env、日志或项目文件。
 Basic HTTP 只允许位于隔离、ACL 保护的可信管理网。
 
-| 目标 | Native/systemd | Docker/Supervisor |
+| 目标 | Native/systemd | 通用 Docker（`host-tools/deploy.sh`） |
 |---|---|---|
-| 预检 | `11-load.py --dry-run` | `deploy.sh doctor` |
-| 首次在线激活 | `11-load.py --start-services ...` | `deploy.sh deploy`（已含 load/health）→ `status` |
-| 首次离线激活 | 同左，由统一 load 消费本地依赖 | `deploy.sh deploy-preloaded <IMAGE_ID>`（已含 load/health）→ `status` |
-| 没有 source write 且受管容器仍在运行（如 unload/失败恢复） | 重新运行统一 `11-load.py` | `deploy.sh load` → `health` / `status` |
-| Service IP 从接口 A 移到接口 B | 重新运行统一 `11-load.py` 并按 systemd 合同收敛 | 网络稳定且没有 source write 后执行 `deploy.sh reload-network` → `health` / `status` |
-| 健康与状态 | `run_vm_validation.py --full-systemd ...` | `deploy.sh health` / `status` |
-| 日志 | systemd/Apache/DHCP 与项目日志 | `deploy.sh logs` 和持久日志目录 |
-| 撤销本轮发布 | `13-unload.py` | `deploy.sh unload` |
-| 删除控制容器 | 不适用 | `deploy.sh down`（持久数据保留） |
+| 输入静态体检 / 全局体检 | `01-a-setup.py --validate <project>` / `tools/http-doctor.py` | `01-a-setup.py --validate <project>` / `deploy.sh status` |
+| 预检 | `11-load.py --dry-run --host-role=management-server ...` | `deploy.sh health` |
+| 首次启动与激活 | `11-load.py --host-role=management-server --start-services ...` | `deploy.sh up --project-dir <dir>` → `deploy.sh load --start-services` |
+| Native 现场轻量热修 | `sudo python3 tools/hotfix.py <文件...> -p <project>` | 重建或替换同版通用镜像后重新 `up` + `load` |
+| 项目全景备份 / 结项封存 | `sudo python3 tools/tar-for-download.py [-p <project>] [--stop-services]` | `deploy.sh archive [--stop-services] [-o <path>]` |
+| 健康与状态 | `tools/http-doctor.py --json` / `run_vm_validation.py --full-systemd ...` | `deploy.sh health --require-active` / `deploy.sh status --json` |
+| 日志 | systemd/Apache/DHCP 与项目日志 | `deploy.sh logs [--tail N] [-f]` |
+| 撤销本轮发布 | `13-unload.py --expect-project <project>` | `deploy.sh unload --expect-project <project>` |
+| 删除控制容器 | 不适用 | `deploy.sh down`（宿主项目数据完整保留） |
 
 命令中的脚本路径和完整参数以对应模块 README/`--help` 为准。不要跨列执行服务控制命令。
 Linux Native 管理服务器执行表中 `11-load.py` 时必须带
@@ -157,7 +150,7 @@ endpoint，或一个真实 endpoint 加一个合法标记；未知字符串、�
 的交换机状态页选择“配置同步”，或在管理服务器交互运行：
 
 ```bash
-sudo python3 ztp/manual-ztp.py <完整主机名> --replace-config --type prod
+sudo python3 ztp/manual-ztp.py <完整主机名> --replace-config --scope prod
 ```
 
 这个入口要拿代码树的部署锁 `.deployment.lock`：项目属于普通用户、用 sudo 运行 load 的方式（方式 A，见用户手册「两种运行方式」）
@@ -281,8 +274,8 @@ Supervisor 和服务日志，再决定是否重试。只读支持包入口是
 
 ## 只准备缺失 OS 镜像（不运行 load、升级或部署）
 
-先以管理员身份执行 `python3 tools/os-image-download.py --check --type eth`。缺省使用当前激活项目的
-`01-global.yaml` 和设备 CSV；可改用 `--project <目录>`，按 `--prod`、`--air` 或
+先以管理员身份执行 `sudo python3 tools/os-image-download.py --check --component-type eth`。缺省使用当前激活项目的
+`01-global.yaml` 和设备 CSV；可改用 `--project-dir <目录>`（或 `-p <项目>`），按 `--prod`、`--air`、`--deployment-scope` 或
 `--switch` 收窄，或显式 `--all-declared`。检查缺包会返回非零，但不会联网、创建暂存或改写镜像。
 ETH 包含传统 SPX 设备；独立 SPX 默认关闭，只在站点启用并声明其版本后单独准备。IB 只补合同能在同一
 `image/` 找到的阶段；不同落点和 IB/NVL 共名只报告，不自行移动或覆盖。
@@ -293,7 +286,7 @@ ETH 包含传统 SPX 设备；独立 SPX 默认关闭，只在站点启用并声
 如指定 `allowed_hosts`，它替换默认白名单，应包含所用来源和获准跳转的主机。
 
 有来源时去掉 `--check` 才做连通性、空间检查并获取；需要接受许可或登录的制品先自行取得，再执行
-`python3 tools/os-image-download.py --project <目录> --type <类型> --import <本地原名文件>`。
+`sudo python3 tools/os-image-download.py --project-dir <目录> --component-type <类型> --import <本地原名文件>`。
 两种方式使用同一部署锁。锁忙返回非零，已校验暂存按摘要保留；不要绕锁手动覆盖。
 共享镜像有额外硬链接时，检查和准备均拒绝，不自动删除别名。由管理员确认部署和下载均已停止，
 核实目标与暂存的身份和来源，仅清理已确认的冗余暂存名，恢复单链接后重试；不能确认时保留原件。

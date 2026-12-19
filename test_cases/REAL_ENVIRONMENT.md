@@ -237,8 +237,8 @@ IB 设备时执行。AIR 没有 IB 设备时该项记未执行，不得以 LOAD 
 这里保存不能在本机隔离测试中安全、真实地完成的验收案例。它们不是自动化回归的替代品；
 对应解析、事务和失败分支仍应在 `test_*.py` 中使用 fixture 自动覆盖。
 
-四类 bundle 的边界和 `2026-12-vb-gb300` 场景选择见
-[《四类交付制品与 2026-12 部署流程》](../docs/deployment/BUNDLE_WORKFLOWS.md)；下面只登记必须在
+部署模式、通用容器与迁移边界见
+[《部署模式与受控发布》](../docs/deployment/README.md)；下面只登记必须在
 Ubuntu、Docker、adapter、网络隔离或真实设备上取得的证据。
 
 ## TC-REAL-RUNNER-PREFLIGHT-001 — 操作系统 loopback 限制与选测早拒绝
@@ -4957,9 +4957,9 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
 - 清理删掉的历史不能恢复；需要回到开始前状态时，停采集、用开始前的 tar 备份恢复两个目录，再开采集。
 - 自动化映射：`test_writer_retention_workflow.ManualRunRetentionTests`、`test_writer_retention_workflow.ManualZtpRetentionWorkflowTests`、`test_writer_retention_workflow.CollectionCycleRetentionTests`；本机通过不代表真机通过。本卡 **NOT RUN / REAL_ENV REQUIRED**。
 
-## TC-REAL-N30-FINISH-001 — finish 只打锁定项目白名单与部署源码清单，容量与大包
+## TC-REAL-N30-FINISH-001 — finish 只打锁定项目白名单与部署源码清单，容量与大包（已于 v3.1.22 REQ27 退役，由 TC-REAL-V3122-HOTFIX-DOCTOR-DOWNLOAD-001 替代）
 
-- Case ID：`TC-REAL-N30-FINISH-001`；类型：real-environment / 容量 / 大包；状态：**NOT RUN / REAL_ENV REQUIRED**。
+- Case ID：`TC-REAL-N30-FINISH-001`；类型：real-environment / 容量 / 大包；状态：**RETIRED in v3.1.22（REQ27：`finish-project` 四件套已归档退役，结项停服封存、磁盘容量预检与 `archive-manifest.json` SHA-256 核验已统一并入 `tools/tar-for-download.py --stop-services`，现场验收以 `TC-REAL-V3122-HOTFIX-DOCTOR-DOWNLOAD-001` 为准）**。
 - 本机先决：`test_cases.test_finished_bundle`（`FinishedBundleWhitelistTests`）、`test_cases.test_finish_whitelist_workflow`、`test_cases.test_finish_project` 全绿。本机用例的容量不足是替换 `os.statvfs` 得来的，大包是 48 MiB 稀疏文件，GREEN 不等于现场验收。
 - 依据：指导 :475「逐路径白名单」、:476「分块读写与验包；计划阶段和真正写之前按受控目标算剩余空间（临时＋包＋必要副本），ENOSPC 与源变化 fail closed，清自己的临时文件，保旧 bundle」、:477「正式证明通过前手册保留「不要在现场用」」。
 - 前置条件：一次性 Ubuntu 管理 VM（Native），独立文件系统承载 `/var/lib/http-ztp-finish` 与 `TMPDIR`；代表性项目副本，不含真实秘密，含：几 GiB 的 `99-output-*`、一个 ≥1 GiB 的受管输入替身（如 `02-*.csv` 名字的大文件）、项目根 `.bin` 镜像、`cre.json` 替身、`.management-pubkeys` 及其列出的 `*.pub`、一个指向项目外的链接；仓库根有 `image/`、`apps/`、`firmware/` 与另一个 `DAY0-Prepare/<其它>` 项目。执行人 owner 或授权现场人员，验证 AI 只读核验。
@@ -5116,7 +5116,7 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 ### 步骤与预期
 
 1. **本机字面 `127.0.0.1` 浏览器转发与可选受管代理（C210 / C218）**：在操作员本机通过 `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8088:192.0.2.40:80 operator@bastion.example`（替换为实际服务 IPv4 与跳板）或 `tools/monitor-loopback-proxy.py` 打开 `monitor.html` 完成 Apache Basic 登录；核对三个 `/monitor/control/*` 响应含 `Cache-Control: no-store`，字面 `127.0.0.1` 同源控制请求可正常受理，`localhost` 或跨端口 Origin 被服务端拒绝。
-2. **`p2p/` 候选池选源与选定工作簿收据（I-021 / F12 / Risk D）**：在隔离项目中放置 `p2p/<workbook>.xlsx`，执行 `01-a-setup.py`、`sync-code.py` 或 `tar-for-upload.py` 及管理端 `11-load.py`；核对 `03-selected-p2p.json` 收据摘要一致、`99-output-p2p/<stem>-location.json` 生成且 Cumulus 描述补丁与 `d-hostname2mac.py` 严格绑定本轮输出目录。
+2. **`p2p/` 候选池选源与选定工作簿收据（I-021 / F12 / Risk D）**：在隔离项目中放置 `p2p/<workbook>.xlsx`，执行 `01-a-setup.py`、受控代码与项目目录交付及管理端 `11-load.py`；核对 `03-selected-p2p.json` 收据摘要一致、`99-output-p2p/<stem>-location.json` 生成且 Cumulus 描述补丁与 `d-hostname2mac.py` 严格绑定本轮输出目录。
 3. **三网络采集完成点 A/B、`04-device-aliases.csv` 与在线同步（.11 / .12）**：在获准采集窗口观察一轮 `cron.sh` → `post-collect.py`（ETH / IB / NVL），确认 `cron.lock` 在进入 `post-collect.py` 前释放、`<network>-status/latest-b.json` 与 `switch-status.py` 物理身份历史原子落盘、`04-device-aliases.csv` 手工段原字节不变；开启在线同步的隔离表仅消费 `latest-b.json` 与状态 JSON 且不重跑底层分析脚本。
 
 ### 证据、清理与风险
@@ -5124,12 +5124,12 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - 证据：脱敏后的响应头摘录、`03-selected-p2p.json` 与 `latest-b.json` 摘要、采集与同步日志时间戳及退出码；严禁留存真实凭据、`cre.json`、私网拓扑原表或客户敏感信息。
 - 清理与风险：本机转发进程验证后 Ctrl-C 退出；隔离项目试验结束后按既有 `02-unsetup.py` / 快照流程清理，不自动回滚已提交生产项目或交换机运行配置。
 
-## TC-REAL-V3117-LINK-STATUS-XLSX-BROWSER-001 — 三 Link 页问题并集、筛选与折叠解耦、独立 sessionStorage 及双 CSV / Switch Status 21 列全文本 XLSX 浏览器交互验证
+## TC-REAL-V3117-LINK-STATUS-XLSX-BROWSER-001 — 三 Link 页问题并集、筛选与折叠解耦、独立 sessionStorage 及双 CSV / Switch Status 22 列（分类 + 21 列）全文本 XLSX 浏览器交互验证
 
 ### 基本信息
 
 - Case ID：`TC-REAL-V3117-LINK-STATUS-XLSX-BROWSER-001`
-- 名称：IB / SPX / NVL 三 Link 页问题并集默认视图、筛选与折叠分离、独立 `sessionStorage`、10 分钟刷新、全量/问题双 CSV 下载，以及 Switch Status 5 态展示、Bringup 只读进度看板与 21 列全文本 XLSX 导出在真实浏览器与桌面表格软件中的交互核验。
+- 名称：IB / SPX / NVL 三 Link 页问题并集默认视图、筛选与折叠分离、独立 `sessionStorage`、10 分钟刷新、全量/问题双 CSV 下载，以及 Switch Status 5 态展示、Bringup 只读进度看板与 22 列（分类 + 21 列）全文本 XLSX 导出在真实浏览器与桌面表格软件中的交互核验。
 - 类型：real-environment / scenario（浏览器 DOM / `sessionStorage` / 文件下载与 Excel 打开验证）。状态：**NOT RUN / REAL_ENV REQUIRED**。
 - 对应需求或缺陷：`v3.1.17` `E1`（`R-010` / `I-061` / `I-062` / `N24` / `N68`）、`E4`（`R-018` + `R-022` 共享 5 态表）、`E2`（`R-009` Switch Status XLSX 导出）、`ARCH-A1`（`monitor/templates/*` 静态模板外置）与 `v3.1.20` `BU2`（Bringup 只读进度看板）；遵循 `R21-4` 不在单元测试门禁引入无头浏览器引擎。
 - 自动化文件与测试方法：`test_cases/test_v3121_monitor_link_status_xlsx.py`、`test_cases/test_v3121_monitor_tpl_extract.py`、`test_cases/test_v3121_retention_168h.py`（覆盖注入 JSON 数据结构、纯逻辑筛选/NEW/Flapping 计算及独立 Python XML/ZIP 读取器校验 XLSX 单元格类型与防公式注入；真实浏览器 DOM 渲染、会话存储与 Excel 打开体验由本卡验收）。
@@ -5153,7 +5153,7 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 1. **三 Link 页默认问题并集与 `sessionStorage` 隔离核验**：打开 `/monitor/monitor.html` 依次切到 `IB Link`（`ibl`）、`SPX Link`（`spx`）、`NVLink`（`nvl`）：核对初始模式均为 `problems`，`IB`/`SPX` 默认激活 `down`、`ber`（`> 15E-255`）、`flap`（24h 内最早有效快照增量换算事件 `>= 2`）、`temp` 四项问题按钮，`NVLink` 默认激活 `down`、`ber`、`flap` 三项按钮；核对 `NEW` 徽章仅标记相对最近一次有效同域快照新增的链路（无历史时 `new=0`）。在 `IB Link` 取消 `temp` 并切换 `NEW` 徽章筛选，按 `F5` 刷新并检查浏览器开发者工具 `Application -> Session Storage` 中 `network-monitor:link-ui:ibl`、`network-monitor:link-ui:spx`、`network-monitor:link-ui:nvl` 三键：确认 `IB Link` 状态完整恢复，而切换到 `SPX Link` 与 `NVLink` 仍保持各自独立状态不串改；核对三 Link 页 Auto-Refresh 默认周期为 10 分钟（可在 `1～60` 分钟调整），且不影响 `ZTP Status` / `Switch Status` 原 15 秒刷新设置（`network-monitor:auto-refresh-v3117-migrated`）。
 2. **筛选与折叠严格分离及 `B4` 无问题绿标核验**：在任一有数据的 Link 页记录右上角 `<vis> / <total> 端口` 数字；点击若干设备分组标题行（`tr.grp`）执行折叠与展开，确认只切换子行 `grp-hidden` 类而 `<vis> / <total> 端口` 分母与分子均恒定不变；保持某设备组折叠后切换问题类别按钮或输入搜索词再恢复，确认原先手工折叠的设备组仍保持折叠（`network-monitor:collapse-state:<path>`）；输入命中某台健康设备的搜索词并保持问题筛选开启，确认该设备保留绿色分组头并显示「当前没有问题端口（共 N 个端口）」，而未命中搜索词的设备分组整组隐藏、绝不误显绿标。
 3. **全量 / 问题双 CSV 下载与 Excel 打开核验**：在自定义搜索词、列排序与分组折叠状态下，分别点击 Link 页「导出全部 CSV」与「导出问题 CSV」；用文本编辑器与桌面 Excel 打开两份 CSV，确认导出行数不受当前搜索/折叠裁剪、排序保持确定性原始顺序、首行为一列一表头扁平单行（例如 IB Link 固定 37 列），无错列或乱码。
-4. **Switch Status 5 态展示、`BU2` 只读看板与 21 列全文本 XLSX 下载核验**：切到 `Switch Status` 页，核对曾采集成功但本轮离线设备保留在原设备分类组内显示 `Offline`、附上次成功采集时间与旧数据提示，从未成功采集设备标 `MISSING`；若活动项目存在 `99-output-bringup/device-state.json`，核对页面只读展示 IB（`initial_setup`/`os`/`bios`/`cpld`/`collect`）与 UFM（`config`/`upgrade`/`ha`/`collect`）各阶段台数汇总且页面无任何启动/停止 bringup 写按钮或新 CGI 请求。点击「导出 XLSX」下载 `switch-status.xlsx` 并在桌面 Excel 打开：确认零修复弹窗、首行冻结（`A2`）、自动筛选已启用、总列数为 22 列（`分类` + 21 个状态列）、总行数等于当前合法 scope 全部设备数加表头行，且所有单元格均为文本格式（`@`，长数字 SN、带前导零的 CPLD/BIOS 版本号不变形，含 `=`/`+`/`-`/`@` 前缀文本不作为公式求值）。
+4. **Switch Status 5 态展示、`BU2` 只读看板与 22 列（分类 + 21 列）全文本 XLSX 下载核验**：切到 `Switch Status` 页，核对曾采集成功但本轮离线设备保留在原设备分类组内显示 `Offline`、附上次成功采集时间与旧数据提示，从未成功采集设备标 `MISSING`；若活动项目存在 `99-output-bringup/device-state.json`，核对页面只读展示 IB（`initial_setup`/`os`/`bios`/`cpld`/`collect`）与 UFM（`config`/`upgrade`/`ha`/`collect`）各阶段台数汇总且页面无任何启动/停止 bringup 写按钮或新 CGI 请求。点击「导出 XLSX」下载 `switch-status.xlsx` 并在桌面 Excel 打开：确认零修复弹窗、首行冻结（`A2`）、自动筛选已启用、总列数为 22 列（`分类` + 21 个状态列）、总行数等于当前合法 scope 全部设备数加表头行，且所有单元格均为文本格式（`@`，长数字 SN、带前导零的 CPLD/BIOS 版本号不变形，含 `=`/`+`/`-`/`@` 前缀文本不作为公式求值）。
 
 ### 预期结果
 
@@ -5202,7 +5202,7 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 
 ### 步骤
 
-1. **5 步迁移 / 新树准备与 ACL 核验**：按 [`docs/deployment/README.md`](../docs/deployment/README.md) 的「存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南」执行（新机直接从第 2 步起在 `/home/<operator>/http` 部署）：核对第 1 步 `tar-for-download.py` 产出的备份归档权限为 `0600` 且属主归发起操作员（`FB7 A3`）；核对第 2/4 步后 `stat -c '%U:%G %a' /home/<operator>` 为 `<operator>:<operator> 750`、`getfacl -p /home/<operator>` 含 `user:www-data:--x`，实测 `sudo -u www-data ls /home/<operator>` 被拒绝（非 0）而 `sudo -u www-data test -x /home/<operator>` 返回 `0`。
+1. **5 步迁移 / 新树准备与 ACL 核验（含 `FB8/FB9-N5` 私有目录与递归属主加固）**：按 [`docs/deployment/README.md`](../docs/deployment/README.md) 的「存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南」执行（新机直接从第 2 步起在 `/home/<operator>/http` 部署）：核对第 1 步先通过 `install -d -m 0700 -o <operator> -g <operator> /tmp/http-migrate-<operator>` 建立操作员私有目录并将备份包收紧为 `0600` 属主归发起操作员（`FB7 A3` / `FB8/FB9-N5`）；核对第 3 步执行 `chown -R <operator>:<operator>` 递归修正项目目录属主并检查外部软链与自定义 `ztp_url_prefix`；核对第 2/4 步后 `stat -c '%U:%G %a' /home/<operator>` 为 `<operator>:<operator> 750`、`getfacl -p /home/<operator>` 含 `user:www-data:--x`，实测 `sudo -u www-data ls /home/<operator>` 被拒绝（非 0）而 `sudo -u www-data test -x /home/<operator>` 返回 `0`。
 2. **成对鉴权模块、`cumulus -> admin` 迁移与正式 `11-load` 启动核验**：执行 `sudo python3 infra/infra-setup.py --mgmt --apply`、`python3 DAY0-Prepare/01-a-setup.py -y <project>` 与 `sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>`（按实际追加 `--air` 或 `--prod`）：
    - 核对 `/usr/local/lib/http-ztp/control-auth.py` 与 `/usr/local/lib/http-ztp/control_auth.py` 均存在、`0755`/`0644` root 属主且 SHA-256 与当前源码树完全一致，`python3 -IB /usr/local/lib/http-ztp/control-auth.py --help` 返回 `0`；
    - 核对 `/etc/http-ztp/control-users.htpasswd` 仅含 `nvis` 与 `admin` 两行（原已改密的旧 `cumulus` 记录迁移后 `admin` 直接沿用原口令登录成功，未重置回出厂口令，`FB6 F2` / `FB7 B1`）；
@@ -5226,7 +5226,7 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 ### 故障注入与清理
 
 - 并发、超时、异常、重启或输入篡改：仅在获准的 AIR 隔离 VM 上，临时移走 `/usr/local/lib/http-ztp/control_auth.py` 保留壳文件后请求 CGI 或运行 `11-load.py`，验证 CGI 直接返回 `503` 拒绝（零静默内联降级，`FB6 W4`）且 `11-load.py` 在提权前报错拦截（`FB7 A5`），随后运行 `sudo python3 infra/infra-setup.py --mgmt --apply` 恢复成对文件。
-- 清理/回滚验证：AIR 测试项恢复成对模块并复核服务正常；存量迁移机器在确认新树稳定运行前保留 `/tmp/<project>-pre-v3121-migrate.tar.gz` 与归档后的旧树备份。
+- 清理/回滚验证：AIR 测试项恢复成对模块并复核服务正常；存量迁移机器在确认新树稳定运行前保留 `/tmp/http-migrate-<operator>/<project>-pre-v3121-migrate.tar.gz` 与归档后的旧树备份。
 - 重复执行与幂等性：重复运行 `sudo python3 infra/infra-setup.py --mgmt` 返回退出码 `0`（零待改动），重复运行 `11-load.py` 门禁前 `[PERM]` 改正项数为 `0`。
 
 ### 自动化状态
@@ -5500,3 +5500,379 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - [x] 修复后通过
 - [ ] 已纳入全量 discovery（由 `WT-21-3A` 在 `R3-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-FABRICSTUDIO-SN-ZTP-001 — Fabric Studio 双网生成、硬件 SN ZTP 三态闭环与 FB9-J1/J2 双键/跨代防篡改真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-FABRICSTUDIO-SN-ZTP-001`
+- 名称：Fabric Studio（`spx_config` SPX + `site_network` ETH）离线双网配置生成与受管字段合并、基于交换机硬件 `SN` 的 ZTP Provision 三种身份组合（纯 `SN` / 纯 `MAC` / `MAC+SN` 强互验），以及 `FB9-J1/J2` 双填 `sn_exp_sn` 核对与下载期跨代 `yaml_sha256` 防篡改真机验证。
+- 类型：real-environment / scenario / security-boundary。状态：**NOT RUN / REAL_ENV REQUIRED**。本卡仅登记验收条件，不授予真机写操作或重置权限。
+- 对应需求或缺陷：`v3.1.22` `P1 / REQ1`（Fabric Studio 双引擎零修改接入、分网络 `import-configs/{eth,spx,ib,nvl}/`、`04-device-aliases.csv` `Generator Name`、`Y22-2` Loopback 替换、`R22-4` 异盐双向验密、独立 SPX bootstrap URL 与 `fabricstudio_web_url`）、`REQ25`（`tools/devices_csv.py` 扩展列）、`REQ24`（6 处卡点打通纯 SN ZTP）及 `FB9-J1/J2`（`sn_exp_sn == DEV_SN` 与 `<stem>.id` `yaml_sha256` + `release.id` 代次复核）。
+- 自动化文件与测试方法：`test_cases/test_v3122_spx_dualhash.py`、`test_cases/test_v3122_ztp_sn_provision.py`、`test_cases/test_v3122_cli_unified.py`、`test_cases/test_v3122_fb8_hardening.py`（本机已完成双引擎合成生成、异盐验密、Apache `.id` 白名单、`ztp-bootstrap.sh` 模拟 EEPROM/NVOS 身份预检与跨代切包拦截单测；真实 Cumulus/NVOS 交换机 DHCP Option 61 / 动态池收敛与 `decode-syseeprom` 在现场核验）。
+- 适用平台：management-server + Cumulus（ETH / 独立 SPX）交换机 + NVOS（IB / NVLink）交换机（仅在获准隔离实验室/AIR 真机或新开局窗口由 owner 或获授权人员执行，验证 AI 全程只读核验）。
+
+### 风险与目标
+
+- 要防止的故障：Fabric Studio 生成结果污染 `<project>/fabricstudio/` 原始输入或遗漏合并项目权威管理 IP/密码哈希/NTP；`external` 异盐外部 YAML 被篡改原字节或未经双向验密放行；同子网混跑异版本 ETH 与独立 SPX 且含纯 `sn` Cumulus 设备时拿租约无声卡死；双填 `MAC+SN` 录入错配时先误触发 `onie-install` 系统重装才发现身份不符；或 bootstrap 预检后、下载 YAML 期间管理端并发 `11-load` 切代导致跨代配置混刷（`FB9-J1/J2`）。
+- 涉及的模块和状态边界：`ztp/tools/spx_integration.py`、`ztp/tools/spx_config/**`（零修改）、`tools/devices_csv.py`、`tools/device_identity.py`、`DAY0-Prepare/{01-a-setup,11-load,12-ztp-monitor}.py`、`infra/apache/boundary.py`、`ztp/config/{cumulus,nvos}/d-hostname2mac.py`、`ztp/config/isc-dhcp-server/c1-generate_dhcp.py`、`ztp/templates/ztp-bootstrap.sh`、`ztp/{manual-ztp,backup/yaml-collect}.py`。
+- 成功标准：`fabricstudio` 与 `external` 选源精准生成并保持原输入零改动；纯 `SN` 设备（Cumulus 动态池拿临时 IP 收敛静态 `eth0_ip`、NVOS Option 61 `NVOS##<Product>##<SN>` 直发固定 IP）顺利拉取 `sn-<SN>.yaml` 完成 ZTP 且 `12-ztp-monitor.py` 达 `100% complete`；`MAC+SN` 错配或 `.id` `yaml_sha256`/代次不一致时在 `onie-install` 与任何 `nv config` 写入前零副作用阻断退出（`[ZTP] ERROR: IDENTITY_MISMATCH`）。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得绑定当前 `v3.1.22` 精确源码树的全量证明（`--check --require-full` 返回 `0`）；隔离测试项目含 `fabricstudio/spx.yaml`、`fabricstudio/eth-inventory.xlsx`、3 列 `04-device-aliases.csv`（含 `Generator Name`），以及 `02-devices_config.csv` 尾部扩展列 `sn` 覆盖纯 `SN`、纯 `MAC`、`MAC+SN` 三种测试行。
+- 外部依赖：管理服务器 Apache / ISC-DHCP 可达，至少 1 台获准测试 Cumulus 交换机与 1 台 NVOS 交换机（带串口控制台回退）。
+- 所需权限：授权现场人员持 `sudo` 运行管理端 `11-load.py`，验证方只读核对日志与回执。
+- 初始状态：记录测试前 `<project>/fabricstudio/` 与 `import-configs/` 各文件 SHA-256，以及测试交换机 `decode-syseeprom`（`0x23`）或 `nv show platform` 真实硬件序列号与 `eth0` MAC。
+
+### 步骤
+
+1. **Fabric Studio 双网生成、Loopback 替换与异盐双向验密核验**：在隔离项目配置 `eth` / `spx` `yaml-file.source: fabricstudio`（及一组异盐 `source: external` 批次）执行 `01-a-setup.py --validate <project>` 与 `sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>`：核对 `<project>/fabricstudio/` 与外部源目录 SHA-256 逐字节未变，生成配置已合并 `01-global.yaml` 账户/DNS/NTP 与 CSV `eth0`/`lo_ip`，`latest_yaml/` 同步产出 `sn-<SN_UPPER>.yaml` 与含 `yaml_sha256` 的 `.id` 侧车且 `curl` `GET /ztp/config/cumulus/latest_yaml/sn-<SN>.id` 返回 `200`（`POST` 返回 `403`/`405`）。
+2. **纯 `SN` 与同款 `MAC+SN` 正向 ZTP 闭环核验**：对仅填写 `sn`（`eth0_mac` 留空）的测试 Cumulus 交换机（经 DHCP `range` 动态池）与 NVOS 交换机（经 Option 61 `NVOS##<Product>##<SN>`）触发 ZTP：核对设备侧 `read_local_serial_number()` 命中 `sn-<SN>.id/.yaml`、校验本地下载文件 `sha256sum == expected_yaml_sha256`（`FB9-J2`）后应用配置收敛至静态 `eth0_ip`，`12-ztp-monitor.py`、`yaml-collect.py` 与 `manual-ztp.py --dry-run` 均凭硬件 `SN` 核验通过并显示 `100% complete`。
+3. **`MAC+SN` 错配拦截（`FB9-J1`）与跨代切包保护（`FB9-J2`）核验**：在获准隔离测试台上将 CSV 中该台的 `sn` 故意改为另一测试序列号重跑 `11-load.py` 后触发 bootstrap 预检：确认脚本在调用 `onie-install`、刷配置或重启**之前**立即输出 `[ZTP] ERROR: IDENTITY_MISMATCH` 并以退出码 `1` 停止（零镜像安装、零回落 `default_*.yaml`），`12-ztp-monitor.py` 高亮报告 `IDENTITY_MISMATCH`；在隔离环境模拟预检与下载之间执行一次切代 `11-load.py`，确认 `ztp-bootstrap.sh` 检测到 `release.id` / `yaml_sha256` 跨代后丢弃重检或零烧写安全退出。
+
+### 预期结果
+
+- 正向结果：双网配置、分流 bootstrap URL、可选 `index.html` Fabric Studio Web 入口及三种合法 `SN`/`MAC` 组合全链路收敛。
+- 拒绝/失败结果：同生产子网混用异版本 ETH+SPX 且存在无 `eth0_mac` 的纯 `sn` Cumulus 设备时，`01-a-setup --validate` 与 `11-load.py` 直接在发布前报错拦截；任何 `.id` 缺失/`403`/超时、`sn_exp_sn != DEV_SN` 或 `yaml_sha256` 不符一律硬阻断，绝不滑落默认配置。
+- 不允许发生的副作用：改写 `<project>/fabricstudio/` 或 `external` 原始输入文件；身份冲突时仍执行 `onie-install` 或覆盖现网运行配置；`.id` 侧车泄露除预期 `mac/sn`/代次/`yaml_sha256`/`apply_mode` 以外的敏感字段。
+- 需要保存的证据：脱敏后的 `.id` 侧车 JSON、Apache `sn-<SN>.yaml` 访问日志、设备 `/var/lib/nvidia-ztp/logs/ztp-last-run.log`（含正向匹配与 `IDENTITY_MISMATCH` 零副作用日志）、`12-ztp-monitor` 报告摘要；严禁留存明文口令或真实客户密钥。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅在隔离测试项目执行上述第 3 步 `MAC+SN` 错配与切代验证，严禁在生产交换机注入错配序列号。
+- 清理/回滚验证：验证结束后恢复测试台正确 `MAC+SN` 记录并重跑 `11-load.py` 收敛正常。
+- 重复执行与幂等性：相同输入重复运行 `11-load.py` 生成等价 YAML 与 `.id` 摘要。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_spx_dualhash.py`、`test_cases/test_v3122_ztp_sn_provision.py`、`test_cases/test_v3122_fb8_hardening.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-BCM-HOST-MISWIRE-001 — REQ26 BCM 主机接口同步、交换机三类 Bond 反解与 REQ18 错线自动归因现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-BCM-HOST-MISWIRE-001`
+- 名称：`tools/bcm-device-sync.py` 在线 mTLS / 离线同步与 `helper-host-info-collect.py` 维护 8 列 `04-host-interfaces.csv`（首次 `timestamp` 幂等保时）、Cumulus 三类二层 `bond` 动态 FDB + 全局 ARP 反解，以及 `REQ18` 三类错线模式自动归因（`Fix_Group` + `Suggested_Action`）现场验证。
+- 类型：real-environment / integration / topology-validation。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.22` `REQ26`（`04-host-interfaces.csv` 8 列幂等契约、五大输入统一 `report_provenance` 去重摘要、单口/跨机 LACP/同机多口 LACP 与静态 `mode: static` Bond 证据分离、OS 随机 `bond0` MAC 全局 ARP 二跳解析）与 `REQ18`（`Swap` / `Spare-Shift` / `Splitter-Flip` 错线归因）、`BUG-14`。
+- 自动化文件与测试方法：`test_cases/test_v3122_miswire_attribution.py`、`test_cases/test_v3122_cli_unified.py`（本机已完成 7,046 条真实脱敏 BCM 样本幂等导入、三类 Bond FDB/ARP 反解与三类错线图匹配测试；现场验证真实 BCM mTLS API、无 LLDP 主机/BMC 口实测收敛与监控页渲染）。
+- 适用平台：management-server + BCM 管理节点（可选）+ Cumulus Leaf / IB 交换机（prod 只读运行 `bcm-device-sync.py`、`helper-host-info-collect.py` 与监控分析，零交换机配置写入）。
+
+### 风险与目标
+
+- 要防止的故障：重跑 `bcm-device-sync.py` 无变化却刷新 `timestamp` 或覆盖人工维护的 `source=manual` 行；把跨叶 `extern_learn`、`permanent`/`self`/`local` FDB 条目或缺逐口独立证据的同机多口静态 Bond 误判为单根物理线 `Matching`；无 LLDP 的主机口在未补齐 CSV 前被误塞入 `Miswired_Links` 制造假错线工单；单边缺失证据不足时乱给对调换线指令。
+- 涉及的模块和状态边界：`tools/bcm-device-sync.py`、`ethernet/monitor/helper-host-info-collect.py`、`tools/topology_miswire_attribution.py`、`tools/lldp-analyze-tool/{analyze_lldp,build_report}.py`、`tools/ibdiagnet-analyze-tool/**`、`ethernet/monitor/post-collect.py`、`monitor/generate-monitor-html.py`、`<project>/04-host-interfaces.csv`。
+- 成功标准：`bcm-device-sync.py` 连续两次拉取未变设备时第二次零写盘（文件 `mtime` 与 SHA-256 恒定）且 100% 保留 `source=manual` 行；交换机下联无 LLDP 主机口（含单口/LACP/静态 Bond 与 BMC `rf0`）按四级证据精准落入 `Matching`/`Miswired`/`Undefined`；仅修改一行 `04-host-interfaces.csv` 时 `post-collect.py` 精确重算更新一次；双向确证的 `Swap`/`Spare-Shift`/`Splitter-Flip` 在 `.xlsx` 与 `monitor.html` 准确生成 `Fix_Group` 与 `Suggested_Action`。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；项目配置 `common.mgmt.bcm`（含 `0600` mTLS 证书密钥，或现场导出的 BCM JSON 文件）及存在真实服务器下联口（物理口 / MLAG LACP / 静态 Bond / 分光器）的采集归档。
+- 外部依赖：BCM API 可达（在线模式）或计算/存储服务器 SSH 只读可达（`helper-host-info-collect.py` 辅助模式）。
+- 所需权限：操作员 `<operator>` 权限运行同步与分析工具，验证 AI 只读核对脱敏摘要。
+- 初始状态：若项目已有 `04-host-interfaces.csv`（含 `source=manual` 样本行），预先记录其 SHA-256、`mtime` 与行数。
+
+### 步骤
+
+1. **BCM 增量同步幂等性与 `helper-host-info-collect.py` 零副作用核验**：运行 `python3 -B tools/bcm-device-sync.py -p <project>` 生成或更新 `04-host-interfaces.csv`，记录其 `stat` `mtime` 与 SHA-256；在现场设备无变更时立即执行第二次 `bcm-device-sync.py -p <project> --json`，核对返回 `wrote_file=false`、`mtime` 与 SHA-256 完全不变且原 `source=manual` 行逐字保留；对非 BCM 服务器运行 `python3 -B ethernet/monitor/helper-host-info-collect.py --devices <host> -o /tmp/manual-hosts.csv`，确认仅写指定临时文件、绝不自动改写项目受管文件。
+2. **三类 `bond` 反解与五大输入 `report_provenance` 联动核验**：触发一轮 `ethernet/monitor/post-collect.py`（或采集），核对验证 `.xlsx` 与 `monitor.html`：确认 LACP 单口/多口按 `Partner Mac Address`/`Aggregator ID` 精确核验，单物理口静态 Bond 排除 `extern_learn` 后可归属 `Matching`，同机多口静态 Bond 缺逐口独立证据时维持 `Undefined` 并在 `Detail` 写明原因，尚未录入 CSV 的无 LLDP 主机口归入 `Undefined_Links`；随后手工向 `04-host-interfaces.csv` 增补 1 条已知主机 MAC 并重跑 `post-collect.py`，确认 `report_provenance` 摘要变化驱动报告与页面精确刷新一次。
+3. **`REQ18` 错线自动归因核验**：在含已知现场错线样本（或实验室可控对调口/插偏空口/Y 型分光尾纤反接样本）的 ETH 或 IB 验证报告中，检查 `Miswired_Links` 与 `Missing_Links` 末尾 `Fix_Group`、`Suggested_Action` 两列及监控页 Topology 异常表：确认双向唯一闭环样本给出明确对调/移回/仅换服务器侧分支尾纤指令，单边缺失样本仅给出保守核查提示。
+
+### 预期结果
+
+- 正向结果：主机边链路核验率提升、零假性 `Miswired` 刷屏，`.xlsx`（`Miswired_Links`/`Missing_Links` 18 列，`Matching_Links`/`Undefined_Links` 列布局不变）与 `monitor.html` 归因一致。
+- 拒绝/失败结果：BCM 凭据权限不安全或表头非法时明确报错退出，不半写损坏 `04-host-interfaces.csv`。
+- 不允许发生的副作用：`post-collect.py` 或 `analyze_lldp.py` 内部私自发起 BCM 网络请求阻塞采集；`helper-host-info-collect.py` 修改仓库或项目受管文件。
+- 需要保存的证据：两次运行前后 `04-host-interfaces.csv` 的 `stat`/`sha256sum`、`--json` 脱敏统计、`latest-b.json` 的 `provenance_sha256` 变化记录及脱敏 `.xlsx` 归因行截图。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：不在生产交换机人为制造物理错线；仅使用现场自然错线样本或实验室测试口验证。
+- 清理/回滚验证：清理 `/tmp/manual-hosts.csv` 临时文件；测试增补行按备份还原 `04-host-interfaces.csv`。
+- 重复执行与幂等性：五大输入未变时重复运行 `post-collect.py` 与 `issue-tracker-sync.py` 命中同一 `provenance_sha256`，零重复重算或推送。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_miswire_attribution.py` 与 `test_cases/test_v3122_cli_unified.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-NVSW-MONITOR-OPTICAL-001 — 液冷 NVSW（N5500_LD）Switch Status 五合一、局部采集展示合并与光模块 Signal/Bad Signal 现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-NVSW-MONITOR-OPTICAL-001`
+- 名称：GB200 液冷 NVLink 交换机（`N5500_LD`）Switch Status 新指标（逐颗 `ASIC LID`、`Leaking` 漏液告警、`NMX-C/T`、`BMC`/`FPGA`/`ERoT` 在役固件、分类型选列、手工归类与 `Data Hall -> Pod/SU -> Row -> Rack` 自然排序）、`collector-cron.py --devices` 局部重采展示层增量合并，以及 Link Monitor 光功率 `Signal`（`H/N/L`）列与 `Bad Signal` 筛选按钮现场与浏览器核验。
+- 类型：real-environment / scenario（NVSW 实机只读采集 + 桌面浏览器交互验证）。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.22` `P7 / P8`（含 `R22-5` 浏览器交互归现场卡）、`ARCH-B2` + `REQ16`（`monitor/collector-cron.py` `15s/10s` 取回、局部 `.tar.gz` 原始保真与页面展示层合并）、`REQ17`（光模块 `RX/TX Power` 阈值判定与 `Bad Signal` 按钮）。
+- 自动化文件与测试方法：`test_cases/test_v3122_collector_cron.py`、`test_cases/test_v3122_monitor_5in1.py`（本机已完成 `nvsw.log` 实机文本解析、局部合并纯函数、光功率阈值分类与 Node JS 函数体校验；真实 `N5500_LD` SSH 探针采样与浏览器 `localStorage` 交互由本卡验收）。
+- 适用平台：management-server + GB200 液冷 NVSW（`N5500_LD`）+ ETH/IB 交换机 + 桌面浏览器（全程只读采集与网页浏览，零设备配置改动）。
+
+### 风险与目标
+
+- 要防止的故障：无独立 PSU/Fan 的液冷 `N5500_LD` 被误判 PSU/Fan 故障；`nv show ib device` 中带空格的 `NVLink-5 switch` 或 `SYSTEM` 行错位、真实 `LID 0` 被当空值丢弃；漏液探头非 `ok` 未置红 `YES` / `NOT OK`；`FPGA` 与 `EROT-FPGA` 版本串列；`collector-cron.py --devices <subset>` 把未选中正常交换机冲成“消失”或用旧成功快照掩盖本轮选中但采集失败的离线机；未插线 Down 口被误判为光模块低光衰坏件。
+- 涉及的模块和状态边界：`monitor/collector-cron.py`、`ethernet/monitor/sw-info.sh`（`NV_CMDS` 分支）、`monitor/issue-tracker/switch-status.py`、`monitor/generate-monitor-html.py`、`monitor/templates/{monitor_app.js,monitor_styles.css}`。
+- 成功标准：`N5500_LD` 各新列与实机命令回显 100% 吻合、液冷机型 PSU/Fan `N/A` 健康正常；`--devices` 原始 `.tar.gz` 仅含当轮被采设备，而 `monitor.html` 完整保留未选中设备最近快照并如实显示本轮失败机；`Signal` 列颜色/Tooltip 与 `Bad Signal` 筛选按钮交互准确。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；已完成至少 1 轮全量三网采集的现场或实验室管理服务器（含 `type=nvl` 液冷 `N5500_LD` 交换机）。
+- 外部依赖：管理服务器对目标交换机免密 SSH 只读可达，桌面浏览器可访问 `/monitor/monitor.html`。
+- 所需权限：操作员 `<operator>` 运行只读采集，网页 `admin`/`nvis` 浏览核对。
+- 初始状态：记录全量采集产出的最新 `.tar.gz` 成员列表与全网在线交换机台数。
+
+### 步骤
+
+1. **液冷 NVSW `Switch Status` 指标、分类型选列、手工归类与位置排序核验**：对 `N5500_LD` 执行一轮 `nvlink/monitor/cron.sh` 采集并在浏览器打开 `Switch Status`：
+   - 对照实机 `nv show ib device`、`nv show platform environment leakage`、`nv show cluster apps running`、`nv show platform firmware`，核对页面 `ASIC LID` 展开详情、`Leaking`（全 `ok` 为绿 `NO`）、`NMX-C/T`（`Yes`/`No`/`—`）、`BMC`/`FPGA`/`ERoT` 三列（严格区分 `FPGA` 与 `EROT-FPGA`）及液冷 PSU/Fan `N/A` 不判故障；
+   - 核对 `NVLINK SWITCHES` 按 `Data Hall -> Pod/SU -> Row -> Rack` 自然序分组（如 `Row 2` 排在 `Row 10` 前，缺层级跳级不建“未知”组）；分别调整 ETH/IB/NVL「显示列」菜单（验证 7 个公共固定列不可隐藏）并对“其他/未归类”设备执行本地手工归类与恢复自动，刷新浏览器确认 `localStorage` 持久化生效且后端 JSON 与饼图分母未变。
+2. **`REQ16` `collector-cron.py --devices` 局部快速重采与展示层合并核验**：指定 1～2 台交换机运行 `python3 -B monitor/collector-cron.py --entry-path nvlink/monitor/cron.sh --scope prod --devices <单台或子集>`：核对触发后按 `15s` 首等 + `10s` 轮询快速取回，新生成的 `.tar.gz` 内 `tar -tzf` **仅含本次指定设备文件**（且 `collection.json` 标记 `subset: true`，未触发 `issue-tracker-sync.py`），刷新 `monitor.html` 确认其余未选中交换机仍保留上次有效状态与原采集时间戳、绝不消失。
+3. **`REQ17` 光模块 `Signal` 列与 `Bad Signal` 筛选核验**：切到 `SPX Link` / `IB Link` / `NVLink` 页，核对 `Temp` 旁新增 `Signal` 列（正常为绿 `N`，超阈值为红 `H`/`L`/`H/L`，无模块为 `—`，未接线 Down 口不误标坏件），悬停单元格核对各通道 `RX/TX (dBm)` Tooltip；点击工具栏 `Bad Signal` 按钮，确认精准过滤出所有红色 `H`/`L`/`H/L` 异常光路并与其他筛选按钮及折叠状态解耦。
+
+### 预期结果
+
+- 正向结果：上述 NVSW 实机指标、浏览器选列/归类/分组、局部重采保真合并及光衰筛选全部准确无误。
+- 拒绝/失败结果：若局部重采选中一台当前不可达设备，该台在页面必须如实更新为离线/失败，严禁被其旧成功快照掩盖；若任一漏液探头非 `ok`，`Leaking` 立即显红 `YES` 且整机健康置 `NOT OK`。
+- 不允许发生的副作用：`sw-info.sh` 新增的 NVSW 命令被误跑在 ETH/IB 分支；局部采集污染原始 `.tar.gz` 或误关在线工单；手工归类改写服务端文件。
+- 需要保存的证据：脱敏后的 `N5500_LD` 4 条实机命令输出与页面列对照表、局部 `.tar.gz` `collection.json` 与成员列表、浏览器 `Switch Status` 及 `Bad Signal` 筛选脱敏截图。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：不在真机模拟物理漏液；旧归档缺漏液节样本可只读验证显示「未采集」不误判故障。
+- 清理/回滚验证：在浏览器恢复默认显示列与自动归类，运行一次全量采集恢复全网最新时间戳。
+- 重复执行与幂等性：只读采集与页面生成幂等，可安全重复验证。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_collector_cron.py` 与 `test_cases/test_v3122_monitor_5in1.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-CABLETRACKER-V30-SYNC-001 — cabletracker-v3.0 + cre.json 在线 Google Sheet 三表无损增量同步与跨日归档保护现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-CABLETRACKER-V30-SYNC-001`
+- 名称：基于 `DAY0-Prepare/<project>/cre.json`（`0600`）与 `cabletracker-v3.0` 将本仓采集分析数据增量同步至在线 Google Sheet（`Tracker_template_v3.xlsx` 克隆测试表）仅三张目标表（`ETH&IB Switch`、`ETH Cabling`、`IB Cabling`）、保留公式与人工列、阻断局部采集误关单及跨 UTC 日归档竞态保护现场验证。
+- 类型：real-environment / integration / external-service。状态：**NOT RUN / REAL_ENV REQUIRED**。严禁直接指向客户正式生产工单表做破坏性试验，必须先在独立克隆测试 Sheet 验证！
+- 对应需求或缺陷：`v3.1.22` `P10 / REQ10`（严守只同步 3 张业务表铁律、`cre.json` + `google_proxy` 脱敏、`ETH&IB Switch` `NV1xxxx` 增量开关单与 `RU`/`Model` `VLOOKUP` 公式保留、`format_precheck.py` 末尾两列窄豁免）、`FB8/FB9-N7`（`latest-b.json` 严格布尔/整数回执门禁）及 `FB9-J8` / `FB8-N9`（UTC 零点 `-daily.tar.gz` 硬链接快照无竞态）。
+- 自动化文件与测试方法：`test_cases/test_v3122_cabletracker_p10.py`、`test_cases/test_v3121_retention_168h.py`、`test_cases/test_v3122_cli_unified.py`（本机已完成假 Google Sheets API 全协议、公式列保护、未启用功能门禁拒绝与跨 UTC 日并发测试；真实 Google Sheets API 网络/代理连通与在线公式求值在克隆真表核验）。
+- 适用平台：management-server + Google Sheets API（隔离测试副本 `Copy of Tracker_template_v3`）。
+
+### 风险与目标
+
+- 要防止的故障：同步脚本误触碰其余 12 张无关工作表或启用 `CVT_SUM`/`AI`/`Agent`/`BCM`；覆盖 `ETH&IB Switch` 第 5 列 `RU`、第 9 列 `Model` 的 `VLOOKUP` 公式或冲掉人工填写的 `Owner`/`Action Description`/`P-Status`/`Replacement *`/`Remark *`；`--devices` 局部采集触发 `close_missing_lldpq_cases` 把全网未采链路批量误置 `Closed`；代理账密或 `cre.json` 私钥泄露进日志或 Apache 目录；UTC 00:00 散包打入 `-daily.tar.gz` 导致后台 `post-collect.py` 读包报 `FileNotFoundError`。
+- 涉及的模块和状态边界：`monitor/issue-tracker/{issue-tracker-sync,format_precheck,update-engine,switch-status}.py`、`monitor/issue-tracker/cabletracker/cabletracker_runner.py`（零修改）、`ethernet/monitor/post-collect.py`、`monitor/collector-cron.py`、`<project>/cre.json`。
+- 成功标准：`format_precheck.py` 影子预检 `rc=0`；全量轮次仅更新 `ETH&IB Switch`、`ETH Cabling`（含 `LLDPQ_Import`）、`IB Cabling`（含 `CVT_Import_GMI`），`RU`/`Model` 公式与人工列 100% 完好，恢复健康的 `CVT` 行自动置 `Closed`；局部 `--devices` 或半失败轮次 100% 拒绝同步；日志零凭据泄露。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；一份从标准 `Tracker_template_v3.xlsx` 新建的隔离测试在线 Google Sheet；项目目录下放置权限为 `0600` 的普通单链接文件 `cre.json`（确认不在任何 Web 软链下且被 `git check-ignore` 忽略），`01-global.yaml` 配置 `common.mgmt.issue-tracker`（`status: enabled`、测试表 `spreadsheet_id`/URL 及现场所需 `google_proxy`）。
+- 外部依赖：管理服务器直连或经 `google_proxy`（`http://` / `socks5h://`）访问 Google Sheets API；`~/.venvs/http/cabletracker` 已通过 `infra/deps.py` 就绪。
+- 所需权限：操作员 `<operator>` 权限执行同步与核对。
+- 初始状态：在测试在线表的 `ETH&IB Switch` 预填一行带 `VLOOKUP` 公式（`RU`/`Model`）及人工 `Owner`/`Remark` 的测试记录，并记录其余 12 张无关 Sheet 的表头与内容快照。
+
+### 步骤
+
+1. **权限、影子预检与 `--dry-run` 核验**：核对 `stat -c '%a %h' DAY0-Prepare/<project>/cre.json` 为 `600 1`；运行 `format_precheck.py` 与 `python3 -B monitor/issue-tracker/issue-tracker-sync.py -p <project> --dry-run`，确认双域影子门禁返回 `rc=0` 且日志对 `google_proxy` 口令（若有）完全脱敏。
+2. **全量轮次三表增量同步、公式与人工列保护核验**：在完成一轮全量有效采集（`latest-b.json` 满足 `full_network_complete=true`、`subset=false`、`partial=false`、`failed_count=0`）后执行 `python3 -B monitor/issue-tracker/issue-tracker-sync.py -p <project>`：
+   - 打开在线测试 Sheet 核对：`ETH Cabling`（含 `REQ18` `remediation_action`）与 `IB Cabling` 数据刷新；`ETH&IB Switch` 新异常设备分配递增 `NV1xxxx` 且 `Status=New`，第 5 列 `RU` 与第 9 列 `Model` 仍为原 `VLOOKUP` 公式（非静态文本覆盖），人工填写的 `Owner`/`Action Description`/`P-Status`/`Replacement *`/`Remark *` 逐字保留；当异常设备在下一轮全量采集恢复正常后再同步，对应 `CVT` 活跃行自动变为 `Status=Closed`；其余 12 张工作表零改动。
+3. **局部采集硬隔离与相同摘要防重推核验**：运行一次 `collector-cron.py --devices <单台>` 局部采集后观察日志并手动试跑非强制同步：确认采集器与 `issue-tracker-sync.py` 均拦截局部子集轮次，在线测试表活跃工单数量与状态零变化；在全量输入未变时再次运行 `issue-tracker-sync.py`（不加 `--resync`），确认命中去重键直接跳过写表。
+
+### 预期结果
+
+- 正向结果：仅上述 3 张业务表与两张 `*_Import` 底表按契约精确增量同步，本机 `monitor.html` 保持自有独立渲染逻辑不变。
+- 拒绝/失败结果：`cre.json` 权限非 `0600`/为软链、在线表被人工改坏受管表头、或 `latest-b.json` 非全量完整轮次时，同步器在写表前立即拒绝退出。
+- 不允许发生的副作用：局部重采或单机超时把现网未采链路误关单；覆盖在线表公式或人工排障备注；日志打印 Service Account 私钥或代理密码。
+- 需要保存的证据：脱敏后的 `post-collect.log` / 同步日志（含耗时与返回码，`FB8-N9`）、测试在线表 `ETH&IB Switch` 公式栏截图与前后状态对比；严禁保存 `cre.json` 内容。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：将测试副本 `cre.json` 临时改为 `0644` 运行 `issue-tracker-sync.py`，确认立即因权限不安全被拒，随后改回 `0600`。
+- 清理/回滚验证：测试完成后将隔离项目 `issue-tracker.status` 置回期望值，清理或归档克隆测试 Sheet。
+- 重复执行与幂等性：相同全量摘要重复运行（无 `--resync`）零 API 写操作；加 `--resync` 重推不产生重复 `NV1xxxx` 工单行。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_cabletracker_p10.py` 与 `test_cases/test_v3121_retention_168h.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-NVSW-BRINGUP-RELAY-NMX-001 — NVSW 初始化、单层 Rack 接力升级、nmx-setup.py 与 FB8/FB9-N1/N3 保护真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-NVSW-BRINGUP-RELAY-NMX-001`
+- 名称：GB200 NVLink 交换机（`N5500_LD`）`nvlink/bringup/initial-setup/initial-setup.py`、`nvlink/bringup/upgrade/upgrade.py`（`< 10G` `Intra-Rack` 单层 SCP 镜像接力、`CPLD1` 整组更新、`BMC`/`FPGA`/`ERoT` 只读台账与纯 `SN` 身份门禁）、独立 `nvlink/bringup/nmx-setup/nmx-setup.py` 机柜级 NMX-C/T 开局，以及 `FB8/FB9-N1` BIOS 卸载前槽位复读与 `FB8-N2/N3` 人工锁忙避让真机验证。
+- 类型：real-environment / destructive / reboot。状态：**NOT RUN / REAL_ENV REQUIRED**。本卡仅定义真机验收条件，不授予真机刷写或重启权限。
+- 对应需求或缺陷：`v3.1.22` `P11`（NVSW 5 处实机命令差异、`p2p.xlsx` `Intra-Rack` 工作表、`Y22-3` 单层首跳接力、`nmx-setup.py` 与 `helper-info-collect` `acp*` 口适配）、`REQ24` 卡点 6（纯 `SN` 升级门禁）、`BUG-15`（自定义 `--eth-user` 跳板 `known_hosts`）、`FB8/FB9-N1`（4 字段 `UNINSTALL_APPROVED` 卸载前无条件重读 `nv show system image`）、`FB8-N2/N3`（预检异常阻断与 `.manual-operation-locks` `deferred` 避让）及 `FB8/FB9-N4`（专属报告绑定）。
+- 自动化文件与测试方法：`test_cases/test_v3122_p2p_intra_rack.py`、`test_cases/test_v3122_nvsw_bringup_relay.py`、`test_cases/test_v3122_nmx_setup.py`、`test_cases/test_v3122_fb8_hardening.py`（本机已完成 NVSW 命令渲染、单层 Rack 接力回退、NMX 选主与 BIOS/人工锁防护模拟测试；真实 `N5500_LD` 镜像安装、CPLD 回读与 NMX 控制面收敛在真机验收）。
+- 适用平台：management-server + GB200 NVLink 交换机（`N5500_LD`）+ 可选无 BMC IB 交换机（仅在获准维护窗口由 owner 或获授权现场人员执行，验证 AI 全程只读核验）。
+
+### 风险与目标
+
+- 要防止的故障：NVSW 被错发 IB 的 `eth0 ipv4/ipv6`、`nv action fetch system image files ...` 或双 `.vme` CPLD 命令；`< 10G` 出口混入 `@unknown` 组或二级动态晋升失控；整机柜误启两个 NMX-Controller 造成控制面双主冲突；`BIOS_AUTO` 许可签发后槽位/版本漂移仍盲删镜像（`FB8/FB9-N1`）；`manual-ztp.py` 正在操作某台交换机时 `bringup.py` 强行并发派发同一台子进程（`FB8-N3`）。
+- 涉及的模块和状态边界：`nvlink/bringup/initial-setup/initial-setup.py`、`nvlink/bringup/upgrade/upgrade.py`、`nvlink/bringup/nmx-setup/nmx-setup.py`、`infiniband/bringup/{bringup.py,xdr-upgrade/upgrade-component.sh}`、`tools/ibsw_{device,upgrade_contract,upgrade_schedule,upgrade_executor}.py`、`tools/bringup_family_ibsw.py`、`ztp/tools/p2p_standardize.py`、`tools/helper-info-collect.{py,sh}`。
+- 成功标准：NVSW 初始化与升级严格使用 NVOS 25.02+ 命令语法，`readonly-firmware.json` 只读记录 `BMC`/`FPGA`/`ERoT`（零主动刷写），`< 10G` 按 `<rack_id>@<oob_short_key>` 单层首跳 1 拖 8 SCP 接力（首跳不可用自动回退服务器直发）；`nmx-setup.py` 全机柜只读探测后唯一启用或复用首台 `fm_config` 并核验 `nmx-controller` 达 `CONTROL_PLANE_STATE_CONFIGURED` 及 `nmx-telemetry` `ok`；`FB8/FB9-N1` 与 `FB8-N3` 零误操作生效。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；项目含 `nvsw.csv`、`switches[].nvl.upgrade`（NVOS/BIOS/CPLD 包已就位并校验 SHA-256）及含可选 `Intra-Rack` 表的 `p2p.xlsx`。
+- 外部依赖：至少 1 个获准测试 NVLink 交换机机柜（或实验室单台 `N5500_LD`），具备带外控制台恢复手段。
+- 所需权限：操作员 `<operator>` 权限运行，获授权现场人员输入凭据。
+- 初始状态：执行前只读保存各目标 NVSW 的 `nv show system image`、`nv show platform firmware`、`nv show cluster` / `nv show cluster apps running` 及 `eth0` 配置快照。
+
+### 步骤
+
+1. **NVSW `initial-setup`、`helper-info-collect` 与单层 Rack 接力 `upgrade` 核验**：
+   - 先运行 `python3 -B tools/helper-info-collect.py --device-type nvl --devices <测试NVSW>`，确认无 `nv show nvlink device/port` 报错且 `acp*` 物理口通过 `link phy-detail` 与 `link counters` 正常采集；
+   - 运行 `python3 -B nvlink/bringup/initial-setup/initial-setup.py --project-dir DAY0-Prepare/<project> --devices <测试NVSW> --plan`（若经非 `cumulus` 跳板用户加 `--eth-user <user>` 核验 `BUG-15` `known_hosts` 路径），核对管理口使用 `ip address`/`gateway` 树；
+   - 运行 `python3 -B nvlink/bringup/upgrade/upgrade.py --project-dir DAY0-Prepare/<project> --devices <测试Rack> --plan`（及获准窗口 `--upgrade`）：核对纯 `SN` 设备通过 `nv show platform` 序列号门禁，`< 10G` 环境下同 Rack 首台拉包校验后其余设备从首跳 SCP 拉取（`--relay-fanout 8`、无二级晋升，缺 `Intra-Rack` 或首跳失败回退管理端 HTTP），镜像执行无 `files` 关键字的 `nv action fetch system image <URL>` -> `install system image files <NAME> reboot no`，CPLD 走单入口 `CPLD1` 并回读 `CPLD1..3`，BIOS 升级后核对是否联动 `ERoT`，同时产出 `readonly-firmware.json` 只读记录 `BMC`/`FPGA`/`ERoT`。
+2. **独立 `nmx-setup.py` 机柜预检、复用与首主收敛核验**：运行 `python3 -B nvlink/bringup/nmx-setup/nmx-setup.py -p <project> --devices <同Rack任一或全部NVSW> --plan`（确认 `--plan` 零写且扫描整 Rack 全部 `type=nvl` 设备）；在获准窗口对未启用机柜执行 `--apply`，核对仅物理首台配置 `fm_config` 且 `nmx-controller` 收敛至 `ok` + `CONTROL_PLANE_STATE_CONFIGURED`、`nmx-telemetry` 达 `ok`；再次运行 `--plan` / `--apply` 确认识别唯一现有 leader 零写复用。
+3. **`FB8/FB9-N1` BIOS 槽位复读与 `FB8-N3` 人工锁忙避让核验**：在隔离实验室测试台上，验证 `upgrade-component.sh` 执行 `BIOS_AUTO` 卸载前无条件重读 `nv show system image`（备用槽已空时安全跳过卸载，运行槽/版本相对 4 字段许可发生漂移时立即零卸载、零重启退出）；另在一终端持某台测试交换机的 `manual-ztp.py` 操作锁期间运行 `bringup.py --apply`，确认该锁忙设备被标为 `deferred` 避让（零并发子进程冲突），锁释放后重跑正常完成。
+
+### 预期结果
+
+- 正向结果：NVSW 开局、单层接力升级、只读固件台账与 NMX 控制面一步收敛，重复运行 `--plan` 全达标零改动。
+- 拒绝/失败结果：同 Rack 发现 `>= 2` 台已启用 NMX leader 或管理网确定了 OOB 链路但现场核线失败时，如实报错停止，绝不盲猜覆盖或伪装缺表改直连。
+- 不允许发生的副作用：主动刷写 `BMC`/`FPGA`/`ERoT`；`--plan` 或取消确认时改写正式 `device-state.json`（`FB8-N2`）；重跑串用历史升级报告（`FB8/FB9-N4`）。
+- 需要保存的证据：脱敏后的 `plan` 输出、`run-report.json`、`readonly-firmware.json`、`nmx-setup` `--json` 前后集群状态与 `deferred` 避让记录。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅通过持只读/dry-run 人工锁验证 `FB8-N3` `deferred` 避让，严禁在 CPLD/BIOS 刷写重启期间断电。
+- 清理/回滚验证：释放测试锁，保留升级与 NMX 运行报告。
+- 重复执行与幂等性：已达标 NVSW 与已配置 NMX 机柜重复运行 `--plan` / `--apply` 零配置写入、零重启。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_p2p_intra_rack.py`、`test_cases/test_v3122_nvsw_bringup_relay.py`、`test_cases/test_v3122_nmx_setup.py`、`test_cases/test_v3122_fb8_hardening.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-HOTFIX-DOCTOR-DOWNLOAD-001 — Native hotfix.py 热修与在途保护、http-doctor.py 全局体检及 tar-for-download.py --stop-services 现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-HOTFIX-DOCTOR-DOWNLOAD-001`
+- 名称：Native 管理服务器单入口 `tools/hotfix.py`（备份原子替换、`ACTIVE_REQUEST_STATES` 请求队列在途保护与 `FB9-J3` 回滚校验）、`tools/http-doctor.py` 一屏只读全局体检（含离线 `--wheelhouse` 依赖核验），以及 root / 非 root `tools/tar-for-download.py [--stop-services]` 三大层全景备份与结项静止封存现场验证。
+- 类型：real-environment / scenario / operations。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.22` `P5 / REQ5`（`R22-1` 极简热修与队列保护）、`REQ13`（`http-doctor.py`）、`REQ15`（`infra/deps.py --wheelhouse` + `BUG-16` 离线 `libcrypt.so.1`）、`REQ22-B` + `REQ27`（退役 `finish-project` 并入 `tar-for-download.py --stop-services` + `archive-manifest.json`）及 `FB9-J3/J4/J5/J6`。
+- 自动化文件与测试方法：`test_cases/test_v3122_hotfix_doctor_download.py`、`test_cases/test_v3122_offline_wheelhouse.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_v3122_fb8_hardening.py`（本机已完成四类消费者分流、队列忙延迟重启、回滚校验、容量/切项目/无 `.git` 快照测试；真实 Ubuntu `systemctl restart`、`journalctl` 与多权限日志读取在管理机验证）。
+- 适用平台：management-server（Ubuntu 22.04 AIR 或 Ubuntu 24.04 prod Native/systemd 管理服务器；`--stop-services` 仅在 AIR 隔离管理机或正式结项停服窗口执行）。
+
+### 风险与目标
+
+- 要防止的故障：`hotfix.py` 靠同名盲猜路径、在 `manual-ztp-worker` / `switch-collection-worker` 有排队或在途请求时强行 `systemctl restart` 清空队列，或替换异常回滚未校验原字节即伪报 `"rolled_back"`（`FB9-J3`）；`http-doctor.py` 对无权限项假报正常或漏报持续采集 `stopped`/锁占用 PID；`tar-for-download.py --stop-services` 在确认窗口项目被切换（`FB9-J4`）或外链大文件磁盘空间不足（`FB9-J5`）时先误停服务，或在无 `.git` 部署树漏采 Linux 服务快照（`FB9-J6`）。
+- 涉及的模块和状态边界：`tools/hotfix.py`、`tools/http-doctor.py`、`tools/tar-for-download.py`、`tools/import-from-download.py`、`DAY0-Prepare/13-unload.py`、`infra/deps.py`、`tools/password-update.py`。
+- 成功标准：`hotfix.py` 准确分四类报告“文件已替换 / 等待重启 / 已重启 / 已验证生效”且绝不清空请求队列；`http-doctor.py [--json]` 1 秒准确呈现全局态势；`tar-for-download.py`（root 与非 root 热备，及授权 `--stop-services` 停服封存）产出的 `0600` 归档完整包含三大层与 `archive-manifest.json`，并经 `import-from-download.py --review-only` SHA-256 校验通过。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；已完成 Native `11-load.py` 部署的 Ubuntu 管理服务器（可选准备本地离线 Wheelhouse 目录验证 `infra/deps.py install --wheelhouse <dir>`）。
+- 外部依赖：Ubuntu `systemd`（`apache2`、`isc-dhcp-server`、受管 worker units）、`journalctl`。
+- 所需权限：`<operator>` 普通权限（测只读 `http-doctor.py` 与非 root 在线热备）及 `sudo` 权限（测 `hotfix.py`、root 完整日志热备与隔离机 `--stop-services`）。
+- 初始状态：记录热修前目标脚本 SHA-256、worker PID/队列文件 SHA-256 及磁盘剩余空间 `df -BM`。
+
+### 步骤
+
+1. **`http-doctor.py` 只读全局体检与离线 Wheelhouse 核验**：分别以普通用户与 `sudo` 运行 `python3 -B tools/http-doctor.py` 及 `--json`：核对活动部署根、激活项目与上次 `11-load` 回执漂移判定、旧 `/var/www/html` 与 `finish-pending.json` 残留检查、Apache/DHCP/3 个 worker 存活与持续采集 `stopped` 提示、持锁进程 `PID`/命令行/时长（可在另一终端短持锁观测）及双 Python venv 健康度（无权限项显式标 `UNKNOWN`）；如有离线环境同步验证 `python3 -B infra/deps.py install --target venv-cabletracker --wheelhouse <dir>` 零公网请求成功。
+2. **`hotfix.py` 备份替换、四类消费者提示与在途队列保护核验**：在 AIR 隔离管理机准备一份注释微调的受管第 1 类脚本（如 `generate-monitor-html.py`）与第 2 类常驻脚本（如 `manual-ztp-worker.py`）副本，运行 `sudo python3 -B tools/hotfix.py <副本> -p <project>`：
+   - 核对预检打印完整目标路径与消费者类别，确认后在 `<受管私有状态根>/hotfix-backup/<YYYYMMDD_HHMMSS>/` 生成原文件备份与事件日志；
+   - 验证队列空闲时询问 `[y/N]` 执行 `systemctl restart` 后请求队列文件原样保留且新进程生效；验证存在排队/在途状态（`ACTIVE_REQUEST_STATES`）时默认延迟重启，分开报告“文件已替换 / 等待重启”。
+3. **root / 非 root 在线热备与 `--stop-services` 结项封存核验**：
+   - 先以非 root `<operator>` 运行在线热备 `python3 -B tools/tar-for-download.py -p <project> -o /tmp/nonroot-hot.tar.gz`，确认正常产出 `0600` 包并将无读权限的系统日志记入 `collection-notes.json` 不崩溃；
+   - 再以 `sudo` 运行在线热备（不停任何服务），以及在 AIR 隔离机结项窗口运行 `sudo python3 -B tools/tar-for-download.py -p <project> --stop-services -o /tmp/stop-final.tar.gz`：核对父进程全程持 `deployment_lock` 调用 `13-unload.py --stop-only` 停服后打包，包内含完整 `DAY0-Prepare/<project>/`（含凭据与外链物化 `symlink-manifest.json`）、`runtime-tree/`、`service-snapshot/`（即使部署目录无 `.git` 亦正常采集服务快照并标 `git_head: unknown`，`FB9-J6`）及 `archive-manifest.json`（`"services_stopped_before_archive": true`）；将归档传至工作站运行 `python3 -B tools/import-from-download.py <archive> --review-only` 校验全部成员 SHA-256 通过。
+
+### 预期结果
+
+- 正向结果：日常诊断、应急微修与全景备份/结项封存全闭环畅通，彻底替代旧 `sync-code` / `finish-project`。
+- 拒绝/失败结果：对软链接或树外路径调用 `hotfix.py` 立即拒收；`--stop-services` 在非激活项目、确认期间项目/inode 变化（`FB9-J4`）或计入外链目标大小后剩余空间不足（`FB9-J5`）时，在调用 `13-unload` 停服**之前**零副作用拒绝退出；`import-from-download.py` 检测到包内任意成员字节篡改立即拒导。
+- 不允许发生的副作用：热修清空 worker 请求队列；在线默认 `tar-for-download.py`（未加 `--stop-services`）中断任何线上服务；归档权限宽于 `0600`。
+- 需要保存的证据：`http-doctor.py --json` 脱敏输出、`hotfix-backup` 事件日志摘要、热备与停服包的 `archive-manifest.json`（脱敏项目名）及 `import-from-download.py --review-only` 校验回执。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：在 AIR 隔离机用备份目录原文件跑一次 `hotfix.py` 恢复原字节，并重跑 `11-load.py --host-role=management-server --start-services` 恢复 `--stop-services` 停止的服务。
+- 清理/回滚验证：清理 `/tmp/*.tar.gz` 测试归档（含敏感凭据副本），确认 `http-doctor.py` 返回全绿。
+- 重复执行与幂等性：`http-doctor.py` 纯只读任意次幂等；在线热备任意次执行零服务抖动。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_hotfix_doctor_download.py`、`test_cases/test_v3122_offline_wheelhouse.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_v3122_fb8_hardening.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001 — Ubuntu 24.04 linux/amd64 通用 Docker 容器 host-tools/deploy.sh 双路径只读挂载与宿主回执现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001`
+- 名称：Linux Ubuntu 24.04 `linux/amd64` 通用 Docker 镜像构建、`host-tools/deploy.sh` 九子命令生命周期、`image`/`firmware` 双路径内核级 `:ro` 只读挂载实测、动态 `infra/apache/boundary.py` 边界、20 行宿主 `docker-load-receipt.json` 回执及宿主服务隔离现场验证。
+- 类型：real-environment / integration / container-runtime。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.22` `P2 / REQ2`（单一 Ubuntu 24.04 `linux/amd64` 通用镜像、根目录 `SHA256SUMS`、固定三挂载与双路径 `:ro` 覆盖保护、动态 Apache 边界、宿主零污染）与 `P4 / REQ4 Docker`（`R22-3` 宿主侧 20 行极简 `docker-load-receipt.json` 回执）、`REQ23` CLI 统一。
+- 自动化文件与测试方法：`test_cases/test_v3122_generic_docker_deploy.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_all_script_entrypoints.py`（本机已完成 `Dockerfile` APT 集合对齐、`deploy.sh` 参数/挂载表生成、健康检查与宿主回执模拟验证；真实 Linux 内核 bind-mount `:ro` 只读拦截与容器 Supervisor 运行态在 Linux Docker 主机验证）。
+- 适用平台：management-server（具备 rootful Linux Docker 的隔离 Ubuntu 24.04 `amd64` VM 或主机；宿主原生 `apache2` / `isc-dhcp-server` 保持未占用 ZTP 监听端口）。
+
+### 风险与目标
+
+- 要防止的故障：容器内进程能够通过 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 子路径绕过顶层 `/srv/http-ztp/{image,firmware}` 只读限制篡改交换机镜像或固件；宿主项目目录 UID 与操作员不匹配导致权限混乱；容器自定义 `ztp_url_prefix` 与静态 Apache 配置失配；`deploy.sh unload` / `down` 误停宿主预存无关容器、宿主原生服务或篡改宿主机 `/etc/hosts`。
+- 涉及的模块和状态边界：`Dockerfile`、`.dockerignore`、`docker/{entrypoint.py,healthcheck.py,supervisord.conf,logrotate-http-ztp.conf,rsyslog-dhcp.conf}`、`host-tools/deploy.sh`、`infra/apache/boundary.py`、`DAY0-Prepare/{11-load,13-unload}.py`、`tools/tar-for-download.py`、`~/.local/state/http-ztp/docker-load-receipt.json`。
+- 成功标准：镜像构建与 `SHA256SUMS` 校验通过；容器内对 `/srv/http-ztp/{image,firmware}` 与 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 四处路径尝试写文件均被 Linux 内核以 `Read-only file system` 拒绝；`deploy.sh load` 成功后原子生成 `0600` 宿主回执且 `health`/`status`/`restart`/`archive`/`unload`/`down`/`logs` 全部符合契约，宿主机 `/etc/hosts` 与无关容器零变化。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；Linux Docker 主机上的代码树（含生成的根目录 `SHA256SUMS`）及操作员 `<operator>` 属主的隔离测试项目目录（故意先不创建空 `image/`、`firmware/` 子目录以验证自动补齐）。
+- 外部依赖：Ubuntu 24.04 `amd64` rootful Docker Engine，测试接口已配置项目声明的 Service IP。
+- 所需权限：宿主操作员 Docker 执行权限（或获批 `sudo`）。
+- 初始状态：记录启动前宿主机 `/etc/hosts` 的 SHA-256、`docker ps -a` 预存无关容器列表及宿主 `systemctl is-active apache2 isc-dhcp-server` 状态。
+
+### 步骤
+
+1. **构建通用镜像、`deploy.sh up` 启动与双路径 `:ro` 内核写拒绝实测**：
+   - 执行 `docker build --platform=linux/amd64 -t http-ztp:ubuntu-24.04 .`，核验根目录 `sha256sum -c SHA256SUMS` 通过；
+   - 执行 `./host-tools/deploy.sh up --project-dir /path/to/<project> --deployment-scope air --no-upgrade`：确认自动补齐 `<project>/{image,firmware}` 空目录并拉起 `http-ztp` 容器；
+   - 在容器内实测四条挂载路径写保护：`for p in /srv/http-ztp/image /srv/http-ztp/firmware /srv/http-ztp/DAY0-Prepare/<project>/image /srv/http-ztp/DAY0-Prepare/<project>/firmware; do docker exec http-ztp sh -c "touch $p/.ro-probe" && exit 1 || true; done`，确认四处均报 `Read-only file system` 拒绝写入，而 `/srv/http-ztp/DAY0-Prepare/<project>/99-output-ztp` 可正常读写。
+2. **`deploy.sh load`、动态 Apache 边界、宿主 `0600` 回执与 `status`/`health`/`restart`/`logs` 核验**：
+   - 执行 `./host-tools/deploy.sh load --deployment-scope air --no-upgrade --start-services`：核对容器内 `11-load.py` 与 `docker/healthcheck.py`（动态 `infra/apache/boundary.py` 摘要 + `control_auth` 成对核验）返回 `0`；
+   - 检查宿主 `~/.local/state/http-ztp/docker-load-receipt.json`：权限为 `0600`，准确记录宿主 `cwd`、脱敏参数、项目路径与时间戳，`./host-tools/deploy.sh status --json` 同步展示该回执；
+   - 依次执行 `./host-tools/deploy.sh health --require-active`、`./host-tools/deploy.sh logs --tail 20` 与 `./host-tools/deploy.sh restart`，确认重启后健康检查仍为 `0`；用 `curl` 验证 `/ztp/ztp.json`（或自定义 `ztp_url_prefix`）返回 `200`、敏感源码/CSV 返回 `403`。
+3. **`deploy.sh archive [--stop-services]` 与 `unload` / `down` 宿主隔离核验**：
+   - 分别执行在线热备 `./host-tools/deploy.sh archive -o /tmp/docker-hot.tar.gz` 与停服封存 `./host-tools/deploy.sh archive --stop-services --yes -o /tmp/docker-stopped.tar.gz`：确认两份归档权限均为 `0600` 且 `archive-manifest.json` 正确区分 `services_stopped_before_archive` 为 `false` 与 `true`；
+   - 执行 `./host-tools/deploy.sh unload --expect-project <project> --yes`（确认容器保持运行而活动发布已卸除）及 `./host-tools/deploy.sh down --yes`（确认仅移除 `http-ztp` 容器）：核对宿主机 `/etc/hosts` SHA-256、预存无关容器及宿主 `<project>` 源数据 100% 完好未变。
+
+### 预期结果
+
+- 正向结果：九个标准子命令全链路闭环通过，双路径 `:ro` 内核只读保护、动态 Apache 边界与宿主 `0600` 回执逐项成立。
+- 拒绝/失败结果：根目录 `SHA256SUMS` 不匹配、项目目录 UID 与发起操作员不一致、或误传退役参数（`--type`/`--force`/`-v`）时，`deploy.sh` 在容器变更前立即报错退出（用法错误返回 `2`）。
+- 不允许发生的副作用：经项目子目录写穿 `image/` 或 `firmware/`；容器改写宿主机 `/etc/hosts`；`down` 误删宿主项目目录或干扰其他 Docker 容器。
+- 需要保存的证据：镜像完整 `sha256:` ID、`docker inspect http-ztp` Mounts JSON（显示 4 条 `RW: false` 只读绑定）、4 处 `touch` `Read-only file system` 实测输出、脱敏 `docker-load-receipt.json`、`deploy.sh status --json` 及前后宿主机 `/etc/hosts` SHA-256。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：在隔离 VM 上故意传入错误 `--expect-project wrong-name` 给 `deploy.sh unload`，确认立即拒绝且不停止容器内当前服务。
+- 清理/回滚验证：验证完成后通过 `./host-tools/deploy.sh down --yes` 移除测试容器并清理 `/tmp/docker-*.tar.gz` 临时包。
+- 重复执行与幂等性：重复执行 `deploy.sh status` / `health` 纯只读幂等；`down` 后重新 `up` -> `load` 可干净重建一致运行态。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3122_generic_docker_deploy.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_all_script_entrypoints.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
