@@ -758,6 +758,70 @@ def _refresh_optimize_sample_links(target_dir):
     return True
 
 
+_IDENTITY_ARTIFACT_RE = re.compile(
+    r"^(?:([0-9a-fA-F]{12})|(sn-[A-Za-z0-9_-]+))\.(yaml|mode|spx|id)$"
+)
+
+
+def _collect_identity_artifact_names(directory):
+    if not directory or not os.path.isdir(directory):
+        return set()
+    found = set()
+    try:
+        for entry in os.listdir(directory):
+            if entry in {"release.id", "fabricstudio_web.id"}:
+                continue
+            m = _IDENTITY_ARTIFACT_RE.fullmatch(entry)
+            if m is None:
+                continue
+            if entry.endswith(".yaml") and not os.path.islink(os.path.join(directory, entry)):
+                continue
+            found.add(entry)
+    except OSError:
+        return set()
+    return found
+
+
+def prune_stale_identity_artifacts(yaml_dir, devices, allowed_types=None):
+    """Remove stale `<old_mac>.{yaml,mode,spx,id}` and `sn-<OLD_SN>.{yaml,mode,spx,id}` from `yaml_dir` (`DYN-2`)."""
+    expected_stems = set()
+    for dev in devices.values():
+        if allowed_types is not None and dev.get("dev_type") not in allowed_types:
+            continue
+        for mac_key in ("eth0_mac", "eth1_mac"):
+            mac = str(dev.get(mac_key) or "").strip()
+            if mac:
+                expected_stems.add(mac.replace(":", "").replace("-", "").lower())
+        sn_val = str(dev.get("sn") or "").strip().upper()
+        if sn_val:
+            expected_stems.add(f"sn-{sn_val}")
+
+    pruned = []
+    if not os.path.isdir(yaml_dir):
+        return pruned
+    for name in sorted(os.listdir(yaml_dir)):
+        if name in {"release.id", "fabricstudio_web.id"}:
+            continue
+        match = _IDENTITY_ARTIFACT_RE.fullmatch(name)
+        if match is None:
+            continue
+        mac_stem, sn_stem, ext = match.groups()
+        stem = mac_stem.lower() if mac_stem else sn_stem
+        full_path = os.path.join(yaml_dir, name)
+        if ext == "yaml" and not os.path.islink(full_path):
+            continue
+        if stem not in expected_stems or (mac_stem and mac_stem != mac_stem.lower()):
+            try:
+                os.unlink(full_path)
+                pruned.append(name)
+            except FileNotFoundError:
+                pass
+    if pruned:
+        print(f"[CLEAN] 已清理 {len(pruned)} 个退役身份映射文件：{', '.join(pruned[:8])}"
+              + (f" (+{len(pruned) - 8} more)" if len(pruned) > 8 else ""))
+    return pruned
+
+
 def _set_latest_yaml(service_dir, target_dir):
     """Publish through a project-local ``latest`` and stable HTTP entry.
 
@@ -783,12 +847,25 @@ def _set_latest_yaml(service_dir, target_dir):
         if os.path.lexists(path) and not os.path.islink(path):
             print(f"[ERROR] {label} 是实际文件或目录，无法更新软链接")
             return False
+
+    prev_artifacts = set()
+    if os.path.islink(output_latest) and os.path.isdir(output_latest):
+        prev_artifacts = _collect_identity_artifact_names(os.path.realpath(output_latest))
+    next_artifacts = _collect_identity_artifact_names(target_dir)
+    retired_across_gen = sorted(prev_artifacts - next_artifacts)
+
     if not _atomic_symlink(output_latest, target_name, os.path.relpath(output_latest, service_dir)):
         return False
 
     stable_target = os.path.relpath(output_latest, service_dir)
     if not _atomic_symlink(service_latest, stable_target, "latest_yaml"):
         return False
+    if retired_across_gen:
+        print(
+            f"[CLEAN] latest_yaml 切代已剔除 {len(retired_across_gen)} 个旧 MAC/SN 映射："
+            + ", ".join(retired_across_gen[:8])
+            + (f" (+{len(retired_across_gen) - 8} more)" if len(retired_across_gen) > 8 else "")
+        )
     return _refresh_optimize_sample_links(target_dir)
 
 
@@ -1513,6 +1590,9 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
                 if marker_result is not None:
                     counters[marker_result] += 1
     ok = counters["warned"] == 0 and counters["yaml_error"] == 0
+    if ok:
+        pruned = prune_stale_identity_artifacts(yaml_dir, devices, allowed_types=allowed_types)
+        counters["stale_identity_pruned"] = len(pruned)
     return ok, counters, hosts
 
 

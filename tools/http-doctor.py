@@ -20,15 +20,20 @@ import sys
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+REPO_ROOT = SCRIPT_DIR.parent
+ZTP_TOOLS_DIR = REPO_ROOT / "ztp/tools"
+for _p in (str(REPO_ROOT), str(SCRIPT_DIR), str(ZTP_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import cli_args  # noqa: E402
 import deployment_lock  # noqa: E402
+import dhcp_lease_audit  # noqa: E402
 import hotfix as hotfix_mod  # noqa: E402
 import operator_identity  # noqa: E402
 import project_contract  # noqa: E402
 import project_loader  # noqa: E402
+import storage_budget  # noqa: E402
 
 DEFAULT_FINISH_STATE_ROOT = Path("/var/lib/http-ztp-finish")
 DEFAULT_LEGACY_WEB_ROOT = Path("/var/www/html")
@@ -206,7 +211,97 @@ def _inspect_deployment_lock(
         os.close(fd)
 
 
-def _inspect_load_drift(project: Path | None) -> dict[str, object]:
+def _detect_added_pubkeys(
+    project: Path,
+    rel_doc: dict[str, object],
+    *,
+    http_root: Path | None = None,
+) -> tuple[list[str], str | None]:
+    pub_baseline: dict[str, str] = {}
+    recorded_pubs = rel_doc.get("published_pubkeys")
+    if isinstance(recorded_pubs, dict):
+        for k, v in recorded_pubs.items():
+            if isinstance(k, str) and isinstance(v, str):
+                pub_baseline[k] = v
+    else:
+        gen_report = project / "99-output-ztp/generation-report.json"
+        if gen_report.is_file():
+            try:
+                g_doc = json.loads(gen_report.read_text(encoding="utf-8"))
+                keys_rows = g_doc.get("keys") if isinstance(g_doc, dict) else None
+                if isinstance(keys_rows, list):
+                    for row in keys_rows:
+                        if isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("sha256"), str):
+                            pub_baseline[row["name"]] = row["sha256"]
+            except Exception:
+                pass
+        elif http_root is not None and (http_root / "ztp/config/publickey").is_dir():
+            for pub_link in sorted((http_root / "ztp/config/publickey").glob("*.pub")):
+                try:
+                    if pub_link.is_file() and pub_link.stat().st_size > 0:
+                        pub_baseline[pub_link.name] = _sha256_file_readonly(pub_link.resolve())
+                except OSError:
+                    continue
+
+    if not pub_baseline:
+        return [], None
+
+    added_or_updated: list[str] = []
+    for cand_pub in sorted(project.glob("*.pub")):
+        try:
+            if not cand_pub.is_file() or cand_pub.stat().st_size == 0:
+                continue
+            cur_sha = _sha256_file_readonly(cand_pub.resolve())
+        except OSError:
+            continue
+        if pub_baseline.get(cand_pub.name) != cur_sha:
+            added_or_updated.append(cand_pub.name)
+
+    if not added_or_updated:
+        return [], None
+    names_csv = ", ".join(added_or_updated)
+    hint = (
+        f"检测到新增/变更 SSH 公钥 ({names_csv})：执行 11-load.py 将自动注入新开局设备；"
+        "对已完成上线的存量交换机，可通过 ssh-copy-id -i <key.pub> <user>@<switch_ip> 或 manual-ztp 幂等补推公钥（无需重装系统）"
+    )
+    return added_or_updated, hint
+
+
+def _resolve_baseline_global_domains(
+    project: Path,
+    rel_doc: dict[str, object],
+) -> dict[str, str] | None:
+    ztp_sha = rel_doc.get("ztp_delivery_sha256")
+    indep_sha = rel_doc.get("independent_ops_sha256")
+    if isinstance(ztp_sha, str) and ztp_sha and isinstance(indep_sha, str) and indep_sha:
+        return {
+            "ztp_delivery_sha256": ztp_sha,
+            "independent_ops_sha256": indep_sha,
+        }
+    domains = rel_doc.get("global_domains")
+    if isinstance(domains, dict):
+        z_val = domains.get("ztp_delivery_sha256")
+        i_val = domains.get("independent_ops_sha256")
+        if isinstance(z_val, str) and z_val and isinstance(i_val, str) and i_val:
+            return {
+                "ztp_delivery_sha256": z_val,
+                "independent_ops_sha256": i_val,
+            }
+    rel_id = rel_doc.get("release_id")
+    if isinstance(rel_id, str) and len(rel_id) == 20:
+        frozen_global = project / "99-output-ztp/generations" / rel_id / "inputs/global"
+        if frozen_global.is_file():
+            try:
+                old_doc = project_contract.safe_load_global_yaml(
+                    frozen_global.read_text(encoding="utf-8")
+                )
+                return project_contract.compute_global_yaml_domain_hashes(old_doc)
+            except Exception:
+                return None
+    return None
+
+
+def _inspect_load_drift(project: Path | None, *, http_root: Path | None = None) -> dict[str, object]:
     if project is None:
         return {"status": "WARN", "drifted_inputs": [], "receipt_status": "missing", "detail": "当前无激活项目"}
     rel_file = project / "99-output-ztp/current-release.json"
@@ -251,6 +346,7 @@ def _inspect_load_drift(project: Path | None) -> dict[str, object]:
         source_map["p2p"] = p2p_src["path"]
 
     drifted: list[str] = []
+    independent_ops_only = False
     for key, expected_sha in inputs.items():
         rel_name = source_map.get(key)
         if not rel_name:
@@ -260,34 +356,71 @@ def _inspect_load_drift(project: Path | None) -> dict[str, object]:
             if not candidate.exists():
                 drifted.append(key)
             elif _sha256_file_readonly(candidate.resolve()) != expected_sha:
+                if key == "global":
+                    base_dom = _resolve_baseline_global_domains(project, rel_doc)
+                    if base_dom is not None:
+                        try:
+                            cur_doc = project_contract.safe_load_global_yaml(
+                                candidate.resolve().read_text(encoding="utf-8")
+                            )
+                            cur_dom = project_contract.compute_global_yaml_domain_hashes(cur_doc)
+                            if cur_dom["ztp_delivery_sha256"] == base_dom["ztp_delivery_sha256"]:
+                                if cur_dom["independent_ops_sha256"] != base_dom["independent_ops_sha256"]:
+                                    independent_ops_only = True
+                                continue
+                        except Exception:
+                            pass
                 drifted.append(key)
         except PermissionError:
             return {"status": "UNKNOWN", "drifted_inputs": drifted, "receipt_status": receipt_status, "detail": f"无权限读取项目输入 {rel_name}"}
         except OSError:
             drifted.append(key)
 
+    added_pubkeys, pubkey_hint = _detect_added_pubkeys(project, rel_doc, http_root=http_root)
+    pubkey_fields = {
+        "added_pubkeys": added_pubkeys,
+        "pubkey_push_hint": pubkey_hint,
+    }
+
     if drifted:
         return {
             "status": "WARN",
+            "drift_state": "load_required",
             "drifted_inputs": drifted,
             "receipt_status": receipt_status,
             "release_id": rel_doc.get("release_id"),
             "detail": f"项目输入相对上次 11-load 已漂移 ({', '.join(drifted)})，需重新执行 11-load.py",
+            **pubkey_fields,
+        }
+    if independent_ops_only:
+        st_indep = "UNKNOWN" if receipt_status == "UNKNOWN" else "OK"
+        return {
+            "status": st_indep,
+            "drift_state": "independent_ops_ready",
+            "drifted_inputs": [],
+            "receipt_status": receipt_status,
+            "release_id": rel_doc.get("release_id"),
+            "detail": "运行期动态配置已就绪（无需重跑 11-load）",
+            **pubkey_fields,
         }
     if receipt_status == "UNKNOWN":
         return {
             "status": "UNKNOWN",
+            "drift_state": "clean",
             "drifted_inputs": [],
             "receipt_status": "UNKNOWN",
             "release_id": rel_doc.get("release_id"),
             "detail": "公开 current-release.json 输入一致，但无权限读取 root 私有 load-records（请用 sudo 核验完整回执）",
+            **pubkey_fields,
         }
     return {
         "status": "OK",
+        "drift_state": "clean",
         "drifted_inputs": [],
         "receipt_status": receipt_status,
         "release_id": rel_doc.get("release_id"),
         "detail": "项目输入与上次成功 11-load 发布一致",
+        **pubkey_fields,
     }
 
 
@@ -442,6 +575,7 @@ def inspect_health(
     command_runner: Callable[..., subprocess.CompletedProcess] | None = None,
     lock_holder_probe: Callable[[Path], tuple[list[dict[str, object]], str | None]] | None = None,
     venv_roots: Sequence[Path] | None = None,
+    leases_path: Path | None = None,
 ) -> dict[str, object]:
     root = (operator_identity.resolve_http_root(__file__) if http_root is None else Path(http_root)).resolve(strict=False)
     runner = subprocess.run if command_runner is None else command_runner
@@ -466,7 +600,7 @@ def inspect_health(
         proj_status = "ERROR"
         proj_detail = f"项目指针异常：{exc}"
 
-    load_info = _inspect_load_drift(target_proj)
+    load_info = _inspect_load_drift(target_proj, http_root=root)
 
     # Legacy /var/www/html residual check
     leg_root = DEFAULT_LEGACY_WEB_ROOT if legacy_web_root is None else Path(legacy_web_root)
@@ -588,6 +722,32 @@ def inspect_health(
     lock_info = _inspect_deployment_lock(root, lock_holder_probe=lock_holder_probe)
     deps_info = _inspect_venvs_and_deps(root, venv_roots=venv_roots)
 
+    eff_leases_path = dhcp_lease_audit.DEFAULT_LEASES_PATH if leases_path is None else Path(leases_path)
+    is_authoritative_dhcp = bool(
+        leases_path is not None
+        or (sys.platform.startswith("linux") and dhcp_info.get("status") == "OK")
+    )
+    dhcp_pools_info = dhcp_lease_audit.audit_project_dhcp_leases(
+        project_dir=target_proj,
+        leases_path=eff_leases_path,
+        authoritative=is_authoritative_dhcp,
+    )
+    dhcp_pool_status = (
+        "WARN"
+        if (dhcp_pools_info.get("blocking") or dhcp_pools_info.get("high_usage_subnets"))
+        else "OK"
+    )
+    dhcp_pools_info["status"] = dhcp_pool_status
+
+    storage_info = storage_budget.collect_project_storage_report(
+        root, project_dir=target_proj,
+    )
+    raw_st_status = str(storage_info.get("status") or "ok").lower()
+    storage_status = (
+        "WARN" if raw_st_status == "warn"
+        else ("UNKNOWN" if raw_st_status == "unknown" else "OK")
+    )
+
     all_statuses = [
         proj_status,
         str(load_info["status"]),
@@ -598,6 +758,8 @@ def inspect_health(
         str(dhcp_info["status"]),
         str(lock_info["status"]),
         str(deps_info["status"]),
+        dhcp_pool_status,
+        storage_status,
         *(str(w["status"]) for w in workers.values()),
         *(str(c["status"]) for c in continuous_modes.values()),
     ]
@@ -630,6 +792,8 @@ def inspect_health(
         },
         "deployment_lock": lock_info,
         "dependencies": deps_info,
+        "dhcp_pools": dhcp_pools_info,
+        "storage_budget": storage_info,
     }
 
 
@@ -638,17 +802,24 @@ def _render_human_report(report: dict[str, object]) -> str:
     svc = report["services"]  # type: ignore[index]
     lck = report["deployment_lock"]  # type: ignore[index]
     dps = report["dependencies"]  # type: ignore[index]
+    pools = report.get("dhcp_pools") if isinstance(report.get("dhcp_pools"), dict) else {}
+    stor = report.get("storage_budget") if isinstance(report.get("storage_budget"), dict) else {}
+    load_rcpt = dep["load_receipt"]
     lines = [
         f"=== HTTP-ZTP Doctor 全局体检 [{report['overall_status']}] ===",
         f"1. 部署树与项目：[{dep['project_status']}] root={dep['http_root']} ({dep['project_detail']})",
-        f"   - 11-load 漂移检查：[{dep['load_receipt']['status']}] {dep['load_receipt']['detail']}",
+        f"   - 11-load 漂移检查：[{load_rcpt['status']}] {load_rcpt['detail']}",
+    ]
+    if load_rcpt.get("pubkey_push_hint"):
+        lines.append(f"   - 新增公钥补推提示：[INFO] {load_rcpt['pubkey_push_hint']}")
+    lines.extend([
         f"   - 旧目录残留检查  ：[{dep['legacy_var_www_html']['status']}] {dep['legacy_var_www_html']['detail']}",
         f"   - 热修批次完整性  ：[{dep['interrupted_hotfix']['status']}] {dep['interrupted_hotfix']['detail']}",
         f"   - 遗留结项锁标记  ：[{dep['finish_pending']['status']}] {dep['finish_pending']['detail']}",
         f"2. 系统服务与后台 Worker：",
         f"   - apache2         ：[{svc['apache2']['status']}] {svc['apache2']['detail']}",
         f"   - isc-dhcp-server ：[{svc['isc_dhcp_server']['status']}] {svc['isc_dhcp_server']['detail']}",
-    ]
+    ])
     for w_name, w_row in svc["workers"].items():
         lines.append(f"   - {w_name:<24}：[{w_row['status']}] {w_row['detail']}")
     for q_name, q_row in svc["queues"].items():
@@ -661,11 +832,59 @@ def _render_human_report(report: dict[str, object]) -> str:
     lines.append(f"4. Python 依赖与受管 venv：[{dps['status']}] {dps['detail']}")
     for v_name, v_row in dps.get("venvs", {}).items():
         lines.append(f"   - {v_name:<20}：[{v_row['status']}] {v_row['path']} ({v_row['detail']})")
+
+    if pools:
+        lines.append(
+            f"5. DHCP 地址池容量与租约核验：[{pools.get('status', 'OK')}] "
+            f"state={pools.get('verification_state')}"
+        )
+        for sub in pools.get("subnets", []):
+            if isinstance(sub, dict):
+                warn_tag = " [>=90% 告警]" if sub.get("high_usage_warning") else ""
+                lines.append(
+                    f"   - {sub['shared_network']} ({sub['subnet']}): "
+                    f"总池={sub['pool_total']}, 池内保留={sub['reserved_in_pool']}, "
+                    f"池内活跃={sub['active_in_pool']}, 池外保留={sub['reserved_outside_pool']}, "
+                    f"预计剩余={sub['estimated_free']} ({sub['utilization_pct']}%){warn_tag}"
+                )
+        for c_item in pools.get("conflicts", []):
+            if isinstance(c_item, dict):
+                lines.append(f"   - [CONFLICT] {c_item.get('detail')}")
+
+    if stor:
+        lines.append(f"6. 分目录真实占盘与挂载点空间：[{str(stor.get('status') or 'ok').upper()}]")
+        cats = stor.get("categories")
+        if isinstance(cats, dict):
+            for c_name, c_val in cats.items():
+                if not isinstance(c_val, dict):
+                    continue
+                alloc = c_val.get("allocated_bytes")
+                human_sz = storage_budget._format_human_bytes(alloc if isinstance(alloc, int) else None)
+                dedup = int(c_val.get("dedup_hardlinks") or 0)
+                extra = f" (硬链去重={dedup})" if dedup else ""
+                lines.append(f"   - {c_name:<20}：{human_sz:<12} [{c_val.get('status')}]{extra}")
+        for m in stor.get("mountpoints", []):
+            if isinstance(m, dict):
+                avail = m.get("avail_bytes")
+                total = m.get("total_bytes")
+                lines.append(
+                    f"   - 挂载点 {m.get('path')}：可用 {storage_budget._format_human_bytes(avail if isinstance(avail, int) else None)} / "
+                    f"总计 {storage_budget._format_human_bytes(total if isinstance(total, int) else None)} (已用 {m.get('used_percent')}%)"
+                )
     return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None, **kwargs: object) -> int:
     args = parse_args(argv)
+    try:
+        import exec_trace as _exec_trace
+        _exec_trace.install_entrypoint_trace(
+            __file__,
+            [__file__, *(sys.argv[1:] if argv is None else argv)],
+            http_root=REPO_ROOT,
+        )
+    except Exception:
+        pass
     report = inspect_health(cli_project=args.project, **kwargs)  # type: ignore[arg-type]
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))

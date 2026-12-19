@@ -4380,6 +4380,92 @@ def _validate_subnet_coverage_and_mixed_spx(
     return errors, warnings
 
 
+_EXCEL_SN_HEADER_KEYS = frozenset({
+    "sn",
+    "s/n",
+    "serial number",
+    "serial_number",
+    "serial-number",
+    "serial no",
+    "serial no.",
+    "serial_no",
+    "序列号",
+})
+
+
+def _excel_col_letter(col_idx_1based: int) -> str:
+    idx = max(1, int(col_idx_1based))
+    chars = []
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _validate_workbook_sn_text_cells_loaded(wb, workbook_label: str) -> list[str]:
+    """Check an opened openpyxl Workbook for numeric `data_type == 'n'` SN cells (`OBS-4b` / `U7`)."""
+    sn_errors: list[str] = []
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        header_row_num = None
+        sn_columns: list[tuple[int, str]] = []  # (0-based col_idx, raw_header)
+
+        for row_num, row_cells in enumerate(ws.iter_rows(values_only=False), start=1):
+            if header_row_num is None:
+                if row_num <= 10:
+                    matched_cols: list[tuple[int, str]] = []
+                    for col_idx, cell in enumerate(row_cells):
+                        raw_val = getattr(cell, "value", None)
+                        if raw_val is None:
+                            continue
+                        norm_hdr = re.sub(r"\s+", " ", str(raw_val).strip()).casefold()
+                        if norm_hdr in _EXCEL_SN_HEADER_KEYS:
+                            matched_cols.append((col_idx, str(raw_val).strip()))
+                    if matched_cols:
+                        header_row_num = row_num
+                        sn_columns = matched_cols
+                continue
+
+            for col_idx, col_header in sn_columns:
+                if col_idx >= len(row_cells):
+                    continue
+                cell = row_cells[col_idx]
+                if cell is None:
+                    continue
+                val = getattr(cell, "value", None)
+                if val is None:
+                    continue
+                val_text = str(val).strip()
+                if not val_text or val_text.casefold() in {"na", "n/a", "-"}:
+                    continue
+                if re.sub(r"\s+", " ", val_text).casefold() in _EXCEL_SN_HEADER_KEYS:
+                    continue
+                cell_dtype = getattr(cell, "data_type", None)
+                is_numeric = (cell_dtype == "n") or (
+                    isinstance(val, (int, float)) and not isinstance(val, bool)
+                )
+                if is_numeric:
+                    col_letter = _excel_col_letter(col_idx + 1)
+                    sn_errors.append(
+                        f"{workbook_label} 工作表 '{sheet_name}' 第 {row_num} 行列 '{col_header}' "
+                        f"({col_letter}{row_num}) 为数值格式 (data_type='n', 值={val!r})，"
+                        "会导致序列号前导 0 静默丢失；请将该列单元格格式改为文本 (@) 后重新填写"
+                    )
+    return sn_errors
+
+
+def validate_excel_sn_text_cells(workbook_path) -> list[str]:
+    """Validate that non-empty `SN` / `Serial Number` / `S/N` cells in `workbook_path` use text format (`OBS-4b` `U7`)."""
+    import openpyxl
+
+    target = Path(workbook_path)
+    wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
+    try:
+        return _validate_workbook_sn_text_cells_loaded(wb, target.name)
+    finally:
+        wb.close()
+
+
 def _validate_xlsx(path, proj_dir=None):
     """检查 xlsx 文件能否被正常打开，并按分网 short_key + 04-device-aliases.csv 交叉核对 CSV。"""
     errors, warnings = [], []
@@ -4391,6 +4477,8 @@ def _validate_xlsx(path, proj_dir=None):
                 warnings.append("  xlsx 无工作表")
             else:
                 effective_proj = proj_dir or os.path.dirname(os.path.abspath(path))
+                for sn_err in _validate_workbook_sn_text_cells_loaded(wb, os.path.basename(path)):
+                    errors.append(f"  {sn_err}")
                 warnings.extend(_cross_check_p2p_workbook_against_csv(wb, effective_proj))
         finally:
             wb.close()
@@ -6249,18 +6337,21 @@ def validate_project_static(proj_dir, *, p2p_file=None, switch_scope=None, stric
         except (OSError, P2PSelectionError) as exc:
             p2p_e.append(f"P2P 选择失败：{exc}")
             selected_p2p = None
+        scanned_xlsx_realpaths: set[str] = set()
         if selected_p2p is not None:
             if selected_p2p.stat().st_size == 0:
                 msg = f"p2p.xlsx → {selected_p2p.name} 大小为 0（占位文件）"
                 (p2p_e if strict else p2p_w).append(msg)
             else:
                 try:
+                    scanned_xlsx_realpaths.add(os.path.realpath(selected_p2p))
                     import openpyxl
                     wb = openpyxl.load_workbook(selected_p2p, read_only=True, data_only=True)
                     try:
                         if not wb.sheetnames:
                             p2p_w.append(f"{selected_p2p.name}: xlsx 无工作表")
                         else:
+                            p2p_e.extend(_validate_workbook_sn_text_cells_loaded(wb, selected_p2p.name))
                             p2p_w.extend(_cross_check_p2p_workbook_against_csv(wb, project_path))
                             p2p_unknown, unk_warns = _scan_p2p_unknown_devices(wb, project_path)
                             p2p_w.extend(unk_warns)
@@ -6270,6 +6361,28 @@ def validate_project_static(proj_dir, *, p2p_file=None, switch_scope=None, stric
                     p2p_w.append("openpyxl 未安装，跳过 xlsx 检查")
                 except Exception as exc:
                     p2p_e.append(f"xlsx 读取失败（{selected_p2p.name}）：{exc}")
+
+        # OBS-4b (U7): Also scan any auxiliary device planning .xlsx workbooks in <project> or <project>/p2p
+        extra_xlsx_candidates: list[Path] = []
+        for scan_dir in (project_path, project_path / "p2p"):
+            if not scan_dir.is_dir():
+                continue
+            for entry in sorted(scan_dir.glob("*.xlsx")):
+                if entry.name.startswith("~$") or not entry.is_file() or entry.stat().st_size == 0:
+                    continue
+                real_p = os.path.realpath(entry)
+                if real_p in scanned_xlsx_realpaths:
+                    continue
+                scanned_xlsx_realpaths.add(real_p)
+                extra_xlsx_candidates.append(entry)
+        for extra_xlsx in extra_xlsx_candidates:
+            try:
+                p2p_e.extend(validate_excel_sn_text_cells(extra_xlsx))
+            except ImportError:
+                break
+            except Exception as exc:
+                p2p_e.append(f"xlsx 读取失败（{extra_xlsx.name}）：{exc}")
+
         _add_check("p2p.xlsx", p2p_e, p2p_w)
     finally:
         globals()["_SWITCH_SCOPE"] = prev_scope
@@ -6661,6 +6774,15 @@ def main(argv=None):
     global _SWITCH_SCOPE, _NO_UPGRADE, _LAPTOP_KEY_OPTIONAL
 
     args = _parse_args(argv)
+    try:
+        import tools.exec_trace as _exec_trace
+        _exec_trace.install_entrypoint_trace(
+            __file__,
+            [__file__, *(sys.argv[1:] if argv is None else argv)],
+            http_root=HTTP_BASE,
+        )
+    except Exception:
+        pass
     use_json = bool(getattr(args, "json", False))
     if getattr(args, "validate", False):
         return _run_validate_mode(args)
