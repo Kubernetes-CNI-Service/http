@@ -66,6 +66,7 @@ from mini_inventory_scope import committed_mini_inventory
 from operator_identity import ROOT_PARENT_MARKER, ROOT_PARENT_MARKER_VALUE
 from ztp.tools.nvue_normalizer import deep_merge_nvue, normalize_nvue_selectors
 from ztp.tools import config_sync_authority
+from ztp.tools import ztp_event_timeline
 import operator_identity  # noqa: E402
 import tools.cli_args as cli_args  # noqa: E402
 import tools.device_identity as device_identity  # noqa: E402
@@ -80,6 +81,7 @@ SETUP_MANIFEST = HTTP_ROOT / "ztp" / ".setup_manifest"
 ACTIVE_INVENTORY = HTTP_ROOT / "ztp/config/isc-dhcp-server/02-devices_config.csv"
 DEFAULT_HTML_SCRIPT = HERE.parent / "monitor" / "generate-monitor-html.py"
 DEFAULT_APACHE_LOG = Path("/var/log/apache2/access.log")
+DEFAULT_DHCP_LEASES = Path("/var/lib/dhcp/dhcpd.leases")
 ACTIVE_AIR_JSON = HTTP_ROOT / "ztp/config/isc-dhcp-server/p2p-air.json"
 COLLECTOR_SCRIPTS = {
     "ethernet": HERE.parent / "ethernet" / "monitor" / "cron.sh",
@@ -378,9 +380,12 @@ def project_timezone(project: Path) -> dt.tzinfo:
     return dt.timezone.utc
 
 
+_JSON_OUTPUT_MODE = False
+
+
 def log(message: str = "", *, file=None) -> None:
     """Write timestamped monitor output suitable for foreground and file logs."""
-    stream = file or sys.stdout
+    stream = file or (sys.stderr if _JSON_OUTPUT_MODE else sys.stdout)
     stamp = now_local().isoformat(timespec="seconds")
     lines = str(message).splitlines() or [""]
     for line in lines:
@@ -642,6 +647,7 @@ def read_devices(
             "ssh_ips": ssh_ips,
             "ssh_interfaces": ssh_interfaces,
             "mac": mac_display,
+            "csv_mac": mac_display,
             "mac_plain": eth0_mac_plain,
             "eth1_mac": eth1_mac_display,
             "sn": sn_value,
@@ -2698,6 +2704,11 @@ def correlate_server_events(devices: list[dict[str, Any]], dhcp_events: list[dic
                           else None)
         if not device:
             continue
+        rma_cutoff = _aware_event_time(device.get("rma_effective_at"))
+        if rma_cutoff is not None:
+            ev_time = _aware_event_time(event.get("timestamp"))
+            if ev_time is None or ev_time < rma_cutoff:
+                continue
         device["events"].append({"source": "dhcp", **event})
         kind = event["kind"]
         if kind == "DHCPACK":
@@ -2729,6 +2740,11 @@ def correlate_server_events(devices: list[dict[str, Any]], dhcp_events: list[dic
                                and _same_device_identity(candidate, owner)), None)
         if not device:
             continue
+        rma_cutoff = _aware_event_time(device.get("rma_effective_at"))
+        if rma_cutoff is not None:
+            ev_time = _aware_event_time(event.get("timestamp"))
+            if ev_time is None or ev_time < rma_cutoff:
+                continue
         path, code = event["path"], event["status"]
         request_path = path.split("?", 1)[0]
         device["events"].append({"source": "apache", **event})
@@ -4827,6 +4843,19 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.extend(issue["commands"])
                 lines += ["```", ""]
             lines.append(f"  - 下一步：{issue_remediation(issue['code'])}")
+    if report.get("unassociated_requests"):
+        lines += [
+            "", "## 未认领/未关联 ZTP 请求（Unassociated Requests）", "",
+            "| 原因 | 厂商 | MAC | Option 61 SN | IP | 子网 | 次数 | 最后时间 |",
+            "|---|---|---|---|---|---|---:|---|",
+        ]
+        for uitem in report["unassociated_requests"]:
+            lines.append(
+                "| " + " | ".join(
+                    md_cell(uitem.get(col) or "—")
+                    for col in ("reason", "vendor", "mac", "sn", "ip", "subnet", "hit_count", "last_seen")
+                ) + " |"
+            )
     if report.get("unmatched_interactions"):
         lines += ["", "## 未在设备清单中匹配的 ZTP 交互", "",
                   "| 标识 | 来源 | 事件 | 最后时间 |", "|---|---|---|---|"]
@@ -5121,6 +5150,54 @@ def latest_manual_trigger_markers(output_root: Path) -> dict[str, dict[str, Any]
     return markers
 
 
+def _classify_device_reload_change(
+    device: dict[str, Any], previous: Optional[dict[str, Any]],
+) -> str:
+    """Classify per-device transition across release generations (`added|identity_changed|config_updated|unchanged`)."""
+    if not isinstance(previous, dict) or not previous:
+        return "added"
+    cur_csv_mac = normalize_mac(
+        str(device.get("csv_mac") if "csv_mac" in device else (device.get("mac") or ""))
+    )
+    prev_csv_mac = normalize_mac(
+        str(previous.get("csv_mac") if "csv_mac" in previous else (previous.get("mac") or ""))
+    )
+    prev_obs_mac = normalize_mac(str(previous.get("mac") or previous.get("mac_plain") or ""))
+    cur_csv_sn = str(
+        device.get("csv_sn") if "csv_sn" in device else (device.get("sn") or "")
+    ).strip().upper()
+    prev_csv_sn = str(
+        previous.get("csv_sn") if "csv_sn" in previous else (previous.get("sn") or "")
+    ).strip().upper()
+
+    if cur_csv_mac and prev_csv_mac and cur_csv_mac != prev_csv_mac:
+        return "identity_changed"
+    if cur_csv_sn and prev_csv_sn and cur_csv_sn != prev_csv_sn:
+        return "identity_changed"
+    if (prev_csv_mac or prev_csv_sn) and (cur_csv_mac or cur_csv_sn):
+        mac_matches = bool(cur_csv_mac and cur_csv_mac in {prev_csv_mac, prev_obs_mac})
+        sn_matches = bool(cur_csv_sn and cur_csv_sn == prev_csv_sn)
+        if not mac_matches and not sn_matches:
+            return "identity_changed"
+
+    rma_dt = _aware_event_time(device.get("rma_effective_at"))
+    if rma_dt is not None:
+        prev_complete_ts = str(
+            ((previous.get("stages") or {}).get("complete") or {}).get("timestamp")
+            or previous.get("observed_at")
+            or ""
+        )
+        prev_dt = _aware_event_time(prev_complete_ts)
+        if prev_dt is None or prev_dt < rma_dt:
+            return "identity_changed"
+
+    cur_cfg = str(device.get("target_config_sha256") or "")
+    prev_cfg = str(previous.get("target_config_sha256") or "")
+    if cur_cfg and prev_cfg and cur_cfg != prev_cfg:
+        return "config_updated"
+    return "unchanged"
+
+
 def assign_ztp_rounds(
     devices: list[dict[str, Any]], previous_report: Optional[dict[str, Any]],
     manual_markers: Optional[dict[str, Any]] = None,
@@ -5140,6 +5217,10 @@ def assign_ztp_rounds(
             _veto_previous_cycle_authority(device)
         hostname_key = str(device.get("hostname") or "").casefold()
         previous = previous_devices.get(hostname_key)
+        reload_change = _classify_device_reload_change(device, previous)
+        device["_reload_change"] = reload_change
+        if reload_change == "identity_changed":
+            previous = None
         marker = _latest_dhcp_cycle_marker(device)
         manual_value = manual_markers.get(hostname_key) or {}
         if isinstance(manual_value, dict):
@@ -5446,7 +5527,10 @@ def assign_stage_success_indices(
     for device in devices:
         if not history_valid:
             _veto_previous_cycle_authority(device)
-        previous = previous_devices.get(str(device.get("hostname") or "").casefold(), {})
+        raw_prev = previous_devices.get(str(device.get("hostname") or "").casefold())
+        reload_change = device.get("_reload_change") or _classify_device_reload_change(device, raw_prev)
+        previous = {} if reload_change == "identity_changed" else (raw_prev or {})
+        config_digest_updated = reload_change == "config_updated"
         previous_stages = previous.get("stages", {}) if isinstance(previous, dict) else {}
         try:
             current_round = max(1, int(device.get("ztp_round", 1)))
@@ -5622,9 +5706,12 @@ def assign_stage_success_indices(
             if proven_this_round:
                 current["success_index"] = current_round
             else:
-                current["success_index"] = old_index
+                current["success_index"] = (
+                    0 if (config_digest_updated and name in {"config_apply", "complete"}) else old_index
+                )
                 if (str(device.get("manual_operation") or "") != "reset"
                         and not promotion_pending
+                        and not (config_digest_updated and name in {"config_apply", "complete"})
                         and current.get("status") == "pending" and isinstance(old, dict)) \
                         and old.get("status") in {"success", "warning", "skipped"}:
                     device["stages"][name] = {
@@ -5982,6 +6069,14 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         device for device in devices
         if not device.get("superseded_by_hostname")
     ]
+    target_cfg_digests = ztp_event_timeline.read_target_config_digests(project)
+    rma_cutoffs = ztp_event_timeline.load_rma_cutoffs(project, devices=devices)
+    for device in devices:
+        h_name = str(device.get("hostname") or "")
+        device["target_config_sha256"] = target_cfg_digests.get(h_name.casefold(), "")
+        s_key = device_identity.short_key(h_name) if h_name else ""
+        if s_key in rma_cutoffs:
+            device["rma_effective_at"] = rma_cutoffs[s_key]["effective_at"]
     known_macs = {
         mac_plain for device in devices
         for mac_plain in _device_identity_mac_values(device)
@@ -6210,6 +6305,93 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
             ),
         )
         finalize_device(device)
+
+    timeline_obs: dict[str, dict[str, Any]] = {}
+    hot_reload_lists: dict[str, list[str]] = {
+        "unchanged_devices": [],
+        "added_devices": [],
+        "identity_changed_devices": [],
+        "config_updated_devices": [],
+    }
+    for device in devices:
+        h_name = str(device.get("hostname") or "")
+        rel_chg = str(device.pop("_reload_change", "unchanged") or "unchanged")
+        if not device.get("unbound_identity"):
+            bucket = f"{rel_chg}_devices"
+            if bucket in hot_reload_lists:
+                hot_reload_lists[bucket].append(h_name)
+        src_obs = device.get("configuration_source_observation")
+        applied_at = ""
+        applied_src = ""
+        if isinstance(src_obs, dict) and src_obs.get("status") == "success":
+            applied_at = str(src_obs.get("applied_at") or "")
+            applied_src = str(src_obs.get("source_name") or "")
+        if not applied_at and (device.get("stages") or {}).get("config_apply", {}).get("status") == "success":
+            applied_at = str(device["stages"]["config_apply"].get("timestamp") or "")
+        ssh_verified_at = ""
+        if (
+            device.get("overall") == "success"
+            and (device.get("stages") or {}).get("ssh", {}).get("status") == "success"
+        ):
+            ssh_verified_at = str(
+                device["stages"]["complete"].get("timestamp")
+                or device["stages"]["ssh"].get("timestamp")
+                or device.get("observed_at")
+                or ""
+            )
+        if applied_at or ssh_verified_at:
+            timeline_obs[h_name] = {
+                "applied_at": applied_at,
+                "applied_source": applied_src,
+                "ssh_verified_at": ssh_verified_at,
+            }
+
+    timeline_payload = ztp_event_timeline.sync_timeline_index(
+        project_dir=project,
+        devices_file=(
+            selected_inventory.effective_path
+            if selected_inventory is not None
+            else project / "02-devices_config.csv"
+        ),
+        dhcp_log_paths=([args.dhcp_log] if (dhcp_enabled and args.dhcp_log) else ()),
+        dhcp_inline_text=(dhcp_text if (dhcp_enabled and not args.dhcp_log) else None),
+        apache_log_path=(args.apache_log if (args.apache_log and args.apache_log.is_file()) else None),
+        apache_inline_text=(apache_text if not (args.apache_log and args.apache_log.is_file()) else None),
+        index_path=(
+            output_root / ztp_event_timeline.TIMELINE_INDEX_FILENAME
+            if not diag_devices_mode
+            else None
+        ),
+        scope=scope,
+        devices_selector=raw_devices_selector,
+        device_observations=timeline_obs,
+        persist=not diag_devices_mode,
+        owner_uid_gid=((handoff.uid, handoff.gid) if handoff is not None else None),
+    )
+    tl_devices_map = timeline_payload.get("devices") or {}
+    for device in devices:
+        tl_entry = tl_devices_map.get(device.get("hostname", ""))
+        if isinstance(tl_entry, dict):
+            device["timeline"] = tl_entry.get("events", [])
+            device["timeline_latest_stage"] = tl_entry.get("latest_stage", "waiting")
+            device["timeline_latest_stage_label"] = tl_entry.get("latest_stage_label", "Waiting")
+        else:
+            device["timeline"] = []
+            device["timeline_latest_stage"] = "waiting"
+            device["timeline_latest_stage_label"] = "Waiting"
+
+    prev_rel_id = (
+        str(previous_report.get("release_id") or "")
+        if isinstance(previous_report, dict)
+        else ""
+    )
+    hot_reload_info = {
+        "reloaded": bool(prev_rel_id and prev_rel_id != release["release_id"]),
+        "previous_release_id": prev_rel_id,
+        "current_release_id": release["release_id"],
+        **hot_reload_lists,
+    }
+
     earliest_evidence = earliest_observed_timestamp(
         dhcp_events, recent_apache,
     )
@@ -6258,6 +6440,14 @@ def monitor_once(args: argparse.Namespace, project: Path) -> Path:
         "services": services,
         "collection_attribution_state": attribution_state_status,
         "devices": devices,
+        "hot_reload": hot_reload_info,
+        "timeline": {
+            "contract": timeline_payload.get("contract", ztp_event_timeline.ZTP_DHCP_EVENT_CONTRACT),
+            "updated_at": timeline_payload.get("updated_at", ""),
+            "index_path": timeline_payload.get("index_path"),
+            "cursors": timeline_payload.get("cursors", {}),
+        },
+        "unassociated_requests": timeline_payload.get("unassociated_requests", []),
         "runtime_diagnostics": runtime_diagnostics,
         "unmatched_interactions": unmatched[-200:],
         "collection_errors": [item for item in (
@@ -6681,6 +6871,15 @@ def print_environment_summary(report: dict[str, Any]) -> None:
             f"warning={counts['warning']} failed={counts['failed']} "
             f"pending={counts['pending']}"
         )
+    unassoc = report.get("unassociated_requests")
+    if isinstance(unassoc, list) and unassoc:
+        reasons: dict[str, int] = {}
+        for uitem in unassoc:
+            if isinstance(uitem, dict):
+                rsn = str(uitem.get("reason") or "unknown")
+                reasons[rsn] = reasons.get(rsn, 0) + 1
+        rsn_summary = ", ".join(f"{k}={v}" for k, v in sorted(reasons.items()))
+        log(f"[UNASSOCIATED] {len(unassoc)} unmatched ZTP client(s): {rsn_summary}")
 
 
 def completion_collection_commands(
@@ -7575,7 +7774,7 @@ def validate_monitor_mode(args: argparse.Namespace, project: Path) -> None:
         if args.dhcp_log is not None or args.air_json is not None:
             raise ValueError("自定义 DHCP/AIR 证据必须使用 --offline")
         args.apache_log = DEFAULT_APACHE_LOG
-        args.dhcp_leases = Path("/var/lib/dhcp/dhcpd.leases")
+        args.dhcp_leases = DEFAULT_DHCP_LEASES
         args._live_output_root = require_active_project(project) / "99-output-ztp"
         if args.watch:
             args._validated_live_watch = True
@@ -7789,6 +7988,7 @@ def parser() -> argparse.ArgumentParser:
         "--collector-timeout", type=int, default=1200, metavar="SECONDS",
         help="完成交接触发单次采集命令的最大超时秒数。取值格式：正整数秒（>= 60）。默认值：1200。约束：仅完成交接启用时生效。",
     )
+    cli_args.add_json_arg(result)
     return result
 
 
@@ -7854,12 +8054,58 @@ def _next_monitor_control_state(current: str = "running") -> str:
         return current
 
 
+def _install_exec_trace_lazy(argv: list[str]) -> None:
+    """EVO-012 safe, fail-open lazy hook for `tools.exec_trace` (`ET-2`)."""
+    try:
+        import importlib
+        exec_trace = importlib.import_module("tools.exec_trace")
+        exec_trace.install_entrypoint_trace(__file__, argv)
+    except Exception:
+        pass
+
+
+def _is_valid_release_hot_reload(
+    governed_identity: tuple[str, ...],
+    current_identity: tuple[str, ...],
+    project: Path,
+) -> bool:
+    """Return True when `current_identity` represents a valid committed `current-release.json` generation update (`DYN-2`)."""
+    if len(governed_identity) < 9 or len(current_identity) < 9:
+        return False
+    # Project, scope, active_link, active_resolved, and `.setup_manifest` must remain unchanged.
+    if (
+        current_identity[:2] != governed_identity[:2]
+        or current_identity[3:6] != governed_identity[3:6]
+    ):
+        return False
+    # A genuine release hot-reload MUST advance `release_id` (`[2]`); uncommitted edits keep the old `release_id`.
+    if current_identity[2] == governed_identity[2]:
+        return False
+    release_text = _read_bounded_regular_text(
+        project / "99-output-ztp/current-release.json",
+        label="current release",
+    )
+    payload = json.loads(release_text)
+    inputs = payload.get("inputs") if isinstance(payload, dict) else None
+    if isinstance(inputs, dict) and "devices" in inputs:
+        if inputs.get("devices") != current_identity[7]:
+            raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
+    return True
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    global _JSON_OUTPUT_MODE
     args = parser().parse_args(argv)
     eff_project_arg = getattr(args, "project_opt", None) or getattr(args, "project", None)
     args.project = eff_project_arg
+    json_mode = bool(getattr(args, "json", False))
+    prev_json_mode = _JSON_OUTPUT_MODE
+    _JSON_OUTPUT_MODE = json_mode
     signal.signal(signal.SIGINT, monitor_signal_handler)
     signal.signal(signal.SIGTERM, monitor_signal_handler)
+    _install_exec_trace_lazy(
+        [__file__, *(sys.argv[1:] if argv is None else list(argv))]
+    )
     pause_announced = False
     handoff_retry_signatures: dict[
         str, tuple[tuple[str, str, str], ...]
@@ -7954,7 +8200,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                         if (current_identity[:7] == governed_identity[:7]
                                 and current_identity[8:] == governed_identity[8:]):
                             raise ValueError(METHOD_INPUT_DRIFT["02-devices_config.csv"])
-                        raise ValueError("同一监控进程的 governed identity 已变化")
+                        if _is_valid_release_hot_reload(governed_identity, current_identity, project):
+                            log(
+                                f"[INFO] 检测到 current-release 代次热更新 "
+                                f"({governed_identity[2]} -> {current_identity[2]})，平滑合并设备监控状态"
+                            )
+                            governed_identity = current_identity
+                            handoff_retry_signatures.clear()
+                            handoff_retry_after.clear()
+                        else:
+                            raise ValueError("同一监控进程的 governed identity 已变化")
                 run_dir = monitor_once(args, project)
             except MonitorTransientCycleError as exc:
                 if not watch_mode:
@@ -8011,6 +8266,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             log(f"[OK] JSON: {run_dir / 'report.json'}")
             report = read_report(run_dir)
             print_environment_summary(report)
+            if json_mode:
+                sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+                sys.stdout.flush()
             if watch_mode and watch_state_path is not None:
                 last_success_at = now_local().isoformat()
                 consecutive_failures = 0
@@ -8070,6 +8328,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         log(f"[ERROR] {_bounded_watch_message(exc)}", file=sys.stderr)
         return 2
     finally:
+        _JSON_OUTPUT_MODE = prev_json_mode
         if temp_devices_dir is not None:
             temp_devices_dir.cleanup()
         if not args.offline and not getattr(args, "devices", None):
