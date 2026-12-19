@@ -142,13 +142,27 @@ nv show platform transceiver detail
 nv show ib device
 
 #@group nvl  NVLink 专有
-#@item  device  NVLink 设备
+#@item  device  NVLink 设备（ASIC 与 LID）
 #@family nvl
-nv show nvlink device
+nv show ib device
 
-#@item  port  NVLink 端口
+#@item  leakage  液冷漏液传感器状态
 #@family nvl
-nv show nvlink port
+nv show platform environment leakage
+
+#@item  cluster  NMX 集群与应用运行状态
+#@family nvl
+nv show cluster
+nv show cluster apps running
+
+#@item  ports  NVSW acp* 物理口抽样 phy-detail 与 counters（只抽 up 前 4 口与非 up 前 4 口）
+#@family nvl
+#@timeout 300
+for i in $(nv show interface | awk '$1 ~ /^acp[0-9]+$/ && $2=="up"{print $1}' | head -n 4) $(nv show interface | awk '$1 ~ /^acp[0-9]+$/ && $2!="up"{print $1}' | head -n 4); do
+    echo "### $i"
+    nv show interface "$i" link phy-detail
+    nv show interface "$i" link counters
+done
 
 #@group eth  以太网专有
 #@item  clag  MLAG 状态
@@ -922,11 +936,11 @@ uptime -p
 #@origin ethernet/monitor/sw-info.sh:NV_CMDS
 nv show ib device
 
-#@item  link-ports  逐口 phy-detail 与计数（只抽 up 前 4 口与非 up 前 4 口）
+#@item  link-ports  逐口 acp* 物理口 phy-detail 与计数（只抽 up 前 4 口与非 up 前 4 口）
 #@family nvl
 #@timeout 300
 #@origin ethernet/monitor/sw-link.sh:NVLINK
-for i in $(nv show interface | grep "nvl" | awk '$2=="up"{print $1}' | head -n 4) $(nv show interface | grep "nvl" | awk '$2!="up"{print $1}' | head -n 4); do
+for i in $(nv show interface | awk '$1 ~ /^acp[0-9]+$/ && $2=="up"{print $1}' | head -n 4) $(nv show interface | awk '$1 ~ /^acp[0-9]+$/ && $2!="up"{print $1}' | head -n 4); do
     echo "### $i"
     nv show interface "$i" link phy-detail
     nv show interface "$i" link counters
@@ -1065,15 +1079,16 @@ ip route show default dev eth1 2>/dev/null
 #@origin ztp/backup/yaml-collect.py:collect_device
 sudo -n cat /etc/sonic/nvue.d/startup.yaml
 
-#@item  nvlink-device  NVLink 设备
+#@item  leakage  液冷漏液传感器状态
 #@family nvl
-#@origin none 不是生产采集点，来自本文件现有的 nvl.device 条目
-nv show nvlink device
+#@origin ethernet/monitor/sw-info.sh:NV_CMDS
+nv show platform environment leakage
 
-#@item  nvlink-port  NVLink 端口
+#@item  cluster-apps  NMX 集群与应用运行状态
 #@family nvl
-#@origin none 不是生产采集点，来自本文件现有的 nvl.port 条目
-nv show nvlink port
+#@origin ethernet/monitor/sw-info.sh:NV_CMDS
+nv show cluster
+nv show cluster apps running
 
 #@group full-ufm  全量样本：UFM（server_ufm；root 登录；每条命令 timeout 60，与 ufm-info.sh 一致）
 # 每项的 #@timeout 取项内各 timeout 之和加 10 秒（循环按至多 10 块 HCA、10 个 DNS 服务器估，推断），
