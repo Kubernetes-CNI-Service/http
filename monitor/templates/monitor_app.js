@@ -2326,6 +2326,13 @@ function copyCpld(button) {
   copySwitchText(button.closest('td')?.dataset.cpldFull || '');
 }
 
+function toggleUnhealthyDetail(button) {
+  const detail = button?.parentElement?.querySelector?.('.unh-detail');
+  if (!detail) return;
+  detail.hidden = !detail.hidden;
+  button.setAttribute('aria-expanded', detail.hidden ? 'false' : 'true');
+}
+
 // ── P7-1: 分类型显示列菜单（7 个公共固定列不可隐藏，localStorage 独立持久化）────
 function defaultFamilyVisibleSet(family) {
   const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
@@ -2827,7 +2834,9 @@ function makeCtx(pfx) {
   const sessionKey = 'network-monitor:link-ui:' + pfx;
   const allProbs = pfx === 'nvl'
     ? ['down', 'ber', 'signal', 'flap']
-    : ['down', 'ber', 'signal', 'flap', 'temp'];
+    : pfx === 'ibl'
+      ? ['down', 'ber', 'signal', 'flap', 'temp', 'unhealthy']
+      : ['down', 'ber', 'signal', 'flap', 'temp'];
   let badge = null;
   let activeProbs = new Set(allProbs);
   let showMode = 'problems';
@@ -2948,6 +2957,9 @@ function makeCtx(pfx) {
       if (baseOk) devSearchBadgeHits[dev] = (devSearchBadgeHits[dev] || 0) + 1;
 
       const rowProbs = (tr.dataset.problems || '').split(' ').filter(Boolean);
+      if (pfx === 'ibl' && tr.dataset.unhealthy === '1' && !rowProbs.includes('unhealthy')) {
+        rowProbs.push('unhealthy');
+      }
       const matchProb = !hasProbFilter || rowProbs.some(k => activeProbs.has(k));
       const ok = baseOk && matchProb;
 
