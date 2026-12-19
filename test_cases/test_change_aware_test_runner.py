@@ -1361,7 +1361,6 @@ class ImpactManifestTests(unittest.TestCase):
         for path, preserved in (
             ("infiniband/bringup/xdr-upgrade/README.md", {
                 "test_cases.test_documentation_catalog",
-                "test_cases.test_req9_manual_preservation_workflow",
                 "test_cases.test_project_contracts",
                 "test_cases.test_deployment_writer_lock",
             }),
