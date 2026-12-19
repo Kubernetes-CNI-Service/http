@@ -940,7 +940,12 @@ def _refresh_local_validation_reports(
     # 3) NVLink switch archives (`99-output-monitor/nvlink/nvsw-info`)
     nvl_post_script = http_root / "nvlink/monitor/post-collect.py"
     nvl_info_dir = project_dir / "99-output-monitor/nvlink/nvsw-info"
-    nvl_status_dir = project_dir / "99-output-monitor/nvlink/nvl-status"
+    nvl_status_dir = (
+        project_dir / "99-output-monitor/nvlink/nvsw-status"
+        if (project_dir / "99-output-monitor/nvlink/nvsw-status").is_dir()
+        or not (project_dir / "99-output-monitor/nvlink/nvl-status").is_dir()
+        else project_dir / "99-output-monitor/nvlink/nvl-status"
+    )
     if nvl_post_script.is_file() and nvl_info_dir.is_dir():
         nvl_mod = _load_script_module("_http_dyn1_nvl_post", nvl_post_script)
         for env_name in target_envs:
@@ -1024,9 +1029,9 @@ def _refresh_monitor_html(
     ib_mon = mon_out_root / "infiniband"
     nvl_mon = mon_out_root / "nvlink"
     nvl_status = (
-        nvl_mon / "nvl-status"
-        if (nvl_mon / "nvl-status").is_dir() or not (nvl_mon / "nvsw-status").is_dir()
-        else nvl_mon / "nvsw-status"
+        nvl_mon / "nvsw-status"
+        if (nvl_mon / "nvsw-status").is_dir() or not (nvl_mon / "nvl-status").is_dir()
+        else nvl_mon / "nvl-status"
     )
     overrides = {
         "GLOBAL_FILE": project_dir / "01-global.yaml",

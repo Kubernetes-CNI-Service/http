@@ -35,7 +35,12 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[5]   # M4 by package name (v3
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from tools.device_identity import short_key  # noqa: E402
+from tools.device_identity import (  # noqa: E402
+    DeviceAliasSnapshot,
+    normalize_alias_token,
+    read_device_aliases,
+    short_key,
+)
 from tools.hostname_ranges import compress  # noqa: E402
 
 from topology_rules import (  # noqa: E402
@@ -301,15 +306,51 @@ def device_name_key(value: object) -> str:
     return short_key(clean(value))   # I-007 rule 6: M4's short name
 
 
-def load_device_names(path: Path) -> set[str]:
-    """The hostname keys of 02-devices_config.csv (comment rows skipped)."""
+def _alias_equiv_group(aliases: Optional[DeviceAliasSnapshot], raw_name: str) -> set[str]:
+    if aliases is None:
+        return set()
+    norm_tok = normalize_alias_token(clean(raw_name))
+    skey_tok = short_key(clean(raw_name))
+    matched_canonicals: set[str] = set()
+    for tok in (norm_tok, skey_tok):
+        if not tok:
+            continue
+        owner = aliases.alias_to_canonical.get(tok)
+        if owner is not None:
+            matched_canonicals.add(owner)
+        if tok in aliases.canonical_to_aliases:
+            matched_canonicals.add(tok)
+    if not matched_canonicals and skey_tok:
+        for canon, al_set in aliases.canonical_to_aliases.items():
+            if short_key(canon) == skey_tok or any(short_key(al) == skey_tok for al in al_set):
+                matched_canonicals.add(canon)
+    equiv: set[str] = set()
+    for canon in matched_canonicals:
+        equiv.add(canon)
+        equiv.update(aliases.canonical_to_aliases.get(canon, ()))
+    return equiv
+
+
+def load_device_names(path: Path, aliases: Optional[DeviceAliasSnapshot] = None) -> set[str]:
+    """The hostname keys of 02-devices_config.csv (comment rows skipped), expanded with 04-device-aliases.csv."""
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         if not reader.fieldnames or "hostname" not in [name.strip().casefold() for name in reader.fieldnames]:
             raise ConversionError(f"{path} has no hostname column")
         column = next(name for name in reader.fieldnames if name.strip().casefold() == "hostname")
-        return {device_name_key(row[column]) for row in reader
-                if clean(row.get(column)) and not clean(row.get(column)).startswith("#")}
+        raw_hosts = [
+            clean(row[column])
+            for row in reader
+            if clean(row.get(column)) and not clean(row.get(column)).startswith("#")
+        ]
+    keys = {device_name_key(host) for host in raw_hosts}
+    if aliases is not None:
+        for host in raw_hosts:
+            for eq_tok in _alias_equiv_group(aliases, host):
+                skey = device_name_key(eq_tok)
+                if skey:
+                    keys.add(skey)
+    return keys
 
 
 def _sheet_header_display_pair(archive: zipfile.ZipFile, part_by_sheet: dict[str, str],
@@ -435,7 +476,10 @@ def _extract_ib_links_stdlib(
 
 
 def _extract_ib_links(
-    input_path: Path, devices_path: Path, device_names: Optional[set[str]]
+    input_path: Path,
+    devices_path: Path,
+    device_names: Optional[set[str]],
+    aliases: Optional[DeviceAliasSnapshot] = None,
 ) -> tuple[list[ExtractedLink], int, list[tuple[str, int]], str]:
     p2p_std = _get_p2p_standardize()
     if p2p_std is None:
@@ -446,6 +490,7 @@ def _extract_ib_links(
             input_path,
             sheet_scope="ib",
             devices_csv_path=devices_path if device_names is not None else None,
+            aliases=aliases,
         )
     except p2p_std.ConversionError as exc:
         raise ConversionError(str(exc)) from exc
@@ -576,7 +621,12 @@ def parse_splitters(path: Path) -> tuple[dict[tuple[str, str], str], dict[str, s
 
 class RuleSet:
     def __init__(
-        self, inventory: Path, port_map: Path, splitter: Path, devices_csv: Optional[Path] = None
+        self,
+        inventory: Path,
+        port_map: Path,
+        splitter: Path,
+        devices_csv: Optional[Path] = None,
+        aliases: Optional[DeviceAliasSnapshot] = None,
     ) -> None:
         self.inventory_sections = load_inventory_sections(inventory)
         self.type_order = [section.name for section in self.inventory_sections]
@@ -587,6 +637,7 @@ class RuleSet:
         self.port_direct, self.port_switch = parse_port_map(port_map)
         self.splitter_exact, self.splitter_default = parse_splitters(splitter)
         self.csv_protocols = self._load_csv_protocols(devices_csv) if devices_csv and devices_csv.is_file() else {}
+        self.aliases = aliases
 
     @staticmethod
     def _load_csv_protocols(path: Path) -> dict[str, str]:
@@ -627,10 +678,29 @@ class RuleSet:
         exact = clean(device).casefold()
         if exact in self.csv_protocols:
             return self.csv_protocols[exact]
-        return self.csv_protocols.get(device_name_key(device), "unknown")
+        skey = device_name_key(device)
+        if skey in self.csv_protocols:
+            return self.csv_protocols[skey]
+        if self.aliases is not None:
+            hits = {
+                self.csv_protocols[cand]
+                for eq in _alias_equiv_group(self.aliases, device)
+                for cand in (eq, device_name_key(eq))
+                if cand in self.csv_protocols
+            }
+            if len(hits) == 1:
+                return next(iter(hits))
+        return "unknown"
 
     def device_type(self, device: str) -> str:
-        return resolve_inventory_device_type(device, self.inventory_sections)
+        role = resolve_inventory_device_type(device, self.inventory_sections)
+        if role != "unknown" or self.aliases is None:
+            return role
+        for eq in _alias_equiv_group(self.aliases, device):
+            cand_role = resolve_inventory_device_type(eq, self.inventory_sections)
+            if cand_role != "unknown":
+                return cand_role
+        return "unknown"
 
     @staticmethod
     def protocol(device_type: str) -> str:
@@ -1431,11 +1501,29 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
     # may legitimately resolve to a regular input outside the project.
     if project is not None and devices_path != project / "02-devices_config.csv":
         raise ConversionError(f"device inventory must be the selected project's entry: {devices_path}")
+    alias_path: Optional[Path] = None
+    if project is not None:
+        alias_path = project / "04-device-aliases.csv"
+    elif (script_dir / "04-device-aliases.csv").is_file():
+        alias_path = script_dir / "04-device-aliases.csv"
+    elif devices_path.is_file() and (devices_path.resolve().parent / "04-device-aliases.csv").is_file():
+        alias_path = devices_path.resolve().parent / "04-device-aliases.csv"
+    elif (
+        script_dir == Path(__file__).resolve().parent
+        and (REPOSITORY_ROOT / "DAY0-Prepare/activate-project/04-device-aliases.csv").is_file()
+    ):
+        alias_path = REPOSITORY_ROOT / "DAY0-Prepare/activate-project/04-device-aliases.csv"
+    aliases: Optional[DeviceAliasSnapshot] = None
+    if alias_path is not None:
+        try:
+            aliases = read_device_aliases(alias_path, allow_missing=True)
+        except (OSError, ValueError):
+            aliases = None
     device_names: Optional[set[str]] = None
     advisory: Optional[dict] = None
     if devices_path.is_file():
         advisory = devices_advisory(devices_path, "")
-        device_names = load_device_names(devices_path)
+        device_names = load_device_names(devices_path, aliases=aliases)
     elif requested:
         raise ConversionError(f"devices inventory not found: {devices_path}")
     expected_sources = capture_sources(source_paths)
@@ -1448,10 +1536,11 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
         source_paths["port_map"],
         source_paths["splitter"],
         devices_path if devices_path.is_file() else None,
+        aliases=aliases,
     )
 
     extracted_links, malformed, matched_sheets, label = _extract_ib_links(
-        input_path, devices_path, device_names
+        input_path, devices_path, device_names, aliases=aliases
     )
 
     # An empty expected topology would make every live link "Undefined" and still look like a result.
@@ -1509,6 +1598,7 @@ def build_cvt(args: argparse.Namespace) -> CvtBuild:
             source_paths["port_map"],
             source_paths["splitter"],
             suggestion_csv if suggestion_csv.is_file() else None,
+            aliases=aliases,
         )
         if (refreshed.inventory_sections != rules.inventory_sections
                 or capture_sources(source_paths) != expected_sources):

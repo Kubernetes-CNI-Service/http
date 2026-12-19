@@ -67,11 +67,42 @@ for task_pub in "$key_dir"/*.pub; do
     key_count=$((key_count + 1))
 done
 (( key_count > 0 )) || { echo "No valid non-empty *.pub files." >&2; exit 1; }
-targets=$(awk -F, 'NR>1 {
+targets=$(awk -F, '
+NR==1 {
+    sub(/^\xef\xbb\xbf/, "", $0)
     gsub(/\r/, "")
-    for(i=1;i<=4;i++) gsub(/^[ \t"]+|[ \t"]+$/, "", $i)
-    if(tolower($2)=="eth_jump" && !seen[$4]++)
-        print $1 "\t" $4
+    for (i = 1; i <= NF; i++) {
+        gsub(/^[ \t"]+|[ \t"]+$/, "", $i)
+        col = tolower($i)
+        if (col == "hostname" && !h_idx) h_idx = i
+        else if (col == "type" && !t_idx) t_idx = i
+        else if (col == "eth0_ip" && !ip_idx) ip_idx = i
+    }
+    if (!h_idx || !t_idx || !ip_idx) {
+        print "CSV header must contain hostname, type, and eth0_ip columns." > "/dev/stderr"
+        bad_hdr = 1
+        exit 2
+    }
+    next
+}
+{
+    gsub(/\r/, "")
+    h = (h_idx <= NF) ? $h_idx : ""
+    t = (t_idx <= NF) ? $t_idx : ""
+    ip = (ip_idx <= NF) ? $ip_idx : ""
+    gsub(/^[ \t"]+|[ \t"]+$/, "", h)
+    gsub(/^[ \t"]+|[ \t"]+$/, "", t)
+    gsub(/^[ \t"]+|[ \t"]+$/, "", ip)
+    if (h == "" || substr(h, 1, 1) == "#") next
+    if (tolower(t) == "eth_jump" && ip != "" && !seen[ip]++)
+        print h "\t" ip
+}
+END {
+    if (bad_hdr) exit 2
+    if (NR == 0) {
+        print "Empty CSV file." > "/dev/stderr"
+        exit 2
+    }
 }' "$csv_file") || exit 1
 [[ -n "$targets" ]] || { echo "No type=eth_jump device found."; exit 1; }
 

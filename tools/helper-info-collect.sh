@@ -47,6 +47,20 @@ cat /sys/class/net/eth0/address
 #@compare hostname text
 hostname
 
+#@item  sn  硬件序列号（身份核对用，与清单 sn 比对）
+#@compare sn text
+sn_v=$(cat /sys/class/dmi/id/product_serial 2>/dev/null | head -n 1 | tr -d '\r')
+case "$(printf '%s' "$sn_v" | tr '[:lower:]' '[:upper:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" in
+    ""|NA|N/A|NONE|NULL|TBD|UNKNOWN|DEFAULT|"DEFAULT STRING"|"TO BE FILLED BY O.E.M."|"NOT SPECIFIED"|UNSPECIFIED|PLACEHOLDER|-|TODO|DUMMY|EXAMPLE|TEST) sn_v="" ;;
+esac
+if [ -z "$sn_v" ] && command -v decode-syseeprom >/dev/null 2>&1; then
+    sn_v=$(decode-syseeprom -s 2>/dev/null | head -n 1 | tr -d '\r')
+    [ -n "$sn_v" ] || sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit} /^Serial Number/ {print $NF; exit}')
+fi
+[ -n "$sn_v" ] || { command -v nv >/dev/null 2>&1 && sn_v=$(nv show platform 2>/dev/null | awk 'tolower($1)=="serial-number" {print $NF; exit} /^Serial Number/ {print $NF; exit}'); }
+[ -n "$sn_v" ] || { command -v dmidecode >/dev/null 2>&1 && sn_v=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\r'); }
+printf '%s\n' "$sn_v" | tr '[:lower:]' '[:upper:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+
 #@item  platform  型号、system-type、序列号等（sw-info 第 1 条）
 #@pick  ^\s*system-type\s+(\S+)
 nv show platform

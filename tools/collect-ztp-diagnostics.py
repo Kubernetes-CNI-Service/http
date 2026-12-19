@@ -1757,8 +1757,11 @@ def collect_live_device(
         f"devices/{safe_component(hostname)}/connection-attempts.json",
         attempts, source="remote:identity-gate",
     )
-    if not any(item["hostname_match"] and item["mac_match"] and item["returncode"] == 0 for item in attempts):
-        builder.warn(f"{hostname}: no SSH candidate passed hostname+MAC identity gates")
+    if not any(
+        item["hostname_match"] and item["mac_match"] and item.get("sn_match", True) and item["returncode"] == 0
+        for item in attempts
+    ):
+        builder.warn(f"{hostname}: no SSH candidate passed hostname+MAC/SN identity gates")
 
 
 def validate_ssh_inputs(identity: Optional[str], known_hosts: str) -> tuple[Optional[Path], Path]:

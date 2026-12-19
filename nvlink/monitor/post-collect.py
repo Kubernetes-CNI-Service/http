@@ -39,7 +39,8 @@ OUTPUT_DIR = BASE / "99-output-p2p"
 ARCHIVE_DIR = BASE / "nvsw-info"
 LINK_DIR = BASE / "nvsw-link"
 NVSW_STATUS_LINK = BASE / "nvsw-status"
-STATUS_LINK = BASE / "nvl-status"
+STATUS_LINK = BASE / "nvsw-status"
+LEGACY_STATUS_LINK = BASE / "nvl-status"
 HTML_GENERATOR = HTTP_ROOT / "monitor/generate-monitor-html.py"
 SWITCH_STATUS = HTTP_ROOT / "monitor/issue-tracker/switch-status.py"
 
@@ -1022,6 +1023,10 @@ def _rotate_status_archive(status_dir: Path) -> None:
         log(f"[CLN] WARN: collection_archive failed on {status_dir}: {exc}")
 
 
+def _resolve_project_nvsw_status_dir(proj: Path) -> Path:
+    return ensure_status_dir(proj / "99-output-monitor/nvlink/nvsw-status")
+
+
 def _resolve_project_and_status_dir(
     *,
     archive: Optional[Path] = None,
@@ -1034,7 +1039,7 @@ def _resolve_project_and_status_dir(
         return proj, sdir
     if explicit_project is not None:
         proj = explicit_project.expanduser().resolve()
-        return proj, ensure_status_dir(proj / "99-output-monitor/nvlink/nvl-status")
+        return proj, _resolve_project_nvsw_status_dir(proj)
     if OUTPUT_DIR.is_dir():
         resolved_out = OUTPUT_DIR.resolve()
         if resolved_out.name == "99-output-p2p":
@@ -1044,10 +1049,9 @@ def _resolve_project_and_status_dir(
                 or candidate_proj.parent.name == "DAY0-Prepare"
                 or NVSW_STATUS_LINK.is_dir()
                 or STATUS_LINK.is_dir()
+                or LEGACY_STATUS_LINK.is_dir()
             ):
-                return candidate_proj, ensure_status_dir(
-                    candidate_proj / "99-output-monitor/nvlink/nvl-status"
-                )
+                return candidate_proj, _resolve_project_nvsw_status_dir(candidate_proj)
     if archive is not None:
         resolved_arch = archive.resolve()
         if (
@@ -1057,20 +1061,20 @@ def _resolve_project_and_status_dir(
             and resolved_arch.parents[2].name == "99-output-monitor"
         ):
             candidate_proj = resolved_arch.parents[3]
-            return candidate_proj, ensure_status_dir(
-                candidate_proj / "99-output-monitor/nvlink/nvl-status"
-            )
+            return candidate_proj, _resolve_project_nvsw_status_dir(candidate_proj)
     if STATUS_LINK.is_dir():
         resolved_status = STATUS_LINK.resolve()
         if len(resolved_status.parents) >= 3 and resolved_status.parents[1].name == "99-output-monitor":
             return resolved_status.parents[2], ensure_status_dir(resolved_status)
-    if NVSW_STATUS_LINK.is_dir():
-        resolved_nvsw = NVSW_STATUS_LINK.resolve()
-        if len(resolved_nvsw.parents) >= 3 and resolved_nvsw.parents[1].name == "99-output-monitor":
-            candidate_proj = resolved_nvsw.parents[2]
-            return candidate_proj, ensure_status_dir(
-                candidate_proj / "99-output-monitor/nvlink/nvl-status"
-            )
+    if LEGACY_STATUS_LINK.is_dir():
+        resolved_legacy = LEGACY_STATUS_LINK.resolve()
+        if len(resolved_legacy.parents) >= 3 and resolved_legacy.parents[1].name == "99-output-monitor":
+            candidate_proj = resolved_legacy.parents[2]
+            if (candidate_proj / "99-output-monitor/nvlink/nvsw-status").is_dir():
+                return candidate_proj, ensure_status_dir(
+                    candidate_proj / "99-output-monitor/nvlink/nvsw-status"
+                )
+            return candidate_proj, ensure_status_dir(resolved_legacy)
     return None, None
 
 
@@ -1292,6 +1296,12 @@ def _publish_nvl_point_b(
     _atomic_write_json(per_run_receipt, record, mode=0o640)
     _atomic_write_json(latest_b, record, mode=0o640)
     _rotate_status_archive(status_dir)
+    if status_dir.name == "nvsw-status":
+        legacy_dir = status_dir.parent / "nvl-status"
+        if legacy_dir.is_dir() and not legacy_dir.is_symlink():
+            _atomic_write_json(legacy_dir / per_run_receipt.name, record, mode=0o640)
+            _atomic_write_json(legacy_dir / "latest-b.json", record, mode=0o640)
+            _rotate_status_archive(legacy_dir)
     return latest_b
 
 

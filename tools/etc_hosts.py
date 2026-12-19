@@ -149,6 +149,11 @@ def read_bound_master_inventory(project, expected_sha256, *, operator_uid=None):
         return None
 
 
+_SOURCE_METADATA_COLUMNS = frozenset(
+    {"source_yaml_b64", "source_yaml_sha256", "source_fields_sha256"}
+)
+
+
 def project_bound_master_rows(raw, expected_sha256):
     """Project only a caller-admitted master's exact bytes; never discover another inventory."""
     try:
@@ -156,15 +161,30 @@ def project_bound_master_rows(raw, expected_sha256):
             return None
         rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
         columns = [field.strip().casefold() for field in next(rows, ())]
-        if len(columns) != len(set(columns)) or not {"hostname", "eth0_ip"} <= set(columns):
+        if (
+            not columns
+            or any(not field for field in columns)
+            or columns.count("hostname") != 1
+            or columns.count("eth0_ip") != 1
+            or ("type" in columns and columns.count("type") != 1)
+        ):
             return None
         hostname, eth0_ip = columns.index("hostname"), columns.index("eth0_ip")
+        type_idx = columns.index("type") if "type" in columns else None
+        has_metadata = any(col in _SOURCE_METADATA_COLUMNS for col in columns)
+        min_len = max(idx for idx in (hostname, eth0_ip, type_idx) if idx is not None) + 1
         projected, seen = [], set()
         for row in rows:
             if not any(field.strip() for field in row):
                 continue
-            if len(row) != len(columns):
+            if len(row) > len(columns) or len(row) < min_len:
                 return None
+            if has_metadata and len(row) != len(columns):
+                return None
+            if len(row) < len(columns):
+                if type_idx is not None and not row[type_idx].strip():
+                    return None
+                row = list(row) + [""] * (len(columns) - len(row))
             name = row[hostname].strip()
             key = name.casefold()
             if not name or key in seen:
