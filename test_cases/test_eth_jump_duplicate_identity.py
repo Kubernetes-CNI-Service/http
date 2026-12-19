@@ -539,7 +539,9 @@ class Eth1MacHintWorkflowTests(unittest.TestCase):
             project = Path(name) / "project"
             project.mkdir()
             self._inventory(project / "02-devices_config.csv", wrong=True)
-            settings = SimpleNamespace(schema_version=LOAD.GLOBAL_SCHEMA_VERSION, http_enabled=False)
+            settings = SimpleNamespace(
+                schema_version=LOAD.GLOBAL_SCHEMA_VERSION, http_enabled=False, versions={},
+            )
             args = SimpleNamespace(switch_scope="all", deployment_scope="all", dry_run=True, p2p_file=None)
             out = io.StringIO()
             with mock.patch.object(LOAD, "_load_global_document", return_value={}), \

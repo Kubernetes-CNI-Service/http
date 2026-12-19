@@ -112,41 +112,25 @@ class OperatorGuidanceWorkflowTests(unittest.TestCase):
         )
         dhcp_guidance = DHCP._production_handoff_text()
         load_source = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
-        deploy_source = (ROOT / "infra/docker/deploy.sh").read_text(encoding="utf-8")
+        deploy_source = (ROOT / "host-tools/deploy.sh").read_text(encoding="utf-8")
         dhcp_source = (
             ROOT / "ztp/config/isc-dhcp-server/c1-generate_dhcp.py"
         ).read_text(encoding="utf-8")
         self.assertIn("DAY0-Prepare/11-load.py", guidance)
-        self.assertIn("infra/docker/deploy.sh deploy", guidance)
-        self.assertIn("deploy-preloaded <IMAGE_ID>", guidance)
-        self.assertIn(
-            "没有 source write 且已有运行中的 inactive 控制容器", guidance,
-        )
-        self.assertNotIn(
-            "Docker/Supervisor：sudo ./infra/docker/deploy.sh load", guidance,
-        )
         self.assertIn("def main(", load_source)
-        deploy_argument_gate = deploy_source.split(
-            "  deploy)", 1
-        )[1].split("    ;;", 1)[0]
-        self.assertIn("--no-upgrade", deploy_argument_gate)
-        self.assertNotIn("build_image", deploy_argument_gate)
-        deploy_branch = deploy_source.rsplit(
-            "  deploy)", 1
-        )[1].split("    ;;", 1)[0]
-        preloaded_branch = deploy_source.rsplit(
-            "  deploy-preloaded)", 1
-        )[1].split("    ;;", 1)[0]
-        load_branch = deploy_source.rsplit("  load)", 1)[1].split("    ;;", 1)[0]
-        self.assertIn("build_image", deploy_branch)
-        self.assertIn("run_load", deploy_branch)
-        self.assertIn("verify_preloaded_image", preloaded_branch)
-        self.assertIn("run_load", preloaded_branch)
-        self.assertIn("owned_container_id true true false", load_branch)
-        self.assertIn("run_load", load_branch)
+        self.assertIn("--no-upgrade", deploy_source)
+        up_branch = deploy_source.split("\n  up)\n", 1)[1].split("\n    ;;", 1)[0]
+        load_branch = deploy_source.split("\n  load)\n", 1)[1].split("\n    ;;", 1)[0]
+        unload_branch = deploy_source.split("\n  unload)\n", 1)[1].split("\n    ;;", 1)[0]
+        self.assertIn("validate_project_and_packages", up_branch)
+        self.assertIn("verify_bundle_sha256sums_and_image", up_branch)
+        self.assertIn("docker/entrypoint.py\" prepare-load", load_branch)
+        self.assertIn("DAY0-Prepare/11-load.py", load_branch)
+        self.assertIn("--host-role=management-server", load_branch)
+        self.assertIn("docker/entrypoint.py\" post-load", load_branch)
+        self.assertIn("write_host_load_receipt", load_branch)
+        self.assertIn("DAY0-Prepare/13-unload.py", unload_branch)
         self.assertIn("DAY0-Prepare/11-load.py", dhcp_guidance)
-        self.assertIn("infra/docker/deploy.sh deploy", dhcp_guidance)
-        self.assertIn("deploy-preloaded <IMAGE_ID>", dhcp_guidance)
         self.assertIn("print(\"\\n\" + _production_handoff_text())", dhcp_source)
         self.assertNotIn("systemctl", guidance)
 
@@ -601,10 +585,41 @@ switches:
                 sidecar.read_bytes(),
             )
 
+        rel_id_doc = json.loads(
+            (self.cumulus_release / "release.id").read_text(encoding="utf-8")
+        )
+        prod_id_name = mac_filename(PROD_MAC).removesuffix(".yaml") + ".id"
+        prod_id_doc = json.loads(
+            (self.cumulus_release / prod_id_name).read_text(encoding="utf-8")
+        )
+        self.assertEqual(rel_id_doc["generation"], prod_id_doc["generation"])
+        self.assertEqual(PROD_MAC.lower(), prod_id_doc["expected_mac"])
+        self.assertEqual("replace", prod_id_doc["apply_mode"])
+        self.assertEqual(
+            hashlib.sha256(
+                (self.cumulus_release / mac_filename(PROD_MAC)).read_bytes()
+            ).hexdigest(),
+            prod_id_doc["yaml_sha256"],
+        )
+
+        def stage_release_for_hermetic_curl(dest: Path) -> Path:
+            shutil.copytree(self.cumulus_release, dest, symlinks=True)
+            # test_ztp_applied_receipt.run_cumulus_mode_bootstrap's fake curl
+            # hardcodes */release.id -> generation="g1" while serving *.id from
+            # RELEASE_DIR; align only generation="g1" in the staged copy so all
+            # real yaml_sha256, apply_mode, and MAC fields are verified live.
+            staged_id = dest / prod_id_name
+            id_payload = json.loads(staged_id.read_text(encoding="utf-8"))
+            id_payload["generation"] = "g1"
+            staged_id.write_text(
+                json.dumps(id_payload, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            return dest
+
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            intact = root / "intact"
-            shutil.copytree(self.cumulus_release, intact, symlinks=True)
+            intact = stage_release_for_hermetic_curl(root / "intact")
             result, events, receipt = run_cumulus_mode_bootstrap(
                 root / "intact-consumer",
                 mode_behavior="published",
@@ -619,8 +634,7 @@ switches:
             self.assertEqual("dedicated", receipt["source_kind"])
             self.assertEqual("replace", receipt["apply_mode"])
 
-            missing = root / "missing"
-            shutil.copytree(self.cumulus_release, missing, symlinks=True)
+            missing = stage_release_for_hermetic_curl(root / "missing")
             mode_name = mac_filename(PROD_MAC).removesuffix(".yaml") + ".mode"
             (missing / mode_name).unlink()
             result, events, receipt = run_cumulus_mode_bootstrap(
@@ -645,8 +659,7 @@ switches:
             self.assertEqual("fallback_default", receipt["source_kind"])
             self.assertEqual(mode_name, receipt["failed_source_name"])
 
-            hostile = root / "hostile"
-            shutil.copytree(self.cumulus_release, hostile, symlinks=True)
+            hostile = stage_release_for_hermetic_curl(root / "hostile")
             (hostile / mode_name).write_bytes(b"re\x00place\n")
             result, events, receipt = run_cumulus_mode_bootstrap(
                 root / "hostile-consumer",

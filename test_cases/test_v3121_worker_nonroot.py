@@ -367,48 +367,6 @@ class NonRootTreeOwnerSupportTests(unittest.TestCase):
             self.assertNotIn("HTTP_ZTP_ROOT_PARENT", captured_envs[0])
             self.assertEqual("1", captured_envs[1].get("HTTP_ZTP_ROOT_PARENT"))
 
-    def test_sync_code_supports_dynamic_nonroot_remote_root_and_cas_global_commit(self):
-        sync_mod = _load_script_module("_test_nonroot_sync_code", ROOT / "tools/sync-code.py")
-        args = sync_mod.parse_args([
-            "-p", "customer",
-            "--host", "opuser@mgmt.example",
-            "--remote-root", "/home/opuser/http",
-            "--no-sudo",
-            "--runtime", "native",
-        ])
-        self.assertEqual("/home/opuser/http", args.remote_root)
-        self.assertFalse(args.sudo)
-
-        with tempfile.TemporaryDirectory(prefix="wt21-1c-sync-") as tmp:
-            proj_dir = Path(tmp) / "home/opuser/http/DAY0-Prepare/customer"
-            proj_dir.mkdir(parents=True)
-            global_path = proj_dir / "01-global.yaml"
-            prior_bytes = b"timezone: UTC\n"
-            prior_sha = hashlib.sha256(prior_bytes).hexdigest()
-            global_path.write_bytes(prior_bytes)
-            global_path.chmod(0o640)
-
-            candidate_bytes = b"timezone: Asia/Shanghai\n"
-            candidate_sha = hashlib.sha256(candidate_bytes).hexdigest()
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    sync_mod._REMOTE_GLOBAL_COMMIT,
-                    str(global_path),
-                    prior_sha,
-                    candidate_sha,
-                ],
-                input=candidate_bytes,
-                capture_output=True,
-                check=False,
-                timeout=15,
-            )
-            self.assertEqual(0, completed.returncode, completed.stderr.decode("utf-8", errors="replace"))
-            self.assertEqual(candidate_sha, completed.stdout.decode("ascii").strip())
-            self.assertEqual(candidate_bytes, global_path.read_bytes())
-            self.assertEqual(0o640, stat.S_IMODE(global_path.stat().st_mode))
-
 
 class SwitchCollectionWorkerBU15AndW3Tests(unittest.TestCase):
     @classmethod

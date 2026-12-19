@@ -121,16 +121,17 @@ class IbAliasProducerDerivationTests(unittest.TestCase):
             self.assertIn(CSV_NAME, contract.IMAGE_HOST_STATE_PATHS)
             self.assertTrue(contract.is_image_host_state_path(GLOBAL_NAME))
             self.assertTrue(contract.is_image_host_state_path(CSV_NAME))
-            activate = load_script("ibsw_alias_actual_activate_consumer",
-                                   ROOT / "infra/docker/activate.py")
-            self.assertEqual(Path(activate.hostlock.__file__).resolve(),
-                             ROOT / "infra/docker/hostlock.py")
-            self.assertEqual(Path(activate.published_runtime_link_specs.__globals__["__file__"]).resolve(),
-                             ROOT / "tools/project_contract.py")
             published = {str(name): (target, str(source))
-                         for name, target, source in activate.PUBLISHED_RUNTIME_LINKS}
+                         for name, target, source in contract.published_runtime_link_specs()}
             self.assertEqual(published.get(CSV_NAME), (LOCAL_CSV_TARGET, "ib.csv"))
             self.assertNotIn(GLOBAL_NAME, published)
+            entrypoint = load_script(
+                "ibsw_alias_actual_entrypoint_consumer", ROOT / "docker/entrypoint.py",
+            )
+            self.assertEqual(
+                entrypoint._resolve_active_or_named_project(workspace),
+                project.resolve(),
+            )
             for name, target in INVENTORY_LINKS[:3]:
                 self.assertTrue((workspace / name).is_symlink())
                 self.assertEqual((workspace / name).read_bytes(), csv_bytes)

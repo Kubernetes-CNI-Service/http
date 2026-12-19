@@ -455,7 +455,14 @@ class P2PPortNamingTest(unittest.TestCase):
         self.assertTrue([w for w in plan.warnings if "eno8403" in w], plan.warnings)
 
 
-STANDALONE_TOOLS = ("login_path.py", "inventory_subset.py", "device_identity.py", "hostname_ranges.py")
+STANDALONE_TOOLS = (
+    "login_path.py",
+    "inventory_subset.py",
+    "device_identity.py",
+    "hostname_ranges.py",
+    "devices_csv.py",
+    "cli_args.py",
+)
 
 
 def link_installed_pyyaml(tool):
