@@ -1,0 +1,28 @@
+{
+  "source": "Spectrum-X Deployment Guide v2.3.2, section 6.1.1 page 105 and section 6.2.2.3 page 109",
+  "packet_snapshot": {
+    "port-group": {
+      "packet-all-pg": {
+        "interface": {"all": {}},
+        "stats-type": "packet-all",
+        "timer-interval": 20,
+        "snapshot-file": {
+          "name": "/var/run/cumulus/all_packet_stats",
+          "count": 120
+        }
+      }
+    }
+  },
+  "counter_histograms": {
+    "200G": {
+      "bin-min-boundary": 2538,
+      "histogram-size": 22504,
+      "sample-interval": 1024
+    },
+    "400G": {
+      "bin-min-boundary": 5076,
+      "histogram-size": 46030,
+      "sample-interval": 1024
+    }
+  }
+}

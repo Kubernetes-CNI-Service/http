@@ -230,12 +230,31 @@ def load_csv(csv_file, *, switch_scope="all"):
                 + ",".join(_EXPECTED_HEADER_PREFIX)
             )
         type_col = h_lower.index("type") if "type" in h_lower else None
+        if h_lower.count("sn") > 1:
+            raise ValueError("devices_config.csv sn 列重复")
+        sn_col = h_lower.index("sn") if "sn" in h_lower else None
+        seen_sns = {}
 
         for lineno, raw in enumerate(reader, start=2):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
             raw_hostname = row[_COL_HOSTNAME]
+            if sn_col is not None and sn_col < len(row):
+                try:
+                    row_sn = device_identity.normalize_sn(row[sn_col], allow_empty=True)
+                except ValueError as exc:
+                    raise ValueError(f"第 {lineno} 行 sn 无效：{exc}") from None
+                if row_sn:
+                    if row_sn in seen_sns:
+                        prev_sn_line, prev_sn_host = seen_sns[row_sn]
+                        raise ValueError(
+                            f"第 {lineno} 行 sn={row_sn!r} 重复"
+                            f"（与第 {prev_sn_line} 行 {prev_sn_host!r} 冲突）"
+                        )
+                    seen_sns[row_sn] = (lineno, raw_hostname)
+            else:
+                row_sn = ""
             if raw_hostname:
                 full_hostname_key = raw_hostname.casefold()
                 if full_hostname_key in seen_full_hostnames:
@@ -279,14 +298,14 @@ def load_csv(csv_file, *, switch_scope="all"):
             seen_scoped.add(scoped_key)
             hostname_key = hostname.casefold()
             eth0_mac = _csv_mac(row[_COL_ETH0_MAC], lineno, "eth0_mac")
-            identity_pending = not eth0_mac
+            identity_pending = not (eth0_mac or row_sn)
             if identity_pending and dev_type not in {"eth", "eth_spx", "spx", "ib", "nvl"}:
-                print(f"[WARN] 第 {lineno} 行 {dev_type} 设备 eth0_mac 为空，跳过")
+                print(f"[WARN] 第 {lineno} 行 {dev_type} 设备 eth0_mac/sn 为空，跳过")
                 continue
             if identity_pending:
                 print(
-                    f"[PENDING] 第 {lineno} 行 {hostname} 暂无 eth0_mac；"
-                    "保留 hostname YAML，但不发布 MAC 链接"
+                    f"[PENDING] 第 {lineno} 行 {hostname} 暂无 eth0_mac/sn；"
+                    "保留 hostname YAML，但不发布 MAC/SN 链接"
                 )
             eth1_valid = (not _na(row[_COL_ETH1_IP])
                           and not _na(row[_COL_ETH1_PFX])
@@ -303,6 +322,7 @@ def load_csv(csv_file, *, switch_scope="all"):
                 "eth1_ip_cidr": f"{row[_COL_ETH1_IP]}/{row[_COL_ETH1_PFX]}" if eth1_valid else "",
                 "eth1_gw":      row[_COL_ETH1_GW] if eth1_valid else "",
                 "eth1_mac":     eth1_mac,
+                "sn":           row_sn,
                 "identity_pending": identity_pending,
             }
     return devices
@@ -540,9 +560,8 @@ def _check_iface(data, basename, iface, csv_ip_cidr, csv_gw):
     return True
 
 
-def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
-    mac_plain       = mac.replace(":", "")  # mac is already the M4 lowercase colon form (load_csv)
-    link            = os.path.join(yaml_dir, f"{mac_plain}.yaml")
+def _make_stem_symlink(yaml_dir, stem, host_name, label_hint):
+    link            = os.path.join(yaml_dir, f"{stem}.yaml")
     expected_target = f"{host_name}.yaml"
     if os.path.islink(link):
         existing_target = os.readlink(link)
@@ -554,15 +573,26 @@ def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
               f" 当前={existing_target}  期望={expected_target}")
         return "warned"
     if os.path.lexists(link):
-        print(f"[WARN] {os.path.basename(link)} 已存在且不是软链接，无法创建 MAC 链接")
+        print(f"[WARN] {os.path.basename(link)} 已存在且不是软链接，无法创建身份链接")
         return "warned"
     os.symlink(expected_target, link)
     if _VERBOSE:
-        print(
-            f"[LINK] {os.path.basename(link)} -> {expected_target}  "
-            f"({iface} {ip_cidr.replace(' ','')})"
-        )
+        print(f"[LINK] {os.path.basename(link)} -> {expected_target}  ({label_hint})")
     return "linked"
+
+
+def _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr):
+    mac_plain = mac.replace(":", "")  # mac is already the M4 lowercase colon form (load_csv)
+    return _make_stem_symlink(
+        yaml_dir, mac_plain, host_name, f"{iface} {ip_cidr.replace(' ', '')}",
+    )
+
+
+def _make_sn_symlink(yaml_dir, sn, host_name, ip_cidr):
+    sn_upper = device_identity.validate_serial_number(sn)
+    return _make_stem_symlink(
+        yaml_dir, f"sn-{sn_upper}", host_name, f"sn={sn_upper} {ip_cidr.replace(' ', '')}",
+    )
 
 
 def _match_air_production_device(air_hostname, devices, *, allow_missing=False):
@@ -646,10 +676,9 @@ def _production_for_air_device(air_dev, devices):
     return _match_air_production_device(air_dev.get("hostname", ""), devices)
 
 
-def _sync_spx_marker(yaml_dir, mac, host_name, effective_type):
-    """Publish a per-MAC marker consumed by bootstrap before installing AR."""
-    mac_plain = mac.replace(":", "").replace("-", "").lower()
-    marker = os.path.join(yaml_dir, f"{mac_plain}.spx")
+def _sync_spx_marker_stem(yaml_dir, stem, host_name, effective_type):
+    """Publish a per-identity `.spx` marker consumed by bootstrap before installing AR."""
+    marker = os.path.join(yaml_dir, f"{stem}.spx")
     if effective_type in {"eth_spx", "spx"}:
         expected = f"{effective_type} {host_name}\n"
         current = ""
@@ -668,6 +697,12 @@ def _sync_spx_marker(yaml_dir, mac, host_name, effective_type):
             print(f"[CLEAN] 删除非 SPX 设备的旧标记：{os.path.basename(marker)}")
         return "spx_removed"
     return None
+
+
+def _sync_spx_marker(yaml_dir, mac, host_name, effective_type):
+    """Publish a per-MAC marker consumed by bootstrap before installing AR."""
+    mac_plain = mac.replace(":", "").replace("-", "").lower()
+    return _sync_spx_marker_stem(yaml_dir, mac_plain, host_name, effective_type)
 
 
 def _atomic_symlink(link_path, target, label):
@@ -1352,6 +1387,8 @@ def _validate_publish_names(devices):
             names.append(_mac_filename(dev["eth0_mac"]))
         if dev["eth1_mac"]:
             names.append(_mac_filename(dev["eth1_mac"]))
+        if dev.get("sn"):
+            names.append(f"sn-{dev['sn']}.yaml")
         for name in names:
             key = name.lower()
             owner = owners.get(key)
@@ -1424,9 +1461,11 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
             )
             counters[result] += 1
             continue
-        if not dev.get("eth0_mac"):
+        is_cumulus_family = dev.get("dev_type") in {"eth", "eth_spx", "spx", "air"}
+        dev_sn = str(dev.get("sn") or "").strip()
+        if not dev.get("eth0_mac") and not dev_sn:
             # Hostname YAML remains part of the atomic release so it is ready
-            # as soon as inventory learns the MAC.  Until then it must never
+            # as soon as inventory learns the MAC/SN.  Until then it must never
             # acquire an empty-name `.yaml` link.
             if not _check_iface(
                 data, basename, "eth0", dev["eth0_ip_cidr"], dev["eth0_gw"]
@@ -1434,20 +1473,49 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
                 counters["warned"] += 1
                 continue
             counters["pending"] += 1
-            print(f"[PENDING] {basename}: identity_pending，未创建 MAC 链接")
+            print(f"[PENDING] {basename}: identity_pending，未创建 MAC/SN 链接")
+            continue
+        if not dev.get("eth0_mac") and dev_sn:
+            if not _check_iface(
+                data, basename, "eth0", dev["eth0_ip_cidr"], dev["eth0_gw"]
+            ):
+                counters["warned"] += 1
+                continue
+            sn_res = _make_sn_symlink(yaml_dir, dev_sn, host_name, dev["eth0_ip_cidr"])
+            counters[sn_res] += 1
+            if sn_res in {"linked", "skipped"} and is_cumulus_family:
+                marker_result = _sync_spx_marker_stem(
+                    yaml_dir, f"sn-{dev_sn}", host_name,
+                    _effective_cumulus_type(dev, devices),
+                )
+                if marker_result is not None:
+                    counters[marker_result] += 1
             continue
         checks = [("eth0", dev["eth0_mac"], dev["eth0_ip_cidr"], dev["eth0_gw"])]
         if dev["eth1_mac"]:
             checks.append(("eth1", dev["eth1_mac"], dev["eth1_ip_cidr"], dev["eth1_gw"]))
+        eth0_ok = False
         for iface, mac, ip_cidr, gateway in checks:
             if not _check_iface(data, basename, iface, ip_cidr, gateway):
                 counters["warned"] += 1
                 continue
+            if iface == "eth0":
+                eth0_ok = True
             result = _make_symlink(yaml_dir, mac, host_name, iface, ip_cidr)
             counters[result] += 1
-            if result in {"linked", "skipped"}:
+            if result in {"linked", "skipped"} and is_cumulus_family:
                 marker_result = _sync_spx_marker(
                     yaml_dir, mac, host_name,
+                    _effective_cumulus_type(dev, devices),
+                )
+                if marker_result is not None:
+                    counters[marker_result] += 1
+        if dev_sn and eth0_ok:
+            sn_res = _make_sn_symlink(yaml_dir, dev_sn, host_name, dev["eth0_ip_cidr"])
+            counters[sn_res] += 1
+            if sn_res in {"linked", "skipped"} and is_cumulus_family:
+                marker_result = _sync_spx_marker_stem(
+                    yaml_dir, f"sn-{dev_sn}", host_name,
                     _effective_cumulus_type(dev, devices),
                 )
                 if marker_result is not None:
@@ -1456,8 +1524,8 @@ def _process_yaml_files(yaml_dir, devices, allowed_types=None, profiles=None):
     return ok, counters, hosts
 
 
-def _write_cumulus_mode_sidecars(yaml_dir, devices, profiles):
-    """Write one tiny, MAC-addressed apply-mode file beside every YAML link."""
+def _write_cumulus_mode_sidecars(yaml_dir, devices, profiles, *, generation=None, allowed_types=None):
+    """Write MAC/SN-addressed apply-mode (and `.id` when `generation` is given) beside every YAML link."""
     written = 0
     for hostname_key, profile in sorted(profiles.items()):
         dev = _lookup_device_for_yaml(
@@ -1469,17 +1537,83 @@ def _write_cumulus_mode_sidecars(yaml_dir, devices, profiles):
         mode = profile.get("apply_mode")
         if mode not in {"replace", "patch"}:
             raise ValueError(f"{dev['hostname']}: 无效 apply mode {mode!r}")
-        macs = [dev.get("eth0_mac"), dev.get("eth1_mac")]
-        for mac in (value for value in macs if value):
-            mac_plain = mac.replace(":", "").replace("-", "").lower()
-            yaml_link = os.path.join(yaml_dir, f"{mac_plain}.yaml")
+        stems = [
+            mac.replace(":", "").replace("-", "").lower()
+            for mac in (dev.get("eth0_mac"), dev.get("eth1_mac"))
+            if mac
+        ]
+        if dev.get("sn"):
+            stems.append(f"sn-{dev['sn']}")
+        for stem in stems:
+            yaml_link = os.path.join(yaml_dir, f"{stem}.yaml")
             if not os.path.islink(yaml_link):
-                raise ValueError(f"{dev['hostname']}: MAC YAML 链接缺失 {mac_plain}.yaml")
+                raise ValueError(f"{dev['hostname']}: 身份 YAML 链接缺失 {stem}.yaml")
             if os.readlink(yaml_link) != f"{dev['hostname']}.yaml":
-                raise ValueError(f"{dev['hostname']}: MAC YAML 链接目标错误 {yaml_link}")
-            mode_path = os.path.join(yaml_dir, f"{mac_plain}.mode")
+                raise ValueError(f"{dev['hostname']}: 身份 YAML 链接目标错误 {yaml_link}")
+            mode_path = os.path.join(yaml_dir, f"{stem}.mode")
             with open(mode_path, "w", encoding="ascii") as stream:
                 stream.write(mode + "\n")
+            written += 1
+    if generation is not None:
+        _write_identity_sidecars(
+            yaml_dir, devices, set(profiles.keys()),
+            generation=generation,
+            allowed_types=allowed_types or {"eth", "eth_spx", "spx", "air"},
+        )
+    return written
+
+
+def _write_identity_sidecars(yaml_dir, devices, processed_hosts, *, generation, allowed_types=None):
+    """Write strictly minimal `.id` sidecars (`expected_mac`, `expected_sn`, `hostname`, `generation`)."""
+    gen_str = str(generation or "").strip()
+    if not gen_str:
+        raise ValueError("identity sidecar generation 不能为空")
+    written = 0
+    release_id_payload = json.dumps(
+        {"generation": gen_str, "schema_version": 1},
+        ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+    ) + "\n"
+    rel_id_path = os.path.join(yaml_dir, "release.id")
+    with open(rel_id_path, "w", encoding="ascii") as stream:
+        stream.write(release_id_payload)
+    os.chmod(rel_id_path, 0o644)
+
+    for hostname_key in sorted(processed_hosts):
+        dev = _lookup_device_for_yaml(devices, hostname_key, allowed_types)
+        if dev is None:
+            continue
+        eth0_mac = str(dev.get("eth0_mac") or "").strip().lower()
+        eth1_mac = str(dev.get("eth1_mac") or "").strip().lower()
+        sn_val = str(dev.get("sn") or "").strip().upper()
+        if not eth0_mac and not eth1_mac and not sn_val:
+            continue
+        sidecar_body = json.dumps(
+            {
+                "expected_mac": eth0_mac,
+                "expected_sn": sn_val,
+                "generation": gen_str,
+                "hostname": dev["hostname"],
+                "schema_version": 1,
+            },
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ) + "\n"
+        stems = []
+        if eth0_mac:
+            stems.append(eth0_mac.replace(":", ""))
+        if eth1_mac:
+            stems.append(eth1_mac.replace(":", ""))
+        if sn_val:
+            stems.append(f"sn-{sn_val}")
+        for stem in stems:
+            yaml_link = os.path.join(yaml_dir, f"{stem}.yaml")
+            if not os.path.islink(yaml_link) or os.readlink(yaml_link) != f"{dev['hostname']}.yaml":
+                raise ValueError(f"{dev['hostname']}: 身份链接无效，无法生成 {stem}.id")
+            id_path = os.path.join(yaml_dir, f"{stem}.id")
+            with open(id_path, "w", encoding="ascii") as stream:
+                stream.write(sidecar_body)
+            os.chmod(id_path, 0o644)
             written += 1
     return written
 
@@ -1565,7 +1699,7 @@ def _write_nvos_release_manifest(
         if dev is None or dev.get("dev_type") not in kinds:
             continue
         config_path = os.path.join(directory, f"{dev['hostname']}.yaml")
-        release_devices.append({
+        entry = {
             "hostname": dev["hostname"],
             "type": dev["dev_type"],
             "config": os.path.basename(config_path),
@@ -1576,7 +1710,14 @@ def _write_nvos_release_manifest(
             "identity_state": (
                 "identity_pending" if dev.get("identity_pending") else "managed"
             ),
-        })
+        }
+        if dev.get("sn"):
+            entry["sn"] = dev["sn"]
+        release_devices.append(entry)
+    id_count = _write_identity_sidecars(
+        directory, devices, hosts,
+        generation=f"{timestamp}-nvos", allowed_types=kinds,
+    )
     pending = sum(
         item["identity_state"] == "identity_pending" for item in release_devices
     )
@@ -1594,6 +1735,7 @@ def _write_nvos_release_manifest(
             }
             for family, row in sorted(effective_defaults.items())
         },
+        "id_sidecars": id_count,
         "identity_pending": pending,
         "devices": release_devices,
     }
@@ -1825,7 +1967,10 @@ def _publish_production_cumulus(ctx, devices, *, switch_scope="all"):
             os.chmod(destination, 0o644)
             mode_count = _write_cumulus_mode_sidecars(
                 staging_dir, scoped_devices, profiles,
+                generation=f"{ctx['timestamp']}-cumulus-prod",
+                allowed_types={"eth", "eth_spx", "spx"},
             )
+            id_count = mode_count
         except (OSError, ValueError, yaml.YAMLError) as exc:
             print(f"[ERROR] Production Cumulus 默认配置校验失败：{exc}")
             return False
@@ -1833,7 +1978,7 @@ def _publish_production_cumulus(ctx, devices, *, switch_scope="all"):
         for key in sorted(processed_hosts):
             device = scoped_devices[key]
             config_name = f"{device['hostname']}.yaml"
-            release_devices.append({
+            entry = {
                 "hostname": device["hostname"],
                 "environment": "production",
                 "profile": "full",
@@ -1853,7 +1998,10 @@ def _publish_production_cumulus(ctx, devices, *, switch_scope="all"):
                     "identity_pending"
                     if device.get("identity_pending") else "managed"
                 ),
-            })
+            }
+            if device.get("sn"):
+                entry["sn"] = device["sn"]
+            release_devices.append(entry)
         release_manifest = {
             "schema_version": 1,
             "deployment_scope": "prod",
@@ -1863,6 +2011,7 @@ def _publish_production_cumulus(ctx, devices, *, switch_scope="all"):
             "effective_default": default_name,
             "effective_default_sha256": default_hash,
             "mode_sidecars": mode_count,
+            "id_sidecars": id_count,
             "identity_pending": sum(
                 item["identity_state"] == "identity_pending"
                 for item in release_devices
@@ -2124,10 +2273,13 @@ def _publish_combined_cumulus(
 
         try:
             mode_count = _write_cumulus_mode_sidecars(
-                staging_dir, publish_devices, profiles
+                staging_dir, publish_devices, profiles,
+                generation=f"{timestamp}-cumulus-air",
+                allowed_types=expected_types,
             )
+            id_count = mode_count
         except ValueError as exc:
-            print(f"[ERROR] apply-mode sidecar 校验失败：{exc}")
+            print(f"[ERROR] apply-mode/id sidecar 校验失败：{exc}")
             return False
 
         release_default = os.path.join(staging_dir, default_name)
@@ -2159,7 +2311,7 @@ def _publish_combined_cumulus(
             dev = publish_devices[hostname_key]
             profile = profiles[hostname_key]
             config_path = os.path.join(staging_dir, f"{dev['hostname']}.yaml")
-            release_devices.append({
+            entry = {
                 "hostname": dev["hostname"],
                 "environment": profile["environment"],
                 "profile": profile["profile"],
@@ -2174,7 +2326,10 @@ def _publish_combined_cumulus(
                 "identity_state": (
                     "identity_pending" if dev.get("identity_pending") else "managed"
                 ),
-            })
+            }
+            if dev.get("sn"):
+                entry["sn"] = dev["sn"]
+            release_devices.append(entry)
         identity_pending_count = sum(
             item["identity_state"] == "identity_pending"
             for item in release_devices
@@ -2188,6 +2343,7 @@ def _publish_combined_cumulus(
             "effective_default": os.path.basename(release_default),
             "effective_default_sha256": current_default_hash,
             "mode_sidecars": mode_count,
+            "id_sidecars": id_count,
             "identity_pending": identity_pending_count,
             "devices": release_devices,
         }
@@ -2405,17 +2561,17 @@ def _resolve_yaml_dir():
 def main():
     global _AUTO_YES, _VERBOSE
     args = sys.argv[1:]
-    _VERBOSE = "--verbose" in args
+    _VERBOSE = ("--verbose" in args or "-v" in args)
     if _VERBOSE:
-        args = [a for a in args if a != "--verbose"]
+        args = [a for a in args if a not in ("--verbose", "-v")]
     require_descriptions = "--require-descriptions" in args
     if require_descriptions:
         args = [a for a in args if a != "--require-descriptions"]
-    if "-y" in args:
+    if "-y" in args or "--yes" in args:
         _AUTO_YES = True
-        args = [a for a in args if a != "-y"]
+        args = [a for a in args if a not in ("-y", "--yes")]
 
-    # --csv=<path> 或 --csv <path>
+    # --devices-file=<path> / --csv=<path>
     explicit_csv = None
     deployment_scope = "all"
     switch_scope = "all"
@@ -2423,9 +2579,9 @@ def main():
     new_args = []
     i = 0
     while i < len(args):
-        if args[i].startswith("--csv="):
+        if args[i].startswith("--devices-file=") or args[i].startswith("--csv="):
             explicit_csv = args[i].split("=", 1)[1]
-        elif args[i] == "--csv" and i + 1 < len(args):
+        elif args[i] in ("--devices-file", "--csv") and i + 1 < len(args):
             explicit_csv = args[i + 1]
             i += 1
         elif args[i].startswith("--presentation-context="):
@@ -2464,12 +2620,12 @@ def main():
         sys.exit(2)
 
     if "-h" in args or "--help" in args:
-        print("""usage: d-hostname2mac.py [-y] [--verbose] [--require-descriptions] [--csv PATH] [--deployment-scope all|prod|air] [--switch eth|ib|nvl] [--presentation-context standalone|load-parent] YAML_DIR [YAML_DIR]
+        print("""usage: d-hostname2mac.py [-y|--yes] [--require-descriptions] [--devices-file PATH] [--deployment-scope all|prod|air] [--switch eth|ib|nvl] [--presentation-context standalone|load-parent] YAML_DIR [YAML_DIR]
 
 一个 Cumulus 目录：自动补齐同时间戳 Production 与 _air 两个目录后发布。
-          两套 YAML 除 set.system.hostname 外必须完全一致，各自 MAC 链接只指向
+          两套 YAML 除 set.system.hostname 外必须完全一致，各自 MAC/SN 链接只指向
           本环境 hostname 对应的 YAML；缺少任一套时拒绝更新 latest_yaml。
-两个目录：仅用于同时间戳 -ib 与 -nvl；复制配置到 combine 目录，创建 MAC 链接
+两个目录：仅用于同时间戳 -ib 与 -nvl；复制配置到 combine 目录，创建 MAC/SN 链接
           并原子更新项目 latest；latest_yaml 保持固定 HTTP 入口。
 Cumulus 发布成功后归档并删除生成源目录。""")
         return
@@ -2616,6 +2772,15 @@ Cumulus 发布成功后归档并删除生成源目录。""")
             )
             for hostname in missing:
                 print(f"  {hostname}.yaml")
+        sys.exit(1)
+    try:
+        _write_identity_sidecars(
+            yaml_dir, devices, hosts,
+            generation=os.path.basename(yaml_dir),
+            allowed_types=publish_types,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] 身份侧车生成失败：{exc}")
         sys.exit(1)
     marker = os.path.join(yaml_dir, ".published-complete")
     with open(marker, "w", encoding="utf-8") as stream:

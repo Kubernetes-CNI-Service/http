@@ -14,6 +14,7 @@
           padding: 20px 24px; width: 260px; text-decoration: none; color: inherit;
           transition: box-shadow .15s; }
   .card:hover { box-shadow: 0 4px 16px rgba(0,0,0,.1); }
+  .card[hidden] { display: none; }
   .card h2 { font-size: 16px; margin: 0 0 6px; color: #1a6ebf; }
   .card p  { font-size: 13px; color: #666; margin: 0; }
 </style>
@@ -34,6 +35,38 @@
     <h2>User Manual</h2>
     <p>查看 V1、V2、V3-dev Release Notes、完整目录/文件说明、全部脚本参考和可复制的部署 runbook。</p>
   </a>
+  <a class="card" id="fabricstudio-web-card" href="#" target="_blank" rel="noopener noreferrer" hidden>
+    <h2>Fabric Studio</h2>
+    <p>打开独立运行的 Fabric Studio Web 规划与配置生成入口。</p>
+  </a>
 </div>
+<script>
+(function () {
+  var card = document.getElementById('fabricstudio-web-card');
+  if (!card) return;
+  function applyUrl(raw) {
+    if (typeof raw !== 'string') return;
+    var trimmed = raw.trim();
+    if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return;
+    try {
+      var parsed = new URL(trimmed);
+      var host = (parsed.hostname || '').toLowerCase();
+      if (!host || host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1' || host === '::1') return;
+      card.href = parsed.toString();
+      card.hidden = false;
+    } catch (_err) {}
+  }
+  if (card.dataset && card.dataset.fabricstudioUrl) {
+    applyUrl(card.dataset.fabricstudioUrl);
+    return;
+  }
+  if (typeof fetch === 'function') {
+    fetch('ztp/config/cumulus/latest_yaml/fabricstudio_web.id', { cache: 'no-store' })
+      .then(function (resp) { return resp.ok ? resp.json() : null; })
+      .then(function (data) { if (data && data.fabricstudio_web_url) applyUrl(data.fabricstudio_web_url); })
+      .catch(function () {});
+  }
+})();
+</script>
 </body>
 </html>

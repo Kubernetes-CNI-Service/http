@@ -120,6 +120,24 @@ def read_ztp_url_prefix_from_global(global_file: Path | str | None) -> str:
     return validate_ztp_url_prefix(raw_prefix)
 
 
+def read_spx_bootstrap_from_global(global_file: Path | str | None) -> bool:
+    """Return True when `01-global.yaml` declares a distinct `switches[].spx` section (`P1`)."""
+    if global_file is None:
+        return False
+    path = Path(global_file)
+    if not path.is_file():
+        return False
+    import yaml
+
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        return False
+    switches = document.get("switches")
+    if not isinstance(switches, list):
+        return False
+    return any(isinstance(entry, dict) and "spx" in entry for entry in switches)
+
+
 def _active_ztp_prefixes(ztp_url_prefix: str) -> tuple[str, ...]:
     prefix = validate_ztp_url_prefix(ztp_url_prefix)
     if prefix == DEFAULT_ZTP_URL_PREFIX:
@@ -131,6 +149,7 @@ def published_alias_entries(
     http_root: Path | str,
     *,
     ztp_url_prefix: str = DEFAULT_ZTP_URL_PREFIX,
+    spx_bootstrap: bool = False,
 ) -> tuple[tuple[str, str, str], ...]:
     """Return ordered `(directive, url_pattern, filesystem_target)` entries."""
     root = validate_http_root(http_root)
@@ -140,6 +159,13 @@ def published_alias_entries(
         entries.extend((
             ("Alias", f"{pfx}/ztp-bootstrap_oob.sh", f"{root}/ztp/ztp-bootstrap_oob.sh"),
             ("Alias", f"{pfx}/ztp-bootstrap_oobofoob.sh", f"{root}/ztp/ztp-bootstrap_oobofoob.sh"),
+        ))
+        if spx_bootstrap:
+            entries.extend((
+                ("Alias", f"{pfx}/ztp-bootstrap_spx_oob.sh", f"{root}/ztp/ztp-bootstrap_spx_oob.sh"),
+                ("Alias", f"{pfx}/ztp-bootstrap_spx_oobofoob.sh", f"{root}/ztp/ztp-bootstrap_spx_oobofoob.sh"),
+            ))
+        entries.extend((
             ("Alias", f"{pfx}/ztp.json", f"{root}/ztp/ztp.json"),
             (
                 "Alias",
@@ -171,6 +197,7 @@ def render_apache_public_boundary(
     http_root: Path | str,
     *,
     ztp_url_prefix: str = DEFAULT_ZTP_URL_PREFIX,
+    spx_bootstrap: bool = False,
 ) -> str:
     """Render Native `/etc/apache2/conf-enabled/http-ztp-public-boundary.conf`."""
     root = validate_http_root(http_root)
@@ -179,18 +206,21 @@ def render_apache_public_boundary(
     escaped_prefixes = "(?:" + "|".join(re.escape(pfx) for pfx in prefixes) + ")"
 
     alias_lines: list[str] = []
-    for directive, url_pat, target in published_alias_entries(root, ztp_url_prefix=ztp_url_prefix):
+    for directive, url_pat, target in published_alias_entries(
+        root, ztp_url_prefix=ztp_url_prefix, spx_bootstrap=spx_bootstrap,
+    ):
         alias_lines.append(f'{directive} "{url_pat}" "{target}"')
     aliases_block = "\n".join(alias_lines)
 
     allowed_uri_regex = (
         f"^(?!(?:"
         f"{escaped_prefixes}/(?:"
-        r"ztp-bootstrap_oob\.sh|ztp-bootstrap_oobofoob\.sh|ztp\.json|"
+        r"ztp-bootstrap_oob\.sh|ztp-bootstrap_oobofoob\.sh|"
+        r"ztp-bootstrap_spx_oob\.sh|ztp-bootstrap_spx_oobofoob\.sh|ztp\.json|"
         r"config/nvos/disable-password-hardening\.nv|"
         r"config/publickey/[A-Za-z0-9._-]+\.pub|"
-        r"config/cumulus/latest_yaml/[A-Za-z0-9._-]+\.(?:yaml|mode|spx)|"
-        r"config/nvos/latest_yaml/[A-Za-z0-9._-]+\.yaml|"
+        r"config/cumulus/latest_yaml/[A-Za-z0-9._-]+\.(?:yaml|mode|spx|id)|"
+        r"config/nvos/latest_yaml/[A-Za-z0-9._-]+\.(?:yaml|mode|spx|id)|"
         r"image/(?:cumulus|nvos)/[A-Za-z0-9._+-]+\.(?:bin|img)"
         r")$|"
         r"/apps/ubuntu-(?:22\.04|24\.04)/(?:amd64|arm64)/(?:Packages(?:\.gz)?|Release|InRelease|[A-Za-z0-9._+~:-]+\.deb)$|"
@@ -227,7 +257,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^(?:ztp-bootstrap_oob\\.sh|ztp-bootstrap_oobofoob\\.sh|ztp\\.json)$">
+    <FilesMatch "^(?:ztp-bootstrap_oob\\.sh|ztp-bootstrap_oobofoob\\.sh|ztp-bootstrap_spx_oob\\.sh|ztp-bootstrap_spx_oobofoob\\.sh|ztp\\.json)$">
         Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
     </FilesMatch>
 </Directory>
@@ -257,7 +287,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^[A-Za-z0-9._-]+\\.(?:yaml|mode|spx)$">
+    <FilesMatch "^[A-Za-z0-9._-]+\\.(?:yaml|mode|spx|id)$">
         Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
     </FilesMatch>
 </Directory>
@@ -267,7 +297,7 @@ RedirectMatch 302 "^/monitor/?$" "/monitor/monitor.html"
     AllowOverride None
     AcceptPathInfo Off
     Require all denied
-    <FilesMatch "^[A-Za-z0-9._-]+\\.yaml$">
+    <FilesMatch "^[A-Za-z0-9._-]+\\.(?:yaml|mode|spx|id)$">
         Require expr "%{{REQUEST_METHOD}} in {{ 'GET', 'HEAD' }}"
     </FilesMatch>
 </Directory>
@@ -429,10 +459,11 @@ def apache_public_boundary_sha256(
     http_root: Path | str,
     *,
     ztp_url_prefix: str = DEFAULT_ZTP_URL_PREFIX,
+    spx_bootstrap: bool = False,
 ) -> str:
     """Return the exact SHA-256 hex digest of the rendered Native boundary policy."""
     payload = render_apache_public_boundary(
-        http_root, ztp_url_prefix=ztp_url_prefix
+        http_root, ztp_url_prefix=ztp_url_prefix, spx_bootstrap=spx_bootstrap,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -440,7 +471,8 @@ def apache_public_boundary_sha256(
 def _build_parser() -> argparse.ArgumentParser:
     default_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
-        description="Render or hash the Native HTTP-ZTP Apache Alias allowlist configuration."
+        description="Render or hash the Native HTTP-ZTP Apache Alias allowlist configuration.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--http-root",
@@ -458,6 +490,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional 01-global.yaml path to read common.mgmt.ztp.ztp_url_prefix",
     )
     parser.add_argument(
+        "--spx-bootstrap",
+        action="store_true",
+        help="Include dedicated ztp-bootstrap_spx_*.sh Alias entries (auto-detected from --global-file)",
+    )
+    parser.add_argument(
         "--sha256",
         action="store_true",
         help="Print only the 64-character SHA-256 hex digest of the rendered policy",
@@ -473,13 +510,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.ztp_url_prefix is not None
             else read_ztp_url_prefix_from_global(args.global_file)
         )
+        spx_enabled = bool(args.spx_bootstrap) or read_spx_bootstrap_from_global(args.global_file)
         if args.sha256:
             sys.stdout.write(
-                apache_public_boundary_sha256(args.http_root, ztp_url_prefix=prefix) + "\n"
+                apache_public_boundary_sha256(
+                    args.http_root, ztp_url_prefix=prefix, spx_bootstrap=spx_enabled,
+                ) + "\n"
             )
         else:
             sys.stdout.write(
-                render_apache_public_boundary(args.http_root, ztp_url_prefix=prefix)
+                render_apache_public_boundary(
+                    args.http_root, ztp_url_prefix=prefix, spx_bootstrap=spx_enabled,
+                )
             )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

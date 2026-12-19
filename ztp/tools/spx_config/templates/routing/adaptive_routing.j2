@@ -1,0 +1,6 @@
+{# Global AR state and profile selection. Per-interface enablement is emitted
+   by interfaces/switch_ports.j2; profile contents live in the shared
+   snippets/adaptive_routing.conf.j2 and are imported by system/snippets.j2. #}
+{% set output.config = output.config | merge_config({
+    'router': config.router | only_keys(['adaptive-routing'])
+}) %}

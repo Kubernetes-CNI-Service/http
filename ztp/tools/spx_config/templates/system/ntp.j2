@@ -1,0 +1,4 @@
+{# NTP servers after defaults / role / device parameter overrides. #}
+{% set output.config = output.config | merge_config({
+    'system': config.system | only_keys(['ntp'])
+}) %}

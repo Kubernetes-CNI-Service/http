@@ -1,0 +1,81 @@
+{#
+DHCP Server configuration (Cumulus 5.15+)
+Goes INSIDE the VRF block in routing_configs.j2
+
+Sample NVUE commands:
+  nv set vrf vpn60033 dhcp-server-v4 subnet 10.2.208.192/26
+  nv set vrf vpn60033 dhcp-server-v4 subnet 10.2.208.192/26 gateway 10.2.208.254
+  nv set vrf vpn60033 dhcp-server-v4 static-host ctrl-node-01 mac-address 7c:c2:55:94:24:ee
+  nv set vrf vpn60033 dhcp-server-v4 static-host ctrl-node-01 ip-address 10.2.208.193
+
+Sample NVUE YAML output (under vrf block):
+  vpn60033:
+    dhcp-server-v4:
+      subnet:
+        10.2.208.192/26:
+          gateway: 10.2.208.254
+          lease-time: 86400
+      static-host:
+        swp9:
+          mac-address: 7c:c2:55:94:24:ee
+          ip-address: 10.2.208.193
+
+Sample host_vars config:
+
+dhcp_server:
+  - vrf: vpn60033
+    interface: vlan109
+    pool: 10.2.208.192/26
+    pool_name: pmx-oob-sferical
+    gateway: 10.2.208.254
+
+Per-port reservation (add to interface definition):
+
+interfaces:
+  swp9:
+    description: Ctrl Node-01:bmc
+    sw_port_profile: ACCESS_VLAN_109
+    dhcp_reserved_ip: 10.2.208.193
+    dhcp_mac: "7c:c2:55:94:24:ee"
+
+#}
+{# Called from routing_configs.j2 inside the VRF loop #}
+{# Variables: dhcp_vrf (current vrf name), dhcp_conf (the matching dhcp_server entry) #}
+        dhcp-server-v4:
+        {% if dhcp_conf.pool is defined %}
+          subnet:
+            {{ dhcp_conf.pool }}:
+            {% if dhcp_conf.gateway is defined and dhcp_conf.gateway != none %}
+              gateway:
+                {{ dhcp_conf.gateway }}: {}
+            {% endif %}
+              lease-time: {{ dhcp_conf.lease_time | default(86400) }}
+            {% if dhcp_conf.range_start is defined and dhcp_conf.range_end is defined %}
+              range:
+                {{ dhcp_conf.range_start }}:
+                  to: {{ dhcp_conf.range_end }}
+            {% endif %}
+        {% endif %}
+        {% set ns = namespace(has_static=false) %}
+        {% if interfaces is defined %}
+          {% for interface in interfaces %}
+            {% if interfaces[interface].dhcp_reserved_ip is defined and (dhcp_conf.pool is not defined or interfaces[interface].dhcp_reserved_ip | ansible.utils.ipaddr(dhcp_conf.pool)) %}
+              {% set ns.has_static = true %}
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+        {% if ns.has_static %}
+          static-host:
+          {% for interface in interfaces %}
+            {% if interfaces[interface].dhcp_reserved_ip is defined and (dhcp_conf.pool is not defined or interfaces[interface].dhcp_reserved_ip | ansible.utils.ipaddr(dhcp_conf.pool)) %}
+            {{ interface }}:
+            {% if interfaces[interface].dhcp_mac is defined %}
+              mac-address: {{ interfaces[interface].dhcp_mac }}
+            {% else %}
+              ifname:
+                {{ interface }}: {}
+            {% endif %}
+              ip-address: {{ interfaces[interface].dhcp_reserved_ip }}
+            {% endif %}
+          {% endfor %}
+        {% endif %}

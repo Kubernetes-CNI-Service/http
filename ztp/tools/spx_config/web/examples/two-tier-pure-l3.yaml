@@ -1,0 +1,50 @@
+# RA 2.3.2 / GB300 / SN5610 / Cumulus 5.18 — Two-tier Pure L3 IPv4
+schema_version: 1
+fabric:
+  topology: two-tier
+  ra_version: 2.3.2
+  platform: GB300
+  model: SN5610
+  cumulus_version: 5.18.3
+  network_mode: pure_l3
+  underlay_address_family: ipv4
+  overlay_address_family: ipv4
+  host_address_family: ipv4
+  interconnect_cable_length_status: unconfirmed
+  plane_count: 4
+  su_count: 26
+  spine_count: 63
+  rail_count: 4
+  leaves_per_rail: 1
+  leaf_count: 104
+  hosts_per_su: 126
+  hosts_per_rack: 18
+  breakout: auto
+  host_breakout: 4
+  fabric_breakout: 2
+  spine_downlink_ports: 64
+  links_per_pair: auto
+  overlay_spines: []
+  leaf_id_start: 0
+  spine_id_start: 0
+  su_id_start: 0
+  loopback_offset: 0
+defaults:
+  telemetry_enabled: true
+  bgp_lldp_enabled: true
+  bgp_multipaths: auto
+  mtu: 9216
+  roce_enabled: true
+  ntp_servers:
+  - 0.cumulusnetworks.pool.ntp.org
+  - 1.cumulusnetworks.pool.ntp.org
+  - 2.cumulusnetworks.pool.ntp.org
+  - 3.cumulusnetworks.pool.ntp.org
+roles: {}
+devices: {}
+mac:
+  enabled: true
+  leaf_oui: 2c:5e:ab
+  vf_oui: 00:2c:c9
+  port_id_start: 0
+tenants: []

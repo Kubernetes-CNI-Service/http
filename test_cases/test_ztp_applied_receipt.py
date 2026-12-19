@@ -98,20 +98,43 @@ def run_cumulus_mode_bootstrap(
         #!/bin/sh
         exit 0
     """)
+    executable("decode-syseeprom", """
+        #!/bin/sh
+        printf 'Product Name         0x21   6 SN5600\\nSerial Number        0x23  12 MT2401XZ0001\\n'
+    """)
     executable("curl", """
         #!/bin/sh
         url=
         output=
+        write_out=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 -o) output=$2; shift 2 ;;
+                -w) write_out=$2; shift 2 ;;
+                --range) shift 2 ;;
                 -*) shift ;;
                 *) url=$1; shift ;;
             esac
         done
-        printf 'curl:%s\n' "$url" >> "$EVENTS"
+        printf 'curl:%s\\n' "$url" >> "$EVENTS"
         case "$url" in
-            *.spx) exit 22 ;;
+            */release.id)
+                printf '{"generation":"g1","schema_version":1}\\n' > "$output"
+                [ -z "$write_out" ] || printf '200'
+                ;;
+            */sn-*.id)
+                [ -z "$write_out" ] || printf '404'
+                exit 22
+                ;;
+            *.id)
+                if [ -n "$RELEASE_DIR" ] && [ -e "$RELEASE_DIR/${url##*/}" ]; then
+                    cp -- "$RELEASE_DIR/${url##*/}" "$output"
+                else
+                    printf '{"expected_mac":"%s","expected_sn":"","generation":"g1","hostname":"leaf01","schema_version":1}\\n' "$TEST_MAC" > "$output"
+                fi
+                [ -z "$write_out" ] || printf '200'
+                ;;
+            *.spx) [ -z "$write_out" ] || printf '404'; exit 22 ;;
             *.mode)
                 case "$MODE_BEHAVIOR" in
                     missing) rm -f -- "$output"; exit 22 ;;
@@ -233,6 +256,7 @@ def run_cumulus_mode_bootstrap(
         "MODE_BEHAVIOR": mode_behavior,
         "RELEASE_DIR": str(release_dir or ""),
         "TEST_HOME": str(home),
+        "TEST_MAC": mac.lower(),
         "TEST_STATE_DIR": str(state),
         "OBSERVE_RECEIPT_GUARD": "1" if prior_applied is not None else "0",
     }
@@ -1745,13 +1769,19 @@ class PrefetchBeforeApplyTests(unittest.TestCase):
                 #!/bin/sh
                 exit 0
             """)
+            executable("decode-syseeprom", """
+                #!/bin/sh
+                printf 'Product Name         0x21   6 SN5600\\nSerial Number        0x23  12 MT2401XZ0001\\n'
+            """)
             executable("curl", """
                 #!/bin/sh
                 url=
                 output=
+                write_out=
                 while [ "$#" -gt 0 ]; do
                     case "$1" in
                         -o) output=$2; shift 2 ;;
+                        -w) write_out=$2; shift 2 ;;
                         -*) shift ;;
                         *) url=$1; shift ;;
                     esac
@@ -1762,7 +1792,19 @@ class PrefetchBeforeApplyTests(unittest.TestCase):
                 fi
                 printf 'pre:%s\n' "$url" >> "$EVENTS"
                 case "$url" in
-                    *.spx) exit 22 ;;
+                    */release.id)
+                        printf '{"generation":"g1","schema_version":1}\n' > "$output"
+                        [ -z "$write_out" ] || printf '200'
+                        ;;
+                    */sn-*.id)
+                        [ -z "$write_out" ] || printf '404'
+                        exit 22
+                        ;;
+                    *.id)
+                        printf '{"expected_mac":"02:00:00:00:00:01","expected_sn":"","generation":"g1","hostname":"leaf01","schema_version":1}\n' > "$output"
+                        [ -z "$write_out" ] || printf '200'
+                        ;;
+                    *.spx) [ -z "$write_out" ] || printf '404'; exit 22 ;;
                     *.mode) printf 'replace\n' > "$output" ;;
                     *.pub) printf 'ssh-ed25519 AAAATEST ztp-test\n' > "$output" ;;
                     *) printf '%s\n' '- set:' '    system:' '      hostname: leaf01' > "$output" ;;

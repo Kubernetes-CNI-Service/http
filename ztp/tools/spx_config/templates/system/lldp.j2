@@ -1,0 +1,4 @@
+{# DCBX and, on enabled Leafs, host unreachable-prefix notification. #}
+{% set output.config = output.config | merge_config({
+    'system': config.system | only_keys(['lldp'])
+}) %}

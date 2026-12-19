@@ -1,0 +1,20 @@
+{# Feature templates assemble disjoint NVUE paths from the calculated model. #}
+{%- set output = namespace(config={}) -%}
+{%- include 'system/base.j2' -%}
+{%- include 'system/accounts.j2' -%}
+{%- include 'system/ntp.j2' -%}
+{%- include 'system/lldp.j2' -%}
+{%- include 'interfaces/management.j2' -%}
+{%- include 'interfaces/loopback.j2' -%}
+{%- include 'interfaces/switch_ports.j2' -%}
+{%- include 'routing/underlay.j2' -%}
+{%- include 'routing/overlay.j2' -%}
+{%- include 'routing/bfd.j2' -%}
+{%- include 'routing/policies.j2' -%}
+{%- include 'routing/tenants.j2' -%}
+{%- include 'qos/roce.j2' -%}
+{%- include 'routing/adaptive_routing.j2' -%}
+{%- include 'system/snippets.j2' -%}
+{%- include 'telemetry/telemetry.j2' -%}
+# SN5610 / Cumulus {{ cumulus_version }} candidate. Offline validation only.
+{{ [{'set': output.config | order_like(config)}] | to_yaml }}

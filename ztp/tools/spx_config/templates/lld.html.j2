@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spectrum-X Two-tier LLD</title>
+<style>
+:root{font:15px/1.6 system-ui,sans-serif;color:#233329;background:#f3f6f3}body{max-width:1600px;margin:auto;padding:36px}
+h1{font-size:32px;margin-bottom:4px}h2{margin-top:36px;border-bottom:2px solid #76b900;padding-bottom:8px}h3{margin-top:24px}
+.intro{color:#526458}.panel{background:white;padding:22px;border-radius:8px;margin:20px 0}.scroll{overflow:auto;max-height:620px}
+table{border-collapse:collapse;width:100%;font-size:13px;background:white}th,td{padding:8px 10px;border:1px solid #dce4dc;text-align:left;white-space:nowrap}
+th{background:#e8f1df;position:sticky;top:0}tr:nth-child(even){background:#f8faf7}a{color:#376900}code{font-size:13px;overflow-wrap:anywhere}
+summary{cursor:pointer;font-size:18px;font-weight:600}nav a{display:inline-block;margin-right:18px}.note{border-left:4px solid #76b900;padding:12px 18px;background:#eef5e7}
+@media print{body{padding:0;background:white;max-width:none}nav{display:none}.scroll{overflow:visible;max-height:none}th{position:static}table{font-size:9px}td,th{white-space:normal;padding:4px}thead{display:table-header-group}h2{break-after:avoid}.panel{padding:0}a{color:inherit} @page{size:A3 landscape;margin:12mm}}
+</style></head><body>
+{% macro table(headers, rows) -%}
+<div class="scroll"><table><thead><tr>{% for h in headers %}<th>{{ h }}</th>{% endfor %}</tr></thead>
+<tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{ cell if cell is not none else '—' }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
+{%- endmacro %}
+<h1>Spectrum-X Fabric · Low Level Design</h1>
+<p class="intro">RA {{ report.ra_version }} / {{ report.platform }} / {{ report.target_model }} / Cumulus Linux {{ report.cumulus_version }} · {{ report.plane_count }} Plane · Two-tier {{ 'L3EVPN' if spec.network_mode == 'l3evpn' else 'Pure L3' }}</p>
+<p class="intro">输出 {{ report.exported_device_count }} 台设备 · Plane {{ report.modeled_planes|join('、') }}{% if report.review_sample %} · 审阅样本，保留完整规划的邻居与地址{% endif %}</p>
+
+<section class="panel" id="summary"><h2>Summary</h2>
+{{ table(['项目','规划'], [
+['规模',report.plane_count|string ~ ' Plane / 每 Plane ' ~ plan.su_count|string ~ ' SU / ' ~ plan.leaves_per_plane|string ~ ' Leaf / ' ~ plan.spine_count|string ~ ' Spine'],
+['Host',spec.hosts_per_su|string ~ ' / SU；' ~ spec.hosts_per_rack|string ~ ' / Rack'],
+['每 Leaf Host 数',report.hosts_per_leaf_min if report.hosts_per_leaf_min == report.hosts_per_leaf_max else report.hosts_per_leaf_min|string ~ '–' ~ report.hosts_per_leaf_max|string],
+['设备数量（全集群 / 本次输出）',(report.plane_count * (plan.leaves_per_plane + plan.spine_count))|string ~ ' / ' ~ report.exported_device_count|string],
+['Host 下联 / 交换机互联',report.host_breakout|string ~ 'x ' ~ report.host_link_speed ~ ' / ' ~ report.fabric_breakout|string ~ 'x ' ~ report.link_speed],
+['Host–Leaf / Leaf–Spine',host_family.host_pool ~ '（/' ~ host_family.host_prefix_length ~ '） / ' ~ underlay_family.fabric_pool ~ '（/' ~ underlay_family.fabric_prefix_length ~ '）'],
+['Loopback' if spec.network_mode == 'pure_l3' else 'Loopback / VTEP',underlay_family.loopback_pool ~ '（/' ~ underlay_family.loopback_prefix_length ~ '）；全集群唯一'],
+['Leaf / Spine ASN','4200000000 + leaf-id / 4201000000'],
+['Overlay Spine ID',report.overlay_spines|join(', ') if spec.network_mode == 'l3evpn' else 'N/A'],
+['Underlay ECMP（Leaf / Spine）',report.underlay_ecmp.leaf|join(', ') ~ ' / ' ~ report.underlay_ecmp.spine|join(', ')],
+['Tenant ECMP',report.tenant_ecmp|join(', ') if spec.network_mode == 'l3evpn' else 'N/A'],
+['Telemetry 配置',report.telemetry.summary],
+['本地账号配置设备数',report.get('login', {}).get('configured_devices', 0)],
+['公共 nv set 配置设备数',report.get('common_nv_set', {}).get('configured_devices', 0)],
+['规划模板',report.template_name],
+['网络模式','Two-tier ' ~ 'L3EVPN' if spec.network_mode == 'l3evpn' else 'Pure L3'],
+['Underlay / Overlay 地址族',report.underlay_address_family|upper ~ ' / ' ~ (report.overlay_address_family|upper if spec.network_mode == 'l3evpn' else 'N/A')],
+['Host–Leaf 地址族',report.host_address_family|upper]]) }}
+<p class="note">待确认：主机 DOCA XPlane、PF/VF 对应、互联线缆长度及设备端验证。明细仅覆盖本次配置输出范围。</p>
+</section>
+<section id="inventory"><h2>设备 IP / ASN</h2>
+<p>管理口 eth0 使用 mgmt VRF。{% if spec.management_subnet %}公共管理网段 {{ spec.management_subnet }}，网关 {{ spec.management_gateway }}；按 Switch ID 顺序分配，跳过网络地址、广播地址和网关。{% else %}未设置公共管理网段的设备默认使用 DHCP。{% endif %}支持逐台覆盖管理 IP 和网关。{% if underlay_family.name == 'ipv6' %}IPv4 Loopback 用作 BGP Router ID，IPv6 Loopback 通过 Underlay 发布{% else %}IPv4 Loopback 用作 BGP Router ID{% endif %}{% if spec.network_mode == 'l3evpn' %} 和 VTEP{% endif %}。</p>
+{{ table(['主机名','角色','Plane','SU','Rail ID','Rail 内 Leaf','Leaf / Spine ID','ASN','Loopback','VTEP','Overlay','管理口','Switch ID','VTEP 状态','管理网关'] + (['BGP Router ID'] if underlay_family.name == 'ipv6' else []),inventory) }}
+<p>Switch ID 是用于 Loopback 分配的全局编号；Leaf / Spine ID 在各 Plane 的相同位置复用。Two-tier Spine 无固定 Rail。VTEP 状态取自实际 VXLAN 配置。</p>
+<p><a href="inventory.csv">下载设备清单 CSV</a></p></section>
+{% if spec.network_mode == 'l3evpn' %}<section id="tenant"><h2>Tenant / VRF / VNI</h2>
+<table><thead><tr><th>Tenant / VRF</th><th>VNI</th><th>默认 Tenant</th><th>Host ID 范围</th></tr></thead><tbody>{% for tenant in spec.tenants %}<tr><td>{{ tenant.name }}</td><td>{{ tenant.vni }}</td><td>{{ '是' if tenant.default else '否' }}</td><td>{{ (tenant.host_start|string ~ '–' ~ tenant.host_end|string) if tenant.host_start is not none else '未指定；默认 Tenant 接收其余 Host' }}</td></tr>{% endfor %}</tbody></table>
+<p>Host 范围对各 SU、Rail、Plane 一致生效。Tenant 先重分发本机 Host /{{ host_family.host_prefix_length }}，再按本机归属汇总并启用 EVPN Type-5 导出；summary-only 抑制对应明细，实际路由宣告需在匹配版本的实验设备验证。RD = Leaf Loopback:VNI，首版 VNI 为 1–65535；RT 继承参考的自动派生行为。</p></section>{% else %}<section id="tenant"><h2>Routing domain</h2><p>Pure L3 的 Host 接口和路由均位于 default VRF。</p></section>{% endif %}<details class="panel"><summary>详细规划与接线</summary><p class="note">离线生成设计候选。本文件与设备配置使用同一份已计算模型；未连接、下发或验证实际 SN5610。各 Plane 独立隔离，同位置 Host/P2P 地址复用；Loopback 在整个集群唯一。</p><nav><a href="#scale">规模与端口</a><a href="#address">地址与编号</a>{% if spec.mac.enabled %}<a href="#mac">MAC 规划</a>{% endif %}<a href="#inventory">设备 IP / ASN</a><a href="#routing">路由 / Overlay</a><a href="#tenant">Tenant</a><a href="#common">公共参数</a><a href="#wiring">接线与 IP 明细</a><a href="#validation">验证范围</a></nav>
+<section id="scale"><h2>1. 拓扑规模与端口</h2>
+{{ table(['项目','规划值'], [
+['Plane 数',report.plane_count], ['每 Plane SU 数',plan.su_count], ['每 SU Rail 数',plan.rail_count],
+['网络模式',report.network_mode], ['Underlay 地址族',report.underlay_address_family],
+['Overlay 地址族',report.overlay_address_family if spec.network_mode == 'l3evpn' else 'N/A'],
+['Host–Leaf 地址族',report.host_address_family],
+['每 Rail Leaf 数',plan.leaves_per_rail], ['每 Plane Leaf 数',plan.leaves_per_plane], ['每 Plane Spine 数',plan.spine_count],
+['每 SU Host 数',spec.hosts_per_su],
+['每 Leaf Host 数',report.hosts_per_leaf_min if report.hosts_per_leaf_min == report.hosts_per_leaf_max else report.hosts_per_leaf_min|string ~ '–' ~ report.hosts_per_leaf_max|string],
+['本次建模设备数',report.modeled_device_count],
+['本次配置输出设备数',report.exported_device_count],
+['Host 下联 Breakout / 速率',report.host_breakout|string ~ 'x / ' ~ report.host_link_speed],
+['交换机互联 Breakout / 速率',report.fabric_breakout|string ~ 'x / ' ~ report.link_speed],
+['单 Leaf 最大已用下联 / 上联带宽（Gbps）',report.leaf_downlink_bandwidth_gbps_max|string ~ ' / ' ~ report.leaf_uplink_bandwidth_gbps|string],
+['每对 Leaf–Spine 并行链路',report.links_per_pair],['建模范围交换机链路数',report.fabric_link_count],['建模范围 Host 接口链路数',report.host_link_count],
+['每 Leaf 使用/可用上联',report.leaf_uplinks_used|string ~ ' / ' ~ report.leaf_uplinks_available|string],
+['每 Spine 使用/可用下联',report.spine_downlinks_used|string ~ ' / ' ~ report.spine_downlinks_available|string],
+['单 Leaf 最大已用 Host 端口',report.max_host_ports_used_per_leaf]]) }}
+<p>每 Plane 内每台 Leaf 连接所有 Spine。Leaf swp1–32 为 Host 下联、swp33–64 为上联。顶层 Spine 的 swp1–{{ report.spine_downlink_physical_ports }} 为下联，{% if report.spine_downlink_physical_ports < 64 %}其余物理端口保留。{% else %}全部 64 个物理端口均可下联。{% endif %}未使用子端口管理状态为 down；辅助端口 65/66 不参与规划。</p>
+<table><thead><tr><th>角色</th><th>方向</th><th>物理端口</th><th>Breakout</th><th>子端口速率</th></tr></thead><tbody>{% for role, groups in report.port_groups.items() %}{% for g in groups %}<tr><td>{{ role }}</td><td>{{ g.direction }}</td><td>swp{{ g.first }}–{{ g.last }}</td><td>{{ g.breakout }}x</td><td>{{ g.speed }}</td></tr>{% endfor %}{% endfor %}</tbody></table>
+<p>每对子链路按 SU → Rail → Rail 内 Leaf → 并行链路序号排列。Host ID 在各 Rail、Plane 重复使用，在同 Rail 的 Leaf 间按升序连续均分；余数优先分配给小编号 Leaf。</p></section>
+<section id="address"><h2>2. 地址、编号和命名</h2>
+{{ table(['用途','地址池 / 公式','分配说明'], [
+['Host–Leaf',host_family.host_pool ~ ' + [Rail][Pod]:[SU][Host]::[peer]，Two-tier Pod ID 为 00','/64；Host ::1，Leaf ::2；Rail 0–3 / SU 0–63 / Host 0–127'] if host_family.name == 'ipv6' else
+['Host–Leaf',host_family.host_pool ~ '，第三段 = (rail_id << 6) | su_id，第四段 = host_id << 1 | peer','/31；Host 偶数，Leaf 奇数；Rail 0–3 / SU 0–63 / Host 0–127'],
+['Leaf–Spine',underlay_family.fabric_pool ~ ' + [spine-id]:[p2p]，最后一段 = 2 × link_index + peer','/127；Leaf 偶数，Spine 奇数；每个 Spine ID 占 /112'] if underlay_family.name == 'ipv6' else
+['Leaf–Spine',underlay_family.fabric_pool ~ '，偏移 = (spine_id << 9) | (link_index << 1) | peer','/31；Leaf 偶数，Spine 奇数；每个 Spine ID 占 /23'],
+['Loopback',underlay_family.loopback_pool ~ '，低位起点 ::1000:1（Leaf）、::2000:1（Spine）','/128；按角色、Plane 顺序分配；IPv4 lo /32 用作 BGP Router ID'] if underlay_family.name == 'ipv6' else
+['Loopback',underlay_family.loopback_pool ~ '，每 Plane 划分 /' ~ spec.loopback_plane_prefix,'/32；每个子网内从首个可用地址加偏移开始，按 Leaf → Spine 排列'] if underlay_family.loopback_subnets else
+['Loopback',underlay_family.loopback_pool ~ ' + loopback_offset + plane_id × 每 Plane 设备数 + ordinal + 1','/32；整个集群唯一，按 Plane → Leaf → Spine 排列；' ~ ('VTEP 复用 Leaf Loopback' if spec.network_mode == 'l3evpn' else 'Pure L3 不启用 VTEP')],
+['Leaf ID 起点',plan.leaf_id_start,'按 SU → Rail → Rail 内 Leaf 连续递增，同位置跨 Plane 相同'],
+['Spine ID 起点',plan.spine_id_start,'实际 ID 决定 P2P 地址块和主机名'],
+['SU ID 起点',plan.su_id_start,'实际 SU ID 决定 Host–Leaf 地址和主机名'],
+['Loopback 偏移',plan.loopback_offset,'独立于 Leaf/Spine ID 起点']]) }}
+<p><code>leaf-p{plane}-su{su:02d}-r{rail_id}-{leaf_in_rail}</code>；<code>spine-p{plane}-s{spine_id:02d}</code>；<code>gb-su{su:02d}-r{rack:02d}-h{rack_host:02d}</code>。</p>
+{% if underlay_family.loopback_subnets %}<p>不同集群使用独立的 Loopback 总网段。Loopback 偏移作用于每个 Plane 的子网；调整规模时，Plane 的子网边界固定，Plane 内后续设备的地址可能变化。</p>
+{% else %}<p>不同集群只有 SU 范围不同，不能保证所有 IP 不重复。需要同时规划 Spine ID 和整个集群的 Loopback 偏移；本次检查本输入的全局 Loopback 唯一性，以及各 Plane 内的 Host/P2P 地址冲突。修改 SU/Spine 数量会改变连续编号的后续地址，扩容前需核对。</p>{% endif %}
+{% if report.loopback_overrides %}<p>下表为自动分配参考。集群有 {{ report.loopback_overrides|length }} 台交换机自定义了 Loopback，实际地址见设备清单。</p>{% endif %}
+<table><thead><tr><th>Plane</th>{% if underlay_family.name == 'ipv6' %}<th>角色</th>{% endif %}{% if underlay_family.loopback_subnets %}<th>Loopback 子网</th>{% endif %}<th>设备数</th><th>首个 Loopback</th><th>最后 Loopback</th></tr></thead><tbody>{% for block in report.loopback_blocks %}<tr><td>{{ block.plane }}</td>{% if underlay_family.name == 'ipv6' %}<td>{{ block.role }}</td>{% endif %}{% if underlay_family.loopback_subnets %}<td>{{ block.subnet }}</td>{% endif %}<td>{{ block.device_count }}</td><td>{{ block.first }}</td><td>{{ block.last }}</td></tr>{% endfor %}</tbody></table></section>
+{% if spec.mac.enabled %}<section id="mac"><h2>MAC 地址规划</h2>
+{{ table(['用途','编码规则','编号范围与复用'], [
+['Leaf 下联端口',spec.mac.leaf_oui ~ ' + Leaf ID 低 12 位 + Port ID 12 位','Leaf ID 和 Port ID 各取三个十六进制数字，拼成后三个字节。对应端口跨 Plane 使用相同 MAC。'] if spec.mac.leaf_port_id_bits == 12 else
+['Leaf 下联端口',spec.mac.leaf_oui ~ ':00:[leaf-id]:[port-id]','Leaf ID 和 port-id 各占 1 字节；对应端口跨 Plane 使用相同 MAC'],
+['Host Rail VF',spec.mac.effective_vf_oui ~ ':[Host ID 高字节]:[Host ID 低字节]:0[rail-id]','Host ID 为 SU 内连续编号，编码为 16 位。相同 Host ID 和 Rail ID 跨 SU、Plane 复用。'] if spec.mac.vf_host_id_bits == 16 else
+['Host Rail VF',spec.mac.effective_vf_oui ~ ':[host-id]:0[rail-id]:00','Host ID 为 SU 内连续编号；不包含 SU/Plane 位，按提供的公式复用']]) }}
+<p>port-id 从 {{ spec.mac.port_id_start }} 开始，按下联子端口顺序递增。4x 时 swp1s0 → {{ spec.mac.port_id_start }}，swp1s1 → {{ spec.mac.port_id_start + 1 }}，swp2s0 → {{ spec.mac.port_id_start + 4 }}。使用实际 leaf_id，包含 leaf_id_start。{% if spec.mac.leaf_port_id_bits == 8 %}Leaf ID 超过 255 时会报错。{% endif %}预留下联端口也分配静态 MAC，管理状态仍为 down。</p>
+<p>Leaf 使用 <code>nv set interface &lt;port&gt; link mac-address &lt;mac&gt;</code>，同一字段同时出现在 NVUE YAML。未修改 Leaf 上联、Spine、lo 或管理口的 MAC。</p>
+<p>Host ID 跨 Rack 连续，例如每 Rack 18 个节点时，Rack 1 / h00 的 Host ID 为 18（0x12），不是 0。Host VF 表同时列出 Plane、SU、Rail、Host 和逻辑接口，便于区分按公式复用的 MAC。</p>
+<p><a href="leaf-downlink-macs.csv">Leaf 下联 MAC 表</a>；<a href="host-vf-macs.csv">Host VF MAC 表</a>；<a href="host-vf-macs.yaml">Host VF MAC YAML 规划</a>。按当前需求，VF 仅输出 MAC 地址规划，本阶段不生成或执行主机侧配置。</p>
+</section>{% endif %}
+
+{% include 'lld/routing_' ~ spec.network_mode ~ '.j2' %}
+{% if report.get('ra_2_4') %}
+<section id="ra-policy"><h2>RA 2.4 · Cumulus 5.19.0</h2>
+<p>Underlay BFD 使用 kernel offload 和 3×100ms。BFD policer 为已规划 BGP 会话数 × 40 pps，包含启用的 Overlay 会话。BGP GR full，restart {{ report.ra_2_4.gr_restart_s }} 秒，stale routes {{ report.ra_2_4.gr_stale_routes_s }} 秒，path-selection-deferral 使用系统默认值。</p>
+<p>新设备使用默认 Full forwarding resource mode。端口保留 Cumulus 的速率、FEC、自动协商和 TX squelch 默认值。升级仍使用 Half 的旧 Leaf 时，恢复 Full 需按维护流程执行。</p>
+{% if report.ra_2_4.pfc == 'site_values_required' %}<p class="note">当前 L3EVPN 规划需要现场确认 PFC 参数。指南的专用阈值只适用于已确认 ≤100m 的 400G 链路。</p>{% elif report.ra_2_4.pfc == 'evpn_400g_up_to_100m' %}<p>PFC 使用 400G、≤100m 的 L3EVPN 参数。</p>{% else %}<p>PFC 使用 Pure L3 的基础无损配置。超长线缆的 PFC 参数按现场设计。</p>{% endif %}
+<p>启用 Telemetry 时，Leaf 已接 Host 的下联端口配置 Step Time Estimation，每 90 秒采样批次并启用 OTLP 导出。</p>
+</section>
+{% endif %}
+<section id="common"><h2>6. 公共配置与有效参数</h2>
+<p>可选本地登录账号使用 system-admin 角色，密码以加盐 SHA512-crypt 哈希保存。启用的公共 nv set 命令依据 Cumulus 5.18 配置模型转换后合并，后写覆盖前写；NVUE YAML、命令脚本和输出设备模型包含相同的最终配置，无需配套脚本。未知路径、缺少参数或不支持的语法会报错。IP/ASN/接线规划表按规划规则计算，不随任意公共命令重新规划。本工具不连接或应用设备配置。</p>
+<p>覆盖顺序：角色 profile → YAML defaults → roles → devices。列表整体替换，不拼接；地址、ASN、端口接线及邻居由 Python 计算。MTU 参数应用于所有 Fabric 子端口，不修改 eth0/lo。roce_enabled 控制全局 RoCE 及端口 PFC watchdog，其他缓冲配置保留参考值。</p>
+{{ table(['设备','角色','子端口 MTU','NTP 服务器（mgmt VRF）','RoCE','Overlay TTL','Underlay eBGP multipaths'],common) }}
+<p>当前目标为 Cumulus {{ report.cumulus_version }}。包含 RoCE、BFD 和 Adaptive Routing。Telemetry 配置为{{ report.telemetry.summary }}。Adaptive Routing flexible snippet 随命令文件以 NVUE YAML patch 导入。实际 SN5610 验证仍待完成。</p></section>
+<section id="wiring"><h2>7. 全量接线与地址分配</h2>
+{% for filename, (headers, rows) in tables.items() %}{% if filename != 'inventory.csv' %}
+<h3>{{ filename }} · {{ rows|length }} 行</h3><p><a href="{{ filename }}">下载完整 CSV</a></p>{{ table(headers,rows) }}
+{% endif %}{% endfor %}
+<p>Host 接口名 eth_p{plane}_r{rail} 为逻辑接线标签，实际服务器接口需要现场核对。</p></section>
+<section id="validation"><h2>8. 验证、输出与实施范围</h2>
+<p>已检查：编号边界、均匀布局、端口容量、Leaf 实际上联带宽不少于已用 Host 下联、端口重复、全局 Loopback 唯一性、同 Plane Host/P2P IP 冲突、Tenant 上限 256、VNI/Host 范围、渲染 YAML 与模型一致。IP 冲突数：{{ report.address_conflicts }}。这些检查不代替设备端 NVUE schema 校验和转发测试。</p>
+<p><code>configs/设备.yaml</code> 是模型渲染后的完整 NVUE set 文档；<code>nv-set/设备.sh</code> 直接从这份 YAML 解析转换，包含 nv set 命令及必要的 snippet patch 引用，仅暂存候选。转换器复用参考 Ansible 项目的递归转换和 breakout 范围合并逻辑。应保留 snippets 与 nv-set 的相对目录。命令不清理既有多余配置；应用前在匹配版本的干净实验设备上检查 nv config diff，再单独执行 nv config apply。</p>
+<p>本阶段不自动下发设备。管理口可按公共网段规划静态地址，支持逐台覆盖；未指定时使用 DHCP。Three-tier 的 P2P、Loopback、Pod 和 Super-Spine 地址规则仍待定义，生成器会拒绝 three-tier 配置。</p>
+<p>输入快照：<a href="input.json">input.json</a>；校验报告：<a href="report.json">report.json</a>；规范化输入 SHA-256：<code>{{ input_hash }}</code></p>
+{% set series = '519' if report.get('ra_2_4') else '518' %}
+<p>语法参考 <a href="https://docs.nvidia.com/networking-ethernet-software/cumulus-linux-{{ series }}/System-Configuration/NVIDIA-User-Experience-NVUE/NVUE-CLI/">NVUE CLI</a>、<a href="https://docs.nvidia.com/networking-ethernet-software/cumulus-linux-{{ series }}/Layer-3/Bidirectional-Forwarding-Detection-BFD/">BFD</a>。</p>
+</section></details></body></html>

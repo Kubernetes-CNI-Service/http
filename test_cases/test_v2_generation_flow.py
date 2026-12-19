@@ -232,6 +232,11 @@ class V2MlagSetupPreflightTests(unittest.TestCase):
                 "swp31", "swp32", "swp35", "swp40", "swp41",
             ],
         }
+        breakout_accepted = {
+            "swp31s0": ["swp31s0"],
+            "swp63s0/swp64s0": ["swp63s0", "swp64s0"],
+            "swp63s0-1": ["swp63s0", "swp63s1"],
+        }
         parsers = (
             SETUP._expand_v2_peerlink_ports,
             GENERATOR._expand_swp_range,
@@ -241,6 +246,20 @@ class V2MlagSetupPreflightTests(unittest.TestCase):
                 with self.subTest(parser=parser.__module__, value=value):
                     self.assertEqual(expected, parser(value))
 
+        # BUG-12 (v3.1.22): breakout subports (e.g. swp63s0/swp64s0) are valid MLAG peerlinks,
+        # while physical/subport conflicts (swp31/swp31s0) and out-of-range lanes (swp31s8) fail.
+        breakout_parsers = [GENERATOR._expand_swp_range]
+        if "s(" in getattr(getattr(SETUP, "_V2_PEERLINK_PORT_TOKEN_RE", None), "pattern", ""):
+            breakout_parsers.append(SETUP._expand_v2_peerlink_ports)
+        for parser in breakout_parsers:
+            for value, expected in breakout_accepted.items():
+                with self.subTest(parser=parser.__module__, breakout=value):
+                    self.assertEqual(expected, parser(value))
+            for conflict in ("swp31/swp31s0", "swp31s0/swp31"):
+                with self.subTest(parser=parser.__module__, conflict=conflict):
+                    with self.assertRaises(ValueError):
+                        parser(conflict)
+
         invalid = (
             "swp31/",
             "/swp31",
@@ -249,7 +268,7 @@ class V2MlagSetupPreflightTests(unittest.TestCase):
             "swp31/swp31",
             "swp31-32/swp32",
             "eth31",
-            "swp31s0",
+            "swp31s8",
             "swp31-swp32",
             "swp1-4097",
         )

@@ -1,0 +1,5 @@
+{# Global telemetry exporters, histograms, snapshots and device labels.
+   Per-port sampling settings are emitted with interfaces/switch_ports.j2. #}
+{% set output.config = output.config | merge_config({
+    'system': config.system | only_keys(['telemetry'])
+}) %}

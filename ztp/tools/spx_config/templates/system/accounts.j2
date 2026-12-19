@@ -1,0 +1,4 @@
+{# Optional local login account. The input boundary stores only a salted hash. #}
+{% if config.system.aaa is defined %}
+{% set output.config = output.config | merge_config({'system': {'aaa': config.system.aaa}}) %}
+{% endif %}

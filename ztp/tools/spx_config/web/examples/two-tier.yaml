@@ -1,0 +1,71 @@
+# 编辑规模和公共参数后执行：
+# .venv/bin/spx generate --input examples/two-tier.yaml --output output/my-fabric
+schema_version: 1
+
+# Leaf 下联 126×200G，上联 63×400G，带宽均为 25.2Tbps。
+# 顶层 Spine 全部 64 个物理端口用于 2x400G 下联，连接 104 台 Leaf。
+
+fabric:
+  topology: two-tier
+  ra_version: '2.3.2'
+  platform: GB300
+  model: SN5610
+  cumulus_version: '5.18.3'
+  network_mode: l3evpn          # 默认 L3EVPN；pure_l3 支持 IPv4 或 IPv6
+  underlay_address_family: ipv4 # Underlay；Pure L3 时可与 Host–Leaf 同设为 ipv6
+  overlay_address_family: ipv4  # Overlay；ipv6 预留，当前仅实现 ipv4
+  host_address_family: ipv4     # Host–Leaf；L3EVPN 支持 ipv4 或 ipv6
+  interconnect_cable_length_status: unconfirmed # within_100m / over_100m；仅记录，PFC 长线参数另行确认
+  plane_count: 4                 # 2 或 4；ID/Host/P2P 跨 Plane 复用，Loopback 全局唯一
+  su_count: 26                   # 每 Plane 的 SU 数
+  spine_count: 63                # 每 Plane 的 Spine 数
+  rail_count: 4                  # 每 SU 的 Rail 数，当前地址公式最多 4
+  leaves_per_rail: 1             # 每个 SU 的每个 Rail 有几台 Leaf
+  leaf_count: 104                # 每 Plane 总数，与 26 SU × 4 Rail × 1 Leaf 一致
+  hosts_per_su: 126              # 也可替换为 hosts_per_leaf: 126；每 SU Host 数按每 Rail Leaf 数推导
+  hosts_per_rack: 18             # 每 Rack 18 个节点；每 SU 共 7 个 Rack
+  breakout: auto                 # auto / 2 / 4，独立于 Plane 数
+  host_breakout: 4               # Leaf swp1–32：4×200G，下联 Host
+  fabric_breakout: 2             # Leaf swp33–64 / Spine 全部端口：2×400G
+  spine_downlink_ports: 64        # two-tier 顶层 Spine 的下联物理端口数
+  links_per_pair: auto           # 每对 Leaf–Spine 并行链路数：auto 或正整数
+  overlay_spines: auto           # 默认前两台；也可填写实际 ID 列表，如 [0, 2]
+  leaf_id_start: 0
+  spine_id_start: 0
+  su_id_start: 0
+  loopback_offset: 0
+
+# 公共参数覆盖：profile → defaults → roles → devices，列表整体替换。
+# 不填写的字段继承角色 profile。NTP 请按实际管理网络修改。
+defaults:
+  telemetry_enabled: true       # 包含全局/端口遥测、packet-all 快照和 OTLP 导出
+  tenant_bgp_multipaths: auto    # 跟随本设备 Underlay ECMP；可指定 64/128/256
+  bgp_lldp_enabled: true        # 交换机侧；主机需配合 DOCA XPlane
+  bgp_multipaths: auto           # default VRF：按实际使用的上联条数自动选择 128/256，也可显式设置
+  mtu: 9216                     # Fabric 子端口 MTU，不修改 eth0/lo；1500–9216
+  roce_enabled: true
+  overlay_ttl: 2
+  ntp_servers:
+    - 0.cumulusnetworks.pool.ntp.org
+    - 1.cumulusnetworks.pool.ntp.org
+    - 2.cumulusnetworks.pool.ntp.org
+    - 3.cumulusnetworks.pool.ntp.org
+
+roles: {}                       # 如 leaf: {overlay_ttl: 3}
+devices: {}                     # 如 leaf-p0-su00-r0-0: {ntp_servers: [10.100.0.10]}
+
+mac:
+  enabled: true
+  leaf_oui: '2c:5e:ab'          # Leaf：OUI:00:leaf-id:port-id
+  vf_oui: '00:2c:c9'            # Host VF：OUI:host-id:0rail-id:00
+  port_id_start: 0             # 下联子端口顺序；swp1s0=0，swp1s1=1，swp2s0=4（4x）
+
+tenants:
+  - name: tenant01
+    vni: 4001                   # 省略则按定义顺序从 4001 分配
+    default: true               # 所有未被显式 Host 范围匹配的 Host 加入此 Tenant
+  # - name: tenant02
+  #   vni: 4002
+  #   default: false
+  #   host_start: 1             # 闭区间，各 SU/Rail/Plane 一致生效
+  #   host_end: 1

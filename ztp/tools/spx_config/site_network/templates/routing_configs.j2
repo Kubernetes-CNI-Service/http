@@ -1,0 +1,1003 @@
+{#
+Sample bgp_profiles.yaml (peer weight + dual-stack example):
+
+bgp_profiles:
+  MY_BORDER_PROFILE:
+    ipv4_unicast_af:
+      redistribute_connected_routes: true
+      export_to_evpn_type5: true
+    ipv6_unicast_af:                       # optional, mirror of ipv4_unicast_af
+      redistribute_connected_routes: true
+      export_to_evpn_type5: true           # IPv6 prefix export over EVPN type-5
+    peer_groups:
+      External:
+        description: External-Connections
+        peer_type: external
+        # Convenience default: expanded to `neighbor.<id>.password` for every
+        # static peer (the Cumulus Linux 5.16 documented MD5 configuration).
+        password: "{{ vault_bgp_external_password }}"
+        enable_ipv4: true                  # peer-group IPv4 AF state (default behaviour)
+        enable_ipv6: true                  # peer-group IPv6 AF state (dual-stack peer)
+        bfd:
+          profile: underlay
+        peers:
+          10.127.170.2:
+            weight: 150
+            soft_reconfiguration: true
+          10.127.176.2:
+            # Optional override; set null to suppress the group default.
+            password: "{{ vault_bgp_peer_10_127_176_2_password }}"
+            weight: 100
+            policy:
+              direction: inbound
+              name: IMPORT_POLICY
+
+Sample YAML config:
+
+- set:
+    vrf:
+      default:
+        router:
+          bgp:
+            address-family:
+              ipv4-unicast:
+                state: enabled
+                network:
+                  100.100.100.0/24: {}
+                redistribute:
+                  connected:
+                    state: enabled
+              l2vpn-evpn:
+                state: enabled
+            state: enabled
+            neighbor:
+              peerlink.4094:
+                peer-group: VXLAN_EVPN_Underlay
+                type: unnumbered
+              swp49:
+                peer-group: VXLAN_EVPN_Underlay
+                type: unnumbered
+              swp50:
+                peer-group: VXLAN_EVPN_Underlay
+                type: unnumbered
+            path-selection:
+              multipath:
+                aspath-ignore: enabled
+            peer-group:
+              VXLAN_EVPN_Underlay:
+                address-family:
+                  l2vpn-evpn:
+                    state: enabled
+                bfd:
+                  profile: underlay
+                remote-as: external
+                timers:
+                  keepalive: 3
+                  hold: 9
+                  connection-retry: 10
+                  route-advertisement: 0
+          static:
+            0.0.0.0/0:
+              address-family: ipv4-unicast
+              via:
+                1.1.1.1:
+                  type: ipv4-address
+      RED:
+        evpn:
+          state: enabled
+          vni:
+            '4001': {}
+        router:
+          bgp:
+            autonomous-system: 65101
+            router-id: 10.1.1.1
+            route-import:
+              from-evpn:
+                route-target:
+                  65000:4001: {}
+            route-export:
+              to-evpn:
+                route-target:
+                  65000:4001: {}
+            state: enabled
+            path-selection:
+              multipath:
+                aspath-ignore: enabled
+            address-family:
+              ipv4-unicast:
+                state: enabled
+                network:
+                  200.200.200.0/24: {}
+                redistribute:
+                  connected:
+                    state: enabled
+          static:
+            0.0.0.0/0:
+              address-family: ipv4-unicast
+              via:
+                11.11.11.11:
+                  type: ipv4-address
+
+Sample host_vars config:
+
+# VRF and BGP configuration
+vrfs:
+  default:
+    bgp:
+      asn: 65101                           # BGP AS number
+      bgp_profile: VxLAN_EVPN_UNDERLAY     # references bgp_profiles.yaml
+      networks:                             # optional, networks to advertise
+        - 10.0.0.0/24
+
+  # L3VNI VRF for EVPN Type-5 routing
+  RED:
+    l3vni: 4001                            # L3 VNI for the VRF
+    lo: 10.1.1.1/32                        # optional IPv4 (string or list)
+    lo_ipv6: 2001:db8:4001::1/128          # optional IPv6 (string or list)
+    # Equivalent combined-list syntax is also supported:
+    # lo:
+    #   - 10.1.1.1/32
+    #   - 2001:db8:4001::1/128
+    route_target: "65000:4001"             # optional, EVPN route-target (renders both import and export)
+    bgp:
+      asn: 4200000001                      # optional per-VRF ASN; falls back to vrfs.default.bgp.asn
+      bgp_profile: TENANT_VRF_PROFILE
+      networks:
+        - 192.168.100.0/24
+      aggregate_routes:                    # optional, IPv4 aggregate routes under ipv4-unicast AF
+        - 192.168.0.0/16
+      aggregate_routes_ipv6:               # optional, IPv6 aggregate routes under ipv6-unicast AF
+        - 'fd02::/56'                      # RA v2.1.3 §4.3.3.5: /56 prefix for IPv6 tenants
+      disable_ipv4: true                   # optional, IPv6-only tenant: disable ipv4-unicast AF (RA v2.1.3 §4.3.3.5)
+      peers:                               # optional, direct BGP peers
+        - 169.254.1.1
+
+    # Static routes (optional; address-family inferred from the route prefix,
+    # override per route with address_family: ipv4-unicast | ipv6-unicast)
+    static_routes:
+      - route: 0.0.0.0/0
+        nexthop:
+          - 10.0.0.1                       # IPv4 address nexthop
+      - route: 192.168.0.0/16
+        nexthop:
+          - swp1                           # Interface nexthop
+      - route: 'fdac:c3e9:4ec2::/48'
+        nexthop:
+          - blackhole                      # Blackhole nexthop
+      - route: '::/0'
+        nexthop:
+          - 2001:db8::1                    # IPv6 address nexthop
+
+# VXLAN interface to VLAN mapping (for L3VNI)
+vxlan_int:
+  RED: 4001                                # VRF: VLAN ID
+
+# BGP profiles are defined in group_vars/all/bgp_profiles.yaml
+# See bgp_profiles.yaml for peer_groups, BFD, address-family settings
+
+# ============================================
+# Explicit Peer Override (vrfs.<vrf>.bgp.peers)
+# ============================================
+# When vrfs.<vrf>.bgp.peers is defined in host_vars, the auto BGP peer
+# discovery for compute fabric (10.254.x.x addressing) is SKIPPED for
+# that VRF. Use this when a compute fabric switch needs explicit peers
+# instead of the auto-discovery logic.
+#
+# Explicit peers are attached to the first peer-group of the BGP profile
+# when a profile is referenced; otherwise they fall back to remote-as: external.
+#
+# vrfs:
+#   default:
+#     bgp:
+#       asn: 65101
+#       bgp_profile: EW_DEFAULT_PROFILE_SPINE
+#       peers:                          # disables 10.254.x.x auto-discovery
+#         swp1:                         # unnumbered (interface name)
+#           password: "{{ vault_bgp_swp1_password }}"
+#         10.0.0.5:                     # numbered (IP address)
+#           password: "{{ vault_bgp_10_0_0_5_password }}"
+#
+# BGP MD5 passwords render in plaintext into generated YAML before NVUE
+# encrypts them in startup.yaml. Store real values in Ansible Vault and protect
+# generated_config_folder. The same password is required at both ends.
+
+# ============================================
+# eBGP Multipath Scaling
+# ============================================
+# Optional, useful for high ECMP fanout fabrics (Spectrum-X quad-plane / 200G).
+#
+# vrfs:
+#   default:
+#     bgp:
+#       multipaths_ebgp: 128
+#
+# Or define under bgp_profiles.<name>.ipv4_unicast_af.multipaths_ebgp.
+#
+# This generates NVUE YAML:
+#   address-family:
+#     ipv4-unicast:
+#       multipaths:
+#         ebgp: 128
+#
+# ============================================
+# Optional BGP DC PIC / Conditional Disaggregation
+# ============================================
+# For pure L3 Spectrum-X fabrics only. Not for L3EVPN multi-tenant fabrics.
+#
+# vrfs:
+#   default:
+#     bgp:
+#       bgp_pic:
+#         soo_source: 10.255.0.1            # SOO IP, typically the loopback
+#         advertise_origin: true            # Leaf only
+#         nhg_per_origin: true              # All switches
+#         conditional_disaggregation: true  # Leaf only
+#         unreachability:
+#           state: true                     # Enable ipv4-unreachability AF
+#           advertise_origin: true
+#           interfaces_match:               # Aggregate prefixes for advertise-unreach
+#             - 172.16.0.0/12
+#           activate_peer_groups: true      # Enable AF on every peer-group
+#           prefix_limit: 6                 # Optional, peer-group prefix limit
+#
+# Pair with global bgp_convergence_wait under group_vars/all/commons.yaml
+# on spine/super-spine switches.
+#
+# This generates NVUE YAML such as:
+#   router:
+#     bgp:
+#       soo-source: 10.255.0.1
+#       address-family:
+#         ipv4-unicast:
+#           advertise-origin: {}
+#           nhg-per-origin: {}
+#           conditional-disaggregation: {}
+#         ipv4-unreachability:
+#           state: enabled
+#           advertise-origin: {}
+#           advertise-unreach:
+#             interfaces-match:
+#               172.16.0.0/12: {}
+#       peer-group:
+#         <peer-group>:
+#           address-family:
+#             ipv4-unreachability:
+#               state: enabled
+#               aspath:
+#                 allow-my-asn:
+#                   origin: enabled
+#               prefix-limits:
+#                 maximum: 6
+
+# ============================================
+# VRF Route Leaking Example (bgp_profiles.yaml)
+# ============================================
+# Route leaking is configured via bgp_profiles with route_import settings:
+#
+# TENANT_VRF_WITH_LEAKING:
+#   ipv4_unicast_af:
+#     redistribute_connected_routes: true
+#     export_to_evpn_type5: true
+#     route_import:                        # VRF Route Leaking
+#       from_vrf:
+#         - BLUE                           # Import routes from VRF BLUE
+#         - GREEN                          # Import routes from VRF GREEN
+#       route_map: LEAK_FILTER             # optional, filter imported routes
+#
+# This generates NVUE YAML:
+#   address-family:
+#     ipv4-unicast:
+#       route-import:
+#         from-vrf:
+#           state: enabled
+#           list:
+#             BLUE: {}
+#             GREEN: {}
+#           route-map: LEAK_FILTER
+
+#}
+{% if vrfs is defined %}
+      # generated by routing_configs.j2
+    {% for vrf in vrfs %}
+      {# Tracks whether explicit vrfs.<vrf>.bgp.peers were already merged into the #}
+      {# profile 'neighbor:' mapping (avoids a duplicate 'neighbor:' key below).   #}
+      {% set bgp_nbr = namespace(explicit_rendered=false) %}
+      {{ vrf }}:
+      {% if vrf != "default" and vrfs[vrf].l3vni is defined and vrfs[vrf].l3vni != none %}
+        evpn:
+          state: enabled
+          {% if vxlan_int is defined and vxlan_int != None and vrf in vxlan_int %}
+          vlan: {{ vxlan_int[vrf] }}
+          {% endif %}
+          vni:
+            '{{ vrfs[vrf].l3vni }}': {}
+      {% endif %}
+      {% if (inventory_hostname in groups.get('all_spine', []) or inventory_hostname in groups.get('all_super_spine', [])) and vrf == "default" %}
+        evpn:
+          state: enabled
+      {% endif %}
+      {# VRF LOOPBACK: lo / lo_ipv6 each accept a string or a list. Both #}
+      {# families share the NVUE `vrf.<name>.loopback.ip.address` map.    #}
+      {% set vrf_lo_addresses = [] %}
+      {% if vrfs[vrf].lo is defined and vrfs[vrf].lo != none %}
+        {% if vrfs[vrf].lo is string %}
+          {% set _ = vrf_lo_addresses.append(vrfs[vrf].lo) %}
+        {% elif vrfs[vrf].lo is sequence %}
+          {% for addr in vrfs[vrf].lo if addr != none %}
+            {% set _ = vrf_lo_addresses.append(addr) %}
+          {% endfor %}
+        {% else %}
+          {% set _ = vrf_lo_addresses.append(vrfs[vrf].lo) %}
+        {% endif %}
+      {% endif %}
+      {% if vrfs[vrf].lo_ipv6 is defined and vrfs[vrf].lo_ipv6 != none %}
+        {% if vrfs[vrf].lo_ipv6 is string %}
+          {% set _ = vrf_lo_addresses.append(vrfs[vrf].lo_ipv6) %}
+        {% elif vrfs[vrf].lo_ipv6 is sequence %}
+          {% for addr in vrfs[vrf].lo_ipv6 if addr != none %}
+            {% set _ = vrf_lo_addresses.append(addr) %}
+          {% endfor %}
+        {% else %}
+          {% set _ = vrf_lo_addresses.append(vrfs[vrf].lo_ipv6) %}
+        {% endif %}
+      {% endif %}
+      {% if vrf_lo_addresses | length > 0 %}
+        loopback:
+          ip:
+            address:
+            {% for addr in vrf_lo_addresses | unique %}
+              {{ addr }}: {}
+            {% endfor %}
+      {% endif %}
+      {% if vrfs[vrf].bgp is defined or vrfs[vrf].static_routes is defined %}
+        router:
+        {% if vrfs[vrf].bgp is defined and (vrfs[vrf].bgp.asn is defined or (vrfs.default.bgp is defined and vrfs.default.bgp.asn is defined)) %}
+          bgp:
+          {% if vrf != "default" %}
+            {# Per-VRF ASN: use vrfs.<vrf>.bgp.asn when set, else fall back to default VRF ASN #}
+            autonomous-system: {{ vrfs[vrf].bgp.asn | default(vrfs.default.bgp.asn) }}
+            router-id: {{ lo_ip | ansible.utils.ipaddr("address") }}
+          {% endif %}
+          {% if vrfs[vrf].bgp.bgp_pic is defined and vrfs[vrf].bgp.bgp_pic.soo_source is defined and vrfs[vrf].bgp.bgp_pic.soo_source != none %}
+            soo-source: {{ vrfs[vrf].bgp.bgp_pic.soo_source }}
+          {% endif %}
+          {% if vrf != "default" %}
+          {% set legacy_rts = [vrfs[vrf].route_target] if vrfs[vrf].route_target is defined and vrfs[vrf].route_target != none else [] %}
+          {% set import_rts = vrfs[vrf].route_target_import | default(legacy_rts) %}
+          {% set export_rts = vrfs[vrf].route_target_export | default(legacy_rts) %}
+          {% if import_rts %}
+            route-import:
+              from-evpn:
+                route-target:
+                {% for rt in import_rts %}
+                  {{ rt | to_json }}: {}
+                {% endfor %}
+          {% endif %}
+          {% if export_rts %}
+            route-export:
+              to-evpn:
+                route-target:
+                {% for rt in export_rts %}
+                  {{ rt | to_json }}: {}
+                {% endfor %}
+          {% endif %}
+          {% endif %}
+            state: enabled
+            path-selection:
+              multipath:
+                aspath-ignore: enabled
+            address-family:
+            {# IPv6-only tenant override (RA v2.1.3 §4.3.3.5):                   #}
+            {# Set vrfs.<vrf>.bgp.disable_ipv4: true to render `ipv4-unicast`   #}
+            {# with state: disabled and skip every nested IPv4 rule.            #}
+            {% set ipv4_disabled = vrfs[vrf].bgp.disable_ipv4 is defined and vrfs[vrf].bgp.disable_ipv4 %}
+            {% set has_bgp_profile = vrfs[vrf].bgp.bgp_profile is defined
+              and vrfs[vrf].bgp.bgp_profile != none
+              and vrfs[vrf].bgp.bgp_profile in bgp_profiles %}
+            {# BGP: IPv4 Unicast AF #}
+              ipv4-unicast:
+                state: {{ "disabled" if ipv4_disabled else "enabled" }}
+            {% if not ipv4_disabled %}
+              {% if vrfs[vrf].bgp.bgp_pic is defined %}
+                {% if vrfs[vrf].bgp.bgp_pic.advertise_origin is defined and vrfs[vrf].bgp.bgp_pic.advertise_origin %}
+                advertise-origin: {}
+                {% endif %}
+                {% if vrfs[vrf].bgp.bgp_pic.nhg_per_origin is defined and vrfs[vrf].bgp.bgp_pic.nhg_per_origin %}
+                nhg-per-origin: {}
+                {% endif %}
+                {% if vrfs[vrf].bgp.bgp_pic.conditional_disaggregation is defined and vrfs[vrf].bgp.bgp_pic.conditional_disaggregation %}
+                conditional-disaggregation: {}
+                {% endif %}
+              {% endif %}
+              {% if vrfs[vrf].bgp.multipaths_ebgp is defined and vrfs[vrf].bgp.multipaths_ebgp != None %}
+                multipaths:
+                  ebgp: {{ vrfs[vrf].bgp.multipaths_ebgp }}
+              {% endif %}
+              {% if vrf != "default"
+              and vrfs[vrf].bgp.aggregate_routes is defined
+              and vrfs[vrf].bgp.aggregate_routes != none %}
+                aggregate-route:
+                {% for route in vrfs[vrf].bgp.aggregate_routes %}
+                  {{ route }}:
+                    summary-only: enabled
+                {% endfor %}
+              {% endif %}
+              {% if
+                vrfs[vrf].bgp.networks is defined
+                and vrfs[vrf].bgp.networks != none
+                and vrfs[vrf].bgp.networks | length > 0
+              %}
+                network:
+                {% for network in vrfs[vrf].bgp.networks %}
+                  {{ network }}: {}
+                {% endfor %}
+              {% endif %}
+            {% endif %}
+          {% if has_bgp_profile %}
+            {% set bgp_pf = vrfs[vrf].bgp.bgp_profile %}
+            {% if not ipv4_disabled and bgp_profiles[bgp_pf].ipv4_unicast_af is defined and
+              bgp_profiles[bgp_pf].ipv4_unicast_af != none %}
+            {% set bgp_ipv4_settings = bgp_profiles[bgp_pf].ipv4_unicast_af %}
+              {% if
+                bgp_ipv4_settings.multipaths_ebgp is defined
+                and bgp_ipv4_settings.multipaths_ebgp != none
+                and vrfs[vrf].bgp.multipaths_ebgp is not defined
+              %}
+                multipaths:
+                  ebgp: {{ bgp_ipv4_settings.multipaths_ebgp }}
+              {% endif %}
+              {% if
+                (bgp_ipv4_settings.redistribute_connected_routes is defined and
+                  bgp_ipv4_settings.redistribute_connected_routes)
+                or (bgp_ipv4_settings.redistribute_static_routes is defined and
+                  bgp_ipv4_settings.redistribute_static_routes)
+              %}
+                redistribute:
+                {% if
+                  bgp_ipv4_settings.redistribute_connected_routes is defined
+                  and bgp_ipv4_settings.redistribute_connected_routes
+                %}
+                  connected:
+                    state: enabled
+                {% endif %}
+                  {% if bgp_ipv4_settings.redistribute_connected_policy is defined and
+                    bgp_ipv4_settings.redistribute_connected_policy != none %}
+                    route-map: {{ bgp_ipv4_settings.redistribute_connected_policy }}
+                  {% endif %}
+                {% if
+                  bgp_ipv4_settings.redistribute_static_routes is defined
+                  and bgp_ipv4_settings.redistribute_static_routes
+                %}
+                  static:
+                    state: enabled
+                {% endif %}
+              {% endif %}
+              {% if
+                vrf != "default"
+                and bgp_ipv4_settings.export_to_evpn_type5 is defined
+                and bgp_ipv4_settings.export_to_evpn_type5
+              %}
+                route-export:
+                  to-evpn:
+              {% if
+                vrf != "default"
+                and bgp_ipv4_settings.export_to_evpn_default is defined
+                and bgp_ipv4_settings.export_to_evpn_default
+              %}
+                    default-route-origination: enabled
+              {% endif %}
+                    state: enabled
+                    {% if bgp_ipv4_settings.export_to_evpn_route_map is defined %}
+                    route-map: {{ bgp_ipv4_settings.export_to_evpn_route_map }}
+                    {% endif %}
+              {% endif %}
+              {% if
+                vrf != "default"
+                and bgp_ipv4_settings.route_import is defined
+                and bgp_ipv4_settings.route_import != none
+              %}
+                route-import:
+                  from-vrf:
+                    state: enabled
+                    list:
+                    {% for tenant in bgp_ipv4_settings.route_import.from_vrf %}
+                      {{ tenant }}: {}
+                    {% endfor %}
+                  {% if bgp_ipv4_settings.route_import.route_map is defined and
+                    bgp_ipv4_settings.route_import.route_map != none %}
+                    route-map: {{ bgp_ipv4_settings.route_import.route_map }}
+                  {% endif %}
+              {% endif %}
+            {% endif %}
+          {% endif %}
+          {# BGP: IPv4 UNREACHABILITY AF (BGP DC PIC).                             #}
+          {# Sibling of ipv4-unicast, so it may only be emitted once every         #}
+          {# ipv4-unicast child has been rendered - including the ones the         #}
+          {# bgp_profile contributes above. Emitting it any earlier silently       #}
+          {# re-parents multipaths / redistribute / route-export under this AF.    #}
+          {% if
+            not ipv4_disabled
+            and vrfs[vrf].bgp.bgp_pic is defined
+            and vrfs[vrf].bgp.bgp_pic.unreachability is defined
+            and vrfs[vrf].bgp.bgp_pic.unreachability.state is defined
+            and vrfs[vrf].bgp.bgp_pic.unreachability.state
+          %}
+              ipv4-unreachability:
+                state: enabled
+                {% if vrfs[vrf].bgp.bgp_pic.unreachability.advertise_origin is defined and vrfs[vrf].bgp.bgp_pic.unreachability.advertise_origin %}
+                advertise-origin: {}
+                {% endif %}
+                {% if vrfs[vrf].bgp.bgp_pic.unreachability.interfaces_match is defined and vrfs[vrf].bgp.bgp_pic.unreachability.interfaces_match != none %}
+                advertise-unreach:
+                  interfaces-match:
+                  {% for prefix in vrfs[vrf].bgp.bgp_pic.unreachability.interfaces_match %}
+                    {{ prefix }}: {}
+                  {% endfor %}
+                {% endif %}
+          {% endif %}
+          {% if has_bgp_profile %}
+            {# BGP: IPv6 UNICAST AF - mirror of ipv4_unicast_af (overlay / dual-stack)              #}
+            {# Header opens when EITHER a profile ipv6_unicast_af is set OR per-VRF             #}
+            {# aggregate_routes_ipv6 is defined (RA v2.1.3 §4.3.3.5 IPv6 tenant summary route). #}
+            {% set ipv6_profile_af = bgp_profiles[bgp_pf].ipv6_unicast_af if bgp_profiles[bgp_pf].ipv6_unicast_af is defined else none %}
+            {% set ipv6_vrf_aggr = vrfs[vrf].bgp.aggregate_routes_ipv6 if vrfs[vrf].bgp.aggregate_routes_ipv6 is defined else none %}
+            {% if ipv6_profile_af != none or ipv6_vrf_aggr != none %}
+              ipv6-unicast:
+                state: enabled
+              {% if ipv6_profile_af != none %}
+              {% set bgp_ipv6_settings = ipv6_profile_af %}
+              {% if
+                bgp_ipv6_settings.multipaths_ebgp is defined
+                and bgp_ipv6_settings.multipaths_ebgp != none
+              %}
+                multipaths:
+                  ebgp: {{ bgp_ipv6_settings.multipaths_ebgp }}
+              {% endif %}
+              {% if
+                (bgp_ipv6_settings.redistribute_connected_routes is defined and
+                  bgp_ipv6_settings.redistribute_connected_routes)
+                or (bgp_ipv6_settings.redistribute_static_routes is defined and
+                  bgp_ipv6_settings.redistribute_static_routes)
+              %}
+                redistribute:
+                {% if
+                  bgp_ipv6_settings.redistribute_connected_routes is defined
+                  and bgp_ipv6_settings.redistribute_connected_routes
+                %}
+                  connected:
+                    state: enabled
+                {% endif %}
+                  {% if bgp_ipv6_settings.redistribute_connected_policy is defined and
+                    bgp_ipv6_settings.redistribute_connected_policy != none %}
+                    route-map: {{ bgp_ipv6_settings.redistribute_connected_policy }}
+                  {% endif %}
+                {% if
+                  bgp_ipv6_settings.redistribute_static_routes is defined
+                  and bgp_ipv6_settings.redistribute_static_routes
+                %}
+                  static:
+                    state: enabled
+                {% endif %}
+              {% endif %}
+              {% if
+                vrf != "default"
+                and bgp_ipv6_settings.export_to_evpn_type5 is defined
+                and bgp_ipv6_settings.export_to_evpn_type5
+              %}
+                route-export:
+                  to-evpn:
+              {% if
+                vrf != "default"
+                and bgp_ipv6_settings.export_to_evpn_default is defined
+                and bgp_ipv6_settings.export_to_evpn_default
+              %}
+                    default-route-origination: enabled
+              {% endif %}
+                    state: enabled
+                    {% if bgp_ipv6_settings.export_to_evpn_route_map is defined %}
+                    route-map: {{ bgp_ipv6_settings.export_to_evpn_route_map }}
+                    {% endif %}
+              {% endif %}
+              {% if
+                vrf != "default"
+                and bgp_ipv6_settings.route_import is defined
+                and bgp_ipv6_settings.route_import != none
+              %}
+                route-import:
+                  from-vrf:
+                    state: enabled
+                    list:
+                    {% for tenant in bgp_ipv6_settings.route_import.from_vrf %}
+                      {{ tenant }}: {}
+                    {% endfor %}
+                  {% if bgp_ipv6_settings.route_import.route_map is defined and
+                    bgp_ipv6_settings.route_import.route_map != none %}
+                    route-map: {{ bgp_ipv6_settings.route_import.route_map }}
+                  {% endif %}
+              {% endif %}
+              {% endif %}
+              {# IPv6 per-VRF aggregate routes (RA v2.1.3 §4.3.3.5, /56 for IPv6 tenants) #}
+              {% if vrf != "default" and ipv6_vrf_aggr != none %}
+                aggregate-route:
+                {% for route in ipv6_vrf_aggr %}
+                  {{ route }}:
+                    summary-only: enabled
+                {% endfor %}
+              {% endif %}
+            {% endif %}
+            {# BGP: L2VPN EVPN AF #}
+            {% if bgp_profiles[bgp_pf].l2vpn_evpn_af is defined
+              and bgp_profiles[bgp_pf].l2vpn_evpn_af != none
+              and bgp_profiles[bgp_pf].l2vpn_evpn_af.enable_evpn is defined
+              and bgp_profiles[bgp_pf].l2vpn_evpn_af.enable_evpn
+            %}
+              l2vpn-evpn:
+                state: enabled
+          {% endif %}
+          {# BGP: PEER GROUPS #}
+          {# Profile groups provide reusable defaults.  Host-vars groups are a
+             device-specific overlay: new names are added and same-name groups
+             are recursively overridden by the device. #}
+          {% set profile_peer_groups = bgp_profiles[bgp_pf].peer_groups | default({}) %}
+          {% set host_peer_groups = vrfs[vrf].bgp.peer_groups | default({}) %}
+          {% set bgp_peer_groups = profile_peer_groups | combine(host_peer_groups, recursive=True) %}
+          {% if bgp_peer_groups %}
+            peer-group:
+            {% for peer_group in bgp_peer_groups %}
+              {{ peer_group }}:
+                {% if bgp_peer_groups[peer_group].description is defined and
+                  bgp_peer_groups[peer_group].description != none %}
+                description: {{ bgp_peer_groups[peer_group].description }}
+                {% endif %}
+                {% if bgp_peer_groups[peer_group].multihop_ttl is defined and
+                  bgp_peer_groups[peer_group].multihop_ttl != none %}
+                multihop-ttl: {{ bgp_peer_groups[peer_group].multihop_ttl }}
+                {% endif %}
+                {% if bgp_peer_groups[peer_group].peer_type is defined and
+                  bgp_peer_groups[peer_group].peer_type != none %}
+                remote-as: {{ bgp_peer_groups[peer_group].peer_type }}
+                {% endif %}
+                {% if bgp_peer_groups[peer_group].update_source is defined and
+                  bgp_peer_groups[peer_group].update_source != none %}
+                update-source: {{ bgp_peer_groups[peer_group].update_source }}
+                {% endif %}
+                {% if bgp_peer_groups[peer_group].keepalive_timer is defined or
+                  bgp_peer_groups[peer_group].hold_timer is defined or
+                  bgp_peer_groups[peer_group].connect_timer is defined or
+                  bgp_peer_groups[peer_group].advertisement_interval is defined %}
+                timers:
+                  {% if bgp_peer_groups[peer_group].keepalive_timer is defined and
+                    bgp_peer_groups[peer_group].keepalive_timer != none %}
+                  keepalive: {{ bgp_peer_groups[peer_group].keepalive_timer }}
+                  {% endif %}
+                  {% if bgp_peer_groups[peer_group].hold_timer is defined and
+                    bgp_peer_groups[peer_group].hold_timer != none %}
+                  hold: {{ bgp_peer_groups[peer_group].hold_timer }}
+                  {% endif %}
+                  {% if bgp_peer_groups[peer_group].connect_timer is defined and
+                    bgp_peer_groups[peer_group].connect_timer != none %}
+                  connection-retry: {{ bgp_peer_groups[peer_group].connect_timer }}
+                  {% endif %}
+                  {% if bgp_peer_groups[peer_group].advertisement_interval is defined and
+                    bgp_peer_groups[peer_group].advertisement_interval != none %}
+                  route-advertisement: {{ bgp_peer_groups[peer_group].advertisement_interval }}
+                  {% endif %}
+                {% endif %}
+                {# BFD: Support both bfd.profile and enable_bfd (5.15+ requires explicit profile) #}
+                {% if bgp_peer_groups[peer_group].bfd is defined and
+                  bgp_peer_groups[peer_group].bfd.profile is defined and
+                  bgp_peer_groups[peer_group].bfd.profile != none %}
+                bfd:
+                  profile: {{ bgp_peer_groups[peer_group].bfd.profile }}
+                {% elif bgp_peer_groups[peer_group].enable_bfd is defined and
+                  bgp_peer_groups[peer_group].enable_bfd %}
+                bfd:
+                  profile: underlay
+                {% endif %}
+                {# PEER-GROUP ADDRESS-FAMILY                                                   #}
+                {# Compute v4/v6 state once so enable_ipvX / disable_ipvX work in BOTH        #}
+                {# directions: enable_ipv4: false (or disable_ipv4: false) is honored and     #}
+                {# never emits an empty ipv4-unicast: node.                                   #}
+                {%- set pgc = bgp_peer_groups[peer_group] %}
+                {% set afns = namespace(v4=none, v6=none) %}
+                {% if pgc.enable_ipv4 is defined %}{% set afns.v4 = "enabled" if pgc.enable_ipv4 else "disabled" %}{% endif %}
+                {% if pgc.disable_ipv4 is defined %}{% set afns.v4 = "disabled" if pgc.disable_ipv4 else "enabled" %}{% endif %}
+                {% if pgc.enable_ipv6 is defined %}{% set afns.v6 = "enabled" if pgc.enable_ipv6 else "disabled" %}{% endif %}
+                {% if pgc.disable_ipv6 is defined %}{% set afns.v6 = "disabled" if pgc.disable_ipv6 else "enabled" %}{% endif %}
+                {% set pg_pol_af = (pgc.policy.address_family | default('ipv4-unicast')) if (pgc.policy is defined and pgc.policy) else none %}
+                {% set has_v4_pol = pgc.policy is defined and pgc.policy and ((pgc.policy.inbound is defined and pgc.policy.inbound != none) or (pgc.policy.outbound is defined and pgc.policy.outbound != none)) and pg_pol_af == 'ipv4-unicast' %}
+                {% set has_v6_pol = pgc.policy is defined and pgc.policy and ((pgc.policy.inbound is defined and pgc.policy.inbound != none) or (pgc.policy.outbound is defined and pgc.policy.outbound != none)) and pg_pol_af == 'ipv6-unicast' %}
+                {% set pg_unreach = pgc.ipv4_unreachability is defined or (vrfs[vrf].bgp.bgp_pic is defined and vrfs[vrf].bgp.bgp_pic.unreachability is defined and vrfs[vrf].bgp.bgp_pic.unreachability.activate_peer_groups is defined and vrfs[vrf].bgp.bgp_pic.unreachability.activate_peer_groups) %}
+                {% if (pgc.enable_evpn is defined and pgc.enable_evpn)
+                  or afns.v4 is not none
+                  or afns.v6 is not none
+                  or has_v4_pol or has_v6_pol
+                  or pg_unreach
+                %}
+                address-family:
+                  {% if pgc.enable_evpn is defined and pgc.enable_evpn %}
+                  l2vpn-evpn:
+                    state: enabled
+                  {% endif %}
+                  {% if afns.v4 is not none or has_v4_pol %}
+                  ipv4-unicast:
+                    {% if afns.v4 is not none %}
+                    state: {{ afns.v4 }}
+                    {% endif %}
+                    {% if has_v4_pol %}
+                    policy:
+                      {% if pgc.policy.inbound is defined and pgc.policy.inbound != none %}
+                      inbound:
+                        route-map: {{ pgc.policy.inbound }}
+                      {% endif %}
+                      {% if pgc.policy.outbound is defined and pgc.policy.outbound != none %}
+                      outbound:
+                        route-map: {{ pgc.policy.outbound }}
+                      {% endif %}
+                    {% endif %}
+                  {% endif %}
+                  {# PEER-GROUP: IPv6 UNICAST AF #}
+                  {% if afns.v6 is not none or has_v6_pol %}
+                  ipv6-unicast:
+                    {% if afns.v6 is not none %}
+                    state: {{ afns.v6 }}
+                    {% endif %}
+                    {% if has_v6_pol %}
+                    policy:
+                      {% if pgc.policy.inbound is defined and pgc.policy.inbound != none %}
+                      inbound:
+                        route-map: {{ pgc.policy.inbound }}
+                      {% endif %}
+                      {% if pgc.policy.outbound is defined and pgc.policy.outbound != none %}
+                      outbound:
+                        route-map: {{ pgc.policy.outbound }}
+                      {% endif %}
+                    {% endif %}
+                  {% endif %}
+                  {% if pg_unreach %}
+                  {% set unreach_pg = pgc.ipv4_unreachability | default({}) %}
+                  ipv4-unreachability:
+                    state: enabled
+                    aspath:
+                      allow-my-asn:
+                        origin: {{ unreach_pg.allow_my_asn_origin | default("enabled") }}
+                    {% if unreach_pg.prefix_limit is defined and unreach_pg.prefix_limit != none %}
+                    prefix-limits:
+                      maximum: {{ unreach_pg.prefix_limit }}
+                    {% elif vrfs[vrf].bgp.bgp_pic is defined and vrfs[vrf].bgp.bgp_pic.unreachability is defined and vrfs[vrf].bgp.bgp_pic.unreachability.prefix_limit is defined %}
+                    prefix-limits:
+                      maximum: {{ vrfs[vrf].bgp.bgp_pic.unreachability.prefix_limit }}
+                    {% endif %}
+                  {% endif %}
+                {% endif %}
+            {% endfor %}
+            {# BGP: PEERS #}
+            {# Exactly ONE 'neighbor:' mapping per bgp block: profile peer-group     #}
+            {# peers, 10.254 auto-discovered peers and explicit vrfs.<vrf>.bgp.peers #}
+            {# are merged here. Duplicate mapping keys are last-key-wins on load and #}
+            {# would silently drop entire neighbor sets.                             #}
+            {% set explicit_peers = vrfs[vrf].bgp.peers if (vrfs[vrf].bgp.peers is defined and vrfs[vrf].bgp.peers != none) else none %}
+            {# First peer-group without 'peers' hosts the auto-discovered 10.254 neighbors #}
+            {% set auto_ns = namespace(pg=none) %}
+            {% for peer_group in bgp_peer_groups if bgp_peer_groups[peer_group].peers is not defined and auto_ns.pg == none %}
+              {% set auto_ns.pg = peer_group %}
+            {% endfor %}
+            {# Emit the 'neighbor:' header only when at least one neighbor will render #}
+            {# (an empty 'neighbor:' loads as null and nv config replace rejects it)   #}
+            {% set nbr_ns = namespace(any=explicit_peers != none and explicit_peers | length > 0) %}
+            {% for peer_group in bgp_peer_groups if bgp_peer_groups[peer_group].peers is defined %}
+              {% set nbr_ns.any = true %}
+            {% endfor %}
+            {% if explicit_peers == none and auto_ns.pg != none %}
+              {% for interface in interfaces if interfaces[interface].ip is defined and '10.254' in interfaces[interface].ip %}
+                {% set nbr_ns.any = true %}
+              {% endfor %}
+            {% endif %}
+            {% if nbr_ns.any %}
+            neighbor:
+            {% for peer_group in bgp_peer_groups if bgp_peer_groups[peer_group].peers is defined %}
+              {% set peer_entries = bgp_peer_groups[peer_group].peers %}
+              {% set pg_password = bgp_peer_groups[peer_group].password | default(none) %}
+              {% for peer in peer_entries %}
+              {% set peer_cfg = peer_entries[peer] if peer_entries is mapping and peer_entries[peer] is mapping else {} %}
+              {# NVUE 5.16 documents BGP MD5 under each neighbor. A peer-group #}
+              {# password is therefore expanded to every static neighbor; a     #}
+              {# per-neighbor password overrides (or null-disables) that value. #}
+              {% set peer_password = peer_cfg.password if peer_cfg.password is defined else pg_password %}
+              {# Per-peer AF follows the peer IP version: IPv6 peer -> ipv6-unicast #}
+              {% set peer_af = 'ipv6-unicast' if (peer | ansible.utils.ipaddr('version') == 6) else 'ipv4-unicast' %}
+              {{ peer }}:
+                {# The AF header opens only when a child actually renders, and     #}
+                {# 'state: enabled' always accompanies it: a member whose          #}
+                {# peer-group disables this AF would otherwise inherit 'disabled', #}
+                {# leaving weight/policy inert (e.g. the per-peer ipv4-unicast     #}
+                {# override of an IPv4 peer in a dual-stack WAN group).            #}
+                {% set peer_af_active = (peer_cfg.soft_reconfiguration is defined and peer_cfg.soft_reconfiguration)
+                  or (peer_cfg.weight is defined and peer_cfg.weight != none)
+                  or (peer_cfg.policy is defined and peer_cfg.policy != none) %}
+                {% if peer_af_active %}
+                address-family:
+                  {{ peer_af }}:
+                    state: enabled
+                    {% if peer_cfg.soft_reconfiguration is defined
+                      and peer_cfg.soft_reconfiguration %}
+                    soft-reconfiguration: enabled
+                    {% endif %}
+                    {% if peer_cfg.weight is defined and peer_cfg.weight != none %}
+                    weight: {{ peer_cfg.weight }}
+                    {% endif %}
+                    {% if peer_cfg.policy is defined and peer_cfg.policy != none %}
+                    policy:
+                      {{ peer_cfg.policy.direction }}:
+                        route-map: {{ peer_cfg.policy.name }}
+                    {% endif %}
+                {% endif %}
+                peer-group: {{ peer_group }}
+                {% if peer_password != none %}
+                password: {{ peer_password | string | to_json }}
+                {% endif %}
+                {% if peer | ansible.utils.ipaddr %}
+                type: numbered
+                {% else %}
+                type: unnumbered
+                {% endif %}
+              {% endfor %}
+            {% endfor %}
+
+            {# Auto peer discovery for any fabric using 10.254.x.x /31 numbered addressing. #}
+            {# Direction by role: all_leaf / all_super_spine = smaller IP (.0, peer +1), all_spine = larger IP (.1, peer -1). #}
+            {# IP is the real gate: interfaces without a 10.254.x.x address stay unnumbered (backward compatible). #}
+            {# Skipped when host_vars explicitly defines vrfs[vrf].bgp.peers (override) #}
+            {% if explicit_peers == none and auto_ns.pg != none %}
+              {% for interface in interfaces if interfaces[interface].ip is defined %}
+                {% if '10.254' in interfaces[interface].ip  %}
+                    {% set peer_ip = interfaces[interface].ip[-4] | int %}
+                  {% if inventory_hostname in groups.get('all_leaf', []) or inventory_hostname in groups.get('all_super_spine', []) %}
+                    {# Leaf and super-spine use smaller IP (.0), peer is +1 #}
+                    {% set peer_ip = peer_ip + 1 %}
+                  {% elif inventory_hostname in groups.get('all_spine', []) %}
+                    {# Spine uses larger IP (.1), peer is -1 #}
+                    {% set peer_ip = peer_ip - 1 %}
+                  {% endif %}
+              {{ interfaces[interface].ip[:-4] + peer_ip | string }}:
+                {% if interfaces[interface].description is defined and
+                  interfaces[interface].description != None%}
+                description: {{ interfaces[interface].description }}
+                {% endif %}
+                peer-group: {{ auto_ns.pg }}
+                {% if bgp_peer_groups[auto_ns.pg].password is defined and bgp_peer_groups[auto_ns.pg].password != none %}
+                password: {{ bgp_peer_groups[auto_ns.pg].password | string | to_json }}
+                {% endif %}
+                type: numbered
+
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+            {# Explicit host_vars peers (vrfs.<vrf>.bgp.peers), merged into the same 'neighbor:' mapping #}
+            {% if explicit_peers != none %}
+            {% set bgp_nbr.explicit_rendered = true %}
+            {% for peer in explicit_peers %}
+              {% set explicit_cfg = explicit_peers[peer] if explicit_peers is mapping and explicit_peers[peer] is mapping else {} %}
+              {# A host-specific peer can select any peer-group defined by the
+                 referenced BGP profile.  Retain the historical first-group
+                 fallback when peer_group is omitted. #}
+              {% set requested_pg = explicit_cfg.peer_group if explicit_cfg.peer_group is defined and explicit_cfg.peer_group != none else none %}
+              {% set explicit_pg = requested_pg if requested_pg != none else ((bgp_peer_groups.keys() | list)[0] if bgp_peer_groups | length > 0 else none) %}
+              {% set explicit_pg_password = bgp_peer_groups[explicit_pg].password if explicit_pg != none and explicit_pg in bgp_peer_groups and bgp_peer_groups[explicit_pg].password is defined else none %}
+              {% set explicit_password = explicit_cfg.password if explicit_cfg.password is defined else explicit_pg_password %}
+              {{ peer }}:
+                {% if explicit_pg != none %}
+                peer-group: {{ explicit_pg }}
+                {% else %}
+                remote-as: external
+                {% endif %}
+                {% if explicit_password != none %}
+                password: {{ explicit_password | string | to_json }}
+                {% endif %}
+                {% if explicit_cfg.policy is defined and explicit_cfg.policy != none %}
+                address-family:
+                  {{ 'ipv6-unicast' if (peer | ansible.utils.ipaddr('version') == 6) else 'ipv4-unicast' }}:
+                    state: enabled
+                    policy:
+                      {{ explicit_cfg.policy.direction }}:
+                        route-map: {{ explicit_cfg.policy.name }}
+                {% endif %}
+                {# Auto-detect type: IP = numbered, interface name = unnumbered #}
+                {% if peer | ansible.utils.ipaddr %}
+                type: numbered
+                {% else %}
+                type: unnumbered
+                {% endif %}
+            {% endfor %}
+            {% endif %}
+            {% endif %}
+
+          {% endif %}
+          {% endif %}
+        {% endif %}
+        {# Explicit peers fallback when no bgp_profile peer-group block rendered them above. #}
+        {# The length guard keeps an empty peers list from emitting a childless 'neighbor:'  #}
+        {# header (loads as null, rejected by nv config replace).                            #}
+        {% if
+          vrfs[vrf].bgp.peers is defined
+          and  vrfs[vrf].bgp.peers != none
+          and  vrfs[vrf].bgp.peers | length > 0
+          and not bgp_nbr.explicit_rendered
+        %}
+            neighbor:
+            {% for peer in vrfs[vrf].bgp.peers %}
+              {% set explicit_cfg = vrfs[vrf].bgp.peers[peer] if vrfs[vrf].bgp.peers is mapping and vrfs[vrf].bgp.peers[peer] is mapping else {} %}
+              {# See the profile-rendered explicit-peer block above: host_vars
+                 may select a named profile peer-group per neighbor. #}
+              {% set requested_pg = explicit_cfg.peer_group if explicit_cfg.peer_group is defined and explicit_cfg.peer_group != none else none %}
+              {% set explicit_pg = requested_pg if requested_pg != none else ((bgp_peer_groups.keys() | list)[0] if bgp_peer_groups is defined and bgp_peer_groups | length > 0 else none) %}
+              {% set explicit_pg_password = bgp_peer_groups[explicit_pg].password if explicit_pg != none and explicit_pg in bgp_peer_groups and bgp_peer_groups[explicit_pg].password is defined else none %}
+              {% set explicit_password = explicit_cfg.password if explicit_cfg.password is defined else explicit_pg_password %}
+              {{ peer }}:
+                {% if explicit_pg != none %}
+                peer-group: {{ explicit_pg }}
+                {% else %}
+                remote-as: external
+                {% endif %}
+                {% if explicit_password != none %}
+                password: {{ explicit_password | string | to_json }}
+                {% endif %}
+                {% if explicit_cfg.policy is defined and explicit_cfg.policy != none %}
+                address-family:
+                  {{ 'ipv6-unicast' if (peer | ansible.utils.ipaddr('version') == 6) else 'ipv4-unicast' }}:
+                    state: enabled
+                    policy:
+                      {{ explicit_cfg.policy.direction }}:
+                        route-map: {{ explicit_cfg.policy.name }}
+                {% endif %}
+                {# Auto-detect type: IP = numbered, interface name = unnumbered #}
+                {% if peer | ansible.utils.ipaddr %}
+                type: numbered
+                {% else %}
+                type: unnumbered
+                {% endif %}
+            {% endfor %}
+        {% endif %}
+        {# STATIC ROUTES (address-family inferred from the route prefix; #}
+        {#                override per route with static_route.address_family) #}
+        {% if
+          vrfs[vrf].static_routes is defined
+          and  vrfs[vrf].static_routes != none
+          and vrfs[vrf].static_routes | length > 0
+        %}
+          static:
+          {% for static_route in vrfs[vrf].static_routes %}
+            {% set route_af = static_route.address_family | default(
+              'ipv6-unicast' if (static_route.route | ansible.utils.ipaddr('version') == 6) else 'ipv4-unicast'
+            ) %}
+            {{ static_route.route }}:
+              address-family: {{ route_af }}
+              via:
+              {% for nexthop in static_route.nexthop %}
+              {% if nexthop == 'blackhole' %}
+                blackhole:
+                  type: blackhole
+              {% elif nexthop | ansible.utils.ipaddr('version') == 6 %}
+                {{ nexthop }}:
+                  type: ipv6-address
+              {% elif nexthop | ansible.utils.ipaddr %}
+                {{ nexthop }}:
+                  type: ipv4-address
+              {% else %}
+                {{ nexthop }}:
+                  type: interface
+              {% endif %}
+              {% endfor %}
+          {% endfor %}
+        {% endif %}
+      {% endif %}
+      {# DHCP SERVER (per-VRF) #}
+      {% if dhcp_server is defined %}
+        {% for dhcp_conf in dhcp_server %}
+          {% if dhcp_conf.vrf == vrf %}
+      {% include "dhcp_server.j2" %}
+          {% endif %}
+        {% endfor %}
+      {% endif %}
+    {% endfor %}
+{% endif %}
