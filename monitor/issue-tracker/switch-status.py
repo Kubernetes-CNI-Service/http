@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import errno
 import hashlib
 import importlib
 import importlib.util
@@ -1542,12 +1543,20 @@ def write_bundle_documents(
 
     prior_hist_bytes: bytes | None = None
     prior_hist_mode = 0o644
+    prior_existed = False
     try:
-        if hist_dest.is_file() and not hist_dest.is_symlink():
-            prior_hist_mode = hist_dest.stat().st_mode & 0o777
-            prior_hist_bytes = hist_dest.read_bytes()
-    except OSError:
-        prior_hist_bytes = None
+        hist_stat = hist_dest.lstat()
+        prior_existed = True
+    except FileNotFoundError:
+        hist_stat = None
+        prior_existed = False
+
+    if prior_existed:
+        assert hist_stat is not None
+        if stat.S_ISLNK(hist_stat.st_mode) or not stat.S_ISREG(hist_stat.st_mode):
+            raise OSError(errno.EINVAL, f"refusing non-regular history destination: {hist_dest}")
+        prior_hist_mode = hist_stat.st_mode & 0o777
+        prior_hist_bytes = hist_dest.read_bytes()
 
     staged: list[tuple[Path, Path]] = []
     first_replaced = False
@@ -1563,18 +1572,32 @@ def write_bundle_documents(
         for temp_path, _destination in staged:
             temp_path.unlink(missing_ok=True)
         if first_replaced:
-            if prior_hist_bytes is None:
-                hist_dest.unlink(missing_ok=True)
+            if not prior_existed:
+                try:
+                    hist_dest.unlink(missing_ok=True)
+                except OSError as rb_exc:
+                    sys.stderr.write(
+                        f"[SWITCH-STATUS][ROLLBACK-ERROR] generation={stamp} dest={hist_dest}: "
+                        f"failed to unlink newly-created history after bundle failure ({rb_exc})\n"
+                    )
             else:
+                assert prior_hist_bytes is not None
                 rollback_temp: Path | None = None
                 try:
                     rollback_temp = _stage_raw_bytes(
                         prior_hist_bytes, hist_dest, mode=prior_hist_mode, suffix=".rollback"
                     )
                     os.replace(rollback_temp, hist_dest)
-                except OSError:
+                except OSError as rb_exc:
                     if rollback_temp is not None:
-                        rollback_temp.unlink(missing_ok=True)
+                        try:
+                            rollback_temp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    sys.stderr.write(
+                        f"[SWITCH-STATUS][ROLLBACK-ERROR] generation={stamp} dest={hist_dest}: "
+                        f"failed to restore prior history bytes after 2nd replace failure ({rb_exc})\n"
+                    )
         raise
 
 

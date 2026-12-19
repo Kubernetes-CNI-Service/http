@@ -217,7 +217,8 @@ def renew_cvt_if_same(cvt, provenance, http_root):
                "--report-only-inventory-hints"]
         if sources["p2p"] == project / "p2p.xlsx":
             cmd.extend(["--project", str(project)])
-        for role, opt in (("inventory", "--inventory"), ("port_map", "--port-map"), ("splitter", "--splitter")):
+        inv_opt = "--inventory-rules" if _script_mentions(converter, "--inventory-rules") else "--inventory"
+        for role, opt in (("inventory", inv_opt), ("port_map", "--port-map"), ("splitter", "--splitter")):
             cmd.extend([opt, str(sources[role])])
         try:
             done = subprocess.run(
@@ -608,35 +609,53 @@ def _validate_staged_ib_payload(staged_path: Path) -> list[dict]:
 
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Analyze one exact UFM ibdiagnet archive or iblinkinfo log, publish its IB "
-            "topology validation XLSX and ib-status/latest-b.json Point B bundle."
-        ),
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    desc = (
+        "Analyze one exact UFM ibdiagnet archive or iblinkinfo log, publish its IB "
+        "topology validation XLSX and ib-status/latest-b.json Point B bundle."
     )
+    try:
+        from tools import cli_args
+        parser = cli_args.create_parser(description=desc)
+    except ImportError:
+        if "-h" not in effective_argv and "--help" not in effective_argv:
+            for retired in ("-v", "--verbose"):
+                if retired in effective_argv:
+                    sys.stderr.write(f"post-collect.py: error: 参数 {retired} 已退役\n")
+                    raise SystemExit(2)
+        parser = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+
     parser.add_argument(
         "--archive",
         type=Path,
         help=(
-            "exact <run-id>_<node>_ibdiagnet2.tgz or <run-id>_<node>_iblinkinfo.log "
-            "fetched by cron.sh; default: the newest one in ./ufm-ibdiagnet/"
+            "指定本轮采集取回的精确 <run-id>_<node>_ibdiagnet2.tgz 或 <run-id>_<node>_iblinkinfo.log 路径。"
+            "取值格式：可读文件路径。默认自动选取 ./ufm-ibdiagnet/ 最新文件。约束：文件名须符合运行标识规范。"
         ),
     )
-    parser.add_argument("--project-dir", type=Path, help="explicit project directory")
-    parser.add_argument("--status-dir", type=Path, help="explicit ib-status directory")
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        help="显式指定 DAY0 项目目录路径。取值格式：已存在目录路径。默认从 99-output-p2p 推导。约束：独立运行免 setup。",
+    )
+    parser.add_argument(
+        "--status-dir",
+        type=Path,
+        help="显式指定 ib-status 状态输出目录路径。取值格式：目录路径。默认 <project>/99-output-monitor/infiniband/ib-status。约束：权限 0750。",
+    )
     parser.add_argument(
         "--enqueue",
         "--async",
         dest="enqueue",
         action="store_true",
-        help="coalesce this round into ib-status pending marker and drain asynchronously",
+        help="将本轮快照合并写入 ib-status 待处理标记并异步后台分析。取值格式：布尔开关。默认同步执行。约束：需有效 ib-status 目录。",
     )
     parser.add_argument(
         "--drain",
         action="store_true",
-        help="internal single-instance worker draining coalesced pending rounds",
+        help="单实例后台消费者模式：持续排空待处理轮次。取值格式：布尔开关。默认关闭。约束：内部后台 worker 专用。",
     )
-    return parser.parse_args(argv)
+    return parser.parse_args(effective_argv)
 
 
 def newest_archive(directory: Path) -> Path:

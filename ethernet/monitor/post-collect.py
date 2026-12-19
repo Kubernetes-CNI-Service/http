@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -31,11 +32,13 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from typing import Callable, Iterable, Optional
 
 
@@ -215,35 +218,115 @@ def ensure_status_dir(status_dir: Path) -> Path:
 def _round_order_key(payload: dict) -> tuple[str, int, str]:
     rkey = str(payload.get("round_key") or "")
     seq = int(payload.get("sequence") or 0)
-    arch = str(payload.get("archive") or "")
+    arch = str(payload.get("original_archive") or payload.get("archive") or "")
     return (rkey, seq, arch)
 
 
+def _pin_archive_for_pending(status_dir: Path, archive_str: str, seq: int) -> Optional[str]:
+    """FB9-J8: create a zero-copy same-FS hardlink (or EXDEV copy) preserving canonical archive filename."""
+    if not archive_str:
+        return None
+    src = Path(archive_str).expanduser()
+    if not src.is_file():
+        return None
+    pin_dir = status_dir / f".inflight-archive-{seq}-{secrets.token_hex(6)}"
+    pin_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(pin_dir, 0o700)
+    pin_file = pin_dir / src.name
+    try:
+        os.link(src, pin_file)
+    except OSError as exc:
+        if exc.errno == errno.EXDEV:
+            shutil.copy2(src, pin_file)
+        else:
+            try:
+                pin_dir.rmdir()
+            except OSError:
+                pass
+            return None
+    return str(pin_file)
+
+
+def _cleanup_pinned_archive(pinned_path_str: object) -> None:
+    if not isinstance(pinned_path_str, str) or not pinned_path_str.strip():
+        return
+    pin_file = Path(pinned_path_str)
+    try:
+        pin_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    parent = pin_file.parent
+    if parent.name.startswith(".inflight-archive-"):
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
+
+
+def _read_queue_marker_locked(marker_path: Path) -> Optional[dict]:
+    if not os.path.lexists(marker_path):
+        return None
+    if marker_path.is_symlink() or not marker_path.is_file():
+        log(f"[QUEUE] WARN: removing non-regular marker {marker_path.name}")
+        marker_path.unlink(missing_ok=True)
+        return None
+    try:
+        loaded = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        log(f"[QUEUE] WARN: corrupt {marker_path.name} ({exc}); removing")
+        marker_path.unlink(missing_ok=True)
+        return None
+    if not isinstance(loaded, dict):
+        log(f"[QUEUE] WARN: corrupt non-object {marker_path.name}; removing")
+        marker_path.unlink(missing_ok=True)
+        return None
+    return loaded
+
+
 def write_pending_round(status_dir: Path, payload: dict) -> dict:
-    """Coalesce pending trigger to newest qualified round (never overwrite newer with older)."""
+    """Coalesce pending trigger to newest qualified round with `FB9-J8` archive pin protection."""
     ensure_status_dir(status_dir)
     marker_lock = status_dir / ".pending.lock"
     pending_path = status_dir / ".pending-round.json"
+    inflight_path = status_dir / ".inflight-round.json"
     fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        existing: Optional[dict] = None
-        if pending_path.is_file() and not pending_path.is_symlink():
-            try:
-                loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                existing = None
+        existing = _read_queue_marker_locked(pending_path)
+        inflight = _read_queue_marker_locked(inflight_path)
         candidate = dict(payload)
+        orig_arch = str(candidate.get("original_archive") or candidate.get("archive") or "")
+        if orig_arch:
+            candidate["original_archive"] = orig_arch
+
+        max_prev_seq = max(
+            int((existing or {}).get("sequence") or 0),
+            int((inflight or {}).get("sequence") or 0),
+        )
         if existing is not None:
             ex_rkey = str(existing.get("round_key") or "")
             cand_rkey = str(candidate.get("round_key") or "")
             if "sequence" not in payload and cand_rkey >= ex_rkey:
-                candidate["sequence"] = int(existing.get("sequence") or 0) + 1
+                candidate["sequence"] = max_prev_seq + 1
             if _round_order_key(existing) > _round_order_key(candidate):
                 return existing
+        elif "sequence" not in payload:
+            candidate["sequence"] = max_prev_seq + 1
+
+        if orig_arch and not candidate.get("pinned_archive_path"):
+            pinned = _pin_archive_for_pending(status_dir, orig_arch, int(candidate.get("sequence") or 1))
+            if pinned is not None:
+                candidate["pinned_archive_path"] = pinned
+
         _atomic_write_json(pending_path, candidate, mode=0o600)
+        if existing is not None:
+            old_pin = existing.get("pinned_archive_path")
+            if (
+                old_pin
+                and old_pin != candidate.get("pinned_archive_path")
+                and old_pin != (inflight or {}).get("pinned_archive_path")
+            ):
+                _cleanup_pinned_archive(old_pin)
         return candidate
     finally:
         try:
@@ -253,23 +336,59 @@ def write_pending_round(status_dir: Path, payload: dict) -> dict:
 
 
 def pop_pending_round(status_dir: Path) -> Optional[dict]:
+    """FB8-N9: atomically transition `.pending-round.json` -> `.inflight-round.json` (recovering orphans)."""
     marker_lock = status_dir / ".pending.lock"
     pending_path = status_dir / ".pending-round.json"
-    if not os.path.lexists(pending_path):
+    inflight_path = status_dir / ".inflight-round.json"
+    if not os.path.lexists(pending_path) and not os.path.lexists(inflight_path):
         return None
     fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if not pending_path.is_file() or pending_path.is_symlink():
+        inflight = _read_queue_marker_locked(inflight_path)
+        pending = _read_queue_marker_locked(pending_path)
+        if inflight is not None and pending is not None:
+            if _round_order_key(pending) >= _round_order_key(inflight):
+                old_pin = inflight.get("pinned_archive_path")
+                os.replace(pending_path, inflight_path)
+                if old_pin and old_pin != pending.get("pinned_archive_path"):
+                    _cleanup_pinned_archive(old_pin)
+                return pending
+            stale_pin = pending.get("pinned_archive_path")
             pending_path.unlink(missing_ok=True)
-            return None
+            if stale_pin and stale_pin != inflight.get("pinned_archive_path"):
+                _cleanup_pinned_archive(stale_pin)
+            log(f"[QUEUE] recovering newer orphaned .inflight-round.json ({inflight.get('round_key')})")
+            return inflight
+        if pending is not None:
+            os.replace(pending_path, inflight_path)
+            return pending
+        if inflight is not None:
+            log(f"[QUEUE] recovering orphaned .inflight-round.json ({inflight.get('round_key')})")
+            return inflight
+        return None
+    finally:
         try:
-            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pending_path.unlink(missing_ok=True)
-            return None
-        pending_path.unlink(missing_ok=True)
-        return loaded if isinstance(loaded, dict) else None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def complete_inflight_round(status_dir: Path, item: dict) -> None:
+    """Clean up `.inflight-round.json` and `pinned_archive_path` ONLY after `runner` finishes."""
+    marker_lock = status_dir / ".pending.lock"
+    pending_path = status_dir / ".pending-round.json"
+    inflight_path = status_dir / ".inflight-round.json"
+    fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        cur_inflight = _read_queue_marker_locked(inflight_path)
+        if cur_inflight is not None and _round_order_key(cur_inflight) == _round_order_key(item):
+            inflight_path.unlink(missing_ok=True)
+        cur_pending = _read_queue_marker_locked(pending_path)
+        pin = item.get("pinned_archive_path")
+        if pin and pin != (cur_pending or {}).get("pinned_archive_path"):
+            _cleanup_pinned_archive(pin)
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -278,7 +397,9 @@ def pop_pending_round(status_dir: Path) -> Optional[dict]:
 
 
 def has_pending_round(status_dir: Path) -> bool:
-    return os.path.lexists(status_dir / ".pending-round.json")
+    return os.path.lexists(status_dir / ".pending-round.json") or os.path.lexists(
+        status_dir / ".inflight-round.json"
+    )
 
 
 def drain_pending_rounds(
@@ -325,7 +446,10 @@ def drain_pending_rounds(
                 _send_ack()
                 if pending is None:
                     break
-                last_rc = runner(pending)
+                try:
+                    last_rc = runner(pending)
+                finally:
+                    complete_inflight_round(status_dir, pending)
 
             if _before_unlock_hook is not None:
                 _before_unlock_hook()
@@ -422,7 +546,13 @@ def _rotate_post_log(status_dir: Path) -> None:
 def _rotate_status_archive(status_dir: Path) -> None:
     try:
         from tools.collection_archive import archive_directory
-        for line in archive_directory(status_dir):
+        fake_ep = os.environ.get("FAKE_UTC_EPOCH", "").strip()
+        eff_now = (
+            datetime.fromtimestamp(int(fake_ep, 10), tz=timezone.utc)
+            if fake_ep.lstrip("-").isdigit()
+            else None
+        )
+        for line in archive_directory(status_dir, now=eff_now):
             log(line)
     except Exception as exc:
         log(f"[CLN] WARN: collection_archive failed on {status_dir}: {exc}")
@@ -967,13 +1097,14 @@ def _run_optional_switch_status(
         or not (project / "99-output-monitor").is_dir()
     ):
         return None
+    sw_type_flag = "--device-type" if _script_mentions(SWITCH_STATUS, "--device-type") else "--type"
     cmd = [
         sys.executable,
         "-B",
         str(SWITCH_STATUS),
         "--project-dir",
         str(project),
-        "--type",
+        sw_type_flag,
         "eth",
         "--archive",
         str(archive),
@@ -1045,6 +1176,7 @@ def _publish_eth_point_b(
     project: Path,
     *,
     archive: Path,
+    canonical_archive: Optional[Path] = None,
     environment: str,
     collected_epoch: float,
     verified_state: str,
@@ -1058,12 +1190,29 @@ def _publish_eth_point_b(
     wire_payload_doc: Optional[dict],
     switch_status_info: Optional[dict],
     plan_meta: Optional[dict] = None,
+    eth_provenance: Optional[dict] = None,
 ) -> Path:
     ensure_status_dir(status_dir)
-    stem = archive_stem(archive)
+    identity_archive = canonical_archive if canonical_archive is not None else archive
+    stem = archive_stem(identity_archive)
     archive_sha = sha256_file(archive)
     dot_sha = sha256_file(expected_dot) if (expected_dot is not None and expected_dot.is_file()) else ""
     alias_sha = str(aliases_info.get("sha256") or "")
+
+    if eth_provenance is None:
+        try:
+            from tools.project_contract import compute_eth_validation_provenance
+            eth_provenance = compute_eth_validation_provenance(
+                archive=archive,
+                archive_sha256=archive_sha,
+                dot=expected_dot,
+                dot_sha256=dot_sha or "missing",
+                project_dir=project,
+                aliases_sha256=alias_sha or "missing",
+                location=loc_path,
+            )
+        except ImportError:
+            eth_provenance = None
 
     pmeta = plan_meta or {}
     is_subset = bool(pmeta.get("subset", False))
@@ -1073,9 +1222,19 @@ def _publish_eth_point_b(
         and not is_subset
         and not is_partial
     )
-    planned_count = int(pmeta.get("planned_count") if pmeta.get("planned_count") is not None else len(devices))
+    raw_planned = pmeta.get("planned_devices")
+    if isinstance(raw_planned, list) and raw_planned:
+        planned_devices: Optional[list[str]] = list(raw_planned)
+    elif devices:
+        planned_devices = list(devices)
+    else:
+        planned_devices = []
+    planned_count = int(
+        pmeta.get("planned_count")
+        if pmeta.get("planned_count") is not None
+        else len(planned_devices)
+    )
     failed_count = int(pmeta.get("failed_count") or 0)
-    planned_devices = list(pmeta["planned_devices"]) if isinstance(pmeta.get("planned_devices"), list) else None
 
     payload_entry: Optional[dict] = None
     if wire_payload_doc is not None and verified_state == "verified" and full_network_complete:
@@ -1095,6 +1254,32 @@ def _publish_eth_point_b(
             "sha256": sha256_file(report_path),
         }
 
+    dedup_key: dict[str, object] = {
+        "collection_archive_sha256": archive_sha,
+        "dot_sha256": dot_sha,
+        "alias_snapshot_sha256": alias_sha,
+        "target_env": environment,
+        "verified_state": verified_state,
+    }
+    if isinstance(eth_provenance, dict) and isinstance(eth_provenance.get("provenance_sha256"), str):
+        prov_sha = eth_provenance["provenance_sha256"]
+        inputs_map = eth_provenance.get("inputs") if isinstance(eth_provenance.get("inputs"), dict) else {}
+        dedup_key["eth_validation_provenance_sha256"] = prov_sha
+        dedup_key["provenance_sha256"] = prov_sha
+        dedup_key["host_interfaces_sha256"] = (
+            (inputs_map.get("host_interfaces") or {}).get("sha256", "missing")
+            if isinstance(inputs_map.get("host_interfaces"), dict) else "missing"
+        )
+        dedup_key["rules_sha256"] = (
+            (inputs_map.get("p2p_rules") or {}).get("combined_sha256", "missing")
+            if isinstance(inputs_map.get("p2p_rules"), dict) else "missing"
+        )
+        topo_map = inputs_map.get("topology") if isinstance(inputs_map.get("topology"), dict) else {}
+        dedup_key["p2p_sha256"] = (
+            (topo_map.get("p2p") or {}).get("sha256", "missing")
+            if isinstance(topo_map.get("p2p"), dict) else "missing"
+        )
+
     project_key = hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()
     record = {
         "schema": POINT_B_SCHEMA if full_network_complete else DIAG_POINT_B_SCHEMA,
@@ -1110,16 +1295,11 @@ def _publish_eth_point_b(
         "planned_count": planned_count,
         "failed_count": failed_count,
         "planned_devices": planned_devices,
-        "dedup_key": {
-            "collection_archive_sha256": archive_sha,
-            "dot_sha256": dot_sha,
-            "alias_snapshot_sha256": alias_sha,
-            "target_env": environment,
-            "verified_state": verified_state,
-        },
+        "dedup_key": dedup_key,
+        "provenance": eth_provenance,
         "input": {
-            "path": str(archive.resolve()),
-            "name": archive.name,
+            "path": str(identity_archive.resolve(strict=False)),
+            "name": identity_archive.name,
             "sha256": archive_sha,
         },
         "dot": (
@@ -1182,16 +1362,27 @@ def _publish_eth_point_b(
     return latest_b
 
 
+def _discover_issue_tracker_engine_python() -> str:
+    """FB8-N9: discover Native issue-tracker venv Python -> container venv -> current interpreter."""
+    for candidate in (
+        "/var/lib/http-ztp/venvs/issue-tracker/bin/python3",
+        "/var/lib/http-ztp/venvs/issue-tracker/bin/python",
+        "/opt/http-ztp/venv/bin/python3",
+        "/opt/http-ztp/venv/bin/python",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return sys.executable
+
+
 def _maybe_trigger_eth_issue_tracker_sync(project: Optional[Path]) -> None:
     if project is None or not ISSUE_TRACKER_SYNC.is_file():
         return
-    engine_py = (
-        "/opt/http-ztp/venv/bin/python"
-        if Path("/opt/http-ztp/venv/bin/python").is_file()
-        else sys.executable
-    )
+    engine_py = _discover_issue_tracker_engine_python()
+    t0 = time.monotonic()
+    log(f"[ISSUE-TRACKER-SYNC] starting issue-tracker-sync (--only eth, engine_python={engine_py})")
     try:
-        subprocess.run(
+        completed = subprocess.run(
             [
                 sys.executable,
                 "-B",
@@ -1210,15 +1401,29 @@ def _maybe_trigger_eth_issue_tracker_sync(project: Optional[Path]) -> None:
             timeout=300,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        elapsed = time.monotonic() - t0
+        stderr_lines = [ln.strip() for ln in (completed.stderr or "").splitlines() if ln.strip()]
+        stderr_summary = f" stderr={stderr_lines[-1][:240]}" if stderr_lines else ""
+        log(
+            f"[ISSUE-TRACKER-SYNC] finished issue-tracker-sync rc={completed.returncode} "
+            f"elapsed={elapsed:.2f}s{stderr_summary}"
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.monotonic() - t0
+        log(
+            f"[ISSUE-TRACKER-SYNC] WARN: issue-tracker-sync timed out after {exc.timeout}s "
+            f"(elapsed={elapsed:.2f}s)"
+        )
+    except OSError as exc:
+        log(f"[ISSUE-TRACKER-SYNC] WARN: issue-tracker-sync failed to launch: {exc}")
 
 
 def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
+    scope_flag = "--scope" if _script_mentions(HTML_GENERATOR, "--scope") else "--type"
     html_command = [
         sys.executable,
         str(HTML_GENERATOR),
-        "--type",
+        scope_flag,
         environment,
     ]
     if no_p2p_convert:
@@ -1239,6 +1444,7 @@ def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
 def _execute_eth_round(
     *,
     archive: Path,
+    original_archive: Optional[Path] = None,
     environment: str,
     output_dir: Path,
     analyzer: Path,
@@ -1257,6 +1463,7 @@ def _execute_eth_round(
     prev_log = _ACTIVE_LOG_FILE
     if status_dir is not None:
         _ACTIVE_LOG_FILE = status_dir / "post-collect.log"
+    canonical_archive = original_archive if original_archive is not None else archive
     try:
         if not archive.is_file():
             log(f"ERROR: collection archive disappeared before analysis: {archive}")
@@ -1390,6 +1597,7 @@ def _execute_eth_round(
                     status_dir,
                     project,
                     archive=archive,
+                    canonical_archive=canonical_archive,
                     environment=environment,
                     collected_epoch=effective_epoch,
                     verified_state="unverified",
@@ -1411,7 +1619,7 @@ def _execute_eth_round(
             return 0
 
         resolved_output_dir = output_dir.resolve()
-        report = resolved_output_dir / f"{archive_stem(archive)}-ethernet-topology-validation.xlsx"
+        report = resolved_output_dir / f"{archive_stem(canonical_archive)}-ethernet-topology-validation.xlsx"
         previous_signature = None
         if report.is_file():
             rstat = report.stat()
@@ -1421,7 +1629,7 @@ def _execute_eth_round(
         if status_dir is not None and _script_mentions(analyzer, "--payload-json"):
             ensure_status_dir(status_dir)
             staged_payload = (
-                status_dir / f".{archive_stem(archive)}-eth-payload.{secrets.token_hex(8)}.tmp"
+                status_dir / f".{archive_stem(canonical_archive)}-eth-payload.{secrets.token_hex(8)}.tmp"
             )
 
         analyze_command = [
@@ -1434,6 +1642,8 @@ def _execute_eth_round(
             "--output-dir",
             str(resolved_output_dir),
         ]
+        if project is not None and worker_context_fd is None and _script_mentions(analyzer, "--project-dir"):
+            analyze_command.extend(["--project-dir", str(project)])
         if staged_payload is not None:
             analyze_command.extend(["--payload-json", str(staged_payload)])
             if _script_mentions(analyzer, "--collected-epoch"):
@@ -1450,8 +1660,22 @@ def _execute_eth_round(
         if worker_context_fd is not None:
             analyze_command.extend(("--worker-context-fd", str(worker_context_fd)))
 
-        log(f"analyzing exact archive: {archive}")
+        log(f"analyzing exact archive: {canonical_archive}")
         log(f"expected topology ({environment}): {expected_dot}")
+
+        live_eth_prov: Optional[dict] = None
+        if project is not None and qualified_archive and worker_context_fd is None:
+            try:
+                from tools.project_contract import compute_eth_validation_provenance
+                live_eth_prov = compute_eth_validation_provenance(
+                    archive=archive,
+                    dot=expected_dot,
+                    project_dir=project,
+                    aliases_sha256=str(aliases_info.get("sha256") or "") or "missing",
+                    location=loc_path,
+                )
+            except ImportError:
+                live_eth_prov = None
 
         analysis_failed_reason = ""
         wire_payload_doc: Optional[dict] = None
@@ -1498,6 +1722,15 @@ def _execute_eth_round(
                                 )
                                 if not isinstance(raw_payload, dict):
                                     raise ValueError("LLDP payload JSON must be an object")
+                                if (
+                                    live_eth_prov is not None
+                                    and isinstance(raw_payload.get("provenance"), dict)
+                                    and raw_payload["provenance"].get("schema") == live_eth_prov.get("schema")
+                                    and raw_payload["provenance"].get("provenance_sha256") != live_eth_prov.get("provenance_sha256")
+                                ):
+                                    raise ValueError(
+                                        "LLDP payload 5-input provenance digest disagrees with live project inputs"
+                                    )
                                 wire_payload_doc = _project_lldpq_wire_document(
                                     raw_payload, effective_epoch
                                 )
@@ -1533,6 +1766,7 @@ def _execute_eth_round(
                     status_dir,
                     project,
                     archive=archive,
+                    canonical_archive=canonical_archive,
                     environment=environment,
                     collected_epoch=effective_epoch,
                     verified_state="unverified",
@@ -1546,6 +1780,7 @@ def _execute_eth_round(
                     wire_payload_doc=None,
                     switch_status_info=sw_info,
                     plan_meta=plan_meta,
+                    eth_provenance=live_eth_prov,
                 )
             rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
             if rc != 0:
@@ -1561,6 +1796,7 @@ def _execute_eth_round(
                 status_dir,
                 project,
                 archive=archive,
+                canonical_archive=canonical_archive,
                 environment=environment,
                 collected_epoch=effective_epoch,
                 verified_state="verified",
@@ -1574,6 +1810,7 @@ def _execute_eth_round(
                 wire_payload_doc=wire_payload_doc,
                 switch_status_info=sw_info,
                 plan_meta=plan_meta,
+                eth_provenance=live_eth_prov,
             )
 
         rc = _refresh_html(environment, no_p2p_convert=no_p2p_convert)
@@ -1592,53 +1829,79 @@ def _execute_eth_round(
 
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Analyze one Ethernet collection archive, publish Point B status + validation "
-            "XLSX + wire JSON, and refresh monitor.html for the same environment."
-        ),
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    desc = (
+        "Analyze one Ethernet collection archive, publish Point B status + validation "
+        "XLSX + wire JSON, and refresh monitor.html for the same environment."
     )
+    try:
+        from tools import cli_args
+        parser = cli_args.create_parser(description=desc)
+    except ImportError:
+        if "-h" not in effective_argv and "--help" not in effective_argv:
+            for retired in ("-v", "--verbose"):
+                if retired in effective_argv:
+                    sys.stderr.write(f"post-collect.py: error: 参数 {retired} 已退役\n")
+                    raise SystemExit(2)
+        parser = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+
     parser.add_argument(
         "--archive",
         type=Path,
-        help="exact Ethernet collection .tar.gz/.tgz from this run (default: newest in ./eth-info)",
+        help=(
+            "指定本轮精确 Ethernet 交换机采集归档 .tar.gz/.tgz 路径。"
+            "取值格式：可读 .tar.gz/.tgz 文件路径。默认自动选取 ./eth-info 最新合格归档。约束：拒绝跨环境混用。"
+        ),
     )
     parser.add_argument(
+        "--scope",
         "--environment",
+        dest="environment",
         choices=("air", "prod"),
-        help="collection environment and HTML generation scope",
+        help=(
+            "指定运行期采集与 HTML 刷新环境范围。可选值：air（仿真环境）；prod（生产物理环境）。"
+            "默认按归档名或 collection.json 自动识别。约束：必须与归档声明环境一致。"
+        ),
     )
     parser.add_argument(
         "--worker-context-fd",
         type=int,
-        help="inherited worker context for cycle-bound ETH analysis",
+        help="采集周期绑定的继承文件描述符。取值格式：非负整数 FD。默认无。约束：仅供 switch-collection-worker 内部传入。",
     )
     parser.add_argument(
         "--no-p2p-convert",
         action="store_true",
-        help="refresh the page without generating missing P2P products",
+        help="刷新 monitor.html 时跳过缺失 P2P 衍生文件自动生成。取值格式：布尔开关。默认关闭。约束：仅影响页面刷新。",
     )
     parser.add_argument(
         "--planned",
         type=Path,
-        help="optional planned devices list forwarded to switch-status.py",
+        help="指定本轮计划采集设备列表文件路径。取值格式：普通文件路径。默认从归档 collection.json 读取。约束：拒绝软链接。",
     )
-    parser.add_argument("--project-dir", type=Path, help="explicit project directory")
-    parser.add_argument("--status-dir", type=Path, help="explicit eth-status directory")
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        help="显式指定 DAY0 项目目录路径。取值格式：已存在目录路径。默认从 99-output-p2p 关联项目推导。约束：无需先运行 setup。",
+    )
+    parser.add_argument(
+        "--status-dir",
+        type=Path,
+        help="显式指定 eth-status 状态输出目录路径。取值格式：目录路径。默认 <project>/99-output-monitor/ethernet/eth-status。约束：权限自动设为 0750。",
+    )
     parser.add_argument(
         "--enqueue",
         "--async",
         dest="enqueue",
         action="store_true",
-        help="coalesce this round into eth-status pending marker and drain asynchronously",
+        help="将本轮归档合并写入待处理标记并异步拉起单实例后台分析。取值格式：布尔开关。默认同步执行。约束：需有效 eth-status 目录。",
     )
     parser.add_argument(
         "--drain",
         action="store_true",
-        help="internal single-instance worker draining coalesced pending rounds",
+        help="单实例后台消费者模式：持续排空待处理归档队列。取值格式：布尔开关。默认关闭。约束：内部后台 worker 专用。",
     )
     parser.add_argument("--ack-fd", type=int, help=argparse.SUPPRESS)
-    return parser.parse_args(argv)
+    return parser.parse_args(effective_argv)
 
 
 def _with_shared_report_lock(output_dir: Path, fn: Callable[[], int]) -> int:
@@ -1679,14 +1942,18 @@ def main(argv: Iterable[str] | None = None) -> int:
             return 2
 
         def _drain_one(item: dict) -> int:
-            arch = Path(item["archive"]).expanduser()
+            orig_arch = Path(str(item.get("original_archive") or item["archive"])).expanduser()
+            pinned_str = item.get("pinned_archive_path")
+            pinned_arch = Path(pinned_str) if isinstance(pinned_str, str) and pinned_str else None
+            eff_arch = pinned_arch if (pinned_arch is not None and pinned_arch.is_file()) else orig_arch
             env_name = str(item.get("environment") or "prod")
             planned = Path(item["planned"]) if item.get("planned") else None
             plan_rec = Path(item["plan_record"]) if item.get("plan_record") else None
             return _with_shared_report_lock(
                 output_dir,
                 lambda: _execute_eth_round(
-                    archive=arch,
+                    archive=eff_arch,
+                    original_archive=orig_arch,
                     environment=env_name,
                     output_dir=output_dir,
                     analyzer=analyzer,
@@ -1831,12 +2098,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         write_pending_round(status_dir, round_payload)
 
         def _fg_runner(item: dict) -> int:
-            arch = Path(item["archive"]).expanduser()
+            orig_arch = Path(str(item.get("original_archive") or item["archive"])).expanduser()
+            pinned_str = item.get("pinned_archive_path")
+            pinned_arch = Path(pinned_str) if isinstance(pinned_str, str) and pinned_str else None
+            eff_arch = pinned_arch if (pinned_arch is not None and pinned_arch.is_file()) else orig_arch
             env_name = str(item.get("environment") or environment)
             planned = Path(item["planned"]) if item.get("planned") else None
             plan_rec = Path(item["plan_record"]) if item.get("plan_record") else None
             return _execute_eth_round(
-                archive=arch,
+                archive=eff_arch,
+                original_archive=orig_arch,
                 environment=env_name,
                 output_dir=output_dir,
                 analyzer=analyzer,

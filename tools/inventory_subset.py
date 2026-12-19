@@ -29,7 +29,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
-from tools.device_identity import normalize_mac
+try:
+    from tools.device_identity import normalize_mac
+    from tools.devices_csv import REGISTERED_EXTENSION_COLUMNS
+except ModuleNotFoundError:
+    from device_identity import normalize_mac  # type: ignore[no-redef]
+    from devices_csv import REGISTERED_EXTENSION_COLUMNS  # type: ignore[no-redef]
 
 ETHERNET_TYPES = frozenset({"eth", "eth_spx", "spx"})
 JUMP_TYPE = "eth_jump"
@@ -112,5 +117,13 @@ def compare(subset_path: Union[str, Path], master_path: Union[str, Path]) -> lis
                         continue
                 except ValueError:
                     pass   # an unrecognised MAC is a difference
+            elif index < len(header) and header[index].casefold() in REGISTERED_EXTENSION_COLUMNS:
+                ext_spec = REGISTERED_EXTENSION_COLUMNS[header[index].casefold()]
+                row_dtype = other[kind].casefold() if kind < len(other) else ""
+                try:
+                    if ext_spec.normalizer(mine, row_dtype) == ext_spec.normalizer(theirs, row_dtype):
+                        continue
+                except ValueError:
+                    pass
             records.append(Mismatch(line, name, column, mine, theirs, found))
     return records

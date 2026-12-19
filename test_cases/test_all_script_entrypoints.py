@@ -65,6 +65,56 @@ MANUAL_HELP_ENTRYPOINTS = (
 # interpreter even for argparse. No other discovered CLI uses that role.
 TRACKER_HELP_ENTRYPOINT = "monitor/issue-tracker/cabletracker/cabletracker_runner.py"
 
+# Unmodified vendored Fabric Studio package modules (`WT-22-1B`, zero-modification rule)
+# use package-relative imports (`from . import ...`) and must be invoked via `python3 -m <pkg>`
+# with `ztp/tools` on `PYTHONPATH`.
+VENDORED_SPX_PACKAGE_MODULES = {
+    "ztp/tools/spx_config/cli.py": "spx_config.cli",
+    "ztp/tools/spx_config/data_archive.py": "spx_config.data_archive",
+    "ztp/tools/spx_config/site_network/__main__.py": "spx_config.site_network",
+}
+
+# Scripts scheduled for retirement in `WT-22-3A` (`v3.1.22` Batch 3): ignore if absent on disk
+# so this suite passes both standalone on `WT-22-3C` and after `WT-22-3A` merges.
+RETIRED_IN_V3122 = frozenset({
+    "tools/sync-code.py",
+    "tools/tar-for-upload.py",
+    "tools/deploy-upload-archive.py",
+    "tools/deployment_prewrite_guard.py",
+    "tools/package-shared-artifacts.py",
+    "tools/deploy-shared-artifacts.py",
+    "tools/package-project-image.py",
+    "tools/finish-project.py",
+    "tools/finished_bundle.py",
+    "tools/finished_project_state.py",
+    "tools/rehydrate-finished.py",
+})
+
+# Managed WT-22-3C CLI scripts enforcing `REQ23`: `allow_abbrev=False` and zero `-v`/`--verbose`.
+REQ23_MANAGED_CLI_SCRIPTS = (
+    "DAY0-Prepare/12-ztp-monitor.py",
+    "DAY0-Prepare/13-unload.py",
+    "ztp/backup/yaml-collect.py",
+    "ztp/manual-ztp.py",
+    "ztp/manual-reset.py",
+    "tools/collect-ztp-diagnostics.py",
+    "ethernet/monitor/post-collect.py",
+    "infiniband/monitor/post-collect.py",
+    "nvlink/monitor/post-collect.py",
+    "monitor/issue-tracker/switch-status.py",
+    "monitor/issue-tracker/issue-tracker-sync.py",
+    "monitor/switch-collection-worker.py",
+    "monitor/manual-ztp-worker.py",
+    "ztp/optimize/feedback.py",
+    "tools/os-image-download.py",
+    "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+    "tools/generation_report.py",
+    "infra/check_infra.py",
+    "infra/deploy_infra.py",
+    "infra/infra-setup.py",
+    "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+)
+
 # Public imports used by the enumerated Python CLIs, plus their import-time
 # dependencies. Project individual packages, never the parent's site or sys.path.
 HELP_PACKAGES = (
@@ -139,6 +189,11 @@ class AllScriptEntrypointTests(unittest.TestCase):
                 self.assertNotIn("PYTHONPATH", environment)
                 seen.append(command)
                 return subprocess.CompletedProcess(command, 0, "usage: PUBLIC fixture\n")
+            if len(command) == 4 and command[1] == "-m" and command[2] in VENDORED_SPX_PACKAGE_MODULES.values():
+                py_parts = environment["PYTHONPATH"].split(os.pathsep)
+                self.assertEqual(str((ROOT / "ztp/tools").resolve()), py_parts[0])
+                seen.append(command)
+                return subprocess.CompletedProcess(command, 0, "usage: PUBLIC fixture\n")
             projection = Path(environment["PYTHONPATH"])
             self.assertTrue(projection.is_relative_to(Path(temporary).resolve()))
             self.assertEqual(
@@ -149,16 +204,23 @@ class AllScriptEntrypointTests(unittest.TestCase):
             seen.append(command)
             return subprocess.CompletedProcess(command, 0, "usage: PUBLIC fixture\n")
 
+        active_manual = [
+            rel for rel in MANUAL_HELP_ENTRYPOINTS
+            if (ROOT / rel).is_file() or rel not in RETIRED_IN_V3122
+        ]
         with mock.patch.object(subprocess, "run", side_effect=boundary):
             self.test_every_argparse_entrypoint_has_safe_help()
             argparse_count = len(seen)
             self.test_pinned_cabletracker_argparse_entrypoint_has_safe_help()
+            self.test_vendored_spx_package_entrypoints_have_safe_help()
             self.test_manual_python_entrypoints_have_safe_help()
         ordinary, dedicated = self.argparse_help_partition()
+        spx_paths = [ROOT / rel for rel in VENDORED_SPX_PACKAGE_MODULES if (ROOT / rel).is_file()]
         self.assertEqual(ordinary, [Path(cmd[1]) for cmd in seen[:argparse_count]])
-        self.assertEqual(dedicated, [Path(seen[argparse_count][-2])])
+        self.assertEqual([ROOT / TRACKER_HELP_ENTRYPOINT], [Path(seen[argparse_count][-2])])
+        self.assertEqual(len(dedicated), 1 + len(spx_paths))
         self.assertGreaterEqual(argparse_count + len(dedicated), 35)
-        self.assertEqual(argparse_count + len(dedicated) + len(MANUAL_HELP_ENTRYPOINTS), len(seen))
+        self.assertEqual(argparse_count + len(dedicated) + len(active_manual), len(seen))
 
     def test_helper_scripts_have_safe_help(self):
         helpers = helper_scripts()
@@ -296,11 +358,47 @@ class AllScriptEntrypointTests(unittest.TestCase):
             ):
                 candidates.append(path)
         self.assertGreaterEqual(len(candidates), 35)
-        dedicated = [ROOT / TRACKER_HELP_ENTRYPOINT]
+        spx_dedicated = [ROOT / rel for rel in VENDORED_SPX_PACKAGE_MODULES if (ROOT / rel) in candidates]
+        dedicated = [ROOT / TRACKER_HELP_ENTRYPOINT, *spx_dedicated]
         ordinary = [p for p in candidates if p not in dedicated]
         self.assertFalse(set(ordinary).intersection(dedicated))
         self.assertCountEqual(candidates, ordinary + dedicated)
         return ordinary, dedicated
+
+    def test_vendored_spx_package_entrypoints_have_safe_help(self):
+        env = dict(self.python_help_environment())
+        extra_scratch = tempfile.TemporaryDirectory(prefix="spx-help-shim-")
+        self.addCleanup(extra_scratch.cleanup)
+        shim_dir = Path(extra_scratch.name).resolve()
+        if importlib.util.find_spec("passlib") is None:
+            pkg = shim_dir / "passlib"
+            pkg.mkdir(parents=True, exist_ok=True)
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "hash.py").write_text("sha512_crypt = None\n", encoding="utf-8")
+        else:
+            spec = importlib.util.find_spec("passlib")
+            assert spec is not None and spec.origin is not None
+            src_pkg = Path(spec.origin).resolve(strict=True).parent
+            (shim_dir / "passlib").symlink_to(src_pkg, target_is_directory=True)
+        env["PYTHONPATH"] = os.pathsep.join([
+            str((ROOT / "ztp/tools").resolve()),
+            env["PYTHONPATH"],
+            str(shim_dir),
+        ])
+        failures = []
+        for rel, mod_name in VENDORED_SPX_PACKAGE_MODULES.items():
+            if not (ROOT / rel).is_file():
+                continue
+            result = subprocess.run(
+                [sys.executable, "-m", mod_name, "--help"],
+                cwd=ROOT, env=env, stdin=subprocess.DEVNULL, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, check=False,
+            )
+            if result.returncode != 0:
+                failures.append(f"{rel} (-m {mod_name}): rc={result.returncode}: {result.stdout[-500:]}")
+            elif "usage:" not in result.stdout.casefold():
+                failures.append(f"{rel} (-m {mod_name}): --help omitted usage text")
+        self.assertEqual([], failures)
 
     def test_pinned_cabletracker_argparse_entrypoint_has_safe_help(self):
         script = ROOT / TRACKER_HELP_ENTRYPOINT
@@ -362,6 +460,8 @@ class AllScriptEntrypointTests(unittest.TestCase):
         caller = Path(scratch.name).resolve()
         for relative in SHELL_HELP_ENTRYPOINTS:
             path = ROOT / relative
+            if relative in RETIRED_IN_V3122 and not path.exists():
+                continue
             self.assertTrue(path.is_file(), relative)
             try:
                 result = subprocess.run(
@@ -387,6 +487,8 @@ class AllScriptEntrypointTests(unittest.TestCase):
         failures = []
         for relative in MANUAL_HELP_ENTRYPOINTS:
             path = ROOT / relative
+            if relative in RETIRED_IN_V3122 and not path.exists():
+                continue
             self.assertTrue(path.is_file(), relative)
             try:
                 result = subprocess.run(
@@ -405,6 +507,38 @@ class AllScriptEntrypointTests(unittest.TestCase):
             elif not result.stdout.strip():
                 failures.append(f"{relative}: --help omitted help text")
         self.assertEqual([], failures)
+
+    def test_req23_managed_cli_parsers_enforce_no_abbrev_and_zero_verbose(self):
+        import ast
+
+        violations = []
+        for relative in REQ23_MANAGED_CLI_SCRIPTS:
+            path = ROOT / relative
+            if relative in RETIRED_IN_V3122 and not path.exists():
+                continue
+            self.assertTrue(path.is_file(), relative)
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=relative)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func_name = (
+                    node.func.attr if isinstance(node.func, ast.Attribute)
+                    else node.func.id if isinstance(node.func, ast.Name)
+                    else ""
+                )
+                if func_name == "ArgumentParser":
+                    kw_abbrev = next((k.value for k in node.keywords if k.arg == "allow_abbrev"), None)
+                    if not (isinstance(kw_abbrev, ast.Constant) and kw_abbrev.value is False):
+                        violations.append(f"{relative}:{node.lineno}: ArgumentParser missing allow_abbrev=False")
+                elif func_name == "add_argument":
+                    flags = {
+                        a.value for a in node.args
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                    }
+                    if flags & {"-v", "--verbose"}:
+                        violations.append(f"{relative}:{node.lineno}: registers forbidden -v/--verbose")
+        self.assertEqual([], violations)
 
     def test_rendered_bootstraps_are_generated_outputs_not_sources(self):
         template = ROOT / "ztp/templates/ztp-bootstrap.sh"

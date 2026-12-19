@@ -493,7 +493,7 @@ def command_for(
 ):
     command = [
         sys.executable, str(RESET_SCRIPT if operation == "reset" else MANUAL_SCRIPT), hostname,
-        "--type", scope, "--yes", "--non-interactive", "--origin", "web",
+        "--scope", scope, "--yes", "--non-interactive", "--origin", "web",
     ]
     if operation in {"renew", "time-sync"}:
         command += ["--operation", operation]
@@ -1678,13 +1678,42 @@ def execute_time_sync(hostname, scope, timeout, operation_id, trigger_id):
 
 
 def parser():
-    result = argparse.ArgumentParser(description="Concurrent per-device manual ZTP GUI worker")
-    result.add_argument("--scope", choices=("air", "prod"), required=True)
-    result.add_argument("--poll", type=int, default=2)
-    result.add_argument("--timeout", type=int, default=1200, help="提交远端 ZTP 命令的超时秒数")
-    result.add_argument("--completion-timeout", type=int, default=3600, help="等待下一轮 ZTP 完成的超时秒数")
-    result.add_argument("--report-poll", type=int, default=5)
-    result.add_argument("--max-workers", type=int, default=8, help="并行手工 ZTP 设备上限")
+    desc = "Concurrent per-device manual ZTP GUI worker"
+    try:
+        from tools import cli_args
+        result = cli_args.create_parser(description=desc)
+        cli_args.add_scope_arg(result, choices=("air", "prod"), required=True, dest="scope")
+    except ImportError:
+        cli_args = None
+        result = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+        result.add_argument(
+            "--scope", choices=("air", "prod"), required=True, dest="scope",
+            help="目标部署环境。取值格式：air/prod。无默认值（必填）。约束：后台常驻参数。",
+        )
+    result.add_argument(
+        "--poll", type=int, default=2,
+        help="请求队列轮询间隔秒数。取值格式：正整数秒。默认值：2。约束：后台常驻服务参数。",
+    )
+    result.add_argument(
+        "--timeout", type=int, default=1200,
+        help="提交远端 ZTP 命令的超时秒数。取值格式：正整数秒。默认值：1200。约束：超时标失败。",
+    )
+    result.add_argument(
+        "--completion-timeout", type=int, default=3600,
+        help="等待下一轮 ZTP 完成的最大超时秒数。取值格式：正整数秒。默认值：3600。约束：超时退出等待。",
+    )
+    result.add_argument(
+        "--report-poll", type=int, default=5,
+        help="轮询 ZTP 监控报告的间隔秒数。取值格式：正整数秒。默认值：5。约束：仅在等待完成阶段使用。",
+    )
+    if cli_args is not None:
+        cli_args.add_jobs_arg(result, default=8, dest="max_workers")
+    else:
+        result.add_argument(
+            "--jobs", type=int, default=8, dest="max_workers",
+            help="最大并发设备数。取值格式：正整数。默认值：8。约束：超上限自动收敛。",
+        )
+    result.add_argument("--max-workers", type=int, dest="max_workers", help=argparse.SUPPRESS)
     return result
 
 

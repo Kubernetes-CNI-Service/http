@@ -5837,15 +5837,14 @@ def check_inventory(args: argparse.Namespace) -> int:
 
 
 def resolve_selectors(args: argparse.Namespace, plan: Plan) -> tuple:
-    """(--direct-access, --refresh-host-key, --node) as host-name sets, matched once against every server_ufm of ib.csv
-    (the input-incomplete ones too), never only the --node one (D1b-O17 (a); D34-O5; v3.1.7 WP-9: --node is a name
-    list, H10b-O8 (a)); no --node is None (every UFM); an item that matches nothing raises SelectorError."""
+    """(--direct-access, --refresh-host-key, --devices/--node) as host-name sets, matched once against every server_ufm of ib.csv."""
     names = plan.ufm_hostnames
     direct = login_rules.select_direct_access(args.direct_access, names) if args.direct_access else frozenset()
     refresh = frozenset(hostname_ranges.select(hostname_ranges.parse_selector(
         args.refresh_host_key, option="--refresh-host-key", allow_all=False), names)) if args.refresh_host_key \
         else frozenset()
-    node = frozenset(hostname_ranges.select(hostname_ranges.parse_selector(args.node, option="--node"), names)) \
+    opt_label = "--node" if getattr(args, "_used_node_alias", False) else "--devices"
+    node = frozenset(hostname_ranges.select(hostname_ranges.parse_selector(args.node, option=opt_label), names)) \
         if args.node else None
     return direct, refresh, node
 
@@ -5950,10 +5949,11 @@ def cmd_nodes(args: argparse.Namespace) -> int:
         return selected is None or hostname in selected
     nodes = [node for node in plan.nodes if wanted(node.hostname)]
     skipped = [hostname for hostname in plan.ufm_hostnames if hostname in plan.incomplete and wanted(hostname)]
+    opt_label = "--node" if getattr(args, "_used_node_alias", False) else "--devices"
     if not nodes and not skipped:
-        raise UfmError(f"--node {args.node} 不在 ib.csv 的 {UFM_TYPE} 中")
+        raise UfmError(f"{opt_label} {args.node} 不在 ib.csv 的 {UFM_TYPE} 中")
     if args.command in PAIR_COMMANDS and len(nodes) + len(skipped) != len(plan.ufm_hostnames):
-        raise UfmError(f"{args.command} 总是处理两台 UFM，不能用 --node 只选一台")
+        raise UfmError(f"{args.command} 总是处理两台 UFM，不能用 {opt_label} 只选一台")
     fd = getattr(args, "credentials_fd", None)
     if not nodes:   # only skipped UFMs: no password, no session; the run directory still records them
         if fd is not None:
@@ -6172,14 +6172,43 @@ def summarize(args: argparse.Namespace, results: list, run_dir: Path, say: Calla
 
 def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(
-        description="UFM 部署：check（默认，只读）→ config-upgrade --apply → ha-setup --apply"
-                    "（新做 HA 后自动 ha-post-config；已有 HA 时可单独 ha-post-config --apply）。"
-                    "输入默认取脚本所在目录的 01-global.yaml、ib.csv、p2p.xlsx、publickey/。",
-        epilog="不带子命令时执行 check。config-upgrade、ha-setup、ha-post-config 必须带 --apply 才执行。")
-    parser.add_argument("--input-dir", type=Path, default=None,
-                        help="输入目录（默认脚本所在目录）；显式给出时总清单用它下面的 02-devices_config.csv")
+    try:
+        from tools import cli_args
+    except ModuleNotFoundError:
+        cli_args = None
+
+    desc = (
+        "UFM 部署：check（默认，只读）→ config-upgrade --apply → ha-setup --apply"
+        "（新做 HA 后自动 ha-post-config；已有 HA 时可单独 ha-post-config --apply）。"
+        "输入默认取脚本所在目录的 01-global.yaml、ib.csv、p2p.xlsx、publickey/。"
+    )
+    epilog_text = "不带子命令时执行 check。config-upgrade、ha-setup、ha-post-config 必须带 --apply 才执行。"
+    if cli_args is not None:
+        parser = cli_args.create_parser(description=desc, epilog=epilog_text)
+    else:
+        if "-h" not in argv and "--help" not in argv:
+            for retired in ("-v", "--verbose"):
+                if retired in argv:
+                    sys.stderr.write(f"ufm-setup-upgrade.py: error: 参数 {retired} 已退役\n")
+                    raise SystemExit(2)
+        parser = argparse.ArgumentParser(description=desc, epilog=epilog_text, allow_abbrev=False)
+
+    dir_group = parser.add_mutually_exclusive_group()
+    dir_group.add_argument(
+        "--project-dir", type=Path, default=None,
+        help="显式指定读取输入的 DAY0 项目目录路径。取值格式：已存在目录路径。默认取脚本所在目录。约束：独立运行免 setup，与 --input-dir 互斥。",
+    )
+    dir_group.add_argument(
+        "--input-dir", type=Path, default=None,
+        help="指定独立输入目录路径（兼容参数）。取值格式：目录路径。默认取脚本所在目录。约束：与 --project-dir 互斥。",
+    )
     sub = parser.add_subparsers(dest="command")
+    if cli_args is None:
+        class _NoAbbrevSubParser(argparse.ArgumentParser):
+            def __init__(self, *a, **kw):
+                kw["allow_abbrev"] = False
+                super().__init__(*a, **kw)
+        sub._parser_class = _NoAbbrevSubParser  # type: ignore[attr-defined]
     check = sub.add_parser("check", help="默认：检查输入和设备状态（新设备只核验到需要改密；能登录的做全部只读检查："
                                          "基本配置、版本、互信与 HA）")
     config_upgrade = sub.add_parser("config-upgrade", help="部署基本配置（改密、netplan、公钥、hostname、IPMI、"
@@ -6190,45 +6219,57 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                                                     "（opensm.conf、策略文件、root_guid.conf），有改动就 failover 并核对；"
                                                     "判出 root 时在 VIP 所在主机留一个 root 核对脚本")
     for command in (check, config_upgrade, ha_setup, ha_post):
-        command.add_argument("--node", metavar="名单",
-                             help="只处理这些 UFM（逗号分隔，可用 * 和 [01-04] 数字范围、[a-d] 字母范围；不带「.」的按短名比）；"
-                                  "写法错误或没匹配上以 2 退出；默认 ib.csv 中全部 server_ufm")
-        command.add_argument("--ufm-user", default="root", help="UFM 登录用户（默认 root）")
-        command.add_argument("--eth-user", default="cumulus", help="OOB Leaf/Spine 登录用户")
-        command.add_argument("--connect-timeout", type=int, default=5, help="SSH 连接超时秒数，1-60（默认 5）")
+        dev_group = command.add_mutually_exclusive_group()
+        dev_group.add_argument(
+            "--devices", dest="devices", metavar="EXPR",
+            help=(
+                "按主机名列表或范围表达式选择要处理的 UFM 节点（由 tools/hostname_ranges.py 解析，支持 * 与 [01-04] 范围）。"
+                "取值格式：非空主机名范围表达式。默认处理 ib.csv 中全部 server_ufm。约束：HA 双机子命令要求同时包含两台。"
+            ),
+        )
+        dev_group.add_argument("--node", dest="legacy_node", help=argparse.SUPPRESS)
+        command.add_argument("--ufm-user", default="root", help="UFM 登录用户名。取值格式：合法系统用户名。默认值：root。约束：遵循安全字符集。")
+        command.add_argument("--eth-user", default="cumulus", help="OOB Leaf/Spine 跳板登录用户名。取值格式：系统用户名。默认值：cumulus。约束：只读探测 LLDP。")
+        command.add_argument("--connect-timeout", type=int, default=5, help="单次 SSH 建连超时秒数。取值格式：整数 1~60。默认值：5。约束：仅管握手超时。")
         command.add_argument("--oob-spines",
-                             help="逗号分隔的 Spine 主机名（默认取 ib.csv 中 oob-spine 开头的 eth_jump）；仍需实时 LLDP")
-        # v3.1.6 B0 (I-037): the names are matched against every server_ufm of ib.csv, --node or not
+                             help="逗号分隔指定 OOB Spine 主机名列表。取值格式：主机名列表。默认取 ib.csv 中 oob-spine* eth_jump。约束：仍需实时 LLDP 核实。")
         command.add_argument("--direct-access", metavar="名单",
-                             help="这些 UFM 不经跳板、直接登录（逗号分隔，可用 * 和 [01-04] 范围，all 表示全部）")
+                             help="指定无需经带外跳板、直接登录的 UFM 名单。取值格式：主机名范围表达式或 all。默认经跳板。约束：匹配 ib.csv 中 server_ufm。")
         command.add_argument("--ignore-cable-check", action="store_true",
-                             help="线路核对失败时仍用 CSV MAC 的 link-local、经预期端口所属 VLAN 登录并继续")
+                             help="线路核对失败时仍允许按 CSV MAC 经预期端口 VLAN 尝试登录。取值格式：布尔开关。默认关闭。约束：高风险排障专用。")
         command.add_argument("--refresh-host-key", metavar="名单",
-                             help="factory reset 后只能经 IPv4 登录的 UFM：跳过核实，只删本机 known_hosts 里它的那一条"
-                                  "并重试（只在 --apply 时删）")
+                             help="显式授权在确认 UFM 已重置后刷新本机 known_hosts 对应记录。取值格式：主机名范围表达式（禁 all）。默认不刷新。约束：仅在 --apply 时删除。")
         command.add_argument("--inventory-checked", action="store_true", help=argparse.SUPPRESS)
-    check.add_argument("--inputs-only", action="store_true", help="只检查本地输入，不登录设备")
+    check.add_argument("--inputs-only", action="store_true", help="只检查本地输入文件与路由计划，不登录任何设备。取值格式：布尔开关。默认关闭。约束：禁配 --credentials-fd。")
     for command in (check, config_upgrade, ha_setup, ha_post):
         credentials_source = command.add_mutually_exclusive_group()
         credentials_source.add_argument("--credentials-fd", metavar="FD", type=int,
-                                        help="从继承的 FD 读取 UFM 凭据，不替代设备改动确认")
+                                        help="从继承文件描述符读取 UFM 凭据 JSON。取值格式：非负整数 FD。默认无。约束：与 --inputs-only 互斥。")
         if command in (check, config_upgrade):
             credentials_source.add_argument("--ask-factory-password", action="store_true",
-                                            help="首次登录时交互输入出厂密码；回车或 5 秒无输入使用出厂默认值")
+                                            help="首次登录时交互提示输入出厂密码。取值格式：布尔开关。默认直接尝试出厂默认密码。约束：5 秒无输入回退默认值。")
     for command in (config_upgrade, ha_setup, ha_post):
-        command.add_argument("--apply", action="store_true", help="必需：执行改动（第一次改动设备前确认一次）")
-        command.add_argument("--yes", action="store_true", help="与 --apply 一起使用：第一次改动前不再确认")
+        command.add_argument("--apply", action="store_true", help="确认执行远端配置或升级改动。取值格式：布尔开关。写子命令必传。约束：非交互需同传 -y/--yes。")
+        command.add_argument("-y", "--yes", action="store_true", help="自动确认首次设备改动提示。取值格式：布尔开关。默认交互确认。约束：仅允许配合 --apply 使用。")
     check.set_defaults(apply=False, yes=False)
-    config_upgrade.add_argument("--ipmi-user", default="admin", help="要创建或更新的 IPMI 用户名（密码同 root 新密码）")
-    config_upgrade.add_argument("--ipmi-channel", type=int, default=1, help="IPMI LAN 通道")
-    config_upgrade.add_argument("--wait-initial", type=int, default=600, help="启动升级后先等待的秒数")
-    config_upgrade.add_argument("--wait-interval", type=int, default=30, help="之后每次探测的间隔秒数")
-    config_upgrade.add_argument("--wait-max", type=int, default=2400, help="从启动升级算起的最长等待秒数")
+    config_upgrade.add_argument("--ipmi-user", default="admin", help="指定要创建或更新的 IPMI 用户名。取值格式：系统用户名。默认值：admin。约束：密码同步设为新密码。")
+    config_upgrade.add_argument("--ipmi-channel", type=int, default=1, help="指定 IPMI LAN 通道号。取值格式：整数 1~15。默认值：1。约束：仅 config-upgrade 使用。")
+    config_upgrade.add_argument("--wait-initial", type=int, default=600, help="启动升级后首次探测前等待秒数。取值格式：非负整数 <= wait-max。默认值：600。约束：配合升级轮询。")
+    config_upgrade.add_argument("--wait-interval", type=int, default=30, help="升级期间状态探测间隔秒数。取值格式：正整数 >= 1。默认值：30。约束：配合升级轮询。")
+    config_upgrade.add_argument("--wait-max", type=int, default=2400, help="从启动升级算起的最大等待秒数。取值格式：整数 60~14400。默认值：2400。约束：超时判失败。")
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(argv + ["check"])
-    args.explicit_input_dir = args.input_dir is not None
-    args.input_dir = (args.input_dir or TOOL_DIR).expanduser().absolute()
+    used_legacy_node = getattr(args, "legacy_node", None) is not None
+    raw_selector = args.legacy_node if used_legacy_node else getattr(args, "devices", None)
+    if raw_selector is not None and not str(raw_selector).strip():
+        opt_err = "--node" if used_legacy_node else "--devices"
+        parser.error(f"{opt_err} 不能为空字符串")
+    args.node = raw_selector
+    args._used_node_alias = used_legacy_node
+    eff_dir = args.project_dir if args.project_dir is not None else args.input_dir
+    args.explicit_input_dir = eff_dir is not None
+    args.input_dir = (eff_dir or TOOL_DIR).expanduser().absolute()
     if args.credentials_fd is not None:
         if args.credentials_fd < 0:
             parser.error("--credentials-fd 必须是非负文件描述符")

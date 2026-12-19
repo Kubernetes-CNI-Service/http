@@ -638,10 +638,11 @@ _MAX_AIR_POLICY_REWRITES = 256
 
 def _usage():
     return (
-        f"Usage: {sys.argv[0]} [-y] [--project ABSOLUTE_PROJECT_DIR] [--deployment-scope all|prod|air] "
+        f"Usage: {sys.argv[0]} [-y | --yes] [--project-dir DIR | --project ABSOLUTE_PROJECT_DIR] "
+        "[--deployment-scope all|prod|air | --prod | --air] "
         "[--air-template FILE] "
         "[--os-version VERSION] [--air-link-policy FILE] "
-        "[--mini [DEVICES.txt]] [--legacy-columns]"
+        "[--mini [DEVICES.txt]] [--p2p-legacy-columns | --legacy-columns]"
     )
 
 
@@ -657,7 +658,10 @@ def _parse_cli_args(args):
     index = 0
     while index < len(args):
         argument = args[index]
-        if argument == "--mini":
+        if argument in ("--prod", "--air"):
+            option = "--deployment-scope"
+            value = argument[2:]
+        elif argument == "--mini":
             option = argument
             if index + 1 < len(args) and not args[index + 1].startswith("-"):
                 value = args[index + 1]
@@ -666,7 +670,7 @@ def _parse_cli_args(args):
                 value = _MINI_AIR_DEVICES_NAME
         elif argument in {
             "--air-template", "--os-version", "--air-link-policy",
-            "--deployment-scope", "--project",
+            "--deployment-scope", "--project", "--project-dir",
         }:
             option = argument
             index += 1
@@ -678,6 +682,11 @@ def _parse_cli_args(args):
             value = argument.split("=", 1)[1]
             if not value:
                 raise ValueError("--project requires a non-empty value")
+        elif argument.startswith("--project-dir="):
+            option = "--project-dir"
+            value = argument.split("=", 1)[1]
+            if not value:
+                raise ValueError("--project-dir requires a non-empty value")
         elif argument.startswith("--air-template="):
             option = "--air-template"
             value = argument.split("=", 1)[1]
@@ -709,13 +718,16 @@ def _parse_cli_args(args):
                 )
         else:
             raise ValueError(f"unknown argument: {argument}")
-        if option in seen:
+        norm_seen = "--project" if option in {"--project", "--project-dir"} else option
+        if norm_seen in seen:
             raise ValueError(f"duplicate argument: {option}")
-        seen.add(option)
+        seen.add(norm_seen)
         if option == "--project":
             if not Path(value).is_absolute():
                 raise ValueError("--project requires an absolute project directory")
             project = value
+        elif option == "--project-dir":
+            project = os.path.abspath(os.path.expanduser(value))
         elif option == "--air-template":
             air_template = value
         elif option == "--os-version":
@@ -1954,6 +1966,16 @@ def _confirm_unknown_cli():
 def main():
     global _AUTO_YES
     args = sys.argv[1:]
+    try:
+        from tools import cli_args
+        cli_args.reject_retired_flag(args, ("-v", "--verbose"), replacement=None, prog="b-xlsx_to_dot.py")
+        cli_args.reject_retired_flag(args, "--type", replacement="--deployment-scope", prog="b-xlsx_to_dot.py")
+    except ImportError:
+        if "-h" not in args and "--help" not in args:
+            for retired in ("-v", "--verbose", "--type"):
+                if retired in args or any(a.startswith(f"{retired}=") for a in args):
+                    sys.stderr.write(f"b-xlsx_to_dot.py: error: 参数 {retired} 已退役\n")
+                    sys.exit(2)
     # Internal optimistic guard used only when LOAD regenerates this producer
     # after the IB producer added its independently discovered comments.
     guards = [a for a in args if a.startswith("--expect-inventory-sha256=")]
@@ -1962,22 +1984,23 @@ def main():
         sys.exit(1)
     expected_inventory = guards[0].partition("=")[2] if guards else None
     args = [a for a in args if a not in guards]
-    if "-y" in args:
+    if "-y" in args or "--yes" in args:
         _AUTO_YES = True
-        args = [a for a in args if a != "-y"]
+        args = [a for a in args if a not in {"-y", "--yes"}]
 
-    legacy_columns_count = args.count("--legacy-columns")
+    legacy_columns_count = args.count("--legacy-columns") + args.count("--p2p-legacy-columns")
     if legacy_columns_count > 1:
-        print("ERROR: duplicate argument: --legacy-columns", file=sys.stderr)
+        print("ERROR: duplicate argument: --p2p-legacy-columns / --legacy-columns", file=sys.stderr)
         print(_usage(), file=sys.stderr)
         sys.exit(1)
     legacy_columns = legacy_columns_count == 1
     if legacy_columns:
-        args.remove("--legacy-columns")
+        args = [a for a in args if a not in {"--legacy-columns", "--p2p-legacy-columns"}]
 
-    if args in (["-h"], ["--help"]):
-        print(_usage())
-        return
+    if args in (["-h"], ["--help"]) or "-h" in args or "--help" in args:
+        if args in (["-h"], ["--help"]):
+            print(_usage())
+            return
 
     from tools.p2p_project_rules import ProjectRulesError, read_project_port_map
     from tools.project_pointer import assert_project_workbook_bound, bound_project_workbook

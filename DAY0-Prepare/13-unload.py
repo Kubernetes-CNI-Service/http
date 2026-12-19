@@ -562,14 +562,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "约束：不能与 --force-dhcp、--clear-ztp-status 或 --teardown-infra 组合。"
         ),
     )
-    parser.add_argument(
-        "--finish-transaction",
-        metavar="ID",
-        help=(
-            "绑定同一 durable finish-pending 事务标识。"
-            "取值格式：事务 ID 字符串。默认不绑定。约束：仅允许与 --stop-only 组合使用。"
-        ),
-    )
+    cli_args.reject_retired_flag(parser, "--finish-transaction", replacement=None)
     parser.add_argument(
         "--force-dhcp",
         action="store_true",
@@ -604,8 +597,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "--stop-only 不能与 --force-dhcp、--clear-ztp-status 或 "
             "--teardown-infra 组合"
         )
-    if args.finish_transaction and not args.stop_only:
-        parser.error("--finish-transaction 只能与 --stop-only 组合")
     return args
 
 
@@ -642,10 +633,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         validate_runtime_options(args, runtime_backend)
 
-        with deployment_lock(
-            HTTP_ROOT, dry_run=args.dry_run,
-            finish_transaction_id=args.finish_transaction,
-        ) as lock_descriptor:
+        with deployment_lock(HTTP_ROOT, dry_run=args.dry_run) as lock_descriptor:
             if not args.dry_run:
                 # Confirmation intentionally happens before locking; re-resolve
                 # and re-verify active-project match inside the held lock (including

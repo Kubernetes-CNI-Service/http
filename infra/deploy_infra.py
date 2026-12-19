@@ -915,57 +915,72 @@ def deploy_server(
         )
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    tools_dir = SCRIPT_DIR.parent / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import cli_args
+
+    parser = cli_args.create_parser(description=__doc__)
+    cli_args.reject_retired_flag(parser, "--bond0-ip", replacement="--http-server-ip")
+    cli_args.reject_retired_flag(parser, "--max-workers", replacement="--jobs")
     parser.add_argument(
         "--global-file", type=Path, default=DEFAULT_GLOBAL,
-        help="Path to the project global YAML configuration",
+        help="指定项目全局配置 01-global.yaml 路径。取值格式：可读 YAML 文件路径。默认读取当前目录链接。约束：用于提取 DNS/NTP/时区。",
     )
     parser.add_argument(
         "--devices-file", type=Path, default=DEFAULT_DEVICES,
-        help="Path to the devices CSV inventory of server targets",
+        help="指定目标基础设施服务器清单 CSV 路径。取值格式：可读 CSV 文件路径。默认读取当前目录链接。约束：仅筛选 server/server_mgmt。",
     )
     parser.add_argument(
         "--setup-script", type=Path, default=DEFAULT_SETUP,
-        help="要上传的 setup 入口（infra-setup.py，同目录须有 ubuntu24_host.py）；不决定执行动作",
+        help="指定要上传的 setup 入口路径（infra-setup.py，同目录须有 ubuntu24_host.py）。取值格式：脚本路径。默认 ./infra-setup.py。约束：不单独决定执行动作。",
     )
     parser.add_argument(
         "--teardown-script", type=Path, default=DEFAULT_TEARDOWN,
-        help="要上传的 teardown 脚本路径；要执行它还必须指定 --teardown",
+        help="指定要上传的 teardown 脚本路径。取值格式：脚本路径。默认 ./infra-teardown.sh。约束：需同时指定 --teardown 才会执行回滚。",
     )
     parser.add_argument(
         "--teardown", action="store_true",
-        help="在选定 client 上执行 teardown；默认执行 setup",
+        help="在选定 client 节点上执行回滚卸载动作。取值格式：布尔开关。默认执行安装配置（setup）。约束：执行前需确认。",
     )
     parser.add_argument(
-        "--http-server-ip", "--bond0-ip", dest="http_server_ip",
-        help="setup 必须显式指定 HTTP Server IPv4；--bond0-ip 作为兼容别名保留",
+        "--http-server-ip", dest="http_server_ip",
+        help="显式指定管理端 HTTP Server IPv4 地址。取值格式：合法 IPv4 地址字符串。setup 模式必传或从全局配置解析。约束：已取代历史别名 --bond0-ip。",
     )
-    parser.add_argument("--user", default=getpass.getuser(), help="首次尝试免密登录的 SSH 用户")
-    parser.add_argument("--identity", type=Path, help="SSH 私钥或公钥路径")
-    parser.add_argument("--host", action="append", dest="hosts", help="只部署指定 hostname/IP，可重复")
+    parser.add_argument(
+        "--user", default=getpass.getuser(),
+        help="指定首次尝试免密登录的 SSH 用户名。取值格式：系统用户名。默认取当前运行用户。约束：失败时交互可改输。",
+    )
+    parser.add_argument(
+        "--identity", type=Path,
+        help="指定 SSH 私钥或公钥路径。取值格式：文件路径。默认使用当前用户密钥。约束：只读使用。",
+    )
+    parser.add_argument(
+        "--host", action="append", dest="hosts",
+        help="仅部署指定 hostname 或 IPv4 地址的节点（可重复指定）。取值格式：主机名或 IPv4。默认部署全部已登记节点。约束：须匹配 CSV。",
+    )
     execution_mode = parser.add_mutually_exclusive_group()
     execution_mode.add_argument(
-        "--prepare-only", action="store_true", help="只更新并检查 shell 脚本，不连接设备"
+        "--prepare-only", action="store_true",
+        help="只更新并检查本地基础设施配置与脚本，不连接远端节点。取值格式：布尔开关。默认关闭。约束：与 --dry-run 互斥。",
     )
     execution_mode.add_argument(
-        "--dry-run", action="store_true", help="显示更新与部署计划，不修改或连接"
+        "--dry-run", action="store_true",
+        help="只打印更新与部署计划，不修改文件也不连接远端节点。取值格式：布尔开关。默认关闭。约束：与 --prepare-only 互斥。",
     )
-    parser.add_argument(
-        "--max-workers", type=int, default=8,
-        help="client 并行部署数，默认 8",
-    )
+    cli_args.add_jobs_arg(parser, default=8, dest="max_workers")
     # Internal LOAD data (DAY0-Prepare/11-load.py prepare_infra): validated
     # only; it never selects packages here and never reaches remote clients.
     parser.add_argument(
         "--load-components-v1", action="append",
         help=argparse.SUPPRESS,
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(parsed_args: argparse.Namespace | None = None) -> int:
+    args = parsed_args if parsed_args is not None else parse_args()
     try:
         if args.load_components_v1 is not None:
             if len(args.load_components_v1) != 1:
@@ -1238,13 +1253,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # Help is a read-only operation; do not create an execution log for it.
-    if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-        raise SystemExit(main())
+    # Validate CLI arguments (and handle -h/--help, -v/--verbose, retired flags) BEFORE creating any log!
+    _pre_args = parse_args()
     try:
-        raise SystemExit(run_with_log("deploy_infra", main))
+        raise SystemExit(run_with_log("deploy_infra", lambda: main(_pre_args)))
     except NoActiveProjectError:
-        # The log is bound before main runs; after unsetup say what to do instead of a traceback (review 3 S2).
         print("[ERROR] 没有激活的项目（DAY0-Prepare/activate-project 不存在），infra 日志无处可写："
               "请先运行 01-a-setup.py <项目> 激活项目再执行，或在 unsetup 之前回滚客户端", file=sys.stderr)
         raise SystemExit(1)

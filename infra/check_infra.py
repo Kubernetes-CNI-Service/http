@@ -44,24 +44,39 @@ LOG_NAME = re.compile(r"(?:logs/)?infra-(?:setup|teardown)-\d{8}_\d{6}(?:-\d+)?\
 SAFE_SERVER_LABEL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    tools_dir = SCRIPT_DIR.parent / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import cli_args
+
+    parser = cli_args.create_parser(description=__doc__)
     parser.add_argument(
         "--devices-file", type=Path, default=DEFAULT_DEVICES,
-        help="Path to the devices CSV used for server selection",
+        help="指定用于筛选基础设施服务器的设备清单（devices CSV）路径。取值格式：可读 CSV 文件路径。默认读取激活项目 02-devices_config.csv。约束：仅筛选 server/server_mgmt。",
     )
-    parser.add_argument("--user", default=getpass.getuser(), help="SSH 用户")
-    parser.add_argument("--identity", type=Path, help="SSH 私钥或公钥路径")
-    parser.add_argument("--host", action="append", dest="hosts", help="只检查指定 hostname/IP")
+    parser.add_argument(
+        "--user", default=getpass.getuser(),
+        help="指定 SSH 登录用户名。取值格式：系统用户名字符串。默认取当前运行用户。约束：免密失败时交互终端可重试。",
+    )
+    parser.add_argument(
+        "--identity", type=Path,
+        help="指定 SSH 私钥或对应公钥文件路径。取值格式：文件路径。默认使用当前用户默认密钥。约束：只读使用。",
+    )
+    parser.add_argument(
+        "--host", action="append", dest="hosts",
+        help="仅检查指定 hostname 或 IPv4 地址的基础设施节点（可重复指定）。取值格式：主机名或 IPv4。默认检查全部已登记节点。约束：须存在于 CSV 中。",
+    )
     parser.add_argument(
         "--output-dir", type=Path, default=DEFAULT_OUTPUT,
-        help="Directory for local results and collected remote logs",
+        help=f"指定本地检查汇总与远端日志采集结果（local results）输出目录路径。取值格式：目录路径。默认值：{DEFAULT_OUTPUT}。约束：目录须为非软链接实体目录。",
     )
     parser.add_argument(
         "--clients-only", action="store_true",
-        help="只检查 CSV client，不检查运行 check_infra.py 的 mgmt 本机",
+        help="只检查 CSV 中的远端 client 节点，跳过运行本脚本的 mgmt 本机。取值格式：布尔开关。默认同时检查本机。约束：只读检查。",
     )
-    return parser.parse_args()
+    cli_args.add_json_arg(parser)
+    return parser.parse_args(argv)
 
 
 def normalize_identity(identity: Path | None) -> Path | None:
@@ -660,8 +675,10 @@ def write_reports(output_dir: Path, results: list[dict[str, object]]) -> None:
         )
 
 
-def main() -> int:
-    args = parse_args()
+def main(parsed_args: argparse.Namespace | None = None) -> int:
+    args = parsed_args if parsed_args is not None else parse_args()
+    json_mode = bool(getattr(args, "json", False))
+    info_stream = sys.stderr if json_mode else sys.stdout
     try:
         username = _validate_username(args.user)
         identity = normalize_identity(args.identity)
@@ -672,7 +689,15 @@ def main() -> int:
             if unmatched:
                 raise DeployError(f"--host 未匹配到有效的 type=server/server_mgmt：{', '.join(unmatched)}")
         if not servers and args.clients_only:
-            print("[WARN] devices CSV 中没有可检查的 type=server/server_mgmt 设备")
+            if json_mode:
+                print(json.dumps({
+                    "total": 0,
+                    "counts": {"OK": 0, "WARN": 0, "ERROR": 0},
+                    "output_dir": None,
+                    "results": [],
+                }, ensure_ascii=False))
+            else:
+                print("[WARN] devices CSV 中没有可检查的 type=server/server_mgmt 设备")
             return 0
 
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -693,7 +718,8 @@ def main() -> int:
         for server in servers:
             print(
                 f"\n── SSH 前置检查 {server['hostname']} ({server['address']}) "
-                "────────────────────────"
+                "────────────────────────",
+                file=info_stream,
             )
             try:
                 server_username, needs_sudo_password = prepare_check_access(
@@ -729,7 +755,8 @@ def main() -> int:
                 if not invalid:
                     sudo_password = candidate
                     print(
-                        f"[OK] 共用 sudo 密码已在 {len(password_accesses)} 台 client 上验证通过"
+                        f"[OK] 共用 sudo 密码已在 {len(password_accesses)} 台 client 上验证通过",
+                        file=info_stream,
                     )
                     break
                 print(
@@ -763,9 +790,26 @@ def main() -> int:
                     "severity": "ERROR", "issues": [str(exc)], "values": {}, "logs": [],
                 })
         sudo_password = None
-        write_reports(output_dir, results)
-        print(f"\n[INFO] 汇总报告：{output_dir / 'report.md'}")
-        print(f"[INFO] 结构化结果：{output_dir / 'summary.json'}")
+        if json_mode:
+            from contextlib import redirect_stdout
+            with redirect_stdout(sys.stderr):
+                write_reports(output_dir, results)
+            counts = {"OK": 0, "WARN": 0, "ERROR": 0}
+            for item in results:
+                sev = str(item.get("severity") or "ERROR")
+                counts[sev] = counts.get(sev, 0) + 1
+            print(json.dumps({
+                "total": len(results),
+                "counts": counts,
+                "output_dir": str(output_dir),
+                "summary_json": str(output_dir / "summary.json"),
+                "report_md": str(output_dir / "report.md"),
+                "results": results,
+            }, ensure_ascii=False))
+        else:
+            write_reports(output_dir, results)
+            print(f"\n[INFO] 汇总报告：{output_dir / 'report.md'}")
+            print(f"[INFO] 结构化结果：{output_dir / 'summary.json'}")
         return 1 if any(item.get("severity") == "ERROR" for item in results) else 0
     except (DeployError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
@@ -773,13 +817,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # Help is a read-only operation; do not create an execution log for it.
-    if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-        raise SystemExit(main())
+    # Validate CLI arguments (and handle -h/--help, -v/--verbose, invalid flags) BEFORE creating any log!
+    _pre_args = parse_args()
     try:
-        raise SystemExit(run_with_log("check_infra", main))
+        raise SystemExit(run_with_log("check_infra", lambda: main(_pre_args)))
     except NoActiveProjectError:
-        # The log is bound before main runs; after unsetup say what to do instead of a traceback (review 4 S5).
         print("[ERROR] 没有激活的项目（DAY0-Prepare/activate-project 不存在），infra 日志无处可写："
               "请先运行 01-a-setup.py <项目> 激活项目；只读检查本机时可在激活后再跑", file=sys.stderr)
         raise SystemExit(1)

@@ -480,13 +480,14 @@ def _run_optional_switch_status(
         or not (project / "99-output-monitor").is_dir()
     ):
         return None
+    sw_flag = "--device-type" if "--device-type" in SWITCH_STATUS.read_text(encoding="utf-8", errors="replace") else "--type"
     cmd = [
         sys.executable,
         "-B",
         str(SWITCH_STATUS),
         "--project-dir",
         str(project),
-        "--type",
+        sw_flag,
         "nvl",
         "--archive",
         str(archive),
@@ -569,10 +570,12 @@ def _publish_nvl_point_b(
 
 
 def _refresh_html(environment: str, *, no_p2p_convert: bool) -> int:
+    html_text = HTML_GENERATOR.read_text(encoding="utf-8", errors="replace") if HTML_GENERATOR.is_file() else ""
+    scope_flag = "--scope" if "--scope" in html_text else "--type"
     html_command = [
         sys.executable,
         str(HTML_GENERATOR),
-        "--type",
+        scope_flag,
         environment,
     ]
     if no_p2p_convert:
@@ -644,52 +647,72 @@ def _execute_nvl_round(
 
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Validate one NVLink switch collection archive, publish Point B status + "
-            "switch-status JSON in nvl-status/, and refresh monitor.html."
-        ),
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    desc = (
+        "Validate one NVLink switch collection archive, publish Point B status + "
+        "switch-status JSON in nvl-status/, and refresh monitor.html."
     )
+    try:
+        from tools import cli_args
+        parser = cli_args.create_parser(description=desc)
+    except ImportError:
+        if "-h" not in effective_argv and "--help" not in effective_argv:
+            for retired in ("-v", "--verbose"):
+                if retired in effective_argv:
+                    sys.stderr.write(f"post-collect.py: error: 参数 {retired} 已退役\n")
+                    raise SystemExit(2)
+        parser = argparse.ArgumentParser(description=desc, allow_abbrev=False)
+
     parser.add_argument(
         "--archive",
         type=Path,
-        help="exact NVLink nvsw-info .tar.gz/.tgz from this run (default: newest in ./nvsw-info)",
+        help="指定本轮精确 NVLink nvsw-info 采集归档 .tar.gz/.tgz 路径。取值格式：文件路径。默认自动选取 ./nvsw-info 最新归档。约束：需含有效 .info。",
     )
     parser.add_argument(
         "--link-csv",
         type=Path,
-        help="optional NVLink nvsw-link .csv from this run",
+        help="指定本轮可选 NVLink nvsw-link .csv 路径。取值格式：可读 CSV 路径。默认按同时间戳在 ./nvsw-link 查找。约束：传入时文件须存在。",
     )
     parser.add_argument(
+        "--scope",
         "--environment",
+        dest="environment",
         choices=("air", "prod"),
-        help="collection environment and HTML generation scope",
+        help="指定采集与 HTML 生成环境范围。可选值：air（仿真环境）；prod（生产物理环境）。默认按归档名自动识别。约束：须与归档环境一致。",
     )
     parser.add_argument(
         "--no-p2p-convert",
         action="store_true",
-        help="refresh monitor.html without generating missing P2P products",
+        help="刷新 monitor.html 时不自动生成缺失 P2P 衍生文件。取值格式：布尔开关。默认关闭。约束：仅影响页面刷新。",
     )
     parser.add_argument(
         "--planned",
         type=Path,
-        help="optional planned devices list forwarded to switch-status.py",
+        help="指定转发给 switch-status.py 的本轮计划设备名单文件。取值格式：文件路径。默认无。约束：须为普通文件。",
     )
-    parser.add_argument("--project-dir", type=Path, help="explicit project directory")
-    parser.add_argument("--status-dir", type=Path, help="explicit nvl-status directory")
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        help="显式指定 DAY0 项目目录路径。取值格式：已存在目录路径。默认从运行软链推导。约束：独立运行免 setup。",
+    )
+    parser.add_argument(
+        "--status-dir",
+        type=Path,
+        help="显式指定 nvl-status 状态输出目录路径。取值格式：目录路径。默认 <project>/99-output-monitor/nvlink/nvl-status。约束：权限 0750。",
+    )
     parser.add_argument(
         "--enqueue",
         "--async",
         dest="enqueue",
         action="store_true",
-        help="coalesce this round into nvl-status pending marker and drain asynchronously",
+        help="将本轮归档合并写入 nvl-status 待处理标记并异步后台分析。取值格式：布尔开关。默认同步执行。约束：需有效 nvl-status 目录。",
     )
     parser.add_argument(
         "--drain",
         action="store_true",
-        help="internal single-instance worker draining coalesced pending rounds",
+        help="单实例后台消费者模式：持续排空待处理轮次。取值格式：布尔开关。默认关闭。约束：内部后台 worker 专用。",
     )
-    return parser.parse_args(argv)
+    return parser.parse_args(effective_argv)
 
 
 def main(argv: Iterable[str] | None = None) -> int:
