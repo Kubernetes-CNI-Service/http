@@ -2337,26 +2337,66 @@ def load_subnet_csv(path, ztp_prefix, port=80, *, http_address=None,
     return subnets
 
 
-def _dhcp_packet_log_lines(indent="    "):
-    """Return a safe, machine-readable request fingerprint log contract.
+# ── FB10-D3 / OBS-3 Single-Source ISC-DHCP Fingerprint Log Contract ───────────
 
-    DHCP options are arbitrary binary data.  They are therefore capped at 128
-    bytes and rendered as hexadecimal instead of being interpolated into
-    syslog as untrusted text.  The parser can decode printable values later.
+ZTP_DHCP_EVENT_CONTRACT = "ZTP_DHCP_EVENT_V1"
+ZTP_DHCP_EVENT_MARKER = "ZTP_DHCP_EVENT_V1 "
+ZTP_DHCP_OPTION_MAX_BYTES = 128
+ZTP_DHCP_ARCH_OPTION_NAME = "client-architecture"
+ZTP_DHCP_ARCH_OPTION_CODE = 93
+ZTP_DHCP_FINGERPRINT_OPTION_SPECS = (
+    (12, "host12_hex", "host-name", "Host Name"),
+    (43, "vendor43_hex", "vendor-encapsulated-options", "Vendor Encapsulated Options"),
+    (60, "vendor60_hex", "vendor-class-identifier", "Vendor Class Identifier"),
+    (61, "client61_hex", "dhcp-client-identifier", "DHCP Client Identifier"),
+    (77, "user77_hex", "user-class", "User Class"),
+    (93, "arch93_hex", ZTP_DHCP_ARCH_OPTION_NAME, "Client System Architecture"),
+)
+ZTP_DHCP_FINGERPRINT_FIELD_BY_CODE = {
+    code: field_key
+    for code, field_key, _opt_name, _label in ZTP_DHCP_FINGERPRINT_OPTION_SPECS
+}
+ZTP_DHCP_FINGERPRINT_KEYS = tuple(
+    field_key for _code, field_key, _opt_name, _label in ZTP_DHCP_FINGERPRINT_OPTION_SPECS
+)
+
+
+def _dhcp_bounded_hex_option_expr(option_name, max_bytes=ZTP_DHCP_OPTION_MAX_BYTES):
+    """Build a bounded `<= 128B` ISC-DHCP hex expression defaulting to `"-"` when absent."""
+    return (
+        'pick-first-value(binary-to-ascii(16, 8, ":", substring('
+        f'pick-first-value(option {option_name}, ""), 0, {int(max_bytes)})), "-")'
+    )
+
+
+def _dhcp_fingerprint_concat_fragments():
+    """Return ISC `concat(...)` comma-separated fragments for all 6 ZTP options."""
+    fragments = []
+    for _code, field_key, option_name, _label in ZTP_DHCP_FINGERPRINT_OPTION_SPECS:
+        fragments.append(
+            f'" {field_key}=", {_dhcp_bounded_hex_option_expr(option_name)}'
+        )
+    return ", ".join(fragments)
+
+
+def _dhcp_packet_log_lines(indent="    "):
+    """Return a safe, machine-readable request fingerprint log contract (`FB10-D3`).
+
+    DHCP options are arbitrary binary data.  Options 12, 43, 60, 61, 77, and 93
+    are capped at 128 bytes and rendered as colon-delimited hexadecimal via
+    `binary-to-ascii` instead of being interpolated into syslog as untrusted
+    text.  `ztp/tools/ztp_event_timeline.py` decodes printable values, Option 61
+    hardware SNs, RFC 3004 user-class, and PXE architecture codes downstream.
     """
+    fp_expr = _dhcp_fingerprint_concat_fragments()
+
     def log_line(known, extra="  "):
         return (
             f'{indent}{extra}log(info, concat('
-            '"ZTP_DHCP_EVENT_V1 event=packet msg=", '
+            f'"{ZTP_DHCP_EVENT_CONTRACT} event=packet msg=", '
             'binary-to-ascii(10, 8, "", option dhcp-message-type), '
             '" mac=", binary-to-ascii(16, 8, ":", substring(hardware, 1, 6)), '
-            f'" ip=- known={known} vendor60_hex=", '
-            'binary-to-ascii(16, 8, ":", substring('
-            'pick-first-value(option vendor-class-identifier, ""), 0, 128)), '
-            '" client61_hex=", binary-to-ascii(16, 8, ":", substring('
-            'pick-first-value(option dhcp-client-identifier, ""), 0, 128)), '
-            '" user77_hex=", binary-to-ascii(16, 8, ":", substring('
-            'pick-first-value(option user-class, ""), 0, 128))));'
+            f'" ip=- known={known}", {fp_expr}));'
         )
 
     # Avoid `set` here: DHCP variable assignments can be persisted in the
@@ -2373,19 +2413,33 @@ def _dhcp_packet_log_lines(indent="    "):
 
 def _dhcp_lease_event_lines(indent="    "):
     """Return commit/release/expiry lines used to correlate MAC and lease IP."""
+    fp_expr = _dhcp_fingerprint_concat_fragments()
+    empty_fp = " ".join(f"{key}=-" for key in ZTP_DHCP_FINGERPRINT_KEYS)
     result = []
     for hook, event, state, msg in (
         ("commit", "commit", "active", "5"),
         ("release", "release", "released", "7"),
         ("expiry", "expiry", "expired", "-"),
     ):
+        if hook == "commit":
+            log_stmt = (
+                f'{indent}  log(info, concat('
+                f'"{ZTP_DHCP_EVENT_CONTRACT} event={event} msg={msg} mac=", '
+                'binary-to-ascii(16, 8, ":", substring(hardware, 1, 6)), '
+                '" ip=", binary-to-ascii(10, 8, ".", leased-address), '
+                f'" known=-", {fp_expr}, " lease_state={state}"));'
+            )
+        else:
+            log_stmt = (
+                f'{indent}  log(info, concat('
+                f'"{ZTP_DHCP_EVENT_CONTRACT} event={event} msg={msg} mac=", '
+                'binary-to-ascii(16, 8, ":", substring(hardware, 1, 6)), '
+                '" ip=", binary-to-ascii(10, 8, ".", leased-address), '
+                f'" known=- {empty_fp} lease_state={state}"));'
+            )
         result.extend([
             f"{indent}on {hook} {{",
-            f'{indent}  log(info, concat('
-            f'"ZTP_DHCP_EVENT_V1 event={event} msg={msg} mac=", '
-            'binary-to-ascii(16, 8, ":", substring(hardware, 1, 6)), '
-            '" ip=", binary-to-ascii(10, 8, ".", leased-address), '
-            f'" known=- vendor60_hex=- client61_hex=- user77_hex=- lease_state={state}"));',
+            log_stmt,
             f"{indent}}}",
         ])
     return result
@@ -2402,6 +2456,9 @@ def write_dhcpd_conf(path, subnets, *, directory_fd=None, nvos_sn_records=()):
         "max-lease-time 7200;",
         "ddns-update-style none;",
         "authoritative;",
+        "",
+        "# RFC 4578 PXE / ZTP client system architecture (Option 93)",
+        f"option {ZTP_DHCP_ARCH_OPTION_NAME} code {ZTP_DHCP_ARCH_OPTION_CODE} = string;",
         "",
     ]
     if any(s.get("cumulus_provision_url") or s.get("spx_provision_url") for s in subnets):
