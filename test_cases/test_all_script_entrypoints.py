@@ -23,8 +23,10 @@ from test_cases import run_related_tests as RUNNER  # noqa: E402
 
 SOURCE_DOMAINS = (
     "DAY0-Prepare/",
+    "docker/",
     "ethernet/bringup/",
     "ethernet/monitor/",
+    "host-tools/",
     "infiniband/bringup/",
     "infiniband/monitor/",
     "infra/",
@@ -39,6 +41,7 @@ SOURCE_DOMAINS = (
 # bootstrap shell script merely to probe its CLI could contact a switch.
 SHELL_HELP_ENTRYPOINTS = (
     "ethernet/monitor/cron.sh",
+    "host-tools/deploy.sh",
     "infiniband/bringup/ndr/data-collect-IB.sh",
     "infiniband/bringup/ndr/OS-CPLD-upgrade.sh",
     "infiniband/bringup/xdr-upgrade/upgrade.sh",

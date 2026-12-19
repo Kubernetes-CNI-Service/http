@@ -76,8 +76,8 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
 COPY . /srv/http-ztp/
 
 RUN python3 -m venv --system-site-packages /opt/http-ztp/venv \
-    && /opt/http-ztp/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
-        -r /srv/http-ztp/requirements-container-top-level.lock \
+    && /opt/http-ztp/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --no-deps \
+        -r /srv/http-ztp/requirements-dev.txt \
     && /opt/http-ztp/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
         -r /srv/http-ztp/infra/requirements-issue-tracker-engine.txt \
     && /opt/http-ztp/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \

@@ -46,7 +46,7 @@ infra/docker/**
 **/99-output*
 **/99-output*/**
 **/*.lock
-!requirements-container-top-level.lock
+!requirements-dev.txt
 **/finished-history
 **/finished-history/**
 *.tar.gz

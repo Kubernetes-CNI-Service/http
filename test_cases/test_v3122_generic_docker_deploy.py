@@ -195,9 +195,9 @@ class DockerfileAndIgnoreContractTests(unittest.TestCase):
         self.assertNotIn("WORKDIR /var/www/html", text)
         self.assertRegex(text, r"(?m)^WORKDIR\s+/srv/http-ztp\s*$")
 
-        # Must reference canonical infra/requirements-issue-tracker-engine.txt, never infra/docker/*
+        # Must reference canonical infra/requirements-issue-tracker-engine.txt & requirements-dev.txt, never infra/docker/*
         self.assertIn("infra/requirements-issue-tracker-engine.txt", text)
-        self.assertIn("requirements-container-top-level.lock", text)
+        self.assertIn("requirements-dev.txt", text)
         for retired in (
             "infra/docker",
             "activate.py",
@@ -256,7 +256,7 @@ class DockerfileAndIgnoreContractTests(unittest.TestCase):
             "!DAY0-Prepare/template/",
             "!DAY0-Prepare/template/**",
             "!DAY0-Prepare/template/*.pub",
-            "!requirements-container-top-level.lock",
+            "!requirements-dev.txt",
         ):
             self.assertIn(required_include, lines)
 

@@ -9426,13 +9426,19 @@ def _validate_child_artifacts(
                 id_obj = json.loads(id_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 raise LoadError(f"{label} 身份侧车 JSON 无效：{id_path}: {exc}") from exc
+            base_id_keys = {"schema_version", "generation", "hostname", "expected_mac", "expected_sn"}
+            allowed_id_keys = base_id_keys | {"yaml_sha256", "apply_mode"}
             if (not isinstance(id_obj, dict)
-                    or set(id_obj) != {"schema_version", "generation", "hostname", "expected_mac", "expected_sn"}
+                    or not (base_id_keys <= set(id_obj) <= allowed_id_keys)
                     or id_obj.get("schema_version") != 1
                     or id_obj.get("generation") != release_id_str
                     or id_obj.get("hostname") != exp_host
                     or id_obj.get("expected_sn") != exp_sn):
                 raise LoadError(f"{label} 身份侧车内容与当前 release 不一致：{id_path}")
+            if "yaml_sha256" in id_obj:
+                host_yaml = release_dir / f"{exp_host}.yaml"
+                if not host_yaml.is_file() or _sha256_path(host_yaml) != str(id_obj.get("yaml_sha256") or "").strip().casefold():
+                    raise LoadError(f"{label} 身份侧车 yaml_sha256 与发布 YAML 不一致：{id_path}")
 
     if label == "cumulus":
         default_name = str(manifest.get("effective_default") or "").strip()
