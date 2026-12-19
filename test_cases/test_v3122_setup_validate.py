@@ -171,19 +171,42 @@ def _seed_project(
     shutil.copy2(ROOT / "DAY0-Prepare/template/02-dhcp-subnet_config.csv", proj / "02-dhcp-subnet_config.csv")
 
     tmpl_header = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
-    header = tmpl_header[:-1] + ["config_method", "sn"] if "config_method" not in tmpl_header else tmpl_header
+    header = [*tmpl_header, "config_method"] if "config_method" not in tmpl_header else list(tmpl_header)
     if device_rows is None:
         r_eth = [""] * len(header)
-        r_eth[:12] = [
-            "oob-leaf-01", "eth", "oob-leaf", "198.51.100.11", "24", "198.51.100.254",
-            "02:00:00:00:01:11", "NA", "NA", "NA", "NA", "203.0.113.201",
-        ]
-        r_eth[header.index("bgp_asn")] = "65001"
-        r_eth[header.index("bgp_ports")] = "swp49"
-        r_eth[header.index("vrl")] = "false"
-        r_eth[-2:] = ["ztp", "MT2501ETH011"]
-        # 7-column server_ufm short row omitting trailing commas:
-        r_ufm = ["ufm-node-01", "server_ufm", "NA", "198.51.100.21", "24", "198.51.100.254", "02:00:00:00:01:21"]
+        for col_name, col_val in (
+            ("hostname", "oob-leaf-01"),
+            ("type", "eth"),
+            ("template", "oob-leaf"),
+            ("eth0_ip", "198.51.100.11"),
+            ("eth0_gw", "198.51.100.254"),
+            ("eth0_mac", "02:00:00:00:01:11"),
+            ("eth1_ip", "NA"),
+            ("eth1_gw", "NA"),
+            ("eth1_mac", "NA"),
+            ("lo_ip", "203.0.113.201"),
+            ("bgp_asn", "65001"),
+            ("bgp_ports", "swp49"),
+            ("vrl", "false"),
+            ("config_method", "ztp"),
+            ("sn", "MT2501ETH011"),
+        ):
+            r_eth[header.index(col_name)] = col_val
+        r_eth[header.index("eth0_ip") + 1] = "24"
+        r_eth[header.index("eth1_ip") + 1] = "NA"
+        # Short server_ufm row omitting trailing commas:
+        ufm_width = header.index("eth0_mac") + 1
+        r_ufm = [""] * ufm_width
+        for col_name, col_val in (
+            ("hostname", "ufm-node-01"),
+            ("type", "server_ufm"),
+            ("template", "NA"),
+            ("eth0_ip", "198.51.100.21"),
+            ("eth0_gw", "198.51.100.254"),
+            ("eth0_mac", "02:00:00:00:01:21"),
+        ):
+            r_ufm[header.index(col_name)] = col_val
+        r_ufm[header.index("eth0_ip") + 1] = "24"
         device_rows = [r_eth, r_ufm]
 
     with (proj / "02-devices_config.csv").open("w", newline="", encoding="utf-8") as fh:
@@ -604,23 +627,36 @@ class Req12SetupValidateAndBug12Tests(unittest.TestCase):
 
         # Full MLAG pair project with swp63s0/swp64s0 passes --validate with 0 errors!
         tmpl_hdr = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
-        header = tmpl_hdr[:-1] + ["config_method", "sn"] if "config_method" not in tmpl_hdr else tmpl_hdr
+        header = [*tmpl_hdr, "config_method"] if "config_method" not in tmpl_hdr else list(tmpl_hdr)
         rows = []
+        vlan1_start = header.index("vlan_id")
         for idx, host in enumerate(("border-01", "border-02"), start=1):
             r = [""] * len(header)
-            r[:12] = [
-                host, "eth", "border", f"198.51.100.{10 + idx}", "24", "198.51.100.254",
-                f"02:00:00:00:02:0{idx}", "NA", "NA", "NA", "NA", f"203.0.113.{10 + idx}",
-            ]
-            r[12:16] = ["100", f"192.0.2.{idx}", "24", "bond1"]
-            r[header.index("bgp_asn")] = "65001"
-            r[header.index("bgp_ports")] = "swp51"
-            r[header.index("bond_ports")] = "bond1"
-            r[header.index("bond_type")] = "mlag"
-            r[header.index("bond_mac")] = "02:00:00:ff:01:ff"
-            r[header.index("peerlink_ports")] = "swp63s0/swp64s0"
-            r[header.index("vrl")] = "false"
-            r[-2:] = ["ztp", f"MT2502MLAG0{idx}"]
+            for col_name, col_val in (
+                ("hostname", host),
+                ("type", "eth"),
+                ("template", "border"),
+                ("eth0_ip", f"198.51.100.{10 + idx}"),
+                ("eth0_gw", "198.51.100.254"),
+                ("eth0_mac", f"02:00:00:00:02:0{idx}"),
+                ("eth1_ip", "NA"),
+                ("eth1_gw", "NA"),
+                ("eth1_mac", "NA"),
+                ("lo_ip", f"203.0.113.{10 + idx}"),
+                ("bgp_asn", "65001"),
+                ("bgp_ports", "swp51"),
+                ("bond_ports", "bond1"),
+                ("bond_type", "mlag"),
+                ("bond_mac", "02:00:00:ff:01:ff"),
+                ("peerlink_ports", "swp63s0/swp64s0"),
+                ("vrl", "false"),
+                ("config_method", "ztp"),
+                ("sn", f"MT2502MLAG0{idx}"),
+            ):
+                r[header.index(col_name)] = col_val
+            r[header.index("eth0_ip") + 1] = "24"
+            r[header.index("eth1_ip") + 1] = "NA"
+            r[vlan1_start : vlan1_start + 4] = ["100", f"192.0.2.{idx}", "24", "bond1"]
             rows.append(r)
 
         proj = self.day0 / "site-mlag-breakout"
@@ -637,25 +673,56 @@ class Req12SetupValidateAndBug12Tests(unittest.TestCase):
 
     def test_validate_is_pure_readonly_lockfree_and_reports_all_findings_in_one_pass(self) -> None:
         tmpl_hdr = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
-        header = tmpl_hdr[:-1] + ["config_method", "sn"] if "config_method" not in tmpl_hdr else tmpl_hdr
+        header = [*tmpl_hdr, "config_method"] if "config_method" not in tmpl_hdr else list(tmpl_hdr)
 
         # 1) Switch with eth0_ip NOT covered by any DHCP subnet (192.168.99.11) + duplicate SN
         r1 = [""] * len(header)
-        r1[:7] = ["oob-leaf-01", "eth", "oob-leaf", "192.168.99.11", "24", "192.168.99.1", "02:00:00:00:03:01"]
-        r1[11] = "203.0.113.211"
-        r1[header.index("bgp_asn")] = "65001"
-        r1[header.index("bgp_ports")] = "swp49"
-        r1[header.index("peerlink_ports")] = "swp63/swp63s0"  # parent + subport conflict!
-        r1[header.index("vrl")] = "false"
-        r1[-2:] = ["ztp", "MT2503DUP999"]
+        for col_name, col_val in (
+            ("hostname", "oob-leaf-01"),
+            ("type", "eth"),
+            ("template", "oob-leaf"),
+            ("eth0_ip", "192.168.99.11"),
+            ("eth0_gw", "192.168.99.1"),
+            ("eth0_mac", "02:00:00:00:03:01"),
+            ("lo_ip", "203.0.113.211"),
+            ("bgp_asn", "65001"),
+            ("bgp_ports", "swp49"),
+            ("peerlink_ports", "swp63/swp63s0"),  # parent + subport conflict!
+            ("vrl", "false"),
+            ("config_method", "ztp"),
+            ("sn", "MT2503DUP999"),
+        ):
+            r1[header.index(col_name)] = col_val
+        r1[header.index("eth0_ip") + 1] = "24"
 
         # 2) IB switch with config_method=initial-setup missing eth0_mac + duplicate SN
         r2 = [""] * len(header)
-        r2[:7] = ["ib-spine-01", "ib", "NA", "203.0.113.31", "24", "203.0.113.254", "NA"]
-        r2[-2:] = ["initial-setup", "mt2503dup999"]
+        for col_name, col_val in (
+            ("hostname", "ib-spine-01"),
+            ("type", "ib"),
+            ("template", "NA"),
+            ("eth0_ip", "203.0.113.31"),
+            ("eth0_gw", "203.0.113.254"),
+            ("eth0_mac", "NA"),
+            ("config_method", "initial-setup"),
+            ("sn", "mt2503dup999"),
+        ):
+            r2[header.index(col_name)] = col_val
+        r2[header.index("eth0_ip") + 1] = "24"
 
-        # 3) 7-col server_ufm short row omitting trailing commas (valid — must NOT error or mutate file!)
-        r3 = ["ufm-01", "server_ufm", "NA", "198.51.100.41", "24", "198.51.100.254", "02:00:00:00:03:41"]
+        # 3) Short server_ufm row omitting trailing commas (valid — must NOT error or mutate file!)
+        ufm_width = header.index("eth0_mac") + 1
+        r3 = [""] * ufm_width
+        for col_name, col_val in (
+            ("hostname", "ufm-01"),
+            ("type", "server_ufm"),
+            ("template", "NA"),
+            ("eth0_ip", "198.51.100.41"),
+            ("eth0_gw", "198.51.100.254"),
+            ("eth0_mac", "02:00:00:00:03:41"),
+        ):
+            r3[header.index(col_name)] = col_val
+        r3[header.index("eth0_ip") + 1] = "24"
 
         proj = self.day0 / "site-multi-err"
         _seed_project(
@@ -715,15 +782,30 @@ class Req12SetupValidateAndBug12Tests(unittest.TestCase):
 
     def test_req24_mixed_cumulus_version_shared_subnet_sn_only_conflict_gate(self) -> None:
         tmpl_hdr = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
-        header = tmpl_hdr[:-1] + ["config_method", "sn"] if "config_method" not in tmpl_hdr else tmpl_hdr
+        header = [*tmpl_hdr, "config_method"] if "config_method" not in tmpl_hdr else list(tmpl_hdr)
 
         def _make_cumulus_row(host: str, dtype: str, ip: str, gw: str, mac: str, sn: str, lo_idx: int) -> list[str]:
             r = [""] * len(header)
-            r[:12] = [host, dtype, "oob-leaf", ip, "24", gw, mac, "NA", "NA", "NA", "NA", f"203.0.113.{200 + lo_idx}"]
-            r[header.index("bgp_asn")] = "65001"
-            r[header.index("bgp_ports")] = "swp49"
-            r[header.index("vrl")] = "false"
-            r[-2:] = ["ztp", sn]
+            for col_name, col_val in (
+                ("hostname", host),
+                ("type", dtype),
+                ("template", "oob-leaf"),
+                ("eth0_ip", ip),
+                ("eth0_gw", gw),
+                ("eth0_mac", mac),
+                ("eth1_ip", "NA"),
+                ("eth1_gw", "NA"),
+                ("eth1_mac", "NA"),
+                ("lo_ip", f"203.0.113.{200 + lo_idx}"),
+                ("bgp_asn", "65001"),
+                ("bgp_ports", "swp49"),
+                ("vrl", "false"),
+                ("config_method", "ztp"),
+                ("sn", sn),
+            ):
+                r[header.index(col_name)] = col_val
+            r[header.index("eth0_ip") + 1] = "24"
+            r[header.index("eth1_ip") + 1] = "NA"
             return r
 
         # Case A (BLOCKED): eth (5.16.4) + standalone spx (5.19.0) in SAME subnet 198.51.100.0/24,

@@ -36,6 +36,14 @@ DEVICE_BASE_COLUMNS: tuple[str, ...] = (
     "hostname", "type", "template", "eth0_ip", "netmask", "eth0_gw",
     "eth0_mac", "eth1_ip", "netmask", "eth1_gw", "eth1_mac", "lo_ip",
 )
+DISAMBIGUATED_BASE_COLUMNS: tuple[str, ...] = (
+    "hostname", "type", "template", "eth0_ip", "eth0_netmask", "eth0_gw",
+    "eth0_mac", "eth1_ip", "eth1_netmask", "eth1_gw", "eth1_mac", "lo_ip",
+)
+V1_VLAN_INDEX_NAMES: tuple[str, ...] = (
+    "vrf_default", "vlan_id", "svi_ip", "svi_netmask", "vrr_ip", "vrr_mac",
+    "vlan_ports",
+)
 DEVICE_FIXED_COLUMNS: tuple[str, ...] = (
     "bgp_asn", "bgp_ports", "bond_ports", "bond_type", "bond_mac",
     "peerlink_ports", "vrl",
@@ -153,18 +161,20 @@ REGISTERED_EXTENSION_COLUMNS: Mapping[str, ExtensionColumnSpec] = MappingProxyTy
 })
 
 
-def strip_registered_extension_columns(
+def strip_registered_extension_columns_with_positions(
     columns: tuple[str, ...],
     metadata_start: int,
     *,
     registry: Mapping[str, ExtensionColumnSpec] = REGISTERED_EXTENSION_COLUMNS,
-) -> tuple[tuple[str, ...], int, dict[str, int]]:
-    """Validate and strip registered extension columns immediately preceding `metadata_start`.
+) -> tuple[tuple[str, ...], tuple[int, ...], int, dict[str, int]]:
+    """Validate and strip registered extension columns anywhere after `hostname` and before `metadata_start`.
 
-    Rejects blank column names, duplicate extension headers, or registered
-    extension names misplaced inside positional base/VLAN/fixed/EVPN sections
-    or after `source_metadata`.
+    Returns `(body, body_phys_indices, extension_start, ext_indices)` where
+    `body_phys_indices[i]` is the exact 0-based physical column index in
+    `columns` corresponding to `body[i]`.
     """
+    if not columns:
+        raise ValueError("devices_config.csv 表头为空")
     for idx, col in enumerate(columns):
         if not col:
             raise ValueError(f"devices_config.csv 第 {idx + 1} 列表头名称不能为空")
@@ -175,24 +185,127 @@ def strip_registered_extension_columns(
                 f"devices_config.csv 扩展列 {columns[idx]!r} 必须位于 source metadata 之前"
             )
 
-    body_end = metadata_start
+    if columns[0] != "hostname":
+        raise ValueError("devices_config.csv 首列必须为 hostname")
+
+    body_cols: list[str] = []
+    body_phys: list[int] = []
     ext_indices: dict[str, int] = {}
-    while body_end > len(DEVICE_BASE_COLUMNS) and columns[body_end - 1] in registry:
-        ext_name = columns[body_end - 1]
-        if ext_name in ext_indices:
-            raise ValueError(f"devices_config.csv 扩展列 {ext_name!r} 重复")
-        ext_indices[ext_name] = body_end - 1
-        body_end -= 1
+    for idx in range(metadata_start):
+        col = columns[idx]
+        if col in registry:
+            if col in ext_indices:
+                raise ValueError(f"devices_config.csv 扩展列 {col} 列重复")
+            ext_indices[col] = idx
+        else:
+            body_cols.append(col)
+            body_phys.append(idx)
 
-    body = columns[:body_end]
-    for ext_name in registry:
-        if ext_name in body:
-            raise ValueError(
-                f"devices_config.csv {ext_name} 必须唯一且位于尾部扩展列区（source metadata 之前）"
-            )
+    extension_start = (body_phys[-1] + 1) if body_phys else 0
+    return tuple(body_cols), tuple(body_phys), extension_start, ext_indices
 
-    ordered_indices = {name: ext_indices[name] for name in reversed(list(ext_indices))}
-    return body, body_end, ordered_indices
+
+def strip_registered_extension_columns(
+    columns: tuple[str, ...],
+    metadata_start: int,
+    *,
+    registry: Mapping[str, ExtensionColumnSpec] = REGISTERED_EXTENSION_COLUMNS,
+) -> tuple[tuple[str, ...], int, dict[str, int]]:
+    """Validate and strip registered extension columns preceding `metadata_start`."""
+    body, _body_phys, extension_start, ext_indices = strip_registered_extension_columns_with_positions(
+        columns, metadata_start, registry=registry,
+    )
+    return body, extension_start, ext_indices
+
+
+def validate_base_prefix_positions(
+    body: tuple[str, ...],
+    body_phys: tuple[int, ...],
+    *,
+    min_base_columns: int = 11,
+) -> dict[str, int]:
+    """Validate surviving core prefix order and `ip`+`netmask` physical contiguity."""
+    expected = DEVICE_BASE_COLUMNS[:min_base_columns]
+    if len(body) < min_base_columns or body[:min_base_columns] != expected:
+        raise ValueError(
+            f"devices_config.csv 前 {min_base_columns} 个基础列顺序必须为："
+            + ",".join(expected)
+        )
+    if min_base_columns >= 5 and body_phys[4] != body_phys[3] + 1:
+        raise ValueError("devices_config.csv 中 eth0_ip 与紧随其后的 netmask 之间禁止插入扩展列")
+    has_eth1_pair = len(body) >= 9 and body[:9] == DEVICE_BASE_COLUMNS[:9]
+    if (min_base_columns >= 9 or has_eth1_pair) and body_phys[8] != body_phys[7] + 1:
+        raise ValueError("devices_config.csv 中 eth1_ip 与紧随其后的 netmask 之间禁止插入扩展列")
+
+    matched_len = min_base_columns
+    for idx in range(min_base_columns, min(len(body), len(DEVICE_BASE_COLUMNS))):
+        if body[idx] != DEVICE_BASE_COLUMNS[idx]:
+            break
+        matched_len = idx + 1
+    return {
+        DISAMBIGUATED_BASE_COLUMNS[i]: body_phys[i]
+        for i in range(matched_len)
+    }
+
+
+def parse_device_base_header(
+    raw_header: Sequence[str],
+    *,
+    min_base_columns: int = 11,
+    registry: Mapping[str, ExtensionColumnSpec] = REGISTERED_EXTENSION_COLUMNS,
+) -> dict[str, object]:
+    """Parse any devices CSV header with at least `min_base_columns` base columns and extensions at any valid column."""
+    columns = tuple(str(c or "").strip().casefold() for c in raw_header)
+    if not columns:
+        raise ValueError("devices_config.csv 表头为空")
+    for idx, col in enumerate(columns):
+        if not col:
+            raise ValueError(f"devices_config.csv 第 {idx + 1} 列表头名称不能为空")
+    metadata_start = len(columns)
+    for idx, name in enumerate(columns):
+        if name in DEVICE_SOURCE_METADATA_COLUMNS:
+            metadata_start = idx
+            break
+    metadata = columns[metadata_start:]
+    if metadata and metadata != DEVICE_SOURCE_METADATA_COLUMNS:
+        raise ValueError(
+            "devices_config.csv source metadata 必须完整且位于末尾："
+            + ",".join(DEVICE_SOURCE_METADATA_COLUMNS)
+        )
+    body, body_phys, ext_start, ext_indices = strip_registered_extension_columns_with_positions(
+        columns, metadata_start, registry=registry,
+    )
+    base_indices = validate_base_prefix_positions(
+        body, body_phys, min_base_columns=min_base_columns,
+    )
+    return {
+        "columns": columns,
+        "metadata_start": metadata_start,
+        "has_source_metadata": metadata_start < len(columns),
+        "extension_start": ext_start,
+        "extension_indices": ext_indices,
+        "base_indices": base_indices,
+        "body": body,
+        "body_phys": body_phys,
+    }
+
+
+def project_row_to_canonical_base(
+    row: Sequence[str],
+    layout_or_indices: object,
+) -> list[str]:
+    """Project a physical CSV row into the 12 canonical base columns."""
+    base_map = (
+        getattr(layout_or_indices, "base_indices", None)
+        if not isinstance(layout_or_indices, Mapping)
+        else layout_or_indices
+    )
+    if not isinstance(base_map, Mapping):
+        raise TypeError("layout_or_indices must expose base_indices mapping")
+    return [
+        str(row[base_map[name]]) if name in base_map and base_map[name] < len(row) else ""
+        for name in DISAMBIGUATED_BASE_COLUMNS
+    ]
 
 
 def normalize_csv_cell(value: object) -> str:
@@ -419,33 +532,36 @@ def _parse_Minimal_or_full_header(
             + ",".join(DEVICE_SOURCE_METADATA_COLUMNS)
         )
 
+    body, body_phys, ext_start, ext_indices = strip_registered_extension_columns_with_positions(
+        columns, metadata_start, registry=registry,
+    )
+
     is_full_schema = (
         schema_version is not None
-        or "bgp_asn" in columns
-        or "vrf_default" in columns
-        or "vlan_id" in columns
-        or "evpn_vrf" in columns
+        or "bgp_asn" in body
+        or "vrf_default" in body
+        or "vlan_id" in body
+        or "evpn_vrf" in body
     )
     if is_full_schema:
         eff_schema = (
             schema_version
             if schema_version is not None
-            else (1 if ("vrf_default" in columns or "vrr_ip" in columns) else 2)
+            else (1 if ("vrf_default" in body or "vrr_ip" in body) else 2)
         )
         if eff_schema not in {1, 2}:
             raise ValueError(f"不支持的 devices_config schema {eff_schema}")
-        if columns[: len(DEVICE_BASE_COLUMNS)] != DEVICE_BASE_COLUMNS:
-            raise ValueError(
-                "devices_config.csv 前 12 列顺序必须为：" + ",".join(DEVICE_BASE_COLUMNS)
-            )
-        body, ext_start, ext_indices = strip_registered_extension_columns(
-            columns, metadata_start, registry=registry,
+        base_indices = validate_base_prefix_positions(
+            body, body_phys, min_base_columns=len(DEVICE_BASE_COLUMNS),
         )
         if eff_schema == 1:
             legacy_fixed = DEVICE_FIXED_COLUMNS[:-1]
             prefix = DEVICE_BASE_COLUMNS + DEVICE_V1_VLAN_COLUMNS + legacy_fixed
             if body[: len(prefix)] != prefix:
                 raise ValueError("schema 1 devices_config.csv 固定列顺序无效")
+            v1_vlan_phys = body_phys[len(DEVICE_BASE_COLUMNS) : len(DEVICE_BASE_COLUMNS) + len(DEVICE_V1_VLAN_COLUMNS)]
+            if v1_vlan_phys != tuple(range(v1_vlan_phys[0], v1_vlan_phys[0] + len(DEVICE_V1_VLAN_COLUMNS))):
+                raise ValueError("devices_config.csv 的 VLAN v1 字段组内部禁止插入扩展列")
             fixed_start = len(DEVICE_BASE_COLUMNS) + len(DEVICE_V1_VLAN_COLUMNS)
             evpn_start = len(prefix)
             fixed_cols = legacy_fixed
@@ -455,10 +571,15 @@ def _parse_Minimal_or_full_header(
             rem = body[evpn_start:]
             if not rem or len(rem) % len(DEVICE_V1_EVPN_COLUMNS) != 0:
                 raise ValueError("devices_config.csv 的 EVPN v1 列数无效")
-            evpn_starts = tuple(range(evpn_start, len(body), len(DEVICE_V1_EVPN_COLUMNS)))
-            for off in evpn_starts:
+            log_evpn_starts = tuple(range(evpn_start, len(body), len(DEVICE_V1_EVPN_COLUMNS)))
+            phys_evpn_starts: list[int] = []
+            for off in log_evpn_starts:
                 if body[off : off + len(DEVICE_V1_EVPN_COLUMNS)] != DEVICE_V1_EVPN_COLUMNS:
                     raise ValueError("devices_config.csv 的 EVPN v1 字段组顺序无效")
+                grp_phys = body_phys[off : off + len(DEVICE_V1_EVPN_COLUMNS)]
+                if grp_phys != tuple(range(grp_phys[0], grp_phys[0] + len(DEVICE_V1_EVPN_COLUMNS))):
+                    raise ValueError("devices_config.csv 的 EVPN v1 字段组内部禁止插入扩展列")
+                phys_evpn_starts.append(grp_phys[0])
             return {
                 "mode": "full",
                 "schema_version": 1,
@@ -466,10 +587,11 @@ def _parse_Minimal_or_full_header(
                 "metadata_start": metadata_start,
                 "extension_start": ext_start,
                 "extension_indices": ext_indices,
-                "vlan_starts": (len(DEVICE_BASE_COLUMNS),),
+                "base_indices": base_indices,
+                "vlan_starts": (v1_vlan_phys[0],),
                 "vlan_cols": DEVICE_V1_VLAN_COLUMNS,
-                "fixed_indices": {n: fixed_start + i for i, n in enumerate(fixed_cols)},
-                "evpn_starts": evpn_starts,
+                "fixed_indices": {n: body_phys[fixed_start + i] for i, n in enumerate(fixed_cols)},
+                "evpn_starts": tuple(phys_evpn_starts),
                 "evpn_cols": DEVICE_V1_EVPN_COLUMNS,
             }
 
@@ -487,17 +609,27 @@ def _parse_Minimal_or_full_header(
         vlan_slice = body[len(DEVICE_BASE_COLUMNS) : fixed_start]
         if len(vlan_slice) % len(DEVICE_V2_VLAN_COLUMNS) != 0:
             raise ValueError("devices_config.csv 的 普通 VLAN v2 列数不是 4 的整数倍")
-        vlan_starts = tuple(range(len(DEVICE_BASE_COLUMNS), fixed_start, len(DEVICE_V2_VLAN_COLUMNS)))
-        for off in vlan_starts:
+        log_vlan_starts = tuple(range(len(DEVICE_BASE_COLUMNS), fixed_start, len(DEVICE_V2_VLAN_COLUMNS)))
+        phys_vlan_starts: list[int] = []
+        for off in log_vlan_starts:
             if body[off : off + len(DEVICE_V2_VLAN_COLUMNS)] != DEVICE_V2_VLAN_COLUMNS:
                 raise ValueError("devices_config.csv 的 普通 VLAN v2 必须重复字段组")
+            grp_phys = body_phys[off : off + len(DEVICE_V2_VLAN_COLUMNS)]
+            if grp_phys != tuple(range(grp_phys[0], grp_phys[0] + len(DEVICE_V2_VLAN_COLUMNS))):
+                raise ValueError("devices_config.csv 的 普通 VLAN v2 字段组内部禁止插入扩展列")
+            phys_vlan_starts.append(grp_phys[0])
         evpn_slice = body[fixed_end:]
         if len(evpn_slice) % len(DEVICE_V2_EVPN_COLUMNS) != 0:
             raise ValueError("devices_config.csv 的 EVPN v2 列数不是 9 的整数倍")
-        evpn_starts = tuple(range(fixed_end, len(body), len(DEVICE_V2_EVPN_COLUMNS)))
-        for off in evpn_starts:
+        log_evpn_starts = tuple(range(fixed_end, len(body), len(DEVICE_V2_EVPN_COLUMNS)))
+        phys_evpn_starts = []
+        for off in log_evpn_starts:
             if body[off : off + len(DEVICE_V2_EVPN_COLUMNS)] != DEVICE_V2_EVPN_COLUMNS:
                 raise ValueError("devices_config.csv 的 EVPN v2 必须重复字段组")
+            grp_phys = body_phys[off : off + len(DEVICE_V2_EVPN_COLUMNS)]
+            if grp_phys != tuple(range(grp_phys[0], grp_phys[0] + len(DEVICE_V2_EVPN_COLUMNS))):
+                raise ValueError("devices_config.csv 的 EVPN v2 字段组内部禁止插入扩展列")
+            phys_evpn_starts.append(grp_phys[0])
         return {
             "mode": "full",
             "schema_version": 2,
@@ -505,41 +637,43 @@ def _parse_Minimal_or_full_header(
             "metadata_start": metadata_start,
             "extension_start": ext_start,
             "extension_indices": ext_indices,
-            "vlan_starts": vlan_starts,
+            "base_indices": base_indices,
+            "vlan_starts": tuple(phys_vlan_starts),
             "vlan_cols": DEVICE_V2_VLAN_COLUMNS,
-            "fixed_indices": {n: fixed_start + i for i, n in enumerate(DEVICE_FIXED_COLUMNS)},
-            "evpn_starts": evpn_starts,
+            "fixed_indices": {n: body_phys[fixed_start + i] for i, n in enumerate(DEVICE_FIXED_COLUMNS)},
+            "evpn_starts": tuple(phys_evpn_starts),
             "evpn_cols": DEVICE_V2_EVPN_COLUMNS,
         }
 
-    # Abbreviated/subset CSV header (e.g. 12-col base + extensions, or 7-col IB subset):
-    body_cols = columns[:metadata_start]
-    ext_indices_min: dict[str, int] = {}
-    body_end = metadata_start
-    while body_end > 0 and columns[body_end - 1] in registry:
-        ext_name = columns[body_end - 1]
-        if ext_name in ext_indices_min:
-            raise ValueError(f"devices_config.csv 扩展列 {ext_name!r} 重复")
-        ext_indices_min[ext_name] = body_end - 1
-        body_end -= 1
-    core = body_cols[:body_end]
-    for ext_name in registry:
-        if ext_name in core:
-            raise ValueError(f"devices_config.csv 扩展列 {ext_name!r} 必须位于尾部扩展区")
+    # Abbreviated/subset CSV header (e.g. 12-col base + extensions, or 7/8-col IB/UFM subset):
+    core = body
+    core_phys = body_phys
     allowed_core = set(DEVICE_BASE_COLUMNS)
     unknown = [c for c in core if c not in allowed_core]
     if unknown:
         raise ValueError(f"devices_config.csv 包含未注册未知列：{unknown[0]!r}")
     if "hostname" not in core:
         raise ValueError("devices_config.csv 缺少 hostname 列")
+    for c in core:
+        if c != "netmask" and core.count(c) > 1:
+            raise ValueError(f"devices_config.csv 列 {c!r} 重复")
+    if core.count("netmask") > 2:
+        raise ValueError("devices_config.csv netmask 列数过多")
+    for k, c in enumerate(core):
+        if c == "netmask" and k > 0 and core[k - 1] in {"eth0_ip", "eth1_ip"}:
+            if core_phys[k] != core_phys[k - 1] + 1:
+                raise ValueError(
+                    f"devices_config.csv 中 {core[k - 1]} 与紧随其后的 netmask 之间禁止插入扩展列"
+                )
     return {
         "mode": "minimal",
         "schema_version": 2,
         "columns": columns,
         "core": core,
+        "core_phys": core_phys,
         "metadata_start": metadata_start,
-        "extension_start": body_end,
-        "extension_indices": {k: ext_indices_min[k] for k in reversed(list(ext_indices_min))},
+        "extension_start": ext_start,
+        "extension_indices": ext_indices,
     }
 
 
@@ -628,18 +762,19 @@ def read_columns(
         )
 
         if ctx["mode"] == "full":
-            hostname = row[0].strip()
-            raw_type = row[1].strip().casefold() or "eth"
-            template = normalize_csv_cell(row[2])
-            eth0_ip = normalize_csv_cell(row[3])
-            eth0_netmask = normalize_csv_cell(row[4])
-            eth0_gw = normalize_csv_cell(row[5])
-            raw_eth0_mac = row[6]
-            eth1_ip = normalize_csv_cell(row[7])
-            eth1_netmask = normalize_csv_cell(row[8])
-            eth1_gw = normalize_csv_cell(row[9])
-            raw_eth1_mac = row[10]
-            lo_ip = normalize_csv_cell(row[11])
+            bidx: dict[str, int] = ctx["base_indices"]  # type: ignore[assignment]
+            hostname = row[bidx["hostname"]].strip()
+            raw_type = row[bidx["type"]].strip().casefold() or "eth"
+            template = normalize_csv_cell(row[bidx["template"]])
+            eth0_ip = normalize_csv_cell(row[bidx["eth0_ip"]])
+            eth0_netmask = normalize_csv_cell(row[bidx["eth0_netmask"]])
+            eth0_gw = normalize_csv_cell(row[bidx["eth0_gw"]])
+            raw_eth0_mac = row[bidx["eth0_mac"]]
+            eth1_ip = normalize_csv_cell(row[bidx["eth1_ip"]])
+            eth1_netmask = normalize_csv_cell(row[bidx["eth1_netmask"]])
+            eth1_gw = normalize_csv_cell(row[bidx["eth1_gw"]])
+            raw_eth1_mac = row[bidx["eth1_mac"]]
+            lo_ip = normalize_csv_cell(row[bidx["lo_ip"]])
             fixed_idx: dict[str, int] = ctx["fixed_indices"]  # type: ignore[assignment]
             fixed_vals = {
                 k: normalize_csv_cell(row[fixed_idx[k]]) if k in fixed_idx else ""
@@ -659,13 +794,16 @@ def read_columns(
                     evpn_groups_list.append(MappingProxyType(grp))
         else:
             core: tuple[str, ...] = ctx["core"]  # type: ignore[assignment]
+            core_phys: tuple[int, ...] = ctx["core_phys"]  # type: ignore[assignment]
             netmask_positions = [i for i, c in enumerate(core) if c == "netmask"]
             eth1_pos = core.index("eth1_ip") if "eth1_ip" in core else None
-            eth0_nm_idx = next((p for p in netmask_positions if eth1_pos is None or p < eth1_pos), None)
-            eth1_nm_idx = next((p for p in netmask_positions if eth1_pos is not None and p > eth1_pos), None)
+            eth0_nm_log = next((p for p in netmask_positions if eth1_pos is None or p < eth1_pos), None)
+            eth1_nm_log = next((p for p in netmask_positions if eth1_pos is not None and p > eth1_pos), None)
+            eth0_nm_idx = core_phys[eth0_nm_log] if eth0_nm_log is not None else None
+            eth1_nm_idx = core_phys[eth1_nm_log] if eth1_nm_log is not None else None
 
             def _cell_of(col_name: str) -> str:
-                return row[core.index(col_name)] if col_name in core else ""
+                return row[core_phys[core.index(col_name)]] if col_name in core else ""
 
             hostname = _cell_of("hostname").strip()
             raw_type = _cell_of("type").strip().casefold() or "eth"

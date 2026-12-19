@@ -349,21 +349,21 @@ class SubnetF20AndCsvF25AndC130Tests(unittest.TestCase):
             ).splitlines()[0]
             cols = header.split(",")
             row1 = [""] * len(cols)
-            row1[0] = "sw01"
-            row1[1] = "eth"
-            row1[2] = "oob\nleaf"  # spans physical lines 2 and 3!
-            row1[3] = "192.0.2.11"
-            row1[4] = "24"
-            row1[5] = "192.0.2.1"
-            row1[6] = "02:00:00:00:00:01"
+            row1[cols.index("hostname")] = "sw01"
+            row1[cols.index("type")] = "eth"
+            row1[cols.index("template")] = "oob\nleaf"  # spans physical lines 2 and 3!
+            row1[cols.index("eth0_ip")] = "192.0.2.11"
+            row1[cols.index("eth0_ip") + 1] = "24"
+            row1[cols.index("eth0_gw")] = "192.0.2.1"
+            row1[cols.index("eth0_mac")] = "02:00:00:00:00:01"
 
             row2 = [""] * len(cols)
-            row2[0] = "sw02"
-            row2[1] = "bad_type"  # starts on physical line 4!
-            row2[3] = "192.0.2.12"
-            row2[4] = "24"
-            row2[5] = "192.0.2.1"
-            row2[6] = "02:00:00:00:00:02"
+            row2[cols.index("hostname")] = "sw02"
+            row2[cols.index("type")] = "bad_type"  # starts on physical line 4!
+            row2[cols.index("eth0_ip")] = "192.0.2.12"
+            row2[cols.index("eth0_ip") + 1] = "24"
+            row2[cols.index("eth0_gw")] = "192.0.2.1"
+            row2[cols.index("eth0_mac")] = "02:00:00:00:00:02"
 
             csv_path = d / "02-devices_config.csv"
             with csv_path.open("w", newline="", encoding="utf-8") as fh:

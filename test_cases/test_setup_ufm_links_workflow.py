@@ -287,8 +287,24 @@ class SetupInventoryAcceptsServerTypesTest(unittest.TestCase):
         shutil.copy2(ROOT / "DAY0-Prepare/template/01-global.yaml", directory / "01-global.yaml")
         header = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(
             encoding="utf-8-sig").splitlines()[0]
-        width = len(header.split(","))
-        lines = [header] + [",".join(row + [""] * (width - len(row))) for row in rows]
+        cols = header.split(",")
+        width = len(cols)
+        built_rows = []
+        for row in rows:
+            padded = list(row) + [""] * max(0, 7 - len(row))
+            full = [""] * width
+            for col_name, col_val in (
+                ("hostname", padded[0]),
+                ("type", padded[1]),
+                ("template", padded[2]),
+                ("eth0_ip", padded[3]),
+                ("eth0_gw", padded[5]),
+                ("eth0_mac", padded[6]),
+            ):
+                full[cols.index(col_name)] = col_val
+            full[cols.index("eth0_ip") + 1] = padded[4]
+            built_rows.append(",".join(full))
+        lines = [header] + built_rows
         path = directory / "02-devices_config.csv"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path

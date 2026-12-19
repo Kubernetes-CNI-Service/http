@@ -126,9 +126,18 @@ def _populate_valid_day0_project(project_dir: Path) -> None:
     shutil.copy2(ROOT / "DAY0-Prepare/template/01-global.yaml", project_dir / "01-global.yaml")
     shutil.copy2(ROOT / "DAY0-Prepare/template/02-dhcp-subnet_config.csv", project_dir / "02-dhcp-subnet_config.csv")
     header_line = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0]
-    col_count = len(header_line.split(","))
-    row_prefix = ["ib-leaf-01", "ib", "NA", "203.0.113.21", "24", "203.0.113.1", "02:00:00:00:01:21"]
-    full_row = row_prefix + ["NA"] * (col_count - len(row_prefix))
+    cols = header_line.split(",")
+    full_row = ["NA"] * len(cols)
+    for col_name, col_val in (
+        ("hostname", "ib-leaf-01"),
+        ("type", "ib"),
+        ("template", "NA"),
+        ("eth0_ip", "203.0.113.21"),
+        ("eth0_gw", "203.0.113.1"),
+        ("eth0_mac", "02:00:00:00:01:21"),
+    ):
+        full_row[cols.index(col_name)] = col_val
+    full_row[cols.index("eth0_ip") + 1] = "24"
     (project_dir / "02-devices_config.csv").write_text(
         header_line + "\n" + ",".join(full_row) + "\n",
         encoding="utf-8",

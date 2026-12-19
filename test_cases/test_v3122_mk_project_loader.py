@@ -153,7 +153,7 @@ class DevicesCsvAndSnContractTests(unittest.TestCase):
             bare + ["sn", "sn"],
             bare + ["config_method", "sn", "config_method"],
             ["sn"] + bare,
-            bare[:16] + ["sn"] + bare[16:],
+            bare[:14] + ["sn"] + bare[14:],
             bare + ["unknown_ext_col"],
             bare + meta + ["sn"],
         ):
@@ -405,9 +405,29 @@ class ProjectLoaderAndBoundaryTests(unittest.TestCase):
         header = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0]
         cols = header.split(",")
         r1 = [""] * len(cols)
-        r1[:7] = [f"{host_prefix}-eth01", "eth", "oob-leaf", "192.0.2.11", "24", "192.0.2.1", "02:00:00:00:00:11"]
-        r1[-1] = f"MT2500{host_prefix.upper()}01"
-        r2 = [f"{host_prefix}-ufm01", "server_ufm", "NA", "198.51.100.21", "24", "198.51.100.1", "02:00:00:00:00:21"]
+        for col_name, col_val in (
+            ("hostname", f"{host_prefix}-eth01"),
+            ("type", "eth"),
+            ("template", "oob-leaf"),
+            ("eth0_ip", "192.0.2.11"),
+            ("eth0_gw", "192.0.2.1"),
+            ("eth0_mac", "02:00:00:00:00:11"),
+            ("sn", f"MT2500{host_prefix.upper()}01"),
+        ):
+            r1[cols.index(col_name)] = col_val
+        r1[cols.index("eth0_ip") + 1] = "24"
+        ufm_width = cols.index("eth0_mac") + 1
+        r2 = [""] * ufm_width
+        for col_name, col_val in (
+            ("hostname", f"{host_prefix}-ufm01"),
+            ("type", "server_ufm"),
+            ("template", "NA"),
+            ("eth0_ip", "198.51.100.21"),
+            ("eth0_gw", "198.51.100.1"),
+            ("eth0_mac", "02:00:00:00:00:21"),
+        ):
+            r2[cols.index(col_name)] = col_val
+        r2[cols.index("eth0_ip") + 1] = "24"
         with (proj / "02-devices_config.csv").open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(cols)
@@ -806,7 +826,8 @@ class GlobalContractsAliasesDepsAndProvenanceTests(unittest.TestCase):
         self.assertEqual(["passlib"], deps["python_distributions"]["passlib"]["import_names"])
 
         tmpl_header = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
-        self.assertEqual("sn", tmpl_header[-1])
+        self.assertIn("sn", tmpl_header)
+        self.assertEqual("sn", tmpl_header[1])
         self.assertEqual("rf0", project_contract.normalize_host_port_label("BMC"))
         self.assertEqual("rf0", project_contract.normalize_host_port_label("ipmi"))
         self.assertEqual("eth0", project_contract.normalize_host_port_label("mgmt"))

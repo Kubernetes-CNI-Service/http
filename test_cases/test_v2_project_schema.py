@@ -392,11 +392,17 @@ class SchemaSelectionTests(unittest.TestCase):
             devices = project / "02-devices_config.csv"
             with devices.open(newline="", encoding="utf-8-sig") as stream:
                 header = next(csv.reader(stream))
-            row = [
-                "leaf01", "eth", "oob-leaf", "192.0.2.11", "24", "192.0.2.254",
-                "02:00:00:00:00:11",
-            ]
-            row += [""] * (len(header) - len(row))
+            row = [""] * len(header)
+            for col_name, col_val in (
+                ("hostname", "leaf01"),
+                ("type", "eth"),
+                ("template", "oob-leaf"),
+                ("eth0_ip", "192.0.2.11"),
+                ("eth0_gw", "192.0.2.254"),
+                ("eth0_mac", "02:00:00:00:00:11"),
+            ):
+                row[header.index(col_name)] = col_val
+            row[header.index("eth0_ip") + 1] = "24"
             with devices.open("w", newline="", encoding="utf-8") as stream:
                 csv.writer(stream).writerows([header, row])
 
@@ -2222,11 +2228,17 @@ class RV6SetupLinkedDevicesSchemaTests(unittest.TestCase):
         devices = project / "02-devices_config.csv"
         with devices.open(newline="", encoding="utf-8-sig") as stream:
             header = next(csv.reader(stream))
-        row = [
-            "leaf01", "eth", "oob-leaf", "192.0.2.11", "24", "192.0.2.254",
-            "02:00:00:00:00:11",
-        ]
-        row += [""] * (len(header) - len(row))
+        row = [""] * len(header)
+        for col_name, col_val in (
+            ("hostname", "leaf01"),
+            ("type", "eth"),
+            ("template", "oob-leaf"),
+            ("eth0_ip", "192.0.2.11"),
+            ("eth0_gw", "192.0.2.254"),
+            ("eth0_mac", "02:00:00:00:00:11"),
+        ):
+            row[header.index(col_name)] = col_val
+        row[header.index("eth0_ip") + 1] = "24"
         with devices.open("w", newline="", encoding="utf-8") as stream:
             csv.writer(stream).writerows([header, row])
         return project, devices

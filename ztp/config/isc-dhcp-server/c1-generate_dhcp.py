@@ -65,6 +65,7 @@ if TOOLS_DIR not in sys.path:
 from project_contract import (
     active_project_dir,
     detect_global_schema_version,
+    parse_device_base_header,
     parse_device_csv_layout,
     require_device_csv_row_width,
     service_url,
@@ -274,41 +275,41 @@ def load_csv(path, schema_version=1):
     统一读取 devices_config CSV，每行按 type 列判断 eth/eth_spx/spx/air/ib/nvl；
     server/server_mgmt 供 infra 使用、server_ufm 供 ufm-setup-upgrade 使用，均跳过。
     无 type 列时用表头兜底（lo_ip 存在 → eth，否则 ib）。
-    列结构：hostname=0, type=1, template=2, eth0_ip=3, eth0_mac=6, eth1_ip=7, eth1_mac=10
+    支持 sn / config_method 注册扩展列置于表头任意合法单值列位置（含第 2 列 hostname,sn,type,...）。
     """
     records = []
-    with open(path, newline="", encoding="utf-8") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.reader(f)
         header = next(reader, [])
         h_lower  = [c.strip().lower() for c in header]
         if schema_version == 2:
             parse_device_csv_layout(h_lower, schema_version)
-        if tuple(h_lower[:len(_EXPECTED_DEVICE_HEADER_PREFIX)]) != _EXPECTED_DEVICE_HEADER_PREFIX:
-            raise ValueError(
-                "devices_config.csv 前 11 列顺序必须为："
-                + ",".join(_EXPECTED_DEVICE_HEADER_PREFIX)
-            )
-        type_col = h_lower.index("type") if "type" in h_lower else None
-        if h_lower.count("config_method") > 1:
-            raise ValueError("devices_config.csv config_method 列重复")
-        if h_lower.count("sn") > 1:
-            raise ValueError("devices_config.csv sn 列重复")
-        method_col = h_lower.index("config_method") if "config_method" in h_lower else None
-        sn_col = h_lower.index("sn") if "sn" in h_lower else None
-        has_source_meta = any(
-            c in {"source_yaml_b64", "source_yaml_sha256", "source_fields_sha256"}
-            for c in h_lower
-        )
+        hdr_ctx = parse_device_base_header(h_lower, min_base_columns=11)
+        bidx = hdr_ctx["base_indices"]
+        ext_idx = hdr_ctx["extension_indices"]
+        hn_col = bidx["hostname"]
+        type_col = bidx.get("type")
+        eth0_ip_col = bidx["eth0_ip"]
+        eth0_nm_col = bidx["eth0_netmask"]
+        eth0_mac_col = bidx["eth0_mac"]
+        eth1_ip_col = bidx["eth1_ip"]
+        eth1_nm_col = bidx["eth1_netmask"]
+        eth1_mac_col = bidx["eth1_mac"]
+        min_switch_width = eth1_mac_col + 1
+        method_col = ext_idx.get("config_method")
+        sn_col = ext_idx.get("sn")
+        has_source_meta = bool(hdr_ctx["has_source_metadata"])
         seen_csv_sns = {}
 
         for lineno, raw in enumerate(reader, start=2):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
+            raw_hn = row[hn_col] if hn_col < len(row) else ""
             early_fmt = (
                 row[type_col].strip().lower()
                 if type_col is not None and len(row) > type_col
-                else _fallback_fmt(row[0])
+                else _fallback_fmt(raw_hn)
             )
             if early_fmt in _SERVER_TYPES and not has_source_meta and len(raw) < len(header):
                 raw = list(raw) + [""] * (len(header) - len(raw))
@@ -316,22 +317,23 @@ def load_csv(path, schema_version=1):
             require_device_csv_row_width(
                 raw, len(header), schema_version, lineno=lineno,
             )
+            raw_hn = row[hn_col] if hn_col < len(row) else ""
             row_sn = ""
             if sn_col is not None and sn_col < len(row):
                 try:
                     row_sn = device_identity.normalize_sn(row[sn_col], allow_empty=True)
                 except ValueError as exc:
                     raise ValueError(
-                        f"{os.path.basename(path)} 第 {lineno} 行 {row[0]} sn 无效：{exc}"
+                        f"{os.path.basename(path)} 第 {lineno} 行 {raw_hn} sn 无效：{exc}"
                     ) from exc
                 if row_sn:
                     if row_sn in seen_csv_sns:
                         prev_line, prev_host = seen_csv_sns[row_sn]
                         raise ValueError(
-                            f"{os.path.basename(path)} 第 {lineno} 行 {row[0]} sn={row_sn!r} "
+                            f"{os.path.basename(path)} 第 {lineno} 行 {raw_hn} sn={row_sn!r} "
                             f"与第 {prev_line} 行 {prev_host} 重复"
                         )
-                    seen_csv_sns[row_sn] = (lineno, row[0])
+                    seen_csv_sns[row_sn] = (lineno, raw_hn)
             if type_col is not None and len(row) > type_col:
                 fmt = row[type_col].strip().lower()
                 if fmt not in _CSV_TYPES:
@@ -339,59 +341,65 @@ def load_csv(path, schema_version=1):
                         f"{os.path.basename(path)} 第 {lineno} 行 type={fmt!r} 无效"
                     )
             else:
-                fmt = _fallback_fmt(row[0])
+                fmt = _fallback_fmt(raw_hn)
             # server_ufm 只填到 eth0_mac，也没有 infra 执行者：在列数与
             # config_method 检查之前跳过。
             if fmt == "server_ufm":
                 continue
-            if len(row) < 11:
+            if len(row) < min_switch_width:
                 raise ValueError(
-                    f"{os.path.basename(path)} 第 {lineno} 行列数不足（{len(row)} < 11）"
+                    f"{os.path.basename(path)} 第 {lineno} 行列数不足（{len(row)} < {min_switch_width}）"
                 )
             method = None
             if method_col is not None:
                 if len(row) <= method_col:
-                    raise ValueError(
-                        f"{os.path.basename(path)} 第 {lineno} 行 config_method 列缺失"
-                    )
-                try:
-                    method = validate_device_config_method(fmt, row[method_col])
-                except ValueError as exc:
-                    raise ValueError(
-                        f"{os.path.basename(path)} 第 {lineno} 行 {row[0]} {exc}"
-                    ) from exc
+                    if fmt == "eth_jump":
+                        method = ""
+                    else:
+                        raise ValueError(
+                            f"{os.path.basename(path)} 第 {lineno} 行 config_method 列缺失"
+                        )
+                elif fmt == "eth_jump" and row[method_col].strip().casefold() in {"", "na", "n/a", "-"}:
+                    method = ""
+                else:
+                    try:
+                        method = validate_device_config_method(fmt, row[method_col])
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"{os.path.basename(path)} 第 {lineno} 行 {raw_hn} {exc}"
+                        ) from exc
             elif fmt != "eth_jump":
                 try:
                     method = resolve_device_config_method(fmt)
                 except ValueError as exc:
                     raise ValueError(
-                        f"{os.path.basename(path)} 第 {lineno} 行 {row[0]} {exc}"
+                        f"{os.path.basename(path)} 第 {lineno} 行 {raw_hn} {exc}"
                     ) from exc
             if fmt in _SERVER_TYPES or fmt == "eth_jump":
                 continue
 
             records.append({
                 "src":      f"{os.path.basename(path)}:{lineno}",
-                "hostname": row[0],
-                "ip":       row[3],
-                "mac":      row[6],
+                "hostname": raw_hn,
+                "ip":       row[eth0_ip_col],
+                "mac":      row[eth0_mac_col],
                 "sn":       row_sn,
                 "type":     fmt,
                 "config_method": method,
                 "iface":    "eth0",
-                "netmask":  row[4],
+                "netmask":  row[eth0_nm_col],
             })
-            if row[10] and row[10].upper() != "NA":
+            if row[eth1_mac_col] and row[eth1_mac_col].upper() != "NA":
                 records.append({
                     "src":      f"{os.path.basename(path)}:{lineno}",
-                    "hostname": row[0],
-                    "ip":       row[7],
-                    "mac":      row[10],
+                    "hostname": raw_hn,
+                    "ip":       row[eth1_ip_col],
+                    "mac":      row[eth1_mac_col],
                     "sn":       "",
                     "type":     fmt,
                     "config_method": method,
                     "iface":    "eth1",
-                    "netmask":  row[8],
+                    "netmask":  row[eth1_nm_col],
                 })
     return records
 
@@ -563,6 +571,8 @@ def inherit_air_records_from_production(path, air_records, *, skip_missing=False
     if missing:
         raise ValueError(f"{os.path.basename(path)} 缺少列：{missing}")
     indexes = {column: header.index(column) for column in required}
+    if indexes["eth0_ip"] + 1 < len(header) and header[indexes["eth0_ip"] + 1] == "netmask":
+        indexes["netmask"] = indexes["eth0_ip"] + 1
 
     production = []
     for row in rows[1:]:
@@ -746,6 +756,10 @@ def _updated_air_inventory_rows(rows, air_records, production):
     if missing:
         raise ValueError(f"{os.path.basename(production)} 缺少列：{missing}")
     indexes = {column: header.index(column) for column in required}
+    if indexes["eth0_ip"] + 1 < len(header) and header[indexes["eth0_ip"] + 1] == "netmask":
+        indexes["netmask"] = indexes["eth0_ip"] + 1
+    method_idx = header.index("config_method") if "config_method" in header else None
+    sn_idx = header.index("sn") if "sn" in header else None
     column_count = len(rows[0])
 
     inherit_air_records_from_production(production, air_records)
@@ -775,6 +789,10 @@ def _updated_air_inventory_rows(rows, air_records, production):
         for column in ("template", "eth0_ip", "netmask", "eth0_gw"):
             row[indexes[column]] = production_values[column]
         row[indexes["eth0_mac"]] = rec.get("mac_norm") or normalize_mac(rec["mac"]) or rec["mac"].strip()
+        if method_idx is not None:
+            row[method_idx] = "ztp"
+        if sn_idx is not None and rec.get("sn"):
+            row[sn_idx] = device_identity.normalize_sn(rec["sn"], allow_empty=True)
         generated_rows.append(row)
         previous = previous_air.get(key)
         if previous is None:

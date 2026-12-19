@@ -320,28 +320,50 @@ def _seed_day0_project(
     shutil.copy2(ROOT / "DAY0-Prepare/template/02-dhcp-subnet_config.csv", proj / "02-dhcp-subnet_config.csv")
 
     tmpl_hdr = (ROOT / "DAY0-Prepare/template/02-devices_config.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
-    header = tmpl_hdr[:-1] + ["config_method", "sn"] if "config_method" not in tmpl_hdr else tmpl_hdr
+    header = [*tmpl_hdr, "config_method"] if "config_method" not in tmpl_hdr else list(tmpl_hdr)
     rows: list[list[str]] = []
     eth_row = [""] * len(header)
-    eth_row[:12] = [
-        "oob-leaf-01", "eth", "oob-leaf", "198.51.100.11", "24", "198.51.100.254",
-        "02:00:00:00:01:11", "NA", "NA", "NA", "NA", "203.0.113.201",
-    ]
-    eth_row[header.index("bgp_asn")] = "65001"
-    eth_row[header.index("bgp_ports")] = "swp49"
-    eth_row[header.index("vrl")] = "false"
-    eth_row[header.index("config_method")] = "ztp"
-    eth_row[header.index("sn")] = "MT2601ETH011"
+    for col_name, col_val in (
+        ("hostname", "oob-leaf-01"),
+        ("type", "eth"),
+        ("template", "oob-leaf"),
+        ("eth0_ip", "198.51.100.11"),
+        ("eth0_gw", "198.51.100.254"),
+        ("eth0_mac", "02:00:00:00:01:11"),
+        ("eth1_ip", "NA"),
+        ("eth1_gw", "NA"),
+        ("eth1_mac", "NA"),
+        ("lo_ip", "203.0.113.201"),
+        ("bgp_asn", "65001"),
+        ("bgp_ports", "swp49"),
+        ("vrl", "false"),
+        ("config_method", "ztp"),
+        ("sn", "MT2601ETH011"),
+    ):
+        eth_row[header.index(col_name)] = col_val
+    eth_row[header.index("eth0_ip") + 1] = "24"
+    eth_row[header.index("eth1_ip") + 1] = "NA"
     rows.append(eth_row)
 
     for hostname, ip_addr, mac_addr, sn_val in nvl_rows:
         r = [""] * len(header)
-        r[:12] = [
-            hostname, "nvl", "NA", ip_addr, "24", "198.51.100.254",
-            mac_addr or "NA", "NA", "NA", "NA", "NA", "NA",
-        ]
-        r[header.index("config_method")] = "ztp"
-        r[header.index("sn")] = sn_val or "NA"
+        for col_name, col_val in (
+            ("hostname", hostname),
+            ("type", "nvl"),
+            ("template", "NA"),
+            ("eth0_ip", ip_addr),
+            ("eth0_gw", "198.51.100.254"),
+            ("eth0_mac", mac_addr or "NA"),
+            ("eth1_ip", "NA"),
+            ("eth1_gw", "NA"),
+            ("eth1_mac", "NA"),
+            ("lo_ip", "NA"),
+            ("config_method", "ztp"),
+            ("sn", sn_val or "NA"),
+        ):
+            r[header.index(col_name)] = col_val
+        r[header.index("eth0_ip") + 1] = "24"
+        r[header.index("eth1_ip") + 1] = "NA"
         rows.append(r)
 
     csv_path = proj / "02-devices_config.csv"

@@ -1534,39 +1534,65 @@ def load_devices_csv(path):
     devices = []
     seen_hostnames = {}
     seen_sns = {}
-    with open(path, newline="", encoding="utf-8") as f:
+    with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.reader(f)
         header = next(reader, [])
         h_lower = [c.strip().lower() for c in header]
-        if tuple(h_lower[:len(_EXPECTED_DEVICE_CORE_PREFIX)]) != _EXPECTED_DEVICE_CORE_PREFIX:
-            raise ValueError(
-                "devices_config.csv 前 7 列顺序必须为："
-                + ",".join(_EXPECTED_DEVICE_CORE_PREFIX)
+        if devices_csv is not None:
+            hdr_ctx = devices_csv.parse_device_base_header(
+                h_lower, min_base_columns=(11 if "eth1_ip" in h_lower else 7),
             )
-        type_col = h_lower.index("type") if "type" in h_lower else None
-        sn_col = h_lower.index("sn") if "sn" in h_lower else None
+            bidx = hdr_ctx["base_indices"]
+            ext_idx = hdr_ctx["extension_indices"]
+        else:
+            if tuple(h_lower[:len(_EXPECTED_DEVICE_CORE_PREFIX)]) != _EXPECTED_DEVICE_CORE_PREFIX:
+                raise ValueError(
+                    "devices_config.csv 前 7 列顺序必须为："
+                    + ",".join(_EXPECTED_DEVICE_CORE_PREFIX)
+                )
+            bidx = {
+                "hostname": 0, "type": 1, "template": 2,
+                "eth0_ip": 3, "eth0_netmask": 4, "eth0_gw": 5, "eth0_mac": 6,
+            }
+            if "eth1_ip" in h_lower:
+                e1 = h_lower.index("eth1_ip")
+                if tuple(h_lower[e1:e1 + 4]) != ("eth1_ip", "netmask", "eth1_gw", "eth1_mac"):
+                    raise ValueError(
+                        "devices_config.csv 中 eth1_ip 后必须依次为 netmask,eth1_gw,eth1_mac"
+                    )
+                bidx.update({
+                    "eth1_ip": e1, "eth1_netmask": e1 + 1,
+                    "eth1_gw": e1 + 2, "eth1_mac": e1 + 3,
+                })
+            ext_idx = {"sn": h_lower.index("sn")} if "sn" in h_lower else {}
+        hn_col = bidx["hostname"]
+        type_col = bidx.get("type")
+        eth0_ip_col = bidx["eth0_ip"]
+        eth0_pfx_col = bidx["eth0_netmask"]
+        eth0_gw_col = bidx["eth0_gw"]
+        eth0_mac_col = bidx["eth0_mac"]
+        eth1_col = bidx.get("eth1_ip")
+        eth1_pfx_col = bidx.get("eth1_netmask")
+        eth1_gw_col = bidx.get("eth1_gw")
+        eth1_mac_col = bidx.get("eth1_mac")
+        sn_col = ext_idx.get("sn")
         svi_cols = [i for i, name in enumerate(h_lower) if name == "svi_ip"]
-        eth1_col = h_lower.index("eth1_ip") if "eth1_ip" in h_lower else None
-        if eth1_col is not None and tuple(h_lower[eth1_col:eth1_col + 4]) != (
-                "eth1_ip", "netmask", "eth1_gw", "eth1_mac"):
-            raise ValueError(
-                "devices_config.csv 中 eth1_ip 后必须依次为 "
-                "netmask,eth1_gw,eth1_mac"
-            )
+        min_switch_cols = eth0_mac_col + 1
 
         for lineno, raw in enumerate(reader, start=2):
             row = [c.strip() for c in raw]
             if not any(row):
                 continue
-            if len(row) < 7:
+            early_fmt = row[type_col].strip().lower() if (type_col is not None and len(row) > type_col) else ""
+            if early_fmt not in _NON_SWITCH_TYPES and len(row) < min_switch_cols:
                 raise ValueError(
-                    f"{os.path.basename(path)} 第 {lineno} 行列数不足（{len(row)} < 7）"
+                    f"{os.path.basename(path)} 第 {lineno} 行列数不足（{len(row)} < {min_switch_cols}）"
                 )
             def _col(i):
-                return "" if len(row) <= i or _na(row[i]) else row[i].strip()
+                return "" if i is None or len(row) <= i or _na(row[i]) else row[i].strip()
 
             def _mac_col(i, field_name):
-                raw_val = "" if len(row) <= i else row[i].strip()
+                raw_val = "" if i is None or len(row) <= i else row[i].strip()
                 try:
                     return device_identity.normalize_mac(raw_val)
                 except ValueError as exc:
@@ -1575,13 +1601,13 @@ def load_devices_csv(path):
                         f"{field_name}={raw_val!r} 无效"
                     ) from exc
 
-            hostname = _col(0)
-            eth0_ip  = _col(3)
+            hostname = _col(hn_col)
+            eth0_ip  = _col(eth0_ip_col)
             eth1_ip  = _col(eth1_col) if eth1_col is not None else ""
             alternate_ssh_ips = []
             try:
                 eth0_network = ipaddress.ip_interface(
-                    f"{eth0_ip}/{_col(4)}"
+                    f"{eth0_ip}/{_col(eth0_pfx_col)}"
                 ).network
             except ValueError:
                 eth0_network = None
@@ -1644,14 +1670,14 @@ def load_devices_csv(path):
                 "hostname": hostname,
                 "fmt":      fmt,
                 "eth0_ip":  eth0_ip,
-                "eth0_pfx": _col(4),
-                "eth0_gw":  _col(5),
-                "eth0_mac": _mac_col(6, "eth0_mac"),
+                "eth0_pfx": _col(eth0_pfx_col),
+                "eth0_gw":  _col(eth0_gw_col),
+                "eth0_mac": _mac_col(eth0_mac_col, "eth0_mac"),
                 "sn":       sn_val,
                 "eth1_ip":  eth1_ip,
-                "eth1_pfx": _col(eth1_col + 1) if eth1_col is not None else "",
-                "eth1_gw":  _col(eth1_col + 2) if eth1_col is not None else "",
-                "eth1_mac": _mac_col(eth1_col + 3, "eth1_mac") if eth1_col is not None else "",
+                "eth1_pfx": _col(eth1_pfx_col) if eth1_col is not None else "",
+                "eth1_gw":  _col(eth1_gw_col) if eth1_col is not None else "",
+                "eth1_mac": _mac_col(eth1_mac_col, "eth1_mac") if eth1_col is not None else "",
                 "has_eth1": bool(eth1_ip),
                 "alternate_ssh_ips": list(dict.fromkeys(alternate_ssh_ips)),
             })
