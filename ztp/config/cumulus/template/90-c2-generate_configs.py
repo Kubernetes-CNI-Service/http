@@ -3257,11 +3257,12 @@ def _apply_device_csv_vrfs(
         evpn_group_count, evpn_base, evpn_width, ordinary_groups,
         bond_groups, dev, errors, *, evpn_group_starts=None):
     """Merge EVPN and ordinary VLAN groups, then keep v1 legacy backfill."""
+    extra_evpn_kw = {} if evpn_group_starts is None else {"group_starts": evpn_group_starts}
     groups = _csv_collect_evpn_groups(
         row, evpn_group_count, hostname, errors,
         base=evpn_base, width=evpn_width,
         schema_version=schema_version, source_line=lineno,
-        group_starts=evpn_group_starts,
+        **extra_evpn_kw,
     )
     if groups is None:
         return False

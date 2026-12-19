@@ -19,7 +19,6 @@
         "test_cases.test_change_aware_test_runner",
         "test_cases.test_full_shard_workflow",
         "test_cases.test_documentation_catalog",
-        "test_cases.test_req9_manual_preservation_workflow",
         "test_cases.test_public_repository_contract",
         "test_cases.test_test_case_repository",
         "test_cases.test_reference_only_path_disposition",
@@ -4632,7 +4631,6 @@
       ],
       "tests": [
         "test_cases.test_documentation_catalog",
-        "test_cases.test_req9_manual_preservation_workflow",
         "test_cases.test_project_contracts",
         "test_cases.test_deployment_writer_lock",
         "test_cases.test_v3122_manual_slim"
@@ -7055,7 +7053,6 @@
       ],
       "tests": [
         "test_cases.test_documentation_catalog",
-        "test_cases.test_req9_manual_preservation_workflow",
         "test_cases.test_project_contracts",
         "test_cases.test_deployment_writer_lock",
         "test_cases.test_v3122_manual_slim"

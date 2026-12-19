@@ -2506,9 +2506,8 @@ class CollectorRun:
             output = res.stdout or ""
             rc = res.returncode
             if not fd_retry and output.strip():
-                stream_tag = "ERR:" if rc in {42, 43, 44} else "OUT:"
                 for out_line in output.rstrip("\n").splitlines():
-                    logs_buf.append(f"{stream_tag}{out_line}\n")
+                    logs_buf.append(f"OUT:{out_line}\n")
             if rc == 0:
                 ok_line = (
                     f"[KEY][OK]   {name} ({candidate})"
@@ -3626,7 +3625,7 @@ class CollectorRun:
 
         holder = self.ufm_vip_holder(r3.stdout or "")
         if holder is None:
-            self.log(f"[UFM] ERROR: VIP {vip} 所在设备不是 ib.csv 中的 UFM（MAC/SN/hostname 不符），HA 状态不收录")
+            self.log(f"[UFM] ERROR: VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符，或 SN/hostname 不符），HA 状态不收录")
             return False
         self.ufm_ha_vip = vip
         self.ufm_ha_node, self.ufm_ha_host = holder
@@ -4105,7 +4104,7 @@ class CollectorRun:
 
         holder = self.ufm_vip_holder(r3.stdout or "")
         if holder is None:
-            self.ufm_ibdiag_error(f"VIP {vip} 所在设备不是 ib.csv 中的 UFM（MAC/SN/hostname 不符），不收录")
+            self.ufm_ibdiag_error(f"VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符，或 SN/hostname 不符），不收录")
             self.ufm_ibdiag_run_id = ""
             return False
 

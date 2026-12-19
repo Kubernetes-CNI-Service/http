@@ -8077,7 +8077,9 @@ def build_html(
     switch_list_headers = (
         "<th>主机名</th><th>SN</th><th>型号</th><th>SW 版本</th><th>BIOS 版本</th><th>SSD 版本</th><th>CPLD 版本</th><th>ASIC 版本</th>"
         "<th>ASIC 温度</th><th>PSU 温度</th><th>PSU</th><th>FAN</th><th>CPU Use</th><th>Disk Use</th><th>Mem Use</th>"
-        "<th>NTP Sync</th><th>接口 可用/规划/总数</th><th>BGP</th><th>EVPN/MLAG Bond</th><th>组件需升级</th><th>健康</th><th>Uptime</th><th>采集</th>"
+        "<th>NTP Sync</th><th>接口 可用/规划/总数</th><th>BGP</th>"
+        "<th>EVPN/MLAG Bond</th><th>组件需升级</th><th>健康</th>"
+        "<th>Uptime</th><th>采集</th>"
     )
     switch_view = render_switch_status(eth_devices or {}, ib_devices or [], nv_devices or [], switch_list_headers, version_targets, planned_ports)
     xlsx_payload = build_switch_xlsx_payload(eth_devices or {}, ib_devices or [], nv_devices or [], scope=ENVIRONMENT_SCOPE, gen_time_slug=gen_slug, plans=planned_ports)

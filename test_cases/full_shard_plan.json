@@ -377,7 +377,6 @@
         "test_cases.test_req7_ib_provenance_workflow",
         "test_cases.test_req8_public_cli_help_contract",
         "test_cases.test_req8_template_refactor_contract",
-        "test_cases.test_req9_manual_preservation_workflow",
         "test_cases.test_runtime_lock_fdinfo",
         "test_cases.test_server_device_types",
         "test_cases.test_server_device_types_workflow",

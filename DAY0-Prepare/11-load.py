@@ -102,10 +102,9 @@ except ModuleNotFoundError as exc:
 HERE = Path(__file__).resolve().parent
 TOOLS_DIR = HERE.parent / "tools"
 ZTP_TOOLS_DIR = HERE.parent / "ztp/tools"
-for _sys_dir in (str(HERE.parent), str(TOOLS_DIR), str(ZTP_TOOLS_DIR)):
+for _sys_dir in (str(TOOLS_DIR), str(ZTP_TOOLS_DIR)):
     if _sys_dir not in sys.path:
         sys.path.insert(0, _sys_dir)
-import tools
 import generation_report
 from infra_components import encode_load_components, select_load_components
 import ssh_key_preparation as ssh_keys
@@ -14881,13 +14880,13 @@ def _render_candidate_yamls_readonly(
                     p2p_cmd.append("--legacy-columns")
                 if settings.versions.get("eth"):
                     p2p_cmd.extend(["--os-version", str(settings.versions["eth"])])
-                res_p2p = subprocess.run(
+                res_p2p = _run_subprocess(
                     p2p_cmd, cwd=cumulus_p2p_sbx, capture_output=True, text=True, check=False,
                 )
                 if res_p2p.returncode != 0:
                     raise LoadError(f"--diff 预渲染 P2P 失败：{(res_p2p.stderr or res_p2p.stdout).strip()}")
 
-            res_eth = subprocess.run(
+            res_eth = _run_subprocess(
                 [
                     sys.executable, "90-c2-generate_configs.py", "--branch", "eth", "-y",
                     "--presentation-context", "load-parent", *scope_args, *sw_args,
@@ -14911,7 +14910,7 @@ def _render_candidate_yamls_readonly(
                         shutil.copy2(yf, rendered_files[yf.stem.casefold()])
 
         if want_nvos:
-            res_nvos = subprocess.run(
+            res_nvos = _run_subprocess(
                 [
                     sys.executable, "90-c2-generate_configs.py", "--branch", "ib", "-y",
                     "--presentation-context", "load-parent", *scope_args, *sw_args,
@@ -14934,7 +14933,7 @@ def _render_candidate_yamls_readonly(
         parsed_by_host: dict[str, tuple[str, object]] = {}
         for h_key, y_path in rendered_files.items():
             raw_txt = y_path.read_text(encoding="utf-8")
-            parsed_by_host[h_key] = (raw_txt, yaml.safe_load(raw_txt))
+            parsed_by_host[h_key] = (raw_txt, yaml.load(raw_txt, Loader=yaml.SafeLoader))
         return parsed_by_host  # type: ignore[return-value]
     finally:
         shutil.rmtree(sbx_dir, ignore_errors=True)
@@ -14957,7 +14956,7 @@ def _locate_baseline_yaml(project: Path, hostname: str, dev_type: str) -> tuple[
         if cand.is_file():
             try:
                 txt = cand.read_text(encoding="utf-8")
-                return txt, yaml.safe_load(txt)
+                return txt, yaml.load(txt, Loader=yaml.SafeLoader)
             except Exception:
                 continue
     return None
@@ -15646,17 +15645,11 @@ def _apply_owned_h4_fixture(fixture_root: Path, project: Path, inputs: ProjectIn
             _warn_h4_fixture(f"H4 hosts 跳过 {hostname}: {reason}")
 
 
-def main(
-    argv: list[str] | None = None, *,
-    import_started_at: datetime | None = None,
-    load_invocation: dict | None = None,
-    _h4_fixture_root: Path | None = None,
-) -> int:
-    requested_argv = list(sys.argv[1:] if argv is None else argv)
-    args = parse_args(argv)
-    _install_load_exec_trace(requested_argv)
+def _dispatch_delegated_or_diff(args: argparse.Namespace) -> int:
     if bool(getattr(args, "refresh_topology", False)):
         delegated_scope = validate_deployment_scope_options(args)
+        if str(HERE.parent) not in sys.path:
+            sys.path.insert(0, str(HERE.parent))
         from tools import topology_refresh
         return int(
             topology_refresh.run_topology_refresh(
@@ -15667,6 +15660,8 @@ def main(
             or 0
         )
     if getattr(args, "replace_device", None) is not None:
+        if str(HERE.parent) not in sys.path:
+            sys.path.insert(0, str(HERE.parent))
         from tools import device_lifecycle
         return int(
             device_lifecycle.run_replace_device(
@@ -15686,6 +15681,18 @@ def main(
         else:
             print(_render_load_diff_human(diff_report))
         return 0
+    return 0
+
+
+def main(
+    argv: list[str] | None = None, *,
+    import_started_at: datetime | None = None,
+    load_invocation: dict | None = None,
+    _h4_fixture_root: Path | None = None,
+) -> int:
+    requested_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(argv)
+    _install_load_exec_trace(requested_argv)
     import_selector = getattr(args, "import_configs", None)
     import_output_timestamp = (
         (import_started_at or datetime.now().astimezone()).strftime("%Y%m%d_%H%M%S")
@@ -16899,7 +16906,7 @@ def cli(argv: list[str] | None = None) -> int:
             or getattr(args, "replace_device", None) is not None
         )
         if is_delegated_or_diff:
-            return main(requested_argv)
+            return _dispatch_delegated_or_diff(args)
         deployment_scope = validate_deployment_scope_options(args)
         switch_scope = validate_switch_scope_options(args, deployment_scope)
         validation_only = getattr(args, "validation_only", False)

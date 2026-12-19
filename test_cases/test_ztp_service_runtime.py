@@ -954,7 +954,7 @@ class ContainerRuntimeWorkflowContractTests(unittest.TestCase):
         supervisor = (docker_root / "supervisord.conf").read_text(encoding="utf-8")
         entrypoint = (docker_root / "entrypoint.py").read_text(encoding="utf-8")
 
-        up_block = deploy_sh.split("docker run -d", 1)[1].split('"$IMAGE_TAG"', 1)[0]
+        up_block = deploy_sh.split("docker run -d", 1)[1].split(">/dev/null", 1)[0]
         self.assertIn("--network host", up_block)
         self.assertIn("HTTP_ZTP_RUNTIME_BACKEND=supervisor", dockerfile)
         self.assertIn("HTTP_ZTP_RUNTIME_BACKEND=supervisor", up_block)

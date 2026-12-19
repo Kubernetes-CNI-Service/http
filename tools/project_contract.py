@@ -3521,7 +3521,7 @@ def parse_device_base_header(
         return _devices_csv_mod.parse_device_base_header(
             header, min_base_columns=min_base_columns,
         )
-    except ModuleNotFoundError:
+    except ImportError:
         columns = tuple(str(item or "").strip().casefold() for item in header)
         if not columns:
             raise ValueError("devices_config.csv 表头为空")
@@ -3599,7 +3599,7 @@ def parse_device_csv_layout(
         raw_base_indices = _devices_csv_mod.validate_base_prefix_positions(
             body, body_phys, min_base_columns=len(DEVICE_BASE_COLUMNS),
         )
-    except ModuleNotFoundError:
+    except ImportError:
         body, body_phys, extension_start, ext_indices = _fallback_strip_extensions_with_positions(
             columns, metadata_start,
         )

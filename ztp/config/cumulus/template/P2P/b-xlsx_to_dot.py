@@ -70,7 +70,7 @@ from topology_rules import (  # noqa: E402
     resolve_inventory_device_type,
 )
 from ib_topology_provenance import record_unknown_inventory  # noqa: E402
-from tools.device_identity import (  # noqa: E402
+from device_identity import (  # noqa: E402
     normalize_alias_token as _normalize_alias_token,
     read_device_aliases as _read_device_aliases,
     short_key as _short_key,
@@ -1761,22 +1761,25 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
     project_aliases = None
     if project_root is not None:
         try:
-            project_aliases = _read_device_aliases(
+            loaded_aliases = _read_device_aliases(
                 Path(project_root) / "04-device-aliases.csv", allow_missing=True
             )
+            if loaded_aliases is not None and getattr(loaded_aliases, "state", "missing") != "missing":
+                project_aliases = loaded_aliases
         except (OSError, ValueError):
             project_aliases = None
-    devices_csv_for_std = Path(devices_config) if os.path.isfile(devices_config) else None
+    devices_csv_for_std = (
+        Path(devices_config) if (project_aliases is not None and os.path.isfile(devices_config)) else None
+    )
+    extra_extract_kw = (
+        {"devices_csv_path": devices_csv_for_std, "aliases": project_aliases}
+        if project_aliases is not None
+        else {}
+    )
     if legacy_columns:
-        source_rows = _extract_xlsx_rows(
-            xlsx_path, legacy_columns=True,
-            devices_csv_path=devices_csv_for_std, aliases=project_aliases,
-        )
+        source_rows = _extract_xlsx_rows(xlsx_path, legacy_columns=True, **extra_extract_kw)
     else:
-        source_rows = _extract_xlsx_rows(
-            xlsx_path,
-            devices_csv_path=devices_csv_for_std, aliases=project_aliases,
-        )
+        source_rows = _extract_xlsx_rows(xlsx_path, **extra_extract_kw)
     assert_project_workbook_bound(project_root, workbook_binding)
     records = [row["fields"] for row in source_rows]
     print(f"\nTotal: {len(records)} records")
@@ -1790,7 +1793,9 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
         raise ValueError("No P2P records extracted; scanned sheets: " + scanned)
 
     # ── Load resolution data ─────────────────────────────────────────────────
-    inv_patterns, type_order = load_inventory(inv_file, aliases=project_aliases)
+    inv_patterns, type_order = load_inventory(inv_file)
+    if project_aliases is not None:
+        inv_patterns = _AliasAwareInventoryPatterns(inv_patterns, aliases=project_aliases)
     for source_row in source_rows:
         record = source_row["fields"]
         context = f"{source_row['sheet']} 第 {source_row['row']} 行"
@@ -1827,7 +1832,10 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
                                           inv_file, splitter_input_hashes["inventory_sha256"],
                                           frozen=expected_inventory is not None)
         expected = dict(splitter_input_hashes, inventory_sha256=digest)
-        current = load_inventory(inv_file, aliases=project_aliases)
+        current_pat, current_ord = load_inventory(inv_file)
+        if project_aliases is not None:
+            current_pat = _AliasAwareInventoryPatterns(current_pat, aliases=project_aliases)
+        current = (current_pat, current_ord)
         if (current != (inv_patterns, type_order)
                 or _splitter_source_hashes(xlsx_path, inv_file, port_map_file) != expected):
             raise ValueError("P2P sources or active rules changed during inventory suggestions")

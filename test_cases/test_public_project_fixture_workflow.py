@@ -94,7 +94,6 @@ P0_PUBLIC_OVERLAY = (
     "tools/password-update.py",
     "tools/project_loader.py",
     "tools/tar-for-download.py",
-    "tools/update-user-manual.py",
     "tools/ztp_service_runtime.py",
     "DAY0-Prepare/11-load.py",
     "DAY0-Prepare/12-ztp-monitor.py",

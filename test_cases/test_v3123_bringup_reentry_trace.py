@@ -70,7 +70,6 @@ STANDALONE_ENTRYPOINTS = (
     REPO_ROOT / "tools/tar-for-download.py",
     REPO_ROOT / "tools/bcm-device-sync.py",
     REPO_ROOT / "nvlink/bringup/nmx-setup/nmx-setup.py",
-    REPO_ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py",
     REPO_ROOT / "infiniband/bringup/xdr-upgrade/upgrade.py",
     REPO_ROOT / "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
 )

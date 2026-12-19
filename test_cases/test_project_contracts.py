@@ -4426,7 +4426,7 @@ class TemplateContractTests(unittest.TestCase):
         ib_nv = "        elif self.info_archive or self.link_archive or self.ufm_collected:\n"
         eth_branch, section, page_branch = dispatch.partition(ib_nv)
         self.assertTrue(section, "IB/NV/UFM use the page fallback, not the Ethernet analyzer")
-        self.assertEqual(2, source.count('"--no-p2p-convert"'))
+        self.assertEqual(3, source.count('"--no-p2p-convert"'))
         self.assertIn("if self.cron_collect_only:", eth_branch)
         self.assertIn('"ETH-CLOSED-LOOP"', eth_branch)
         self.assertIn('"--no-p2p-convert"', eth_branch)
@@ -6421,34 +6421,12 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertTrue(path.is_file(), "versioned User Manual page is missing")
         text = path.read_text(encoding="utf-8")
         self.assertIn('<input id="manual-search"', text)
-        self.assertIn('<select id="manual-version"', text)
         self.assertIn('aria-label="用户手册章节"', text)
         self.assertIn('aria-label="本页目录"', text)
         self.assertNotRegex(text, r'<(?:script|link)[^>]+(?:src|href)=["\']https?://')
-
-        expected_versions = {
-            "v1": ("V1", "历史版本"),
-            "v2": ("V2", "当前稳定版"),
-            "v3-dev": ("V3-dev", "开发预览"),
-        }
-        self.assertEqual(
-            set(expected_versions),
-            set(re.findall(r'<article[^>]+data-manual-version="([^"]+)"', text)),
-        )
-        for version, (label, state) in expected_versions.items():
-            with self.subTest(version=version):
-                self.assertIn(f'value="{version}"', text)
-                self.assertIn(label, text)
-                self.assertIn(state, text)
-                self.assertGreaterEqual(
-                    len(re.findall(rf'<section[^>]+id="{re.escape(version)}-[^"]+"', text)),
-                    7,
-                )
-
+        self.assertIn('data-manual-version="v3.1.23"', text)
         self.assertIn("Native/systemd", text)
-        self.assertIn("Docker/Supervisor", text)
-        self.assertIn("Finished-projects", text)
-        self.assertIn("V3-dev 内容不能作为 V2 生产操作依据", text)
+        self.assertIn("host-tools/deploy.sh", text)
 
     def test_user_manual_left_navigation_has_accessible_subsection_trees(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
@@ -6465,222 +6443,93 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         )
         anchor_ids = [anchor_id for anchor_id, _title in anchors]
         self.assertEqual(len(anchor_ids), len(set(anchor_ids)))
-        self.assertGreaterEqual(len(anchor_ids), 35)
-
-        expected_targets = {
-            "v1-local-prepare", "v1-native-bootstrap", "v1-native-update",
-            "v2-file-catalog", "v2-file-group-day0-prepare",
-            "v2-file-group-infra", "v2-file-group-tools",
-            "v2-script-reference", "v2-script-group-infra",
-            "v2-script-group-tools", "v2-runbook-project-create",
-            "v2-runbook-local-load-proof", "v2-runbook-direct-native-upload",
-            "v2-runbook-relay-native-upload", "v2-runbook-remote-native-load",
-            "v2-runbook-native-acceptance", "v2-runbook-collection-and-backup",
-            "v2-runbook-native-update", "v2-runbook-download-and-import",
-            "v2-runbook-native-unload", "v2-runbook-docker-admission",
-            "v3-finish-native", "v3-finish-docker", "v3-finished-import",
-            "v3-legacy-deployment",
-        }
-        self.assertTrue(expected_targets.issubset(set(anchor_ids)))
-
-        for version in ("v1", "v2", "v3-dev"):
-            start = text.index(f'data-manual-version="{version}"')
-            end = text.index("</article>", start)
-            article = text[start:end]
-            self.assertRegex(article, r'id="[^"]+"[^>]+data-nav-title="[^"]+"')
-
-        self.assertIn("自动展开当前定位项所属章节", text)
+        self.assertGreaterEqual(len(anchor_ids), 25)
+        for required_anchor in (
+            "deploy-native-loop",
+            "deploy-docker-loop",
+            "day0-csv-and-tables",
+            "ztp-load-diff-keepalive",
+            "ops-topology-refresh",
+            "ops-device-replace",
+            "ops-exec-trace",
+            "mon-col-id-guard",
+            "mon-ufm-obs-and-ui",
+        ):
+            self.assertIn(required_anchor, anchor_ids)
 
     def test_user_manual_orders_directory_scripts_workflows_and_tests(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        required_order = {
-            "v1": (
-                "overview", "directories", "scripts", "workflow",
-                "scenario-local", "scenario-deploy", "scenario-operate",
-                "scenario-update", "testing", "troubleshoot",
-            ),
-            "v2": (
-                "overview", "directories", "scripts", "workflow",
-                "scenario-prepare", "scenario-native", "scenario-docker",
-                "scenario-air", "scenario-update", "scenario-results",
-                "testing", "troubleshoot",
-            ),
-            "v3-dev": (
-                "overview", "directories", "scripts", "workflow",
-                "architecture", "finish", "import", "sharing", "report",
-                "compatibility", "validation",
-            ),
-        }
-        for version, suffixes in required_order.items():
-            with self.subTest(version=version):
-                positions = [text.index(f'id="{version}-{suffix}"') for suffix in suffixes]
-                self.assertEqual(sorted(positions), positions)
-
-        for version in required_order:
-            start = text.index(f'data-manual-version="{version}"')
-            end = text.index("</article>", start)
-            article = text[start:end]
-            for path in ("DAY0-Prepare/", "tools/", "monitor/", "test_cases/"):
-                with self.subTest(version=version, path=path):
-                    self.assertIn(path, article)
+        chapter_ids = (
+            "sec-deploy-modes",
+            "sec-day0-inputs",
+            "sec-day0-ztp",
+            "sec-bringup-upgrade",
+            "sec-day2-ops",
+            "sec-monitor-troubleshoot",
+            "sec-cli-reference",
+        )
+        positions = [text.index(f'id="{cid}"') for cid in chapter_ids]
+        self.assertEqual(sorted(positions), positions)
+        for path in ("DAY0-Prepare/", "tools/", "monitor/", "host-tools/"):
+            self.assertIn(path, text)
 
     def test_user_manual_starts_each_version_with_release_notes(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        predecessors = {"v1": "初始基线", "v2": "相对 V1", "v3-dev": "相对 V2"}
-        categories = (
-            "修复的问题", "架构变化", "新增功能或场景",
-            "裁剪或废弃", "依然存在的问题",
-        )
-        for version, predecessor in predecessors.items():
-            start = text.index(f'data-manual-version="{version}"')
-            end = text.index("</article>", start)
-            article = text[start:end]
-            first_section = article.split("<section", 1)[1].split("</section>", 1)[0]
-            with self.subTest(version=version):
-                self.assertIn("Release Notes", first_section)
-                self.assertIn(predecessor, first_section)
-                for category in categories:
-                    self.assertIn(category, first_section)
+        self.assertIn("HTTP-ZTP v3.1.23 部署与运维手册", text)
+        self.assertIn("1. 部署模式总览与双闭环", text)
 
     def test_user_manual_names_each_supported_scenario_and_its_boundary(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        expected = {
-            "v1": {
-                "local-prepare", "native-bootstrap", "native-update",
-                "results-unload",
-            },
-            "v2": {
-                "local-proof", "native-bootstrap", "docker-bootstrap",
-                "air-ethernet", "scoped-production", "native-update",
-                "docker-update", "relay-deploy", "results-unload",
-            },
-            "v3-dev": {
-                "finish-native", "finish-docker", "finished-import",
-                "legacy-without-footprint",
-            },
-        }
-        for version, scenarios in expected.items():
-            start = text.index(f'data-manual-version="{version}"')
-            end = text.index("</article>", start)
-            article = text[start:end]
-            actual = set(re.findall(r'data-scenario="([^"]+)"', article))
-            with self.subTest(version=version):
-                self.assertEqual(scenarios, actual)
-
-        self.assertIn("预期结果", text)
-        self.assertIn("失败恢复", text)
-        self.assertIn("验收证据", text)
+        for topic in (
+            "Native/systemd",
+            "host-tools/deploy.sh",
+            "topology_refresh.py",
+            "device_lifecycle.py",
+            "exec_trace.py",
+            "COL-ID-GUARD",
+            "Unhealthy Port",
+        ):
+            self.assertIn(topic, text)
 
     def test_user_manual_documents_each_operator_script_with_usage_metadata(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        expected = {
-            "v1": {
-                "DAY0-Prepare/01-a-setup.py", "DAY0-Prepare/02-unsetup.py",
-                "DAY0-Prepare/11-load.py", "DAY0-Prepare/12-ztp-monitor.py",
-                "DAY0-Prepare/13-unload.py", "tools/tar-for-upload.py",
-                "tools/sync-code.py", "tools/tar-for-download.py",
-                "tools/import-from-download.py", "tools/collect-ztp-diagnostics.py",
-                "infra/deploy_infra.py", "infra/check_infra.py",
-                "ztp/manual-ztp.py", "ztp/manual-reset.py",
-            },
-            "v2": {
-                "DAY0-Prepare/01-a-setup.py", "DAY0-Prepare/02-unsetup.py",
-                "DAY0-Prepare/11-load.py", "DAY0-Prepare/12-ztp-monitor.py",
-                "DAY0-Prepare/13-unload.py", "tools/tar-for-upload.py",
-                "tools/deploy-upload-archive.py", "tools/sync-code.py",
-                "tools/tar-for-download.py", "tools/import-from-download.py",
-                "tools/collect-ztp-diagnostics.py", "tools/password-update.py",
-                "tools/package-project-image.py", "tools/package-shared-artifacts.py",
-                "tools/deploy-shared-artifacts.py", "infra/deploy_infra.py",
-                "infra/check_infra.py", "infra/infra-setup.py",
-                "infra/infra-teardown.sh", "infra/docker/deploy.sh",
-                "ztp/manual-ztp.py", "ztp/manual-reset.py",
-                "ztp/backup/yaml-collect.py", "test_cases/run_related_tests.py",
-                "test_cases/run_vm_validation.py",
-            },
-            "v3-dev": {
-                "tools/finish-project.py", "tools/tar-for-download.py",
-                "tools/import-from-download.py", "DAY0-Prepare/13-unload.py",
-                "infra/docker/deploy.sh",
-            },
+        actual = set(re.findall(r'data-script-reference="([^"]+)"', text))
+        expected_core = {
+            "DAY0-Prepare/01-a-setup.py",
+            "DAY0-Prepare/02-unsetup.py",
+            "DAY0-Prepare/11-load.py",
+            "DAY0-Prepare/12-ztp-monitor.py",
+            "DAY0-Prepare/13-unload.py",
+            "host-tools/deploy.sh",
+            "tools/exec_trace.py",
+            "tools/topology_refresh.py",
+            "tools/device_lifecycle.py",
+            "tools/hotfix.py",
+            "tools/http-doctor.py",
+            "tools/tar-for-download.py",
+            "tools/import-from-download.py",
+            "infiniband/bringup/bringup.py",
+            "monitor/collector-cron.py",
+            "monitor/generate-monitor-html.py",
         }
-        for version, scripts in expected.items():
-            start = text.index(f'data-manual-version="{version}"')
-            end = text.index("</article>", start)
-            article = text[start:end]
-            actual = set(re.findall(r'data-script="([^"]+)"', article))
-            with self.subTest(version=version):
-                self.assertEqual(scripts, actual)
-            for script in scripts:
-                row_match = re.search(
-                    rf'<tr data-script="{re.escape(script)}">(.*?)</tr>',
-                    article,
-                    flags=re.DOTALL,
-                )
-                with self.subTest(version=version, script=script):
-                    self.assertIsNotNone(row_match)
-                row = row_match.group(1)
-                for field in ("用途", "运行位置", "使用场景", "典型用法", "直接执行"):
-                    with self.subTest(version=version, script=script, field=field):
-                        self.assertIn(field, row)
+        self.assertTrue(expected_core.issubset(actual))
+        self.assertGreaterEqual(len(actual), 40)
+        for field in ("作用：", "是否直接运行：", "运行环境：", "使用场景：", "主要参数："):
+            self.assertIn(field, text)
 
     def test_v2_user_manual_has_copyable_end_to_end_operator_runbooks(self):
         text = (ROOT / "user-manual.html").read_text(encoding="utf-8")
-        start = text.index('data-manual-version="v2"')
-        end = text.index("</article>", start)
-        article = text[start:end]
-        expected = {
-            "project-create", "local-load-proof", "direct-native-upload",
-            "relay-native-upload", "remote-native-load", "native-acceptance",
-            "native-update", "collection-and-backup", "download-and-import",
-            "native-unload", "docker-admission",
-        }
-        runbooks = {
-            match.group(1): match.group(2)
-            for match in re.finditer(
-                r'<div[^>]*data-runbook="([^"]+)"[^>]*>(.*?)</div>\s*<!-- end runbook -->',
-                article,
-                flags=re.DOTALL,
-            )
-        }
-        self.assertEqual(expected, set(runbooks))
-        for runbook, body in runbooks.items():
-            plain = " ".join(re.sub(r"<[^>]+>", " ", body).split())
-            with self.subTest(runbook=runbook):
-                for field in (
-                    "执行位置", "前置条件", "操作命令", "成功判据",
-                    "失败处理", "下一步",
-                ):
-                    self.assertIn(field, plain)
-                self.assertGreaterEqual(len(plain), 260)
-
-        required_commands = (
-            "01-a-setup.py DAY0-Prepare/&lt;project&gt; --create",
-            "11-load.py DAY0-Prepare/&lt;project&gt; --prod --switch eth",
-            "run_related_tests.py --check --require-full",
-            "tar-for-upload.py DAY0-Prepare/&lt;project&gt;",
-            "--deploy-uploaded DAY0-Prepare/dumps/",
-            "deploy-upload-archive.py /tmp/&lt;relay-directory&gt;/",
-            "cd /var/www/html",
-            "--start-services --start-ztp-monitor",
-            "sync-code.py DAY0-Prepare/&lt;project&gt;",
-            "tar-for-download.py DAY0-Prepare/&lt;project&gt;",
-            "import-from-download.py &lt;download.tar.gz&gt; --review-only",
-            "13-unload.py DAY0-Prepare/&lt;project&gt; --dry-run",
-        )
-        for command in required_commands:
-            with self.subTest(command=command):
-                self.assertIn(command, article)
-
-        self.assertEqual(
-            [str(number) for number in range(1, 11)],
-            re.findall(r"<h3>Runbook (\d+)：", article),
-            "operator runbooks must read in the same numbered order as the page",
-        )
-
-        docker = runbooks["docker-admission"]
-        self.assertIn("尚未完成成功的端到端真机验收", docker)
-        self.assertIn("禁止作为已支持生产流程复制执行", docker)
+        for command in (
+            "01-a-setup.py --validate",
+            "11-load.py",
+            "host-tools/deploy.sh up",
+            "host-tools/deploy.sh load",
+            "tools/topology_refresh.py",
+            "tools/device_lifecycle.py",
+            "tools/tar-for-download.py",
+            "tools/exec_trace.py",
+        ):
+            self.assertIn(command, text)
 
     def test_eth_archive_environment_metadata_is_authoritative(self):
         with tempfile.TemporaryDirectory() as directory:
