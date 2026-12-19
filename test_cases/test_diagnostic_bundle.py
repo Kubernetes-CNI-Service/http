@@ -1319,9 +1319,12 @@ __NV_CONFIG_END__
                 parser(["--help"])
         self.assertEqual(0, raised.exception.code)
         help_text = stdout.getvalue()
+        normalized = " ".join(help_text.split())
         self.assertIn("2099-example-site", help_text)
         self.assertNotIn("2026-" + "06-vb", help_text)
-        self.assertIn("选择 AIR 或 Production 环境", help_text)
+        self.assertIn("--scope {air,prod}", normalized)
+        self.assertIn("仅收集 AIR 仿真环境证据", normalized)
+        self.assertIn("仅收集 Production 生产环境证据", normalized)
 
 
 class DiagnosticOutputRaceTests(unittest.TestCase):

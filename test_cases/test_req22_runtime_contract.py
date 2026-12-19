@@ -90,7 +90,7 @@ class Req22RuntimeInputTests(unittest.TestCase):
 
                 with mock.patch.object(LOAD, "_load_global_document", return_value={}), \
                         mock.patch.object(
-                            LOAD, "load_global", return_value=SimpleNamespace(schema_version="test"),
+                            LOAD, "load_global", return_value=SimpleNamespace(schema_version="test", versions={}),
                         ), \
                         mock.patch.object(LOAD, "find_placeholder_password_sections", return_value=()), \
                         mock.patch.object(LOAD, "apply_subnet_service_ips", side_effect=lambda s, _: s), \

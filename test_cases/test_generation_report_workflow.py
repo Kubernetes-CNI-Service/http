@@ -860,7 +860,7 @@ class NativeNoLaptopLoadMainWorkflow(_systemd_main.SystemdLoadMainFixture, unitt
             """The real input gate; only unrelated customer-input parsers are inert (fixture shape of
             test_ssh_key_preparation_contract.test_macos_input_prevalidation_preserves_two_empty_template_keys_for_setup)."""
             validate_calls.append(dict(kwargs))
-            settings = SimpleNamespace(schema_version=1, http_enabled=False)
+            settings = SimpleNamespace(schema_version=1, http_enabled=False, versions={})
             with ExitStack() as stack:
                 for name, value in (
                     ("_load_global_document", {}), ("load_global", settings),

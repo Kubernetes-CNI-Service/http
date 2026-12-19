@@ -627,7 +627,7 @@ class ManagedInitialOuterGuardWorkflowTests(unittest.TestCase):
         apache.write_text("")
         air.write_text('{"nodes": {}}')
         args = monitor.parser().parse_args([str(project), "--output-dir", str(project / "monitor-reports"),
-            "--apache-log", str(apache), "--identity", str(context["private"]), "--ssh-timeout", "5",
+            "--apache-log", str(apache), "--identity", str(context["private"]), "--connect-timeout", "5",
             "--known-hosts", str(context["private"].parent / "known_hosts"),
             "--initial-tool-inputs", str(context["tool"]), "--initial-target-cache", str(context["cache"]),
             "--initial-device-csv", str(context["csv"]), "--initial-p2p", str(context["p2p"])])

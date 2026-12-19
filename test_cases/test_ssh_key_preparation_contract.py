@@ -228,7 +228,7 @@ class ConfigOnlyLaptopLoadContract(unittest.TestCase):
                 path: (path.stat().st_dev, path.stat().st_ino, path.stat().st_mtime_ns)
                 for path in (laptop, management)
             }
-            settings = SimpleNamespace(schema_version=1)
+            settings = SimpleNamespace(schema_version=1, versions={})
             args = SimpleNamespace(
                 mini=None, no_upgrade=True, p2p_file=None,
                 deployment_scope="all", switch_scope="all",
@@ -1643,7 +1643,7 @@ class NativeLaptopOptionalLoadContract(unittest.TestCase):
             project = native_project(root / "project", laptop=b"")
             for name in ("01-global.yaml", "02-devices_config.csv", "02-dhcp-subnet_config.csv", "p2p.xlsx"):
                 (project / name).write_bytes(name.encode("ascii") + b"\n")
-            settings = SimpleNamespace(schema_version=1, http_enabled=False)
+            settings = SimpleNamespace(schema_version=1, http_enabled=False, versions={})
             args = SimpleNamespace(
                 mini=None, no_upgrade=True, p2p_file=None, deployment_scope="all", switch_scope="all",
                 ssh_dir=ssh, dry_run=False,

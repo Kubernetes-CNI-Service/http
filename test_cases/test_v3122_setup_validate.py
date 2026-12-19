@@ -452,21 +452,22 @@ class Fb303UnsetupAndUnloadSafetyWorkflowTests(unittest.TestCase):
         self.assertNotIn("stop_monitors", events)
 
     def test_unload_verifies_expected_project_inside_lock_and_with_inherited_fd_before_stopping(self) -> None:
-        # CLI contracts: mutual exclusion, allow_abbrev=False, -v rejected, --finish-transaction still supported
+        # CLI contracts: mutual exclusion, allow_abbrev=False, -v and retired --finish-transaction rejected
         for bad_argv in (
             ["site-active", "--expect-project", "site-active"],
             ["--stop"],
             ["-v"],
             ["--verbose"],
+            ["--expect-project", "site-active", "--stop-only", "--finish-transaction", "tx-1"],
         ):
             with self.subTest(bad_argv=bad_argv), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as ctx:
                     self.unload.parse_args(bad_argv)
                 self.assertEqual(2, ctx.exception.code)
 
-        ok_ft = self.unload.parse_args(["--expect-project", "site-active", "--stop-only", "--finish-transaction", "tx-1"])
-        self.assertEqual("site-active", ok_ft.expect_project)
-        self.assertEqual("tx-1", ok_ft.finish_transaction)
+        ok_args = self.unload.parse_args(["--expect-project", "site-active", "--stop-only"])
+        self.assertEqual("site-active", ok_args.expect_project)
+        self.assertTrue(ok_args.stop_only)
 
         stopped_events: list[str] = []
         env = {operator_identity.DEPLOYMENT_LOCK_ENV: os.fspath(self.lock_file)}

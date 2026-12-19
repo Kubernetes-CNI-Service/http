@@ -623,8 +623,12 @@ class EthJumpTransportContractTests(unittest.TestCase):
             "EXAMPLE-IB01", "ib", "203.0.113.2", "203.0.113.2/24",
             "203.0.113.1", "", "", "",
         )
-        wrong_ib = self.module.Device(
+        valid_nvl = self.module.Device(
             "EXAMPLE-NVL01", "nvl", "203.0.113.3", "203.0.113.3/24",
+            "203.0.113.1", "", "", "",
+        )
+        wrong_target = self.module.Device(
+            "EXAMPLE-ETH01", "eth", "203.0.113.4", "203.0.113.4/24",
             "203.0.113.1", "", "", "",
         )
         wrong_transit = self.module.Device(
@@ -634,8 +638,9 @@ class EthJumpTransportContractTests(unittest.TestCase):
         neighbor = self.module.Neighbor("fe80::1", "swp7", "02:11:22:33:44:55")
         with mock.patch.object(self.module, "outer_ssh_command") as outer:
             for target in (
-                self.module.Target(wrong_ib, self.ethernet(), "swp7", "eth0"),
+                self.module.Target(wrong_target, self.ethernet(), "swp7", "eth0"),
                 self.module.Target(valid_ib, wrong_transit, "swp7", "eth0"),
+                self.module.Target(valid_nvl, wrong_transit, "swp7", "eth0"),
             ):
                 with self.subTest(target=target), self.assertRaises(
                     self.module.SetupError,
@@ -754,9 +759,13 @@ class EthJumpTransportContractTests(unittest.TestCase):
             "EXAMPLE-IB01", "ib", "203.0.113.2", "203.0.113.2/24",
             "203.0.113.1", "", "", "",
         )
-        completed = self.module.SessionResult("", 0)
-        wrong_ib = self.module.Device(
+        valid_nvl = self.module.Device(
             "EXAMPLE-NVL01", "nvl", "203.0.113.3", "203.0.113.3/24",
+            "203.0.113.1", "", "", "",
+        )
+        completed = self.module.SessionResult("", 0)
+        wrong_target = self.module.Device(
+            "EXAMPLE-ETH01", "eth", "203.0.113.4", "203.0.113.4/24",
             "203.0.113.1", "", "", "",
         )
         wrong_transit = self.module.Device(
@@ -764,8 +773,9 @@ class EthJumpTransportContractTests(unittest.TestCase):
             "", "", "", "",
         )
         for target in (
-            self.module.Target(wrong_ib, self.ethernet(), "swp7", "eth0"),
+            self.module.Target(wrong_target, self.ethernet(), "swp7", "eth0"),
             self.module.Target(valid_ib, wrong_transit, "swp7", "eth0"),
+            self.module.Target(valid_nvl, wrong_transit, "swp7", "eth0"),
         ):
             with self.subTest(target=target), mock.patch.object(
                 self.module, "outer_ssh_command",

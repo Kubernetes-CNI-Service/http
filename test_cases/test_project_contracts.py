@@ -1189,6 +1189,8 @@ class TemplateContractTests(unittest.TestCase):
                 ("USER_MANUAL.md", "private operator source\n"),
                 ("monitor/Issue_Tracker_Template_v1.xlsx", "private workbook\n"),
                 ("DAY0-Prepare/template/.DS_Store", "private metadata\n"),
+                ("tools/.DS_Store", "private tools metadata\n"),
+                ("tools/tar-for-download.py", "#!/usr/bin/env python3\n"),
                 ("AGENTS.md", "public tracked-shape document\n"),
             )
             for name, payload in fixtures:
@@ -1211,6 +1213,7 @@ class TemplateContractTests(unittest.TestCase):
             }
             blockers = {
                 "DAY0-Prepare/template/.DS_Store",
+                "tools/.DS_Store",
                 "USER_MANUAL.md",
                 "monitor/Issue_Tracker_Template_v1.xlsx",
                 "v3-requirements.md",
@@ -1231,7 +1234,7 @@ class TemplateContractTests(unittest.TestCase):
                 survivors,
                 "no Git-ignored file may survive the archive deployment selector",
             )
-            self.assertIn("AGENTS.md", deployment_authority)
+            self.assertIn("tools/tar-for-download.py", deployment_authority)
 
     def test_deployment_selector_and_transfer_surface_enumerations_are_exact(self):
         runner = load_module(
@@ -7433,10 +7436,11 @@ class ManualZtpContractTests(unittest.TestCase):
     def test_refresh_host_key_help_states_production_identity_risk(self):
         help_text = " ".join(self.manual.parser().format_help().split())
         self.assertIn("--refresh-host-key", help_text)
-        self.assertIn("高风险显式授权", help_text)
+        self.assertIn("显式授权", help_text)
+        self.assertIn("主机密钥变化即阻断", help_text)
         self.assertIn("Production", help_text)
-        self.assertIn("hostname", help_text)
-        self.assertIn("身份 MAC", help_text)
+        self.assertIn("完整 hostname", help_text)
+        self.assertIn("MAC/SN", help_text)
 
     def test_password_ssh_never_auto_refreshes_air_host_key(self):
         client = mock.Mock()
@@ -8658,12 +8662,22 @@ class YamlCollectFallbackContractTests(unittest.TestCase):
     def test_air_row_inherits_production_same_subnet_svi(self):
         with tempfile.TemporaryDirectory() as directory:
             inventory = Path(directory) / "devices.csv"
-            inventory.write_text(
-                "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,svi_ip,netmask,svi_ip,netmask\n"
-                "EXAMPLE-Leaf03,eth,default,192.0.2.10,24,192.0.2.1,02:00:00:00:00:01,198.51.100.20,24,192.0.2.20,24\n"
-                "AIR-EXAMPLE-Leaf03,air,default,192.0.2.10,24,192.0.2.1,02:00:00:00:00:02,,,,\n",
-                encoding="utf-8",
+            header = (
+                "hostname,type,template,eth0_ip,netmask,eth0_gw,eth0_mac,"
+                "eth1_ip,netmask,eth1_gw,eth1_mac,lo_ip,"
+                "vlan_id,svi_ip,netmask,vlan_ports,"
+                "vlan_id,svi_ip,netmask,vlan_ports,"
+                "bgp_asn,bgp_ports,bond_ports,bond_type,bond_mac,peerlink_ports,vrl\n"
             )
+            prod_row = (
+                "EXAMPLE-Leaf03,eth,default,192.0.2.10,24,192.0.2.1,02:00:00:00:00:01,"
+                ",,,,,100,198.51.100.20,24,swp1,200,192.0.2.20,24,swp2,,,,,,,\n"
+            )
+            air_row = (
+                "AIR-EXAMPLE-Leaf03,air,default,192.0.2.10,24,192.0.2.1,02:00:00:00:00:02,"
+                ",,,,,,,,,,,,,,,,,,,,\n"
+            )
+            inventory.write_text(header + prod_row + air_row, encoding="utf-8")
             devices = self.collector.load_devices_csv(str(inventory))
             by_name = {device["hostname"]: device for device in devices}
             self.assertEqual(

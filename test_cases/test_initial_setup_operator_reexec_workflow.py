@@ -38,8 +38,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INITIAL = ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py"
-TOOLS = ("device_identity", "operator_identity", "project_contract", "credentials_fd",
-         "login_path", "hostname_ranges", "project_pointer", "inventory_subset")
+TOOLS = ("device_identity", "devices_csv", "operator_identity", "project_contract", "credentials_fd",
+         "login_path", "hostname_ranges", "project_pointer", "inventory_subset", "cli_args",
+         "etc_hosts", "h4_host_role", "ztp_service_runtime")
 WHITELIST = {"PATH", "LANG", "LC_ALL", "TERM", "HOME", "USER", "LOGNAME", "HTTP_ZTP_ROOT_PARENT"}
 JUMP = "example-oob-leaf01"
 IB = "example-ib001"

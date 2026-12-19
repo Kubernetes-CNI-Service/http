@@ -382,7 +382,10 @@ def dhcp_mode_release_fixture(http_root: Path, mode: str, *, legacy: bool = Fals
     ).encode("utf-8")).hexdigest()[:20]
     parent = {
         "schema_version": 1 if legacy else 2,
-        "validation": "passed", "release_id": release_id, **basis,
+        "validation": "passed",
+        "generated_at": "2026-12-19T00:00:00+00:00",
+        "release_id": release_id,
+        **basis,
     }
     parent_path = project / "99-output-ztp/current-release.json"
     parent_path.parent.mkdir(parents=True)
@@ -390,10 +393,10 @@ def dhcp_mode_release_fixture(http_root: Path, mode: str, *, legacy: bool = Fals
     return project, parent_path, parent, public_dhcp, dhcp_dir
 
 
-def load_activation_consumer():
-    """Load the actual container reader for the cross-script release witness."""
+def load_release_load_consumer():
+    """Load the actual DAY0 11-load reader for the cross-script release witness."""
     spec = importlib.util.spec_from_file_location(
-        "manual_dhcp_mode_activation_under_test", ROOT / "infra/docker/activate.py",
+        "manual_dhcp_mode_load_under_test", ROOT / "DAY0-Prepare/11-load.py",
     )
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -440,30 +443,26 @@ class ParentReleaseInputContractTests(unittest.TestCase):
 
 
 class DhcpModeManualActivationWorkflowTests(unittest.TestCase):
-    """One real parent is read by both manual preflight and container activation."""
+    """One real parent is read by manual preflight, ZTP monitor, and 11-load generation pinning."""
 
     def test_legacy_v1_enabled_fixture_is_valid_before_mode_extension(self):
-        activate = load_activation_consumer()
         with tempfile.TemporaryDirectory() as directory:
             http_root = Path(directory) / "html"
-            project, parent_path, _parent, public_dhcp, _dhcp_dir = (
+            project, _parent_path, parent, public_dhcp, _dhcp_dir = (
                 dhcp_mode_release_fixture(http_root, "enabled", legacy=True)
-            )
-            settings = activate.Settings(
-                project_name="site-a", scope="air", switch_scope="eth",
-                http_root=http_root,
             )
             with mock.patch.object(MANUAL, "DHCP_RELEASE_MANIFEST", public_dhcp):
                 binding = MANUAL.validate_parent_release_binding(project, DEVICE)
                 self.assertEqual("dhcp-a", binding["dhcp_release_id"])
-            identity = activate.validate_parent_release(settings, parent_path)
-            self.assertIn("dhcp", identity["parent_components"])
+            identity = MONITOR.load_release_identity(project)
+            self.assertEqual("enabled", identity["dhcp_status"])
+            self.assertEqual(parent["release_id"], identity["release_id"])
 
     def test_disabled_v2_ignores_stale_dhcp_artifacts_and_rejects_injected_binding(self):
-        activate = load_activation_consumer()
+        load_mod = load_release_load_consumer()
         with tempfile.TemporaryDirectory() as directory:
             http_root = Path(directory) / "html"
-            project, parent_path, _parent, public_dhcp, dhcp_dir = (
+            project, parent_path, parent, public_dhcp, dhcp_dir = (
                 dhcp_mode_release_fixture(http_root, "disabled")
             )
             # These are intentionally present but stale: absence of a current
@@ -471,10 +470,6 @@ class DhcpModeManualActivationWorkflowTests(unittest.TestCase):
             (dhcp_dir / "dhcpd.conf").write_text("stale-after-parent\n", encoding="utf-8")
             public_dhcp.unlink()
             public_dhcp.write_text("not-a-current-manifest\n", encoding="utf-8")
-            settings = activate.Settings(
-                project_name="site-a", scope="air", switch_scope="eth",
-                http_root=http_root,
-            )
             with mock.patch.object(MANUAL, "DHCP_RELEASE_MANIFEST", public_dhcp):
                 binding = MANUAL.validate_parent_release_binding(project, DEVICE)
                 self.assertEqual("disabled", binding["dhcp_status"])
@@ -487,37 +482,49 @@ class DhcpModeManualActivationWorkflowTests(unittest.TestCase):
                                 dhcp_manifest_sha256="0" * 64)
                 with self.assertRaises(MANUAL.ManualZtpError):
                     MANUAL.verify_prepared_release_binding(injected)
-            identity = activate.validate_parent_release(settings, parent_path)
-            self.assertNotIn("dhcp", identity["parent_components"])
+            identity = MONITOR.load_release_identity(project)
+            self.assertEqual("disabled", identity["dhcp_status"])
+            with mock.patch.object(load_mod, "ZTP_DIR", http_root / "ztp"):
+                rel_id, payloads = load_mod._pinned_generation_payloads(
+                    project, parent_path, None,
+                )
+            self.assertEqual(parent["release_id"], rel_id)
+            self.assertFalse(any(key.startswith("dhcp/") for key in payloads))
 
     def test_enabled_v2_and_legacy_v1_require_current_dhcp_outputs(self):
-        activate = load_activation_consumer()
+        load_mod = load_release_load_consumer()
         for legacy in (False, True):
             with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
                 http_root = Path(directory) / "html"
                 project, parent_path, _parent, public_dhcp, dhcp_dir = (
                     dhcp_mode_release_fixture(http_root, "enabled", legacy=legacy)
                 )
-                settings = activate.Settings(
-                    project_name="site-a", scope="air", switch_scope="eth",
-                    http_root=http_root,
-                )
                 with mock.patch.object(MANUAL, "DHCP_RELEASE_MANIFEST", public_dhcp):
                     binding = MANUAL.validate_parent_release_binding(project, DEVICE)
                     self.assertEqual("enabled", binding["dhcp_status"])
                     self.assertEqual("dhcp-a", binding["dhcp_release_id"])
                     MANUAL.verify_prepared_release_binding(binding)
-                identity = activate.validate_parent_release(settings, parent_path)
-                self.assertIn("dhcp", identity["parent_components"])
+                identity = MONITOR.load_release_identity(project)
+                self.assertEqual("enabled", identity["dhcp_status"])
+                if not legacy:
+                    with mock.patch.object(load_mod, "ZTP_DIR", http_root / "ztp"):
+                        _rel_id, payloads = load_mod._pinned_generation_payloads(
+                            project, parent_path, dhcp_dir,
+                        )
+                    self.assertIn("dhcp/dhcpd.conf", payloads)
                 (dhcp_dir / "dhcpd.conf").write_text("drift-after-parent\n", encoding="utf-8")
                 with mock.patch.object(MANUAL, "DHCP_RELEASE_MANIFEST", public_dhcp):
                     with self.assertRaises(MANUAL.ManualZtpError):
                         MANUAL.validate_parent_release_binding(project, DEVICE)
-                with self.assertRaises(activate.ActivationError):
-                    activate.validate_parent_release(settings, parent_path)
+                if not legacy:
+                    with mock.patch.object(load_mod, "ZTP_DIR", http_root / "ztp"):
+                        with self.assertRaises(load_mod.LoadError):
+                            load_mod._pinned_generation_payloads(
+                                project, parent_path, dhcp_dir,
+                            )
 
     def test_parent_mode_and_release_id_are_not_inferred_from_missing_artifacts(self):
-        activate = load_activation_consumer()
+        load_mod = load_release_load_consumer()
         cases = (
             ("disabled", True, None),  # v1 cannot express disabled.
             ("enabled", False, None),  # relabel without rebuilding release_id.
@@ -527,7 +534,7 @@ class DhcpModeManualActivationWorkflowTests(unittest.TestCase):
             with self.subTest(mode=mode, legacy=legacy, override=status_override), \
                     tempfile.TemporaryDirectory() as directory:
                 http_root = Path(directory) / "html"
-                project, parent_path, parent, public_dhcp, _dhcp_dir = (
+                project, parent_path, parent, public_dhcp, dhcp_dir = (
                     dhcp_mode_release_fixture(http_root, mode, legacy=legacy)
                 )
                 if mode == "enabled" and not legacy:
@@ -550,15 +557,18 @@ class DhcpModeManualActivationWorkflowTests(unittest.TestCase):
                         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
                     ).encode("utf-8")).hexdigest()[:20]
                     parent_path.write_text(json.dumps(parent) + "\n", encoding="utf-8")
-                settings = activate.Settings(
-                    project_name="site-a", scope="air", switch_scope="eth",
-                    http_root=http_root,
-                )
                 with mock.patch.object(MANUAL, "DHCP_RELEASE_MANIFEST", public_dhcp):
                     with self.assertRaises(MANUAL.ManualZtpError):
                         MANUAL.validate_parent_release_binding(project, DEVICE)
-                with self.assertRaises(activate.ActivationError):
-                    activate.validate_parent_release(settings, parent_path)
+                with self.assertRaises(ValueError):
+                    MONITOR.load_release_identity(project)
+                if legacy or status_override is None:
+                    with mock.patch.object(load_mod, "ZTP_DIR", http_root / "ztp"):
+                        with self.assertRaises(load_mod.LoadError):
+                            load_mod._pinned_generation_payloads(
+                                project, parent_path,
+                                dhcp_dir if parent.get("dhcp_status") == "enabled" else None,
+                            )
 
 
 class RuntimeMacYamlWorkflowTests(unittest.TestCase):
@@ -1225,21 +1235,25 @@ class ManualCommandHelpTests(unittest.TestCase):
     def test_public_flags_explain_environment_and_timeout_units(self):
         public_help = " ".join(MANUAL.parser().format_help().split())
         expected = {
-            "--air": "只选 AIR 环境设备",
-            "--prod": "只选 Production 环境设备",
-            "--connect-timeout": "SSH 建连超时（秒，默认 10）",
-            "--command-timeout": "设备命令超时（秒，默认 900）",
-            "--http-timeout": "HTTP 请求超时（秒，默认 10）",
+            "--scope": "指定运行期状态查看、数据采集、诊断或手工操作的目标环境范围",
+            "--air": "仅筛选 AIR 仿真环境设备（等价于 --scope air）",
+            "--prod": "仅筛选 Production 生产环境设备（等价于 --scope prod）",
+            "--connect-timeout": "指定单次 SSH/网络建连超时时间（秒）",
+            "--command-timeout": "指定单次远端设备命令执行超时秒数",
+            "--http-timeout": "指定预检 ZTP bootstrap URL 的 HTTP 超时秒数",
         }
         for flag, explanation in expected.items():
             with self.subTest(flag=flag):
                 self.assertIn(flag, public_help)
                 self.assertIn(explanation, public_help)
+        self.assertIn("默认值：10", public_help)
+        self.assertIn("默认值：900", public_help)
 
     def test_reset_help_has_only_supported_public_timeout_flags(self):
         reset_help = " ".join(MANUAL.parser("reset").format_help().split())
-        self.assertIn("SSH 建连超时（秒，默认 10）", reset_help)
-        self.assertIn("设备命令超时（秒，默认 900）", reset_help)
+        self.assertIn("--scope", reset_help)
+        self.assertIn("指定单次 SSH/网络建连超时时间（秒）", reset_help)
+        self.assertIn("指定单次远端设备命令执行超时秒数", reset_help)
         self.assertNotIn("--http-timeout", reset_help)
 
 

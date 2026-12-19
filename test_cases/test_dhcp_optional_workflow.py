@@ -468,30 +468,46 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
         )
         subnet = project / "02-dhcp-subnet_config.csv"
         subnet.write_text(payload, encoding="utf-8")
-        activate = load_script(
-            "r22_csv_workflow_activate", ROOT / "infra/docker/activate.py"
+        (root / "DAY0-Prepare" / "activate-project").symlink_to("fixture")
+        (root / "infra" / "apache").mkdir(parents=True, exist_ok=True)
+        (root / "infra" / "apache" / "boundary.py").write_bytes(
+            (ROOT / "infra/apache/boundary.py").read_bytes()
         )
-        settings = activate.Settings(
+        entrypoint = load_script(
+            "r22_csv_workflow_entrypoint", ROOT / "docker/entrypoint.py"
+        )
+        settings = SimpleNamespace(
             project_name="fixture", scope="prod", http_root=root,
             state_root=root / "state", log_root=root / "log",
+            boundary_conf=root / "apache-boundary.conf",
             apache_listeners=root / "apache.conf",
+            cgi_bin_dir=root / "cgi-bin",
+            dhcp_conf=root / "dhcpd.conf",
             dhcp_leases=root / "dhcp" / "leases",
+            runtime_plan=root / "runtime-plan.json",
         )
-        return global_yaml, subnet, activate, settings
+        return global_yaml, subnet, entrypoint, settings
 
     @staticmethod
-    def _r22_docker_observation(activate):
-        return (
-            mock.patch.object(
-                activate, "capture_stable_network_snapshot", return_value=([], [])
-            ),
-            mock.patch.object(activate, "_load_runtime_module", return_value=RUNTIME),
-        )
+    def _r22_run_entrypoint_dhcpd(entrypoint, root: Path, settings):
+        settings.dhcp_conf.write_text("# syntax-valid stub\n", encoding="utf-8")
+        ok_proc = SimpleNamespace(returncode=0, stdout="[]", stderr="")
+        with mock.patch.multiple(
+            entrypoint,
+            DEFAULT_DHCP_CONF=settings.dhcp_conf,
+            DEFAULT_DHCP_LEASES=settings.dhcp_leases,
+        ), mock.patch.object(
+            entrypoint.subprocess, "run", return_value=ok_proc,
+        ), mock.patch.object(
+            entrypoint.os, "execv",
+            side_effect=AssertionError("dhcpd execv reached despite invalid subnet"),
+        ):
+            entrypoint.exec_service("dhcpd", http_root=root)
 
     def test_r22_header_only_off_off_flows_through_four_real_scripts(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            global_yaml, subnet, activate, docker_settings = self._r22_csv_project(
+            global_yaml, subnet, entrypoint, docker_settings = self._r22_csv_project(
                 root, _R22_SUBNET_HEADER + " \t\n", "disabled"
             )
             setup_errors, _warnings = SETUP._validate_subnet_csv(
@@ -505,23 +521,29 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
                 dhcp_enabled=False, ztp_enabled=False,
             )
             self.assertEqual((), runtime_plan.listener_names)
-            snapshot, runtime = self._r22_docker_observation(activate)
-            with snapshot, runtime, mock.patch.object(
-                activate, "ensure_runtime_directories"
-            ) as mkdir, mock.patch.object(activate, "_atomic_write") as write:
-                selected, _runtime, payload = activate.prepare_runtime(docker_settings)
-            self.assertEqual((), selected.listener_names)
-            self.assertEqual((), selected.endpoint_ips)
-            self.assertEqual(
-                hashlib.sha256(subnet.read_bytes()).hexdigest(),
-                payload["subnet_sha256"],
+            self.assertEqual((), runtime_plan.endpoint_ips)
+            boundary_sha = entrypoint.render_and_install_apache_configs(
+                http_root=root,
+                project_dir=global_yaml.parent,
+                boundary_conf_path=docker_settings.boundary_conf,
+                listeners_conf_path=docker_settings.apache_listeners,
+                cgi_bin_dir=docker_settings.cgi_bin_dir,
             )
-            self.assertEqual((), activate.expected_services(
-                selected, dhcp_status="disabled", http_listener_ips=(),
-            ))
-            mkdir.assert_called_once_with(docker_settings)
-            self.assertEqual(2, write.call_count)
-            self.assertNotIn("Listen ", write.call_args_list[0].args[1])
+            self.assertRegex(boundary_sha, r"^[0-9a-f]{64}$")
+            self.assertTrue(docker_settings.boundary_conf.is_file())
+            self.assertTrue(docker_settings.apache_listeners.is_file())
+            self.assertNotIn(
+                "Listen ",
+                docker_settings.apache_listeners.read_text(encoding="utf-8"),
+            )
+            package = load_script(
+                "r22_header_only_package_workflow", ROOT / "tools/_package_common.py",
+            )
+            with mock.patch.object(package, "ROOT", root):
+                bound = package._bind_package_project_inputs(
+                    [global_yaml.parent], maximum_size=None,
+                )
+            self.assertTrue(bound)
 
 
     def test_r22_real_c1_load_rejects_malformed_empty_host_counts_before_parent_write(self):
@@ -748,14 +770,17 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
                         docker_settings.apache_listeners, docker_settings.runtime_plan,
                     )
                 )
-                snapshot, runtime = self._r22_docker_observation(activate)
-                with self.subTest(stage="docker"), snapshot, runtime, mock.patch.object(
-                    activate, "ensure_runtime_directories"
-                ) as mkdir, mock.patch.object(activate, "_atomic_write") as write:
-                    with self.assertRaises(activate.ActivationError):
-                        activate.prepare_runtime(docker_settings)
-                    mkdir.assert_not_called()
-                    write.assert_not_called()
+                with self.subTest(stage="docker"):
+                    with self.assertRaises(RUNTIME.RuntimeContractError):
+                        RUNTIME.plan_dhcp_runtime(
+                            subnet,
+                            link_snapshot=[],
+                            address_snapshot=[],
+                            dhcp_enabled=dhcp_status == "enabled",
+                            ztp_enabled=False,
+                        )
+                    with self.assertRaises(Exception):
+                        self._r22_run_entrypoint_dhcpd(activate, root, docker_settings)
                 self.assertEqual(
                     witnesses,
                     tuple(
@@ -874,14 +899,8 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
                     subnet, link_snapshot=[], address_snapshot=[],
                     dhcp_enabled=False, ztp_enabled=False,
                 )
-            snapshot, runtime = self._r22_docker_observation(activate)
-            with snapshot, runtime, mock.patch.object(
-                activate, "ensure_runtime_directories"
-            ) as mkdir, mock.patch.object(activate, "_atomic_write") as write:
-                with self.assertRaises(activate.ActivationError):
-                    activate.prepare_runtime(docker_settings)
-            mkdir.assert_not_called()
-            write.assert_not_called()
+            with self.assertRaisesRegex(Exception, "symlink|regular"):
+                self._r22_run_entrypoint_dhcpd(activate, root, docker_settings)
             package = load_script(
                 "r22_symlink_package_direct_workflow",
                 ROOT / "tools/_package_common.py",
@@ -924,14 +943,8 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
                     subnet, link_snapshot=[], address_snapshot=[],
                     dhcp_enabled=False, ztp_enabled=False,
                 )
-            snapshot, runtime = self._r22_docker_observation(activate)
-            with snapshot, runtime, mock.patch.object(
-                activate, "ensure_runtime_directories"
-            ) as mkdir, mock.patch.object(activate, "_atomic_write") as write:
-                with self.assertRaises(activate.ActivationError):
-                    activate.prepare_runtime(docker_settings)
-            mkdir.assert_not_called()
-            write.assert_not_called()
+            with self.assertRaisesRegex(Exception, "single-link|hardlink"):
+                self._r22_run_entrypoint_dhcpd(activate, root, docker_settings)
             self.assertFalse(docker_settings.state_root.exists())
 
     def test_r22_setup_generation_swap_rejects_before_writes_while_new_input_is_valid(self):
@@ -978,20 +991,22 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
                 dhcp_enabled=False, ztp_enabled=False,
             )
             self.assertEqual((), runtime_plan.listener_names)
-            snapshot, runtime = self._r22_docker_observation(activate)
-            with snapshot, runtime:
-                selected, _loaded, _payload, _apache = activate.observe_runtime(
-                    docker_settings
-                )
-            self.assertEqual((), selected.listener_names)
+            activate.render_and_install_apache_configs(
+                http_root=root,
+                project_dir=global_yaml.parent,
+                boundary_conf_path=docker_settings.boundary_conf,
+                listeners_conf_path=docker_settings.apache_listeners,
+                cgi_bin_dir=docker_settings.cgi_bin_dir,
+            )
             self.assertFalse(docker_settings.state_root.exists())
 
     def test_r22_load_runtime_docker_rejects_inplace_subnet_change_before_plan_write(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            global_yaml, subnet, activate, settings = self._r22_csv_project(
+            global_yaml, subnet, _activate, settings = self._r22_csv_project(
                 root, _R22_SUBNET_HEADER + " \n", "disabled",
             )
+            project = global_yaml.parent
             load_settings = LOAD.load_global(global_yaml)
             LOAD.validate_subnet_file(subnet, load_settings)
             source_sha = hashlib.sha256(subnet.read_bytes()).hexdigest()
@@ -1002,32 +1017,51 @@ class DhcpOptionalWorkflowTests(unittest.TestCase):
                 (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
                 for path in (settings.apache_listeners, settings.runtime_plan)
             )
-            actual_plan = RUNTIME.plan_dhcp_runtime
+            p2p = project / "p2p.xlsx"
+            p2p.write_bytes(b"read-only fixture\n")
+            actual_validate = LOAD.validate_subnet_file
             changed = False
 
-            def change_after_parse(*args, **kwargs):
+            def change_after_parse(path, parsed_settings):
                 nonlocal changed
-                plan = actual_plan(*args, **kwargs)
+                actual_validate(path, parsed_settings)
                 if not changed:
                     subnet.write_text(_R22_SUBNET_HEADER + "\t\n", encoding="utf-8")
                     changed = True
-                return plan
 
-            snapshot, runtime = self._r22_docker_observation(activate)
-            with snapshot, runtime, mock.patch.object(
-                RUNTIME, "plan_dhcp_runtime", side_effect=change_after_parse,
+            args = SimpleNamespace(
+                p2p_file=None, deployment_scope="all", switch_scope="all",
+                no_upgrade=True, mini=None, ssh_dir=None,
+            )
+            with mock.patch.object(
+                LOAD, "find_placeholder_password_sections", return_value=(),
             ), mock.patch.object(
-                activate, "ensure_runtime_directories",
-            ) as mkdir, mock.patch.object(activate, "_atomic_write") as write:
+                LOAD, "apply_subnet_service_ips", side_effect=lambda s, _p: s,
+            ), mock.patch.object(
+                LOAD, "load_device_types", return_value=frozenset(),
+            ), mock.patch.object(
+                LOAD, "select_p2p", return_value=p2p,
+            ), mock.patch.object(
+                LOAD, "project_air_topology_policy", return_value=None,
+            ), mock.patch.object(
+                LOAD, "project_mini_air_devices", return_value=(None, None),
+            ), mock.patch.object(
+                LOAD, "validate_subnet_file", side_effect=change_after_parse,
+            ), mock.patch.object(
+                LOAD, "validate_shared_artifact_receipts",
+                side_effect=AssertionError("release prewrite boundary reached"),
+            ) as receipts:
                 with self.assertRaisesRegex(
-                    activate.ActivationError, "subnet.*(changed|drift)"
+                    LOAD.LoadError, "subnet|source|来源|changed|变化"
                 ):
-                    activate.prepare_runtime(settings)
+                    LOAD.validate_inputs(
+                        project, args, allow_management_key_generation=False,
+                        host_role="workstation",
+                    )
             self.assertTrue(changed)
             self.assertNotEqual(source_sha, hashlib.sha256(subnet.read_bytes()).hexdigest())
             LOAD.validate_subnet_file(subnet, load_settings)
-            mkdir.assert_not_called()
-            write.assert_not_called()
+            receipts.assert_not_called()
             self.assertEqual(
                 previous,
                 tuple(

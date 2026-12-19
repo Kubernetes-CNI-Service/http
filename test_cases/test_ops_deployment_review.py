@@ -211,10 +211,10 @@ class ScopedSourceAndEntryPointTests(unittest.TestCase):
             ROOT / "DAY0-Prepare/02-unsetup.py",
             ROOT / "DAY0-Prepare/13-unload.py",
             TOOLS / "collect-ztp-diagnostics.py",
+            TOOLS / "hotfix.py",
+            TOOLS / "http-doctor.py",
             TOOLS / "import-from-download.py",
-            TOOLS / "sync-code.py",
             TOOLS / "tar-for-download.py",
-            TOOLS / "tar-for-upload.py",
             TOOLS / "lldp-analyze-tool/analyze_lldp.py",
             TOOLS / "lldp-analyze-tool/build_report.py",
             TOOLS / "ibdiagnet-analyze-tool/analyze.py",
@@ -236,12 +236,10 @@ class ScopedSourceAndEntryPointTests(unittest.TestCase):
         entries = [
             TOOLS / "collect-ztp-diagnostics.py",
             TOOLS / "import-from-download.py",
-            TOOLS / "sync-code.py",
             TOOLS / "tar-for-download.py",
-            TOOLS / "tar-for-upload.py",
         ]
         remote_entries = {
-            "sync-code.py", "tar-for-download.py", "tar-for-upload.py",
+            "tar-for-download.py",
         }
         forbidden = (
             "legacy-transfer-host", "corp.example.invalid",

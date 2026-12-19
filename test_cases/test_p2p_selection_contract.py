@@ -199,11 +199,18 @@ class P2PSelectionContractTests(unittest.TestCase):
         self.assertIn("项目根目录或 p2p/ 下", help_text)
 
     def test_transfer_help_explains_selected_workbook_receipt_and_conflicts(self):
-        sync_help = (ROOT / "tools/sync-code.py").read_text(encoding="utf-8")
-        upload_help = (ROOT / "tools/tar-for-upload.py").read_text(encoding="utf-8")
-        for text in (sync_help, upload_help):
-            self.assertIn("03-selected-p2p.json", text)
-            self.assertIn("p2p/", text)
+        setup_source = (ROOT / "DAY0-Prepare/01-a-setup.py").read_text(encoding="utf-8")
+        load_source = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
+        download_source = (ROOT / "tools/tar-for-download.py").read_text(encoding="utf-8")
+        import_source = (ROOT / "tools/import-from-download.py").read_text(encoding="utf-8")
+        package_source = (ROOT / "tools/_package_common.py").read_text(encoding="utf-8")
+        self.assertIn("--p2p-file", setup_source)
+        self.assertIn("p2p/", setup_source)
+        self.assertIn("p2p/", load_source)
+        self.assertIn("收据", load_source)
+        self.assertIn("03-selected-p2p.json", package_source)
+        self.assertIn("symlink-manifest.json", download_source)
+        self.assertIn("conflict", import_source)
 
     def test_explicit_pin_distinguishes_same_basename_and_rejects_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as directory:

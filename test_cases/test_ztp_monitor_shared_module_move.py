@@ -284,15 +284,31 @@ class SharedModuleCallerTests(unittest.TestCase):
 
 class SharedModuleBoundaryTests(unittest.TestCase):
     def test_new_locations_are_denied_over_http_without_touching_the_apache_rules(self):
+        import tempfile
         from test_cases import test_apache_publication_boundary as boundary
+
+        docker_spec = importlib.util.spec_from_file_location(
+            "_ztp_move_docker_entrypoint", ROOT / "docker/entrypoint.py",
+        )
+        docker_entrypoint = importlib.util.module_from_spec(docker_spec)
+        docker_spec.loader.exec_module(docker_entrypoint)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            docker_boundary_path = tmp_root / "http-ztp-public-boundary.conf"
+            docker_entrypoint.render_and_install_apache_configs(
+                http_root=Path("/srv/http-ztp"),
+                boundary_conf_path=docker_boundary_path,
+                listeners_conf_path=tmp_root / "http-ztp-listeners.conf",
+                cgi_bin_dir=tmp_root / "cgi-bin",
+            )
+            docker_config = docker_boundary_path.read_text(encoding="utf-8")
 
         configs = {
             "native": boundary.rendered_python_boundary(),
             "native-custom-prefix": boundary.rendered_python_boundary(ztp_url_prefix="/custom-prefix"),
-            "docker": boundary.APACHE_CONFIG.read_text(encoding="utf-8"),
+            "docker": docker_config,
         }
-        self.assertEqual(boundary.APACHE_CONFIG_SHA256,
-                         hashlib.sha256(boundary.APACHE_CONFIG.read_bytes()).hexdigest())
+        self.assertEqual(configs["native"], configs["docker"])
         for label, config in configs.items():
             patterns = boundary.location_patterns(config)
             self.assertIn("Options -Indexes", config)

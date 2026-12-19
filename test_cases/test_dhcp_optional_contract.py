@@ -310,7 +310,9 @@ class DhcpOptionalDirectTests(unittest.TestCase):
                 self.assertRaises(SystemExit) as stopped:
             deploy.parse_args()
         self.assertEqual(0, stopped.exception.code)
-        self.assertIn("必须显式指定 HTTP Server IPv4", output.getvalue())
+        normalized = " ".join(output.getvalue().split())
+        self.assertIn("显式指定管理端 HTTP Server IPv4 地址", normalized)
+        self.assertIn("setup 模式必传", normalized)
         self.assertNotIn("特殊环境显式指定", output.getvalue())
 
     def test_f02_infra_consumer_refuses_route_derived_http_authority(self):

@@ -138,6 +138,8 @@ class UfmLoginRouteTests(UfmCliCase):
         self.assertEqual((prompts, runs), ([], []))
         with tempfile.TemporaryDirectory() as tmp:
             tool = tufm.standalone_tool(tmp)
+            for name in ("devices_csv.py", "cli_args.py"):
+                shutil.copy2(Path(tufm.ROOT) / "tools" / name, Path(tmp) / "tools" / name)
             tufm.make_inputs(tool)
             repository_master = Path(tmp) / "infiniband/02-devices_config.csv"
             (tool / "02-devices_config.csv").write_text("hostname,type\nother,eth\n", encoding="utf-8")
@@ -170,7 +172,7 @@ class UfmLoginRouteTests(UfmCliCase):
                     reason = "DIRECT_ACCESS" if host in direct else "JUMP_LINK"
                     self.assertRegex(out, rf"(?m)^.*{host}.*\b{reason}\b", host)
         code, out, _prompts, _runs, _calls = self.run_cli(
-            ["check", "--inputs-only", "--node", "ufm01", "--direct-access", "ufm02"])
+            ["check", "--inputs-only", "--devices", "ufm01", "--direct-access", "ufm02"])
         self.assertEqual(code, 0, out)
         self.assertRegex(out, rf"(?m)^.*{U2}.*\bDIRECT_ACCESS\b")
         for value in ("ufm09", "oob-leaf117"):

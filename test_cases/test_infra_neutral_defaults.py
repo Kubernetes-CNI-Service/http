@@ -33,10 +33,14 @@ class InfraNeutralDefaultsTests(unittest.TestCase):
             with redirect_stdout(output), self.assertRaises(SystemExit) as exited:
                 DEPLOY.parse_args()
         self.assertEqual(0, exited.exception.code)
-        self.assertIn("--global-file", output.getvalue())
-        self.assertIn("global YAML", output.getvalue())
-        self.assertIn("--devices-file", output.getvalue())
-        self.assertIn("devices CSV", output.getvalue())
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("--global-file", help_text)
+        self.assertIn("01-global.yaml", help_text)
+        self.assertIn("可读 YAML 文件路径", help_text)
+        self.assertIn("--devices-file", help_text)
+        self.assertIn("可读 CSV 文件路径", help_text)
+        self.assertIn("--http-server-ip", help_text)
+        self.assertIn("HTTP Server IPv4", help_text)
 
     def test_authority_is_strict_and_global_keys_replace_it(self):
         neutral_file = ROOT / "infra/infra-neutral.conf"

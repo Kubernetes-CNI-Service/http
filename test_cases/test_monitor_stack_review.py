@@ -5795,7 +5795,8 @@ print('{{"factory_records_active":true,"valid":true}}')
             inventory = root / "02-devices_config.csv"
             inventory.write_text("fixture\n", encoding="utf-8")
             output = io.StringIO()
-            with mock.patch.object(self.yaml_backup, "SCRIPT_DIR", str(root)), \
+            with mock.patch.object(sys, "argv", ["yaml-collect.py", "-y", "--scope", "prod"]), \
+                    mock.patch.object(self.yaml_backup, "SCRIPT_DIR", str(root)), \
                     mock.patch.object(
                         self.yaml_backup, "_parse_args",
                         return_value=(True, "prod", False, None),
@@ -7130,8 +7131,13 @@ class PublicationAndCollectorTests(unittest.TestCase):
             thead,
         )
         self.assertIn(
+            'data-sort-kind="status" aria-sort="none" '
+            'onclick="srt(this,1)"',
+            thead,
+        )
+        self.assertIn(
             'data-sort-kind="number" aria-sort="none" '
-            'onclick="srt(this,4)"',
+            'onclick="srt(this,5)"',
             thead,
         )
         self.assertIn(
@@ -7898,7 +7904,7 @@ class SwitchWorkerProcessLifecycleTests(unittest.TestCase):
         self.assertLess(kinds.index("waitid"), events.index(signals[-1]))
 
     def test_supervisor_sigterm_workflow_stops_detached_collector_tree(self):
-        supervisor = (ROOT / "infra/docker/supervisord.conf").read_text(
+        supervisor = (ROOT / "docker/supervisord.conf").read_text(
             encoding="utf-8",
         )
         block = supervisor.split("[program:switch-collection]", 1)[1].split(
@@ -7938,6 +7944,7 @@ class SwitchWorkerProcessLifecycleTests(unittest.TestCase):
             shutil.copy2(ROOT / "tools/log_rotation.py", tools / "log_rotation.py")
             # v3.1.2 WP-11: the worker imports the root-parent marker from the operator rule module
             shutil.copy2(ROOT / "tools/operator_identity.py", tools / "operator_identity.py")
+            shutil.copy2(ROOT / "tools/cli_args.py", tools / "cli_args.py")
             inventory = project / "02-devices_config.csv"
             inventory.write_text("hostname,type\n", encoding="utf-8")
             (monitor / "02-devices_config.csv").symlink_to(pointer_link_target(

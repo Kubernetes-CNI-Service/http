@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import csv
 import datetime as dt
 import hashlib
@@ -734,11 +735,21 @@ class F17AndF19CompletionTests(unittest.TestCase):
             isolated_out = root / "diag-out"
 
             with mock.patch.object(MONITOR, "require_active_project", return_value=project):
-                for bad_argv in (
+                for cli_bad_argv in (
                     [str(project), "--devices", ""],
                     [str(project), "--devices", "   "],
-                    [str(project), "--devices", "leaf[03-01]"],
                     [str(project), "--devices", "leaf01", "--watch", "0", "--output-dir", str(isolated_out)],
+                    [str(project), "--ssh-timeout", "5", "--devices", "leaf01", "--output-dir", str(isolated_out)],
+                ):
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(
+                        SystemExit, msg=f"expected CLI rejection for {cli_bad_argv}",
+                    ) as cli_exc:
+                        MONITOR.parser().parse_args(cli_bad_argv)
+                    self.assertEqual(2, cli_exc.exception.code)
+
+                for bad_argv in (
+                    [str(project), "--devices", "leaf[03-01]"],
+                    [str(project), "--devices", "leaf01", "--watch", "5", "--output-dir", str(isolated_out)],
                     [str(project), "--devices", "leaf01", "--generate-html", "--output-dir", str(isolated_out)],
                     [str(project), "--devices", "leaf01"],
                     [str(project), "--devices", "leaf01", "--output-dir", str(project / "99-output-ztp")],
@@ -748,9 +759,20 @@ class F17AndF19CompletionTests(unittest.TestCase):
                     with self.assertRaises(ValueError, msg=f"expected rejection for {bad_argv}"):
                         MONITOR.validate_monitor_mode(parsed, project)
 
-                good_parsed = MONITOR.parser().parse_args([str(project), "--devices", "leaf01", "--output-dir", str(isolated_out)])
+                good_parsed = MONITOR.parser().parse_args(
+                    [str(project), "--scope", "prod", "--devices", "leaf01", "--output-dir", str(isolated_out)],
+                )
                 MONITOR.validate_monitor_mode(good_parsed, project)
                 self.assertEqual(isolated_out, good_parsed.output_dir)
+                self.assertEqual("prod", good_parsed.scope)
+
+                for empty_expr in ("", "   "):
+                    blank_ns = MONITOR.parser().parse_args(
+                        [str(project), "--devices", "leaf01", "--output-dir", str(isolated_out)],
+                    )
+                    blank_ns.devices = empty_expr
+                    with self.assertRaises(ValueError):
+                        MONITOR.validate_monitor_mode(blank_ns, project)
 
 
 if __name__ == "__main__":

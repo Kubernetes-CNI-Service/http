@@ -51,27 +51,11 @@ def load_script_module(name: str, relative: str):
     return module
 
 
-def load_container_hostctl_module():
-    """Load the real container controller with its sibling production modules."""
-    docker_root = ROOT / "infra/docker"
-    saved = {name: sys.modules.get(name) for name in ("activate", "healthcheck")}
-    old_path = list(sys.path)
-    try:
-        sys.path.insert(0, str(docker_root))
-        activate = load_script_module(
-            "activate", "infra/docker/activate.py",
-        )
-        load_script_module("healthcheck", "infra/docker/healthcheck.py")
-        return load_script_module(
-            "container_workflow_hostctl", "infra/docker/hostctl.py",
-        )
-    finally:
-        sys.path[:] = old_path
-        for name, previous in saved.items():
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
+def load_container_entrypoint_module():
+    """Load the real generic container entrypoint module (`docker/entrypoint.py`)."""
+    return load_script_module(
+        "container_workflow_entrypoint", "docker/entrypoint.py",
+    )
 
 
 def link(
@@ -964,14 +948,17 @@ class ContainerRuntimeWorkflowContractTests(unittest.TestCase):
                 self.assertIn("ztp_service_runtime", source)
 
     def test_container_declares_host_network_and_supervisor_backend(self) -> None:
-        docker_root = ROOT / "infra/docker"
-        compose = (docker_root / "compose.yaml").read_text(encoding="utf-8")
+        docker_root = ROOT / "docker"
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        deploy_sh = (ROOT / "host-tools/deploy.sh").read_text(encoding="utf-8")
         supervisor = (docker_root / "supervisord.conf").read_text(encoding="utf-8")
         entrypoint = (docker_root / "entrypoint.py").read_text(encoding="utf-8")
 
-        self.assertIn("network_mode: host", compose)
-        self.assertIn("HTTP_ZTP_RUNTIME_BACKEND: supervisor", compose)
-        self.assertNotRegex(compose, r"(?m)^\s*ports\s*:")
+        up_block = deploy_sh.split("docker run -d", 1)[1].split('"$IMAGE_TAG"', 1)[0]
+        self.assertIn("--network host", up_block)
+        self.assertIn("HTTP_ZTP_RUNTIME_BACKEND=supervisor", dockerfile)
+        self.assertIn("HTTP_ZTP_RUNTIME_BACKEND=supervisor", up_block)
+        self.assertNotRegex(up_block, r"(?:--publish|-p)\b")
         self.assertIn("nodaemon=true", supervisor)
         self.assertIn("dhcpd", supervisor)
         self.assertNotIn("systemctl", entrypoint)
@@ -1087,11 +1074,11 @@ class ContainerRuntimeWorkflowContractTests(unittest.TestCase):
         )
 
     def test_dhcp_only_plan_matches_load_and_hostctl_service_convergence(self) -> None:
-        """11-load and the real controller must both select only dhcpd."""
+        """11-load and the container entrypoint must both select only dhcpd."""
         load = load_script_module(
             "dhcp_only_workflow_load", "DAY0-Prepare/11-load.py",
         )
-        hostctl = load_container_hostctl_module()
+        entrypoint = load_container_entrypoint_module()
         plan = SimpleNamespace(
             listener_names=("eno7",), listener_ifindexes=(17,),
             direct_shared_networks=(), relay_shared_networks=(),
@@ -1122,10 +1109,6 @@ class ContainerRuntimeWorkflowContractTests(unittest.TestCase):
                 events.append(("restart", service))
                 active[service] = True
 
-        # start_services re-qualifies the plan through
-        # supervisor_service_availability (TEST 5e041db), which checks a
-        # non-empty listener plan against global DHCP status: model the
-        # DHCP-enabled project this plan was built for (as TEST's version).
         inputs = SimpleNamespace(settings=SimpleNamespace(
             service_ips=(), http_enabled=False, http_address=None,
             dhcp_enabled=True,
@@ -1145,40 +1128,65 @@ class ContainerRuntimeWorkflowContractTests(unittest.TestCase):
                 runtime_backend=Backend(),
             )
 
-        controller_expected = hostctl.activate.expected_services(plan)
-        controller_state = {
-            service: "STOPPED" for service in hostctl.activate.MANAGED_SERVICES
-        }
-        controller_state["apache2"] = "RUNNING"
-        controller_events = []
-
-        def controller_action(action, service):
-            controller_events.append((action, service))
-            controller_state[service] = "RUNNING" if action == "start" else "STOPPED"
-
-        with mock.patch.object(
-            hostctl, "supervisor_states",
-            side_effect=lambda: dict(controller_state),
-        ), mock.patch.object(
-            hostctl, "supervisor_action", side_effect=controller_action,
-        ):
-            hostctl.converge_services(controller_expected, timeout=1)
-
-        self.assertEqual(("dhcpd",), controller_expected)
         self.assertEqual(
             [("stop", "apache2"), ("start", "isc-dhcp-server")],
             events,
         )
-        self.assertEqual(
-            [
-                ("stop", "ztp-monitor"),
-                ("stop", "switch-collection"),
-                ("stop", "manual-ztp"),
-                ("stop", "apache2"),
-                ("start", "dhcpd"),
-            ],
-            controller_events,
-        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            http_root = base / "http-ztp"
+            (http_root / "infra/apache").mkdir(parents=True)
+            (http_root / "infra/apache/boundary.py").write_bytes(
+                (ROOT / "infra/apache/boundary.py").read_bytes()
+            )
+            project_dir = http_root / "DAY0-Prepare/site-dhcp"
+            project_dir.mkdir(parents=True)
+            (project_dir / "01-global.yaml").write_text(
+                "schema_version: 2\n"
+                "common:\n"
+                "  mgmt:\n"
+                "    dhcp-server:\n"
+                "      status: enabled\n"
+                "    http:\n"
+                "      status: disabled\n"
+                "    ztp:\n"
+                "      status: disabled\n",
+                encoding="utf-8",
+            )
+            supervisor_calls = []
+
+            def fake_runner(cmd, **_kwargs):
+                supervisor_calls.append(tuple(cmd))
+                if tuple(cmd[:2]) == ("supervisorctl", "status"):
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=(
+                            "apache2                          STOPPED   Not started\n"
+                            "dhcpd                            RUNNING   pid 410, uptime 0:00:05\n"
+                        ),
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(
+                entrypoint, "DEFAULT_BOUNDARY_CONF", base / "boundary.conf",
+            ), mock.patch.object(
+                entrypoint, "DEFAULT_LISTENERS_CONF", base / "listeners.conf",
+            ), mock.patch.object(
+                entrypoint, "DEFAULT_CGI_BIN_DIR", base / "cgi-bin",
+            ):
+                recorded = entrypoint.record_active_runtime_state(
+                    http_root=http_root,
+                    project_dir=project_dir,
+                    deployment_scope="all",
+                    state_dir=base / "state",
+                    runner=fake_runner,
+                )
+
+            self.assertEqual(["dhcpd"], recorded["services"])
+            self.assertEqual([], recorded["http_endpoints"])
+            self.assertEqual([("supervisorctl", "status")], supervisor_calls)
 
 
 if __name__ == "__main__":
