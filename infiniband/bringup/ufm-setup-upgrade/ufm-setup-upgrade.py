@@ -556,6 +556,12 @@ def parse_node_row(row: list, header: list, line: int, where: str, errors: list)
     for index in range(len(CSV_PREFIX), len(row)):
         if usable(row[index]):
             name = header[index] if index < len(header) else f"第 {index + 1} 列"
+            if name.strip().casefold() == "sn":
+                try:
+                    device_identity.normalize_sn(row[index], allow_empty=True)
+                except ValueError as exc:
+                    problems.append(f"{where}: sn {clean(row[index])!r} 无效 ({exc})")
+                continue
             problems.append(f"{where}: 第 {index + 1} 列 ({name}) 有值 {clean(row[index])!r}；"
                             f"{UFM_TYPE} 只使用前 7 列，HA/IPMI/IB 地址写在 01-global.yaml")
     if problems:
@@ -6291,11 +6297,64 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     return args
 
 
+def _install_trace_quiet(args: argparse.Namespace, argv: Optional[list]) -> None:
+    eff_argv = list(sys.argv) if argv is None else [__file__, *(str(x) for x in argv)]
+    head = eff_argv[1 : eff_argv.index("--")] if "--" in eff_argv[1:] else eff_argv[1:]
+    if any(tok in {"-h", "--help", "--version"} for tok in head):
+        return
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        tools_dir = repo_root / "tools"
+        if not (tools_dir / "exec_trace.py").is_file():
+            return
+        for p in (str(repo_root), str(tools_dir)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        try:
+            from tools import exec_trace as _et
+        except Exception:
+            import exec_trace as _et  # type: ignore[no-redef]
+
+        trace_proj: Optional[Path] = None
+        if getattr(args, "project_dir", None) is not None:
+            trace_proj = Path(args.project_dir).resolve()
+        elif getattr(args, "explicit_input_dir", False):
+            cand = Path(args.input_dir).resolve()
+            if repo_root not in cand.parents or (
+                len(cand.relative_to(repo_root).parts) >= 2
+                and cand.relative_to(repo_root).parts[0] == "DAY0-Prepare"
+            ):
+                trace_proj = cand
+        elif (TOOL_DIR / "project-files").is_symlink():
+            try:
+                trace_proj = (TOOL_DIR / "project-files").resolve(strict=True)
+            except OSError:
+                trace_proj = None
+
+        if "unittest" in sys.modules:
+            pol = _et.resolve_trace_policy(
+                project_dir=trace_proj,
+                caller_file=__file__,
+                http_root=repo_root,
+            )
+            if pol.get("mode") == "off":
+                return
+        _et.install_entrypoint_trace(
+            __file__,
+            eff_argv,
+            project_dir=trace_proj,
+            http_root=repo_root,
+        )
+    except Exception:
+        pass
+
+
 def main(argv: Optional[list] = None) -> int:
     args = parse_args(argv)
     try:
         if check_inventory(args):
             return 2
+        _install_trace_quiet(args, argv)
         if args.command == "check" and args.inputs_only:
             return cmd_inputs(args)
         return cmd_nodes(args)

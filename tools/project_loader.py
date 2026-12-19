@@ -20,6 +20,7 @@ import csv
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import sys
 from types import MappingProxyType
 from typing import Optional
 
@@ -90,6 +91,56 @@ def _validate_day0_project_target(target: Path, *, day0_dir: Path) -> Path:
     return resolved
 
 
+def _maybe_activate_project_trace(
+    resolved: Path,
+    *,
+    caller_file: str | os.PathLike[str] | None,
+    http_root: Path,
+) -> None:
+    """Lazily install process-idempotent execution trace for project consumers (`v3.1.23 ET-2` / `EVO-012`)."""
+    raw_argv = list(sys.argv) if sys.argv else []
+    head = raw_argv[1 : raw_argv.index("--")] if "--" in raw_argv[1:] else raw_argv[1:]
+    if any(tok in {"-h", "--help", "--version"} for tok in head):
+        return
+    try:
+        frame = sys._getframe(1)
+        while frame is not None:
+            if frame.f_code.co_filename.endswith("exec_trace.py"):
+                return
+            frame = frame.f_back
+
+        entry_script = (
+            raw_argv[0]
+            if (raw_argv and raw_argv[0] and raw_argv[0] != "-c")
+            else (os.fspath(caller_file) if caller_file is not None else __file__)
+        )
+        if Path(entry_script).name == "exec_trace.py":
+            return
+
+        try:
+            from tools import exec_trace as _et
+        except Exception:
+            import exec_trace as _et  # type: ignore[no-redef]
+
+        if "unittest" in sys.modules:
+            pol = _et.resolve_trace_policy(
+                project_dir=resolved,
+                caller_file=entry_script,
+                http_root=http_root,
+            )
+            if pol.get("mode") == "off":
+                return
+
+        _et.install_entrypoint_trace(
+            entry_script,
+            raw_argv if raw_argv else [str(entry_script)],
+            project_dir=resolved,
+            http_root=http_root,
+        )
+    except Exception:
+        pass
+
+
 def resolve_project_dir(
     cli_project: str | os.PathLike[str] | None = None,
     caller_file: str | os.PathLike[str] | None = None,
@@ -105,6 +156,11 @@ def resolve_project_dir(
     root = _infer_http_root(caller_file, http_root)
     day0_dir = root / "DAY0-Prepare"
 
+    def _finish(target: Path) -> Path:
+        validated = _validate_day0_project_target(target, day0_dir=day0_dir)
+        _maybe_activate_project_trace(validated, caller_file=caller_file, http_root=root)
+        return validated
+
     # Tier 1: explicit CLI project name or path (never consults activate-project).
     if cli_project is not None:
         raw_text = os.fspath(cli_project).strip()
@@ -112,20 +168,20 @@ def resolve_project_dir(
             raise ProjectResolutionError("显式传入的项目参数不能为空字符串")
         expanded = Path(raw_text).expanduser()
         if expanded.is_absolute():
-            return _validate_day0_project_target(expanded, day0_dir=day0_dir)
+            return _finish(expanded)
         cwd_candidate = (Path.cwd() / expanded)
         root_candidate = (root / expanded)
         if os.sep in raw_text or "/" in raw_text or "\\" in raw_text:
             if cwd_candidate.exists():
-                return _validate_day0_project_target(cwd_candidate, day0_dir=day0_dir)
+                return _finish(cwd_candidate)
             if root_candidate.exists():
-                return _validate_day0_project_target(root_candidate, day0_dir=day0_dir)
+                return _finish(root_candidate)
             raise ProjectResolutionError(f"指定的项目目录路径不存在：{raw_text}")
         if raw_text in {".", ".."} or raw_text.startswith(".") or raw_text in _project_contract.ACTIVE_PROJECT_EXCLUDED_NAMES:
             raise ProjectResolutionError(f"非法的 DAY0 项目名称：{raw_text!r}")
         if cwd_candidate.is_dir() and (cwd_candidate / "01-global.yaml").is_file():
-            return _validate_day0_project_target(cwd_candidate, day0_dir=day0_dir)
-        return _validate_day0_project_target(day0_dir / raw_text, day0_dir=day0_dir)
+            return _finish(cwd_candidate)
+        return _finish(day0_dir / raw_text)
 
     # Tier 2: caller script directory sibling `project-files` symlink.
     if caller_file is not None:
@@ -156,6 +212,7 @@ def resolve_project_dir(
                         f"{pf_link} -> {link_resolved.name}，但 DAY0-Prepare/activate-project -> {active_canon.name}；"
                         f"请重新执行 DAY0-Prepare/01-a-setup.py 同步项目软链"
                     )
+            _maybe_activate_project_trace(link_resolved, caller_file=caller_file, http_root=root)
             return link_resolved
 
     # Tier 3: fallback `<http_root>/DAY0-Prepare/activate-project`.
@@ -168,7 +225,7 @@ def resolve_project_dir(
             f"未检测到当前激活项目（{day0_dir / 'activate-project'} 不存在）；"
             "请先执行 DAY0-Prepare/01-a-setup.py <project> 或通过 --project / --project-dir 显式指定"
         )
-    return _validate_day0_project_target(active, day0_dir=day0_dir)
+    return _finish(active)
 
 
 @dataclass(frozen=True)

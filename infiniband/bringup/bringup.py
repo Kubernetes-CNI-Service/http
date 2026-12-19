@@ -263,6 +263,127 @@ class InventorySelection:
     addresses: Mapping[str, str]
     ib_upgrade_components: tuple[str, ...]
     ib_upgrade_targets: Mapping[str, str] = field(default_factory=dict)
+    device_identities: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    ufm_upgrade_target: str | None = None
+
+
+_TRACE_PROPAGATE_ENV_KEYS = (
+    "HTTP_TRACE",
+    "HTTP_TRACE_SESSION_ID",
+    "HTTP_TRACE_ACTIVE_DIR",
+    "HTTP_TRACE_NO_PROJECT_DIR",
+)
+
+
+def _install_trace_quiet(
+    caller_file: str | os.PathLike[str],
+    argv: Sequence[str] | None,
+    *,
+    project_dir: Path | None = None,
+    http_root: Path | None = None,
+) -> None:
+    eff_argv = (
+        list(sys.argv)
+        if argv is None
+        else [os.fspath(caller_file), *(str(x) for x in argv)]
+    )
+    head = eff_argv[1 : eff_argv.index("--")] if "--" in eff_argv[1:] else eff_argv[1:]
+    if any(a in {"-h", "--help", "--version"} for a in head):
+        return
+    try:
+        try:
+            from tools import exec_trace as _et
+        except Exception:
+            import exec_trace as _et  # type: ignore[no-redef]
+        if "unittest" in sys.modules:
+            pol = _et.resolve_trace_policy(
+                project_dir=project_dir,
+                caller_file=caller_file,
+                http_root=http_root,
+            )
+            if pol.get("mode") == "off":
+                return
+        _et.install_entrypoint_trace(
+            caller_file,
+            eff_argv,
+            project_dir=project_dir,
+            http_root=http_root,
+        )
+    except Exception:
+        pass
+
+
+def _record_trace_subprocess(
+    argv: Sequence[object],
+    *,
+    returncode: int | None = None,
+    elapsed_ms: int | None = None,
+    timed_out: bool = False,
+) -> None:
+    try:
+        try:
+            from tools import exec_trace as _et
+        except Exception:
+            import exec_trace as _et  # type: ignore[no-redef]
+        _et.record_subprocess(
+            argv,
+            returncode=returncode,
+            elapsed_ms=elapsed_ms,
+            timed_out=timed_out,
+        )
+    except Exception:
+        pass
+
+
+def _ensure_child_trace_env_bridge(ibsw_mod: object) -> None:
+    orig_fn = getattr(ibsw_mod, "build_clean_child_env", None)
+    if orig_fn is None or getattr(orig_fn, "_et2_trace_wrapped", False):
+        return
+
+    def _wrapped_clean_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+        out_env = dict(orig_fn(base_env))
+        src = os.environ if base_env is None else base_env
+        for key in _TRACE_PROPAGATE_ENV_KEYS:
+            val = src.get(key)
+            if val is not None and str(val).strip() != "":
+                out_env[key] = str(val)
+        return out_env
+
+    setattr(_wrapped_clean_child_env, "_et2_trace_wrapped", True)
+    setattr(ibsw_mod, "build_clean_child_env", _wrapped_clean_child_env)
+
+
+def _extract_ufm_upgrade_target(global_doc: Mapping[str, object]) -> str | None:
+    servers = global_doc.get("servers")
+    if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+        for rec in servers:
+            if isinstance(rec, Mapping) and isinstance(rec.get("ufm"), Mapping):
+                srv_ufm = rec["ufm"]
+                upg = srv_ufm.get("upgrade")
+                if isinstance(upg, Mapping):
+                    for k in ("target_version", "version"):
+                        v = upg.get(k)
+                        if isinstance(v, str) and v.strip():
+                            return v.strip()
+    ufm_top = global_doc.get("ufm")
+    if isinstance(ufm_top, Mapping):
+        top_upg = ufm_top.get("upgrade")
+        if isinstance(top_upg, Mapping):
+            for k in ("target_version", "version"):
+                v = top_upg.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+        for rec in servers:
+            if isinstance(rec, Mapping) and isinstance(rec.get("ufm"), Mapping):
+                v = rec["ufm"].get("version")
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    if isinstance(ufm_top, Mapping):
+        v = ufm_top.get("version")
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
 
 
 def detect_entry_network(entry_path: str | os.PathLike[str] | None = None) -> str:
@@ -428,6 +549,18 @@ def _load_and_verify_inventory(
             ]
             raise ValueError("\n".join(lines))
 
+    device_identities: dict[str, dict[str, str]] = {}
+    try:
+        from tools import devices_csv
+
+        for drow in devices_csv.read_columns(master_csv):
+            device_identities[drow.hostname] = {
+                "eth0_mac": drow.eth0_mac,
+                "sn": drow.sn,
+            }
+    except Exception:
+        pass
+
     ib_hosts: list[str] = []
     ufm_hosts: list[str] = []
     jump_hosts: list[str] = []
@@ -444,15 +577,23 @@ def _load_and_verify_inventory(
                 if "hostname" not in header or "type" not in header:
                     raise ValueError(f"{ib_csv} header must include hostname and type")
                 continue
+            lower_hdr = [c.casefold() for c in header]
             host_idx = header.index("hostname")
             type_idx = header.index("type")
             ip_idx = header.index("eth0_ip") if "eth0_ip" in header else -1
+            mac_idx = lower_hdr.index("eth0_mac") if "eth0_mac" in lower_hdr else -1
+            sn_idx = lower_hdr.index("sn") if "sn" in lower_hdr else -1
             hostname = cells[host_idx] if host_idx < len(cells) else ""
             dev_type = (cells[type_idx] if type_idx < len(cells) else "").casefold()
             eth0_ip = cells[ip_idx] if 0 <= ip_idx < len(cells) else ""
             if not hostname or hostname.casefold() == "na":
                 continue
             addresses[hostname] = eth0_ip
+            if hostname not in device_identities:
+                device_identities[hostname] = {
+                    "eth0_mac": cells[mac_idx] if 0 <= mac_idx < len(cells) else "",
+                    "sn": cells[sn_idx] if 0 <= sn_idx < len(cells) else "",
+                }
             if dev_type == "ib":
                 ib_hosts.append(hostname)
             elif dev_type == "server_ufm":
@@ -486,35 +627,39 @@ def _load_and_verify_inventory(
 
     ib_upgrade_components: tuple[str, ...] = ()
     ib_upgrade_targets: dict[str, str] = {}
+    ufm_upgrade_target: str | None = None
     global_yaml = project_dir / "01-global.yaml"
-    if not skip_upgrade and selected_ib and global_yaml.is_file():
+    if not skip_upgrade and global_yaml.is_file():
         global_doc = project_contract.safe_load_global_yaml(
             global_yaml.read_text(encoding="utf-8")
         )
         if isinstance(global_doc, Mapping):
-            upg_spec = project_contract.validate_optional_ib_upgrade(global_doc)
-            if upg_spec is not None:
-                _final_os, _pkg_root, validated_pkgs = upg_spec
-                ib_upgrade_components = tuple(
-                    comp for comp in ("os", "bios", "cpld") if comp in validated_pkgs
-                )
-                if ib_upgrade_components:
-                    from tools import ibsw_upgrade_contract
+            if selected_ufm:
+                ufm_upgrade_target = _extract_ufm_upgrade_target(global_doc)
+            if selected_ib:
+                upg_spec = project_contract.validate_optional_ib_upgrade(global_doc)
+                if upg_spec is not None:
+                    _final_os, _pkg_root, validated_pkgs = upg_spec
+                    ib_upgrade_components = tuple(
+                        comp for comp in ("os", "bios", "cpld") if comp in validated_pkgs
+                    )
+                    if ib_upgrade_components:
+                        from tools import ibsw_upgrade_contract
 
-                    try:
-                        norm_pol = ibsw_upgrade_contract.normalize_upgrade(
-                            dict(global_doc), selected=ib_upgrade_components, method="http",
-                        )
-                        if "os" in ib_upgrade_components and norm_pol.final_os:
-                            ib_upgrade_targets["os"] = norm_pol.final_os
-                        if "bios" in ib_upgrade_components and norm_pol.effective_bios_version:
-                            ib_upgrade_targets["bios"] = norm_pol.effective_bios_version
-                        if "cpld" in ib_upgrade_components and norm_pol.cpld_targets:
-                            ib_upgrade_targets["cpld"] = "+".join(
-                                f"{n}_{v}" for n, v in norm_pol.cpld_targets
+                        try:
+                            norm_pol = ibsw_upgrade_contract.normalize_upgrade(
+                                dict(global_doc), selected=ib_upgrade_components, method="http",
                             )
-                    except Exception:
-                        pass
+                            if "os" in ib_upgrade_components and norm_pol.final_os:
+                                ib_upgrade_targets["os"] = norm_pol.final_os
+                            if "bios" in ib_upgrade_components and norm_pol.effective_bios_version:
+                                ib_upgrade_targets["bios"] = norm_pol.effective_bios_version
+                            if "cpld" in ib_upgrade_components and norm_pol.cpld_targets:
+                                ib_upgrade_targets["cpld"] = "+".join(
+                                    f"{n}_{v}" for n, v in norm_pol.cpld_targets
+                                )
+                        except Exception:
+                            pass
 
     return InventorySelection(
         all_ib_hosts=tuple(ib_hosts),
@@ -525,6 +670,8 @@ def _load_and_verify_inventory(
         addresses=addresses,
         ib_upgrade_components=ib_upgrade_components,
         ib_upgrade_targets=ib_upgrade_targets,
+        device_identities=device_identities,
+        ufm_upgrade_target=ufm_upgrade_target,
     )
 
 
@@ -722,6 +869,7 @@ class BringupOrchestrator:
         from tools import bringup_state as bs_mod
         from tools import fs_atomic
 
+        _ensure_child_trace_env_bridge(ibsw_mod)
         self.ibsw_mod = ibsw_mod
         self.ufm_mod = ufm_mod
         self.bs = bs_mod
@@ -782,39 +930,86 @@ class BringupOrchestrator:
                     except OSError:
                         pass
 
+    def _run_child(self, command_builder, **kwargs):
+        _ensure_child_trace_env_bridge(self.ibsw_mod)
+        inv = self.ibsw_mod.run_detached_child(command_builder, **kwargs)
+        elapsed_ms = max(0, int((inv.finished_at - inv.started_at) * 1000))
+        _record_trace_subprocess(
+            inv.argv,
+            returncode=inv.returncode,
+            elapsed_ms=elapsed_ms,
+            timed_out=inv.timed_out,
+        )
+        return inv
+
+    @staticmethod
+    def _build_ib_upgrade_evidence(
+        comp: str,
+        outcome,
+        comp_entry: Mapping[str, object] | None = None,
+        *,
+        expected_target: str | None = None,
+    ) -> dict[str, object]:
+        c_dict = comp_entry if isinstance(comp_entry, Mapping) else {}
+        return {
+            "script": "upgrade.py",
+            "component": comp,
+            "category": outcome.category,
+            "current": str(c_dict.get("current") or ""),
+            "target": str(c_dict.get("target") or expected_target or ""),
+            "result": str(c_dict.get("result") or outcome.category or "AT_TARGET"),
+            "evidence": outcome.evidence_path,
+        }
+
     def _init_or_reconcile_store(self) -> None:
         bs = self.bs
         now = self._now_iso()
         sel_set = {h.casefold() for h in (*self.inventory.selected_ib_hosts, *self.inventory.selected_ufm_hosts)}
         existing = bs.load_device_state(self.project_dir)
+        id_map = self.inventory.device_identities
         ib_specs = [
-            {"hostname": h, "in_scope": h.casefold() in sel_set}
+            {
+                "hostname": h,
+                "in_scope": h.casefold() in sel_set,
+                "eth0_mac": (id_map.get(h) or {}).get("eth0_mac", ""),
+                "sn": (id_map.get(h) or {}).get("sn", ""),
+            }
             for h in self.inventory.all_ib_hosts
         ]
-        fresh = bs.create_initial_device_state(
-            ib_devices=ib_specs,
-            ufm_devices=list(self.inventory.all_ufm_hosts),
-            run_id=self.run_id,
-            config_mode=self.args.config_mode,
-            now=now,
-        )
-        for ufm_h in self.inventory.all_ufm_hosts:
-            fresh["devices"][ufm_h]["in_scope"] = ufm_h.casefold() in sel_set  # type: ignore[index]
+        ufm_specs = [
+            {
+                "hostname": h,
+                "in_scope": h.casefold() in sel_set,
+                "eth0_mac": (id_map.get(h) or {}).get("eth0_mac", ""),
+                "sn": (id_map.get(h) or {}).get("sn", ""),
+            }
+            for h in self.inventory.all_ufm_hosts
+        ]
+        target_versions: dict[str, str | None] = {
+            "os": None if self.args.skip_upgrade else self.inventory.ib_upgrade_targets.get("os"),
+            "bios": None if self.args.skip_upgrade else self.inventory.ib_upgrade_targets.get("bios"),
+            "cpld": None if self.args.skip_upgrade else self.inventory.ib_upgrade_targets.get("cpld"),
+            "ufm_upgrade": None if self.args.skip_upgrade else self.inventory.ufm_upgrade_target,
+        }
 
         if existing is None:
-            doc = bs.validate_device_state(fresh)
+            doc = bs.create_initial_device_state(
+                ib_devices=ib_specs,
+                ufm_devices=ufm_specs,
+                run_id=self.run_id,
+                config_mode=self.args.config_mode,
+                now=now,
+            )
         else:
-            merged_devs = dict(existing["devices"])  # type: ignore[arg-type]
-            for host, f_entry in fresh["devices"].items():  # type: ignore[union-attr]
-                if host in merged_devs:
-                    merged_devs[host]["in_scope"] = f_entry["in_scope"]
-                    if f_entry["family"] == bs.FAMILY_UFM:
-                        merged_devs[host]["role"] = f_entry["role"]
-                else:
-                    merged_devs[host] = f_entry
-            existing["devices"] = merged_devs
-            existing["ufm_cluster"] = fresh["ufm_cluster"]
-            doc = bs.reconcile_for_rerun(existing, config_mode=self.args.config_mode, now=now)
+            doc = bs.reconcile_for_rerun(
+                existing,
+                config_mode=self.args.config_mode,
+                ib_devices=ib_specs,
+                ufm_devices=ufm_specs,
+                device_identities=id_map,
+                target_versions=target_versions,
+                now=now,
+            )
             doc["run_id"] = self.run_id
         # Stage P3 precheck state in memory only; commit device-state.json only when --apply is confirmed!
         self.store = bs.BringupStateStore(self.project_dir, doc, persist=False)
@@ -833,10 +1028,20 @@ class BringupOrchestrator:
             if not prior_ok:
                 break
             if self.args.skip_upgrade or comp not in self.inventory.ib_upgrade_components:
-                cur_state = self.store.snapshot()["devices"][host]["stages"][comp]["state"]  # type: ignore[index]
-                if cur_state != self.bs.STATE_FINISHED:
+                cur_comp = self.store.snapshot()["devices"][host]["stages"][comp]  # type: ignore[index]
+                if cur_comp["state"] != self.bs.STATE_FINISHED or cur_comp.get("recheck_required"):
                     note = "skipped (--skip-upgrade)" if self.args.skip_upgrade else "not configured in 01-global.yaml"
-                    self.store.set_stage_state(host, comp, self.bs.STATE_FINISHED, reason=note, now=self._now_iso())
+                    ev_status = "skipped" if self.args.skip_upgrade else "not_configured"
+                    self.store.set_stage_state(
+                        host,
+                        comp,
+                        self.bs.STATE_FINISHED,
+                        reason=note,
+                        completed_target_version=None,
+                        verified_component_evidence={"status": ev_status},
+                        recheck_required=False,
+                        now=self._now_iso(),
+                    )
 
     @staticmethod
     def _snapshot_upgrade_run_dirs(upg_root: Path) -> dict[str, int]:
@@ -871,68 +1076,106 @@ class BringupOrchestrator:
                 if not hosts:
                     precheck_rc["ib"] = EXIT_OK
                     return
-                seq = self._next_seq()
-                log_dir = self.ibsw_mod.resolve_ibsw_log_dir(self.http_root, self.project_dir)
-                report_path = log_dir / f"bringup-{self.run_id}-precheck-{seq}.report.txt"
-                console_log = log_dir / f"bringup-{self.run_id}-initial_setup-precheck-{seq}.console.log"
-                creds = self.ibsw_mod.build_ibsw_initial_setup_credentials(
-                    ib_target_password=self.vault.ib_target_password,
-                    nvos_initial_password=self.vault.nvos_initial_password,
-                    jump_passwords=self.vault.jump_passwords,
-                )
-                inv = self.ibsw_mod.run_detached_child(
-                    lambda fd: self.ibsw_mod.build_initial_setup_command(
-                        http_root=self.http_root,
-                        project_dir=self.project_dir,
-                        devices=hosts,
+
+                snap0 = self.store.snapshot()
+                init_check_hosts: list[str] = []
+                ready_for_upg_plan: list[str] = []
+                for h in hosts:
+                    dev_entry = snap0["devices"][h]  # type: ignore[index]
+                    st_map = dev_entry["stages"]
+                    init_st = st_map["initial_setup"]
+                    if init_st["state"] != self.bs.STATE_FINISHED or init_st.get("recheck_required"):
+                        init_check_hosts.append(h)
+                    else:
+                        self._complete_unconfigured_ib_upgrades(h)
+                        if self.inventory.ib_upgrade_components and not self.args.skip_upgrade:
+                            latest_st = self.store.snapshot()["devices"][h]["stages"]  # type: ignore[index]
+                            if any(
+                                latest_st[c]["state"] != self.bs.STATE_FINISHED
+                                or latest_st[c].get("recheck_required")
+                                for c in self.inventory.ib_upgrade_components
+                            ):
+                                ready_for_upg_plan.append(h)
+
+                if init_check_hosts:
+                    seq = self._next_seq()
+                    log_dir = self.ibsw_mod.resolve_ibsw_log_dir(self.http_root, self.project_dir)
+                    report_path = log_dir / f"bringup-{self.run_id}-precheck-{seq}.report.txt"
+                    console_log = log_dir / f"bringup-{self.run_id}-initial_setup-precheck-{seq}.console.log"
+                    creds = self.ibsw_mod.build_ibsw_initial_setup_credentials(
+                        ib_target_password=self.vault.ib_target_password,
+                        nvos_initial_password=self.vault.nvos_initial_password,
+                        jump_passwords=self.vault.jump_passwords,
+                    )
+                    inv = self._run_child(
+                        lambda fd: self.ibsw_mod.build_initial_setup_command(
+                            http_root=self.http_root,
+                            project_dir=self.project_dir,
+                            devices=init_check_hosts,
+                            apply=False,
+                            config_mode=self.args.config_mode,
+                            report_path=report_path,
+                            credentials_fd=fd,
+                            direct_access=self.args.direct_access,
+                            ignore_cable_check=self.args.ignore_cable_check,
+                            connect_timeout=self.args.connect_timeout,
+                        ),
+                        cwd=self.http_root / "infiniband" / "bringup" / "xdr-initial-setup",
+                        console_log=console_log,
+                        credentials_payload=creds if creds else None,
+                        stop_event=self.stop_event,
+                        register_child=self._register_child,
+                    )
+                    self._log(f"P3 ib initial-setup check rc={inv.returncode} log={console_log}")
+                    batch = self.ibsw_mod.classify_initial_setup_run(
+                        requested_devices=init_check_hosts,
+                        returncode=inv.returncode,
+                        console_log=console_log,
+                        report_path=report_path,
                         apply=False,
                         config_mode=self.args.config_mode,
-                        report_path=report_path,
-                        credentials_fd=fd,
-                        direct_access=self.args.direct_access,
-                        ignore_cable_check=self.args.ignore_cable_check,
-                        connect_timeout=self.args.connect_timeout,
-                    ),
-                    cwd=self.http_root / "infiniband" / "bringup" / "xdr-initial-setup",
-                    console_log=console_log,
-                    credentials_payload=creds if creds else None,
-                    stop_event=self.stop_event,
-                    register_child=self._register_child,
-                )
-                self._log(f"P3 ib initial-setup check rc={inv.returncode} log={console_log}")
-                batch = self.ibsw_mod.classify_initial_setup_run(
-                    requested_devices=hosts,
-                    returncode=inv.returncode,
-                    console_log=console_log,
-                    report_path=report_path,
-                    apply=False,
-                    config_mode=self.args.config_mode,
-                    started_ns=inv.started_ns,
-                )
-                if batch.lock_busy:
-                    precheck_rc["ib"] = EXIT_LOCK_BUSY
-                    precheck_err["ib"] = "IB runtime lock is busy during P3 precheck"
-                    return
-                if batch.channel_input_error or any(o.auth_rejected for o in batch.outcomes.values()):
-                    precheck_rc["ib"] = EXIT_USAGE_OR_PRECHECK
-                    precheck_err["ib"] = "IB initial-setup precheck rejected credentials or inputs"
-                    return
+                        started_ns=inv.started_ns,
+                    )
+                    if batch.lock_busy:
+                        precheck_rc["ib"] = EXIT_LOCK_BUSY
+                        precheck_err["ib"] = "IB runtime lock is busy during P3 precheck"
+                        return
+                    if batch.channel_input_error or any(o.auth_rejected for o in batch.outcomes.values()):
+                        precheck_rc["ib"] = EXIT_USAGE_OR_PRECHECK
+                        precheck_err["ib"] = "IB initial-setup precheck rejected credentials or inputs"
+                        return
 
-                ready_for_upg_plan: list[str] = []
-                now = self._now_iso()
-                for host, out in batch.outcomes.items():
-                    last_rec = {"script": "initial-setup.py", "returncode": inv.returncode, "evidence": out.evidence_path, "console_log": str(console_log)}
-                    if out.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
-                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_FINISHED, reason=out.reason, mode=self.args.config_mode, last=last_rec, now=now)
-                        self._complete_unconfigured_ib_upgrades(host)
-                        if self.inventory.ib_upgrade_components and not self.args.skip_upgrade:
-                            ready_for_upg_plan.append(host)
-                    elif out.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
-                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_NOT_READY, reason=out.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, last=last_rec, now=now)
-                    elif out.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
-                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_MANUAL, reason=out.reason, last=last_rec, now=now)
-                    else:
-                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_READY, attempts=0, next_at=None, reason=out.reason, last=last_rec, now=now)
+                    now = self._now_iso()
+                    for host, out in batch.outcomes.items():
+                        last_rec = {"script": "initial-setup.py", "returncode": inv.returncode, "evidence": out.evidence_path, "console_log": str(console_log)}
+                        if out.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
+                            init_ev = {
+                                "script": "initial-setup.py",
+                                "category": out.category,
+                                "config_mode": self.args.config_mode,
+                                "evidence": out.evidence_path,
+                            }
+                            self.store.set_stage_state(
+                                host,
+                                "initial_setup",
+                                self.bs.STATE_FINISHED,
+                                reason=out.reason,
+                                mode=self.args.config_mode,
+                                last=last_rec,
+                                completed_target_version=None,
+                                verified_component_evidence=init_ev,
+                                recheck_required=False,
+                                now=now,
+                            )
+                            self._complete_unconfigured_ib_upgrades(host)
+                            if self.inventory.ib_upgrade_components and not self.args.skip_upgrade:
+                                ready_for_upg_plan.append(host)
+                        elif out.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
+                            self.store.set_stage_state(host, "initial_setup", self.bs.STATE_NOT_READY, reason=out.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, last=last_rec, now=now)
+                        elif out.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
+                            self.store.set_stage_state(host, "initial_setup", self.bs.STATE_MANUAL, reason=out.reason, last=last_rec, now=now)
+                        else:
+                            self.store.set_stage_state(host, "initial_setup", self.bs.STATE_READY, attempts=0, next_at=None, reason=out.reason, last=last_rec, now=now)
 
                 if ready_for_upg_plan and self.vault.switch_password:
                     seq2 = self._next_seq()
@@ -944,7 +1187,7 @@ class BringupOrchestrator:
                         scp_password=self.vault.scp_password,
                         jump_passwords=self.vault.jump_passwords,
                     )
-                    upg_inv = self.ibsw_mod.run_detached_child(
+                    upg_inv = self._run_child(
                         lambda fd: self.ibsw_mod.build_upgrade_command(
                             http_root=self.http_root,
                             project_dir=self.project_dir,
@@ -984,24 +1227,82 @@ class BringupOrchestrator:
                     for host, uout in upg_batch.outcomes.items():
                         comp_map = uout.extra.get("components") if isinstance(uout.extra, Mapping) else {}
                         comp_map = comp_map if isinstance(comp_map, Mapping) else {}
-                        first_active = self.inventory.ib_upgrade_components[0]
+                        cur_stages = self.store.snapshot()["devices"][host]["stages"]  # type: ignore[index]
+                        first_active = next(
+                            (
+                                c
+                                for c in self.inventory.ib_upgrade_components
+                                if cur_stages[c]["state"] != self.bs.STATE_FINISHED
+                                or cur_stages[c].get("recheck_required")
+                            ),
+                            self.inventory.ib_upgrade_components[0],
+                        )
                         if uout.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
-                            self.store.set_stage_state(host, first_active, self.bs.STATE_MANUAL, reason=uout.reason, now=now2)
+                            self.store.set_stage_state(host, first_active, self.bs.STATE_MANUAL, reason=uout.reason, recheck_required=False, now=now2)
                         elif uout.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
                             self.store.set_stage_state(host, first_active, self.bs.STATE_NOT_READY, reason=uout.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now2)
                         elif uout.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
                             for c in ("os", "bios", "cpld"):
-                                self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="already at target", now=now2)
+                                if c not in self.inventory.ib_upgrade_components:
+                                    self.store.set_stage_state(
+                                        host,
+                                        c,
+                                        self.bs.STATE_FINISHED,
+                                        reason="not configured in 01-global.yaml",
+                                        completed_target_version=None,
+                                        verified_component_evidence={"status": "not_configured"},
+                                        recheck_required=False,
+                                        now=now2,
+                                    )
+                                else:
+                                    tgt_v = self.inventory.ib_upgrade_targets.get(c)
+                                    c_info = comp_map.get(c, {})
+                                    self.store.set_stage_state(
+                                        host,
+                                        c,
+                                        self.bs.STATE_FINISHED,
+                                        reason="already at target",
+                                        completed_target_version=tgt_v,
+                                        verified_component_evidence=self._build_ib_upgrade_evidence(
+                                            c, uout, c_info if isinstance(c_info, Mapping) else None, expected_target=tgt_v
+                                        ),
+                                        recheck_required=False,
+                                        now=now2,
+                                    )
                         else:
                             for c in ("os", "bios", "cpld"):
                                 if c not in self.inventory.ib_upgrade_components:
-                                    self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="not configured in 01-global.yaml", now=now2)
+                                    self.store.set_stage_state(
+                                        host,
+                                        c,
+                                        self.bs.STATE_FINISHED,
+                                        reason="not configured in 01-global.yaml",
+                                        completed_target_version=None,
+                                        verified_component_evidence={"status": "not_configured"},
+                                        recheck_required=False,
+                                        now=now2,
+                                    )
+                                    continue
+                                latest_c = self.store.snapshot()["devices"][host]["stages"][c]  # type: ignore[index]
+                                if latest_c["state"] == self.bs.STATE_FINISHED and not latest_c.get("recheck_required"):
                                     continue
                                 c_info = comp_map.get(c, {})
                                 if isinstance(c_info, Mapping) and c_info.get("result") == "AT_TARGET":
-                                    self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="already at target", now=now2)
+                                    tgt_v = self.inventory.ib_upgrade_targets.get(c)
+                                    self.store.set_stage_state(
+                                        host,
+                                        c,
+                                        self.bs.STATE_FINISHED,
+                                        reason="already at target",
+                                        completed_target_version=tgt_v,
+                                        verified_component_evidence=self._build_ib_upgrade_evidence(
+                                            c, uout, c_info, expected_target=tgt_v
+                                        ),
+                                        recheck_required=False,
+                                        now=now2,
+                                    )
                                 else:
-                                    self.store.set_stage_state(host, c, self.bs.STATE_READY, reason=uout.reason, now=now2)
+                                    self.store.set_stage_state(host, c, self.bs.STATE_READY, reason=uout.reason, recheck_required=False, now=now2)
                                     break
                 precheck_rc["ib"] = EXIT_OK
             except BaseException as exc:
@@ -1015,6 +1316,10 @@ class BringupOrchestrator:
                 if not hosts:
                     precheck_rc["ufm"] = EXIT_OK
                     return
+                snap_u0 = self.store.snapshot()
+                if all(self.bs.is_device_completed(snap_u0["devices"][h]) for h in hosts):  # type: ignore[index]
+                    precheck_rc["ufm"] = EXIT_OK
+                    return
                 assert self.vault.ufm_root_password is not None
                 seq = self._next_seq()
                 explicit_input, logs_dir = self.ufm_mod.resolve_ufm_input_and_logs(self.http_root, self.project_dir)
@@ -1025,7 +1330,7 @@ class BringupOrchestrator:
                     ufm_factory_password=self.vault.ufm_factory_password,
                     jump_passwords=self.vault.jump_passwords,
                 )
-                inv = self.ibsw_mod.run_detached_child(
+                inv = self._run_child(
                     lambda fd: self.ufm_mod.build_ufm_command(
                         http_root=self.http_root,
                         project_dir=self.project_dir,
@@ -1068,34 +1373,127 @@ class BringupOrchestrator:
                 self.ufm_ha_reason = "skipped (--skip-ha)" if self.args.skip_ha else batch.ha_reason
                 now = self._now_iso()
                 for host, nres in batch.nodes.items():
+                    cur_u = self.store.snapshot()["devices"][host]["stages"]  # type: ignore[index]
+                    cfg_settled = (
+                        cur_u["config"]["state"] == self.bs.STATE_FINISHED
+                        and not cur_u["config"].get("recheck_required")
+                    )
+                    upg_settled = (
+                        cur_u["upgrade"]["state"] == self.bs.STATE_FINISHED
+                        and not cur_u["upgrade"].get("recheck_required")
+                    )
                     cfg = nres.config
                     upg = nres.upgrade
-                    if cfg.disposition == self.ufm_mod.DISPOSITION_NOT_READY:
-                        self.store.set_stage_state(host, "config", self.bs.STATE_NOT_READY, reason=cfg.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now)
-                    elif cfg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
-                        self.store.set_stage_state(host, "config", self.bs.STATE_MANUAL, reason=cfg.reason, now=now)
-                    elif cfg.disposition == self.ufm_mod.DISPOSITION_READY:
-                        self.store.set_stage_state(host, "config", self.bs.STATE_READY, attempts=0, next_at=None, reason=cfg.reason, now=now)
-                    else:
-                        self.store.set_stage_state(host, "config", self.bs.STATE_FINISHED, reason=cfg.reason, now=now)
+                    if not cfg_settled:
+                        if cfg.disposition == self.ufm_mod.DISPOSITION_NOT_READY:
+                            self.store.set_stage_state(host, "config", self.bs.STATE_NOT_READY, reason=cfg.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now)
+                            continue
+                        if cfg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
+                            self.store.set_stage_state(host, "config", self.bs.STATE_MANUAL, reason=cfg.reason, now=now)
+                            continue
+                        if cfg.disposition == self.ufm_mod.DISPOSITION_READY:
+                            self.store.set_stage_state(host, "config", self.bs.STATE_READY, attempts=0, next_at=None, reason=cfg.reason, now=now)
+                            continue
+                        self.store.set_stage_state(
+                            host,
+                            "config",
+                            self.bs.STATE_FINISHED,
+                            reason=cfg.reason,
+                            completed_target_version=None,
+                            verified_component_evidence={
+                                "script": "ufm-setup-upgrade.py",
+                                "stage": "config",
+                                "category": cfg.category,
+                                "evidence": cfg.evidence_path,
+                            },
+                            recheck_required=False,
+                            now=now,
+                        )
+                    if not upg_settled:
                         if self.args.skip_upgrade or upg.disposition == self.ufm_mod.DISPOSITION_FINISHED:
                             note = "skipped (--skip-upgrade)" if self.args.skip_upgrade else upg.reason
-                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_FINISHED, reason=note, now=now)
+                            ufm_ver = None if self.args.skip_upgrade else self.inventory.ufm_upgrade_target
+                            ufm_ev = (
+                                {"status": "skipped"}
+                                if self.args.skip_upgrade
+                                else {
+                                    "script": "ufm-setup-upgrade.py",
+                                    "stage": "upgrade",
+                                    "category": upg.category,
+                                    "target": ufm_ver or "",
+                                    "evidence": upg.evidence_path,
+                                }
+                            )
+                            self.store.set_stage_state(
+                                host,
+                                "upgrade",
+                                self.bs.STATE_FINISHED,
+                                reason=note,
+                                completed_target_version=ufm_ver,
+                                verified_component_evidence=ufm_ev,
+                                recheck_required=False,
+                                now=now,
+                            )
                         elif upg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
-                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_MANUAL, reason=upg.reason, now=now)
+                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_MANUAL, reason=upg.reason, recheck_required=False, now=now)
                         else:
-                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_READY, attempts=0, next_at=None, reason=upg.reason, now=now)
+                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_READY, attempts=0, next_at=None, reason=upg.reason, recheck_required=False, now=now)
 
                 snap = self.store.snapshot()
                 if snap["ufm_cluster"]["mode"] == "ha":  # type: ignore[index]
+                    ufm_pair = [
+                        h for h, e in snap["devices"].items()  # type: ignore[union-attr]
+                        if e["family"] == "ufm"
+                    ]
+                    both_pre_ha_done = len(ufm_pair) == 2 and all(
+                        snap["devices"][h]["stages"]["config"]["state"] == self.bs.STATE_FINISHED  # type: ignore[index]
+                        and snap["devices"][h]["stages"]["upgrade"]["state"] == self.bs.STATE_FINISHED  # type: ignore[index]
+                        for h in ufm_pair
+                    )
                     ha_ready = self.store.ready_devices("ufm", "ha", now=now)
+                    ha_recheck = [
+                        h for h in ufm_pair
+                        if snap["devices"][h]["stages"]["ha"]["state"] == self.bs.STATE_FINISHED  # type: ignore[index]
+                        and snap["devices"][h]["stages"]["ha"].get("recheck_required")  # type: ignore[index]
+                    ]
                     if len(ha_ready) == 2:
                         if self.ufm_ha_subcommand == "skip":
                             for h in ha_ready:
-                                self.store.set_stage_state(h, "ha", self.bs.STATE_FINISHED, reason=self.ufm_ha_reason or "HA skipped", now=now)
+                                self.store.set_stage_state(
+                                    h,
+                                    "ha",
+                                    self.bs.STATE_FINISHED,
+                                    reason=self.ufm_ha_reason or "HA skipped",
+                                    verified_component_evidence={"script": "ufm-setup-upgrade.py", "stage": "ha", "subcommand": "skip"},
+                                    recheck_required=False,
+                                    now=now,
+                                )
                         elif self.ufm_ha_subcommand == "manual":
                             for h in ha_ready:
-                                self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", now=now)
+                                self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", recheck_required=False, now=now)
+                    elif both_pre_ha_done and ha_recheck:
+                        if self.ufm_ha_subcommand in {"skip", "ha-post-config"}:
+                            for h in ufm_pair:
+                                self.store.set_stage_state(
+                                    h,
+                                    "ha",
+                                    self.bs.STATE_FINISHED,
+                                    reason=self.ufm_ha_reason or "HA verified",
+                                    verified_component_evidence={
+                                        "script": "ufm-setup-upgrade.py",
+                                        "stage": "ha",
+                                        "subcommand": self.ufm_ha_subcommand,
+                                        "evidence": batch.evidence_path,
+                                    },
+                                    recheck_required=False,
+                                    now=now,
+                                )
+                        elif self.ufm_ha_subcommand == "manual":
+                            for h in ufm_pair:
+                                self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", recheck_required=False, now=now)
+                        else:
+                            for h in ufm_pair:
+                                self.store.set_stage_state(h, "ha", self.bs.STATE_READY, reason=self.ufm_ha_reason or "HA setup required", recheck_required=False, now=now)
                 precheck_rc["ufm"] = EXIT_OK
             except BaseException as exc:
                 self._log(f"P3 ufm precheck exception: {type(exc).__name__}: {exc}")
@@ -1172,7 +1570,50 @@ class BringupOrchestrator:
 
         if disp == self.ibsw_mod.DISPOSITION_FINISHED:
             mode_arg = self.args.config_mode if stage == "initial_setup" else None
-            self.store.set_stage_state(host, stage, self.bs.STATE_FINISHED, reason=outcome.reason, mode=mode_arg, last=last_rec, now=now)
+            completed_ver: str | None = None
+            comp_ev: dict[str, object]
+            if stage in {"os", "bios", "cpld"}:
+                completed_ver = self.inventory.ib_upgrade_targets.get(stage)
+                comp_map = (
+                    outcome.extra.get("components")
+                    if isinstance(getattr(outcome, "extra", None), Mapping)
+                    else None
+                )
+                c_entry = comp_map.get(stage) if isinstance(comp_map, Mapping) else None
+                comp_ev = self._build_ib_upgrade_evidence(
+                    stage,
+                    outcome,
+                    c_entry if isinstance(c_entry, Mapping) else None,
+                    expected_target=completed_ver,
+                )
+            elif stage == "upgrade":
+                completed_ver = None if self.args.skip_upgrade else self.inventory.ufm_upgrade_target
+                comp_ev = {
+                    "script": script_name,
+                    "stage": stage,
+                    "category": outcome.category,
+                    "target": completed_ver or "",
+                    "evidence": outcome.evidence_path,
+                }
+            else:
+                comp_ev = {
+                    "script": script_name,
+                    "stage": stage,
+                    "category": outcome.category,
+                    "evidence": outcome.evidence_path,
+                }
+            self.store.set_stage_state(
+                host,
+                stage,
+                self.bs.STATE_FINISHED,
+                reason=outcome.reason,
+                mode=mode_arg,
+                last=last_rec,
+                completed_target_version=completed_ver,
+                verified_component_evidence=comp_ev,
+                recheck_required=False,
+                now=now,
+            )
             if stage == "initial_setup":
                 self._complete_unconfigured_ib_upgrades(host)
             return False
@@ -1257,7 +1698,7 @@ class BringupOrchestrator:
                 for h in acquired:
                     self.store.set_stage_state(h, "initial_setup", self.bs.STATE_IN_PROGRESS, reason="running initial-setup", now=self._now_iso())
                 if acquired:
-                    inv = self.ibsw_mod.run_detached_child(
+                    inv = self._run_child(
                         lambda fd, _devs=acquired: self.ibsw_mod.build_initial_setup_command(
                             http_root=self.http_root,
                             project_dir=self.project_dir,
@@ -1355,7 +1796,7 @@ class BringupOrchestrator:
                     for h in acquired_comp:
                         self.store.set_stage_state(h, comp, self.bs.STATE_IN_PROGRESS, reason=f"upgrading {comp}", now=self._now_iso())
                     if acquired_comp:
-                        inv = self.ibsw_mod.run_detached_child(
+                        inv = self._run_child(
                             lambda fd, _c=comp, _devs=acquired_comp: self.ibsw_mod.build_upgrade_command(
                                 http_root=self.http_root,
                                 project_dir=self.project_dir,
@@ -1450,7 +1891,7 @@ class BringupOrchestrator:
                 ufm_factory_password=self.vault.ufm_factory_password,
                 jump_passwords=self.vault.jump_passwords,
             )
-            inv = self.ibsw_mod.run_detached_child(
+            inv = self._run_child(
                 lambda fd: self.ufm_mod.build_ufm_command(
                     http_root=self.http_root,
                     project_dir=self.project_dir,
@@ -1490,7 +1931,16 @@ class BringupOrchestrator:
                 snap_h = self.store.snapshot()["devices"][h]["stages"]  # type: ignore[index]
                 if snap_h["config"]["state"] == self.bs.STATE_FINISHED:
                     if self.args.skip_upgrade:
-                        self.store.set_stage_state(h, "upgrade", self.bs.STATE_FINISHED, reason="skipped (--skip-upgrade)", now=self._now_iso())
+                        self.store.set_stage_state(
+                            h,
+                            "upgrade",
+                            self.bs.STATE_FINISHED,
+                            reason="skipped (--skip-upgrade)",
+                            completed_target_version=None,
+                            verified_component_evidence={"status": "skipped"},
+                            recheck_required=False,
+                            now=self._now_iso(),
+                        )
                     elif self._apply_stage_outcome(h, "upgrade", nres.upgrade, console_log=console_log, script_name="ufm-setup-upgrade.py", returncode=inv.returncode):
                         short_retry = True
             if short_retry and not self.stop_event.is_set():
@@ -1510,11 +1960,19 @@ class BringupOrchestrator:
                 break
             if self.args.skip_ha or self.ufm_ha_subcommand == "skip":
                 for h in ha_ready:
-                    self.store.set_stage_state(h, "ha", self.bs.STATE_FINISHED, reason=self.ufm_ha_reason or "HA skipped", now=self._now_iso())
+                    self.store.set_stage_state(
+                        h,
+                        "ha",
+                        self.bs.STATE_FINISHED,
+                        reason=self.ufm_ha_reason or "HA skipped",
+                        verified_component_evidence={"script": "ufm-setup-upgrade.py", "stage": "ha", "subcommand": "skip"},
+                        recheck_required=False,
+                        now=self._now_iso(),
+                    )
                 break
             if self.ufm_ha_subcommand == "manual":
                 for h in ha_ready:
-                    self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", now=self._now_iso())
+                    self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", recheck_required=False, now=self._now_iso())
                 break
             subcmd = self.ufm_ha_subcommand
             seq = self._next_seq()
@@ -1526,7 +1984,7 @@ class BringupOrchestrator:
                 ufm_root_password=self.vault.ufm_root_password,
                 jump_passwords=self.vault.jump_passwords,
             )
-            inv = self.ibsw_mod.run_detached_child(
+            inv = self._run_child(
                 lambda fd: self.ufm_mod.build_ufm_command(
                     http_root=self.http_root,
                     project_dir=self.project_dir,
@@ -1580,10 +2038,34 @@ class BringupOrchestrator:
             if self.stop_event.is_set():
                 return
             now_val = self.clock_fn()
-            ready_hosts = [
-                *self.store.ready_devices("ib", "collect", now=now_val),
-                *self.store.ready_devices("ufm", "collect", now=now_val),
-            ]
+            snap_col = self.store.snapshot()
+            recheck_col_hosts: list[str] = []
+            for h, e in snap_col["devices"].items():  # type: ignore[union-attr]
+                if not e.get("in_scope", True):
+                    continue
+                fam = str(e["family"])
+                priors = self.bs.FAMILY_STAGES[fam][:-1]
+                st_map = e["stages"]
+                if (
+                    all(
+                        st_map[p]["state"] == self.bs.STATE_FINISHED
+                        and not st_map[p].get("recheck_required")
+                        for p in priors
+                    )
+                    and st_map["collect"]["state"] == self.bs.STATE_FINISHED
+                    and st_map["collect"].get("recheck_required")
+                ):
+                    recheck_col_hosts.append(h)
+
+            ready_hosts = list(
+                dict.fromkeys(
+                    [
+                        *self.store.ready_devices("ib", "collect", now=now_val),
+                        *self.store.ready_devices("ufm", "collect", now=now_val),
+                        *recheck_col_hosts,
+                    ]
+                )
+            )
             if not ready_hosts:
                 break
             seq = self._next_seq()
@@ -1596,7 +2078,7 @@ class BringupOrchestrator:
                 and not os.environ.get("HTTP_ZTP_ASKPASS_TMPDIR")
             )
             col_creds = {"switch_password": self.vault.switch_password} if can_pass_fd else None
-            inv = self.ibsw_mod.run_detached_child(
+            inv = self._run_child(
                 lambda fd: self.ibsw_mod.build_collect_command(
                     http_root=self.http_root,
                     devices=ready_hosts,
@@ -1654,7 +2136,7 @@ class BringupOrchestrator:
                 nvos_initial_password=self.vault.nvos_initial_password,
                 jump_passwords=self.vault.jump_passwords,
             )
-            inv = self.ibsw_mod.run_detached_child(
+            inv = self._run_child(
                 lambda fd: self.ibsw_mod.build_initial_setup_command(
                     http_root=self.http_root, project_dir=self.project_dir, devices=ib_due,
                     apply=False, config_mode=self.args.config_mode, report_path=rep, credentials_fd=fd,
@@ -1684,7 +2166,7 @@ class BringupOrchestrator:
                 command="check", ufm_root_password=self.vault.ufm_root_password,
                 ufm_factory_password=self.vault.ufm_factory_password, jump_passwords=self.vault.jump_passwords,
             )
-            inv = self.ibsw_mod.run_detached_child(
+            inv = self._run_child(
                 lambda fd: self.ufm_mod.build_ufm_command(
                     http_root=self.http_root, project_dir=self.project_dir, command="check",
                     nodes=ufm_due, apply=False, credentials_fd=fd, explicit_input_dir=exp_in,
@@ -1917,6 +2399,12 @@ def run_bringup(
         return EXIT_USAGE_OR_PRECHECK
 
     if args.status:
+        _install_trace_quiet(
+            entry_path or __file__,
+            argv,
+            project_dir=project_dir,
+            http_root=root,
+        )
         return _run_status_mode(project_dir, json_output=args.json_output)
 
     from tools import bringup_state
@@ -1938,6 +2426,13 @@ def run_bringup(
         return operator_identity.run_as_operator(
             resolution.operator, str(_RESOLVED_FILE), raw_argv, pass_fds=pass_fds
         )
+
+    _install_trace_quiet(
+        entry_path or __file__,
+        argv,
+        project_dir=project_dir,
+        http_root=root,
+    )
 
     with ExitStack() as stack:
         try:

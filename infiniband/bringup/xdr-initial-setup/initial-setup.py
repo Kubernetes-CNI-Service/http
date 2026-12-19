@@ -12832,6 +12832,20 @@ def main(*, method_cycle=None) -> int:
     )
     if args.direct_access is not None and args.execution_mode == "ethernet":
         raise SetupError("--direct-access is not allowed with --execution-mode ethernet")
+    try:
+        raw_av = list(sys.argv) if sys.argv else [__file__]
+        head_av = raw_av[1 : raw_av.index("--")] if "--" in raw_av[1:] else raw_av[1:]
+        if not any(tok in {"-h", "--help", "--version"} for tok in head_av):
+            try:
+                from tools import exec_trace as _et
+            except Exception:
+                import exec_trace as _et  # type: ignore[no-redef]
+            if "unittest" not in sys.modules or _et.resolve_trace_policy(
+                project_dir=project, caller_file=__file__
+            ).get("mode") != "off":
+                _et.install_entrypoint_trace(__file__, raw_av, project_dir=project)
+    except Exception:
+        pass
     # Module layout selects code authority, not the physical execution role.
     # Resolve auto before any output. A cache supplies only already-qualified
     # source targets here; the original profile admission below still applies.
