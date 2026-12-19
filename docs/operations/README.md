@@ -46,8 +46,11 @@ Basic HTTP 只允许位于隔离、ACL 保护的可信管理网。
 | 目标 | Native/systemd | 通用 Docker（`host-tools/deploy.sh`） |
 |---|---|---|
 | 输入静态体检 / 全局体检 | `01-a-setup.py --validate <project>` / `tools/http-doctor.py` | `01-a-setup.py --validate <project>` / `deploy.sh status` |
-| 预检 | `11-load.py --dry-run --host-role=management-server ...` | `deploy.sh health` |
+| 变更影响面预览 / 预检 | `11-load.py --diff -p <project>` / `11-load.py --dry-run --host-role=management-server ...` | `deploy.sh health` |
 | 首次启动与激活 | `11-load.py --host-role=management-server --start-services ...` | `deploy.sh up --project-dir <dir>` → `deploy.sh load --start-services` |
+| 2 秒免 `sudo` 拓扑与验证热刷新 | `tools/topology_refresh.py -p <project>`（或 `11-load.py --refresh-topology`） | 容器或宿主对项目执行 `tools/topology_refresh.py -p <project>` |
+| DOA / RMA 换机五步幂等清障 | `sudo python3 tools/device_lifecycle.py replace --devices <expr> -p <project> --apply` | 容器内受控执行 `device_lifecycle.py`（或重跑 `deploy.sh load`） |
+| 脚本运行自证黑匣子 | `tools/exec_trace.py on \| off \| status \| report \| export [--anonymize]` | 同左（默认输出至 `<project>/99-output-trace/`，`0700`） |
 | Native 现场轻量热修 | `sudo python3 tools/hotfix.py <文件...> -p <project>` | 重建或替换同版通用镜像后重新 `up` + `load` |
 | 项目全景备份 / 结项封存 | `sudo python3 tools/tar-for-download.py [-p <project>] [--stop-services]` | `deploy.sh archive [--stop-services] [-o <path>]` |
 | 健康与状态 | `tools/http-doctor.py --json` / `run_vm_validation.py --full-systemd ...` | `deploy.sh health --require-active` / `deploy.sh status --json` |

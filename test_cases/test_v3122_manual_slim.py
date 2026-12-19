@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
-"""v3.1.22 WT-22-4A contracts: REQ14 user-manual.html -80% slimming, search highlight, docs/ cleanup & .22 REAL_ENVIRONMENT cards.
+"""v3.1.22 / v3.1.23 manual, search highlight, docs/ & REAL_ENVIRONMENT contracts (DOC-RETIRE aligned).
 
 Independently verifies:
-  1. `user-manual.html` byte size is reduced by >= 75% (~80% target) vs v3.1.21 (1,936,734 bytes).
-  2. Chapter 3 (`data-script-reference`) contains ZERO `test_cases/test_*.py` modules, ZERO internal
-     private library modules, ZERO `Finished-projects`, and ZERO v3.1.22 retired scripts (`sync-code`,
-     `tar-for-upload`, `finish-project`, `infra/docker/*`, etc.).
-  3. All active operator CLIs + new v3.1.22 entrypoints (`host-tools/deploy.sh`, `tools/hotfix.py`,
-     `tools/http-doctor.py`, `tools/bcm-device-sync.py`, `nvlink/bringup/nmx-setup/nmx-setup.py`,
-     `monitor/collector-cron.py`, `tools/tar-for-download.py`, `tools/import-from-download.py`) are
-     documented with real `cli_args` / parser options, `--branch` Cumulus vs NVOS differentiation,
-     and zero hidden `argparse.SUPPRESS` or retired `-v`/`--verbose` flags.
-  4. The ~40-line card-level `<details>` search filter + auto-expand + `<mark>` highlight JS in
+  1. `user-manual.html` byte size remains slimmed (>= 75% reduction vs v3.1.21 1,936,734 bytes) and
+     legacy generators (`update-user-manual.py`, `update-root-readme.py`, `user_manual_contract.json`) are retired.
+  2. `user-manual.html` contains ZERO `test_cases/` references, ZERO internal `_*.py` or private library
+     modules, ZERO `Finished-projects`, and ZERO retired v3.1.22 / v3.1.23 scripts.
+  3. All active operator CLIs (incl. v3.1.23 `tools/exec_trace.py`, `tools/topology_refresh.py`,
+     `tools/device_lifecycle.py`, `11-load.py --diff/--expected-input-digest/--refresh-topology/--replace-device`)
+     and all 6 v3.1.23 architectural sections are documented with real `cli_args` options.
+  4. The client-side card-level `<details>` search filter + auto-expand + `<mark>` highlight JS in
      `user-manual.html` executes cleanly under Node (`v24.24.0`).
-  5. `python3 -B tools/update-user-manual.py --check` exits 0 with zero mutations.
-  6. `docs/` has retired `docs/deployment/BUNDLE_WORKFLOWS.md`, zero broken relative links,
-     `FB8/FB9-N5` 0700 private migration dir & `chown -R` hardening, and the v3.1.22 generic
-     Ubuntu 24.04 Docker `host-tools/deploy.sh` workflow.
-  7. `test_cases/REAL_ENVIRONMENT.md` aligns the 22-column (`分类` + 21 cols) XLSX card title/prose
-     and registers all 7 v3.1.22 field validation cards per `test_cases/CASE_TEMPLATE.md`.
+  5. `docs/` has zero broken relative links, zero retired generator references, `FB8/FB9-N5` 0700 migration
+     hardening, and the Ubuntu 24.04 Docker `host-tools/deploy.sh` workflow.
+  6. `test_cases/REAL_ENVIRONMENT.md` aligns the 22-column (`分类` + 21 cols) XLSX card, enriches
+     `TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001` with `FB10` `K4`–`K9`, and registers all 7 v3.1.22 +
+     3 v3.1.23 field validation cards per `test_cases/CASE_TEMPLATE.md`.
 """
 
 from __future__ import annotations
@@ -30,20 +27,22 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
+import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 MANUAL_PATH = ROOT / "user-manual.html"
-UPDATER_PATH = ROOT / "tools/update-user-manual.py"
 DOCS_ROOT = ROOT / "docs"
 REAL_ENV_PATH = ROOT / "test_cases/REAL_ENVIRONMENT.md"
 
 # Frozen v3.1.21 baseline byte size of `user-manual.html` at base commit 999eab1.
 V3121_MANUAL_BYTES = 1_936_734
 
-RETIRED_V3122_SCRIPTS = (
+RETIRED_SCRIPTS = (
+    "tools/update-user-manual.py",
+    "tools/update-root-readme.py",
+    "test_cases/user_manual_contract.json",
     "tools/sync-code.py",
     "tools/tar-for-upload.py",
     "tools/deploy-upload-archive.py",
@@ -92,6 +91,9 @@ REQUIRED_OPERATOR_CLIS = (
     "DAY0-Prepare/12-ztp-monitor.py",
     "DAY0-Prepare/13-unload.py",
     "host-tools/deploy.sh",
+    "tools/exec_trace.py",
+    "tools/topology_refresh.py",
+    "tools/device_lifecycle.py",
     "tools/hotfix.py",
     "tools/http-doctor.py",
     "tools/bcm-device-sync.py",
@@ -131,9 +133,6 @@ REQUIRED_OPERATOR_CLIS = (
     "ztp/config/nvos/template/P2P/p2p-to-validation.py",
     "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
     "ztp/optimize/feedback.py",
-    "test_cases/run_related_tests.py",
-    "test_cases/run_vm_validation.py",
-    "test_cases/audit_public_tree.py",
 )
 
 REQUIRED_V3122_REAL_ENV_CARDS = (
@@ -146,6 +145,12 @@ REQUIRED_V3122_REAL_ENV_CARDS = (
     "TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001",
 )
 
+REQUIRED_V3123_REAL_ENV_CARDS = (
+    "TC-REAL-V3123-EXEC-TRACE-AND-DOCTOR-BUDGET-001",
+    "TC-REAL-V3123-INFLIGHT-REFRESH-DHCP-AUDIT-AND-RMA-001",
+    "TC-REAL-V3123-UFM-OBS-ARCHIVE-AND-UNHEALTHY-PORT-UI-001",
+)
+
 
 def _find_node_binary() -> str:
     preferred = Path("/Applications/Codex.app/Contents/Resources/node")
@@ -154,7 +159,7 @@ def _find_node_binary() -> str:
     found = shutil.which("node")
     if found:
         return found
-    raise RuntimeError("Node.js runtime not found; pass /Applications/Codex.app/Contents/Resources on PATH")
+    raise RuntimeError("Node.js runtime not found; pass /tmp/v3122-node-bin or Codex node on PATH")
 
 
 def _extract_script_cards(manual_html: str) -> dict[str, str]:
@@ -185,14 +190,17 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             f"got {actual_bytes}B ({reduction:.1%})",
         )
 
-    def test_chapter3_excludes_unit_tests_internal_libs_and_retired_scripts(self) -> None:
-        test_cards = [p for p in self.cards if p.startswith("test_cases/test_")]
-        self.assertEqual([], test_cards, "test_cases/test_*.py must not appear in Ch. 3")
+    def test_excludes_test_cases_internal_libs_and_retired_scripts(self) -> None:
+        self.assertNotIn("test_cases/", self.manual_text, "test_cases/ must not appear in user-manual.html")
+        self.assertIsNone(
+            re.search(r"(?<![A-Za-z0-9_-])_[A-Za-z0-9_]+\.py\b", self.manual_text),
+            "internal _*.py modules must not appear in user-manual.html",
+        )
 
         spx_vendored = [p for p in self.cards if p.startswith("ztp/tools/spx_config/")]
-        self.assertEqual([], spx_vendored, "vendored spx_config modules must not bloat Ch. 3")
+        self.assertEqual([], spx_vendored, "vendored spx_config modules must not bloat CLI cards")
 
-        for retired in RETIRED_V3122_SCRIPTS:
+        for retired in RETIRED_SCRIPTS:
             with self.subTest(retired=retired):
                 self.assertNotIn(retired, self.cards)
                 self.assertNotIn(f'data-file-path="{retired}"', self.manual_text)
@@ -220,9 +228,11 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             self.assertIsNotNone(m, rel)
             return m.group(1)
 
-        # Verify real cli_args / subcommand options and absence of hidden/retired flags
         expected_flags = {
             "host-tools/deploy.sh": ("--project-dir", "--deployment-scope", "--stop-services", "--json"),
+            "tools/exec_trace.py": ("on", "off", "status", "report", "export", "--mode", "--anonymize", "-p", "--project", "--json"),
+            "tools/topology_refresh.py": ("-p", "--project", "--scope", "--json"),
+            "tools/device_lifecycle.py": ("replace", "--devices", "-p", "--project", "--plan", "--apply", "--reset-state", "-y", "--yes", "--json"),
             "tools/hotfix.py": ("-p", "--project", "-y", "--yes"),
             "tools/http-doctor.py": ("-p", "--project", "--json"),
             "tools/bcm-device-sync.py": ("-p", "--project", "--project-dir", "--from-file", "--json"),
@@ -230,7 +240,10 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             "monitor/collector-cron.py": ("--scope", "--device-type", "--devices"),
             "tools/tar-for-download.py": ("-p", "--project", "--stop-services", "-o", "--output", "--overwrite"),
             "DAY0-Prepare/01-a-setup.py": ("--validate", "-p", "--project", "--allow-validation-warnings", "--json"),
-            "DAY0-Prepare/11-load.py": ("-p", "--project", "--deployment-scope", "--ztp-monitor-scope", "--import-network"),
+            "DAY0-Prepare/11-load.py": (
+                "-p", "--project", "--deployment-scope", "--ztp-monitor-scope", "--import-network",
+                "--diff", "--expected-input-digest", "--refresh-topology", "--replace-device",
+            ),
             "DAY0-Prepare/12-ztp-monitor.py": ("-p", "--project", "--scope", "--devices", "--connect-timeout", "--since-minutes"),
         }
         for rel, flags in expected_flags.items():
@@ -246,7 +259,6 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
         self.assertNotIn("--type", card_params("host-tools/deploy.sh"))
         self.assertNotIn("--force", card_params("host-tools/deploy.sh"))
 
-        # Cumulus vs NVOS `--branch` differentiation on 90-c2-generate_configs.py
         eth_90c2 = card_params("ztp/config/cumulus/template/90-c2-generate_configs.py")
         nvos_90c2 = card_params("ztp/config/nvos/template/90-c2-generate_configs.py")
         self.assertIn("--verify", eth_90c2)
@@ -254,26 +266,57 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
         self.assertIn("--deployment-scope", nvos_90c2)
         self.assertNotIn("--verify", nvos_90c2)
 
-    def test_update_user_manual_check_exits_zero(self) -> None:
-        res = subprocess.run(
-            [sys.executable, "-B", str(UPDATER_PATH), "--check"],
-            cwd=ROOT,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+    def test_v3123_doc_retire_and_six_pillar_architecture_coverage(self) -> None:
+        for retired in ("tools/update-user-manual.py", "tools/update-root-readme.py", "test_cases/user_manual_contract.json"):
+            self.assertFalse((ROOT / retired).exists(), f"{retired} must be retired in v3.1.23")
+
+        plain = html.unescape(self.manual_text)
+        required_v3123_topics = (
+            "v3.1.23",
+            "/home/<operator>/http",
+            "host-tools/deploy.sh",
+            "--require-manifest",
+            "runtime-env.json",
+            "yaml-file",
+            "fabricstudio",
+            "execution-trace",
+            "ufm.rest",
+            "hostname,sn,type,template,eth0_ip",
+            "Generator Name",
+            "04-host-interfaces.csv",
+            "Intra-Rack",
+            "--expected-input-digest",
+            "--refresh-topology",
+            "--replace-device",
+            "dhcp_lease_audit.py",
+            "ztp_event_timeline.py",
+            "yaml_sha256",
+            "schema_version: 2",
+            "BIOS_AUTO",
+            "[CONFIG-DRIFT-NOTICE]",
+            "replace-journal.json",
+            "storage_budget.py",
+            "st_blocks",
+            "--anonymize",
+            "[ETH0-MAC-MISMATCH]",
+            "[SN-MISMATCH]",
+            "[HOSTNAME-MISMATCH]",
+            "Unhealthy Port",
+            "Bad Signal",
+            "Fix_Group",
+            "Suggested_Action",
+            "cabletracker-v3.0",
         )
-        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
-        self.assertIn("current", res.stdout)
+        for topic in required_v3123_topics:
+            with self.subTest(topic=topic):
+                self.assertIn(topic, plain)
 
     def test_card_level_search_and_mark_highlight_js_under_node(self) -> None:
         node_bin = _find_node_binary()
         script_match = re.search(r"<script>\s*(.*?)\s*</script>", self.manual_text, flags=re.DOTALL)
         self.assertIsNotNone(script_match, "missing inline <script> in user-manual.html")
         inline_js = script_match.group(1)
-        self.assertIn("<mark", inline_js.lower() + " <mark")
-        self.assertIn("createElement(\"mark\")", inline_js)
+        self.assertIn('createElement("mark")', inline_js)
 
         harness = r"""
 const fs = require("fs");
@@ -471,37 +514,24 @@ class FakeElement {
 }
 
 const body = new FakeElement("body");
-const selector = new FakeElement("select", "manual-version");
 const search = new FakeElement("input", "manual-search");
 const toc = new FakeElement("ul", "page-toc");
 const empty = new FakeElement("div", "empty-search");
 const previous = new FakeElement("button", "previous-chapter");
 const next = new FakeElement("button", "next-chapter");
-[selector, search, toc, empty, previous, next].forEach(el => body.appendChild(el));
+[search, toc, empty, previous, next].forEach(el => body.appendChild(el));
 
-["v1", "v2", "v3-dev"].forEach(ver => {
-  const tree = new FakeElement("ol", `tree-${ver}`, { className: "chapter-tree", dataset: { versionNav: ver } });
-  const li = new FakeElement("li");
-  const a = new FakeElement("a", "", { href: ver === "v2" ? "#v2-scripts" : `#${ver}-overview` });
-  a.textContent = "Scripts";
-  li.appendChild(a);
-  tree.appendChild(li);
-  body.appendChild(tree);
-});
+const tree = new FakeElement("ol", "tree-main", { className: "chapter-tree", dataset: { versionNav: "v3.1.23" } });
+const li = new FakeElement("li");
+const a = new FakeElement("a", "", { href: "#sec-cli-reference" });
+a.textContent = "CLI Reference";
+li.appendChild(a);
+tree.appendChild(li);
+body.appendChild(tree);
 
-const artV1 = new FakeElement("article", "", { dataset: { manualVersion: "v1", visibleIn: "v1" } });
-const secV1 = new FakeElement("section", "v1-overview", { attributes: { "data-chapter": "" } });
-const h2V1 = new FakeElement("h2"); h2V1.textContent = "V1 Overview";
-secV1.appendChild(h2V1); artV1.appendChild(secV1); body.appendChild(artV1);
-
-const artV3 = new FakeElement("article", "", { dataset: { manualVersion: "v3-dev", visibleIn: "v3-dev" } });
-const secV3 = new FakeElement("section", "v3-dev-overview", { attributes: { "data-chapter": "" } });
-const h2V3 = new FakeElement("h2"); h2V3.textContent = "V3 Overview";
-secV3.appendChild(h2V3); artV3.appendChild(secV3); body.appendChild(artV3);
-
-const artV2 = new FakeElement("article", "", { dataset: { manualVersion: "v2", visibleIn: "v2 v3-dev" } });
-const secScripts = new FakeElement("section", "v2-scripts", { attributes: { "data-chapter": "" } });
-const h2Scripts = new FakeElement("h2"); h2Scripts.textContent = "3. 操作脚本完整索引";
+const art = new FakeElement("article", "", { dataset: { manualVersion: "v3.1.23", visibleIn: "v3.1.23" } });
+const secScripts = new FakeElement("section", "sec-cli-reference", { attributes: { "data-chapter": "" } });
+const h2Scripts = new FakeElement("h2"); h2Scripts.textContent = "7. 操作员命令行速查索引";
 secScripts.appendChild(h2Scripts);
 
 function makeCard(ref, summaryText, paramText) {
@@ -513,26 +543,28 @@ function makeCard(ref, summaryText, paramText) {
 }
 
 const cardHotfix = makeCard("tools/hotfix.py", "Native 轻量单入口热修工具。", "-p, --project, -y, --yes");
-const cardDoctor = makeCard("tools/http-doctor.py", "全局只读状态体检。", "-p, --project, --json");
+const cardTrace = makeCard("tools/exec_trace.py", "脚本运行黑匣子工具。", "on, off, status, report, export, --anonymize");
 const cardDownload = makeCard("tools/tar-for-download.py", "项目全景备份与结项封存。", "--stop-services, --overwrite");
-secScripts.append(cardHotfix, cardDoctor, cardDownload);
+secScripts.append(cardHotfix, cardTrace, cardDownload);
 
-const secOther = new FakeElement("section", "v2-other", { attributes: { "data-chapter": "" } });
+const secOther = new FakeElement("section", "sec-other", { attributes: { "data-chapter": "" } });
 const h2Other = new FakeElement("h2"); h2Other.textContent = "4. 其他章节";
 const pOther = new FakeElement("p"); pOther.textContent = "纯正文无匹配词段落";
 secOther.append(h2Other, pOther);
 
-artV2.append(secScripts, secOther);
-body.appendChild(artV2);
+art.append(secScripts, secOther);
+body.appendChild(art);
 
 const document = {
   body,
+  documentElement: body,
   getElementById(id) {
     if (!id) return null;
     if (body.id === id) return body;
     const all = body.querySelectorAll("*");
     return all.find(el => el.id === id) || null;
   },
+  querySelector(sel) { return body.querySelector(sel); },
   querySelectorAll(sel) { return body.querySelectorAll(sel); },
   createElement(tag) { return new FakeElement(tag); },
   createTextNode(txt) { return new FakeText(txt); },
@@ -558,20 +590,20 @@ const document = {
 };
 
 const window = {
-  location: { hash: "#v2-scripts", pathname: "/user-manual.html" },
+  location: { hash: "#sec-cli-reference", pathname: "/user-manual.html" },
   addEventListener() {},
+  localStorage: { getItem() { return null; }, setItem() {} },
 };
 const history = { replaceState(_s, _t, url) { if (url.startsWith("#")) window.location.hash = url; } };
 const NodeFilter = { SHOW_TEXT: 4 };
 
 vm.runInNewContext(source, { document, window, history, NodeFilter, console });
 
-// 1) Search for "--stop-services": only cardDownload should remain visible, open, with <mark>
 search.value = "--stop-services";
 search.dispatchEvent("input");
 const hit1 = {
   hotfixHidden: cardHotfix.hidden,
-  doctorHidden: cardDoctor.hidden,
+  traceHidden: cardTrace.hidden,
   downloadHidden: cardDownload.hidden,
   downloadOpen: cardDownload.open,
   otherSecHidden: secOther.hidden,
@@ -580,7 +612,6 @@ const hit1 = {
   emptyDisplay: empty.style.display,
 };
 
-// 2) Search for unmatched query: empty-search warning shown
 search.value = "NONEXISTENT_QUERY_XYZ_999";
 search.dispatchEvent("input");
 const hitNone = {
@@ -589,12 +620,11 @@ const hitNone = {
   markCount: body.querySelectorAll("mark").length,
 };
 
-// 3) Clear search: all cards visible, closed back to initial state, zero <mark>, text intact
 search.value = "";
 search.dispatchEvent("input");
 const cleared = {
   hotfixHidden: cardHotfix.hidden,
-  doctorHidden: cardDoctor.hidden,
+  traceHidden: cardTrace.hidden,
   downloadHidden: cardDownload.hidden,
   downloadOpen: cardDownload.open,
   otherSecHidden: secOther.hidden,
@@ -605,9 +635,8 @@ const cleared = {
 
 process.stdout.write(JSON.stringify({ hit1, hitNone, cleared }) + "\n");
 """
-        import tempfile
         raw_tmp = os.environ.get("HTTP_TEST_OWNED_ROOT") or os.environ.get("TMPDIR") or "/tmp"
-        with tempfile.TemporaryDirectory(dir=raw_tmp, prefix="wt22-4a-node-") as tmpdir:
+        with tempfile.TemporaryDirectory(dir=raw_tmp, prefix="wt23-4a-node-") as tmpdir:
             js_file = Path(tmpdir) / "manual-inline.js"
             js_file.write_text(inline_js, encoding="utf-8")
             env = dict(os.environ, JS_SOURCE_FILE=str(js_file))
@@ -626,7 +655,7 @@ process.stdout.write(JSON.stringify({ hit1, hitNone, cleared }) + "\n");
         self.assertEqual(
             {
                 "hotfixHidden": True,
-                "doctorHidden": True,
+                "traceHidden": True,
                 "downloadHidden": False,
                 "downloadOpen": True,
                 "otherSecHidden": True,
@@ -643,7 +672,7 @@ process.stdout.write(JSON.stringify({ hit1, hitNone, cleared }) + "\n");
         self.assertEqual(
             {
                 "hotfixHidden": False,
-                "doctorHidden": False,
+                "traceHidden": False,
                 "downloadHidden": False,
                 "downloadOpen": False,
                 "otherSecHidden": False,
@@ -659,7 +688,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
     def test_docs_cleanup_zero_broken_links_and_fb9_n5_plus_generic_docker(self) -> None:
         self.assertFalse(
             (DOCS_ROOT / "deployment/BUNDLE_WORKFLOWS.md").exists(),
-            "obsolete BUNDLE_WORKFLOWS.md must be archived & removed",
+            "obsolete BUNDLE_WORKFLOWS.md must remain removed",
         )
         self.assertFalse((DOCS_ROOT / "staging").exists())
 
@@ -680,6 +709,8 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
         for md in md_files:
             content = md.read_text(encoding="utf-8")
             self.assertNotIn("BUNDLE_WORKFLOWS.md", content, md.as_posix())
+            self.assertNotIn("update-user-manual.py", content, md.as_posix())
+            self.assertNotIn("update-root-readme.py", content, md.as_posix())
             for raw in link_re.findall(content):
                 dest = raw.strip().split()[0].strip("<>")
                 if not dest or dest.startswith(("#", "http://", "https://", "mailto:")):
@@ -689,7 +720,6 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
                     self.assertTrue(target_file.exists(), f"broken link {dest} in {md}")
 
         deploy_doc = (DOCS_ROOT / "deployment/README.md").read_text(encoding="utf-8")
-        # FB8/FB9-N5 migration hardening in Step 1 & Step 3
         for required_fb9_n5 in (
             "install -d -m 0700 -o <operator> -g <operator> /tmp/http-migrate-<operator>",
             "chmod 0600",
@@ -699,7 +729,6 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             with self.subTest(fb9_n5=required_fb9_n5):
                 self.assertIn(required_fb9_n5, deploy_doc)
 
-        # v3.1.22 generic Ubuntu 24.04 Docker host-tools/deploy.sh workflow
         for required_docker in (
             "host-tools/deploy.sh",
             "SHA256SUMS",
@@ -716,7 +745,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             with self.subTest(retired_ref=retired_ref):
                 self.assertNotIn(retired_ref, deploy_doc)
 
-    def test_real_environment_22_col_xlsx_alignment_and_v3122_cards(self) -> None:
+    def test_real_environment_22_col_xlsx_and_v3122_v3123_cards(self) -> None:
         text = REAL_ENV_PATH.read_text(encoding="utf-8")
         self.assertNotIn("BUNDLE_WORKFLOWS.md", text)
 
@@ -737,7 +766,7 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "### 故障注入与清理",
             "### 自动化状态",
         )
-        for card_id in REQUIRED_V3122_REAL_ENV_CARDS:
+        for card_id in (*REQUIRED_V3122_REAL_ENV_CARDS, *REQUIRED_V3123_REAL_ENV_CARDS):
             marker = f"## {card_id}"
             with self.subTest(card_id=card_id):
                 self.assertEqual(1, text.count(marker), f"missing or duplicate card {card_id}")
@@ -746,7 +775,23 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
                 for sec in required_sections:
                     self.assertIn(sec, body, f"{card_id} missing {sec}")
 
-        # Spot-check all 16 manifest wt_22_4a_real_environment_card* coverage points
+        # Verify FB10 K4..K9 enrichment inside TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001
+        docker_card = text.split("## TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001", 1)[1].split("\n## ", 1)[0]
+        for k4_k9_item in (
+            "--no-cache",
+            "passlib",
+            "STARTING",
+            "runtime-env.json",
+            "--monitor-interval 17",
+            "supervisorctl stop apache2",
+            "deploy.lock",
+            "archive --stop-services",
+            "--require-manifest",
+        ):
+            with self.subTest(docker_fb10=k4_k9_item):
+                self.assertIn(k4_k9_item, docker_card)
+
+        # Spot-check v3.1.22 + v3.1.23 field validation topics
         for expected_topic in (
             "FB9-J1",
             "FB9-J2",
@@ -768,6 +813,20 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "tar-for-download.py --stop-services",
             "host-tools/deploy.sh",
             "docker-load-receipt.json",
+            "exec_trace.py",
+            "storage_budget.py",
+            "topology_refresh.py",
+            "[CONFIG-DRIFT-NOTICE]",
+            "dhcp_lease_audit.py",
+            "ztp_event_timeline.py",
+            "device_lifecycle.py",
+            "replace-journal.json",
+            "ufm_rest_snapshot.py",
+            "Unhealthy Port",
+            "hostname,sn,type,template,eth0_ip",
+            "[ETH0-MAC-MISMATCH][ERROR]",
+            "[SN-MISMATCH][ERROR]",
+            "[HOSTNAME-MISMATCH][ERROR]",
         ):
             with self.subTest(topic=expected_topic):
                 self.assertIn(expected_topic, text)

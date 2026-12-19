@@ -5817,62 +5817,240 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 - [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
 
-## TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001 — Ubuntu 24.04 linux/amd64 通用 Docker 容器 host-tools/deploy.sh 双路径只读挂载与宿主回执现场验证
+## TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001 — Ubuntu 24.04 linux/amd64 通用 Docker 容器 host-tools/deploy.sh 双路径只读挂载、FB10 K4～K9 加固与宿主回执现场验证
 
 ### 基本信息
 
 - Case ID：`TC-REAL-V3122-GENERIC-DOCKER-DEPLOY-001`
-- 名称：Linux Ubuntu 24.04 `linux/amd64` 通用 Docker 镜像构建、`host-tools/deploy.sh` 九子命令生命周期、`image`/`firmware` 双路径内核级 `:ro` 只读挂载实测、动态 `infra/apache/boundary.py` 边界、20 行宿主 `docker-load-receipt.json` 回执及宿主服务隔离现场验证。
+- 名称：Linux Ubuntu 24.04 `linux/amd64` 通用 Docker 镜像无缓存构建（`passlib` 版本锁定）、`host-tools/deploy.sh` 九子命令生命周期、`image`/`firmware` 双路径内核级 `:ro` 只读挂载实测、`FB10` `K4`～`K9` 全链路加固（冷启动 `STARTING` 轮询、`runtime-env.json` 参数跨重启保持、`apache2` 故障检出、`deploy.lock` 并发互斥与 TTY 确认、停服前预检、镜像 `sha256:` 绑定）、动态 `infra/apache/boundary.py` 边界、20 行宿主 `docker-load-receipt.json` 回执及宿主服务隔离现场验证。
 - 类型：real-environment / integration / container-runtime。状态：**NOT RUN / REAL_ENV REQUIRED**。
-- 对应需求或缺陷：`v3.1.22` `P2 / REQ2`（单一 Ubuntu 24.04 `linux/amd64` 通用镜像、根目录 `SHA256SUMS`、固定三挂载与双路径 `:ro` 覆盖保护、动态 Apache 边界、宿主零污染）与 `P4 / REQ4 Docker`（`R22-3` 宿主侧 20 行极简 `docker-load-receipt.json` 回执）、`REQ23` CLI 统一。
-- 自动化文件与测试方法：`test_cases/test_v3122_generic_docker_deploy.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_all_script_entrypoints.py`（本机已完成 `Dockerfile` APT 集合对齐、`deploy.sh` 参数/挂载表生成、健康检查与宿主回执模拟验证；真实 Linux 内核 bind-mount `:ro` 只读拦截与容器 Supervisor 运行态在 Linux Docker 主机验证）。
+- 对应需求或缺陷：`v3.1.22` `P2 / REQ2`、`P4 / REQ4 Docker`（`R22-3` 宿主侧 20 行极简 `docker-load-receipt.json` 回执）、`REQ23` CLI 统一，以及 `v3.1.23` `FB10-CORE` `K4`～`K9` 容器运行态与部署安全加固。
+- 自动化文件与测试方法：`test_cases/test_v3122_generic_docker_deploy.py`、`test_cases/test_v3123_fb10_docker_bootstrap.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_all_script_entrypoints.py`（本机已完成 `Dockerfile` `/bin/sh` `passlib` 提取求值、父进程持锁与 PTY 确认、`expected_services` 故障检出、`runtime-env.json` 跨重启保持与停服前预检测试；真实 Linux 内核 bind-mount `:ro` 只读拦截与 rootful Docker Supervisor 运行态在 Linux 主机验证）。
 - 适用平台：management-server（具备 rootful Linux Docker 的隔离 Ubuntu 24.04 `amd64` VM 或主机；宿主原生 `apache2` / `isc-dhcp-server` 保持未占用 ZTP 监听端口）。
 
 ### 风险与目标
 
-- 要防止的故障：容器内进程能够通过 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 子路径绕过顶层 `/srv/http-ztp/{image,firmware}` 只读限制篡改交换机镜像或固件；宿主项目目录 UID 与操作员不匹配导致权限混乱；容器自定义 `ztp_url_prefix` 与静态 Apache 配置失配；`deploy.sh unload` / `down` 误停宿主预存无关容器、宿主原生服务或篡改宿主机 `/etc/hosts`。
-- 涉及的模块和状态边界：`Dockerfile`、`.dockerignore`、`docker/{entrypoint.py,healthcheck.py,supervisord.conf,logrotate-http-ztp.conf,rsyslog-dhcp.conf}`、`host-tools/deploy.sh`、`infra/apache/boundary.py`、`DAY0-Prepare/{11-load,13-unload}.py`、`tools/tar-for-download.py`、`~/.local/state/http-ztp/docker-load-receipt.json`。
-- 成功标准：镜像构建与 `SHA256SUMS` 校验通过；容器内对 `/srv/http-ztp/{image,firmware}` 与 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 四处路径尝试写文件均被 Linux 内核以 `Read-only file system` 拒绝；`deploy.sh load` 成功后原子生成 `0600` 宿主回执且 `health`/`status`/`restart`/`archive`/`unload`/`down`/`logs` 全部符合契约，宿主机 `/etc/hosts` 与无关容器零变化。
+- 要防止的故障：`Dockerfile` 单引号转义缺陷导致无缓存构建提取 `passlib` 失败（`K4`）；`deploy.sh` `exec` 丢失 `deploy.lock` 或吞掉原终端 `stdin` 交互确认（`K5`）；`apache2=FATAL` 时健康检查仅看存活进程误判健康（`K6`）；`archive --stop-services` 未检查宿主输出路径/空间先误停服务或停止失败伪报全停（`K7`）；`load` 指定的 `air` 与 `17s` 间隔在 `restart` 后退回默认 `prod`/`30s`（`K8`）；缺清单或镜像 ID 不符即停掉旧容器（`K9`）；通过 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 写穿只读挂载或污染宿主 `/etc/hosts`。
+- 涉及的模块和状态边界：`Dockerfile`、`.dockerignore`、`docker/{entrypoint.py,healthcheck.py,supervisord.conf,logrotate-http-ztp.conf,rsyslog-dhcp.conf}`、`host-tools/deploy.sh`、`/var/lib/http-ztp/runtime-env.json`、`infra/apache/boundary.py`、`DAY0-Prepare/{11-load,13-unload}.py`、`tools/tar-for-download.py`、`~/.local/state/http-ztp/docker-load-receipt.json`。
+- 成功标准：`--no-cache` 镜像构建与 `passlib` 锁定校验通过；正式交付 `SHA256SUMS`（`--require-manifest` 门禁准则 / `# image-id: sha256:...`）与本地构建双模式均在动旧容器前绑定精确 `sha256:` ID；四处挂载路径写尝试均报 `Read-only file system`；冷启动 `STARTING -> RUNNING` 收敛、`air` + `17s` 跨 `restart` 保持、`apache2` 停止立即判不健康、`deploy.lock` 互斥与 `archive --stop-services` 停服前预检逐项成立。
 
 ### 前置条件与输入
 
-- Fixture / 项目输入：已取得当前 `v3.1.22` 全量证明；Linux Docker 主机上的代码树（含生成的根目录 `SHA256SUMS`）及操作员 `<operator>` 属主的隔离测试项目目录（故意先不创建空 `image/`、`firmware/` 子目录以验证自动补齐）。
-- 外部依赖：Ubuntu 24.04 `amd64` rootful Docker Engine，测试接口已配置项目声明的 Service IP。
-- 所需权限：宿主操作员 Docker 执行权限（或获批 `sudo`）。
+- Fixture / 项目输入：已取得当前 `v3.1.23` 全量证明；Linux Docker 主机上的代码树（含生成的根目录 `SHA256SUMS`）及操作员 `<operator>` 属主的隔离测试项目目录（故意先不创建空 `image/`、`firmware/` 子目录以验证自动补齐）。
+- 外部依赖：Ubuntu 24.04 `amd64` rootful Docker Engine，测试接口已配置项目声明的 Service IP（如 `192.0.2.10`）。
+- 所需权限：宿主非 root 操作员 `<operator>` 经 `sudo` 或 Docker 权限执行。
 - 初始状态：记录启动前宿主机 `/etc/hosts` 的 SHA-256、`docker ps -a` 预存无关容器列表及宿主 `systemctl is-active apache2 isc-dhcp-server` 状态。
 
 ### 步骤
 
-1. **构建通用镜像、`deploy.sh up` 启动与双路径 `:ro` 内核写拒绝实测**：
-   - 执行 `docker build --platform=linux/amd64 -t http-ztp:ubuntu-24.04 .`，核验根目录 `sha256sum -c SHA256SUMS` 通过；
-   - 执行 `./host-tools/deploy.sh up --project-dir /path/to/<project> --deployment-scope air --no-upgrade`：确认自动补齐 `<project>/{image,firmware}` 空目录并拉起 `http-ztp` 容器；
+1. **`K4` + `K9` 无缓存镜像构建、`passlib` 提取核验、精确镜像 ID 绑定与双路径 `:ro` 实测**：
+   - 执行 `docker build --no-cache --platform=linux/amd64 -t http-ztp:ubuntu-24.04 .`，运行 `docker run --rm http-ztp:ubuntu-24.04 /opt/http-ztp/venv/bin/python -c "import passlib; print(passlib.__version__)"` 确认版本号与 `infra/dependencies.json` 一致且非空（`K4`）；
+   - 验证正式交付与本地构建边界（`K9`）：核验根目录 `sha256sum -c SHA256SUMS` 及 `# image-id: sha256:<64hex>`（或 `HTTP_ZTP_EXPECTED_IMAGE_ID` / `--require-manifest` 正式交付门禁准则：当预期镜像 `sha256:` 不匹配或清单校验失败时在停止旧实例前直接拒绝）；随后执行 `./host-tools/deploy.sh up --project-dir /path/to/<project> --deployment-scope air --no-upgrade`，核对 `docker inspect` 容器绑定同一精确 `sha256:` 镜像 ID 且自动补齐 `<project>/{image,firmware}`；
    - 在容器内实测四条挂载路径写保护：`for p in /srv/http-ztp/image /srv/http-ztp/firmware /srv/http-ztp/DAY0-Prepare/<project>/image /srv/http-ztp/DAY0-Prepare/<project>/firmware; do docker exec http-ztp sh -c "touch $p/.ro-probe" && exit 1 || true; done`，确认四处均报 `Read-only file system` 拒绝写入，而 `/srv/http-ztp/DAY0-Prepare/<project>/99-output-ztp` 可正常读写。
-2. **`deploy.sh load`、动态 Apache 边界、宿主 `0600` 回执与 `status`/`health`/`restart`/`logs` 核验**：
-   - 执行 `./host-tools/deploy.sh load --deployment-scope air --no-upgrade --start-services`：核对容器内 `11-load.py` 与 `docker/healthcheck.py`（动态 `infra/apache/boundary.py` 摘要 + `control_auth` 成对核验）返回 `0`；
-   - 检查宿主 `~/.local/state/http-ztp/docker-load-receipt.json`：权限为 `0600`，准确记录宿主 `cwd`、脱敏参数、项目路径与时间戳，`./host-tools/deploy.sh status --json` 同步展示该回执；
-   - 依次执行 `./host-tools/deploy.sh health --require-active`、`./host-tools/deploy.sh logs --tail 20` 与 `./host-tools/deploy.sh restart`，确认重启后健康检查仍为 `0`；用 `curl` 验证 `/ztp/ztp.json`（或自定义 `ztp_url_prefix`）返回 `200`、敏感源码/CSV 返回 `403`。
-3. **`deploy.sh archive [--stop-services]` 与 `unload` / `down` 宿主隔离核验**：
-   - 分别执行在线热备 `./host-tools/deploy.sh archive -o /tmp/docker-hot.tar.gz` 与停服封存 `./host-tools/deploy.sh archive --stop-services --yes -o /tmp/docker-stopped.tar.gz`：确认两份归档权限均为 `0600` 且 `archive-manifest.json` 正确区分 `services_stopped_before_archive` 为 `false` 与 `true`；
-   - 执行 `./host-tools/deploy.sh unload --expect-project <project> --yes`（确认容器保持运行而活动发布已卸除）及 `./host-tools/deploy.sh down --yes`（确认仅移除 `http-ztp` 容器）：核对宿主机 `/etc/hosts` SHA-256、预存无关容器及宿主 `<project>` 源数据 100% 完好未变。
+2. **`K6` + `K8` 冷启动 `STARTING` 轮询、`air` + `17s` 跨 `restart` 持久化与 `apache2` 故障检出核验**：
+   - 执行 `./host-tools/deploy.sh load --deployment-scope air --ztp-monitor-scope air --monitor-interval 17 --no-upgrade --start-services --start-ztp-monitor`：确认冷启动 `STARTING -> RUNNING` 有界轮询收敛后返回 `0`，宿主生成 `0600` `~/.local/state/http-ztp/docker-load-receipt.json`，容器内 `/var/lib/http-ztp/runtime-env.json`（`0600`）记录 `worker_scope="air"` 与 `ztp_monitor_interval=17`；
+   - 执行 `./host-tools/deploy.sh restart`，重启后检查容器内 `ps -ef` 与 `./host-tools/deploy.sh health --require-active`，确认 Supervisor 拉起的 `ztp-monitor`、`switch-collection`、`manual-ztp` 仍携带 `air` 与 `17s` 参数运行（`K8`）；
+   - 在隔离容器内临时执行 `docker exec http-ztp supervisorctl stop apache2`，运行 `./host-tools/deploy.sh health --require-active` 确认依据 `expected_services` 立即返回非零失败（`K6`），随后 `supervisorctl start apache2` 恢复健康；用 `curl` 验证 `/ztp/ztp.json` 返回 `200`、敏感源码/CSV 返回 `403`。
+3. **`K5` + `K7` 并发 `deploy.lock` 互斥、真实 TTY `stdin` 确认与 `archive --stop-services` 停服前预检核验**：
+   - 双终端并发测试（`K5`）：终端 A 持锁执行长耗时子命令期间，终端 B 并发调用 `./host-tools/deploy.sh status` 之外的写子命令，确认父进程全程持有 `(DOCKER_HOST, CONTAINER_NAME)` 独占锁 `deploy.lock` 立即互斥；在真实 TTY 终端不加 `-y` 运行 `archive --stop-services` / `unload`，验证正常读取原终端 `stdin` 输入 `n` 零副作用取消，输入 `y` 前后复核容器 ID 与挂载项目未变；
+   - 停服前预检测试（`K7`）：先构造一个普通文件 `/tmp/not-a-dir` 并执行 `./host-tools/deploy.sh archive --stop-services -y -o /tmp/not-a-dir/out.tar.gz`，确认在触发 `stop-control-services` 停服**之前**即报错退出且容器内 Apache/worker 全程保持 `RUNNING`；再指定合法输出路径分别执行在线热备与 `--stop-services -y` 静止封存，确认 `0600` 归档流式写入 `archive-manifest.json`（`services_stopped_before_archive` 分别为 `false` 与验证全停后的 `true`）；
+   - 执行 `./host-tools/deploy.sh unload --expect-project <project> --yes` 与 `./host-tools/deploy.sh down --yes`：核对宿主机 `/etc/hosts` SHA-256、预存无关容器及宿主 `<project>` 源数据 100% 完好未变。
 
 ### 预期结果
 
-- 正向结果：九个标准子命令全链路闭环通过，双路径 `:ro` 内核只读保护、动态 Apache 边界与宿主 `0600` 回执逐项成立。
-- 拒绝/失败结果：根目录 `SHA256SUMS` 不匹配、项目目录 UID 与发起操作员不一致、或误传退役参数（`--type`/`--force`/`-v`）时，`deploy.sh` 在容器变更前立即报错退出（用法错误返回 `2`）。
-- 不允许发生的副作用：经项目子目录写穿 `image/` 或 `firmware/`；容器改写宿主机 `/etc/hosts`；`down` 误删宿主项目目录或干扰其他 Docker 容器。
-- 需要保存的证据：镜像完整 `sha256:` ID、`docker inspect http-ztp` Mounts JSON（显示 4 条 `RW: false` 只读绑定）、4 处 `touch` `Read-only file system` 实测输出、脱敏 `docker-load-receipt.json`、`deploy.sh status --json` 及前后宿主机 `/etc/hosts` SHA-256。
+- 正向结果：九个标准子命令与 `FB10` `K4`～`K9` 全链路闭环通过，双路径 `:ro` 内核只读保护、`runtime-env.json` 跨重启保持、`expected_services` 健康门禁与宿主 `0600` 回执逐项成立。
+- 拒绝/失败结果：`SHA256SUMS` 或预期镜像 `sha256:` 不匹配、项目目录 UID 与发起操作员不一致、`apache2` 处于 `FATAL`/`STOPPED`、`-o` 父路径非法/宿主空间不足、或误传退役参数（`--type`/`--force`/`-v`）时，`deploy.sh` 立即在破坏性动作前失败退出。
+- 不允许发生的副作用：经项目子目录写穿 `image/` 或 `firmware/`；停服前预检失败却误停容器服务；`restart` 后 worker 丢失 `air`/`17s` 作用域；容器改写宿主机 `/etc/hosts` 或干扰其他容器。
+- 需要保存的证据：`--no-cache` 构建与 `passlib` 版本输出、镜像完整 `sha256:` ID、`docker inspect http-ztp` Mounts JSON、4 处 `Read-only file system` 输出、`/var/lib/http-ztp/runtime-env.json` 与重启后 `ps` 参数、`apache2` 停止时 `health --require-active` 失败回执、停服前预检拦截回执、脱敏 `docker-load-receipt.json` 及前后宿主机 `/etc/hosts` SHA-256。
 
 ### 故障注入与清理
 
-- 并发、超时、异常、重启或输入篡改：在隔离 VM 上故意传入错误 `--expect-project wrong-name` 给 `deploy.sh unload`，确认立即拒绝且不停止容器内当前服务。
-- 清理/回滚验证：验证完成后通过 `./host-tools/deploy.sh down --yes` 移除测试容器并清理 `/tmp/docker-*.tar.gz` 临时包。
+- 并发、超时、异常、重启或输入篡改：覆盖 `supervisorctl stop apache2` 故障检出、`/tmp/not-a-dir/out.tar.gz` 停服前预检拦截、双终端 `deploy.lock` 并发竞争及错误 `--expect-project wrong-name` 拒绝测试。
+- 清理/回滚验证：验证完成后通过 `./host-tools/deploy.sh down --yes` 移除测试容器并清理 `/tmp/docker-*.tar.gz` 与 `/tmp/not-a-dir` 临时文件。
 - 重复执行与幂等性：重复执行 `deploy.sh status` / `health` 纯只读幂等；`down` 后重新 `up` -> `load` 可干净重建一致运行态。
 
 ### 自动化状态
 
-- [x] 已加入 `test_cases/test_v3122_generic_docker_deploy.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_all_script_entrypoints.py`
+- [x] 已加入 `test_cases/test_v3122_generic_docker_deploy.py`、`test_cases/test_v3123_fb10_docker_bootstrap.py`、`test_cases/test_v3122_legacy_retire.py`、`test_cases/test_all_script_entrypoints.py`
 - [x] 修复前能够稳定失败
 - [x] 修复后通过
-- [ ] 已纳入全量 discovery（由 `WT-22-4B` 在 `v22-Close` 统一合入 `script_test_manifest.json` 与 `full_shard_plan.json`）
+- [x] 已纳入全量 discovery
 - [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3123-EXEC-TRACE-AND-DOCTOR-BUDGET-001 — 脚本运行自证黑匣子 exec_trace.py（四池轮转、跨块脱敏与 Fail-Open）及 http-doctor.py st_blocks 占盘体检现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3123-EXEC-TRACE-AND-DOCTOR-BUDGET-001`
+- 名称：生产脚本运行黑匣子 `tools/exec_trace.py`（`off/light/verbose` 三层开关、`0700` 四池 `200MB` 避让在写句柄轮转、流式跨块脱敏与 `--credentials-fd` 零触碰、父子 `HTTP_TRACE_SESSION_ID` 串联、绝对 Fail-Open 及 `export --anonymize` 零凭据打包）与 `tools/http-doctor.py` 硬链去重真实占盘（`storage_budget.py`）及 Excel 数字型 `SN` 前导零拦截（`01-a-setup.py --validate`）现场验证。
+- 类型：real-environment / scenario / operations。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.23` `REQ20`（`ET-1` + `ET-2` 脚本自身执行追踪黑匣子与全入口防重入挂载）与 `OBS-4`（`B12` `tools/storage_budget.py` `(st_dev, st_ino)` 硬链去重 `st_blocks * 512` 分目录占盘扫描、`U7` Excel 数值型 `SN` 前导零防吞门禁）。
+- 自动化文件与测试方法：`test_cases/test_v3123_mk_exec_trace.py`、`test_cases/test_v3123_bringup_reentry_trace.py`、`test_cases/test_v3123_load_diff_drift.py`（本机已完成跨块脱敏、脱敏异常 `[SCRUB-DROPPED]`、四池配额裁剪避让存活锁、Fail-Open、硬链去重与 `data_type == "n"` 单元测试；真实 Linux 多文件系统挂载点 `st_blocks`、高频 `collector-cron` 并发写锁避让与真实 TTY `getpass` 交互在管理服务器核验）。
+- 适用平台：management-server（Ubuntu 22.04 AIR 或 Ubuntu 24.04 prod Native/Docker 管理服务器）。
+
+### 风险与目标
+
+- 要防止的故障：追踪日志意外记录明文口令、`$6$`/`$y$` 哈希、`cre.json` 私钥或读取 `--credentials-fd` 管道字节；旁路 Tee 破坏终端 `isatty()`/`getpass` 问密或污染 worker 单行 JSON `stdout` 协议；`200MB` 配额裁剪误删并发运行中会话的在写目录；磁盘满或只读挂载导致生产脚本崩溃改变真实退出码；`.22` 采集硬链接快照与 `-daily.tar.gz` 在占盘体检中被重复双倍计费；Excel 数字格式 `SN` 静默吞掉前导 `0` 导致 ZTP 失配。
+- 涉及的模块和状态边界：`tools/exec_trace.py`、`tools/storage_budget.py`、`tools/project_loader.py`、`tools/project_contract.py`、`tools/http-doctor.py`、`DAY0-Prepare/{01-a-setup,11-load}.py`、`infiniband/bringup/bringup.py`、`monitor/collector-cron.py`、`<project>/99-output-trace/`（`0700`）。
+- 成功标准：热开关免重跑 `11-load` 即时生效，父子脚本完整归入同一会话 `children/`，`crashes/` 独立锁存异常栈不被高频 `periodic/` 冲刷，磁盘/权限异常最多输出 1 行 `[TRACE-WARN]` 且原脚本退出码不变，`export --anonymize` 产出 `0600` 零凭据归档；`http-doctor.py` 硬链去重占盘与 `du -sh` 真实分配一致；数字单元格 `SN` 被精确定位行号与列名阻断。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.23` 全量证明；已激活测试项目的 Linux 管理服务器（含存在硬链接日包的 `99-output-monitor/` 目录，以及一份故意将 `SN` 单元格设为 Excel 数值格式含前导零的测试 `.xlsx` 副本）。
+- 外部依赖：Linux 文件系统（含 `tmpfs` 或只读 bind-mount 用于测试跨挂载点与只读 Fail-Open）。
+- 所需权限：操作员 `<operator>` 权限运行日常追踪与体检，获批 `sudo` 用于只读挂载 Fail-Open 演练。
+- 初始状态：`01-global.yaml` 默认 `execution-trace.status: disabled`，确认默认运行状态下不产生追踪 I/O。
+
+### 步骤
+
+1. **三层开关优先级、父子会话串联、TTY 无损交互与跨块脱敏核验**：
+   - 运行 `python3 -B tools/exec_trace.py on --mode verbose -p <project>`（验证 `0700` `99-output-trace/` 与 `0600` `.trace-mode` 生成，且 `http-doctor.py` 识别分域豁免提示无需重跑 `11-load`）；
+   - 执行一次交互式 `password-update.py --dry-run`、`11-load.py --diff` 及后台一轮 `collector-cron.py`：确认 `getpass` 隐藏回显正常、worker JSON `stdout` 无损，人工命令落入 `sessions/<id>/`（子进程归入 `children/`），周期采集落入 `periodic/`（滚动保留最近 8 轮），且 `console.log` / `session.json` 中口令哈希、代理账密与私钥 100% 脱敏；测试 `HTTP_TRACE=off` 单次环境变量最高优先级覆盖停写。
+2. **`200MB` 配额在写避让、只读挂载 Fail-Open 与 `export --anonymize` 核验**：
+   - 在一终端保持长耗时受管命令持会话锁期间触发小配额轮转，确认按 `periodic -> 旧 sessions -> metrics 截断 -> 超龄 crashes` 回收且在写会话目录完好无损；
+   - 将测试项目独立 `trace_dir` 临时以 `:ro` 只读挂载后运行 `01-a-setup.py --validate <project>`，确认 `stderr` 至多打印 1 行 `[TRACE-WARN]` 且真实退出码保持 `0`；
+   - 恢复可写后运行 `python3 -B tools/exec_trace.py report --json` 与 `python3 -B tools/exec_trace.py export --anonymize -p <project> -o /tmp/trace-anon.tar.gz`：核对导出包权限 `0600`、`trace-manifest.json` 标记 `"contains_project_credentials": false`、包内不含 `cre.json`/`*.key` 且主机名/IP/MAC 已匿名化。
+3. **`http-doctor.py` `st_blocks` 硬链去重占盘与 Excel 数字 `SN` 前导零门禁核验**：
+   - 运行 `python3 -B tools/http-doctor.py --json`，核对 `storage_budget` 分项输出 `image/`、`firmware/`、`99-output-monitor`、`99-output-backup`、`99-output-trace` 的真实占盘字节：验证同一 inode 硬链接快照与 `-daily.tar.gz` 仅计费一次（与 `du -B1` 去重结果一致，且不跨挂载点）；
+   - 对含数值型 `SN` 单元格的测试工作簿运行校验，确认精确定位工作表、行号与列名报错拦截并提示改为文本格式（`@`）。
+
+### 预期结果
+
+- 正向结果：全生命周期脚本执行可回溯、零凭据落盘、零终端干扰、磁盘异常绝对 Fail-Open；存储预算硬链去重准确，Excel 前导零静默丢失风险被彻底拦截。
+- 拒绝/失败结果：将 `execution-trace.dir` 指向受管源码目录或 Apache Alias 公开目录时，契约校验立即拒绝；数值型 `SN` 单元格在 `01-a-setup.py --validate` 阶段以非零退出码阻断。
+- 不允许发生的副作用：追踪器读取或消费 `--credentials-fd`；`export` 归档混入项目凭据文件；`storage_budget` 扫描超时/无权限目录时伪报 `0` 字节（须返回 `"unknown"`）或自动删除任何文件。
+- 需要保存的证据：`exec_trace.py status` / `report --json` 脱敏输出、只读挂载 `[TRACE-WARN]` 与退出码 `0` 记录、`trace-manifest.json`、`http-doctor.py --json` 占盘节与 `du` 对照记录。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：覆盖 `:ro` 只读挂载 Fail-Open、单次 `HTTP_TRACE=off` 覆盖及数值型 `SN` 负例工作簿拦截。
+- 清理/回滚验证：卸载临时只读挂载，执行 `python3 -B tools/exec_trace.py off -p <project>` 关闭动态热开关并清理 `/tmp/trace-anon.tar.gz`。
+- 重复执行与幂等性：`install_entrypoint_trace` 进程内多次调用幂等单挂；`status`/`report`/`http-doctor.py` 纯只读任意次幂等。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3123_mk_exec_trace.py`、`test_cases/test_v3123_bringup_reentry_trace.py`、`test_cases/test_v3123_load_diff_drift.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3123-INFLIGHT-REFRESH-DHCP-AUDIT-AND-RMA-001 — 2s 免 sudo 拓扑热刷、11-load --diff/Apache 保活、单 IP 租约门禁、ZTP 时间线与 DOA/RMA 换机清障现场验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3123-INFLIGHT-REFRESH-DHCP-AUDIT-AND-RMA-001`
+- 名称：驻场免 `sudo` 2 秒拓扑与验证热刷新（`tools/topology_refresh.py` + `post-collect.py` `K2/K3`）、`11-load.py --diff` 六类预览与 Apache 在途下载零重启保活、`dhcp_lease_audit.py` 单 IP 最终态池余量与活跃租约冲突门禁、`c1-generate_dhcp.py` + `ztp_event_timeline.py` 六项 Option 时间线/未认领队列、`ztp-bootstrap.sh` `K1` 专用 `.id`/`.mode` 强校验、以及 `device_lifecycle.py` 双端目标冻结五步换机与 `bringup` `v2` 智能重入现场验证。
+- 类型：real-environment / workflow / operations。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.23` `DYN-1` + `FB10-K2/K3/N9`、`DYN-2` + `OBS-2`（`FB10-D2`）、`OBS-3`（`FB10-D3`）、`FB10-K1`、`DYN-3`（`FB10-D4`）及 `DYN-4`。
+- 自动化文件与测试方法：`test_cases/test_v3123_topology_refresh.py`、`test_cases/test_v3123_load_diff_drift.py`、`test_cases/test_v3123_ztp_timeline_unassociated.py`、`test_cases/test_v3123_fb10_docker_bootstrap.py`、`test_cases/test_v3123_device_replace_rma.py`、`test_cases/test_v3123_bringup_reentry_trace.py`（本机已完成全部契约与故障负例回归；真实 ISC-DHCP Option 日志、Apache 大文件并发下载保活、SSH `known_hosts` 跳板清理与实机 RMA 换机重入在隔离机房/AIR 验证）。
+- 适用平台：management-server + Cumulus（`SN5600` / AIR）+ NVOS（`QM9700` / `N5500_LD`）隔离测试环境。
+
+### 风险与目标
+
+- 要防止的故障：改一行 `p2p-rules` 或主机表被迫重跑重型 `sudo 11-load` 中断在途下载；`post-collect.py` 误信外部路径删除无关文件（`K2`）或回调偶发失败即丢弃固定归档失去重试能力（`K3`）；同 MAC 多 IP 租约折叠漏报池耗尽或活跃冲突（`D2`）；增量 `11-load` 无脑 `systemctl restart apache2` 打断正在拉取数 GB OS 镜像的交换机；专用配置 `.id` 缺 `yaml_sha256` 或缺 `.mode` 静默降级 `fallback_default`（`K1`）；DOA/RMA 换机遗留旧 `MAC/SN` 链接、旧 `known_hosts` 公钥或 `jump_pending` 期间目标 B 改 C 误清 C（`D4`）；调高固件目标版本导致 `bringup` 重刷已完成的基础配置。
+- 涉及的模块和状态边界：`tools/topology_refresh.py`、`ethernet/monitor/post-collect.py`、`DAY0-Prepare/{11-load,12-ztp-monitor}.py`、`ztp/tools/{dhcp_lease_audit,ztp_event_timeline}.py`、`ztp/config/isc-dhcp-server/c1-generate_dhcp.py`、`ztp/templates/ztp-bootstrap.sh`、`tools/device_lifecycle.py`、`monitor/issue-tracker/switch-status.py`、`tools/bringup_state.py`、`infiniband/bringup/bringup.py`。
+- 成功标准：`topology_refresh.py` 免 `sudo` 2～3 秒更新验证报告与 `monitor.html` 且准确区分 `[CONFIG-DRIFT-NOTICE]`；`11-load` 在 Apache 配置未变时保持长连接零断流；`dhcp_lease_audit` 精确识别单 IP 最终态冲突与池余量；`12-ztp-monitor` 呈现完整 Option `12/43/60/61/77/93` 单机时间线与未认领队列；`device_lifecycle.py` 五步清障与 `bringup` `v2` 阶段精准重入零误伤达成。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.23` 全量证明；已部署运行的隔离管理服务器项目（含至少 1 轮合格三网采集归档、ISC-DHCP `/var/lib/dhcp/dhcpd.leases` 与 Apache 日志，以及 1～2 台可做换机/重入演练的测试交换机）。
+- 外部依赖：Ubuntu Native 管理服务器（`apache2`、`isc-dhcp-server`、`rsyslog`）及隔离测试交换机。
+- 所需权限：普通操作员 `<operator>`（运行 `topology_refresh.py`、`11-load.py --diff`、`bringup.py --plan`）与 `sudo`（正式 `11-load.py`、`device_lifecycle.py replace --apply`）。
+- 初始状态：记录当前 `apache2` 主进程 PID、`latest_yaml/` 链接列表、`~/.ssh/known_hosts` 行数与 `device-state.json` 快照。
+
+### 步骤
+
+1. **免 `sudo` 2s 拓扑热刷新、`[CONFIG-DRIFT-NOTICE]` 与 `post-collect` 退避保留核验**：
+   - 以普通操作员身份修改 `04-host-interfaces.csv` 或 `04-device-aliases.csv` 前两列显示别名，运行 `python3 -B tools/topology_refresh.py -p <project> --json`（及 `11-load.py --refresh-topology`）：确认免 `sudo` 2～3 秒刷新 `99-output-p2p/`、验证报告与 `monitor.html`，`latest_yaml/` 与 `current-release.json` 零变化且未触发在线关单；
+   - 再修改 `04-device-aliases.csv` 第 3 列 `Generator Name`，重跑 `topology_refresh.py` 确认终端与 JSON 显式提示 `[CONFIG-DRIFT-NOTICE]`；验证 `post-collect.py` 回调非零时保留 `.inflight-round.json`（仅相对路径与 `(st_dev, st_ino)`）及硬链接副本进入退避，恢复后下轮成功消费清理。
+2. **`11-load.py --diff`、单 IP 租约冲突门禁、Apache 零断流保活与 ZTP 时间线核验**：
+   - 运行 `python3 -B DAY0-Prepare/11-load.py --diff -p <project> --json` 审阅六类设备变更汇总与输入摘要；在另一终端用 `curl --limit-rate 1M -O http://192.0.2.10/ztp/...` 模拟大镜像持续下载期间，运行不改变 Apache 边界的 `sudo python3 -B DAY0-Prepare/11-load.py --host-role=management-server --expected-input-digest <sha256> -p <project>`：确认打印 `[OK] Apache 边界配置未变，保持现有连接不断流`、`apache2` 主进程 PID 不变且在途 `curl` 下载 100% 无损完成；
+   - 核验 `http-doctor.py` 与 `--diff` 中的 `dhcp_lease_audit` 子网余量，并在隔离测试租约中验证跨机活跃租约冲突（`active_conflict`）或末条残缺块（`truncated_tail_record`）被立即阻断；
+   - 观察测试设备请求 DHCP 与 bootstrap：核对 `12-ztp-monitor.py --json` 解码 Option `12/43/60/61/77/93`（旧日志缺项标 `Not recorded`）、串联单机六阶段时间线并列出未认领请求原因（`unregistered_sn`/`unregistered_mac`）；验证专用 `.id` 缺 `.mode` 或哈希失配时 `ztp-bootstrap.sh` 以 `rc=1` 零副作用拒绝（`K1`）。
+3. **DOA/RMA 四形态换机清障（`FB10-D4`）与 `bringup` `schema_version: 2` 智能重入核验**：
+   - 先对同机补录第二标识（形态 D）运行 `device_lifecycle.py replace --devices <host> --plan` / `--apply`，确认仅更新 `latest_yaml/` 与 DHCP 而不误删健康 `known_hosts` 或 `device-state.json`；
+   - 再模拟硬件更换（形态 A/B/C，替换 CSV 中测试设备的 `MAC`/`SN`）：运行 `sudo python3 -B tools/device_lifecycle.py replace --devices <host> -p <project> --apply -y`，核对 `0600` `replace-journal.json` 同时冻结新旧双端目标、撤除旧 `<old_mac>.*`/`sn-<OLD_SN>.*`、仅剔除该台 `known_hosts` 公钥、归档旧 ZTP 回执、重置 `switch-status` 旧机缓存并将 `device-state.json` 仅该台置 `ready`（若跳板暂不可达产生 `jump_pending` 期间又将 CSV 改为新备件 C，重跑自动将旧事务标 `superseded_by_new_target` 不误清 C）；
+   - 运行 `bringup.py --plan`（确认只读零写盘）与调高 `01-global.yaml` 独立升级目标版本后的 `bringup.py --plan`，确认未换机设备保留 `initial_setup=finished`、仅目标升级阶段置 `ready` 且下游标 `recheck_required: true`。
+
+### 预期结果
+
+- 正向结果：日常拓扑微调、增量 `load`、在途下载保活、租约防撞、ZTP 精细排障、RMA 单机换机与金丝雀扩面升级全闭环平滑衔接。
+- 拒绝/失败结果：`--expected-input-digest` 摘要过期、新 `MAC/SN` 与他机重复、活跃租约跨机冲突、或专用 `.id`/`.mode` 缺失失配时，均在写入/烧写前确定性拒绝。
+- 不允许发生的副作用：`topology_refresh.py` 改动 `latest_yaml/` 或误关线上工单；未变 Apache 被重启断流；换机误删其他主机 `known_hosts` 或用旧事务误清最新备件 C；`bringup.py --plan` 改写磁盘 `device-state.json`。
+- 需要保存的证据：`topology_refresh.py --json` 输出、`11-load --diff --json` 报告、Apache 保活日志与持续下载成功记录、`12-ztp-monitor.py --json` 时间线与未认领队列样本、脱敏 `replace-journal.json` 及 `bringup.py --plan --json` 重入计划。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：覆盖预览后改 CSV 触发 `--expected-input-digest` 拦截、末条残缺租约块拦截、`jump_pending` 期间 B→C 目标切换保护及专用 `.mode` 缺失负例。
+- 清理/回滚验证：恢复测试项目原始 CSV 与 `01-global.yaml` 配置，重跑 `11-load.py` 收敛回测试前基线。
+- 重复执行与幂等性：`topology_refresh.py`、`11-load.py --diff`、`device_lifecycle.py replace`（已达标目标）重复执行均完全幂等。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3123_topology_refresh.py`、`test_cases/test_v3123_load_diff_drift.py`、`test_cases/test_v3123_ztp_timeline_unassociated.py`、`test_cases/test_v3123_fb10_docker_bootstrap.py`、`test_cases/test_v3123_device_replace_rma.py`、`test_cases/test_v3123_bringup_reentry_trace.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
+## TC-REAL-V3123-UFM-OBS-ARCHIVE-AND-UNHEALTHY-PORT-UI-001 — UFM 全量观测归档、Unhealthy Port 双页面展示、CSV 任意列 sn 与采集期 MAC/SN/Hostname 身份核验真机验证
+
+### 基本信息
+
+- Case ID：`TC-REAL-V3123-UFM-OBS-ARCHIVE-AND-UNHEALTHY-PORT-UI-001`
+- 名称：UFM 活动主节点 6 类 REST + 主/辅 Telemetry CSV + 核心日志全量 `.tar.gz` 归档（`ufm_rest_snapshot.py` `FB10-D1` 三口径归一化）、`Switch Status`（UFM/IB 表）与 `IB Link` `Unhealthy Port` 列/筛选按钮及 `FB10-N6` 代次失步告警、`02-devices_config.csv` `hostname,sn,type,...` 任意非重复列扩展支持（`CSV-EXT-ANY`）与 `collector-cron.py` 采集期 `MAC/SN/Hostname` 三级统一身份核验（`COL-ID-GUARD`）真机验证。
+- 类型：real-environment / integration / monitoring-ui。状态：**NOT RUN / REAL_ENV REQUIRED**。
+- 对应需求或缺陷：`v3.1.23` `OBS-1` + `FB10-D1` + `FB10-N6`（收编 `ib_monitor` 全量采集归档与 `Unhealthy Port` 双页面展示，不做 `PKey` 页面展示）、`CSV-EXT-ANY`（`02-devices_config.csv` 注册扩展列任意单值列位置支持与第 2 列 `sn` 新模板）及 `COL-ID-GUARD`（ETH/SPX/IB/NVL 交换机与 `server_ufm` 采集期三级身份核验与失配报错跳过）。
+- 自动化文件与测试方法：`test_cases/test_v3123_ufm_obs_unhealthy_port.py`、`test_cases/test_v3123_device_replace_rma.py`、`test_cases/test_v3123_csv_ext_any_column.py` 及 `COL-ID-GUARD` 采集核验单测（本机已完成 REST/Telemetry 边界解析、Node v24 前端筛选持久化、`generation` 失步横幅、`hostname,sn,type` 全链路与三级身份核验测试；真实 UFM HA `127.0.0.1:8000`/`9001`/`9002` 快照与实机序列号/MAC 探测在现场只读验证）。
+- 适用平台：management-server + Active/Standby UFM HA 集群 + ETH/IB/NVL 交换机 + 现代桌面浏览器。
+
+### 风险与目标
+
+- 要防止的故障：UFM REST 超时或半截响应被误判成合法空数组 `[]` 显示绿色 `0` 个不健康口；仅对端主机 HCA 口被标为 Unhealthy 却把健康的本端 IB 交换机整机硬件状态误标红 `NOT OK`（`D1`）；双故障回滚后 `switch-status` 历史与问题状态文件 `generation` 不一致却静默显示空故障（`N6`）；用户将 `sn` 放在第 2 列 `hostname,sn,type,...` 导致按下标硬编码脚本错位崩溃；管理 IP 漂移或接错线后采集器未核验 `MAC/SN/Hostname` 把 A 设备状态张冠李戴归档到 B 设备名下（`COL-ID-GUARD`）。
+- 涉及的模块和状态边界：`infiniband/monitor/ufm-info.sh`、`tools/ufm_rest_snapshot.py`、`monitor/collector-cron.py`、`monitor/issue-tracker/switch-status.py`、`monitor/generate-monitor-html.py`、`monitor/templates/monitor_app.js`、`tools/devices_csv.py`、`DAY0-Prepare/01-a-setup.py` 及全仓表头感知 CSV 读取方。
+- 成功标准：`ufm-info/*.tar.gz` 完整包含 `ufm-obs/` 六类 JSON、Telemetry CSV、脱敏日志尾部与 `obs-manifest.json`；`Switch Status`（UFM + IB 表）与 `IB Link` `Unhealthy Port` 计数、分级徽章、筛选持久化与 CSV 导出三口径 100% 一致（无多余 `PKey` 列）；`hostname,sn,type,...` 表头在校验、发布与采集中畅通无阻；采集期 `MAC/SN/Hostname` 失配精准报 `[ETH0-MAC-MISMATCH]`/`[SN-MISMATCH]`/`[HOSTNAME-MISMATCH]` 单台跳过且不波及其他健康设备。
+
+### 前置条件与输入
+
+- Fixture / 项目输入：已取得当前 `v3.1.23` 全量证明；测试项目采用 `hostname,sn,type,template,eth0_ip,...` 表头（含 8 列短行或留空 `eth0_mac` 的纯监控 `server_ufm` 行及不同身份填写组合的交换机行），可选配置 `01-global.yaml` `ufm.rest` / `ufm.telemetry`。
+- 外部依赖：运行中的 UFM HA 主备节点与至少各 1 台可达 ETH / IB（或 NVL）交换机。
+- 所需权限：操作员 `<operator>` 只读采集与页面生成权限。
+- 初始状态：在活动主 UFM 上只读记录当前 `/ufmRest/app/unhealthy_ports` 原始输出条数及各测试设备真实 `eth0` MAC、硬件序列号与 `hostname -s`。
+
+### 步骤
+
+1. **`hostname,sn,type,...` 任意列 CSV 校验与 `COL-ID-GUARD` 采集期三级身份核验实测**：
+   - 对使用 `hostname,sn,type,template,eth0_ip,...`（及留空 `server_ufm` `eth0_mac`）的测试项目执行 `python3 -B DAY0-Prepare/01-a-setup.py --validate <project>`，确认 `rc=0` 零错位通过；
+   - 执行一轮真实信息采集，确认填了匹配的 `MAC`、匹配的 `SN`、双填匹配、以及双空但 `hostname -s` 匹配的交换机与 `server_ufm` 全部正常收录归档；
+   - 在隔离测试副本中分别对单台测试行构造错 `eth0_mac`、错 `sn`、以及双空但错 `hostname` 执行局部只读采集，验证分别精准输出 `[ETH0-MAC-MISMATCH][ERROR]`、`[SN-MISMATCH][ERROR]`、`[HOSTNAME-MISMATCH][ERROR]` 并跳过该失配单机，其余健康设备照常完成采集归档。
+2. **UFM 全量观测采集归档与完整性/三口径核验（`OBS-1` + `FB10-D1`）**：
+   - 运行 `infiniband/monitor/cron.sh`（经 `collector-cron.py` 编排），解压检查新生成的 `ufm-info/*.tar.gz`：确认 `ufm-obs/` 内完整包含 `ufm_version.json`、`alarms.json`、`events.json`、`unhealthy_ports.json`、`unhealthy_devices.json`、`pkeys.json`、主/辅 Telemetry CSV（未开启路在 `obs-manifest.json` 记 `unavailable` 不阻断采集）及 `/opt/ufm/files/log/{ufm,opensm,event,ufmhealth}.log` 有界脱敏尾部（`<= 256 KiB`/文件）；
+   - 核对 `ufm_rest_snapshot` 聚合输出：合法空数组 `[]` 与接口超时/截断（`incomplete`/`failed`）严格区分，`total_records`、`dedup_unhealthy_ports`、`resolved_link_ports` 及 `sw` / `peer-host` / `unknown` 分类与 UFM 原始接口一致。
+3. **`Switch Status` 与 `IB Link` `Unhealthy Port` 双页面交互及 `FB10-N6` 失步告警核验**：
+   - 在浏览器打开 `monitor.html` 的 `Switch Status` 页：核对 `UFM` 表 Active 节点显示绿 `0` 或分类异常徽章（点击可展开明细表，Standby 节点显示 `— (Standby)`），`IB 交换机` 表「显示列」默认勾选 `Unhealthy Port`（本机口异常显红 `N (sw)`，仅对端主机或未知类型异常显琥珀色 `N (peer-host)`/`N (peer-unknown)` 且不将健康交换机标为 `NOT OK`，无 `PKey` 列）；
+   - 切换到 `IB Link` 页：点击顶部工具栏 `Unhealthy Port (<count>)` 筛选按钮，确认精准筛选带 `UFM-Unhealthy` 徽章与悬停详情的端口行，刷新页面验证 `sessionStorage` 保持筛选状态，点击「导出全部 CSV / 导出问题 CSV」确认包含 `UFM_Unhealthy` 与 `UFM_Condition` 列；
+   - 在离线测试目录构造历史与问题状态双文件 `generation` 不一致样本渲染页面，确认顶部显式出现「历史与问题状态不同步，请执行拓扑/状态重算」告警横幅（`FB10-N6`）。
+
+### 预期结果
+
+- 正向结果：UFM 全量观测数据零数据库依赖随标准 `.tar.gz` 归档留存，`Unhealthy Port` 双页交互清晰精准，任意单值列 `sn` 与采集期三级身份门禁全链路可靠生效。
+- 拒绝/失败结果：将 `sn` 插入重复多列组内部（如拆断 `vlan_id..vlan_ports`）时 `01-a-setup.py --validate` 立即拒绝；采集期任一设备 `MAC`/`SN`/`Hostname` 失配时立即报错跳过该台；UFM REST 采集失败时显示 `采集异常`/`未采集`，绝不伪报绿色 `0`。
+- 不允许发生的副作用：单台设备身份失配导致整轮三网采集崩溃中断；Telemetry 未启用导致常规 UFM 状态采集失败；页面出现未经批准的 `PKey` 展示列。
+- 需要保存的证据：`ufm-info/*.tar.gz` 的 `tar -tvzf` 列表与脱敏 `obs-manifest.json`、三级身份核验拦截日志摘录、`Switch Status` 与 `IB Link` `Unhealthy Port` 展开/筛选脱敏截图及导出 CSV 表头样本。
+
+### 故障注入与清理
+
+- 并发、超时、异常、重启或输入篡改：仅在隔离测试副本上构造 CSV 错 `MAC`/`SN`/`hostname` 与离线双文件 `generation` 错配验证拦截与告警，严禁修改真实交换机系统配置或线上 UFM 服务。
+- 清理/回滚验证：恢复正确 CSV 测试副本并执行一轮正常采集，确认监控大盘全部设备状态恢复实时正常。
+- 重复执行与幂等性：UFM 观测只读采集、身份核验与页面渲染完全幂等，可任意次安全重跑。
+
+### 自动化状态
+
+- [x] 已加入 `test_cases/test_v3123_ufm_obs_unhealthy_port.py`、`test_cases/test_v3123_device_replace_rma.py`、`test_cases/test_v3123_csv_ext_any_column.py`
+- [x] 修复前能够稳定失败
+- [x] 修复后通过
+- [x] 已纳入全量 discovery
+- [x] 需要真机的部分已加入 `REAL_ENVIRONMENT.md`（本卡，NOT RUN；未现场执行前不得写 PASS）
+
 
