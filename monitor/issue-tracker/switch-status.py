@@ -406,6 +406,718 @@ def resolve_observed_mgmt_mac(info: dict, oob_ip: str) -> str:
     return platform_mac
 
 
+_GUID_EMPTY_WORDS = frozenset({
+    "", "n/a", "na", "none", "null", "unknown", "-", "0", "0x0",
+})
+_GUID_COLON8_RE = re.compile(r"^(?:[0-9a-fA-F]{2}:){7}[0-9a-fA-F]{2}$")
+_GUID_COLON4_RE = re.compile(r"^(?:[0-9a-fA-F]{4}:){3}[0-9a-fA-F]{4}$")
+_GUID_SCAN_TOKEN_RE = re.compile(
+    r"(?:0[xX][0-9a-fA-F]{1,16}|(?:[0-9a-fA-F]{2}:){7}[0-9a-fA-F]{2}|(?:[0-9a-fA-F]{4}:){3}[0-9a-fA-F]{4}|\b[0-9a-fA-F]{16}\b)"
+)
+_OBS_PAGINATION_OR_ERROR_KEYS = frozenset({
+    "next", "next_page", "next_token", "continuation", "continuation_token",
+    "truncated", "has_more", "pagination", "error", "errors",
+})
+_UFM_UNHEALTHY_VALID_STATUSES = frozenset({
+    "complete", "incomplete", "failed", "unavailable", "standby", "not_present",
+})
+
+
+def normalize_ib_guid(value: object, *, strict: bool = False) -> str:
+    """Normalize a 64-bit IB GUID (`0x...`, 16-hex, colon-hex, or decimal) to `0x%016x`; '' when empty/0."""
+    if value is None or isinstance(value, bool):
+        if strict and isinstance(value, bool):
+            raise ValueError(f"invalid_guid: {value!r}")
+        return ""
+    if isinstance(value, int):
+        if value < 0 or value > (1 << 64) - 1:
+            if strict:
+                raise ValueError(f"invalid_guid: {value!r}")
+            return ""
+        return "" if value == 0 else f"0x{value:016x}"
+    if not isinstance(value, str):
+        if strict:
+            raise ValueError(f"invalid_guid: {value!r}")
+        return ""
+    text = value.strip()
+    if text.casefold() in _GUID_EMPTY_WORDS:
+        return ""
+    number: int | None = None
+    if re.fullmatch(r"0[xX][0-9a-fA-F]{1,16}", text):
+        number = int(text[2:], 16)
+    elif re.fullmatch(r"[0-9a-fA-F]{16}", text):
+        number = int(text, 16)
+    elif _GUID_COLON8_RE.fullmatch(text) or _GUID_COLON4_RE.fullmatch(text):
+        number = int(text.replace(":", ""), 16)
+    elif re.fullmatch(r"[0-9]{1,20}", text):
+        number = int(text, 10)
+    if number is None or number < 0 or number > (1 << 64) - 1:
+        if strict:
+            raise ValueError(f"invalid_guid: {value!r}")
+        return ""
+    return "" if number == 0 else f"0x{number:016x}"
+
+
+def _extract_snapshot_ib_guids(parser, raw_text: str, parsed_info: dict) -> tuple[str, ...]:
+    """Extract normalized 64-bit Node/System/ASIC GUIDs from an IB/NVL `.info` snapshot."""
+    guids: set[str] = set()
+    for dev in parsed_info.get("ib_devices") or []:
+        if isinstance(dev, dict):
+            g = normalize_ib_guid(dev.get("guid"))
+            if g:
+                guids.add(g)
+    for key in ("guid", "node_guid", "system_guid", "sys_image_guid"):
+        g = normalize_ib_guid(parsed_info.get(key))
+        if g:
+            guids.add(g)
+    for item in parsed_info.get("guids") or []:
+        g = normalize_ib_guid(item)
+        if g:
+            guids.add(g)
+
+    secs = parser.split_sections(raw_text)
+    ib_dev_sec = secs.get("nv show ib device", "")
+    if ib_dev_sec:
+        for line in ib_dev_sec.splitlines():
+            s = line.strip()
+            if not s or re.fullmatch(r"[-\s]+", s) or (re.search(r"\bDevice\b", s) and re.search(r"\bGUID\b", s)):
+                continue
+            for m in _GUID_SCAN_TOKEN_RE.finditer(s):
+                g = normalize_ib_guid(m.group(0))
+                if g:
+                    guids.add(g)
+    ibstat_sec = secs.get("ibstat", "")
+    if ibstat_sec:
+        for line in ibstat_sec.splitlines():
+            if "guid:" in line.casefold():
+                _, _, rhs = line.partition(":")
+                g = normalize_ib_guid(rhs.strip())
+                if g:
+                    guids.add(g)
+    return tuple(sorted(guids))
+
+
+def _parse_iso_utc(value: object) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string (or datetime) into an aware UTC datetime."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    norm = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _format_iso_utc(value: datetime | str | None = None) -> str:
+    if value is None:
+        return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    parsed = _parse_iso_utc(value)
+    if parsed is None:
+        raise ValueError(f"invalid ISO-8601 UTC timestamp: {value!r}")
+    return parsed.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_device_replacements(project_dir: Path | None) -> dict[str, str]:
+    """Read per-host `replaced_effective_at` cutoffs from `99-output-ztp/device-replacements.json`."""
+    if project_dir is None:
+        return {}
+    proj = Path(project_dir)
+    candidates = (
+        proj / "99-output-ztp/device-replacements.json",
+        proj / "99-output-monitor/.device-replacements.json",
+    )
+    merged: dict[str, datetime] = {}
+    for cand in candidates:
+        try:
+            st = cand.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+            continue
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        raw_devs = doc.get("devices")
+        items: list[tuple[str, object]] = []
+        if isinstance(raw_devs, dict):
+            items = [(str(k), v) for k, v in raw_devs.items()]
+        elif isinstance(raw_devs, list):
+            for entry in raw_devs:
+                if isinstance(entry, dict) and entry.get("hostname"):
+                    items.append((str(entry["hostname"]), entry))
+        for host_key, rec in items:
+            cleaned_host = host_key.strip().casefold()
+            if not cleaned_host:
+                continue
+            ts_raw = (
+                (rec.get("replaced_effective_at") or rec.get("effective_at"))
+                if isinstance(rec, dict)
+                else rec
+            )
+            dt = _parse_iso_utc(ts_raw)
+            if dt is not None:
+                prev_dt = merged.get(cleaned_host)
+                if prev_dt is None or dt > prev_dt:
+                    merged[cleaned_host] = dt
+    return {k: _format_iso_utc(dt) for k, dt in merged.items()}
+
+
+def _make_empty_unhealthy_summary(status: str) -> dict[str, object]:
+    norm_status = status if status in _UFM_UNHEALTHY_VALID_STATUSES else "incomplete"
+    return {
+        "status": norm_status,
+        "total_records": 0,
+        "dedup_unhealthy_ports": 0,
+        "resolved_link_ports": 0,
+        "self_switch_ports": 0,
+        "peer_host_ports": 0,
+        "peer_unknown_ports": 0,
+        "unknown_or_unresolved_records": 0,
+        "green_zero_eligible": norm_status == "complete",
+        "records": [],
+    }
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate_json_key: {k}")
+        out[k] = v
+    return out
+
+
+def _validate_obs_json_bounds(value: object, *, depth: int = 0, check_envelope_keys: bool = True) -> None:
+    if depth > 32:
+        raise ValueError("json_depth")
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > 16384:
+            raise ValueError("string_limit")
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if check_envelope_keys and str(k).casefold() in _OBS_PAGINATION_OR_ERROR_KEYS:
+                raise ValueError(f"unsupported_envelope: {k}")
+            _validate_obs_json_bounds(k, depth=depth + 1, check_envelope_keys=check_envelope_keys)
+            _validate_obs_json_bounds(v, depth=depth + 1, check_envelope_keys=check_envelope_keys)
+    elif isinstance(value, list):
+        if len(value) > 100_000:
+            raise ValueError("row_limit")
+        for item in value:
+            _validate_obs_json_bounds(item, depth=depth + 1, check_envelope_keys=check_envelope_keys)
+
+
+def _strict_parse_obs_bytes(raw: bytes, *, max_bytes: int = 16 * 1024 * 1024) -> object:
+    if not raw or len(raw) > max_bytes:
+        raise ValueError("empty_or_oversized_body")
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_no_duplicate_json_keys,
+        parse_constant=_reject_json_nan,
+    )
+
+
+def _extract_ufm_obs_from_tar(archive: Path) -> tuple[bytes | None, bytes | None, bool]:
+    """Return `(unhealthy_ports_bytes, obs_manifest_bytes, has_any_ufm_obs_member)` from a UFM `.tar.gz`."""
+    unhealthy_bytes: bytes | None = None
+    manifest_bytes: bytes | None = None
+    has_ufm_obs = False
+    max_member_bytes = 16 * 1024 * 1024
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle.getmembers():
+            norm_name = member.name.lstrip("./")
+            parts = [p for p in norm_name.split("/") if p]
+            if "ufm-obs" in parts:
+                has_ufm_obs = True
+            if not member.isfile():
+                continue
+            if len(parts) >= 2 and parts[-2] == "ufm-obs" and parts[-1] == "unhealthy_ports.json":
+                if member.size > max_member_bytes:
+                    raise ValueError("unhealthy_ports_oversized")
+                fh = bundle.extractfile(member)
+                if fh is not None:
+                    unhealthy_bytes = fh.read(max_member_bytes + 1)
+            elif len(parts) >= 2 and parts[-2] == "ufm-obs" and parts[-1] == "obs-manifest.json":
+                if member.size <= 4 * 1024 * 1024:
+                    fh = bundle.extractfile(member)
+                    if fh is not None:
+                        manifest_bytes = fh.read(4 * 1024 * 1024 + 1)
+    return unhealthy_bytes, manifest_bytes, has_ufm_obs
+
+
+def _manifest_endpoint_status(manifest_obj: object) -> str | None:
+    if not isinstance(manifest_obj, dict):
+        return None
+    endpoints = manifest_obj.get("endpoints")
+    ep_entry = endpoints.get("unhealthy_ports") if isinstance(endpoints, dict) else manifest_obj.get("unhealthy_ports")
+    if isinstance(ep_entry, dict):
+        st = str(ep_entry.get("status") or "").strip().casefold()
+        if st in {"complete", "incomplete", "failed", "unavailable"}:
+            return st
+        if ep_entry.get("truncated") is True:
+            return "incomplete"
+        if ep_entry.get("error"):
+            return "failed"
+    elif isinstance(ep_entry, str) and ep_entry.strip().casefold() in {"complete", "incomplete", "failed", "unavailable"}:
+        return ep_entry.strip().casefold()
+    top_st = str(manifest_obj.get("status") or "").strip().casefold()
+    if top_st in {"incomplete", "failed", "unavailable"}:
+        return top_st
+    return None
+
+
+def _normalize_port_int(val: object) -> int | None:
+    if val is None:
+        return None
+    if type(val) is not int or not (0 <= val <= 65535):
+        raise ValueError(f"invalid_port_number: {val!r}")
+    return val
+
+
+def _normalize_single_unhealthy_record(raw_rec: object) -> tuple[str, dict[str, object]]:
+    """Validate and normalize one UFM `unhealthy_ports` record (raw UFM or normalized envelope)."""
+    if not isinstance(raw_rec, dict):
+        raise ValueError("invalid_record")
+
+    is_normalized_shape = any(
+        k in raw_rec for k in ("unhealthy_guid", "unhealthy_node_type", "identity_status", "local_guid")
+    )
+    if not is_normalized_shape:
+        port_id_fields = {"UnhealthyGUID", "UnhealthyPortNumber", "PeerGUID", "PeerPortNumber"}
+        if "State" not in raw_rec or not port_id_fields.intersection(raw_rec):
+            raise ValueError("unsupported_port_shape")
+
+    raw_u_guid = raw_rec.get("unhealthy_guid", raw_rec.get("UnhealthyGUID", raw_rec.get("local_guid")))
+    raw_p_guid = raw_rec.get("peer_guid", raw_rec.get("PeerGUID"))
+    u_guid = normalize_ib_guid(raw_u_guid, strict=not is_normalized_shape)
+    p_guid = normalize_ib_guid(raw_p_guid, strict=not is_normalized_shape)
+
+    u_port_num = _normalize_port_int(
+        raw_rec.get("unhealthy_port_number", raw_rec.get("UnhealthyPortNumber", raw_rec.get("local_port_number")))
+    )
+    p_port_num = _normalize_port_int(
+        raw_rec.get("peer_port_number", raw_rec.get("PeerPortNumber"))
+    )
+
+    def _opt_str(v: object) -> str:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            if is_normalized_shape and isinstance(v, int) and not isinstance(v, bool):
+                return str(v)
+            raise ValueError("invalid_string")
+        return v.strip()
+
+    u_node = _opt_str(raw_rec.get("unhealthy_node", raw_rec.get("UnhealthyNode", raw_rec.get("local_name"))))
+    raw_u_type = _opt_str(raw_rec.get("unhealthy_node_type", raw_rec.get("UnhealthyNodeType")))
+    u_type = raw_u_type if raw_u_type else "Unknown"
+
+    p_node = _opt_str(raw_rec.get("peer_node", raw_rec.get("PeerNode", raw_rec.get("peer_name"))))
+    raw_p_type = _opt_str(raw_rec.get("peer_node_type", raw_rec.get("PeerNodeType")))
+    p_type = raw_p_type if raw_p_type else "Unknown"
+
+    raw_u_port_str = _opt_str(
+        raw_rec.get("unhealthy_port", raw_rec.get("UnhealthyPortLabel") or raw_rec.get("UnhealthyPort"))
+    )
+    if not raw_u_port_str and u_port_num is not None and u_port_num > 0:
+        raw_u_port_str = str(u_port_num)
+
+    raw_p_port_str = _opt_str(
+        raw_rec.get("peer_port", raw_rec.get("PeerPortLabel") or raw_rec.get("PeerPort"))
+    )
+    if not raw_p_port_str and p_port_num is not None and p_port_num > 0:
+        raw_p_port_str = str(p_port_num)
+
+    raw_conds = raw_rec.get("conditions", raw_rec.get("Condition"))
+    if raw_conds is None:
+        conditions: list[str] = []
+    elif isinstance(raw_conds, list):
+        cleaned_conds: list[str] = []
+        for c in raw_conds:
+            if not isinstance(c, str) or not c.strip():
+                raise ValueError("invalid_conditions")
+            cleaned_conds.append(c.strip())
+        conditions = sorted(set(cleaned_conds))
+    else:
+        raise ValueError("invalid_conditions")
+
+    raw_state = raw_rec.get("state", raw_rec.get("State", raw_rec.get("reported_state")))
+    if not isinstance(raw_state, str) or not raw_state.strip():
+        if is_normalized_shape and raw_state in (None, ""):
+            state_str = "Unknown"
+        else:
+            raise ValueError("invalid_state")
+    else:
+        state_str = raw_state.strip()
+
+    status_time = _opt_str(raw_rec.get("status_time", raw_rec.get("StatusTime", raw_rec.get("source_time_raw"))))
+
+    # Qualification check aligned with `ib_monitor/services/collectors/ufm_rest/adapter.py` + `FB10-D1`:
+    if u_port_num is not None:
+        u_port_ok = u_port_num > 0
+        u_port_id = str(u_port_num)
+    else:
+        u_port_ok = bool(raw_u_port_str and raw_u_port_str.casefold() not in _GUID_EMPTY_WORDS and u_type.casefold() != "unknown")
+        u_port_id = raw_u_port_str
+
+    if p_port_num is not None:
+        p_port_ok = p_port_num > 0
+        p_port_id = str(p_port_num)
+    else:
+        p_port_ok = bool(raw_p_port_str and raw_p_port_str.casefold() not in _GUID_EMPTY_WORDS)
+        p_port_id = raw_p_port_str
+
+    computed_qualified = bool(u_guid and u_port_ok and p_guid and p_port_ok)
+    explicit_id_status = _opt_str(raw_rec.get("identity_status"))
+    if explicit_id_status in {"unresolved", "guid_conflict", "ambiguous_hostname"}:
+        id_status = explicit_id_status
+    elif explicit_id_status == "qualified":
+        id_status = "qualified" if (u_guid and p_guid) else "unresolved"
+    else:
+        id_status = "qualified" if computed_qualified else "unresolved"
+
+    if id_status == "qualified":
+        rec_key = json.dumps([u_guid, u_port_id, p_guid, p_port_id], separators=(",", ":"))
+    else:
+        disc = {
+            "u_guid": u_guid or str(raw_u_guid or ""),
+            "u_node": u_node,
+            "u_type": u_type,
+            "u_port": raw_u_port_str,
+            "u_port_num": u_port_num,
+            "p_guid": p_guid or str(raw_p_guid or ""),
+            "p_node": p_node,
+            "p_type": p_type,
+            "p_port": raw_p_port_str,
+            "p_port_num": p_port_num,
+            "conditions": conditions,
+            "state": state_str,
+            "status_time": status_time,
+        }
+        rec_key = "unresolved:" + hashlib.sha256(
+            json.dumps(disc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    normalized: dict[str, object] = {
+        "unhealthy_guid": u_guid,
+        "unhealthy_node": u_node,
+        "unhealthy_node_type": u_type,
+        "unhealthy_port": raw_u_port_str,
+        "unhealthy_port_number": u_port_num,
+        "peer_guid": p_guid,
+        "peer_node": p_node,
+        "peer_node_type": p_type,
+        "peer_port": raw_p_port_str,
+        "peer_port_number": p_port_num,
+        "conditions": conditions,
+        "state": state_str,
+        "status_time": status_time,
+        "identity_status": id_status,
+    }
+    return rec_key, normalized
+
+
+def _dedup_port_key(rec: dict[str, object], idx: int) -> tuple[object, ...]:
+    u_guid = str(rec.get("unhealthy_guid") or "")
+    u_pnum = rec.get("unhealthy_port_number")
+    u_port = str(rec.get("unhealthy_port") or "")
+    u_type = str(rec.get("unhealthy_node_type") or "Unknown").casefold()
+    id_st = str(rec.get("identity_status") or "")
+
+    if u_guid and ((isinstance(u_pnum, int) and u_pnum > 0) or (u_pnum is None and u_port and u_type != "unknown" and id_st == "qualified")):
+        return ("self", u_guid, str(u_pnum) if isinstance(u_pnum, int) and u_pnum > 0 else u_port)
+
+    p_guid = str(rec.get("peer_guid") or "")
+    p_pnum = rec.get("peer_port_number")
+    p_port = str(rec.get("peer_port") or "")
+    if p_guid and ((isinstance(p_pnum, int) and p_pnum > 0) or p_port):
+        return ("peer", p_guid, str(p_pnum) if isinstance(p_pnum, int) and p_pnum > 0 else p_port)
+
+    return ("unresolved", idx)
+
+
+def aggregate_ufm_unhealthy_ports(
+    ufm_source: object,
+    *,
+    obs_manifest: object = None,
+    is_standby: bool = False,
+) -> dict[str, object]:
+    """Aggregate UFM `ufm-obs/unhealthy_ports.json` into the frozen `FB10-D1` 3-metric + bucket summary."""
+    if is_standby:
+        return _make_empty_unhealthy_summary("standby")
+    if ufm_source is None:
+        return _make_empty_unhealthy_summary("not_present")
+
+    manifest_obj: object = None
+    if isinstance(obs_manifest, dict):
+        manifest_obj = obs_manifest
+    elif isinstance(obs_manifest, (bytes, bytearray)):
+        try:
+            manifest_obj = _strict_parse_obs_bytes(bytes(obs_manifest), max_bytes=4 * 1024 * 1024)
+        except (UnicodeDecodeError, ValueError):
+            return _make_empty_unhealthy_summary("incomplete")
+    elif isinstance(obs_manifest, str) and obs_manifest.strip():
+        try:
+            manifest_obj = _strict_parse_obs_bytes(obs_manifest.encode("utf-8"), max_bytes=4 * 1024 * 1024)
+        except (UnicodeDecodeError, ValueError):
+            return _make_empty_unhealthy_summary("incomplete")
+
+    raw_payload: object = None
+    if isinstance(ufm_source, Path) or (
+        isinstance(ufm_source, str)
+        and not ufm_source.lstrip().startswith(("[", "{"))
+        and ("\n" not in ufm_source)
+    ):
+        src_path = Path(ufm_source)
+        if not src_path.is_file():
+            return _make_empty_unhealthy_summary("not_present")
+        if src_path.name.endswith((".tar.gz", ".tgz")):
+            try:
+                up_bytes, mf_bytes, has_obs = _extract_ufm_obs_from_tar(src_path)
+            except (OSError, EOFError, tarfile.TarError, ValueError):
+                return _make_empty_unhealthy_summary("incomplete")
+            if not has_obs and up_bytes is None and mf_bytes is None:
+                return _make_empty_unhealthy_summary("not_present")
+            if mf_bytes is not None and manifest_obj is None:
+                try:
+                    manifest_obj = _strict_parse_obs_bytes(mf_bytes, max_bytes=4 * 1024 * 1024)
+                except (UnicodeDecodeError, ValueError):
+                    return _make_empty_unhealthy_summary("incomplete")
+            mf_status = _manifest_endpoint_status(manifest_obj)
+            if up_bytes is None:
+                return _make_empty_unhealthy_summary(mf_status if mf_status in {"incomplete", "failed", "unavailable"} else "unavailable")
+            try:
+                raw_payload = _strict_parse_obs_bytes(up_bytes)
+            except (UnicodeDecodeError, ValueError):
+                return _make_empty_unhealthy_summary("failed" if mf_status == "failed" else "incomplete")
+        else:
+            try:
+                raw_payload = _strict_parse_obs_bytes(src_path.read_bytes())
+            except (OSError, UnicodeDecodeError, ValueError):
+                return _make_empty_unhealthy_summary("incomplete")
+    elif isinstance(ufm_source, (bytes, bytearray)):
+        try:
+            raw_payload = _strict_parse_obs_bytes(bytes(ufm_source))
+        except (UnicodeDecodeError, ValueError):
+            return _make_empty_unhealthy_summary("incomplete")
+    elif isinstance(ufm_source, str):
+        try:
+            raw_payload = _strict_parse_obs_bytes(ufm_source.encode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return _make_empty_unhealthy_summary("incomplete")
+    elif isinstance(ufm_source, (dict, list, tuple)):
+        raw_payload = ufm_source
+    else:
+        return _make_empty_unhealthy_summary("incomplete")
+
+    mf_status = _manifest_endpoint_status(manifest_obj)
+    if mf_status in {"incomplete", "failed", "unavailable"}:
+        return _make_empty_unhealthy_summary(mf_status)
+
+    raw_records: list[object]
+    if isinstance(raw_payload, dict):
+        env_status = str(raw_payload.get("status") or "").strip().casefold()
+        if env_status in {"incomplete", "failed", "unavailable", "standby", "not_present"}:
+            return _make_empty_unhealthy_summary(env_status)
+        if env_status != "complete" or not isinstance(raw_payload.get("records"), list):
+            return _make_empty_unhealthy_summary("incomplete")
+        try:
+            _validate_obs_json_bounds(raw_payload["records"], check_envelope_keys=False)
+        except ValueError:
+            return _make_empty_unhealthy_summary("incomplete")
+        raw_records = list(raw_payload["records"])
+    elif isinstance(raw_payload, (list, tuple)):
+        raw_list = list(raw_payload)
+        try:
+            _validate_obs_json_bounds(raw_list, check_envelope_keys=True)
+        except ValueError:
+            return _make_empty_unhealthy_summary("incomplete")
+        raw_records = raw_list
+    else:
+        return _make_empty_unhealthy_summary("incomplete")
+
+    dedup_rows: dict[str, dict[str, object]] = {}
+    try:
+        for item in raw_records:
+            rkey, norm_rec = _normalize_single_unhealthy_record(item)
+            if rkey in dedup_rows:
+                if dedup_rows[rkey] != norm_rec:
+                    return _make_empty_unhealthy_summary("incomplete")
+            else:
+                dedup_rows[rkey] = norm_rec
+    except ValueError:
+        return _make_empty_unhealthy_summary("incomplete")
+
+    records = list(dedup_rows.values())
+    total_records = len(records)
+    dedup_ports = {_dedup_port_key(r, i) for i, r in enumerate(records)}
+    resolved_link_ports = sum(1 for r in records if r.get("identity_status") == "qualified")
+    self_switch_ports = sum(
+        1
+        for r in records
+        if r.get("identity_status") == "qualified"
+        and str(r.get("unhealthy_node_type") or "").casefold() == "switch"
+    )
+    peer_host_ports = sum(
+        1
+        for r in records
+        if r.get("identity_status") == "qualified"
+        and str(r.get("unhealthy_node_type") or "").casefold() == "host"
+    )
+    peer_unknown_ports = sum(
+        1
+        for r in records
+        if str(r.get("unhealthy_node_type") or "").casefold() not in {"switch", "host"}
+        or r.get("identity_status") != "qualified"
+    )
+    unknown_or_unresolved_records = total_records - self_switch_ports - peer_host_ports
+
+    return {
+        "status": "complete",
+        "total_records": total_records,
+        "dedup_unhealthy_ports": len(dedup_ports),
+        "resolved_link_ports": resolved_link_ports,
+        "self_switch_ports": self_switch_ports,
+        "peer_host_ports": peer_host_ports,
+        "peer_unknown_ports": peer_unknown_ports,
+        "unknown_or_unresolved_records": unknown_or_unresolved_records,
+        "green_zero_eligible": total_records == 0,
+        "records": records,
+    }
+
+
+def summarize_ib_switch_unhealthy_ports(
+    ufm_summary: dict[str, object],
+    *,
+    host: str,
+    switch_info: dict | None,
+    switch_guids: Iterable[str] = (),
+    conflicting_guids: set[str] | frozenset[str] = frozenset(),
+    unique_short_key: bool = True,
+    parser=None,
+) -> dict[str, object]:
+    """Project fleet `ufm_summary` onto a single IB switch without marking peer-host/unknown switches NOT OK."""
+    status = str(ufm_summary.get("status") or "not_present")
+    if status != "complete":
+        return _make_empty_unhealthy_summary(status)
+
+    own_guids = {normalize_ib_guid(g) for g in switch_guids if normalize_ib_guid(g)}
+    if switch_info is not None:
+        for g in switch_info.get("_ib_guid_hints") or ():
+            ng = normalize_ib_guid(g)
+            if ng:
+                own_guids.add(ng)
+        for dev in switch_info.get("ib_devices") or ():
+            if isinstance(dev, dict):
+                ng = normalize_ib_guid(dev.get("guid"))
+                if ng:
+                    own_guids.add(ng)
+
+    short_fn = parser.short_key if parser is not None else (lambda s: str(s or "").strip().rstrip(".").split(".", 1)[0].casefold())
+    host_folded = host.strip().casefold()
+    host_skey = short_fn(host) if unique_short_key else ""
+
+    def _name_hits(node_name: object) -> bool:
+        raw = str(node_name or "").strip()
+        if not raw:
+            return False
+        if raw.casefold() == host_folded:
+            return True
+        if host_skey and short_fn(raw) == host_skey:
+            return True
+        return False
+
+    matched_records: list[dict[str, object]] = []
+    self_switch_ports = 0
+    peer_host_ports = 0
+    peer_unknown_ports = 0
+    unknown_or_unresolved = 0
+    unattributed_fabric_records = 0
+
+    for raw_rec in (ufm_summary.get("records") or []):  # type: ignore[union-attr]
+        if not isinstance(raw_rec, dict):
+            continue
+        u_guid = str(raw_rec.get("unhealthy_guid") or "")
+        p_guid = str(raw_rec.get("peer_guid") or "")
+        u_node = str(raw_rec.get("unhealthy_node") or "")
+        p_node = str(raw_rec.get("peer_node") or "")
+        u_type = str(raw_rec.get("unhealthy_node_type") or "Unknown")
+        p_type = str(raw_rec.get("peer_node_type") or "Unknown")
+        id_status = str(raw_rec.get("identity_status") or "unresolved")
+
+        has_any_switch_anchor = bool(
+            (u_type.casefold() == "switch" and (u_guid or u_node))
+            or (p_type.casefold() == "switch" and (p_guid or p_node))
+            or u_guid
+            or p_guid
+        )
+        if not has_any_switch_anchor:
+            unattributed_fabric_records += 1
+
+        u_guid_conflict = bool(u_guid and u_guid in conflicting_guids)
+        p_guid_conflict = bool(p_guid and p_guid in conflicting_guids)
+        self_hit = bool((u_guid and u_guid in own_guids) or (u_type.casefold() != "host" and _name_hits(u_node)))
+        peer_hit = bool((p_guid and p_guid in own_guids) or (p_type.casefold() != "host" and _name_hits(p_node)))
+
+        if not self_hit and not peer_hit:
+            continue
+
+        rec_copy = copy.deepcopy(raw_rec)
+        if (self_hit and u_guid_conflict) or (peer_hit and p_guid_conflict):
+            rec_copy["identity_status"] = "guid_conflict"
+            id_status = "guid_conflict"
+
+        if self_hit and u_type.casefold() == "switch" and id_status == "qualified":
+            self_switch_ports += 1
+            rec_copy["match_role"] = "self_switch"
+        elif peer_hit and u_type.casefold() == "host" and id_status == "qualified":
+            peer_host_ports += 1
+            rec_copy["match_role"] = "peer_host"
+        else:
+            unknown_or_unresolved += 1
+            if peer_hit and (u_type.casefold() not in {"switch", "host"} or id_status != "qualified"):
+                peer_unknown_ports += 1
+                rec_copy["match_role"] = "peer_unknown"
+            elif peer_hit:
+                rec_copy["match_role"] = "peer_switch"
+            else:
+                rec_copy["match_role"] = "unresolved"
+        matched_records.append(rec_copy)
+
+    total_records = len(matched_records)
+    dedup_ports = {_dedup_port_key(r, i) for i, r in enumerate(matched_records)}
+    resolved_link_ports = sum(1 for r in matched_records if r.get("identity_status") == "qualified")
+    green_zero = bool(
+        status == "complete"
+        and total_records == 0
+        and switch_info is not None
+        and unattributed_fabric_records == 0
+    )
+    return {
+        "status": "complete",
+        "total_records": total_records,
+        "dedup_unhealthy_ports": len(dedup_ports),
+        "resolved_link_ports": resolved_link_ports,
+        "self_switch_ports": self_switch_ports,
+        "peer_host_ports": peer_host_ports,
+        "peer_unknown_ports": peer_unknown_ports,
+        "unknown_or_unresolved_records": unknown_or_unresolved,
+        "green_zero_eligible": green_zero,
+        "records": matched_records,
+    }
+
+
 def _json_safe(value):
     """Ensure parsed snapshot structures round-trip deterministically as pure JSON."""
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -622,6 +1334,8 @@ def collected(parser, archive: Path, *, ufm: bool, family: str = "") -> tuple[li
                 parsed = parser.parse_info_file(name, text, when)
             parsed["_source_member"] = f"{name}.info"
             parsed["_mac_hints"] = _extract_snapshot_mac_hints(parser, text)
+            if not ufm:
+                parsed["_ib_guid_hints"] = _extract_snapshot_ib_guids(parser, text, parsed)
             devices.append(parsed)
         if ufm:
             for _reporter, content in sorted(parser.extract_info_files(archive, ".ha").items()):
@@ -874,6 +1588,7 @@ def build_device_history_record(
     failure_reason: str | None,
     prior_record: dict | None,
     planned_now: bool,
+    replaced_effective_at: str | None = None,
 ) -> dict:
     """Build one device's S8 collected-fact history record before issue filtering."""
     spec = TYPES[kind]
@@ -886,6 +1601,7 @@ def build_device_history_record(
     obs_serial = normalize_serial((info or {}).get("serial", "")) if info is not None else ""
     obs_mac = resolve_observed_mgmt_mac(info, oob_ip) if info is not None else ""
 
+    cutoff_dt = _parse_iso_utc(replaced_effective_at)
     continuity = "new"
     inherited = False
     if isinstance(prior_record, dict):
@@ -895,16 +1611,23 @@ def build_device_history_record(
             and prior_record.get("device_type") == kind
             and prior_record.get("environment") == environment
         ):
-            prior_identity = prior_record.get("physical_identity")
-            if isinstance(prior_identity, dict):
-                inherited, continuity = physical_identity_matches(
-                    prior_identity,
-                    inv_serial=inv_serial,
-                    inv_mac=inv_mac,
-                    obs_serial=obs_serial,
-                    obs_mac=obs_mac,
-                    collected_now=(info is not None) if planned_now else False,
-                )
+            prior_last_dt = _parse_iso_utc(prior_record.get("last_success_at"))
+            if cutoff_dt is not None and (prior_last_dt is None or prior_last_dt < cutoff_dt):
+                inherited = False
+                continuity = "rma_replaced"
+            else:
+                prior_identity = prior_record.get("physical_identity")
+                if isinstance(prior_identity, dict):
+                    inherited, continuity = physical_identity_matches(
+                        prior_identity,
+                        inv_serial=inv_serial,
+                        inv_mac=inv_mac,
+                        obs_serial=obs_serial,
+                        obs_mac=obs_mac,
+                        collected_now=(info is not None) if planned_now else False,
+                    )
+    elif cutoff_dt is not None:
+        continuity = "rma_replaced"
 
     # Partial `--planned` run: carry forward unplanned inventory devices when physical identity still matches.
     if not planned_now:
@@ -942,6 +1665,8 @@ def build_device_history_record(
             carried_record["physical_identity"]["continuity"] = "inherited"
             if inv_mac:
                 carried_record["physical_identity"]["inventory_mac"] = inv_mac
+            if replaced_effective_at:
+                carried_record["replaced_effective_at"] = replaced_effective_at
             return carried_record
 
         five_state = classify_five_state_status(
@@ -952,7 +1677,7 @@ def build_device_history_record(
         )
         eff_serial = inv_serial
         eff_mac = inv_mac
-        return {
+        unplanned_rec: dict[str, object] = {
             "project": project_name,
             "network": spec["network"],
             "network_domain": spec["domain"],
@@ -993,6 +1718,9 @@ def build_device_history_record(
             },
             "issues": [],
         }
+        if replaced_effective_at:
+            unplanned_rec["replaced_effective_at"] = replaced_effective_at
+        return unplanned_rec
 
     prior_first = prior_record.get("first_success_at") if (inherited and prior_record) else None
     prior_last = prior_record.get("last_success_at") if (inherited and prior_record) else None
@@ -1051,7 +1779,7 @@ def build_device_history_record(
         )
         healthy = False
 
-    return {
+    built_rec: dict[str, object] = {
         "project": project_name,
         "network": spec["network"],
         "network_domain": spec["domain"],
@@ -1087,6 +1815,9 @@ def build_device_history_record(
         },
         "issues": issues,
     }
+    if replaced_effective_at:
+        built_rec["replaced_effective_at"] = replaced_effective_at
+    return built_rec
 
 
 def _index_prior_history(
@@ -1145,6 +1876,9 @@ def build_bundle(
     previous_issues: Iterable[tuple[dict, dict]] = (),
     previous_history: dict | None = None,
     bundle_generation: str | None = None,
+    project_dir: Path | None = None,
+    device_replacements: dict[str, str] | None = None,
+    ufm_archive: Path | None = None,
 ) -> tuple[dict | None, dict | None]:
     """Build `(issue_document, history_document)` for `kind` in `(project_name, environment)`."""
     spec = TYPES[kind]
@@ -1185,6 +1919,42 @@ def build_bundle(
     submit_date = moment.astimezone(zone).strftime("%Y-%m-%d")
     batch = moment.astimezone(zone).strftime("%Y-%m-%d %H:%M")
 
+    eff_replacements: dict[str, str] = {}
+    if project_dir is not None:
+        eff_replacements.update(read_device_replacements(project_dir))
+    if device_replacements:
+        for rk, rv in device_replacements.items():
+            dt = _parse_iso_utc(rv)
+            if dt is not None:
+                fk = str(rk).strip().casefold()
+                prev_dt = _parse_iso_utc(eff_replacements.get(fk))
+                if prev_dt is None or dt > prev_dt:
+                    eff_replacements[fk] = _format_iso_utc(dt)
+
+    ufm_obs_summary: dict[str, object] | None = None
+    conflicting_ib_guids: set[str] = set()
+    if environment == "prod" and kind in {"ufm", "ib"}:
+        if kind == "ufm":
+            ufm_obs_summary = aggregate_ufm_unhealthy_ports(archive)
+        else:
+            eff_ufm_tar = ufm_archive
+            if eff_ufm_tar is None and project_dir is not None:
+                eff_ufm_tar = newest_archive(
+                    parser,
+                    project_dir / "99-output-monitor/infiniband/ufm-info",
+                    "ufm",
+                    environment="prod",
+                )
+            ufm_obs_summary = aggregate_ufm_unhealthy_ports(eff_ufm_tar)
+            guid_owners: dict[str, set[str]] = {}
+            for snap in devices:
+                shost = parser.short_key(str(snap.get("hostname") or ""))
+                for g in snap.get("_ib_guid_hints") or ():
+                    ng = normalize_ib_guid(g)
+                    if ng and shost:
+                        guid_owners.setdefault(ng, set()).add(shost)
+            conflicting_ib_guids = {g for g, owners in guid_owners.items() if len(owners) > 1}
+
     expected_keys = {row["hostname"].casefold() for row in expected}
     prior_by_host = _index_prior_history(parser, previous_history, of_type)
 
@@ -1193,11 +1963,30 @@ def build_bundle(
     reports: list[tuple[dict, dict]] = []
     found = 0
 
+    def _resolve_host_cutoff(host_name: str, prior: dict | None) -> tuple[datetime | None, str | None]:
+        candidates: list[datetime] = []
+        low = host_name.casefold()
+        sk = parser.short_key(host_name)
+        for key_cand in (low, sk if short_counts.get(sk, 0) == 1 else ""):
+            if key_cand and key_cand in eff_replacements:
+                dt = _parse_iso_utc(eff_replacements[key_cand])
+                if dt is not None:
+                    candidates.append(dt)
+        if isinstance(prior, dict) and prior.get("replaced_effective_at"):
+            dt = _parse_iso_utc(prior.get("replaced_effective_at"))
+            if dt is not None:
+                candidates.append(dt)
+        if not candidates:
+            return None, None
+        best = max(candidates)
+        return best, _format_iso_utc(best)
+
     for entry in of_type:
         host = entry["hostname"]
         lowered = host.casefold()
         planned_now = lowered in expected_keys
         prior_rec = prior_by_host.get(lowered)
+        cutoff_dt, cutoff_iso = _resolve_host_cutoff(host, prior_rec)
 
         if not planned_now:
             record = build_device_history_record(
@@ -1215,11 +2004,93 @@ def build_bundle(
                 failure_reason=None,
                 prior_record=prior_rec,
                 planned_now=False,
+                replaced_effective_at=cutoff_iso,
             )
+            if ufm_obs_summary is not None:
+                if kind == "ufm":
+                    snap_dict = record.get("last_known_snapshot")
+                    is_sb = bool(
+                        isinstance(snap_dict, dict)
+                        and (
+                            str(snap_dict.get("ha_summary") or "").startswith("备")
+                            or str(snap_dict.get("ha_role") or "").casefold() == "standby"
+                        )
+                    )
+                    record["ufm_unhealthy_summary"] = (
+                        _make_empty_unhealthy_summary("standby") if is_sb else copy.deepcopy(ufm_obs_summary)
+                    )
+                elif kind == "ib":
+                    snap_dict = record.get("last_known_snapshot") if isinstance(record.get("last_known_snapshot"), dict) else None
+                    record["ib_unhealthy_summary"] = summarize_ib_switch_unhealthy_ports(
+                        ufm_obs_summary,
+                        host=host,
+                        switch_info=snap_dict,
+                        conflicting_guids=conflicting_ib_guids,
+                        unique_short_key=(short_counts.get(parser.short_key(host), 0) == 1),
+                        parser=parser,
+                    )
             history_records.append(record)
             continue
 
-        info, ambiguity_reason = _match_device_snapshot(parser, host, devices, scoped_names)
+        # B10 RMA Timestamp Cutoff: reject any archive collected strictly before `replaced_effective_at`!
+        if cutoff_dt is not None and when is not None and when < cutoff_dt:
+            prior_last_dt = _parse_iso_utc(prior_rec.get("last_success_at")) if isinstance(prior_rec, dict) else None
+            if prior_rec is not None and prior_last_dt is not None and prior_last_dt >= cutoff_dt:
+                # Newer post-replacement snapshot already exists; never overwrite or downgrade with stale archive.
+                record = build_device_history_record(
+                    parser,
+                    project_name=project_name,
+                    kind=kind,
+                    environment=environment,
+                    entry=entry,
+                    info=None,
+                    issues=[],
+                    attempt_utc=attempt_utc,
+                    archive_name=archive_name,
+                    archive_sha256=archive_sha256,
+                    collected_utc=collected_utc,
+                    failure_reason=None,
+                    prior_record=prior_rec,
+                    planned_now=False,
+                    replaced_effective_at=cutoff_iso,
+                )
+                history_records.append(record)
+                continue
+            info = None
+            ambiguity_reason = f"archive collected before device replacement cutoff ({cutoff_iso})"
+        else:
+            info, ambiguity_reason = _match_device_snapshot(parser, host, devices, scoped_names)
+
+        per_device_ufm_sum: dict[str, object] | None = None
+        per_device_ib_sum: dict[str, object] | None = None
+        if ufm_obs_summary is not None:
+            if kind == "ufm":
+                is_sb = bool(
+                    info is not None
+                    and (
+                        str(info.get("ha_summary") or "").startswith("备")
+                        or str(info.get("ha_role") or "").casefold() == "standby"
+                    )
+                )
+                per_device_ufm_sum = (
+                    _make_empty_unhealthy_summary("standby") if is_sb else copy.deepcopy(ufm_obs_summary)
+                )
+                if info is not None:
+                    info = dict(info)
+                    info["ufm_unhealthy_summary"] = per_device_ufm_sum
+            elif kind == "ib":
+                per_device_ib_sum = summarize_ib_switch_unhealthy_ports(
+                    ufm_obs_summary,
+                    host=host,
+                    switch_info=info,
+                    conflicting_guids=conflicting_ib_guids,
+                    unique_short_key=(short_counts.get(parser.short_key(host), 0) == 1),
+                    parser=parser,
+                )
+                if info is not None:
+                    info = dict(info)
+                    info["ib_unhealthy_summary"] = per_device_ib_sum
+
         if info is None:
             default_reason = (
                 "this collection returned no data for any device of this type"
@@ -1233,7 +2104,7 @@ def build_bundle(
                     component="",
                     state="",
                     priority="High",
-                    text=f"Not collected: {default_reason}",
+                    text=f"Not collected: {failure_reason}",
                     collection=batch,
                 )
             ]
@@ -1257,7 +2128,12 @@ def build_bundle(
             failure_reason=failure_reason,
             prior_record=prior_rec,
             planned_now=True,
+            replaced_effective_at=cutoff_iso,
         )
+        if per_device_ufm_sum is not None:
+            record["ufm_unhealthy_summary"] = per_device_ufm_sum
+        if per_device_ib_sum is not None:
+            record["ib_unhealthy_summary"] = per_device_ib_sum
         history_records.append(record)
 
         # Step 2: Filter down to problem rows for the Issue Tracker sheet (production only).
@@ -1725,8 +2601,266 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     return parsed
 
 
+def _persist_replacement_cutoff_map(
+    project: Path,
+    entries: dict[str, dict[str, object]],
+    *,
+    updated_at: str,
+) -> Path | None:
+    """Atomically merge `replaced_effective_at` records into `99-output-ztp/device-replacements.json`."""
+    ztp_dir = project / "99-output-ztp"
+    mon_dir = project / "99-output-monitor"
+    if ztp_dir.is_dir() and not ztp_dir.is_symlink():
+        dest = ztp_dir / "device-replacements.json"
+    elif mon_dir.is_dir() and not mon_dir.is_symlink():
+        dest = mon_dir / ".device-replacements.json"
+    else:
+        return None
+
+    existing_devs: dict[str, dict[str, object]] = {}
+    if dest.is_file() and not dest.is_symlink():
+        try:
+            old_doc = json.loads(dest.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            if isinstance(old_doc, dict) and isinstance(old_doc.get("devices"), dict):
+                for k, v in old_doc["devices"].items():
+                    if isinstance(v, dict):
+                        existing_devs[str(k)] = dict(v)
+        except (OSError, UnicodeDecodeError, ValueError):
+            existing_devs = {}
+
+    by_folded = {k.casefold(): k for k in existing_devs}
+    for host, meta in entries.items():
+        canon_key = by_folded.get(host.casefold(), host)
+        merged = dict(existing_devs.get(canon_key, {}))
+        merged.update(meta)
+        existing_devs[canon_key] = merged
+        by_folded[host.casefold()] = canon_key
+
+    doc = {
+        "schema_version": 1,
+        "project": project.name,
+        "updated_at": updated_at,
+        "devices": existing_devs,
+    }
+    write_status_document(doc, dest, suffix=".tmp")
+    return dest
+
+
+def reset_replaced_device_history(
+    project_dir: str | os.PathLike[str],
+    hostnames: Iterable[str] | str,
+    effective_at: str | datetime | None = None,
+) -> dict[str, object]:
+    """Transition replaced host(s) cached S8 history & issue rows to awaiting-new-hardware collection (`DYN-3` / `B10`)."""
+    proj = Path(project_dir).expanduser().resolve()
+    identity = _load_tool_module("device_identity")
+    eff_iso = _format_iso_utc(effective_at)
+
+    raw_hosts = hostnames.split(",") if isinstance(hostnames, str) else list(hostnames)
+    requested_hosts = [str(h).strip() for h in raw_hosts if str(h).strip()]
+    if not requested_hosts:
+        return {"effective_at": eff_iso, "reset_hosts": [], "updated_bundles": []}
+
+    inv_path = proj / "02-devices_config.csv"
+    inventory = read_inventory(inv_path) if inv_path.is_file() else []
+    inv_by_folded = {str(r.get("hostname") or "").strip().casefold(): r for r in inventory if r.get("hostname")}
+    inv_by_skey: dict[str, list[dict]] = {}
+    for r in inventory:
+        h = str(r.get("hostname") or "").strip()
+        if h:
+            inv_by_skey.setdefault(identity.short_key(h), []).append(r)
+
+    cutoff_entries: dict[str, dict[str, object]] = {}
+    target_folded: set[str] = set()
+    target_skeys: set[str] = set()
+    for req in requested_hosts:
+        fl = req.casefold()
+        sk = identity.short_key(req)
+        target_folded.add(fl)
+        if sk:
+            target_skeys.add(sk)
+        matched_row = inv_by_folded.get(fl)
+        if matched_row is None and sk and len(inv_by_skey.get(sk, ())) == 1:
+            matched_row = inv_by_skey[sk][0]
+        canon_host = str(matched_row["hostname"]) if matched_row is not None else req
+        target_folded.add(canon_host.casefold())
+        cutoff_entries[canon_host] = {
+            "hostname": canon_host,
+            "short_key": identity.short_key(canon_host),
+            "replaced_effective_at": eff_iso,
+            "effective_at": eff_iso,
+        }
+        if matched_row is not None:
+            cutoff_entries[canon_host]["type"] = matched_row.get("type", "")
+            cutoff_entries[canon_host]["new_eth0_mac"] = normalize_mgmt_mac(matched_row.get("eth0_mac", ""))
+            cutoff_entries[canon_host]["new_sn"] = normalize_serial(matched_row.get("sn") or matched_row.get("serial") or "")
+
+    _persist_replacement_cutoff_map(proj, cutoff_entries, updated_at=eff_iso)
+
+    reset_hosts_seen: set[str] = set()
+    updated_bundles: list[str] = []
+
+    for kind, spec in TYPES.items():
+        for environment in ("prod", "air"):
+            if environment == "air" and not spec["air_inventory"]:
+                continue
+            hist_rel = history_relative_path(kind, environment=environment)
+            hist_path = proj / hist_rel
+            if not hist_path.is_file():
+                continue
+            hist_doc = read_previous_history(
+                hist_path,
+                project_name=proj.name,
+                kind=kind,
+                environment=environment,
+            )
+            if hist_doc is None:
+                continue
+
+            devs = hist_doc.get("devices")
+            if not isinstance(devs, list):
+                continue
+
+            skey_counts: dict[str, int] = {}
+            for d in devs:
+                if isinstance(d, dict) and d.get("hostname"):
+                    sk = identity.short_key(str(d["hostname"]))
+                    skey_counts[sk] = skey_counts.get(sk, 0) + 1
+
+            changed_in_doc = False
+            matched_doc_hosts_folded: set[str] = set()
+            for idx, rec in enumerate(devs):
+                if not isinstance(rec, dict):
+                    continue
+                rhost = str(rec.get("hostname") or "").strip()
+                if not rhost:
+                    continue
+                rfold = rhost.casefold()
+                rsk = identity.short_key(rhost)
+                hit = rfold in target_folded or (skey_counts.get(rsk, 0) == 1 and rsk in target_skeys)
+                if not hit:
+                    continue
+
+                inv_row = inv_by_folded.get(rfold)
+                if inv_row is None and len(inv_by_skey.get(rsk, ())) == 1:
+                    inv_row = inv_by_skey[rsk][0]
+                inv_sn = normalize_serial((inv_row or {}).get("sn") or (inv_row or {}).get("serial") or "")
+                inv_mac = normalize_mgmt_mac((inv_row or {}).get("eth0_mac") or (inv_row or {}).get("mac") or "")
+                oob_ip = str((inv_row or {}).get("eth0_ip") or rec.get("oob_ip") or "")
+                tmpl = str((inv_row or {}).get("template") or rec.get("template") or "")
+                ctype = str((inv_row or {}).get("type") or rec.get("csv_type") or "")
+
+                new_rec = dict(rec)
+                new_rec.update(
+                    {
+                        "csv_type": ctype,
+                        "oob_ip": oob_ip,
+                        "template": tmpl,
+                        "availability_state": "Never collected",
+                        "status": "MISSING",
+                        "display_status": "MISSING",
+                        "collected": False,
+                        "healthy": False,
+                        "carried": False,
+                        "first_success_at": None,
+                        "last_success_at": None,
+                        "last_success_source": None,
+                        "last_known_snapshot": None,
+                        "replaced_effective_at": eff_iso,
+                        "current_attempt": {
+                            "timestamp": eff_iso,
+                            "archive": None,
+                            "status": "awaiting_replacement_collection",
+                            "failure_reason": f"awaiting first collection after hardware replacement at {eff_iso}",
+                        },
+                        "physical_identity": {
+                            "serial": inv_sn,
+                            "mgmt_mac": inv_mac,
+                            "inventory_mac": inv_mac,
+                            "observed_serial": "",
+                            "observed_mac": "",
+                            "verified": bool(inv_sn or inv_mac),
+                            "continuity": "rma_replaced",
+                        },
+                        "issues": [],
+                    }
+                )
+                if "ufm_unhealthy_summary" in new_rec:
+                    new_rec["ufm_unhealthy_summary"] = _make_empty_unhealthy_summary("not_present")
+                if "ib_unhealthy_summary" in new_rec:
+                    new_rec["ib_unhealthy_summary"] = _make_empty_unhealthy_summary("not_present")
+                devs[idx] = new_rec
+                changed_in_doc = True
+                reset_hosts_seen.add(rhost)
+                matched_doc_hosts_folded.add(rfold)
+
+            if not changed_in_doc:
+                continue
+
+            never_cnt = sum(1 for r in devs if isinstance(r, dict) and r.get("availability_state") == "Never collected")
+            summary = dict(hist_doc.get("summary") or {})
+            summary.update(
+                {
+                    "inventory_total": len(devs),
+                    "collected": sum(1 for r in devs if isinstance(r, dict) and r.get("collected")),
+                    "healthy": sum(1 for r in devs if isinstance(r, dict) and r.get("healthy")),
+                    "with_problems": sum(1 for r in devs if isinstance(r, dict) and r.get("issues")),
+                    "online": sum(1 for r in devs if isinstance(r, dict) and r.get("availability_state") == "Online"),
+                    "offline": sum(1 for r in devs if isinstance(r, dict) and r.get("availability_state") == "Offline"),
+                    "never_collected": never_cnt,
+                    "missing": never_cnt,
+                    "carried": sum(1 for r in devs if isinstance(r, dict) and r.get("carried")),
+                }
+            )
+            hist_doc["summary"] = summary
+            hist_doc["generated_at"] = eff_iso
+
+            issue_rel = Path("99-output-monitor") / spec["network"] / OUTPUT_SUBDIR / f"{kind}-switch-status.json"
+            issue_path = proj / issue_rel
+            issue_doc: dict | None = None
+            if environment == "prod" and issue_path.is_file():
+                try:
+                    raw_issue = json.loads(issue_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+                    if isinstance(raw_issue, dict) and raw_issue.get("schema") == SCHEMA:
+                        old_rows = list(raw_issue.get("rows") or [])
+                        old_devs = list(raw_issue.get("devices") or [])
+                        kept_pairs = [
+                            (r, d)
+                            for r, d in zip(old_rows, old_devs)
+                            if isinstance(r, dict)
+                            and str(r.get("Host Name") or "").strip().casefold() not in matched_doc_hosts_folded
+                        ]
+                        issue_doc = dict(raw_issue)
+                        issue_doc["rows"] = [r for r, _ in kept_pairs]
+                        issue_doc["devices"] = [d for _, d in kept_pairs]
+                        issue_doc["with_problems"] = len(kept_pairs)
+                        issue_doc["generated_at"] = eff_iso
+                except (OSError, UnicodeDecodeError, ValueError):
+                    issue_doc = None
+
+            new_gen = f"{eff_iso}:{secrets.token_hex(8)}"
+            write_bundle_documents(hist_doc, hist_path, issue_doc, issue_path, bundle_generation=new_gen)
+            updated_bundles.append(f"{kind}:{environment}")
+
+    return {
+        "effective_at": eff_iso,
+        "reset_hosts": sorted(reset_hosts_seen or set(cutoff_entries)),
+        "updated_bundles": updated_bundles,
+    }
+
+
 def main(argv: Iterable[str] | None = None) -> int:
-    args = parse_args(argv)
+    effective_raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(effective_raw_argv)
+    try:
+        exec_trace_mod = _load_tool_module("exec_trace")
+        exec_trace_mod.install_entrypoint_trace(
+            __file__,
+            [__file__, *effective_raw_argv],
+            project_dir=args.project_dir,
+        )
+    except Exception:
+        pass
     types = args.types or list(TYPES)
     try:
         if (args.archive is not None or args.no_archive) and len(types) != 1:
@@ -1796,6 +2930,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 zone=zone,
                 previous_issues=previous_issues,
                 previous_history=previous_history,
+                project_dir=project,
             )
             if hist_doc is None:
                 say(f"{kind}: no device expected; nothing written")
