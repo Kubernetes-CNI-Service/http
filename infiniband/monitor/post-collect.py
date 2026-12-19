@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -31,10 +32,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Callable, Iterable, Optional
 
 
@@ -296,40 +299,554 @@ def _atomic_write_json(target: Path, document: object, *, mode: int = 0o640) -> 
             tmp_path.unlink(missing_ok=True)
 
 
+def _install_entrypoint_trace(argv: Optional[Iterable[str]] = None) -> None:
+    try:
+        from tools import exec_trace
+        eff = [str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else list(argv))]
+        exec_trace.install_entrypoint_trace(__file__, eff, periodic=True)
+    except Exception:
+        pass
+
+
+MAX_INFLIGHT_RETRIES = 5
+RETRY_BACKOFF_SCHEDULE_SECONDS: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0, 60.0)
+_PIN_SUBDIR_RE = re.compile(r"^\.inflight-archive-[0-9]+-[0-9a-f]{12}$")
+_PIN_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
+_PIN_METADATA_KEYS = (
+    "pinned_archive_dir",
+    "pinned_archive_name",
+    "pinned_archive_dev",
+    "pinned_archive_ino",
+    "pinned_archive_path",
+)
+
+
+class PinArchiveError(OSError):
+    """Raised when an input snapshot cannot be safely pinned inside the trusted state directory."""
+
+
+class QueueMarkerTamperedError(ValueError):
+    """Raised when a queue marker contains out-of-bounds, symlinked, or inode-mismatched pin metadata."""
+
+
+def _now_epoch() -> float:
+    return time.time()
+
+
 def ensure_status_dir(status_dir: Path) -> Path:
     status_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(status_dir, 0o750)
     return status_dir
 
 
+def _open_trusted_status_dir_fd(status_dir: Path) -> int:
+    st_before = status_dir.lstat()
+    if stat.S_ISLNK(st_before.st_mode) or not stat.S_ISDIR(st_before.st_mode):
+        raise QueueMarkerTamperedError(f"trusted status_dir is not a real directory: {status_dir}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = os.open(status_dir, flags)
+    try:
+        st_open = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_open.st_mode) or (st_open.st_dev, st_open.st_ino) != (
+            st_before.st_dev,
+            st_before.st_ino,
+        ):
+            raise QueueMarkerTamperedError(f"status_dir identity changed during open: {status_dir}")
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
 def _round_order_key(payload: dict) -> tuple[str, int, str]:
     return (
         str(payload.get("round_key") or ""),
         int(payload.get("sequence") or 0),
-        str(payload.get("archive") or ""),
+        str(payload.get("original_archive") or payload.get("archive") or ""),
     )
 
 
-def write_pending_round(status_dir: Path, payload: dict) -> dict:
-    """Coalesce pending trigger to newest qualified round (never overwrite newer with older)."""
+def _pin_archive_for_pending(
+    status_dir: Path,
+    archive_str: str,
+    seq: int,
+    *,
+    require_pin: bool = False,
+) -> Optional[dict[str, object]]:
+    if not archive_str:
+        if require_pin:
+            raise PinArchiveError(errno.EINVAL, "missing archive path for pinned snapshot")
+        return None
+    src = Path(archive_str).expanduser()
+    try:
+        src_lstat = src.lstat()
+    except FileNotFoundError as exc:
+        if require_pin:
+            raise PinArchiveError(errno.ENOENT, f"input archive does not exist: {src}") from exc
+        return None
+    except OSError as exc:
+        raise PinArchiveError(exc.errno or errno.EIO, f"cannot stat input archive {src}: {exc}") from exc
+
+    try:
+        src_real = src.resolve(strict=True) if stat.S_ISLNK(src_lstat.st_mode) else src
+        real_stat = src_real.lstat()
+    except OSError as exc:
+        raise PinArchiveError(exc.errno or errno.EIO, f"cannot resolve input archive {src}: {exc}") from exc
+    if not stat.S_ISREG(real_stat.st_mode):
+        raise PinArchiveError(errno.EINVAL, f"input archive is not a regular file: {src}")
+
+    fname = src.name
+    if (
+        not _PIN_FILENAME_RE.fullmatch(fname)
+        or fname in {".", ".."}
+        or ".." in fname
+        or "/" in fname
+        or "\\" in fname
+    ):
+        raise PinArchiveError(errno.EINVAL, f"unsafe archive filename for pin snapshot: {fname!r}")
+
+    rel_dir = f".inflight-archive-{max(1, int(seq))}-{secrets.token_hex(6)}"
+    status_fd = _open_trusted_status_dir_fd(status_dir)
+    pin_dir_fd = -1
+    created_dir = False
+    try:
+        os.mkdir(rel_dir, 0o700, dir_fd=status_fd)
+        created_dir = True
+        pin_dir_fd = os.open(
+            rel_dir,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=status_fd,
+        )
+        pin_file = status_dir / rel_dir / fname
+        try:
+            os.link(src_real, pin_file)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                out_fd = os.open(
+                    fname,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=pin_dir_fd,
+                )
+                with os.fdopen(out_fd, "wb") as out_fh, src_real.open("rb") as in_fh:
+                    shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+            else:
+                raise PinArchiveError(
+                    exc.errno or errno.EIO,
+                    f"hardlink snapshot creation failed for {src}: {exc}",
+                ) from exc
+
+        pinned_st = os.stat(fname, dir_fd=pin_dir_fd, follow_symlinks=False)
+        if not stat.S_ISREG(pinned_st.st_mode):
+            raise PinArchiveError(errno.EINVAL, f"pinned snapshot is not a regular file: {pin_file}")
+        return {
+            "pinned_archive_dir": rel_dir,
+            "pinned_archive_name": fname,
+            "pinned_archive_dev": int(pinned_st.st_dev),
+            "pinned_archive_ino": int(pinned_st.st_ino),
+            "archive_sha256": sha256(pin_file),
+        }
+    except BaseException as exc:
+        if pin_dir_fd >= 0:
+            try:
+                os.unlink(fname, dir_fd=pin_dir_fd)
+            except OSError:
+                pass
+            try:
+                os.close(pin_dir_fd)
+            except OSError:
+                pass
+            pin_dir_fd = -1
+        if created_dir:
+            try:
+                os.rmdir(rel_dir, dir_fd=status_fd)
+            except OSError:
+                pass
+        if isinstance(exc, PinArchiveError):
+            raise
+        if isinstance(exc, OSError):
+            raise PinArchiveError(exc.errno or errno.EIO, f"pin snapshot failed for {src}: {exc}") from exc
+        raise
+    finally:
+        if pin_dir_fd >= 0:
+            os.close(pin_dir_fd)
+        os.close(status_fd)
+
+
+def _inspect_marker_pin_state(
+    status_dir: Path,
+    doc: dict,
+) -> tuple[str, Optional[dict[str, object]], str]:
+    if not any(doc.get(k) not in (None, "") for k in _PIN_METADATA_KEYS):
+        return ("unpinned", None, "ok")
+    rel_dir = doc.get("pinned_archive_dir")
+    fname = doc.get("pinned_archive_name")
+    dev = doc.get("pinned_archive_dev")
+    ino = doc.get("pinned_archive_ino")
+    if (
+        not isinstance(rel_dir, str)
+        or not _PIN_SUBDIR_RE.fullmatch(rel_dir)
+        or "/" in rel_dir
+        or "\\" in rel_dir
+        or ".." in rel_dir
+    ):
+        return ("tampered", None, f"out-of-bounds or invalid pinned_archive_dir={rel_dir!r}")
+    if (
+        not isinstance(fname, str)
+        or not _PIN_FILENAME_RE.fullmatch(fname)
+        or fname in {".", ".."}
+        or ".." in fname
+        or "/" in fname
+        or "\\" in fname
+    ):
+        return ("tampered", None, f"out-of-bounds or invalid pinned_archive_name={fname!r}")
+    if (
+        isinstance(dev, bool)
+        or not isinstance(dev, int)
+        or isinstance(ino, bool)
+        or not isinstance(ino, int)
+        or ino <= 0
+    ):
+        return ("tampered", None, "missing or invalid pinned_archive_dev/pinned_archive_ino")
+    raw_compat_path = doc.get("pinned_archive_path")
+    if raw_compat_path is not None:
+        expected_lex = str(status_dir / rel_dir / fname)
+        expected_res = str(status_dir.resolve(strict=False) / rel_dir / fname)
+        if not isinstance(raw_compat_path, str) or raw_compat_path not in {expected_lex, expected_res}:
+            return ("tampered", None, f"forged or out-of-bounds pinned_archive_path={raw_compat_path!r}")
+    return (
+        "pinned",
+        {
+            "pinned_archive_dir": rel_dir,
+            "pinned_archive_name": fname,
+            "pinned_archive_dev": dev,
+            "pinned_archive_ino": ino,
+        },
+        "ok",
+    )
+
+
+def _pin_identity_tuple(doc: Optional[dict]) -> Optional[tuple[str, str, int, int]]:
+    if not isinstance(doc, dict):
+        return None
+    rel_dir = doc.get("pinned_archive_dir")
+    fname = doc.get("pinned_archive_name")
+    dev = doc.get("pinned_archive_dev")
+    ino = doc.get("pinned_archive_ino")
+    if (
+        isinstance(rel_dir, str)
+        and isinstance(fname, str)
+        and isinstance(dev, int)
+        and not isinstance(dev, bool)
+        and isinstance(ino, int)
+        and not isinstance(ino, bool)
+    ):
+        return (rel_dir, fname, dev, ino)
+    return None
+
+
+def _cleanup_verified_pinned_archive(status_dir: Path, doc: dict) -> tuple[bool, Optional[str]]:
+    state, meta, reason = _inspect_marker_pin_state(status_dir, doc)
+    if state == "unpinned":
+        return (False, None)
+    if state == "tampered" or meta is None:
+        log(f"[QUEUE] SECURITY/ERROR: refusing pinned archive cleanup ({reason})")
+        return (False, reason)
+
+    rel_dir = str(meta["pinned_archive_dir"])
+    fname = str(meta["pinned_archive_name"])
+    exp_dev = int(meta["pinned_archive_dev"])  # type: ignore[arg-type]
+    exp_ino = int(meta["pinned_archive_ino"])  # type: ignore[arg-type]
+    try:
+        status_fd = _open_trusted_status_dir_fd(status_dir)
+    except (OSError, QueueMarkerTamperedError) as exc:
+        log(f"[QUEUE] SECURITY/ERROR: refusing cleanup under untrusted status_dir ({exc})")
+        return (False, str(exc))
+
+    pin_dir_fd = -1
+    try:
+        try:
+            dir_st = os.stat(rel_dir, dir_fd=status_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return (False, None)
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            msg = f"symlinked or non-directory pin parent {rel_dir!r}"
+            log(f"[QUEUE] SECURITY/ERROR: refusing cleanup ({msg})")
+            return (False, msg)
+        pin_dir_fd = os.open(
+            rel_dir,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=status_fd,
+        )
+        opened_st = os.fstat(pin_dir_fd)
+        if not stat.S_ISDIR(opened_st.st_mode) or (opened_st.st_dev, opened_st.st_ino) != (
+            dir_st.st_dev,
+            dir_st.st_ino,
+        ):
+            msg = f"pin parent {rel_dir!r} changed identity during open"
+            log(f"[QUEUE] SECURITY/ERROR: refusing cleanup ({msg})")
+            return (False, msg)
+        try:
+            file_st = os.stat(fname, dir_fd=pin_dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            os.close(pin_dir_fd)
+            pin_dir_fd = -1
+            try:
+                os.rmdir(rel_dir, dir_fd=status_fd)
+            except OSError:
+                pass
+            return (False, None)
+        if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+            msg = f"non-regular pinned target {rel_dir}/{fname}"
+            log(f"[QUEUE] SECURITY/ERROR: refusing cleanup ({msg})")
+            return (False, msg)
+        if (file_st.st_dev, file_st.st_ino) != (exp_dev, exp_ino):
+            msg = f"inode mismatch on {rel_dir}/{fname}"
+            log(f"[QUEUE] SECURITY/ERROR: refusing cleanup ({msg})")
+            return (False, msg)
+        os.unlink(fname, dir_fd=pin_dir_fd)
+        os.close(pin_dir_fd)
+        pin_dir_fd = -1
+        try:
+            os.rmdir(rel_dir, dir_fd=status_fd)
+        except OSError:
+            pass
+        return (True, None)
+    except OSError as exc:
+        msg = f"confined cleanup failed on {rel_dir}/{fname}: {exc}"
+        log(f"[QUEUE] SECURITY/ERROR: {msg}")
+        return (False, msg)
+    finally:
+        if pin_dir_fd >= 0:
+            os.close(pin_dir_fd)
+        os.close(status_fd)
+
+
+def _resolve_verified_pinned_archive(status_dir: Path, doc: dict) -> Optional[Path]:
+    state, meta, reason = _inspect_marker_pin_state(status_dir, doc)
+    if state == "unpinned":
+        return None
+    if state == "tampered" or meta is None:
+        raise QueueMarkerTamperedError(reason)
+    rel_dir = str(meta["pinned_archive_dir"])
+    fname = str(meta["pinned_archive_name"])
+    exp_dev = int(meta["pinned_archive_dev"])  # type: ignore[arg-type]
+    exp_ino = int(meta["pinned_archive_ino"])  # type: ignore[arg-type]
+
+    status_fd = _open_trusted_status_dir_fd(status_dir)
+    pin_dir_fd = -1
+    try:
+        try:
+            dir_st = os.stat(rel_dir, dir_fd=status_fd, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise QueueMarkerTamperedError(f"pinned parent missing: {rel_dir}") from exc
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            raise QueueMarkerTamperedError(f"symlinked or non-directory pin parent: {rel_dir}")
+        pin_dir_fd = os.open(
+            rel_dir,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=status_fd,
+        )
+        opened_st = os.fstat(pin_dir_fd)
+        if (opened_st.st_dev, opened_st.st_ino) != (dir_st.st_dev, dir_st.st_ino):
+            raise QueueMarkerTamperedError(f"pin parent identity changed: {rel_dir}")
+        try:
+            file_st = os.stat(fname, dir_fd=pin_dir_fd, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise QueueMarkerTamperedError(f"pinned archive missing: {rel_dir}/{fname}") from exc
+        if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+            raise QueueMarkerTamperedError(f"pinned archive not regular: {rel_dir}/{fname}")
+        if (file_st.st_dev, file_st.st_ino) != (exp_dev, exp_ino):
+            raise QueueMarkerTamperedError(f"pinned archive inode mismatch: {rel_dir}/{fname}")
+        return status_dir / rel_dir / fname
+    finally:
+        if pin_dir_fd >= 0:
+            os.close(pin_dir_fd)
+        os.close(status_fd)
+
+
+def _quarantine_marker_locked(
+    status_dir: Path,
+    marker_path: Path,
+    *,
+    reason: str,
+    marker_doc: Optional[dict] = None,
+    raw_excerpt: Optional[str] = None,
+) -> Optional[Path]:
+    if marker_path.name not in {".pending-round.json", ".inflight-round.json"}:
+        return None
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    q_path = status_dir / f".quarantined-round-{ts}-{secrets.token_hex(4)}.json"
+    record: dict[str, object] = {
+        "quarantined_at": ts,
+        "source_marker": marker_path.name,
+        "reason": reason,
+    }
+    if marker_doc is not None:
+        sanitized = dict(marker_doc)
+        sanitized.pop("pinned_archive_path", None)
+        record["marker"] = sanitized
+    if raw_excerpt is not None:
+        record["raw_excerpt"] = raw_excerpt[:4096]
+    try:
+        _atomic_write_json(q_path, record, mode=0o600)
+    except OSError:
+        q_path = None
+    try:
+        status_fd = _open_trusted_status_dir_fd(status_dir)
+        try:
+            os.unlink(marker_path.name, dir_fd=status_fd)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(status_fd)
+    except (OSError, QueueMarkerTamperedError):
+        marker_path.unlink(missing_ok=True)
+    log(
+        f"[QUEUE] WARN: quarantined {marker_path.name} -> "
+        f"{q_path.name if q_path is not None else '<unwritten>'} (reason: {reason})"
+    )
+    return q_path
+
+
+def _read_queue_marker_locked(status_dir: Path, marker_path: Path) -> Optional[dict]:
+    if not os.path.lexists(marker_path):
+        return None
+    try:
+        st = marker_path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        _quarantine_marker_locked(status_dir, marker_path, reason=f"corrupt non-regular {marker_path.name}")
+        return None
+    try:
+        raw_text = marker_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        _quarantine_marker_locked(status_dir, marker_path, reason=f"corrupt unreadable {marker_path.name}: {exc}")
+        return None
+    try:
+        loaded = json.loads(raw_text, parse_constant=_reject_json_nan)
+    except ValueError as exc:
+        _quarantine_marker_locked(
+            status_dir, marker_path, reason=f"corrupt JSON in {marker_path.name}: {exc}", raw_excerpt=raw_text
+        )
+        return None
+    if not isinstance(loaded, dict):
+        _quarantine_marker_locked(
+            status_dir, marker_path, reason=f"corrupt non-object JSON in {marker_path.name}", raw_excerpt=raw_text
+        )
+        return None
+    state, _meta, reason = _inspect_marker_pin_state(status_dir, loaded)
+    if state == "tampered":
+        _quarantine_marker_locked(
+            status_dir,
+            marker_path,
+            reason=f"tampered pin metadata in {marker_path.name}: {reason}",
+            marker_doc=loaded,
+        )
+        return None
+    return loaded
+
+
+def _inflight_disk_doc(doc: dict) -> dict:
+    clean = dict(doc)
+    clean.pop("pinned_archive_path", None)
+    return clean
+
+
+def _materialize_runner_item(status_dir: Path, doc: dict) -> dict:
+    verified_pin = _resolve_verified_pinned_archive(status_dir, doc)
+    item = dict(doc)
+    if verified_pin is not None:
+        item["pinned_archive_path"] = str(verified_pin)
+    else:
+        item.pop("pinned_archive_path", None)
+    return item
+
+
+def write_pending_round(status_dir: Path, payload: dict, *, require_pin: bool = False) -> dict:
+    """Coalesce pending trigger to newest qualified round with `FB10-K2/K3` confined hardlink pin."""
     ensure_status_dir(status_dir)
     marker_lock = status_dir / ".pending.lock"
     pending_path = status_dir / ".pending-round.json"
+    inflight_path = status_dir / ".inflight-round.json"
     fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        existing: Optional[dict] = None
-        if pending_path.is_file() and not pending_path.is_symlink():
-            try:
-                loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                existing = None
+        existing = _read_queue_marker_locked(status_dir, pending_path)
+        inflight = _read_queue_marker_locked(status_dir, inflight_path)
         candidate = dict(payload)
-        if existing is not None and _round_order_key(existing) > _round_order_key(candidate):
-            return existing
+        orig_arch = str(candidate.get("original_archive") or candidate.get("archive") or "")
+        if orig_arch:
+            candidate["original_archive"] = orig_arch
+
+        max_prev_seq = max(
+            int((existing or {}).get("sequence") or 0),
+            int((inflight or {}).get("sequence") or 0),
+        )
+        cand_rkey = str(candidate.get("round_key") or "")
+        ex_rkey = str((existing or {}).get("round_key") or "")
+        inf_rkey = str((inflight or {}).get("round_key") or "")
+        if existing is not None:
+            if "sequence" not in payload and cand_rkey >= max(ex_rkey, inf_rkey):
+                candidate["sequence"] = max_prev_seq + 1
+            if _round_order_key(existing) > _round_order_key(candidate):
+                return existing
+        elif "sequence" not in payload:
+            if inflight is None or cand_rkey >= inf_rkey:
+                candidate["sequence"] = max_prev_seq + 1
+            else:
+                candidate["sequence"] = 0
+
+        if inflight is not None and existing is None and _round_order_key(inflight) > _round_order_key(candidate):
+            return inflight
+
+        if orig_arch and _pin_identity_tuple(candidate) is None:
+            pinned_meta = _pin_archive_for_pending(
+                status_dir,
+                orig_arch,
+                int(candidate.get("sequence") or 1),
+                require_pin=require_pin,
+            )
+            if pinned_meta is not None:
+                candidate.update(pinned_meta)
+                candidate["pinned_archive_path"] = str(
+                    status_dir
+                    / str(pinned_meta["pinned_archive_dir"])
+                    / str(pinned_meta["pinned_archive_name"])
+                )
+        candidate["retry_count"] = int(candidate.get("retry_count") or 0)
+        candidate.setdefault("max_retries", MAX_INFLIGHT_RETRIES)
+
         _atomic_write_json(pending_path, candidate, mode=0o600)
+        if existing is not None:
+            ex_id = _pin_identity_tuple(existing)
+            if (
+                ex_id is not None
+                and ex_id != _pin_identity_tuple(candidate)
+                and ex_id != _pin_identity_tuple(inflight)
+            ):
+                _cleanup_verified_pinned_archive(status_dir, existing)
         return candidate
     finally:
         try:
@@ -338,24 +855,176 @@ def write_pending_round(status_dir: Path, payload: dict) -> dict:
             os.close(fd)
 
 
-def pop_pending_round(status_dir: Path) -> Optional[dict]:
+def pop_pending_round(status_dir: Path, *, now_epoch: Optional[float] = None) -> Optional[dict]:
     marker_lock = status_dir / ".pending.lock"
     pending_path = status_dir / ".pending-round.json"
-    if not os.path.lexists(pending_path):
+    inflight_path = status_dir / ".inflight-round.json"
+    if not os.path.lexists(pending_path) and not os.path.lexists(inflight_path):
         return None
     fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if not pending_path.is_file() or pending_path.is_symlink():
+        inflight = _read_queue_marker_locked(status_dir, inflight_path)
+        pending = _read_queue_marker_locked(status_dir, pending_path)
+        if inflight is not None and pending is not None:
+            if _round_order_key(pending) >= _round_order_key(inflight):
+                try:
+                    runner_item = _materialize_runner_item(status_dir, pending)
+                except QueueMarkerTamperedError as exc:
+                    _quarantine_marker_locked(
+                        status_dir, pending_path, reason=f"pending pin verification failed: {exc}", marker_doc=pending
+                    )
+                    pending = None
+                else:
+                    _atomic_write_json(inflight_path, _inflight_disk_doc(pending), mode=0o600)
+                    pending_path.unlink(missing_ok=True)
+                    old_id = _pin_identity_tuple(inflight)
+                    if old_id is not None and old_id != _pin_identity_tuple(pending):
+                        _cleanup_verified_pinned_archive(status_dir, inflight)
+                    return runner_item
+            else:
+                stale_id = _pin_identity_tuple(pending)
+                pending_path.unlink(missing_ok=True)
+                if stale_id is not None and stale_id != _pin_identity_tuple(inflight):
+                    _cleanup_verified_pinned_archive(status_dir, pending)
+
+        if pending is not None:
+            try:
+                runner_item = _materialize_runner_item(status_dir, pending)
+            except QueueMarkerTamperedError as exc:
+                _quarantine_marker_locked(
+                    status_dir, pending_path, reason=f"pending pin verification failed: {exc}", marker_doc=pending
+                )
+                return None
+            _atomic_write_json(inflight_path, _inflight_disk_doc(pending), mode=0o600)
             pending_path.unlink(missing_ok=True)
-            return None
+            return runner_item
+
+        if inflight is not None:
+            retry_cnt = int(inflight.get("retry_count") or 0)
+            max_ret = int(inflight.get("max_retries") or MAX_INFLIGHT_RETRIES)
+            if retry_cnt >= max_ret:
+                _cleanup_verified_pinned_archive(status_dir, inflight)
+                _quarantine_marker_locked(
+                    status_dir,
+                    inflight_path,
+                    reason=f"max_retries_exceeded ({retry_cnt}/{max_ret}): {inflight.get('last_error', '')}",
+                    marker_doc=inflight,
+                )
+                return None
+            next_after = inflight.get("next_retry_after")
+            eff_now = _now_epoch() if now_epoch is None else float(now_epoch)
+            if (
+                isinstance(next_after, (int, float))
+                and not isinstance(next_after, bool)
+                and eff_now < float(next_after)
+            ):
+                return None
+            try:
+                return _materialize_runner_item(status_dir, inflight)
+            except QueueMarkerTamperedError as exc:
+                _quarantine_marker_locked(
+                    status_dir, inflight_path, reason=f"inflight pin verification failed: {exc}", marker_doc=inflight
+                )
+                return None
+        return None
+    finally:
         try:
-            loaded = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pending_path.unlink(missing_ok=True)
-            return None
-        pending_path.unlink(missing_ok=True)
-        return loaded if isinstance(loaded, dict) else None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def complete_inflight_round(status_dir: Path, item: dict) -> None:
+    marker_lock = status_dir / ".pending.lock"
+    pending_path = status_dir / ".pending-round.json"
+    inflight_path = status_dir / ".inflight-round.json"
+    fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        item_state, _m, item_reason = _inspect_marker_pin_state(status_dir, item)
+        cur_inflight = _read_queue_marker_locked(status_dir, inflight_path)
+        cur_pending = _read_queue_marker_locked(status_dir, pending_path)
+        if item_state == "tampered":
+            if cur_inflight is not None and _round_order_key(cur_inflight) == _round_order_key(item):
+                _quarantine_marker_locked(
+                    status_dir, inflight_path, reason=f"tampered item on completion: {item_reason}", marker_doc=cur_inflight
+                )
+            return
+        target_doc = cur_inflight if (
+            cur_inflight is not None and _round_order_key(cur_inflight) == _round_order_key(item)
+        ) else item
+        target_id = _pin_identity_tuple(target_doc)
+        tamper_err: Optional[str] = None
+        if target_id is not None and target_id != _pin_identity_tuple(cur_pending):
+            _unlinked, tamper_err = _cleanup_verified_pinned_archive(status_dir, target_doc)
+        if cur_inflight is not None and _round_order_key(cur_inflight) == _round_order_key(item):
+            if tamper_err is not None:
+                _quarantine_marker_locked(
+                    status_dir, inflight_path, reason=f"pin verification failed: {tamper_err}", marker_doc=cur_inflight
+                )
+            else:
+                inflight_path.unlink(missing_ok=True)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def record_inflight_failure(
+    status_dir: Path,
+    item: dict,
+    *,
+    error: str,
+    now_epoch: Optional[float] = None,
+) -> None:
+    marker_lock = status_dir / ".pending.lock"
+    pending_path = status_dir / ".pending-round.json"
+    inflight_path = status_dir / ".inflight-round.json"
+    fd = os.open(marker_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        item_state, _m, item_reason = _inspect_marker_pin_state(status_dir, item)
+        cur_inflight = _read_queue_marker_locked(status_dir, inflight_path)
+        cur_pending = _read_queue_marker_locked(status_dir, pending_path)
+        if item_state == "tampered":
+            if cur_inflight is not None and _round_order_key(cur_inflight) == _round_order_key(item):
+                _quarantine_marker_locked(
+                    status_dir, inflight_path, reason=f"tampered item on failure: {item_reason}", marker_doc=cur_inflight
+                )
+            return
+        if cur_inflight is None or _round_order_key(cur_inflight) != _round_order_key(item):
+            return
+        try:
+            _resolve_verified_pinned_archive(status_dir, cur_inflight)
+        except QueueMarkerTamperedError as exc:
+            _quarantine_marker_locked(
+                status_dir, inflight_path, reason=f"inflight pin tampered/missing: {exc}", marker_doc=cur_inflight
+            )
+            return
+        eff_now = _now_epoch() if now_epoch is None else float(now_epoch)
+        retry_cnt = int(cur_inflight.get("retry_count") or 0) + 1
+        max_ret = min(int(cur_inflight.get("max_retries") or MAX_INFLIGHT_RETRIES), MAX_INFLIGHT_RETRIES)
+        updated = _inflight_disk_doc(cur_inflight)
+        updated["retry_count"] = retry_cnt
+        updated["max_retries"] = max_ret
+        updated["last_error"] = str(error)[:1000]
+        updated["last_failed_at"] = eff_now
+        if retry_cnt >= max_ret:
+            if _pin_identity_tuple(updated) != _pin_identity_tuple(cur_pending):
+                _cleanup_verified_pinned_archive(status_dir, updated)
+            _quarantine_marker_locked(
+                status_dir,
+                inflight_path,
+                reason=f"max_retries_exceeded ({retry_cnt}/{max_ret}): {error}",
+                marker_doc=updated,
+            )
+            return
+        sched = RETRY_BACKOFF_SCHEDULE_SECONDS or (2.0,)
+        delay = float(sched[min(retry_cnt - 1, len(sched) - 1)])
+        updated["next_retry_after"] = eff_now + delay
+        _atomic_write_json(inflight_path, updated, mode=0o600)
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -364,7 +1033,35 @@ def pop_pending_round(status_dir: Path) -> Optional[dict]:
 
 
 def has_pending_round(status_dir: Path) -> bool:
-    return os.path.lexists(status_dir / ".pending-round.json")
+    return os.path.lexists(status_dir / ".pending-round.json") or os.path.lexists(
+        status_dir / ".inflight-round.json"
+    )
+
+
+def _has_actionable_round(status_dir: Path, *, now_epoch: Optional[float] = None) -> bool:
+    if os.path.lexists(status_dir / ".pending-round.json"):
+        return True
+    inflight_path = status_dir / ".inflight-round.json"
+    if not os.path.lexists(inflight_path):
+        return False
+    try:
+        st = inflight_path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return True
+        doc = json.loads(inflight_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return True
+        next_after = doc.get("next_retry_after")
+        eff_now = _now_epoch() if now_epoch is None else float(now_epoch)
+        if (
+            isinstance(next_after, (int, float))
+            and not isinstance(next_after, bool)
+            and eff_now < float(next_after)
+        ):
+            return False
+    except Exception:
+        return True
+    return True
 
 
 def drain_pending_rounds(
@@ -372,9 +1069,10 @@ def drain_pending_rounds(
     runner: Callable[[dict], int],
     *,
     blocking_initial: bool = False,
+    now_epoch: Optional[float] = None,
     _before_unlock_hook: Optional[Callable[[], None]] = None,
 ) -> int:
-    """Single-instance per-network consumer with post-unlock re-check across unlock boundary."""
+    """Single-instance per-network consumer with `FB10-K3` retry retention and post-unlock re-check."""
     ensure_status_dir(status_dir)
     analysis_lock = status_dir / ".post-collect.lock"
     fd = os.open(analysis_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -389,17 +1087,38 @@ def drain_pending_rounds(
         while True:
             _rotate_post_log(status_dir)
             while True:
-                pending = pop_pending_round(status_dir)
+                pending = pop_pending_round(status_dir, now_epoch=now_epoch)
                 if pending is None:
                     break
-                last_rc = runner(pending)
+                try:
+                    rc = int(runner(pending))
+                except Exception as exc:
+                    record_inflight_failure(
+                        status_dir,
+                        pending,
+                        error=f"{type(exc).__name__}: {exc}",
+                        now_epoch=now_epoch,
+                    )
+                    raise
+                if rc == 0:
+                    last_rc = 0
+                    complete_inflight_round(status_dir, pending)
+                else:
+                    last_rc = rc
+                    record_inflight_failure(
+                        status_dir,
+                        pending,
+                        error=f"runner exited with rc={rc}",
+                        now_epoch=now_epoch,
+                    )
+                    break
 
             if _before_unlock_hook is not None:
                 _before_unlock_hook()
 
             fcntl.flock(fd, fcntl.LOCK_UN)
 
-            if not has_pending_round(status_dir):
+            if not _has_actionable_round(status_dir, now_epoch=now_epoch):
                 break
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -417,7 +1136,7 @@ def submit_or_coalesce_round(
     runner: Callable[[dict], int],
     spawn_background: bool = False,
 ) -> int:
-    write_pending_round(status_dir, payload)
+    write_pending_round(status_dir, payload, require_pin=spawn_background)
     analysis_lock = status_dir / ".post-collect.lock"
     probe_fd = os.open(analysis_lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
@@ -963,15 +1682,23 @@ def _execute_ib_round(
 
 
 def main(argv: Iterable[str] | None = None) -> int:
+    _install_entrypoint_trace(argv)
     args = parse_args(argv)
     analyzer = resolve_analyzer_path()
+    eff_output_dir = OUTPUT_DIR
+    if (
+        eff_output_dir == BASE / "99-output-p2p"
+        and args.project_dir is not None
+        and (args.project_dir.expanduser().resolve() / "99-output-p2p").is_dir()
+    ):
+        eff_output_dir = args.project_dir.expanduser().resolve() / "99-output-p2p"
 
     if args.drain:
-        if not OUTPUT_DIR.is_dir() and args.status_dir is None:
-            log(f"ERROR: setup-managed 99-output-p2p link/directory is missing: {OUTPUT_DIR}")
+        if not eff_output_dir.is_dir() and args.status_dir is None:
+            log(f"ERROR: setup-managed 99-output-p2p link/directory is missing: {eff_output_dir}")
             return 2
         project, status_dir = _resolve_project_and_status_dir(
-            OUTPUT_DIR if OUTPUT_DIR.is_dir() else Path("."),
+            eff_output_dir if eff_output_dir.is_dir() else Path("."),
             args.project_dir,
             args.status_dir,
         )
@@ -980,7 +1707,16 @@ def main(argv: Iterable[str] | None = None) -> int:
             return 2
 
         def _drain_one(item: dict) -> int:
-            arch = Path(item["archive"]).expanduser().resolve()
+            orig_arch = Path(str(item.get("original_archive") or item["archive"])).expanduser().resolve()
+            verified_pin: Optional[Path] = None
+            if _pin_identity_tuple(item) is not None:
+                try:
+                    verified_pin = _resolve_verified_pinned_archive(status_dir, item)
+                except QueueMarkerTamperedError as exc:
+                    log(f"ERROR: refusing to drain unverified pinned IB input: {exc}")
+                    return 2
+            # Prefer permanent ufm-ibdiagnet path when still on disk so ib-report-provenance-v1 binds stable path!
+            arch = orig_arch if orig_arch.is_file() else (verified_pin or orig_arch)
             m = ARCHIVE_NAME.fullmatch(arch.name)
             if not m or not arch.is_file():
                 log(f"ERROR: invalid pending UFM input: {arch}")
@@ -989,7 +1725,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 archive=arch,
                 named=m,
                 analyzer=analyzer,
-                output_dir=OUTPUT_DIR,
+                output_dir=eff_output_dir,
                 project=project,
                 status_dir=status_dir,
             )
@@ -1013,10 +1749,10 @@ def main(argv: Iterable[str] | None = None) -> int:
     if not analyzer.is_file():
         log(f"ERROR: IB analyzer does not exist: {analyzer}")
         return 2
-    if not OUTPUT_DIR.is_dir():
+    if not eff_output_dir.is_dir() and not (args.enqueue and args.status_dir is not None):
         log(
             "ERROR: setup-managed 99-output-p2p link/directory is missing: "
-            f"{OUTPUT_DIR}; rerun DAY0-Prepare/01-a-setup.py"
+            f"{eff_output_dir}; rerun DAY0-Prepare/01-a-setup.py"
         )
         return 2
 
@@ -1033,7 +1769,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             return 2
 
     project, status_dir = _resolve_project_and_status_dir(
-        OUTPUT_DIR, args.project_dir, args.status_dir
+        eff_output_dir, args.project_dir, args.status_dir
     )
     round_payload = {
         "round_key": named.group("run_id")[:13],
@@ -1044,18 +1780,34 @@ def main(argv: Iterable[str] | None = None) -> int:
         if status_dir is None:
             log("ERROR: cannot enqueue without a project ib-status directory")
             return 2
-        return submit_or_coalesce_round(
-            status_dir,
-            round_payload,
-            runner=lambda _item: 0,
-            spawn_background=True,
-        )
+        try:
+            return submit_or_coalesce_round(
+                status_dir,
+                round_payload,
+                runner=lambda _item: 0,
+                spawn_background=True,
+            )
+        except (PinArchiveError, QueueMarkerTamperedError, OSError) as exc:
+            log(f"ERROR: failed to enqueue IB round safely: {exc}")
+            return 2
 
     if status_dir is not None:
-        write_pending_round(status_dir, round_payload)
+        try:
+            write_pending_round(status_dir, round_payload, require_pin=True)
+        except (PinArchiveError, QueueMarkerTamperedError, OSError) as exc:
+            log(f"ERROR: failed to stage IB round safely: {exc}")
+            return 2
 
         def _fg_runner(item: dict) -> int:
-            arch = Path(item["archive"]).expanduser().resolve()
+            orig_arch = Path(str(item.get("original_archive") or item["archive"])).expanduser().resolve()
+            verified_pin: Optional[Path] = None
+            if _pin_identity_tuple(item) is not None:
+                try:
+                    verified_pin = _resolve_verified_pinned_archive(status_dir, item)
+                except QueueMarkerTamperedError as exc:
+                    log(f"ERROR: refusing to execute unverified pinned IB input: {exc}")
+                    return 2
+            arch = orig_arch if orig_arch.is_file() else (verified_pin or orig_arch)
             m = ARCHIVE_NAME.fullmatch(arch.name)
             if not m or not arch.is_file():
                 log(f"ERROR: invalid UFM input: {arch}")
@@ -1064,7 +1816,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 archive=arch,
                 named=m,
                 analyzer=analyzer,
-                output_dir=OUTPUT_DIR,
+                output_dir=eff_output_dir,
                 project=project,
                 status_dir=status_dir,
             )
@@ -1075,7 +1827,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         archive=archive,
         named=named,
         analyzer=analyzer,
-        output_dir=OUTPUT_DIR,
+        output_dir=eff_output_dir,
         project=project,
         status_dir=status_dir,
     )

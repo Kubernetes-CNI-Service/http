@@ -2691,6 +2691,67 @@ def _collection_activity_verify_selection(selection: tuple, digest: str) -> None
         raise ValueError("activity P2P selection changed during snapshot")
 
 
+ACTIVE_TOPOLOGY_SNAPSHOT_NAME = "active-topology-snapshot.json"
+ACTIVE_TOPOLOGY_SNAPSHOT_SCHEMA = "http-active-topology-snapshot-v1"
+
+
+def load_active_topology_snapshot(
+    project: Path | str | None = None,
+    *,
+    http_root: Path | str | None = None,
+) -> dict[str, object] | None:
+    """Reload and verify `<project>/99-output-p2p/active-topology-snapshot.json` without worker restart."""
+    eff_root = Path(http_root).resolve() if http_root is not None else HTTP_ROOT.resolve()
+    proj_dir = Path(project).resolve() if project is not None else active_project_dir(eff_root)
+    if proj_dir is None:
+        return None
+    out_p2p = proj_dir / "99-output-p2p"
+    snap_path = out_p2p / ACTIVE_TOPOLOGY_SNAPSHOT_NAME
+    if not os.path.lexists(snap_path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(snap_path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+            raise ValueError(f"active topology snapshot is not a bounded regular file: {snap_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            doc = json.load(fh)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != ACTIVE_TOPOLOGY_SNAPSHOT_SCHEMA
+        or doc.get("schema_version") != 1
+    ):
+        raise ValueError(f"invalid active topology snapshot schema: {snap_path}")
+    expected_key = collection_cycle_project_key(str(proj_dir))
+    if doc.get("project_key") != expected_key:
+        raise ValueError("active topology snapshot project_key mismatch")
+
+    artifacts = doc.get("artifacts")
+    if isinstance(artifacts, dict):
+        ib_cvt_meta = artifacts.get("ib_cvt")
+        if isinstance(ib_cvt_meta, dict) and isinstance(ib_cvt_meta.get("path"), str):
+            cvt_file = Path(ib_cvt_meta["path"])
+            if cvt_file.is_file():
+                from ztp.tools import ib_topology_provenance
+                cvt_rec = ib_topology_provenance.read_cvt_provenance(cvt_file)
+                if ib_cvt_meta.get("sha256") and cvt_rec.get("cvt_sha256") != ib_cvt_meta["sha256"]:
+                    raise ValueError("active topology snapshot IB CVT sha256 drifted from provenance")
+        for dot_role in ("lldpq_dot", "air_dot"):
+            dmeta = artifacts.get(dot_role)
+            if isinstance(dmeta, dict) and isinstance(dmeta.get("path"), str) and dmeta.get("sha256"):
+                dfile = Path(dmeta["path"])
+                if dfile.is_file():
+                    actual_sha = hashlib.sha256(dfile.read_bytes()).hexdigest()
+                    if actual_sha != dmeta["sha256"]:
+                        raise ValueError(f"active topology snapshot {dot_role} sha256 mismatch")
+    return doc
+
+
 def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_key: str) -> dict | None:
     """Freeze ETH topology inputs for this worker slot before collection.
 
@@ -2723,12 +2784,19 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_
     rules = project / "p2p-rules"
     suffix = "-air.dot" if slot.endswith("/air") else "-lldpq.dot"
     dot = p2p / "output-p2p" / f"{selected_stem}{suffix}"
+    project_aliases_csv = project / "04-device-aliases.csv"
+    use_project_aliases = os.path.lexists(project_aliases_csv)
+    aliases_source = (
+        project_aliases_csv
+        if use_project_aliases
+        else (HTTP_ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json")
+    )
     inputs = {
         "topology": (selected, "p2p.xlsx", 64 * 1024 * 1024),
         "dot": (dot, "dot", 16 * 1024 * 1024),
         "inventory": (rules / "01-inventory.log", "lldp-inventory.log", 4 * 1024 * 1024),
         "device_aliases": (
-            HTTP_ROOT / "tools/lldp-analyze-tool/04-lldp-device-aliases.json",
+            aliases_source,
             "aliases.json", 4 * 1024 * 1024,
         ),
     }
@@ -2743,15 +2811,37 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_
     # Neither the compatibility links nor a replacement project may supply bytes.
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     with ExitStack() as held:
+        # Coordinate with `topology_refresh.py` via shared `.report-writer.lock` when present.
+        out_p2p_dir = project / "99-output-p2p"
+        report_lock = out_p2p_dir / ".report-writer.lock"
+        if out_p2p_dir.is_dir() and not out_p2p_dir.is_symlink() and os.path.lexists(report_lock):
+            try:
+                rl_fd = os.open(
+                    report_lock,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+                held.callback(os.close, rl_fd)
+                fcntl.flock(rl_fd, fcntl.LOCK_SH)
+                held.callback(fcntl.flock, rl_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         directories = []
+        dir_fds = []
         parent_fd = None
         for path in (project.parent, project, rules):
             fd = os.open(path if parent_fd is None else path.name, dir_flags, dir_fd=parent_fd)
             held.callback(os.close, fd)
             directories.append((path, os.fstat(fd)))
+            dir_fds.append(fd)
             parent_fd = fd
+        proj_dir_fd = dir_fds[1]
         rules_fd = parent_fd
         rule_stats = {"inventory": os.stat("01-inventory.log", dir_fd=rules_fd, follow_symlinks=False)}
+        alias_initial_stat = None
+        if use_project_aliases:
+            alias_initial_stat = os.stat("04-device-aliases.csv", dir_fd=proj_dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(alias_initial_stat.st_mode) or alias_initial_stat.st_nlink != 1:
+                raise ValueError("activity project 04-device-aliases.csv is not one regular file")
         if slot.endswith("/prod"):
             port_mapping = rules / "02-port-mapping.log"
             splitter_profiles = p2p / "output-p2p" / f"{selected_stem}-splitter-profiles.json"
@@ -2773,11 +2863,16 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_
         sources = {**inputs, **derivation_inputs}
         for role, (source, suffix_name, maximum) in sources.items():
             destination = private / f"{stem}.{suffix_name}"
+            freeze_kwargs = {}
+            if role in rule_stats:
+                freeze_kwargs["source_dir_fd"] = rules_fd
+            elif role == "device_aliases" and use_project_aliases:
+                freeze_kwargs["source_dir_fd"] = proj_dir_fd
             frozen[role] = {
                 "path": str(destination),
                 "sha256": _collection_freeze_activity_member(
                     source, destination, maximum=maximum,
-                    **({"source_dir_fd": rules_fd} if role in rule_stats else {}),
+                    **freeze_kwargs,
                 ),
             }
         if selection is not None:
@@ -2789,6 +2884,10 @@ def _collection_snapshot_activity_sources(slot: str, bindings: dict, *, project_
             named = os.stat(sources[role][0].name, dir_fd=rules_fd, follow_symlinks=False)
             if _collection_activity_file_identity(named) != _collection_activity_file_identity(initial):
                 raise ValueError("activity project rule changed during snapshot")
+        if alias_initial_stat is not None:
+            alias_after = os.stat("04-device-aliases.csv", dir_fd=proj_dir_fd, follow_symlinks=False)
+            if _collection_activity_file_identity(alias_after) != _collection_activity_file_identity(alias_initial_stat):
+                raise ValueError("activity project aliases changed during snapshot")
     activity = {
         "schema_version": 1,
         "source_slot": slot,
@@ -4414,6 +4513,11 @@ def main() -> int:
             return 65
     if args.scope is None:
         argument_parser.error("--scope is required outside internal cycle mode")
+    try:
+        import exec_trace as _exec_trace_mod
+        _exec_trace_mod.install_entrypoint_trace(__file__, sys.argv, periodic=True)
+    except Exception:
+        pass
     STATUS_DIR.mkdir(parents=True, exist_ok=True)
     write_status("idle", scope=args.scope)
     write_yaml_backup_status("idle", scope=args.scope)
