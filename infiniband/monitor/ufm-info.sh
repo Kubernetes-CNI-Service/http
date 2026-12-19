@@ -64,7 +64,8 @@ TMP_DIR=$(mktemp -d "${BASEDIR}/.ufm-info.XXXXXX") || {
 OUT="${TMP_DIR}/${INFO_FILE##*/}"
 
 cleanup() {
-    rm -f "$OUT" "$LOCK_DIR/pid"
+    rm -rf "${TMP_DIR}/ufm-obs"
+    rm -f "$OUT" "${TMP_DIR}/ufm-obs.tgz" "$LOCK_DIR/pid"
     rmdir "$TMP_DIR" "$LOCK_DIR" 2>/dev/null || true
     rmdir "$BASEDIR" 2>/dev/null || true   # only removed when empty: nothing was published
 }
@@ -166,6 +167,96 @@ cat <<FOOT >> "$OUT"
 # Collect complete
 ====================================================
 FOOT
+
+# ── UFM Observability (OBS-1): Active master only, skip cleanly on Standby ────
+is_active_ufm_master() {
+    [[ "$MODE" == node ]] || return 1
+    case "${UFM_OBS_ROLE:-auto}" in
+        active|master) return 0 ;;
+        standby|inactive|skip|disabled) return 1 ;;
+    esac
+    local short_host="${HOSTNAME%%.*}"
+    if command -v ufm_ha_cluster >/dev/null 2>&1; then
+        local ha_out
+        ha_out=$(LC_ALL=C "${LIMIT[@]}" ufm_ha_cluster status 2>/dev/null || true)
+        if printf '%s\n' "$ha_out" | grep -Eiq "^[[:space:]]*(Slaves|Standby|Stopped):.*\[[^]]*(${HOSTNAME}|${short_host})([[:space:]]|\])"; then
+            return 1
+        fi
+        if printf '%s\n' "$ha_out" | grep -Eiq "^[[:space:]]*Masters:.*\[[^]]*(${HOSTNAME}|${short_host})([[:space:]]|\])"; then
+            return 0
+        fi
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        local svc_state
+        svc_state=$(LC_ALL=C systemctl is-active ufm-enterprise 2>/dev/null | head -n 1 | tr -d '\r ')
+        [[ "$svc_state" == "active" ]] && return 0
+    fi
+    return 1
+}
+
+fetch_ufm_http_endpoint() {
+    local obs_dir="$1" name="$2" url="$3" max_sec="$4" use_auth="$5"
+    local body_file="${obs_dir}/${name}.body"
+    local hdr_file="${obs_dir}/${name}.headers"
+    local err_file="${obs_dir}/${name}.stderr"
+    local meta_file="${obs_dir}/${name}.meta"
+    local http_code="000" rc=0
+    if command -v curl >/dev/null 2>&1; then
+        local curl_opts=(-sS --noproxy '*' --max-time "$max_sec" -D "$hdr_file" -o "$body_file" -w '%{http_code}')
+        if [[ "$use_auth" == "1" ]]; then
+            curl_opts+=(-H "X-Remote-User: ${UFM_REST_USER:-admin}")
+        fi
+        http_code=$(curl "${curl_opts[@]}" "$url" 2>"$err_file") || rc=$?
+    else
+        rc=127
+        printf 'curl not found\n' >"$err_file"
+    fi
+    [[ "$http_code" =~ ^[0-9]{3}$ ]] || http_code="000"
+    {
+        printf 'http_code=%s\n' "$http_code"
+        printf 'curl_rc=%s\n' "$rc"
+        printf 'url=%s\n' "$url"
+        printf 'collected_at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    } >"$meta_file"
+}
+
+collect_ufm_obs() {
+    local obs_tmp="${TMP_DIR}/ufm-obs"
+    local rest_base="${UFM_REST_BASE_URL:-http://127.0.0.1:8000}"
+    local telem_pri="${UFM_TELEMETRY_PRIMARY_URL:-http://127.0.0.1:9001/csv/metrics}"
+    local telem_sec="${UFM_TELEMETRY_SECONDARY_URL:-http://127.0.0.1:9002/csv/metrics}"
+    local log_root="${UFM_LOG_DIR:-/opt/ufm/files/log}"
+    mkdir -p "${obs_tmp}/logs" || return 0
+
+    fetch_ufm_http_endpoint "$obs_tmp" ufm_version "${rest_base}/ufmRest/app/ufm_version" 15 1
+    fetch_ufm_http_endpoint "$obs_tmp" alarms "${rest_base}/ufmRest/app/alarms" 15 1
+    fetch_ufm_http_endpoint "$obs_tmp" events "${rest_base}/ufmRest/app/events" 15 1
+    fetch_ufm_http_endpoint "$obs_tmp" unhealthy_ports "${rest_base}/ufmRest/app/unhealthy_ports" 15 1
+    fetch_ufm_http_endpoint "$obs_tmp" unhealthy_devices "${rest_base}/ufmRest/app/unhealthy_devices" 15 1
+    fetch_ufm_http_endpoint "$obs_tmp" pkeys "${rest_base}/ufmRest/resources/pkeys?guids_data=true&port_info=true" 15 1
+
+    fetch_ufm_http_endpoint "$obs_tmp" telemetry_primary "$telem_pri" 20 0
+    fetch_ufm_http_endpoint "$obs_tmp" telemetry_secondary "$telem_sec" 20 0
+
+    local log_name src_log
+    for log_name in ufm.log opensm.log event.log ufmhealth.log; do
+        src_log="${log_root}/${log_name}"
+        if [[ -f "$src_log" && -r "$src_log" ]]; then
+            tail -c 262144 "$src_log" >"${obs_tmp}/logs/${log_name}" 2>/dev/null || rm -f "${obs_tmp}/logs/${log_name}"
+        fi
+    done
+
+    rm -rf "${BASEDIR}/ufm-obs" "${BASEDIR}"/*.ufm-obs.tgz
+    if mv "$obs_tmp" "${BASEDIR}/ufm-obs" 2>/dev/null; then
+        COPYFILE_DISABLE=1 tar -czf "${TMP_DIR}/ufm-obs.tgz" -C "$BASEDIR" ufm-obs 2>/dev/null \
+            && mv "${TMP_DIR}/ufm-obs.tgz" "${BASEDIR}/${HOSTNAME}.ufm-obs.tgz" 2>/dev/null \
+            || rm -f "${TMP_DIR}/ufm-obs.tgz"
+    fi
+}
+
+if is_active_ufm_master; then
+    collect_ufm_obs || true
+fi
 
 # Readers see the previous complete snapshot or the new complete snapshot;
 # an interrupted command loop never leaves a partial *.info file behind.
