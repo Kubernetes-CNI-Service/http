@@ -73,7 +73,9 @@ PINS = {
     # (was 5bba90eef2dbaca23fdbccfc582c017f3ce2584f9b3b74629bf5193a55691512).
     # The bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
     # 2026-12-18 v3.1.21 WT-21-1B: re-pinned after non-root operator path ownership in ztp/backup/yaml-collect.py.
-    SOURCE: "5ede2c67d894ac7ecd0725d11ada4e5b0ffb256799e93e91f380bacd948091bb",
+    # 2026-12-19 v3.1.22 REQ23: re-pinned after CLI flag cleanup (-v/--type -> --scope) in ztp/backup/yaml-collect.py;
+    # the bounded process helpers and _BOUNDED_SOURCE_SHA256 below remain unchanged.
+    SOURCE: "2574a5ed9b3d65e853c66b95baa7c212f694a368828f9e3df13fff10c2bdd6d5",
     PARENT_SOURCE: "3ec254c596423a0fc93ef895f6226c62584672ec37a878c068524b30f30d221e",
     LAUNCHER_SOURCE: "2ef142cf049d1496d8d5321015529592576d6a724c4b9c6b5b50c5c551a8c1fa",
     FIXTURE: "bac0c68a18a313b60297c720d64d416a5d405c80c089b411b8a8fc6dbc1b64b9",

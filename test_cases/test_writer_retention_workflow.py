@@ -417,16 +417,17 @@ class ManualRetentionReviewTests(_ManualBase):
         self.assertTrue(report["errors"])
 
     def test_s_r2_3_launchers_run_the_worker_with_its_default_execute_timeout(self):
-        # N11-13 premise: both launchers start manual-ztp-worker.py without --timeout.
+        # N11-13 premise: both Native (11-load.py) and Docker (docker/entrypoint.py) start manual-ztp-worker.py without --timeout.
         load = (ROOT / "DAY0-Prepare/11-load.py").read_text(encoding="utf-8")
         start = load.index('str(MANUAL_ZTP_WORKER), "--scope", scope]')
         command = load[load.rindex("\n", 0, start):load.index("\n", start)]
         self.assertIn("command = [sys.executable", command)
         self.assertNotIn("--timeout", command)
-        activate = (ROOT / "infra/docker/activate.py").read_text(encoding="utf-8")
-        start = activate.index('"monitor/manual-ztp-worker.py")')
-        spec = activate[start:activate.index("manual-ztp.pid", start)]
-        self.assertIn('"--scope", settings.scope', spec)
+        entrypoint = (ROOT / "docker/entrypoint.py").read_text(encoding="utf-8")
+        start = entrypoint.index('elif service_name == "manual-ztp":')
+        spec = entrypoint[start:entrypoint.index("else:", start)]
+        self.assertIn('"monitor/manual-ztp-worker.py"', spec)
+        self.assertIn('"--scope", scope', spec)
         self.assertNotIn("--timeout", spec)
         self.assertLess(worker_execute_timeout_default(), self.grace())
 

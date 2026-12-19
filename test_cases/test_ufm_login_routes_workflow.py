@@ -34,7 +34,10 @@ class UfmLoginRoutesWorkflowTests(tufm.FakeSshCase):
         (repository / "infra").mkdir()
         shutil.copy2(ROOT / "infra/ubuntu24_host.py", repository / "infra/ubuntu24_host.py")
         (repository / "tools").mkdir()
-        for name in ("login_path.py", "inventory_subset.py", "device_identity.py", "hostname_ranges.py"):
+        for name in (
+            "login_path.py", "inventory_subset.py", "device_identity.py",
+            "hostname_ranges.py", "devices_csv.py", "cli_args.py",
+        ):
             shutil.copy2(ROOT / "tools" / name, repository / "tools" / name)
         # ufm02 answers on its CSV IPv4 with the new password; ufm01 only over its jump
         self.state["ufms"]["ufm02"].update(password=self.NEW, expired=False, ipv4="198.51.101.132/23",
@@ -117,15 +120,15 @@ class UfmLoginRoutesWorkflowTests(tufm.FakeSshCase):
         self.assertFalse((self.inputs / tufm.ufm.LOGS_NAME).exists())
 
     def test_node_list_selects_by_pattern_and_names_every_unmatched_item(self):
-        # v3.1.7 H10 WP-9 (R-003): 需求文档 :119-123; P3b :120 (short names), :123 (the unmatched items together);
-        # R-012 设计 :230 (--node <名单>); H10b-O2 (a) (exit 2). The real script with tools/hostname_ranges.py.
-        result, calls = self.run_tool("check", "--node", "ufm02,ufm09,ufm1[0-9]")
+        # v3.1.7 H10 WP-9 (R-003) + v3.1.22 REQ23 (--devices <EXPR>): short names, unmatched items listed together,
+        # exit 2. The real script with tools/hostname_ranges.py.
+        result, calls = self.run_tool("check", "--devices", "ufm02,ufm09,ufm1[0-9]")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("--node", result.stderr)
+        self.assertIn("--devices", result.stderr)
         self.assertIn("ufm09, ufm1[0-9]", result.stderr)
         self.assertEqual(calls, [], "no ssh at all")
         self.assertFalse((self.inputs / tufm.ufm.LOGS_NAME).exists())
-        result, calls = self.run_tool("check", "--node", "*02", "--direct-access", "ufm02")
+        result, calls = self.run_tool("check", "--devices", "*02", "--direct-access", "ufm02")
         runs = sorted((self.inputs / tufm.ufm.LOGS_NAME).glob("*/result.json"))
         self.assertEqual(len(runs), 1, result.stdout + result.stderr)
         nodes = {item["hostname"]: item for item in json.loads(runs[0].read_text())["nodes"]}

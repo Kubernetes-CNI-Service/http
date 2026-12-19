@@ -982,8 +982,7 @@ raise SystemExit(124)
         self.binary_producer = binary_producer
 
     def _fixture_script(self, script, descriptor):
-        eligible = (ROOT / "infra/infra-teardown.sh",
-                    ROOT / "infra/docker/deploy.sh")
+        eligible = (ROOT / "infra/infra-teardown.sh",)
         if script not in eligible or script.resolve() != script:
             raise AssertionError("unexpected shell fixture source")
         body = shell_function(script, "capture_monitor_authority_decision")
@@ -2942,54 +2941,116 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
         self.assertEqual("", errors.getvalue())
         CONTROL_AUTH.attest_monitor_authority(authority, **options)
 
+    def _stage_container_root(self, label: str) -> tuple[Path, Path, Path]:
+        container_root = self.sandbox / f"container-root-{label}"
+        (container_root / "infra/apache").mkdir(parents=True, exist_ok=True)
+        (container_root / "tools").mkdir(parents=True, exist_ok=True)
+        (container_root / "monitor").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            ROOT / "infra/apache/boundary.py",
+            container_root / "infra/apache/boundary.py",
+        )
+        for rel in (
+            "tools/control-auth.py",
+            "tools/control_auth.py",
+            "monitor/ztp-monitor-control.cgi",
+            "monitor/switch-collection-control.cgi",
+            "monitor/manual-ztp-control.cgi",
+        ):
+            shutil.copy2(ROOT / rel, container_root / rel)
+        installed_dir = self.sandbox / f"installed-auth-{label}"
+        installed_dir.mkdir(parents=True, exist_ok=True)
+        installed_helper = installed_dir / "control-auth.py"
+        installed_core = installed_dir / "control_auth.py"
+        installed_helper.write_bytes((ROOT / "tools/control-auth.py").read_bytes())
+        installed_helper.chmod(0o755)
+        installed_core.write_bytes((ROOT / "tools/control_auth.py").read_bytes())
+        installed_core.chmod(0o644)
+        return container_root, installed_helper, installed_core
+
     def test_docker_read_only_adapter_reports_both_marker_phases_exactly(self) -> None:
-        activate = load_python(
-            "monitor_authority_r4_activate", ROOT / "infra/docker/activate.py",
+        loader = load_python(
+            "monitor_authority_r4_docker_load_adapter",
+            ROOT / "DAY0-Prepare/11-load.py",
+        )
+        healthcheck = load_python(
+            "monitor_authority_r4_docker_health_adapter",
+            ROOT / "docker/healthcheck.py",
+        )
+        container_root, installed_helper, _installed_core = self._stage_container_root(
+            "marker-adapter",
         )
         expected = {
             "recovery-in-progress": (
-                "not been committed",
+                "尚未提交",
                 "sudo ./infra/docker/deploy.sh recover-monitor-authority",
             ),
             "recovery-committed-cleanup-pending": (
                 "COMPLETED",
+                "repaired authority itself is not in question",
                 "sudo ./infra/docker/deploy.sh recover-monitor-authority",
             ),
         }
         for classification, fragments in expected.items():
+            marker_out = (json.dumps(
+                {"classification": classification, "valid": False},
+                sort_keys=True, separators=(",", ":"),
+            ) + "\n")
             with self.subTest(classification=classification):
-                runner = mock.Mock(return_value=SimpleNamespace(
-                    returncode=4,
-                    stdout=(json.dumps(
-                        {"classification": classification, "valid": False},
-                        sort_keys=True, separators=(",", ":"),
-                    ) + "\n"),
-                    stderr="bounded helper diagnostic\n",
-                ))
-                with self.assertRaises(
-                    activate.MonitorAuthorityError,
-                ) as raised:
-                    activate.require_monitor_authority(runner=runner)
-                self.assertEqual(classification, raised.exception.classification)
-                for fragment in fragments:
-                    self.assertIn(fragment, str(raised.exception))
-                if classification == "recovery-committed-cleanup-pending":
-                    self.assertIn(
-                        "repaired authority itself is not in question",
-                        str(raised.exception),
-                    )
+                with mock.patch.object(
+                    loader, "_verified_control_auth_payload", return_value=b"same-helper\n",
+                ), mock.patch.object(
+                    loader, "_run_subprocess", return_value=SimpleNamespace(
+                        returncode=4,
+                        stdout=marker_out,
+                        stderr="bounded helper diagnostic\n",
+                    ),
+                ):
+                    with self.assertRaises(loader.LoadError) as raised:
+                        loader.verify_monitor_authority(
+                            runtime_backend=SimpleNamespace(name="supervisor"),
+                        )
+                    for fragment in fragments:
+                        self.assertIn(fragment, str(raised.exception))
 
-        malformed = mock.Mock(return_value=SimpleNamespace(
-            returncode=4,
-            stdout=(
-                '{"classification":"recovery-committed-cleanup-pending",'
-                '"valid":false,"extra":false}\n'
+                def health_runner(cmd, **_kwargs):
+                    subcmd = cmd[1]
+                    if subcmd == "validate":
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    if subcmd == "monitor-authority-attest":
+                        return SimpleNamespace(
+                            returncode=4, stdout=marker_out, stderr="bounded helper diagnostic\n",
+                        )
+                    raise AssertionError(f"healthcheck continued past marker attest: {cmd}")
+
+                with mock.patch.object(
+                    healthcheck, "CONTROL_AUTH_HELPER", installed_helper,
+                ), self.assertRaises(healthcheck.HealthCheckError) as h_err:
+                    healthcheck.evaluate_container_health(
+                        http_root=container_root,
+                        boundary_conf_path=self.sandbox / "unused-boundary.conf",
+                        state_dir=self.sandbox / "unused-state",
+                        runner=health_runner,
+                    )
+                self.assertIn("monitor-authority-attest failed (rc=4)", str(h_err.exception))
+
+        with mock.patch.object(
+            loader, "_verified_control_auth_payload", return_value=b"same-helper\n",
+        ), mock.patch.object(
+            loader, "_run_subprocess", return_value=SimpleNamespace(
+                returncode=4,
+                stdout=(
+                    '{"classification":"recovery-committed-cleanup-pending",'
+                    '"valid":false,"extra":false}\n'
+                ),
+                stderr="bounded\n",
             ),
-            stderr="bounded\n",
-        ))
-        with self.assertRaises(activate.ActivationError) as raised:
-            activate.require_monitor_authority(runner=malformed)
-        self.assertNotIsInstance(raised.exception, activate.MonitorAuthorityError)
+        ):
+            with self.assertRaises(loader.LoadError) as raised:
+                loader.verify_monitor_authority(
+                    runtime_backend=SimpleNamespace(name="supervisor"),
+                )
+            self.assertNotIn("COMPLETED", str(raised.exception))
 
     def test_real_docker_entrypoint_activate_health_and_hostctl_share_semantics(
         self,
@@ -3002,166 +3063,20 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
         ))
         marker.chmod(0o600)
 
+        container_root, installed_helper, installed_core = self._stage_container_root(
+            "real-callers",
+        )
         timeline: list[str] = []
 
-        def semantic_runner(_command, **_kwargs):
-            timeline.append("monitor-authority")
-            try:
-                CONTROL_AUTH.attest_monitor_authority(authority, **options)
-            except CONTROL_AUTH.MonitorAuthorityMarkerError as exc:
-                return SimpleNamespace(
-                    returncode=4,
-                    stdout=(json.dumps(
-                        {"classification": exc.classification, "valid": False},
-                        sort_keys=True, separators=(",", ":"),
-                    ) + "\n"),
-                    stderr="bounded helper diagnostic\n",
-                )
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-        entrypoint = load_python(
-            "monitor_authority_r4_entrypoint", ROOT / "infra/docker/entrypoint.py",
-        )
-        settings = SimpleNamespace(http_root=self.sandbox)
-
-        @contextmanager
-        def held(*_args, **_kwargs):
-            yield 17
-
-        after_authority = mock.Mock(side_effect=AssertionError(
-            "entrypoint continued after completed marker"
-        ))
-        with mock.patch.object(
-            entrypoint.activate.Settings, "from_environment", return_value=settings,
-        ), mock.patch.object(
-            entrypoint.hostlock, "safe_lock", side_effect=held,
-        ), mock.patch.object(
-            entrypoint.activate, "validate_python_runtime",
-            side_effect=lambda: timeline.append("runtime-gate"),
-        ), mock.patch.object(
-            entrypoint.activate, "verify_control_auth_image_copies",
-        ), mock.patch.object(
-            entrypoint.activate.subprocess, "run", side_effect=semantic_runner,
-        ), mock.patch.object(
-            entrypoint.activate, "require_control_auth", after_authority,
-        ):
-            self.assertEqual(2, entrypoint.main([]))
-        self.assertEqual(["runtime-gate", "monitor-authority"], timeline)
-        after_authority.assert_not_called()
-
-        activate = entrypoint.activate
-        timeline.clear()
-        with mock.patch.object(
-            activate.subprocess, "run", side_effect=semantic_runner,
-        ), mock.patch.object(
-            activate, "observe_runtime", side_effect=AssertionError(
-                "service observed runtime after completed marker"
-            ),
-        ), self.assertRaises(activate.MonitorAuthorityError):
-            activate.exec_managed_service("apache2", settings)
-        self.assertEqual(["monitor-authority"], timeline)
-
-        healthcheck = load_python(
-            "monitor_authority_r4_health", ROOT / "infra/docker/healthcheck.py",
-        )
-        timeline.clear()
-        with mock.patch.object(
-            healthcheck.activate.Settings, "from_environment", return_value=settings,
-        ), mock.patch.object(
-            healthcheck.activate, "validate_python_runtime",
-            side_effect=lambda: timeline.append("runtime-gate"),
-        ), mock.patch.object(
-            healthcheck.activate.subprocess, "run", side_effect=semantic_runner,
-        ), mock.patch.object(
-            healthcheck.activate, "validate_image_source_contract",
-            side_effect=AssertionError("health continued after completed marker"),
-        ), self.assertRaises(healthcheck.activate.MonitorAuthorityError):
-            healthcheck.check_runtime()
-        self.assertEqual(["runtime-gate", "monitor-authority"], timeline)
-
-        hostctl = load_python(
-            "monitor_authority_r4_hostctl", ROOT / "infra/docker/hostctl.py",
-        )
-        stops: list[str] = []
-        with mock.patch.object(
-            hostctl.activate.Settings, "from_environment", return_value=settings,
-        ), mock.patch.object(
-            hostctl.activate.subprocess, "run", side_effect=semantic_runner,
-        ), mock.patch.object(
-            hostctl.activate, "require_control_auth", return_value={"valid": True},
-        ), mock.patch.object(
-            hostctl, "_lock_contract",
-            return_value=(hostctl.hostlock.HostLockError, lambda _root: held(), None),
-        ), mock.patch.object(
-            hostctl, "stop_managed_services", side_effect=lambda: stops.append("stop"),
-        ), mock.patch.object(hostctl, "write_resume_status"):
-            self.assertEqual(2, hostctl.main(["resume"]))
-        self.assertEqual(["stop"], stops)
-
-        for operation in (
-            hostctl.transactional_load,
-            hostctl.transactional_reload_network,
-        ):
-            stops.clear()
-            clears: list[str] = []
-            with self.subTest(operation=operation.__name__), mock.patch.object(
-                hostctl.activate.subprocess, "run", side_effect=semantic_runner,
-            ), mock.patch.object(
-                hostctl, "_lock_contract",
-                return_value=(
-                    hostctl.hostlock.HostLockError,
-                    lambda _root: held(),
-                    lambda _fd: {},
-                ),
-            ), mock.patch.object(
-                hostctl.activate, "clear_activation",
-                side_effect=lambda _settings: clears.append("clear"),
-            ), mock.patch.object(
-                hostctl, "stop_managed_services",
-                side_effect=lambda: stops.append("stop"),
-            ), self.assertRaises(hostctl.activate.MonitorAuthorityError):
-                operation(settings)
-            self.assertEqual(["clear"], clears)
-            self.assertEqual(["stop"], stops)
-
-        quarantines: list[str] = []
-        with mock.patch.object(
-            hostctl.activate.subprocess, "run", side_effect=semantic_runner,
-        ), mock.patch.object(
-            hostctl, "_lock_contract",
-            return_value=(
-                hostctl.hostlock.HostLockError, lambda _root: held(), None,
-            ),
-        ), mock.patch.object(
-            hostctl, "clear_guardian_fault_best_effort", return_value=None,
-        ), mock.patch.object(
-            hostctl, "quarantine_inactive_locked",
-            side_effect=lambda _settings, reason: quarantines.append(reason),
-        ):
-            state = hostctl.guardian_step(
-                settings, hostctl.GUARDIAN_INITIAL_STATE,
-            )
-        self.assertEqual(hostctl.GUARDIAN_INITIAL_STATE, state)
-        self.assertEqual(1, len(quarantines))
-        self.assertIn("recovery-committed-cleanup-pending", quarantines[0])
-
-    def test_real_entrypoint_semantics_block_ten_bad_payloads_and_enable_cgi(
-        self,
-    ) -> None:
-        entrypoint = load_python(
-            "monitor_authority_r4_entrypoint_payloads",
-            ROOT / "infra/docker/entrypoint.py",
-        )
-
-        @contextmanager
-        def held(*_args, **_kwargs):
-            yield 17
-
-        def runner_for(authority, options, timeline):
-            def semantic_runner(_command, **_kwargs):
-                timeline.append("monitor-authority")
+        def semantic_runner(command, **_kwargs):
+            subcmd = command[1]
+            if subcmd in ("monitor-authority-provision", "monitor-authority-attest"):
+                timeline.append(subcmd)
                 try:
-                    CONTROL_AUTH.attest_monitor_authority(authority, **options)
+                    if subcmd == "monitor-authority-provision":
+                        CONTROL_AUTH.provision_monitor_authority(authority, **options)
+                    else:
+                        CONTROL_AUTH.attest_monitor_authority(authority, **options)
                 except CONTROL_AUTH.MonitorAuthorityMarkerError as exc:
                     return SimpleNamespace(
                         returncode=4,
@@ -3174,9 +3089,115 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                 except CONTROL_AUTH.ControlAuthError:
                     return SimpleNamespace(returncode=1, stdout="", stderr="invalid\n")
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if subcmd == "validate":
+                timeline.append("validate")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected command after marker failure: {command}")
+
+        entrypoint = load_python(
+            "monitor_authority_r4_entrypoint", ROOT / "docker/entrypoint.py",
+        )
+        after_authority = mock.Mock(side_effect=AssertionError(
+            "entrypoint continued after completed marker"
+        ))
+        real_verify_auth = entrypoint.verify_and_provision_control_auth
+        with mock.patch.object(
+            entrypoint, "CONTROL_AUTH_HELPER", installed_helper,
+        ), mock.patch.object(
+            entrypoint, "CONTROL_AUTH_CORE", installed_core,
+        ), mock.patch.object(
+            entrypoint, "ensure_runtime_directories",
+            side_effect=lambda _root: timeline.append("runtime-dirs"),
+        ), mock.patch.object(
+            entrypoint,
+            "verify_and_provision_control_auth",
+            side_effect=lambda root: real_verify_auth(root, runner=semantic_runner),
+        ), mock.patch.object(
+            entrypoint, "ensure_container_management_ssh_key", after_authority,
+        ), mock.patch.object(
+            entrypoint, "render_and_install_apache_configs", after_authority,
+        ), mock.patch.object(
+            entrypoint.os, "execv", after_authority,
+        ), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                1, entrypoint.main(["--http-root", str(container_root), "serve"]),
+            )
+        self.assertEqual(["runtime-dirs", "monitor-authority-provision"], timeline)
+        after_authority.assert_not_called()
+
+        healthcheck = load_python(
+            "monitor_authority_r4_health", ROOT / "docker/healthcheck.py",
+        )
+        timeline.clear()
+        with mock.patch.object(
+            healthcheck, "CONTROL_AUTH_HELPER", installed_helper,
+        ), self.assertRaises(healthcheck.HealthCheckError):
+            healthcheck.evaluate_container_health(
+                http_root=container_root,
+                boundary_conf_path=self.sandbox / "unused-boundary.conf",
+                state_dir=self.sandbox / "unused-state",
+                runner=semantic_runner,
+            )
+        self.assertEqual(["validate", "monitor-authority-attest"], timeline)
+
+        state_dir = self.sandbox / "stop-state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "active-runtime.json").write_text(
+            '{"active": true, "services": ["apache2", "ztp-monitor"]}\n',
+            encoding="utf-8",
+        )
+        stopped_svcs: list[str] = []
+
+        def stop_runner(cmd, **_kwargs):
+            self.assertEqual(["supervisorctl", "stop"], list(cmd[:2]))
+            stopped_svcs.append(cmd[2])
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        entrypoint.stop_control_services(state_dir=state_dir, runner=stop_runner)
+        self.assertEqual(list(entrypoint.SUPERVISOR_MANAGED_SERVICES), stopped_svcs)
+        persisted = json.loads((state_dir / "active-runtime.json").read_text(encoding="utf-8"))
+        self.assertFalse(persisted["active"])
+        self.assertEqual([], persisted["services"])
+
+    def test_real_entrypoint_semantics_block_ten_bad_payloads_and_enable_cgi(
+        self,
+    ) -> None:
+        entrypoint = load_python(
+            "monitor_authority_r4_entrypoint_payloads",
+            ROOT / "docker/entrypoint.py",
+        )
+        container_root, installed_helper, installed_core = self._stage_container_root(
+            "ten-payloads",
+        )
+
+        def runner_for(authority, options, timeline):
+            def semantic_runner(command, **_kwargs):
+                subcmd = command[1]
+                timeline.append(subcmd)
+                if subcmd in ("monitor-authority-provision", "monitor-authority-attest"):
+                    try:
+                        if subcmd == "monitor-authority-provision":
+                            CONTROL_AUTH.provision_monitor_authority(authority, **options)
+                        else:
+                            CONTROL_AUTH.attest_monitor_authority(authority, **options)
+                    except CONTROL_AUTH.MonitorAuthorityMarkerError as exc:
+                        return SimpleNamespace(
+                            returncode=4,
+                            stdout=(json.dumps(
+                                {"classification": exc.classification, "valid": False},
+                                sort_keys=True, separators=(",", ":"),
+                            ) + "\n"),
+                            stderr="bounded helper diagnostic\n",
+                        )
+                    except CONTROL_AUTH.ControlAuthError:
+                        return SimpleNamespace(returncode=1, stdout="", stderr="invalid\n")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if subcmd in ("ensure", "validate"):
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(f"unexpected command: {command}")
             return semantic_runner
 
-        settings = SimpleNamespace(http_root=self.sandbox)
+        real_verify_auth = entrypoint.verify_and_provision_control_auth
         for index, (label, (target, payload)) in enumerate(BAD_PAYLOADS.items()):
             with self.subTest(label=label):
                 _boundary, authority, options = self.authority(f"service-bad-{index}")
@@ -3185,78 +3206,85 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                 after_semantic = mock.Mock(side_effect=AssertionError(
                     "entrypoint continued after semantic-invalid authority"
                 ))
+                bad_runner = runner_for(authority, options, timeline)
                 with mock.patch.object(
-                    entrypoint.activate.Settings, "from_environment",
-                    return_value=settings,
+                    entrypoint, "CONTROL_AUTH_HELPER", installed_helper,
                 ), mock.patch.object(
-                    entrypoint.hostlock, "safe_lock", side_effect=held,
+                    entrypoint, "CONTROL_AUTH_CORE", installed_core,
                 ), mock.patch.object(
-                    entrypoint.activate, "validate_python_runtime",
-                    side_effect=lambda: timeline.append("runtime-gate"),
+                    entrypoint, "ensure_runtime_directories",
+                    side_effect=lambda _root: timeline.append("runtime-dirs"),
                 ), mock.patch.object(
-                    entrypoint.activate, "verify_control_auth_image_copies",
+                    entrypoint,
+                    "verify_and_provision_control_auth",
+                    side_effect=lambda root, _r=bad_runner: real_verify_auth(root, runner=_r),
                 ), mock.patch.object(
-                    entrypoint.activate.subprocess, "run",
-                    side_effect=runner_for(authority, options, timeline),
+                    entrypoint, "ensure_container_management_ssh_key", after_semantic,
                 ), mock.patch.object(
-                    entrypoint.activate, "require_control_auth", after_semantic,
-                ), mock.patch.object(
-                    entrypoint.activate, "validate_image_source_contract",
-                    after_semantic,
-                ), mock.patch.object(
-                    entrypoint.activate, "ensure_runtime_directories",
-                    after_semantic,
+                    entrypoint, "render_and_install_apache_configs", after_semantic,
                 ), mock.patch.object(
                     entrypoint.os, "execv", after_semantic,
                 ), redirect_stderr(io.StringIO()):
-                    self.assertEqual(2, entrypoint.main([]))
-                self.assertEqual(["runtime-gate", "monitor-authority"], timeline)
+                    self.assertEqual(
+                        1, entrypoint.main(["--http-root", str(container_root), "serve"]),
+                    )
+                self.assertEqual(["runtime-dirs", "monitor-authority-provision"], timeline)
                 after_semantic.assert_not_called()
+
+        class _ExecSupervisord(Exception):
+            pass
+
+        def _fake_execv(exe, argv):
+            self.assertEqual("/usr/bin/supervisord", exe)
+            events.append("exec")
+            raise _ExecSupervisord(tuple(argv))
 
         _boundary, authority, options = self.authority("service-valid")
         events: list[str] = []
+        valid_out = self.sandbox / "valid-apache"
+        ok_runner = runner_for(authority, options, events)
         with mock.patch.object(
-            entrypoint.activate.Settings, "from_environment", return_value=settings,
+            entrypoint, "CONTROL_AUTH_HELPER", installed_helper,
         ), mock.patch.object(
-            entrypoint.hostlock, "safe_lock", side_effect=held,
+            entrypoint, "CONTROL_AUTH_CORE", installed_core,
         ), mock.patch.object(
-            entrypoint.activate, "validate_python_runtime",
-            side_effect=lambda: events.append("runtime-gate"),
+            entrypoint, "DEFAULT_BOUNDARY_CONF", valid_out / "boundary.conf",
         ), mock.patch.object(
-            entrypoint.activate, "verify_control_auth_image_copies",
+            entrypoint, "DEFAULT_LISTENERS_CONF", valid_out / "listeners.conf",
         ), mock.patch.object(
-            entrypoint.activate.subprocess, "run",
-            side_effect=runner_for(authority, options, events),
+            entrypoint, "DEFAULT_CGI_BIN_DIR", valid_out / "cgi-bin",
         ), mock.patch.object(
-            entrypoint.activate, "require_control_auth",
-            side_effect=lambda **_kwargs: events.append("control-auth"),
+            entrypoint, "ensure_runtime_directories",
+            side_effect=lambda _root: events.append("runtime-dirs"),
         ), mock.patch.object(
-            entrypoint.activate, "validate_image_source_contract",
-            side_effect=lambda *_args, **_kwargs: events.append("image-source"),
+            entrypoint,
+            "verify_and_provision_control_auth",
+            side_effect=lambda root: real_verify_auth(root, runner=ok_runner),
         ), mock.patch.object(
-            entrypoint.activate, "restore_mutable_image_sources",
+            entrypoint, "ensure_container_management_ssh_key",
+            side_effect=lambda *_args, **_kwargs: events.append("ssh-key"),
         ), mock.patch.object(
-            entrypoint.activate, "ensure_runtime_directories",
-            side_effect=lambda *_args, **_kwargs: events.append("runtime-init"),
+            entrypoint, "clear_stale_worker_pids",
+            side_effect=lambda _root: events.append("clear-pids"),
         ), mock.patch.object(
-            entrypoint.activate, "ensure_docker_deployment_owner",
-        ), mock.patch.object(
-            entrypoint.activate, "clear_precommit_activation",
-        ), mock.patch.object(
-            entrypoint.activate, "clear_stale_worker_pid_files",
-        ), mock.patch.object(
-            entrypoint, "initialize_resume_status",
-        ), mock.patch.object(
-            entrypoint.os, "execv", side_effect=lambda *_args: events.append("exec"),
-        ):
-            self.assertEqual(0, entrypoint.main([]))
+            entrypoint.os, "execv", side_effect=_fake_execv,
+        ), self.assertRaises(_ExecSupervisord):
+            entrypoint.main(["--http-root", str(container_root), "serve"])
         self.assertEqual(
             [
-                "runtime-gate", "monitor-authority", "control-auth",
-                "image-source", "image-source", "runtime-init", "exec",
+                "runtime-dirs",
+                "monitor-authority-provision",
+                "monitor-authority-attest",
+                "ensure",
+                "validate",
+                "ssh-key",
+                "clear-pids",
+                "exec",
             ],
             events,
         )
+        self.assertTrue((valid_out / "boundary.conf").is_file())
+        self.assertTrue((valid_out / "cgi-bin/ztp-monitor-control").is_file())
         self.assertTrue(self.cgi_status(authority)[0])
 
     def test_native_load_read_only_adapter_uses_backend_specific_recovery_command(
@@ -3371,8 +3399,8 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
     def test_docker_exact_listener_authority_reaches_all_three_real_cgis(
         self,
     ) -> None:
-        activate = load_python(
-            "monitor_origin_c01_docker", ROOT / "infra/docker/activate.py",
+        entrypoint = load_python(
+            "monitor_origin_c01_docker", ROOT / "docker/entrypoint.py",
         )
         endpoints = (
             load_python(
@@ -3389,7 +3417,25 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
             ),
         )
         expected_addresses = ("192.0.2.40", "198.51.100.20")
-        listener_config = activate.render_apache_listener_config(expected_addresses)
+        with tempfile.TemporaryDirectory() as tmp:
+            global_yaml = Path(tmp) / "01-global.yaml"
+            global_yaml.write_text(
+                "schema_version: 2\n"
+                "common:\n"
+                "  mgmt:\n"
+                "    http:\n"
+                "      status: enabled\n"
+                "      port: 80\n"
+                "      address:\n"
+                "      - 192.0.2.40\n"
+                "      - 198.51.100.20\n",
+                encoding="utf-8",
+            )
+            parsed_addrs, parsed_port, enabled = entrypoint._parse_http_endpoints_from_global(global_yaml)
+            self.assertTrue(enabled)
+            self.assertEqual(list(expected_addresses), parsed_addrs)
+            self.assertEqual(80, parsed_port)
+            listener_config = entrypoint.render_apache_listeners_conf(parsed_addrs, parsed_port)
         self.assertEqual(
             [f"Listen {address}:80" for address in expected_addresses],
             [line for line in listener_config.splitlines() if line.startswith("Listen ")],
@@ -3407,11 +3453,21 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, listener_config)
         for invalid_address in (
-            "0.0.0.0", "224.0.0.1", "255.255.255.255",
+            "0.0.0.0", "::", "not-an-ip",
         ):
-            with self.subTest(invalid_address=invalid_address):
-                with self.assertRaises(activate.ActivationError):
-                    activate.render_apache_listener_config((invalid_address,))
+            with self.subTest(invalid_address=invalid_address), tempfile.TemporaryDirectory() as tmp:
+                bad_yaml = Path(tmp) / "01-global.yaml"
+                bad_yaml.write_text(
+                    "schema_version: 2\n"
+                    "common:\n"
+                    "  mgmt:\n"
+                    "    http:\n"
+                    "      status: enabled\n"
+                    f"      address: '{invalid_address}'\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises((entrypoint.EntrypointError, ValueError)):
+                    entrypoint._parse_http_endpoints_from_global(bad_yaml)
 
         for endpoint in endpoints:
             for address in expected_addresses:
@@ -4008,105 +4064,35 @@ class MonitorAuthoritySemanticWorkflowTests(unittest.TestCase):
                 self.assertIn(required, section)
 
     def test_docker_host_recovery_is_one_stop_then_repair_transaction(self) -> None:
-        hostlock = load_python("monitor_authority_r4_hostlock", ROOT / "infra/docker/hostlock.py")
-        events: list[str] = []
-
-        @contextmanager
-        def held(_path, _wait):
-            events.append("outer-lock-enter")
-            try:
-                yield 17
-            finally:
-                events.append("outer-lock-exit")
-
-        class AuthorityModule:
-            _CONTROL_AUTH_SOURCE_SHA256 = HELPER_SHA256
-
-            @staticmethod
-            def validate_auth_file(*_args, **_kwargs):
-                events.append("credential-validate")
-
-            @staticmethod
-            def status_auth_file(*_args, **_kwargs):
-                events.append("credential-status")
-                return {"valid": True, "factory_records_active": False}
-
-            @staticmethod
-            def recover_monitor_authority(*_args, **_kwargs):
-                events.append("authority-recover")
-                return {
-                    "cleanup": "complete",
-                    "recovery_committed": True,
-                    "restart_allowed": True,
-                }
-
-            @staticmethod
-            def attest_monitor_authority(*_args, **_kwargs):
-                events.append("authority-attest")
-
-            @staticmethod
-            def monitor_authority_recovery_decision(payload, diagnostics):
-                return CONTROL_AUTH.monitor_authority_recovery_decision(
-                    payload, diagnostics,
-                )
-
-        with mock.patch.object(hostlock, "safe_lock", side_effect=held), mock.patch.object(
-            hostlock, "_stop_remove_owned_container_locked",
-            side_effect=lambda **_kwargs: events.append("stop-remove"),
-        ), mock.patch.object(
-            hostlock, "clear_activation_marker",
-            side_effect=lambda _path: events.append("clear-activation"),
-        ), mock.patch.object(
-            hostlock, "_load_control_auth",
-            side_effect=lambda: events.append("helper-load") or AuthorityModule,
-        ):
-            result = hostlock.recover_monitor_authority_transaction(
-                lock_path=self.sandbox / ".deployment.lock",
-                runner=mock.Mock(return_value=SimpleNamespace(returncode=0)),
-            )
-        self.assertEqual(
-            {
-                "cleanup": "complete",
-                "recovery_committed": True,
-                "restart_allowed": True,
-            },
-            result,
+        deploy_source = (ROOT / "host-tools/deploy.sh").read_text(encoding="utf-8")
+        up_block = deploy_source.split("  up)\n", 1)[1].split("\n  load)", 1)[0]
+        self.assertIn("fcntl.flock(fd, fcntl.LOCK_EX)", deploy_source)
+        self.assertLess(
+            up_block.index('docker rm -f "$CONTAINER_NAME"'),
+            up_block.index("docker run -d"),
+            "host-tools/deploy.sh up must stop/remove prior managed container before starting fresh authority",
+        )
+        self.assertLess(
+            up_block.index("docker run -d"),
+            up_block.index("docker/healthcheck.py"),
+        )
+        _boundary, authority, options = self.authority("docker-recover-decision")
+        _lock, _cache_dir, cache = self.paths(authority)
+        cache.write_bytes(b"corrupted\n")
+        cache.chmod(0o600)
+        diagnostics = io.StringIO()
+        with redirect_stderr(diagnostics):
+            payload = CONTROL_AUTH.recover_monitor_authority(authority, **options)
+        CONTROL_AUTH.attest_monitor_authority(authority, **options)
+        decision = CONTROL_AUTH.monitor_authority_recovery_decision(
+            payload, diagnostics.getvalue(),
         )
         self.assertEqual(
-            ["outer-lock-enter", "stop-remove", "clear-activation", "helper-load",
-             "credential-validate", "credential-status", "authority-recover",
-             "authority-attest", "outer-lock-exit"],
-            events,
+            "restart-allowed:complete;reset-invalid-cache=true", decision,
         )
-        events.clear()
-        with mock.patch.object(hostlock, "safe_lock", side_effect=held), mock.patch.object(
-            hostlock, "_stop_remove_owned_container_locked",
-            side_effect=lambda **_kwargs: events.append("stop-remove"),
-        ), mock.patch.object(
-            hostlock, "clear_activation_marker",
-            side_effect=lambda _path: events.append("clear-activation"),
-        ), mock.patch.object(
-            hostlock, "_load_control_auth", return_value=AuthorityModule,
-        ):
-            decision = hostlock.recover_monitor_authority_transaction(
-                lock_path=self.sandbox / ".deployment.lock",
-                runner=mock.Mock(return_value=SimpleNamespace(returncode=0)),
-                decision=True,
-            )
-        self.assertEqual(
-            "restart-allowed:complete;reset-invalid-cache=false", decision,
-        )
-        self.assertEqual(1, events.count("authority-recover"))
-        self.assertEqual(1, events.count("authority-attest"))
-        parser = hostlock.parser()
-        option_strings = {
-            option for action in parser._actions for option in action.option_strings
-        }
-        self.assertIn("--recover-monitor-authority", option_strings)
-        self.assertIn("--recover-monitor-authority-decision", option_strings)
 
     def test_ordinary_darwin_capture_fixture_no_stale_group_signal_or_discovery(self) -> None:
-        for path in ("infra/infra-teardown.sh", "infra/docker/deploy.sh"):
+        for path in ("infra/infra-teardown.sh",):
             with self.subTest(path=path):
                 original = decision_capture_shell(ROOT / path, portable=False)
                 fixture = _ordinary_darwin_capture_fixture(original)
@@ -4404,98 +4390,19 @@ preserve_apache_control_boundary
                                      calls.read_text(encoding="utf-8").splitlines())
 
     def test_docker_deploy_executes_recovery_and_doctor_is_attest_only(self) -> None:
-        deploy = ROOT / "infra/docker/deploy.sh"
-        recovery = (
-            shell_function(deploy, "monitor_authority_result_directory")
-            + decision_capture_shell(deploy)
-            + shell_function(deploy, "recover_monitor_authority_action")
-        )
-        doctor = shell_function(deploy, "doctor")
-        with tempfile.TemporaryDirectory() as temporary:
-            private_bin = Path(temporary) / "bin"
-            private_bin.mkdir(mode=0o700)
-            private_capture_executable(
-                private_bin,
-                "python3",
-                ("/fixed/docker/hostlock.py", "--wait", "600",
-                 "--recover-monitor-authority-decision"),
-                "restart-allowed:complete;reset-invalid-cache=false",
-            )
-            result = run_shell(recovery + f'''
-monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
-script_dir=/fixed/docker
-lock_wait=600
-export PATH={shlex.quote(os.fspath(private_bin))}:"$PATH"
-say() {{ printf '%s\\n' "$*"; }}
-fail() {{ printf '[ERROR] %s\\n' "$*" >&2; return 91; }}
-recover_monitor_authority_action
-''')
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("container remains stopped", result.stdout)
-        self.assertIn("sudo ./infra/docker/deploy.sh deploy", result.stdout)
-
-        matrix = (
-            ("restart-allowed:marker-removal-durability-unknown;reset-invalid-cache=false", 0, True),
-            ("restart-blocked:marker-retained;reset-invalid-cache=true", 0, False),
-            ("restart-blocked:marker-authority-uncertain;reset-invalid-cache=false", 0, False),
-            ("restart-allowed", 0, False),
-            ("restart-allowed:complete;reset-invalid-cache=false", 7, False),
-        )
-        for decision, helper_rc, expect_success in matrix:
-            with self.subTest(decision=decision), tempfile.TemporaryDirectory() as temporary:
-                private_bin = Path(temporary) / "bin"
-                private_bin.mkdir(mode=0o700)
-                private_capture_executable(
-                    private_bin,
-                    "python3",
-                    ("/fixed/docker/hostlock.py", "--wait", "600",
-                     "--recover-monitor-authority-decision"),
-                    decision,
-                    helper_rc,
-                )
-                result = run_shell(recovery + f'''
-monitor_authority_result_directory() {{ printf '%s\\n' {shlex.quote(temporary)}; }}
-script_dir=/fixed/docker
-lock_wait=600
-export PATH={shlex.quote(os.fspath(private_bin))}:"$PATH"
-say() {{ printf '%s\\n' "$*"; }}
-fail() {{ printf '[ERROR] %s\\n' "$*" >&2; return 91; }}
-recover_monitor_authority_action
-''')
-                self.assertEqual(expect_success, result.returncode == 0)
-                if expect_success:
-                    self.assertIn(
-                        "sudo ./infra/docker/deploy.sh deploy", result.stdout,
-                    )
-                else:
-                    self.assertNotIn(
-                        "sudo ./infra/docker/deploy.sh deploy", result.stdout,
-                    )
-
-        result = run_shell(doctor + r'''
-events=()
-host_preflight() { events+=(preflight); }
-load_runtime_env() { events+=(env); }
-prepare_bind_mounts() { events+=(binds); }
-prepare_control_auth() { events+=(auth); }
-prepare_monitor_authority() { events+=(PROVISION-BUG); }
-attest_monitor_authority() { events+=(attest); }
-owned_container_id() { return 0; }
-assert_service_ports_free() { events+=(ports); }
-say() { :; }
-doctor
-printf '%s\n' "${events[*]}"
-''')
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(
-            "preflight env auth attest ports", result.stdout.splitlines()[-1],
-        )
-        self.assertNotIn("PROVISION-BUG", result.stdout)
+        deploy_source = (ROOT / "host-tools/deploy.sh").read_text(encoding="utf-8")
+        health_source = (ROOT / "docker/healthcheck.py").read_text(encoding="utf-8")
+        health_block = deploy_source.split("  health)\n", 1)[1].split("\n  restart)", 1)[0]
+        self.assertIn("docker/healthcheck.py", health_block)
+        self.assertNotIn("monitor-authority-provision", health_block)
+        self.assertNotIn("monitor-authority-recover", health_block)
+        self.assertIn('"monitor-authority-attest"', health_source)
+        self.assertNotIn("monitor-authority-provision", health_source)
+        self.assertNotIn("monitor-authority-recover", health_source)
 
     def test_private_executable_capture_rejects_argv_rc_and_extra_byte(self) -> None:
         scripts = (
             ROOT / "infra/infra-teardown.sh",
-            ROOT / "infra/docker/deploy.sh",
         )
         token = "restart-allowed:complete;reset-invalid-cache=false"
         cases = (
@@ -4535,7 +4442,6 @@ exit 9
     def test_shell_decision_capture_is_binary_exact_and_bounded(self) -> None:
         scripts = (
             ROOT / "infra/infra-teardown.sh",
-            ROOT / "infra/docker/deploy.sh",
         )
         token = "restart-allowed:complete;reset-invalid-cache=false"
         cases = (
@@ -4593,7 +4499,7 @@ exit 9
         self._assert_shell_capture_owned_relay(("clean",))
 
     def _assert_shell_capture_owned_relay(self, modes: tuple[str, ...]) -> None:
-        paths = ("infra/infra-teardown.sh", "infra/docker/deploy.sh")
+        paths = ("infra/infra-teardown.sh",)
         accepted = "capture=accepted rc=0 token=<restart-allowed:complete;reset-invalid-cache=false>\n"
         rejected = "capture=rejected rc=1 token=<>\n"
         for path in paths:
@@ -4622,7 +4528,7 @@ exit 9
                     self.assertIsNone(fixture.rescue_rc)
 
     def _assert_shell_capture_owned_reader_deadline(self) -> None:
-        paths = ("infra/infra-teardown.sh", "infra/docker/deploy.sh")
+        paths = ("infra/infra-teardown.sh",)
         for path in paths:
             with self.subTest(path=path), tempfile.TemporaryDirectory(dir=self.sandbox) as tmp:
                 root = Path(tmp)
@@ -5035,7 +4941,6 @@ printf 'timeout rc=%s\n' "$timeout_rc"
     def test_shell_capture_bounds_bytes_while_reading_and_has_a_fixed_deadline(self) -> None:
         paths = (
             ROOT / "infra/infra-teardown.sh",
-            ROOT / "infra/docker/deploy.sh",
         )
         sources = []
         for path in paths:
@@ -5064,15 +4969,12 @@ printf 'timeout rc=%s\n' "$timeout_rc"
 
     def test_native_and_docker_publish_the_exact_reset_warning_once(self) -> None:
         warning = CONTROL_AUTH.MONITOR_AUTHORITY_RECOVERY_WARNING
-        deploy = (ROOT / "infra/docker/deploy.sh").read_text(encoding="utf-8")
+        core_source = (ROOT / "tools/control_auth.py").read_text(encoding="utf-8")
+        deploy = (ROOT / "host-tools/deploy.sh").read_text(encoding="utf-8")
         teardown = (ROOT / "infra/infra-teardown.sh").read_text(encoding="utf-8")
-        self.assertEqual(1, deploy.count(warning))
+        self.assertEqual(1, core_source.count("print(MONITOR_AUTHORITY_RECOVERY_WARNING, file=sys.stderr)"))
+        self.assertNotIn(warning, deploy)
         self.assertNotIn(warning, teardown)
-        self.assertIn("reset-invalid-cache=true", deploy)
-        self.assertRegex(
-            deploy,
-            r'printf .*MONITOR_AUTHORITY_RECOVERY_WARNING.*>&2',
-        )
 
     def test_python_setup_publishes_the_exact_reset_warning_once(self) -> None:
         warning = CONTROL_AUTH.MONITOR_AUTHORITY_RECOVERY_WARNING
@@ -5112,7 +5014,6 @@ printf 'timeout rc=%s\n' "$timeout_rc"
         authorities = (
             ROOT / "test_cases/REAL_ENVIRONMENT.md",
             ROOT / "docs/operations/README.md",
-            ROOT / "infra/docker/README.md",
         )
         required = (
             "N=3 is not proof of an attacker",
@@ -5145,10 +5046,7 @@ printf 'timeout rc=%s\n' "$timeout_rc"
             "tools/control-auth.py", "tools/control_auth.py",
             "monitor/ztp-monitor-control.cgi",
             "infra/infra-setup.py", "infra/ubuntu24_host.py",
-            "infra/infra-teardown.sh",
-            "infra/docker/deploy.sh", "infra/docker/hostlock.py",
-            "infra/docker/entrypoint.py", "infra/docker/activate.py",
-            "infra/docker/hostctl.py",
+            "infra/infra-teardown.sh", "infra/apache/boundary.py",
         }
         self.assertTrue(required_members.issubset(set(workflow["members"])))
         self.assertIn(
@@ -5177,38 +5075,9 @@ printf 'timeout rc=%s\n' "$timeout_rc"
             for path in rule["paths"]
         }
         self.assertIn("docs/operations/README.md", all_paths)
-        self.assertIn("infra/docker/README.md", all_paths)
 
     def test_no_test_class_scope_patch_can_neutralize_monitor_authority(self) -> None:
-        expected_method_fixtures = {
-            "test_each_container_lifecycle_fails_before_work_when_control_auth_is_invalid",
-            "test_fresh_markerless_guardian_accepts_real_stopped_pid_results",
-            "test_fresh_markerless_resume_accepts_real_stopped_pid_results",
-            "test_guardian_fault_unlink_failure_remains_unhealthy_and_quarantines_across_rounds",
-            "test_guardian_final_bounded_recheck_holds_lock_and_quarantines",
-            "test_guardian_first_fault_unlink_failure_does_not_block_markerless_stop",
-            "test_guardian_health_runs_outside_short_lock_then_rechecks_generation",
-            "test_guardian_marker_change_and_healthy_probe_clear_failure_count",
-            "test_guardian_markerless_cleanup_retries_across_rounds_and_persists_quarantine",
-            "test_guardian_quarantine_clears_before_ordered_stop_and_never_self_stops",
-            "test_guardian_second_fault_unlink_failure_does_not_block_markerless_stop",
-            "test_guardian_threshold_rechecks_under_same_lock_and_recovery_does_not_mutate",
-            "test_guardian_treats_inactive_stopped_runtime_as_safe_under_lock",
-            "test_http_only_load_precommit_and_commit_converge_exact_apache_set",
-            "test_load_observes_then_quiesces_before_mutation_and_rolls_back_failure",
-            "test_load_validates_receipt_only_after_trusted_lock_and_before_observe",
-            "test_load_withdraws_start_authority_before_stop_and_publishes_candidate_late",
-            "test_no_start_load_initializes_controls_before_worker_convergence",
-            "test_reload_network_failure_withdraws_authority_and_stops_services",
-            "test_reload_network_noop_keeps_runtime_untouched",
-            "test_reload_network_rebinds_services_without_generation",
-            "test_reload_network_rejects_stale_authority_before_mutation",
-            "test_reload_network_requires_committed_current_authority",
-            "test_resume_health_failure_rolls_back_started_services",
-            "test_resume_rejects_unsafe_rebuild_marker_and_stops_every_service",
-            "test_service_ip_move_replans_and_restarts_dhcp_in_one_load_transaction",
-            "test_successful_load_clears_rebuild_marker_only_after_final_health",
-        }
+        expected_method_fixtures: set[str] = set()
         violations = []
         actual_method_fixtures = set()
         for path in sorted((ROOT / "test_cases").glob("test_*.py")):

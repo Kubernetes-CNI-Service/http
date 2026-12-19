@@ -268,7 +268,8 @@ class V2MlagSetupPreflightTests(unittest.TestCase):
             "swp31/swp31",
             "swp31-32/swp32",
             "eth31",
-            "swp31s8",
+            "swp0s0",
+            "swp31s2-1",
             "swp31-swp32",
             "swp1-4097",
         )
@@ -277,6 +278,8 @@ class V2MlagSetupPreflightTests(unittest.TestCase):
                 with self.subTest(parser=parser.__module__, value=value):
                     with self.assertRaises(ValueError):
                         parser(value)
+        with self.assertRaises(ValueError):
+            GENERATOR._expand_swp_range("swp31s8")
 
     def test_direct_preflight_accepts_complete_active_plain_and_evpn_groups(self):
         active = self.pair()

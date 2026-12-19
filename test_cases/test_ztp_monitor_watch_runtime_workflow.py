@@ -49,6 +49,10 @@ HTML = load_script(
     "ztp_monitor_watch_workflow_html",
     ROOT / "monitor/generate-monitor-html.py",
 )
+ENTRYPOINT = load_script(
+    "ztp_monitor_watch_workflow_entrypoint",
+    ROOT / "docker/entrypoint.py",
+)
 
 
 class MonitorWatchRuntimeWorkflowTests(unittest.TestCase):
@@ -72,11 +76,31 @@ class MonitorWatchRuntimeWorkflowTests(unittest.TestCase):
 
     @staticmethod
     def _docker_argv(*, scope="prod", interval=7) -> list[str]:
-        settings = ACTIVATE.Settings(
-            http_root=Path("/var/www/html"), project_name="site-a",
-            scope=scope, monitor_interval=interval,
-        )
-        return list(ACTIVATE.worker_spec("ztp-monitor", settings).argv[3:])
+        class _CapturedExec(Exception):
+            def __init__(self, argv):
+                self.argv = tuple(argv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            http_root = Path(tmp) / "http-ztp"
+            project_dir = http_root / "DAY0-Prepare/site-a"
+            project_dir.mkdir(parents=True)
+            (http_root / "DAY0-Prepare/activate-project").symlink_to("site-a")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HTTP_ZTP_SCOPE": scope,
+                    "HTTP_ZTP_MONITOR_INTERVAL": str(interval),
+                },
+            ), mock.patch.object(ENTRYPOINT.os, "chdir"), mock.patch.object(
+                ENTRYPOINT.os,
+                "execv",
+                side_effect=lambda _exe, argv: (_ for _ in ()).throw(_CapturedExec(argv)),
+            ):
+                try:
+                    ENTRYPOINT.exec_service("ztp-monitor", http_root=http_root)
+                except _CapturedExec as captured:
+                    return list(captured.argv[3:])
+        raise AssertionError("docker/entrypoint.py did not exec ztp-monitor")
 
     @staticmethod
     def _build_html(ztp_status: dict) -> str:

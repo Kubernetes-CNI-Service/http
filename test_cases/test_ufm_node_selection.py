@@ -66,12 +66,12 @@ class UfmNodeSelectionTests(unittest.TestCase):
         return code, prompts, captured, printed, nodes
 
     def test_node_accepts_a_list_ranges_and_short_names(self):
-        # 需求文档 :119-123「模式由三种成分自由组合」; R-012 设计 :230 (--node <名单>); P3b :120 (short names)
+        # 需求文档 :119-123「模式由三种成分自由组合」; REQ23 (--devices <EXPR>); P3b :120 (short names)
         cases = {"ufm01,ufm02": [U1, U2], "ufm02, ufm01": [U1, U2], "*": [U1, U2], "ufm0[1-2]": [U1, U2],
                  "ufm*2": [U2], "ufm[01-01]": [U1], f"{U2}": [U2], "UFM01": [U1], "ufm01.site01.example.*": [U1]}
         for value, expected in cases.items():
             with self.subTest(node=value):
-                code, prompts, captured, printed, _nodes = self.run_main(["check", "--node", value])
+                code, prompts, captured, printed, _nodes = self.run_main(["check", "--devices", value])
                 self.assertEqual(code, 0, printed)
                 self.assertEqual(captured["visited"], expected)
                 self.assertEqual(len(prompts), 0, "a key-only check must not prompt")
@@ -83,11 +83,11 @@ class UfmNodeSelectionTests(unittest.TestCase):
         for command in (["check"], ["config-upgrade", "--apply", "--yes"]):
             for value, named in cases.items():
                 with self.subTest(command=command[0], node=value):
-                    code, prompts, captured, printed, nodes = self.run_main(command + ["--node", value])
+                    code, prompts, captured, printed, nodes = self.run_main(command + ["--devices", value])
                     self.assertEqual(code, 2, printed)
                     errors = [line for line in printed if line.startswith("ERROR: ")]
                     self.assertEqual(len(errors), 1, printed)
-                    self.assertIn("--node", errors[0])
+                    self.assertIn("--devices", errors[0])
                     self.assertIn(named, errors[0])
                     self.assertEqual((prompts, captured, nodes), ([], {}, None), "no password, no session, no run")
 
@@ -97,37 +97,37 @@ class UfmNodeSelectionTests(unittest.TestCase):
         for command in (["ha-setup", "--apply", "--yes"], ["ha-post-config", "--apply", "--yes"]):
             for value in ("ufm01,ufm02", "ufm0[1-2]"):
                 with self.subTest(command=command[0], node=value):
-                    code, _prompts, captured, printed, _nodes = self.run_main(command + ["--node", value])
+                    code, _prompts, captured, printed, _nodes = self.run_main(command + ["--devices", value])
                     self.assertEqual(code, 0, printed)
                     self.assertEqual(captured["visited"], [U1, U2])
             with self.subTest(command=command[0], node="ufm01"):
-                code, _prompts, captured, _printed, _nodes = self.run_main(command + ["--node", "ufm01"])
+                code, _prompts, captured, _printed, _nodes = self.run_main(command + ["--devices", "ufm01"])
                 self.assertEqual((code, captured), (1, {}))
 
     def test_direct_access_and_refresh_host_key_ignore_node(self):
-        # v3.1.6 guide :1183, :1186, :1915 (D1b-O17 (a)): both are matched against every server_ufm, --node or not
+        # v3.1.6 guide :1183, :1186, :1915 (D1b-O17 (a)): both are matched against every server_ufm, --devices or not
         for value in ("ufm01", "ufm0[1-1]"):
             with self.subTest(node=value):
                 code, _prompts, captured, printed, _nodes = self.run_main(
-                    ["check", "--node", value, "--direct-access", "ufm02", "--refresh-host-key", "ufm02"])
+                    ["check", "--devices", value, "--direct-access", "ufm02", "--refresh-host-key", "ufm02"])
                 self.assertEqual(code, 0, printed)
                 self.assertEqual(captured["visited"], [U1])
                 self.assertEqual((captured["direct_access"], captured["refresh_host_key"]), ({U2}, {U2}))
 
     def test_node_on_an_incomplete_ufm_reports_input_incomplete(self):
-        # H10b-O8 (a); v3.1.6 guide :1196 (B0-O7 (a)): --node <the incomplete UFM> gives B0's INPUT_INCOMPLETE without
+        # H10b-O8 (a); v3.1.6 guide :1196 (B0-O7 (a)): --devices <the incomplete UFM> gives B0's INPUT_INCOMPLETE without
         # a password or a session, never "matches nothing"; a list with the complete UFM checks that one as usual
         rows = tufm.OTHER_ROWS + [UFM01_NO_GW, tufm.UFM02]
         for value in ("ufm01", "ufm*1", "ufm0[1-1]"):
             with self.subTest(node=value):
-                code, prompts, captured, printed, nodes = self.run_main(["check", "--node", value], rows)
+                code, prompts, captured, printed, nodes = self.run_main(["check", "--devices", value], rows)
                 self.assertEqual(code, 1, printed)
                 self.assertEqual((prompts, captured), ([], {}))
                 self.assertIsNotNone(nodes, printed)
                 self.assertEqual(sorted(nodes), [U1])
                 self.assertEqual(nodes[U1]["status"], "INPUT_INCOMPLETE")
-                self.assertFalse([line for line in printed if "--node" in line], printed)
-        code, prompts, captured, printed, nodes = self.run_main(["check", "--node", "ufm01,ufm02"], rows)
+                self.assertFalse([line for line in printed if "--devices" in line], printed)
+        code, prompts, captured, printed, nodes = self.run_main(["check", "--devices", "ufm01,ufm02"], rows)
         self.assertEqual(code, 1, printed)
         self.assertIn("visited", captured, printed)
         self.assertEqual(captured["visited"], [U2])
@@ -135,19 +135,19 @@ class UfmNodeSelectionTests(unittest.TestCase):
                          {U1: "INPUT_INCOMPLETE", U2: "COMPLIANT"})
         # guide WP-9 step 3 (:1483) "本地 nodes 与 skipped 都按它过滤" (independent review M2): the incomplete UFM that is not
         # listed is neither recorded nor counted, so a pair command on the other one alone is still refused with 1
-        code, prompts, captured, printed, nodes = self.run_main(["check", "--node", "ufm02"], rows)
+        code, prompts, captured, printed, nodes = self.run_main(["check", "--devices", "ufm02"], rows)
         self.assertEqual(code, 0, printed)
         self.assertEqual(captured["visited"], [U2])
         self.assertEqual(sorted(nodes), [U2])
-        code, _prompts, captured, _printed, _nodes = self.run_main(["ha-setup", "--apply", "--yes", "--node", "ufm02"], rows)
+        code, _prompts, captured, _printed, _nodes = self.run_main(["ha-setup", "--apply", "--yes", "--devices", "ufm02"], rows)
         self.assertEqual((code, captured), (1, {}))
 
     def test_single_node_keeps_the_netplan_expectation(self):
-        # v3.1.6 guide :1915 (B6): the pair facts and plan.nodes are not narrowed by --node; only the local list is
+        # v3.1.6 guide :1915 (B6): the pair facts and plan.nodes are not narrowed by --devices; only the local list is
         for value in ("ufm01", "ufm0[1-1]"):
             with self.subTest(node=value):
                 code, _prompts, captured, printed, _nodes = self.run_main(
-                    ["config-upgrade", "--apply", "--yes", "--node", value])
+                    ["config-upgrade", "--apply", "--yes", "--devices", value])
                 self.assertEqual(code, 0, printed)
                 self.assertEqual(captured["visited"], [U1])
                 plan = captured["plan"]
@@ -156,28 +156,33 @@ class UfmNodeSelectionTests(unittest.TestCase):
                 self.assertEqual(ufm.node_netplan(plan, plan.nodes[0]), tufm.UFM01_NETPLAN)
 
     def test_inputs_only_checks_the_node_list_too(self):
-        # guide WP-9 step 4 (编码准则② 入口校验): check --inputs-only checks the written form and the match of --node as
-        # well; it still narrows nothing (B0: test_direct_access_selector expects 0 with --node ufm01)
+        # guide WP-9 step 4 (编码准则② 入口校验): check --inputs-only checks the written form and the match of --devices as
+        # well; it still narrows nothing (B0: test_direct_access_selector expects 0 with --devices ufm01)
         for value, expected in (("ufm09", 2), ("ufm0?", 2), ("ufm01", 0), ("ufm0[1-2]", 0)):
             with self.subTest(node=value):
-                code, prompts, captured, printed, nodes = self.run_main(["check", "--inputs-only", "--node", value])
+                code, prompts, captured, printed, nodes = self.run_main(["check", "--inputs-only", "--devices", value])
                 self.assertEqual(code, expected, printed)
-                self.assertEqual(len([line for line in printed if line.startswith("ERROR: --node")]), expected // 2)
+                self.assertEqual(len([line for line in printed if line.startswith("ERROR: --devices")]), expected // 2)
                 self.assertEqual((prompts, captured, nodes), ([], {}, None))
 
     def test_empty_node_keeps_meaning_every_ufm(self):
-        # DEV-4 (independent review S1): the base behaviour stays (`not args.node` meant every UFM, as the two B0
-        # selectors are written); 原则 8
-        code, _prompts, captured, printed, _nodes = self.run_main(["check", "--node", ""])
+        # REQ23 (v3.1.22): omitting --devices visits every UFM, whereas an explicit empty selector string
+        # (--devices "" or legacy --node "") is rejected by argparse with exit 2.
+        code, _prompts, captured, printed, _nodes = self.run_main(["check"])
         self.assertEqual(code, 0, printed)
         self.assertEqual(captured["visited"], [U1, U2])
+        for flag in ("--devices", "--node"):
+            with self.subTest(flag=flag), mock.patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
+                self.run_main(["check", flag, ""])
+            self.assertEqual(2, raised.exception.code)
 
     def test_help_names_the_list(self):
-        # guide WP-9 step 1 (the help as WP-8 step 1); 需求文档 :137「帮助文本和用户手册同步更新」
+        # REQ23 (v3.1.22): --help documents canonical --devices EXPR with 4-element contract; legacy --node is suppressed.
         with mock.patch("builtins.print"), mock.patch.object(sys, "stdout") as out, self.assertRaises(SystemExit):
             ufm.parse_args(["check", "--help"])
         text = "".join("".join(call.args[0] for call in out.write.call_args_list).split())   # help wraps lines
-        for literal in ("--node名单", "逗号分隔", "[01-04]", "[a-d]", "短名", "以2退出"):
+        self.assertNotIn("--node", text)
+        for literal in ("--devicesEXPR", "tools/hostname_ranges.py", "[01-04]", "非空主机名范围表达式", "server_ufm", "HA双机子命令"):
             self.assertIn(literal, text)
 
 

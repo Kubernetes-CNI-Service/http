@@ -44,8 +44,8 @@ class SetupLinksFeedUfmToolTest(unittest.TestCase):
         tufm.link_installed_pyyaml(tool)
         (root / "infra").mkdir()
         shutil.copy2(ROOT / "infra/ubuntu24_host.py", root / "infra/ubuntu24_host.py")
-        (root / "tools").mkdir()   # v3.1.6 B0: the tool imports four shared tools modules
-        for name in tufm.STANDALONE_TOOLS:
+        (root / "tools").mkdir()   # v3.1.6 B0 + v3.1.22 REQ23/REQ25: shared tools modules
+        for name in (*tufm.STANDALONE_TOOLS, "devices_csv.py", "cli_args.py"):
             shutil.copy2(ROOT / "tools" / name, root / "tools" / name)
         # B0-O6 (b): the repository's master inventory, here the project's 02 itself (需求文档 :974, :976)
         (infiniband / "02-devices_config.csv").symlink_to(os.path.relpath(project / "02-devices_config.csv", infiniband))

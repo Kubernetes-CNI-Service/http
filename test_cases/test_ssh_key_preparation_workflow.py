@@ -702,7 +702,7 @@ class SshKeyPreparationWorkflow(unittest.TestCase):
                 path: (path.stat().st_dev, path.stat().st_ino, path.stat().st_mtime_ns)
                 for path in (laptop, management)
             }
-            settings = SimpleNamespace(schema_version=1)
+            settings = SimpleNamespace(schema_version=1, versions={})
             reached: list[Path] = []
 
             def run_real_setup(command, **kwargs):
@@ -821,7 +821,7 @@ class SshKeyPreparationWorkflow(unittest.TestCase):
                 reached.append(Path(command[1]).resolve())
                 raise StopAtSetupChild
 
-            settings = SimpleNamespace(schema_version=1)
+            settings = SimpleNamespace(schema_version=1, versions={})
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home)}))
                 stack.enter_context(mock.patch.object(loader, "runtime_os", return_value="Darwin"))
