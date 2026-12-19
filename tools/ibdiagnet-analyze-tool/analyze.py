@@ -478,6 +478,37 @@ def forwarded_args(
     return forwarded
 
 
+def _discover_project_p2p_sidecars(
+    workbook: Path,
+    *,
+    device_aliases: str | None,
+    location_json: str | None,
+    candidate_p2p_dir: Path | None = None,
+) -> tuple[str | None, str | None]:
+    eff_aliases = device_aliases
+    eff_location = location_json
+    p2p_dir: Path | None = None
+    for cand in (candidate_p2p_dir, workbook.expanduser().resolve().parent):
+        if cand is not None and cand.resolve().name == "99-output-p2p":
+            p2p_dir = cand.resolve()
+            break
+    if p2p_dir is None:
+        return eff_aliases, eff_location
+    proj_dir = p2p_dir.parent
+    if eff_aliases is None and (proj_dir / "04-device-aliases.csv").is_file():
+        eff_aliases = str((proj_dir / "04-device-aliases.csv").resolve())
+    if eff_location is None:
+        p2p_link = proj_dir / "p2p.xlsx"
+        stem = None
+        if p2p_link.is_file():
+            stem = p2p_link.resolve().stem
+        elif workbook.name.endswith("-cvt.xlsx"):
+            stem = workbook.name[: -len("-cvt.xlsx")]
+        if stem and (p2p_dir / f"{stem}-location.json").is_file():
+            eff_location = str((p2p_dir / f"{stem}-location.json").resolve())
+    return eff_aliases, eff_location
+
+
 def run_batch(args: argparse.Namespace) -> None:
     batch_root = Path(args.batch_dir)
     try:
@@ -491,21 +522,12 @@ def run_batch(args: argparse.Namespace) -> None:
     if output_dir is not None and output_dir.suffix.casefold() == ".xlsx":
         raise SystemExit("ERROR: --output must be a directory in batch mode")
 
-    eff_aliases = args.device_aliases
-    eff_location = args.location_json
-    if getattr(args, "managed_entry", False) and batch_root.resolve().name == "99-output-p2p":
-        proj_dir = batch_root.resolve().parent
-        if eff_aliases is None and (proj_dir / "04-device-aliases.csv").is_file():
-            eff_aliases = str((proj_dir / "04-device-aliases.csv").resolve())
-        if eff_location is None:
-            p2p_link = proj_dir / "p2p.xlsx"
-            stem = None
-            if p2p_link.is_file():
-                stem = p2p_link.resolve().stem
-            elif workbook.name.endswith("-cvt.xlsx"):
-                stem = workbook.name[:-len("-cvt.xlsx")]
-            if stem and (batch_root.resolve() / f"{stem}-location.json").is_file():
-                eff_location = str((batch_root.resolve() / f"{stem}-location.json").resolve())
+    eff_aliases, eff_location = _discover_project_p2p_sidecars(
+        workbook,
+        device_aliases=args.device_aliases,
+        location_json=args.location_json,
+        candidate_p2p_dir=batch_root if getattr(args, "managed_entry", False) else None,
+    )
 
     payload_dir: Path | None = None
     if args.payload_json:
@@ -602,17 +624,23 @@ def main(argv: list[str] | None = None) -> None:
     if args.batch_dir:
         run_batch(args)
         return
+    workbook = Path(args.p2p)
+    eff_aliases, eff_location = _discover_project_p2p_sidecars(
+        workbook,
+        device_aliases=args.device_aliases,
+        location_json=args.location_json,
+    )
     validate_main(
         forwarded_args(
             Path(args.iblinkinfo or args.ibdiagnet),
-            Path(args.p2p),
+            workbook,
             Path(args.output) if args.output else None,
             args.port_profiles,
             iblinkinfo=bool(args.iblinkinfo),
             payload_json=args.payload_json,
             collected_epoch=args.collected_epoch,
-            device_aliases=args.device_aliases,
-            location_json=args.location_json,
+            device_aliases=eff_aliases,
+            location_json=eff_location,
         )
     )
 

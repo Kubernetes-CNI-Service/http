@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import json
 import os
 from pathlib import Path
 import shutil
@@ -32,6 +33,7 @@ from project_contract import (  # noqa: E402
     ZTP_PREFIX_PUBLICATION_MARKER,
     ActiveProjectPointerError,
     active_project_dir,
+    safe_load_global_yaml,
     ztp_prefix_publication_relative,
 )
 from deployment_lock import (  # noqa: E402
@@ -408,6 +410,43 @@ def dhcp_source(name: str) -> Path:
     return ZTP_DIR / "config/isc-dhcp-server" / name
 
 
+def project_dhcp_disabled(project: Path | None) -> bool:
+    """Return True when active project's current-release.json or 01-global.yaml disables DHCP."""
+    if project is None:
+        return False
+    rel_doc: dict | None = None
+    rel_file = project / "99-output-ztp/current-release.json"
+    if rel_file.is_file() and not rel_file.is_symlink():
+        try:
+            loaded = json.loads(rel_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                rel_doc = loaded
+        except Exception:
+            rel_doc = None
+    if rel_doc is not None:
+        dhcp_status = str(rel_doc.get("dhcp_status") or "").strip().casefold()
+        if dhcp_status == "disabled":
+            return True
+        components = rel_doc.get("components")
+        if dhcp_status == "enabled" and isinstance(components, dict) and "dhcp" in components:
+            return False
+
+    global_file = project / "01-global.yaml"
+    if global_file.is_file():
+        try:
+            gdoc = safe_load_global_yaml(global_file.read_text(encoding="utf-8"))
+            if isinstance(gdoc, dict):
+                common = gdoc.get("common")
+                mgmt = common.get("mgmt") if isinstance(common, dict) else None
+                if isinstance(mgmt, dict):
+                    dhcp_blk = mgmt.get("dhcp-server") if "dhcp-server" in mgmt else mgmt.get("dhcp")
+                    if isinstance(dhcp_blk, dict) and str(dhcp_blk.get("status") or "").strip().casefold() == "disabled":
+                        return True
+        except Exception:
+            pass
+    return False
+
+
 def dhcp_file_is_load_managed(destination: Path, source: Path) -> bool:
     if destination.is_symlink():
         try:
@@ -634,12 +673,14 @@ def main(argv: list[str] | None = None) -> int:
         validate_runtime_options(args, runtime_backend)
 
         with deployment_lock(HTTP_ROOT, dry_run=args.dry_run) as lock_descriptor:
+            dhcp_disabled = project_dhcp_disabled(project)
             if not args.dry_run:
                 # Confirmation intentionally happens before locking; re-resolve
                 # and re-verify active-project match inside the held lock (including
                 # inherited lock FD) BEFORE stopping any service (FB3-03).
                 project = resolve_project(expected_arg)
-                if not args.stop_only:
+                dhcp_disabled = project_dhcp_disabled(project)
+                if not args.stop_only and not dhcp_disabled:
                     unmanaged = unmanaged_dhcp_runtime_files()
                     if unmanaged and not args.force_dhcp:
                         raise UnloadError(
@@ -661,9 +702,12 @@ def main(argv: list[str] | None = None) -> int:
             retained: list[Path] = []
             if not args.stop_only:
                 remove_ztp_prefix_publication(dry_run=args.dry_run)
-                retained = remove_dhcp_runtime_files(
-                    force=args.force_dhcp, dry_run=args.dry_run
-                )
+                if dhcp_disabled:
+                    info("项目已禁用 DHCP（dhcp-server.status=disabled），跳过 /etc/dhcp 检查与清理")
+                else:
+                    retained = remove_dhcp_runtime_files(
+                        force=args.force_dhcp, dry_run=args.dry_run
+                    )
                 remove_project_links(
                     project, dry_run=args.dry_run,
                     deployment_lock_descriptor=lock_descriptor,

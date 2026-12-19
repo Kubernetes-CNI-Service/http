@@ -121,7 +121,19 @@ timeout_reason() {
 }
 
 # The node that really ran it: the VIP moves between the two UFMs.
-{ hostname; ip -br link; } > "$OUTDIR/${PREFIX}.node" 2>&1
+{
+    printf 'short_hostname=%s\n' "$(hostname -s 2>/dev/null || hostname 2>/dev/null)"
+    _node_sn=""
+    if [[ -r "${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}" ]]; then
+        _node_sn=$(head -n 1 "${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}" 2>/dev/null | tr -d '\r')
+    fi
+    if [[ -z "$_node_sn" ]] && command -v dmidecode >/dev/null 2>&1; then
+        _node_sn=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\r')
+    fi
+    printf 'serial=%s\n' "$_node_sn"
+    hostname
+    ip -br link
+} > "$OUTDIR/${PREFIX}.node" 2>&1
 
 # ── R-037: the ufm container or the host (after the lock and the run-id checks) ────────────
 # A listed ufm container counts whether it runs or not: a stopped one fails in the container, it is

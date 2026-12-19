@@ -70,6 +70,11 @@ from topology_rules import (  # noqa: E402
     resolve_inventory_device_type,
 )
 from ib_topology_provenance import record_unknown_inventory  # noqa: E402
+from tools.device_identity import (  # noqa: E402
+    normalize_alias_token as _normalize_alias_token,
+    read_device_aliases as _read_device_aliases,
+    short_key as _short_key,
+)
 from deployment_lock import DeploymentLockError, deployment_lock  # noqa: E402
 from project_contract import (  # noqa: E402
     AIR_OUTBOUND_ENDPOINT, AIR_UNCONNECTED_ENDPOINT, ActiveProjectPointerError, active_project_dir,
@@ -205,7 +210,7 @@ def _fallback_extract_xlsx_rows(xlsx_path, *, legacy_columns=False):
         wb.close()
 
 
-def _extract_xlsx_rows(xlsx_path, *, legacy_columns=False):
+def _extract_xlsx_rows(xlsx_path, *, legacy_columns=False, devices_csv_path=None, aliases=None):
     """Return validated P2P rows via ztp.tools.p2p_standardize.standardize_p2p_workbook."""
     p2p_std = _get_p2p_standardize()
     if p2p_std is None:
@@ -214,6 +219,8 @@ def _extract_xlsx_rows(xlsx_path, *, legacy_columns=False):
         Path(xlsx_path),
         sheet_scope="eth",
         legacy_columns=legacy_columns,
+        devices_csv_path=devices_csv_path,
+        aliases=aliases,
     )
     for summary in model.sheets:
         if summary.status == "parsed":
@@ -253,8 +260,48 @@ def _scanned_xlsx_sheets(xlsx_path):
 
 # ── topology resolution ───────────────────────────────────────────────────────
 
-def load_inventory(path):
-    return _shared_load_inventory(path)
+class _AliasAwareInventoryPatterns(dict):
+    """Dict subclass carrying optional `DeviceAliasSnapshot` while preserving `dict` equality."""
+
+    def __init__(self, *args, aliases=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.aliases = aliases
+
+
+def _alias_equivalents(aliases, raw_dev):
+    if aliases is None:
+        return ()
+    cleaned = str(raw_dev or "").strip()
+    norm_tok = _normalize_alias_token(cleaned)
+    skey_tok = _short_key(cleaned)
+    matched_canonicals = set()
+    for tok in (norm_tok, skey_tok):
+        if not tok:
+            continue
+        owner = aliases.alias_to_canonical.get(tok)
+        if owner is not None:
+            matched_canonicals.add(owner)
+        if tok in aliases.canonical_to_aliases:
+            matched_canonicals.add(tok)
+    if not matched_canonicals and skey_tok:
+        for canon, al_set in aliases.canonical_to_aliases.items():
+            if _short_key(canon) == skey_tok or any(_short_key(al) == skey_tok for al in al_set):
+                matched_canonicals.add(canon)
+    equiv = []
+    seen = set()
+    for canon in sorted(matched_canonicals):
+        for item in (canon, *sorted(aliases.canonical_to_aliases.get(canon, ()))):
+            if item not in seen:
+                seen.add(item)
+                equiv.append(item)
+    return tuple(equiv)
+
+
+def load_inventory(path, *, aliases=None):
+    patterns, order = _shared_load_inventory(path)
+    if aliases is not None:
+        patterns = _AliasAwareInventoryPatterns(patterns, aliases=aliases)
+    return patterns, order
 
 
 def load_port_map(path):
@@ -284,8 +331,16 @@ def _parse_port_map_rows(rows):
     return direct, switch
 
 
-def get_device_type(dev, inv_patterns, type_order):
-    return resolve_inventory_device_type(dev, inv_patterns, type_order)
+def get_device_type(dev, inv_patterns, type_order, *, aliases=None):
+    role = resolve_inventory_device_type(dev, inv_patterns, type_order)
+    eff_aliases = aliases if aliases is not None else getattr(inv_patterns, "aliases", None)
+    if role != "unknown" or eff_aliases is None:
+        return role
+    for eq in _alias_equivalents(eff_aliases, dev):
+        cand_role = resolve_inventory_device_type(eq, inv_patterns, type_order)
+        if cand_role != "unknown":
+            return cand_role
+    return "unknown"
 
 
 _PLACEHOLDER_DEVICES = {
@@ -1703,12 +1758,25 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
         raise ValueError("selected project port map changed before conversion")
     if expected_inventory is not None and splitter_input_hashes["inventory_sha256"] != expected_inventory:
         raise ValueError("inventory differs from the IB conversion in this load")
+    project_aliases = None
+    if project_root is not None:
+        try:
+            project_aliases = _read_device_aliases(
+                Path(project_root) / "04-device-aliases.csv", allow_missing=True
+            )
+        except (OSError, ValueError):
+            project_aliases = None
+    devices_csv_for_std = Path(devices_config) if os.path.isfile(devices_config) else None
     if legacy_columns:
         source_rows = _extract_xlsx_rows(
             xlsx_path, legacy_columns=True,
+            devices_csv_path=devices_csv_for_std, aliases=project_aliases,
         )
     else:
-        source_rows = _extract_xlsx_rows(xlsx_path)
+        source_rows = _extract_xlsx_rows(
+            xlsx_path,
+            devices_csv_path=devices_csv_for_std, aliases=project_aliases,
+        )
     assert_project_workbook_bound(project_root, workbook_binding)
     records = [row["fields"] for row in source_rows]
     print(f"\nTotal: {len(records)} records")
@@ -1722,7 +1790,7 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
         raise ValueError("No P2P records extracted; scanned sheets: " + scanned)
 
     # ── Load resolution data ─────────────────────────────────────────────────
-    inv_patterns, type_order = load_inventory(inv_file)
+    inv_patterns, type_order = load_inventory(inv_file, aliases=project_aliases)
     for source_row in source_rows:
         record = source_row["fields"]
         context = f"{source_row['sheet']} 第 {source_row['row']} 行"
@@ -1759,7 +1827,7 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
                                           inv_file, splitter_input_hashes["inventory_sha256"],
                                           frozen=expected_inventory is not None)
         expected = dict(splitter_input_hashes, inventory_sha256=digest)
-        current = load_inventory(inv_file)
+        current = load_inventory(inv_file, aliases=project_aliases)
         if (current != (inv_patterns, type_order)
                 or _splitter_source_hashes(xlsx_path, inv_file, port_map_file) != expected):
             raise ValueError("P2P sources or active rules changed during inventory suggestions")

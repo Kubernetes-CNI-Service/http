@@ -140,10 +140,21 @@ if command -v timeout >/dev/null 2>&1; then
 fi
 
 # ── Write header ──────────────────────────────────────────────────────────────
+SHORT_HOSTNAME=$(hostname -s 2>/dev/null || printf '%s' "${HOSTNAME%%.*}")
+[[ -n "$SHORT_HOSTNAME" ]] || SHORT_HOSTNAME="${HOSTNAME%%.*}"
+SYS_SERIAL=""
+if [[ -r "${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}" ]]; then
+    SYS_SERIAL=$(head -n 1 "${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}" 2>/dev/null | tr -d '\r')
+fi
+if [[ -z "$SYS_SERIAL" ]] && command -v dmidecode >/dev/null 2>&1; then
+    SYS_SERIAL=$(LC_ALL=C "${LIMIT[@]}" dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\r')
+fi
 > "$OUT"
 cat <<HEAD >> "$OUT"
 ====================================================
 Device:       ${HOSTNAME}
+Short Host:   ${SHORT_HOSTNAME}
+Serial:       ${SYS_SERIAL}
 Server Type:  ${SERVER_TYPE}
 Collect Time: $(date '+%Y-%m-%d %H:%M:%S')
 ====================================================

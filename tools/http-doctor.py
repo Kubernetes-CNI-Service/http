@@ -565,6 +565,36 @@ class unittest_like_home:
             os.environ["HOME"] = self._prev
 
 
+def _read_mgmt_feature_flags(project: Path | None) -> tuple[bool, bool]:
+    """Return `(dhcp_disabled, ztp_disabled)` from `<project>/01-global.yaml` when available."""
+    if project is None:
+        return False, False
+    global_file = project / "01-global.yaml"
+    if not global_file.is_file():
+        return False, False
+    try:
+        doc = project_contract.safe_load_global_yaml(global_file.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return False, False
+        common = doc.get("common")
+        mgmt = common.get("mgmt") if isinstance(common, dict) else None
+        if not isinstance(mgmt, dict):
+            return False, False
+        dhcp_blk = mgmt.get("dhcp-server") if "dhcp-server" in mgmt else mgmt.get("dhcp")
+        ztp_blk = mgmt.get("ztp")
+        dhcp_disabled = (
+            isinstance(dhcp_blk, dict)
+            and str(dhcp_blk.get("status") or "").strip().casefold() == "disabled"
+        )
+        ztp_disabled = (
+            isinstance(ztp_blk, dict)
+            and str(ztp_blk.get("status") or "").strip().casefold() == "disabled"
+        )
+        return dhcp_disabled, ztp_disabled
+    except Exception:
+        return False, False
+
+
 def inspect_health(
     http_root: Path | None = None,
     *,
@@ -656,6 +686,7 @@ def inspect_health(
         fin_info = {"status": "UNKNOWN", "path": str(fin_file), "detail": f"无权限检查 {fin_file}：{exc}"}
 
     # 2. Services, Workers, Queues & Continuous Modes
+    dhcp_disabled, ztp_disabled = _read_mgmt_feature_flags(target_proj)
     status_dir = root / "monitor/status"
     mon_pid = (target_proj / "99-output-ztp/ztp-monitor.pid") if (target_proj and (target_proj / "99-output-ztp/ztp-monitor.pid").exists()) else (root / "ztp/status/ztp-monitor.pid")
     workers = {
@@ -663,6 +694,16 @@ def inspect_health(
         "switch_collection_worker": _inspect_pid_worker(status_dir / "switch-collection.pid", "switch-collection-worker.py"),
         "manual_ztp_worker": _inspect_pid_worker(status_dir / "manual-ztp.pid", "manual-ztp-worker.py"),
     }
+    if ztp_disabled:
+        for w_key in ("ztp_monitor", "manual_ztp_worker"):
+            w_row = workers.get(w_key)
+            if isinstance(w_row, dict) and w_row.get("status") == "WARN" and not w_row.get("running"):
+                workers[w_key] = {
+                    **w_row,
+                    "status": "OK",
+                    "disabled_by_config": True,
+                    "detail": f"{w_row['detail']} (disabled by 01-global.yaml)",
+                }
 
     queues: dict[str, object] = {}
     for q_key, q_file in (
@@ -719,13 +760,20 @@ def inspect_health(
 
     apache_info = _inspect_systemd_unit("apache2.service", runner)
     dhcp_info = _inspect_systemd_unit("isc-dhcp-server.service", runner)
+    if dhcp_disabled and dhcp_info.get("status") == "WARN":
+        dhcp_info = {
+            **dhcp_info,
+            "status": "OK",
+            "disabled_by_config": True,
+            "detail": f"{dhcp_info['detail']} (disabled by 01-global.yaml)",
+        }
     lock_info = _inspect_deployment_lock(root, lock_holder_probe=lock_holder_probe)
     deps_info = _inspect_venvs_and_deps(root, venv_roots=venv_roots)
 
     eff_leases_path = dhcp_lease_audit.DEFAULT_LEASES_PATH if leases_path is None else Path(leases_path)
     is_authoritative_dhcp = bool(
         leases_path is not None
-        or (sys.platform.startswith("linux") and dhcp_info.get("status") == "OK")
+        or (sys.platform.startswith("linux") and dhcp_info.get("active_state") == "active")
     )
     dhcp_pools_info = dhcp_lease_audit.audit_project_dhcp_leases(
         project_dir=target_proj,

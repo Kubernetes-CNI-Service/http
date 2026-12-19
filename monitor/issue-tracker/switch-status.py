@@ -1345,11 +1345,43 @@ def collected(parser, archive: Path, *, ufm: bool, family: str = "") -> tuple[li
     return devices, when
 
 
+def _alias_equivalence_tokens(identity_mod, aliases, host: str) -> tuple[set[str], set[str]]:
+    if aliases is None:
+        return set(), set()
+    norm_host = identity_mod.normalize_alias_token(host)
+    skey_host = identity_mod.short_key(host)
+    matched_canonicals: set[str] = set()
+    for tok in (norm_host, skey_host):
+        if not tok:
+            continue
+        owner = aliases.alias_to_canonical.get(tok)
+        if owner is not None:
+            matched_canonicals.add(owner)
+        if tok in aliases.canonical_to_aliases:
+            matched_canonicals.add(tok)
+    if not matched_canonicals and skey_host:
+        for canon, al_set in aliases.canonical_to_aliases.items():
+            if identity_mod.short_key(canon) == skey_host or any(
+                identity_mod.short_key(al) == skey_host for al in al_set
+            ):
+                matched_canonicals.add(canon)
+    if not matched_canonicals:
+        return set(), set()
+    equiv_norms: set[str] = set()
+    for canon in matched_canonicals:
+        equiv_norms.add(canon)
+        equiv_norms.update(aliases.canonical_to_aliases.get(canon, ()))
+    equiv_skeys = {identity_mod.short_key(item) for item in equiv_norms if identity_mod.short_key(item)}
+    return equiv_norms, equiv_skeys
+
+
 def _match_device_snapshot(
     parser,
     host: str,
     devices: list[dict],
     inventory_names: set[str],
+    *,
+    aliases=None,
 ) -> tuple[dict | None, str | None]:
     """Match `host` to its archive snapshot within the same network domain, returning `(info, ambiguity_reason)`."""
     rows = sum(1 for name in inventory_names if parser.same_device(name, host))
@@ -1362,17 +1394,46 @@ def _match_device_snapshot(
         return None, "ambiguous archive snapshot short name (I-007 rule 5)"
     if same:
         return same[0], None
+    unclaimed = [
+        device
+        for device in devices
+        if str(device.get("hostname") or "").casefold() not in inventory_names
+        and not any(parser.same_device(inv_name, str(device.get("hostname") or "")) for inv_name in inventory_names)
+    ]
+    if aliases is not None and unclaimed:
+        identity = _load_tool_module("device_identity")
+        equiv_norms, equiv_skeys = _alias_equivalence_tokens(identity, aliases, host)
+        if equiv_norms or equiv_skeys:
+            other_inv_conflict = any(
+                not parser.same_device(inv_name, host)
+                and (
+                    identity.normalize_alias_token(inv_name) in equiv_norms
+                    or parser.short_key(inv_name) in equiv_skeys
+                )
+                for inv_name in inventory_names
+            )
+            if not other_inv_conflict:
+                alias_hits = [
+                    device
+                    for device in unclaimed
+                    if identity.normalize_alias_token(str(device.get("hostname") or "")) in equiv_norms
+                    or parser.short_key(str(device.get("hostname") or "")) in equiv_skeys
+                ]
+                if len(alias_hits) > 1:
+                    return None, "ambiguous archive snapshot alias match"
+                if len(alias_hits) == 1:
+                    return alias_hits[0], None
     candidates = [device for device in devices
                   if str(device.get("hostname") or "").casefold() not in inventory_names
                   and parser.host_matched(host, [device["hostname"]])]
     return (candidates[0], None) if len(candidates) == 1 else (None, None)
 
 
-def find_device(parser, host: str, devices: list[dict], inventory_names: set[str]) -> dict | None:
+def find_device(parser, host: str, devices: list[dict], inventory_names: set[str], *, aliases=None) -> dict | None:
     """This host's snapshot: the one with its short name first (I-007 rule 4); several inventory rows or snapshots
-    with that short name are never guessed (rule 5); a rack-prefixed name (host_matched) only when that name is
+    with that short name are never guessed (rule 5); an alias-mapped or rack-prefixed name only when that name is
     not itself a device of the list and exactly one such snapshot exists."""
-    matched, _reason = _match_device_snapshot(parser, host, devices, inventory_names)
+    matched, _reason = _match_device_snapshot(parser, host, devices, inventory_names, aliases=aliases)
     return matched
 
 
@@ -1920,8 +1981,16 @@ def build_bundle(
     batch = moment.astimezone(zone).strftime("%Y-%m-%d %H:%M")
 
     eff_replacements: dict[str, str] = {}
+    project_aliases = None
     if project_dir is not None:
         eff_replacements.update(read_device_replacements(project_dir))
+        try:
+            _id_mod = _load_tool_module("device_identity")
+            project_aliases = _id_mod.read_device_aliases(
+                project_dir / "04-device-aliases.csv", allow_missing=True
+            )
+        except Exception:
+            project_aliases = None
     if device_replacements:
         for rk, rv in device_replacements.items():
             dt = _parse_iso_utc(rv)
@@ -2059,7 +2128,9 @@ def build_bundle(
             info = None
             ambiguity_reason = f"archive collected before device replacement cutoff ({cutoff_iso})"
         else:
-            info, ambiguity_reason = _match_device_snapshot(parser, host, devices, scoped_names)
+            info, ambiguity_reason = _match_device_snapshot(
+                parser, host, devices, scoped_names, aliases=project_aliases
+            )
 
         per_device_ufm_sum: dict[str, object] | None = None
         per_device_ib_sum: dict[str, object] | None = None

@@ -149,6 +149,16 @@ _HEX12_RE = re.compile(r"^[0-9a-f]{12}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{4}-(prod|air)-[0-9a-f]{16}$")
 _NA_MAC_WORDS = frozenset({"", "na", "n/a", "none", "null", "tbd", "-"})
+_NA_SN_WORDS = frozenset({"", "na", "n/a", "-"})
+_PLACEHOLDER_SN_WORDS = frozenset({
+    "NA", "N/A", "NONE", "NULL", "TBD", "UNKNOWN", "DEFAULT",
+    "DEFAULT STRING", "TO BE FILLED BY O.E.M.", "NOT SPECIFIED",
+    "UNSPECIFIED", "PLACEHOLDER", "-", "TODO", "DUMMY", "EXAMPLE", "TEST",
+})
+_SN_VALID_RE = re.compile(r"^[A-Z0-9_-]{4,32}$")
+_SN_MAC_PAIR_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:[:._-][0-9A-Fa-f]{2}){5}$")
+_SN_MAC_QUAD_RE = re.compile(r"^[0-9A-Fa-f]{4}(?:[:._-][0-9A-Fa-f]{4}){2}$")
+_SN_MAC_HEX12_RE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]{12}$")
 
 _STATIC_FIELDS = (
     "st_dev", "st_ino", "st_mode", "st_uid", "st_gid",
@@ -347,6 +357,62 @@ def load_inventory_macs_dict(csv_path: Path | str) -> dict[str, str]:
             result[h] = "invalid"
         else:
             result[h] = ":".join(d[i : i + 2] for i in range(0, 12, 2))
+    return result
+
+
+def _short_key_token(hostname: str) -> str:
+    return hostname.strip().rstrip(".").split(".", 1)[0].casefold()
+
+
+def _normalize_sn_cell_value(raw_value: str) -> str:
+    """Return `""` when empty/NA, uppercase SN when valid, or `'invalid'` when malformed."""
+    text = str(raw_value or "").strip()
+    if text.casefold() in _NA_SN_WORDS:
+        return ""
+    if (
+        _SN_MAC_PAIR_RE.fullmatch(text)
+        or _SN_MAC_QUAD_RE.fullmatch(text)
+        or _SN_MAC_HEX12_RE.fullmatch(text)
+    ):
+        return "invalid"
+    upper = text.upper()
+    if upper in _PLACEHOLDER_SN_WORDS or not _SN_VALID_RE.fullmatch(upper):
+        return "invalid"
+    alnum = upper.replace("-", "").replace("_", "")
+    if not alnum or set(alnum) <= {"0"}:
+        return "invalid"
+    return upper
+
+
+def _normalize_observed_sn(raw_value: str) -> str:
+    """Normalize a probed/snapshot runtime serial; placeholders or invalid values yield `""`."""
+    norm = _normalize_sn_cell_value(raw_value)
+    return "" if norm == "invalid" else norm
+
+
+def load_inventory_sns_dict(csv_path: Path | str) -> dict[str, str]:
+    """Parse `hostname -> normalized_sn | 'invalid'` from header column `'sn'` regardless of index."""
+    raw_text = Path(csv_path).read_text(encoding="utf-8-sig", errors="replace")
+    reader = csv.reader(io.StringIO(raw_text))
+    raw_header = next(reader, None)
+    if not raw_header:
+        return {}
+    header = [re.sub(r"\s+", "", cell).lower() for cell in raw_header]
+    if "hostname" not in header or "sn" not in header:
+        return {}
+    hc = header.index("hostname")
+    sc = header.index("sn")
+    result: dict[str, str] = {}
+    for cells in reader:
+        if len(cells) <= hc:
+            continue
+        h = cells[hc].strip()
+        if not h or h.startswith("#"):
+            continue
+        raw_sn = cells[sc].strip() if len(cells) > sc else ""
+        norm = _normalize_sn_cell_value(raw_sn)
+        if norm:
+            result[h] = norm
     return result
 
 
@@ -1106,6 +1172,7 @@ class CollectorRun:
         self.static_inventory_binding: str = ""
         self.inventory_csv: str = ""
         self.inventory_macs: dict[str, str] = {}
+        self.inventory_sns: dict[str, str] = {}
 
         self.eth_hosts: list[str] = []
         self.spx_hosts: list[str] = []
@@ -1647,6 +1714,7 @@ class CollectorRun:
             self.ufm_hosts = validated_lists["ufm"]
             self.inventory_csv = str(inv_path)
             self.inventory_macs = load_inventory_macs_dict(inv_path)
+            self.inventory_sns = load_inventory_sns_dict(inv_path)
             self.log("[A4] loaded frozen target plan without re-reading target sources")
             return True
         except Exception:
@@ -1887,6 +1955,7 @@ class CollectorRun:
 
         self.inventory_csv = actual_csv
         self.inventory_macs = load_inventory_macs_dict(actual_csv)
+        self.inventory_sns = load_inventory_sns_dict(actual_csv)
 
         if self.type_filter:
             allowed_combos = {
@@ -2198,6 +2267,13 @@ class CollectorRun:
                 return v
         return ""
 
+    def inventory_sn(self, hostname: str) -> str:
+        target = hostname.casefold()
+        for k, v in self.inventory_sns.items():
+            if k.casefold() == target:
+                return v
+        return ""
+
     # ── Domain 4b: Resilient SSH Preparation & Key Deployment ─────────────────
     def _cron_fd_ssh(
         self,
@@ -2307,6 +2383,7 @@ class CollectorRun:
             "",
         )
         expected_mac = ""
+        expected_sn = ""
         identity_source = ""
         if identity_record:
             id_parts = identity_record.split("|", 1)
@@ -2317,8 +2394,16 @@ class CollectorRun:
             if expected_mac == "invalid":
                 reason = "eth0_mac not recognised"
                 return 11, "", reason, f"ERR:[KEY][ETH0-MAC-INVALID] {name} ({host}): {reason}\n"
-            if expected_mac:
+            expected_sn = self.inventory_sn(name)
+            if expected_sn == "invalid":
+                reason = "sn not recognised"
+                return 11, "", reason, f"ERR:[KEY][SN-INVALID] {name} ({host}): {reason}\n"
+            if expected_mac and expected_sn:
+                identity_source = "inventory eth0_mac+sn"
+            elif expected_mac:
                 identity_source = "inventory eth0_mac"
+            elif expected_sn:
+                identity_source = "inventory sn"
 
         expected_mac_plain = "".join(ch for ch in expected_mac.lower() if ch in "0123456789abcdef")
         if identity_record and not _HEX12_RE.fullmatch(expected_mac_plain):
@@ -2339,6 +2424,42 @@ class CollectorRun:
                 'remote_mac=$(printf \'%s\' "$remote_mac_raw" | tr -cd \'[:xdigit:]\' | tr \'[:upper:]\' \'[:lower:]\')'
             )
 
+        if expected_sn:
+            sn_probe = (
+                "_norm_sn() {\n"
+                "  local v\n"
+                "  v=$(printf '%s' \"$1\" | tr -d '\\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\n"
+                "  case \"$(printf '%s' \"$v\" | tr '[:lower:]' '[:upper:]')\" in\n"
+                "    \"\"|NA|N/A|NONE|NULL|TBD|UNKNOWN|DEFAULT|\"DEFAULT STRING\"|\"TO BE FILLED BY O.E.M.\"|\"NOT SPECIFIED\"|UNSPECIFIED|PLACEHOLDER|-|TODO|DUMMY|EXAMPLE|TEST) return 1 ;;\n"
+                "  esac\n"
+                "  v=$(printf '%s' \"$v\" | tr '[:lower:]' '[:upper:]')\n"
+                "  [[ \"$v\" =~ ^[A-Z0-9_-]{4,32}$ ]] || return 1\n"
+                "  [[ \"${v//[-_0]/}\" != \"\" ]] || return 1\n"
+                "  printf '%s' \"$v\"\n"
+                "}\n"
+                "remote_sn=''\n"
+                "if [[ -r \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" ]]; then\n"
+                "  remote_sn=$(_norm_sn \"$(head -n 1 \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" 2>/dev/null)\" || true)\n"
+                "fi\n"
+                "if [[ -z \"$remote_sn\" ]] && command -v decode-syseeprom >/dev/null 2>&1; then\n"
+                "  remote_sn=$(_norm_sn \"$(decode-syseeprom -s 2>/dev/null | head -n 1)\" || true)\n"
+                "  if [[ -z \"$remote_sn\" ]]; then\n"
+                "    remote_sn=$(_norm_sn \"$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit} /^Serial Number/ {print $NF; exit}')\" || true)\n"
+                "  fi\n"
+                "fi\n"
+                "if [[ -z \"$remote_sn\" ]] && command -v nv >/dev/null 2>&1; then\n"
+                "  remote_sn=$(_norm_sn \"$(nv show platform hardware 2>/dev/null | awk 'tolower($1)==\"serial-number\" {print $NF; exit} /^Serial Number/ {print $NF; exit}')\" || true)\n"
+                "  if [[ -z \"$remote_sn\" ]]; then\n"
+                "    remote_sn=$(_norm_sn \"$(nv show platform 2>/dev/null | awk 'tolower($1)==\"serial-number\" {print $NF; exit} /^Serial Number/ {print $NF; exit}')\" || true)\n"
+                "  fi\n"
+                "fi\n"
+                "if [[ -z \"$remote_sn\" ]] && command -v dmidecode >/dev/null 2>&1; then\n"
+                "  remote_sn=$(_norm_sn \"$(dmidecode -s system-serial-number 2>/dev/null | head -n 1)\" || true)\n"
+                "fi"
+            )
+        else:
+            sn_probe = "remote_sn=''"
+
         candidates = [host]
         if fallback and fallback != host:
             candidates.append(fallback)
@@ -2351,17 +2472,23 @@ class CollectorRun:
                 "actual=$(printf '%s' \"$actual_raw\" | tr '[:upper:]' '[:lower:]')\n"
                 f"expected=$(printf '%s' '{name}' | tr '[:upper:]' '[:lower:]')\n"
                 f"expected_mac='{expected_mac_plain}'\n"
+                f"expected_sn='{expected_sn}'\n"
                 f"{mac_probe}\n"
+                f"{sn_probe}\n"
                 "if [[ -n \"$expected_mac\" && \"$remote_mac\" != \"$expected_mac\" ]]; then\n"
                 f"  echo '[KEY][ETH0-MAC-MISMATCH][ERROR] {candidate}: expected={expected_mac_plain}, switch='\"$remote_mac_raw\"'; rejecting target' >&2\n"
                 "  exit 43\n"
                 "fi\n"
-                "if [[ \"${expected%%.*}\" != \"${actual%%.*}\" && -z \"$expected_mac\" ]]; then\n"
+                "if [[ -n \"$expected_sn\" && \"$remote_sn\" != \"$expected_sn\" ]]; then\n"
+                f"  echo '[KEY][SN-MISMATCH][ERROR] {candidate}: expected={expected_sn}, switch='\"$remote_sn\"'; rejecting target' >&2\n"
+                "  exit 44\n"
+                "fi\n"
+                "if [[ \"${expected%%.*}\" != \"${actual%%.*}\" && -z \"$expected_mac\" && -z \"$expected_sn\" ]]; then\n"
                 f"  echo '[KEY][HOSTNAME-MISMATCH][ERROR] {candidate}: CSV={name}, switch='\"$actual_raw\"'; rejecting target' >&2\n"
                 "  exit 42\n"
                 "fi\n"
                 "if [[ \"${expected%%.*}\" != \"${actual%%.*}\" ]]; then\n"
-                f"  echo '[KEY][MAC-VERIFIED-HOSTNAME-TRANSITION][WARN] {candidate}: inventory={name}, switch='\"$actual_raw\"', eth0_mac='\"$remote_mac_raw\"', source={identity_source}' >&2\n"
+                f"  echo '[KEY][MAC-VERIFIED-HOSTNAME-TRANSITION][WARN] {candidate}: inventory={name}, switch='\"$actual_raw\"', eth0_mac='\"$remote_mac_raw\"', sn='\"$remote_sn\"', source={identity_source}' >&2\n"
                 "fi\n"
                 "mkdir -p ~/.ssh && chmod 700 ~/.ssh\n"
                 f"grep -qxF '{self.ssh_key}' ~/.ssh/authorized_keys 2>/dev/null || echo '{self.ssh_key}' >> ~/.ssh/authorized_keys\n"
@@ -2379,7 +2506,9 @@ class CollectorRun:
             output = res.stdout or ""
             rc = res.returncode
             if not fd_retry and output.strip():
-                logs_buf.append("OUT:" + output.rstrip("\n") + "\n")
+                stream_tag = "ERR:" if rc in {42, 43, 44} else "OUT:"
+                for out_line in output.rstrip("\n").splitlines():
+                    logs_buf.append(f"{stream_tag}{out_line}\n")
             if rc == 0:
                 ok_line = (
                     f"[KEY][OK]   {name} ({candidate})"
@@ -2394,6 +2523,10 @@ class CollectorRun:
                 return 11, "", reason, "".join(logs_buf)
             if rc == 43 or "[ETH0-MAC-MISMATCH][ERROR]" in output:
                 reason = "management MAC identity mismatch"
+                logs_buf.append(f"ERR:[KEY][IDENTITY-MISMATCH] {name} ({candidate}): {reason}\n")
+                return 11, "", reason, "".join(logs_buf)
+            if rc == 44 or "[SN-MISMATCH][ERROR]" in output:
+                reason = "hardware serial number identity mismatch"
                 logs_buf.append(f"ERR:[KEY][IDENTITY-MISMATCH] {name} ({candidate}): {reason}\n")
                 return 11, "", reason, "".join(logs_buf)
             if (
@@ -3305,20 +3438,88 @@ class CollectorRun:
             merge_stderr=True,
         )
 
+    @staticmethod
+    def _extract_ufm_remote_identities(text: str) -> tuple[set[str], set[str]]:
+        serials: set[str] = set()
+        short_keys: set[str] = set()
+        for m_sn in re.finditer(r"^(?:vip_)?serial\s*[:=]\s*(.*)$", text, re.IGNORECASE | re.MULTILINE):
+            norm = _normalize_observed_sn(m_sn.group(1))
+            if norm:
+                serials.add(norm)
+        for m_dmi in re.finditer(
+            r"^# Execute Command:\s*dmidecode -s system-serial-number\s*\n#+\s*\n([^\r\n]+)",
+            text,
+            re.MULTILINE,
+        ):
+            norm = _normalize_observed_sn(m_dmi.group(1))
+            if norm:
+                serials.add(norm)
+
+        for pat in (
+            r"^(?:vip_)?short_hostname\s*=\s*(\S+)",
+            r"^Short Host:\s*(\S+)",
+            r"^Device:\s*(\S+)",
+            r"^# Execute Command:\s*hostname(?:\s+-s)?\s*\n#+\s*\n(\S+)",
+        ):
+            for m_host in re.finditer(pat, text, re.IGNORECASE | re.MULTILINE):
+                skey = _short_key_token(m_host.group(1))
+                if skey:
+                    short_keys.add(skey)
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if (
+                not stripped
+                or " " in stripped
+                or "\t" in stripped
+                or "=" in stripped
+                or ":" in stripped
+                or stripped.startswith("#")
+            ):
+                continue
+            if _HOSTNAME_ENTRY_RE.fullmatch(stripped):
+                skey = _short_key_token(stripped)
+                if skey:
+                    short_keys.add(skey)
+        return serials, short_keys
+
+    def _verify_ufm_candidate_identity(self, name: str, text: str) -> tuple[bool, str]:
+        mac = self.inventory_mac(name)
+        sn = self.inventory_sn(name)
+        if mac == "invalid":
+            return False, "eth0_mac 格式无效"
+        if sn == "invalid":
+            return False, "sn 格式无效"
+        has_mac = bool(_COLON_MAC_RE.fullmatch(mac))
+        has_sn = bool(sn)
+        serials, short_keys = self._extract_ufm_remote_identities(text)
+        if has_mac and mac.lower() not in text.lower():
+            return False, f"MAC 不符 (expected={mac})"
+        if has_sn and sn not in serials:
+            got_sn = next(iter(sorted(serials)), "")
+            return False, f"SN 不符 (expected={sn}, remote={got_sn or '<empty>'})"
+        if not has_mac and not has_sn:
+            want_short = _short_key_token(name)
+            if not want_short or want_short not in short_keys:
+                got_short = next(iter(sorted(short_keys)), "")
+                return False, f"hostname 不符 (expected={want_short}, remote={got_short or '<empty>'})"
+        return True, "ok"
+
     def ufm_vip_holder(self, text: str) -> Optional[tuple[str, str]]:
-        lowered = text.lower()
+        matches: list[tuple[str, str]] = []
         for row in self.ufm_candidates:
             if not row.strip():
                 continue
             parts = row.split("|")
             name = parts[0]
             host = parts[1] if len(parts) > 1 else ""
-            mac = self.inventory_mac(name)
-            if _COLON_MAC_RE.fullmatch(mac) and mac.lower() in lowered:
+            ok, _why = self._verify_ufm_candidate_identity(name, text)
+            if ok:
                 if not valid_host_entry(name, host):
                     return None
-                return name, host
-        return None
+                matches.append((name, host))
+        if len(matches) != 1:
+            return None
+        return matches[0]
 
     def ufm_discard(self, raw_path: Path | str) -> bool:
         path_str = str(raw_path or "")
@@ -3399,12 +3600,24 @@ class CollectorRun:
             last = ((r2.stdout or "").strip().splitlines() or [""])[-1]
             self.log(f"[UFM] ERROR: 在 VIP {vip} 上部署或启动 ufm-info.sh --ha 失败: {last}")
             return False
+        vip_id_probe = (
+            "printf 'vip_short_hostname=%s\\n' \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)\"\n"
+            "_vip_sn=''\n"
+            "if [ -r \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" ]; then\n"
+            "  _vip_sn=$(head -n 1 \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" 2>/dev/null | tr -d '\\r' || true)\n"
+            "fi\n"
+            "if [ -z \"$_vip_sn\" ] && command -v dmidecode >/dev/null 2>&1; then\n"
+            "  _vip_sn=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\\r' || true)\n"
+            "fi\n"
+            "printf 'vip_serial=%s\\n' \"$_vip_sn\"\n"
+            "ip -br link"
+        )
         r3 = self.ufm_ssh(
             vip,
             f"cd {parent_remote} || exit 1\n"
             "test -s monitor/ha/ufm-info.sh || exit 1\n"
             "nohup bash monitor/ha/ufm-info.sh --ha </dev/null >/dev/null 2>&1 &\n"
-            "ip -br link",
+            f"{vip_id_probe}",
         )
         if r3.returncode != 0:
             last = ((r3.stdout or "").strip().splitlines() or [""])[-1]
@@ -3413,7 +3626,7 @@ class CollectorRun:
 
         holder = self.ufm_vip_holder(r3.stdout or "")
         if holder is None:
-            self.log(f"[UFM] ERROR: VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符），HA 状态不收录")
+            self.log(f"[UFM] ERROR: VIP {vip} 所在设备不是 ib.csv 中的 UFM（MAC/SN/hostname 不符），HA 状态不收录")
             return False
         self.ufm_ha_vip = vip
         self.ufm_ha_node, self.ufm_ha_host = holder
@@ -3454,12 +3667,17 @@ class CollectorRun:
             name = parts[0]
             host = parts[1] if len(parts) > 1 else ""
             mac = self.inventory_mac(name)
+            sn = self.inventory_sn(name)
             if not valid_host_entry(name, host):
                 self.log(f"[UFM][REJECT] unsafe hostname/IP entry: {name}|{host}")
                 failed = True
                 continue
-            if not _COLON_MAC_RE.fullmatch(mac):
-                self.log(f"[UFM] ERROR: {name} ({host}): ib.csv 没有有效的 eth0_mac，无法核对身份，跳过")
+            if mac == "invalid":
+                self.log(f"[UFM] ERROR: {name} ({host}): ib.csv 的 eth0_mac 格式无效，无法核对身份，跳过")
+                failed = True
+                continue
+            if sn == "invalid":
+                self.log(f"[UFM] ERROR: {name} ({host}): ib.csv 的 sn 格式无效，无法核对身份，跳过")
                 failed = True
                 continue
             r1 = self.ufm_ssh(
@@ -3535,8 +3753,11 @@ class CollectorRun:
             self.log(f"[UFM] ERROR: 从 {node} ({host}) 取回 HA 状态失败或不完整: {last}")
             self.ufm_discard(part)
             return False
-        if _HOSTNAME_ENTRY_RE.fullmatch(node) is None or mac.lower() not in content.lower():
-            self.log(f"[UFM] ERROR: 从 {host} 取回的 HA 状态里没有 {node} 的管理口 MAC，不收录")
+        id_ok, id_reason = self._verify_ufm_candidate_identity(node, content)
+        if _HOSTNAME_ENTRY_RE.fullmatch(node) is None or not id_ok:
+            self.log(
+                f"[UFM] ERROR: 从 {host} 取回的 HA 状态身份核验失败（{node} MAC/SN/hostname 不符：{id_reason}），不收录"
+            )
             self.ufm_discard(part)
             return False
         try:
@@ -3673,9 +3894,10 @@ class CollectorRun:
                     failed = True
                     continue
                 text = snapshot.read_text(encoding="utf-8", errors="replace")
-                if mac.lower() not in text.lower() or re.search(r"^# Collect complete$", text, re.MULTILINE) is None:
+                id_ok, id_reason = self._verify_ufm_candidate_identity(name, text)
+                if not id_ok or re.search(r"^# Collect complete$", text, re.MULTILINE) is None:
                     self.log(
-                        f"[UFM] ERROR: {name} ({host}): 快照中没有 ib.csv 的 eth0_mac {mac} 或不完整："
+                        f"[UFM] ERROR: {name} ({host}): 快照身份核验失败（MAC/SN/hostname 不符：{id_reason}）或不完整："
                         "连到的可能不是这台 UFM，不收录"
                     )
                     self.ufm_discard(snapshot)
@@ -3856,12 +4078,24 @@ class CollectorRun:
             self.ufm_ibdiag_error(f"在 VIP {vip} 上部署或启动 ufm-ibdiagnet.sh 失败: {last}")
             self.ufm_ibdiag_run_id = ""
             return False
+        vip_id_probe = (
+            "printf 'vip_short_hostname=%s\\n' \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)\"\n"
+            "_vip_sn=''\n"
+            "if [ -r \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" ]; then\n"
+            "  _vip_sn=$(head -n 1 \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" 2>/dev/null | tr -d '\\r' || true)\n"
+            "fi\n"
+            "if [ -z \"$_vip_sn\" ] && command -v dmidecode >/dev/null 2>&1; then\n"
+            "  _vip_sn=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\\r' || true)\n"
+            "fi\n"
+            "printf 'vip_serial=%s\\n' \"$_vip_sn\"\n"
+            "ip -br link"
+        )
         r3 = self.ufm_ssh(
             vip,
             f"cd {parent_remote} || exit 1\n"
             "test -s monitor/ufm-ibdiagnet.sh || exit 1\n"
             f"nohup bash monitor/ufm-ibdiagnet.sh {run_id}{kind_arg} </dev/null >/dev/null 2>&1 &\n"
-            "ip -br link",
+            f"{vip_id_probe}",
         )
         if r3.returncode != 0:
             last = ((r3.stdout or "").strip().splitlines() or [""])[-1]
@@ -3871,7 +4105,7 @@ class CollectorRun:
 
         holder = self.ufm_vip_holder(r3.stdout or "")
         if holder is None:
-            self.ufm_ibdiag_error(f"VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符），不收录")
+            self.ufm_ibdiag_error(f"VIP {vip} 所在设备不是 ib.csv 中的 UFM（MAC/SN/hostname 不符），不收录")
             self.ufm_ibdiag_run_id = ""
             return False
 
@@ -3967,9 +4201,14 @@ class CollectorRun:
         if node_chk.returncode != 0:
             self.ufm_ibdiag_error(f"读不到执行节点身份 {remote}.node")
             return False
-        mac = self.inventory_mac(self.ufm_ibdiag_node)
-        if _UFM_SHORT_NODE_RE.fullmatch(node_short) is None or mac.lower() not in (node_chk.stdout or "").lower():
-            self.ufm_ibdiag_error(f"{host} 上的执行记录不是 {self.ufm_ibdiag_node} 的（管理口 MAC 不符），不收录")
+        id_ok, id_reason = self._verify_ufm_candidate_identity(self.ufm_ibdiag_node, node_chk.stdout or "")
+        if _UFM_SHORT_NODE_RE.fullmatch(node_short) is None or not id_ok:
+            self.log(
+                f"[UFM] ERROR: {host} 上的执行记录不是 {self.ufm_ibdiag_node} 的（MAC/SN/hostname 不符：{id_reason}），不收录"
+            )
+            self.ufm_ibdiag_error(
+                f"{host} 上的执行记录不是 {self.ufm_ibdiag_node} 的（MAC/SN/hostname 不符：{id_reason}），不收录"
+            )
             return False
 
         local_path = self.base / "ufm-ibdiagnet" / f"{run_id_req}_{node_short}_{suffix}"
@@ -4682,10 +4921,21 @@ class CollectorRun:
                     else:
                         self.ufm_ib_analysis = "ok"
             elif self.area == "nvlink" and self.nv_info_archive and post_collect.is_file():
-                r_nvl = _run_cmd(
-                    [_python_bin(), str(post_collect), "--archive", self.nv_info_archive],
-                    stdin=subprocess.DEVNULL,
-                )
+                nvl_post_args = [
+                    _python_bin(),
+                    str(post_collect),
+                    "--archive",
+                    self.nv_info_archive,
+                    "--no-p2p-convert",
+                ]
+                if self.planned_devices:
+                    nvl_plan_file = self._mktemp_file("planned-nvl-post-")
+                    nvl_plan_file.write_text(
+                        "".join(f"{row}\n" for row in self.planned_devices),
+                        encoding="utf-8",
+                    )
+                    nvl_post_args.extend(["--planned", str(nvl_plan_file)])
+                r_nvl = _run_cmd(nvl_post_args, stdin=subprocess.DEVNULL)
                 if r_nvl.returncode != 0:
                     self.log("[NVL-CLOSED-LOOP] WARN: NVLink post-collection handoff failed")
 
