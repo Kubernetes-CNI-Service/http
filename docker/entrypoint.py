@@ -481,6 +481,8 @@ def ensure_initial_runtime_env(
         interval = 30
     if interval < 5 or interval > 86400:
         interval = 30
+    if state_dir is None and not eff_state_dir.exists() and not os.access(eff_state_dir.parent, os.W_OK):
+        return load_runtime_env(state_dir=eff_state_dir, environ=environ)
     return persist_runtime_env(
         state_dir=eff_state_dir,
         project_name=str(env.get("HTTP_ZTP_PROJECT_NAME") or "").strip(),

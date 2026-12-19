@@ -154,7 +154,7 @@ class ColIdGuardSwitchAndUfmTests(unittest.TestCase):
                 self.assertEqual(11, rc)
                 self.assertEqual("hardware serial number identity mismatch", reason)
                 self.assertIn(
-                    "ERR:[KEY][SN-MISMATCH][ERROR] 192.0.2.12: expected=MT2600SN01, switch=MT2600WRONG; rejecting target",
+                    "OUT:[KEY][SN-MISMATCH][ERROR] 192.0.2.12: expected=MT2600SN01, switch=MT2600WRONG; rejecting target",
                     logs,
                 )
 
@@ -483,7 +483,7 @@ class ColIdGuardSwitchAndUfmTests(unittest.TestCase):
                 cwd=repo, env=run_env, capture_output=True, text=True, timeout=60, check=False,
             )
             self.assertEqual(0, r_bad_vip.returncode)
-            self.assertIn("MAC/SN/hostname 不符", r_bad_vip.stdout)
+            self.assertIn("管理口 MAC 不符，或 SN/hostname 不符", r_bad_vip.stdout)
             self.assertEqual([], list(ufm_ibd_out.glob("*_ibdiagnet2.tgz")))
 
             # Case B2: Dual MAC+SN on UFM -> rejected when MAC matches but SN mismatches, accepted when both match!

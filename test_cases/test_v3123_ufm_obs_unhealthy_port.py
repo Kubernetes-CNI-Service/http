@@ -113,6 +113,7 @@ def _load_page_module(name: str = "v3123_ufm_obs_page"):
             sys.modules.pop(name, None)
         else:
             sys.modules[name] = prev
+    mod.LOG_FILE = Path(os.devnull)
     return mod
 
 
