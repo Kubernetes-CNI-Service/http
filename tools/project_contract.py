@@ -2219,6 +2219,594 @@ def normalize_bcm_policy(global_document: object) -> dict[str, object]:
     return out
 
 
+_EXECUTION_TRACE_PATH = "common.mgmt.execution-trace"
+EXECUTION_TRACE_MODES: tuple[str, ...] = ("light", "verbose")
+DEFAULT_EXECUTION_TRACE_MAX_MB = 200
+MIN_EXECUTION_TRACE_MAX_MB = 10
+MAX_EXECUTION_TRACE_MAX_MB = 2048
+_EXECUTION_TRACE_BLOCK_KEYS = frozenset({"status", "mode", "dir", "max_mb"})
+_FORBIDDEN_TRACE_SYSTEM_PREFIXES = (
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin",
+    "/sys", "/usr", "/var/www",
+)
+_UFM_SAFE_TOKEN_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_UFM_SAFE_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@-]{0,63}$")
+DEFAULT_UFM_REST_PORT = 8000
+DEFAULT_UFM_REST_TIMEOUT_SEC = 15
+DEFAULT_UFM_REST_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+DEFAULT_UFM_TELEMETRY_PRIMARY_PORT = 9001
+DEFAULT_UFM_TELEMETRY_SECONDARY_PORT = 9002
+DEFAULT_UFM_TELEMETRY_PATH = "/csv/xcset/low_freq_debug"
+DEFAULT_UFM_TELEMETRY_TIMEOUT_SEC = 20
+DEFAULT_UFM_TELEMETRY_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+
+def _paths_overlap(candidate: Path, protected: Path) -> bool:
+    return (
+        candidate == protected
+        or protected in candidate.parents
+        or candidate in protected.parents
+    )
+
+
+def validate_execution_trace_dir(
+    value: object,
+    *,
+    http_root: Path | str | None = None,
+    field: str = f"{_EXECUTION_TRACE_PATH}.dir",
+) -> str:
+    """Validate an explicit execution-trace directory against repo source & Apache Alias boundaries."""
+    normalized = _validate_safe_project_path(value, field=field, allow_absolute=True)
+    repo_root = (
+        Path(http_root).resolve(strict=False)
+        if http_root is not None
+        else default_http_root().resolve(strict=False)
+    )
+    candidates = (Path(normalized), Path(normalized).resolve(strict=False))
+
+    apache_public_targets = (
+        repo_root / "ztp",
+        repo_root / "apps",
+        repo_root / "monitor",
+        repo_root / "monitor" / "99-output-p2p",
+        Path("/var/www"),
+        Path("/var/www").resolve(strict=False),
+        Path("/usr/lib/cgi-bin"),
+    )
+
+    for cand in candidates:
+        cand_posix = cand.as_posix()
+        for sys_prefix in _FORBIDDEN_TRACE_SYSTEM_PREFIXES:
+            sys_path = Path(sys_prefix)
+            for sys_variant in (sys_path, sys_path.resolve(strict=False)):
+                if cand == sys_variant or sys_variant in cand.parents or cand in sys_variant.parents:
+                    if cand != Path("/var") and cand != Path("/private") and cand != Path("/private/var"):
+                        raise ValueError(
+                            f"{field} overlaps protected system/Apache path {sys_prefix}: {value!r}"
+                        )
+                    if cand in sys_variant.parents:
+                        raise ValueError(
+                            f"{field} cannot be an ancestor directory {cand_posix!r}: {value!r}"
+                        )
+
+        for pub in apache_public_targets:
+            if _paths_overlap(cand, pub):
+                raise ValueError(
+                    f"{field} overlaps Apache public boundary directory {pub}: {value!r}"
+                )
+
+        if cand == repo_root or cand in repo_root.parents:
+            raise ValueError(
+                f"{field} must not equal or enclose repository root {repo_root}: {value!r}"
+            )
+        if repo_root in cand.parents:
+            rel = cand.relative_to(repo_root)
+            allowed_project_trace = (
+                len(rel.parts) >= 3
+                and rel.parts[0] == "DAY0-Prepare"
+                and rel.parts[1] not in ACTIVE_PROJECT_EXCLUDED_NAMES
+                and not rel.parts[1].startswith(".")
+                and rel.parts[2].startswith("99-output-trace")
+            )
+            if not allowed_project_trace:
+                raise ValueError(
+                    f"{field} must not reside inside repository tracked/managed directories ({rel.as_posix()}): {value!r}"
+                )
+
+    return normalized
+
+
+def normalize_execution_trace_policy(
+    mgmt_doc: object,
+    *,
+    http_root: Path | str | None = None,
+) -> dict[str, object]:
+    """Validate and normalize optional `common.mgmt.execution-trace` (`v3.1.23 ET-1`).
+
+    Accepts a full `01-global.yaml` mapping, a `common.mgmt` mapping, or a direct
+    `execution-trace` mapping without mutating the caller's input.
+    """
+    path = _EXECUTION_TRACE_PATH
+    if not isinstance(mgmt_doc, Mapping):
+        raise ValueError(f"{path}: document must be a mapping")
+
+    schema_version: int | None = None
+    if "schema_version" in mgmt_doc:
+        try:
+            schema_version = detect_global_schema_version(dict(mgmt_doc))
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+
+    if "common" in mgmt_doc:
+        common = mgmt_doc.get("common")
+        if common is not None and not isinstance(common, Mapping):
+            raise ValueError(f"{path}: common must be a mapping")
+        mgmt = common.get("mgmt") if isinstance(common, Mapping) else None
+        if mgmt is not None and not isinstance(mgmt, Mapping):
+            raise ValueError(f"{path}: common.mgmt must be a mapping")
+        block_present = isinstance(mgmt, Mapping) and "execution-trace" in mgmt
+        block = mgmt["execution-trace"] if block_present and isinstance(mgmt, Mapping) else None
+    elif "execution-trace" in mgmt_doc:
+        block_present = True
+        block = mgmt_doc["execution-trace"]
+    elif (
+        bool(set(mgmt_doc) & _EXECUTION_TRACE_BLOCK_KEYS)
+        and not (set(mgmt_doc) & {"switches", "servers", "ufm", "http", "dhcp-server", "ztp", "issue-tracker", "bcm"})
+    ):
+        block_present = True
+        block = mgmt_doc
+    else:
+        block_present = False
+        block = None
+
+    if not block_present:
+        return {
+            "status": "disabled",
+            "presence": "absent",
+            "mode": "light",
+            "dir": None,
+            "max_mb": DEFAULT_EXECUTION_TRACE_MAX_MB,
+        }
+
+    if schema_version is not None and schema_version != CURRENT_GLOBAL_SCHEMA_VERSION:
+        raise ValueError(f"{path}: schema v1 documents forbid this block")
+    if not isinstance(block, Mapping):
+        raise ValueError(f"{path}: block must be a mapping")
+
+    unexpected = set(block) - _EXECUTION_TRACE_BLOCK_KEYS
+    if unexpected:
+        names = sorted(repr(k) for k in unexpected)
+        raise ValueError(f"{path}: unsupported keys: {names!r}")
+
+    status = block.get("status")
+    if not isinstance(status, str) or status not in {"disabled", "enabled"}:
+        raise ValueError(f"{path}.status must be exactly disabled or enabled")
+
+    mode = block.get("mode", "light")
+    if not isinstance(mode, str) or mode not in EXECUTION_TRACE_MODES:
+        raise ValueError(f"{path}.mode must be light or verbose (got {mode!r})")
+
+    max_mb = block.get("max_mb", DEFAULT_EXECUTION_TRACE_MAX_MB)
+    if (
+        isinstance(max_mb, bool)
+        or not isinstance(max_mb, int)
+        or not MIN_EXECUTION_TRACE_MAX_MB <= max_mb <= MAX_EXECUTION_TRACE_MAX_MB
+    ):
+        raise ValueError(
+            f"{path}.max_mb must be an integer from {MIN_EXECUTION_TRACE_MAX_MB} through {MAX_EXECUTION_TRACE_MAX_MB}"
+        )
+
+    trace_dir: str | None = None
+    if "dir" in block:
+        if block["dir"] is None:
+            raise ValueError(f"{path}.dir must be a valid absolute path when specified")
+        trace_dir = validate_execution_trace_dir(
+            block["dir"], http_root=http_root, field=f"{path}.dir",
+        )
+
+    return {
+        "status": status,
+        "presence": "explicit",
+        "mode": mode,
+        "dir": trace_dir,
+        "max_mb": max_mb,
+    }
+
+
+def _extract_ufm_section(global_or_ufm_doc: object, *, label: str) -> Mapping[str, object] | None:
+    if not isinstance(global_or_ufm_doc, Mapping):
+        raise ValueError(f"{label}: document must be a mapping")
+    top_ufm = global_or_ufm_doc.get("ufm")
+    if top_ufm is not None and not isinstance(top_ufm, Mapping):
+        raise ValueError(f"{label}: ufm must be a mapping")
+
+    srv_ufm: Mapping[str, object] | None = None
+    if "servers" in global_or_ufm_doc:
+        servers = global_or_ufm_doc.get("servers")
+        if servers is not None:
+            if not isinstance(servers, (list, tuple)):
+                raise ValueError(f"{label}: servers must be a list")
+            for item in servers:
+                if isinstance(item, Mapping) and "ufm" in item:
+                    candidate = item["ufm"]
+                    if not isinstance(candidate, Mapping):
+                        raise ValueError(f"{label}: servers[].ufm must be a mapping")
+                    srv_ufm = candidate
+                    break
+
+    if top_ufm is not None and srv_ufm is not None:
+        merged = dict(srv_ufm)
+        for k, v in top_ufm.items():
+            if k in merged and merged[k] != v and k in {"rest", "telemetry"}:
+                raise ValueError(f"{label}: conflicting {k!r} in top-level ufm and servers[].ufm")
+            merged[k] = v
+        return merged
+    if top_ufm is not None:
+        return top_ufm
+    if srv_ufm is not None:
+        return srv_ufm
+    if any(k in global_or_ufm_doc for k in ("rest", "telemetry", "vip", "interfaces")):
+        return global_or_ufm_doc  # passed ufm mapping directly
+    return None
+
+
+def _validate_ufm_http_url(value: object, *, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field} must be a non-empty URL string")
+    if re.search(r"[\s\x00-\x1f\x7f<>\"']", value):
+        raise ValueError(f"{field} contains unsafe characters")
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme.casefold() not in {"http", "https"}:
+        raise ValueError(f"{field} scheme must be http or https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field} must not embed credentials in URL")
+    if not parsed.hostname:
+        raise ValueError(f"{field} must contain a valid hostname or IP")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field} has invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{field} port must be between 1 and 65535")
+    return value
+
+
+def normalize_ufm_rest_policy(global_or_ufm_doc: object) -> dict[str, object]:
+    """Validate and normalize optional `ufm.rest` observation policy (`v3.1.23 OBS-1`)."""
+    path = "ufm.rest"
+    ufm_sec = _extract_ufm_section(global_or_ufm_doc, label=path)
+    if ufm_sec is None or "rest" not in ufm_sec:
+        return {
+            "status": "enabled",
+            "presence": "absent",
+            "mode": "local",
+            "url": None,
+            "port": DEFAULT_UFM_REST_PORT,
+            "auth_mode": "remote_user",
+            "remote_user": "admin",
+            "username": None,
+            "token_file": None,
+            "credentials_file": None,
+            "verify_tls": False,
+            "timeout_sec": DEFAULT_UFM_REST_TIMEOUT_SEC,
+            "max_response_bytes": DEFAULT_UFM_REST_MAX_RESPONSE_BYTES,
+        }
+
+    block = ufm_sec["rest"]
+    if not isinstance(block, Mapping):
+        raise ValueError(f"{path}: block must be a mapping")
+    allowed = {
+        "status", "mode", "url", "endpoint", "port", "auth_mode",
+        "remote_user", "username", "token_file", "credentials_file",
+        "verify_tls", "timeout", "timeout_sec", "max_response_bytes",
+    }
+    unexpected = set(block) - allowed
+    if unexpected:
+        raise ValueError(f"{path}: unsupported keys: {sorted(repr(k) for k in unexpected)!r}")
+
+    status = block.get("status", "enabled")
+    if not isinstance(status, str) or status not in {"disabled", "enabled"}:
+        raise ValueError(f"{path}.status must be disabled or enabled")
+
+    raw_url = block.get("url") if "url" in block else block.get("endpoint")
+    url = _validate_ufm_http_url(raw_url, field=f"{path}.url") if raw_url is not None else None
+
+    port = block.get("port", 443 if (url and url.lower().startswith("https://")) else DEFAULT_UFM_REST_PORT)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"{path}.port must be an integer from 1 through 65535")
+
+    mode = block.get("mode", "remote" if url is not None else "local")
+    if not isinstance(mode, str) or mode not in {"local", "remote"}:
+        raise ValueError(f"{path}.mode must be local or remote")
+
+    token_file = block.get("token_file")
+    if token_file is not None and (
+        not isinstance(token_file, str) or not _UFM_SAFE_TOKEN_FILE_RE.fullmatch(token_file)
+    ):
+        raise ValueError(f"{path}.token_file must be a safe basename inside the project directory")
+
+    credentials_file = block.get("credentials_file")
+    if credentials_file is not None and (
+        not isinstance(credentials_file, str) or not _UFM_SAFE_TOKEN_FILE_RE.fullmatch(credentials_file)
+    ):
+        raise ValueError(f"{path}.credentials_file must be a safe basename inside the project directory")
+
+    remote_user = block.get("remote_user", "admin")
+    if not isinstance(remote_user, str) or not _UFM_SAFE_USER_RE.fullmatch(remote_user):
+        raise ValueError(f"{path}.remote_user must be a valid username")
+
+    username = block.get("username")
+    if username is not None and (
+        not isinstance(username, str) or not _UFM_SAFE_USER_RE.fullmatch(username)
+    ):
+        raise ValueError(f"{path}.username must be a valid username")
+
+    default_auth = "token" if token_file else ("basic" if (credentials_file or username) else "remote_user")
+    auth_mode = block.get("auth_mode", default_auth)
+    if not isinstance(auth_mode, str) or auth_mode not in {"remote_user", "token", "basic"}:
+        raise ValueError(f"{path}.auth_mode must be remote_user, token, or basic")
+
+    verify_tls = block.get("verify_tls", False)
+    if isinstance(verify_tls, bool):
+        norm_verify: bool | str = verify_tls
+    elif isinstance(verify_tls, str) and _BCM_CERT_FILE_RE.fullmatch(verify_tls):
+        norm_verify = verify_tls
+    else:
+        raise ValueError(f"{path}.verify_tls must be a boolean or .pem/.crt/.cer file name")
+
+    timeout_sec = block.get("timeout_sec", block.get("timeout", DEFAULT_UFM_REST_TIMEOUT_SEC))
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 120:
+        raise ValueError(f"{path}.timeout_sec must be an integer from 1 through 120")
+
+    max_bytes = block.get("max_response_bytes", DEFAULT_UFM_REST_MAX_RESPONSE_BYTES)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1024 <= max_bytes <= 64 * 1024 * 1024:
+        raise ValueError(f"{path}.max_response_bytes must be an integer from 1024 through 67108864")
+
+    return {
+        "status": status,
+        "presence": "explicit",
+        "mode": mode,
+        "url": url,
+        "port": port,
+        "auth_mode": auth_mode,
+        "remote_user": remote_user,
+        "username": username,
+        "token_file": token_file,
+        "credentials_file": credentials_file,
+        "verify_tls": norm_verify,
+        "timeout_sec": timeout_sec,
+        "max_response_bytes": max_bytes,
+    }
+
+
+def normalize_ufm_telemetry_policy(global_or_ufm_doc: object) -> dict[str, object]:
+    """Validate and normalize optional `ufm.telemetry` CSV observation policy (`v3.1.23 OBS-1`)."""
+    path = "ufm.telemetry"
+    ufm_sec = _extract_ufm_section(global_or_ufm_doc, label=path)
+    if ufm_sec is None or "telemetry" not in ufm_sec:
+        return {
+            "status": "enabled",
+            "presence": "absent",
+            "host": "127.0.0.1",
+            "primary_port": DEFAULT_UFM_TELEMETRY_PRIMARY_PORT,
+            "secondary_port": DEFAULT_UFM_TELEMETRY_SECONDARY_PORT,
+            "primary_path": DEFAULT_UFM_TELEMETRY_PATH,
+            "secondary_path": DEFAULT_UFM_TELEMETRY_PATH,
+            "primary_url": f"http://127.0.0.1:{DEFAULT_UFM_TELEMETRY_PRIMARY_PORT}{DEFAULT_UFM_TELEMETRY_PATH}",
+            "secondary_url": f"http://127.0.0.1:{DEFAULT_UFM_TELEMETRY_SECONDARY_PORT}{DEFAULT_UFM_TELEMETRY_PATH}",
+            "timeout_sec": DEFAULT_UFM_TELEMETRY_TIMEOUT_SEC,
+            "max_response_bytes": DEFAULT_UFM_TELEMETRY_MAX_RESPONSE_BYTES,
+        }
+
+    block = ufm_sec["telemetry"]
+    if not isinstance(block, Mapping):
+        raise ValueError(f"{path}: block must be a mapping")
+    allowed = {
+        "status", "host", "primary_port", "secondary_port",
+        "primary_path", "secondary_path", "xcset_path",
+        "primary_url", "secondary_url",
+        "timeout", "timeout_sec", "max_response_bytes",
+    }
+    unexpected = set(block) - allowed
+    if unexpected:
+        raise ValueError(f"{path}: unsupported keys: {sorted(repr(k) for k in unexpected)!r}")
+
+    status = block.get("status", "enabled")
+    if not isinstance(status, str) or status not in {"disabled", "enabled"}:
+        raise ValueError(f"{path}.status must be disabled or enabled")
+
+    host = block.get("host", "127.0.0.1")
+    if not isinstance(host, str) or not host.strip() or re.search(r"[\s/@\x00-\x1f\x7f]", host):
+        raise ValueError(f"{path}.host must be a valid host or IP")
+    host = host.strip()
+
+    primary_port = block.get("primary_port", DEFAULT_UFM_TELEMETRY_PRIMARY_PORT)
+    secondary_port = block.get("secondary_port", DEFAULT_UFM_TELEMETRY_SECONDARY_PORT)
+    for p_label, p_val in (("primary_port", primary_port), ("secondary_port", secondary_port)):
+        if isinstance(p_val, bool) or not isinstance(p_val, int) or not 1 <= p_val <= 65535:
+            raise ValueError(f"{path}.{p_label} must be an integer from 1 through 65535")
+    if primary_port == secondary_port and "primary_url" not in block and "secondary_url" not in block:
+        raise ValueError(f"{path}.primary_port and secondary_port must be distinct")
+
+    base_xcset = block.get("xcset_path", DEFAULT_UFM_TELEMETRY_PATH)
+    primary_path = block.get("primary_path", base_xcset)
+    secondary_path = block.get("secondary_path", base_xcset)
+    for path_label, path_val in (("primary_path", primary_path), ("secondary_path", secondary_path)):
+        if (
+            not isinstance(path_val, str)
+            or not path_val.startswith("/")
+            or re.search(r"[\s\x00-\x1f\x7f]", path_val)
+            or ".." in path_val.split("/")
+        ):
+            raise ValueError(f"{path}.{path_label} must be a safe absolute URL path")
+
+    primary_url = (
+        _validate_ufm_http_url(block["primary_url"], field=f"{path}.primary_url")
+        if "primary_url" in block and block["primary_url"] is not None
+        else f"http://{host}:{primary_port}{primary_path}"
+    )
+    secondary_url = (
+        _validate_ufm_http_url(block["secondary_url"], field=f"{path}.secondary_url")
+        if "secondary_url" in block and block["secondary_url"] is not None
+        else f"http://{host}:{secondary_port}{secondary_path}"
+    )
+
+    timeout_sec = block.get("timeout_sec", block.get("timeout", DEFAULT_UFM_TELEMETRY_TIMEOUT_SEC))
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 120:
+        raise ValueError(f"{path}.timeout_sec must be an integer from 1 through 120")
+
+    max_bytes = block.get("max_response_bytes", DEFAULT_UFM_TELEMETRY_MAX_RESPONSE_BYTES)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1024 <= max_bytes <= 128 * 1024 * 1024:
+        raise ValueError(f"{path}.max_response_bytes must be an integer from 1024 through 134217728")
+
+    return {
+        "status": status,
+        "presence": "explicit",
+        "host": host,
+        "primary_port": primary_port,
+        "secondary_port": secondary_port,
+        "primary_path": primary_path,
+        "secondary_path": secondary_path,
+        "primary_url": primary_url,
+        "secondary_url": secondary_url,
+        "timeout_sec": timeout_sec,
+        "max_response_bytes": max_bytes,
+    }
+
+
+def normalize_ufm_obs_policy(global_or_ufm_doc: object) -> dict[str, dict[str, object]]:
+    """Return combined normalized `{"rest": ..., "telemetry": ...}` policy (`v3.1.23 OBS-1`)."""
+    return {
+        "rest": normalize_ufm_rest_policy(global_or_ufm_doc),
+        "telemetry": normalize_ufm_telemetry_policy(global_or_ufm_doc),
+    }
+
+
+def _canonicalize_yaml_domain_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            key_str = k if isinstance(k, str) else f"__key_{type(k).__name__}:{k!r}"
+            out[key_str] = _canonicalize_yaml_domain_value(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_yaml_domain_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return {"__yaml_scalar__": type(value).__name__, "value": str(value)}
+
+
+def compute_global_yaml_domain_hashes(global_doc: Mapping[str, object]) -> dict[str, str]:
+    """Partition `01-global.yaml` into `ztp_delivery_sha256` and `independent_ops_sha256` (`v3.1.23 §1.5`).
+
+    `independent_ops_sha256` covers ONLY:
+      - `switches[].{ib,nvl}.upgrade` (and mapping-form `switches.{ib,nvl}.upgrade`),
+      - `ufm.upgrade` (top-level `ufm.upgrade` and/or `servers[].ufm.upgrade` ONLY —
+        never `ufm` network, VIP, HA, interfaces, or base version fields),
+      - `common.mgmt.issue-tracker`,
+      - `common.mgmt.bcm`,
+      - `common.mgmt.execution-trace`.
+
+    `ztp_delivery_sha256` covers every other field in `global_doc`, including all
+    `switches[].{eth,spx,ib,nvl}.version`, `system.aaa`, `yaml-file`,
+    `common.mgmt.{http,dhcp-server,dhcp,ztp}`, `common.{switch,dns,ntp,timezone,thresholds}`,
+    and all non-`upgrade` `ufm` fields.
+    """
+    if not isinstance(global_doc, Mapping):
+        raise ValueError("global_doc must be a mapping")
+
+    ztp_doc = _canonicalize_yaml_domain_value(global_doc)
+    assert isinstance(ztp_doc, dict)
+    indep_doc: dict[str, object] = {}
+
+    # 1) common.mgmt.{issue-tracker, bcm, execution-trace}
+    common = ztp_doc.get("common")
+    if isinstance(common, dict):
+        mgmt = common.get("mgmt")
+        if isinstance(mgmt, dict):
+            stripped_mgmt = False
+            mgmt_ops: dict[str, object] = {}
+            for mgmt_key in ("issue-tracker", "bcm", "execution-trace"):
+                if mgmt_key in mgmt:
+                    mgmt_ops[mgmt_key] = mgmt.pop(mgmt_key)
+                    stripped_mgmt = True
+            if mgmt_ops:
+                indep_doc["common.mgmt"] = mgmt_ops
+            if stripped_mgmt and not mgmt:
+                common.pop("mgmt", None)
+                if not common:
+                    ztp_doc.pop("common", None)
+
+    # 2) switches[].{ib,nvl}.upgrade (and legacy mapping-form switches.{ib,nvl}.upgrade)
+    switches = ztp_doc.get("switches")
+    if isinstance(switches, list):
+        sw_ops: list[dict[str, object]] = []
+        for idx, entry in enumerate(switches):
+            if not isinstance(entry, dict):
+                continue
+            for fam in ("ib", "nvl"):
+                fam_cfg = entry.get(fam)
+                if isinstance(fam_cfg, dict) and "upgrade" in fam_cfg:
+                    sw_ops.append({
+                        "index": idx,
+                        "family": fam,
+                        "upgrade": fam_cfg.pop("upgrade"),
+                    })
+        if sw_ops:
+            indep_doc["switches.upgrade"] = sw_ops
+    elif isinstance(switches, dict):
+        sw_map_ops: dict[str, object] = {}
+        for fam in ("ib", "nvl"):
+            fam_cfg = switches.get(fam)
+            if isinstance(fam_cfg, dict) and "upgrade" in fam_cfg:
+                sw_map_ops[fam] = fam_cfg.pop("upgrade")
+        if sw_map_ops:
+            indep_doc["switches.upgrade"] = sw_map_ops
+
+    # 3) ufm.upgrade ONLY (top-level ufm.upgrade and/or servers[].ufm.upgrade)
+    ufm_top = ztp_doc.get("ufm")
+    if isinstance(ufm_top, dict) and "upgrade" in ufm_top:
+        indep_doc["ufm.upgrade"] = ufm_top.pop("upgrade")
+        if not ufm_top:
+            ztp_doc.pop("ufm", None)
+
+    servers = ztp_doc.get("servers")
+    if isinstance(servers, list):
+        srv_ufm_ops: list[dict[str, object]] = []
+        empty_indices: list[int] = []
+        for idx, srv_entry in enumerate(servers):
+            if isinstance(srv_entry, dict) and isinstance(srv_entry.get("ufm"), dict):
+                srv_ufm = srv_entry["ufm"]
+                if "upgrade" in srv_ufm:
+                    srv_ufm_ops.append({
+                        "index": idx,
+                        "upgrade": srv_ufm.pop("upgrade"),
+                    })
+                    if not srv_ufm:
+                        srv_entry.pop("ufm", None)
+                        if not srv_entry:
+                            empty_indices.append(idx)
+        for idx in reversed(empty_indices):
+            servers.pop(idx)
+        if empty_indices and not servers:
+            ztp_doc.pop("servers", None)
+        if srv_ufm_ops:
+            indep_doc["servers.ufm.upgrade"] = srv_ufm_ops
+
+    ztp_bytes = canonical_collection_cycle_json({
+        "domain": "ztp_delivery_v1",
+        "payload": ztp_doc,
+    })
+    indep_bytes = canonical_collection_cycle_json({
+        "domain": "independent_ops_v1",
+        "payload": indep_doc,
+    })
+    return {
+        "ztp_delivery_sha256": hashlib.sha256(ztp_bytes).hexdigest(),
+        "independent_ops_sha256": hashlib.sha256(indep_bytes).hexdigest(),
+    }
+
+
 def normalize_host_port_label(
     port_label: str,
     port_mappings: Mapping[str, str] | None = None,

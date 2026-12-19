@@ -81,12 +81,13 @@ common:
     #   verify_tls: false                     # BCM 自签证书默认免校 CA，可填项目内 CA 证书文件名开启双向校验
 
     # -------------------------------------------------------------------------
-    # 6) [规划支持·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
+    # 6) [已支持·可选·v3.1.23 REQ20] 生产部署脚本运行自证与黑匣子追踪（默认零开销关闭；改此块免重跑 load）
     # -------------------------------------------------------------------------
     # execution-trace:
-    #   status: disabled          # disabled | enabled（亦可通过 tools/exec_trace.py on|off 动态热启停）
-    #   max_mb: 200               # sessions/periodic/crashes 三池总磁盘上限（MB，默认 200）
-    #   dir: /var/tmp/http-trace  # 可选自定义 0700 目录（须在 Apache DocumentRoot 外；默认 <项目>/99-output-trace/）
+    #   status: disabled          # disabled (默认，零文件I/O开销) | enabled（亦可通过 tools/exec_trace.py on|off 动态热启停）
+    #   mode: light               # light (指标+异常+会话骨架) | verbose (附加内部 DEBUG 与脱敏输出镜像)
+    #   dir: /var/tmp/http-trace  # 可选受控绝对路径（禁止位于仓库内受管源码目录或任何 Apache Alias 公开目录；缺省为 <项目>/99-output-trace/）
+    #   max_mb: 200               # 整数 10..2048，四池总磁盘上限（MB，默认 200）
 
   # ---------------------------------------------------------------------------
   # 交换机跨网络族公共系统基线（会被合并进下方 switches 各族的 system 段）
