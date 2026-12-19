@@ -345,7 +345,7 @@ class UfmStatusTest(unittest.TestCase):
         row = self.monitor.render_sw_list_row(self.parse())
         # v3.1.6 R-028 (guide :2240) adds the CPLD column after SSD.
         # v3.1.6 R-029 (guide :2278) adds 组件需升级 before Health.
-        self.assertEqual(row.count("<td"), 23)
+        self.assertEqual(row.count("<td"), 24)
         self.assertIn("HA: 未就绪", row)
         self.assertIn("MT4131 40.50.1002 ×2", row)
         self.assertIn("64°C", row)
@@ -354,7 +354,7 @@ class UfmStatusTest(unittest.TestCase):
         row = self.monitor.render_sw_list_row(primary)
         # v3.1.6 R-028 (guide :2240) adds the CPLD column after SSD.
         # v3.1.6 R-029 (guide :2278) adds 组件需升级 before Health.
-        self.assertEqual(row.count("<td"), 23)
+        self.assertEqual(row.count("<td"), 24)
         self.assertIn("HA: 主 · 在线 2/2", row)
         self.assertIn("VIRTUAL_IP", row, "the cluster detail is in the cell title")
 

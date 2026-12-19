@@ -30,7 +30,8 @@
         "test_cases.test_subprocess_timeout_evidence",
         "test_cases.test_source_tools_fixture_contract",
         "test_cases.test_device_selector_census",
-        "test_cases.test_v3122_manual_slim"
+        "test_cases.test_v3122_manual_slim",
+        "test_cases.test_v3123_mk_exec_trace"
       ]
     },
     {
@@ -220,7 +221,11 @@
         "test_cases.test_v3122_nmx_setup",
         "test_cases.test_v3122_generic_docker_deploy",
         "test_cases.test_v3122_cli_unified",
-        "test_cases.test_v3122_fb8_hardening"
+        "test_cases.test_v3122_fb8_hardening",
+        "test_cases.test_v3123_fb10_docker_bootstrap",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -290,7 +295,8 @@
         "test_cases.test_v3116_realdata_day0_hardening",
         "test_cases.test_v3122_mk_project_loader",
         "test_cases.test_v3122_spx_dualhash",
-        "test_cases.test_v3122_p2p_intra_rack"
+        "test_cases.test_v3122_p2p_intra_rack",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -373,7 +379,11 @@
         "test_cases.test_v3121_monitor_link_status_xlsx",
         "test_cases.test_v3122_collector_cron",
         "test_cases.test_v3122_miswire_attribution",
-        "test_cases.test_v3122_monitor_5in1"
+        "test_cases.test_v3122_monitor_5in1",
+        "test_cases.test_v3123_topology_refresh",
+        "test_cases.test_v3123_ufm_obs_collector",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -394,7 +404,8 @@
         "test_cases.test_ztp_release_core_review",
         "test_cases.test_ztp_monitor_shared_module_move",
         "test_cases.test_v3116_wt1c_runtime_mac_bug08",
-        "test_cases.test_v3122_ztp_sn_provision"
+        "test_cases.test_v3122_ztp_sn_provision",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -477,7 +488,8 @@
         "test_cases.test_v3121_mk_bringup_state",
         "test_cases.test_v3121_ndr_and_jump_probes",
         "test_cases.test_v3121_bios_auto_update",
-        "test_cases.test_v3121_bringup_cli_workflow"
+        "test_cases.test_v3121_bringup_cli_workflow",
+        "test_cases.test_v3123_bringup_reentry_trace"
       ]
     },
     {
@@ -534,7 +546,6 @@
     "test_cases/run_related_tests.py",
     "test_cases/full_shard_plan.json",
     "test_cases/run_vm_validation.py",
-    "test_cases/user_manual_contract.json",
     "user-manual.html",
     "DAY0-Prepare/template/.management-pubkeys",
     "DAY0-Prepare/template/01-global.yaml",
@@ -831,8 +842,10 @@
     "tools/cumulus_aaa.py": "tools/cumulus_aaa.py",
     "tools/deployment_lock.py": "tools/deployment_lock.py",
     "tools/device_identity.py": "tools/device_identity.py",
+    "tools/device_lifecycle.py": "tools/device_lifecycle.py",
     "tools/devices_csv.py": "tools/devices_csv.py",
     "tools/etc_hosts.py": "tools/etc_hosts.py",
+    "tools/exec_trace.py": "tools/exec_trace.py",
     "tools/fleet_distribution.py": "tools/fleet_distribution.py",
     "tools/fleet_engine.py": "tools/fleet_engine.py",
     "tools/fleet_fetch_helper.py": "tools/fleet_fetch_helper.py",
@@ -902,10 +915,11 @@
     "tools/project_loader.py": "tools/project_loader.py",
     "tools/project_pointer.py": "tools/project_pointer.py",
     "tools/ssh_key_preparation.py": "tools/ssh_key_preparation.py",
+    "tools/storage_budget.py": "tools/storage_budget.py",
     "tools/tar-for-download.py": "tools/tar-for-download.py",
     "tools/topology_miswire_attribution.py": "tools/topology_miswire_attribution.py",
-    "tools/update-root-readme.py": "tools/update-root-readme.py",
-    "tools/update-user-manual.py": "tools/update-user-manual.py",
+    "tools/topology_refresh.py": "tools/topology_refresh.py",
+    "tools/ufm_rest_snapshot.py": "tools/ufm_rest_snapshot.py",
     "tools/ztp_service_runtime.py": "tools/ztp_service_runtime.py",
     "ztp/backup/permission-sweep.py": "ztp/backup/permission-sweep.py",
     "ztp/backup/yaml-collect.py": "ztp/backup/yaml-collect.py",
@@ -923,6 +937,7 @@
     "ztp/tools/_bounded_process.py": "ztp/tools/_bounded_process.py",
     "ztp/tools/_bounded_process_launcher.py": "ztp/tools/_bounded_process_launcher.py",
     "ztp/tools/config_sync_authority.py": "ztp/tools/config_sync_authority.py",
+    "ztp/tools/dhcp_lease_audit.py": "ztp/tools/dhcp_lease_audit.py",
     "ztp/tools/dhcp_runtime_inventory.py": "ztp/tools/dhcp_runtime_inventory.py",
     "ztp/tools/dynamic_air_inventory.py": "ztp/tools/dynamic_air_inventory.py",
     "ztp/tools/environment_probe.py": "ztp/tools/environment_probe.py",
@@ -1002,7 +1017,8 @@
     "ztp/tools/spx_config/yaml2nvset.py": "ztp/tools/spx_config/yaml2nvset.py",
     "ztp/tools/spx_config/yaml_input.py": "ztp/tools/spx_config/yaml_input.py",
     "ztp/tools/spx_integration.py": "ztp/tools/spx_integration.py",
-    "ztp/tools/topology_rules.py": "ztp/tools/topology_rules.py"
+    "ztp/tools/topology_rules.py": "ztp/tools/topology_rules.py",
+    "ztp/tools/ztp_event_timeline.py": "ztp/tools/ztp_event_timeline.py"
   },
   "test_rules": [
     {
@@ -1032,7 +1048,10 @@
         "DAY0-Prepare/11-load.py"
       ],
       "tests": [
-        "test_cases.test_req14_splitter_hostname_binding"
+        "test_cases.test_req14_splitter_hostname_binding",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -1084,7 +1103,11 @@
         "test_cases.test_req22_setup_contract",
         "test_cases.test_setup_operator_identity",
         "test_cases.test_v3122_legacy_retire",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -1106,7 +1129,8 @@
         "test_cases.test_config_sync_authority_workflow",
         "test_cases.test_activate_project_contract",
         "test_cases.test_manual_applied_config",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -1144,7 +1168,9 @@
         "test_cases.test_activate_project_contract",
         "test_cases.test_cron_operator_identity",
         "test_cases.test_v3122_collector_cron",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_ufm_obs_collector",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -1166,7 +1192,8 @@
         "test_cases.test_eth_jump_transport_contract",
         "test_cases.test_monitor_stack_review",
         "test_cases.test_req10b_services_keys_contract",
-        "test_cases.test_req10c_auto_contract"
+        "test_cases.test_req10c_auto_contract",
+        "test_cases.test_v3123_bringup_reentry_trace"
       ]
     },
     {
@@ -1194,7 +1221,10 @@
         "test_cases.test_setup_ufm_links_workflow",
         "test_cases.test_eth_jump_duplicate_identity",
         "test_cases.test_setup_link_spec_contract",
-        "test_cases.test_activate_project_contract"
+        "test_cases.test_activate_project_contract",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_load_diff_drift"
       ]
     },
     {
@@ -1212,7 +1242,12 @@
         "infra/check_infra.py"
       ],
       "tests": [
-        "test_cases.test_server_device_types"
+        "test_cases.test_server_device_types",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -1276,7 +1311,9 @@
         "test_cases.test_monitor_authority_entrypoints",
         "test_cases.test_monitor_authority_semantic_workflow",
         "test_cases.test_ztp_monitor_watch_runtime_workflow",
-        "test_cases.test_reference_only_selector_workflow"
+        "test_cases.test_reference_only_selector_workflow",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -1320,7 +1357,10 @@
         "test_cases.test_activate_project_contract",
         "test_cases.test_collection_lock_owner",
         "test_cases.test_v3122_monitor_5in1",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -1400,7 +1440,12 @@
         "ztp/optimize/feedback.py"
       ],
       "tests": [
-        "test_cases.test_monitor_writer_quiesce"
+        "test_cases.test_monitor_writer_quiesce",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -1411,7 +1456,11 @@
       ],
       "tests": [
         "test_cases.test_dhcp_optional_contract",
-        "test_cases.test_dhcp_optional_workflow"
+        "test_cases.test_dhcp_optional_workflow",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -1495,7 +1544,12 @@
       ],
       "tests": [
         "test_cases.test_eth_jump_zero_config_contract",
-        "test_cases.test_eth_jump_zero_config_workflow"
+        "test_cases.test_eth_jump_zero_config_workflow",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -1507,15 +1561,15 @@
         "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py"
       ],
       "tests": [
-        "test_cases.test_air_link_endpoint_contract"
+        "test_cases.test_air_link_endpoint_contract",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
       "id": "repository_governance",
       "paths": [
-        "tools/project_contract.py",
-        "tools/update-root-readme.py",
-        "tools/update-user-manual.py"
+        "tools/project_contract.py"
       ],
       "tests": [
         "test_cases.test_project_contracts",
@@ -1528,7 +1582,9 @@
         "test_cases.test_v2_generation_flow",
         "test_cases.test_reference_only_path_disposition",
         "test_cases.test_project_pointer_contract",
-        "test_cases.test_v3122_manual_slim"
+        "test_cases.test_v3122_manual_slim",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -1659,7 +1715,9 @@
         "test_cases.test_v2_project_schema",
         "test_cases.test_v2_generation_flow",
         "test_cases.test_xlsx_zero_row_fail_closed",
-        "test_cases.test_xlsx_zero_row_workflow"
+        "test_cases.test_xlsx_zero_row_workflow",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -1694,7 +1752,9 @@
         "ztp/config/nvos/template/P2P/p2p-to-validation.py"
       ],
       "tests": [
-        "test_cases.test_req8_public_cli_help_contract"
+        "test_cases.test_req8_public_cli_help_contract",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -1778,7 +1838,8 @@
         "test_cases.test_ztp_release_core_review",
         "test_cases.test_ztp_prefix_runtime_boundary",
         "test_cases.test_v3122_ztp_sn_provision",
-        "test_cases.test_v3122_fb8_hardening"
+        "test_cases.test_v3122_fb8_hardening",
+        "test_cases.test_v3123_fb10_docker_bootstrap"
       ]
     },
     {
@@ -1799,7 +1860,13 @@
       ],
       "tests": [
         "test_cases.test_http_port_contract",
-        "test_cases.test_http_port_workflow"
+        "test_cases.test_http_port_workflow",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb10_docker_bootstrap",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -1813,7 +1880,12 @@
         "ztp/manual-ztp.py"
       ],
       "tests": [
-        "test_cases.test_service_endpoint_convergence"
+        "test_cases.test_service_endpoint_convergence",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -1846,7 +1918,10 @@
       ],
       "tests": [
         "test_cases.test_req19_infra_log_contract",
-        "test_cases.test_req19_infra_log_workflow"
+        "test_cases.test_req19_infra_log_workflow",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_load_diff_drift"
       ]
     },
     {
@@ -1876,7 +1951,10 @@
         "DAY0-Prepare/11-load.py"
       ],
       "tests": [
-        "test_cases.test_load_ib_cvt"
+        "test_cases.test_load_ib_cvt",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -1917,7 +1995,9 @@
       ],
       "tests": [
         "test_cases.test_setup_collection_link_evidence_workflow",
-        "test_cases.test_activate_project_contract"
+        "test_cases.test_activate_project_contract",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -1929,7 +2009,8 @@
       ],
       "tests": [
         "test_cases.test_monitor_legacy_tracker_retirement",
-        "test_cases.test_monitor_legacy_tracker_retirement_workflow"
+        "test_cases.test_monitor_legacy_tracker_retirement_workflow",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -1942,7 +2023,8 @@
       ],
       "tests": [
         "test_cases.test_collection_d70_retirement",
-        "test_cases.test_collection_d70_retirement_workflow"
+        "test_cases.test_collection_d70_retirement_workflow",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -1954,7 +2036,8 @@
       "tests": [
         "test_cases.test_monitor_ufm_status",
         "test_cases.test_ufm_ha_status_parity",
-        "test_cases.test_log_rotation"
+        "test_cases.test_log_rotation",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2038,7 +2121,9 @@
         "tools/project_contract.py"
       ],
       "tests": [
-        "test_cases.test_ibsw225_ib_alias_derivation_workflow"
+        "test_cases.test_ibsw225_ib_alias_derivation_workflow",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -2157,7 +2242,10 @@
         "test_cases.test_activate_project_contract",
         "test_cases.test_monitor_hostname_rules",
         "test_cases.test_v3122_monitor_5in1",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -2248,7 +2336,9 @@
         "ztp/config/isc-dhcp-server/c1-generate_dhcp.py"
       ],
       "tests": [
-        "test_cases.test_dhcp_deferred_candidate_contract"
+        "test_cases.test_dhcp_deferred_candidate_contract",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -2257,7 +2347,10 @@
         "DAY0-Prepare/11-load.py"
       ],
       "tests": [
-        "test_cases.test_runtime_lock_fdinfo"
+        "test_cases.test_runtime_lock_fdinfo",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -2267,7 +2360,8 @@
       ],
       "tests": [
         "test_cases.test_monitor_derived_parent_release",
-        "test_cases.test_monitor_imported_configs_parent_release"
+        "test_cases.test_monitor_imported_configs_parent_release",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -2312,7 +2406,10 @@
         "ztp/optimize/feedback.py"
       ],
       "tests": [
-        "test_cases.test_activate_project_air_contract"
+        "test_cases.test_activate_project_air_contract",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -2333,7 +2430,9 @@
         "infra/infra-neutral.conf"
       ],
       "tests": [
-        "test_cases.test_infra_neutral_producer"
+        "test_cases.test_infra_neutral_producer",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -2356,7 +2455,8 @@
         "infra/deps.py"
       ],
       "tests": [
-        "test_cases.test_operator_peripheral_contract"
+        "test_cases.test_operator_peripheral_contract",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -2546,7 +2646,8 @@
       ],
       "tests": [
         "test_cases.test_monitor_c4_contract",
-        "test_cases.test_v3122_collector_cron"
+        "test_cases.test_v3122_collector_cron",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2578,7 +2679,8 @@
       "tests": [
         "test_cases.test_monitor_switch_status_view",
         "test_cases.test_monitor_switch_status_eth_dot_workflow",
-        "test_cases.test_v5r_page_lock_workflow"
+        "test_cases.test_v5r_page_lock_workflow",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2663,7 +2765,8 @@
       ],
       "tests": [
         "test_cases.test_monitor_hostname_rules",
-        "test_cases.test_v3122_monitor_5in1"
+        "test_cases.test_v3122_monitor_5in1",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2685,7 +2788,8 @@
         "monitor/generate-monitor-html.py"
       ],
       "tests": [
-        "test_cases.test_backup_dialog_clear"
+        "test_cases.test_backup_dialog_clear",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2694,7 +2798,8 @@
         "monitor/generate-monitor-html.py"
       ],
       "tests": [
-        "test_cases.test_ztp_sort_restore_headers"
+        "test_cases.test_ztp_sort_restore_headers",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2703,7 +2808,8 @@
         "monitor/generate-monitor-html.py"
       ],
       "tests": [
-        "test_cases.test_config_sync_sort_metadata"
+        "test_cases.test_config_sync_sort_metadata",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2714,7 +2820,12 @@
         "monitor/generate-monitor-html.py"
       ],
       "tests": [
-        "test_cases.test_mini_target_producer_workflow"
+        "test_cases.test_mini_target_producer_workflow",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -2910,7 +3021,11 @@
         "tools/device_identity.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt1a2_day0_identity"
+        "test_cases.test_v3116_wt1a2_day0_identity",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -2924,7 +3039,9 @@
         "tools/device_identity.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt1b_names_air"
+        "test_cases.test_v3116_wt1b_names_air",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -2938,7 +3055,8 @@
         "tools/hostname_ranges.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt1c_runtime_mac_bug08"
+        "test_cases.test_v3116_wt1c_runtime_mac_bug08",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -2961,7 +3079,10 @@
         "monitor/ztp-monitor-control.cgi"
       ],
       "tests": [
-        "test_cases.test_v3116_wt1d_httpctl"
+        "test_cases.test_v3116_wt1d_httpctl",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -2977,7 +3098,8 @@
         "ztp/templates/ztp-bootstrap.sh"
       ],
       "tests": [
-        "test_cases.test_v3116_wt1e_parsers_probes_jie"
+        "test_cases.test_v3116_wt1e_parsers_probes_jie",
+        "test_cases.test_v3123_fb10_docker_bootstrap"
       ]
     },
     {
@@ -3015,7 +3137,10 @@
         "tools/tar-for-download.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt2b1_day0_pkg"
+        "test_cases.test_v3116_wt2b1_day0_pkg",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_load_diff_drift"
       ]
     },
     {
@@ -3026,7 +3151,10 @@
         "tools/ssh_key_preparation.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt2b2_load_sync_air"
+        "test_cases.test_v3116_wt2b2_load_sync_air",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening"
       ]
     },
     {
@@ -3040,7 +3168,8 @@
         "tools/hostname_ranges.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt2c_cfg_k16_bug07"
+        "test_cases.test_v3116_wt2c_cfg_k16_bug07",
+        "test_cases.test_v3123_fb10_docker_bootstrap"
       ]
     },
     {
@@ -3078,7 +3207,9 @@
         "tools/ibdiagnet-analyze-tool/lib/parsers/db_csv.py"
       ],
       "tests": [
-        "test_cases.test_v3116_fb2_identity_cache_dup_hostname"
+        "test_cases.test_v3116_fb2_identity_cache_dup_hostname",
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -3143,7 +3274,10 @@
         "tools/hostname_ranges.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt3d1_switch_status_history"
+        "test_cases.test_v3116_wt3d1_switch_status_history",
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -3154,7 +3288,8 @@
         "ztp/tools/p2p_standardize.py"
       ],
       "tests": [
-        "test_cases.test_v3116_wt3d2_monitor_html"
+        "test_cases.test_v3116_wt3d2_monitor_html",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -3165,7 +3300,11 @@
       ],
       "tests": [
         "test_cases.test_v3121_mk_bringup_state",
-        "test_cases.test_v3122_fb8_hardening"
+        "test_cases.test_v3122_fb8_hardening",
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_bringup_reentry_trace",
+        "test_cases.test_v3123_device_replace_rma"
       ]
     },
     {
@@ -3186,7 +3325,8 @@
       ],
       "tests": [
         "test_cases.test_v3121_monitor_tpl_extract",
-        "test_cases.test_v3122_miswire_attribution"
+        "test_cases.test_v3122_miswire_attribution",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -3202,7 +3342,11 @@
         "ztp/backup/yaml-collect.py"
       ],
       "tests": [
-        "test_cases.test_v3121_day0_owner_lock"
+        "test_cases.test_v3121_day0_owner_lock",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -3229,7 +3373,8 @@
         "monitor/tools/switch_status_xlsx.py"
       ],
       "tests": [
-        "test_cases.test_v3121_monitor_link_status_xlsx"
+        "test_cases.test_v3121_monitor_link_status_xlsx",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
       ]
     },
     {
@@ -3266,7 +3411,8 @@
         "monitor/ztp-monitor-control.cgi"
       ],
       "tests": [
-        "test_cases.test_v3121_worker_nonroot"
+        "test_cases.test_v3121_worker_nonroot",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -3280,7 +3426,8 @@
       ],
       "tests": [
         "test_cases.test_v3121_bringup_cli_workflow",
-        "test_cases.test_v3122_fb8_hardening"
+        "test_cases.test_v3122_fb8_hardening",
+        "test_cases.test_v3123_bringup_reentry_trace"
       ]
     },
     {
@@ -3295,7 +3442,10 @@
         "tools/collection_archive.py"
       ],
       "tests": [
-        "test_cases.test_v3121_retention_168h"
+        "test_cases.test_v3121_retention_168h",
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -3304,7 +3454,8 @@
         "tools/devices_csv.py"
       ],
       "tests": [
-        "test_cases.test_v3122_mk_project_loader"
+        "test_cases.test_v3122_mk_project_loader",
+        "test_cases.test_v3123_csv_ext_any_column"
       ]
     },
     {
@@ -3313,7 +3464,8 @@
         "tools/project_loader.py"
       ],
       "tests": [
-        "test_cases.test_v3122_mk_project_loader"
+        "test_cases.test_v3122_mk_project_loader",
+        "test_cases.test_v3123_bringup_reentry_trace"
       ]
     },
     {
@@ -3338,7 +3490,10 @@
       "tests": [
         "test_cases.test_v3122_setup_validate",
         "test_cases.test_all_script_entrypoints",
-        "test_cases.test_v3122_nvsw_bringup_relay"
+        "test_cases.test_v3122_nvsw_bringup_relay",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -3365,7 +3520,12 @@
       "tests": [
         "test_cases.test_v3122_ztp_sn_provision",
         "test_cases.test_v3122_spx_dualhash",
-        "test_cases.test_v3122_fb8_hardening"
+        "test_cases.test_v3122_fb8_hardening",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb10_docker_bootstrap",
+        "test_cases.test_v3123_ztp_timeline_unassociated"
       ]
     },
     {
@@ -3397,7 +3557,9 @@
         "test_cases.test_cron_operator_identity",
         "test_cases.test_cron_device_selection",
         "test_cases.test_all_script_entrypoints",
-        "test_cases.test_device_selector_census"
+        "test_cases.test_device_selector_census",
+        "test_cases.test_v3123_ufm_obs_collector",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -3437,7 +3599,9 @@
       ],
       "tests": [
         "test_cases.test_v3122_hotfix_doctor_download",
-        "test_cases.test_all_script_entrypoints"
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     },
     {
@@ -3460,6 +3624,75 @@
       ],
       "tests": [
         "test_cases.test_v3122_generic_docker_deploy",
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_v3123_fb10_docker_bootstrap",
+        "test_cases.test_v3123_fb11_hardening"
+      ]
+    },
+    {
+      "id": "v3123_exec_trace_and_storage_budget_direct",
+      "paths": [
+        "tools/exec_trace.py",
+        "tools/storage_budget.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "v3123_topology_refresh_direct",
+      "paths": [
+        "tools/topology_refresh.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_topology_refresh",
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "v3123_dhcp_lease_audit_direct",
+      "paths": [
+        "ztp/tools/dhcp_lease_audit.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "v3123_device_lifecycle_direct",
+      "paths": [
+        "tools/device_lifecycle.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_all_script_entrypoints",
+        "test_cases.test_device_selector_census"
+      ]
+    },
+    {
+      "id": "v3123_ufm_rest_snapshot_direct",
+      "paths": [
+        "tools/ufm_rest_snapshot.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_ufm_obs_collector",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_all_script_entrypoints"
+      ]
+    },
+    {
+      "id": "v3123_ztp_event_timeline_direct",
+      "paths": [
+        "ztp/tools/ztp_event_timeline.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_ztp_timeline_unassociated",
         "test_cases.test_all_script_entrypoints"
       ]
     }
@@ -4394,9 +4627,7 @@
       "id": "user_manual_publication",
       "members": [
         "DAY0-Prepare/11-load.py",
-        "tools/update-user-manual.py",
         "tools/_package_common.py",
-        "test_cases/user_manual_contract.json",
         "user-manual.html"
       ],
       "tests": [
@@ -4411,8 +4642,8 @@
       "id": "test_and_documentation_governance",
       "members": [
         "tools/project_contract.py",
-        "tools/update-root-readme.py",
-        "tools/update-user-manual.py"
+        "tools/exec_trace.py",
+        "tools/storage_budget.py"
       ],
       "tests": [
         "test_cases.test_runner_preflight",
@@ -6507,7 +6738,6 @@
     {
       "id": "wt_22_4a_manual_slim_search_and_docs_workflow",
       "members": [
-        "tools/update-user-manual.py",
         "tools/cli_args.py",
         "host-tools/deploy.sh",
         "tools/hotfix.py",
@@ -6519,6 +6749,124 @@
       "tests": [
         "test_cases.test_v3122_manual_slim",
         "test_cases.test_documentation_catalog"
+      ]
+    },
+    {
+      "id": "v3123_exec_trace_and_storage_budget_workflow",
+      "members": [
+        "tools/exec_trace.py",
+        "tools/storage_budget.py",
+        "tools/project_contract.py",
+        "tools/project_loader.py",
+        "tools/http-doctor.py",
+        "infiniband/bringup/bringup.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_bringup_reentry_trace",
+        "test_cases.test_v3123_fb11_hardening"
+      ]
+    },
+    {
+      "id": "v3123_fb10_docker_and_bootstrap_hardening_workflow",
+      "members": [
+        "ztp/templates/ztp-bootstrap.sh",
+        "host-tools/deploy.sh",
+        "docker/entrypoint.py",
+        "docker/healthcheck.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_fb10_docker_bootstrap",
+        "test_cases.test_v3123_fb11_hardening"
+      ]
+    },
+    {
+      "id": "v3123_topology_refresh_and_post_collect_workflow",
+      "members": [
+        "tools/topology_refresh.py",
+        "ethernet/monitor/post-collect.py",
+        "infiniband/monitor/post-collect.py",
+        "nvlink/monitor/post-collect.py",
+        "monitor/switch-collection-worker.py",
+        "DAY0-Prepare/11-load.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_topology_refresh"
+      ]
+    },
+    {
+      "id": "v3123_load_diff_dhcp_audit_and_device_replace_workflow",
+      "members": [
+        "ztp/tools/dhcp_lease_audit.py",
+        "tools/device_lifecycle.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "monitor/issue-tracker/switch-status.py",
+        "tools/http-doctor.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_load_diff_drift",
+        "test_cases.test_v3123_device_replace_rma",
+        "test_cases.test_v3123_fb11_hardening"
+      ]
+    },
+    {
+      "id": "v3123_ufm_observability_and_unhealthy_port_workflow",
+      "members": [
+        "tools/ufm_rest_snapshot.py",
+        "infiniband/monitor/ufm-info.sh",
+        "monitor/collector-cron.py",
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_ufm_obs_collector",
+        "test_cases.test_v3123_ufm_obs_unhealthy_port"
+      ]
+    },
+    {
+      "id": "v3123_ztp_event_timeline_and_unassociated_workflow",
+      "members": [
+        "ztp/tools/ztp_event_timeline.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "DAY0-Prepare/12-ztp-monitor.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_ztp_timeline_unassociated"
+      ]
+    },
+    {
+      "id": "v3123_csv_ext_any_and_consistency_id_guard_workflow",
+      "members": [
+        "tools/devices_csv.py",
+        "tools/project_contract.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/13-unload.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "ztp/config/nvos/template/90-c2-generate_configs.py",
+        "ztp/config/cumulus/d-hostname2mac.py",
+        "ztp/config/nvos/d-hostname2mac.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "ztp/optimize/feedback.py",
+        "monitor/tools/switch_collection_gate.py",
+        "monitor/collector-cron.py",
+        "infiniband/monitor/ufm-info.sh",
+        "infiniband/monitor/ufm-ibdiagnet.sh",
+        "tools/etc_hosts.py",
+        "nvlink/monitor/post-collect.py",
+        "monitor/issue-tracker/switch-status.py",
+        "tools/http-doctor.py",
+        "ztp/backup/yaml-collect.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_csv_ext_any_column",
+        "test_cases.test_v3123_consistency_and_id_guard"
       ]
     }
   ],
@@ -6694,7 +7042,6 @@
       "paths": [
         "AGENTS.md",
         "index.html",
-        "test_cases/user_manual_contract.json",
         "user-manual.html",
         "docs/README.md",
         "docs/architecture/README.md",

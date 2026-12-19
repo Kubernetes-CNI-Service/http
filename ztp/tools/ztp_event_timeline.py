@@ -1168,7 +1168,8 @@ def load_project_devices(
                 })
 
     if devices_selector:
-        hr = importlib.import_module("tools.hostname_ranges")
+        from tools import hostname_ranges as hr
+
         try:
             parsed_sel = hr.parse_selector(devices_selector, option="--devices")
             matched_names = set(hr.select(parsed_sel, [str(d["hostname"]) for d in out]))

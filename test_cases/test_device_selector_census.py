@@ -31,10 +31,8 @@ CLI_DICT = "tools/cli_args.py"
 MODULE = "tools.hostname_ranges"
 OPTIONS = ("--devices", "--node")
 P2PV = "ztp/config/nvos/template/P2P/p2p-to-validation.py"
-MANUAL_GEN = "tools/update-user-manual.py"
 WHITELIST = {
     P2PV: "--devices is a compatibility alias for --devices-file (02-devices_config.csv)",
-    MANUAL_GEN: "--devices/--node appear only in user-manual CLI introspection tables, not its own parser",
 }
 # A bash case branch whose first pattern is --devices: "--devices)", "--devices=*)", "--devices|--x)".
 _BASH_BRANCH = re.compile(r"^[ \t]*\(?[ \t]*(--devices|--node)(=\*)?[ \t]*[|)]", re.M)
@@ -110,25 +108,6 @@ class DeviceSelectorCensusTests(unittest.TestCase):
             and any(isinstance(arg, ast.Constant) and arg.value in {"--devices", "--devices-file"} for arg in node.args)
         ]
         self.assertTrue(defs, "P2PV no longer defines --devices / --devices-file: update WHITELIST")
-
-        manual_tree = ast.parse((ROOT / MANUAL_GEN).read_text(encoding="utf-8"))
-        manual_option_calls = [
-            node for node in ast.walk(manual_tree)
-            if isinstance(node, ast.Call)
-            and (
-                (isinstance(node.func, ast.Attribute) and node.func.attr == "add_devices_arg")
-                or (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "add_argument"
-                    and any(isinstance(arg, ast.Constant) and arg.value in OPTIONS for arg in node.args)
-                )
-            )
-        ]
-        self.assertEqual(
-            [],
-            manual_option_calls,
-            "update-user-manual.py must not define --devices/--node on its own parser without hostname_ranges",
-        )
 
     def test_census_sees_loop_and_hand_written_definitions(self):
         # guide WP-11 (核对 B, B-M5): the census must not be green on a literal-only rule; synthetic files here
