@@ -1167,6 +1167,7 @@ class CollectorRun:
         self.key_failure_reasons: str = ""
         self.issue_tracker_venv_note_logged: bool = False
         self._temp_files: list[Path] = []
+        self._trace_session: object = None
 
     def _resolve_paths(self) -> tuple[Path, Path, str, str]:
         if self.args.entry_path:
@@ -3461,7 +3462,11 @@ class CollectorRun:
                 self.log(f"[UFM] ERROR: {name} ({host}): ib.csv 没有有效的 eth0_mac，无法核对身份，跳过")
                 failed = True
                 continue
-            r1 = self.ufm_ssh(host, f"mkdir -p {UFM_REMOTE_DIR} && rm -f {UFM_REMOTE_DIR}/*.info")
+            r1 = self.ufm_ssh(
+                host,
+                f"mkdir -p {UFM_REMOTE_DIR} && rm -rf {UFM_REMOTE_DIR}/ufm-obs "
+                f"&& rm -f {UFM_REMOTE_DIR}/*.info {UFM_REMOTE_DIR}/*.ufm-obs.tgz",
+            )
             if r1.returncode != 0:
                 last = ((r1.stdout or "").strip().splitlines() or [""])[-1]
                 self.log(f"[UFM] ERROR: {name} ({host}): 部署或启动 ufm-info.sh 失败: {last}")
@@ -3542,6 +3547,96 @@ class CollectorRun:
         self.log(f"[UFM] HA state from {node} (VIP {self.ufm_ha_vip}) collected")
         return True
 
+    def _fetch_ufm_obs_from_node(self, name: str, host: str) -> None:
+        if self.ufm_info_dir is None or not self.ufm_info_dir.is_dir():
+            return
+        obs_chk = self.ufm_ssh(host, f"ls {UFM_REMOTE_DIR}/*.ufm-obs.tgz 2>/dev/null")
+        if obs_chk.returncode != 0 or ".ufm-obs.tgz" not in (obs_chk.stdout or ""):
+            return
+        part_tgz = self.ufm_info_dir / f".{name}.ufm-obs.tgz.part"
+        res = _run_cmd(
+            [
+                "scp",
+                *self.ssh_opts,
+                *UFM_ALIVE_OPTS,
+                f"{UFM_SSH_USER}@{host}:{UFM_REMOTE_DIR}/*.ufm-obs.tgz",
+                str(part_tgz),
+            ],
+            stdin=subprocess.DEVNULL,
+            merge_stderr=True,
+        )
+        if res.returncode != 0 or not part_tgz.is_file() or part_tgz.stat().st_size <= 0:
+            self.ufm_discard(part_tgz)
+            self.log(f"[UFM] WARN: {name} ({host}): 取回 ufm-obs 原始包失败，跳过 OBS-1 附加快照")
+            return
+        stage_dir = (self.ufm_info_dir / ".ufm-obs-raw" / name).resolve()
+        max_extract_bytes = 128 * 1024 * 1024
+        extracted_bytes = 0
+        try:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(part_tgz, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or member.issym() or member.islnk():
+                        continue
+                    rel_parts = [p for p in Path(member.name).parts if p not in ("", ".")]
+                    if not rel_parts or any(p == ".." for p in rel_parts):
+                        raise ValueError(f"unsafe tar member path: {member.name!r}")
+                    extracted_bytes += max(0, int(member.size))
+                    if extracted_bytes > max_extract_bytes:
+                        raise ValueError("ufm-obs raw bundle exceeds 128 MiB limit")
+                    src_fh = tf.extractfile(member)
+                    if src_fh is None:
+                        continue
+                    dst_path = (stage_dir / Path(*rel_parts)).resolve()
+                    if stage_dir not in dst_path.parents:
+                        raise ValueError(f"tar member escapes staging dir: {member.name!r}")
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    dst_path.write_bytes(src_fh.read(max_extract_bytes + 1))
+        except Exception as exc:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            self.log(f"[UFM] WARN: {name} ({host}): 解包 ufm-obs 失败 ({exc})")
+        finally:
+            self.ufm_discard(part_tgz)
+
+    def _normalize_ufm_obs_in_dir(self, info_dir: Path) -> None:
+        raw_root = info_dir / ".ufm-obs-raw"
+        target_obs = info_dir / "ufm-obs"
+        raw_src: Optional[Path] = None
+        temp_raw_copy: Optional[Path] = None
+        try:
+            if raw_root.is_dir():
+                subdirs = sorted(p for p in raw_root.iterdir() if p.is_dir())
+                chosen: Optional[Path] = None
+                if self.ufm_ha_node and (raw_root / self.ufm_ha_node).is_dir():
+                    chosen = raw_root / self.ufm_ha_node
+                elif subdirs:
+                    chosen = subdirs[0]
+                if chosen is not None:
+                    raw_src = (chosen / "ufm-obs") if (chosen / "ufm-obs").is_dir() else chosen
+            elif target_obs.is_dir() and not (target_obs / "obs-manifest.json").is_file():
+                temp_raw_copy = info_dir / ".ufm-obs-prestaged"
+                shutil.move(str(target_obs), str(temp_raw_copy))
+                raw_src = temp_raw_copy
+
+            if raw_src is None:
+                return
+
+            tools_dir = str(self.http_root / "tools")
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            try:
+                from tools import ufm_rest_snapshot as _ufm_snap  # type: ignore[import-not-found]
+            except ImportError:
+                import ufm_rest_snapshot as _ufm_snap  # type: ignore[import-not-found,no-redef]
+            _ufm_snap.normalize_obs_dir(raw_src, target_obs)
+            self.log(f"[UFM] ufm-obs normalized into {target_obs.name}/")
+        except Exception as exc:
+            self.log(f"[UFM] WARN: ufm-obs 归一化跳过 ({exc})")
+        finally:
+            shutil.rmtree(raw_root, ignore_errors=True)
+            if temp_raw_copy is not None:
+                shutil.rmtree(temp_raw_copy, ignore_errors=True)
+
     def ufm_info_fetch(self) -> bool:
         if self.ufm_info_dir is None or not self.ufm_info_dir.is_dir():
             return False
@@ -3587,6 +3682,7 @@ class CollectorRun:
                     failed = True
                     continue
                 self.log(f"[UFM] {name} ({host}): snapshot collected")
+                self._fetch_ufm_obs_from_node(name, host)
             pending = still
             if not pending:
                 break
@@ -3605,6 +3701,8 @@ class CollectorRun:
         if count == 0:
             for ha_file in self.ufm_info_dir.glob("*.ha"):
                 self.ufm_discard(ha_file)
+            shutil.rmtree(self.ufm_info_dir / ".ufm-obs-raw", ignore_errors=True)
+            shutil.rmtree(self.ufm_info_dir / "ufm-obs", ignore_errors=True)
             try:
                 self.ufm_info_dir.rmdir()
             except OSError:
@@ -3612,6 +3710,7 @@ class CollectorRun:
             self.log("[UFM] ERROR: 没有取回任何 UFM 快照")
             return False
 
+        self._normalize_ufm_obs_in_dir(self.ufm_info_dir)
         if not self.archive_collection_dir(self.ufm_info_dir, "[UFM]"):
             return False
         self.ufm_collected = True
@@ -4334,9 +4433,26 @@ class CollectorRun:
         )
 
     # ── Top-Level Execution Flow ──────────────────────────────────────────────
+    def install_periodic_trace(self) -> None:
+        """Lazily hook `exec_trace.install_entrypoint_trace` (`EVO-012` fail-open safe)."""
+        try:
+            tools_dir = str(self.http_root / "tools")
+            if tools_dir not in sys.path:
+                sys.path.insert(0, tools_dir)
+            try:
+                from tools import exec_trace as _exec_trace  # type: ignore[import-not-found]
+            except ImportError:
+                import exec_trace as _exec_trace  # type: ignore[import-not-found,no-redef]
+            self._trace_session = _exec_trace.install_entrypoint_trace(
+                __file__, [str(SCRIPT_PATH), *self.args.user_argv], periodic=True
+            )
+        except Exception:
+            self._trace_session = None
+
     def execute(self) -> int:
         self.read_and_close_credentials_fd()
         self.enforce_operator_identity()
+        self.install_periodic_trace()
         self.acquire_collection_lock()
         self.read_worker_context_and_preflight()
 
@@ -4741,6 +4857,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     finally:
         if not runner.cleanup() and exit_code == 0:
             exit_code = 1
+        if runner._trace_session is not None:
+            try:
+                runner._trace_session.close(rc=exit_code)  # type: ignore[attr-defined]
+            except Exception:
+                pass
     return exit_code
 
 
