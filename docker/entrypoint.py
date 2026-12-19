@@ -302,14 +302,246 @@ def clear_stale_worker_pids(http_root: Path) -> None:
             cand.unlink(missing_ok=True)
 
 
-def _supervisor_running_services(runner=subprocess.run) -> list[str]:
-    res = runner(["supervisorctl", "status"], capture_output=True, text=True, check=False, timeout=10)
-    active: list[str] = []
+def _parse_dhcp_enabled_from_global(global_file: Path | None) -> bool:
+    if global_file is None or not global_file.is_file():
+        return False
+    import yaml
+
+    doc = yaml.safe_load(global_file.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        return False
+    mgmt = (doc.get("common") or {}).get("mgmt") if isinstance(doc.get("common"), dict) else None
+    if not isinstance(mgmt, dict):
+        return False
+    dhcp_cfg = mgmt.get("dhcp-server") if isinstance(mgmt.get("dhcp-server"), dict) else mgmt.get("dhcp")
+    if not isinstance(dhcp_cfg, dict):
+        return False
+    return str(dhcp_cfg.get("status") or "disabled").strip().casefold() == "enabled"
+
+
+def _read_committed_release_info(project_dir: Path | None) -> dict[str, object]:
+    if project_dir is None:
+        return {}
+    rel_file = project_dir / "99-output-ztp/current-release.json"
+    if not rel_file.is_file() or rel_file.is_symlink():
+        return {}
+    try:
+        doc = json.loads(rel_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _resolve_worker_scope(deployment_scope: str, ztp_monitor_scope: str = "auto", fallback_scope: str = "prod") -> str:
+    dep = str(deployment_scope or "all").strip().casefold()
+    mon = str(ztp_monitor_scope or "auto").strip().casefold()
+    if mon in {"prod", "air"}:
+        if dep in {"prod", "air"} and dep != mon:
+            raise EntrypointError(f"deployment_scope={dep} conflicts with ztp_monitor_scope={mon}")
+        return mon
+    if dep in {"prod", "air"}:
+        return dep
+    fb = str(fallback_scope or "prod").strip().casefold()
+    return fb if fb in {"prod", "air"} else "prod"
+
+
+def persist_runtime_env(
+    *,
+    state_dir: Path | None = None,
+    project_name: str = "",
+    deployment_scope: str = "all",
+    ztp_monitor_scope: str = "auto",
+    worker_scope: str | None = None,
+    ztp_monitor_interval: int = 30,
+    switch_collection_poll: int = 2,
+    manual_ztp_poll: int = 2,
+    manual_ztp_jobs: int = 8,
+    start_services: bool = False,
+    start_ztp_monitor: bool = False,
+    release_id: str = "",
+) -> dict[str, object]:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    dep = str(deployment_scope or "all").strip().casefold()
+    if dep not in {"all", "prod", "air"}:
+        raise EntrypointError(f"invalid deployment_scope: {deployment_scope!r}")
+    mon = str(ztp_monitor_scope or "auto").strip().casefold()
+    if mon not in {"auto", "prod", "air"}:
+        raise EntrypointError(f"invalid ztp_monitor_scope: {ztp_monitor_scope!r}")
+    eff_worker_scope = _resolve_worker_scope(dep, mon, fallback_scope=worker_scope or "prod")
+    if int(ztp_monitor_interval) < 5 or int(ztp_monitor_interval) > 86400:
+        raise EntrypointError(f"ztp_monitor_interval out of range (5..86400): {ztp_monitor_interval}")
+    if int(switch_collection_poll) < 1 or int(manual_ztp_poll) < 1 or int(manual_ztp_jobs) < 1:
+        raise EntrypointError("worker polling intervals and jobs must be positive integers")
+
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "project": str(project_name or "").strip(),
+        "deployment_scope": dep,
+        "ztp_monitor_scope": mon,
+        "worker_scope": eff_worker_scope,
+        "ztp_monitor_interval": int(ztp_monitor_interval),
+        "switch_collection_poll": int(switch_collection_poll),
+        "manual_ztp_poll": int(manual_ztp_poll),
+        "manual_ztp_jobs": int(manual_ztp_jobs),
+        "start_services": bool(start_services),
+        "start_ztp_monitor": bool(start_ztp_monitor),
+        "release_id": str(release_id or "").strip(),
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    _atomic_write_text(
+        eff_state_dir / "runtime-env.json",
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        mode=0o600,
+    )
+    return payload
+
+
+def load_runtime_env(
+    *,
+    state_dir: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    env = os.environ if environ is None else environ
+    env_file = eff_state_dir / "runtime-env.json"
+    if env_file.exists():
+        if env_file.is_symlink():
+            raise EntrypointError(f"refusing symlinked runtime-env.json: {env_file}")
+        try:
+            doc = json.loads(env_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EntrypointError(f"unreadable runtime-env.json: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise EntrypointError("runtime-env.json must be a JSON object")
+        w_scope = str(doc.get("worker_scope") or "").strip().casefold()
+        if w_scope not in {"prod", "air"}:
+            raise EntrypointError(f"invalid worker_scope in runtime-env.json: {w_scope!r}")
+        interval = int(doc.get("ztp_monitor_interval") or 30)
+        if interval < 5 or interval > 86400:
+            raise EntrypointError(f"invalid ztp_monitor_interval in runtime-env.json: {interval}")
+        return {
+            "project": str(doc.get("project") or ""),
+            "deployment_scope": str(doc.get("deployment_scope") or "all"),
+            "ztp_monitor_scope": str(doc.get("ztp_monitor_scope") or "auto"),
+            "worker_scope": w_scope,
+            "ztp_monitor_interval": interval,
+            "switch_collection_poll": int(doc.get("switch_collection_poll") or 2),
+            "manual_ztp_poll": int(doc.get("manual_ztp_poll") or 2),
+            "manual_ztp_jobs": int(doc.get("manual_ztp_jobs") or 8),
+            "start_services": bool(doc.get("start_services")),
+            "start_ztp_monitor": bool(doc.get("start_ztp_monitor")),
+            "release_id": str(doc.get("release_id") or ""),
+        }
+
+    raw_scope = str(env.get("HTTP_ZTP_SCOPE") or "prod").strip().casefold()
+    if raw_scope not in {"prod", "air"}:
+        raw_scope = "prod"
+    try:
+        raw_interval = int(str(env.get("HTTP_ZTP_MONITOR_INTERVAL") or "30").strip())
+    except ValueError:
+        raw_interval = 30
+    return {
+        "project": str(env.get("HTTP_ZTP_PROJECT_NAME") or "").strip(),
+        "deployment_scope": str(env.get("HTTP_ZTP_DEPLOYMENT_SCOPE") or "all").strip().casefold(),
+        "ztp_monitor_scope": "auto",
+        "worker_scope": raw_scope,
+        "ztp_monitor_interval": raw_interval,
+        "switch_collection_poll": 2,
+        "manual_ztp_poll": 2,
+        "manual_ztp_jobs": 8,
+        "start_services": False,
+        "start_ztp_monitor": False,
+        "release_id": "",
+    }
+
+
+def ensure_initial_runtime_env(
+    *,
+    state_dir: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Initialize `runtime-env.json` on first container boot without overwriting across `docker restart`."""
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    env_file = eff_state_dir / "runtime-env.json"
+    if env_file.is_file() and not env_file.is_symlink():
+        try:
+            return load_runtime_env(state_dir=eff_state_dir, environ=environ)
+        except (EntrypointError, ValueError):
+            pass
+    env = os.environ if environ is None else environ
+    dep = str(env.get("HTTP_ZTP_DEPLOYMENT_SCOPE") or "all").strip().casefold()
+    if dep not in {"all", "prod", "air"}:
+        dep = "all"
+    w_scope = str(env.get("HTTP_ZTP_SCOPE") or ("air" if dep == "air" else "prod")).strip().casefold()
+    if w_scope not in {"prod", "air"}:
+        w_scope = "prod"
+    try:
+        interval = int(str(env.get("HTTP_ZTP_MONITOR_INTERVAL") or "30").strip())
+    except ValueError:
+        interval = 30
+    if interval < 5 or interval > 86400:
+        interval = 30
+    return persist_runtime_env(
+        state_dir=eff_state_dir,
+        project_name=str(env.get("HTTP_ZTP_PROJECT_NAME") or "").strip(),
+        deployment_scope=dep,
+        ztp_monitor_scope="auto",
+        worker_scope=w_scope,
+        ztp_monitor_interval=interval,
+    )
+
+
+def _supervisor_service_states(runner=None) -> tuple[int, dict[str, str]]:
+    eff_runner = subprocess.run if runner is None else runner
+    res = eff_runner(["supervisorctl", "status"], capture_output=True, text=True, check=False, timeout=10)
+    states: dict[str, str] = {}
     for line in (res.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[0] in SUPERVISOR_MANAGED_SERVICES and parts[1] == "RUNNING":
-            active.append(parts[0])
-    return active
+        if len(parts) >= 2:
+            states[parts[0]] = parts[1].upper()
+    return res.returncode, states
+
+
+def _supervisor_running_services(runner=None) -> list[str]:
+    _rc, states = _supervisor_service_states(runner=runner)
+    return [svc for svc in SUPERVISOR_MANAGED_SERVICES if states.get(svc) == "RUNNING"]
+
+
+def derive_expected_services(
+    project_dir: Path,
+    *,
+    start_services: bool = True,
+    start_ztp_monitor: bool = False,
+    observed_states: Mapping[str, str] | None = None,
+) -> list[str]:
+    global_file = project_dir / "01-global.yaml"
+    addrs, _port, http_enabled = _parse_http_endpoints_from_global(global_file)
+    dhcp_enabled = _parse_dhcp_enabled_from_global(global_file)
+    rel_info = _read_committed_release_info(project_dir)
+    if rel_info:
+        if "http_status" in rel_info:
+            http_enabled = str(rel_info.get("http_status") or "").strip().casefold() == "enabled"
+        if "dhcp_status" in rel_info:
+            dhcp_enabled = str(rel_info.get("dhcp_status") or "").strip().casefold() == "enabled"
+
+    configured: list[str] = []
+    if http_enabled and (addrs or rel_info.get("http_status") == "enabled"):
+        configured.append("apache2")
+    if dhcp_enabled:
+        configured.append("dhcpd")
+
+    obs = observed_states or {}
+    if start_ztp_monitor and "apache2" in configured and "dhcpd" in configured:
+        for w_svc in ("ztp-monitor", "switch-collection", "manual-ztp"):
+            configured.append(w_svc)
+    elif start_services:
+        for w_svc in ("ztp-monitor", "switch-collection", "manual-ztp"):
+            if obs.get(w_svc) == "RUNNING" and w_svc not in configured:
+                configured.append(w_svc)
+
+    # Preserve canonical Supervisor service order
+    ordered = [svc for svc in ("apache2", "dhcpd", "ztp-monitor", "switch-collection", "manual-ztp") if svc in configured]
+    return ordered
 
 
 def record_active_runtime_state(
@@ -317,50 +549,214 @@ def record_active_runtime_state(
     http_root: Path,
     project_dir: Path,
     deployment_scope: str,
-    state_dir: Path = DEFAULT_STATE_DIR,
-    runner=subprocess.run,
+    state_dir: Path | None = None,
+    start_services: bool = True,
+    start_ztp_monitor: bool = False,
+    runner=None,
 ) -> dict[str, object]:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    eff_runner = subprocess.run if runner is None else runner
     boundary_sha = render_and_install_apache_configs(http_root=http_root, project_dir=project_dir)
     addrs, port, enabled = _parse_http_endpoints_from_global(project_dir / "01-global.yaml")
-    active_services = _supervisor_running_services(runner=runner)
-    if "apache2" in active_services:
-        runner(["supervisorctl", "signal", "HUP", "apache2"], capture_output=True, text=True, check=False, timeout=10)
+    _sup_rc, observed_states = _supervisor_service_states(runner=eff_runner)
+    observed_running = [svc for svc in SUPERVISOR_MANAGED_SERVICES if observed_states.get(svc) == "RUNNING"]
+    if "apache2" in observed_running:
+        eff_runner(["supervisorctl", "signal", "HUP", "apache2"], capture_output=True, text=True, check=False, timeout=10)
+
+    configured_services = derive_expected_services(
+        project_dir,
+        start_services=start_services,
+        start_ztp_monitor=start_ztp_monitor,
+        observed_states=observed_states,
+    )
+    rel_info = _read_committed_release_info(project_dir)
+    release_id = str(rel_info.get("release_id") or "").strip()
+    mode = "active" if start_services else "configured_only"
+    expected_services = list(configured_services) if start_services else []
+
     payload: dict[str, object] = {
         "schema_version": 1,
-        "active": True,
+        "active": bool(start_services),
+        "mode": mode,
         "project": project_dir.name,
+        "release_id": release_id,
         "deployment_scope": deployment_scope,
         "boundary_sha256": boundary_sha,
-        "services": active_services,
+        "expected_services": expected_services,
+        "configured_services": configured_services,
+        "services": expected_services,
+        "observed_services": {k: v for k, v in observed_states.items() if k in SUPERVISOR_MANAGED_SERVICES or k in {"rsyslog", "logrotate"}},
+        "observed_running": observed_running,
+        "all_control_services_stopped": False,
         "http_endpoints": [f"{ip}:{port}" for ip in addrs] if enabled else [],
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     _atomic_write_text(
-        state_dir / "active-runtime.json",
+        eff_state_dir / "active-runtime.json",
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         mode=0o600,
     )
     return payload
 
 
-def stop_control_services(*, state_dir: Path = DEFAULT_STATE_DIR, runner=subprocess.run) -> None:
+def stop_control_services(
+    *,
+    state_dir: Path | None = None,
+    runner=None,
+    verify_status: bool | None = None,
+) -> dict[str, object]:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    eff_runner = subprocess.run if runner is None else runner
+    stop_errors: dict[str, str] = {}
+    saw_not_running = False
     for svc in SUPERVISOR_MANAGED_SERVICES:
-        runner(["supervisorctl", "stop", svc], capture_output=True, text=True, check=False, timeout=15)
-    state_file = state_dir / "active-runtime.json"
+        res = eff_runner(["supervisorctl", "stop", svc], capture_output=True, text=True, check=False, timeout=15)
+        rc = int(getattr(res, "returncode", 0))
+        out_txt = str(getattr(res, "stdout", "") or "")
+        err_txt = str(getattr(res, "stderr", "") or "")
+        combined = f"{out_txt}\n{err_txt}".strip()
+        lowered = combined.casefold()
+        if "not running" in lowered:
+            saw_not_running = True
+            continue
+        if rc != 0 or "error" in lowered:
+            stop_errors[svc] = combined or f"supervisorctl stop {svc} exited {rc}"
+
+    should_check_status = (runner is None or runner is subprocess.run) if verify_status is None else bool(verify_status)
+    observed_states: dict[str, str] = {}
+    status_query_ok = False
+    if should_check_status or stop_errors or saw_not_running:
+        try:
+            st_rc, observed_states = _supervisor_service_states(runner=eff_runner)
+            status_query_ok = st_rc in {0, 3} and bool(observed_states)
+        except Exception:
+            status_query_ok = False
+
+    state_file = eff_state_dir / "active-runtime.json"
+    prior_doc: dict[str, object] = {}
     if state_file.is_file():
         try:
-            doc = json.loads(state_file.read_text(encoding="utf-8"))
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prior_doc = loaded
         except (OSError, json.JSONDecodeError):
-            doc = {}
-        if isinstance(doc, dict):
-            doc["active"] = False
-            doc["services"] = []
-            doc["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            _atomic_write_text(state_file, json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n", 0o600)
+            prior_doc = {}
+
+    still_active: list[str] = []
+    verified_stopped: list[str] = []
+    if status_query_ok:
+        for svc in SUPERVISOR_MANAGED_SERVICES:
+            st = observed_states.get(svc, "MISSING")
+            if st in {"RUNNING", "STARTING", "STOPPING", "BACKOFF"}:
+                still_active.append(svc)
+            elif st in {"STOPPED", "EXITED"} and svc not in stop_errors:
+                verified_stopped.append(svc)
+            elif st == "STOPPED" and svc in stop_errors:
+                # Explicitly confirmed stopped by supervisorctl status despite non-zero stop return
+                stop_errors.pop(svc, None)
+                verified_stopped.append(svc)
+            else:
+                still_active.append(svc)
+    elif should_check_status and not status_query_ok:
+        still_active = list(SUPERVISOR_MANAGED_SERVICES)
+    elif stop_errors:
+        prior_svcs = [str(s) for s in (prior_doc.get("expected_services") or prior_doc.get("services") or [])]
+        still_active = [
+            svc for svc in SUPERVISOR_MANAGED_SERVICES
+            if svc in stop_errors or svc in prior_svcs
+        ]
+        verified_stopped = [svc for svc in SUPERVISOR_MANAGED_SERVICES if svc not in still_active]
+    else:
+        verified_stopped = list(SUPERVISOR_MANAGED_SERVICES)
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if stop_errors or still_active:
+        recovery_cmd = "docker exec http-ztp supervisorctl status && host-tools/deploy.sh load --start-services"
+        err_doc = dict(prior_doc)
+        err_doc.update(
+            {
+                "active": True,
+                "mode": "stop_failed",
+                "all_control_services_stopped": False,
+                "services": still_active,
+                "stopped_services": verified_stopped,
+                "failed_stop_services": stop_errors,
+                "recovery_hint": recovery_cmd,
+                "updated_at": now_iso,
+            }
+        )
+        if state_file.is_file() or eff_state_dir.is_dir():
+            _atomic_write_text(state_file, json.dumps(err_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n", 0o600)
+        raise EntrypointError(
+            f"failed to stop all control services (still_active={still_active}, stopped={verified_stopped}, "
+            f"errors={stop_errors}); recover via: {recovery_cmd}"
+        )
+
+    ok_doc = dict(prior_doc)
+    ok_doc.update(
+        {
+            "active": False,
+            "mode": "stopped",
+            "all_control_services_stopped": True,
+            "services": [],
+            "stopped_services": verified_stopped,
+            "failed_stop_services": {},
+            "updated_at": now_iso,
+        }
+    )
+    if state_file.is_file() or eff_state_dir.is_dir():
+        _atomic_write_text(state_file, json.dumps(ok_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n", 0o600)
+    return ok_doc
 
 
-def resume_services(*, http_root: Path, state_dir: Path = DEFAULT_STATE_DIR, runner=subprocess.run) -> int:
-    state_file = state_dir / "active-runtime.json"
+def verify_services_stopped(*, state_dir: Path | None = None, runner=None) -> dict[str, object]:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    st_rc, observed_states = _supervisor_service_states(runner=runner)
+    if st_rc not in {0, 3}:
+        raise EntrypointError(f"supervisorctl status failed during stop verification (rc={st_rc})")
+    running = [
+        f"{svc}={observed_states.get(svc)}"
+        for svc in SUPERVISOR_MANAGED_SERVICES
+        if observed_states.get(svc) in {"RUNNING", "STARTING", "STOPPING", "BACKOFF"}
+    ]
+    if running:
+        raise EntrypointError(f"control services are still active: {', '.join(running)}")
+    state_file = eff_state_dir / "active-runtime.json"
+    if state_file.is_file():
+        doc = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and (doc.get("active") is True or doc.get("all_control_services_stopped") is False):
+            raise EntrypointError("active-runtime.json does not confirm stopped state")
+    return {"all_control_services_stopped": True, "services": observed_states}
+
+
+def precheck_archive_ready(*, http_root: Path, project_name: str, stop_services: bool = False) -> dict[str, object]:
+    proj_dir = _resolve_active_or_named_project(http_root, project_name)
+    if proj_dir is None or not proj_dir.is_dir():
+        raise EntrypointError(f"archive target project does not exist in container: {project_name!r}")
+    if stop_services:
+        pointer = http_root / "DAY0-Prepare/activate-project"
+        if pointer.is_symlink():
+            active_resolved = pointer.resolve(strict=False)
+            if active_resolved.is_dir() and active_resolved != proj_dir.resolve():
+                raise EntrypointError(
+                    f"--stop-services archive project ({proj_dir.name}) does not match active project ({active_resolved.name})"
+                )
+    tar_mod_path = http_root / "tools/tar-for-download.py"
+    if not tar_mod_path.is_file():
+        tar_mod_path = ROOT / "tools/tar-for-download.py"
+    spec = importlib.util.spec_from_file_location("_docker_tar_precheck", tar_mod_path)
+    if spec is None or spec.loader is None:
+        raise EntrypointError(f"cannot load tar-for-download module: {tar_mod_path}")
+    tar_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tar_mod)
+    link_bytes, member_count = tar_mod._precheck_project_archive_inputs(proj_dir)
+    return {"project": proj_dir.name, "materialized_link_bytes": link_bytes, "member_count": member_count}
+
+
+def resume_services(*, http_root: Path, state_dir: Path | None = None, runner=None) -> int:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    eff_runner = subprocess.run if runner is None else runner
+    state_file = eff_state_dir / "active-runtime.json"
     if not state_file.is_file():
         return 0
     try:
@@ -375,13 +771,15 @@ def resume_services(*, http_root: Path, state_dir: Path = DEFAULT_STATE_DIR, run
     if proj_dir is None:
         return 0
     render_and_install_apache_configs(http_root=http_root, project_dir=proj_dir)
-    for svc in doc.get("services") or []:
+    target_services = doc.get("expected_services") if "expected_services" in doc else doc.get("services")
+    for svc in target_services or []:
         if svc in SUPERVISOR_MANAGED_SERVICES:
-            runner(["supervisorctl", "start", svc], capture_output=True, text=True, check=False, timeout=15)
+            eff_runner(["supervisorctl", "start", svc], capture_output=True, text=True, check=False, timeout=15)
     return 0
 
 
-def exec_service(service_name: str, *, http_root: Path) -> int:
+def exec_service(service_name: str, *, http_root: Path, state_dir: Path | None = None) -> int:
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
     from tools import ztp_service_runtime
 
     proj_dir = _resolve_active_or_named_project(http_root)
@@ -425,10 +823,12 @@ def exec_service(service_name: str, *, http_root: Path) -> int:
     python_bin = "/opt/http-ztp/venv/bin/python"
     if not Path(python_bin).is_file():
         python_bin = sys.executable
-    scope = str(os.environ.get("HTTP_ZTP_SCOPE") or "prod").strip().casefold()
-    if scope not in {"prod", "air"}:
-        scope = "prod"
-    interval = str(os.environ.get("HTTP_ZTP_MONITOR_INTERVAL") or "30").strip()
+    rt_env = load_runtime_env(state_dir=eff_state_dir)
+    scope = str(rt_env["worker_scope"])
+    interval = str(rt_env["ztp_monitor_interval"])
+    collection_poll = int(rt_env.get("switch_collection_poll") or 2)
+    manual_poll = int(rt_env.get("manual_ztp_poll") or 2)
+    manual_jobs = int(rt_env.get("manual_ztp_jobs") or 8)
 
     if service_name == "ztp-monitor":
         if proj_dir is None:
@@ -454,16 +854,41 @@ def exec_service(service_name: str, *, http_root: Path) -> int:
         )
     elif service_name == "switch-collection":
         pid_file = http_root / "monitor/status/switch-collection.pid"
-        argv = (python_bin, "-u", str(http_root / "monitor/switch-collection-worker.py"), "--scope", scope)
+        extra_sw = () if collection_poll == 2 else ("--poll", str(collection_poll))
+        argv = (python_bin, "-u", str(http_root / "monitor/switch-collection-worker.py"), "--scope", scope, *extra_sw)
     elif service_name == "manual-ztp":
         pid_file = http_root / "monitor/status/manual-ztp.pid"
-        argv = (python_bin, "-u", str(http_root / "monitor/manual-ztp-worker.py"), "--scope", scope)
+        extra_man = (
+            *(() if manual_poll == 2 else ("--poll", str(manual_poll))),
+            *(() if manual_jobs == 8 else ("--jobs", str(manual_jobs))),
+        )
+        argv = (python_bin, "-u", str(http_root / "monitor/manual-ztp-worker.py"), "--scope", scope, *extra_man)
     else:
         raise EntrypointError(f"unsupported managed service: {service_name!r}")
 
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     with ztp_service_runtime.monitor_pid_lock(pid_file):
         ztp_service_runtime.write_monitor_pid_record_locked(pid_file, os.getpid())
+    try:
+        if eff_state_dir.is_dir() or (eff_state_dir / "runtime-env.json").is_file():
+            _atomic_write_text(
+                eff_state_dir / f"worker-{service_name}.json",
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "service": service_name,
+                        "argv": list(argv),
+                        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                mode=0o600,
+            )
+    except OSError:
+        pass
     os.chdir(http_root)
     os.execv(argv[0], argv)
 
@@ -513,15 +938,72 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("serve", help="初始化容器运行目录、校验凭据与动态 Apache 边界并作为 PID 1 启动 supervisord。")
 
-    p_prep = sub.add_parser("prepare-load", help="在容器内执行 11-load.py 前按目标项目动态渲染 Apache 边界与监听器配置。")
-    cli_args.add_project_arg(p_prep)
-    cli_args.add_deployment_scope_arg(p_prep, choices=("all", "prod", "air"), default="all")
+    def _add_load_runtime_args(p: argparse.ArgumentParser) -> None:
+        cli_args.add_project_arg(p)
+        cli_args.add_deployment_scope_arg(p, choices=("all", "prod", "air"), default="all")
+        p.add_argument(
+            "--ztp-monitor-scope",
+            choices=("auto", "prod", "air"),
+            default="auto",
+            help="ZTP 监控与采集 worker 运行范围。可选值：auto、prod、air。默认行为：auto。",
+        )
+        p.add_argument(
+            "--monitor-interval",
+            type=int,
+            default=30,
+            help="ZTP 后台监控轮询秒数。取值格式：5..86400 整数。默认行为：30。",
+        )
+        p.add_argument(
+            "--collection-poll",
+            type=int,
+            default=2,
+            help="Switch 收集 worker 队列轮询秒数。取值格式：正整数。默认行为：2。",
+        )
+        p.add_argument(
+            "--manual-ztp-poll",
+            type=int,
+            default=2,
+            help="Manual ZTP worker 队列轮询秒数。取值格式：正整数。默认行为：2。",
+        )
+        p.add_argument(
+            "--manual-ztp-jobs",
+            type=int,
+            default=8,
+            help="Manual ZTP worker 并发任务数。取值格式：正整数。默认行为：8。",
+        )
+        p.add_argument(
+            "--start-services",
+            action="store_true",
+            help="标记本次 load 请求启动 Apache/DHCP 服务。默认行为：关闭。",
+        )
+        p.add_argument(
+            "--configured-only",
+            action="store_true",
+            help="标记本次 load 仅生成发布配置而不启动业务服务。默认行为：关闭。",
+        )
+        p.add_argument(
+            "--start-ztp-monitor",
+            action="store_true",
+            help="标记本次 load 请求启动 ZTP 监控及配套控制 worker。默认行为：关闭。",
+        )
 
-    p_post = sub.add_parser("post-load", help="在 11-load.py 成功后记录容器活动运行态并刷新 Apache 边界配置。")
-    cli_args.add_project_arg(p_post)
-    cli_args.add_deployment_scope_arg(p_post, choices=("all", "prod", "air"), default="all")
+    p_prep = sub.add_parser("prepare-load", help="在容器内执行 11-load.py 前持久化运行参数并渲染 Apache 边界与监听器配置。")
+    _add_load_runtime_args(p_prep)
 
-    sub.add_parser("stop-control-services", help="停止容器内全部受管业务与后台 worker 服务（用于静止归档或卸载）。")
+    p_post = sub.add_parser("post-load", help="在 11-load.py 成功后记录容器期望与实测服务状态并刷新 Apache 边界配置。")
+    _add_load_runtime_args(p_post)
+
+    sub.add_parser("stop-control-services", help="停止容器内全部受管业务与后台 worker 服务并核验终态（用于静止归档或卸载）。")
+    sub.add_parser("verify-stopped", help="只读核验容器内全部受管业务与后台 worker 服务已处于停止态。")
+
+    p_arch = sub.add_parser("precheck-archive", help="在停服前核验容器内目标归档项目与外链物化可读性。")
+    cli_args.add_project_arg(p_arch)
+    p_arch.add_argument(
+        "--stop-services",
+        action="store_true",
+        help="要求目标项目与当前激活项目一致（用于停服静止归档预检）。默认行为：关闭。",
+    )
+
     sub.add_parser("resume-services", help="容器重启后按最近一次已激活运行态恢复 Apache/DHCP/worker 服务。")
     sub.add_parser("run-logrotate-loop", help="由 supervisord 托管周期执行容器内日志轮转。")
 
@@ -550,25 +1032,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verify_and_provision_control_auth(http_root)
             ensure_container_management_ssh_key()
             clear_stale_worker_pids(http_root)
+            ensure_initial_runtime_env()
             proj_dir = _resolve_active_or_named_project(http_root)
             render_and_install_apache_configs(http_root=http_root, project_dir=proj_dir)
             os.execv("/usr/bin/supervisord", ("/usr/bin/supervisord", "-n", "-c", "/etc/supervisor/supervisord.conf"))
         if action == "prepare-load":
             proj_dir = _resolve_active_or_named_project(http_root, args.project)
+            if args.start_ztp_monitor and args.deployment_scope == "all" and args.ztp_monitor_scope == "auto":
+                raise EntrypointError(
+                    "--start-ztp-monitor with --deployment-scope all requires explicit --ztp-monitor-scope prod|air"
+                )
+            persist_runtime_env(
+                project_name=proj_dir.name if proj_dir is not None else str(args.project or ""),
+                deployment_scope=args.deployment_scope,
+                ztp_monitor_scope=args.ztp_monitor_scope,
+                ztp_monitor_interval=args.monitor_interval,
+                switch_collection_poll=args.collection_poll,
+                manual_ztp_poll=args.manual_ztp_poll,
+                manual_ztp_jobs=args.manual_ztp_jobs,
+                start_services=bool(args.start_services or args.start_ztp_monitor),
+                start_ztp_monitor=bool(args.start_ztp_monitor),
+            )
             render_and_install_apache_configs(http_root=http_root, project_dir=proj_dir)
             return 0
         if action == "post-load":
             proj_dir = _resolve_active_or_named_project(http_root, args.project)
             if proj_dir is None:
                 raise EntrypointError("post-load requires an active or explicit project directory")
+            rel_info = _read_committed_release_info(proj_dir)
+            release_id = str(rel_info.get("release_id") or "").strip()
+            eff_start = False if args.configured_only else True
+            if args.start_services or args.start_ztp_monitor:
+                eff_start = True
+            persist_runtime_env(
+                project_name=proj_dir.name,
+                deployment_scope=args.deployment_scope,
+                ztp_monitor_scope=args.ztp_monitor_scope,
+                ztp_monitor_interval=args.monitor_interval,
+                switch_collection_poll=args.collection_poll,
+                manual_ztp_poll=args.manual_ztp_poll,
+                manual_ztp_jobs=args.manual_ztp_jobs,
+                start_services=eff_start,
+                start_ztp_monitor=bool(args.start_ztp_monitor),
+                release_id=release_id,
+            )
             record_active_runtime_state(
                 http_root=http_root,
                 project_dir=proj_dir,
                 deployment_scope=args.deployment_scope,
+                start_services=eff_start,
+                start_ztp_monitor=bool(args.start_ztp_monitor),
             )
             return 0
         if action == "stop-control-services":
-            stop_control_services()
+            stop_control_services(verify_status=True)
+            return 0
+        if action == "verify-stopped":
+            verify_services_stopped()
+            return 0
+        if action == "precheck-archive":
+            precheck_archive_ready(
+                http_root=http_root,
+                project_name=str(args.project or ""),
+                stop_services=bool(args.stop_services),
+            )
             return 0
         if action == "resume-services":
             return resume_services(http_root=http_root)

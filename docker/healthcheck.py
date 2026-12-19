@@ -20,6 +20,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import time
 from typing import Mapping, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,105 @@ def parse_supervisor_status(output: str) -> dict[str, str]:
     return states
 
 
+def parse_supervisor_pids(output: str) -> dict[str, int]:
+    pids: dict[str, int] = {}
+    for line in str(output or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[1].upper() == "RUNNING" and fields[2].lower() == "pid":
+            raw_pid = fields[3].rstrip(",")
+            if raw_pid.isdigit():
+                pids[fields[0]] = int(raw_pid)
+    return pids
+
+
+def _normalize_service_name(name: str) -> str:
+    norm = str(name or "").strip()
+    return "dhcpd" if norm == "isc-dhcp-server" else norm
+
+
+def _verify_worker_runtime_args(
+    *,
+    state_dir: Path,
+    proj_dir: Path | None,
+    running_workers: Sequence[str],
+    pids: Mapping[str, int],
+) -> None:
+    rt_file = state_dir / "runtime-env.json"
+    if not rt_file.exists():
+        return
+    if rt_file.is_symlink():
+        raise HealthCheckError(f"refusing symlinked runtime-env.json: {rt_file}")
+    try:
+        rt_doc = json.loads(rt_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HealthCheckError(f"runtime-env.json is unreadable: {exc}") from exc
+    if not isinstance(rt_doc, dict):
+        raise HealthCheckError("runtime-env.json must be a JSON object")
+
+    exp_scope = str(rt_doc.get("worker_scope") or "").strip().casefold()
+    if exp_scope not in {"prod", "air"}:
+        raise HealthCheckError(f"invalid worker_scope in runtime-env.json: {exp_scope!r}")
+    exp_interval = str(int(rt_doc.get("ztp_monitor_interval") or 30))
+    exp_sw_poll = int(rt_doc.get("switch_collection_poll") or 2)
+    exp_man_poll = int(rt_doc.get("manual_ztp_poll") or 2)
+
+    for svc in running_workers:
+        if svc not in {"ztp-monitor", "switch-collection", "manual-ztp"}:
+            continue
+        observed_argv: list[str] | None = None
+        pid = pids.get(svc)
+        if pid is not None:
+            proc_cmdline = Path("/proc") / str(pid) / "cmdline"
+            if proc_cmdline.is_file():
+                try:
+                    raw_bytes = proc_cmdline.read_bytes()
+                    if raw_bytes:
+                        parts = [tok.decode("utf-8", errors="replace") for tok in raw_bytes.rstrip(b"\x00").split(b"\x00")]
+                        if any(svc.replace("-", "_") in p or svc in p or "12-ztp-monitor.py" in p for p in parts):
+                            observed_argv = parts
+                except OSError:
+                    pass
+        if observed_argv is None:
+            rec_file = state_dir / f"worker-{svc}.json"
+            if rec_file.is_file() and not rec_file.is_symlink():
+                try:
+                    rec_doc = json.loads(rec_file.read_text(encoding="utf-8"))
+                    if isinstance(rec_doc, dict) and isinstance(rec_doc.get("argv"), list):
+                        observed_argv = [str(x) for x in rec_doc["argv"]]
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise HealthCheckError(f"unreadable {rec_file.name}: {exc}") from exc
+        if not observed_argv:
+            continue
+
+        if "--scope" not in observed_argv:
+            raise HealthCheckError(f"running worker {svc} missing --scope argument: {observed_argv}")
+        sc_idx = observed_argv.index("--scope")
+        actual_scope = observed_argv[sc_idx + 1] if sc_idx + 1 < len(observed_argv) else ""
+        if actual_scope != exp_scope:
+            raise HealthCheckError(
+                f"running worker {svc} scope mismatch: actual={actual_scope!r}, expected={exp_scope!r}"
+            )
+        if svc == "ztp-monitor":
+            if "--watch" not in observed_argv:
+                raise HealthCheckError(f"running worker ztp-monitor missing --watch argument: {observed_argv}")
+            w_idx = observed_argv.index("--watch")
+            actual_watch = observed_argv[w_idx + 1] if w_idx + 1 < len(observed_argv) else ""
+            if actual_watch != exp_interval:
+                raise HealthCheckError(
+                    f"running worker ztp-monitor watch interval mismatch: actual={actual_watch!r}, expected={exp_interval!r}"
+                )
+            if proj_dir is not None and str(proj_dir) not in observed_argv:
+                raise HealthCheckError(
+                    f"running worker ztp-monitor project mismatch: expected {proj_dir} in {observed_argv}"
+                )
+        elif svc == "switch-collection" and exp_sw_poll != 2:
+            if "--poll" not in observed_argv or observed_argv[observed_argv.index("--poll") + 1] != str(exp_sw_poll):
+                raise HealthCheckError(f"running worker switch-collection poll mismatch: expected {exp_sw_poll}")
+        elif svc == "manual-ztp" and exp_man_poll != 2:
+            if "--poll" not in observed_argv or observed_argv[observed_argv.index("--poll") + 1] != str(exp_man_poll):
+                raise HealthCheckError(f"running worker manual-ztp poll mismatch: expected {exp_man_poll}")
+
+
 def _probe_tcp_endpoint(endpoint: str, timeout: float = 3.0) -> None:
     host, sep, raw_port = endpoint.rpartition(":")
     if not sep or not host:
@@ -92,12 +192,17 @@ def _resolve_active_project_dir(http_root: Path, active_state: Mapping[str, obje
 def evaluate_container_health(
     *,
     http_root: Path | None = None,
-    boundary_conf_path: Path = DEFAULT_BOUNDARY_CONF,
-    state_dir: Path = DEFAULT_STATE_DIR,
+    boundary_conf_path: Path | None = None,
+    state_dir: Path | None = None,
     require_active: bool = False,
     serving_only: bool = False,
-    runner=subprocess.run,
+    startup_wait_seconds: float = 8.0,
+    poll_interval_seconds: float = 0.25,
+    runner=None,
 ) -> dict[str, object]:
+    eff_boundary_conf = DEFAULT_BOUNDARY_CONF if boundary_conf_path is None else boundary_conf_path
+    eff_state_dir = DEFAULT_STATE_DIR if state_dir is None else state_dir
+    eff_runner = subprocess.run if runner is None else runner
     raw_root = str(http_root or os.environ.get("HTTP_ZTP_ROOT") or DEFAULT_HTTP_ROOT).strip()
     target_root = Path(raw_root)
     boundary_mod = _load_boundary_module(target_root)
@@ -107,7 +212,7 @@ def evaluate_container_health(
 
     # 1. Verify Monitor control-auth and read-only cache authority attestation
     for subcmd in ("validate", "monitor-authority-attest"):
-        res = runner(
+        res = eff_runner(
             [str(CONTROL_AUTH_HELPER), subcmd],
             capture_output=True,
             text=True,
@@ -118,7 +223,7 @@ def evaluate_container_health(
             detail = (res.stderr or res.stdout or "").strip()
             raise HealthCheckError(f"control-auth {subcmd} failed (rc={res.returncode}): {detail}")
 
-    status_res = runner(
+    status_res = eff_runner(
         [str(CONTROL_AUTH_HELPER), "status"],
         capture_output=True,
         text=True,
@@ -135,7 +240,7 @@ def evaluate_container_health(
         raise HealthCheckError("control-auth credentials are not valid")
 
     # 2. Read optional active runtime record and resolve active project
-    active_file = state_dir / "active-runtime.json"
+    active_file = eff_state_dir / "active-runtime.json"
     active_state: dict[str, object] | None = None
     if active_file.is_file():
         try:
@@ -147,13 +252,29 @@ def evaluate_container_health(
         active_state = loaded
 
     proj_dir = _resolve_active_project_dir(target_root, active_state)
-    is_active = bool(active_state and active_state.get("active"))
-    if require_active and (not is_active or proj_dir is None):
-        raise HealthCheckError("active runtime required, but no active project is loaded")
+    mode = "inactive"
+    is_active = False
+    expected_services: list[str] = []
+    if active_state is not None:
+        raw_mode = str(active_state.get("mode") or "").strip().casefold()
+        is_active = bool(active_state.get("active"))
+        mode = raw_mode or ("active" if is_active else "inactive")
+        raw_svcs = active_state.get("expected_services") if "expected_services" in active_state else active_state.get("services")
+        if isinstance(raw_svcs, list):
+            expected_services = [_normalize_service_name(str(s)) for s in raw_svcs if str(s).strip()]
+
+    if require_active:
+        if proj_dir is None or not is_active or mode != "active" or not expected_services:
+            raise HealthCheckError(
+                f"active runtime required, got active={is_active}, mode={mode!r}, "
+                f"project={proj_dir.name if proj_dir is not None else None!r}, expected_services={expected_services!r}"
+            )
+    elif is_active and mode == "active" and not expected_services:
+        raise HealthCheckError("active runtime state has empty expected_services")
 
     # 3. Dynamically verify Apache public boundary policy via `infra/apache/boundary.py`
-    if not boundary_conf_path.is_file():
-        raise HealthCheckError(f"Apache boundary config is missing: {boundary_conf_path}")
+    if not eff_boundary_conf.is_file():
+        raise HealthCheckError(f"Apache boundary config is missing: {eff_boundary_conf}")
     global_file = (proj_dir / "01-global.yaml") if proj_dir is not None else None
     expected_prefix = boundary_mod.read_ztp_url_prefix_from_global(global_file)
     expected_spx = boundary_mod.read_spx_bootstrap_from_global(global_file)
@@ -162,7 +283,7 @@ def evaluate_container_health(
         ztp_url_prefix=expected_prefix,
         spx_bootstrap=expected_spx,
     )
-    actual_boundary = boundary_conf_path.read_text(encoding="utf-8")
+    actual_boundary = eff_boundary_conf.read_text(encoding="utf-8")
     expected_sha = hashlib.sha256(expected_boundary.encode("utf-8")).hexdigest()
     actual_sha = hashlib.sha256(actual_boundary.encode("utf-8")).hexdigest()
     if actual_boundary != expected_boundary:
@@ -170,34 +291,52 @@ def evaluate_container_health(
             f"Apache boundary configuration drift detected: actual={actual_sha}, expected={expected_sha}"
         )
 
-    # 4. Verify Supervisor daemon and core programs
-    sup_res = runner(
-        ["supervisorctl", "status"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    if sup_res.returncode not in (0, 3):
-        raise HealthCheckError(f"supervisorctl status failed (rc={sup_res.returncode})")
-    states = parse_supervisor_status(sup_res.stdout)
-    for core_prog in ("rsyslog", "logrotate"):
-        st = states.get(core_prog, "MISSING")
-        if st != "RUNNING":
-            raise HealthCheckError(f"core supervisor service {core_prog} is {st}, expected RUNNING")
+    # 4. Verify Supervisor daemon, core programs, and expected services (bounded wait ONLY for transient STARTING)
+    required_running = ["rsyslog", "logrotate", *(expected_services if (is_active and mode == "active") else [])]
+    deadline = time.monotonic() + max(0.0, float(startup_wait_seconds))
+    states: dict[str, str] = {}
+    pids: dict[str, int] = {}
+    while True:
+        sup_res = eff_runner(
+            ["supervisorctl", "status"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if sup_res.returncode not in (0, 3):
+            raise HealthCheckError(f"supervisorctl status failed (rc={sup_res.returncode})")
+        states = parse_supervisor_status(sup_res.stdout)
+        pids = parse_supervisor_pids(sup_res.stdout)
 
-    expected_services: list[str] = []
-    if is_active and active_state is not None:
-        raw_svcs = active_state.get("services") or []
-        if isinstance(raw_svcs, list):
-            expected_services = [str(s) for s in raw_svcs]
-        for svc in expected_services:
-            st = states.get(svc, "MISSING")
-            if st != "RUNNING":
-                raise HealthCheckError(f"active service {svc} is {st}, expected RUNNING")
+        # Any service in FATAL or BACKOFF is an immediate terminal failure (e.g. apache2=FATAL)!
+        for prog_name, prog_state in sorted(states.items()):
+            if prog_state in {"FATAL", "BACKOFF"}:
+                raise HealthCheckError(f"supervisor service {prog_name} is {prog_state}")
+
+        starting_only = False
+        for req_svc in required_running:
+            st = states.get(req_svc, "MISSING")
+            if st == "RUNNING":
+                continue
+            if st == "STARTING":
+                starting_only = True
+                continue
+            raise HealthCheckError(f"required supervisor service {req_svc} is {st}, expected RUNNING")
+
+        if not starting_only:
+            break
+        if time.monotonic() >= deadline:
+            still_starting = [s for s in required_running if states.get(s) == "STARTING"]
+            raise HealthCheckError(
+                f"supervisor service(s) remained STARTING past {startup_wait_seconds}s: {', '.join(still_starting)}"
+            )
+        time.sleep(max(0.01, float(poll_interval_seconds)))
+
+    if is_active and mode == "active" and active_state is not None:
         if "apache2" in expected_services:
             if not serving_only:
-                chk = runner(
+                chk = eff_runner(
                     ["/usr/sbin/apache2ctl", "configtest"],
                     capture_output=True,
                     text=True,
@@ -209,7 +348,7 @@ def evaluate_container_health(
             for ep in active_state.get("http_endpoints") or []:
                 _probe_tcp_endpoint(str(ep))
         if "dhcpd" in expected_services and not serving_only:
-            chk = runner(
+            chk = eff_runner(
                 ["/usr/sbin/dhcpd", "-4", "-t", "-cf", str(DEFAULT_DHCP_CONF)],
                 capture_output=True,
                 text=True,
@@ -219,11 +358,25 @@ def evaluate_container_health(
             if chk.returncode != 0:
                 raise HealthCheckError(f"DHCP configtest failed: {(chk.stderr or chk.stdout).strip()}")
 
+    running_workers = [
+        w for w in ("ztp-monitor", "switch-collection", "manual-ztp")
+        if states.get(w) == "RUNNING" or w in expected_services
+    ]
+    if running_workers:
+        _verify_worker_runtime_args(
+            state_dir=eff_state_dir,
+            proj_dir=proj_dir,
+            running_workers=running_workers,
+            pids=pids,
+        )
+
     return {
         "healthy": True,
         "http_root": bound_root,
         "active": is_active,
+        "mode": mode,
         "active_project": proj_dir.name if proj_dir is not None else None,
+        "expected_services": expected_services,
         "ztp_url_prefix": expected_prefix,
         "boundary_sha256": expected_sha,
         "services": states,

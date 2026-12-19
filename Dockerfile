@@ -82,8 +82,10 @@ RUN python3 -m venv --system-site-packages /opt/http-ztp/venv \
         -r /srv/http-ztp/infra/requirements-issue-tracker-engine.txt \
     && /opt/http-ztp/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
         -r /srv/http-ztp/infra/requirements-ibsw-upgrade.txt \
+    && passlib_ver="$(python3 -c 'import json; f = open("/srv/http-ztp/infra/dependencies.json", encoding="utf-8"); print(json.load(f)["python_distributions"]["passlib"]["version"])')" \
+    && test -n "$passlib_ver" \
     && /opt/http-ztp/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --no-deps \
-        "passlib==$(python3 -c 'import json; print(json.load(open(\"/srv/http-ztp/infra/dependencies.json\"))[\"python_distributions\"][\"passlib\"][\"version\"])')" \
+        "passlib==${passlib_ver}" \
     && /opt/http-ztp/venv/bin/python /srv/http-ztp/infra/deps.py check --target container \
     && install -o root -g root -m 0755 \
         /srv/http-ztp/tools/control-auth.py \

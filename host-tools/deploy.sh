@@ -421,39 +421,133 @@ if os.geteuid() == 0 and uid > 0:
 PY
 }
 
-# Acquire exclusive host state lock (`fcntl.flock`) when running mutating subcommands
-if [[ "${HTTP_ZTP_HOST_LOCK_HELD:-0}" != "1" ]]; then
-  case "$SUBCOMMAND" in
-    up|load|restart|archive|unload|down)
+resolve_host_lock_file() {
+  python3 - "$HOST_STATE_DIR" "${HTTP_ZTP_HOST_STATE_DIR:-}" "${DOCKER_HOST:-}" "$CONTAINER_NAME" <<'PY'
+import hashlib, os, pathlib, sys
+state_dir, explicit_state_dir, raw_docker_host, cname = sys.argv[1:5]
+if explicit_state_dir:
+    lock_dir = pathlib.Path(state_dir)
+elif os.geteuid() == 0:
+    run_lock = pathlib.Path("/run/lock")
+    base_parent = run_lock if run_lock.is_dir() else pathlib.Path("/tmp")
+    lock_dir = base_parent / "http-ztp-deploy-locks"
+else:
+    lock_dir = pathlib.Path(state_dir)
+
+dh = raw_docker_host.strip() or "unix:///var/run/docker.sock"
+if dh.startswith("unix://"):
+    sock_p = dh[len("unix://"):]
+    if sock_p:
+        try:
+            dh = "unix://" + str(pathlib.Path(sock_p).resolve(strict=False))
+        except OSError:
+            pass
+default_sock = "unix://" + str(pathlib.Path("/var/run/docker.sock").resolve(strict=False))
+if dh == default_sock and cname == "http-ztp":
+    fname = "deploy.lock"
+else:
+    digest = hashlib.sha256(f"{dh}\0{cname}".encode("utf-8")).hexdigest()[:16]
+    fname = f"deploy-{digest}.lock"
+print(str(lock_dir / fname))
+PY
+}
+
+HOST_LOCK_FILE=$(resolve_host_lock_file)
+
+verify_held_host_lock() {
+  local fd_val="${HTTP_ZTP_HOST_LOCK_FD:-}"
+  local ident_val="${HTTP_ZTP_HOST_LOCK_IDENT:-}"
+  [[ -n "$fd_val" && "$fd_val" =~ ^[0-9]+$ && -n "$ident_val" ]] || return 1
+  python3 -c '
+import os, stat, sys
+fd = int(sys.argv[1])
+expected = sys.argv[2]
+lock_path = sys.argv[3]
+try:
+    st_fd = os.fstat(fd)
+    st_path = os.lstat(lock_path)
+except OSError:
+    sys.exit(1)
+if not stat.S_ISREG(st_fd.st_mode) or f"{st_fd.st_dev}:{st_fd.st_ino}" != expected:
+    sys.exit(1)
+if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+    sys.exit(1)
+' "$fd_val" "$ident_val" "$HOST_LOCK_FILE" 2>/dev/null
+}
+
+# Acquire exclusive host state lock (`fcntl.flock`) in a parent process that stays alive
+# across the entire subcommand while preserving caller `stdin` (fd 0) untouched!
+case "$SUBCOMMAND" in
+  up|load|restart|archive|unload|down)
+    if [[ "${HTTP_ZTP_HOST_LOCK_HELD:-0}" != "1" ]] || ! verify_held_host_lock; then
       ensure_host_state_dir
-      exec python3 - "$HOST_STATE_DIR/deploy.lock" "$OPERATOR_UID" "$OPERATOR_GID" "$0" "$SUBCOMMAND" ${ORIG_SUBCMD_ARGS[@]+"${ORIG_SUBCMD_ARGS[@]}"} <<'PY'
-import fcntl, os, sys
-lock_path = sys.argv[1]
+      exec python3 -c '
+import errno, fcntl, os, pathlib, stat, subprocess, sys, time
+
+lock_path = pathlib.Path(sys.argv[1])
 uid, gid = int(sys.argv[2]), int(sys.argv[3])
 cmd = sys.argv[4:]
-fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+lock_dir = lock_path.parent
+if lock_dir.is_symlink():
+    sys.stderr.write(f"[ERROR] refusing symlinked lock directory: {lock_dir}\n")
+    sys.exit(1)
+lock_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(lock_dir, 0o700)
+if os.geteuid() == 0 and uid > 0 and str(lock_dir) == os.environ.get("HTTP_ZTP_HOST_STATE_DIR", ""):
+    os.chown(lock_dir, uid, gid)
+
+fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    os.close(fd)
+    sys.stderr.write(f"[ERROR] refusing non-regular lock file: {lock_path}\n")
+    sys.exit(1)
 os.fchmod(fd, 0o600)
-if os.geteuid() == 0 and uid > 0:
+if os.geteuid() == 0 and uid > 0 and str(lock_dir) == os.environ.get("HTTP_ZTP_HOST_STATE_DIR", ""):
     os.fchown(fd, uid, gid)
+
+raw_timeout = os.environ.get("HTTP_ZTP_LOCK_TIMEOUT", "").strip()
 try:
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    if raw_timeout == "":
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    else:
+        timeout_sec = float(raw_timeout)
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                if time.monotonic() >= deadline:
+                    sys.stderr.write(f"[ERROR] host deploy lock is busy ({lock_path}): another deploy.sh operation is in progress\n")
+                    sys.exit(1)
+                time.sleep(0.05)
 except OSError as exc:
     sys.stderr.write(f"[ERROR] failed to acquire host deploy lock {lock_path}: {exc}\n")
     sys.exit(1)
+
+st_after = os.fstat(fd)
+os.set_inheritable(fd, True)
 env = os.environ.copy()
 env["HTTP_ZTP_HOST_LOCK_HELD"] = "1"
-os.execve("/usr/bin/env", ["/usr/bin/env", "bash", *cmd], env)
-PY
-      ;;
-  esac
-fi
+env["HTTP_ZTP_HOST_LOCK_FD"] = str(fd)
+env["HTTP_ZTP_HOST_LOCK_IDENT"] = f"{st_after.st_dev}:{st_after.st_ino}"
+res = subprocess.run(["/usr/bin/env", "bash", *cmd], env=env, pass_fds=(fd,), check=False)
+sys.exit(res.returncode)
+' "$HOST_LOCK_FILE" "$OPERATOR_UID" "$OPERATOR_GID" "$0" "$SUBCOMMAND" ${ORIG_SUBCMD_ARGS[@]+"${ORIG_SUBCMD_ARGS[@]}"}
+    fi
+    ;;
+esac
 
 confirm_action() {
   local prompt_msg="$1"
   if [[ "$OPT_YES" -eq 1 ]]; then
     return 0
   fi
-  if [[ ! -t 0 ]]; then
+  if [[ ! -t 0 && "${HTTP_ZTP_ASSUME_INTERACTIVE_STDIN:-0}" != "1" ]]; then
     die_runtime "non-interactive session requires -y/--yes to confirm: $prompt_msg"
   fi
   printf '%s [y/N]: ' "$prompt_msg" >&2
@@ -784,6 +878,200 @@ require_managed_container() {
   fi
 }
 
+snapshot_managed_container_identity() {
+  local want_running="${1:-1}"
+  require_managed_container "$want_running"
+  local raw_inspect
+  raw_inspect=$(docker inspect "$CONTAINER_NAME") \
+    || die_runtime "failed to inspect managed container '$CONTAINER_NAME'"
+  python3 - "$raw_inspect" <<'PY'
+import json, os, sys
+arr = json.loads(sys.argv[1] or "[]")
+if not arr or not isinstance(arr[0], dict):
+    sys.exit(1)
+info = arr[0]
+labels = ((info.get("Config") or {}).get("Labels") or {})
+if labels.get("com.nvidia.http-ztp.managed") != "true":
+    sys.exit(1)
+host_proj = str(labels.get("com.nvidia.http-ztp.host-project-dir") or "")
+proj_stat = None
+if host_proj and os.path.lexists(host_proj):
+    st = os.lstat(host_proj)
+    proj_stat = [st.st_dev, st.st_ino, st.st_uid]
+snap = {
+    "id": str(info.get("Id") or ""),
+    "image": str(info.get("Image") or ""),
+    "running": bool((info.get("State") or {}).get("Running")),
+    "project": str(labels.get("com.nvidia.http-ztp.project") or ""),
+    "host_project_dir": host_proj,
+    "host_project_stat": proj_stat,
+    "mounts": info.get("Mounts") or [],
+}
+print(json.dumps(snap, sort_keys=True, separators=(",", ":")))
+PY
+}
+
+confirm_container_action() {
+  local want_running="$1"
+  local prompt_msg="$2"
+  local pre_snap post_snap
+  pre_snap=$(snapshot_managed_container_identity "$want_running") \
+    || die_runtime "failed to snapshot container '$CONTAINER_NAME' before confirmation"
+  confirm_action "$prompt_msg"
+  post_snap=$(snapshot_managed_container_identity "$want_running") \
+    || die_runtime "managed container '$CONTAINER_NAME' disappeared or became unmanaged during confirmation; aborting with zero side effects"
+  if [[ "$pre_snap" != "$post_snap" ]]; then
+    die_runtime "managed container '$CONTAINER_NAME' identity or mounted project changed during confirmation; aborting with zero side effects"
+  fi
+}
+
+precheck_host_archive_target_and_project() {
+  local mounted_proj="$1" host_out="$2" overwrite="$3"
+  python3 - "$REPO_ROOT" "$mounted_proj" "$host_out" "$overwrite" "${HTTP_ZTP_TEST_HOST_FREE_BYTES:-}" <<'PY'
+import os, pathlib, shutil, stat, sys
+repo_root = pathlib.Path(sys.argv[1])
+proj_raw = pathlib.Path(sys.argv[2])
+out_path = pathlib.Path(sys.argv[3])
+overwrite = sys.argv[4] == "1"
+test_free_raw = sys.argv[5].strip()
+
+if proj_raw.is_symlink() or not proj_raw.is_dir():
+    sys.stderr.write(f"[ERROR] mounted host project directory is missing or not a real directory: {proj_raw}\n")
+    sys.exit(1)
+proj_resolved = proj_raw.resolve(strict=True)
+
+# 1. Validate output path, ancestors, and overwrite policy BEFORE any service stop
+try:
+    out_path.resolve(strict=False).relative_to(proj_resolved)
+except ValueError:
+    pass
+else:
+    sys.stderr.write(f"[ERROR] archive output path must not reside inside project directory: {out_path}\n")
+    sys.exit(1)
+
+cur = out_path.parent
+ancestors = []
+while True:
+    ancestors.append(cur)
+    if cur == cur.parent:
+        break
+    cur = cur.parent
+existing_anchor = None
+for anc in ancestors:
+    if os.path.lexists(anc):
+        if anc.is_symlink():
+            try:
+                anc_real = anc.resolve(strict=True)
+            except OSError:
+                sys.stderr.write(f"[ERROR] archive output parent contains broken symlink: {anc}\n")
+                sys.exit(1)
+            if not anc_real.is_dir():
+                sys.stderr.write(f"[ERROR] archive output parent symlink does not point to a directory: {anc}\n")
+                sys.exit(1)
+        elif not anc.is_dir():
+            sys.stderr.write(f"[ERROR] archive output parent path exists and is not a directory: {anc}\n")
+            sys.exit(1)
+        if existing_anchor is None:
+            existing_anchor = anc
+
+if existing_anchor is None or not os.access(existing_anchor, os.W_OK | os.X_OK):
+    sys.stderr.write(f"[ERROR] archive output parent directory is not writable: {existing_anchor or out_path.parent}\n")
+    sys.exit(1)
+
+if os.path.lexists(out_path):
+    st_out = out_path.lstat()
+    if stat.S_ISLNK(st_out.st_mode):
+        sys.stderr.write(f"[ERROR] refusing symlink archive output path: {out_path}\n")
+        sys.exit(1)
+    if not overwrite:
+        sys.stderr.write(f"[ERROR] archive output already exists (pass --overwrite to replace): {out_path}\n")
+        sys.exit(1)
+    if not stat.S_ISREG(st_out.st_mode):
+        sys.stderr.write(f"[ERROR] --overwrite can only replace a regular file: {out_path}\n")
+        sys.exit(1)
+
+# 2. Validate project entries & external symlinks and check host free disk space (pure stdlib; host may lack PyYAML)
+ALLOWED_EXT_LINK_NAMES = {
+    "01-global.yaml",
+    "02-devices_config.csv",
+    "02-dhcp-subnet_config.csv",
+    "04-device-aliases.csv",
+    "04-host-interfaces.csv",
+    "p2p.xlsx",
+    "cvt-template.xlsx",
+    "lldpq-template.dot",
+}
+
+def _is_external_link(link_p: pathlib.Path, root_p: pathlib.Path) -> bool:
+    raw_t = os.readlink(link_p)
+    if os.path.isabs(raw_t):
+        return True
+    try:
+        dest = pathlib.Path(os.path.normpath(str(link_p.parent.resolve(strict=True) / raw_t)))
+        dest.relative_to(root_p)
+        return False
+    except (OSError, ValueError):
+        return True
+
+est_proj_bytes = 0
+link_bytes = 0
+member_count = 0
+for dirpath, dirnames, filenames in os.walk(proj_resolved, topdown=True, followlinks=False):
+    cur_d = pathlib.Path(dirpath)
+    kept_dirs = []
+    for d in dirnames:
+        dp = cur_d / d
+        if dp.is_symlink():
+            if _is_external_link(dp, proj_resolved):
+                sys.stderr.write(f"[ERROR] external directory symlink is forbidden in project archive: {dp}\n")
+                sys.exit(1)
+        else:
+            kept_dirs.append(d)
+    dirnames[:] = kept_dirs
+    for fn in filenames:
+        fp = cur_d / fn
+        member_count += 1
+        st_f = fp.lstat()
+        if stat.S_ISLNK(st_f.st_mode):
+            if _is_external_link(fp, proj_resolved):
+                rel_parts = fp.relative_to(proj_resolved).parts
+                allowed = (
+                    (len(rel_parts) == 1 and (rel_parts[0] in ALLOWED_EXT_LINK_NAMES or rel_parts[0].endswith(".xlsx")))
+                    or (len(rel_parts) == 2 and rel_parts[0] in {"p2p", "p2p-rules", "publickey"})
+                )
+                if not allowed:
+                    sys.stderr.write(f"[ERROR] disallowed external symlink in project: {fp}\n")
+                    sys.exit(1)
+                try:
+                    real_t = fp.resolve(strict=True)
+                    st_t = real_t.lstat()
+                except OSError as exc:
+                    sys.stderr.write(f"[ERROR] broken external project symlink {fp}: {exc}\n")
+                    sys.exit(1)
+                if not stat.S_ISREG(st_t.st_mode):
+                    sys.stderr.write(f"[ERROR] external project symlink does not point to a regular file: {fp}\n")
+                    sys.exit(1)
+                link_bytes += st_t.st_size
+        elif stat.S_ISREG(st_f.st_mode):
+            est_proj_bytes += st_f.st_size
+
+# Host needs space for both `stage_raw` (`docker cp`) and temporary rewritten `.tar.gz`
+tar_overhead = 2 * 10240 + max(member_count, 16) * 2048 + 65536
+single_est = int(est_proj_bytes + link_bytes) + tar_overhead
+required_bytes = 2 * single_est + max(single_est // 5, 2 * 1024 * 1024)
+if test_free_raw:
+    free_bytes = int(test_free_raw)
+else:
+    free_bytes = int(shutil.disk_usage(existing_anchor).free)
+if free_bytes < required_bytes:
+    sys.stderr.write(
+        f"[ERROR] insufficient host free disk space at {existing_anchor}: "
+        f"need at least {required_bytes} bytes, available {free_bytes} bytes\n"
+    )
+    sys.exit(1)
+PY
+}
+
 # P4 (R22-3): ~20-line host-side atomic 0600 `docker-load-receipt.json` writer (zero cross-container handshake)
 write_host_load_receipt() {
   local resolved_proj="$1" image_sha="$2"
@@ -883,15 +1171,30 @@ case "$SUBCOMMAND" in
 
     eff_scope="${OPT_DEPLOYMENT_SCOPE:-all}"
     mon_scope="${OPT_ZTP_MONITOR_SCOPE:-auto}"
+    if [[ "$OPT_START_ZTP_MONITOR" -eq 1 && "$eff_scope" == "all" && "$mon_scope" == "auto" ]]; then
+      die_runtime "--start-ztp-monitor with --deployment-scope all requires explicit --ztp-monitor-scope prod|air"
+    fi
     worker_scope="prod"
     if [[ "$mon_scope" == "air" || "$eff_scope" == "air" ]]; then
       worker_scope="air"
     fi
     mon_interval="${OPT_MONITOR_INTERVAL:-30}"
 
+    rt_args=(
+      -p "$project_name"
+      --deployment-scope "$eff_scope"
+      --ztp-monitor-scope "$mon_scope"
+      --monitor-interval "$mon_interval"
+    )
+    [[ "$OPT_START_SERVICES" -eq 1 ]] && rt_args+=(--start-services)
+    [[ "$OPT_START_ZTP_MONITOR" -eq 1 ]] && rt_args+=(--start-ztp-monitor)
+    if [[ "$OPT_START_SERVICES" -eq 0 && "$OPT_START_ZTP_MONITOR" -eq 0 ]]; then
+      rt_args+=(--configured-only)
+    fi
+
     docker exec "$CONTAINER_NAME" \
       "${CONTAINER_HTTP_ROOT}/docker/entrypoint.py" prepare-load \
-      -p "$project_name" --deployment-scope "$eff_scope"
+      "${rt_args[@]}"
 
     load_cmd=(
       "$CONTAINER_PYTHON" -u "${CONTAINER_HTTP_ROOT}/DAY0-Prepare/11-load.py"
@@ -916,10 +1219,15 @@ case "$SUBCOMMAND" in
 
     docker exec "$CONTAINER_NAME" \
       "${CONTAINER_HTTP_ROOT}/docker/entrypoint.py" post-load \
-      -p "$project_name" --deployment-scope "$eff_scope"
+      "${rt_args[@]}"
 
-    docker exec "$CONTAINER_NAME" \
-      "${CONTAINER_HTTP_ROOT}/docker/healthcheck.py" --require-active >/dev/null
+    if [[ "$OPT_START_SERVICES" -eq 1 || "$OPT_START_ZTP_MONITOR" -eq 1 ]]; then
+      docker exec "$CONTAINER_NAME" \
+        "${CONTAINER_HTTP_ROOT}/docker/healthcheck.py" --require-active >/dev/null
+    else
+      docker exec "$CONTAINER_NAME" \
+        "${CONTAINER_HTTP_ROOT}/docker/healthcheck.py" >/dev/null
+    fi
 
     image_sha=$(docker inspect --format '{{.Image}}' "$CONTAINER_NAME")
     write_host_load_receipt "$mounted_proj" "$image_sha" ${ORIG_SUBCMD_ARGS[@]+"${ORIG_SUBCMD_ARGS[@]}"}
@@ -995,6 +1303,8 @@ PY
     require_managed_container 1
     mounted_proj=$(docker inspect --format '{{ index .Config.Labels "com.nvidia.http-ztp.host-project-dir" }}' "$CONTAINER_NAME")
     project_name=$(docker inspect --format '{{ index .Config.Labels "com.nvidia.http-ztp.project" }}' "$CONTAINER_NAME")
+    [[ -n "$mounted_proj" && -n "$project_name" ]] \
+      || die_runtime "container '$CONTAINER_NAME' is missing managed project labels"
     if [[ -n "$OPT_PROJECT_DIR" ]]; then
       resolved_req=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$OPT_PROJECT_DIR")
       [[ "$resolved_req" == "$mounted_proj" ]] \
@@ -1007,31 +1317,45 @@ PY
       host_out="/tmp/${project_name}-$(date -u +%Y%m%d-%H%M%S)-download.tar.gz"
     fi
 
-    if [[ -L "$host_out" ]]; then
-      die_runtime "refusing symlink archive output path: $host_out"
-    fi
-    if [[ -e "$host_out" && "$OPT_OVERWRITE" -ne 1 ]]; then
-      die_runtime "archive output already exists (pass --overwrite to replace): $host_out"
-    fi
+    # Pre-validate ALL host output path/parent/overwrite/disk-space & container project/symlink gates BEFORE stopping services!
+    precheck_host_archive_target_and_project "$mounted_proj" "$host_out" "$OPT_OVERWRITE"
+    precheck_args=(precheck-archive -p "$project_name")
+    [[ "$OPT_STOP_SERVICES" -eq 1 ]] && precheck_args+=(--stop-services)
+    docker exec "$CONTAINER_NAME" "${CONTAINER_HTTP_ROOT}/docker/entrypoint.py" "${precheck_args[@]}"
 
     archive_mode="online-hot-backup"
+    verified_stopped="0"
     if [[ "$OPT_STOP_SERVICES" -eq 1 ]]; then
-      confirm_action "Stop control/worker services inside container '$CONTAINER_NAME' before creating stationary archive?"
+      confirm_container_action 1 "Stop control/worker services inside container '$CONTAINER_NAME' before creating stationary archive?"
+      mkdir -p "$(dirname "$host_out")"
       docker exec "$CONTAINER_NAME" "${CONTAINER_HTTP_ROOT}/docker/entrypoint.py" stop-control-services
+      docker exec "$CONTAINER_NAME" "${CONTAINER_HTTP_ROOT}/docker/entrypoint.py" verify-stopped
+      verified_stopped="1"
       archive_mode="stopped-services"
+    else
+      mkdir -p "$(dirname "$host_out")"
     fi
 
-    mkdir -p "$(dirname "$host_out")"
     stage_container="/tmp/.http-ztp-docker-archive-$$.tar.gz"
     stage_raw="${host_out}.raw.$$"
-    docker exec "$CONTAINER_NAME" \
+    cleanup_archive_stages() {
+      docker exec "$CONTAINER_NAME" python3 -c "import pathlib; pathlib.Path('$stage_container').unlink(missing_ok=True)" >/dev/null 2>&1 || true
+      python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)' "$stage_raw" >/dev/null 2>&1 || true
+    }
+    if ! docker exec "$CONTAINER_NAME" \
       "$CONTAINER_PYTHON" "${CONTAINER_HTTP_ROOT}/tools/tar-for-download.py" \
-      -p "$project_name" -o "$stage_container" --overwrite --yes
-    docker cp "${CONTAINER_NAME}:${stage_container}" "$stage_raw"
+      -p "$project_name" -o "$stage_container" --overwrite --yes \
+      || ! docker cp "${CONTAINER_NAME}:${stage_container}" "$stage_raw"; then
+      cleanup_archive_stages
+      if [[ "$verified_stopped" == "1" ]]; then
+        die_runtime "archive creation/copy failed after stopping container services; restore services with: host-tools/deploy.sh load --start-services"
+      fi
+      die_runtime "archive creation/copy failed"
+    fi
     docker exec "$CONTAINER_NAME" python3 -c "import pathlib; pathlib.Path('$stage_container').unlink(missing_ok=True)" >/dev/null 2>&1 || true
 
-    # Stamp `archive_mode` & `services_stopped_before_archive` into archive-manifest.json and publish 0600 atomically
-    python3 - "$stage_raw" "$host_out" "$OPT_STOP_SERVICES" "$archive_mode" "$OPERATOR_UID" "$OPERATOR_GID" <<'PY'
+    # Stamp verified `archive_mode` & `services_stopped_before_archive` into archive-manifest.json using streaming member copy
+    if ! python3 - "$stage_raw" "$host_out" "$verified_stopped" "$archive_mode" "$OPERATOR_UID" "$OPERATOR_GID" <<'PY'
 import io, json, os, pathlib, tarfile, tempfile, sys
 raw_path, final_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 stopped = sys.argv[3] == "1"
@@ -1057,7 +1381,7 @@ try:
                     ti.size = len(payload)
                     dst_tf.addfile(ti, io.BytesIO(payload))
                 elif extracted is not None:
-                    dst_tf.addfile(member, io.BytesIO(extracted.read()))
+                    dst_tf.addfile(member, extracted)
                 else:
                     dst_tf.addfile(member)
         out_fh.flush()
@@ -1071,6 +1395,13 @@ finally:
     if tmp_path.exists():
         tmp_path.unlink(missing_ok=True)
 PY
+    then
+      cleanup_archive_stages
+      if [[ "$verified_stopped" == "1" ]]; then
+        die_runtime "archive manifest publish failed after stopping container services; restore services with: host-tools/deploy.sh load --start-services"
+      fi
+      die_runtime "archive manifest publish failed"
+    fi
     printf '[OK] Docker archive created (%s, mode=0600): %s\n' "$archive_mode" "$host_out"
     ;;
 
@@ -1080,7 +1411,7 @@ PY
     if [[ -n "$OPT_EXPECT_PROJECT" && "$OPT_EXPECT_PROJECT" != "$project_name" ]]; then
       die_runtime "--expect-project '$OPT_EXPECT_PROJECT' does not match active container project '$project_name'; zero services stopped"
     fi
-    confirm_action "Unload active ZTP/DHCP runtime inside container '$CONTAINER_NAME' (project=$project_name)?"
+    confirm_container_action 1 "Unload active ZTP/DHCP runtime inside container '$CONTAINER_NAME' (project=$project_name)?"
     docker exec "$CONTAINER_NAME" "${CONTAINER_HTTP_ROOT}/docker/entrypoint.py" stop-control-services
     docker exec "$CONTAINER_NAME" "$CONTAINER_PYTHON" -u "${CONTAINER_HTTP_ROOT}/DAY0-Prepare/13-unload.py" "$project_name" --yes
     printf '[OK] Unloaded active runtime inside container %s (host services and project files untouched)\n' "$CONTAINER_NAME"
@@ -1092,7 +1423,7 @@ PY
       exit 0
     fi
     require_managed_container 0
-    confirm_action "Stop and remove managed container '$CONTAINER_NAME' (host project files are preserved)?"
+    confirm_container_action 0 "Stop and remove managed container '$CONTAINER_NAME' (host project files are preserved)?"
     docker rm -f "$CONTAINER_NAME" >/dev/null
     printf '[OK] Removed managed container %s (host native services and project files untouched)\n' "$CONTAINER_NAME"
     ;;
