@@ -632,8 +632,16 @@ for raw in sha_file.read_text(encoding="utf-8").splitlines():
 print(json.dumps({"expected_id": expected_id, "archive_path": archive_path}))
 PY
     )
+    local manifest_expected_id=""
+    manifest_expected_id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["expected_id"])' "$parsed")
+    if [[ "$require_manifest" -eq 1 && -z "$manifest_expected_id" ]]; then
+      die_runtime "--require-manifest requires pinned image sha256 in $sha_file"
+    fi
+    if [[ -n "$expected_image_id" && -n "$manifest_expected_id" && "$expected_image_id" != "$manifest_expected_id" ]]; then
+      die_runtime "conflicting expected image sha256: HTTP_ZTP_EXPECTED_IMAGE_ID=$expected_image_id vs SHA256SUMS=$manifest_expected_id"
+    fi
     if [[ -z "$expected_image_id" ]]; then
-      expected_image_id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["expected_id"])' "$parsed")
+      expected_image_id="$manifest_expected_id"
     fi
     if [[ -z "$image_archive" ]]; then
       image_archive=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive_path"])' "$parsed")
@@ -1169,7 +1177,7 @@ case "$SUBCOMMAND" in
       -v "${resolved_proj}/image:${CONTAINER_HTTP_ROOT}/DAY0-Prepare/${project_name}/image:ro" \
       -v "${resolved_proj}/firmware:${CONTAINER_HTTP_ROOT}/firmware:ro" \
       -v "${resolved_proj}/firmware:${CONTAINER_HTTP_ROOT}/DAY0-Prepare/${project_name}/firmware:ro" \
-      "$IMAGE_TAG" >/dev/null
+      "$RESOLVED_IMAGE_ID" >/dev/null
 
     started_image_id=$(docker inspect --format '{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)
     [[ "$started_image_id" == "$RESOLVED_IMAGE_ID" ]] \

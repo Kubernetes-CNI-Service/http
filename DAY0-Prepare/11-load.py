@@ -14998,12 +14998,16 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
     elif switch_scope in {"ib", "nvl"}:
         allowed_switch_types &= {switch_scope}
 
-    cand_by_key: dict[str, _dev_csv_mod.DeviceCsvRow] = {}
+    def _diff_scoped_key(dtype: str, hn: str) -> tuple[str, str, str]:
+        env_tag = "air" if dtype == "air" else "prod"
+        return (env_tag, device_identity.device_network_from_type(dtype), device_identity.short_key(hn))
+
+    cand_by_key: dict[tuple[str, str, str], _dev_csv_mod.DeviceCsvRow] = {}
     for row in csv_rows:
         dtype = str(row["type"]).casefold()
         if dtype not in allowed_switch_types:
             continue
-        cand_by_key[device_identity.short_key(str(row["hostname"]))] = row
+        cand_by_key[_diff_scoped_key(dtype, str(row["hostname"]))] = row
 
     rendered_map: dict[str, tuple[str, object]] = _render_candidate_yamls_readonly(  # type: ignore[assignment]
         project,
@@ -15022,7 +15026,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         except Exception:
             rel_doc = None
 
-    baseline_by_key: dict[str, dict[str, object]] = {}
+    baseline_by_key: dict[tuple[str, str, str], dict[str, object]] = {}
     if rel_doc is not None and isinstance(rel_doc.get("inventory"), list):
         for item in rel_doc["inventory"]:  # type: ignore[union-attr]
             if not isinstance(item, dict):
@@ -15031,7 +15035,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
             dtype = str(item.get("type") or "eth").casefold()
             if not hn or dtype not in allowed_switch_types:
                 continue
-            baseline_by_key[device_identity.short_key(hn)] = item
+            baseline_by_key[_diff_scoped_key(dtype, hn)] = item
 
     provisioned_evidence = _collect_provisioned_host_evidence(project)
 
@@ -15042,7 +15046,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
     provisioned_config_drifted: list[dict[str, object]] = []
 
     if rel_doc is None:
-        for skey, row in sorted(cand_by_key.items()):
+        for _dkey, row in sorted(cand_by_key.items()):
             added_devices.append({
                 "hostname": row["hostname"],
                 "type": row["type"],
@@ -15052,8 +15056,8 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 "identity_mode": row["identity_mode"],
             })
     else:
-        for skey, row in sorted(cand_by_key.items()):
-            old_item = baseline_by_key.get(skey)
+        for dkey, row in sorted(cand_by_key.items()):
+            old_item = baseline_by_key.get(dkey)
             if old_item is None:
                 added_devices.append({
                     "hostname": row["hostname"],
@@ -15099,7 +15103,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
             if not changed_sections:
                 continue
 
-            prov_src = provisioned_evidence.get(skey)
+            prov_src = provisioned_evidence.get(dkey[2])
             if prov_src is not None:
                 rec_drift: dict[str, object] = {
                     "hostname": row["hostname"],
@@ -15125,8 +15129,8 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                     "bond_mac_vxlan_impact": vxlan_impact,
                 })
 
-        for skey, old_item in sorted(baseline_by_key.items()):
-            if skey in cand_by_key:
+        for dkey, old_item in sorted(baseline_by_key.items()):
+            if dkey in cand_by_key:
                 continue
             old_mac = _normalized_mac(old_item.get("eth0_mac"))
             old_sn = str(old_item.get("sn") or "").strip().upper()

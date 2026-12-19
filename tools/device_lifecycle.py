@@ -80,6 +80,15 @@ _DHCP_HOST_OPEN_RE = re.compile(r"^\s*host\s+([A-Za-z0-9._-]+)\s*\{\s*$")
 _DHCP_HOST_NAME_OPT_RE = re.compile(r'option\s+host-name\s+"([^"]+)"\s*;')
 _DHCP_HW_ETH_RE = re.compile(r"hardware\s+ethernet\s+([0-9A-Fa-f:.-]+)\s*;")
 _DHCP_OPT61_SN_RE = re.compile(r'option\s+dhcp-client-identifier\s+"NVOS##([^"]+)"\s*;')
+_DHCP_FIXED_ADDR_RE = re.compile(r"fixed-address\s+([0-9.]+)\s*;")
+
+
+def _scoped_device_key(device_type: str, hostname: str) -> tuple[str, str, str]:
+    from tools import device_identity
+
+    dtype = str(device_type or "eth").strip().casefold()
+    env_tag = "air" if dtype == "air" else "prod"
+    return (env_tag, device_identity.device_network_from_type(dtype), device_identity.short_key(hostname))
 
 _SWITCH_STATUS_MOD_CACHE: Any = None
 
@@ -930,13 +939,19 @@ def _classify_identity_change(
     return "mode_c"
 
 
-def _find_open_journals_for_host(project_dir: Path, hostname: str) -> list[tuple[Path, dict[str, Any]]]:
+def _find_open_journals_for_host(
+    project_dir: Path,
+    hostname: str,
+    *,
+    device_type: str | None = None,
+) -> list[tuple[Path, dict[str, Any]]]:
     from tools import device_identity
 
     hist_root = project_dir / "99-output-ztp/replaced-history"
     if not hist_root.is_dir() or hist_root.is_symlink():
         return []
     target_skey = device_identity.short_key(hostname)
+    target_scoped = _scoped_device_key(device_type, hostname) if device_type else None
     matches: list[tuple[Path, dict[str, Any]]] = []
     for jpath in sorted(hist_root.glob("*/replace-journal.json")):
         if jpath.is_symlink() or not jpath.is_file():
@@ -948,7 +963,16 @@ def _find_open_journals_for_host(project_dir: Path, hostname: str) -> list[tuple
         if not isinstance(doc, dict):
             continue
         jh = str(doc.get("hostname") or "").strip()
-        if not jh or device_identity.short_key(jh) != target_skey:
+        if not jh:
+            continue
+        if target_scoped is not None:
+            j_type = str(doc.get("device_type") or "").strip().casefold()
+            if j_type:
+                if _scoped_device_key(j_type, jh) != target_scoped:
+                    continue
+            elif jh.casefold() != hostname.casefold():
+                continue
+        elif device_identity.short_key(jh) != target_skey:
             continue
         if str(doc.get("status") or "") in TERMINAL_JOURNAL_STATUSES:
             continue
@@ -1135,12 +1159,25 @@ def _update_dhcp_hosts_file_for_plan(
     raw_text = hosts_path.read_text(encoding="utf-8") if hosts_path.is_file() else "##### Generated\n\n"
 
     target_skey = device_identity.short_key(plan.hostname)
-    default_label = plan.hostname if plan.dhcp_family == "eth" else f"{plan.hostname}-eth0"
-    should_declare = bool(plan.new_mac or (plan.new_sn and plan.dhcp_family in {"ib", "nvl"}))
+    eth1_ip_clean = str(getattr(plan.dev_row, "eth1_ip", "") or "").strip()
+    if eth1_ip_clean.casefold() in {"na", "n/a", "-"}:
+        eth1_ip_clean = ""
+
+    should_declare_eth0 = bool(plan.new_mac or (plan.new_sn and plan.dhcp_family in {"ib", "nvl"}))
+    should_declare_eth1 = bool(plan.new_eth1_mac and eth1_ip_clean)
+
+    default_eth0_label = (
+        f"{plan.hostname}-eth0"
+        if (plan.dhcp_family in {"ib", "nvl"} or should_declare_eth1)
+        else plan.hostname
+    )
+    default_eth1_label = f"{plan.hostname}-eth1"
 
     src_lines = raw_text.splitlines(keepends=True)
     out_chunks: list[str] = []
-    replaced_block = False
+    replaced_eth0 = False
+    replaced_eth1 = False
+    last_eth0_chunk_idx: int | None = None
     idx = 0
     total = len(src_lines)
 
@@ -1165,20 +1202,42 @@ def _update_dhcp_hosts_file_for_plan(
         m_hn = _DHCP_HOST_NAME_OPT_RE.search(block_text)
         m_mac = _DHCP_HW_ETH_RE.search(block_text)
         m_sn = _DHCP_OPT61_SN_RE.search(block_text)
+        m_ip = _DHCP_FIXED_ADDR_RE.search(block_text)
+        block_mac = _normalize_mac_quiet(m_mac.group(1)) if m_mac else ""
+        block_sn = _normalize_sn_quiet(m_sn.group(1)) if m_sn else ""
+        block_ip = m_ip.group(1).strip() if m_ip else ""
 
         matches_target = False
-        if m_hn and device_identity.short_key(m_hn.group(1)) == target_skey:
+        if m_hn and (
+            m_hn.group(1).strip().casefold() == plan.hostname.casefold()
+            or device_identity.short_key(m_hn.group(1)) == target_skey
+        ):
             matches_target = True
-        elif block_label.casefold() in {plan.hostname.casefold(), f"{plan.hostname}-eth0".casefold()}:
+        elif block_label.casefold() in {
+            plan.hostname.casefold(),
+            f"{plan.hostname}-eth0".casefold(),
+            f"{plan.hostname}-eth1".casefold(),
+            f"{plan.dhcp_family}-{plan.hostname}-eth0".casefold(),
+            f"{plan.dhcp_family}-{plan.hostname}-eth1".casefold(),
+        }:
             matches_target = True
-        elif plan.old_mac and m_mac and _normalize_mac_quiet(m_mac.group(1)) == plan.old_mac:
+        elif plan.old_mac and block_mac == plan.old_mac:
             matches_target = True
-        elif plan.old_sn and m_sn and _normalize_sn_quiet(m_sn.group(1)) == plan.old_sn:
+        elif plan.old_eth1_mac and block_mac == plan.old_eth1_mac:
+            matches_target = True
+        elif plan.old_sn and block_sn == plan.old_sn:
             matches_target = True
 
         if not matches_target:
             out_chunks.append(block_text)
             continue
+
+        # Classify interface (`eth1` vs `eth0`) without merging or dropping the second NIC (`FB11-L2`)
+        is_eth1_block = bool(
+            block_label.casefold().endswith("-eth1")
+            or (plan.old_eth1_mac and block_mac == plan.old_eth1_mac)
+            or (eth1_ip_clean and block_ip == eth1_ip_clean and block_ip != plan.dev_row.eth0_ip)
+        )
 
         # Preserve vendor provision URL clauses if present (excluding identity/ip/host-name/old-sn-bootfile)
         preserved_extras: list[str] = []
@@ -1200,34 +1259,67 @@ def _update_dhcp_hosts_file_for_plan(
                 or s_iln.startswith("option dhcp-client-identifier ")
                 or s_iln.startswith("fixed-address ")
                 or s_iln.startswith("option host-name ")
-                or (s_iln.startswith("option bootfile-name ") and plan.new_mac)
+                or (s_iln.startswith("option bootfile-name ") and (plan.new_mac or is_eth1_block))
             ):
                 continue
             if s_iln:
                 preserved_extras.append(iln)
 
-        if should_declare and not replaced_block:
-            out_chunks.append(
-                _format_dhcp_host_block(
-                    label=block_label or default_label,
-                    hostname=plan.hostname,
-                    dhcp_family=plan.dhcp_family,
-                    eth0_ip=plan.dev_row.eth0_ip,
-                    new_mac=plan.new_mac,
-                    new_sn=plan.new_sn,
-                    nvos_bootfile_url=nvos_bootfile_url,
-                    preserved_extra_lines=preserved_extras,
+        if is_eth1_block:
+            if should_declare_eth1 and not replaced_eth1:
+                out_chunks.append(
+                    _format_dhcp_host_block(
+                        label=block_label or default_eth1_label,
+                        hostname=plan.hostname,
+                        dhcp_family=plan.dhcp_family,
+                        eth0_ip=eth1_ip_clean,
+                        new_mac=plan.new_eth1_mac,
+                        new_sn="",
+                        nvos_bootfile_url="",
+                        preserved_extra_lines=preserved_extras,
+                    )
                 )
-            )
-            replaced_block = True
+                replaced_eth1 = True
+            else:
+                if idx < total and src_lines[idx].strip() == "":
+                    idx += 1
         else:
-            # Drop duplicate or undeclared block and trailing blank line if any
-            if idx < total and src_lines[idx].strip() == "":
-                idx += 1
+            if should_declare_eth0 and not replaced_eth0:
+                out_chunks.append(
+                    _format_dhcp_host_block(
+                        label=block_label or default_eth0_label,
+                        hostname=plan.hostname,
+                        dhcp_family=plan.dhcp_family,
+                        eth0_ip=plan.dev_row.eth0_ip,
+                        new_mac=plan.new_mac,
+                        new_sn=plan.new_sn,
+                        nvos_bootfile_url=nvos_bootfile_url,
+                        preserved_extra_lines=preserved_extras,
+                    )
+                )
+                last_eth0_chunk_idx = len(out_chunks) - 1
+                replaced_eth0 = True
+            else:
+                if idx < total and src_lines[idx].strip() == "":
+                    idx += 1
 
-    if should_declare and not replaced_block:
-        new_block = _format_dhcp_host_block(
-            label=default_label,
+    def _insert_new_host_block(block_str: str, *, after_chunk_idx: int | None = None) -> int:
+        if after_chunk_idx is not None and 0 <= after_chunk_idx < len(out_chunks):
+            ins_pos = after_chunk_idx + 1
+            out_chunks.insert(ins_pos, "\n" + block_str)
+            return ins_pos
+        for pos in range(len(out_chunks) - 1, -1, -1):
+            if out_chunks[pos].startswith("##### Production ") and "entries" in out_chunks[pos]:
+                out_chunks.insert(pos, block_str + "\n")
+                return pos
+        if out_chunks and not out_chunks[-1].endswith("\n"):
+            out_chunks[-1] += "\n"
+        out_chunks.append("\n" + block_str)
+        return len(out_chunks) - 1
+
+    if should_declare_eth0 and not replaced_eth0:
+        new_eth0_block = _format_dhcp_host_block(
+            label=default_eth0_label,
             hostname=plan.hostname,
             dhcp_family=plan.dhcp_family,
             eth0_ip=plan.dev_row.eth0_ip,
@@ -1235,17 +1327,29 @@ def _update_dhcp_hosts_file_for_plan(
             new_sn=plan.new_sn,
             nvos_bootfile_url=nvos_bootfile_url,
         )
-        # Insert before trailing summary comment `##### Production ...` if present, else append
-        inserted = False
-        for pos in range(len(out_chunks) - 1, -1, -1):
-            if out_chunks[pos].startswith("##### Production ") and "entries" in out_chunks[pos]:
-                out_chunks.insert(pos, new_block + "\n")
-                inserted = True
-                break
-        if not inserted:
-            if out_chunks and not out_chunks[-1].endswith("\n"):
-                out_chunks[-1] += "\n"
-            out_chunks.append("\n" + new_block)
+        last_eth0_chunk_idx = _insert_new_host_block(new_eth0_block)
+
+    if should_declare_eth1 and not replaced_eth1:
+        new_eth1_block = _format_dhcp_host_block(
+            label=default_eth1_label,
+            hostname=plan.hostname,
+            dhcp_family=plan.dhcp_family,
+            eth0_ip=eth1_ip_clean,
+            new_mac=plan.new_eth1_mac,
+            new_sn="",
+            nvos_bootfile_url="",
+        )
+        _insert_new_host_block(new_eth1_block, after_chunk_idx=last_eth0_chunk_idx)
+
+    # Recompute `##### Production N entries; AIR M entries` summary line if present
+    decl_count = sum(1 for ln in "".join(out_chunks).splitlines() if _DHCP_HOST_OPEN_RE.match(ln))
+    for pos in range(len(out_chunks) - 1, -1, -1):
+        if out_chunks[pos].startswith("##### Production ") and "entries;" in out_chunks[pos]:
+            m_air = re.search(r";\s*AIR\s+(\d+)\s+entries", out_chunks[pos])
+            air_n = int(m_air.group(1)) if m_air else 0
+            prod_n = max(0, decl_count - air_n)
+            out_chunks[pos] = f"##### Production {prod_n} entries; AIR {air_n} entries\n"
+            break
 
     updated_text = "".join(out_chunks)
     _atomic_write_bytes(hosts_path, updated_text.encode("utf-8"), mode=0o644)
@@ -1285,13 +1389,19 @@ def _refresh_dhcp_manifest(dhcp_dir: Path, *, new_dhcp_rel_id: str, plans: Seque
 
     devs_list = mf_doc.get("devices")
     if isinstance(devs_list, list):
-        plans_by_skey = {device_identity.short_key(p.hostname): p for p in plans}
+        plans_by_scoped = {_scoped_device_key(p.dev_row.type, p.hostname): p for p in plans}
+        seen_eth1_for_plan: set[tuple[str, str, str]] = set()
+        new_devs_list: list[Any] = []
         for dev_item in devs_list:
             if not isinstance(dev_item, dict):
+                new_devs_list.append(dev_item)
                 continue
             dh = str(dev_item.get("hostname") or "").strip()
-            matched_p = plans_by_skey.get(device_identity.short_key(dh)) if dh else None
+            dtype = str(dev_item.get("type") or "eth").strip().casefold()
+            skey_Scoped = _scoped_device_key(dtype, dh) if dh else None
+            matched_p = plans_by_scoped.get(skey_Scoped) if skey_Scoped is not None else None
             if matched_p is None:
+                new_devs_list.append(dev_item)
                 continue
             iface = str(dev_item.get("interface") or "eth0").strip().casefold()
             if iface == "eth0":
@@ -1303,6 +1413,37 @@ def _refresh_dhcp_manifest(dhcp_dir: Path, *, new_dhcp_rel_id: str, plans: Seque
                 dev_item["identity_state"] = (
                     "identified" if (matched_p.new_mac or matched_p.new_sn) else "identity_pending"
                 )
+                new_devs_list.append(dev_item)
+            elif iface == "eth1":
+                eth1_ip_val = str(getattr(matched_p.dev_row, "eth1_ip", "") or "").strip()
+                if matched_p.new_eth1_mac and eth1_ip_val and eth1_ip_val.casefold() not in {"na", "n/a", "-"}:
+                    dev_item["mac"] = matched_p.new_eth1_mac
+                    dev_item["identity_state"] = "identified"
+                    new_devs_list.append(dev_item)
+                    if skey_Scoped is not None:
+                        seen_eth1_for_plan.add(skey_Scoped)
+                # else: eth1 MAC was removed -> omit stale eth1 manifest entry
+            else:
+                new_devs_list.append(dev_item)
+
+        for skey_Scoped, mp in plans_by_scoped.items():
+            eth1_ip_val = str(getattr(mp.dev_row, "eth1_ip", "") or "").strip()
+            if (
+                skey_Scoped not in seen_eth1_for_plan
+                and mp.new_eth1_mac
+                and eth1_ip_val
+                and eth1_ip_val.casefold() not in {"na", "n/a", "-"}
+            ):
+                new_devs_list.append({
+                    "hostname": mp.hostname,
+                    "identity_state": "identified",
+                    "interface": "eth1",
+                    "ip": eth1_ip_val,
+                    "mac": mp.new_eth1_mac,
+                    "sn": None,
+                    "type": mp.dev_row.type,
+                })
+        mf_doc["devices"] = new_devs_list
 
     _atomic_write_json(mf_path, mf_doc, mode=0o644)
     return mf_path
@@ -1353,16 +1494,7 @@ def _execute_step1_publish_mappings(
                         spx_payload = old_spx.read_bytes()
                         break
 
-            id_doc = {
-                "apply_mode": p.apply_mode,
-                "expected_mac": p.new_mac,
-                "expected_sn": p.new_sn,
-                "generation": new_child_gen,
-                "hostname": p.hostname,
-                "schema_version": 1,
-                "yaml_sha256": ysha,
-            }
-
+            eth1_stem = p.new_eth1_mac.replace(":", "").lower() if p.new_eth1_mac else ""
             for nst in new_stems:
                 _atomic_symlink(rel_dir / f"{nst}.yaml", f"{p.hostname}.yaml")
                 if family == "cumulus":
@@ -1372,6 +1504,16 @@ def _execute_step1_publish_mappings(
                         _atomic_write_bytes(spx_path, spx_payload, mode=0o644)
                     elif os.path.lexists(spx_path):
                         os.unlink(spx_path)
+                stem_exp_mac = p.new_eth1_mac if (eth1_stem and nst == eth1_stem) else p.new_mac
+                id_doc = {
+                    "apply_mode": p.apply_mode,
+                    "expected_mac": stem_exp_mac,
+                    "expected_sn": p.new_sn,
+                    "generation": new_child_gen,
+                    "hostname": p.hostname,
+                    "schema_version": 1,
+                    "yaml_sha256": ysha,
+                }
                 _atomic_write_json(rel_dir / f"{nst}.id", id_doc, mode=0o644, compact_ascii=True)
                 new_stems_written.add(nst)
 
@@ -1415,14 +1557,19 @@ def _execute_step1_publish_mappings(
             mf_doc = json.loads(mf_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
             if isinstance(mf_doc, dict):
                 mf_doc["release_id"] = new_child_gen
-                fam_by_skey = {device_identity.short_key(p.hostname): p for p in fam_plans}
+                fam_by_exact = {p.hostname.casefold(): p for p in fam_plans}
+                fam_by_scoped = {_scoped_device_key(p.dev_row.type, p.hostname): p for p in fam_plans}
                 devs = mf_doc.get("devices")
                 if isinstance(devs, list):
                     for ditem in devs:
                         if not isinstance(ditem, dict):
                             continue
                         dh = str(ditem.get("hostname") or "").strip()
-                        mp = fam_by_skey.get(device_identity.short_key(dh)) if dh else None
+                        if not dh:
+                            continue
+                        mp = fam_by_exact.get(dh.casefold())
+                        if mp is None and ditem.get("type"):
+                            mp = fam_by_scoped.get(_scoped_device_key(str(ditem["type"]), dh))
                         if mp is None:
                             continue
                         mac_list = [m for m in (mp.new_mac, mp.new_eth1_mac) if m]
@@ -1474,14 +1621,18 @@ def _execute_step1_publish_mappings(
     parent_updated["inputs"] = inputs_map
 
     inv_list = list(parent_updated.get("inventory") or [])
-    plans_by_skey = {device_identity.short_key(p.hostname): p for p in plans}
+    plans_by_scoped = {_scoped_device_key(p.dev_row.type, p.hostname): p for p in plans}
+    matched_counts: dict[tuple[str, str, str], int] = {k: 0 for k in plans_by_scoped}
     for idx, inv_item in enumerate(inv_list):
         if not isinstance(inv_item, Mapping):
             continue
         ih = str(inv_item.get("hostname") or "").strip()
-        mp = plans_by_skey.get(device_identity.short_key(ih)) if ih else None
+        itype = str(inv_item.get("type") or "eth").strip().casefold()
+        isk = _scoped_device_key(itype, ih) if ih else None
+        mp = plans_by_scoped.get(isk) if isk is not None else None
         if mp is None:
             continue
+        matched_counts[isk] = matched_counts.get(isk, 0) + 1
         updated_inv = dict(inv_item)
         updated_inv["eth0_mac"] = mp.new_mac or None
         updated_inv["eth1_mac"] = mp.new_eth1_mac or None
@@ -1490,9 +1641,14 @@ def _execute_step1_publish_mappings(
         else:
             updated_inv.pop("sn", None)
         updated_inv["identity_state"] = (
-            "managed" if (mp.new_mac or mp.new_sn) else "identity_pending"
+            "managed" if (mp.new_mac or mp.new_eth1_mac or mp.new_sn) else "identity_pending"
         )
         inv_list[idx] = updated_inv
+    for sk_key, cnt in matched_counts.items():
+        if cnt != 1:
+            raise DeviceLifecycleError(
+                f"{plans_by_scoped[sk_key].hostname}: current-release.json inventory 匹配数量异常 (expected=1, actual={cnt})"
+            )
     parent_updated["inventory"] = inv_list
 
     _atomic_write_json(project_dir / "99-output-ztp/current-release.json", parent_updated, mode=0o644)
@@ -1531,6 +1687,7 @@ def _verify_step1_postconditions(
                     f"{plan.hostname}: Step 1 复核失败——旧身份文件未清除：{retired}{ext}"
                 )
 
+    eth1_stem = plan.new_eth1_mac.replace(":", "").lower() if plan.new_eth1_mac else ""
     for nst in sorted(new_stems):
         ylink = rel_dir / f"{nst}.yaml"
         if not ylink.is_symlink() or os.readlink(ylink) != f"{plan.hostname}.yaml":
@@ -1539,11 +1696,12 @@ def _verify_step1_postconditions(
         if not id_path.is_file() or id_path.is_symlink():
             raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——新 .id 缺失：{id_path}")
         id_doc = json.loads(id_path.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+        expected_stem_mac = plan.new_eth1_mac if (eth1_stem and nst == eth1_stem) else plan.new_mac
         if (
             not isinstance(id_doc, Mapping)
             or id_doc.get("generation") != rel_gen
             or id_doc.get("hostname") != plan.hostname
-            or id_doc.get("expected_mac") != plan.new_mac
+            or id_doc.get("expected_mac") != expected_stem_mac
             or id_doc.get("expected_sn") != plan.new_sn
             or id_doc.get("yaml_sha256") != actual_yaml_sha
             or id_doc.get("apply_mode") != plan.apply_mode
@@ -1568,12 +1726,21 @@ def _verify_step1_postconditions(
     dhcp_hosts = project_dir / f"99-output-dhcp/dhcpd_{plan.dhcp_family}.hosts"
     if dhcp_hosts.is_file():
         dtxt = dhcp_hosts.read_text(encoding="utf-8")
-        if plan.old_mac and plan.old_mac != plan.new_mac and plan.old_mac in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 MAC {plan.old_mac}")
+        new_macs_set = {m for m in (plan.new_mac, plan.new_eth1_mac) if m}
+        if plan.old_mac and plan.old_mac not in new_macs_set and plan.old_mac in dtxt:
+            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 eth0 MAC {plan.old_mac}")
+        if plan.old_eth1_mac and plan.old_eth1_mac not in new_macs_set and plan.old_eth1_mac in dtxt:
+            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 eth1 MAC {plan.old_eth1_mac}")
         if plan.old_sn and plan.old_sn != plan.new_sn and f"NVOS##{plan.old_sn}" in dtxt:
             raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 仍残留旧 SN {plan.old_sn}")
         if plan.new_mac and plan.new_mac not in dtxt:
-            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 未写入新 MAC {plan.new_mac}")
+            raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 未写入新 eth0 MAC {plan.new_mac}")
+        eth1_ip_chk = str(getattr(plan.dev_row, "eth1_ip", "") or "").strip()
+        if plan.new_eth1_mac and eth1_ip_chk and eth1_ip_chk.casefold() not in {"na", "n/a", "-"}:
+            if plan.new_eth1_mac not in dtxt or eth1_ip_chk not in dtxt:
+                raise DeviceLifecycleError(
+                    f"{plan.hostname}: Step 1 复核失败——DHCP 未完整写入新 eth1 ({eth1_ip_chk} / {plan.new_eth1_mac})"
+                )
         if not plan.new_mac and plan.new_sn and plan.dhcp_family in {"ib", "nvl"} and f"NVOS##{plan.new_sn}" not in dtxt:
             raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——DHCP 未写入新 SN {plan.new_sn}")
 
@@ -1583,15 +1750,23 @@ def _verify_step1_postconditions(
     )
     if not isinstance(cur_rel, Mapping) or (cur_rel.get("inputs") or {}).get("devices") != target_csv_sha256:
         raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——current-release.json 输入摘要未同步")
-    target_skey = device_identity.short_key(plan.hostname)
+    target_scoped = _scoped_device_key(plan.dev_row.type, plan.hostname)
     matched_inv = [
-        item for item in (cur_rel.get("inventory") or [])
-        if isinstance(item, Mapping) and device_identity.short_key(str(item.get("hostname") or "")) == target_skey
+        item
+        for item in (cur_rel.get("inventory") or [])
+        if isinstance(item, Mapping)
+        and _scoped_device_key(str(item.get("type") or "eth"), str(item.get("hostname") or "")) == target_scoped
     ]
-    if not matched_inv:
-        raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——current-release.json 缺少设备条目")
+    if len(matched_inv) != 1:
+        raise DeviceLifecycleError(
+            f"{plan.hostname}: Step 1 复核失败——current-release.json 设备条目数量异常 ({len(matched_inv)})"
+        )
     inv0 = matched_inv[0]
-    if (inv0.get("eth0_mac") or "") != plan.new_mac or (inv0.get("sn") or "") != plan.new_sn:
+    if (
+        (inv0.get("eth0_mac") or "") != plan.new_mac
+        or (inv0.get("eth1_mac") or "") != plan.new_eth1_mac
+        or (inv0.get("sn") or "") != plan.new_sn
+    ):
         raise DeviceLifecycleError(f"{plan.hostname}: Step 1 复核失败——current-release.json 设备身份未更新")
 
 
@@ -2090,20 +2265,24 @@ def _build_initial_journal_doc(
         "mode": plan.mode,
         "reset_state": bool(reset_state),
         "old_mac": plan.old_mac,
+        "old_eth1_mac": plan.old_eth1_mac,
         "old_sn": plan.old_sn,
         "old_gen": plan.old_gen,
         "original": {
             "old_mac": plan.old_mac,
+            "old_eth1_mac": plan.old_eth1_mac,
             "old_sn": plan.old_sn,
             "old_gen": plan.old_gen,
         },
         "new_mac": plan.new_mac,
+        "new_eth1_mac": plan.new_eth1_mac,
         "new_sn": plan.new_sn,
         "target_csv_sha256": target_csv_sha256,
         "target_release_id": target_release_id,
         "effective_at": eff_iso,
         "target": {
             "new_mac": plan.new_mac,
+            "new_eth1_mac": plan.new_eth1_mac,
             "new_sn": plan.new_sn,
             "target_csv_sha256": target_csv_sha256,
             "target_release_id": target_release_id,
@@ -2221,6 +2400,16 @@ def _prepare_and_validate_plans(
     if not selected_names:
         raise DeviceLifecycleError(f"--devices {devices_expr!r} 未匹配任何可换机交换机")
 
+    # Reject ambiguous bare short-name selectors that match multiple networks (`FB11-L1`)
+    for raw_tok in (t.strip() for t in devices_expr.split(",") if t.strip()):
+        if "." not in raw_tok and "[" not in raw_tok:
+            sub_sel = hostname_ranges.parse_selector(raw_tok, option="--devices", allow_all=False)
+            sub_matches = hostname_ranges.select(sub_sel, list(eligible_by_host.keys()))
+            if len({(eligible_by_host[m].type == "air", eligible_by_host[m].network) for m in sub_matches}) > 1:
+                raise DeviceLifecycleError(
+                    f"歧义短名选择器 {raw_tok!r} 同时命中多网络/环境设备 {sub_matches!r}；请使用完整主机名（FQDN）明确指定"
+                )
+
     cur_rel_path = project_dir / "99-output-ztp/current-release.json"
     if not cur_rel_path.is_file() or cur_rel_path.is_symlink():
         raise DeviceLifecycleError(f"缺少已发布清单 {cur_rel_path}（请先运行 DAY0-Prepare/11-load.py）")
@@ -2231,10 +2420,11 @@ def _prepare_and_validate_plans(
     if not isinstance(parent_doc, dict):
         raise DeviceLifecycleError("current-release.json 顶层必须是 JSON object")
 
-    old_inv_by_skey: dict[str, Mapping[str, Any]] = {}
+    old_inv_by_scoped: dict[tuple[str, str, str], Mapping[str, Any]] = {}
     for item in parent_doc.get("inventory") or []:
         if isinstance(item, Mapping) and item.get("hostname"):
-            old_inv_by_skey[device_identity.short_key(str(item["hostname"]))] = item
+            itype = str(item.get("type") or "eth").strip().casefold()
+            old_inv_by_scoped[_scoped_device_key(itype, str(item["hostname"]))] = item
 
     aliases = device_identity.read_device_aliases(
         project_dir / device_identity.DEVICE_ALIASES_FILENAME,
@@ -2243,14 +2433,38 @@ def _prepare_and_validate_plans(
         strict_header=False,
     )
 
-    selected_skeys = {device_identity.short_key(h) for h in selected_names}
+    selected_scoped_keys = {_scoped_device_key(eligible_by_host[h].type, h) for h in selected_names}
+    eligible_by_scoped = {_scoped_device_key(r.type, r.hostname): r for r in eligible_rows}
 
-    # Check conflicts against non-selected hosts in `current-release.json`
-    for skey_other, inv_other in old_inv_by_skey.items():
-        if skey_other in selected_skeys:
+    # `FB11-L6`: Reject partial `--replace-device` when unselected switches in `02-devices_config.csv`
+    # were added, removed, or also modified their hardware identities!
+    for sk_row, r_unsel in eligible_by_scoped.items():
+        if sk_row in selected_scoped_keys:
+            continue
+        old_u = old_inv_by_scoped.get(sk_row)
+        if old_u is None:
+            raise DeviceLifecycleError(
+                f"检测到未选中的新增设备 {r_unsel.hostname!r}；--replace-device 不可替代整表新增发布，请先执行 DAY0-Prepare/11-load.py"
+            )
+        if (
+            _normalize_mac_quiet(old_u.get("eth0_mac")) != r_unsel.eth0_mac
+            or _normalize_mac_quiet(old_u.get("eth1_mac")) != r_unsel.eth1_mac
+            or _normalize_sn_quiet(old_u.get("sn")) != r_unsel.sn
+        ):
+            raise DeviceLifecycleError(
+                f"检测到未选中设备 {r_unsel.hostname!r} 在 02-devices_config.csv 中也存在未发布的身份变更；"
+                "请将其一并加入 --devices 或执行完整 DAY0-Prepare/11-load.py，禁止部分换机冒充整表已同步"
+            )
+
+    for sk_old, inv_other in old_inv_by_scoped.items():
+        if sk_old in selected_scoped_keys:
             continue
         other_host = str(inv_other.get("hostname") or "")
-        other_type = str(inv_other.get("type") or "")
+        other_type = str(inv_other.get("type") or "eth").strip().casefold()
+        if other_type in REPLACEABLE_SWITCH_TYPES and sk_old not in eligible_by_scoped:
+            raise DeviceLifecycleError(
+                f"检测到已发布设备 {other_host!r} 从 02-devices_config.csv 中移除；删减设备请执行完整 DAY0-Prepare/11-load.py"
+            )
         for mf in ("eth0_mac", "eth1_mac"):
             om = _normalize_mac_quiet(inv_other.get(mf))
             if om:
@@ -2270,28 +2484,99 @@ def _prepare_and_validate_plans(
                     )
 
     jump_rows = [
-        r for r in all_rows
-        if r.type == "eth_jump" and device_identity.short_key(r.hostname) not in selected_skeys
+        r
+        for r in all_rows
+        if r.type == "eth_jump" and _scoped_device_key(r.type, r.hostname) not in selected_scoped_keys
     ]
+
+    # Load DHCP manifest / hosts IP map for `FB11-L6` non-identity IP drift check on selected devices
+    dhcp_dir = project_dir / "99-output-dhcp"
+    dhcp_mf_ips: dict[tuple[str, str, str, str], str] = {}
+    dhcp_mf_file = dhcp_dir / "dhcp-release-manifest.json"
+    if dhcp_mf_file.is_file() and not dhcp_mf_file.is_symlink():
+        try:
+            dmf = json.loads(dhcp_mf_file.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
+            if isinstance(dmf, Mapping) and isinstance(dmf.get("devices"), list):
+                for ditem in dmf["devices"]:
+                    if isinstance(ditem, Mapping) and ditem.get("hostname") and ditem.get("ip"):
+                        dt_s = str(ditem.get("type") or "eth").strip().casefold()
+                        dsk = _scoped_device_key(dt_s, str(ditem["hostname"]))
+                        dif = str(ditem.get("interface") or "eth0").strip().casefold()
+                        dhcp_mf_ips[(*dsk, dif)] = str(ditem["ip"]).strip()
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
 
     plans: list[_DeviceReplacePlan] = []
     for host in selected_names:
         row = eligible_by_host[host]
-        skey = device_identity.short_key(host)
+        row_scoped = _scoped_device_key(row.type, host)
         family = "cumulus" if row.type in CUMULUS_SWITCH_TYPES else "nvos"
         dhcp_family = "eth" if family == "cumulus" else ("nvl" if row.type == "nvl" else "ib")
         rel_dir, cur_child_gen = _resolve_child_release_dir(project_dir, parent_doc, family)
 
-        old_inv = old_inv_by_skey.get(skey, {})
+        old_inv = old_inv_by_scoped.get(row_scoped)
+        if old_inv is None:
+            raise DeviceLifecycleError(
+                f"{host}: 未在 current-release.json 中找到同网络已发布记录；新增设备请先运行 DAY0-Prepare/11-load.py"
+            )
         rel_old_mac = _normalize_mac_quiet(old_inv.get("eth0_mac"))
         rel_old_eth1_mac = _normalize_mac_quiet(old_inv.get("eth1_mac"))
         rel_old_sn = _normalize_sn_quiet(old_inv.get("sn"))
+
+        # `FB11-L6`: Reject management IP changes on selected devices (`--replace-device` does not re-render YAML)
+        cur_ip0 = str(row.eth0_ip or "").split("/", 1)[0].strip()
+        cur_ip1 = str(getattr(row, "eth1_ip", "") or "").split("/", 1)[0].strip()
+        if cur_ip1.casefold() in {"na", "n/a", "-"}:
+            cur_ip1 = ""
+        mf_ip0 = dhcp_mf_ips.get((*row_scoped, "eth0"))
+        if mf_ip0 and cur_ip0 and mf_ip0 != cur_ip0:
+            raise DeviceLifecycleError(
+                f"{host}: 检测到管理地址 eth0_ip 变更 ({mf_ip0} -> {cur_ip0})；"
+                "--replace-device 仅更新硬件身份 (MAC/SN) 而不重渲染 YAML，修改 IP/网络参数请执行完整 DAY0-Prepare/11-load.py"
+            )
+        mf_ip1 = dhcp_mf_ips.get((*row_scoped, "eth1"))
+        if mf_ip1 and cur_ip1 and mf_ip1 != cur_ip1:
+            raise DeviceLifecycleError(
+                f"{host}: 检测到管理地址 eth1_ip 变更 ({mf_ip1} -> {cur_ip1})；"
+                "修改 IP/网络参数请执行完整 DAY0-Prepare/11-load.py"
+            )
+        dhcp_hosts_p = dhcp_dir / f"dhcpd_{dhcp_family}.hosts"
+        if dhcp_hosts_p.is_file() and not dhcp_hosts_p.is_symlink():
+            h_lines = dhcp_hosts_p.read_text(encoding="utf-8", errors="replace").splitlines()
+            h_idx = 0
+            while h_idx < len(h_lines):
+                mo = _DHCP_HOST_OPEN_RE.match(h_lines[h_idx])
+                if mo is None:
+                    h_idx += 1
+                    continue
+                blbl = mo.group(1)
+                blk = [h_lines[h_idx]]
+                bd = h_lines[h_idx].count("{") - h_lines[h_idx].count("}")
+                h_idx += 1
+                while h_idx < len(h_lines) and bd > 0:
+                    blk.append(h_lines[h_idx])
+                    bd += h_lines[h_idx].count("{") - h_lines[h_idx].count("}")
+                    h_idx += 1
+                btxt = "\n".join(blk)
+                mhn = _DHCP_HOST_NAME_OPT_RE.search(btxt)
+                mip = _DHCP_FIXED_ADDR_RE.search(btxt)
+                if mhn and mip and mhn.group(1).strip().casefold() == host.casefold():
+                    bip = mip.group(1).strip()
+                    if blbl.casefold().endswith("-eth1"):
+                        if cur_ip1 and bip != cur_ip1:
+                            raise DeviceLifecycleError(
+                                f"{host}: 检测到 eth1_ip 变更 ({bip} -> {cur_ip1})；请执行完整 DAY0-Prepare/11-load.py"
+                            )
+                    elif cur_ip0 and bip != cur_ip0:
+                        raise DeviceLifecycleError(
+                            f"{host}: 检测到 eth0_ip 变更 ({bip} -> {cur_ip0})；请执行完整 DAY0-Prepare/11-load.py"
+                        )
 
         new_mac = row.eth0_mac
         new_eth1_mac = row.eth1_mac
         new_sn = row.sn
 
-        open_journals = _find_open_journals_for_host(project_dir, host)
+        open_journals = _find_open_journals_for_host(project_dir, host, device_type=row.type)
         resume_jpath: Path | None = None
         resume_jdoc: dict[str, Any] | None = None
         supersede_list: list[tuple[Path, dict[str, Any]]] = []
@@ -2302,16 +2587,24 @@ def _prepare_and_validate_plans(
         eff_old_gen = cur_child_gen
 
         if open_journals:
-            # Check newest open journal against current CSV `(new_mac, new_sn)` (`FB10-D4`)
+            # Check newest open journal against current CSV `(new_mac, new_eth1_mac, new_sn)` (`FB10-D4`)
             for jp, jd in open_journals[:-1]:
                 supersede_list.append((jp, jd))
             latest_jp, latest_jd = open_journals[-1]
             j_target_mac = _normalize_mac_quiet(latest_jd.get("new_mac"))
+            j_target_eth1_mac = _normalize_mac_quiet(latest_jd.get("new_eth1_mac"))
             j_target_sn = _normalize_sn_quiet(latest_jd.get("new_sn"))
-            if j_target_mac == new_mac and j_target_sn == new_sn:
+            eth1_matches_journal = (
+                (j_target_eth1_mac == new_eth1_mac)
+                if "new_eth1_mac" in latest_jd
+                else True
+            )
+            if j_target_mac == new_mac and j_target_sn == new_sn and eth1_matches_journal:
                 resume_jpath = latest_jp
                 resume_jdoc = latest_jd
                 eff_old_mac = _normalize_mac_quiet(latest_jd.get("old_mac"))
+                if "old_eth1_mac" in latest_jd:
+                    eff_old_eth1_mac = _normalize_mac_quiet(latest_jd.get("old_eth1_mac"))
                 eff_old_sn = _normalize_sn_quiet(latest_jd.get("old_sn"))
                 eff_old_gen = str(latest_jd.get("old_gen") or cur_child_gen)
             else:
@@ -2319,6 +2612,8 @@ def _prepare_and_validate_plans(
                 supersede_list.append((latest_jp, latest_jd))
                 if latest_jd.get("published_mapping"):
                     eff_old_mac = j_target_mac
+                    if "new_eth1_mac" in latest_jd:
+                        eff_old_eth1_mac = j_target_eth1_mac
                     eff_old_sn = j_target_sn
 
         endpoints = _device_endpoints_for_known_hosts(row, aliases)
@@ -2405,6 +2700,68 @@ def _confirm_apply_interactive(plans: Sequence[_DeviceReplacePlan], *, as_json: 
     return ans in {"y", "yes"}
 
 
+def _dhcp_enabled_in_global(global_doc: Mapping[str, Any], parent_doc: Mapping[str, Any]) -> bool:
+    if str(parent_doc.get("dhcp_status") or "").strip().casefold() == "disabled":
+        return False
+    common = global_doc.get("common")
+    mgmt = common.get("mgmt") if isinstance(common, Mapping) else None
+    dhcp_blk = mgmt.get("dhcp-server") if isinstance(mgmt, Mapping) else None
+    if isinstance(dhcp_blk, Mapping):
+        st = str(dhcp_blk.get("status") or "").strip().casefold()
+        if st == "disabled":
+            return False
+        if st == "enabled":
+            return True
+    return str(parent_doc.get("dhcp_status") or "enabled").strip().casefold() == "enabled"
+
+
+def _enforce_replace_dhcp_lease_gate(
+    project_dir: Path,
+    *,
+    global_doc: Mapping[str, Any],
+    parent_doc: Mapping[str, Any],
+    leases_path: str | Path | None = None,
+) -> None:
+    """Run authoritative `dhcp_lease_audit` inside `deployment_lock` BEFORE any replace mutation (`FB11-L3`)."""
+    if not _dhcp_enabled_in_global(global_doc, parent_doc):
+        return
+    ztp_tools_dir = str(HTTP_ROOT / "ztp/tools")
+    if ztp_tools_dir not in sys.path:
+        sys.path.insert(0, ztp_tools_dir)
+    import dhcp_lease_audit
+
+    env_leases = os.environ.get("HTTP_DHCP_LEASES_PATH", "").strip()
+    eff_leases = (
+        Path(leases_path)
+        if leases_path is not None
+        else Path(env_leases if env_leases else "/var/lib/dhcp/dhcpd.leases")
+    )
+    is_auth = bool(leases_path is not None or env_leases or sys.platform.startswith("linux"))
+    report = dhcp_lease_audit.audit_project_dhcp_leases(
+        project_dir=project_dir,
+        subnet_file=project_dir / "02-dhcp-subnet_config.csv",
+        devices_file=project_dir / "02-devices_config.csv",
+        leases_path=eff_leases,
+        authoritative=is_auth,
+    )
+    state = str(report.get("verification_state") or "")
+    if state in dhcp_lease_audit.BLOCKING_LEASE_STATES or report.get("blocking"):
+        conflict_lines: list[str] = []
+        for item in (report.get("conflicts") or [])[:10]:
+            if isinstance(item, Mapping):
+                conflict_lines.append(
+                    f"host={item.get('hostname') or '-'} iface={item.get('interface') or 'eth0'} "
+                    f"ip={item.get('ip') or '-'} [{item.get('verification_state')}] "
+                    f"holder_mac={item.get('holder_mac') or '-'} holder_sn={item.get('holder_sn') or '-'}: "
+                    f"{item.get('detail')}"
+                )
+        joined = "\n  - ".join(conflict_lines) if conflict_lines else str(report.get("file_error") or state)
+        raise DeviceLifecycleError(
+            f"DHCP 活跃租约冲突门禁阻断换机发布 (state={state})：\n  - {joined}\n"
+            "处理指引：请核实占用该静态管理 IP 的在线设备或等待租约释放后再执行 --replace-device"
+        )
+
+
 def run_replace_device(
     *,
     devices: str,
@@ -2415,6 +2772,7 @@ def run_replace_device(
     as_json: bool = False,
     operator_known_hosts: str | Path | None = None,
     jump_runner: Callable[..., tuple[bool, str]] | None = None,
+    leases_path: str | Path | None = None,
     now: str | datetime | None = None,
 ) -> int:
     """Execute or preview (`plan_only=True`) single/multi-device replacement & remediation (`DYN-3` / `FB10-D4`)."""
@@ -2512,6 +2870,14 @@ def run_replace_device(
             if target_csv_sha256 != pre_csv_sha and not auto_yes:
                 raise DeviceLifecycleError(
                     "02-devices_config.csv 在确认后发生变化，已中止本次换机操作（请重新核对后重试）"
+                )
+
+            with _trace_stage("dhcp_lease_conflict_gate"):
+                _enforce_replace_dhcp_lease_gate(
+                    project_dir,
+                    global_doc=global_doc,
+                    parent_doc=parent_doc,
+                    leases_path=leases_path,
                 )
 
             old_parent_rel_id = str(parent_doc.get("release_id") or "")

@@ -582,29 +582,54 @@ def _load_static_reservations(devices_file: Path | None) -> list[dict[str, str]]
     try:
         rows = devices_csv.read_columns(
             devices_file,
-            columns=("hostname", "type", "eth0_ip", "eth0_mac", "sn", "identity_mode"),
+            columns=(
+                "hostname",
+                "type",
+                "eth0_ip",
+                "eth0_mac",
+                "eth1_ip",
+                "eth1_mac",
+                "sn",
+                "identity_mode",
+            ),
         )
         reservations: list[dict[str, str]] = []
         for r in rows:
             dtype = str(r["type"] or "").strip().casefold()
             if dtype == "air":
                 continue
-            raw_ip = str(r["eth0_ip"] or "").strip()
-            if not raw_ip:
-                continue
-            try:
-                norm_ip = str(ipaddress.IPv4Address(raw_ip.split("/", 1)[0]))
-            except ValueError:
-                continue
-            reservations.append({
-                "hostname": str(r["hostname"]),
-                "type": dtype,
-                "interface": "eth0",
-                "ip": norm_ip,
-                "expected_mac": str(r["eth0_mac"] or "").strip().lower(),
-                "expected_sn": str(r["sn"] or "").strip().upper(),
-                "identity_mode": str(r["identity_mode"] or "pending"),
-            })
+            hn = str(r["hostname"])
+            raw_ip0 = str(r["eth0_ip"] or "").strip()
+            if raw_ip0 and raw_ip0.casefold() not in {"na", "n/a", "-"}:
+                try:
+                    norm_ip0 = str(ipaddress.IPv4Address(raw_ip0.split("/", 1)[0]))
+                    reservations.append({
+                        "hostname": hn,
+                        "type": dtype,
+                        "interface": "eth0",
+                        "ip": norm_ip0,
+                        "expected_mac": str(r["eth0_mac"] or "").strip().lower(),
+                        "expected_sn": str(r["sn"] or "").strip().upper(),
+                        "identity_mode": str(r["identity_mode"] or "pending"),
+                    })
+                except ValueError:
+                    pass
+            raw_ip1 = str(r["eth1_ip"] or "").strip()
+            eth1_mac = str(r["eth1_mac"] or "").strip().lower()
+            if raw_ip1 and raw_ip1.casefold() not in {"na", "n/a", "-"} and eth1_mac:
+                try:
+                    norm_ip1 = str(ipaddress.IPv4Address(raw_ip1.split("/", 1)[0]))
+                    reservations.append({
+                        "hostname": hn,
+                        "type": dtype,
+                        "interface": "eth1",
+                        "ip": norm_ip1,
+                        "expected_mac": eth1_mac,
+                        "expected_sn": "",
+                        "identity_mode": "mac",
+                    })
+                except ValueError:
+                    pass
         return reservations
     except Exception:
         # Tolerant fallback for minimal CSVs in read-only doctor checks
@@ -617,29 +642,46 @@ def _load_static_reservations(devices_file: Path | None) -> list[dict[str, str]]
                         continue
                     hn = str(row.get("hostname") or "").strip()
                     dtype = str(row.get("type") or "eth").strip().casefold()
-                    raw_ip = str(row.get("eth0_ip") or "").strip()
-                    if not hn or not raw_ip or dtype == "air":
+                    if not hn or dtype == "air":
                         continue
-                    try:
-                        norm_ip = str(ipaddress.IPv4Address(raw_ip.split("/", 1)[0]))
-                    except ValueError:
-                        continue
-                    mac = _normalize_mac_lenient(row.get("eth0_mac"))
+                    raw_ip0 = str(row.get("eth0_ip") or "").strip()
+                    mac0 = _normalize_mac_lenient(row.get("eth0_mac"))
                     raw_sn = str(row.get("sn") or "").strip()
                     try:
                         sn = device_identity.normalize_sn(raw_sn, allow_empty=True)
                     except ValueError:
                         sn = ""
-                    mode = "mac+sn" if (mac and sn) else ("mac" if mac else ("sn" if sn else "pending"))
-                    reservations_fb.append({
-                        "hostname": hn,
-                        "type": dtype,
-                        "interface": "eth0",
-                        "ip": norm_ip,
-                        "expected_mac": mac,
-                        "expected_sn": sn,
-                        "identity_mode": mode,
-                    })
+                    if raw_ip0 and raw_ip0.casefold() not in {"na", "n/a", "-"}:
+                        try:
+                            norm_ip0 = str(ipaddress.IPv4Address(raw_ip0.split("/", 1)[0]))
+                            mode = "mac+sn" if (mac0 and sn) else ("mac" if mac0 else ("sn" if sn else "pending"))
+                            reservations_fb.append({
+                                "hostname": hn,
+                                "type": dtype,
+                                "interface": "eth0",
+                                "ip": norm_ip0,
+                                "expected_mac": mac0,
+                                "expected_sn": sn,
+                                "identity_mode": mode,
+                            })
+                        except ValueError:
+                            pass
+                    raw_ip1 = str(row.get("eth1_ip") or "").strip()
+                    mac1 = _normalize_mac_lenient(row.get("eth1_mac"))
+                    if raw_ip1 and raw_ip1.casefold() not in {"na", "n/a", "-"} and mac1:
+                        try:
+                            norm_ip1 = str(ipaddress.IPv4Address(raw_ip1.split("/", 1)[0]))
+                            reservations_fb.append({
+                                "hostname": hn,
+                                "type": dtype,
+                                "interface": "eth1",
+                                "ip": norm_ip1,
+                                "expected_mac": mac1,
+                                "expected_sn": "",
+                                "identity_mode": "mac",
+                            })
+                        except ValueError:
+                            pass
         except OSError:
             return []
         return reservations_fb

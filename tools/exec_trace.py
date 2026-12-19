@@ -100,6 +100,10 @@ _CLI_SECRET_OPT_INLINE_RE = re.compile(
     r"(?:password|passwd|pass|secret|token)|api-?key|private-key|passphrase))"
     r"([ \t]+|=)(?!<redacted:)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;\"']+)"
 )
+_LIST_REPR_SECRET_OPT_RE = re.compile(
+    r"(?i)((['\"])--(?:(?:new-|login-|initial-|ib-|eth-|bmc-|ufm-|ipmi-|jump-|auth-|access-|client-)?"
+    r"(?:password|passwd|pass|secret|token)|api-?key|private-key|passphrase)\2\s*,\s*)(['\"])(?!<redacted:)(?:\\.|(?!\3)[^\\\r\n])*\3"
+)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization|proxy-authorization)(\s*[:=]\s*[\"']?)(?:bearer|basic|token)\s+(?!<redacted:)[^\s,;\"'}\]]+"
 )
@@ -235,6 +239,7 @@ def _scrub_core(text: str) -> str:
         out = _PEM_UNCLOSED_PRIVATE_RE.sub("<redacted:private-key>", out)
     out = _JSON_DQUOTE_SECRET_RE.sub(r'\1"<redacted:secret>"', out)
     out = _JSON_SQUOTE_SECRET_RE.sub(r"\1'<redacted:secret>'", out)
+    out = _LIST_REPR_SECRET_OPT_RE.sub(r"\1\3<redacted:secret>\3", out)
     out = _URL_USERINFO_RE.sub(r"\1<redacted:userinfo>@", out)
     out = _CLI_SECRET_OPT_INLINE_RE.sub(r"\1\2<redacted:secret>", out)
     out = _AUTH_HEADER_RE.sub(r"\1\2<redacted:authorization>", out)
@@ -243,6 +248,22 @@ def _scrub_core(text: str) -> str:
     out = _CRYPT_HASH_RE.sub("<redacted:password-hash>", out)
     out = _KV_SECRET_RE.sub(r"\1<redacted:secret>", out)
     return out
+
+
+def _format_safe_exception_detail(error: BaseException | str | None) -> str:
+    if error is None:
+        return ""
+    if isinstance(error, subprocess.TimeoutExpired):
+        raw_cmd = error.cmd
+        cmd_seq = raw_cmd if isinstance(raw_cmd, (list, tuple)) else ([str(raw_cmd)] if raw_cmd is not None else [])
+        clean_cmd = scrub_argv(cmd_seq)
+        return f"TimeoutExpired(cmd={clean_cmd!r}, timeout={error.timeout!r})"
+    if isinstance(error, subprocess.CalledProcessError):
+        raw_cmd = error.cmd
+        cmd_seq = raw_cmd if isinstance(raw_cmd, (list, tuple)) else ([str(raw_cmd)] if raw_cmd is not None else [])
+        clean_cmd = scrub_argv(cmd_seq)
+        return f"CalledProcessError(returncode={error.returncode!r}, cmd={clean_cmd!r})"
+    return scrub_trace_text(str(error))
 
 
 def scrub_trace_text(
@@ -275,9 +296,8 @@ def scrub_argv(argv: Sequence[object] | None) -> list[str]:
             tok = tokens[idx]
             if tok == "--":
                 result.append(tok)
-                for rem in tokens[idx + 1 :]:
-                    result.append(scrub_trace_text(rem))
-                break
+                idx += 1
+                continue
             if tok.startswith("--") and "=" in tok:
                 opt, val = tok.split("=", 1)
                 if opt.casefold() == "--credentials-fd":
@@ -1589,8 +1609,9 @@ class TraceSession:
                 "elapsed_ms": elapsed_ms,
                 "timed_out": is_timeout,
             }
+            safe_err_detail = _format_safe_exception_detail(error)
             if error is not None:
-                rec["error"] = scrub_trace_text(str(error))
+                rec["error"] = safe_err_detail
             self.subprocesses.append(rec)
             if is_timeout and self.trace_dir is not None:
                 write_crash_snapshot(
@@ -1599,7 +1620,7 @@ class TraceSession:
                     argv=clean_cmd,
                     session_id=self.session_id,
                     kind="subprocess_timeout",
-                    detail=f"Subprocess timed out: {' '.join(clean_cmd)}; {error or ''}",
+                    detail=f"Subprocess timed out: {' '.join(clean_cmd)}; {safe_err_detail}",
                     rc=124 if returncode is None else int(returncode),
                     console_tail="".join(self._recent_console_tail),
                     max_mb=self.max_mb,
@@ -2054,10 +2075,11 @@ def export_trace_bundle(
                 raw_text = fpath.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            scrubbed_first = scrub_trace_text(raw_text)
             cleaned_text = (
-                anonymizer.transform(raw_text)
+                anonymizer.transform(scrubbed_first)
                 if anonymizer is not None
-                else scrub_trace_text(raw_text)
+                else scrubbed_first
             )
             if anonymizer is not None:
                 arcname = anonymizer.transform(arcname)
