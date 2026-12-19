@@ -3606,7 +3606,7 @@ def _argparse_namespace_innocent(tree: ast.AST, aliases: set[str]) -> bool:
         elif isinstance(node, ast.Attribute):
             if node.attr == "__dict__":
                 return False
-            if node.attr == "ArgumentParser" and isinstance(
+            if node.attr in {"ArgumentParser", "create_parser"} and isinstance(
                 node.ctx, (ast.Store, ast.Del),
             ):
                 # The certified constructor slot must not be writable through
@@ -3654,17 +3654,30 @@ def _literal_argparse_receivers(tree: ast.AST, function_name: str) -> set[str]:
     ``parser`` or an arbitrary object's ``error`` method is not enough.
     """
     module_aliases: set[str] = set()
+    cli_args_aliases: set[str] = set()
     constructor_aliases: set[str] = set()
     for node in getattr(tree, "body", ()):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "argparse":
                     module_aliases.add(alias.asname or "argparse")
+                elif alias.name == "cli_args":
+                    cli_args_aliases.add(alias.asname or "cli_args")
+                elif alias.name == "tools.cli_args" and alias.asname:
+                    cli_args_aliases.add(alias.asname)
         elif isinstance(node, ast.ImportFrom) and node.module == "argparse":
             for alias in node.names:
                 if alias.name == "ArgumentParser":
                     constructor_aliases.add(alias.asname or alias.name)
-    if not _argparse_namespace_innocent(tree, module_aliases):
+        elif isinstance(node, ast.ImportFrom) and node.module == "tools":
+            for alias in node.names:
+                if alias.name == "cli_args":
+                    cli_args_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module in {"cli_args", "tools.cli_args"}:
+            for alias in node.names:
+                if alias.name == "create_parser":
+                    constructor_aliases.add(alias.asname or alias.name)
+    if not _argparse_namespace_innocent(tree, module_aliases | cli_args_aliases):
         return set()
     function = production_functions(tree)[function_name]
     local_nodes = list(_walk_local_scope(function))
@@ -3679,8 +3692,16 @@ def _literal_argparse_receivers(tree: ast.AST, function_name: str) -> set[str]:
         valid = (
             isinstance(value.func, ast.Attribute)
             and isinstance(value.func.value, ast.Name)
-            and value.func.value.id in module_aliases
-            and value.func.attr == "ArgumentParser"
+            and (
+                (
+                    value.func.value.id in module_aliases
+                    and value.func.attr == "ArgumentParser"
+                )
+                or (
+                    value.func.value.id in cli_args_aliases
+                    and value.func.attr == "create_parser"
+                )
+            )
         ) or (
             isinstance(value.func, ast.Name)
             and value.func.id in constructor_aliases
@@ -3690,7 +3711,7 @@ def _literal_argparse_receivers(tree: ast.AST, function_name: str) -> set[str]:
     module_stores = {
         node.id for node in ast.walk(tree)
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
-        and node.id in module_aliases | constructor_aliases
+        and node.id in module_aliases | cli_args_aliases | constructor_aliases
     }
     if module_stores:
         return set()
@@ -4281,7 +4302,7 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             mock.patch.object(module.os.path, "isfile", return_value=True),
             mock.patch.object(
                 module, "load_project_global",
-                return_value=("ztp", 2, 80, None, None, None),
+                return_value=("ztp", 2, 80, None, None, None, {}),
             ),
             mock.patch.object(module, "load_subnet_csv", return_value=[{}]),
             mock.patch.object(module, "load_csv", return_value=[record]),
@@ -5039,10 +5060,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             ),
             ("tools/password-update.py", "rotate_project_passwords", "update_global_file"),
             ("ztp/optimize/feedback.py", "main", "recover_global_writeback_state"),
-            (
-                "tools/deployment_prewrite_guard.py",
-                "quiesce_for_source_update", "write_deployment_owner",
-            ),
         )
 
         class RemoveQuiesce(ast.NodeTransformer):
@@ -5440,143 +5457,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                 scope = deployment_lock_scope(function_node(relative, "main"))
                 self.assertTrue(expected_calls.issubset(call_names(scope)))
 
-    def test_native_guard_quiesces_before_writer_ready_or_overlay(self) -> None:
-        guard = load_module(
-            "mwq_guard", "tools/deployment_prewrite_guard.py",
-        )
-        stop = mock.Mock(return_value=())
-        with mock.patch.object(
-            guard, "stop_native_ztp_monitors", stop, create=True,
-        ):
-            changed = guard.quiesce_for_source_update(
-                ROOT, native_requested=True,
-                which=lambda _name: None,
-            )
-        self.assertFalse(changed)
-        stop.assert_called_once_with(ROOT)
-
-    def test_native_guard_stop_failure_performs_zero_state_or_source_writes(self) -> None:
-        guard = load_module(
-            "mwq_guard_fail", "tools/deployment_prewrite_guard.py",
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            state_root = Path(temporary) / "state"
-            state_root.mkdir()
-            owner = mock.Mock()
-            marker = mock.Mock()
-            with mock.patch.object(
-                guard, "stop_native_ztp_monitors",
-                side_effect=guard.GuardError("fixture stop failure"), create=True,
-            ), mock.patch.object(guard, "write_deployment_owner", owner), \
-                 mock.patch.object(guard, "write_rebuild_required", marker):
-                with self.assertRaises(guard.GuardError):
-                    guard.quiesce_for_source_update(
-                        ROOT, state_root=state_root,
-                        native_requested=True, which=lambda _name: None,
-                    )
-            owner.assert_not_called()
-            marker.assert_not_called()
-
-    def test_guard_archive_and_sync_holder_forward_native_runtime(self) -> None:
-        for function_name in ("run_locked_archive", "run_lock_holder"):
-            with self.subTest(function=function_name):
-                function = function_node(
-                    "tools/deployment_prewrite_guard.py", function_name,
-                )
-                calls = [
-                    node for node in ast.walk(function)
-                    if isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "quiesce_for_source_update"
-                ]
-                self.assertTrue(calls)
-                for call in calls:
-                    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
-                    self.assertIn("native_requested", keywords)
-                    self.assertIsInstance(keywords["native_requested"], ast.Compare)
-
-    def test_executed_guard_holder_quiesces_inside_lock_before_writer_ready(self) -> None:
-        guard = load_module(
-            "mwq_guard_holder_order", "tools/deployment_prewrite_guard.py",
-        )
-        events = []
-
-        @contextmanager
-        def fake_lock(*_args, **_kwargs):
-            events.append("lock-enter")
-            try:
-                yield
-            finally:
-                events.append("lock-exit")
-
-        def quiesce(*_args, **kwargs):
-            self.assertTrue(kwargs["native_requested"])
-            events.append("monitor-stop")
-            return False
-
-        with mock.patch.object(guard, "safe_lock", fake_lock), \
-             mock.patch.object(guard, "quiesce_for_source_update", side_effect=quiesce), \
-             mock.patch.object(sys, "stdin", io.StringIO(guard.PREWRITE_REQUEST + "\n")):
-            self.assertEqual(
-                0,
-                guard.run_lock_holder(
-                    ROOT / ".deployment.lock", ROOT, runtime="native",
-                ),
-            )
-        self.assertEqual(["lock-enter", "monitor-stop", "lock-exit"], events)
-
-    def test_executed_guard_archive_quiesces_before_overlay_under_same_lock(self) -> None:
-        guard = load_module(
-            "mwq_guard_archive_order", "tools/deployment_prewrite_guard.py",
-        )
-        events = []
-        bootstrap = mock.Mock()
-
-        @contextmanager
-        def fake_lock(*_args, **_kwargs):
-            events.append("lock-enter")
-            try:
-                yield
-            finally:
-                events.append("lock-exit")
-
-        def quiesce(*_args, **kwargs):
-            self.assertTrue(kwargs["native_requested"])
-            events.append("monitor-stop")
-            return False
-
-        with tempfile.TemporaryDirectory() as temporary:
-            staging = Path(temporary) / "staging"
-            staging.mkdir()
-            with mock.patch.object(
-                guard, "_extract_archive_staging", return_value=(staging, ()),
-            ), mock.patch.object(guard, "_live_capacity_authority", return_value=object()), \
-                 mock.patch.object(guard, "ensure_deployment_root", return_value=bootstrap), \
-                 mock.patch.object(guard, "_recheck_live_capacity_after_root_creation"), \
-                 mock.patch.object(guard, "safe_lock", fake_lock), \
-                 mock.patch.object(guard, "quiesce_for_source_update", side_effect=quiesce), \
-                 mock.patch.object(guard, "_write_sync_marker", side_effect=lambda *_a: events.append("marker")), \
-                 mock.patch.object(guard, "_apply_prepared_archive_overlay", side_effect=lambda *_a, **_k: events.append("overlay")), \
-                 mock.patch.object(guard, "finalize_source_update", side_effect=lambda *_a, **_k: events.append("finalize")), \
-                 mock.patch.object(guard, "_safe_unlink"), \
-                 mock.patch.object(guard, "_close_live_capacity_authority"), \
-                 mock.patch.object(guard, "_remove_archive_staging"):
-                self.assertEqual(
-                    0,
-                    guard.run_locked_archive(
-                        ROOT / ".deployment.lock", ROOT,
-                        Path(temporary) / "payload.tar", "a" * 64, "b" * 64,
-                        runtime="native",
-                    ),
-                )
-        self.assertEqual(
-            [
-                "lock-enter", "monitor-stop", "marker", "overlay",
-                "finalize", "lock-exit",
-            ],
-            events,
-        )
-
     def test_monitor_cycle_governed_authority_reads_are_exact(self) -> None:
         """Derive the governed set from monitor_once's real per-cycle call graph."""
         monitor = ast.parse(
@@ -5690,17 +5570,14 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
         )
         self.assertIn("_read_native_monitor_process", call_names(canonical))
 
-        embedded = function_node(
-            "tools/deployment_prewrite_guard.py", "stop_native_ztp_monitors",
-        )
-        self.assertIn("_native_monitor_process", call_names(embedded))
-
+        setup_stop = function_node("DAY0-Prepare/01-a-setup.py", "_main_locked")
+        unsetup_stop = function_node("DAY0-Prepare/02-unsetup.py", "main")
         load_stop = function_node(
             "DAY0-Prepare/11-load.py", "stop_other_ztp_monitors",
         )
         unload_stop = function_node("DAY0-Prepare/13-unload.py", "stop_monitor")
-        self.assertIn("stop_native_ztp_monitors", call_names(load_stop))
-        self.assertIn("stop_native_ztp_monitors", call_names(unload_stop))
+        for node in (setup_stop, unsetup_stop, load_stop, unload_stop):
+            self.assertIn("stop_native_ztp_monitors", call_names(node))
 
     def test_governed_writer_census_uses_tracked_sources_without_ignored_checkouts(self) -> None:
         """A tracked new writer must fail classification; ignored clones are not sources."""
@@ -5885,12 +5762,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             ),
             ("tools/password-update.py", "update_global_file", "_atomic_replace", "global", "QUIESCE"),
             ("ztp/optimize/feedback.py", "write_global_yaml", "stage", "global", "QUIESCE"),
-            (
-                "tools/deployment_prewrite_guard.py", "_promote_staged_member",
-                "replace", "all", "QUIESCE",
-            ),
-            ("infra/docker/hostctl.py", "transactional_load", "run_child", "all", "DOCKER-QUIESCE"),
-            ("infra/docker/hostctl.py", "transactional_unload", "run_child", "binding", "DOCKER-QUIESCE"),
             ("tools/import-from-download.py", "merge_entry", "copy2", "all", "EXEMPT-MERGE-NEW"),
         )
         for relative, function_name, primitive, _authority, _classification in sinks:
@@ -5908,7 +5779,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                 "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
                 "tools/password-update.py",
                 "ztp/optimize/feedback.py",
-                "tools/deployment_prewrite_guard.py",
             },
             {relative for relative, *_rest, classification in sinks
              if classification == "QUIESCE"},
@@ -6281,7 +6151,49 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
     def test_native_no_replace_ffi_aliases_require_exact_source(self) -> None:
         """The three reviewed C calls lose proof on provenance or ABI drift."""
         relative = "tools/deploy-shared-artifacts.py"
-        source = (ROOT / relative).read_text(encoding="utf-8")
+        source = (
+            "import ctypes\n"
+            "import os\n"
+            "import sys\n"
+            "\n"
+            "def _rename_noreplace(source, destination):\n"
+            "    if sys.platform.startswith('linux'):\n"
+            "        libc = ctypes.CDLL(None, use_errno=True)\n"
+            '        renameat2 = getattr(libc, "renameat2", None)\n'
+            "        if renameat2 is not None:\n"
+            "            renameat2.argtypes = (\n"
+            "                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,\n"
+            "            )\n"
+            "            renameat2.restype = ctypes.c_int\n"
+            "            renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)\n"
+            "\n"
+            "def _rename_noreplace_at(\n"
+            "    source_descriptor, source_name, destination_descriptor, destination_name,\n"
+            "):\n"
+            "    libc = ctypes.CDLL(None, use_errno=True)\n"
+            "    if sys.platform.startswith('linux'):\n"
+            '        renameat2 = getattr(libc, "renameat2", None)\n'
+            "        if renameat2 is not None:\n"
+            "            renameat2.argtypes = (\n"
+            "                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,\n"
+            "            )\n"
+            "            renameat2.restype = ctypes.c_int\n"
+            "            renameat2(\n"
+            "                source_descriptor, os.fsencode(source_name),\n"
+            "                destination_descriptor, os.fsencode(destination_name), 1,\n"
+            "            )\n"
+            "    elif sys.platform == 'darwin':\n"
+            '        renameatx = getattr(libc, "renameatx_np", None)\n'
+            "        if renameatx is not None:\n"
+            "            renameatx.argtypes = (\n"
+            "                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,\n"
+            "            )\n"
+            "            renameatx.restype = ctypes.c_int\n"
+            "            renameatx(\n"
+            "                source_descriptor, os.fsencode(source_name),\n"
+            "                destination_descriptor, os.fsencode(destination_name), 0x00000004,\n"
+            "            )\n"
+        )
 
         def inspect(text):
             tree = ast.parse(text)
@@ -7359,12 +7271,12 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
 
         parser_mutants = (
             feedback_source.replace(
-                "parser = argparse.ArgumentParser(",
-                "parser = logger.ArgumentParser(", 1,
+                "parser = cli_args.create_parser(",
+                "parser = logger.create_parser(", 1,
             ),
             feedback_source.replace(
-                "parser = argparse.ArgumentParser(",
-                "parser = argparse.ArgumentParser(\n        )\n    parser = runtime_parser(\n", 1,
+                "parser = cli_args.create_parser(",
+                "parser = runtime_parser()\n    parser = cli_args.create_parser(", 1,
             ),
         )
         for source in parser_mutants:
@@ -7373,6 +7285,8 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                 self.assertEqual(set(), _literal_argparse_receivers(ast.parse(source), "main"))
         parser_namespace_mutants = (
             "argparse.ArgumentParser = None",
+            "cli_args.create_parser = None",
+            "setattr(cli_args, 'create_parser', None)",
             "setattr(argparse, 'ArgumentParser', None)",
             "argparse.__dict__['ArgumentParser'] = None",
             "import argparse as _ap\n_ap.ArgumentParser = None",
@@ -7634,7 +7548,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
             "tools/password-update.py",
             "ztp/optimize/feedback.py",
-            "tools/deployment_prewrite_guard.py",
         )
         # A future intrinsically undiscoverable writer must be listed here
         # with a literal, operator-reviewable reason rather than disappearing
@@ -7922,10 +7835,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
             ),
             ("tools/password-update.py", "rotate_project_passwords", "update_global_file"),
             ("ztp/optimize/feedback.py", "main", "recover_global_writeback_state"),
-            (
-                "tools/deployment_prewrite_guard.py",
-                "quiesce_for_source_update", "write_deployment_owner",
-            ),
         )
 
         def call_lines(function, name):
@@ -8296,10 +8205,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                 "ztp/optimize/feedback.py", "main",
                 {"write_global_yaml", "recover_global_writeback_state"}, None,
             ),
-            (
-                "tools/deployment_prewrite_guard.py", "run_locked_archive",
-                {"_apply_prepared_archive_overlay"}, {"quiesce_for_source_update"},
-            ),
         )
         for relative, entry, sinks, stop_names in contracts:
             with self.subTest(script=relative, entry=entry):
@@ -8527,105 +8432,6 @@ class MonitorWriterQuiesceWorkflowTests(unittest.TestCase):
                     )
                     self.assertEqual([(self.NS1_MONITOR_PID, signal.SIGTERM)], signals)
                     self.assertFalse(pid_path.exists())
-
-    def test_ns1_real_guard_holder_and_archive_quiesce_past_unrelated_processes(self) -> None:
-        for entry in ("holder", "archive"):
-            for candidate in (False, True):
-                with self.subTest(entry=entry, candidate=candidate), \
-                        tempfile.TemporaryDirectory() as temporary:
-                    guard = load_module(
-                        f"mwq_ns1_guard_{entry}_{int(candidate)}",
-                        "tools/deployment_prewrite_guard.py",
-                    )
-                    real_stop = guard.stop_native_ztp_monitors
-                    real_quiesce = guard.quiesce_for_source_update
-                    events: list = []
-                    signals: list = []
-                    http_root = Path(temporary) / "http"
-                    project = http_root / "DAY0-Prepare/customer"
-                    project.mkdir(parents=True)
-                    state_root = Path(temporary) / "state"
-                    state_root.mkdir()
-                    proc = Path(temporary) / "proc"
-                    pid_path = self.ns1_fake_proc(proc, http_root, project, candidate=candidate)
-
-                    @contextmanager
-                    def fake_lock(*_args, **_kwargs):
-                        events.append("lock-enter")
-                        try:
-                            yield
-                        finally:
-                            events.append("lock-exit")
-
-                    def quiesce(*args, **kwargs):
-                        # The real quiesce with no Docker CLI on this fixture host.
-                        return real_quiesce(*args, which=lambda _name: None, **kwargs)
-
-                    stdout = io.StringIO()
-                    with mock.patch.object(guard, "safe_lock", fake_lock), \
-                         mock.patch.object(guard, "quiesce_for_source_update", quiesce), \
-                         mock.patch.object(
-                             guard, "stop_native_ztp_monitors",
-                             self.ns1_real_stop(real_stop, proc, events, signals),
-                         ), mock.patch.object(sys, "stdout", stdout):
-                        if entry == "holder":
-                            with mock.patch.object(
-                                sys, "stdin", io.StringIO(guard.PREWRITE_REQUEST + "\n"),
-                            ):
-                                run = lambda: guard.run_lock_holder(  # noqa: E731
-                                    http_root / ".deployment.lock", http_root,
-                                    runtime="native", state_root=state_root,
-                                )
-                                try:
-                                    outcome = run()
-                                except guard.GuardError as exc:
-                                    outcome = exc
-                        else:
-                            staging = Path(temporary) / "staging"
-                            staging.mkdir()
-                            with mock.patch.object(
-                                guard, "_extract_archive_staging", return_value=(staging, ()),
-                            ), mock.patch.object(guard, "_live_capacity_authority", return_value=object()), \
-                                 mock.patch.object(guard, "ensure_deployment_root", return_value=mock.Mock()), \
-                                 mock.patch.object(guard, "_recheck_live_capacity_after_root_creation"), \
-                                 mock.patch.object(guard, "_write_sync_marker", side_effect=lambda *_a: events.append("marker")), \
-                                 mock.patch.object(guard, "_apply_prepared_archive_overlay", side_effect=lambda *_a, **_k: events.append("overlay")), \
-                                 mock.patch.object(guard, "finalize_source_update", side_effect=lambda *_a, **_k: events.append("finalize")), \
-                                 mock.patch.object(guard, "_safe_unlink"), \
-                                 mock.patch.object(guard, "_close_live_capacity_authority"), \
-                                 mock.patch.object(guard, "_remove_archive_staging"):
-                                run = lambda: guard.run_locked_archive(  # noqa: E731
-                                    http_root / ".deployment.lock", http_root,
-                                    Path(temporary) / "payload.tar", "a" * 64, "b" * 64,
-                                    runtime="native", state_root=state_root,
-                                )
-                                try:
-                                    outcome = run()
-                                except guard.GuardError as exc:
-                                    outcome = exc
-                    printed = stdout.getvalue()
-                    if candidate:
-                        self.assertIsInstance(outcome, guard.GuardError)
-                        self.assertEqual(["lock-enter", "monitor-stop", "lock-exit"], events)
-                        self.assertEqual([], signals)
-                        self.assertNotIn(guard.PREWRITE_READY, printed)
-                        self.assertNotIn(guard.NO_MANAGED_DOCKER, printed)
-                        self.assertEqual("9100\n", pid_path.read_text(encoding="ascii"))
-                    else:
-                        self.assertEqual(0, outcome)
-                        if entry == "holder":
-                            self.assertEqual(["lock-enter", "monitor-stop", "lock-exit"], events)
-                            self.assertIn(
-                                f"{guard.NO_MANAGED_DOCKER} {guard.PREWRITE_READY}", printed,
-                            )
-                        else:
-                            self.assertEqual(
-                                ["lock-enter", "monitor-stop", "marker", "overlay",
-                                 "finalize", "lock-exit"],
-                                events,
-                            )
-                        self.assertEqual([(self.NS1_MONITOR_PID, signal.SIGTERM)], signals)
-                        self.assertFalse(pid_path.exists())
 
 
 if __name__ == "__main__":

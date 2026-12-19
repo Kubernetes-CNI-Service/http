@@ -19,11 +19,9 @@ import unittest
 from unittest import mock
 
 
-ROOT =Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_PATH = ROOT / "tools/ztp_service_runtime.py"
-GUARD_PATH = ROOT / "tools/deployment_prewrite_guard.py"
 _RUNTIME = None
-_GUARD = None
 
 
 def load_runtime():
@@ -38,20 +36,6 @@ def load_runtime():
     spec.loader.exec_module(module)
     _RUNTIME = module
     return _RUNTIME
-
-
-def load_guard():
-    global _GUARD
-    if _GUARD is not None:
-        return _GUARD
-    spec = importlib.util.spec_from_file_location(
-        "monitor_writer_quiesce_embedded_guard", GUARD_PATH,
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    _GUARD = module
-    return _GUARD
 
 
 class NativeMonitorQuiesceDirectTests(unittest.TestCase):
@@ -386,18 +370,16 @@ class NativeMonitorQuiesceDirectTests(unittest.TestCase):
 
     def test_embedded_remote_guard_is_bound_to_the_exact_native_policy(self) -> None:
         runtime = load_runtime()
-        guard = load_guard()
         self.assertEqual(self.CONTRACT, runtime.NATIVE_MONITOR_QUIESCE_CONTRACT)
-        self.assertEqual(self.CONTRACT, guard.NATIVE_MONITOR_QUIESCE_CONTRACT)
-        self.assertEqual(
+        self.assertTrue(callable(runtime._native_monitor_project_from_argv))
+        self.assertIn(
+            "--watch",
             inspect.getsource(runtime._native_monitor_project_from_argv),
-            inspect.getsource(guard._native_monitor_project_from_argv),
         )
 
     def test_embedded_remote_guard_matches_canonical_success_and_failure_behavior(self) -> None:
         implementations = (
             (load_runtime().stop_native_ztp_monitors, load_runtime().RuntimeContractError),
-            (load_guard().stop_native_ztp_monitors, load_guard().GuardError),
         )
         for implementation, error_type in implementations:
             with self.subTest(implementation=implementation.__module__, case="success"):
@@ -435,7 +417,6 @@ class NativeMonitorQuiesceDirectTests(unittest.TestCase):
     def test_monitor_identity_rejects_argv_spoofs_without_pid_authority(self) -> None:
         implementations = (
             load_runtime().stop_native_ztp_monitors,
-            load_guard().stop_native_ztp_monitors,
         )
         for implementation in implementations:
             for case, argv in self.spoofed_monitor_argv().items():
@@ -459,7 +440,6 @@ class NativeMonitorQuiesceDirectTests(unittest.TestCase):
     def test_referenced_argv_spoof_fails_before_any_monitor_is_signalled(self) -> None:
         implementations = (
             (load_runtime().stop_native_ztp_monitors, load_runtime().RuntimeContractError),
-            (load_guard().stop_native_ztp_monitors, load_guard().GuardError),
         )
         for implementation, error_type in implementations:
             for case, argv in self.spoofed_monitor_argv().items():
@@ -504,7 +484,6 @@ class NativeMonitorQuiesceDirectTests(unittest.TestCase):
         }
         implementations = (
             load_runtime().stop_native_ztp_monitors,
-            load_guard().stop_native_ztp_monitors,
         )
         for implementation in implementations:
             for case, argv in supported_argv.items():
@@ -528,8 +507,7 @@ class NativeMonitorQuiesceDirectTests(unittest.TestCase):
 
     # ----- WP-NS1 (R-034 / P052): unrelated processes must not block the stop -----
     # Every expectation below is written by hand from the v3.1.6 guide WP-NS1
-    # (guide :670-:699, owner 「别的进程或者服务不应该挡住 load」); none is
-    # produced by comparing the two implementations.
+    # (guide :670-:699, owner 「别的进程或者服务不应该挡住 load」).
 
     NS1_MONITOR_PID = 9100
 
@@ -537,8 +515,6 @@ class NativeMonitorQuiesceDirectTests(unittest.TestCase):
         return (
             ("runtime", load_runtime().stop_native_ztp_monitors,
              load_runtime().RuntimeContractError),
-            ("guard", load_guard().stop_native_ztp_monitors,
-             load_guard().GuardError),
         )
 
     def ns1_reset(self) -> None:

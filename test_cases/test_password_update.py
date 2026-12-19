@@ -949,6 +949,8 @@ class PasswordUpdateGeneratorWorkflowTests(unittest.TestCase):
                 schema_version=2,
                 versions={"eth": "5.18"},
                 ztp_prefix="/ztp",
+                yaml_file_policies={},
+                fabricstudio_web_url=None,
             )
             inputs = mock.Mock(
                 settings=settings,
