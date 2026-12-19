@@ -862,6 +862,8 @@ class MultiScriptCronPostCollectStatusSyncWorkflowTests(unittest.TestCase):
             "tools/collection_archive.py",
             "tools/cli_args.py",
             "tools/devices_csv.py",
+            "tools/project_loader.py",
+            "tools/topology_miswire_attribution.py",
             "monitor/collector-cron.py",
         ):
             dst = root / rel

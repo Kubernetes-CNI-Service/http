@@ -535,7 +535,7 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
         node_bin = shutil.which("node")
         if node_bin:
             app_js = (TEMPLATES_DIR / "monitor_app.js").read_text(encoding="utf-8")
-            p7_js = app_js.split("// ── P7-1: 分类型显示列菜单", 1)[1].split("function initSwitchStatus()", 1)[0]
+            p7_js = app_js.split("// ── P7-1: 分类型显示列菜单", 1)[1].split("\n", 1)[1].split("function initSwitchStatus()", 1)[0]
             driver = (
                 "const store = new Map();\n"
                 "global.window = { localStorage: { removeItem: k => store.delete(k) } };\n"
