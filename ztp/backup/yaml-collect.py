@@ -3063,6 +3063,41 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         log.append(f"######## End of info collection for {hostname}")
         return log, result
 
+    # ── 从设备收集网络信息与身份核验（静态行若 CSV 提供 MAC/SN 且实测值不符则拒绝落盘）──
+    def _read(cmd):
+        out, _, _ = _ssh(
+            user, password, connect_target, cmd,
+            project_output=project_output, scope=_ENVIRONMENT,
+        )
+        return out.strip()
+
+    eth0_mac = _read("cat /sys/class/net/eth0/address 2>/dev/null")
+    eth1_mac = _read("cat /sys/class/net/eth1/address 2>/dev/null")
+    sn = _read(SN_CMD)
+
+    if not dev.get("dynamic_dhcp") and connect_target not in transition_ips:
+        expected_static_mac = normalize_mac(dev.get("eth0_mac"))
+        observed_static_mac = normalize_mac(eth0_mac)
+        if expected_static_mac and observed_static_mac and observed_static_mac != expected_static_mac:
+            log.append(
+                f"[ERROR] 设备身份不匹配：通过 {connect_target} 期望 eth0 MAC "
+                f"{dev['eth0_mac']}，实际 {eth0_mac}；跳过"
+            )
+            log.append(f"######## End of info collection for {hostname}")
+            return log, result
+        expected_static_sn = str(dev.get("sn") or "").strip().upper()
+        try:
+            observed_static_sn = device_identity.normalize_sn(sn, allow_empty=True)
+        except ValueError:
+            observed_static_sn = ""
+        if expected_static_sn and observed_static_sn and observed_static_sn != expected_static_sn:
+            log.append(
+                f"[ERROR] 设备身份不匹配：通过 {connect_target} 期望硬件序列号 SN "
+                f"{expected_static_sn}，实际 {sn}；跳过"
+            )
+            log.append(f"######## End of info collection for {hostname}")
+            return log, result
+
     # ── startup.yaml ─────────────────────────────────────────────────────────
     yaml_ok = False
     yaml_error = ""
@@ -3091,17 +3126,6 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         )
         log.append(f"Backup startup.yaml of {hostname}")
         yaml_ok = True
-
-    # ── 从设备收集网络信息 ────────────────────────────────────────────────────
-    def _read(cmd):
-        out, _, _ = _ssh(
-            user, password, connect_target, cmd,
-            project_output=project_output, scope=_ENVIRONMENT,
-        )
-        return out.strip()
-
-    eth0_mac = _read("cat /sys/class/net/eth0/address 2>/dev/null")
-    eth1_mac = _read("cat /sys/class/net/eth1/address 2>/dev/null")
 
     # eth0 IP / 前缀 / 网关：设备读取优先，回退到 CSV
     dev_eth0_ip  = _read(
@@ -3143,7 +3167,6 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         )
 
     # ── 序列号 ────────────────────────────────────────────────────────────────
-    sn = _read(SN_CMD)
     log.append(f"Collect SN of {hostname}: {sn or '(empty)'}")
 
     log.append(f"######## End of info collection for {hostname}")
@@ -3660,6 +3683,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
 
 # (col_key in collected CSV, src_key in source dict, display label)
 _COMPARE_FIELDS = [
+    ("sn",       "sn",       "SN"),
     ("eth0_ip",  "eth0_ip",  "ETH0 IP"),
     ("eth0_pfx", "eth0_pfx", "ETH0 prefix"),
     ("eth0_gw",  "eth0_gw",  "ETH0 GW"),
@@ -3735,6 +3759,9 @@ def compare_csv_files(src_csv_paths, collected_csv_path, out_dir, expected_devic
             if "mac" in col_key:
                 cv = normalize_mac(cv) or cv.strip().casefold()
                 sv = normalize_mac(sv) or sv.strip().casefold()
+            elif col_key == "sn":
+                cv = cv.strip().upper()
+                sv = sv.strip().upper()
             if cv != sv:
                 host_diffs.append(f"  {label:14s}  收集={cv!r:22s}  源CSV={sv!r}")
 

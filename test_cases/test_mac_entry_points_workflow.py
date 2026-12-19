@@ -149,7 +149,7 @@ class MacEntryPointsWorkflowTests(unittest.TestCase):
             ("air", "eth0_mac", lambda mac: v1_row("AIR-EXAMPLE-SW01", "air", "192.0.2.30", mac),
              "eth0_mac 为空（AIR 设备必填）", "eth0_mac 无效：'{}'"),
             ("server_ufm", "eth0_mac", ufm_row,
-             "eth0_mac 无效（server_ufm 必填）：'{}'", "eth0_mac 无效（server_ufm 必填）：'{}'"),
+             None, "eth0_mac 无效：'{}'"),
         )
         for kind, field, make_row, missing_message, invalid_message in cases:
             for value, expected in fixture_rows():

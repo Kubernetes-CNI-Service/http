@@ -221,7 +221,9 @@ def run_bootstrap_fetch(
                     body=
                 else
                     code=200
-                    body='{"expected_mac":"02:00:00:00:00:31","expected_sn":"","generation":"g1","hostname":"leaf31","schema_version":1}\n'
+                    id_mode="patch"
+                    case "$url" in */config/nvos/*) id_mode="replace" ;; esac
+                    body="{\"apply_mode\":\"${id_mode}\",\"expected_mac\":\"02:00:00:00:00:31\",\"expected_sn\":\"\",\"generation\":\"g1\",\"hostname\":\"leaf31\",\"schema_version\":1,\"yaml_sha256\":\"477920d0908d952d17f8bf60edb00e0d732aa491ee8589f608ce9edaae5031f8\"}\n"
                 fi
                 ;;
             */sn-*.id|*/sn-*.yaml)

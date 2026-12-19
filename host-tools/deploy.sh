@@ -51,6 +51,7 @@ Options (REQ23 unified CLI):
   -o, --output FILE             Host output `.tar.gz` file path for `archive` (created 0600).
   --overwrite                   Allow `archive` to atomically replace an existing regular file.
   --expect-project NAME         For `unload`: require active project name to match NAME.
+  --require-manifest            For `up`: require verified root `SHA256SUMS` with pinned `sha256:` image ID.
   --require-active              For `health`: require an active loaded project runtime.
   --serving-only                For `health`: skip heavy apache2ctl/dhcpd syntax subprocesses.
   --json                        For `status`: emit structured JSON output.
@@ -145,6 +146,7 @@ OPT_STOP_SERVICES=0
 OPT_OUTPUT=""
 OPT_OVERWRITE=0
 OPT_EXPECT_PROJECT=""
+OPT_REQUIRE_MANIFEST=0
 OPT_REQUIRE_ACTIVE=0
 OPT_SERVING_ONLY=0
 OPT_JSON=0
@@ -290,6 +292,10 @@ while [[ "$#" -gt 0 ]]; do
       mark_seen "--expect-project"
       OPT_EXPECT_PROJECT="${1#*=}"
       [[ -n "$OPT_EXPECT_PROJECT" ]] || die_usage "--expect-project cannot be empty"
+      shift
+      ;;
+    --require-manifest)
+      OPT_REQUIRE_MANIFEST=1
       shift
       ;;
     --require-active)
@@ -564,9 +570,17 @@ verify_bundle_sha256sums_and_image() {
   local sha_file="$bundle_root/SHA256SUMS"
   local expected_image_id="${HTTP_ZTP_EXPECTED_IMAGE_ID:-}"
   local image_archive="${HTTP_ZTP_IMAGE_ARCHIVE:-}"
+  local require_manifest=0
+  if [[ "$OPT_REQUIRE_MANIFEST" -eq 1 || "${HTTP_ZTP_REQUIRE_MANIFEST:-0}" == "1" ]]; then
+    require_manifest=1
+  fi
+  RESOLVED_IMAGE_ID=""
 
   if [[ -L "$sha_file" ]]; then
     die_runtime "refusing symlinked SHA256SUMS: $sha_file"
+  fi
+  if [[ "$require_manifest" -eq 1 && ! -f "$sha_file" ]]; then
+    die_runtime "--require-manifest requires verified SHA256SUMS in $bundle_root"
   fi
   if [[ -f "$sha_file" ]]; then
     [[ -s "$sha_file" ]] || die_runtime "SHA256SUMS is empty: $sha_file"
@@ -638,9 +652,13 @@ PY
     || die_runtime "Docker image '$IMAGE_TAG' is not loaded"
   [[ "$actual_id" =~ ^sha256:[0-9a-f]{64}$ ]] \
     || die_runtime "Docker image '$IMAGE_TAG' returned invalid sha256 ID: $actual_id"
+  if [[ "$require_manifest" -eq 1 && -z "$expected_image_id" ]]; then
+    die_runtime "--require-manifest requires pinned image sha256 in $sha_file"
+  fi
   if [[ -n "$expected_image_id" && "$actual_id" != "$expected_image_id" ]]; then
     die_runtime "Docker image sha256 mismatch for '$IMAGE_TAG': actual=$actual_id expected=$expected_image_id"
   fi
+  RESOLVED_IMAGE_ID="$actual_id"
 }
 
 validate_project_and_packages() {
@@ -1137,6 +1155,7 @@ case "$SUBCOMMAND" in
       --label "com.nvidia.http-ztp.managed=true" \
       --label "com.nvidia.http-ztp.project=${project_name}" \
       --label "com.nvidia.http-ztp.host-project-dir=${resolved_proj}" \
+      --label "com.nvidia.http-ztp.image-sha256=${RESOLVED_IMAGE_ID}" \
       -e "HTTP_ZTP_ROOT=${CONTAINER_HTTP_ROOT}" \
       -e "HTTP_ZTP_RUNTIME_BACKEND=supervisor" \
       -e "HTTP_ZTP_PROJECT_NAME=${project_name}" \
@@ -1151,6 +1170,10 @@ case "$SUBCOMMAND" in
       -v "${resolved_proj}/firmware:${CONTAINER_HTTP_ROOT}/firmware:ro" \
       -v "${resolved_proj}/firmware:${CONTAINER_HTTP_ROOT}/DAY0-Prepare/${project_name}/firmware:ro" \
       "$IMAGE_TAG" >/dev/null
+
+    started_image_id=$(docker inspect --format '{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)
+    [[ "$started_image_id" == "$RESOLVED_IMAGE_ID" ]] \
+      || die_runtime "post-start container image sha256 ($started_image_id) drifted from pinned image ID ($RESOLVED_IMAGE_ID)"
 
     docker exec "$CONTAINER_NAME" "${CONTAINER_HTTP_ROOT}/docker/healthcheck.py" >/dev/null
     printf '[OK] Container %s is up (project=%s, dual :ro image/firmware mounts active)\n' "$CONTAINER_NAME" "$project_name"

@@ -474,15 +474,17 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         self.assertIn('data-prob="temp"', html_text.split('id="panel-ibl"', 1)[1].split('id="panel-nvl"', 1)[0])
         self.assertNotIn('data-prob="temp"', html_text.split('id="panel-nvl"', 1)[1].split('id="panel-ztp"', 1)[0])
 
-        # 2) Structured MONITOR_LINK_META & 38-column flat CSV export verification
+        # 2) Structured MONITOR_LINK_META & 40-column flat CSV export verification (38 + Unhealthy/Detail)
         link_meta = _extract_js_json_const(html_text, "MONITOR_LINK_META")
         ibl_meta = link_meta["ibl"]
-        self.assertEqual(38, len(ibl_meta["export_headers"]))
+        self.assertEqual(40, len(ibl_meta["export_headers"]))
         self.assertIn("Signal", ibl_meta["export_headers"])
+        self.assertIn("UFM_Unhealthy", ibl_meta["export_headers"])
+        self.assertIn("UFM_Condition", ibl_meta["export_headers"])
         self.assertIn("1h Eff-Err", ibl_meta["export_headers"])
         self.assertIn("1d Carrier↓", ibl_meta["export_headers"])
         self.assertIn("7d QP1-Tx", ibl_meta["export_headers"])
-        self.assertEqual({"down": 1, "ber": 1, "signal": 0, "flap": 1, "temp": 0}, ibl_meta["problem_counts"])
+        self.assertEqual({"down": 1, "ber": 1, "signal": 0, "flap": 1, "temp": 0, "unhealthy": 0}, ibl_meta["problem_counts"])
         self.assertEqual(2, ibl_meta["problem_union_count"])
 
         all_csv = self.page.export_link_csv_text(ibl_meta, problems_only=False)
@@ -492,7 +494,7 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         self.assertEqual(5, len(all_rows))   # 1 header + 4 port rows (AIR first, then ib-leaf02, ib-leaf10)
         self.assertEqual(3, len(prob_rows))  # 1 header + 2 problem rows
         for r in all_rows + prob_rows:
-            self.assertEqual(38, len(r), "strictly 1 column = 1 header")
+            self.assertEqual(40, len(r), "strictly 1 column = 1 header")
         self.assertEqual(
             [("air-ib-leaf01", "sw1p1"), ("ib-leaf02", "sw1p1"), ("ib-leaf02", "sw1p2"), ("ib-leaf10", "sw1p1")],
             [(r[0], r[3]) for r in all_rows[1:]],

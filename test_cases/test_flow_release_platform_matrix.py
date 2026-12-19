@@ -643,21 +643,12 @@ switches:
                 release_dir=missing,
                 mac=PROD_MAC,
             )
-            self.assertEqual(0, result.returncode, result.stderr + result.stdout)
+            self.assertEqual(1, result.returncode, result.stderr + result.stdout)
             self.assertFalse(
-                any(
-                    event.startswith(("nv:config replace ", "nv:config patch "))
-                    and mac_filename(PROD_MAC) in event
-                    for event in events
-                ),
+                any(event.startswith("nv:") for event in events),
                 events,
             )
-            self.assertTrue(
-                any(event.startswith("nv:config patch ") for event in events),
-                events,
-            )
-            self.assertEqual("fallback_default", receipt["source_kind"])
-            self.assertEqual(mode_name, receipt["failed_source_name"])
+            self.assertEqual({}, receipt)
 
             hostile = stage_release_for_hermetic_curl(root / "hostile")
             (hostile / mode_name).write_bytes(b"re\x00place\n")
@@ -667,23 +658,13 @@ switches:
                 release_dir=hostile,
                 mac=PROD_MAC,
             )
-            self.assertEqual(0, result.returncode, result.stderr + result.stdout)
+            self.assertEqual(1, result.returncode, result.stderr + result.stdout)
             self.assertFalse(
-                any(
-                    event.startswith(("nv:config replace ", "nv:config patch "))
-                    and mac_filename(PROD_MAC) in event
-                    for event in events
-                ),
+                any(event.startswith("nv:") for event in events),
                 events,
             )
-            self.assertTrue(
-                any(event.startswith("nv:config patch ") for event in events),
-                events,
-            )
-            self.assertEqual("fallback_default", receipt["source_kind"])
-            self.assertEqual(mode_name, receipt["failed_source_name"])
-            self.assertIn("mode-sidecar-unavailable", result.stdout)
-            self.assertIn("invalid raw bytes", result.stdout)
+            self.assertEqual({}, receipt)
+            self.assertIn("Dedicated apply_mode unavailable or mismatched", result.stdout)
 
     def test_nvos_ib_and_nvl_are_generated_published_and_consumed(self):
         manifest = json.loads(

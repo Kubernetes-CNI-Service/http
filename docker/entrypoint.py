@@ -513,6 +513,7 @@ def derive_expected_services(
     start_services: bool = True,
     start_ztp_monitor: bool = False,
     observed_states: Mapping[str, str] | None = None,
+    worker_scope: str | None = None,
 ) -> list[str]:
     global_file = project_dir / "01-global.yaml"
     addrs, _port, http_enabled = _parse_http_endpoints_from_global(global_file)
@@ -534,7 +535,11 @@ def derive_expected_services(
     if start_ztp_monitor and "apache2" in configured and "dhcpd" in configured:
         for w_svc in ("ztp-monitor", "switch-collection", "manual-ztp"):
             configured.append(w_svc)
+    elif start_ztp_monitor and "apache2" in configured and not dhcp_enabled:
+        configured.append("switch-collection")
     elif start_services:
+        if "apache2" in configured and not dhcp_enabled and worker_scope in {"prod", "air"}:
+            configured.append("switch-collection")
         for w_svc in ("ztp-monitor", "switch-collection", "manual-ztp"):
             if obs.get(w_svc) == "RUNNING" and w_svc not in configured:
                 configured.append(w_svc)
@@ -558,17 +563,38 @@ def record_active_runtime_state(
     eff_runner = subprocess.run if runner is None else runner
     boundary_sha = render_and_install_apache_configs(http_root=http_root, project_dir=project_dir)
     addrs, port, enabled = _parse_http_endpoints_from_global(project_dir / "01-global.yaml")
+    dhcp_enabled_global = _parse_dhcp_enabled_from_global(project_dir / "01-global.yaml")
     _sup_rc, observed_states = _supervisor_service_states(runner=eff_runner)
     observed_running = [svc for svc in SUPERVISOR_MANAGED_SERVICES if observed_states.get(svc) == "RUNNING"]
     if "apache2" in observed_running:
         eff_runner(["supervisorctl", "signal", "HUP", "apache2"], capture_output=True, text=True, check=False, timeout=10)
+
+    eff_worker_scope: str | None = None
+    if not dhcp_enabled_global:
+        if deployment_scope in {"prod", "air"}:
+            eff_worker_scope = deployment_scope
+        elif (eff_state_dir / "runtime-env.json").is_file():
+            try:
+                rt_doc = json.loads((eff_state_dir / "runtime-env.json").read_text(encoding="utf-8"))
+                if isinstance(rt_doc, dict) and str(rt_doc.get("ztp_monitor_scope") or "") in {"prod", "air"}:
+                    eff_worker_scope = str(rt_doc["ztp_monitor_scope"])
+            except (OSError, json.JSONDecodeError):
+                pass
 
     configured_services = derive_expected_services(
         project_dir,
         start_services=start_services,
         start_ztp_monitor=start_ztp_monitor,
         observed_states=observed_states,
+        worker_scope=eff_worker_scope,
     )
+    if (
+        start_services
+        and not dhcp_enabled_global
+        and "switch-collection" in configured_services
+        and observed_states.get("switch-collection") != "RUNNING"
+    ):
+        eff_runner(["supervisorctl", "start", "switch-collection"], capture_output=True, text=True, check=False, timeout=15)
     rel_info = _read_committed_release_info(project_dir)
     release_id = str(rel_info.get("release_id") or "").strip()
     mode = "active" if start_services else "configured_only"

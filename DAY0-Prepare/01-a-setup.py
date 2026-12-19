@@ -2581,9 +2581,9 @@ def _validate_eth_csv(path):
                     if _vna(eth0_gw) or not _valid_ip(eth0_gw):
                         e(row_n, hn, f"eth0_gw 无效（server_ufm 必填）：'{eth0_gw}'")
                     key = _eth_mac(eth0_mac)
-                    if not key:
-                        e(row_n, hn, f"eth0_mac 无效（server_ufm 必填）：'{eth0_mac}'")
-                    else:
+                    if key is None:
+                        e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
+                    elif key:
                         if key in seen_eth0_mac:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:

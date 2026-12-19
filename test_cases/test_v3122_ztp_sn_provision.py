@@ -457,8 +457,10 @@ class ZtpSnProvisionDirectAndWorkflowTests(unittest.TestCase):
             (rel / "sn-MT2401SN0001.spx").write_text("spx SW-SN-ONLY\n", encoding="utf-8")
             (rel / "sn-MT2401SN0001.id").write_text(
                 json.dumps({
+                    "apply_mode": "replace",
                     "expected_mac": "", "expected_sn": "MT2401SN0001",
                     "generation": "gen-2026", "hostname": "SW-SN-ONLY", "schema_version": 1,
+                    "yaml_sha256": hashlib.sha256((rel / "SW-SN-ONLY.yaml").read_bytes()).hexdigest(),
                 }) + "\n",
                 encoding="ascii",
             )
@@ -477,23 +479,22 @@ class ZtpSnProvisionDirectAndWorkflowTests(unittest.TestCase):
             self.assertEqual("sn", rcpt1["matched_by"])
             self.assertTrue((root / "run-sn-only/ar_profile_custom.conf").is_file())
 
-            # Also verify `sn-<SN>.mode` is accepted by receipt persistence & embedded `http-manual-ztp-applied-config`
-            res_mode_fb, _ev_mfb, rcpt_mfb = _run_bootstrap_scenario(
+            # FB10-K1: corrupt `sn-<SN>.mode` on dedicated `apply_mode="replace"` MUST fail closed (`rc=1`, zero `nv`)
+            res_mode_fb, ev_mfb, rcpt_mfb = _run_bootstrap_scenario(
                 root / "run-sn-mode-fallback",
                 release_dir=rel,
                 eth0_mac="02:00:00:00:99:99",
                 eeprom_sn="MT2401SN0001",
                 mode_corrupt=True,
             )
-            self.assertEqual(0, res_mode_fb.returncode, res_mode_fb.stdout + res_mode_fb.stderr)
-            self.assertEqual("fallback_default", rcpt_mfb["source_kind"])
-            self.assertEqual("sn-MT2401SN0001.mode", rcpt_mfb["failed_source_name"])
+            self.assertEqual(1, res_mode_fb.returncode, res_mode_fb.stdout + res_mode_fb.stderr)
+            self.assertEqual([], [e for e in ev_mfb if e.startswith("nv:")])
+            self.assertEqual({}, rcpt_mfb)
 
             from test_cases.test_ztp_applied_receipt import AppliedConfigHelperTests
 
             for run_sub, expected_src_name in (
                 ("run-sn-only", "sn-MT2401SN0001.yaml"),
-                ("run-sn-mode-fallback", "default_5.16.4.yaml"),
             ):
                 helper_script = AppliedConfigHelperTests().write_helper(root / run_sub)
                 helper_text = helper_script.read_text(encoding="utf-8").replace(
@@ -514,9 +515,12 @@ class ZtpSnProvisionDirectAndWorkflowTests(unittest.TestCase):
             (rel / "020000000203.mode").write_text("replace\n", encoding="ascii")
             (rel / "sn-MT2401SN0003.yaml").symlink_to("SW-DUAL.yaml")
             (rel / "sn-MT2401SN0003.mode").write_text("replace\n", encoding="ascii")
+            dual_yaml_sha = hashlib.sha256((rel / "SW-DUAL.yaml").read_bytes()).hexdigest()
             dual_id = json.dumps({
+                "apply_mode": "replace",
                 "expected_mac": "02:00:00:00:02:03", "expected_sn": "MT2401SN0003",
                 "generation": "gen-2026", "hostname": "SW-DUAL", "schema_version": 1,
+                "yaml_sha256": dual_yaml_sha,
             }) + "\n"
             (rel / "020000000203.id").write_text(dual_id, encoding="ascii")
             (rel / "sn-MT2401SN0003.id").write_text(dual_id, encoding="ascii")
@@ -593,8 +597,10 @@ class ZtpSnProvisionDirectAndWorkflowTests(unittest.TestCase):
             for bad_sn_val in ("MT2401WRONG9", ""):
                 (rel / "sn-MT2401SN0003.id").write_text(
                     json.dumps({
+                        "apply_mode": "replace",
                         "expected_mac": "02:00:00:00:02:03", "expected_sn": bad_sn_val,
                         "generation": "gen-2026", "hostname": "SW-DUAL", "schema_version": 1,
+                        "yaml_sha256": dual_yaml_sha,
                     }) + "\n",
                     encoding="ascii",
                 )

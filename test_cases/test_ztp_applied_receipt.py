@@ -130,7 +130,9 @@ def run_cumulus_mode_bootstrap(
                 if [ -n "$RELEASE_DIR" ] && [ -e "$RELEASE_DIR/${url##*/}" ]; then
                     cp -- "$RELEASE_DIR/${url##*/}" "$output"
                 else
-                    printf '{"expected_mac":"%s","expected_sn":"","generation":"g1","hostname":"leaf01","schema_version":1}\\n' "$TEST_MAC" > "$output"
+                    id_mode="replace"
+                    if [ "$MODE_BEHAVIOR" = "patch" ]; then id_mode="patch"; fi
+                    printf '{"apply_mode":"%s","expected_mac":"%s","expected_sn":"","generation":"g1","hostname":"leaf01","schema_version":1,"yaml_sha256":"deea0244f8ee37c5555e3f5df51b69310ea2089a758c9d6141e679a503b6e6c7"}\\n' "$id_mode" "$TEST_MAC" > "$output"
                 fi
                 [ -z "$write_out" ] || printf '200'
                 ;;
@@ -1121,29 +1123,16 @@ class ModeSidecarFailClosedTests(unittest.TestCase):
                     root, mode_behavior=behavior,
                 )
                 self.assertEqual(
-                    0, result.returncode, result.stderr + result.stdout,
+                    1, result.returncode, result.stderr + result.stdout,
                 )
-                dedicated_name = MAC.replace(":", "") + ".yaml"
-                dedicated_calls = [
-                    event for event in events
-                    if event.startswith("nv:config ") and dedicated_name in event
-                ]
-                self.assertEqual([], dedicated_calls)
-                self.assertTrue(
-                    any(event.startswith("nv:config patch ") for event in events),
+                self.assertFalse(
+                    any(event.startswith("nv:") for event in events),
                     events,
                 )
-                self.assertEqual("fallback_default", receipt["source_kind"])
-                self.assertEqual("patch", receipt["apply_mode"])
-                self.assertEqual(
-                    MAC.replace(":", "") + ".mode",
-                    receipt["failed_source_name"],
-                )
-                self.assertIn("mode-sidecar-unavailable", result.stdout)
-                self.assertIn(receipt["failed_source_name"], result.stdout)
+                self.assertEqual({}, receipt)
                 self.assertNotIn("legacy action: replace", result.stdout)
                 self.assertEqual(
-                    1,
+                    2,
                     sum(event.endswith(".mode") for event in events if event.startswith("curl:")),
                 )
 
@@ -1161,7 +1150,6 @@ class ModeSidecarFailClosedTests(unittest.TestCase):
             "over-17-bytes": b"replace\n" + (b" " * 11),
         }
         mode_name = MAC.replace(":", "") + ".mode"
-        dedicated_name = MAC.replace(":", "") + ".yaml"
         for label, payload in invalid_payloads.items():
             with self.subTest(label=label), tempfile.TemporaryDirectory() as name:
                 root = Path(name)
@@ -1174,25 +1162,14 @@ class ModeSidecarFailClosedTests(unittest.TestCase):
                     release_dir=release,
                 )
                 self.assertEqual(
-                    0, result.returncode, result.stderr + result.stdout,
+                    1, result.returncode, result.stderr + result.stdout,
                 )
                 self.assertFalse(
-                    any(
-                        event.startswith(("nv:config replace ", "nv:config patch "))
-                        and dedicated_name in event
-                        for event in events
-                    ),
+                    any(event.startswith("nv:") for event in events),
                     (label, events),
                 )
-                self.assertTrue(
-                    any(event.startswith("nv:config patch ") for event in events),
-                    (label, events),
-                )
-                self.assertEqual("fallback_default", receipt["source_kind"])
-                self.assertEqual("patch", receipt["apply_mode"])
-                self.assertEqual(mode_name, receipt["failed_source_name"])
-                self.assertIn("mode-sidecar-unavailable", result.stdout)
-                self.assertIn("invalid raw bytes", result.stdout)
+                self.assertEqual({}, receipt)
+                self.assertIn("Dedicated apply_mode unavailable or mismatched", result.stdout)
                 self.assertNotIn("invalid value '", result.stdout)
 
     def test_valid_replace_and_patch_sidecars_keep_dedicated_behavior(self):
@@ -1801,7 +1778,7 @@ class PrefetchBeforeApplyTests(unittest.TestCase):
                         exit 22
                         ;;
                     *.id)
-                        printf '{"expected_mac":"02:00:00:00:00:01","expected_sn":"","generation":"g1","hostname":"leaf01","schema_version":1}\n' > "$output"
+                        printf '{"apply_mode":"replace","expected_mac":"02:00:00:00:00:01","expected_sn":"","generation":"g1","hostname":"leaf01","schema_version":1,"yaml_sha256":"deea0244f8ee37c5555e3f5df51b69310ea2089a758c9d6141e679a503b6e6c7"}\n' > "$output"
                         [ -z "$write_out" ] || printf '200'
                         ;;
                     *.spx) [ -z "$write_out" ] || printf '404'; exit 22 ;;
