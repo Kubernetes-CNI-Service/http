@@ -15,13 +15,14 @@ Orchestrates ``infiniband/bringup/xdr-initial-setup/initial-setup.py``,
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -457,6 +458,7 @@ def build_initial_setup_command(
     direct_access: str | None = None,
     ignore_cable_check: bool = False,
     connect_timeout: int | None = None,
+    jobs: int | None = None,
     inventory_checked: bool = True,
     python_executable: str | None = None,
 ) -> list[str]:
@@ -502,6 +504,8 @@ def build_initial_setup_command(
         cmd.append("--ignore-cable-check")
     if connect_timeout is not None:
         cmd.extend(["--connect-timeout", str(int(connect_timeout))])
+    if jobs is not None:
+        cmd.extend(["--jobs", str(int(jobs))])
     if credentials_fd is not None:
         cmd.extend(["--credentials-fd", str(int(credentials_fd))])
     return cmd
@@ -962,28 +966,46 @@ def _locate_upgrade_run_dir(
     console_text: str,
     upgrade_log_root: Path,
     started_ns: int,
+    *,
+    excluded_run_dirs: Mapping[str, int] | set[str] | frozenset[str] | None = None,
 ) -> Path | None:
+    if "ALREADY_RUNNING" in console_text:
+        return None
+    try:
+        root_resolved = upgrade_log_root.resolve(strict=True)
+    except OSError:
+        return None
     for regex in (_RUN_EVIDENCE_RE, _FINAL_EVIDENCE_RE):
         matches = regex.findall(console_text)
         for raw_dir in reversed(matches):
             candidate = Path(raw_dir.strip())
-            if (candidate / "run-report.json").is_file():
-                return candidate
-    if "ALREADY_RUNNING" in console_text:
-        return None
-    if upgrade_log_root.is_dir():
-        candidates: list[tuple[int, Path]] = []
-        for report_file in upgrade_log_root.glob("*/run-report.json"):
             try:
-                st = report_file.lstat()
+                if candidate.is_symlink() or not candidate.is_dir():
+                    continue
+                cand_resolved = candidate.resolve(strict=True)
+                if cand_resolved.parent != root_resolved:
+                    continue
+                rep_file = cand_resolved / "run-report.json"
+                st = rep_file.lstat()
             except OSError:
                 continue
-            if not report_file.is_symlink() and st.st_mtime_ns >= started_ns:
-                candidates.append((st.st_mtime_ns, report_file.parent))
-        if candidates:
-            candidates.sort(key=lambda item: item[0])
-            return candidates[-1][1]
+            if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                continue
+            if isinstance(excluded_run_dirs, Mapping):
+                prev_mtime = excluded_run_dirs.get(cand_resolved.name)
+                if prev_mtime is not None and st.st_mtime_ns <= prev_mtime:
+                    continue
+            elif excluded_run_dirs is not None:
+                if cand_resolved.name in excluded_run_dirs or candidate.name in excluded_run_dirs:
+                    continue
+            if started_ns > 0 and st.st_mtime_ns < started_ns:
+                continue
+            return cand_resolved
     return None
+
+
+def _upgrade_versions_match(observed_target: str, expected_target: str) -> bool:
+    return observed_target.strip().replace("-", ".").casefold() == expected_target.strip().replace("-", ".").casefold()
 
 
 def classify_upgrade_run(
@@ -996,11 +1018,37 @@ def classify_upgrade_run(
     component: str | None = None,
     started_ns: int = 0,
     run_dir_override: Path | None = None,
+    excluded_run_dirs: Mapping[str, int] | Iterable[str] | None = None,
+    expected_target_version: str | None = None,
 ) -> BatchStageOutcome:
-    """Classify per-device upgrade outcomes primarily from run-report.json."""
+    """Classify per-device upgrade outcomes strictly from this invocation's bound run-report.json."""
     stage_label = component or "upgrade_plan"
     console_text = _read_console_text(console_log)
-    run_dir = run_dir_override or _locate_upgrade_run_dir(console_text, upgrade_log_root, started_ns)
+    excluded_arg: Mapping[str, int] | frozenset[str] | None
+    if isinstance(excluded_run_dirs, Mapping):
+        excluded_arg = dict(excluded_run_dirs)
+    elif excluded_run_dirs is not None:
+        excluded_arg = frozenset(excluded_run_dirs)
+    else:
+        excluded_arg = None
+    run_dir: Path | None = None
+    if run_dir_override is not None:
+        try:
+            if not run_dir_override.is_symlink() and run_dir_override.is_dir():
+                rep_cand = run_dir_override / "run-report.json"
+                rep_st = rep_cand.lstat()
+                if (
+                    stat.S_ISREG(rep_st.st_mode)
+                    and not stat.S_ISLNK(rep_st.st_mode)
+                    and (started_ns <= 0 or rep_st.st_mtime_ns >= started_ns)
+                ):
+                    run_dir = run_dir_override
+        except OSError:
+            run_dir = None
+    else:
+        run_dir = _locate_upgrade_run_dir(
+            console_text, upgrade_log_root, started_ns, excluded_run_dirs=excluded_arg,
+        )
     report_path = (run_dir / "run-report.json") if run_dir is not None else None
 
     if (report_path is None or not report_path.is_file()) and _is_runtime_lock_busy(returncode, console_text):
@@ -1032,16 +1080,51 @@ def classify_upgrade_run(
             decoded = None
 
     input_digests: dict[str, str] = {}
-    if run_dir is not None and (run_dir / "plan.json").is_file():
+    plan_binding_error: str | None = None
+    if run_dir is not None and os.path.lexists(run_dir / "plan.json"):
+        plan_file = run_dir / "plan.json"
         try:
-            plan_doc = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
-            inputs = plan_doc.get("inputs") if isinstance(plan_doc, dict) else None
-            if isinstance(inputs, dict):
-                for k in ("csv_sha256", "global_sha256"):
-                    if isinstance(inputs.get(k), str):
-                        input_digests[k] = inputs[k]
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            pass
+            if plan_file.is_symlink() or not plan_file.is_file():
+                plan_binding_error = f"unsafe plan.json in {run_dir}"
+            else:
+                plan_doc = json.loads(plan_file.read_text(encoding="utf-8"))
+                if not isinstance(plan_doc, dict):
+                    plan_binding_error = f"invalid plan.json object in {run_dir}"
+                else:
+                    inputs = plan_doc.get("inputs")
+                    if isinstance(inputs, dict):
+                        for k in ("csv_sha256", "global_sha256"):
+                            if isinstance(inputs.get(k), str):
+                                input_digests[k] = inputs[k]
+                    expected_mode = "upgrade" if apply else "plan"
+                    if decoded is not None and plan_doc.get("run_id") != decoded.get("run_id"):
+                        plan_binding_error = "plan.json run_id does not match run-report.json"
+                    elif plan_doc.get("mode") != expected_mode:
+                        plan_binding_error = f"plan.json mode={plan_doc.get('mode')!r} != {expected_mode!r}"
+                    elif apply and component and plan_doc.get("selected") != [component]:
+                        plan_binding_error = f"plan.json selected={plan_doc.get('selected')!r} != [{component!r}]"
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            plan_binding_error = f"unreadable plan.json in {run_dir}: {exc}"
+
+    if plan_binding_error is not None:
+        outcomes = {
+            host: DeviceStageOutcome(
+                hostname=host,
+                disposition=DISPOSITION_MANUAL,
+                reason=f"upgrade report binding rejected: {plan_binding_error}",
+                category="UNBOUND_RUN_REPORT",
+                evidence_path=str(report_path) if report_path is not None else None,
+            )
+            for host in requested_devices
+        }
+        return BatchStageOutcome(
+            stage=stage_label,
+            returncode=returncode,
+            console_log=str(console_log),
+            evidence_path=str(report_path) if report_path is not None else None,
+            outcomes=outcomes,
+            input_digests=input_digests,
+        )
 
     if decoded is None:
         auth_err = "PASSWORD_REJECTED" in console_text or "AUTH_REJECTED" in console_text
@@ -1114,23 +1197,55 @@ def classify_upgrade_run(
         }
 
         if apply:
-            comp_entry = comp_map.get(component or "", {})
-            cur_ver = comp_entry.get("current")
-            tgt_ver = comp_entry.get("target")
-            if category in {"UPGRADED", "AT_TARGET"}:
-                ver_note = (
-                    f"upgraded ({cur_ver or '?'} -> {tgt_ver or '?'})"
-                    if category == "UPGRADED"
-                    else f"already at target ({cur_ver or tgt_ver or 'AT_TARGET'})"
-                )
-                outcomes[host] = DeviceStageOutcome(
-                    hostname=host,
-                    disposition=DISPOSITION_FINISHED,
-                    reason=ver_note,
-                    category=category,
-                    evidence_path=ev_str,
-                    extra=extra,
-                )
+            comp_entry = comp_map.get(component or "") if component else None
+            cur_ver = str(comp_entry.get("current") or "").strip() if isinstance(comp_entry, dict) else ""
+            tgt_ver = str(comp_entry.get("target") or "").strip() if isinstance(comp_entry, dict) else ""
+            comp_result = str(comp_entry.get("result") or "").strip() if isinstance(comp_entry, dict) else ""
+            if category in {"UPGRADED", "AT_TARGET"} and hold_reason is None and not auth_rejected:
+                if (
+                    not component
+                    or not isinstance(comp_entry, dict)
+                    or comp_result not in {"UPGRADED", "AT_TARGET"}
+                    or not tgt_ver
+                    or tgt_ver == "?"
+                ):
+                    outcomes[host] = DeviceStageOutcome(
+                        hostname=host,
+                        disposition=DISPOSITION_MANUAL,
+                        reason=(
+                            f"upgrade run-report.json lacks verified {component or 'component'} completion entry "
+                            f"(result={comp_result or 'missing'}, target={tgt_ver or 'missing'})"
+                        ),
+                        category="INCOMPLETE_COMPONENT_EVIDENCE",
+                        evidence_path=ev_str,
+                        extra=extra,
+                    )
+                elif expected_target_version and not _upgrade_versions_match(tgt_ver, expected_target_version):
+                    outcomes[host] = DeviceStageOutcome(
+                        hostname=host,
+                        disposition=DISPOSITION_MANUAL,
+                        reason=(
+                            f"upgrade run-report.json {component} target version {tgt_ver!r} "
+                            f"does not match requested target {expected_target_version!r}"
+                        ),
+                        category="INCOMPLETE_COMPONENT_EVIDENCE",
+                        evidence_path=ev_str,
+                        extra=extra,
+                    )
+                else:
+                    ver_note = (
+                        f"upgraded ({cur_ver or '?'} -> {tgt_ver})"
+                        if comp_result == "UPGRADED" or category == "UPGRADED"
+                        else f"already at target ({cur_ver or tgt_ver})"
+                    )
+                    outcomes[host] = DeviceStageOutcome(
+                        hostname=host,
+                        disposition=DISPOSITION_FINISHED,
+                        reason=ver_note,
+                        category=category,
+                        evidence_path=ev_str,
+                        extra=extra,
+                    )
             elif hold_reason is not None:
                 outcomes[host] = DeviceStageOutcome(
                     hostname=host,

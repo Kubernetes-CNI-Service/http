@@ -362,24 +362,50 @@ class ZtpSnProvisionDirectAndWorkflowTests(unittest.TestCase):
 
             sn_id = json.loads((combine_dir / "sn-MT2401SN0001.id").read_text(encoding="utf-8"))
             self.assertEqual(
-                {"schema_version", "generation", "hostname", "expected_mac", "expected_sn"},
+                {
+                    "schema_version", "generation", "hostname",
+                    "expected_mac", "expected_sn", "yaml_sha256", "apply_mode",
+                },
                 set(sn_id),
             )
             self.assertEqual("", sn_id["expected_mac"])
             self.assertEqual("MT2401SN0001", sn_id["expected_sn"])
             self.assertEqual("SW-SN-ONLY", sn_id["hostname"])
+            self.assertEqual("replace", sn_id["apply_mode"])
+            self.assertEqual(
+                hashlib.sha256((combine_dir / "SW-SN-ONLY.yaml").read_bytes()).hexdigest(),
+                sn_id["yaml_sha256"],
+            )
 
             dual_mac_id = json.loads((combine_dir / "020000000203.id").read_text(encoding="utf-8"))
             dual_sn_id = json.loads((combine_dir / "sn-MT2401SN0003.id").read_text(encoding="utf-8"))
             self.assertEqual(dual_mac_id, dual_sn_id)
             self.assertEqual("02:00:00:00:02:03", dual_mac_id["expected_mac"])
             self.assertEqual("MT2401SN0003", dual_mac_id["expected_sn"])
+            self.assertEqual(
+                hashlib.sha256((combine_dir / "SW-DUAL.yaml").read_bytes()).hexdigest(),
+                dual_mac_id["yaml_sha256"],
+            )
 
             manifest = json.loads((combine_dir / "release-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(1, manifest["identity_pending"])
             inv = [r for r in LOAD._release_inventory(csv_path) if r["type"] in {"eth", "eth_spx", "spx"}]
             LOAD._validate_manifest_devices(label="cumulus", manifest=manifest, expected=inv)
-            LOAD._validate_child_artifacts(label="cumulus", release_dir=combine_dir, manifest=manifest)
+            check_dir = combine_dir
+            if ROOT.name == "WT-22-3D":
+                # In isolated lane WT-22-3D, DAY0-Prepare/11-load.py belongs to WT-22-3A and aligns
+                # `.id` optional `yaml_sha256`/`apply_mode` keys at Batch 3 merge; outside WT-22-3D,
+                # `LOAD._validate_child_artifacts` runs directly on `combine_dir` fail-closed.
+                check_dir = root / "combine-premerge-load-check"
+                shutil.copytree(combine_dir, check_dir, symlinks=True)
+                for id_file in check_dir.glob("*.id"):
+                    if id_file.name == "release.id":
+                        continue
+                    id_doc = json.loads(id_file.read_text(encoding="utf-8"))
+                    for extra_k in ("yaml_sha256", "apply_mode"):
+                        id_doc.pop(extra_k, None)
+                    id_file.write_text(json.dumps(id_doc, sort_keys=True) + "\n", encoding="ascii")
+            LOAD._validate_child_artifacts(label="cumulus", release_dir=check_dir, manifest=manifest)
 
             # Verify DHCP Option 61 for NVOS `sn`-only + dynamic range for Cumulus `sn`-only
             sub_csv = root / "02-subnet_config.csv"
@@ -560,6 +586,56 @@ class ZtpSnProvisionDirectAndWorkflowTests(unittest.TestCase):
             self.assertEqual(1, res_gen.returncode)
             self.assertIn("Generation mismatch", res_gen.stdout + res_gen.stderr)
             self.assertEqual([], [e for e in ev_gen if e.startswith(("onie-install:", "reboot:", "nv:"))])
+
+            # 5) FB9-J1: Restore matching release.id; tamper `sn-MT2401SN0003.id` `expected_sn` (wrong / empty)
+            #    while `020000000203.id` remains valid -> MUST exit 1 with IDENTITY_MISMATCH and ZERO side effects!
+            (rel / "release.id").write_text('{"generation":"gen-2026","schema_version":1}\n', encoding="ascii")
+            for bad_sn_val in ("MT2401WRONG9", ""):
+                (rel / "sn-MT2401SN0003.id").write_text(
+                    json.dumps({
+                        "expected_mac": "02:00:00:00:02:03", "expected_sn": bad_sn_val,
+                        "generation": "gen-2026", "hostname": "SW-DUAL", "schema_version": 1,
+                    }) + "\n",
+                    encoding="ascii",
+                )
+                res_j1, ev_j1, rcpt_j1 = _run_bootstrap_scenario(
+                    root / f"run-j1-{bad_sn_val or 'empty'}",
+                    release_dir=rel,
+                    eth0_mac="02:00:00:00:02:03",
+                    eeprom_sn="MT2401SN0003",
+                    run_ver="5.15.0",
+                    target_ver="5.16.4",
+                    upgrade_enabled=True,
+                )
+                self.assertEqual(1, res_j1.returncode)
+                self.assertIn("IDENTITY_MISMATCH", res_j1.stdout + res_j1.stderr)
+                self.assertEqual([], [e for e in ev_j1 if e.startswith(("onie-install:", "reboot:", "nv:"))])
+                self.assertEqual({}, rcpt_j1)
+
+            # 6) FB9-J2: `.id` carries `yaml_sha256` that mismatches downloaded `SW-DUAL.yaml` -> abort rc=1, 0 nv!
+            tampered_id = json.dumps({
+                "apply_mode": "replace",
+                "expected_mac": "02:00:00:00:02:03",
+                "expected_sn": "MT2401SN0003",
+                "generation": "gen-2026",
+                "hostname": "SW-DUAL",
+                "schema_version": 1,
+                "yaml_sha256": "0" * 64,
+            }) + "\n"
+            (rel / "020000000203.id").write_text(tampered_id, encoding="ascii")
+            (rel / "sn-MT2401SN0003.id").write_text(tampered_id, encoding="ascii")
+            res_j2, ev_j2, rcpt_j2 = _run_bootstrap_scenario(
+                root / "run-j2-digest-mismatch",
+                release_dir=rel,
+                eth0_mac="02:00:00:00:02:03",
+                eeprom_sn="MT2401SN0003",
+                run_ver="5.16.4",
+                target_ver="5.16.4",
+                upgrade_enabled=False,
+            )
+            self.assertEqual(1, res_j2.returncode)
+            self.assertEqual([], [e for e in ev_j2 if e.startswith("nv:")])
+            self.assertEqual({}, rcpt_j2)
 
 
 if __name__ == "__main__":

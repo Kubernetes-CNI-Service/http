@@ -485,9 +485,10 @@ def no_dups(pairs):
     return out
 
 obj = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dups)
-allowed = {"schema_version", "generation", "hostname", "expected_mac", "expected_sn"}
+required = {"schema_version", "generation", "hostname", "expected_mac", "expected_sn"}
+optional = {"yaml_sha256", "apply_mode"}
 if (not isinstance(obj, dict)
-        or set(obj) != allowed
+        or not (required <= set(obj) <= (required | optional))
         or type(obj.get("schema_version")) is not int
         or obj["schema_version"] != 1):
     raise SystemExit(1)
@@ -505,7 +506,19 @@ if emac_norm and not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", emac_norm):
 esn_norm = esn.strip().upper()
 if esn_norm and not re.fullmatch(r"[A-Z0-9_-]{4,32}", esn_norm):
     raise SystemExit(1)
-sys.stdout.write(f"{gen.strip()}|{host}|{emac_norm}|{esn_norm}\n")
+ysha_norm = ""
+if "yaml_sha256" in obj:
+    ysha = obj.get("yaml_sha256")
+    if not isinstance(ysha, str) or not re.fullmatch(r"[0-9a-f]{64}", ysha.strip().lower()):
+        raise SystemExit(1)
+    ysha_norm = ysha.strip().lower()
+amode_norm = ""
+if "apply_mode" in obj:
+    amode = obj.get("apply_mode")
+    if not isinstance(amode, str) or amode.strip() not in {"replace", "patch"}:
+        raise SystemExit(1)
+    amode_norm = amode.strip()
+sys.stdout.write(f"{gen.strip()}|{host}|{emac_norm}|{esn_norm}|{ysha_norm}|{amode_norm}\n")
 PY_ID_PARSE
 }
 
@@ -536,15 +549,18 @@ PY_REL_ID
 verify_device_identity_precheck() {
     local cfg_base_url="$1"
     local mac_id_url mac_id_local mac_id_rc=0 parsed_mac=""
-    local mac_gen="" mac_host="" mac_exp_mac="" mac_exp_sn=""
+    local mac_gen="" mac_host="" mac_exp_mac="" mac_exp_sn="" mac_yaml_sha="" mac_apply_mode=""
     local sn_id_url sn_id_local sn_id_rc=0 parsed_sn=""
-    local sn_gen="" sn_host="" sn_exp_mac="" sn_exp_sn=""
+    local sn_gen="" sn_host="" sn_exp_mac="" sn_exp_sn="" sn_yaml_sha="" sn_apply_mode=""
     local rel_id_url rel_id_local rel_id_rc=0 rel_gen=""
     local probe_yaml_local probe_yaml_rc=0
 
     ZTP_MATCHED_BY=""
     ZTP_SELECTED_STEM=""
     ZTP_ID_GENERATION=""
+    ZTP_EXPECTED_YAML_SHA256=""
+    ZTP_EXPECTED_APPLY_MODE=""
+    ZTP_HAD_RELEASE_ID="false"
 
     ETH0_RAW_MAC=$(printf '%s' "${ETH0_RAW_MAC}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
     if [[ ! "${ETH0_RAW_MAC}" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then
@@ -568,6 +584,7 @@ verify_device_identity_precheck() {
             log "[ZTP] ERROR: Corrupted release.id generation anchor; refusing ZTP"
             return 1
         fi
+        ZTP_HAD_RELEASE_ID="true"
     elif (( rel_id_rc != 44 )); then
         log "[ZTP] ERROR: release.id fetch failed; refusing unverified ZTP"
         return 1
@@ -581,7 +598,7 @@ verify_device_identity_precheck() {
             log "[ZTP] ERROR: Corrupted MAC identity sidecar: ${mac_id_url}"
             return 1
         fi
-        IFS='|' read -r mac_gen mac_host mac_exp_mac mac_exp_sn <<< "${parsed_mac}"
+        IFS='|' read -r mac_gen mac_host mac_exp_mac mac_exp_sn mac_yaml_sha mac_apply_mode <<< "${parsed_mac}"
         if [[ -n "${rel_gen}" && "${mac_gen}" != "${rel_gen}" ]]; then
             log "[ZTP] ERROR: Generation mismatch between release.id (${rel_gen}) and ${ETH0_MAC}.id (${mac_gen})"
             return 1
@@ -610,14 +627,28 @@ verify_device_identity_precheck() {
                     log "[ZTP] ERROR: Corrupted SN identity sidecar: ${sn_id_url}"
                     return 1
                 fi
-                IFS='|' read -r sn_gen sn_host sn_exp_mac sn_exp_sn <<< "${parsed_sn}"
+                IFS='|' read -r sn_gen sn_host sn_exp_mac sn_exp_sn sn_yaml_sha sn_apply_mode <<< "${parsed_sn}"
                 if [[ "${sn_gen}" != "${mac_gen}" ]]; then
                     log "[ZTP] ERROR: Generation mismatch between ${ETH0_MAC}.id (${mac_gen}) and sn-${DEV_SN}.id (${sn_gen})"
                     return 1
                 fi
-                if [[ "${sn_host}" != "${mac_host}" ||
-                      ( -n "${sn_exp_mac}" && "${sn_exp_mac}" != "${ETH0_RAW_MAC}" ) ]]; then
+                if [[ "${sn_host}" != "${mac_host}" ]]; then
                     log "[ZTP] ERROR: IDENTITY_MISMATCH dual-key conflict: mac=${ETH0_RAW_MAC}->${mac_host}, sn=${DEV_SN}->${sn_host}"
+                    return 1
+                fi
+                if [[ -z "${sn_exp_sn}" || "${sn_exp_sn}" != "${DEV_SN}" ]]; then
+                    log "[ZTP] ERROR: IDENTITY_MISMATCH sn_sidecar=sn-${DEV_SN}.id expected_sn=${sn_exp_sn} actual_sn=${DEV_SN}"
+                    return 1
+                fi
+                if [[ -n "${mac_exp_sn}" && ( -z "${sn_exp_mac}" || "${sn_exp_mac}" != "${ETH0_RAW_MAC}" ) ]]; then
+                    log "[ZTP] ERROR: IDENTITY_MISMATCH sn_sidecar=sn-${DEV_SN}.id expected_mac=${sn_exp_mac} actual_mac=${ETH0_RAW_MAC}"
+                    return 1
+                fi
+                if [[ ( -n "${sn_exp_mac}" && "${sn_exp_mac}" != "${ETH0_RAW_MAC}" ) ||
+                      ( -z "${mac_exp_sn}" && -n "${sn_exp_sn}" ) ||
+                      "${sn_yaml_sha}" != "${mac_yaml_sha}" ||
+                      "${sn_apply_mode}" != "${mac_apply_mode}" ]]; then
+                    log "[ZTP] ERROR: IDENTITY_MISMATCH contradictory dual sidecars for ${mac_host}"
                     return 1
                 fi
             elif (( sn_id_rc == 44 )); then
@@ -633,6 +664,8 @@ verify_device_identity_precheck() {
         ZTP_MATCHED_BY="mac"
         ZTP_SELECTED_STEM="${ETH0_MAC}"
         ZTP_ID_GENERATION="${mac_gen}"
+        ZTP_EXPECTED_YAML_SHA256="${mac_yaml_sha}"
+        ZTP_EXPECTED_APPLY_MODE="${mac_apply_mode}"
         log "[ZTP] Identity precheck verified via MAC: stem=${ZTP_SELECTED_STEM}, host=${mac_host}, gen=${mac_gen}"
         return 0
     elif (( mac_id_rc != 44 )); then
@@ -667,12 +700,12 @@ verify_device_identity_precheck() {
             log "[ZTP] ERROR: Corrupted SN identity sidecar: ${sn_id_url}"
             return 1
         fi
-        IFS='|' read -r sn_gen sn_host sn_exp_mac sn_exp_sn <<< "${parsed_sn}"
+        IFS='|' read -r sn_gen sn_host sn_exp_mac sn_exp_sn sn_yaml_sha sn_apply_mode <<< "${parsed_sn}"
         if [[ -n "${rel_gen}" && "${sn_gen}" != "${rel_gen}" ]]; then
             log "[ZTP] ERROR: Generation mismatch between release.id (${rel_gen}) and sn-${DEV_SN}.id (${sn_gen})"
             return 1
         fi
-        if [[ "${sn_exp_sn}" != "${DEV_SN}" ]]; then
+        if [[ -z "${sn_exp_sn}" || "${sn_exp_sn}" != "${DEV_SN}" ]]; then
             log "[ZTP] ERROR: IDENTITY_MISMATCH sn_sidecar=sn-${DEV_SN}.id expected_sn=${sn_exp_sn} actual_sn=${DEV_SN}"
             return 1
         fi
@@ -683,6 +716,8 @@ verify_device_identity_precheck() {
         ZTP_MATCHED_BY="sn"
         ZTP_SELECTED_STEM="sn-${DEV_SN}"
         ZTP_ID_GENERATION="${sn_gen}"
+        ZTP_EXPECTED_YAML_SHA256="${sn_yaml_sha}"
+        ZTP_EXPECTED_APPLY_MODE="${sn_apply_mode}"
         log "[ZTP] Identity precheck verified via SN: stem=${ZTP_SELECTED_STEM}, host=${sn_host}, gen=${sn_gen}"
         return 0
     elif (( sn_id_rc == 44 )); then
@@ -705,6 +740,64 @@ verify_device_identity_precheck() {
         log "[ZTP] ERROR: Required SN identity sidecar fetch failed (${sn_id_url}); refusing default fallback"
         return 1
     fi
+}
+
+verify_ztp_identity_precheck() {
+    verify_device_identity_precheck "$@"
+}
+
+# Verify downloaded dedicated YAML SHA-256 and re-check `release.id` generation
+# BEFORE executing any `nv config` command (`FB9-J2`).
+# Returns: 0 = verified, 2 = generation/digest changed mid-flight (retry once), 1 = fatal error.
+verify_post_download_release_and_digest() {
+    local cfg_base_url="$1"
+    local yaml_local="$2"
+    local observed_mode="$3"
+    local actual_yaml_sha256="" post_rel_local post_rel_rc=0 post_rel_gen=""
+
+    if [[ -L "${yaml_local}" || ! -f "${yaml_local}" || ! -s "${yaml_local}" || ! -r "${yaml_local}" ]]; then
+        log "[ZTP] ERROR: Downloaded dedicated YAML is missing or unsafe: ${yaml_local}"
+        return 1
+    fi
+    if ! actual_yaml_sha256=$(sha256sum "${yaml_local}" 2>/dev/null); then
+        log "[ZTP] ERROR: Could not compute sha256sum of ${yaml_local}"
+        return 1
+    fi
+    actual_yaml_sha256=$(printf '%s' "${actual_yaml_sha256%% *}" | tr '[:upper:]' '[:lower:]')
+    if [[ ! "${actual_yaml_sha256}" =~ ^[0-9a-f]{64}$ ]]; then
+        log "[ZTP] ERROR: Invalid sha256sum output for ${yaml_local}"
+        return 1
+    fi
+    if [[ -n "${ZTP_EXPECTED_YAML_SHA256}" && "${actual_yaml_sha256}" != "${ZTP_EXPECTED_YAML_SHA256}" ]]; then
+        log "[ZTP] WARN: Dedicated YAML digest mismatch (expected=${ZTP_EXPECTED_YAML_SHA256}, actual=${actual_yaml_sha256})"
+        return 2
+    fi
+    if [[ "${observed_mode}" != "invalid" && -n "${ZTP_EXPECTED_APPLY_MODE}" && "${observed_mode}" != "${ZTP_EXPECTED_APPLY_MODE}" ]]; then
+        log "[ZTP] WARN: Dedicated apply_mode mismatch (expected=${ZTP_EXPECTED_APPLY_MODE}, actual=${observed_mode})"
+        return 2
+    fi
+
+    post_rel_local="${TMP_DIR}/postfetch.release.id"
+    fetch_identity_sidecar "${cfg_base_url}/latest_yaml/release.id" "${post_rel_local}" || post_rel_rc=$?
+    if (( post_rel_rc == 0 )); then
+        if ! post_rel_gen=$(parse_release_generation_sidecar "${post_rel_local}"); then
+            log "[ZTP] ERROR: Corrupted release.id after config download; refusing ZTP"
+            return 1
+        fi
+        if [[ -n "${ZTP_ID_GENERATION}" && "${post_rel_gen}" != "${ZTP_ID_GENERATION}" ]]; then
+            log "[ZTP] WARN: release.id generation changed mid-flight (${ZTP_ID_GENERATION} -> ${post_rel_gen})"
+            return 2
+        fi
+    elif (( post_rel_rc == 44 )); then
+        if [[ "${ZTP_HAD_RELEASE_ID}" == "true" ]]; then
+            log "[ZTP] ERROR: release.id disappeared during config download; refusing ZTP"
+            return 1
+        fi
+    else
+        log "[ZTP] ERROR: Post-download release.id re-verification fetch failed; refusing ZTP"
+        return 1
+    fi
+    return 0
 }
 
 # Establish one management-server-derived clock before version/config stages.
@@ -2402,22 +2495,32 @@ if [[ "${PROD_NAME}" == ${EthSW} || "${PROD_NAME}" == MSN* || "${PROD_NAME}" == 
             log "[ZTP] MAC/SN cfg not found, load default cfg"
             load_default_cfg
         else
-            ## d-hostname2mac.py 为 CSV type=eth_spx/spx（含对应 AIR 节点）发布 MAC/SN 标记。
-            if ztp_config_curl -sf "${SPX_MARKER}" -o /dev/null; then
-                log "[ZTP] SPX marker found for ${ACTIVE_STEM}; download AR custom config."
-                if ztp_config_curl -sf "${AR_FILE_PATH}" -o "${TMP_DIR}/${AR_FILE_NAME}"; then
-                    cp -f "${TMP_DIR}/${AR_FILE_NAME}" "${AR_FILE_LOCAL}"
-                    log "[ZTP] AR custom config copied to ${AR_FILE_LOCAL}"
-                else
-                    log "[ZTP] WARN: SPX AR custom config is missing."
+            ZTP_DEDICATED_VERIFIED="false"
+            for ztp_dl_attempt in 1 2; do
+                if (( ztp_dl_attempt == 2 )); then
+                    rm -f -- "${MAC_LOCAL}" "${MAC_MODE_LOCAL}" "${TMP_DIR}/${AR_FILE_NAME}"
+                    if ! verify_ztp_identity_precheck "${CFG_BASE_URL}" ||
+                       [[ "${ZTP_MATCHED_BY}" == "default" ]]; then
+                        log "[ZTP] ERROR: Mid-flight generation switch failed identity re-verification; aborting with zero config changes"
+                        log "======================== ZTP FINISH ========================"
+                        exit 1
+                    fi
+                    ACTIVE_STEM="${ZTP_SELECTED_STEM:-${ETH0_MAC}}"
+                    MAC_CFG="${CFG_BASE_URL}/latest_yaml/${ACTIVE_STEM}.yaml"
+                    MAC_MODE="${CFG_BASE_URL}/latest_yaml/${ACTIVE_STEM}.mode"
+                    SPX_MARKER="${CFG_BASE_URL}/latest_yaml/${ACTIVE_STEM}.spx"
+                    MAC_LOCAL="${TMP_DIR}/${MAC_CFG##*/}"
+                    MAC_MODE_LOCAL="${TMP_DIR}/${MAC_MODE##*/}"
                 fi
-            else
-                log "[ZTP] No SPX marker for ${ACTIVE_STEM}; skip AR custom config."
-            fi
 
-            MAC_FETCH_STATUS=0
-            fetch_required_device_config "${MAC_CFG}" "${MAC_LOCAL}" || MAC_FETCH_STATUS=$?
-            if (( MAC_FETCH_STATUS == 0 )); then
+                MAC_FETCH_STATUS=0
+                fetch_required_device_config "${MAC_CFG}" "${MAC_LOCAL}" || MAC_FETCH_STATUS=$?
+                if (( MAC_FETCH_STATUS != 0 )); then
+                    log "[ZTP] ERROR: Required dedicated config fetch failed (${MAC_CFG}); refusing default fallback"
+                    log "======================== ZTP FINISH ========================"
+                    exit 1
+                fi
+
                 APPLY_MODE="invalid"
                 PROFILE_NAME="unavailable"
                 MODE_SIDECAR_ERROR=""
@@ -2444,47 +2547,77 @@ if [[ "${PROD_NAME}" == ${EthSW} || "${PROD_NAME}" == MSN* || "${PROD_NAME}" == 
                         MODE_SIDECAR_ERROR="invalid raw bytes"
                     fi
                 fi
-                if [[ -n "${MODE_SIDECAR_ERROR}" ]]; then
-                    FAILED_DEDICATED_SOURCE_NAME="${MAC_MODE##*/}"
-                    log "[ZTP] ERROR: mode-sidecar-unavailable: ${MAC_MODE} (${MODE_SIDECAR_ERROR}); dedicated config will not be applied; use default cfg"
-                else
-                    log "[ZTP] Load dedicated config:${MAC_CFG}, matched_by=${ZTP_MATCHED_BY}, profile=${PROFILE_NAME}, action=${APPLY_MODE}"
+
+                POST_VERIFY_RC=0
+                verify_post_download_release_and_digest "${CFG_BASE_URL}" "${MAC_LOCAL}" "${APPLY_MODE}" || POST_VERIFY_RC=$?
+                if (( POST_VERIFY_RC == 0 )); then
+                    ZTP_DEDICATED_VERIFIED="true"
+                    break
                 fi
-                if [[ "${APPLY_MODE}" == "invalid" ]] ||
-                   ! nv config "${APPLY_MODE}" "${MAC_LOCAL}" || ! nv config apply -y;then
-                    persist_failed_config "${MAC_LOCAL}" "${USER_HOME}" "${USER_NAME}"
-                    if [[ -n "${MODE_SIDECAR_ERROR}" && -n "${FAILED_CFG_PATH}" ]]; then
-                        log "[ZTP] WARN: Dedicated config skipped because mode sidecar is unavailable; config preserved at ${FAILED_CFG_PATH}; switch to default cfg"
-                    elif [[ -n "${MODE_SIDECAR_ERROR}" ]]; then
-                        log "[ZTP] WARN: Dedicated config skipped because mode sidecar is unavailable and could not be preserved; switch to default cfg"
-                    elif [[ -n "${FAILED_CFG_PATH}" ]]; then
-                        log "[ZTP] WARN: Dedicated config apply failed; config preserved at ${FAILED_CFG_PATH}; switch to default cfg"
-                    else
-                        log "[ZTP] WARN: Dedicated config apply failed and could not be preserved; switch to default cfg"
-                    fi
-                    DEDICATED_APPLY_FAILED="true"
-                    FAILED_DEDICATED_SOURCE="${MAC_LOCAL}"
-                    nv config detach
-                    log "[ZTP] PROVISION_DEGRADED reason=dedicated-config-or-mode-failure source=${FAILED_DEDICATED_SOURCE_NAME:-${MAC_CFG##*/}}"
-                    load_default_cfg
-                else
-                    nv config save
-                    if [[ "${APPLY_MODE}" == "patch" ]]; then
-                        log "[ZTP] Baseline identity config:${MAC_LOCAL} patch and save complete"
-                        persist_applied_receipt \
-                            "${MAC_LOCAL}" "success" "dedicated" "patch" \
-                            "${MAC_CFG##*/}" "${ETH0_RAW_MAC}" "" "" "${DEV_SN}" "${ZTP_MATCHED_BY}"
-                    else
-                        log "[ZTP] Dedicated config:${MAC_LOCAL} apply and save complete"
-                        persist_applied_receipt \
-                            "${MAC_LOCAL}" "success" "dedicated" "replace" \
-                            "${MAC_CFG##*/}" "${ETH0_RAW_MAC}" "" "" "${DEV_SN}" "${ZTP_MATCHED_BY}"
-                    fi
+                if (( POST_VERIFY_RC == 1 || ztp_dl_attempt == 2 )); then
+                    rm -f -- "${MAC_LOCAL}" "${MAC_MODE_LOCAL}"
+                    log "[ZTP] ERROR: Dedicated config generation/digest verification failed; aborting with zero config changes"
+                    log "======================== ZTP FINISH ========================"
+                    exit 1
                 fi
-            else
-                log "[ZTP] ERROR: Required dedicated config fetch failed (${MAC_CFG}); refusing default fallback"
+                log "[ZTP] WARN: Release generation or YAML digest changed during download; discarding and re-verifying once"
+            done
+
+            if [[ "${ZTP_DEDICATED_VERIFIED}" != "true" ]]; then
+                log "[ZTP] ERROR: Dedicated config verification incomplete; aborting with zero config changes"
                 log "======================== ZTP FINISH ========================"
                 exit 1
+            fi
+
+            ## d-hostname2mac.py 为 CSV type=eth_spx/spx（含对应 AIR 节点）发布 MAC/SN 标记。
+            if ztp_config_curl -sf "${SPX_MARKER}" -o /dev/null; then
+                log "[ZTP] SPX marker found for ${ACTIVE_STEM}; download AR custom config."
+                if ztp_config_curl -sf "${AR_FILE_PATH}" -o "${TMP_DIR}/${AR_FILE_NAME}"; then
+                    cp -f "${TMP_DIR}/${AR_FILE_NAME}" "${AR_FILE_LOCAL}"
+                    log "[ZTP] AR custom config copied to ${AR_FILE_LOCAL}"
+                else
+                    log "[ZTP] WARN: SPX AR custom config is missing."
+                fi
+            else
+                log "[ZTP] No SPX marker for ${ACTIVE_STEM}; skip AR custom config."
+            fi
+
+            if [[ -n "${MODE_SIDECAR_ERROR}" ]]; then
+                FAILED_DEDICATED_SOURCE_NAME="${MAC_MODE##*/}"
+                log "[ZTP] ERROR: mode-sidecar-unavailable: ${MAC_MODE} (${MODE_SIDECAR_ERROR}); dedicated config will not be applied; use default cfg"
+            else
+                log "[ZTP] Load dedicated config:${MAC_CFG}, matched_by=${ZTP_MATCHED_BY}, profile=${PROFILE_NAME}, action=${APPLY_MODE}"
+            fi
+            if [[ "${APPLY_MODE}" == "invalid" ]] ||
+               ! nv config "${APPLY_MODE}" "${MAC_LOCAL}" || ! nv config apply -y;then
+                persist_failed_config "${MAC_LOCAL}" "${USER_HOME}" "${USER_NAME}"
+                if [[ -n "${MODE_SIDECAR_ERROR}" && -n "${FAILED_CFG_PATH}" ]]; then
+                    log "[ZTP] WARN: Dedicated config skipped because mode sidecar is unavailable; config preserved at ${FAILED_CFG_PATH}; switch to default cfg"
+                elif [[ -n "${MODE_SIDECAR_ERROR}" ]]; then
+                    log "[ZTP] WARN: Dedicated config skipped because mode sidecar is unavailable and could not be preserved; switch to default cfg"
+                elif [[ -n "${FAILED_CFG_PATH}" ]]; then
+                    log "[ZTP] WARN: Dedicated config apply failed; config preserved at ${FAILED_CFG_PATH}; switch to default cfg"
+                else
+                    log "[ZTP] WARN: Dedicated config apply failed and could not be preserved; switch to default cfg"
+                fi
+                DEDICATED_APPLY_FAILED="true"
+                FAILED_DEDICATED_SOURCE="${MAC_LOCAL}"
+                nv config detach
+                log "[ZTP] PROVISION_DEGRADED reason=dedicated-config-or-mode-failure source=${FAILED_DEDICATED_SOURCE_NAME:-${MAC_CFG##*/}}"
+                load_default_cfg
+            else
+                nv config save
+                if [[ "${APPLY_MODE}" == "patch" ]]; then
+                    log "[ZTP] Baseline identity config:${MAC_LOCAL} patch and save complete"
+                    persist_applied_receipt \
+                        "${MAC_LOCAL}" "success" "dedicated" "patch" \
+                        "${MAC_CFG##*/}" "${ETH0_RAW_MAC}" "" "" "${DEV_SN}" "${ZTP_MATCHED_BY}"
+                else
+                    log "[ZTP] Dedicated config:${MAC_LOCAL} apply and save complete"
+                    persist_applied_receipt \
+                        "${MAC_LOCAL}" "success" "dedicated" "replace" \
+                        "${MAC_CFG##*/}" "${ETH0_RAW_MAC}" "" "" "${DEV_SN}" "${ZTP_MATCHED_BY}"
+                fi
             fi
         fi
 
@@ -2562,33 +2695,69 @@ elif [[ "${PROD_NAME}" == ${IBSW} || "${PROD_NAME}" == MQM* || "${PROD_NAME}" ==
         log "[ZTP] MAC/SN cfg not found, load default cfg"
         load_nvos_default_cfg "default"
     else
-        MAC_FETCH_STATUS=0
-        fetch_required_device_config "${MAC_CFG}" "${MAC_LOCAL}" || MAC_FETCH_STATUS=$?
-        if (( MAC_FETCH_STATUS == 0 )); then
-            log "[ZTP] Load dedicated NVOS config:${MAC_CFG} (matched_by=${ZTP_MATCHED_BY})"
-            if ! nv config replace "${MAC_LOCAL}" || ! nv config apply -y;then
-                persist_failed_config "${MAC_LOCAL}" "${USER_HOME}" "${USER_NAME}"
-                if [[ -n "${FAILED_CFG_PATH}" ]]; then
-                    log "[ZTP] WARN: Dedicated config apply failed; config preserved at ${FAILED_CFG_PATH}; switch to default cfg"
-                else
-                    log "[ZTP] WARN: Dedicated config apply failed and could not be preserved; switch to default cfg"
+        ZTP_DEDICATED_VERIFIED="false"
+        for ztp_dl_attempt in 1 2; do
+            if (( ztp_dl_attempt == 2 )); then
+                rm -f -- "${MAC_LOCAL}"
+                if ! verify_ztp_identity_precheck "${CFG_BASE_URL}" ||
+                   [[ "${ZTP_MATCHED_BY}" == "default" ]]; then
+                    log "[ZTP] ERROR: Mid-flight NVOS generation switch failed identity re-verification; aborting with zero config changes"
+                    log "======================== ZTP FINISH ========================"
+                    exit 1
                 fi
-                nv config detach
-                log "[ZTP] PROVISION_DEGRADED reason=dedicated-config-apply-failure source=${MAC_CFG##*/}"
-                load_nvos_default_cfg "fallback_default" "${MAC_LOCAL}"
-            else
-                nv set system ztp config-save enabled
-                nv config apply -y
-                nv config save
-                log "[ZTP] Dedicated config:${MAC_LOCAL} apply and save complete"
-                persist_applied_receipt \
-                    "${MAC_LOCAL}" "success" "dedicated" "replace" \
-                    "${MAC_CFG##*/}" "${ETH0_RAW_MAC}" "" "" "${DEV_SN}" "${ZTP_MATCHED_BY}"
+                ACTIVE_STEM="${ZTP_SELECTED_STEM:-${ETH0_MAC}}"
+                MAC_CFG="${CFG_BASE_URL}/latest_yaml/${ACTIVE_STEM}.yaml"
+                MAC_LOCAL="${TMP_DIR}/${MAC_CFG##*/}"
             fi
-        else
-            log "[ZTP] ERROR: Required dedicated NVOS config fetch failed (${MAC_CFG}); refusing default fallback"
+
+            MAC_FETCH_STATUS=0
+            fetch_required_device_config "${MAC_CFG}" "${MAC_LOCAL}" || MAC_FETCH_STATUS=$?
+            if (( MAC_FETCH_STATUS != 0 )); then
+                log "[ZTP] ERROR: Required dedicated NVOS config fetch failed (${MAC_CFG}); refusing default fallback"
+                log "======================== ZTP FINISH ========================"
+                exit 1
+            fi
+
+            POST_VERIFY_RC=0
+            verify_post_download_release_and_digest "${CFG_BASE_URL}" "${MAC_LOCAL}" "replace" || POST_VERIFY_RC=$?
+            if (( POST_VERIFY_RC == 0 )); then
+                ZTP_DEDICATED_VERIFIED="true"
+                break
+            fi
+            if (( POST_VERIFY_RC == 1 || ztp_dl_attempt == 2 )); then
+                rm -f -- "${MAC_LOCAL}"
+                log "[ZTP] ERROR: Dedicated NVOS config generation/digest verification failed; aborting with zero config changes"
+                log "======================== ZTP FINISH ========================"
+                exit 1
+            fi
+            log "[ZTP] WARN: NVOS release generation or YAML digest changed during download; discarding and re-verifying once"
+        done
+
+        if [[ "${ZTP_DEDICATED_VERIFIED}" != "true" ]]; then
+            log "[ZTP] ERROR: Dedicated NVOS config verification incomplete; aborting with zero config changes"
             log "======================== ZTP FINISH ========================"
             exit 1
+        fi
+
+        log "[ZTP] Load dedicated NVOS config:${MAC_CFG} (matched_by=${ZTP_MATCHED_BY})"
+        if ! nv config replace "${MAC_LOCAL}" || ! nv config apply -y;then
+            persist_failed_config "${MAC_LOCAL}" "${USER_HOME}" "${USER_NAME}"
+            if [[ -n "${FAILED_CFG_PATH}" ]]; then
+                log "[ZTP] WARN: Dedicated config apply failed; config preserved at ${FAILED_CFG_PATH}; switch to default cfg"
+            else
+                log "[ZTP] WARN: Dedicated config apply failed and could not be preserved; switch to default cfg"
+            fi
+            nv config detach
+            log "[ZTP] PROVISION_DEGRADED reason=dedicated-config-apply-failure source=${MAC_CFG##*/}"
+            load_nvos_default_cfg "fallback_default" "${MAC_LOCAL}"
+        else
+            nv set system ztp config-save enabled
+            nv config apply -y
+            nv config save
+            log "[ZTP] Dedicated config:${MAC_LOCAL} apply and save complete"
+            persist_applied_receipt \
+                "${MAC_LOCAL}" "success" "dedicated" "replace" \
+                "${MAC_CFG##*/}" "${ETH0_RAW_MAC}" "" "" "${DEV_SN}" "${ZTP_MATCHED_BY}"
         fi
     fi
 

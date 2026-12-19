@@ -607,8 +607,13 @@ def record_call(script_id, argv, cred_keys):
                     sys.stderr.write("ALREADY_RUNNING: /tmp/http-ib-bringup.runtime.lock\\n")
                     raise SystemExit(75)
                 cat = h_spec.get("category", "UPGRADED" if apply else "AT_TARGET")
+                default_targets = {
+                    "os": "25.03.2008",
+                    "bios": "0ACQF_06.01.009",
+                    "cpld": "CPLD000123_REV0400",
+                }
                 comps_out = h_spec.get("components", [
-                    {"component": c, "current": "1.0", "target": "2.0", "result": "UPGRADED" if apply else cat}
+                    {"component": c, "current": "1.0", "target": default_targets.get(c, "2.0"), "result": "UPGRADED" if apply else cat}
                     for c in (("os", "bios", "cpld") if comp == "plan" else (comp,))
                 ])
                 rows.append({"hostname": h, "category": cat, "reason": h_spec.get("reason", ""), "components": comps_out, "performed": []})
@@ -1352,11 +1357,11 @@ class BringupEndToEndWorkflowTests(unittest.TestCase):
             result_files = list((proj / "ufm-setup-upgrade-logs").glob("*-check*/result.json"))
             if "out of pty devices" not in diag:
                 self.assertEqual(len(result_files), 1, diag)
-            state_doc = bs.load_device_state(proj)
-            assert state_doc is not None
+            self.assertIsNone(bs.load_device_state(proj))
+            plan_doc = json.loads(out_buf.getvalue())
             for host in ("ufm01", "ufm02"):
                 self.assertIn(
-                    state_doc["devices"][host]["stages"]["config"]["state"],
+                    plan_doc["devices"][host]["stages"]["config"]["state"],
                     {"not-ready", "manual"},
                 )
 

@@ -24,6 +24,7 @@ CSV 格式（含表头，11 列）：
   eth1_ip,  netmask, eth1_gw, eth1_mac
 """
 
+import argparse
 import csv
 import copy
 import glob
@@ -126,7 +127,6 @@ _EXPECTED_HEADER_PREFIX = (
 )
 
 _AUTO_YES  = False
-_VERBOSE = False  # Opt-in per-device successful-link diagnostics.
 _CONFIRM_TIMEOUT = 15
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))  # 保留通过软链接调用时的逻辑位置
 _HTTP_ROOT = Path(_SCRIPT_DIR).resolve().parents[2]
@@ -566,8 +566,6 @@ def _make_stem_symlink(yaml_dir, stem, host_name, label_hint):
     if os.path.islink(link):
         existing_target = os.readlink(link)
         if existing_target == expected_target:
-            if _VERBOSE:
-                print(f"[SKIP] {os.path.basename(link)} 已存在（→ {existing_target}）")
             return "skipped"
         print(f"[WARN] {os.path.basename(link)} 已存在但目标不符："
               f" 当前={existing_target}  期望={expected_target}")
@@ -576,8 +574,6 @@ def _make_stem_symlink(yaml_dir, stem, host_name, label_hint):
         print(f"[WARN] {os.path.basename(link)} 已存在且不是软链接，无法创建身份链接")
         return "warned"
     os.symlink(expected_target, link)
-    if _VERBOSE:
-        print(f"[LINK] {os.path.basename(link)} -> {expected_target}  ({label_hint})")
     return "linked"
 
 
@@ -688,13 +684,9 @@ def _sync_spx_marker_stem(yaml_dir, stem, host_name, effective_type):
         if current != expected:
             with open(marker, "w", encoding="utf-8") as stream:
                 stream.write(expected)
-            if _VERBOSE:
-                print(f"[SPX] {os.path.basename(marker)} -> {host_name}")
             return "spx_written"
     elif os.path.lexists(marker):
         os.unlink(marker)
-        if _VERBOSE:
-            print(f"[CLEAN] 删除非 SPX 设备的旧标记：{os.path.basename(marker)}")
         return "spx_removed"
     return None
 
@@ -1559,12 +1551,15 @@ def _write_cumulus_mode_sidecars(yaml_dir, devices, profiles, *, generation=None
             yaml_dir, devices, set(profiles.keys()),
             generation=generation,
             allowed_types=allowed_types or {"eth", "eth_spx", "spx", "air"},
+            profiles=profiles,
         )
     return written
 
 
-def _write_identity_sidecars(yaml_dir, devices, processed_hosts, *, generation, allowed_types=None):
-    """Write strictly minimal `.id` sidecars (`expected_mac`, `expected_sn`, `hostname`, `generation`)."""
+def _write_identity_sidecars(
+    yaml_dir, devices, processed_hosts, *, generation, allowed_types=None, profiles=None,
+):
+    """Write `.id` sidecars binding `expected_mac`, `expected_sn`, `hostname`, `generation`, and `yaml_sha256`."""
     gen_str = str(generation or "").strip()
     if not gen_str:
         raise ValueError("identity sidecar generation 不能为空")
@@ -1587,18 +1582,10 @@ def _write_identity_sidecars(yaml_dir, devices, processed_hosts, *, generation, 
         sn_val = str(dev.get("sn") or "").strip().upper()
         if not eth0_mac and not eth1_mac and not sn_val:
             continue
-        sidecar_body = json.dumps(
-            {
-                "expected_mac": eth0_mac,
-                "expected_sn": sn_val,
-                "generation": gen_str,
-                "hostname": dev["hostname"],
-                "schema_version": 1,
-            },
-            ensure_ascii=True,
-            sort_keys=True,
-            separators=(",", ":"),
-        ) + "\n"
+        target_yaml = os.path.join(yaml_dir, f"{dev['hostname']}.yaml")
+        if os.path.islink(target_yaml) or not os.path.isfile(target_yaml):
+            raise ValueError(f"{dev['hostname']}: 目标 YAML 缺失或不是普通文件：{target_yaml}")
+        yaml_sha256 = _sha256_file(target_yaml)
         stems = []
         if eth0_mac:
             stems.append(eth0_mac.replace(":", ""))
@@ -1606,6 +1593,37 @@ def _write_identity_sidecars(yaml_dir, devices, processed_hosts, *, generation, 
             stems.append(eth1_mac.replace(":", ""))
         if sn_val:
             stems.append(f"sn-{sn_val}")
+
+        profile = (profiles or {}).get(hostname_key) if isinstance(profiles, dict) else None
+        apply_mode = None
+        if isinstance(profile, dict) and profile.get("apply_mode") in {"replace", "patch"}:
+            apply_mode = profile["apply_mode"]
+        elif dev.get("dev_type") in {"ib", "nvl"}:
+            apply_mode = "replace"
+        elif stems:
+            cand_mode = os.path.join(yaml_dir, f"{stems[0]}.mode")
+            if os.path.isfile(cand_mode) and not os.path.islink(cand_mode):
+                with open(cand_mode, "r", encoding="ascii") as m_fh:
+                    m_txt = m_fh.read(32).strip()
+                if m_txt in {"replace", "patch"}:
+                    apply_mode = m_txt
+
+        sidecar_doc = {
+            "expected_mac": eth0_mac,
+            "expected_sn": sn_val,
+            "generation": gen_str,
+            "hostname": dev["hostname"],
+            "schema_version": 1,
+            "yaml_sha256": yaml_sha256,
+        }
+        if apply_mode in {"replace", "patch"}:
+            sidecar_doc["apply_mode"] = apply_mode
+        sidecar_body = json.dumps(
+            sidecar_doc,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ) + "\n"
         for stem in stems:
             yaml_link = os.path.join(yaml_dir, f"{stem}.yaml")
             if not os.path.islink(yaml_link) or os.readlink(yaml_link) != f"{dev['hostname']}.yaml":
@@ -2558,77 +2576,128 @@ def _resolve_yaml_dir():
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 
-def main():
-    global _AUTO_YES, _VERBOSE
-    args = sys.argv[1:]
-    _VERBOSE = ("--verbose" in args or "-v" in args)
-    if _VERBOSE:
-        args = [a for a in args if a not in ("--verbose", "-v")]
-    require_descriptions = "--require-descriptions" in args
-    if require_descriptions:
-        args = [a for a in args if a != "--require-descriptions"]
-    if "-y" in args or "--yes" in args:
-        _AUTO_YES = True
-        args = [a for a in args if a not in ("-y", "--yes")]
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="d-hostname2mac.py",
+        description=(
+            "将 YAML 配置目录中的主机名配置文件创建 MAC/SN 软链接并生成 .mode/.spx/.id 侧车，"
+            "原子更新 Cumulus 或 NVOS 的 latest_yaml 发布指针。"
+        ),
+        epilog=(
+            "一个 Cumulus 目录：自动补齐同时间戳 Production 与 _air 两个目录后发布；\n"
+            "两个目录：用于同时间戳 Cumulus+AIR 或 -ib 与 -nvl 合并发布。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help=(
+            "自动确认覆盖已有合并目录或选择最新待发布目录。"
+            " 取值格式：布尔开关（无参数值）。"
+            " 默认行为：默认关闭（交互提示确认，超时自动选最新）。"
+            " 约束：仅跳过人工确认，不跳过任何 YAML、MAC/SN 或默认配置安全门禁。"
+        ),
+    )
+    parser.add_argument(
+        "--require-descriptions",
+        action="store_true",
+        help=(
+            "强制要求使用带端口描述补丁的 *_with_desc Cumulus 配置目录发布。"
+            " 取值格式：布尔开关（无参数值）。"
+            " 默认行为：默认关闭（存在 *_with_desc 时优先自动选用）。"
+            " 约束：仅适用于 Cumulus 发布，与 NVOS 发布目录同传时以退出码 2 拒绝。"
+        ),
+    )
+    parser.add_argument(
+        "--devices-file",
+        dest="explicit_csv",
+        metavar="PATH",
+        default=None,
+        help=(
+            "指定设备清单 CSV 文件路径（02-devices_config.csv）。"
+            " 取值格式：可读普通文件路径。"
+            " 默认行为：自动查找激活项目或 template/02-devices_config.csv。"
+            " 约束：文件必须存在且符合设备表头契约。"
+        ),
+    )
+    parser.add_argument(
+        "--csv",
+        dest="explicit_csv",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--deployment-scope",
+        choices=("all", "prod", "air"),
+        default="all",
+        help=(
+            "控制本次发布的部署环境范围。"
+            " 合法取值：all（同时校验并发布生产与 AIR）、prod（仅生产环境）、air（仅 AIR 仿真环境）。"
+            " 默认行为：all。"
+            " 约束：air 不接受 NVOS（IB/NVL）发布目录。"
+        ),
+    )
+    parser.add_argument(
+        "--switch",
+        dest="switch_scope",
+        choices=("all", "eth", "ib", "nvl"),
+        default="all",
+        help=(
+            "限定加载与校验的交换机网络族。"
+            " 合法取值：all（全部交换机族）、eth（Cumulus ETH/SPX）、ib（IB NVOS）、nvl（NVLink NVOS）。"
+            " 默认行为：all。"
+            " 约束：Cumulus 目录仅接受 all/eth；NVOS 单目录仅接受匹配的 ib/nvl 或 all。"
+        ),
+    )
+    parser.add_argument(
+        "--presentation-context",
+        choices=("standalone", "load-parent"),
+        default="standalone",
+        help=(
+            "控制运行期提示语上下文。"
+            " 合法取值：standalone（手工独立调用）、load-parent（由 11-load.py 父流程调用）。"
+            " 默认行为：standalone。"
+            " 约束：不影响产物内容与校验门禁。"
+        ),
+    )
+    parser.add_argument(
+        "yaml_dirs",
+        nargs="*",
+        metavar="YAML_DIR",
+        help=(
+            "待发布的 1 到 2 个生成配置目录路径。"
+            " 取值格式：目录路径（最多 2 个）。"
+            " 默认行为：省略时自动扫描当前服务 template/99-output* 下最新目录。"
+            " 约束：最多接受两个目录。"
+        ),
+    )
+    return parser
 
-    # --devices-file=<path> / --csv=<path>
-    explicit_csv = None
-    deployment_scope = "all"
-    switch_scope = "all"
-    presentation_context = "standalone"
-    new_args = []
-    i = 0
-    while i < len(args):
-        if args[i].startswith("--devices-file=") or args[i].startswith("--csv="):
-            explicit_csv = args[i].split("=", 1)[1]
-        elif args[i] in ("--devices-file", "--csv") and i + 1 < len(args):
-            explicit_csv = args[i + 1]
-            i += 1
-        elif args[i].startswith("--presentation-context="):
-            presentation_context = args[i].split("=", 1)[1]
-        elif args[i] == "--presentation-context" and i + 1 < len(args):
-            presentation_context = args[i + 1]
-            i += 1
-        elif args[i].startswith("--deployment-scope="):
-            deployment_scope = args[i].split("=", 1)[1]
-        elif args[i] == "--deployment-scope" and i + 1 < len(args):
-            deployment_scope = args[i + 1]
-            i += 1
-        elif args[i].startswith("--switch="):
-            switch_scope = args[i].split("=", 1)[1]
-        elif args[i] == "--switch" and i + 1 < len(args):
-            switch_scope = args[i + 1]
-            i += 1
-        else:
-            new_args.append(args[i])
-        i += 1
-    args = new_args
-    if presentation_context not in {"standalone", "load-parent"}:
-        print("[ERROR] unsupported presentation context", file=sys.stderr)
-        sys.exit(2)
-    if deployment_scope not in {"all", "prod", "air"}:
-        print(
-            f"[ERROR] unsupported deployment scope: {deployment_scope!r}",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    if switch_scope not in {"all", "eth", "ib", "nvl"}:
-        print(
-            f"[ERROR] unsupported switch scope: {switch_scope!r}",
-            file=sys.stderr,
-        )
-        sys.exit(2)
 
-    if "-h" in args or "--help" in args:
-        print("""usage: d-hostname2mac.py [-y|--yes] [--require-descriptions] [--devices-file PATH] [--deployment-scope all|prod|air] [--switch eth|ib|nvl] [--presentation-context standalone|load-parent] YAML_DIR [YAML_DIR]
+def main(argv=None):
+    global _AUTO_YES
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    for retired, hint in (
+        ("--verbose", "-v / --verbose 已退役；标准输出已包含完整发布摘要"),
+        ("-v", "-v / --verbose 已退役；标准输出已包含完整发布摘要"),
+        ("--type", "--type 已拆分为 --deployment-scope {all,prod,air} 或 --switch {all,eth,ib,nvl}"),
+        ("--force", "--force 已退役；请使用 -y / --yes 确认目录替换"),
+    ):
+        if any(tok == retired or tok.startswith(f"{retired}=") for tok in raw_args):
+            print(f"[ERROR] {hint}", file=sys.stderr)
+            sys.exit(2)
 
-一个 Cumulus 目录：自动补齐同时间戳 Production 与 _air 两个目录后发布。
-          两套 YAML 除 set.system.hostname 外必须完全一致，各自 MAC/SN 链接只指向
-          本环境 hostname 对应的 YAML；缺少任一套时拒绝更新 latest_yaml。
-两个目录：仅用于同时间戳 -ib 与 -nvl；复制配置到 combine 目录，创建 MAC/SN 链接
-          并原子更新项目 latest；latest_yaml 保持固定 HTTP 入口。
-Cumulus 发布成功后归档并删除生成源目录。""")
-        return
+    parsed = build_parser().parse_args(raw_args)
+    _AUTO_YES = bool(parsed.yes)
+    require_descriptions = bool(parsed.require_descriptions)
+    explicit_csv = parsed.explicit_csv
+    deployment_scope = parsed.deployment_scope
+    switch_scope = parsed.switch_scope
+    presentation_context = parsed.presentation_context
+    args = list(parsed.yaml_dirs)
 
     if presentation_context == "load-parent":
         print("[INFO] 当前为统一 load 的 MAC 发布阶段；仅此阶段成功返回后，"

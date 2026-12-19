@@ -27,6 +27,7 @@ from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import fcntl
 import getpass
 import json
@@ -261,6 +262,7 @@ class InventorySelection:
     jump_hosts: tuple[str, ...]
     addresses: Mapping[str, str]
     ib_upgrade_components: tuple[str, ...]
+    ib_upgrade_targets: Mapping[str, str] = field(default_factory=dict)
 
 
 def detect_entry_network(entry_path: str | os.PathLike[str] | None = None) -> str:
@@ -483,6 +485,7 @@ def _load_and_verify_inventory(
         raise ValueError("no devices selected for bringup")
 
     ib_upgrade_components: tuple[str, ...] = ()
+    ib_upgrade_targets: dict[str, str] = {}
     global_yaml = project_dir / "01-global.yaml"
     if not skip_upgrade and selected_ib and global_yaml.is_file():
         global_doc = project_contract.safe_load_global_yaml(
@@ -495,6 +498,23 @@ def _load_and_verify_inventory(
                 ib_upgrade_components = tuple(
                     comp for comp in ("os", "bios", "cpld") if comp in validated_pkgs
                 )
+                if ib_upgrade_components:
+                    from tools import ibsw_upgrade_contract
+
+                    try:
+                        norm_pol = ibsw_upgrade_contract.normalize_upgrade(
+                            dict(global_doc), selected=ib_upgrade_components, method="http",
+                        )
+                        if "os" in ib_upgrade_components and norm_pol.final_os:
+                            ib_upgrade_targets["os"] = norm_pol.final_os
+                        if "bios" in ib_upgrade_components and norm_pol.effective_bios_version:
+                            ib_upgrade_targets["bios"] = norm_pol.effective_bios_version
+                        if "cpld" in ib_upgrade_components and norm_pol.cpld_targets:
+                            ib_upgrade_targets["cpld"] = "+".join(
+                                f"{n}_{v}" for n, v in norm_pol.cpld_targets
+                            )
+                    except Exception:
+                        pass
 
     return InventorySelection(
         all_ib_hosts=tuple(ib_hosts),
@@ -504,6 +524,7 @@ def _load_and_verify_inventory(
         jump_hosts=tuple(jump_hosts),
         addresses=addresses,
         ib_upgrade_components=ib_upgrade_components,
+        ib_upgrade_targets=ib_upgrade_targets,
     )
 
 
@@ -611,24 +632,65 @@ def _load_credentials(
 
 
 @contextmanager
-def _hold_manual_operation_locks(project_dir: Path, hostnames: Sequence[str]):
-    """Hold non-blocking per-device .manual-operation-locks/<host>.lock when 99-output-ztp exists."""
+def _hold_manual_operation_locks(
+    project_dir: Path, hostnames: Sequence[str],
+):
+    """Hold non-blocking per-device .manual-operation-locks/<host>.lock when 99-output-ztp exists.
+
+    Returns ``(acquired_hosts, busy_hosts)`` in input order. Contended ``flock``
+    (``BlockingIOError`` / ``EAGAIN`` / ``EWOULDBLOCK``) marks a host busy for
+    deferral; symlinks, non-regular files, or permission/I/O errors raise fail-closed.
+    """
+    ordered_hosts = [str(h) for h in dict.fromkeys(hostnames) if str(h).strip()]
     ztp_out = project_dir / "99-output-ztp"
     fds: list[int] = []
+    acquired_set: set[str] = set()
+    busy_set: set[str] = set()
     try:
-        if ztp_out.is_dir() and not ztp_out.is_symlink():
+        if not os.path.lexists(ztp_out):
+            acquired_set.update(ordered_hosts)
+        else:
+            st_ztp = ztp_out.lstat()
+            if stat.S_ISLNK(st_ztp.st_mode) or not stat.S_ISDIR(st_ztp.st_mode):
+                raise OSError(errno.ELOOP, f"unsafe 99-output-ztp path: {ztp_out}")
             lock_dir = ztp_out / ".manual-operation-locks"
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-            for host in sorted(set(hostnames)):
-                fd = os.open(lock_dir / f"{host}.lock", flags, 0o600)
+            if os.path.lexists(lock_dir):
+                st_ld = lock_dir.lstat()
+                if stat.S_ISLNK(st_ld.st_mode) or not stat.S_ISDIR(st_ld.st_mode):
+                    raise OSError(errno.ELOOP, f"unsafe manual operation lock directory: {lock_dir}")
+            else:
+                lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            for host in sorted(ordered_hosts):
+                lock_file = lock_dir / f"{host}.lock"
+                if os.path.lexists(lock_file):
+                    st_lf = lock_file.lstat()
+                    if stat.S_ISLNK(st_lf.st_mode) or not stat.S_ISREG(st_lf.st_mode):
+                        raise OSError(errno.EINVAL, f"unsafe manual operation lock file: {lock_file}")
+                fd = os.open(lock_file, flags, 0o600)
                 try:
+                    st_fd = os.fstat(fd)
+                    if not stat.S_ISREG(st_fd.st_mode):
+                        raise OSError(errno.EINVAL, f"manual operation lock fd is not regular file: {lock_file}")
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
+                except OSError as exc:
                     os.close(fd)
-                    continue
+                    if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        busy_set.add(host)
+                        continue
+                    raise
                 fds.append(fd)
-        yield
+                acquired_set.add(host)
+        yield (
+            [h for h in ordered_hosts if h in acquired_set],
+            [h for h in ordered_hosts if h in busy_set],
+        )
     finally:
         for fd in fds:
             try:
@@ -754,8 +816,8 @@ class BringupOrchestrator:
             existing["ufm_cluster"] = fresh["ufm_cluster"]
             doc = bs.reconcile_for_rerun(existing, config_mode=self.args.config_mode, now=now)
             doc["run_id"] = self.run_id
-        self.store = bs.BringupStateStore(self.project_dir, doc)
-        self.store.save()
+        # Stage P3 precheck state in memory only; commit device-state.json only when --apply is confirmed!
+        self.store = bs.BringupStateStore(self.project_dir, doc, persist=False)
 
     def _complete_unconfigured_ib_upgrades(self, host: str) -> None:
         assert self.store is not None
@@ -776,233 +838,269 @@ class BringupOrchestrator:
                     note = "skipped (--skip-upgrade)" if self.args.skip_upgrade else "not configured in 01-global.yaml"
                     self.store.set_stage_state(host, comp, self.bs.STATE_FINISHED, reason=note, now=self._now_iso())
 
+    @staticmethod
+    def _snapshot_upgrade_run_dirs(upg_root: Path) -> dict[str, int]:
+        if not upg_root.is_dir():
+            return {}
+        snap: dict[str, int] = {}
+        try:
+            for entry in upg_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                rep = entry / "run-report.json"
+                try:
+                    snap[entry.name] = rep.lstat().st_mtime_ns if os.path.lexists(rep) else 0
+                except OSError:
+                    snap[entry.name] = 0
+        except OSError:
+            return {}
+        return snap
+
     def run_precheck(self) -> int:
         """Execute P3 parallel read-only prechecks on IB and UFM channels and write plan.json."""
         self._init_or_reconcile_store()
         assert self.store is not None
-        precheck_rc = {"ib": 0, "ufm": 0}
+        has_ib = bool(self.inventory.selected_ib_hosts)
+        has_ufm = bool(self.inventory.selected_ufm_hosts)
+        precheck_rc = {"ib": -1 if has_ib else 0, "ufm": -1 if has_ufm else 0}
         precheck_err: dict[str, str] = {}
 
         def _ib_precheck() -> None:
-            hosts = self.inventory.selected_ib_hosts
-            if not hosts:
-                return
-            seq = self._next_seq()
-            log_dir = self.ibsw_mod.resolve_ibsw_log_dir(self.http_root, self.project_dir)
-            report_path = log_dir / f"bringup-{self.run_id}-precheck-{seq}.report.txt"
-            console_log = log_dir / f"bringup-{self.run_id}-initial_setup-precheck-{seq}.console.log"
-            creds = self.ibsw_mod.build_ibsw_initial_setup_credentials(
-                ib_target_password=self.vault.ib_target_password,
-                nvos_initial_password=self.vault.nvos_initial_password,
-                jump_passwords=self.vault.jump_passwords,
-            )
-            inv = self.ibsw_mod.run_detached_child(
-                lambda fd: self.ibsw_mod.build_initial_setup_command(
-                    http_root=self.http_root,
-                    project_dir=self.project_dir,
-                    devices=hosts,
-                    apply=False,
-                    config_mode=self.args.config_mode,
-                    report_path=report_path,
-                    credentials_fd=fd,
-                    direct_access=self.args.direct_access,
-                    ignore_cable_check=self.args.ignore_cable_check,
-                    connect_timeout=self.args.connect_timeout,
-                ),
-                cwd=self.http_root / "infiniband" / "bringup" / "xdr-initial-setup",
-                console_log=console_log,
-                credentials_payload=creds if creds else None,
-                stop_event=self.stop_event,
-                register_child=self._register_child,
-            )
-            self._log(f"P3 ib initial-setup check rc={inv.returncode} log={console_log}")
-            batch = self.ibsw_mod.classify_initial_setup_run(
-                requested_devices=hosts,
-                returncode=inv.returncode,
-                console_log=console_log,
-                report_path=report_path,
-                apply=False,
-                config_mode=self.args.config_mode,
-                started_ns=inv.started_ns,
-            )
-            if batch.lock_busy:
-                precheck_rc["ib"] = EXIT_LOCK_BUSY
-                precheck_err["ib"] = "IB runtime lock is busy during P3 precheck"
-                return
-            if batch.channel_input_error or any(o.auth_rejected for o in batch.outcomes.values()):
-                precheck_rc["ib"] = EXIT_USAGE_OR_PRECHECK
-                precheck_err["ib"] = "IB initial-setup precheck rejected credentials or inputs"
-                return
-
-            ready_for_upg_plan: list[str] = []
-            now = self._now_iso()
-            for host, out in batch.outcomes.items():
-                last_rec = {"script": "initial-setup.py", "returncode": inv.returncode, "evidence": out.evidence_path, "console_log": str(console_log)}
-                if out.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
-                    self.store.set_stage_state(host, "initial_setup", self.bs.STATE_FINISHED, reason=out.reason, mode=self.args.config_mode, last=last_rec, now=now)
-                    self._complete_unconfigured_ib_upgrades(host)
-                    if self.inventory.ib_upgrade_components and not self.args.skip_upgrade:
-                        ready_for_upg_plan.append(host)
-                elif out.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
-                    self.store.set_stage_state(host, "initial_setup", self.bs.STATE_NOT_READY, reason=out.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, last=last_rec, now=now)
-                elif out.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
-                    self.store.set_stage_state(host, "initial_setup", self.bs.STATE_MANUAL, reason=out.reason, last=last_rec, now=now)
-                else:
-                    self.store.set_stage_state(host, "initial_setup", self.bs.STATE_READY, attempts=0, next_at=None, reason=out.reason, last=last_rec, now=now)
-
-            if ready_for_upg_plan and self.vault.switch_password:
-                seq2 = self._next_seq()
-                upg_root = self.ibsw_mod.resolve_upgrade_log_root(self.project_dir)
-                upg_console = upg_root / f"bringup-{self.run_id}-upgrade-plan-{seq2}.console.log"
-                upg_creds = self.ibsw_mod.build_ibsw_upgrade_credentials(
-                    switch_password=self.vault.switch_password,
-                    scp_password=self.vault.scp_password,
+            try:
+                hosts = self.inventory.selected_ib_hosts
+                if not hosts:
+                    precheck_rc["ib"] = EXIT_OK
+                    return
+                seq = self._next_seq()
+                log_dir = self.ibsw_mod.resolve_ibsw_log_dir(self.http_root, self.project_dir)
+                report_path = log_dir / f"bringup-{self.run_id}-precheck-{seq}.report.txt"
+                console_log = log_dir / f"bringup-{self.run_id}-initial_setup-precheck-{seq}.console.log"
+                creds = self.ibsw_mod.build_ibsw_initial_setup_credentials(
+                    ib_target_password=self.vault.ib_target_password,
+                    nvos_initial_password=self.vault.nvos_initial_password,
                     jump_passwords=self.vault.jump_passwords,
                 )
-                upg_inv = self.ibsw_mod.run_detached_child(
-                    lambda fd: self.ibsw_mod.build_upgrade_command(
+                inv = self.ibsw_mod.run_detached_child(
+                    lambda fd: self.ibsw_mod.build_initial_setup_command(
                         http_root=self.http_root,
                         project_dir=self.project_dir,
-                        devices=ready_for_upg_plan,
+                        devices=hosts,
                         apply=False,
-                        components=self.inventory.ib_upgrade_components,
+                        config_mode=self.args.config_mode,
+                        report_path=report_path,
                         credentials_fd=fd,
+                        direct_access=self.args.direct_access,
+                        ignore_cable_check=self.args.ignore_cable_check,
+                        connect_timeout=self.args.connect_timeout,
                     ),
-                    cwd=self.http_root / "infiniband" / "bringup" / "xdr-upgrade",
-                    console_log=upg_console,
-                    credentials_payload=upg_creds,
+                    cwd=self.http_root / "infiniband" / "bringup" / "xdr-initial-setup",
+                    console_log=console_log,
+                    credentials_payload=creds if creds else None,
                     stop_event=self.stop_event,
                     register_child=self._register_child,
                 )
-                self._log(f"P3 ib upgrade --plan rc={upg_inv.returncode} log={upg_console}")
-                upg_batch = self.ibsw_mod.classify_upgrade_run(
-                    requested_devices=ready_for_upg_plan,
-                    returncode=upg_inv.returncode,
-                    console_log=upg_console,
-                    upgrade_log_root=upg_root,
+                self._log(f"P3 ib initial-setup check rc={inv.returncode} log={console_log}")
+                batch = self.ibsw_mod.classify_initial_setup_run(
+                    requested_devices=hosts,
+                    returncode=inv.returncode,
+                    console_log=console_log,
+                    report_path=report_path,
                     apply=False,
-                    started_ns=upg_inv.started_ns,
+                    config_mode=self.args.config_mode,
+                    started_ns=inv.started_ns,
                 )
-                if upg_batch.input_digests:
-                    self.input_digests["upgrade"] = dict(upg_batch.input_digests)
-                if upg_batch.lock_busy:
+                if batch.lock_busy:
                     precheck_rc["ib"] = EXIT_LOCK_BUSY
-                    precheck_err["ib"] = "IB upgrade lock is busy during P3 precheck"
+                    precheck_err["ib"] = "IB runtime lock is busy during P3 precheck"
                     return
-                if upg_batch.channel_input_error or any(o.auth_rejected for o in upg_batch.outcomes.values()):
+                if batch.channel_input_error or any(o.auth_rejected for o in batch.outcomes.values()):
                     precheck_rc["ib"] = EXIT_USAGE_OR_PRECHECK
-                    precheck_err["ib"] = "IB upgrade --plan rejected switch password or inputs"
+                    precheck_err["ib"] = "IB initial-setup precheck rejected credentials or inputs"
                     return
 
-                now2 = self._now_iso()
-                for host, uout in upg_batch.outcomes.items():
-                    comp_map = uout.extra.get("components") if isinstance(uout.extra, Mapping) else {}
-                    comp_map = comp_map if isinstance(comp_map, Mapping) else {}
-                    first_active = self.inventory.ib_upgrade_components[0]
-                    if uout.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
-                        self.store.set_stage_state(host, first_active, self.bs.STATE_MANUAL, reason=uout.reason, now=now2)
-                    elif uout.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
-                        self.store.set_stage_state(host, first_active, self.bs.STATE_NOT_READY, reason=uout.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now2)
-                    elif uout.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
-                        for c in ("os", "bios", "cpld"):
-                            self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="already at target", now=now2)
+                ready_for_upg_plan: list[str] = []
+                now = self._now_iso()
+                for host, out in batch.outcomes.items():
+                    last_rec = {"script": "initial-setup.py", "returncode": inv.returncode, "evidence": out.evidence_path, "console_log": str(console_log)}
+                    if out.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
+                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_FINISHED, reason=out.reason, mode=self.args.config_mode, last=last_rec, now=now)
+                        self._complete_unconfigured_ib_upgrades(host)
+                        if self.inventory.ib_upgrade_components and not self.args.skip_upgrade:
+                            ready_for_upg_plan.append(host)
+                    elif out.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
+                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_NOT_READY, reason=out.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, last=last_rec, now=now)
+                    elif out.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
+                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_MANUAL, reason=out.reason, last=last_rec, now=now)
                     else:
-                        for c in ("os", "bios", "cpld"):
-                            if c not in self.inventory.ib_upgrade_components:
-                                self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="not configured in 01-global.yaml", now=now2)
-                                continue
-                            c_info = comp_map.get(c, {})
-                            if isinstance(c_info, Mapping) and c_info.get("result") == "AT_TARGET":
+                        self.store.set_stage_state(host, "initial_setup", self.bs.STATE_READY, attempts=0, next_at=None, reason=out.reason, last=last_rec, now=now)
+
+                if ready_for_upg_plan and self.vault.switch_password:
+                    seq2 = self._next_seq()
+                    upg_root = self.ibsw_mod.resolve_upgrade_log_root(self.project_dir)
+                    pre_existing_upg_dirs = self._snapshot_upgrade_run_dirs(upg_root)
+                    upg_console = upg_root / f"bringup-{self.run_id}-upgrade-plan-{seq2}.console.log"
+                    upg_creds = self.ibsw_mod.build_ibsw_upgrade_credentials(
+                        switch_password=self.vault.switch_password,
+                        scp_password=self.vault.scp_password,
+                        jump_passwords=self.vault.jump_passwords,
+                    )
+                    upg_inv = self.ibsw_mod.run_detached_child(
+                        lambda fd: self.ibsw_mod.build_upgrade_command(
+                            http_root=self.http_root,
+                            project_dir=self.project_dir,
+                            devices=ready_for_upg_plan,
+                            apply=False,
+                            components=self.inventory.ib_upgrade_components,
+                            credentials_fd=fd,
+                        ),
+                        cwd=self.http_root / "infiniband" / "bringup" / "xdr-upgrade",
+                        console_log=upg_console,
+                        credentials_payload=upg_creds,
+                        stop_event=self.stop_event,
+                        register_child=self._register_child,
+                    )
+                    self._log(f"P3 ib upgrade --plan rc={upg_inv.returncode} log={upg_console}")
+                    upg_batch = self.ibsw_mod.classify_upgrade_run(
+                        requested_devices=ready_for_upg_plan,
+                        returncode=upg_inv.returncode,
+                        console_log=upg_console,
+                        upgrade_log_root=upg_root,
+                        apply=False,
+                        started_ns=upg_inv.started_ns,
+                        excluded_run_dirs=pre_existing_upg_dirs,
+                    )
+                    if upg_batch.input_digests:
+                        self.input_digests["upgrade"] = dict(upg_batch.input_digests)
+                    if upg_batch.lock_busy:
+                        precheck_rc["ib"] = EXIT_LOCK_BUSY
+                        precheck_err["ib"] = "IB upgrade lock is busy during P3 precheck"
+                        return
+                    if upg_batch.channel_input_error or any(o.auth_rejected for o in upg_batch.outcomes.values()):
+                        precheck_rc["ib"] = EXIT_USAGE_OR_PRECHECK
+                        precheck_err["ib"] = "IB upgrade --plan rejected switch password or inputs"
+                        return
+
+                    now2 = self._now_iso()
+                    for host, uout in upg_batch.outcomes.items():
+                        comp_map = uout.extra.get("components") if isinstance(uout.extra, Mapping) else {}
+                        comp_map = comp_map if isinstance(comp_map, Mapping) else {}
+                        first_active = self.inventory.ib_upgrade_components[0]
+                        if uout.disposition == self.ibsw_mod.DISPOSITION_MANUAL:
+                            self.store.set_stage_state(host, first_active, self.bs.STATE_MANUAL, reason=uout.reason, now=now2)
+                        elif uout.disposition == self.ibsw_mod.DISPOSITION_NOT_READY:
+                            self.store.set_stage_state(host, first_active, self.bs.STATE_NOT_READY, reason=uout.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now2)
+                        elif uout.disposition == self.ibsw_mod.DISPOSITION_FINISHED:
+                            for c in ("os", "bios", "cpld"):
                                 self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="already at target", now=now2)
-                            else:
-                                self.store.set_stage_state(host, c, self.bs.STATE_READY, reason=uout.reason, now=now2)
-                                break
+                        else:
+                            for c in ("os", "bios", "cpld"):
+                                if c not in self.inventory.ib_upgrade_components:
+                                    self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="not configured in 01-global.yaml", now=now2)
+                                    continue
+                                c_info = comp_map.get(c, {})
+                                if isinstance(c_info, Mapping) and c_info.get("result") == "AT_TARGET":
+                                    self.store.set_stage_state(host, c, self.bs.STATE_FINISHED, reason="already at target", now=now2)
+                                else:
+                                    self.store.set_stage_state(host, c, self.bs.STATE_READY, reason=uout.reason, now=now2)
+                                    break
+                precheck_rc["ib"] = EXIT_OK
+            except BaseException as exc:
+                self._log(f"P3 ib precheck exception: {type(exc).__name__}: {exc}")
+                precheck_rc["ib"] = EXIT_INCOMPLETE_OR_MANUAL
+                precheck_err["ib"] = f"IB precheck failed ({type(exc).__name__}): {exc}"
 
         def _ufm_precheck() -> None:
-            hosts = self.inventory.selected_ufm_hosts
-            if not hosts:
-                return
-            assert self.vault.ufm_root_password is not None
-            seq = self._next_seq()
-            explicit_input, logs_dir = self.ufm_mod.resolve_ufm_input_and_logs(self.http_root, self.project_dir)
-            console_log = logs_dir / f"bringup-{self.run_id}-ufm-check-{seq}.console.log"
-            creds = self.ufm_mod.build_ufm_credentials(
-                command="check",
-                ufm_root_password=self.vault.ufm_root_password,
-                ufm_factory_password=self.vault.ufm_factory_password,
-                jump_passwords=self.vault.jump_passwords,
-            )
-            inv = self.ibsw_mod.run_detached_child(
-                lambda fd: self.ufm_mod.build_ufm_command(
-                    http_root=self.http_root,
-                    project_dir=self.project_dir,
+            try:
+                hosts = self.inventory.selected_ufm_hosts
+                if not hosts:
+                    precheck_rc["ufm"] = EXIT_OK
+                    return
+                assert self.vault.ufm_root_password is not None
+                seq = self._next_seq()
+                explicit_input, logs_dir = self.ufm_mod.resolve_ufm_input_and_logs(self.http_root, self.project_dir)
+                console_log = logs_dir / f"bringup-{self.run_id}-ufm-check-{seq}.console.log"
+                creds = self.ufm_mod.build_ufm_credentials(
                     command="check",
-                    nodes=hosts,
-                    apply=False,
-                    credentials_fd=fd,
-                    direct_access=self.args.direct_access,
-                    ignore_cable_check=self.args.ignore_cable_check,
-                    connect_timeout=self.args.connect_timeout,
-                    explicit_input_dir=explicit_input,
-                ),
-                cwd=self.http_root / "infiniband" / "bringup" / "ufm-setup-upgrade",
-                console_log=console_log,
-                credentials_payload=creds,
-                stop_event=self.stop_event,
-                register_child=self._register_child,
-            )
-            self._log(f"P3 ufm check rc={inv.returncode} log={console_log}")
-            batch = self.ufm_mod.classify_ufm_config_upgrade_run(
-                requested_nodes=hosts,
-                command="check",
-                returncode=inv.returncode,
-                console_log=console_log,
-                logs_dir=logs_dir,
-                started_ns=inv.started_ns,
-            )
-            if batch.input_digests:
-                self.input_digests["ufm"] = dict(batch.input_digests)
-            if batch.lock_busy:
-                precheck_rc["ufm"] = EXIT_LOCK_BUSY
-                precheck_err["ufm"] = "UFM lock is busy during P3 precheck"
-                return
-            if batch.channel_input_error or any(n.config.auth_rejected for n in batch.nodes.values()):
-                precheck_rc["ufm"] = EXIT_USAGE_OR_PRECHECK
-                precheck_err["ufm"] = "UFM check rejected credentials or inputs"
-                return
+                    ufm_root_password=self.vault.ufm_root_password,
+                    ufm_factory_password=self.vault.ufm_factory_password,
+                    jump_passwords=self.vault.jump_passwords,
+                )
+                inv = self.ibsw_mod.run_detached_child(
+                    lambda fd: self.ufm_mod.build_ufm_command(
+                        http_root=self.http_root,
+                        project_dir=self.project_dir,
+                        command="check",
+                        nodes=hosts,
+                        apply=False,
+                        credentials_fd=fd,
+                        direct_access=self.args.direct_access,
+                        ignore_cable_check=self.args.ignore_cable_check,
+                        connect_timeout=self.args.connect_timeout,
+                        explicit_input_dir=explicit_input,
+                    ),
+                    cwd=self.http_root / "infiniband" / "bringup" / "ufm-setup-upgrade",
+                    console_log=console_log,
+                    credentials_payload=creds,
+                    stop_event=self.stop_event,
+                    register_child=self._register_child,
+                )
+                self._log(f"P3 ufm check rc={inv.returncode} log={console_log}")
+                batch = self.ufm_mod.classify_ufm_config_upgrade_run(
+                    requested_nodes=hosts,
+                    command="check",
+                    returncode=inv.returncode,
+                    console_log=console_log,
+                    logs_dir=logs_dir,
+                    started_ns=inv.started_ns,
+                )
+                if batch.input_digests:
+                    self.input_digests["ufm"] = dict(batch.input_digests)
+                if batch.lock_busy:
+                    precheck_rc["ufm"] = EXIT_LOCK_BUSY
+                    precheck_err["ufm"] = "UFM lock is busy during P3 precheck"
+                    return
+                if batch.channel_input_error or any(n.config.auth_rejected for n in batch.nodes.values()):
+                    precheck_rc["ufm"] = EXIT_USAGE_OR_PRECHECK
+                    precheck_err["ufm"] = "UFM check rejected credentials or inputs"
+                    return
 
-            self.ufm_ha_subcommand = "skip" if self.args.skip_ha else batch.ha_subcommand
-            self.ufm_ha_reason = "skipped (--skip-ha)" if self.args.skip_ha else batch.ha_reason
-            now = self._now_iso()
-            for host, nres in batch.nodes.items():
-                cfg = nres.config
-                upg = nres.upgrade
-                if cfg.disposition == self.ufm_mod.DISPOSITION_NOT_READY:
-                    self.store.set_stage_state(host, "config", self.bs.STATE_NOT_READY, reason=cfg.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now)
-                elif cfg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
-                    self.store.set_stage_state(host, "config", self.bs.STATE_MANUAL, reason=cfg.reason, now=now)
-                elif cfg.disposition == self.ufm_mod.DISPOSITION_READY:
-                    self.store.set_stage_state(host, "config", self.bs.STATE_READY, attempts=0, next_at=None, reason=cfg.reason, now=now)
-                else:
-                    self.store.set_stage_state(host, "config", self.bs.STATE_FINISHED, reason=cfg.reason, now=now)
-                    if self.args.skip_upgrade or upg.disposition == self.ufm_mod.DISPOSITION_FINISHED:
-                        note = "skipped (--skip-upgrade)" if self.args.skip_upgrade else upg.reason
-                        self.store.set_stage_state(host, "upgrade", self.bs.STATE_FINISHED, reason=note, now=now)
-                    elif upg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
-                        self.store.set_stage_state(host, "upgrade", self.bs.STATE_MANUAL, reason=upg.reason, now=now)
+                self.ufm_ha_subcommand = "skip" if self.args.skip_ha else batch.ha_subcommand
+                self.ufm_ha_reason = "skipped (--skip-ha)" if self.args.skip_ha else batch.ha_reason
+                now = self._now_iso()
+                for host, nres in batch.nodes.items():
+                    cfg = nres.config
+                    upg = nres.upgrade
+                    if cfg.disposition == self.ufm_mod.DISPOSITION_NOT_READY:
+                        self.store.set_stage_state(host, "config", self.bs.STATE_NOT_READY, reason=cfg.reason, next_at=self.clock_fn() + NOT_READY_POLL_SECONDS, now=now)
+                    elif cfg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
+                        self.store.set_stage_state(host, "config", self.bs.STATE_MANUAL, reason=cfg.reason, now=now)
+                    elif cfg.disposition == self.ufm_mod.DISPOSITION_READY:
+                        self.store.set_stage_state(host, "config", self.bs.STATE_READY, attempts=0, next_at=None, reason=cfg.reason, now=now)
                     else:
-                        self.store.set_stage_state(host, "upgrade", self.bs.STATE_READY, attempts=0, next_at=None, reason=upg.reason, now=now)
+                        self.store.set_stage_state(host, "config", self.bs.STATE_FINISHED, reason=cfg.reason, now=now)
+                        if self.args.skip_upgrade or upg.disposition == self.ufm_mod.DISPOSITION_FINISHED:
+                            note = "skipped (--skip-upgrade)" if self.args.skip_upgrade else upg.reason
+                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_FINISHED, reason=note, now=now)
+                        elif upg.disposition == self.ufm_mod.DISPOSITION_MANUAL:
+                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_MANUAL, reason=upg.reason, now=now)
+                        else:
+                            self.store.set_stage_state(host, "upgrade", self.bs.STATE_READY, attempts=0, next_at=None, reason=upg.reason, now=now)
 
-            snap = self.store.snapshot()
-            if snap["ufm_cluster"]["mode"] == "ha":  # type: ignore[index]
-                ha_ready = self.store.ready_devices("ufm", "ha", now=now)
-                if len(ha_ready) == 2:
-                    if self.ufm_ha_subcommand == "skip":
-                        for h in ha_ready:
-                            self.store.set_stage_state(h, "ha", self.bs.STATE_FINISHED, reason=self.ufm_ha_reason or "HA skipped", now=now)
-                    elif self.ufm_ha_subcommand == "manual":
-                        for h in ha_ready:
-                            self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", now=now)
+                snap = self.store.snapshot()
+                if snap["ufm_cluster"]["mode"] == "ha":  # type: ignore[index]
+                    ha_ready = self.store.ready_devices("ufm", "ha", now=now)
+                    if len(ha_ready) == 2:
+                        if self.ufm_ha_subcommand == "skip":
+                            for h in ha_ready:
+                                self.store.set_stage_state(h, "ha", self.bs.STATE_FINISHED, reason=self.ufm_ha_reason or "HA skipped", now=now)
+                        elif self.ufm_ha_subcommand == "manual":
+                            for h in ha_ready:
+                                self.store.set_stage_state(h, "ha", self.bs.STATE_MANUAL, reason=self.ufm_ha_reason or "existing HA requires manual review", now=now)
+                precheck_rc["ufm"] = EXIT_OK
+            except BaseException as exc:
+                self._log(f"P3 ufm precheck exception: {type(exc).__name__}: {exc}")
+                precheck_rc["ufm"] = EXIT_INCOMPLETE_OR_MANUAL
+                precheck_err["ufm"] = f"UFM precheck failed ({type(exc).__name__}): {exc}"
 
         t_ib = threading.Thread(target=_ib_precheck, name="p3-ib")
         t_ufm = threading.Thread(target=_ufm_precheck, name="p3-ufm")
@@ -1016,9 +1114,10 @@ class BringupOrchestrator:
                 print(f"ALREADY_RUNNING: {precheck_err[chan]}", file=sys.stderr)
                 return EXIT_LOCK_BUSY
         for chan in ("ib", "ufm"):
-            if precheck_rc[chan] != 0:
-                print(f"ERROR: {precheck_err[chan]}", file=sys.stderr)
-                return precheck_rc[chan]
+            if precheck_rc[chan] != EXIT_OK:
+                err_msg = precheck_err.get(chan) or f"{chan.upper()} precheck did not complete"
+                print(f"ERROR: {err_msg}", file=sys.stderr)
+                return precheck_rc[chan] if precheck_rc[chan] > 0 else EXIT_INCOMPLETE_OR_MANUAL
 
         self._write_and_print_plan()
         return EXIT_OK
@@ -1148,59 +1247,80 @@ class BringupOrchestrator:
             log_dir = self.ibsw_mod.resolve_ibsw_log_dir(self.http_root, self.project_dir)
             report_path = log_dir / f"bringup-{self.run_id}-initial_setup-{seq}.report.txt"
             console_log = log_dir / f"bringup-{self.run_id}-initial_setup-{seq}.console.log"
-            for h in ready:
-                self.store.set_stage_state(h, "initial_setup", self.bs.STATE_IN_PROGRESS, reason="running initial-setup", now=self._now_iso())
             creds = self.ibsw_mod.build_ibsw_initial_setup_credentials(
                 ib_target_password=self.vault.ib_target_password,
                 nvos_initial_password=self.vault.nvos_initial_password,
                 jump_passwords=self.vault.jump_passwords,
             )
-            with _hold_manual_operation_locks(self.project_dir, ready):
-                inv = self.ibsw_mod.run_detached_child(
-                    lambda fd: self.ibsw_mod.build_initial_setup_command(
-                        http_root=self.http_root,
-                        project_dir=self.project_dir,
-                        devices=ready,
-                        apply=True,
-                        config_mode=self.args.config_mode,
-                        report_path=report_path,
-                        credentials_fd=fd,
-                        direct_access=self.args.direct_access,
-                        ignore_cable_check=self.args.ignore_cable_check,
-                        connect_timeout=self.args.connect_timeout,
-                    ),
-                    cwd=self.http_root / "infiniband" / "bringup" / "xdr-initial-setup",
-                    console_log=console_log,
-                    credentials_payload=creds if creds else None,
-                    stop_event=self.stop_event,
-                    register_child=self._register_child,
-                )
-            self._log(f"E ib initial_setup apply rc={inv.returncode} devices={ready} log={console_log}")
-            batch = self.ibsw_mod.classify_initial_setup_run(
-                requested_devices=ready,
-                returncode=inv.returncode,
-                console_log=console_log,
-                report_path=report_path,
-                apply=True,
-                config_mode=self.args.config_mode,
-                started_ns=inv.started_ns,
-            )
-            if batch.channel_input_error and not self.stop_event.is_set():
-                self._halt_channel_on_input_error("ib", "initial_setup", console_log)
-                return
-            short_retry = any(
-                [
-                    self._apply_stage_outcome(
-                        h,
-                        "initial_setup",
-                        out,
+            inv = None
+            with _hold_manual_operation_locks(self.project_dir, ready) as (acquired, busy):
+                for h in acquired:
+                    self.store.set_stage_state(h, "initial_setup", self.bs.STATE_IN_PROGRESS, reason="running initial-setup", now=self._now_iso())
+                if acquired:
+                    inv = self.ibsw_mod.run_detached_child(
+                        lambda fd, _devs=acquired: self.ibsw_mod.build_initial_setup_command(
+                            http_root=self.http_root,
+                            project_dir=self.project_dir,
+                            devices=_devs,
+                            apply=True,
+                            config_mode=self.args.config_mode,
+                            report_path=report_path,
+                            credentials_fd=fd,
+                            direct_access=self.args.direct_access,
+                            ignore_cable_check=self.args.ignore_cable_check,
+                            connect_timeout=self.args.connect_timeout,
+                        ),
+                        cwd=self.http_root / "infiniband" / "bringup" / "xdr-initial-setup",
                         console_log=console_log,
-                        script_name="initial-setup.py",
-                        returncode=inv.returncode,
+                        credentials_payload=creds if creds else None,
+                        stop_event=self.stop_event,
+                        register_child=self._register_child,
                     )
-                    for h, out in batch.outcomes.items()
-                ]
-            )
+            busy_retries = [
+                self._apply_stage_outcome(
+                    b_host,
+                    "initial_setup",
+                    self.ibsw_mod.DeviceStageOutcome(
+                        hostname=b_host,
+                        disposition=self.ibsw_mod.DISPOSITION_DEFERRED,
+                        reason="deferred: device locked by manual ZTP operation (.manual-operation-locks)",
+                        category="MANUAL_OPERATION_LOCK_BUSY",
+                    ),
+                    console_log=console_log,
+                    script_name="initial-setup.py",
+                    returncode=EXIT_LOCK_BUSY,
+                )
+                for b_host in busy
+            ]
+            short_retry = any(busy_retries)
+            if inv is not None:
+                self._log(f"E ib initial_setup apply rc={inv.returncode} devices={acquired} log={console_log}")
+                batch = self.ibsw_mod.classify_initial_setup_run(
+                    requested_devices=acquired,
+                    returncode=inv.returncode,
+                    console_log=console_log,
+                    report_path=report_path,
+                    apply=True,
+                    config_mode=self.args.config_mode,
+                    started_ns=inv.started_ns,
+                )
+                if batch.channel_input_error and not self.stop_event.is_set():
+                    self._halt_channel_on_input_error("ib", "initial_setup", console_log)
+                    return
+                if any(
+                    [
+                        self._apply_stage_outcome(
+                            h,
+                            "initial_setup",
+                            out,
+                            console_log=console_log,
+                            script_name="initial-setup.py",
+                            returncode=inv.returncode,
+                        )
+                        for h, out in batch.outcomes.items()
+                    ]
+                ):
+                    short_retry = True
             if short_retry and not self.stop_event.is_set():
                 self.sleep_fn(self.short_retry_seconds)
             else:
@@ -1223,56 +1343,80 @@ class BringupOrchestrator:
                 assert self.vault.switch_password is not None
                 seq = self._next_seq()
                 upg_root = self.ibsw_mod.resolve_upgrade_log_root(self.project_dir)
+                pre_existing_upg_dirs = self._snapshot_upgrade_run_dirs(upg_root)
                 console_log = upg_root / f"bringup-{self.run_id}-{comp}-{seq}.console.log"
-                for h in ready_comp:
-                    self.store.set_stage_state(h, comp, self.bs.STATE_IN_PROGRESS, reason=f"upgrading {comp}", now=self._now_iso())
                 upg_creds = self.ibsw_mod.build_ibsw_upgrade_credentials(
                     switch_password=self.vault.switch_password,
                     scp_password=self.vault.scp_password,
                     jump_passwords=self.vault.jump_passwords,
                 )
-                with _hold_manual_operation_locks(self.project_dir, ready_comp):
-                    inv = self.ibsw_mod.run_detached_child(
-                        lambda fd, _c=comp: self.ibsw_mod.build_upgrade_command(
-                            http_root=self.http_root,
-                            project_dir=self.project_dir,
-                            devices=ready_comp,
-                            apply=True,
-                            component=_c,
-                            credentials_fd=fd,
-                        ),
-                        cwd=self.http_root / "infiniband" / "bringup" / "xdr-upgrade",
-                        console_log=console_log,
-                        credentials_payload=upg_creds,
-                        stop_event=self.stop_event,
-                        register_child=self._register_child,
-                    )
-                self._log(f"E ib upgrade --{comp} rc={inv.returncode} devices={ready_comp} log={console_log}")
-                batch = self.ibsw_mod.classify_upgrade_run(
-                    requested_devices=ready_comp,
-                    returncode=inv.returncode,
-                    console_log=console_log,
-                    upgrade_log_root=upg_root,
-                    apply=True,
-                    component=comp,
-                    started_ns=inv.started_ns,
-                )
-                if batch.channel_input_error and not self.stop_event.is_set():
-                    self._halt_channel_on_input_error("ib", comp, console_log)
-                    return
-                short_retry = any(
-                    [
-                        self._apply_stage_outcome(
-                            h,
-                            comp,
-                            out,
+                inv = None
+                with _hold_manual_operation_locks(self.project_dir, ready_comp) as (acquired_comp, busy_comp):
+                    for h in acquired_comp:
+                        self.store.set_stage_state(h, comp, self.bs.STATE_IN_PROGRESS, reason=f"upgrading {comp}", now=self._now_iso())
+                    if acquired_comp:
+                        inv = self.ibsw_mod.run_detached_child(
+                            lambda fd, _c=comp, _devs=acquired_comp: self.ibsw_mod.build_upgrade_command(
+                                http_root=self.http_root,
+                                project_dir=self.project_dir,
+                                devices=_devs,
+                                apply=True,
+                                component=_c,
+                                credentials_fd=fd,
+                            ),
+                            cwd=self.http_root / "infiniband" / "bringup" / "xdr-upgrade",
                             console_log=console_log,
-                            script_name="upgrade.py",
-                            returncode=inv.returncode,
+                            credentials_payload=upg_creds,
+                            stop_event=self.stop_event,
+                            register_child=self._register_child,
                         )
-                        for h, out in batch.outcomes.items()
-                    ]
-                )
+                busy_comp_retries = [
+                    self._apply_stage_outcome(
+                        b_host,
+                        comp,
+                        self.ibsw_mod.DeviceStageOutcome(
+                            hostname=b_host,
+                            disposition=self.ibsw_mod.DISPOSITION_DEFERRED,
+                            reason="deferred: device locked by manual ZTP operation (.manual-operation-locks)",
+                            category="MANUAL_OPERATION_LOCK_BUSY",
+                        ),
+                        console_log=console_log,
+                        script_name="upgrade.py",
+                        returncode=EXIT_LOCK_BUSY,
+                    )
+                    for b_host in busy_comp
+                ]
+                short_retry = any(busy_comp_retries)
+                if inv is not None:
+                    self._log(f"E ib upgrade --{comp} rc={inv.returncode} devices={acquired_comp} log={console_log}")
+                    batch = self.ibsw_mod.classify_upgrade_run(
+                        requested_devices=acquired_comp,
+                        returncode=inv.returncode,
+                        console_log=console_log,
+                        upgrade_log_root=upg_root,
+                        apply=True,
+                        component=comp,
+                        started_ns=inv.started_ns,
+                        excluded_run_dirs=pre_existing_upg_dirs,
+                        expected_target_version=self.inventory.ib_upgrade_targets.get(comp),
+                    )
+                    if batch.channel_input_error and not self.stop_event.is_set():
+                        self._halt_channel_on_input_error("ib", comp, console_log)
+                        return
+                    if any(
+                        [
+                            self._apply_stage_outcome(
+                                h,
+                                comp,
+                                out,
+                                console_log=console_log,
+                                script_name="upgrade.py",
+                                returncode=inv.returncode,
+                            )
+                            for h, out in batch.outcomes.items()
+                        ]
+                    ):
+                        short_retry = True
                 if short_retry and not self.stop_event.is_set():
                     self.sleep_fn(self.short_retry_seconds)
                 else:
@@ -1570,19 +1714,55 @@ class BringupOrchestrator:
                         earliest = ep
         return earliest
 
+    def _mark_channel_exception_manual(self, family: str, exc: BaseException) -> None:
+        assert self.store is not None
+        self.channel_input_error = True
+        msg = f"{family.upper()} execution thread error ({type(exc).__name__}): {exc}"
+        self._log(msg)
+        print(f"ERROR: {msg}", file=sys.stderr)
+        now = self._now_iso()
+        snap = self.store.snapshot()
+        for host, entry in snap["devices"].items():  # type: ignore[union-attr]
+            if entry["family"] != family or not entry.get("in_scope", True) or self.bs.is_device_terminal(entry):
+                continue
+            for sname in self.bs.FAMILY_STAGES[family]:
+                if entry["stages"][sname]["state"] != self.bs.STATE_FINISHED:
+                    self.store.set_stage_state(host, sname, self.bs.STATE_MANUAL, reason=msg, now=now)
+                    break
+
     def execute(self) -> int:
         assert self.store is not None
+        self.store.enable_persistence()
         rounds = 0
+
+        def _safe_ib_round() -> None:
+            try:
+                self._run_ib_round()
+            except BaseException as exc:
+                self._mark_channel_exception_manual("ib", exc)
+
+        def _safe_ufm_round() -> None:
+            try:
+                self._run_ufm_round()
+            except BaseException as exc:
+                self._mark_channel_exception_manual("ufm", exc)
+
         while True:
             rounds += 1
-            t_ib = threading.Thread(target=self._run_ib_round, name=f"e-ib-{rounds}")
-            t_ufm = threading.Thread(target=self._run_ufm_round, name=f"e-ufm-{rounds}")
+            t_ib = threading.Thread(target=_safe_ib_round, name=f"e-ib-{rounds}")
+            t_ufm = threading.Thread(target=_safe_ufm_round, name=f"e-ufm-{rounds}")
             t_ib.start()
             t_ufm.start()
             t_ib.join()
             t_ufm.join()
             if not self.stop_event.is_set():
-                self._run_collection_round()
+                try:
+                    self._run_collection_round()
+                except BaseException as exc:
+                    self.channel_input_error = True
+                    msg = f"collection round error ({type(exc).__name__}): {exc}"
+                    self._log(msg)
+                    print(f"ERROR: {msg}", file=sys.stderr)
 
             if not self.args.watch or self.stop_event.is_set() or rounds >= self.max_watch_rounds:
                 break
@@ -1594,7 +1774,13 @@ class BringupOrchestrator:
                 self.sleep_fn(wake_at - now_val)
             if self.stop_event.is_set():
                 break
-            self._probe_due_not_ready()
+            try:
+                self._probe_due_not_ready()
+            except BaseException as exc:
+                self.channel_input_error = True
+                msg = f"watch re-probe error ({type(exc).__name__}): {exc}"
+                self._log(msg)
+                print(f"ERROR: {msg}", file=sys.stderr)
 
         return self._write_and_print_summary()
 

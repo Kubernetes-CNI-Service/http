@@ -568,15 +568,18 @@ def upload_step(session, step, *, uid, run_id, hostname, switch_dir, permit_imag
                    script_sha256=hashlib.sha256(step.script).hexdigest())
     _upload(sftp, uid, posixpath.join(remote_dir, "runner.sh"), _owned_runner_bytes(binding, remote))
     if permit_image_uninstall:
-        if isinstance(permit_image_uninstall, dict):
-            permit_bytes = (
-                "UNINSTALL_APPROVED\n"
-                f"current_slot={permit_image_uninstall['current_slot']}\n"
-                f"current_version={permit_image_uninstall['current_version']}\n"
-                f"target_slot={permit_image_uninstall['target_slot']}\n"
-            ).encode("ascii")
-        else:
-            permit_bytes = b"UNINSTALL_APPROVED\n"
+        if not isinstance(permit_image_uninstall, dict):
+            raise DeviceError("INVALID_UNINSTALL_PERMIT")
+        req_fields = ("current_slot", "current_version", "target_slot", "target_version")
+        if any(not str(permit_image_uninstall.get(k) or "").strip() for k in req_fields):
+            raise DeviceError("INVALID_UNINSTALL_PERMIT")
+        permit_bytes = (
+            "UNINSTALL_APPROVED\n"
+            f"current_slot={str(permit_image_uninstall['current_slot']).strip()}\n"
+            f"current_version={str(permit_image_uninstall['current_version']).strip()}\n"
+            f"target_slot={str(permit_image_uninstall['target_slot']).strip()}\n"
+            f"target_version={str(permit_image_uninstall['target_version']).strip()}\n"
+        ).encode("ascii")
         _upload(sftp, uid, posixpath.join(remote_dir, "uninstall-nonrunning-image.permit"), permit_bytes)
     for name in ("execution.stdout", "execution.stderr"):
         _upload(sftp, uid, posixpath.join(remote_dir, name), b"")
@@ -1044,6 +1047,7 @@ class LiveOps:
                         "current_slot": cur_slot,
                         "current_version": image_state["slots"][cur_slot],
                         "target_slot": target_slot,
+                        "target_version": image_state["slots"].get(target_slot, ""),
                     }
             access_unchanged(session, backup, self.creds.user)
             uid, _home = account(session, self.creds.user)
@@ -1053,7 +1057,7 @@ class LiveOps:
                 if error.code != "PASSWORD_REJECTED":
                     raise
                 return dict(state="FAILED", reason="PASSWORD_PREWRITE_REJECTED")
-            upload_kwargs = {"permit_image_uninstall": True} if permit_image_uninstall else {}
+            upload_kwargs = {"permit_image_uninstall": permit_image_uninstall} if permit_image_uninstall else {}
             remote_dir = upload_step(session, step, uid=uid, run_id=self.run_id, hostname=device.hostname,
                                      switch_dir=self.dir_for(device), **upload_kwargs)
             dispatch_record = dict(state="REQUESTED", component=step.component, stage=step.stage,
