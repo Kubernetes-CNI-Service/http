@@ -27,7 +27,7 @@ infra/docker/deploy.sh deploy-preloaded <IMAGE_ID>。Docker load 仅用于没有
 `--switch` 只保留对应平台族；AIR 未指定时由 11-load 默认选择 eth。
 shared-network/subnet 声明是两个环境复用的管理网络合同，不按设备范围裁剪。
 
-完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。
+完整、受支持的操作流程见仓库根目录 user-manual.html 与 docs/scripts/README.md。
 
 输入文件：
   01-global.yaml          — 提供 common.mgmt.ztp.ztp_url_prefix
@@ -2709,6 +2709,16 @@ def main():
         print(f"[ERROR] 不支持的参数：{' '.join(args)}", file=sys.stderr)
         print("使用 -h 或 --help 查看用法", file=sys.stderr)
         sys.exit(2)
+
+    try:
+        import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            http_root=HTTP_ROOT,
+        )
+    except Exception:
+        pass
 
     if candidate_dir is not None:
         # Reject a foreign or invalid candidate before reading any input

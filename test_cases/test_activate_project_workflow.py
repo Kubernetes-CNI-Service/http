@@ -35,7 +35,7 @@ from test_cases.module_loader import load_script
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples/public-project"
+EXAMPLE = ROOT / "test_cases/fixtures/public-project"
 CONTRACT = load_script("activate_project_workflow_project_contract", ROOT / "tools/project_contract.py")
 FIRST, SECOND = "site-p", "site-q"
 POINTER = "DAY0-Prepare/activate-project"
@@ -105,6 +105,8 @@ class Workspace:
             if relative is None or relative.parts[0] == "test_cases":
                 continue
             source, target = ROOT / relative, self.http / relative
+            if not os.path.lexists(source):
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             if source.is_symlink():
                 target.symlink_to(os.readlink(source))

@@ -295,10 +295,18 @@ def stop_monitor_workers(
 def stop_services(
     *, dry_run: bool,
     runtime_backend: ServiceRuntimeBackend | None = None,
+    include_dhcp: bool = True,
 ) -> None:
     backend = runtime_backend or service_runtime_backend()
+    target_services = (
+        SERVICES
+        if include_dhcp
+        else tuple(service for service in SERVICES if service != "isc-dhcp-server")
+    )
+    if not include_dhcp:
+        info("项目未启用受管 DHCP（dhcp_status=disabled），跳过停止 isc-dhcp-server")
     if backend.name == "supervisor":
-        for service in SERVICES:
+        for service in target_services:
             if _runtime_active(backend, service):
                 _runtime_stop(backend, service, dry_run=dry_run)
                 ok(
@@ -312,7 +320,7 @@ def stop_services(
     if not systemctl:
         warn("未找到 systemctl，无法检查 Apache/DHCP")
         return
-    for service in SERVICES:
+    for service in target_services:
         result = subprocess.run(
             [systemctl, "is-active", "--quiet", service],
             stdout=subprocess.DEVNULL,
@@ -427,8 +435,7 @@ def project_dhcp_disabled(project: Path | None) -> bool:
         dhcp_status = str(rel_doc.get("dhcp_status") or "").strip().casefold()
         if dhcp_status == "disabled":
             return True
-        components = rel_doc.get("components")
-        if dhcp_status == "enabled" and isinstance(components, dict) and "dhcp" in components:
+        if dhcp_status == "enabled":
             return False
 
     global_file = project / "01-global.yaml"
@@ -575,7 +582,7 @@ def confirm(args: argparse.Namespace, project: Path | None) -> bool:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = cli_args.create_parser(
         description=__doc__,
-        epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
+        epilog="完整、受支持的操作流程见仓库根目录 user-manual.html 与 docs/scripts/README.md。",
     )
     parser.add_argument(
         "project",
@@ -647,6 +654,16 @@ def main(argv: list[str] | None = None) -> int:
         else args.project
     )
     try:
+        import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            argv,
+            project_hint=expected_arg,
+            http_root=HTTP_ROOT,
+        )
+    except Exception:
+        pass
+    try:
         project = resolve_project(expected_arg)
         if not args.dry_run and os.geteuid() != 0:
             raise UnloadError("实际 unload 必须使用 root/sudo 执行；--dry-run 不要求 root")
@@ -697,7 +714,9 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run, runtime_backend=runtime_backend,
             )
             stop_services(
-                dry_run=args.dry_run, runtime_backend=runtime_backend,
+                dry_run=args.dry_run,
+                runtime_backend=runtime_backend,
+                include_dhcp=not dhcp_disabled,
             )
             retained: list[Path] = []
             if not args.stop_only:
@@ -723,6 +742,7 @@ def main(argv: list[str] | None = None) -> int:
                     stop_services(
                         dry_run=args.dry_run,
                         runtime_backend=runtime_backend,
+                        include_dhcp=not dhcp_disabled,
                     )
 
         if retained:

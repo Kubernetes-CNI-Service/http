@@ -2,7 +2,7 @@
 """v3.1.2 WP-2 (D-3): one strict reader of infra's neutral DNS/NTP/TIMEZONE defaults, in infra/ubuntu24_host.py.
 
 Every expected value is written from the sources below, never read back from the implementation:
-- docs/deployment/README.md (Native infra 中性值): infra/infra-neutral.conf is the one authority, strict and
+- docs/scripts/infra/infra-setup.md (Native infra 中性值): infra/infra-neutral.conf is the one authority, strict and
   inert KEY=VALUE data.  The value rules both infra readers already share, and the kept infra-setup.sh records
   (its neutral block from neutral_config= to the "incomplete or invalid" check): exactly DNS, NTP, TIMEZONE in
   this order; DNS one dotted-quad IPv4 address without leading zeros; NTP one host name; TIMEZONE a safe

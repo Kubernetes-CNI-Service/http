@@ -38,12 +38,7 @@ EXPECTED_PUBLIC_INPUTS = {
 }
 EXPECTED_PRIVATE_SITE_PROJECT = "2026-12-vb-gb300"
 P0_DEFERRED_Q01_PATHS = (
-    "docs/README.md",
-    "docs/architecture/README.md",
-    "docs/deployment/README.md",
-    "docs/operations/README.md",
-    "docs/reference/README.md",
-    "docs/validation/README.md",
+    "docs/v3/internal-drafts",
 )
 P_V2_FORBIDDEN_PUBLIC_ROOTS = (
     "docs/v3/finished-project-lifecycle",
@@ -68,9 +63,9 @@ P0_PUBLIC_OVERLAY = (
     "test_cases/test_download_cli_contract.py",
     "test_cases/test_import_from_download_target.py",
     "test_cases/test_v3122_hotfix_doctor_download.py",
-    "examples/public-project/01-global.yaml.example",
-    "examples/public-project/02-devices_config.csv.example",
-    "examples/public-project/02-dhcp-subnet_config.csv.example",
+    "test_cases/fixtures/public-project/01-global.yaml.example",
+    "test_cases/fixtures/public-project/02-devices_config.csv.example",
+    "test_cases/fixtures/public-project/02-dhcp-subnet_config.csv.example",
     ".dockerignore",
     "Dockerfile",
     "requirements-dev.txt",
@@ -1080,12 +1075,7 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
             )
             siblings = (
-                "docs/README.md.public-sibling",
-                "docs/architecture/README.md.public-sibling",
-                "docs/deployment/README.md.public-sibling",
-                "docs/operations/README.md.public-sibling",
-                "docs/reference/README.md.public-sibling",
-                "docs/validation/README.md.public-sibling",
+                "docs/v3/internal-drafts.public-sibling",
                 *(root + ".public-sibling" for root in P_V2_FORBIDDEN_PUBLIC_ROOTS),
             )
             for relative in siblings:
@@ -2171,7 +2161,7 @@ class PublicProjectFixtureWorkflowTests(unittest.TestCase):
                         member = bundle.extractfile(prefix + destination_name)
                         self.assertIsNotNone(member, destination_name)
                         self.assertEqual(
-                            (ROOT / "examples/public-project" / source_name).read_bytes(),
+                            (ROOT / "test_cases/fixtures/public-project" / source_name).read_bytes(),
                             member.read(),
                         )
         self.assertEqual([], offenders)

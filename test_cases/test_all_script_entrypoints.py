@@ -295,7 +295,7 @@ class AllScriptEntrypointTests(unittest.TestCase):
 
     def test_xdr_upgrade_readme_uses_documentation_networks(self):
         readme = (
-            ROOT / "infiniband/bringup/xdr-upgrade/README.md"
+            ROOT / "docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md"
         ).read_text(encoding="utf-8")
         addresses = {
             ipaddress.ip_address(value)

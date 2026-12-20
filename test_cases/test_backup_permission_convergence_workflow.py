@@ -47,6 +47,8 @@ def device():
 def synthetic_ssh(_user, _password, _target, command, **_kwargs):
     if command.startswith("hostname"):
         return "leaf02\n", "", 0
+    if "eth0/address" in command:
+        return "02:00:00:00:00:02\n", "", 0
     if command.startswith("sudo "):
         return NEW_YAML, "", 0
     return "", "", 0

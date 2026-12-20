@@ -26,7 +26,7 @@ Expected values, written from the sources, never from the implementation:
 - :938 (v15 :5548-5549): without a usable key the report has v15's WARNING line, no key installation is
   built, and the run is not refused.
 - :926 (load_target_cache takes the public-key directory; None is the old <tool>/publickey behaviour) and the
-  README's cache contract (xdr-initial-setup/README.md, initial-setup-targets.json: a valid cache is reused,
+  initial-setup cache contract (docs/scripts/infiniband/bringup/xdr-initial-setup/initial-setup.md, initial-setup-targets.json: a valid cache is reused,
   otherwise regenerated): under --project-dir an unchanged project reuses the cache, and a newer key at the
   project root regenerates it with that key, in management mode and on an OOB Leaf in auto mode, whose reuse
   check alone guards the key directory (v3.1.3 WP-8b, review 中 2).
@@ -60,7 +60,7 @@ from test_cases.module_loader import load_script
 from test_cases.initial_setup_jump_fixture import legacy_jump_sessions_factory
 
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples/public-project"
+EXAMPLE = Path(__file__).resolve().parents[1] / "test_cases/fixtures/public-project"
 TOOL_DIR = Path("infiniband/bringup/xdr-initial-setup")
 NEUTRAL = TOOL_DIR / "infra-neutral.conf"        # 表 8-1: the project's neutral defaults (v3.1.2 WP-1)
 OTHER = ACTIVATE_WORKFLOW.FIRST                  # set up, then left inactive

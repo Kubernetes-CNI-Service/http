@@ -48,4 +48,13 @@ setattr(module, "_LOCKED_RESET_ENTRY", True)
 
 if __name__ == "__main__":
     _validate_locked_reset_argv(sys.argv[1:])
+    try:
+        import tools.exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            http_root=Path(__file__).resolve().parents[1],
+        )
+    except Exception:
+        pass
     raise SystemExit(module.main(["--operation", "reset", *sys.argv[1:]]))

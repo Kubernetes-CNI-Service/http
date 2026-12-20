@@ -2,7 +2,7 @@
 ETH 一致"), beside Ethernet's <p2p>-lldpq.dot, and the converter runs on its own from its directory.
 
 Only that one place opens: every other DAY0 project path stays refused, so the two REQ7 refusal tests
-(test_req7_ib_provenance*.py) keep their meaning (infiniband/monitor/UFM-MONITOR.md section 13)."""
+(test_req7_ib_provenance*.py) keep their meaning (docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md)."""
 
 import hashlib
 import importlib.util

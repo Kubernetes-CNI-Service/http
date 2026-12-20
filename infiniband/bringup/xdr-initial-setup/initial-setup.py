@@ -28,9 +28,9 @@ See I21/I15 in the TEST issue tracker. Full I19/I20 input/multi-address identity
 adaptation remains pending; the historical v13 VLAN-only fallback is retained.
 If ND is missing, a unique CSV-matched FDB MAC may supply a modified EUI-64
 candidate, scoped by the actual VLAN SVI/VRF. A candidate is not a verified login.
-Default output is compact; --verbose also prints full device blocks. Full
-reports/JSON remain available. The summary separates base/services/key actions
-and OOB IPv4 readiness from the management-server direct SSH probe.
+Default output is compact while full reports/JSON remain available. The summary
+separates base/services/key actions and OOB IPv4 readiness from the
+management-server direct SSH probe.
 """
 
 from __future__ import annotations
@@ -8996,7 +8996,7 @@ def parse_args() -> argparse.Namespace:
                         help="per-device deadline seconds, excluding coordinator prompts (default: 1800)")
     parser.add_argument("--plan", action="store_true",
                         help="show targets and all potential Network, Infra Services and key commands without connecting")
-    parser.add_argument("--verbose", action="store_true", help=argparse.SUPPRESS)
+    parser.set_defaults(verbose=False)
     parser.add_argument("--apply", action="store_true",
                         help="configure devices that pass the all-unconfigured check")
     parser.add_argument("--config-mode", choices=("patch", "replace"), default="patch",
@@ -9053,8 +9053,8 @@ def parse_args() -> argparse.Namespace:
     if "-h" not in head and "--help" not in head:
         for tok in head:
             opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
-            if opt == "-v":
-                parser.exit(2, f"{parser.prog}: error: unrecognized arguments: -v (retired in v3.1.22)\n")
+            if opt in ("-v", "--verbose"):
+                parser.error("verbose flag -v/--verbose was retired; standard clear output is always enabled")
             if opt == "--generate-json-only":
                 parser.exit(2, f"{parser.prog}: error: unrecognized arguments: --generate-json-only (use --generate-json)\n")
     return parser.parse_args()
@@ -12687,6 +12687,32 @@ def _emit_owned_h4_apply_summary(path, *, evidence, writer_fd) -> bool:
         return False
 
 
+def _activate_exec_trace_if_repo(project_hint=None) -> None:
+    try:
+        script = _SELF_SOURCE_PATH
+        repository = script.parents[3] if len(script.parents) > 3 else None
+        if (
+            repository is None
+            or (script.parent / "tools").is_dir()
+            or not (repository / "tools" / "exec_trace.py").is_file()
+        ):
+            return
+        if str(repository) not in sys.path and repository not in {
+            Path(entry or ".").resolve() for entry in sys.path
+        }:
+            return
+        et = __import__("tools.exec_trace", fromlist=["activate_for_script_cli"])
+        caller = sys.argv[0] if (sys.argv and sys.argv[0]) else str(_RAW_SELF_PATH)
+        et.activate_for_script_cli(
+            caller,
+            sys.argv[1:],
+            project_hint=project_hint,
+            http_root=repository,
+        )
+    except Exception:
+        pass
+
+
 @_jump_session_lifetime()
 def main(*, method_cycle=None) -> int:
     """One run: inputs, cache, credentials, snapshots, task queue, summary.
@@ -12756,6 +12782,7 @@ def main(*, method_cycle=None) -> int:
         jump_password_for = lambda hostname: jump_table.get(jump_key(hostname))  # noqa: E731
     # WP4/r6: mandatory even for read-only, plan and generation; fail before device contact.
     _import_tools("tools.device_identity")
+    _activate_exec_trace_if_repo(args.project_dir)
     hostname_ranges = _import_tools("tools.hostname_ranges")
     paths = _import_tools("tools.login_path")
     project = None

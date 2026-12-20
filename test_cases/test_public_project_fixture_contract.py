@@ -37,7 +37,7 @@ PACKAGING_METHODS = {
 GOVERNED_PUBLIC_FIXTURE_SUPPORT = {
     "test_cases/public_project_fixture.py",
     *(
-        "examples/public-project/" + source
+        "test_cases/fixtures/public-project/" + source
         for source in PUBLIC_INPUTS
     ),
 }
@@ -54,7 +54,7 @@ def _load_run_vm():
 
 class PublicProjectFixtureDirectTests(unittest.TestCase):
     def test_materializer_copies_exact_public_bytes_and_creates_valid_xlsx(self):
-        source_root = ROOT / "examples/public-project"
+        source_root = ROOT / "test_cases/fixtures/public-project"
         self.assertEqual(EXPECTED_PUBLIC_INPUTS, PUBLIC_INPUTS)
         self.assertEqual(EXPECTED_PRIVATE_SITE_PROJECT, PRIVATE_SITE_PROJECT)
         with tempfile.TemporaryDirectory() as parent, materialized_public_project(
@@ -120,7 +120,7 @@ class PublicProjectFixtureDirectTests(unittest.TestCase):
         self.assertEqual(EXPECTED_PUBLIC_INPUTS, PUBLIC_INPUTS)
         expected_support = {
             "test_cases/public_project_fixture.py",
-            *("examples/public-project/" + name for name in EXPECTED_PUBLIC_INPUTS),
+            *("test_cases/fixtures/public-project/" + name for name in EXPECTED_PUBLIC_INPUTS),
         }
         self.assertEqual(expected_support, GOVERNED_PUBLIC_FIXTURE_SUPPORT)
         self.assertEqual(set(), expected_support - support)

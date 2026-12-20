@@ -979,6 +979,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        import exec_trace as _et  # type: ignore[import-not-found]
+
+        _et.activate_for_script_cli(__file__, argv, http_root=REPO_ROOT)
+    except Exception:
+        pass
+    try:
         if args.subcommand == "normalize-dir":
             manifest = normalize_obs_dir(args.input_dir, args.output_dir)
             if args.json:

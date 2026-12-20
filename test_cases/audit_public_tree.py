@@ -489,6 +489,49 @@ def git_candidates(root: Path) -> list[str]:
     return sorted(paths)
 
 
+def git_deleted_paths(root: Path) -> set[str]:
+    command = ["git", "-C", os.fspath(root), "ls-files", "--deleted", "-z", "--"]
+    try:
+        process = subprocess.run(command, check=False, capture_output=True)
+    except OSError as exc:
+        raise AuditError("Git deleted-path discovery could not be started") from exc
+    if process.returncode != 0:
+        raise AuditError("Git deleted-path discovery failed")
+    return {os.fsdecode(raw) for raw in process.stdout.split(b"\0") if raw}
+
+
+def git_head_entries(root: Path) -> dict[str, IndexEntry]:
+    verify = subprocess.run(
+        ["git", "-C", os.fspath(root), "rev-parse", "--verify", "-q", "HEAD^{tree}"],
+        check=False,
+        capture_output=True,
+    )
+    if verify.returncode != 0:
+        return {}
+    process = subprocess.run(
+        ["git", "-C", os.fspath(root), "ls-tree", "-r", "-z", "HEAD"],
+        check=False,
+        capture_output=True,
+    )
+    if process.returncode != 0:
+        raise AuditError("Git HEAD tree discovery failed")
+    entries: dict[str, IndexEntry] = {}
+    for raw in process.stdout.split(b"\0"):
+        if not raw:
+            continue
+        try:
+            metadata, encoded_path = raw.split(b"\t", 1)
+            mode, _obj_type, object_id = metadata.split(b" ", 2)
+            relative = os.fsdecode(encoded_path)
+        except ValueError as exc:
+            raise AuditError("Git returned an invalid HEAD tree record") from exc
+        entries[relative] = IndexEntry(
+            mode.decode("ascii", "strict"),
+            object_id.decode("ascii", "strict"),
+        )
+    return entries
+
+
 def git_index_entries(root: Path) -> dict[str, IndexEntry]:
     command = ["git", "-C", os.fspath(root), "ls-files", "--stage", "-z", "--"]
     try:
@@ -615,7 +658,7 @@ def field_path_finding(relative: str) -> Finding | None:
     parts = path.parts
     if parts[0] in FORBIDDEN_ROOTS or parts[0].startswith(".codex_tmp"):
         return Finding("field-path", relative, "local/runtime root is not publishable")
-    if parts[0] == "apps" and relative != "apps/README.md":
+    if parts[0] == "apps":
         return Finding("field-path", relative, "offline package content is not publishable")
     if parts[0] == "DAY0-Prepare" and len(parts) >= 3:
         if parts[1] != "template":
@@ -1180,6 +1223,16 @@ def audit(root: Path) -> tuple[list[str], list[Finding]]:
         raise AuditError("repository root is not a directory")
     candidates = git_candidates(root)
     index_entries = git_index_entries(root)
+    deleted_paths = git_deleted_paths(root)
+    if deleted_paths:
+        head_entries = git_head_entries(root)
+        unstaged_head_deletions = {
+            rel
+            for rel in deleted_paths
+            if rel in index_entries and head_entries.get(rel) == index_entries[rel]
+        }
+        if unstaged_head_deletions:
+            candidates = [rel for rel in candidates if rel not in unstaged_head_deletions]
     candidate_set = set(candidates)
     findings: list[Finding] = []
     for relative in candidates:

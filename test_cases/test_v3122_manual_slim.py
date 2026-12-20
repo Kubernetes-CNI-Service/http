@@ -105,23 +105,6 @@ REQUIRED_OPERATOR_CLIS = (
     "tools/load-record.py",
     "tools/generation_report.py",
     "tools/helper-info-collect.py",
-    "ethernet/monitor/helper-host-info-collect.py",
-    "monitor/collector-cron.py",
-    "monitor/generate-monitor-html.py",
-    "monitor/issue-tracker/switch-status.py",
-    "monitor/issue-tracker/issue-tracker-sync.py",
-    "infiniband/bringup/bringup.py",
-    "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-    "infiniband/bringup/xdr-upgrade/upgrade.py",
-    "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
-    "nvlink/bringup/initial-setup/initial-setup.py",
-    "nvlink/bringup/upgrade/upgrade.py",
-    "nvlink/bringup/nmx-setup/nmx-setup.py",
-    "infra/deps.py",
-    "infra/check_infra.py",
-    "infra/deploy_infra.py",
-    "infra/infra-setup.py",
-    "infra/infra-teardown.sh",
     "ztp/manual-ztp.py",
     "ztp/manual-reset.py",
     "ztp/backup/yaml-collect.py",
@@ -133,7 +116,40 @@ REQUIRED_OPERATOR_CLIS = (
     "ztp/config/nvos/template/P2P/p2p-to-validation.py",
     "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
     "ztp/optimize/feedback.py",
+    "infiniband/bringup/bringup.py",
+    "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+    "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh",
+    "infiniband/bringup/xdr-upgrade/upgrade.py",
+    "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+    "nvlink/bringup/initial-setup/initial-setup.py",
+    "nvlink/bringup/upgrade/upgrade.py",
+    "nvlink/bringup/nmx-setup/nmx-setup.py",
+    "ethernet/monitor/cron.sh",
+    "ethernet/monitor/helper-host-info-collect.py",
+    "monitor/collector-cron.py",
+    "monitor/generate-monitor-html.py",
+    "monitor/issue-tracker/switch-status.py",
+    "monitor/issue-tracker/issue-tracker-sync.py",
+    "infra/infra-setup.py",
+    "infra/deps.py",
+    "infra/deploy_infra.py",
+    "infra/check_infra.py",
+    "infra/infra-teardown.sh",
 )
+
+REQUIRED_SCRIPT_DOC_SECTIONS = (
+    "## 1. 在整个项目中的位置与上下游关系",
+    "## 2. 核心职责、运行环境与适用场景",
+    "## 3. 脚本自身架构与核心数据结构",
+    "## 4. 核心逻辑与端到端执行流程",
+    "## 5. 命令行参数、输入源与输出产物契约",
+    "## 6. 安全边界、幂等性与排障要点",
+)
+
+
+def _script_to_doc_relpath(script_rel: str) -> str:
+    stem, _ext = os.path.splitext(script_rel)
+    return f"docs/scripts/{stem}.md"
 
 REQUIRED_V3122_REAL_ENV_CARDS = (
     "TC-REAL-V3122-FABRICSTUDIO-SN-ZTP-001",
@@ -218,9 +234,18 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
         self.assertIn("**/project-files", runtime_patterns)
 
     def test_all_active_operator_clis_and_real_cli_args_are_documented(self) -> None:
+        self.assertEqual(50, len(REQUIRED_OPERATOR_CLIS))
+        self.assertEqual(set(REQUIRED_OPERATOR_CLIS), set(self.cards))
+        self.assertIn('href="docs/scripts/README.md"', self.manual_text)
         for cli_path in REQUIRED_OPERATOR_CLIS:
+            expected_doc = _script_to_doc_relpath(cli_path)
             with self.subTest(cli=cli_path):
                 self.assertIn(cli_path, self.cards, f"missing operator CLI card: {cli_path}")
+                self.assertIn(
+                    f'href="{expected_doc}"',
+                    self.cards[cli_path],
+                    f"CLI card {cli_path} must link to {expected_doc}",
+                )
 
         def card_params(rel: str) -> str:
             body = html.unescape(self.cards[rel])
@@ -306,6 +331,8 @@ class V3122ManualSlimAndSearchTests(unittest.TestCase):
             "Fix_Group",
             "Suggested_Action",
             "cabletracker-v3.0",
+            "--diff --prod --switch ib",
+            "next_apply_command",
         )
         for topic in required_v3123_topics:
             with self.subTest(topic=topic):
@@ -693,17 +720,38 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
         self.assertFalse((DOCS_ROOT / "staging").exists())
 
         md_files = sorted(DOCS_ROOT.rglob("*.md"))
+        expected_docs = sorted([
+            "docs/scripts/README.md",
+            *(_script_to_doc_relpath(cli) for cli in REQUIRED_OPERATOR_CLIS),
+        ])
+        self.assertEqual(51, len(expected_docs))
         self.assertEqual(
-            [
-                "docs/README.md",
-                "docs/architecture/README.md",
-                "docs/deployment/README.md",
-                "docs/operations/README.md",
-                "docs/reference/README.md",
-                "docs/validation/README.md",
-            ],
+            expected_docs,
             [p.relative_to(ROOT).as_posix() for p in md_files],
         )
+
+        # Verify repository-wide .md boundary (D-04 & D-06)
+        all_repo_md = sorted(
+            p.relative_to(ROOT).as_posix()
+            for p in ROOT.rglob("*.md")
+            if ".git" not in p.parts
+        )
+        expected_all_md = sorted([
+            "AGENTS.md",
+            "test_cases/CASE_TEMPLATE.md",
+            "test_cases/CHANGE_AWARE_TESTING.md",
+            "test_cases/README.md",
+            "test_cases/REAL_ENVIRONMENT.md",
+            *expected_docs,
+        ])
+        self.assertEqual(56, len(expected_all_md))
+        self.assertEqual(expected_all_md, all_repo_md)
+        self.assertFalse((ROOT / "examples").exists())
+
+        scripts_index = (DOCS_ROOT / "scripts/README.md").read_text(encoding="utf-8")
+        self.assertIn("../../user-manual.html", scripts_index)
+        self.assertNotIn("docs/README.md", scripts_index)
+        self.assertIn("exec_trace", scripts_index)
 
         link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
         for md in md_files:
@@ -719,7 +767,27 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
                 with self.subTest(source=md.relative_to(ROOT).as_posix(), dest=dest):
                     self.assertTrue(target_file.exists(), f"broken link {dest} in {md}")
 
-        deploy_doc = (DOCS_ROOT / "deployment/README.md").read_text(encoding="utf-8")
+        for cli_path in REQUIRED_OPERATOR_CLIS:
+            doc_rel = _script_to_doc_relpath(cli_path)
+            doc_file = ROOT / doc_rel
+            rel_from_index = os.path.relpath(doc_file, DOCS_ROOT / "scripts").replace(os.sep, "/")
+            rel_to_index = os.path.relpath(DOCS_ROOT / "scripts/README.md", doc_file.parent).replace(os.sep, "/")
+            rel_to_manual = os.path.relpath(MANUAL_PATH, doc_file.parent).replace(os.sep, "/")
+            doc_text = doc_file.read_text(encoding="utf-8")
+            with self.subTest(script_doc=doc_rel):
+                self.assertIn(f"({rel_from_index})", scripts_index)
+                self.assertIn(rel_to_index, doc_text)
+                self.assertIn(rel_to_manual, doc_text)
+                positions = []
+                for sec_heading in REQUIRED_SCRIPT_DOC_SECTIONS:
+                    self.assertIn(sec_heading, doc_text, f"{doc_rel} missing {sec_heading!r}")
+                    positions.append(doc_text.index(sec_heading))
+                self.assertEqual(sorted(positions), positions, f"out-of-order headings in {doc_rel}")
+
+        manual_plain = html.unescape(MANUAL_PATH.read_text(encoding="utf-8"))
+        load_doc = (DOCS_ROOT / "scripts/DAY0-Prepare/11-load.md").read_text(encoding="utf-8")
+        deploy_doc = (DOCS_ROOT / "scripts/host-tools/deploy.md").read_text(encoding="utf-8")
+
         for required_fb9_n5 in (
             "install -d -m 0700 -o <operator> -g <operator> /tmp/http-migrate-<operator>",
             "chmod 0600",
@@ -727,7 +795,8 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "ztp_url_prefix",
         ):
             with self.subTest(fb9_n5=required_fb9_n5):
-                self.assertIn(required_fb9_n5, deploy_doc)
+                self.assertIn(required_fb9_n5, manual_plain)
+                self.assertIn(required_fb9_n5, load_doc)
 
         for required_docker in (
             "host-tools/deploy.sh",
@@ -740,10 +809,33 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
         ):
             with self.subTest(docker=required_docker):
                 self.assertIn(required_docker, deploy_doc)
+                self.assertIn(required_docker, manual_plain)
 
         for retired_ref in ("tar-for-upload", "deploy-upload-archive", "package-project-image", "finish-project"):
             with self.subTest(retired_ref=retired_ref):
                 self.assertNotIn(retired_ref, deploy_doc)
+                self.assertNotIn(retired_ref, load_doc)
+
+        # Verify D-01 (-v / --verbose retired/rejected) in the 4 generator/initial-setup docs
+        for d01_doc in (
+            "docs/scripts/ztp/config/cumulus/template/90-c2-generate_configs.md",
+            "docs/scripts/ztp/config/nvos/template/90-c2-generate_configs.md",
+            "docs/scripts/infiniband/bringup/xdr-initial-setup/initial-setup.md",
+            "docs/scripts/nvlink/bringup/initial-setup/initial-setup.md",
+        ):
+            d01_text = (ROOT / d01_doc).read_text(encoding="utf-8")
+            with self.subTest(d01_doc=d01_doc):
+                self.assertIn("-v", d01_text)
+                self.assertIn("--verbose", d01_text)
+
+        # Verify D-03 universal exec_trace coverage across all non-helper Python script docs
+        for cli_path in REQUIRED_OPERATOR_CLIS:
+            if not cli_path.endswith(".py") or os.path.basename(cli_path).startswith("helper-"):
+                continue
+            doc_rel = _script_to_doc_relpath(cli_path)
+            doc_text = (ROOT / doc_rel).read_text(encoding="utf-8")
+            with self.subTest(d03_exec_trace=doc_rel):
+                self.assertIn("exec_trace", doc_text)
 
     def test_real_environment_22_col_xlsx_and_v3122_v3123_cards(self) -> None:
         text = REAL_ENV_PATH.read_text(encoding="utf-8")
@@ -827,6 +919,11 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             "[ETH0-MAC-MISMATCH][ERROR]",
             "[SN-MISMATCH][ERROR]",
             "[HOSTNAME-MISMATCH][ERROR]",
+            "dhcp-server.status=disabled",
+            "transit_dynamic",
+            "sw01.eth.",
+            "sw01.ib.",
+            "nohup",
         ):
             with self.subTest(topic=expected_topic):
                 self.assertIn(expected_topic, text)

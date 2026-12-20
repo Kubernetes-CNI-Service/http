@@ -2275,10 +2275,19 @@ def build_parser():
     return p
 
 
-def _install_exec_trace_lazy(argv: Sequence[str]) -> None:
+def _install_exec_trace_lazy(
+    argv: Sequence[str],
+    *,
+    project_hint: Optional[str | Path] = None,
+) -> None:
     try:
         exec_trace = importlib.import_module("tools.exec_trace")
-        exec_trace.install_entrypoint_trace(__file__, argv)
+        exec_trace.activate_for_script_cli(
+            __file__,
+            argv,
+            project_hint=project_hint,
+            http_root=_REPO_ROOT,
+        )
     except Exception:
         pass
 
@@ -2286,7 +2295,10 @@ def _install_exec_trace_lazy(argv: Sequence[str]) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     eff_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(eff_argv)
-    _install_exec_trace_lazy([__file__, *eff_argv])
+    _install_exec_trace_lazy(
+        [__file__, *eff_argv],
+        project_hint=args.project_dir or args.project,
+    )
 
     try:
         proj_dir: Optional[Path] = None

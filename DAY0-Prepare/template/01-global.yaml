@@ -272,7 +272,7 @@ switches:
     #       sub_dir: firmware
     #       file: 0ACQF.cab
     #       version: 0ACQF_06.01.009
-    #       # [规划支持·v3.1.21 REQ-BIOS-AUTO] 无 BMC 交换机（如 Q3400-RA）随 NVOS 内置固件自动升 BIOS：
+    #       # [已支持·可选·v3.1.21 REQ-BIOS-AUTO] 无 BMC 交换机（如 Q3400-RA）随 NVOS 内置固件自动升 BIOS：
     #       # 支持 (a) 仅 auto_update: true + version；(b) 仅 file + version；(c) 两者同配（先 auto_update，未达标再用 file 兜底）
     #       # auto_update: true
     #     cpld:
@@ -333,20 +333,43 @@ switches:
 # servers:
 #   - ufm:
 #       version: "2.6.1-5"
-#       vip: 10.10.1.10
+#       vip: 192.0.2.210
 #       interfaces:
 #         alias:
 #           eth0: eno8303
 #           eth1: eno8403
 #         primary:
 #           ipmi:
-#             address: 10.10.2.101/26
-#           eno8403: 192.168.1.1/30
-#           ib0: 100.126.255.1/16
-#           ib1: 100.126.255.2/16
+#             address: 198.51.100.101/26
+#           eno8403: 198.51.100.1/30
+#           ib0: 203.0.113.1/24
+#           ib1: 203.0.113.2/24
 #         secondary:
 #           ipmi:
-#             address: 10.10.2.102/26
-#           eno8403: 192.168.1.2/30
-#           ib0: 100.126.255.3/16
-#           ib1: 100.126.255.4/16
+#             address: 198.51.100.102/26
+#           eno8403: 198.51.100.2/30
+#           ib0: 203.0.113.3/24
+#           ib1: 203.0.113.4/24
+#       # [已支持·默认开启·v3.1.23 OBS-1] UFM 主节点全量可观测性采集参数（不填即按以下默认值自动开启；
+#       # 同时 ufm-info.sh 在主节点默认自动归档 ufm.log / opensm.log / event.log / ufmhealth.log 尾部各 256 KiB）：
+#       rest:
+#         status: enabled                 # enabled（默认开启）| disabled
+#         mode: local                     # local（默认，经 SSH 在 UFM 本机访问 127.0.0.1）| remote（管理机直连 url）
+#         port: 8000                      # 本机 REST 端口（HTTPS 远端默认 443）
+#         auth_mode: remote_user          # remote_user（默认 X-Remote-User 头）| token | basic
+#         remote_user: admin              # auth_mode=remote_user 时的默认管理员账号
+#         # url: 'https://192.0.2.210'    # mode=remote 时的 UFM REST 地址（勿内嵌账号密码）
+#         # token_file: ufm-token.txt     # auth_mode=token 时项目目录下的凭据文件名（0600）
+#         # credentials_file: ufm-cred.txt # auth_mode=basic 时项目目录下的凭据文件名（0600）
+#         verify_tls: false               # false | true | 项目目录下 CA 证书文件名（.pem/.crt/.cer）
+#         timeout_sec: 15                 # 单端点超时秒数（1..120，默认 15）
+#         max_response_bytes: 16777216    # 单响应最大字节数（默认 16 MiB）
+#       telemetry:
+#         status: enabled                 # enabled（默认开启）| disabled
+#         host: 127.0.0.1                 # UFM Telemetry 监听地址（默认 127.0.0.1）
+#         primary_port: 9001              # 主 Telemetry Prometheus/CSV 端口（默认 9001）
+#         secondary_port: 9002            # 辅 Telemetry Prometheus/CSV 端口（默认 9002）
+#         primary_path: /csv/xcset/low_freq_debug
+#         secondary_path: /csv/xcset/low_freq_debug
+#         timeout_sec: 15                 # 抓取超时秒数（1..120，默认 15）
+#         max_response_bytes: 67108864    # 单响应最大字节数（默认 64 MiB）

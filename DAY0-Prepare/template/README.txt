@@ -5,8 +5,8 @@ DAY0 项目完整目录模板说明
 ------------------
 
 本文件说明“一个项目目录里每个输入、输出和可能连接的固定路径”。整个工作区的模块架构、
-公开仓库的边界和验证入口见 `.github/README.md`；私有工作区如保留根目录
-`USER_MANUAL.md`，其中说明管理服务器 load、ZTP 波次、监控、结果回传和 unload 场景。
+公开仓库的边界和验证入口见 `.github/README.md`；完整操作流程与脚本说明见仓库根目录
+`user-manual.html 与 docs/scripts/README.md`，其中说明管理服务器 load、ZTP 波次、监控、结果回传和 unload 场景。
 各公共代码目录的 README 说明生成器和采集器内部逻辑。
 
 项目目录只保存项目输入和项目结果：公共代码位于 ztp/、monitor/、infra/、tools/ 等目录，

@@ -9170,6 +9170,15 @@ def _generate_monitor_html(scope: str = "all", *, convert_p2p: bool = True) -> N
 
 def main(scope: str = "all", *, convert_p2p: bool = True) -> None:
     """Build and atomically publish one coherent monitor page."""
+    try:
+        import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            http_root=HTTP_ROOT,
+        )
+    except Exception:
+        pass
     with generation_lock():
         if convert_p2p:
             _generate_monitor_html(scope)

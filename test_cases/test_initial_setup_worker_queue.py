@@ -657,7 +657,7 @@ class WorkerQueueTests(unittest.TestCase):
                     "--p2p", str(p2p_path), "--target-cache", str(root / "targets.json"),
                     "--report", str(root / "report.log"),
                     "--snapshot-dir", str(root / "snapshots"),
-                    "--execution-mode", "management", "--apply", "--yes", "--verbose"]
+                    "--execution-mode", "management", "--apply", "--yes"]
             stack.enter_context(patch.object(sys, "argv", argv))
             stack.enter_context(patch.object(app, "REPORT_HANDLE", None))
             stack.enter_context(patch.dict(os.environ, {"HOME": str(home)}))
@@ -836,7 +836,8 @@ class WorkerQueueTests(unittest.TestCase):
                 self.assertEqual({"example-ib001"}, initial_ztp_reads)
                 self.assertEqual({"example-ib001"}, set(backups),
                                  "a changed global stops the next device before any backup")
-        return result, inspected, base_calls, key_calls, "\n".join(messages)
+            report_text = (root / "report.log").read_text(encoding="utf-8") if (root / "report.log").is_file() else ""
+        return result, inspected, base_calls, key_calls, "\n".join(messages) + "\n" + report_text
 
     # v15 BatchDeviceIsolationTests.test_middle_device_failure_does_not_stop_other_devices
     # (test_desktop_initial_setup.py:2253); guide table 6-1 row 1 (:744) and row 11 (:754).

@@ -50,7 +50,7 @@ from test_cases.test_ssh_key_preparation_contract import public_line
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples/public-project"
+EXAMPLE = ROOT / "test_cases/fixtures/public-project"
 CONTRACT = load_script("readers_workflow_project_contract", ROOT / "tools/project_contract.py")
 PROJECTS = ("site-p", "site-q")
 REMOTE_ROOT = "/srv/http"

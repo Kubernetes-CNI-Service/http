@@ -187,7 +187,8 @@
         "test_cases.test_ufm_monitor_cron_workflow",
         "test_cases.test_v3121_retention_168h",
         "test_cases.test_v3121_bringup_cli_workflow",
-        "test_cases.test_v3122_mk_project_loader"
+        "test_cases.test_v3122_mk_project_loader",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
       ]
     },
     {
@@ -353,7 +354,8 @@
         "test_cases.test_v3121_bios_auto_update",
         "test_cases.test_v3122_monitor_5in1",
         "test_cases.test_v3122_cabletracker_p10",
-        "test_cases.test_v3122_manual_slim"
+        "test_cases.test_v3122_manual_slim",
+        "test_cases.test_v3123_owner_drift_closure"
       ]
     },
     {
@@ -454,7 +456,8 @@
         "test_cases.test_v3116_wt3d2_monitor_html",
         "test_cases.test_monitor_legacy_tracker_retirement_workflow",
         "test_cases.test_v3122_cli_unified",
-        "test_cases.test_v3122_legacy_retire"
+        "test_cases.test_v3122_legacy_retire",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     }
   ],

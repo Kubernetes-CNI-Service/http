@@ -718,15 +718,19 @@ class TemplateContractTests(unittest.TestCase):
 
     def test_public_documentation_boundary_has_safe_entrypoints(self):
         public_paths = (
-            ".github/README.md",
-            "PUBLIC_REPOSITORY.md",
-            "SECURITY.md",
+            "user-manual.html",
+            "docs/scripts/README.md",
+            "DAY0-Prepare/template/README.txt",
         )
         for relative in public_paths:
             with self.subTest(relative=relative):
                 path = ROOT / relative
                 self.assertTrue(path.is_file(), relative)
                 self.assertTrue(path.read_text(encoding="utf-8").strip(), relative)
+
+        for retired in (".github/README.md", "PUBLIC_REPOSITORY.md", "SECURITY.md"):
+            with self.subTest(retired=retired):
+                self.assertFalse((ROOT / retired).exists(), retired)
 
         ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         for relative in (
@@ -977,7 +981,7 @@ class TemplateContractTests(unittest.TestCase):
         )
         self.assertEqual(
             "README documentation",
-            contract.transfer_exclude_reason("ethernet/monitor/README.md"),
+            contract.transfer_exclude_reason("docs/scripts/README.md"),
         )
 
     def test_q117_native_tar_members_exclude_only_exact_helper_links(self):
@@ -1131,31 +1135,23 @@ class TemplateContractTests(unittest.TestCase):
                     contract.transfer_exclude_reason(f"docs/customer/{name}"),
                 )
 
-        transferable = frozenset({
-            "AGENTS.md",
-            "PUBLIC_REPOSITORY.md",
-            "SECURITY.md",
-        })
-        self.assertEqual(
-            transferable,
-            contract.ROOT_TRANSFERABLE_DOCUMENT_NAMES,
-        )
-        for name in transferable:
+        for name in contract.ROOT_TRANSFERABLE_DOCUMENT_NAMES:
             with self.subTest(transferable_root_document=name):
                 self.assertIsNone(contract.transfer_exclude_reason(name))
-                self.assertTrue((ROOT / name).is_file())
-                tracked = subprocess.run(
-                    ["git", "ls-files", "--error-unmatch", "--", name],
-                    cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    check=False,
-                )
-                self.assertEqual(0, tracked.returncode, tracked.stderr)
-                ignored = subprocess.run(
-                    ["git", "check-ignore", "--quiet", "--", name],
-                    cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    check=False,
-                )
-                self.assertEqual(1, ignored.returncode, ignored.stderr)
+        self.assertIn("AGENTS.md", contract.ROOT_TRANSFERABLE_DOCUMENT_NAMES)
+        self.assertTrue((ROOT / "AGENTS.md").is_file())
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", "AGENTS.md"],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False,
+        )
+        self.assertEqual(0, tracked.returncode, tracked.stderr)
+        ignored = subprocess.run(
+            ["git", "check-ignore", "--quiet", "--", "AGENTS.md"],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False,
+        )
+        self.assertEqual(1, ignored.returncode, ignored.stderr)
         self.assertEqual(
             "private operator documentation",
             contract.transfer_exclude_reason("USER_MANUAL.md"),

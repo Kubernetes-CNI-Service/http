@@ -448,6 +448,16 @@ def _main_locked(args, entry=None):
 def main(argv=None):
     global _AUTO_YES, _DRY_RUN, _PREFLIGHT_CONFIRMED
     args = _parse_args(argv)
+    try:
+        import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            argv,
+            project_hint=getattr(args, "project", None),
+            http_root=HTTP_BASE,
+        )
+    except Exception:
+        pass
     _AUTO_YES = args.yes
     _DRY_RUN = args.dry_run
     _PREFLIGHT_CONFIRMED = False

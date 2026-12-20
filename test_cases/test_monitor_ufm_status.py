@@ -1,5 +1,5 @@
 """Direct tests: UFM servers in the monitor page's Switch Status, at the top of the InfiniBand group
-(owner 2026-10-21; infiniband/monitor/UFM-MONITOR.md sections 8 and 12 map the columns)."""
+(owner 2026-10-21; docs/scripts/monitor/generate-monitor-html.md and user-manual.html)."""
 
 import re
 import shutil

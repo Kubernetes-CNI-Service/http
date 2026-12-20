@@ -45,7 +45,7 @@ from test_cases.module_loader import load_script
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples/public-project"
+EXAMPLE = ROOT / "test_cases/fixtures/public-project"
 PACKAGE = load_script("project_link_inputs_package", ROOT / "tools/_package_common.py")
 PROJECT = "site"
 RECEIPT = "03-linked-inputs.json"
@@ -111,6 +111,8 @@ def copy_indexed_workspace(destination: Path) -> None:
         if relative.parts[0] == "test_cases":
             continue
         source = ROOT / relative
+        if not os.path.lexists(source):
+            continue
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.is_symlink():

@@ -675,8 +675,24 @@ def write_reports(output_dir: Path, results: list[dict[str, object]]) -> None:
         )
 
 
+def _activate_check_infra_exec_trace() -> None:
+    try:
+        tools_dir = SCRIPT_DIR.parent / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            http_root=SCRIPT_DIR.parent,
+        )
+    except Exception:
+        pass
+
+
 def main(parsed_args: argparse.Namespace | None = None) -> int:
     args = parsed_args if parsed_args is not None else parse_args()
+    _activate_check_infra_exec_trace()
     json_mode = bool(getattr(args, "json", False))
     info_stream = sys.stderr if json_mode else sys.stdout
     try:
@@ -819,6 +835,7 @@ def main(parsed_args: argparse.Namespace | None = None) -> int:
 if __name__ == "__main__":
     # Validate CLI arguments (and handle -h/--help, -v/--verbose, invalid flags) BEFORE creating any log!
     _pre_args = parse_args()
+    _activate_check_infra_exec_trace()
     try:
         raise SystemExit(run_with_log("check_infra", lambda: main(_pre_args)))
     except NoActiveProjectError:

@@ -1139,6 +1139,8 @@ class DhcpAndInventoryBoundaryTests(unittest.TestCase):
             calls.append((command, kwargs))
             if command.startswith("hostname"):
                 return "leaf01\n", "", 0
+            if "eth0/address" in command:
+                return "02:00:00:00:00:01\n", "", 0
             if command.startswith("sudo "):
                 return "set:\n  system:\n    hostname: leaf01\n", "", 0
             return "", "", 0
@@ -1349,10 +1351,9 @@ class DhcpAndInventoryBoundaryTests(unittest.TestCase):
                 ["--skip-descriptions"], branch="ib",
             )
 
-        self.assertIn(
-            "USER_MANUAL.md",
-            self.generator.generation_parser("eth").format_help(),
-        )
+        eth_help = self.generator.generation_parser("eth").format_help()
+        self.assertIn("user-manual.html", eth_help)
+        self.assertNotIn("USER_MANUAL.md", eth_help)
 
     def test_site_default_rendering_never_mutates_the_neutral_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1892,6 +1893,8 @@ class OptimizeAndTopologySafetyTests(unittest.TestCase):
             del timeout, kwargs
             if command.startswith("hostname"):
                 return "leaf01\n", "", 0
+            if "eth0/address" in command:
+                return "02:00:00:00:00:01\n", "", 0
             if command.startswith("sudo "):
                 return payload, "", 0
             return "", "", 0

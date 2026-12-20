@@ -213,7 +213,7 @@ class SheetFormatTest(SwitchStatusCase):
 
     def test_every_cumulus_template_family_has_its_fabric(self):
         # The Cumulus templates name the network: border, oob-*, oobofoob-* are the OOB network, tan-* the
-        # inband (TAN) network; eth and eth_spx switches use them (ethernet/monitor/README.md).
+        # inband (TAN) network; eth and eth_spx switches use them (docs/scripts/monitor/issue-tracker/switch-status.md).
         families = {"border": "OOB", "oob": "OOB", "oobofoob": "OOB", "tan": "Inband"}
         templates = sorted(path.name[:-len(".yaml.j2")] for path in TEMPLATES.glob("*.yaml.j2")
                            if not path.name.startswith("_"))

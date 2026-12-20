@@ -152,6 +152,24 @@ def read_bound_master_inventory(project, expected_sha256, *, operator_uid=None):
 _SOURCE_METADATA_COLUMNS = frozenset(
     {"source_yaml_b64", "source_yaml_sha256", "source_fields_sha256"}
 )
+_REPEATABLE_GROUP_COLUMNS = frozenset(
+    {
+        "netmask",
+        "vlan_id",
+        "svi_ip",
+        "vrr_ip",
+        "vrr_mac",
+        "vlan_ports",
+        "evpn_vrf",
+        "evpn_l3vni",
+        "evpn_l3vlan",
+        "dhcp_relay",
+        "evpn_l2vni",
+        "evpn_l2vlan",
+        "vni",
+    }
+)
+_SHORT_ROW_SERVER_TYPES = frozenset({"server", "server_mgmt", "server_ufm"})
 
 
 def project_bound_master_rows(raw, expected_sha256):
@@ -167,6 +185,7 @@ def project_bound_master_rows(raw, expected_sha256):
             or columns.count("hostname") != 1
             or columns.count("eth0_ip") != 1
             or ("type" in columns and columns.count("type") != 1)
+            or any(columns.count(col) > 1 for col in set(columns) if col not in _REPEATABLE_GROUP_COLUMNS)
         ):
             return None
         hostname, eth0_ip = columns.index("hostname"), columns.index("eth0_ip")
@@ -182,7 +201,7 @@ def project_bound_master_rows(raw, expected_sha256):
             if has_metadata and len(row) != len(columns):
                 return None
             if len(row) < len(columns):
-                if type_idx is not None and not row[type_idx].strip():
+                if type_idx is None or row[type_idx].strip().casefold() not in _SHORT_ROW_SERVER_TYPES:
                     return None
                 row = list(row) + [""] * (len(columns) - len(row))
             name = row[hostname].strip()

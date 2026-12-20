@@ -35,7 +35,7 @@ XDR = ROOT / "infiniband/bringup/xdr-upgrade"
 RENAMED = {
     "infiniband/bringup/xdr-upgrade/upgrade2.py": "infiniband/bringup/xdr-upgrade/upgrade.py",
     "tools/ibsw_v2_device.py": "tools/ibsw_device.py",
-    "infiniband/bringup/xdr-upgrade/V2-DESIGN.md": "infiniband/bringup/xdr-upgrade/DESIGN.md",
+    "infiniband/bringup/xdr-upgrade/V2-DESIGN.md": "docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md",
     "infiniband/bringup/xdr-upgrade/ibsw-v2-check.sh": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
 }
 LOGS = "99-output-ib_nvl/bringup/xdr-upgrade-logs"          # O6, guide :267

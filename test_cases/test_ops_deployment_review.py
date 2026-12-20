@@ -677,14 +677,15 @@ class SharedDeploymentLockTests(unittest.TestCase):
         self.assertIn("AIR", help_text)
         self.assertIn("type=air", help_text)
         self.assertIn("p2p-air.json", help_text)
-        self.assertIn("USER_MANUAL.md", help_text)
+        self.assertIn("user-manual.html", help_text)
 
         with redirect_stdout(io.StringIO()) as output, self.assertRaises(
             SystemExit,
         ) as help_exit:
             UNLOAD.parse_args(["--help"])
         self.assertEqual(0, help_exit.exception.code)
-        self.assertIn("USER_MANUAL.md", output.getvalue())
+        self.assertIn("user-manual.html", output.getvalue())
+        self.assertNotIn("USER_MANUAL.md", output.getvalue())
 
         self.assertTrue(LOAD.parse_args(["sample", "--dry-run"]).dry_run)
         for abbreviated in ("--dry", "--dry-r", "--dry-ru"):

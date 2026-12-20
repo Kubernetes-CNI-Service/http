@@ -30,7 +30,8 @@
         "test_cases.test_source_tools_fixture_contract",
         "test_cases.test_device_selector_census",
         "test_cases.test_v3122_manual_slim",
-        "test_cases.test_v3123_mk_exec_trace"
+        "test_cases.test_v3123_mk_exec_trace",
+        "test_cases.test_v3123_owner_drift_closure"
       ]
     },
     {
@@ -224,7 +225,8 @@
         "test_cases.test_v3123_fb10_docker_bootstrap",
         "test_cases.test_v3123_load_diff_drift",
         "test_cases.test_v3123_device_replace_rma",
-        "test_cases.test_v3123_fb11_hardening"
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
       ]
     },
     {
@@ -382,7 +384,8 @@
         "test_cases.test_v3123_topology_refresh",
         "test_cases.test_v3123_ufm_obs_collector",
         "test_cases.test_v3123_ufm_obs_unhealthy_port",
-        "test_cases.test_v3123_consistency_and_id_guard"
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -516,20 +519,13 @@
     ".gitignore",
     "AGENTS.md",
     "Dockerfile",
-    "PUBLIC_REPOSITORY.md",
-    "SECURITY.md",
     "docker/logrotate-http-ztp.conf",
     "docker/rsyslog-dhcp.conf",
     "docker/supervisord.conf",
-    "docs/README.md",
-    "docs/architecture/README.md",
-    "docs/deployment/README.md",
-    "docs/operations/README.md",
-    "docs/reference/README.md",
-    "docs/validation/README.md",
-    "examples/public-project/01-global.yaml.example",
-    "examples/public-project/02-devices_config.csv.example",
-    "examples/public-project/02-dhcp-subnet_config.csv.example",
+    "docs/scripts/README.md",
+    "test_cases/fixtures/public-project/01-global.yaml.example",
+    "test_cases/fixtures/public-project/02-devices_config.csv.example",
+    "test_cases/fixtures/public-project/02-dhcp-subnet_config.csv.example",
     "index.html",
     "infra/infra-neutral.conf",
     "requirements-dev.txt",
@@ -1106,7 +1102,8 @@
         "test_cases.test_v3123_load_diff_drift",
         "test_cases.test_v3123_csv_ext_any_column",
         "test_cases.test_v3123_fb11_hardening",
-        "test_cases.test_v3123_consistency_and_id_guard"
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
       ]
     },
     {
@@ -1393,7 +1390,8 @@
         "test_cases.test_p2p_selection_contract",
         "test_cases.test_p2p_selection_workflow",
         "test_cases.test_load_release_transaction",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -1459,7 +1457,8 @@
         "test_cases.test_v3123_load_diff_drift",
         "test_cases.test_v3123_csv_ext_any_column",
         "test_cases.test_v3123_fb11_hardening",
-        "test_cases.test_v3123_ztp_timeline_unassociated"
+        "test_cases.test_v3123_ztp_timeline_unassociated",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
       ]
     },
     {
@@ -1635,7 +1634,8 @@
         "test_cases.test_backup_zero_target_contract",
         "test_cases.test_project_contracts",
         "test_cases.test_monitor_stack_review",
-        "test_cases.test_v3122_cli_unified"
+        "test_cases.test_v3122_cli_unified",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -2244,7 +2244,8 @@
         "test_cases.test_v3122_cli_unified",
         "test_cases.test_v3123_device_replace_rma",
         "test_cases.test_v3123_ufm_obs_unhealthy_port",
-        "test_cases.test_v3123_consistency_and_id_guard"
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -2843,7 +2844,8 @@
         "tools/h4_host_role.py"
       ],
       "tests": [
-        "test_cases.test_etc_hosts"
+        "test_cases.test_etc_hosts",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -3558,7 +3560,8 @@
         "test_cases.test_all_script_entrypoints",
         "test_cases.test_device_selector_census",
         "test_cases.test_v3123_ufm_obs_collector",
-        "test_cases.test_v3123_consistency_and_id_guard"
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -3600,7 +3603,9 @@
         "test_cases.test_v3122_hotfix_doctor_download",
         "test_cases.test_all_script_entrypoints",
         "test_cases.test_v3123_load_diff_drift",
-        "test_cases.test_v3123_consistency_and_id_guard"
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -3625,7 +3630,8 @@
         "test_cases.test_v3122_generic_docker_deploy",
         "test_cases.test_all_script_entrypoints",
         "test_cases.test_v3123_fb10_docker_bootstrap",
-        "test_cases.test_v3123_fb11_hardening"
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -3648,6 +3654,7 @@
       "tests": [
         "test_cases.test_v3123_topology_refresh",
         "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload",
         "test_cases.test_all_script_entrypoints"
       ]
     },
@@ -3670,6 +3677,7 @@
       "tests": [
         "test_cases.test_v3123_device_replace_rma",
         "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload",
         "test_cases.test_all_script_entrypoints",
         "test_cases.test_device_selector_census"
       ]
@@ -6777,7 +6785,8 @@
       ],
       "tests": [
         "test_cases.test_v3123_fb10_docker_bootstrap",
-        "test_cases.test_v3123_fb11_hardening"
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -6791,7 +6800,8 @@
         "DAY0-Prepare/11-load.py"
       ],
       "tests": [
-        "test_cases.test_v3123_topology_refresh"
+        "test_cases.test_v3123_topology_refresh",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
       ]
     },
     {
@@ -6809,7 +6819,8 @@
       "tests": [
         "test_cases.test_v3123_load_diff_drift",
         "test_cases.test_v3123_device_replace_rma",
-        "test_cases.test_v3123_fb11_hardening"
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
       ]
     },
     {
@@ -6823,7 +6834,8 @@
       ],
       "tests": [
         "test_cases.test_v3123_ufm_obs_collector",
-        "test_cases.test_v3123_ufm_obs_unhealthy_port"
+        "test_cases.test_v3123_ufm_obs_unhealthy_port",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
       ]
     },
     {
@@ -6864,7 +6876,54 @@
       ],
       "tests": [
         "test_cases.test_v3123_csv_ext_any_column",
-        "test_cases.test_v3123_consistency_and_id_guard"
+        "test_cases.test_v3123_consistency_and_id_guard",
+        "test_cases.test_v3123_fb13_lifecycle_load_unload",
+        "test_cases.test_v3123_fb13_collector_identity_docker"
+      ]
+    },
+    {
+      "id": "v3123_fb13_lifecycle_load_unload_workflow",
+      "members": [
+        "tools/device_lifecycle.py",
+        "tools/http-doctor.py",
+        "tools/topology_refresh.py",
+        "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
+        "DAY0-Prepare/11-load.py",
+        "DAY0-Prepare/13-unload.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_fb13_lifecycle_load_unload"
+      ]
+    },
+    {
+      "id": "v3123_fb13_collector_identity_docker_workflow",
+      "members": [
+        "monitor/collector-cron.py",
+        "monitor/issue-tracker/switch-status.py",
+        "ztp/backup/yaml-collect.py",
+        "tools/collect-ztp-diagnostics.py",
+        "tools/etc_hosts.py",
+        "docker/entrypoint.py",
+        "tools/http-doctor.py",
+        "host-tools/deploy.sh"
+      ],
+      "tests": [
+        "test_cases.test_v3123_fb13_collector_identity_docker"
+      ]
+    },
+    {
+      "id": "v3123_owner_drift_closure_workflow",
+      "members": [
+        "tools/exec_trace.py",
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/02-unsetup.py",
+        "DAY0-Prepare/12-ztp-monitor.py",
+        "DAY0-Prepare/13-unload.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_owner_drift_closure"
       ]
     }
   ],
@@ -6895,7 +6954,7 @@
     {
       "paths": [
         "user-manual.html",
-        "monitor/issue-tracker/README.md",
+        "docs/scripts/monitor/issue-tracker/issue-tracker-sync.md",
         "test_cases/REAL_ENVIRONMENT.md",
         "test_cases/README.md"
       ],
@@ -6985,7 +7044,8 @@
     },
     {
       "paths": [
-        "test_cases/public_project_fixture.py"
+        "test_cases/public_project_fixture.py",
+        "test_cases/fixtures/public-project/*"
       ],
       "tests": [
         "test_cases.test_public_project_fixture_contract",
@@ -7020,11 +7080,8 @@
       "paths": [
         ".gitattributes",
         ".gitignore",
-        ".github/README.md",
         ".github/workflows/tests.yml",
-        "PUBLIC_REPOSITORY.md",
-        "SECURITY.md",
-        "examples/public-project/*",
+        "test_cases/fixtures/public-project/*",
         "requirements-dev.txt",
         "test_cases/audit_public_tree.py"
       ],
@@ -7041,15 +7098,11 @@
         "AGENTS.md",
         "index.html",
         "user-manual.html",
-        "docs/README.md",
-        "docs/architecture/README.md",
-        "docs/deployment/README.md",
-        "docs/operations/README.md",
-        "docs/reference/README.md",
-        "docs/validation/README.md",
-        "*/README.md",
-        "*/*/README.md",
-        "*/*/*/README.md"
+        "docs/scripts/README.md",
+        "docs/scripts/*.md",
+        "test_cases/README.md",
+        "test_cases/CHANGE_AWARE_TESTING.md",
+        "test_cases/CASE_TEMPLATE.md"
       ],
       "tests": [
         "test_cases.test_documentation_catalog",
@@ -7261,7 +7314,7 @@
     },
     {
       "paths": [
-        "infiniband/bringup/xdr-upgrade/README.md",
+        "docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md",
         "infra/dependencies.json"
       ],
       "tests": [
@@ -7666,7 +7719,7 @@
     },
     {
       "paths": [
-        "infiniband/bringup/xdr-upgrade/DESIGN.md"
+        "docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md"
       ],
       "tests": [
         "test_cases.test_documentation_catalog",
@@ -7726,7 +7779,7 @@
     },
     {
       "paths": [
-        "ethernet/monitor/README.md"
+        "docs/scripts/ethernet/monitor/cron.md"
       ],
       "tests": [
         "test_cases.test_v3121_retention_168h"

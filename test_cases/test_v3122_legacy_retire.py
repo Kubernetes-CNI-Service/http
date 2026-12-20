@@ -203,7 +203,7 @@ class LegacyRetirementCensusTests(unittest.TestCase):
         )
         bad_imports: list[str] = []
         for rel in tracked:
-            if rel.startswith(("test_cases/", "docs/", "examples/", *third_party_prefixes)):
+            if rel.startswith(("test_cases/", "docs/", *third_party_prefixes)):
                 continue
             if not rel.endswith((".py", ".cgi")):
                 continue

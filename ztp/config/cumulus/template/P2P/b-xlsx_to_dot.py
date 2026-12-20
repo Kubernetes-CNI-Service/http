@@ -2096,6 +2096,16 @@ def main():
         print(_usage(), file=sys.stderr)
         sys.exit(1)
     try:
+        from tools import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            project_hint=selected_project,
+            http_root=HTTP_ROOT,
+        )
+    except Exception:
+        pass
+    try:
         port_map = read_project_port_map(HTTP_ROOT, project=selected_project)
         port_direct, port_switch = _parse_port_map_rows(io.StringIO(port_map.data.decode("utf-8")))
     except ValueError as exc:

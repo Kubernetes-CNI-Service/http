@@ -2,7 +2,7 @@
 
 Each case copies the git-indexed workspace (test_project_link_inputs_workflow.LinkedProjectSandbox: no
 test_cases, no project data, no runtime links) and runs, as subprocesses:
-1. DAY0-Prepare/01-a-setup.py: activates a synthetic project from examples/public-project;
+1. DAY0-Prepare/01-a-setup.py: activates a synthetic project from test_cases/fixtures/public-project;
 2. DAY0-Prepare/02-unsetup.py -y;
 3. the reader tools/project_contract.py::active_project_dir on the copied tree;
 4. DAY0-Prepare/01-a-setup.py again.

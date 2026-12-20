@@ -1338,7 +1338,7 @@ class Req19RealEnvironmentDocumentationTests(unittest.TestCase):
                          "凭据发布", "首次转移", "嵌套", "NOT RUN"):
             with self.subTest(expected=expected):
                 self.assertIn(expected, case)
-        manual = (ROOT / "docs/operations/README.md").read_text(encoding="utf-8")
+        manual = (ROOT / "docs/scripts/infra/infra-setup.md").read_text(encoding="utf-8")
         for expected in ("99-output-infra", "仅支持同文件系统", "EXDEV",
                          "首次转移", "unassigned", "log.owner.project"):
             with self.subTest(expected=expected):

@@ -99,12 +99,17 @@ HELP_EPILOG = """
 """
 
 
-def _install_trace_fail_open(argv: Sequence[str] | None) -> None:
+def _install_trace_fail_open(
+    argv: Sequence[str] | None,
+    *,
+    project_hint: str | Path | None = None,
+) -> None:
     try:
         import exec_trace
-        exec_trace.install_entrypoint_trace(
+        exec_trace.activate_for_script_cli(
             __file__,
-            [__file__, *(sys.argv[1:] if argv is None else argv)],
+            argv,
+            project_hint=project_hint,
             http_root=REPO_ROOT,
         )
     except Exception:
@@ -1076,7 +1081,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    _install_trace_fail_open(argv)
+    _install_trace_fail_open(argv, project_hint=args.project)
     try:
         proj_dir: Path | None = None
         if args.project is not None or (args.subnet_file is None and args.devices_file is None):

@@ -1470,12 +1470,12 @@ def collect_switch_archives(
 REMOTE_PROBE = r'''
 set +e
 printf '__IDENTITY_BEGIN__\n'
-hostname -s 2>/dev/null || true
-cat /sys/class/net/eth0/address 2>/dev/null || true
-cat /sys/class/net/eth1/address 2>/dev/null || true
+printf 'short_host=%s\n' "$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+printf 'eth0_mac=%s\n' "$(cat /sys/class/net/eth0/address 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+printf 'eth1_mac=%s\n' "$(cat /sys/class/net/eth1/address 2>/dev/null | head -n 1 | tr -d '\r' || true)"
 sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}')
 [ -n "$sn_v" ] || sn_v=$(nv show platform 2>/dev/null | awk '/serial-number/ {print $NF; exit}')
-printf '%s\n' "$sn_v"
+printf 'sn=%s\n' "$(printf '%s' "$sn_v" | tr -d '\r')"
 printf '__IDENTITY_END__\n'
 printf '__STATE_BEGIN__\n'
 date -Is 2>/dev/null || date
@@ -1674,7 +1674,15 @@ def collect_live_device(
         return
     device_type = str(device.get("type") or "").casefold()
     user = "admin" if device_type in {"ib", "nvl"} else "cumulus"
-    expected_sn = str(device.get("sn") or "").strip().upper()
+    raw_cfg_sn = str(device.get("sn") or "").strip()
+    if raw_cfg_sn.casefold() in {"", "na", "n/a", "-"}:
+        expected_sn = ""
+    else:
+        try:
+            expected_sn = normalize_sn(raw_cfg_sn, allow_empty=False)
+        except ValueError:
+            builder.warn(f"{hostname}: invalid expected SN {raw_cfg_sn!r}; live SSH refused")
+            return
     attempts = []
     for address in candidates:
         interface, expected_mac = _device_identity(device, address)
@@ -1693,21 +1701,73 @@ def collect_live_device(
         result = run_bounded_command(argv, timeout=REMOTE_TIMEOUT)
         identity_text = marker(result["output"], "IDENTITY")
         identity_lines = identity_text.splitlines()
-        remote_hostname = identity_lines[0].strip() if identity_lines else ""
-        remote_macs = {
-            "eth0": normalize_mac(identity_lines[1] if len(identity_lines) > 1 else ""),
-            "eth1": normalize_mac(identity_lines[2] if len(identity_lines) > 2 else ""),
-        }
-        raw_remote_sn = identity_lines[3].strip() if len(identity_lines) > 3 else ""
-        try:
-            remote_sn = normalize_sn(raw_remote_sn, allow_empty=True)
-        except ValueError:
+        tagged_keys = ("short_host=", "eth0_mac=", "eth1_mac=", "sn=")
+        has_tagged_probe = any(line.startswith(tagged_keys) for line in identity_lines)
+        probe_complete = True
+        if has_tagged_probe:
+            kv_probe: dict[str, str] = {}
+            for line in identity_lines:
+                if "=" in line:
+                    k_part, v_part = line.split("=", 1)
+                    k_clean = k_part.strip()
+                    if k_clean in {"short_host", "eth0_mac", "eth1_mac", "sn"}:
+                        kv_probe[k_clean] = v_part.strip()
+            remote_hostname = kv_probe.get("short_host", "")
+            remote_macs = {
+                "eth0": normalize_mac(kv_probe.get("eth0_mac", "")),
+                "eth1": normalize_mac(kv_probe.get("eth1_mac", "")),
+            }
+            raw_remote_sn = kv_probe.get("sn", "")
+        elif len(identity_lines) == 4:
+            remote_hostname = identity_lines[0].strip()
+            remote_macs = {
+                "eth0": normalize_mac(identity_lines[1]),
+                "eth1": normalize_mac(identity_lines[2]),
+            }
+            raw_remote_sn = identity_lines[3].strip()
+        else:
+            probe_complete = False
+            remote_hostname = identity_lines[0].strip() if identity_lines else ""
+            remote_macs = {
+                "eth0": normalize_mac(identity_lines[1] if len(identity_lines) > 1 else ""),
+                "eth1": "",
+            }
+            raw_remote_sn = ""
+
+        if raw_remote_sn.strip().upper() in {
+            "", "NA", "N/A", "NONE", "NULL", "TBD", "UNKNOWN", "DEFAULT",
+            "DEFAULT STRING", "TO BE FILLED BY O.E.M.", "NOT SPECIFIED", "UNSPECIFIED", "-",
+        }:
             remote_sn = ""
-        exact_host = same_device(remote_hostname, hostname)
-        exact_mac = (remote_macs.get(interface) == expected_mac) if expected_mac else True
-        exact_sn = (bool(remote_sn) and remote_sn == expected_sn) if (not expected_mac and expected_sn) else (
-            (not remote_sn or remote_sn == expected_sn) if expected_sn else True
-        )
+        else:
+            try:
+                remote_sn = normalize_sn(raw_remote_sn, allow_empty=False)
+            except ValueError:
+                remote_sn = ""
+
+        exact_host = bool(probe_complete) and same_device(remote_hostname, hostname)
+        if expected_mac:
+            cand_mac = remote_macs.get(interface) or ""
+            exact_mac = bool(probe_complete) and bool(cand_mac) and cand_mac == expected_mac
+        else:
+            exact_mac = bool(probe_complete)
+        if expected_sn:
+            exact_sn = bool(probe_complete) and bool(remote_sn) and remote_sn == expected_sn
+        else:
+            exact_sn = bool(probe_complete)
+
+        rejection_reasons: list[str] = []
+        if result["returncode"] != 0:
+            rejection_reasons.append(f"ssh_rc={result['returncode']}")
+        if not probe_complete:
+            rejection_reasons.append("incomplete_identity_probe")
+        if not exact_host:
+            rejection_reasons.append("hostname_mismatch")
+        if expected_mac and not exact_mac:
+            rejection_reasons.append("mac_mismatch")
+        if expected_sn and not exact_sn:
+            rejection_reasons.append("sn_mismatch")
+
         attempts.append({
             "address": address, "interface": interface,
             "returncode": result["returncode"], "timed_out": result["timed_out"],
@@ -1715,6 +1775,7 @@ def collect_live_device(
             "remote_macs": remote_macs,
             "remote_sn": remote_sn,
             "hostname_match": exact_host, "mac_match": exact_mac, "sn_match": exact_sn,
+            "rejection_reasons": rejection_reasons,
         })
         if result["returncode"] != 0 or not exact_host or not exact_mac or not exact_sn:
             continue

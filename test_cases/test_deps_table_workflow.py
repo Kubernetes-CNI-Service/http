@@ -197,7 +197,9 @@ class DependencyDocumentationTests(unittest.TestCase):
         self.table = json.loads((ROOT / TABLE).read_text(encoding="ascii"))
         self.card = section((ROOT / "test_cases/REAL_ENVIRONMENT.md").read_text(encoding="utf-8"),
                             "## TC-REAL-DEPS-ENGINE-IMAGE-001")
-        self.issue_tracker = (ROOT / "monitor/issue-tracker/README.md").read_text(encoding="utf-8")
+        self.issue_tracker = (
+            ROOT / "docs/scripts/monitor/issue-tracker/issue-tracker-sync.md"
+        ).read_text(encoding="utf-8")
         self.collector_src = COLLECTOR_PY.read_text(encoding="utf-8")
 
     def test_the_native_engine_venv_belongs_to_the_user_who_runs_11_load(self):

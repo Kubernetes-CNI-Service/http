@@ -950,6 +950,16 @@ def main(argv: list[str] | None = None) -> int:
     review: Path | None = None
     try:
         args = parse_args(argv)
+        try:
+            import exec_trace as _exec_trace
+            _exec_trace.activate_for_script_cli(
+                __file__,
+                argv,
+                project_hint=getattr(args, "project", None),
+                http_root=ROOT,
+            )
+        except Exception:
+            pass
         archive_path = args.archive.expanduser().resolve()
         if not archive_path.is_file():
             raise ImportErrorSafe(f"归档不存在：{archive_path}")

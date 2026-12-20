@@ -1,5 +1,5 @@
 """Workflow: the real cron.sh runs the real ufm-info.sh on each server_ufm and archives the snapshots
-(infiniband/monitor/UFM-MONITOR.md). SSH/SCP reach per-IP sandboxes; the UFM commands are fakes."""
+(docs/scripts/monitor/collector-cron.md). SSH/SCP reach per-IP sandboxes; the UFM commands are fakes."""
 
 from array import array
 import json

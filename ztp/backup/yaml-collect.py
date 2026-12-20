@@ -1494,6 +1494,43 @@ def normalize_mac(value):
     except ValueError:
         return ""
 
+
+_SN_EXTRA_PLACEHOLDERS = frozenset(
+    {
+        "UNKNOWN",
+        "NA",
+        "N/A",
+        "NONE",
+        "NULL",
+        "TBD",
+        "DEFAULT",
+        "DEFAULT STRING",
+        "DEFAULT_STRING",
+        "DEFAULT-STRING",
+        "TO BE FILLED BY O.E.M.",
+        "NOT SPECIFIED",
+        "NOT_SPECIFIED",
+        "NOT-SPECIFIED",
+        "UNSPECIFIED",
+        "PLACEHOLDER",
+        "-",
+        "TODO",
+        "DUMMY",
+        "EXAMPLE",
+        "TEST",
+    }
+)
+
+
+def _normalize_strict_observed_sn(value) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or cleaned.upper() in _SN_EXTRA_PLACEHOLDERS:
+        return ""
+    try:
+        return device_identity.normalize_sn(cleaned, allow_empty=False)
+    except ValueError:
+        return ""
+
 def _fallback_fmt(hostname):
     """无 type 列时的兜底判断：主机名前缀 ib → ib，nv/nvl → nvl，否则 → eth。"""
     hn = hostname.strip().lower()
@@ -3011,8 +3048,31 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
             log.append(f"######## End of info collection for {hostname}")
             return log, result
         if dev.get("dynamic_dhcp") or transitional:
-            expected_mac = normalize_mac(dev.get("eth0_mac"))
-            expected_sn = str(dev.get("sn") or "").strip().upper()
+            raw_expected_mac = str(dev.get("eth0_mac") or "").strip()
+            expected_mac = normalize_mac(raw_expected_mac)
+            if raw_expected_mac.casefold() not in device_identity.MAC_NA_WORDS and not expected_mac:
+                log.append(
+                    f"[ERROR] 动态地址身份配置无效：{hostname} 的 eth0 MAC {raw_expected_mac!r} 格式非法；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
+            raw_expected_sn = str(dev.get("sn") or "").strip()
+            if raw_expected_sn.casefold() in device_identity.SN_EMPTY_WORDS:
+                expected_sn = ""
+            else:
+                expected_sn = _normalize_strict_observed_sn(raw_expected_sn)
+                if not expected_sn:
+                    log.append(
+                        f"[ERROR] 动态地址身份配置无效：{hostname} 的硬件序列号 SN {raw_expected_sn!r} 格式非法；跳过"
+                    )
+                    log.append(f"######## End of info collection for {hostname}")
+                    return log, result
+            if not expected_mac and not expected_sn:
+                log.append(
+                    f"[ERROR] 动态地址身份不匹配：{hostname} 缺少预期 eth0 MAC 与 SN；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
             if expected_mac:
                 actual_mac, mac_err, mac_rc = _ssh(
                     user, password, target,
@@ -3020,7 +3080,7 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                     project_output=project_output, scope=_ENVIRONMENT,
                 )
                 observed_mac = normalize_mac(actual_mac)
-                if mac_rc != 0 or observed_mac != expected_mac:
+                if mac_rc != 0 or not observed_mac or observed_mac != expected_mac:
                     detail = _compact_error(mac_err) or actual_mac.strip() or "MAC 读取失败"
                     log.append(
                         f"[ERROR] 动态地址身份不匹配：通过 {target} 期望 eth0 MAC "
@@ -3028,7 +3088,7 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                     )
                     log.append(f"######## End of info collection for {hostname}")
                     return log, result
-            elif expected_sn:
+            if expected_sn:
                 actual_sn_raw, sn_err, sn_rc = _ssh(
                     user, password, target,
                     "sn_v=$(decode-syseeprom 2>/dev/null | awk '/0x23/ {print $NF; exit}'); "
@@ -3036,10 +3096,7 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                     "printf '%s\\n' \"$sn_v\"",
                     project_output=project_output, scope=_ENVIRONMENT,
                 )
-                try:
-                    observed_sn = device_identity.normalize_sn(actual_sn_raw, allow_empty=True)
-                except ValueError:
-                    observed_sn = ""
+                observed_sn = _normalize_strict_observed_sn(actual_sn_raw)
                 if sn_rc != 0 or not observed_sn or observed_sn != expected_sn:
                     detail = _compact_error(sn_err) or actual_sn_raw.strip() or "SN 读取失败"
                     log.append(
@@ -3048,12 +3105,6 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
                     )
                     log.append(f"######## End of info collection for {hostname}")
                     return log, result
-            else:
-                log.append(
-                    f"[ERROR] 动态地址身份不匹配：{hostname} 缺少预期 eth0 MAC 与 SN；跳过"
-                )
-                log.append(f"######## End of info collection for {hostname}")
-                return log, result
         connect_target = target
         log.append(f"Able to use {target} ({label}) over SSH")
         break
@@ -3063,40 +3114,70 @@ def collect_device(dev, out_dir, eth_pass, ib_pass, nvl_pass):
         log.append(f"######## End of info collection for {hostname}")
         return log, result
 
-    # ── 从设备收集网络信息与身份核验（静态行若 CSV 提供 MAC/SN 且实测值不符则拒绝落盘）──
-    def _read(cmd):
-        out, _, _ = _ssh(
+    # ── 从设备收集网络信息与身份核验（静态行若 CSV 提供 MAC/SN，取证失败、占位符或不符均 fail-closed 拒绝落盘）──
+    def _read_checked(cmd):
+        out, err, rc = _ssh(
             user, password, connect_target, cmd,
             project_output=project_output, scope=_ENVIRONMENT,
         )
-        return out.strip()
+        return out.strip(), err, rc
 
-    eth0_mac = _read("cat /sys/class/net/eth0/address 2>/dev/null")
+    def _read(cmd):
+        val, _, _ = _read_checked(cmd)
+        return val
+
+    eth0_mac, eth0_mac_err, eth0_mac_rc = _read_checked("cat /sys/class/net/eth0/address 2>/dev/null")
     eth1_mac = _read("cat /sys/class/net/eth1/address 2>/dev/null")
-    sn = _read(SN_CMD)
+    sn, sn_err, sn_rc = _read_checked(SN_CMD)
 
-    if not dev.get("dynamic_dhcp") and connect_target not in transition_ips:
-        expected_static_mac = normalize_mac(dev.get("eth0_mac"))
-        observed_static_mac = normalize_mac(eth0_mac)
-        if expected_static_mac and observed_static_mac and observed_static_mac != expected_static_mac:
+    if not dev.get("dynamic_dhcp"):
+        raw_static_mac = str(dev.get("eth0_mac") or "").strip()
+        expected_static_mac = normalize_mac(raw_static_mac)
+        if raw_static_mac.casefold() not in device_identity.MAC_NA_WORDS and not expected_static_mac:
             log.append(
-                f"[ERROR] 设备身份不匹配：通过 {connect_target} 期望 eth0 MAC "
-                f"{dev['eth0_mac']}，实际 {eth0_mac}；跳过"
+                f"[ERROR] 设备身份无法确认或不匹配：{hostname} 配置的 eth0 MAC {raw_static_mac!r} 格式无效；跳过"
             )
             log.append(f"######## End of info collection for {hostname}")
             return log, result
-        expected_static_sn = str(dev.get("sn") or "").strip().upper()
-        try:
-            observed_static_sn = device_identity.normalize_sn(sn, allow_empty=True)
-        except ValueError:
-            observed_static_sn = ""
-        if expected_static_sn and observed_static_sn and observed_static_sn != expected_static_sn:
-            log.append(
-                f"[ERROR] 设备身份不匹配：通过 {connect_target} 期望硬件序列号 SN "
-                f"{expected_static_sn}，实际 {sn}；跳过"
-            )
-            log.append(f"######## End of info collection for {hostname}")
-            return log, result
+        if expected_static_mac and connect_target not in transition_ips:
+            observed_static_mac = normalize_mac(eth0_mac)
+            if eth0_mac_rc != 0 or not observed_static_mac or observed_static_mac != expected_static_mac:
+                detail = _compact_error(eth0_mac_err) or eth0_mac or "MAC 读取失败或为空"
+                log.append(
+                    f"[ERROR] 设备身份无法确认或不匹配：通过 {connect_target} 期望 eth0 MAC "
+                    f"{dev['eth0_mac']}，实际 {detail}；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
+
+        raw_static_sn = str(dev.get("sn") or "").strip()
+        if raw_static_sn.casefold() not in device_identity.SN_EMPTY_WORDS:
+            expected_static_sn = _normalize_strict_observed_sn(raw_static_sn)
+            if not expected_static_sn:
+                log.append(
+                    f"[ERROR] 设备身份无法确认或不匹配：{hostname} 配置的硬件序列号 SN {raw_static_sn!r} 格式无效；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
+            observed_static_sn = _normalize_strict_observed_sn(sn)
+            if connect_target in transition_ips:
+                # Candidate loop already proved `expected_static_sn` via syseeprom/platform; if SN_CMD also
+                # returned a non-empty value here, require it to agree as well.
+                if sn and (not observed_static_sn or observed_static_sn != expected_static_sn):
+                    log.append(
+                        f"[ERROR] 设备身份无法确认或不匹配：通过 {connect_target} 期望硬件序列号 SN "
+                        f"{expected_static_sn}，实际 {sn}；跳过"
+                    )
+                    log.append(f"######## End of info collection for {hostname}")
+                    return log, result
+            elif sn_rc != 0 or not observed_static_sn or observed_static_sn != expected_static_sn:
+                detail = _compact_error(sn_err) or sn or "SN 读取失败或无效"
+                log.append(
+                    f"[ERROR] 设备身份无法确认或不匹配：通过 {connect_target} 期望硬件序列号 SN "
+                    f"{expected_static_sn}，实际 {detail}；跳过"
+                )
+                log.append(f"######## End of info collection for {hostname}")
+                return log, result
 
     # ── startup.yaml ─────────────────────────────────────────────────────────
     yaml_ok = False
@@ -3370,6 +3451,18 @@ def _inventory_paths(script_dir, environment):
     return [path]
 
 
+def _activate_backup_exec_trace():
+    try:
+        import tools.exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            http_root=Path(SCRIPT_DIR).resolve().parents[1],
+        )
+    except Exception:
+        pass
+
+
 def main():
     global _AUTO_YES, _ENVIRONMENT
     if cli_args is not None:
@@ -3390,6 +3483,7 @@ def main():
         print(f"[ERROR] {exc}")
         sys.exit(2)
     if migration_command is not None:
+        _activate_backup_exec_trace()
         backup_root = os.path.join(SCRIPT_DIR, "yaml-backup")
         try:
             written = _write_legacy_retention_inventory(
@@ -3435,6 +3529,7 @@ prod/air 可显式限定，--air/--prod 分别是 --scope air/prod 的短写。�
 <timestamp>-prod-backup 或 <timestamp>-air-backup。""")
         return
 
+    _activate_backup_exec_trace()
     shared_password = None
     if password_fd is not None:
         try:

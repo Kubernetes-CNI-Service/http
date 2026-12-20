@@ -54,7 +54,7 @@ from test_cases.module_loader import load_script
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples/public-project"
+EXAMPLE = ROOT / "test_cases/fixtures/public-project"
 PROJECT = LINK_INPUTS.PROJECT
 RECEIPT = LINK_INPUTS.RECEIPT
 REMOTE_ROOT = LINK_INPUTS.REMOTE_ROOT

@@ -600,13 +600,18 @@ verify_bundle_sha256sums_and_image() {
 import json, pathlib, re, sys, tarfile
 bundle = pathlib.Path(sys.argv[1])
 sha_file = pathlib.Path(sys.argv[2])
-expected_id = ""
+header_ids = []
+archive_ids = []
 archive_path = ""
+invalid_header = False
 for raw in sha_file.read_text(encoding="utf-8").splitlines():
     line = raw.strip()
-    m_hdr = re.match(r"^#\s*image-id:\s*(sha256:[0-9a-f]{64})\s*$", line)
-    if m_hdr:
-        expected_id = m_hdr.group(1)
+    if re.match(r"^#\s*image-id\s*:", line, re.IGNORECASE):
+        m_hdr = re.match(r"^#\s*image-id:\s*(sha256:[0-9a-fA-F]{64})\s*$", line, re.IGNORECASE)
+        if m_hdr:
+            header_ids.append(m_hdr.group(1).lower())
+        else:
+            invalid_header = True
         continue
     if not line or line.startswith("#"):
         continue
@@ -616,23 +621,50 @@ for raw in sha_file.read_text(encoding="utf-8").splitlines():
         cand = (bundle / fname).resolve()
         if cand.is_file() and (fname.endswith(".tar") or fname.endswith(".tar.gz")) and not fname.endswith("-download.tar.gz"):
             archive_path = str(cand)
-            if not expected_id:
-                try:
-                    with tarfile.open(cand, "r:*") as tf:
-                        mf = tf.extractfile("manifest.json")
-                        if mf is not None:
-                            doc = json.loads(mf.read().decode("utf-8"))
-                            if isinstance(doc, list) and doc and isinstance(doc[0], dict):
-                                cfg = str(doc[0].get("Config") or "")
-                                m_hex = re.search(r"([0-9a-f]{64})", cfg)
-                                if m_hex:
-                                    expected_id = "sha256:" + m_hex.group(1)
-                except Exception:
-                    pass
-print(json.dumps({"expected_id": expected_id, "archive_path": archive_path}))
+            try:
+                with tarfile.open(cand, "r:*") as tf:
+                    mf = tf.extractfile("manifest.json")
+                    if mf is not None:
+                        doc = json.loads(mf.read().decode("utf-8"))
+                        if isinstance(doc, list) and doc and isinstance(doc[0], dict):
+                            cfg = str(doc[0].get("Config") or "")
+                            m_hex = re.search(r"([0-9a-fA-F]{64})", cfg)
+                            if m_hex:
+                                archive_ids.append("sha256:" + m_hex.group(1).lower())
+            except Exception:
+                pass
+unique_headers = sorted(set(header_ids))
+unique_archives = sorted(set(archive_ids))
+conflict_headers = len(unique_headers) > 1
+conflict_archive = len(unique_archives) > 1 or bool(unique_headers and unique_archives and unique_archives[0] != unique_headers[0])
+expected_id = ""
+if not invalid_header and not conflict_headers and not conflict_archive:
+    if unique_headers:
+        expected_id = unique_headers[0]
+    elif unique_archives:
+        expected_id = unique_archives[0]
+print(json.dumps({
+    "expected_id": expected_id,
+    "archive_path": archive_path,
+    "conflict_headers": conflict_headers,
+    "conflict_archive": conflict_archive,
+    "invalid_header": invalid_header,
+}))
 PY
     )
-    local manifest_expected_id=""
+    local hdr_invalid hdr_conflict arch_conflict manifest_expected_id=""
+    hdr_invalid=$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("invalid_header") else "0")' "$parsed")
+    hdr_conflict=$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("conflict_headers") else "0")' "$parsed")
+    arch_conflict=$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("conflict_archive") else "0")' "$parsed")
+    if [[ "$hdr_invalid" == "1" ]]; then
+      die_runtime "invalid # image-id declaration in $sha_file"
+    fi
+    if [[ "$hdr_conflict" == "1" ]]; then
+      die_runtime "conflicting # image-id declarations in $sha_file"
+    fi
+    if [[ "$arch_conflict" == "1" ]]; then
+      die_runtime "conflicting image archive Config sha256 vs # image-id in $sha_file"
+    fi
     manifest_expected_id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["expected_id"])' "$parsed")
     if [[ "$require_manifest" -eq 1 && -z "$manifest_expected_id" ]]; then
       die_runtime "--require-manifest requires pinned image sha256 in $sha_file"

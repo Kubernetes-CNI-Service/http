@@ -163,16 +163,28 @@ def generation_parser(branch):
     parser = argparse.ArgumentParser(
         prog="90-c2-generate_configs.py",
         description=description,
-        epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
+        epilog="完整、受支持的操作流程见仓库根目录 user-manual.html 与 docs/scripts/README.md。",
         allow_abbrev=False,
     )
+    parser.set_defaults(verbose=False)
+    orig_parse_known = parser.parse_known_args
+
+    def _parse_known_rejecting_verbose(args=None, namespace=None):
+        eff = sys.argv[1:] if args is None else list(args)
+        head = eff[:eff.index("--")] if "--" in eff else eff
+        if "-h" not in head and "--help" not in head:
+            for tok in head:
+                opt = tok.split("=", 1)[0] if tok.startswith("--") and "=" in tok else tok
+                if opt in ("-v", "--verbose"):
+                    parser.error(
+                        f"冗余详细日志开关 -v/--verbose 已统一移除；默认输出标准清晰进度与汇总（收到 {opt}）"
+                    )
+        return orig_parse_known(eff, namespace)
+
+    parser.parse_known_args = _parse_known_rejecting_verbose
     parser.add_argument(
         "-y", "--yes", action="store_true", dest="auto_yes",
         help="自动确认受支持的交互提示（非交互批处理模式）",
-    )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true",
-        help="输出逐设备成功明细；默认仅显示有界进度与汇总",
     )
     parser.add_argument(
         "--deployment-scope", choices=("all", "prod", "air"), default="all",
@@ -8986,10 +8998,23 @@ def eth_followup_text(ts, *, has_patch, target=None, presentation_context="stand
 # main
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _activate_cli_exec_trace(argv=None):
+    try:
+        import tools.exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            sys.argv[0] if (sys.argv and sys.argv[0]) else __file__,
+            argv,
+            http_root=REPOSITORY_ROOT,
+        )
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     if _BRANCH == "eth":
         # ── ETH argument parsing and main flow ──
         parsed = parse_generation_args(_SCRIPT_ARGS, branch="eth")
+        _activate_cli_exec_trace(sys.argv[1:])
         if not _HAS_JINJA2:
             print("[ERROR] ETH 分支依赖 Jinja2，请先执行 pip install jinja2")
             sys.exit(1)
@@ -9049,6 +9074,7 @@ if __name__ == "__main__":
     else:
         # ── IB argument parsing and main flow ──
         parsed = parse_generation_args(_SCRIPT_ARGS, branch="ib")
+        _activate_cli_exec_trace(sys.argv[1:])
         _AUTO_YES = parsed.auto_yes
         target = parsed.hostname
         n = _generate_all_ib(

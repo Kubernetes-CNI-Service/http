@@ -846,6 +846,20 @@ def _render_text_report(report: dict[str, object]) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        et = (
+            importlib.import_module("exec_trace")
+            if not __package__
+            else importlib.import_module(".exec_trace", __package__)
+        )
+        et.activate_for_script_cli(
+            __file__,
+            argv,
+            project_hint=args.project,
+            http_root=REPO_ROOT,
+        )
+    except Exception:
+        pass
+    try:
         resolved_proj: Path | None = None
         if args.project is not None:
             pl = importlib.import_module("project_loader")

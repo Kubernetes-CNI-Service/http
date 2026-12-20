@@ -1,4 +1,4 @@
-"""Direct tests for the UFM collectors that cron.sh runs on the UFM (infiniband/monitor/UFM-MONITOR.md)."""
+"""Direct tests for the UFM collectors that cron.sh runs on the UFM (docs/scripts/monitor/collector-cron.md)."""
 
 import hashlib
 import json

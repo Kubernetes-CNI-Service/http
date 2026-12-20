@@ -52,7 +52,7 @@ from test_cases.module_loader import load_script
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = load_script("activate_project_contract_project_contract", ROOT / "tools/project_contract.py")
 SETUP = load_script("activate_project_contract_setup", ROOT / "DAY0-Prepare/01-a-setup.py")
-EXAMPLE = ROOT / "examples/public-project"
+EXAMPLE = ROOT / "test_cases/fixtures/public-project"
 
 PROJECT = "site-p"
 OTHER = "site-q"

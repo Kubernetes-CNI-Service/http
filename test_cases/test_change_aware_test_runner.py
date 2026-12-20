@@ -995,20 +995,13 @@ class ImpactManifestTests(unittest.TestCase):
                 ".gitignore",
                 "AGENTS.md",
                 "Dockerfile",
-                "PUBLIC_REPOSITORY.md",
-                "SECURITY.md",
                 "docker/logrotate-http-ztp.conf",
                 "docker/rsyslog-dhcp.conf",
                 "docker/supervisord.conf",
-                "docs/README.md",
-                "docs/architecture/README.md",
-                "docs/deployment/README.md",
-                "docs/operations/README.md",
-                "docs/reference/README.md",
-                "docs/validation/README.md",
-                "examples/public-project/01-global.yaml.example",
-                "examples/public-project/02-devices_config.csv.example",
-                "examples/public-project/02-dhcp-subnet_config.csv.example",
+                "docs/scripts/README.md",
+                "test_cases/fixtures/public-project/01-global.yaml.example",
+                "test_cases/fixtures/public-project/02-devices_config.csv.example",
+                "test_cases/fixtures/public-project/02-dhcp-subnet_config.csv.example",
                 "index.html",
                 "infra/infra-neutral.conf",
                 "requirements-dev.txt",
@@ -1359,7 +1352,7 @@ class ImpactManifestTests(unittest.TestCase):
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         retirement = "test_cases.test_ibsw_upgrade_retirement"
         for path, preserved in (
-            ("infiniband/bringup/xdr-upgrade/README.md", {
+            ("docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md", {
                 "test_cases.test_documentation_catalog",
                 "test_cases.test_project_contracts",
                 "test_cases.test_deployment_writer_lock",
@@ -4737,13 +4730,10 @@ RETIRED_UFM_LOCAL_SOURCE_CARDS = (
     "TC-REAL-UFM-REMOTE-SOURCE-001",
 )
 # The only tracked files that may still name them: the runner-owned approval ledger (问题文档 D-6: approval
-# hashes are refreshed by the runner after a passing run, never by hand), this literal list, and the two
-# README histories that record the retirement.
+# hashes are refreshed by the runner after a passing run, never by hand) and this literal list.
 RETIRED_UFM_LOCAL_SOURCE_HISTORY = (
     "test_cases/script_test_approved_hashes.json",
     "test_cases/test_change_aware_test_runner.py",
-    "infiniband/bringup/ufm-setup-upgrade/README.md",
-    "infiniband/monitor/UFM-MONITOR.md",
 )
 
 

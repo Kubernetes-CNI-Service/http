@@ -1,6 +1,6 @@
 """Direct: monitor/tools/collection_ufm_run_binding.py binds one worker cycle's UFM IB analysis (REQ7 R1,
 2026-10-23). The run record of cron.sh's UFM lane and post-collect.py's receipt are written here as the
-real scripts write them (UFM-MONITOR.md 13, 14.6); the report provenance reader is replaced by a stand-in
+real scripts write them (docs/scripts/monitor/collector-cron.md); the report provenance reader is replaced by a stand-in
 returning what ztp/tools/ib_topology_provenance.py would record, since its CVT replay is covered by
 test_req7_ib_provenance and the workflow test runs the real converter and analyzer."""
 

@@ -10285,6 +10285,31 @@ def validate_and_publish_release(
             extra_release_meta["published_pubkeys"] = pub_map
     except Exception:
         pass
+    try:
+        import devices_csv as _snap_csv_mod
+
+        snap_rows = _snap_csv_mod.read_columns(effective_devices)
+        extra_release_meta["published_devices_snapshot"] = [
+            {
+                "hostname": r.hostname,
+                "type": r.type,
+                "template": r.template,
+                "eth0_ip": r.eth0_ip,
+                "eth0_netmask": r.eth0_netmask,
+                "eth0_gw": r.eth0_gw,
+                "eth0_mac": r.eth0_mac,
+                "eth1_ip": r.eth1_ip,
+                "eth1_netmask": r.eth1_netmask,
+                "eth1_gw": r.eth1_gw,
+                "eth1_mac": r.eth1_mac,
+                "lo_ip": r.lo_ip,
+                "config_method": r.config_method,
+                "sn": r.sn,
+            }
+            for r in snap_rows
+        ]
+    except Exception:
+        pass
     parent = {
         "schema_version": 2,
         "release_id": release_id,
@@ -14652,21 +14677,126 @@ def _diff_nvue_yaml_sections(old_doc: object, new_doc: object) -> tuple[list[str
     return changed, vxlan_impact
 
 
-def _collect_provisioned_host_evidence(project: Path) -> dict[str, str]:
-    """Return `{short_key(hostname): evidence_source}` for switches that already completed ZTP/Bringup."""
-    provisioned: dict[str, str] = {}
+def _collect_provisioned_host_evidence(
+    project: Path,
+    *,
+    known_devices: Mapping[tuple[str, str, str], Mapping[str, object]] | None = None,
+) -> dict[Any, str]:
+    """Collect provisioned switch evidence isolated by exact FQDN and `(env, network, short_key)` (`FB13-N7`)."""
+    if known_devices is None:
+        legacy_prov: dict[str, str] = {}
+        known_map: dict[tuple[str, str, str], Mapping[str, object]] = {}
+    else:
+        legacy_prov = {}
+        known_map = dict(known_devices)
 
-    # 1) configuration-methods V2 receipts
+    scoped_prov: dict[tuple[str, str, str], str] = {}
+    by_exact_folded: dict[str, list[tuple[str, str, str]]] = {}
+    by_skey: dict[str, list[tuple[str, str, str]]] = {}
+    for dkey, meta in known_map.items():
+        hn_str = str(meta.get("hostname") or "").strip()
+        if hn_str:
+            by_exact_folded.setdefault(hn_str.casefold(), []).append(dkey)
+        by_skey.setdefault(dkey[2], []).append(dkey)
+
+    def _record_evidence(
+        raw_host: str,
+        source_label: str,
+        *,
+        ev_mac: str = "",
+        ev_sn: str = "",
+        ev_type: str = "",
+        bringup_family: str = "",
+    ) -> None:
+        hn = str(raw_host or "").strip()
+        if not hn:
+            return
+        skey = device_identity.short_key(hn)
+        if not known_map:
+            legacy_prov.setdefault(skey, source_label)
+            return
+
+        mac_clean = _normalized_mac(ev_mac)
+        sn_clean = str(ev_sn or "").strip().upper()
+        if sn_clean in {"NA", "N/A", "-", "NONE", "NULL"}:
+            sn_clean = ""
+
+        # Explicit FQDN (`sw01.eth.test` vs `sw01.ib.test`): match ONLY exact hostname, never short_key!
+        if "." in hn:
+            exact_hits = list(by_exact_folded.get(hn.casefold(), ()))
+            if bringup_family in {"ib", "nvl"}:
+                fam_net = device_identity.device_network_from_type(bringup_family)
+                exact_hits = [dk for dk in exact_hits if dk[1] == fam_net]
+            if len(exact_hits) == 1:
+                scoped_prov.setdefault(exact_hits[0], source_label)
+            return
+
+        # Bare shortname (no `.`): disambiguate strictly by family/identity or project-wide uniqueness
+        cands = list(by_skey.get(skey, ()))
+        if not cands:
+            return
+        if bringup_family in {"ib", "nvl"}:
+            fam_net = device_identity.device_network_from_type(bringup_family)
+            fam_cands = [dk for dk in cands if dk[1] == fam_net]
+            if len(fam_cands) == 1:
+                scoped_prov.setdefault(fam_cands[0], source_label)
+                return
+            if not fam_cands and len(cands) == 1:
+                only_dk = cands[0]
+                only_hn = str(known_map[only_dk].get("hostname") or "").strip()
+                if "." not in only_hn and only_hn.casefold() == hn.casefold():
+                    scoped_prov.setdefault(only_dk, source_label)
+            return
+
+        if ev_type:
+            try:
+                ev_net = device_identity.device_network_from_type(ev_type)
+                ev_env = "air" if ev_type.strip().casefold() == "air" else "prod"
+                type_hits = [dk for dk in cands if dk[0] == ev_env and dk[1] == ev_net]
+                if type_hits:
+                    cands = type_hits
+            except ValueError:
+                pass
+        if mac_clean:
+            mac_hits = [dk for dk in cands if mac_clean in (known_map[dk].get("macs") or ())]
+            if mac_hits:
+                cands = mac_hits
+        if sn_clean:
+            sn_hits = [dk for dk in cands if sn_clean in (known_map[dk].get("sns") or ())]
+            if sn_hits:
+                cands = sn_hits
+        if len(cands) == 1:
+            scoped_prov.setdefault(cands[0], source_label)
+
+    # 1) configuration-methods V2 receipts (`.authority/<key>.method.json` via `read_method_receipt` + top-level `.method.json`)
     method_root = project / "99-output-ztp/configuration-methods"
     if method_root.is_dir():
         try:
             import config_sync_authority
-            for mfile in sorted(method_root.glob("*.method.json")):
-                hn_stem = mfile.name[: -len(".method.json")]
+
+            probe_hosts: list[str] = [
+                str(meta.get("hostname") or "").strip()
+                for meta in known_map.values()
+                if str(meta.get("hostname") or "").strip()
+            ]
+            auth_sub = method_root / ".authority"
+            for m_dir in (auth_sub, method_root):
+                if m_dir.is_dir():
+                    for mfile in sorted(m_dir.glob("*.method.json")):
+                        stem_h = mfile.name[: -len(".method.json")]
+                        if stem_h and not stem_h.startswith("@") and stem_h not in probe_hosts:
+                            probe_hosts.append(stem_h)
+            for hn_probe in probe_hosts:
                 try:
-                    rcpt = config_sync_authority.read_method_receipt(method_root, hn_stem)
+                    rcpt = config_sync_authority.read_method_receipt(method_root, hn_probe)
                     if isinstance(rcpt, dict) and rcpt.get("state") == "success":
-                        provisioned[device_identity.short_key(str(rcpt.get("hostname") or hn_stem))] = "configuration-methods"
+                        _record_evidence(
+                            str(rcpt.get("hostname") or hn_probe),
+                            "configuration-methods",
+                            ev_mac=str(rcpt.get("eth0_mac") or rcpt.get("mac") or rcpt.get("mac_plain") or ""),
+                            ev_sn=str(rcpt.get("sn") or rcpt.get("serial") or ""),
+                            ev_type=str(rcpt.get("type") or ""),
+                        )
                 except Exception:
                     continue
         except Exception:
@@ -14679,9 +14809,11 @@ def _collect_provisioned_host_evidence(project: Path) -> dict[str, str]:
             try:
                 rdoc = json.loads(rfile.read_text(encoding="utf-8"))
                 if isinstance(rdoc, dict) and rdoc.get("state") == "success" and rdoc.get("hostname"):
-                    provisioned.setdefault(
-                        device_identity.short_key(str(rdoc["hostname"])),
+                    _record_evidence(
+                        str(rdoc["hostname"]),
                         "manual-config-sync",
+                        ev_mac=str(rdoc.get("eth0_mac") or rdoc.get("mac") or ""),
+                        ev_sn=str(rdoc.get("sn") or rdoc.get("serial") or ""),
                     )
             except Exception:
                 continue
@@ -14719,9 +14851,14 @@ def _collect_provisioned_host_evidence(project: Path) -> dict[str, str]:
                 or (isinstance(src_obs, Mapping) and src_obs.get("source_receipt_verified") is True)
             )
             if is_done:
-                provisioned.setdefault(device_identity.short_key(hn), "ztp-status")
+                _record_evidence(
+                    hn,
+                    "ztp-status",
+                    ev_mac=str(item.get("eth0_mac") or item.get("mac") or ""),
+                    ev_sn=str(item.get("sn") or item.get("serial") or ""),
+                )
 
-    # 4) 99-output-bringup/device-state.json (schema v1 or v2)
+    # 4) 99-output-bringup/device-state.json (schema v1 or v2; tracks ib/nvl/server_ufm)
     state_file = project / "99-output-bringup/device-state.json"
     if state_file.is_file():
         try:
@@ -14731,18 +14868,28 @@ def _collect_provisioned_host_evidence(project: Path) -> dict[str, str]:
                 for hn, entry in bdevs.items():
                     if not isinstance(entry, dict):
                         continue
+                    bfam = str(entry.get("family") or "ib").strip().casefold()
+                    if bfam not in {"ib", "nvl"}:
+                        continue
                     stages = entry.get("stages")
                     if not isinstance(stages, dict):
                         continue
                     for stg_key in ("initial_setup", "config"):
                         stg = stages.get(stg_key)
                         if isinstance(stg, dict) and stg.get("state") == "finished":
-                            provisioned.setdefault(device_identity.short_key(hn), f"bringup:{stg_key}=finished")
+                            b_id = entry.get("bound_identity") if isinstance(entry.get("bound_identity"), dict) else {}
+                            _record_evidence(
+                                str(hn),
+                                f"bringup:{stg_key}=finished",
+                                ev_mac=str((b_id or {}).get("eth0_mac") or ""),
+                                ev_sn=str((b_id or {}).get("sn") or ""),
+                                bringup_family=bfam,
+                            )
                             break
         except Exception:
             pass
 
-    return provisioned
+    return scoped_prov if known_devices is not None else legacy_prov
 
 
 def _copy_project_inputs_into_diff_sandbox(src_proj: Path, dst_proj: Path) -> None:
@@ -15025,6 +15172,21 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         except Exception:
             rel_doc = None
 
+    all_known_devices: dict[tuple[str, str, str], dict[str, object]] = {}
+    for row in csv_rows:
+        rdtype = str(row["type"]).casefold()
+        if rdtype not in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+            continue
+        rk = _diff_scoped_key(rdtype, str(row["hostname"]))
+        macs_set = {m for m in (str(row["eth0_mac"] or "").strip().lower(), str(row["eth1_mac"] or "").strip().lower()) if m}
+        sns_set = {s for s in (str(row["sn"] or "").strip().upper(),) if s}
+        all_known_devices[rk] = {
+            "hostname": str(row["hostname"]),
+            "type": rdtype,
+            "macs": macs_set,
+            "sns": sns_set,
+        }
+
     baseline_by_key: dict[tuple[str, str, str], dict[str, object]] = {}
     if rel_doc is not None and isinstance(rel_doc.get("inventory"), list):
         for item in rel_doc["inventory"]:  # type: ignore[union-attr]
@@ -15032,11 +15194,26 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 continue
             hn = str(item.get("hostname") or "").strip()
             dtype = str(item.get("type") or "eth").casefold()
-            if not hn or dtype not in allowed_switch_types:
+            if not hn:
+                continue
+            if dtype in {"eth", "eth_spx", "spx", "air", "ib", "nvl"}:
+                bk = _diff_scoped_key(dtype, hn)
+                entry_meta = all_known_devices.setdefault(
+                    bk,
+                    {"hostname": hn, "type": dtype, "macs": set(), "sns": set()},
+                )
+                for m_raw in (item.get("eth0_mac"), item.get("eth1_mac")):
+                    mc = _normalized_mac(m_raw)
+                    if mc:
+                        entry_meta["macs"].add(mc)  # type: ignore[union-attr]
+                sc = str(item.get("sn") or "").strip().upper()
+                if sc:
+                    entry_meta["sns"].add(sc)  # type: ignore[union-attr]
+            if dtype not in allowed_switch_types:
                 continue
             baseline_by_key[_diff_scoped_key(dtype, hn)] = item
 
-    provisioned_evidence = _collect_provisioned_host_evidence(project)
+    provisioned_evidence = _collect_provisioned_host_evidence(project, known_devices=all_known_devices)
 
     added_devices: list[dict[str, object]] = []
     removed_devices: list[dict[str, object]] = []
@@ -15102,7 +15279,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
             if not changed_sections:
                 continue
 
-            prov_src = provisioned_evidence.get(dkey[2])
+            prov_src = provisioned_evidence.get(dkey)
             if prov_src is not None:
                 rec_drift: dict[str, object] = {
                     "hostname": row["hostname"],
@@ -15237,6 +15414,42 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         authoritative=is_auth_lease,
     )
 
+    try:
+        proj_cli_arg = (
+            project.name
+            if project.resolve().parent == HERE.resolve()
+            else str(project)
+        )
+    except OSError:
+        proj_cli_arg = project.name
+    next_cmd_parts = [
+        "sudo", "python3", "DAY0-Prepare/11-load.py",
+        "-p", shlex_quote(proj_cli_arg),
+    ]
+    mini_opt = getattr(args, "mini", None)
+    if mini_opt is not None:
+        if mini_opt == MINI_AIR_DEVICES_NAME:
+            next_cmd_parts.append("--mini")
+        else:
+            next_cmd_parts.extend(["--mini", shlex_quote(str(mini_opt))])
+    elif deployment_scope == "prod":
+        next_cmd_parts.append("--prod")
+    elif deployment_scope == "air":
+        next_cmd_parts.append("--air")
+
+    explicit_sw = getattr(args, "switch_scope", None)
+    if explicit_sw in {"eth", "ib", "nvl"} or (
+        switch_scope in {"eth", "ib", "nvl"}
+        and not (deployment_scope == "air" and explicit_sw is None)
+    ):
+        next_cmd_parts.extend(["--switch", switch_scope])
+
+    if getattr(args, "p2p_file", None):
+        next_cmd_parts.extend(["--p2p-file", shlex_quote(str(args.p2p_file))])
+    if bool(getattr(args, "p2p_legacy_columns", False)):
+        next_cmd_parts.append("--p2p-legacy-columns")
+    next_cmd_parts.extend(["--expected-input-digest", input_digest])
+
     return {
         "mode": "diff",
         "project": project.name,
@@ -15255,10 +15468,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
         "lease_verification_state": lease_audit["verification_state"],
         "dhcp_pool_summary": lease_audit["subnets"],
         "lease_conflicts": lease_audit["conflicts"],
-        "next_apply_command": (
-            f"sudo python3 DAY0-Prepare/11-load.py -p {project.name} "
-            f"--expected-input-digest {input_digest}"
-        ),
+        "next_apply_command": " ".join(next_cmd_parts),
     }
 
 
@@ -15477,7 +15687,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.epilog = (
         "AIR inventory 说明：生成阶段以 p2p-air.json 为权威来源，原子重建 "
         "02-devices_config.csv 末尾的 type=air 行。\n"
-        "完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。"
+        "完整、受支持的操作流程见仓库根目录 user-manual.html 与 docs/scripts/README.md。"
     )
     return parser
 
@@ -15516,6 +15726,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     exp_digest = getattr(args, "expected_input_digest", None)
     if exp_digest is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", str(exp_digest).strip()):
         parser.error("--expected-input-digest 必须是 64 位十六进制 SHA-256 摘要")
+    if bool(getattr(args, "refresh_topology", False)):
+        if bool(getattr(args, "dry_run", False)):
+            parser.error(
+                "--refresh-topology 会就地刷新验证制品，不支持 --dry-run 预演；"
+                "如需只读预览配置变更请使用 --diff"
+            )
+        for conflict_flag, conflict_on in (
+            ("--expected-input-digest", exp_digest is not None),
+            ("--validation-only", bool(getattr(args, "validation_only", False))),
+            ("--start-services", bool(getattr(args, "start_services", False))),
+            ("--start-ztp-monitor", bool(getattr(args, "start_ztp_monitor", False))),
+            ("--skip-generate", bool(getattr(args, "skip_generate", False))),
+            ("--import-configs", getattr(args, "import_configs", None) is not None),
+            ("--update-passwords", bool(getattr(args, "update_passwords", False))),
+        ):
+            if conflict_on:
+                parser.error(f"--refresh-topology 不支持与 {conflict_flag} 同时使用")
+    if getattr(args, "replace_device", None) is not None:
+        for conflict_flag, conflict_on in (
+            ("--validation-only", bool(getattr(args, "validation_only", False))),
+            ("--skip-generate", bool(getattr(args, "skip_generate", False))),
+            ("--start-services", bool(getattr(args, "start_services", False))),
+            ("--start-ztp-monitor", bool(getattr(args, "start_ztp_monitor", False))),
+            ("--import-configs", getattr(args, "import_configs", None) is not None),
+            ("--mini", getattr(args, "mini", None) is not None),
+            ("--update-passwords", bool(getattr(args, "update_passwords", False))),
+        ):
+            if conflict_on:
+                parser.error(f"--replace-device 不支持与 {conflict_flag} 同时使用")
+    if bool(getattr(args, "diff", False)):
+        for conflict_flag, conflict_on in (
+            ("--expected-input-digest", exp_digest is not None),
+            ("--validation-only", bool(getattr(args, "validation_only", False))),
+            ("--start-services", bool(getattr(args, "start_services", False))),
+            ("--start-ztp-monitor", bool(getattr(args, "start_ztp_monitor", False))),
+            ("--skip-generate", bool(getattr(args, "skip_generate", False))),
+            ("--update-passwords", bool(getattr(args, "update_passwords", False))),
+        ):
+            if conflict_on:
+                parser.error(f"--diff 为纯只读预览模式，不支持与 {conflict_flag} 同时使用")
     return args
 
 
@@ -15648,6 +15898,8 @@ def _apply_owned_h4_fixture(fixture_root: Path, project: Path, inputs: ProjectIn
 def _dispatch_delegated_or_diff(args: argparse.Namespace) -> int:
     if bool(getattr(args, "refresh_topology", False)):
         delegated_scope = validate_deployment_scope_options(args)
+        if getattr(args, "switch_scope", None) is not None:
+            validate_switch_scope_options(args, delegated_scope)
         if str(HERE.parent) not in sys.path:
             sys.path.insert(0, str(HERE.parent))
         from tools import topology_refresh
@@ -15660,9 +15912,32 @@ def _dispatch_delegated_or_diff(args: argparse.Namespace) -> int:
             or 0
         )
     if getattr(args, "replace_device", None) is not None:
+        import inspect as _inspect
+
+        delegated_scope = validate_deployment_scope_options(args)
+        delegated_switch = validate_switch_scope_options(args, delegated_scope)
         if str(HERE.parent) not in sys.path:
             sys.path.insert(0, str(HERE.parent))
         from tools import device_lifecycle
+
+        extra_kwargs: dict[str, object] = {}
+        exp_digest = getattr(args, "expected_input_digest", None)
+        if exp_digest is not None:
+            extra_kwargs["expected_input_digest"] = str(exp_digest).strip()
+            if getattr(args, "p2p_file", None) is not None:
+                extra_kwargs["p2p_file"] = str(args.p2p_file)
+        if delegated_scope != "all":
+            extra_kwargs["deployment_scope"] = delegated_scope
+        if delegated_switch != "all" or getattr(args, "switch_scope", None) is not None:
+            extra_kwargs["switch_scope"] = delegated_switch
+
+        sig_params = _inspect.signature(device_lifecycle.run_replace_device).parameters
+        has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        filtered_extra = (
+            extra_kwargs
+            if has_varkw
+            else {k: v for k, v in extra_kwargs.items() if k in sig_params}
+        )
         return int(
             device_lifecycle.run_replace_device(
                 devices=str(args.replace_device).strip(),
@@ -15670,6 +15945,7 @@ def _dispatch_delegated_or_diff(args: argparse.Namespace) -> int:
                 plan_only=bool(getattr(args, "dry_run", False)),
                 auto_yes=bool(getattr(args, "auto_yes", False) or getattr(args, "yes", False)),
                 as_json=bool(getattr(args, "json", False)),
+                **filtered_extra,
             )
             or 0
         )
@@ -15693,6 +15969,16 @@ def main(
     requested_argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
     _install_load_exec_trace(requested_argv)
+    if bool(
+        getattr(args, "diff", False)
+        or getattr(args, "refresh_topology", False)
+        or getattr(args, "replace_device", None) is not None
+    ):
+        try:
+            return _dispatch_delegated_or_diff(args)
+        except (LoadError, OSError, ValueError, RuntimeError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
     import_selector = getattr(args, "import_configs", None)
     import_output_timestamp = (
         (import_started_at or datetime.now().astimezone()).strftime("%Y%m%d_%H%M%S")

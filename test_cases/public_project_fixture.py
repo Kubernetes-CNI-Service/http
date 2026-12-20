@@ -119,10 +119,10 @@ def _write_sanitized_p2p(path: Path) -> None:
 
 @contextmanager
 def materialized_public_project(repository_root: Path, *, project_parent=None):
-    """Copy only the public examples; callers may own a separate work directory."""
+    """Copy only the public fixtures; callers may own a separate work directory."""
     root = repository_root.resolve()
-    source = root / "examples/public-project"
-    day0 = root / "DAY0-Prepare" if project_parent is None else Path(project_parent)
+    source = root / "test_cases/fixtures/public-project"
+    day0 = root / "DAY0-Prepare" if project_parent is None else Path(project_parent).resolve()
     with tempfile.TemporaryDirectory(
         prefix="public-project-fixture-", dir=day0,
     ) as temporary:

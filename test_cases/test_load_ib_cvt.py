@@ -4,7 +4,7 @@ Owner 2026-10-21 ("review load 处理 eth 设备的流程，然后用来做 ib �
 Ethernet runs cumulus/template/P2P/b-xlsx_to_dot.py and verifies its splitter sidecar and lldpq.dot;
 for IB devices load runs nvos/template/P2P/p2p-to-validation.py from its own directory and verifies
 the published <p2p>-cvt.xlsx and its provenance against this load's P2P
-(infiniband/monitor/UFM-MONITOR.md section 13)."""
+(docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md)."""
 
 import hashlib
 import importlib.util

@@ -1440,7 +1440,7 @@ class H4LoadLatePlacementTests(M3.SystemdLoadMainFixture, unittest.TestCase):
                 result, lock = self._h4_harness("updated", events, **options)
                 self.assertEqual(expected_code, result.rc, result.stderr)
                 self.assertNotIn(("hosts", lock), events)
-                self.assertNotIn("docs/operations/README.md", result.stdout + result.stderr)
+                self.assertNotIn("h4-host-role.json", result.stdout + result.stderr)
 
     def test_h4_load_refuses_unproven_lock_and_nonexact_master(self):
         for scenario in ("lock-refuses", "master-drift", "master-alias"):

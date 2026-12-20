@@ -979,8 +979,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _activate_infra_exec_trace() -> None:
+    try:
+        import exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            sys.argv[1:],
+            http_root=SCRIPT_DIR.parent,
+        )
+    except Exception:
+        pass
+
+
 def main(parsed_args: argparse.Namespace | None = None) -> int:
     args = parsed_args if parsed_args is not None else parse_args()
+    _activate_infra_exec_trace()
     try:
         if args.load_components_v1 is not None:
             if len(args.load_components_v1) != 1:
@@ -1255,6 +1268,7 @@ def main(parsed_args: argparse.Namespace | None = None) -> int:
 if __name__ == "__main__":
     # Validate CLI arguments (and handle -h/--help, -v/--verbose, retired flags) BEFORE creating any log!
     _pre_args = parse_args()
+    _activate_infra_exec_trace()
     try:
         raise SystemExit(run_with_log("deploy_infra", lambda: main(_pre_args)))
     except NoActiveProjectError:

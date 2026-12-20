@@ -1056,7 +1056,7 @@ class SchemaSelectionAndIssueTrackerPolicyContractTests(unittest.TestCase):
     def test_global_loader_equals_plain_safe_load_for_real_documents(self):
         corpus = (
             ROOT / "DAY0-Prepare/template/01-global.yaml",
-            ROOT / "examples/public-project/01-global.yaml.example",
+            ROOT / "test_cases/fixtures/public-project/01-global.yaml.example",
         )
         for path in corpus:
             with self.subTest(path=path):

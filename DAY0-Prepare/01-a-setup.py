@@ -6499,7 +6499,7 @@ def _parse_args(argv=None):
                      "什么都不改；准备目标项目出错以 1 退出、不切换；之后的错误以 1 退出、已经切换。"
                      "已有链接直接替换（打印旧目标 → 新目标）；同名真实文件或目录只报错、不删；"
                      "不往项目里指向项目外的链接里写。切换那一刻正在运行的工具，结果不保证。"),
-        epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
+        epilog="完整、受支持的操作流程见仓库根目录 user-manual.html 与 docs/scripts/README.md。",
     )
     parser.add_argument(
         "project_pos",

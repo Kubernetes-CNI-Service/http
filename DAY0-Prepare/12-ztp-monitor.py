@@ -7862,7 +7862,7 @@ def _positive_seconds(value: str) -> int:
 def parser() -> argparse.ArgumentParser:
     result = cli_args.create_parser(
         description="关联 DHCP、Apache 与交换机日志，生成逐设备 ZTP 进度报告",
-        epilog="完整、受支持的操作流程见仓库根目录 USER_MANUAL.md。",
+        epilog="完整、受支持的操作流程见仓库根目录 user-manual.html 与 docs/scripts/README.md。",
     )
     cli_args.reject_retired_flag(result, "--exit-on-complete", replacement="--collect-on-complete")
     cli_args.reject_retired_flag(result, "--ssh-timeout", replacement="--connect-timeout")

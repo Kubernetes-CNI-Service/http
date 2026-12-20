@@ -4809,6 +4809,14 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
     # One top-level lock precedes every sample/output mutation. The prepared
     # tuple and held descriptor are explicitly reused by prod/AIR recursion.
     if _prepared_inputs is None and _global_writeback is None:
+        try:
+            import tools.exec_trace as _exec_trace
+            _exec_trace.activate_for_script_cli(
+                __file__,
+                raw_argv,
+            )
+        except Exception:
+            pass
         mutation_plan = None
         try:
             plan = discover_sample_inputs(args.inputs)

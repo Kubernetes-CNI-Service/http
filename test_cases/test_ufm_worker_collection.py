@@ -1,6 +1,6 @@
 """UFM on the worker path (owner 2026-10-21, option A): the frozen target plan carries the server_ufm
 rows of the infiniband slot, the worker checks them against the frozen inventory, and the real cron.sh
-collects the UFMs from that plan exactly as on a manual run (infiniband/monitor/UFM-MONITOR.md)."""
+collects the UFMs from that plan exactly as on a manual run (docs/scripts/monitor/collector-cron.md)."""
 
 import hashlib
 import importlib.util

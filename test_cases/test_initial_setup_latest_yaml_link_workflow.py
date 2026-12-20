@@ -100,6 +100,8 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
             if relative.parts[0] == "test_cases":
                 continue
             source, target = ROOT / relative, self.http / relative
+            if not os.path.lexists(source):
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             if source.is_symlink():
                 target.symlink_to(os.readlink(source))
@@ -107,7 +109,7 @@ class LatestYamlLinkWorkflowTests(unittest.TestCase):
                 shutil.copy2(source, target)
         self.project = self.http / "DAY0-Prepare/PUBLIC-site"
         self.project.mkdir()
-        example = ROOT / "examples/public-project"
+        example = ROOT / "test_cases/fixtures/public-project"
         document = yaml.safe_load((example / "01-global.yaml.example").read_text())
         document["common"]["mgmt"]["http"]["address"] = "192.0.2.10"
         document["switches"] = [row for row in document["switches"] if set(row) == {"eth"}]

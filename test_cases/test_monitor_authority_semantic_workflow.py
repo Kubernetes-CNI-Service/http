@@ -5011,21 +5011,26 @@ printf 'timeout rc=%s\n' "$timeout_rc"
             self.assertNotIn(duplicate, assignments)
 
     def test_all_operator_surfaces_state_the_same_n3_denial_runbook(self) -> None:
-        authorities = (
-            ROOT / "test_cases/REAL_ENVIRONMENT.md",
-            ROOT / "docs/operations/README.md",
-        )
-        required = (
+        common_required = (
             "N=3 is not proof of an attacker",
             "same-identity breaker N=1→2→3",
             "automatic repair loops are forbidden",
             NATIVE_RECOVERY_COMMAND,
-            "sudo ./infra/docker/deploy.sh recover-monitor-authority",
             "never manually unlink/chmod/rewrite",
             "exactly one fixed warning",
             "re-wedging remains possible",
         )
-        for authority in authorities:
+        authorities = (
+            (
+                ROOT / "test_cases/REAL_ENVIRONMENT.md",
+                common_required + ("sudo ./infra/docker/deploy.sh recover-monitor-authority",),
+            ),
+            (
+                ROOT / "docs/scripts/infra/infra-setup.md",
+                common_required,
+            ),
+        )
+        for authority, required in authorities:
             with self.subTest(authority=authority):
                 metadata = authority.lstat()
                 self.assertTrue(stat.S_ISREG(metadata.st_mode))
@@ -5074,7 +5079,7 @@ printf 'timeout rc=%s\n' "$timeout_rc"
             for rule in manifest["path_rules"]
             for path in rule["paths"]
         }
-        self.assertIn("docs/operations/README.md", all_paths)
+        self.assertIn("docs/scripts/*.md", all_paths)
 
     def test_no_test_class_scope_patch_can_neutralize_monitor_authority(self) -> None:
         expected_method_fixtures: set[str] = set()

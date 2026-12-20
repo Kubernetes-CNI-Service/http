@@ -1582,7 +1582,8 @@ class MonitorEvidenceAndModeContractTests(unittest.TestCase):
         help_text = self.monitor.parser().format_help()
         self.assertIn("--collect-on-complete", help_text)
         self.assertNotIn("--exit-on-complete", help_text)
-        self.assertIn("USER_MANUAL.md", help_text)
+        self.assertIn("user-manual.html", help_text)
+        self.assertNotIn("USER_MANUAL.md", help_text)
 
     def test_stall_warning_requires_last_evidence_and_never_marks_failure(self):
         observed = "2026-09-06T10:00:00+08:00"

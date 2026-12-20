@@ -13,6 +13,7 @@ from pathlib import Path
 
 # The standalone CLI must not create a tools/__pycache__ on the deployed tree.
 # runpy callers need the same sibling imports as direct execution.
+_REAL_SYS = sys
 _tools = str(Path(__file__).resolve().parent)
 _saved_bytecode = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
@@ -258,12 +259,32 @@ def _inspect(root):
         os.close(project_fd)
 
 
+def _activate_exec_trace_quiet(argv, root):
+    try:
+        saved_bc = _REAL_SYS.dont_write_bytecode
+        _REAL_SYS.dont_write_bytecode = True
+        added = False
+        if _tools not in _REAL_SYS.path:
+            _REAL_SYS.path.insert(0, _tools)
+            added = True
+        try:
+            import exec_trace as _exec_trace
+            _exec_trace.activate_for_script_cli(__file__, argv, http_root=root)
+        finally:
+            if added and _REAL_SYS.path and _REAL_SYS.path[0] == _tools:
+                _REAL_SYS.path.pop(0)
+            _REAL_SYS.dont_write_bytecode = saved_bc
+    except Exception:
+        pass
+
+
 def main(argv=None, *, http_root=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    show = parser.add_subparsers(dest="command", required=True).add_parser("show")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    show = parser.add_subparsers(dest="command", required=True).add_parser("show", allow_abbrev=False)
     show.add_argument("--json", action="store_true", help="以 JSON 格式输出最近一次 Native load 回执")
     args = parser.parse_args(argv)
     root = Path(http_root) if http_root is not None else Path(__file__).resolve().parents[1]
+    _activate_exec_trace_quiet(argv, root)
     fields = {}
     try:
         code, state, message, *evidence = _inspect(root)

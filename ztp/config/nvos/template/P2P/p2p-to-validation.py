@@ -1791,7 +1791,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main() -> int:
     try:
-        workbook, unknown, malformed, sheets = convert(parse_args())
+        parsed_ns = parse_args()
+        try:
+            from tools import exec_trace as _exec_trace
+            _exec_trace.activate_for_script_cli(
+                __file__,
+                sys.argv[1:],
+                project_hint=parsed_ns.project,
+                http_root=REPOSITORY_ROOT,
+            )
+        except Exception:
+            pass
+        workbook, unknown, malformed, sheets = convert(parsed_ns)
     except (ConversionError, ProvenanceError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

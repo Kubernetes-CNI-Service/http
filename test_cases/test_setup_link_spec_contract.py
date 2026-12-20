@@ -583,12 +583,12 @@ class TemplateR013Test(unittest.TestCase):
                 break
             block.append(line)
         example = yaml.safe_load("\n".join(line[2:] for line in block))
-        # infiniband/bringup/ufm-setup-upgrade/README.md: `servers:` then `  - ufm:` with vip/interfaces.
+        # docs/scripts/infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.md: `servers:` then `  - ufm:` with vip/interfaces.
         self.assertEqual(["servers"], list(example))
         self.assertEqual([["ufm"]], [list(item) for item in example["servers"]])
         ufm = example["servers"][0]["ufm"]
         self.assertLessEqual({"vip", "interfaces"}, set(ufm))
-        self.assertLessEqual(set(ufm), {"version", "vip", "interfaces"})
+        self.assertLessEqual(set(ufm), {"version", "vip", "interfaces", "rest", "telemetry"})
         addresses = re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])", "\n".join(block))
         self.assertIn(str(ufm["vip"]), addresses)
         for address in addresses:

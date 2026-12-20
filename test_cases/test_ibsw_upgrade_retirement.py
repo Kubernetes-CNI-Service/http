@@ -52,10 +52,11 @@ class UpgradeV1RetirementTests(unittest.TestCase):
         self.assertEqual([path for path in RETIRED if path in text], [])
 
     def test_upgrade_readme_documents_only_v2(self):
-        # guide :266 「README 只留 v2」
-        text = (ROOT / "infiniband/bringup/xdr-upgrade/README.md").read_text(encoding="utf-8")
+        # guide :266 「README 只留 v2」; v3.1.23 D-04 consolidated into docs/scripts/.../upgrade.md
+        self.assertFalse((ROOT / "infiniband/bringup/xdr-upgrade/README.md").exists())
+        text = (ROOT / "docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md").read_text(encoding="utf-8")
         self.assertEqual([option for option in V1_ONLY_OPTIONS if option in text], [],
-                         "the README still documents v1-only options")
+                         "upgrade.md still documents v1-only options")
         self.assertNotIn("v1 仍是默认", text)
 
 

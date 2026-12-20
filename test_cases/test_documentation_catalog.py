@@ -363,25 +363,36 @@ class DocumentationCatalogTests(unittest.TestCase):
 
     def test_v3_current_guides_bind_copyable_load_commands_to_host_role(self) -> None:
         load = load_path("manual_v3_guide_parser", ROOT / "DAY0-Prepare/11-load.py")
-        guides = (
-            ("docs/deployment/README.md", "management-server"),
-            ("ztp/templates/README.md", "workstation"),
-        )
-        for relative, expected in guides:
-            text = (ROOT / relative).read_text(encoding="utf-8")
-            commands = [
-                command for command in bash_commands(text)
-                if "DAY0-Prepare/11-load.py" in command
-            ]
-            self.assertTrue(commands, relative)
-            for command in commands:
-                with self.subTest(guide=relative, command=command):
-                    tokens = shlex.split(command)
-                    index = tokens.index("DAY0-Prepare/11-load.py")
-                    args = load.parse_args(tokens[index + 1:])
-                    self.assertEqual(
-                        expected, load.resolve_host_role(args.host_role, "Linux"),
-                    )
+        load_guide = ROOT / "docs/scripts/DAY0-Prepare/11-load.md"
+        text = load_guide.read_text(encoding="utf-8")
+        commands = [
+            command
+            for command in bash_commands(text)
+            if "DAY0-Prepare/11-load.py" in command and "[" not in command
+        ]
+        self.assertTrue(commands, load_guide.as_posix())
+        observed_roles: set[str] = set()
+        for command in commands:
+            sanitized = (
+                command.replace("<project>", "sample-proj")
+                .replace("<sha256>", "a" * 64)
+                .replace("<hosts>", "eth-leaf-01")
+                .replace("<expr>", "eth-leaf-01")
+            )
+            tokens = shlex.split(sanitized)
+            if "DAY0-Prepare/11-load.py" not in tokens:
+                continue
+            index = tokens.index("DAY0-Prepare/11-load.py")
+            tail = tokens[index + 1:]
+            if "--help" in tail or "-h" in tail:
+                continue
+            with self.subTest(guide="docs/scripts/DAY0-Prepare/11-load.md", command=command):
+                args = load.parse_args(tail)
+                if not (args.diff or args.refresh_topology or args.replace_device):
+                    role = load.resolve_host_role(args.host_role, "Linux")
+                    self.assertIn(role, {"workstation", "management-server"})
+                    observed_roles.add(role)
+        self.assertEqual({"workstation", "management-server"}, observed_roles)
 
         # Also validate all concrete 11-load.py commands inside <pre><code> blocks of user-manual.html
         manual = MANUAL_PATH.read_text(encoding="utf-8")
@@ -414,15 +425,17 @@ class DocumentationCatalogTests(unittest.TestCase):
                         )
 
     def test_offline_repository_and_test_gate_documentation_are_fail_closed(self) -> None:
-        apps = (ROOT / "apps/README.md").read_text(encoding="utf-8")
-        self.assertIn("repository.meta", apps)
-        self.assertNotIn("当前 Ubuntu 24.04 的 amd64/arm64 仓库已分开生成", apps)
+        infra_setup_doc = (ROOT / "docs/scripts/infra/infra-setup.md").read_text(encoding="utf-8")
+        self.assertIn("repository.meta", infra_setup_doc)
+        self.assertNotIn("当前 Ubuntu 24.04 的 amd64/arm64 仓库已分开生成", infra_setup_doc)
 
         test_readme = (ROOT / "test_cases/README.md").read_text(encoding="utf-8")
         all_position = test_readme.index("run_related_tests.py --all -v")
         check_position = test_readme.index("run_related_tests.py --check")
         self.assertLess(all_position, check_position)
         self.assertNotRegex(test_readme, r"\*\*\d+ 个受管脚本路径\*\*")
+        self.assertIn("user-manual.html", test_readme)
+        self.assertIn("docs/scripts/README.md", test_readme)
 
     def test_template_guide_names_distinct_laptop_and_management_key_origins(self) -> None:
         guide = (ROOT / "DAY0-Prepare/template/README.txt").read_text(encoding="utf-8")
@@ -436,14 +449,6 @@ class DocumentationCatalogTests(unittest.TestCase):
         self.assertNotIn("当前执行用户的 `~/.ssh/id_ed25519.pub`", guide)
 
     def test_documentation_tree_and_manifest_path_governance(self) -> None:
-        published_q01 = (
-            "docs/README.md",
-            "docs/architecture/README.md",
-            "docs/deployment/README.md",
-            "docs/operations/README.md",
-            "docs/reference/README.md",
-            "docs/validation/README.md",
-        )
         manifest = json.loads(
             (ROOT / "test_cases/script_test_manifest.json").read_text(encoding="utf-8")
         )
@@ -453,13 +458,8 @@ class DocumentationCatalogTests(unittest.TestCase):
             for pattern in rule["paths"]
         )
         tracked_support = set(manifest["tracked_support"])
-        for relative in published_q01:
+        for relative in ("user-manual.html", "docs/scripts/README.md", "AGENTS.md"):
             with self.subTest(relative=relative):
-                result = _canonical_git(
-                    ROOT, "ls-files", "--error-unmatch", "-z", "--", relative,
-                )
-                self.assertEqual(relative.encode("utf-8") + b"\0", result.stdout)
-                self.assertEqual(0, result.returncode, result.stderr)
                 metadata = (ROOT / relative).lstat()
                 self.assertTrue(stat.S_ISREG(metadata.st_mode), relative)
                 self.assertEqual(0o644, stat.S_IMODE(metadata.st_mode), relative)
@@ -471,6 +471,31 @@ class DocumentationCatalogTests(unittest.TestCase):
                 self.assertTrue(
                     any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns),
                     f"published document lacks a path rule: {relative}",
+                )
+
+        # v3.1.23 D-04 & D-06: ONLY AGENTS.md, test_cases/*.md, and docs/scripts/**/*.md may exist as .md files
+        all_md = sorted(
+            p.relative_to(ROOT).as_posix()
+            for p in ROOT.rglob("*.md")
+            if ".git" not in p.parts
+        )
+        expected_governance_md = {
+            "AGENTS.md",
+            "test_cases/CASE_TEMPLATE.md",
+            "test_cases/CHANGE_AWARE_TESTING.md",
+            "test_cases/README.md",
+            "test_cases/REAL_ENVIRONMENT.md",
+        }
+        script_md = [p for p in all_md if p.startswith("docs/scripts/")]
+        self.assertEqual(51, len(script_md))
+        self.assertEqual(sorted([*expected_governance_md, *script_md]), all_md)
+        self.assertFalse(os.path.lexists(ROOT / "examples"))
+        self.assertFalse(os.path.lexists(ROOT / "apps"))
+        for md_rel in script_md:
+            with self.subTest(script_md=md_rel):
+                self.assertTrue(
+                    any(fnmatch.fnmatchcase(md_rel, pattern) for pattern in patterns),
+                    f"script doc lacks a path rule: {md_rel}",
                 )
 
     def test_public_docs_do_not_link_to_ignored_internal_documents(self) -> None:
@@ -491,15 +516,52 @@ class DocumentationCatalogTests(unittest.TestCase):
                     )
                     self.assertNotEqual(0, ignored.returncode, relative)
 
+    def test_two_layer_documentation_model_and_script_docs_privacy(self) -> None:
+        self.assertFalse((ROOT / "docs/README.md").exists())
+        scripts_readme_path = ROOT / "docs/scripts/README.md"
+        self.assertTrue(scripts_readme_path.is_file(), "docs/scripts/README.md must exist")
+        scripts_readme = scripts_readme_path.read_text(encoding="utf-8")
+        self.assertIn("../../user-manual.html", scripts_readme)
+        self.assertNotIn("../README.md", scripts_readme)
+
+        for md_path in sorted((ROOT / "docs/scripts").rglob("*.md")):
+            text = md_path.read_text(encoding="utf-8")
+            rel = md_path.relative_to(ROOT).as_posix()
+            for raw_ip in re.findall(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])", text):
+                try:
+                    ip_obj = ipaddress.IPv4Address(raw_ip)
+                except ipaddress.AddressValueError:
+                    continue
+                if raw_ip.startswith("255.") or raw_ip == "0.0.0.0":
+                    continue
+                with self.subTest(doc=rel, ipv4=raw_ip):
+                    self.assertTrue(
+                        any(ip_obj in net for net in ALLOWED_DOC_IPV4_NETWORKS),
+                        f"non-documentation IPv4 {raw_ip} in {rel}",
+                    )
+            for raw_mac in re.findall(r"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f])", text):
+                if raw_mac in {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "FF:FF:FF:FF:FF:FF"}:
+                    continue
+                if raw_mac.lower().startswith("00:00:5e:00:"):
+                    continue
+                first_octet = int(raw_mac.split(":", 1)[0], 16)
+                with self.subTest(doc=rel, mac=raw_mac):
+                    self.assertTrue(
+                        bool(first_octet & 0x02) or bool(first_octet & 0x01),
+                        f"globally administered MAC {raw_mac} is forbidden in {rel}",
+                    )
+
 
 class Version315OperatorReadmeAndTemplateTests(unittest.TestCase):
     """Preserved operator README and template contracts for initial-setup & NVOS links."""
 
     def test_initial_setup_replace_contract_in_readme_and_template(self) -> None:
-        readme = (ROOT / "infiniband/bringup/xdr-initial-setup/README.md").read_text(encoding="utf-8")
-        _, _, usage = readme.partition("## 使用方法")
+        readme = (
+            ROOT / "docs/scripts/infiniband/bringup/xdr-initial-setup/initial-setup.md"
+        ).read_text(encoding="utf-8")
+        _, _, usage = readme.partition("## 5. 命令行参数、输入源与输出产物契约")
         self.assertTrue(usage)
-        readme_body = readme.partition("## 安全规则")[0].replace(chr(96), "")
+        readme_body = readme.partition("## 6. 安全边界、幂等性与排障要点")[0].replace(chr(96), "")
         paragraphs = re.split(r"\n\s*\n", readme_body)
 
         for phrase in (

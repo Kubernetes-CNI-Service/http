@@ -2389,6 +2389,13 @@ class CollectorRun:
             id_parts = identity_record.split("|", 1)
             expected_mac = id_parts[0]
             identity_source = id_parts[1] if len(id_parts) > 1 else ""
+            inv_sn = self.inventory_sn(name)
+            if inv_sn == "invalid":
+                reason = "sn not recognised"
+                return 11, "", reason, f"ERR:[KEY][SN-INVALID] {name} ({host}): {reason}\n"
+            if inv_sn:
+                expected_sn = inv_sn
+                identity_source = f"{identity_source}+sn" if identity_source else "dynamic+sn"
         else:
             expected_mac = self.inventory_mac(name)
             if expected_mac == "invalid":
@@ -3438,13 +3445,38 @@ class CollectorRun:
         )
 
     @staticmethod
-    def _extract_ufm_remote_identities(text: str) -> tuple[set[str], set[str]]:
+    def _ufm_vip_id_probe_cmd() -> str:
+        return (
+            "printf 'vip_hostname=%s\\n' \"$(hostname 2>/dev/null || true)\"\n"
+            "printf 'vip_short_hostname=%s\\n' \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)\"\n"
+            "_vip_sn=''\n"
+            "if [ -r \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" ]; then\n"
+            "  _vip_sn=$(head -n 1 \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" 2>/dev/null | tr -d '\\r' || true)\n"
+            "fi\n"
+            "if [ -z \"$_vip_sn\" ] && command -v dmidecode >/dev/null 2>&1; then\n"
+            "  _vip_sn=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\\r' || true)\n"
+            "fi\n"
+            "printf 'vip_serial=%s\\n' \"$_vip_sn\"\n"
+            "ip -br link"
+        )
+
+    @classmethod
+    def _extract_ufm_self_identity_evidence(cls, text: str) -> tuple[set[str], set[str], set[str]]:
         serials: set[str] = set()
         short_keys: set[str] = set()
-        for m_sn in re.finditer(r"^(?:vip_)?serial\s*[:=]\s*(.*)$", text, re.IGNORECASE | re.MULTILINE):
-            norm = _normalize_observed_sn(m_sn.group(1))
-            if norm:
-                serials.add(norm)
+        device_fqdns: set[str] = set()
+
+        m_first_cmd = re.search(r"^# Execute Command:", text, re.MULTILINE)
+        header_text = text[: m_first_cmd.start()] if m_first_cmd else text
+
+        for pat_sn in (
+            r"^Serial(?:\s+Number)?\s*:\s*(.*)$",
+            r"^(?:vip_)?serial\s*=\s*(.*)$",
+        ):
+            for m_sn in re.finditer(pat_sn, header_text, re.IGNORECASE | re.MULTILINE):
+                norm = _normalize_observed_sn(m_sn.group(1))
+                if norm:
+                    serials.add(norm)
         for m_dmi in re.finditer(
             r"^# Execute Command:\s*dmidecode -s system-serial-number\s*\n#+\s*\n([^\r\n]+)",
             text,
@@ -3454,31 +3486,48 @@ class CollectorRun:
             if norm:
                 serials.add(norm)
 
-        for pat in (
-            r"^(?:vip_)?short_hostname\s*=\s*(\S+)",
-            r"^Short Host:\s*(\S+)",
-            r"^Device:\s*(\S+)",
-            r"^# Execute Command:\s*hostname(?:\s+-s)?\s*\n#+\s*\n(\S+)",
+        for m_dev in re.finditer(r"^Device:\s*(\S+)", header_text, re.IGNORECASE | re.MULTILINE):
+            raw_dev = m_dev.group(1).strip().rstrip(".")
+            if raw_dev and _HOSTNAME_ENTRY_RE.fullmatch(raw_dev):
+                skey = _short_key_token(raw_dev)
+                if skey:
+                    short_keys.add(skey)
+                if "." in raw_dev:
+                    device_fqdns.add(raw_dev.casefold())
+
+        for pat_host, capture_fqdn in (
+            (r"^Short Host:\s*(\S+)", False),
+            (r"^(?:vip_)?short_hostname\s*=\s*(\S+)", False),
+            (r"^(?:vip_|exec_node_)?hostname\s*=\s*(\S+)", True),
         ):
-            for m_host in re.finditer(pat, text, re.IGNORECASE | re.MULTILINE):
-                skey = _short_key_token(m_host.group(1))
-                if skey:
-                    short_keys.add(skey)
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if (
-                not stripped
-                or " " in stripped
-                or "\t" in stripped
-                or "=" in stripped
-                or ":" in stripped
-                or stripped.startswith("#")
+            for m_host in re.finditer(pat_host, header_text, re.IGNORECASE | re.MULTILINE):
+                raw_h = m_host.group(1).strip().rstrip(".")
+                if raw_h and _HOSTNAME_ENTRY_RE.fullmatch(raw_h):
+                    skey = _short_key_token(raw_h)
+                    if skey:
+                        short_keys.add(skey)
+                    if capture_fqdn and "." in raw_h:
+                        device_fqdns.add(raw_h.casefold())
+
+        if not short_keys:
+            for m_legacy in re.finditer(
+                r"^# Execute Command:\s*hostname(?:\s+-s)?\s*\n#+\s*\n(\S+)",
+                text,
+                re.IGNORECASE | re.MULTILINE,
             ):
-                continue
-            if _HOSTNAME_ENTRY_RE.fullmatch(stripped):
-                skey = _short_key_token(stripped)
-                if skey:
-                    short_keys.add(skey)
+                raw_leg = m_legacy.group(1).strip().rstrip(".")
+                if raw_leg and _HOSTNAME_ENTRY_RE.fullmatch(raw_leg):
+                    skey = _short_key_token(raw_leg)
+                    if skey:
+                        short_keys.add(skey)
+                    if "." in raw_leg:
+                        device_fqdns.add(raw_leg.casefold())
+
+        return serials, short_keys, device_fqdns
+
+    @classmethod
+    def _extract_ufm_remote_identities(cls, text: str) -> tuple[set[str], set[str]]:
+        serials, short_keys, _fqdns = cls._extract_ufm_self_identity_evidence(text)
         return serials, short_keys
 
     def _verify_ufm_candidate_identity(self, name: str, text: str) -> tuple[bool, str]:
@@ -3490,7 +3539,11 @@ class CollectorRun:
             return False, "sn 格式无效"
         has_mac = bool(_COLON_MAC_RE.fullmatch(mac))
         has_sn = bool(sn)
-        serials, short_keys = self._extract_ufm_remote_identities(text)
+        serials, short_keys, device_fqdns = self._extract_ufm_self_identity_evidence(text)
+        if len(short_keys) > 1:
+            return False, f"本机 hostname 字段冲突 ({', '.join(sorted(short_keys))})"
+        if len(serials) > 1:
+            return False, f"本机 SN 字段冲突 ({', '.join(sorted(serials))})"
         if has_mac and mac.lower() not in text.lower():
             return False, f"MAC 不符 (expected={mac})"
         if has_sn and sn not in serials:
@@ -3501,6 +3554,19 @@ class CollectorRun:
             if not want_short or want_short not in short_keys:
                 got_short = next(iter(sorted(short_keys)), "")
                 return False, f"hostname 不符 (expected={want_short}, remote={got_short or '<empty>'})"
+            norm_target = name.strip().rstrip(".").casefold()
+            configured_ufms = {
+                row.split("|", 1)[0].strip().rstrip(".").casefold()
+                for row in (*self.ufm_candidates, *self.ufm_hosts)
+                if row.strip() and not row.lstrip().startswith("#") and row.split("|", 1)[0].strip()
+            }
+            other_ufm_fqdns = {u for u in configured_ufms if u != norm_target and "." in u}
+            if device_fqdns and any(fq in other_ufm_fqdns for fq in device_fqdns):
+                return False, f"hostname FQDN 归属其他 UFM (expected={name}, remote={next(iter(sorted(device_fqdns)))})"
+            same_short_ufms = [u for u in configured_ufms if _short_key_token(u) == want_short]
+            if len(same_short_ufms) > 1 and norm_target not in device_fqdns:
+                got_fqdn = next(iter(sorted(device_fqdns)), next(iter(sorted(short_keys)), ""))
+                return False, f"同短名跨网域 UFM FQDN 不符 (expected={name}, remote={got_fqdn or '<empty>'})"
         return True, "ok"
 
     def ufm_vip_holder(self, text: str) -> Optional[tuple[str, str]]:
@@ -3573,7 +3639,8 @@ class CollectorRun:
             self.log("[UFM] SKIPPED: global 中没有 servers.ufm.vip，不采集 HA 状态")
             return True
 
-        probe = self.ufm_ssh(vip, "true")
+        vip_id_probe = self._ufm_vip_id_probe_cmd()
+        probe = self.ufm_ssh(vip, vip_id_probe)
         if probe.returncode != 0:
             out = probe.stdout or ""
             if re.search(r"timed out|no route|refused|unreachable", out, re.IGNORECASE):
@@ -3581,6 +3648,11 @@ class CollectorRun:
                 return True
             last = (out.strip().splitlines() or [""])[-1]
             self.log(f"[UFM] ERROR: 登录 VIP {vip} 失败: {last}")
+            return False
+
+        holder = self.ufm_vip_holder(probe.stdout or "")
+        if holder is None:
+            self.log(f"[UFM] ERROR: VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符，或 SN/hostname 不符），HA 状态不收录")
             return False
 
         ufm_info_sh = self.base / "ufm-info.sh"
@@ -3599,18 +3671,6 @@ class CollectorRun:
             last = ((r2.stdout or "").strip().splitlines() or [""])[-1]
             self.log(f"[UFM] ERROR: 在 VIP {vip} 上部署或启动 ufm-info.sh --ha 失败: {last}")
             return False
-        vip_id_probe = (
-            "printf 'vip_short_hostname=%s\\n' \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)\"\n"
-            "_vip_sn=''\n"
-            "if [ -r \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" ]; then\n"
-            "  _vip_sn=$(head -n 1 \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" 2>/dev/null | tr -d '\\r' || true)\n"
-            "fi\n"
-            "if [ -z \"$_vip_sn\" ] && command -v dmidecode >/dev/null 2>&1; then\n"
-            "  _vip_sn=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\\r' || true)\n"
-            "fi\n"
-            "printf 'vip_serial=%s\\n' \"$_vip_sn\"\n"
-            "ip -br link"
-        )
         r3 = self.ufm_ssh(
             vip,
             f"cd {parent_remote} || exit 1\n"
@@ -3623,10 +3683,11 @@ class CollectorRun:
             self.log(f"[UFM] ERROR: 在 VIP {vip} 上部署或启动 ufm-info.sh --ha 失败: {last}")
             return False
 
-        holder = self.ufm_vip_holder(r3.stdout or "")
-        if holder is None:
+        launch_holder = self.ufm_vip_holder(r3.stdout or "")
+        if launch_holder is None:
             self.log(f"[UFM] ERROR: VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符，或 SN/hostname 不符），HA 状态不收录")
             return False
+        holder = launch_holder
         self.ufm_ha_vip = vip
         self.ufm_ha_node, self.ufm_ha_host = holder
         self.log(
@@ -4030,7 +4091,8 @@ class CollectorRun:
             self.ufm_ibdiag_skip("global 中没有 servers.ufm.vip")
             return True
 
-        probe = self.ufm_ssh(vip, "true")
+        vip_id_probe = self._ufm_vip_id_probe_cmd()
+        probe = self.ufm_ssh(vip, vip_id_probe)
         if probe.returncode != 0:
             out = probe.stdout or ""
             if re.search(r"timed out|no route|refused|unreachable", out, re.IGNORECASE):
@@ -4060,6 +4122,12 @@ class CollectorRun:
             self.log(f"[UFM-IBDIAG] ibdiagnet 已连续失败 {failures} 次：本轮再试一次 ibdiagnet")
 
         self.ufm_ibdiag_outcome = "failed"
+        holder = self.ufm_vip_holder(probe.stdout or "")
+        if holder is None:
+            self.ufm_ibdiag_error(f"VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符，或 SN/hostname 不符），不收录")
+            self.ufm_ibdiag_run_id = ""
+            return False
+
         parent_remote = UFM_REMOTE_DIR.rsplit("/", 1)[0] or "/"
         r1 = self.ufm_ssh(vip, f"mkdir -p {UFM_REMOTE_DIR}")
         if r1.returncode != 0:
@@ -4077,18 +4145,6 @@ class CollectorRun:
             self.ufm_ibdiag_error(f"在 VIP {vip} 上部署或启动 ufm-ibdiagnet.sh 失败: {last}")
             self.ufm_ibdiag_run_id = ""
             return False
-        vip_id_probe = (
-            "printf 'vip_short_hostname=%s\\n' \"$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)\"\n"
-            "_vip_sn=''\n"
-            "if [ -r \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" ]; then\n"
-            "  _vip_sn=$(head -n 1 \"${UFM_INFO_DMI_SERIAL:-/sys/class/dmi/id/product_serial}\" 2>/dev/null | tr -d '\\r' || true)\n"
-            "fi\n"
-            "if [ -z \"$_vip_sn\" ] && command -v dmidecode >/dev/null 2>&1; then\n"
-            "  _vip_sn=$(dmidecode -s system-serial-number 2>/dev/null | head -n 1 | tr -d '\\r' || true)\n"
-            "fi\n"
-            "printf 'vip_serial=%s\\n' \"$_vip_sn\"\n"
-            "ip -br link"
-        )
         r3 = self.ufm_ssh(
             vip,
             f"cd {parent_remote} || exit 1\n"
@@ -4102,11 +4158,12 @@ class CollectorRun:
             self.ufm_ibdiag_run_id = ""
             return False
 
-        holder = self.ufm_vip_holder(r3.stdout or "")
-        if holder is None:
+        launch_holder = self.ufm_vip_holder(r3.stdout or "")
+        if launch_holder is None:
             self.ufm_ibdiag_error(f"VIP {vip} 所在设备不是 ib.csv 中的 UFM（管理口 MAC 不符，或 SN/hostname 不符），不收录")
             self.ufm_ibdiag_run_id = ""
             return False
+        holder = launch_holder
 
         self.ufm_ibdiag_vip = vip
         self.ufm_ibdiag_node, self.ufm_ibdiag_host = holder

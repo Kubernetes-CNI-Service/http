@@ -43,7 +43,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "examples/public-project"
+EXAMPLE = ROOT / "test_cases/fixtures/public-project"
 PROJECT = "site-ufm"
 UFM_IMAGE = "infiniband/bringup/ufm-setup-upgrade/image"
 # A server_ufm row: setup checks only the first seven columns (01-a-setup.py, owner 2026-10-19).
@@ -72,6 +72,8 @@ def copy_indexed_workspace(destination: Path) -> None:
         if relative.parts[0] == "test_cases":
             continue
         source = ROOT / relative
+        if not os.path.lexists(source):
+            continue
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.is_symlink():

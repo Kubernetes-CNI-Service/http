@@ -45,9 +45,9 @@ IB 设备时执行。AIR 没有 IB 设备时该项记未执行，不得以 LOAD 
 
 ### 步骤与预期
 
-1. 管理员按[运行与恢复](../docs/operations/README.md)核对 LOAD 的显式管理端角色，以及 IB initial-setup 所需的固定角色声明。选用获准的项目、
+1. 管理员按[用户部署手册 `user-manual.html`](../user-manual.html)核对 LOAD 的显式管理端角色，以及 IB initial-setup 所需的固定角色声明。选用获准的项目、
    设备和维护窗口，保留已核备份。现场记录版本、项目代号、hosts 原摘要、属主/权限和
-   项目段外字节摘要。使用不同、已获准且可区分的输入验证两个入口；不要为造证删改现场行。（出处：指导 WP-2 :388–389、402（guide-v3.1.10-approved-r1164）；docs/operations/README.md 的 H4 本机角色声明。）
+   项目段外字节摘要。使用不同、已获准且可区分的输入验证两个入口；不要为造证删改现场行。（出处：指导 WP-2 :388–389、402（guide-v3.1.10-approved-r1164）；`user-manual.html` 的 H4 本机角色声明。）
 2. 用既有生产操作步骤由 sudo 执行带 `--host-role management-server` 的普通 Native LOAD。成功后核对本次权威清单：段标为
    `# BEGIN http-ztp devices <项目名>` 和相应的 END。合法 eth0 IP 去掉前缀，配完整名及
    适用的短名；已有 IP/名字不重复写，段外逐字不变，属主和权限不变。（出处：指导 WP-2 :387–388、393–394（guide-v3.1.10-approved-r1164），LOAD 成功路径与权威清单。）
@@ -238,7 +238,7 @@ IB 设备时执行。AIR 没有 IB 设备时该项记未执行，不得以 LOAD 
 对应解析、事务和失败分支仍应在 `test_*.py` 中使用 fixture 自动覆盖。
 
 部署模式、通用容器与迁移边界见
-[《部署模式与受控发布》](../docs/deployment/README.md)；下面只登记必须在
+[用户部署手册 `user-manual.html`](../user-manual.html)；下面只登记必须在
 Ubuntu、Docker、adapter、网络隔离或真实设备上取得的证据。
 
 ## TC-REAL-RUNNER-PREFLIGHT-001 — 操作系统 loopback 限制与选测早拒绝
@@ -4395,7 +4395,7 @@ ordinary release gates are unchanged; no historical PASS is promoted to a later 
   load 会 chown、chmod 项目（prod 上不由 AI 执行）；unload 会读写 `U` 的整个 crontab，按 `TC-REAL-REQ10C-AUTO-001` 的同 UID
   静默要求执行；迁移期间交换机只认 root 的 key 时，monitor 和采集靠 root 的默认 key 作后备（O12 ①）；`U` 用 ssh-agent 时 sudo
   会丢掉 agent。已知限制（不在本卡验证）：方式 A 下要拿代码树 `.deployment.lock` 的操作员 CLI（`ztp/manual-ztp.py`、
-  `ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py`、单独运行的 c1）必须加 sudo（`docs/operations/README.md` 的示例已带 sudo）；方式 A 下
+  `ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py`、单独运行的 c1）必须加 sudo（`user-manual.html` 的示例已带 sudo）；方式 A 下
   `feedback.py`、`sample_links.py` 用不了，要用就以 root 登录（I-051，已知限制）。
 
 ### 自动化状态
@@ -5202,7 +5202,7 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 
 ### 步骤
 
-1. **5 步迁移 / 新树准备与 ACL 核验（含 `FB8/FB9-N5` 私有目录与递归属主加固）**：按 [`docs/deployment/README.md`](../docs/deployment/README.md) 的「存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南」执行（新机直接从第 2 步起在 `/home/<operator>/http` 部署）：核对第 1 步先通过 `install -d -m 0700 -o <operator> -g <operator> /tmp/http-migrate-<operator>` 建立操作员私有目录并将备份包收紧为 `0600` 属主归发起操作员（`FB7 A3` / `FB8/FB9-N5`）；核对第 3 步执行 `chown -R <operator>:<operator>` 递归修正项目目录属主并检查外部软链与自定义 `ztp_url_prefix`；核对第 2/4 步后 `stat -c '%U:%G %a' /home/<operator>` 为 `<operator>:<operator> 750`、`getfacl -p /home/<operator>` 含 `user:www-data:--x`，实测 `sudo -u www-data ls /home/<operator>` 被拒绝（非 0）而 `sudo -u www-data test -x /home/<operator>` 返回 `0`。
+1. **5 步迁移 / 新树准备与 ACL 核验（含 `FB8/FB9-N5` 私有目录与递归属主加固）**：按 [`user-manual.html`](../user-manual.html) 与 [`docs/scripts/DAY0-Prepare/11-load.md`](../docs/scripts/DAY0-Prepare/11-load.md) 的「存量 `/var/www/html` 管理服务器 5 步标准人工迁移指南」执行（新机直接从第 2 步起在 `/home/<operator>/http` 部署）：核对第 1 步先通过 `install -d -m 0700 -o <operator> -g <operator> /tmp/http-migrate-<operator>` 建立操作员私有目录并将备份包收紧为 `0600` 属主归发起操作员（`FB7 A3` / `FB8/FB9-N5`）；核对第 3 步执行 `chown -R <operator>:<operator>` 递归修正项目目录属主并检查外部软链与自定义 `ztp_url_prefix`；核对第 2/4 步后 `stat -c '%U:%G %a' /home/<operator>` 为 `<operator>:<operator> 750`、`getfacl -p /home/<operator>` 含 `user:www-data:--x`，实测 `sudo -u www-data ls /home/<operator>` 被拒绝（非 0）而 `sudo -u www-data test -x /home/<operator>` 返回 `0`。
 2. **成对鉴权模块、`cumulus -> admin` 迁移与正式 `11-load` 启动核验**：执行 `sudo python3 infra/infra-setup.py --mgmt --apply`、`python3 DAY0-Prepare/01-a-setup.py -y <project>` 与 `sudo python3 DAY0-Prepare/11-load.py --host-role=management-server --start-services DAY0-Prepare/<project>`（按实际追加 `--air` 或 `--prod`）：
    - 核对 `/usr/local/lib/http-ztp/control-auth.py` 与 `/usr/local/lib/http-ztp/control_auth.py` 均存在、`0755`/`0644` root 属主且 SHA-256 与当前源码树完全一致，`python3 -IB /usr/local/lib/http-ztp/control-auth.py --help` 返回 `0`；
    - 核对 `/etc/http-ztp/control-users.htpasswd` 仅含 `nvis` 与 `admin` 两行（原已改密的旧 `cumulus` 记录迁移后 `admin` 直接沿用原口令登录成功，未重置回出厂口令，`FB6 F2` / `FB7 B1`）；
@@ -5830,9 +5830,9 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 
 ### 风险与目标
 
-- 要防止的故障：`Dockerfile` 单引号转义缺陷导致无缓存构建提取 `passlib` 失败（`K4`）；`deploy.sh` `exec` 丢失 `deploy.lock` 或吞掉原终端 `stdin` 交互确认（`K5`）；`apache2=FATAL` 时健康检查仅看存活进程误判健康（`K6`）；`archive --stop-services` 未检查宿主输出路径/空间先误停服务或停止失败伪报全停（`K7`）；`load` 指定的 `air` 与 `17s` 间隔在 `restart` 后退回默认 `prod`/`30s`（`K8`）；缺清单或镜像 ID 不符即停掉旧容器（`K9`）；通过 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 写穿只读挂载或污染宿主 `/etc/hosts`。
+- 要防止的故障：`Dockerfile` 单引号转义缺陷导致无缓存构建提取 `passlib` 失败（`K4`）；`deploy.sh` `exec` 丢失 `deploy.lock` 或吞掉原终端 `stdin` 交互确认（`K5`）；`apache2=FATAL` 时健康检查仅看存活进程误判健康（`K6`）；`archive --stop-services` 未检查宿主输出路径/空间先误停服务或停止失败伪报全停（`K7`）；`load` 指定的 `air` 与 `17s` 间隔在 `restart` 后退回默认 `prod`/`30s`（`K8`）；缺清单、清单含多条矛盾 `# image-id:` 声明或镜像 ID 不符即停掉旧容器（`K9` / `FB13-L5`）；卸载纯监控项目（`dhcp-server.status=disabled`）时误向宿主机或运行态后端发起停止外部活动 DHCP 服务的指令（`FB13-M1`）；通过 `/srv/http-ztp/DAY0-Prepare/<project>/{image,firmware}` 写穿只读挂载或污染宿主 `/etc/hosts`。
 - 涉及的模块和状态边界：`Dockerfile`、`.dockerignore`、`docker/{entrypoint.py,healthcheck.py,supervisord.conf,logrotate-http-ztp.conf,rsyslog-dhcp.conf}`、`host-tools/deploy.sh`、`/var/lib/http-ztp/runtime-env.json`、`infra/apache/boundary.py`、`DAY0-Prepare/{11-load,13-unload}.py`、`tools/tar-for-download.py`、`~/.local/state/http-ztp/docker-load-receipt.json`。
-- 成功标准：`--no-cache` 镜像构建与 `passlib` 锁定校验通过；正式交付 `SHA256SUMS`（`--require-manifest` 门禁准则 / `# image-id: sha256:...`）与本地构建双模式均在动旧容器前绑定精确 `sha256:` ID；四处挂载路径写尝试均报 `Read-only file system`；冷启动 `STARTING -> RUNNING` 收敛、`air` + `17s` 跨 `restart` 保持、`apache2` 停止立即判不健康、`deploy.lock` 互斥与 `archive --stop-services` 停服前预检逐项成立。
+- 成功标准：`--no-cache` 镜像构建与 `passlib` 锁定校验通过；正式交付 `SHA256SUMS`（`--require-manifest` 门禁准则 / 唯一无冲突 `# image-id: sha256:...`）与本地构建双模式均在动旧容器前绑定精确 `sha256:` ID；四处挂载路径写尝试均报 `Read-only file system`；冷启动 `STARTING -> RUNNING` 收敛、`air` + `17s` 跨 `restart` 保持、`apache2` 停止立即判不健康、`deploy.lock` 互斥、`archive --stop-services` 停服前预检以及纯监控（`dhcp-server.status=disabled`）执行 `13-unload.py` 时宿主外部活动 DHCP 零受扰并保持运行逐项成立。
 
 ### 前置条件与输入
 
@@ -5854,7 +5854,8 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
 3. **`K5` + `K7` 并发 `deploy.lock` 互斥、真实 TTY `stdin` 确认与 `archive --stop-services` 停服前预检核验**：
    - 双终端并发测试（`K5`）：终端 A 持锁执行长耗时子命令期间，终端 B 并发调用 `./host-tools/deploy.sh status` 之外的写子命令，确认父进程全程持有 `(DOCKER_HOST, CONTAINER_NAME)` 独占锁 `deploy.lock` 立即互斥；在真实 TTY 终端不加 `-y` 运行 `archive --stop-services` / `unload`，验证正常读取原终端 `stdin` 输入 `n` 零副作用取消，输入 `y` 前后复核容器 ID 与挂载项目未变；
    - 停服前预检测试（`K7`）：先构造一个普通文件 `/tmp/not-a-dir` 并执行 `./host-tools/deploy.sh archive --stop-services -y -o /tmp/not-a-dir/out.tar.gz`，确认在触发 `stop-control-services` 停服**之前**即报错退出且容器内 Apache/worker 全程保持 `RUNNING`；再指定合法输出路径分别执行在线热备与 `--stop-services -y` 静止封存，确认 `0600` 归档流式写入 `archive-manifest.json`（`services_stopped_before_archive` 分别为 `false` 与验证全停后的 `true`）；
-   - 执行 `./host-tools/deploy.sh unload --expect-project <project> --yes` 与 `./host-tools/deploy.sh down --yes`：核对宿主机 `/etc/hosts` SHA-256、预存无关容器及宿主 `<project>` 源数据 100% 完好未变。
+   - 执行 `./host-tools/deploy.sh unload --expect-project <project> --yes` 与 `./host-tools/deploy.sh down --yes`：核对宿主机 `/etc/hosts` SHA-256、预存无关容器及宿主 `<project>` 源数据 100% 完好未变；
+   - **`FB13-M1` 纯监控模式（`dhcp-server.status=disabled`）与宿主活动外部 DHCP 共存卸载验证**：在运行着独立外部 DHCP 服务的测试主机上（分别覆盖 Native `sudo python3 -B DAY0-Prepare/13-unload.py --expect-project <pure-mon-project> -y` 与容器 `deploy.sh unload`），加载并卸载 `01-global.yaml` 设 `dhcp-server.status: disabled` 且 `ztp.status: disabled` 的纯监控项目：记录卸载前后外部 `isc-dhcp-server`（或独立 DHCP 守护进程）的 `MainPID`、`ActiveEnterTimestamp` 与 `/etc/dhcp/dhcpd.conf` SHA-256，确认 `13-unload.py` 仅停止本项目持有的受管 HTTP/监控组件，**未向活动外部 DHCP 发出 `stop` 指令、未删除外部 DHCP 配置/租约文件，且外部 DHCP 服务全程保持 `active (running)` 不中断**；同时核验 `SHA256SUMS` 含先 `B` 后 `A` 或先 `A` 后 `B` 双 `# image-id:` 冲突声明时，`./host-tools/deploy.sh up --project-dir ... --require-manifest` 在触碰旧容器前一律非零拒绝（`FB13-L5`）。
 
 ### 预期结果
 
@@ -5968,9 +5969,9 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
    - 运行 `python3 -B DAY0-Prepare/11-load.py --diff -p <project> --json` 审阅六类设备变更汇总与输入摘要；在另一终端用 `curl --limit-rate 1M -O http://192.0.2.10/ztp/...` 模拟大镜像持续下载期间，运行不改变 Apache 边界的 `sudo python3 -B DAY0-Prepare/11-load.py --host-role=management-server --expected-input-digest <sha256> -p <project>`：确认打印 `[OK] Apache 边界配置未变，保持现有连接不断流`、`apache2` 主进程 PID 不变且在途 `curl` 下载 100% 无损完成；
    - 核验 `http-doctor.py` 与 `--diff` 中的 `dhcp_lease_audit` 子网余量，并在隔离测试租约中验证跨机活跃租约冲突（`active_conflict`）或末条残缺块（`truncated_tail_record`）被立即阻断；
    - 观察测试设备请求 DHCP 与 bootstrap：核对 `12-ztp-monitor.py --json` 解码 Option `12/43/60/61/77/93`（旧日志缺项标 `Not recorded`）、串联单机六阶段时间线并列出未认领请求原因（`unregistered_sn`/`unregistered_mac`）；验证专用 `.id` 缺 `.mode` 或哈希失配时 `ztp-bootstrap.sh` 以 `rc=1` 零副作用拒绝（`K1`）。
-3. **DOA/RMA 四形态换机清障（`FB10-D4`）与 `bringup` `schema_version: 2` 智能重入核验**：
-   - 先对同机补录第二标识（形态 D）运行 `device_lifecycle.py replace --devices <host> --plan` / `--apply`，确认仅更新 `latest_yaml/` 与 DHCP 而不误删健康 `known_hosts` 或 `device-state.json`；
-   - 再模拟硬件更换（形态 A/B/C，替换 CSV 中测试设备的 `MAC`/`SN`）：运行 `sudo python3 -B tools/device_lifecycle.py replace --devices <host> -p <project> --apply -y`，核对 `0600` `replace-journal.json` 同时冻结新旧双端目标、撤除旧 `<old_mac>.*`/`sn-<OLD_SN>.*`、仅剔除该台 `known_hosts` 公钥、归档旧 ZTP 回执、重置 `switch-status` 旧机缓存并将 `device-state.json` 仅该台置 `ready`（若跳板暂不可达产生 `jump_pending` 期间又将 CSV 改为新备件 C，重跑自动将旧事务标 `superseded_by_new_target` 不误清 C）；
+3. **DOA/RMA 四形态换机清障（`FB10-D4`）、同短名跨网络精确隔离与中断重试及 `transit_dynamic` 策略保持（`FB13` `N1/N2/N5/N6`）与 `bringup` `schema_version: 2` 智能重入核验**：
+   - 先对同机补录第二标识（形态 D）运行 `device_lifecycle.py replace --devices <host> --plan` / `--apply`，确认仅更新 `latest_yaml/` 与 DHCP 而不误删健康 `known_hosts` 或 `device-state.json`；同时验证委派参数保护（`FB13` `M9/M10/N8`）：`11-load.py --refresh-topology --dry-run` 显式报错拒绝零写盘，`11-load.py --diff --prod --switch ib` 生成的 `next_apply_command` 完整保留 `--prod --switch ib` 范围，`11-load.py --replace-device` 拒绝矛盾的 `--switch`/`--deployment-scope` 并在锁内首次写前复核 `--expected-input-digest`；
+   - 再构造同短名跨网络设备对（如 `sw01.eth.example` 与 `sw01.ib.example`）及非服务子网过渡动态地址设备（规划策略为 `transit_dynamic`，无 `fixed-address`）模拟硬件更换（形态 A/B/C，替换 CSV 中选中设备的 `MAC`/`SN`，包含单选 `sw01.eth.example` 以及双选 `sw01.eth.example,sw01.ib.example` 中断后同命令重试）：运行 `sudo python3 -B tools/device_lifecycle.py replace --devices <fqdn_expr> -p <project> --apply -y`，核对：① 仅改 `sw01.eth.example` 时，同短名 `sw01.ib.example` 的 `device-state.json` `finished` 阶段、`manual-config-sync/` 回执位置与 `ib-device-status.json` `Online` 历史 100% 原封不动（`FB13-N1`）；② 双选 `sw01.eth.example,sw01.ib.example` 执行及模拟中途中断后重跑同一命令，双端 `replace-journal.json` 与 `device-replacements.json` 按完整 FQDN 独立核对收敛返回 `0`（`FB13-N2`）；③ `transit_dynamic` 过渡设备换机后 `dhcpd_*.hosts` 保持动态无 `fixed-address` 声明，增删 `eth1` 后 `dhcp-release-manifest.json` 的 `counts` 与 `hosts` 完全一致且通过 `http-doctor.py` 与下次 `11-load.py` 复核（`FB13-N5/N6`）；④ 若 `jump_pending` 期间又将 CSV 改为新备件 C，重跑自动将旧事务标 `superseded_by_new_target` 不误清 C；
    - 运行 `bringup.py --plan`（确认只读零写盘）与调高 `01-global.yaml` 独立升级目标版本后的 `bringup.py --plan`，确认未换机设备保留 `initial_setup=finished`、仅目标升级阶段置 `ready` 且下游标 `recheck_required: true`。
 
 ### 预期结果
@@ -6024,8 +6025,9 @@ HIC-FULL 在正式 Q117 之后集成并交接，即把实际 HIC 提交号和本
    - 对使用 `hostname,sn,type,template,eth0_ip,...`（及留空 `server_ufm` `eth0_mac`）的测试项目执行 `python3 -B DAY0-Prepare/01-a-setup.py --validate <project>`，确认 `rc=0` 零错位通过；
    - 执行一轮真实信息采集，确认填了匹配的 `MAC`、匹配的 `SN`、双填匹配、以及双空但 `hostname -s` 匹配的交换机与 `server_ufm` 全部正常收录归档；
    - 在隔离测试副本中分别对单台测试行构造错 `eth0_mac`、错 `sn`、以及双空但错 `hostname` 执行局部只读采集，验证分别精准输出 `[ETH0-MAC-MISMATCH][ERROR]`、`[SN-MISMATCH][ERROR]`、`[HOSTNAME-MISMATCH][ERROR]` 并跳过该失配单机，其余健康设备照常完成采集归档。
-2. **UFM 全量观测采集归档与完整性/三口径核验（`OBS-1` + `FB10-D1`）**：
+2. **UFM 全量观测采集归档、HA 故障切换对端名防串包与 `nohup` 前 VIP 持有人核验（`OBS-1` + `FB10-D1` + `FB13-M2/M3`）**：
    - 运行 `infiniband/monitor/cron.sh`（经 `collector-cron.py` 编排），解压检查新生成的 `ufm-info/*.tar.gz`：确认 `ufm-obs/` 内完整包含 `ufm_version.json`、`alarms.json`、`events.json`、`unhealthy_ports.json`、`unhealthy_devices.json`、`pkeys.json`、主/辅 Telemetry CSV（未开启路在 `obs-manifest.json` 记 `unavailable` 不阻断采集）及 `/opt/ufm/files/log/{ufm,opensm,event,ufmhealth}.log` 有界脱敏尾部（`<= 256 KiB`/文件）；
+   - **UFM HA 主备切换与正文对端主机名防串包演练（`FB13-M2/M3`）**：在维护窗口触发一次 UFM HA 主备切换（此时集群状态/日志命令输出正文中同时出现主备对端主机名如 `ufm01.site-a` 与 `ufm02.site-a`），执行 `collector-cron.py` 与 `switch-status.py`：确认 `collector-cron.py` 在向 VIP 下发后台 `nohup ufm-info.sh` 之前先严格依据权威头部字段（`Device:`、`Short Host:`、`hostname -s`、`dmidecode` 序列号）核定当前真实 VIP 持有人身份，绝不因命令正文出现对端节点名而将 `ufm02` 快照错归档为 `ufm01.info`；且在存在跨域同名短名别名候选时，`switch-status.py` 执行整轮 1 对 1 唯一快照认领（精确完整域名优先，绝不让两台 UFM 同时认领同一份 `.info` 快照）；
    - 核对 `ufm_rest_snapshot` 聚合输出：合法空数组 `[]` 与接口超时/截断（`incomplete`/`failed`）严格区分，`total_records`、`dedup_unhealthy_ports`、`resolved_link_ports` 及 `sw` / `peer-host` / `unknown` 分类与 UFM 原始接口一致。
 3. **`Switch Status` 与 `IB Link` `Unhealthy Port` 双页面交互及 `FB10-N6` 失步告警核验**：
    - 在浏览器打开 `monitor.html` 的 `Switch Status` 页：核对 `UFM` 表 Active 节点显示绿 `0` 或分类异常徽章（点击可展开明细表，Standby 节点显示 `— (Standby)`），`IB 交换机` 表「显示列」默认勾选 `Unhealthy Port`（本机口异常显红 `N (sw)`，仅对端主机或未知类型异常显琥珀色 `N (peer-host)`/`N (peer-unknown)` 且不将健康交换机标为 `NOT OK`，无 `PKey` 列）；

@@ -590,21 +590,48 @@ def record_active_runtime_state(
         observed_states=observed_states,
         worker_scope=eff_worker_scope,
     )
+    start_error = ""
     if (
         start_services
         and not dhcp_enabled_global
         and "switch-collection" in configured_services
         and observed_states.get("switch-collection") != "RUNNING"
     ):
-        eff_runner(["supervisorctl", "start", "switch-collection"], capture_output=True, text=True, check=False, timeout=15)
+        start_proc = eff_runner(
+            ["supervisorctl", "start", "switch-collection"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        start_rc = int(getattr(start_proc, "returncode", 0))
+        start_out = str(getattr(start_proc, "stdout", "") or "")
+        start_err = str(getattr(start_proc, "stderr", "") or "")
+        start_combined = f"{start_out}\n{start_err}".strip()
+        for poll_idx in range(6):
+            _post_rc, post_states = _supervisor_service_states(runner=eff_runner)
+            if post_states:
+                observed_states = post_states
+            if observed_states.get("switch-collection") != "STARTING":
+                break
+            if poll_idx < 5:
+                time.sleep(0.05)
+        observed_running = [svc for svc in SUPERVISOR_MANAGED_SERVICES if observed_states.get(svc) == "RUNNING"]
+        sw_state = observed_states.get("switch-collection", "MISSING")
+        if start_rc != 0 or "error" in start_combined.casefold() or sw_state != "RUNNING":
+            start_error = (
+                start_combined
+                or f"failed to start switch-collection under supervisor (rc={start_rc}, state={sw_state})"
+            )
+
     rel_info = _read_committed_release_info(project_dir)
     release_id = str(rel_info.get("release_id") or "").strip()
-    mode = "active" if start_services else "configured_only"
     expected_services = list(configured_services) if start_services else []
+    mode = "start_failed" if start_error else ("active" if start_services else "configured_only")
 
     payload: dict[str, object] = {
         "schema_version": 1,
-        "active": bool(start_services),
+        "active": bool(start_services and not start_error),
         "mode": mode,
         "project": project_dir.name,
         "release_id": release_id,
@@ -619,11 +646,16 @@ def record_active_runtime_state(
         "http_endpoints": [f"{ip}:{port}" for ip in addrs] if enabled else [],
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if start_error:
+        payload["last_error"] = start_error
+        payload["failed_start_services"] = {"switch-collection": observed_states.get("switch-collection", "MISSING")}
     _atomic_write_text(
         eff_state_dir / "active-runtime.json",
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         mode=0o600,
     )
+    if start_error:
+        raise EntrypointError(start_error)
     return payload
 
 

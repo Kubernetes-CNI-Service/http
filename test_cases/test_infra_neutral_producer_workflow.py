@@ -2,7 +2,7 @@
 """v3.1.2 WP-1 workflow (D-3): the real setup produces the conf the managed initial-setup consumer admits.
 
 setup (DAY0-Prepare/01-a-setup.py) runs as a subprocess in a copy of the git-indexed workspace on a synthetic
-project from examples/public-project (test_activate_project_workflow.Workspace); the fixture never writes the conf
+project from test_cases/fixtures/public-project (test_activate_project_workflow.Workspace); the fixture never writes the conf
 itself.  The consumer is ztp/tools/config_sync_authority.py::ManagedInitialMethodCycle with the real
 infiniband/bringup/xdr-initial-setup/initial-setup.py as its leaf reader (_neutral_services).
 

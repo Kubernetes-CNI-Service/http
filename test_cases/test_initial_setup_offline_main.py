@@ -632,13 +632,21 @@ class OfflineMainTests(unittest.TestCase):
         self.assertEqual(evidence["summary"]["direct_ssh"]["ready"], 17)
 
     # v15 OfflineMainWorkflowTests.test_verbose_main_keeps_full_device_blocks_visible
-    # (test_desktop_initial_setup.py:1774).
+    # (test_desktop_initial_setup.py:1774; updated for v3.1.23 D-01 CLI --verbose/-v retirement:
+    # standard CLI run records all full DEVICE LOG BEGIN blocks in --report while rejecting --verbose/-v).
     def test_verbose_main_keeps_full_device_blocks_visible(self):
-        code, evidence, output = self.run_workflow(3, True, real_logging=True, verbose=True)
+        code, evidence, output = self.run_workflow(3, True, real_logging=True)
         self.assertEqual(code, 0)
-        self.assertEqual(output.count("DEVICE LOG BEGIN"), 3)
-        self.assertIn("Infra Services SKIP: all desired values", output)
+        self.assertNotIn("DEVICE LOG BEGIN", output)
+        self.assertEqual(self.workflow_report.count("DEVICE LOG BEGIN"), 3)
+        self.assertIn("Infra Services SKIP: all desired values", self.workflow_report)
         self.assertEqual(evidence["summary"]["categories"], {"CHECKED_EXISTING_CONFIGURATION": 3})
+        for retired_flag in ("--verbose", "-v"):
+            with self.subTest(retired_flag=retired_flag):
+                with patch.object(sys, "argv", [str(INITIAL), retired_flag]):
+                    with self.assertRaises(SystemExit) as ctx:
+                        app.parse_args()
+                    self.assertEqual(ctx.exception.code, 2)
 
     # FX3 (v3.1.3 integration fix), not ported from v15 (WP-7 review B "FX3 修法" item 2).  Sources:
     # v15 counts each IB SSH session before it starts (参考/initial-setup-v15/

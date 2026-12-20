@@ -99,7 +99,7 @@ tools 根必须拒绝，不复制操作员运行数据，不修改原 cleanup。
 也不替代原 held-FD/authority 校验；`test_source_tools_fixture_contract` 固定这两处调用。
 
 四类交付制品的自动化与真实环境分工见
-[《四类交付制品与 2026-12 部署流程》](../docs/deployment/BUNDLE_WORKFLOWS.md)。
+[用户部署手册 `user-manual.html`](../user-manual.html) 与 [脚本架构与流程说明总索引 `docs/scripts/README.md`](../docs/scripts/README.md)。
 
 ## 变更感知测试治理
 
@@ -337,7 +337,7 @@ Popen.wait 的内部退避不是同一轮询承诺，但仍受同一期限约束
 
 本目录验证公共模块之间的静态合同和安全边界，适合每次代码同步前快速执行；它不替代
 管理服务器 load、Docker infra、AIR simulation 或真实设备闭环。用户流程以
-根目录 `USER_MANUAL.md` 为准，失败时再回到对应模块 README 定位接口。
+根目录 `user-manual.html` 为准，失败时再回到 `docs/scripts/README.md` 及对应脚本说明文档定位接口。
 
 `test_project_contracts.py` 是跨目录契约主入口，按功能契约分组加载各目录模块。
 `test_load_release_transaction.py` 在隔离临时目录中验证 load 的统一 release：只有 DHCP 与

@@ -507,7 +507,7 @@ def _inspect_venvs_and_deps(http_root: Path, *, venv_roots: Sequence[Path] | Non
 
     venvs_out: dict[str, dict[str, object]] = {}
     targets = table.get("targets", {})
-    search_homes = [Path(p) for p in venv_roots] if venv_roots is not None else [Path.home() / ".venvs/http"]
+    search_homes = [Path(p) for p in venv_roots] if venv_roots else [Path.home() / ".venvs/http"]
     for t_name, t_row in sorted(targets.items()):
         if not isinstance(t_row, dict) or t_row.get("kind") != "venv":
             continue
@@ -760,32 +760,51 @@ def inspect_health(
 
     apache_info = _inspect_systemd_unit("apache2.service", runner)
     dhcp_info = _inspect_systemd_unit("isc-dhcp-server.service", runner)
-    if dhcp_disabled and dhcp_info.get("status") == "WARN":
+    if dhcp_disabled:
+        host_observed_state = dhcp_info.get("active_state")
         dhcp_info = {
             **dhcp_info,
+            "host_observed_state": host_observed_state,
             "status": "OK",
+            "state": "DISABLED (expected)",
             "disabled_by_config": True,
-            "detail": f"{dhcp_info['detail']} (disabled by 01-global.yaml)",
+            "detail": (
+                f"DISABLED (expected) — disabled by 01-global.yaml; "
+                f"host service={host_observed_state or 'unknown'}"
+            ),
         }
     lock_info = _inspect_deployment_lock(root, lock_holder_probe=lock_holder_probe)
     deps_info = _inspect_venvs_and_deps(root, venv_roots=venv_roots)
 
-    eff_leases_path = dhcp_lease_audit.DEFAULT_LEASES_PATH if leases_path is None else Path(leases_path)
-    is_authoritative_dhcp = bool(
-        leases_path is not None
-        or (sys.platform.startswith("linux") and dhcp_info.get("active_state") == "active")
-    )
-    dhcp_pools_info = dhcp_lease_audit.audit_project_dhcp_leases(
-        project_dir=target_proj,
-        leases_path=eff_leases_path,
-        authoritative=is_authoritative_dhcp,
-    )
-    dhcp_pool_status = (
-        "WARN"
-        if (dhcp_pools_info.get("blocking") or dhcp_pools_info.get("high_usage_subnets"))
-        else "OK"
-    )
-    dhcp_pools_info["status"] = dhcp_pool_status
+    if dhcp_disabled:
+        dhcp_pool_status = "OK"
+        dhcp_pools_info: dict[str, object] = {
+            "status": "OK",
+            "state": "DISABLED (expected)",
+            "verification_state": "disabled_expected",
+            "disabled_by_config": True,
+            "blocking": False,
+            "conflicts": [],
+            "high_usage_subnets": [],
+            "subnets": [],
+        }
+    else:
+        eff_leases_path = dhcp_lease_audit.DEFAULT_LEASES_PATH if leases_path is None else Path(leases_path)
+        is_authoritative_dhcp = bool(
+            leases_path is not None
+            or (sys.platform.startswith("linux") and dhcp_info.get("active_state") == "active")
+        )
+        dhcp_pools_info = dhcp_lease_audit.audit_project_dhcp_leases(
+            project_dir=target_proj,
+            leases_path=eff_leases_path,
+            authoritative=is_authoritative_dhcp,
+        )
+        dhcp_pool_status = (
+            "WARN"
+            if (dhcp_pools_info.get("blocking") or dhcp_pools_info.get("high_usage_subnets"))
+            else "OK"
+        )
+        dhcp_pools_info["status"] = dhcp_pool_status
 
     storage_info = storage_budget.collect_project_storage_report(
         root, project_dir=target_proj,
@@ -882,10 +901,16 @@ def _render_human_report(report: dict[str, object]) -> str:
         lines.append(f"   - {v_name:<20}：[{v_row['status']}] {v_row['path']} ({v_row['detail']})")
 
     if pools:
-        lines.append(
-            f"5. DHCP 地址池容量与租约核验：[{pools.get('status', 'OK')}] "
-            f"state={pools.get('verification_state')}"
-        )
+        if pools.get("disabled_by_config"):
+            lines.append(
+                f"5. DHCP 地址池容量与租约核验：[{pools.get('status', 'OK')}] "
+                f"{pools.get('state', 'DISABLED (expected)')} (state={pools.get('verification_state')})"
+            )
+        else:
+            lines.append(
+                f"5. DHCP 地址池容量与租约核验：[{pools.get('status', 'OK')}] "
+                f"state={pools.get('verification_state')}"
+            )
         for sub in pools.get("subnets", []):
             if isinstance(sub, dict):
                 warn_tag = " [>=90% 告警]" if sub.get("high_usage_warning") else ""

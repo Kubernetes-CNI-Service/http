@@ -3292,6 +3292,16 @@ def main(argv: list[str] | None = None) -> int:
     arg_parser = parser("ztp")
     _reject_duplicate_single_value_flags(arg_parser, raw_argv)
     args = arg_parser.parse_args(raw_argv)
+    try:
+        import tools.exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            __file__,
+            raw_argv,
+            project_hint=args.project,
+            http_root=HTTP_ROOT,
+        )
+    except Exception:
+        pass
     if args.selectors and args.devices:
         arg_parser.error("位置参数 DEVICE_OR_PATTERN 与 --devices 互斥，禁止同时指定")
     if not args.selectors and not args.devices:

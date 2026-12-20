@@ -2,7 +2,7 @@
 
 The exact ibdiagnet archive that cron.sh fetched from the UFM in this run is analysed against the
 project's CVT and published to 99-output-p2p, where the IB Link Validation tab reads it
-(infiniband/monitor/UFM-MONITOR.md section 13)."""
+(docs/scripts/monitor/collector-cron.md)."""
 
 import hashlib
 import importlib.util

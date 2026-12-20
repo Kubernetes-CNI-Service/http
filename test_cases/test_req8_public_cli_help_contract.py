@@ -21,7 +21,7 @@ class PublicCliHelpContractTests(unittest.TestCase):
         ):
             path, body = match.groups()
             direct = re.search(r'<dt>是否直接运行：</dt><dd>(.*?)</dd>', body, re.DOTALL)
-            if (path.endswith(".py") and not path.startswith(("test_cases/", "examples/"))
+            if (path.endswith(".py") and not path.startswith("test_cases/")
                     and direct and direct.group(1).startswith("是")):
                 yield path
 

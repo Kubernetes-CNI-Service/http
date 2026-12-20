@@ -50,31 +50,86 @@ for _p in (str(ROOT), str(ROOT / "tools"), str(ROOT / "ztp/tools")):
         sys.path.insert(0, _p)
 
 from test_cases.module_loader import load_script  # noqa: E402
-from test_cases.test_v3123_device_replace_rma import DeviceReplaceFixtureBase  # noqa: E402
 
 
-class _LifecycleWorkspaceHelper(DeviceReplaceFixtureBase):
-    """Reuse DeviceReplaceFixtureBase workspace seeding with dual-NIC (`eth1`) support."""
+class _LifecycleWorkspaceHelper:
+    """Standalone workspace helper composing DeviceReplaceFixtureBase without unittest TestCase discovery."""
 
-    def runTest(self) -> None:
-        pass
+    def __init__(self) -> None:
+        from test_cases.test_v3123_device_replace_rma import DeviceReplaceFixtureBase
+
+        self._fx = DeviceReplaceFixtureBase("setUp")
+
+    def setUp(self) -> None:
+        self._fx.setUp()
+
+    def tearDown(self) -> None:
+        self._fx.tearDown()
+
+    def doCleanups(self) -> None:
+        self._fx.doCleanups()
+
+    def __getattr__(self, name: str):
+        return getattr(self._fx, name)
 
     def seed_with_dual_nic(self, rows: list[dict[str, str]]) -> None:
+        (self.proj / "02-dhcp-subnet_config.csv").write_text(
+            "shared_network,subnet,netmask,range_start,range_end,routers,ztp_service_ip,cumulus_profile,nvos_ztp\n"
+            "oob-mgmt,192.0.2.0,255.255.255.0,192.0.2.100,192.0.2.200,192.0.2.254,192.0.2.250,oob,yes\n"
+            "ib-mgmt,198.51.100.0,255.255.255.0,198.51.100.100,198.51.100.200,198.51.100.254,192.0.2.250,none,yes\n",
+            encoding="utf-8",
+        )
         self._seed_release(rows)
         c1_mod = load_script("fb11_c1_dhcp", ROOT / "ztp/config/isc-dhcp-server/c1-generate_dhcp.py")
-        ib_recs = [r for r in c1_mod.load_csv(str(self.proj / "02-devices_config.csv")) if r["type"] == "ib"]
-        if ib_recs:
-            for rec in ib_recs:
-                rec["mac_norm"] = rec["mac"].strip().lower() if rec["mac"] and rec["mac"].upper() != "NA" else ""
-                rec["sn_norm"] = rec["sn"].strip().upper() if rec["sn"] else ""
-                rec["option61_sn"] = rec["sn_norm"] if (not rec["mac_norm"] and rec["sn_norm"] and rec["iface"] == "eth0") else ""
-                rec["dhcp_assignment"] = "fixed"
-                rec["identity_pending"] = not bool(rec["mac_norm"] or rec["option61_sn"])
-            dhcp_dir = self.proj / "99-output-dhcp"
-            dhcp_dir.mkdir(parents=True, exist_ok=True)
-            c1_mod.write_hosts(str(dhcp_dir / "dhcpd_ib.hosts"), ib_recs)
+        subnets = c1_mod.load_subnet_csv(
+            str(self.proj / "02-dhcp-subnet_config.csv"),
+            "/ztp",
+            8080,
+            http_address="192.0.2.250",
+            ztp_enabled=True,
+        )
+        all_recs = c1_mod.load_csv(str(self.proj / "02-devices_config.csv"))
+        all_recs, val_errs = c1_mod.validate(all_recs)
+        if val_errs:
+            raise AssertionError(f"c1 validate failed: {val_errs}")
+        plan_errs = c1_mod.plan_dhcp_assignments(all_recs, subnets)
+        if plan_errs:
+            raise AssertionError(f"c1 plan_dhcp_assignments failed: {plan_errs}")
 
-        # Ensure `current-release.json` and `dhcp-release-manifest.json` carry `eth1_mac` & `eth1` entries
+        dhcp_dir = self.proj / "99-output-dhcp"
+        dhcp_dir.mkdir(parents=True, exist_ok=True)
+        c1_mod.write_dhcpd_conf(
+            str(dhcp_dir / "dhcpd.conf"),
+            subnets,
+            nvos_sn_records=[r for r in all_recs if r.get("option61_sn")],
+        )
+        fam_counts: dict[str, int] = {}
+        for fam, types_set in (("eth", {"eth", "eth_spx", "spx", "air"}), ("ib", {"ib"}), ("nvl", {"nvl"})):
+            fam_recs = [r for r in all_recs if r["type"] in types_set]
+            hosts_p = dhcp_dir / f"dhcpd_{fam}.hosts"
+            if fam_recs:
+                c1_mod.write_hosts(str(hosts_p), fam_recs)
+                fam_counts[fam] = sum(1 for r in fam_recs if c1_mod._is_host_declared(r))
+            else:
+                hosts_p.write_bytes(b"")
+                fam_counts[fam] = 0
+
+        output_paths = [
+            str(dhcp_dir / name)
+            for name in ("dhcpd.conf", "dhcpd_eth.hosts", "dhcpd_ib.hosts", "dhcpd_nvl.hosts")
+        ]
+        dmf_path = dhcp_dir / "dhcp-release-manifest.json"
+        c1_mod.write_release_manifest(
+            str(dmf_path),
+            all_recs,
+            subnets,
+            output_paths,
+            deployment_scope="all",
+            switch_scope="all",
+            host_declarations_by_family=fam_counts,
+        )
+
+        # Ensure `current-release.json` binds `eth1_mac`, subnet sha256, and canonical DHCP manifest sha256
         cur_rel_path = self.proj / "99-output-ztp/current-release.json"
         cur_rel = json.loads(cur_rel_path.read_text(encoding="utf-8"))
         rows_by_host = {r["hostname"]: r for r in rows}
@@ -83,28 +138,42 @@ class _LifecycleWorkspaceHelper(DeviceReplaceFixtureBase):
             if src_r:
                 e1m = src_r.get("eth1_mac", "").strip().lower()
                 item["eth1_mac"] = None if e1m in {"", "na"} else e1m
+                if e1m not in {"", "na"}:
+                    ib_latest = (self.proj / "99-output-ib_nvl/latest").resolve()
+                    eth_latest = (self.proj / "99-output-eth/latest").resolve()
+                    tdir = eth_latest if item["type"] in {"eth", "eth_spx", "spx", "air"} else ib_latest
+                    host_yaml = tdir / f"{item['hostname']}.yaml"
+                    if host_yaml.is_file():
+                        stem = e1m.replace(":", "")
+                        link_p = tdir / f"{stem}.yaml"
+                        if os.path.lexists(link_p):
+                            link_p.unlink()
+                        link_p.symlink_to(f"{item['hostname']}.yaml")
+                        rel_gen = json.loads((tdir / "release.id").read_text(encoding="utf-8"))["generation"]
+                        (tdir / f"{stem}.id").write_text(
+                            json.dumps(
+                                {
+                                    "apply_mode": "replace",
+                                    "expected_mac": e1m,
+                                    "expected_sn": src_r.get("sn", "").strip().upper(),
+                                    "generation": rel_gen,
+                                    "hostname": item["hostname"],
+                                    "schema_version": 1,
+                                    "yaml_sha256": hashlib.sha256(host_yaml.read_bytes()).hexdigest(),
+                                },
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            )
+                            + "\n",
+                            encoding="ascii",
+                        )
+        dmf_doc = json.loads(dmf_path.read_text(encoding="utf-8"))
+        cur_rel["inputs"]["subnet"] = hashlib.sha256((self.proj / "02-dhcp-subnet_config.csv").read_bytes()).hexdigest()
+        cur_rel["components"]["dhcp"] = {
+            "release_id": dmf_doc["release_id"],
+            "manifest_sha256": hashlib.sha256(dmf_path.read_bytes()).hexdigest(),
+        }
         cur_rel_path.write_text(json.dumps(cur_rel, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-        dmf_path = self.proj / "99-output-dhcp/dhcp-release-manifest.json"
-        if dmf_path.is_file():
-            dmf = json.loads(dmf_path.read_text(encoding="utf-8"))
-            devs = list(dmf.get("devices") or [])
-            for r in rows:
-                e1_ip = r.get("eth1_ip", "").strip()
-                e1_mac = r.get("eth1_mac", "").strip().lower()
-                if e1_ip and e1_ip.lower() != "na" and e1_mac and e1_mac != "na":
-                    if not any(d.get("hostname") == r["hostname"] and d.get("interface") == "eth1" for d in devs):
-                        devs.append({
-                            "hostname": r["hostname"],
-                            "identity_state": "identified",
-                            "interface": "eth1",
-                            "ip": e1_ip,
-                            "mac": e1_mac,
-                            "sn": None,
-                            "type": r.get("type", "ib"),
-                        })
-            dmf["devices"] = devs
-            dmf_path.write_text(json.dumps(dmf, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 class Fb11HardeningDirectAndWorkflowTests(unittest.TestCase):

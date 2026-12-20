@@ -2,8 +2,8 @@
 #
 # This working tree is also an HTTP deployment root.  Keep field inputs,
 # rendered configuration, runtime state and redistribution payloads local.
-# Sanitised examples belong under examples/ and must be reviewed before they
-# are staged.
+# Sanitised test fixtures belong under test_cases/fixtures/ and must be
+# reviewed before they are staged.
 
 # Workstation, editor and assistant state
 .DS_Store
@@ -260,7 +260,7 @@ core.*
 /ztp/backup/yaml-backup
 
 # Site-derived defaults are runtime deployment material.  Public, neutral
-# examples are maintained separately under examples/public-project.
+# test fixtures are maintained under test_cases/fixtures/public-project.
 /ztp/config/cumulus/default.yaml
 /ztp/config/cumulus/default_5.16.5.yaml
 /ztp/config/nvos/default.yaml

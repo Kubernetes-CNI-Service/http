@@ -66,7 +66,7 @@ import tarfile
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 BASE = Path(__file__).resolve().parent
 HTTP_ROOT = BASE.parent.parent
@@ -525,16 +525,47 @@ def _format_iso_utc(value: datetime | str | None = None) -> str:
     return parsed.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def read_device_replacements(project_dir: Path | None) -> dict[str, str]:
-    """Read per-host `replaced_effective_at` cutoffs from `99-output-ztp/device-replacements.json`."""
+def _replacement_record_scope(rec: object) -> tuple[set[str] | None, str | None]:
+    """Return `(allowed_kinds, allowed_environment)` for a replacement entry when typed."""
+    if not isinstance(rec, dict):
+        return None, None
+    raw_dev_type = str(rec.get("device_type") or "").strip().casefold()
+    raw_csv_type = str(rec.get("type") or "").strip().casefold()
+    raw_net = str(rec.get("network") or "").strip().casefold()
+    raw_env = str(rec.get("environment") or "").strip().casefold()
+    eff_env = raw_env if raw_env in {"prod", "air"} else None
+
+    if raw_csv_type == "air":
+        return {"eth"}, "air"
+    if raw_dev_type in {"eth", "ib", "ufm", "nvl"}:
+        return {raw_dev_type}, (eff_env or ("prod" if raw_csv_type else None))
+    if raw_csv_type in {"eth", "eth_spx", "spx", "eth_jump"}:
+        return {"eth"}, (eff_env or "prod")
+    if raw_csv_type == "ib":
+        return {"ib"}, (eff_env or "prod")
+    if raw_csv_type == "server_ufm":
+        return {"ufm"}, (eff_env or "prod")
+    if raw_csv_type == "nvl":
+        return {"nvl"}, (eff_env or "prod")
+    if raw_net in {"eth", "ethernet"}:
+        return {"eth"}, eff_env
+    if raw_net in {"nvl", "nvlink"}:
+        return {"nvl"}, eff_env
+    if raw_net in {"ib", "infiniband"}:
+        return {"ib", "ufm"}, eff_env
+    return None, eff_env
+
+
+def _read_device_replacement_records(project_dir: Path | None) -> list[dict[str, object]]:
+    """Read structured replacement entries from `device-replacements.json` preserving type/network metadata."""
     if project_dir is None:
-        return {}
+        return []
     proj = Path(project_dir)
     candidates = (
         proj / "99-output-ztp/device-replacements.json",
         proj / "99-output-monitor/.device-replacements.json",
     )
-    merged: dict[str, datetime] = {}
+    records: list[dict[str, object]] = []
     for cand in candidates:
         try:
             st = cand.lstat()
@@ -557,8 +588,9 @@ def read_device_replacements(project_dir: Path | None) -> dict[str, str]:
                 if isinstance(entry, dict) and entry.get("hostname"):
                     items.append((str(entry["hostname"]), entry))
         for host_key, rec in items:
+            raw_host = str((rec.get("hostname") if isinstance(rec, dict) else None) or host_key).strip()
             cleaned_host = host_key.strip().casefold()
-            if not cleaned_host:
+            if not cleaned_host and not raw_host:
                 continue
             ts_raw = (
                 (rec.get("replaced_effective_at") or rec.get("effective_at"))
@@ -566,10 +598,33 @@ def read_device_replacements(project_dir: Path | None) -> dict[str, str]:
                 else rec
             )
             dt = _parse_iso_utc(ts_raw)
-            if dt is not None:
-                prev_dt = merged.get(cleaned_host)
-                if prev_dt is None or dt > prev_dt:
-                    merged[cleaned_host] = dt
+            if dt is None:
+                continue
+            allowed_kinds, allowed_env = _replacement_record_scope(rec)
+            records.append(
+                {
+                    "key_folded": (raw_host or cleaned_host).rstrip(".").casefold(),
+                    "map_key_folded": cleaned_host.rstrip("."),
+                    "raw_host": raw_host or host_key.strip(),
+                    "dt": dt,
+                    "iso": _format_iso_utc(dt),
+                    "allowed_kinds": allowed_kinds,
+                    "allowed_env": allowed_env,
+                }
+            )
+    return records
+
+
+def read_device_replacements(project_dir: Path | None) -> dict[str, str]:
+    """Read per-host `replaced_effective_at` cutoffs from `99-output-ztp/device-replacements.json`."""
+    merged: dict[str, datetime] = {}
+    for rec in _read_device_replacement_records(project_dir):
+        cleaned_host = str(rec["map_key_folded"] or rec["key_folded"])
+        dt = rec["dt"]
+        assert isinstance(dt, datetime)
+        prev_dt = merged.get(cleaned_host)
+        if prev_dt is None or dt > prev_dt:
+            merged[cleaned_host] = dt
     return {k: _format_iso_utc(dt) for k, dt in merged.items()}
 
 
@@ -1345,34 +1400,239 @@ def collected(parser, archive: Path, *, ufm: bool, family: str = "") -> tuple[li
     return devices, when
 
 
-def _alias_equivalence_tokens(identity_mod, aliases, host: str) -> tuple[set[str], set[str]]:
+def _alias_equivalence_tokens(
+    identity_mod,
+    aliases,
+    host: str,
+    *,
+    allow_short_fallback: bool = True,
+) -> tuple[set[str], set[str]]:
     if aliases is None:
         return set(), set()
     norm_host = identity_mod.normalize_alias_token(host)
     skey_host = identity_mod.short_key(host)
     matched_canonicals: set[str] = set()
-    for tok in (norm_host, skey_host):
-        if not tok:
-            continue
-        owner = aliases.alias_to_canonical.get(tok)
+    if norm_host:
+        owner = aliases.alias_to_canonical.get(norm_host)
         if owner is not None:
             matched_canonicals.add(owner)
-        if tok in aliases.canonical_to_aliases:
-            matched_canonicals.add(tok)
-    if not matched_canonicals and skey_host:
+        if norm_host in aliases.canonical_to_aliases:
+            matched_canonicals.add(norm_host)
+        gen_owner = getattr(aliases, "generator_to_canonical", {}).get(norm_host)
+        if gen_owner is not None:
+            matched_canonicals.add(gen_owner)
+    if not matched_canonicals and allow_short_fallback and skey_host and "." in norm_host:
+        short_cand_canonicals: set[str] = set()
         for canon, al_set in aliases.canonical_to_aliases.items():
-            if identity_mod.short_key(canon) == skey_host or any(
-                identity_mod.short_key(al) == skey_host for al in al_set
+            if ("." not in canon and identity_mod.short_key(canon) == skey_host) or any(
+                "." not in al and identity_mod.short_key(al) == skey_host for al in al_set
             ):
-                matched_canonicals.add(canon)
+                short_cand_canonicals.add(canon)
+        for gen_tok, gen_canon in getattr(aliases, "generator_to_canonical", {}).items():
+            if "." not in gen_tok and identity_mod.short_key(gen_tok) == skey_host:
+                short_cand_canonicals.add(gen_canon)
+        if len(short_cand_canonicals) == 1:
+            matched_canonicals.update(short_cand_canonicals)
     if not matched_canonicals:
         return set(), set()
     equiv_norms: set[str] = set()
+    canon_to_gen = getattr(aliases, "canonical_to_generator", {})
     for canon in matched_canonicals:
         equiv_norms.add(canon)
         equiv_norms.update(aliases.canonical_to_aliases.get(canon, ()))
+        if canon in canon_to_gen and canon_to_gen[canon]:
+            equiv_norms.add(canon_to_gen[canon])
     equiv_skeys = {identity_mod.short_key(item) for item in equiv_norms if identity_mod.short_key(item)}
     return equiv_norms, equiv_skeys
+
+
+def _match_all_device_snapshots(
+    parser,
+    hosts: Sequence[str],
+    devices: Sequence[dict],
+    inventory_names: set[str],
+    *,
+    aliases=None,
+) -> dict[str, tuple[dict | None, str | None]]:
+    """Deterministic global two-pass 1-to-1 matching across all hosts in the `(domain, environment)` scope."""
+    identity = _load_tool_module("device_identity")
+    scope_hosts = sorted(
+        {
+            identity.normalize_alias_token(h)
+            for h in (*inventory_names, *hosts)
+            if identity.normalize_alias_token(h)
+        }
+    )
+    direct_skey_counts: dict[str, int] = {}
+    for h_norm in scope_hosts:
+        sk = parser.short_key(h_norm)
+        if sk:
+            direct_skey_counts[sk] = direct_skey_counts.get(sk, 0) + 1
+
+    exact_tokens: dict[str, set[str]] = {}
+    short_tokens: dict[str, set[str]] = {}
+    for h_norm in scope_hosts:
+        eq_norms, _eq_skeys = _alias_equivalence_tokens(
+            identity,
+            aliases,
+            h_norm,
+            allow_short_fallback=(direct_skey_counts.get(parser.short_key(h_norm), 0) == 1),
+        )
+        toks = {h_norm, *eq_norms}
+        exact_tokens[h_norm] = toks
+        short_tokens[h_norm] = {parser.short_key(t) for t in toks if parser.short_key(t)}
+
+    all_known_fqdns: set[str] = {
+        t for toks in exact_tokens.values() for t in toks if "." in t
+    }
+    if aliases is not None:
+        for canon, al_set in aliases.canonical_to_aliases.items():
+            if "." in canon:
+                all_known_fqdns.add(canon)
+            for al in al_set:
+                if "." in al:
+                    all_known_fqdns.add(al)
+        for gen_tok in getattr(aliases, "generator_to_canonical", {}):
+            if "." in gen_tok:
+                all_known_fqdns.add(gen_tok)
+
+    alias_skey_owners: dict[str, set[str]] = {}
+    for h_norm, sk_set in short_tokens.items():
+        for sk in sk_set:
+            alias_skey_owners.setdefault(sk, set()).add(h_norm)
+
+    snap_meta: list[tuple[int, dict, str, str, bool]] = []
+    for idx, dev in enumerate(devices):
+        raw_sh = str(dev.get("hostname") or "").strip()
+        norm_sh = identity.normalize_alias_token(raw_sh)
+        skey_sh = parser.short_key(raw_sh)
+        has_dot = "." in raw_sh.rstrip(".")
+        snap_meta.append((idx, dev, norm_sh, skey_sh, has_dot))
+
+    outcomes: dict[str, tuple[dict | None, str | None]] = {}
+    claimed_snaps: set[int] = set()
+    blocked_snaps: set[int] = set()
+
+    # Pass 1: Exact normalized full-name / exact alias token 1-to-1 matching
+    exact_snaps_by_host: dict[str, list[int]] = {}
+    exact_hosts_by_snap: dict[int, list[str]] = {}
+    for h_norm in scope_hosts:
+        hits = [
+            idx
+            for idx, _dev, norm_sh, _skey_sh, _has_dot in snap_meta
+            if norm_sh and norm_sh in exact_tokens[h_norm]
+        ]
+        exact_snaps_by_host[h_norm] = hits
+        for idx in hits:
+            exact_hosts_by_snap.setdefault(idx, []).append(h_norm)
+
+    for h_norm in scope_hosts:
+        hits = exact_snaps_by_host[h_norm]
+        if len(hits) > 1:
+            say(f"{parser.short_key(h_norm)}: {len(hits)} snapshots share this name; not matched (I-007 rule 5)")
+            outcomes[h_norm] = (None, "ambiguous archive snapshot short name (I-007 rule 5)")
+            blocked_snaps.update(hits)
+        elif len(hits) == 1:
+            s_idx = hits[0]
+            claimants = exact_hosts_by_snap.get(s_idx, [])
+            if len(claimants) == 1:
+                outcomes[h_norm] = (devices[s_idx], None)
+                claimed_snaps.add(s_idx)
+            else:
+                outcomes[h_norm] = (None, "ambiguous archive snapshot alias match")
+                blocked_snaps.add(s_idx)
+
+    # Pass 2: Short-key and rack-prefix fallback ONLY on remaining unmatched hosts & unclaimed snapshots
+    unmatched_hosts = [h_norm for h_norm in scope_hosts if h_norm not in outcomes]
+
+    # 2a) Canonical short-key fallback (I-007 rules 4 & 5)
+    for h_norm in list(unmatched_hosts):
+        skey_h = parser.short_key(h_norm)
+        rows = direct_skey_counts.get(skey_h, 0)
+        same_unclaimed = [
+            idx
+            for idx, _dev, norm_sh, skey_sh, has_dot in snap_meta
+            if idx not in claimed_snaps
+            and idx not in blocked_snaps
+            and skey_sh == skey_h
+            and not (has_dot and norm_sh in all_known_fqdns and norm_sh not in exact_tokens[h_norm])
+        ]
+        if rows > 1:
+            if same_unclaimed:
+                say(f"{skey_h}: {rows} inventory rows share this short name; not matched (I-007 rule 5)")
+                outcomes[h_norm] = (None, "ambiguous inventory short name (I-007 rule 5)")
+            continue
+        if not same_unclaimed:
+            continue
+        if len(alias_skey_owners.get(skey_h, ())) > 1:
+            outcomes[h_norm] = (None, "ambiguous archive snapshot alias match")
+            blocked_snaps.update(same_unclaimed)
+            continue
+        if len(same_unclaimed) > 1:
+            say(f"{skey_h}: {len(same_unclaimed)} snapshots share this short name; not matched (I-007 rule 5)")
+            outcomes[h_norm] = (None, "ambiguous archive snapshot short name (I-007 rule 5)")
+            blocked_snaps.update(same_unclaimed)
+            continue
+        chosen = same_unclaimed[0]
+        outcomes[h_norm] = (devices[chosen], None)
+        claimed_snaps.add(chosen)
+
+    # 2b) Alias short-key fallback (strictly 1-to-1 and never stealing another device's explicit FQDN)
+    if aliases is not None:
+        still_unmatched = [h_norm for h_norm in scope_hosts if h_norm not in outcomes]
+        for h_norm in still_unmatched:
+            alias_cands: list[int] = []
+            ambiguous_alias = False
+            for idx, _dev, norm_sh, skey_sh, has_dot in snap_meta:
+                if idx in claimed_snaps or idx in blocked_snaps or not skey_sh:
+                    continue
+                if norm_sh in inventory_names or direct_skey_counts.get(skey_sh, 0) > 0:
+                    continue
+                if has_dot and norm_sh in all_known_fqdns and norm_sh not in exact_tokens[h_norm]:
+                    continue
+                if skey_sh in short_tokens[h_norm]:
+                    if len(alias_skey_owners.get(skey_sh, ())) > 1:
+                        ambiguous_alias = True
+                    else:
+                        alias_cands.append(idx)
+            if ambiguous_alias or len(alias_cands) > 1:
+                outcomes[h_norm] = (None, "ambiguous archive snapshot alias match")
+                blocked_snaps.update(alias_cands)
+            elif len(alias_cands) == 1:
+                chosen = alias_cands[0]
+                outcomes[h_norm] = (devices[chosen], None)
+                claimed_snaps.add(chosen)
+
+    # 2c) Rack-prefixed snapshot fallback (`r12-leaf-oob-01.info` -> `leaf-oob-01`)
+    rem_for_rack = [h_norm for h_norm in scope_hosts if h_norm not in outcomes]
+    rack_hits_by_host: dict[str, list[int]] = {}
+    rack_hosts_by_snap: dict[int, list[str]] = {}
+    for h_norm in rem_for_rack:
+        hits = [
+            idx
+            for idx, dev, norm_sh, _skey_sh, has_dot in snap_meta
+            if idx not in claimed_snaps
+            and idx not in blocked_snaps
+            and norm_sh not in inventory_names
+            and not (has_dot and norm_sh in all_known_fqdns)
+            and parser.host_matched(h_norm, [dev["hostname"]])
+        ]
+        rack_hits_by_host[h_norm] = hits
+        for idx in hits:
+            rack_hosts_by_snap.setdefault(idx, []).append(h_norm)
+
+    for h_norm in rem_for_rack:
+        hits = rack_hits_by_host.get(h_norm, [])
+        if len(hits) == 1 and len(rack_hosts_by_snap.get(hits[0], [])) == 1:
+            chosen = hits[0]
+            outcomes[h_norm] = (devices[chosen], None)
+            claimed_snaps.add(chosen)
+        else:
+            outcomes[h_norm] = (None, None)
+
+    for h_norm in scope_hosts:
+        outcomes.setdefault(h_norm, (None, None))
+    return outcomes
 
 
 def _match_device_snapshot(
@@ -1384,49 +1644,12 @@ def _match_device_snapshot(
     aliases=None,
 ) -> tuple[dict | None, str | None]:
     """Match `host` to its archive snapshot within the same network domain, returning `(info, ambiguity_reason)`."""
-    rows = sum(1 for name in inventory_names if parser.same_device(name, host))
-    if rows > 1:
-        say(f"{parser.short_key(host)}: {rows} inventory rows share this short name; not matched (I-007 rule 5)")
-        return None, "ambiguous inventory short name (I-007 rule 5)"
-    same = [device for device in devices if parser.same_device(str(device.get("hostname") or ""), host)]
-    if len(same) > 1:
-        say(f"{parser.short_key(host)}: {len(same)} snapshots share this short name; not matched (I-007 rule 5)")
-        return None, "ambiguous archive snapshot short name (I-007 rule 5)"
-    if same:
-        return same[0], None
-    unclaimed = [
-        device
-        for device in devices
-        if str(device.get("hostname") or "").casefold() not in inventory_names
-        and not any(parser.same_device(inv_name, str(device.get("hostname") or "")) for inv_name in inventory_names)
-    ]
-    if aliases is not None and unclaimed:
-        identity = _load_tool_module("device_identity")
-        equiv_norms, equiv_skeys = _alias_equivalence_tokens(identity, aliases, host)
-        if equiv_norms or equiv_skeys:
-            other_inv_conflict = any(
-                not parser.same_device(inv_name, host)
-                and (
-                    identity.normalize_alias_token(inv_name) in equiv_norms
-                    or parser.short_key(inv_name) in equiv_skeys
-                )
-                for inv_name in inventory_names
-            )
-            if not other_inv_conflict:
-                alias_hits = [
-                    device
-                    for device in unclaimed
-                    if identity.normalize_alias_token(str(device.get("hostname") or "")) in equiv_norms
-                    or parser.short_key(str(device.get("hostname") or "")) in equiv_skeys
-                ]
-                if len(alias_hits) > 1:
-                    return None, "ambiguous archive snapshot alias match"
-                if len(alias_hits) == 1:
-                    return alias_hits[0], None
-    candidates = [device for device in devices
-                  if str(device.get("hostname") or "").casefold() not in inventory_names
-                  and parser.host_matched(host, [device["hostname"]])]
-    return (candidates[0], None) if len(candidates) == 1 else (None, None)
+    identity = _load_tool_module("device_identity")
+    norm_h = identity.normalize_alias_token(host)
+    if not norm_h:
+        return None, None
+    outcomes = _match_all_device_snapshots(parser, [host], devices, inventory_names, aliases=aliases)
+    return outcomes.get(norm_h, (None, None))
 
 
 def find_device(parser, host: str, devices: list[dict], inventory_names: set[str], *, aliases=None) -> dict | None:
@@ -1980,10 +2203,10 @@ def build_bundle(
     submit_date = moment.astimezone(zone).strftime("%Y-%m-%d")
     batch = moment.astimezone(zone).strftime("%Y-%m-%d %H:%M")
 
-    eff_replacements: dict[str, str] = {}
+    structured_replacements: list[dict[str, object]] = []
     project_aliases = None
     if project_dir is not None:
-        eff_replacements.update(read_device_replacements(project_dir))
+        structured_replacements.extend(_read_device_replacement_records(project_dir))
         try:
             _id_mod = _load_tool_module("device_identity")
             project_aliases = _id_mod.read_device_aliases(
@@ -1995,10 +2218,28 @@ def build_bundle(
         for rk, rv in device_replacements.items():
             dt = _parse_iso_utc(rv)
             if dt is not None:
-                fk = str(rk).strip().casefold()
-                prev_dt = _parse_iso_utc(eff_replacements.get(fk))
-                if prev_dt is None or dt > prev_dt:
-                    eff_replacements[fk] = _format_iso_utc(dt)
+                raw_rk = str(rk).strip()
+                fk = raw_rk.rstrip(".").casefold()
+                if fk:
+                    structured_replacements.append(
+                        {
+                            "key_folded": fk,
+                            "map_key_folded": fk,
+                            "raw_host": raw_rk,
+                            "dt": dt,
+                            "iso": _format_iso_utc(dt),
+                            "allowed_kinds": None,
+                            "allowed_env": None,
+                        }
+                    )
+
+    global_short_counts: dict[str, int] = {}
+    for inv_row in inventory:
+        inv_h = str(inv_row.get("hostname") or "").strip()
+        if inv_h:
+            isk = parser.short_key(inv_h)
+            if isk:
+                global_short_counts[isk] = global_short_counts.get(isk, 0) + 1
 
     ufm_obs_summary: dict[str, object] | None = None
     conflicting_ib_guids: set[str] = set()
@@ -2034,13 +2275,37 @@ def build_bundle(
 
     def _resolve_host_cutoff(host_name: str, prior: dict | None) -> tuple[datetime | None, str | None]:
         candidates: list[datetime] = []
-        low = host_name.casefold()
-        sk = parser.short_key(host_name)
-        for key_cand in (low, sk if short_counts.get(sk, 0) == 1 else ""):
-            if key_cand and key_cand in eff_replacements:
-                dt = _parse_iso_utc(eff_replacements[key_cand])
-                if dt is not None:
-                    candidates.append(dt)
+        clean_host = host_name.strip().rstrip(".")
+        low = clean_host.casefold()
+        host_has_dot = "." in clean_host
+        sk = parser.short_key(clean_host)
+        for rep_rec in structured_replacements:
+            allowed_kinds = rep_rec.get("allowed_kinds")
+            allowed_env = rep_rec.get("allowed_env")
+            if isinstance(allowed_kinds, set) and kind not in allowed_kinds:
+                continue
+            if isinstance(allowed_env, str) and allowed_env != environment:
+                continue
+            rep_dt = rep_rec.get("dt")
+            if not isinstance(rep_dt, datetime):
+                continue
+            rep_clean = str(rep_rec.get("raw_host") or "").strip().rstrip(".")
+            rep_low = rep_clean.casefold()
+            rep_map_low = str(rep_rec.get("map_key_folded") or "").strip().rstrip(".").casefold()
+            if low in {rep_low, rep_map_low}:
+                candidates.append(rep_dt)
+                continue
+            rep_has_dot = "." in rep_clean
+            if host_has_dot and rep_has_dot:
+                # Two distinct explicit FQDNs (e.g. sw01.eth.test vs sw01.ib.test) never match via short_key!
+                continue
+            if (
+                sk
+                and parser.short_key(rep_clean) == sk
+                and short_counts.get(sk, 0) == 1
+                and (allowed_kinds is not None or global_short_counts.get(sk, 0) <= 1)
+            ):
+                candidates.append(rep_dt)
         if isinstance(prior, dict) and prior.get("replaced_effective_at"):
             dt = _parse_iso_utc(prior.get("replaced_effective_at"))
             if dt is not None:
@@ -2049,6 +2314,14 @@ def build_bundle(
             return None, None
         best = max(candidates)
         return best, _format_iso_utc(best)
+
+    round_matches = _match_all_device_snapshots(
+        parser,
+        [row["hostname"] for row in of_type],
+        devices,
+        scoped_names,
+        aliases=project_aliases,
+    )
 
     for entry in of_type:
         host = entry["hostname"]
@@ -2128,9 +2401,8 @@ def build_bundle(
             info = None
             ambiguity_reason = f"archive collected before device replacement cutoff ({cutoff_iso})"
         else:
-            info, ambiguity_reason = _match_device_snapshot(
-                parser, host, devices, scoped_names, aliases=project_aliases
-            )
+            norm_host_key = host.strip().rstrip(".").casefold()
+            info, ambiguity_reason = round_matches.get(norm_host_key, (None, None))
 
         per_device_ufm_sum: dict[str, object] | None = None
         per_device_ib_sum: dict[str, object] | None = None
@@ -2734,7 +3006,11 @@ def reset_replaced_device_history(
 
     inv_path = proj / "02-devices_config.csv"
     inventory = read_inventory(inv_path) if inv_path.is_file() else []
-    inv_by_folded = {str(r.get("hostname") or "").strip().casefold(): r for r in inventory if r.get("hostname")}
+    inv_by_folded = {
+        str(r.get("hostname") or "").strip().rstrip(".").casefold(): r
+        for r in inventory
+        if str(r.get("hostname") or "").strip()
+    }
     inv_by_skey: dict[str, list[dict]] = {}
     for r in inventory:
         h = str(r.get("hostname") or "").strip()
@@ -2742,29 +3018,49 @@ def reset_replaced_device_history(
             inv_by_skey.setdefault(identity.short_key(h), []).append(r)
 
     cutoff_entries: dict[str, dict[str, object]] = {}
-    target_folded: set[str] = set()
-    target_skeys: set[str] = set()
+    resolved_targets: list[dict[str, object]] = []
     for req in requested_hosts:
-        fl = req.casefold()
-        sk = identity.short_key(req)
-        target_folded.add(fl)
-        if sk:
-            target_skeys.add(sk)
+        clean_req = req.strip().rstrip(".")
+        fl = clean_req.casefold()
+        sk = identity.short_key(clean_req)
+        req_has_dot = "." in clean_req
         matched_row = inv_by_folded.get(fl)
-        if matched_row is None and sk and len(inv_by_skey.get(sk, ())) == 1:
+        if matched_row is None and not req_has_dot and sk and len(inv_by_skey.get(sk, ())) == 1:
             matched_row = inv_by_skey[sk][0]
-        canon_host = str(matched_row["hostname"]) if matched_row is not None else req
-        target_folded.add(canon_host.casefold())
-        cutoff_entries[canon_host] = {
+        canon_host = str(matched_row["hostname"]).strip() if matched_row is not None else req.strip()
+        canon_clean = canon_host.rstrip(".")
+        allowed_kinds: set[str] | None = None
+        allowed_env: str | None = None
+        entry_meta: dict[str, object] = {
             "hostname": canon_host,
             "short_key": identity.short_key(canon_host),
             "replaced_effective_at": eff_iso,
             "effective_at": eff_iso,
         }
         if matched_row is not None:
-            cutoff_entries[canon_host]["type"] = matched_row.get("type", "")
-            cutoff_entries[canon_host]["new_eth0_mac"] = normalize_mgmt_mac(matched_row.get("eth0_mac", ""))
-            cutoff_entries[canon_host]["new_sn"] = normalize_serial(matched_row.get("sn") or matched_row.get("serial") or "")
+            raw_type = str(matched_row.get("type") or "").strip()
+            entry_meta["type"] = raw_type
+            allowed_kinds, allowed_env = _replacement_record_scope({"type": raw_type})
+            if allowed_kinds and len(allowed_kinds) == 1:
+                entry_meta["device_type"] = next(iter(allowed_kinds))
+            if allowed_env:
+                entry_meta["environment"] = allowed_env
+            entry_meta["new_eth0_mac"] = normalize_mgmt_mac(matched_row.get("eth0_mac", ""))
+            entry_meta["new_sn"] = normalize_serial(matched_row.get("sn") or matched_row.get("serial") or "")
+        cutoff_entries[canon_host] = entry_meta
+        resolved_targets.append(
+            {
+                "req_clean": clean_req,
+                "req_folded": fl,
+                "canon_clean": canon_clean,
+                "canon_folded": canon_clean.casefold(),
+                "has_dot": req_has_dot or ("." in canon_clean),
+                "skey": identity.short_key(canon_clean),
+                "allowed_kinds": allowed_kinds,
+                "allowed_env": allowed_env,
+                "matched_row": matched_row,
+            }
+        )
 
     _persist_replacement_cutoff_map(proj, cutoff_entries, updated_at=eff_iso)
 
@@ -2774,6 +3070,14 @@ def reset_replaced_device_history(
     for kind, spec in TYPES.items():
         for environment in ("prod", "air"):
             if environment == "air" and not spec["air_inventory"]:
+                continue
+            scoped_targets = [
+                t
+                for t in resolved_targets
+                if (t["allowed_kinds"] is None or kind in t["allowed_kinds"])
+                and (t["allowed_env"] is None or environment == t["allowed_env"])
+            ]
+            if not scoped_targets:
                 continue
             hist_rel = history_relative_path(kind, environment=environment)
             hist_path = proj / hist_rel
@@ -2792,6 +3096,21 @@ def reset_replaced_device_history(
             if not isinstance(devs, list):
                 continue
 
+            allowed_inv_types = spec["air_inventory"] if environment == "air" else spec["inventory"]
+            scoped_inv_rows = [
+                r for r in inventory if str(r.get("type") or "").strip().casefold() in allowed_inv_types
+            ]
+            scoped_inv_by_folded = {
+                str(r.get("hostname") or "").strip().rstrip(".").casefold(): r
+                for r in scoped_inv_rows
+                if str(r.get("hostname") or "").strip()
+            }
+            scoped_inv_by_skey: dict[str, list[dict]] = {}
+            for r in scoped_inv_rows:
+                rh = str(r.get("hostname") or "").strip()
+                if rh:
+                    scoped_inv_by_skey.setdefault(identity.short_key(rh), []).append(r)
+
             skey_counts: dict[str, int] = {}
             for d in devs:
                 if isinstance(d, dict) and d.get("hostname"):
@@ -2806,15 +3125,36 @@ def reset_replaced_device_history(
                 rhost = str(rec.get("hostname") or "").strip()
                 if not rhost:
                     continue
-                rfold = rhost.casefold()
-                rsk = identity.short_key(rhost)
-                hit = rfold in target_folded or (skey_counts.get(rsk, 0) == 1 and rsk in target_skeys)
-                if not hit:
+                rclean = rhost.rstrip(".")
+                rfold = rclean.casefold()
+                rsk = identity.short_key(rclean)
+                r_has_dot = "." in rclean
+
+                matched_target: dict[str, object] | None = None
+                for t in scoped_targets:
+                    if rfold in {t["req_folded"], t["canon_folded"]}:
+                        matched_target = t
+                        break
+                    if r_has_dot and bool(t["has_dot"]):
+                        # Never match two distinct explicit FQDNs via short_key!
+                        continue
+                    if (
+                        rsk
+                        and rsk == t["skey"]
+                        and skey_counts.get(rsk, 0) == 1
+                        and len(scoped_inv_by_skey.get(rsk, ())) <= 1
+                        and (t["allowed_kinds"] is not None or len(inv_by_skey.get(rsk, ())) <= 1)
+                    ):
+                        matched_target = t
+                        break
+                if matched_target is None:
                     continue
 
-                inv_row = inv_by_folded.get(rfold)
-                if inv_row is None and len(inv_by_skey.get(rsk, ())) == 1:
-                    inv_row = inv_by_skey[rsk][0]
+                inv_row = matched_target.get("matched_row")
+                if not isinstance(inv_row, dict):
+                    inv_row = scoped_inv_by_folded.get(rfold)
+                if inv_row is None and not r_has_dot and len(scoped_inv_by_skey.get(rsk, ())) == 1:
+                    inv_row = scoped_inv_by_skey[rsk][0]
                 inv_sn = normalize_serial((inv_row or {}).get("sn") or (inv_row or {}).get("serial") or "")
                 inv_mac = normalize_mgmt_mac((inv_row or {}).get("eth0_mac") or (inv_row or {}).get("mac") or "")
                 oob_ip = str((inv_row or {}).get("eth0_ip") or rec.get("oob_ip") or "")

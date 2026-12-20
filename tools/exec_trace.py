@@ -709,6 +709,23 @@ def _extract_cli_project_hint(argv: Sequence[str] | None) -> str | None:
     return None
 
 
+def _infer_http_root_from_caller(
+    caller_file: str | os.PathLike[str] | None,
+    http_root: str | os.PathLike[str] | None,
+) -> Path:
+    if http_root is not None:
+        return Path(http_root).resolve()
+    if caller_file is not None:
+        try:
+            resolved_caller = Path(caller_file).resolve(strict=False)
+            for anc in (resolved_caller.parent, *resolved_caller.parents):
+                if (anc / "DAY0-Prepare").is_dir():
+                    return anc
+        except OSError:
+            pass
+    return REPO_ROOT.resolve()
+
+
 def _resolve_project_dir_quiet(
     cli_project: str | os.PathLike[str] | None,
     caller_file: str | os.PathLike[str] | None,
@@ -716,7 +733,7 @@ def _resolve_project_dir_quiet(
 ) -> Path | None:
     if cli_project is not None:
         p = Path(os.fspath(cli_project)).expanduser()
-        if p.is_dir() and (p / "01-global.yaml").is_file():
+        if p.is_dir() and p.name != "template" and (p / "01-global.yaml").is_file():
             return p.resolve()
     try:
         pl = importlib.import_module("project_loader") if not __package__ else importlib.import_module(".project_loader", __package__)
@@ -724,16 +741,33 @@ def _resolve_project_dir_quiet(
     except Exception:
         if cli_project is not None:
             cand = http_root / "DAY0-Prepare" / str(cli_project).strip()
-            if cand.is_dir():
+            if cand.is_dir() and cand.name != "template":
                 return cand.resolve()
         pointer = http_root / "DAY0-Prepare" / "activate-project"
         try:
             if pointer.is_symlink():
                 target = pointer.resolve(strict=True)
-                if target.is_dir():
+                if target.is_dir() and target.name != "template":
                     return target
         except OSError:
             pass
+        if caller_file is not None:
+            try:
+                sib_global = Path(caller_file).resolve(strict=False).parent / "01-global.yaml"
+                if sib_global.is_symlink():
+                    sib_proj = sib_global.resolve(strict=True).parent
+                    if sib_proj.is_dir() and sib_proj.name != "template" and (sib_proj / "01-global.yaml").is_file():
+                        return sib_proj
+            except OSError:
+                pass
+        inherited_dir_raw = os.environ.get(TRACE_ACTIVE_DIR_ENV, "").strip()
+        if inherited_dir_raw:
+            try:
+                inh_parent = Path(inherited_dir_raw).resolve(strict=False).parent
+                if inh_parent.is_dir() and inh_parent.name != "template" and (inh_parent / "01-global.yaml").is_file():
+                    return inh_parent
+            except OSError:
+                pass
     return None
 
 
@@ -788,7 +822,7 @@ def resolve_trace_policy(
     http_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """Resolve effective trace mode (`off|light|verbose`), `source`, `trace_dir`, and `max_mb`."""
-    root = Path(http_root).resolve() if http_root is not None else REPO_ROOT.resolve()
+    root = _infer_http_root_from_caller(caller_file, http_root)
     resolved_proj = (
         Path(project_dir).resolve()
         if project_dir is not None
@@ -1783,13 +1817,18 @@ def install_entrypoint_trace(
     caller_str = os.fspath(caller_file)
     eff_argv = list(sys.argv if argv is None else argv)
 
-    # Zero side effect on `--help`/`-h` or on `exec_trace.py` managing trace itself.
+    # Zero side effect on `--help`/`-h`/`--version`/`-V` or on `exec_trace.py`/`helper-*`.
     head_args: list[str] = []
     for tok in eff_argv[1:]:
         if tok == "--":
             break
         head_args.append(tok)
-    if "-h" in head_args or "--help" in head_args or Path(caller_str).name == "exec_trace.py":
+    caller_name = Path(caller_str).name
+    if (
+        any(tok in {"-h", "--help", "--version", "-V"} for tok in head_args)
+        or caller_name == "exec_trace.py"
+        or caller_name.startswith("helper-")
+    ):
         return TraceSession.noop(caller_file=caller_str, argv=eff_argv)
 
     with _ACTIVE_SESSION_LOCK:
@@ -1835,6 +1874,80 @@ def install_entrypoint_trace(
             _ACTIVE_SESSION = fallback
             _ACTIVE_SESSION_PID = os.getpid()
             return fallback
+
+
+def activate_for_script_cli(
+    script_file: str | os.PathLike[str],
+    argv: Sequence[str] | None = None,
+    *,
+    project_hint: str | os.PathLike[str] | None = None,
+    periodic: bool | None = None,
+    http_root: str | os.PathLike[str] | None = None,
+) -> TraceSession:
+    """Fail-open, zero-overhead lazy CLI trace activator for operator scripts (`D-03` / `ET-2`).
+
+    1. Immediately no-ops when `argv` (or `sys.argv[1:]`) contains `-h`, `--help`,
+       `--version`, or `-V`, or when `script_file` is `exec_trace.py` / `helper-*`.
+    2. Safely resolves the active project without side effects (`project_hint` ->
+       `<caller_dir>/project-files` -> `<http_root>/DAY0-Prepare/activate-project` ->
+       inherited `HTTP_TRACE_ACTIVE_DIR`), evaluates the 3-tier policy, and records
+       session / child linkage (`HTTP_TRACE_SESSION_ID`) with full `scrub_argv` redaction.
+    3. Never raises and never writes to disk when `execution-trace` is `disabled`.
+    """
+    try:
+        caller_str = os.fspath(script_file)
+        if argv is None:
+            raw_sys = list(sys.argv) if getattr(sys, "argv", None) else []
+            cli_tokens = [str(tok) for tok in raw_sys[1:]]
+            prog_tok = str(raw_sys[0]) if raw_sys and raw_sys[0] else caller_str
+        else:
+            seq = [str(tok) for tok in argv]
+            if seq and seq[0] == caller_str:
+                prog_tok = seq[0]
+                cli_tokens = seq[1:]
+            else:
+                prog_tok = caller_str
+                cli_tokens = seq
+
+        head_tokens: list[str] = []
+        for tok in cli_tokens:
+            if tok == "--":
+                break
+            head_tokens.append(tok)
+        caller_name = Path(caller_str).name
+        if (
+            any(tok in {"-h", "--help", "--version", "-V"} for tok in head_tokens)
+            or caller_name == "exec_trace.py"
+            or caller_name.startswith("helper-")
+        ):
+            return TraceSession.noop(caller_file=caller_str, argv=[prog_tok, *cli_tokens])
+
+        eff_root = _infer_http_root_from_caller(caller_str, http_root)
+        cli_proj = project_hint if project_hint is not None else _extract_cli_project_hint(cli_tokens)
+        resolved_proj = _resolve_project_dir_quiet(cli_proj, caller_str, eff_root)
+
+        if "unittest" in sys.modules:
+            pol = resolve_trace_policy(
+                project_dir=resolved_proj,
+                cli_project=cli_proj if resolved_proj is None else None,
+                caller_file=caller_str,
+                http_root=eff_root,
+            )
+            if pol.get("mode") == "off":
+                return TraceSession.noop(caller_file=caller_str, argv=[prog_tok, *cli_tokens])
+
+        return install_entrypoint_trace(
+            caller_str,
+            [prog_tok, *cli_tokens],
+            project_dir=resolved_proj,
+            periodic=periodic,
+            http_root=eff_root,
+        )
+    except Exception:
+        return TraceSession.noop()
+
+
+auto_install_cli_trace = activate_for_script_cli
 
 
 @contextmanager

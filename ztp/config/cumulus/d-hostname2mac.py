@@ -2780,6 +2780,15 @@ def main(argv=None):
             sys.exit(2)
 
     parsed = build_parser().parse_args(raw_args)
+    try:
+        import tools.exec_trace as _exec_trace
+        _exec_trace.activate_for_script_cli(
+            sys.argv[0] if (argv is None and sys.argv and sys.argv[0]) else __file__,
+            raw_args,
+            http_root=_REPOSITORY_ROOT,
+        )
+    except Exception:
+        pass
     _AUTO_YES = bool(parsed.yes)
     require_descriptions = bool(parsed.require_descriptions)
     explicit_csv = parsed.explicit_csv

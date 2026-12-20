@@ -490,7 +490,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
                 path.unlink()
 
     def test_nonempty_public_key_file_is_rejected_even_if_payload_is_malformed(self):
-        self.write("examples/operator.pub", "placeholder-not-a-key\n")
+        self.write("fixtures/operator.pub", "placeholder-not-a-key\n")
         self.assert_rejected(self.audit(), "credential-file")
 
     def test_force_added_mixed_case_ssh_private_sentinel_is_never_public(self):
@@ -538,7 +538,7 @@ class PublicRepositoryAuditContractTest(unittest.TestCase):
         self.assert_rejected(self.audit(), "credential-file")
 
         (self.root / allowed).unlink()
-        self.write("examples/mgmt-server.pub", b"")
+        self.write("fixtures/mgmt-server.pub", b"")
         self.assert_rejected(self.audit(), "credential-file")
 
     def test_output_directory_sentinel_content_is_exact(self):
@@ -1122,21 +1122,26 @@ class PublicRepositoryWorkflowContractTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_public_n3_residual_is_bound_only_to_real_environment_runbook(self):
-        authorities = (
-            ROOT / "test_cases/REAL_ENVIRONMENT.md",
-            ROOT / "docs/operations/README.md",
-        )
-        fragments = (
+        common_fragments = (
             "N=3 is not proof of an attacker",
             "same-identity breaker N=1→2→3",
             "automatic repair loops are forbidden",
             "sudo ./infra/infra-setup.py --recover-monitor-authority --apply",
-            "sudo ./infra/docker/deploy.sh recover-monitor-authority",
             "never manually unlink/chmod/rewrite",
             "exactly one fixed warning",
             "re-wedging remains possible",
         )
-        for authority in authorities:
+        authorities = (
+            (
+                ROOT / "test_cases/REAL_ENVIRONMENT.md",
+                common_fragments + ("sudo ./infra/docker/deploy.sh recover-monitor-authority",),
+            ),
+            (
+                ROOT / "docs/scripts/infra/infra-setup.md",
+                common_fragments,
+            ),
+        )
+        for authority, fragments in authorities:
             with self.subTest(authority=authority):
                 metadata = authority.lstat()
                 self.assertTrue(stat.S_ISREG(metadata.st_mode))

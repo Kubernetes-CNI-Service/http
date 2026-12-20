@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Direct contracts: every type-column reader accepts ``server_ufm``/``server_mgmt``.
 
-Owner rulings 2026-10-19..22 (``infiniband/bringup/ufm-setup-upgrade/README.md``,
-section "CSV 新增 type"): ``server_ufm`` is a UFM appliance that fills only the
+Owner rulings 2026-10-19..22 (``docs/scripts/infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.md``):
+``server_ufm`` is a UFM appliance that fills only the
 first seven columns (the rest of a schema v2 row is empty but present);
 ``server_mgmt`` is the new spelling of ``server``.  A script that does not
 handle these types skips the rows silently: no error, never a switch, DHCP
