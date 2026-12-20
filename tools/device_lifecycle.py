@@ -2603,7 +2603,7 @@ def _verify_step5_postconditions(project_dir: Path, plan: _DeviceReplacePlan) ->
 
 def _next_step_command(project_dir: Path, plan: _DeviceReplacePlan, *, in_bringup_state: bool) -> str:
     if plan.dev_row.type == "ib" or (plan.dev_row.type == "nvl" and in_bringup_state):
-        return f"python3 infiniband/bringup/bringup.py --devices {plan.hostname} -p {project_dir.name} --plan"
+        return f"python3 infiniband/bringup/bringup.py --devices {plan.hostname} --project-dir DAY0-Prepare/{project_dir.name} --plan"
     return f"python3 DAY0-Prepare/12-ztp-monitor.py --devices {plan.hostname} -p {project_dir.name}"
 
 
@@ -3474,12 +3474,30 @@ def _prepare_and_validate_plans(
                 f"检测到未选中设备 {r_unsel.hostname!r} 的管理地址变更 ({u_mf_ip0} -> {r_unsel.eth0_ip})；请执行完整 DAY0-Prepare/11-load.py"
             )
 
+    csv_manages_static_air = any(r.type == "air" for r in all_rows)
+    baseline_snap_air_scoped: set[tuple[str, str, str]] | None = (
+        {
+            _scoped_device_key(b["type"], b["hostname"])
+            for b in baseline_rows_snap
+            if str(b.get("type") or "").strip().casefold() == "air" and b.get("hostname")
+        }
+        if baseline_rows_snap is not None
+        else None
+    )
+
     for sk_old, inv_other in old_inv_by_scoped.items():
         if sk_old in selected_scoped_keys:
             continue
         other_host = str(inv_other.get("hostname") or "")
         other_type = str(inv_other.get("type") or "eth").strip().casefold()
-        if other_type in REPLACEABLE_SWITCH_TYPES and sk_old not in eligible_by_scoped:
+        is_synthesized_air_other = (
+            other_type == "air"
+            and (
+                (baseline_snap_air_scoped is not None and sk_old not in baseline_snap_air_scoped)
+                or (baseline_snap_air_scoped is None and not csv_manages_static_air)
+            )
+        )
+        if other_type in REPLACEABLE_SWITCH_TYPES and sk_old not in eligible_by_scoped and not is_synthesized_air_other:
             raise DeviceLifecycleError(
                 f"检测到已发布设备 {other_host!r} 从 02-devices_config.csv 中移除；删减设备请执行完整 DAY0-Prepare/11-load.py"
             )
@@ -4276,6 +4294,8 @@ def run_replace_device(
         return 0
 
     except hostname_ranges.SelectorError as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2
     except (
@@ -4285,6 +4305,8 @@ def run_replace_device(
         FileNotFoundError,
         ValueError,
     ) as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
         sys.stderr.write(f"ERROR: {exc}\n")
         return 1
 

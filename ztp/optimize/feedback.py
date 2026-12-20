@@ -3370,7 +3370,7 @@ def _conversion_error(message):
 def convert_one(input_value=None, output_value=None, format_path=None,
                 devices_config_path=None, yaml_only=False,
                 global_config_path=None, environment_scope=None,
-                global_writeback=None):
+                global_writeback=None, *, update_global_config=True):
     """Convert one YAML collection and return the generated CSV path."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if input_value:
@@ -3515,7 +3515,7 @@ def convert_one(input_value=None, output_value=None, format_path=None,
     )
     if (
         collected_global is not None and global_writeback is None
-        and not transient_archive_global
+        and update_global_config and not transient_archive_global
     ):
         if temporary is not None:
             temporary.cleanup()
@@ -3525,6 +3525,7 @@ def convert_one(input_value=None, output_value=None, format_path=None,
                 yaml_only=yaml_only, global_config_path=global_config_path,
                 environment_scope=environment_scope,
                 global_writeback=transaction,
+                update_global_config=update_global_config,
             )
 
     try:
@@ -3776,7 +3777,7 @@ def convert_one(input_value=None, output_value=None, format_path=None,
     print(f"已写入 {len(output_rows)} 行，{n_groups} 个 EVPN group，{total_cols} 列 → {out_path}")
     global_path = write_global_yaml(
         out_path, global_configs, collected_global,
-        update_global_config=not transient_archive_global,
+        update_global_config=bool(update_global_config and not transient_archive_global),
         global_writeback=global_writeback,
         source_scope=environment_scope or "prod",
         source_ref=str(input_location),
@@ -4679,19 +4680,63 @@ def prepare_sample_inputs(raw_inputs, *, plan=None, mutation_plan=None):
     return candidates, sample
 
 
+def _safe_human_reason(exc=None, category="cli-operation"):
+    """Map an exception/category to a fixed safe human reason without echoing untrusted paths or content."""
+    if category == "missing-comparison-input":
+        return "比较输入文件或目录不存在"
+    if isinstance(exc, DeploymentLockError) or category == "deployment-lock":
+        return "部署锁正被其他进程占用或不可用，请等待当前部署操作完成后重试"
+    if category == "recovery-recursion":
+        return "禁止在递归调用中执行 --recover-global-writeback-state"
+    msg = str(exc) if exc is not None else ""
+    if "输入中没有找到 YAML 或含 nv config show 的 .info" in msg:
+        return "输入目录或归档中未找到可转换的 NVUE YAML 或含 nv config show 的 .info 文件"
+    if "找不到 backup 目录" in msg:
+        return "未指定输入且默认目录下未找到 *-backup 目录"
+    if "输入不存在或软链接目标无效" in msg:
+        return "指定的输入路径不存在或软链接目标已失效"
+    if "输入既不是普通文件也不是目录" in msg:
+        return "输入路径既不是普通文件也不是目录"
+    if "无法安全转换成 schema v2 CSV" in msg:
+        return "设备 YAML 含无法安全转换为 schema v2 CSV 的结构"
+    if "多个同目录全局 YAML" in msg:
+        return "同一目录下存在多个全局 YAML 文件，请通过 --global-file 显式指定"
+    if "alias/anchor" in msg:
+        return "YAML 包含不允许的 alias/anchor 引用"
+    if "找不到显式指定的" in msg or isinstance(exc, FileNotFoundError):
+        return "显式指定的配置文件或输入文件不存在"
+    if isinstance(exc, PermissionError):
+        return "读取或写入目标文件/目录时权限不足"
+    if exc is not None and exc.__class__.__name__ in {"ScannerError", "ParserError", "YAMLError"}:
+        return "YAML 语法解析失败"
+    fallback_by_cat = {
+        "conversion": "单来源配置转换失败，请检查输入目录、YAML 或 CSV 格式",
+        "comparison": "多来源配置比较失败，请检查各比较来源目录或归档",
+        "sample-refresh": "准备比较样例目录软链接失败",
+        "feedback-invocation": "执行前全局配置或环境安全预检未通过",
+    }
+    return fallback_by_cat.get(category, "命令行操作未通过安全校验")
+
+
 def _bounded_parser_error(parser, exc=None, *, category="cli-operation"):
     """The CLI renders only an already bounded Feedback diagnostic."""
     if isinstance(exc, FeedbackError):
-        safe = FeedbackError(
+        has_msg = exc.message in _SAFE_FEEDBACK_MESSAGES
+        rendered = str(FeedbackError(
             exc.category, message=exc.message, published=exc.published,
             line=exc.line, column=exc.column, ordinal=exc.ordinal,
             serialized_bytes=exc.serialized_bytes, limit=exc.limit,
             expected_after_sha256=exc.expected_after_sha256,
-        )
-        parser.error(str(safe))
+        ))
+        if has_msg:
+            parser.error(rendered)
+        reason = json.dumps(_safe_human_reason(exc, exc.category), ensure_ascii=False)
+        parser.error(f"{rendered} reason={reason}")
     if isinstance(exc, DeploymentLockError):
-        parser.error("feedback-error category=deployment-lock published=false")
-    parser.error(f"feedback-error category={category} published=false")
+        reason = json.dumps(_safe_human_reason(exc, "deployment-lock"), ensure_ascii=False)
+        parser.error(f"feedback-error category=deployment-lock published=false reason={reason}")
+    reason = json.dumps(_safe_human_reason(exc, category), ensure_ascii=False)
+    parser.error(f"feedback-error category={category} published=false reason={reason}")
 
 
 def _implicit_global_authority(inputs):
@@ -4727,6 +4772,8 @@ def _planned_authority(args, plan, inputs, prepared_sample):
         ):
             return authority, plan.project, plan.sample
         return authority, None, None
+    if args.output or args.output_dir or args.compare:
+        return None, None, None
     if plan.project is not None:
         target = plan.project / "01-global.yaml"
         if not os.path.lexists(target):
@@ -5020,6 +5067,10 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
         else:
             output_dir.mkdir(parents=True, exist_ok=True)
 
+        if _global_writeback is not None:
+            allow_global_writeback = True
+        else:
+            allow_global_writeback = bool(args.global_config_path)
         print(f"比较模式    : {len(inputs)} 方")
         generated = []
         try:
@@ -5047,6 +5098,7 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
                     else:
                         generated_global = write_global_yaml(
                             destination, [], effective_global_config,
+                            update_global_config=allow_global_writeback,
                             global_writeback=_global_writeback,
                             source_scope=requested_type,
                             source_ref=str(source),
@@ -5060,6 +5112,7 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
                         global_config_path=effective_global_config,
                         environment_scope=requested_type,
                         global_writeback=_global_writeback,
+                        update_global_config=allow_global_writeback,
                     ))
             analysis = analyze_comparison(generated, labels)
             report, lifecycle = write_report(
@@ -5116,12 +5169,17 @@ def main(argv=None, _global_writeback=None, _prepared_inputs=None,
             single_output = str(
                 single_output_dir / f"{source_label(inputs[0])}.csv"
             )
+        if _global_writeback is not None:
+            allow_global_writeback = True
+        else:
+            allow_global_writeback = bool(args.global_config_path)
         convert_one(
             inputs[0] if inputs else None,
             single_output, args.format_path, effective_devices_config,
             global_config_path=effective_global_config,
             environment_scope=requested_type,
             global_writeback=_global_writeback,
+            update_global_config=allow_global_writeback,
         )
     except Exception as exc:
         _bounded_parser_error(parser, exc, category="conversion")

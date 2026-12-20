@@ -528,7 +528,12 @@ def _inspect_venvs_and_deps(http_root: Path, *, venv_roots: Sequence[Path] | Non
         if deps_mod is not None:
             rep = deps_mod.Report()
             try:
-                with unittest_like_home(cand.parent.parent):
+                venv_home = (
+                    cand.parent.parent.parent
+                    if len(cand.parts) >= 3 and cand.parts[-3:-1] == (".venvs", "http")
+                    else cand.parent.parent
+                )
+                with unittest_like_home(venv_home):
                     deps_mod.check_venv_target(table, t_name, rep, import_probe=False)
                 bad = [r for r in rep.targets.get(t_name, []) if r["status"] != "ok"]
                 if bad:
@@ -787,6 +792,7 @@ def inspect_health(
             "conflicts": [],
             "high_usage_subnets": [],
             "subnets": [],
+            "reservations_count": 0,
         }
     else:
         eff_leases_path = dhcp_lease_audit.DEFAULT_LEASES_PATH if leases_path is None else Path(leases_path)
@@ -798,6 +804,10 @@ def inspect_health(
             project_dir=target_proj,
             leases_path=eff_leases_path,
             authoritative=is_authoritative_dhcp,
+        )
+        raw_reservations = dhcp_pools_info.pop("reservations", None)
+        dhcp_pools_info["reservations_count"] = (
+            len(raw_reservations) if isinstance(raw_reservations, list) else 0
         )
         dhcp_pool_status = (
             "WARN"

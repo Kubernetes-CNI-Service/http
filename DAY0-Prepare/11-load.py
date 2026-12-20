@@ -1028,6 +1028,7 @@ class GlobalSettings:
     schema_version: int = GLOBAL_SCHEMA_VERSION
     http_port: int = 80
     http_address: str | None = None
+    http_addresses: tuple[str, ...] = ()
     yaml_file_policies: dict[str, dict[str, object]] | None = None
     fabricstudio_web_url: str | None = None
 
@@ -1047,6 +1048,8 @@ class GlobalSettings:
         """Apache binds only the explicitly declared HTTP authority."""
         if not self.http_enabled:
             return ()
+        if self.http_addresses:
+            return self.http_addresses
         if not self.http_address:
             raise LoadError("common.mgmt.http.address 必须显式指定独立的 HTTP 服务 IPv4")
         return (self.http_address,)
@@ -2286,15 +2289,18 @@ def load_global(
     except ValueError as exc:
         raise LoadError(str(exc)) from exc
     http_address = None
+    http_addresses: tuple[str, ...] = ()
     if http_enabled and "address" not in http:
         raise LoadError(
             "common.mgmt.http.address 必须显式指定独立的 HTTP 服务 IPv4"
         )
     if "address" in http:
         try:
-            http_address = validate_service_endpoint(
+            http_endpoint_obj = validate_service_endpoint(
                 http["address"], field="common.mgmt.http.address"
-            ).host
+            )
+            http_address = http_endpoint_obj.host
+            http_addresses = http_endpoint_obj.addresses
         except ValueError as exc:
             raise LoadError(str(exc)) from exc
     ztp_enabled = _enabled(ztp.get("status"), "common.mgmt.ztp.status")
@@ -2357,6 +2363,7 @@ def load_global(
         schema_version=schema_version,
         http_port=http_port,
         http_address=http_address,
+        http_addresses=http_addresses,
         yaml_file_policies=yaml_file_policies,
         fabricstudio_web_url=fabricstudio_web_url,
     )
@@ -10988,7 +10995,26 @@ def generate_configs(
         ])
     if mini_air:
         p2p_command.extend(["--mini", str(mini_devices_file)])
-    if selected_switch in {"all", "eth"}:
+    cumulus_types_present = bool(device_types & {"eth", "eth_spx", "spx", "air"})
+    ztp_disabled_for_ib_only = not dhcp_enabled
+    if ztp_disabled_for_ib_only and selected_project is not None and (selected_project / "01-global.yaml").is_file():
+        try:
+            gdoc_probe = _load_global_document(selected_project / "01-global.yaml")
+            z_raw = str(
+                ((((gdoc_probe or {}).get("common") or {}).get("mgmt") or {}).get("ztp") or {}).get("status") or ""
+            ).strip().casefold()
+            ztp_disabled_for_ib_only = z_raw in {"disabled", "false", "no", "off"}
+        except Exception:
+            ztp_disabled_for_ib_only = not dhcp_enabled
+    skip_cumulus_dot = (
+        not cumulus_types_present
+        and not dhcp_enabled
+        and ztp_disabled_for_ib_only
+        and not mini_air
+        and deployment_scope != "air"
+    )
+    run_eth_dot = selected_switch in {"all", "eth"} and not skip_cumulus_dot
+    if run_eth_dot:
         run(
             p2p_command, cwd=p2p_dir, dry_run=dry_run,
             **inherited_lock,
@@ -11224,7 +11250,7 @@ def generate_configs(
                 converter += ["--expect-p2p-sha256", expected_p2p]
             # Same predicate as the actual earlier DOT invocation, not an
             # inference from the names or types in the device CSV.
-            mixed = not dry_run and selected_project is not None and selected_switch in {"all", "eth"}
+            mixed = not dry_run and selected_project is not None and run_eth_dot
             if mixed:
                 selected = select_upload_p2p(selected_project)
                 try:
@@ -14915,6 +14941,69 @@ def _copy_project_inputs_into_diff_sandbox(src_proj: Path, dst_proj: Path) -> No
                 shutil.copy2(seed, p2p_rules_dst / seed.name)
 
 
+def _diff_inputs_unchanged_for_project(
+    project: Path,
+    *,
+    p2p_file: str | None = None,
+) -> bool:
+    """Return True when `current-release.json` exists and all bound input file SHA-256s match disk."""
+    rel_file = project / "99-output-ztp/current-release.json"
+    if not rel_file.is_file():
+        return False
+    try:
+        doc = json.loads(rel_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("input_digest_sha256"):
+        if doc.get("input_digest_sha256") != compute_project_input_digest(project, p2p_file=p2p_file):
+            return False
+    pub_inputs = doc.get("inputs")
+    if not isinstance(pub_inputs, dict):
+        return False
+    for req_k in ("global", "devices", "subnet", "p2p"):
+        if not pub_inputs.get(req_k):
+            return False
+    try:
+        if p2p_file:
+            sel_p2p = (project / str(p2p_file)).resolve(strict=True)
+        elif (project / "p2p.xlsx").is_file():
+            sel_p2p = (project / "p2p.xlsx").resolve(strict=True)
+        else:
+            sel_p2p = select_project_p2p_source(project, None).resolve(strict=True)
+        cur_core = {
+            "global": _sha256_path((project / "01-global.yaml").resolve(strict=True)),
+            "devices": _sha256_path((project / "02-devices_config.csv").resolve(strict=True)),
+            "subnet": _sha256_path((project / "02-dhcp-subnet_config.csv").resolve(strict=True)),
+            "p2p": _sha256_path(sel_p2p),
+        }
+        if "air_topology_policy" in pub_inputs:
+            cur_core["air_topology_policy"] = _sha256_path((project / "03-air-topology-policy.json").resolve(strict=True))
+        if "mini_air_devices" in pub_inputs:
+            cur_core["mini_air_devices"] = _sha256_path((project / "04-air-mini-devices.txt").resolve(strict=True))
+    except Exception:
+        return False
+    for k_chk, v_chk in cur_core.items():
+        if pub_inputs.get(k_chk) != v_chk:
+            return False
+    comps = doc.get("components")
+    if isinstance(comps, dict):
+        cum_comp = comps.get("cumulus")
+        if isinstance(cum_comp, dict):
+            sp_prov = cum_comp.get("splitter_provenance")
+            if isinstance(sp_prov, dict) and isinstance(sp_prov.get("splitter_sources"), dict):
+                sp_srcs = sp_prov["splitter_sources"]
+                for sk_field, r_rel in (
+                    ("inventory_sha256", "p2p-rules/01-inventory.log"),
+                    ("port_mapping_sha256", "p2p-rules/02-port-mapping.log"),
+                ):
+                    if sk_field in sp_srcs and (project / r_rel).is_file():
+                        if _sha256_path((project / r_rel).resolve()) != sp_srcs[sk_field]:
+                            return False
+    return True
+
+
 def _render_candidate_yamls_readonly(
     project: Path,
     *,
@@ -14923,6 +15012,8 @@ def _render_candidate_yamls_readonly(
     p2p_legacy_columns: bool = False,
 ) -> dict[str, Path]:
     """Render candidate `<hostname>.yaml` files inside a private `0700` temp sandbox (zero repo/project writes)."""
+    if _diff_inputs_unchanged_for_project(project):
+        return {}
     base_tmp = Path(os.environ.get("HTTP_TEST_OWNED_ROOT") or tempfile.gettempdir()).resolve()
     sbx_dir = Path(tempfile.mkdtemp(prefix="http-load-diff-", dir=str(base_tmp))).resolve()
     os.chmod(sbx_dir, 0o700)
@@ -14931,9 +15022,10 @@ def _render_candidate_yamls_readonly(
         sbx_proj = sbx_dir / "DAY0-Prepare" / project.name
         _copy_project_inputs_into_diff_sandbox(project, sbx_proj)
         (sbx_dir / "DAY0-Prepare/activate-project").symlink_to(project.name)
-        shutil.copytree((HTTP_ROOT / "tools").resolve(), sbx_dir / "tools")
+        _sbx_ignore = shutil.ignore_patterns("project-files", "__pycache__", "*.pyc")
+        shutil.copytree((HTTP_ROOT / "tools").resolve(), sbx_dir / "tools", symlinks=True, ignore=_sbx_ignore)
         (sbx_dir / "ztp").mkdir(parents=True, exist_ok=True)
-        shutil.copytree((ZTP_DIR / "tools").resolve(), sbx_dir / "ztp/tools")
+        shutil.copytree((ZTP_DIR / "tools").resolve(), sbx_dir / "ztp/tools", symlinks=True, ignore=_sbx_ignore)
 
         # Cumulus sandbox layout (regular script copies so Path(__file__).resolve() stays inside sbx_dir)
         cumulus_src = (ZTP_DIR / "config/cumulus").resolve()
@@ -15077,10 +15169,11 @@ def _render_candidate_yamls_readonly(
                             shutil.copy2(yf, rendered_files[yf.stem.casefold()])
 
         # Copy rendered files into a second temp holder or parse into memory before cleaning sbx_dir
+        _fast_yaml_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         parsed_by_host: dict[str, tuple[str, object]] = {}
         for h_key, y_path in rendered_files.items():
             raw_txt = y_path.read_text(encoding="utf-8")
-            parsed_by_host[h_key] = (raw_txt, yaml.load(raw_txt, Loader=yaml.SafeLoader))
+            parsed_by_host[h_key] = (raw_txt, yaml.load(raw_txt, Loader=_fast_yaml_loader))
         return parsed_by_host  # type: ignore[return-value]
     finally:
         shutil.rmtree(sbx_dir, ignore_errors=True)
@@ -15099,11 +15192,12 @@ def _locate_baseline_yaml(project: Path, hostname: str, dev_type: str) -> tuple[
             ZTP_DIR / "config/cumulus/latest_yaml" / f"{hostname}.yaml",
         ]
     )
+    _fast_yaml_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     for cand in candidates:
         if cand.is_file():
             try:
                 txt = cand.read_text(encoding="utf-8")
-                return txt, yaml.load(txt, Loader=yaml.SafeLoader)
+                return txt, yaml.load(txt, Loader=_fast_yaml_loader)
             except Exception:
                 continue
     return None
@@ -15155,13 +15249,6 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
             continue
         cand_by_key[_diff_scoped_key(dtype, str(row["hostname"]))] = row
 
-    rendered_map: dict[str, tuple[str, object]] = _render_candidate_yamls_readonly(  # type: ignore[assignment]
-        project,
-        deployment_scope=deployment_scope,
-        switch_scope=switch_scope,
-        p2p_legacy_columns=bool(getattr(args, "p2p_legacy_columns", False)),
-    )
-
     rel_file = project / "99-output-ztp/current-release.json"
     rel_doc: dict[str, object] | None = None
     if rel_file.is_file():
@@ -15171,6 +15258,13 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 rel_doc = loaded
         except Exception:
             rel_doc = None
+
+    rendered_map: dict[str, tuple[str, object]] = _render_candidate_yamls_readonly(  # type: ignore[assignment]
+        project,
+        deployment_scope=deployment_scope,
+        switch_scope=switch_scope,
+        p2p_legacy_columns=bool(getattr(args, "p2p_legacy_columns", False)),
+    )
 
     all_known_devices: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in csv_rows:
@@ -15213,7 +15307,7 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 continue
             baseline_by_key[_diff_scoped_key(dtype, hn)] = item
 
-    provisioned_evidence = _collect_provisioned_host_evidence(project, known_devices=all_known_devices)
+    provisioned_evidence: dict[tuple[str, str, str], str] | None = None
 
     added_devices: list[dict[str, object]] = []
     removed_devices: list[dict[str, object]] = []
@@ -15271,14 +15365,20 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                 continue
 
             cand_yaml_pair = rendered_map.get(str(row["hostname"]).casefold())
+            if cand_yaml_pair is None:
+                continue
             base_yaml_pair = _locate_baseline_yaml(project, str(row["hostname"]), str(row["type"]))
-            if cand_yaml_pair is None or base_yaml_pair is None:
+            if base_yaml_pair is None:
+                continue
+            if cand_yaml_pair[0] and base_yaml_pair[0] and cand_yaml_pair[0] == base_yaml_pair[0]:
                 continue
 
             changed_sections, vxlan_impact = _diff_nvue_yaml_sections(base_yaml_pair[1], cand_yaml_pair[1])
             if not changed_sections:
                 continue
 
+            if provisioned_evidence is None:
+                provisioned_evidence = _collect_provisioned_host_evidence(project, known_devices=all_known_devices)
             prov_src = provisioned_evidence.get(dkey)
             if prov_src is not None:
                 rec_drift: dict[str, object] = {
@@ -15305,12 +15405,47 @@ def run_load_diff(project: Path, args: argparse.Namespace) -> dict[str, object]:
                     "bond_mac_vxlan_impact": vxlan_impact,
                 })
 
+        baseline_raw_air_keys: set[tuple[str, str, str]] | None = None
+        rel_id_for_air = str(rel_doc.get("release_id") or "").strip()
+        for frozen_dev_cand in (
+            ([project / "99-output-ztp/generations" / rel_id_for_air / "inputs/devices"] if rel_id_for_air else [])
+            + [project / "99-output-ztp/current/inputs/devices"]
+        ):
+            if frozen_dev_cand.is_file():
+                try:
+                    frozen_rows = _dev_csv_mod.read_columns(frozen_dev_cand.resolve(strict=True))
+                    baseline_raw_air_keys = {
+                        _diff_scoped_key("air", str(fr["hostname"]))
+                        for fr in frozen_rows
+                        if str(fr["type"]).casefold() == "air"
+                    }
+                    break
+                except Exception:
+                    baseline_raw_air_keys = None
+        cand_has_manual_air = any(str(r["type"]).casefold() == "air" for r in csv_rows)
+        cur_dev_csv_sha = _sha256_path((project / "02-devices_config.csv").resolve())
+        pub_dev_csv_sha = str(((rel_doc.get("inputs") or {}) if isinstance(rel_doc.get("inputs"), dict) else {}).get("devices") or "")
+
         for dkey, old_item in sorted(baseline_by_key.items()):
             if dkey in cand_by_key:
                 continue
             old_mac = _normalized_mac(old_item.get("eth0_mac"))
             old_sn = str(old_item.get("sn") or "").strip().upper()
             old_type = str(old_item.get("type") or "eth").casefold()
+            old_hn = str(old_item.get("hostname") or "").strip()
+            if old_type == "air":
+                if baseline_raw_air_keys is not None:
+                    if dkey not in baseline_raw_air_keys:
+                        continue
+                elif (
+                    (pub_dev_csv_sha and pub_dev_csv_sha == cur_dev_csv_sha)
+                    or (not cand_has_manual_air and (
+                        old_hn.upper().startswith("AIR-")
+                        or bool((rel_doc.get("generated_inputs") or {}) if isinstance(rel_doc.get("generated_inputs"), dict) else False)
+                        or (project / "99-output-p2p/p2p-air.json").is_file()
+                    ))
+                ):
+                    continue
             removed_devices.append({
                 "hostname": old_item.get("hostname"),
                 "type": old_type,
@@ -17211,6 +17346,11 @@ def cli(argv: list[str] | None = None) -> int:
             verify_local_full_test_attestation(**({"validation_only": True} if validation_only else {}))
         return result
     except (LoadError, OSError, ValueError, RuntimeError) as exc:
+        if (
+            "--replace-device" in requested_argv
+            and "--json" in requested_argv
+        ):
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 

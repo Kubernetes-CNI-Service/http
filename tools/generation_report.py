@@ -51,7 +51,7 @@ RECORD_TYPE = "http-v3-public-key-generation-report"
 REPORT_NAME = "generation-report.json"
 PARENT_NAME = "current-release.json"
 REPORT_LIMIT = 64 * 1024
-PARENT_LIMIT = 1024 * 1024
+PARENT_LIMIT = 16 * 1024 * 1024
 ROLES = (("laptop", "laptop.pub"), ("management", "mgmt-server.pub"))
 PARENT_BASIS = (
     "project", "deployment_scope", "switch_scope", "dhcp_status", "inputs",
@@ -764,10 +764,17 @@ def main(argv: list[str] | None = None) -> int:
     except ModuleNotFoundError:
         import cli_args  # type: ignore[no-redef]
 
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    want_json = (
+        "--json" in raw_argv
+        and "-h" not in raw_argv
+        and "--help" not in raw_argv
+    )
+
     parser = cli_args.create_parser(description=__doc__)
     parser.add_argument(
-        "action", choices=("inspect",),
-        help="执行只读公钥发布报告校验动作。可选值：inspect。必填位置参数。约束：只读无副作用。",
+        "action", nargs="?", choices=("inspect",), default="inspect",
+        help="执行只读公钥发布报告校验动作。可选值：inspect。默认值：inspect。约束：只读无副作用。",
     )
     proj_group = parser.add_mutually_exclusive_group()
     proj_group.add_argument(
@@ -781,7 +788,29 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parents[1] / "ztp/config/publickey",
         help="指定已发布的公钥目录路径。取值格式：目录路径。默认值：<HTTP_ROOT>/ztp/config/publickey。约束：只读校验软链与指纹。",
     )
-    args = parser.parse_args(argv)
+
+    def _emit_error(reason: str) -> int:
+        if want_json:
+            print(json.dumps({
+                "error": f"generation report invalid: {reason}",
+                "ok": False,
+                "status": "error",
+            }, ensure_ascii=False, sort_keys=True))
+            return 2
+        parser.exit(2, f"generation report invalid: {reason}\n")
+
+    if want_json:
+        def _json_parser_error(message: str) -> None:
+            print(json.dumps({
+                "error": f"generation report invalid: {message}",
+                "ok": False,
+                "status": "error",
+            }, ensure_ascii=False, sort_keys=True))
+            raise SystemExit(2)
+
+        parser.error = _json_parser_error  # type: ignore[method-assign]
+
+    args = parser.parse_args(raw_argv)
     target_project = Path(args.project_dir).expanduser() if args.project_dir is not None else args.project
     if target_project is None:
         try:
@@ -793,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
                 caller_file=__file__, http_root=Path(__file__).resolve().parents[1],
             )
         except Exception as exc:
-            parser.exit(2, f"generation report invalid: {exc}\n")
+            return _emit_error(str(exc))
     try:
         # The CLI has no host role: it checks the report by its own shape.  The single management record
         # passes only while no laptop key is published; otherwise the two ordered records are required.
@@ -801,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
             target_project, published_dir=args.published_dir, laptop_key_optional=True,
         )
     except GenerationReportError as exc:
-        parser.exit(2, f"generation report invalid: {exc}\n")
+        return _emit_error(str(exc))
     if args.json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:

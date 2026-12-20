@@ -57,6 +57,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -843,7 +844,7 @@ def _normalize_single_unhealthy_record(raw_rec: object) -> tuple[str, dict[str, 
         id_status = "qualified" if computed_qualified else "unresolved"
 
     if id_status == "qualified":
-        rec_key = json.dumps([u_guid, u_port_id, p_guid, p_port_id], separators=(",", ":"))
+        rec_key = json.dumps(_sanitize_strict_json([u_guid, u_port_id, p_guid, p_port_id]), separators=(",", ":"), allow_nan=False)
     else:
         disc = {
             "u_guid": u_guid or str(raw_u_guid or ""),
@@ -861,7 +862,7 @@ def _normalize_single_unhealthy_record(raw_rec: object) -> tuple[str, dict[str, 
             "status_time": status_time,
         }
         rec_key = "unresolved:" + hashlib.sha256(
-            json.dumps(disc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            json.dumps(_sanitize_strict_json(disc), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         ).hexdigest()
 
     normalized: dict[str, object] = {
@@ -1173,9 +1174,24 @@ def summarize_ib_switch_unhealthy_ports(
     }
 
 
+def _sanitize_strict_json(obj):
+    """Recursively convert non-finite floats (NaN / +Inf / -Inf) to None for strict RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_strict_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_strict_json(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_strict_json(item) for item in obj]
+    return obj
+
+
 def _json_safe(value):
     """Ensure parsed snapshot structures round-trip deterministically as pure JSON."""
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if value is None or isinstance(value, (str, int, bool)):
         return value
     if isinstance(value, dict):
         return {
@@ -2663,7 +2679,7 @@ def _stage_status_document(document: dict, destination: Path, *, suffix: str = "
     temp_path = Path(temporary)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, ensure_ascii=False, indent=1)
+            json.dump(_sanitize_strict_json(document), handle, ensure_ascii=False, indent=1, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())

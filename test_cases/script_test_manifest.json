@@ -31,7 +31,10 @@
         "test_cases.test_device_selector_census",
         "test_cases.test_v3122_manual_slim",
         "test_cases.test_v3123_mk_exec_trace",
-        "test_cases.test_v3123_owner_drift_closure"
+        "test_cases.test_v3123_owner_drift_closure",
+        "test_cases.test_v3123_real_project_load_fixes",
+        "test_cases.test_v3123_real_project_monitor_scale_fixes",
+        "test_cases.test_v3123_real_project_bringup_ops_fixes"
       ]
     },
     {
@@ -6924,6 +6927,33 @@
       ],
       "tests": [
         "test_cases.test_v3123_owner_drift_closure"
+      ]
+    },
+    {
+      "id": "v3123_real_project_validation_workflow",
+      "members": [
+        "DAY0-Prepare/01-a-setup.py",
+        "DAY0-Prepare/11-load.py",
+        "tools/device_lifecycle.py",
+        "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
+        "ztp/config/cumulus/template/90-c2-generate_configs.py",
+        "tools/generation_report.py",
+        "monitor/generate-monitor-html.py",
+        "monitor/issue-tracker/switch-status.py",
+        "tools/lldp-analyze-tool/analyze_lldp.py",
+        "tools/topology_refresh.py",
+        "ztp/optimize/feedback.py",
+        "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
+        "infiniband/bringup/xdr-upgrade/upgrade.py",
+        "tools/http-doctor.py",
+        "tools/os-image-download.py",
+        "infra/deploy_infra.py"
+      ],
+      "tests": [
+        "test_cases.test_v3123_real_project_load_fixes",
+        "test_cases.test_v3123_real_project_monitor_scale_fixes",
+        "test_cases.test_v3123_real_project_bringup_ops_fixes"
       ]
     }
   ],

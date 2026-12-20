@@ -703,7 +703,7 @@ def parse_p2p_xlsx(path: Path) -> list:
                 rows.append(values)
             for header_index, row in enumerate(rows[:20]):
                 header = [re.sub(r"\s+", "", clean(value).casefold()) for value in row]
-                name_columns = [i for i, value in enumerate(header) if value == "name"]
+                name_columns = [i for i, value in enumerate(header) if value in {"name", "hostname"}]
                 if len(name_columns) < 2:
                     continue
                 left, right = name_columns[:2]
@@ -715,7 +715,7 @@ def parse_p2p_xlsx(path: Path) -> list:
                 for data in rows[header_index + 1:]:
                     if max(columns) < len(data):
                         values = tuple(clean(data[i]) for i in columns)
-                        if all(usable(value) for value in values):
+                        if all(usable(value) and value.casefold() != "empty" for value in values):
                             links.append(values)
                 break
     if not links:
@@ -816,10 +816,54 @@ def bind_bmc_attachments(plan: Plan, links: list) -> None:
 
 # ----------------------------------------------------------------- full plan
 
+def _read_project_or_legacy_public_keys(input_dir: Path) -> tuple:
+    """Read `<input_dir>/publickey/*.pub` when present; otherwise read project-root `*.pub` keys
+    (skipping 0-byte placeholders and respecting `.management-pubkeys`)."""
+    legacy_dir = input_dir / "publickey"
+    if legacy_dir.is_dir():
+        return host.read_public_keys(legacy_dir)
+    pub_files = sorted(input_dir.glob("*.pub"))
+    marker_path = input_dir / ".management-pubkeys"
+    if not pub_files and not marker_path.is_file():
+        return host.read_public_keys(legacy_dir)
+    managed_names: set[str] = set()
+    if marker_path.is_file():
+        try:
+            managed_names = {
+                line.strip()
+                for line in marker_path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+        except (OSError, UnicodeError) as exc:
+            return [], [], [f"无法读取 .management-pubkeys: {exc}"], []
+    names, lines, errors, warnings = [], [], [], []
+    for path in pub_files:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            errors.append(f"无法读取公钥 {path.name}: {exc}")
+            continue
+        entries = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        if not entries:
+            if raw_text == "" or path.name in managed_names:
+                continue
+            warnings.append(f"公钥文件 {path.name} 是空文件，已忽略")
+            continue
+        if any(not host.PUBLIC_KEY_RE.fullmatch(entry) for entry in entries):
+            errors.append(f"公钥 {path.name} 格式无效（只接受不带选项的 ssh 公钥行）")
+            continue
+        names.append(path.name)
+        lines.extend(entry for entry in entries if entry not in lines)
+    if not names and not errors:
+        warnings.append("项目目录下没有可用的非空 .pub 公钥；不会写入部署服务器公钥")
+    return names, lines, errors, warnings
+
+
 def build_plan(input_dir: Path) -> Plan:
     plan = Plan(input_dir)
     global_path, csv_path = input_dir / "01-global.yaml", input_dir / "ib.csv"
     policy_parts = {}
+    document = None
     for path in (global_path, csv_path):
         if not path.is_file():
             plan.errors.append(f"缺少输入文件 {path.name}（{path}）")
@@ -830,14 +874,16 @@ def build_plan(input_dir: Path) -> Plan:
             plan.dns, plan.ntp, plan.timezone, errors, warnings = host.infra_settings(document)
             plan.errors.extend(errors)
             plan.warnings.extend(warnings)
-            parse_image_server(document, plan)
         except UfmError as exc:
             plan.errors.append(str(exc))
             policy = None
+            document = None
         if policy is not None:
             policy_parts = parse_policy(policy, plan)
     if csv_path.is_file():
         load_csv(csv_path, plan)
+    if document is not None:
+        parse_image_server(document, plan)
     assign_roles(plan)
     if policy_parts and plan.source_ufm_count in (1, 2):
         check_addresses(plan, policy_parts)
@@ -851,7 +897,7 @@ def build_plan(input_dir: Path) -> Plan:
             bind_ha_links(plan, links)
         except UfmError as exc:
             plan.errors.append(str(exc))
-    plan.public_keys, plan.key_lines, errors, warnings = host.read_public_keys(input_dir / "publickey")
+    plan.public_keys, plan.key_lines, errors, warnings = _read_project_or_legacy_public_keys(input_dir)
     plan.errors.extend(errors)
     plan.warnings.extend(warnings)
     return plan
@@ -865,15 +911,40 @@ def parse_image_server(document: object, plan: Plan) -> None:
     if not isinstance(http, dict):
         plan.warnings.append("common.mgmt.http 未配置；upgrade 无法确定镜像下载地址")
         return
-    address, port = clean(http.get("address")), clean(http.get("port") or "80")
+    raw_address = http.get("address")
+    raw_port = http.get("port")
+    port = clean(raw_port if raw_port is not None else "80")
     try:
-        ipaddress.IPv4Address(address)
-        if not 1 <= int(port) <= 65535:
+        if isinstance(raw_port, bool) or not 1 <= int(port) <= 65535:
             raise ValueError(port)
+        port_num = int(port)
+        if isinstance(raw_address, list):
+            if not raw_address:
+                raise ValueError("empty address list")
+            valid_addrs: list[ipaddress.IPv4Address] = []
+            for item in raw_address:
+                if not isinstance(item, str):
+                    raise ValueError(item)
+                valid_addrs.append(ipaddress.IPv4Address(clean(item)))
+        elif isinstance(raw_address, str):
+            valid_addrs = [ipaddress.IPv4Address(clean(raw_address))]
+        else:
+            raise ValueError(raw_address)
     except ValueError:
-        plan.errors.append(f"common.mgmt.http 的 address/port 无效: {address!r}:{port!r}")
+        disp_addr = raw_address if isinstance(raw_address, list) else clean(raw_address)
+        plan.errors.append(f"common.mgmt.http 的 address/port 无效: {disp_addr!r}:{port!r}")
         return
-    plan.image_server = f"http://{address}:{int(port)}"
+    ufm_nets: list[ipaddress.IPv4Network] = []
+    for node in plan.nodes:
+        try:
+            ufm_nets.append(ipaddress.IPv4Interface(node.interface).network)
+        except ValueError:
+            pass
+    chosen = next(
+        (addr for addr in valid_addrs if any(addr in net for net in ufm_nets)),
+        valid_addrs[0],
+    )
+    plan.image_server = f"http://{chosen}:{port_num}"
 
 
 def assign_roles(plan: Plan) -> None:
@@ -6342,9 +6413,48 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     config_upgrade.add_argument("--wait-initial", type=int, default=600, help="启动升级后首次探测前等待秒数。取值格式：非负整数 <= wait-max。默认值：600。约束：配合升级轮询。")
     config_upgrade.add_argument("--wait-interval", type=int, default=30, help="升级期间状态探测间隔秒数。取值格式：正整数 >= 1。默认值：30。约束：配合升级轮询。")
     config_upgrade.add_argument("--wait-max", type=int, default=2400, help="从启动升级算起的最大等待秒数。取值格式：整数 60~14400。默认值：2400。约束：超时判失败。")
-    args = parser.parse_args(argv)
-    if args.command is None:
-        args = parser.parse_args(argv + ["check"])
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
+    head_scan = eff_argv[:eff_argv.index("--")] if "--" in eff_argv else eff_argv
+    tail_scan = eff_argv[eff_argv.index("--"):] if "--" in eff_argv else []
+    if "-h" not in head_scan and "--help" not in head_scan:
+        top_value_opts = {"--project-dir", "--input-dir"}
+        sub_value_opts = {
+            "--devices", "--node", "--ufm-user", "--eth-user", "--connect-timeout",
+            "--oob-spines", "--direct-access", "--refresh-host-key", "--credentials-fd",
+            "--ipmi-user", "--ipmi-channel", "--wait-initial", "--wait-interval", "--wait-max",
+        }
+        top_tokens: list[str] = []
+        rest_tokens: list[str] = []
+        has_subcommand = False
+        idx = 0
+        while idx < len(head_scan):
+            tok = head_scan[idx]
+            if tok in top_value_opts:
+                top_tokens.append(tok)
+                if idx + 1 < len(head_scan):
+                    top_tokens.append(head_scan[idx + 1])
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if any(tok.startswith(opt + "=") for opt in top_value_opts):
+                top_tokens.append(tok)
+                idx += 1
+                continue
+            rest_tokens.append(tok)
+            if tok in sub_value_opts:
+                if idx + 1 < len(head_scan):
+                    rest_tokens.append(head_scan[idx + 1])
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if not tok.startswith("-"):
+                has_subcommand = True
+            idx += 1
+        if not has_subcommand:
+            eff_argv = [*top_tokens, "check", *rest_tokens, *tail_scan]
+    args = parser.parse_args(eff_argv)
     used_legacy_node = getattr(args, "legacy_node", None) is not None
     raw_selector = args.legacy_node if used_legacy_node else getattr(args, "devices", None)
     if raw_selector is not None and not str(raw_selector).strip():

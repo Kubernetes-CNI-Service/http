@@ -31,6 +31,7 @@ import importlib
 from importlib import metadata
 import json
 import os
+import shutil
 import stat
 from pathlib import Path
 import secrets
@@ -974,6 +975,13 @@ def _compare_nvl_subset(subset_path: Path, master_path: Path) -> list:
     return diffs
 
 
+def _emit_json_error(args, stdout, message: str) -> None:
+    if getattr(args, "json", False):
+        stream = sys.stdout if stdout is None else stdout
+        print(json.dumps({"ok": False, "error": message}, ensure_ascii=False, sort_keys=True),
+              file=stream, flush=True)
+
+
 def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_factory=None, sysfs_root=Path("/sys"),
          link_run=None, timings=None, home=None, presented_connector=None, stdout=None, _identity_project=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1048,9 +1056,12 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
                 project = active_project_dir(REPOSITORY)
     except (ActiveProjectPointerError, ValueError) as error:
         print(f"ERROR: {error}", file=out)
+        _emit_json_error(args, stdout, str(error))
         return EXIT_BAD_INPUT
     if project is None:
-        print("ERROR: no active project; run setup or use --project / --project-dir", file=out)
+        msg_no_proj = "no active project; run setup or use --project / --project-dir"
+        print(f"ERROR: {msg_no_proj}", file=out)
+        _emit_json_error(args, stdout, msg_no_proj)
         return EXIT_BAD_INPUT
     args.project = str(project)
     try:
@@ -1122,22 +1133,30 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
                                                      if item.hostname in chosen))
         document = load_global_text(global_text)
     except SelectorError as error:          # a ValueError: caught first, so its own reason is printed
-        print(f"ERROR: {error} (inventory {paths.csv_path})", file=out)
+        msg = f"{error} (inventory {paths.csv_path})"
+        print(f"ERROR: {msg}", file=out)
+        _emit_json_error(args, stdout, msg)
         return EXIT_BAD_INPUT
-    except (ValueError, UnicodeError, yaml.YAMLError):
-        print(f"ERROR: invalid project inputs: {paths.csv_path}; {paths.global_path}", file=out)
+    except (ValueError, UnicodeError, yaml.YAMLError) as error:
+        msg = f"invalid project inputs: {paths.csv_path}; {paths.global_path}"
+        print(f"ERROR: {msg}", file=out)
+        _emit_json_error(args, stdout, f"{msg}: {error}")
         return EXIT_BAD_INPUT
     if clashes:
-        print("ERROR: duplicate short host names: " + "; ".join(f"{key}: {', '.join(names)}"
-                                                               for key, names in clashes.items()), file=out)
+        msg = "duplicate short host names: " + "; ".join(f"{key}: {', '.join(names)}"
+                                                         for key, names in clashes.items())
+        print("ERROR: " + msg, file=out)
+        _emit_json_error(args, stdout, msg)
         return EXIT_BAD_INPUT
     endpoints, listed = [], False
     policy_document = document
     if args.method in ("http", "push"):     # push: the same server addresses decide the link
         try:
             endpoints, listed = _http_endpoints(document)
-        except ValueError:
-            print(f"ERROR: invalid HTTP service configuration: {paths.global_path}", file=out)
+        except ValueError as error:
+            msg = f"invalid HTTP service configuration ({paths.global_path}): {error}"
+            print(f"ERROR: {msg}", file=out)
+            _emit_json_error(args, stdout, msg)
             return EXIT_BAD_INPUT
         if listed and args.method == "http":   # the v1 policy reader takes one address: build URLs with the first
             policy_document = copy.deepcopy(document)
@@ -1145,8 +1164,10 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
     try:
         policy = normalize_upgrade(policy_document, selected=selected, method="local" if args.method == "push" else
                                    args.method, package_dir=args.package_dir, family=family)
-    except ValueError:
-        print(f"ERROR: invalid upgrade configuration: {paths.global_path}", file=out)
+    except ValueError as error:
+        msg = f"invalid upgrade configuration ({paths.global_path}): {error}"
+        print(f"ERROR: {msg}", file=out)
+        _emit_json_error(args, stdout, msg)
         return EXIT_BAD_INPUT
     devices = list(snapshot.devices)
     names = [device.hostname for device in devices]
@@ -1164,45 +1185,70 @@ def _run(argv=None, *, out=sys.stderr, password_reader=getpass.getpass, ops_fact
             return EXIT_BAD_INPUT
         target = devices[names.index(chosen[0])]
 
+    has_ip_cmd = link_run is not None or shutil.which("ip") is not None
     kwargs = {} if link_run is None else {"run": link_run}
     addresses = [device.address for device in devices]
     services, service_issues, origins = {}, {}, {}
     if args.method == "http":               # each switch: the HTTP address on its own network, or fail closed
-        services = fleet_link.resolve_services(addresses, [endpoint.host for endpoint in endpoints], **kwargs)
-        origin_of = {endpoint.host: endpoint.origin for endpoint in endpoints}
-        for device in devices:
-            service = services[device.address]
-            if service.address:
-                origins[device.hostname] = origin_of[service.address]
-            else:
-                service_issues[device.hostname] = (
-                    f"{service.reason}: {device.hostname} egress {service.device or '-'}"
-                    + (f" ({', '.join(service.candidates)})" if service.candidates else ""))
-        decision = fleet_link.detect(addresses, [endpoint.host for endpoint in endpoints], sysfs_root=sysfs_root,
-                                     override=args.server_link, services=services, **kwargs)
+        if has_ip_cmd:
+            services = fleet_link.resolve_services(addresses, [endpoint.host for endpoint in endpoints], **kwargs)
+            origin_of = {endpoint.host: endpoint.origin for endpoint in endpoints}
+            for device in devices:
+                service = services[device.address]
+                if service.address:
+                    origins[device.hostname] = origin_of[service.address]
+                else:
+                    service_issues[device.hostname] = (
+                        f"{service.reason}: {device.hostname} egress {service.device or '-'}"
+                        + (f" ({', '.join(service.candidates)})" if service.candidates else ""))
+        elif args.upgrade:
+            for device in devices:
+                services[device.address] = fleet_link.Service(device.address, reason=fleet_link.NO_ROUTE)
+                service_issues[device.hostname] = f"{fleet_link.NO_ROUTE}: {device.hostname} egress -"
+        elif len(endpoints) == 1:
+            for device in devices:
+                origins[device.hostname] = endpoints[0].origin
+        decision = (
+            fleet_link.detect(addresses, [endpoint.host for endpoint in endpoints], sysfs_root=sysfs_root,
+                              override=args.server_link, services=services, **kwargs)
+            if has_ip_cmd or args.server_link is not None
+            else fleet_link.decide(None, source="unknown")
+        )
     elif args.method == "push":
-        decision = fleet_link.detect(addresses, [endpoint.host for endpoint in endpoints], sysfs_root=sysfs_root,
-                                     override=args.server_link, **kwargs)
+        decision = (
+            fleet_link.detect(addresses, [endpoint.host for endpoint in endpoints], sysfs_root=sysfs_root,
+                              override=args.server_link, **kwargs)
+            if has_ip_cmd or args.server_link is not None
+            else fleet_link.decide(None, source="unknown")
+        )
     else:
-        decision = fleet_link.detect(addresses, str(args.mgmt_server), sysfs_root=sysfs_root,
-                                     override=args.server_link, **kwargs)
+        decision = (
+            fleet_link.detect(addresses, str(args.mgmt_server), sysfs_root=sysfs_root,
+                              override=args.server_link, **kwargs)
+            if has_ip_cmd or args.server_link is not None
+            else fleet_link.decide(None, source="unknown")
+        )
     print(decision.line(), file=out)
     if method_ignored:
         print("--method ignored with --push", file=out)
     for warning in decision.warnings:
         print("[LINK] WARN " + warning, file=out)
     if args.method == "http":
-        uses = {}
-        for device in devices:
-            service = services[device.address]
-            if service.address:
-                key = (service.device, service.address)
-                uses[key] = uses.get(key, 0) + 1
-        listing = " · ".join(f"{egress} {address} {count} switch(es)"
-                             for (egress, address), count in sorted(uses.items()))
-        print("[HTTP] " + (listing or "no switch has an HTTP address on its network"), file=out)
-        for hostname, reason in service_issues.items():
-            print(f"[HTTP] WARN {reason}; this switch fails closed and nothing is written to it", file=out)
+        if not has_ip_cmd and not args.upgrade:
+            configured_hosts = ", ".join(endpoint.host for endpoint in endpoints)
+            print(f"[HTTP] local route probe skipped (ip unavailable); configured HTTP {configured_hosts}", file=out)
+        else:
+            uses = {}
+            for device in devices:
+                service = services[device.address]
+                if service.address:
+                    key = (service.device, service.address)
+                    uses[key] = uses.get(key, 0) + 1
+            listing = " · ".join(f"{egress} {address} {count} switch(es)"
+                                 for (egress, address), count in sorted(uses.items()))
+            print("[HTTP] " + (listing or "no switch has an HTTP address on its network"), file=out)
+            for hostname, reason in service_issues.items():
+                print(f"[HTTP] WARN {reason}; this switch fails closed and nothing is written to it", file=out)
 
     p2p = Path(args.p2p) if args.p2p else Path(paths.project or ENTRY.parent) / "p2p.xlsx"
     if p2p.is_file():

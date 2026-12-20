@@ -419,7 +419,10 @@
         "test_cases.test_v3123_csv_ext_any_column",
         "test_cases.test_v3123_consistency_and_id_guard",
         "test_cases.test_v3123_device_replace_rma",
-        "test_cases.test_v3123_fb11_hardening"
+        "test_cases.test_v3123_fb11_hardening",
+        "test_cases.test_v3123_real_project_load_fixes",
+        "test_cases.test_v3123_real_project_monitor_scale_fixes",
+        "test_cases.test_v3123_real_project_bringup_ops_fixes"
       ]
     },
     {

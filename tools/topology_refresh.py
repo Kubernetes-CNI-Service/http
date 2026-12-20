@@ -744,13 +744,78 @@ def _evaluate_config_drift(
                 cur_profs: dict[str, dict[str, str]] = {}
                 for entry in split_doc.get("profiles", []):
                     if isinstance(entry, dict) and entry.get("device") and entry.get("parent") and entry.get("profile"):
-                        cur_profs.setdefault(str(entry["device"]).casefold(), {})[str(entry["parent"])] = str(entry["profile"])
+                        dev_key = str(entry["device"]).strip().rstrip(".").casefold()
+                        parent_key = str(entry["parent"]).strip().casefold()
+                        prof_val = str(entry["profile"]).strip().casefold()
+                        cur_profs.setdefault(dev_key, {})[parent_key] = prof_val
+
+                def _resolve_cur_splitter_profile(raw_host_key: object) -> dict[str, str]:
+                    raw_fold = str(raw_host_key or "").strip().rstrip(".").casefold()
+                    if not raw_fold:
+                        return {}
+                    cands: set[str] = {raw_fold, device_identity.short_key(raw_fold)}
+                    for item in list(cands):
+                        if item.startswith("air-"):
+                            stripped = item[len("air-"):]
+                            if stripped:
+                                cands.add(stripped)
+                                cands.add(device_identity.short_key(stripped))
+                    alias_cands: set[str] = set()
+                    for seed in list(cands):
+                        for mapping in (
+                            ctx.aliases.alias_to_canonical,
+                            ctx.aliases.generator_to_canonical,
+                            ctx.aliases.canonical_to_generator,
+                            ctx.aliases.generator_to_alias,
+                        ):
+                            mapped = mapping.get(seed)
+                            if mapped:
+                                mf = str(mapped).strip().rstrip(".").casefold()
+                                alias_cands.add(mf)
+                                alias_cands.add(device_identity.short_key(mf))
+                        for alt in ctx.aliases.canonical_to_aliases.get(seed, ()):
+                            af = str(alt).strip().rstrip(".").casefold()
+                            alias_cands.add(af)
+                            alias_cands.add(device_identity.short_key(af))
+                    cands.update(alias_cands)
+                    for item in list(cands):
+                        if item.startswith("air-"):
+                            stripped = item[len("air-"):]
+                            if stripped:
+                                cands.add(stripped)
+                                cands.add(device_identity.short_key(stripped))
+                    cands.discard("")
+                    for cand in cands:
+                        if cand in cur_profs:
+                            return cur_profs[cand]
+                    matched_keys = [
+                        k for k in cur_profs
+                        if any(
+                            device_identity.short_key(k) == cand
+                            or k.endswith("-" + cand)
+                            or device_identity.short_key(k).endswith("-" + cand)
+                            for cand in cands
+                        )
+                    ]
+                    if len(matched_keys) == 1:
+                        return cur_profs[matched_keys[0]]
+                    if len(matched_keys) > 1:
+                        first_prof = cur_profs[matched_keys[0]]
+                        if all(cur_profs[mk] == first_prof for mk in matched_keys[1:]):
+                            return first_prof
+                    return {}
+
                 for host_key, exp_map in sp_prov["generator_profiles"].items():
-                    if cur_profs.get(str(host_key).casefold(), {}) != exp_map:
+                    norm_exp = (
+                        {str(pk).strip().casefold(): str(pv).strip().casefold() for pk, pv in exp_map.items()}
+                        if isinstance(exp_map, Mapping)
+                        else exp_map
+                    )
+                    if _resolve_cur_splitter_profile(host_key) != norm_exp:
                         if "p2p_switch_config_inputs_changed" not in reasons:
                             reasons.append("p2p_switch_config_inputs_changed")
                         break
-            except Exception:
+            except (OSError, UnicodeError, ValueError, KeyError, TypeError):
                 pass
 
     drift_detected = bool(reasons)
@@ -1033,9 +1098,17 @@ def _refresh_monitor_html(
         if (nvl_mon / "nvsw-status").is_dir() or not (nvl_mon / "nvl-status").is_dir()
         else nvl_mon / "nvl-status"
     )
-    overrides = {
-        "GLOBAL_FILE": project_dir / "01-global.yaml",
-        "DEVICES_CSV": project_dir / "02-devices_config.csv",
+    dev_csv = project_dir / "02-devices_config.csv"
+    ib_csv = (project_dir / "ib.csv") if (project_dir / "ib.csv").is_file() else dev_csv
+    global_yaml = project_dir / "01-global.yaml"
+    overrides: dict[str, object] = {
+        "BASE_DIR": mon_out_root,
+        "GLOBAL_FILE": global_yaml,
+        "DEVICES_CSV": dev_csv,
+        "ETH_LOG": dev_csv,
+        "IB_LOG": ib_csv,
+        "NV_LOG": dev_csv,
+        "ACTIVE_AIR_JSON": project_dir / "99-output-p2p/p2p-air.json",
         "P2P_OUTPUT_DIR": project_dir / "99-output-p2p",
         "P2P_INPUT_LINK": project_dir / "p2p.xlsx",
         "ZTP_STATUS_DIR": project_dir / "99-output-ztp",
@@ -1063,6 +1136,8 @@ def _refresh_monitor_html(
         "LOG_FILE": mon_out_root / "generate-monitor.log",
         "GENERATION_LOCK": mon_out_root / ".generate-monitor-html.lock",
     }
+    if hasattr(html_mod, "load_display_timezone"):
+        overrides["DISPLAY_TZ"] = html_mod.load_display_timezone(global_yaml)
     saved: dict[str, object] = {}
     for attr, val in overrides.items():
         if hasattr(html_mod, attr):

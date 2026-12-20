@@ -24,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -173,8 +174,10 @@ ETH_LOG      = DEVICES_CSV
 IB_LOG       = BASE_DIR.parent / "infiniband/monitor/ib.csv"
 NV_LOG       = DEVICES_CSV
 
-def load_display_timezone(path: Path = GLOBAL_FILE):
+def load_display_timezone(path: Optional[Path] = None):
     """Read the active project's display timezone with a safe local fallback."""
+    if path is None:
+        path = GLOBAL_FILE
     timezone_name = os.environ.get("MONITOR_TIMEZONE", "").strip()
     if not timezone_name and path.is_file():
         try:
@@ -340,8 +343,10 @@ def rotate_own_log() -> None:
 
 
 @contextmanager
-def generation_lock(path: Path = GENERATION_LOCK):
+def generation_lock(path: Optional[Path] = None):
     """Serialize all readers/builders that publish the shared monitor page."""
+    if path is None:
+        path = GENERATION_LOCK
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = (
         os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
@@ -449,8 +454,10 @@ def _in_selected_air_targets(hostname: str, selected_inventory) -> bool:
     return any(short_key(item) == skey for item in selected_inventory.air_targets)
 
 
-def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
+def load_ztp_inventory(path: Optional[Path] = None) -> dict[str, dict[str, str]]:
     """Return current type/template metadata used to enrich older ZTP reports."""
+    if path is None:
+        path = DEVICES_CSV
     selected_inventory = committed_mini_inventory(path)
     paths = [selected_inventory.effective_path if selected_inventory is not None else path]
     try:
@@ -516,7 +523,7 @@ def load_ztp_inventory(path: Path = DEVICES_CSV) -> dict[str, dict[str, str]]:
         return {}
 
 
-def load_dynamic_air_inventory(path: Path = DEVICES_CSV) -> list[dict[str, str]]:
+def load_dynamic_air_inventory(path: Optional[Path] = None) -> list[dict[str, str]]:
     """Return AIR-only topology devices, including unresolved DHCP clients.
 
     These devices intentionally do not exist in the static project inventory
@@ -524,6 +531,8 @@ def load_dynamic_air_inventory(path: Path = DEVICES_CSV) -> list[dict[str, str]]
     identity so it can render an explicit Missing placeholder before a DHCP
     lease (and therefore an SSH target) is available.
     """
+    if path is None:
+        path = DEVICES_CSV
     selected_inventory = committed_mini_inventory(path)
     try:
         active_source = None
@@ -585,10 +594,14 @@ def _load_ztp_watch_state(directory: Path, *, projects: list[str], scope: str) -
 
 
 def load_ztp_status(
-    directory: Path = ZTP_STATUS_DIR, inventory: Path = DEVICES_CSV,
+    directory: Optional[Path] = None, inventory: Optional[Path] = None,
     scope: str = "all",
 ) -> dict:
     """分别读取 AIR 与 Production 的最新结构化报告并合并设备。"""
+    if directory is None:
+        directory = ZTP_STATUS_DIR
+    if inventory is None:
+        inventory = DEVICES_CSV
     selected_inventory = committed_mini_inventory(inventory)
     if not directory.is_dir():
         return {"available": False, "source": "（无数据）", "generated_at": "—",
@@ -3352,13 +3365,24 @@ def transceiver_reading_for_interface(
     return temps_by_host[host_key].get(module)
 
 
+def _is_neg_inf_dbm(raw_val: str) -> bool:
+    return bool(re.search(r"(?:/\s*)?-\s*inf\s*dBm\b", raw_val.strip(), re.IGNORECASE))
+
+
 def _extract_dbm_value(raw_val: str) -> Optional[float]:
-    m = re.search(r"(?:/\s*)?([-+]?(?:\d+(?:\.\d+)?|inf))\s*dBm\b", raw_val.strip(), re.IGNORECASE)
-    return float(m.group(1)) if m else None
+    m = re.search(r"(?:/\s*)?([-+]?(?:\d+(?:\.\d+)?|inf|nan))\s*dBm\b", raw_val.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val if math.isfinite(val) else None
 
 
 def _empty_lane() -> dict[str, object]:
-    return {"rx_dbm": None, "rx_high": None, "rx_low": None, "tx_dbm": None, "tx_high": None, "tx_low": None, "rx_los": False}
+    return {
+        "rx_dbm": None, "rx_high": None, "rx_low": None,
+        "tx_dbm": None, "tx_high": None, "tx_low": None,
+        "rx_los": False, "rx_no_light": False, "tx_no_light": False,
+    }
 
 
 def parse_transceiver_signals(text: str) -> dict[str, dict[str, object]]:
@@ -3409,8 +3433,12 @@ def parse_transceiver_signals(text: str) -> dict[str, dict[str, object]]:
         if ind <= 4 and cur_ch is None:
             if k in {"status", "diagnostics-status", "cable-type"}:
                 cur_mod[k.replace("-", "_")] = v
-            if (m_fc := re.match(r"^ch(?:annel)?[-_]?(\d+)[-_](rx|tx)[-_]power$", k)) and (dbm := _extract_dbm_value(v)) is not None:
-                cur_mod["channels"].setdefault(int(m_fc.group(1)), _empty_lane())[f"{m_fc.group(2)}_dbm"] = dbm  # type: ignore[index]
+            if m_fc := re.match(r"^ch(?:annel)?[-_]?(\d+)[-_](rx|tx)[-_]power$", k):
+                lane = cur_mod["channels"].setdefault(int(m_fc.group(1)), _empty_lane())  # type: ignore[index]
+                if (dbm := _extract_dbm_value(v)) is not None:
+                    lane[f"{m_fc.group(2)}_dbm"] = dbm
+                elif _is_neg_inf_dbm(v):
+                    lane[f"{m_fc.group(2)}_no_light"] = True
             if (m_ft := re.match(r"^(rx|tx)[-_]power[-_](high|low)[-_](warn|alarm)[-_]thresh(?:old)?$", k)) and (dbm := _extract_dbm_value(v)) is not None:
                 sk = f"{m_ft.group(1)}_{m_ft.group(2)}"
                 if m_ft.group(3) == "warn" or mod_defaults.get(sk) is None:
@@ -3418,6 +3446,8 @@ def parse_transceiver_signals(text: str) -> dict[str, dict[str, object]]:
         elif cur_ch is not None:
             if k == "rx-los" and v.casefold() == "true":
                 cur_ch["rx_los"] = True
+            elif cur_dir in {"rx", "tx"} and k == "power" and _is_neg_inf_dbm(v):
+                cur_ch[f"{cur_dir}_no_light"] = True
             elif cur_dir in {"rx", "tx"} and (dbm := _extract_dbm_value(v)) is not None:
                 if k == "power":
                     cur_ch[f"{cur_dir}_dbm"] = dbm
@@ -3469,18 +3499,29 @@ def evaluate_interface_signal(
     selected = _select_interface_channels(interface, channels, sibling_ports) if channels else []
     if not selected:
         return "?", "sig-unk", "Optical module missing channel DOM readings"
-    fmt = lambda v: "n/a" if v is None else ("-inf" if float(v) == float("-inf") else f"{float(v):.2f}")
+    def _fmt_dbm(v: object, zero_light: bool) -> str:
+        if v is None:
+            return "-inf" if zero_light else "n/a"
+        fv = float(v)
+        if not math.isfinite(fv):
+            return "-inf" if fv < 0 else "n/a"
+        return f"{fv:.2f}"
+
     tip_parts, has_high, has_low, incomplete = [], False, False, False
     connected = str(raw_state or "").strip().casefold() in {"up", "active", "linkup", "init", "armed"}
     for ch_num, ch in selected:
         rx_v, tx_v, rx_hi, rx_lo, tx_hi, tx_lo = ch.get("rx_dbm"), ch.get("tx_dbm"), ch.get("rx_high"), ch.get("rx_low"), ch.get("tx_high"), ch.get("tx_low")
-        tip_parts.append(f"Ch{ch_num}: RX {fmt(rx_v)} / TX {fmt(tx_v)} dBm")
-        if any(x is None for x in (rx_v, tx_v, rx_hi, rx_lo, tx_hi, tx_lo)):
+        rx_zero = bool(ch.get("rx_no_light")) or (rx_v is not None and float(rx_v) == float("-inf"))
+        tx_zero = bool(ch.get("tx_no_light")) or (tx_v is not None and float(tx_v) == float("-inf"))
+        rx_fin = float(rx_v) if (rx_v is not None and math.isfinite(float(rx_v))) else None
+        tx_fin = float(tx_v) if (tx_v is not None and math.isfinite(float(tx_v))) else None
+        tip_parts.append(f"Ch{ch_num}: RX {_fmt_dbm(rx_fin, rx_zero)} / TX {_fmt_dbm(tx_fin, tx_zero)} dBm")
+        if (rx_fin is None and not rx_zero) or (tx_fin is None and not tx_zero) or any(x is None for x in (rx_hi, rx_lo, tx_hi, tx_lo)):
             incomplete = True
-            has_high = has_high or bool(rx_v is not None and rx_hi is not None and float(rx_v) > float(rx_hi)) or bool(tx_v is not None and tx_hi is not None and float(tx_v) > float(tx_hi))
+            has_high = has_high or bool(rx_fin is not None and rx_hi is not None and rx_fin > float(rx_hi)) or bool(tx_fin is not None and tx_hi is not None and tx_fin > float(tx_hi))
         else:
-            has_high = has_high or float(rx_v) > float(rx_hi) or float(tx_v) > float(tx_hi)
-            has_low = has_low or float(rx_v) < float(rx_lo) or float(tx_v) < float(tx_lo)
+            has_high = has_high or bool(rx_fin is not None and rx_fin > float(rx_hi)) or bool(tx_fin is not None and tx_fin > float(tx_hi))
+            has_low = has_low or rx_zero or tx_zero or bool(rx_fin is not None and rx_fin < float(rx_lo)) or bool(tx_fin is not None and tx_fin < float(tx_lo))
     tooltip = "; ".join(tip_parts)
     if has_high and has_low and connected:
         return "H/L", "sig-bad", tooltip
@@ -5618,12 +5659,14 @@ def _target_text(value: object) -> str:
     return str(value).strip() if isinstance(value, (str, int, float)) and str(value).strip() else ""
 
 
-def load_version_targets(path: Path = GLOBAL_FILE) -> dict[str, dict[str, object]]:
+def load_version_targets(path: Optional[Path] = None) -> dict[str, dict[str, object]]:
     """各族各组件的目标版本：{"eth"|"ib"|"nvl"|"ufm": {"sw"|"bios"|"ssd"|"cpld": 值}}。
 
     CPLD 目标是 burn 文件名里每次出现的 CPLD<id>_REV<rev> 段，保原顺序与重复，
     第 i 段对应 CPLD<i>。读不到的字段只让对应组件没有目标，不影响别的族和整页。
     """
+    if path is None:
+        path = GLOBAL_FILE
     try:
         import yaml
     except ImportError:
@@ -5808,9 +5851,13 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_planned_ports(directory: Path = P2P_OUTPUT_DIR,
-                       p2p_input: Path = P2P_INPUT_LINK) -> dict[str, dict[str, object]]:
+def load_planned_ports(directory: Optional[Path] = None,
+                       p2p_input: Optional[Path] = None) -> dict[str, dict[str, object]]:
     """{"ib"|"eth": {"counts": {短名: 口数或 None} | None, "reason": 文字}}。"""
+    if directory is None:
+        directory = P2P_OUTPUT_DIR
+    if p2p_input is None:
+        p2p_input = P2P_INPUT_LINK
     result: dict[str, dict[str, object]] = {}
     try:
         current_p2p = p2p_input.resolve(strict=True) if p2p_input.is_file() else None
@@ -7941,10 +7988,20 @@ _SHELL_PLACEHOLDER_KEYS = (
 _SHELL_PLACEHOLDER_RE = re.compile("|".join(re.escape(key) for key in _SHELL_PLACEHOLDER_KEYS))
 
 
+def _sanitize_script_json(obj: object) -> object:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_script_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_script_json(v) for v in obj]
+    return obj
+
+
 def _json_for_script(value: object) -> str:
     """Serialize *value* as HTML-entity-safe RFC-8259 JSON for `<script>` embedding."""
     return (
-        json.dumps(value, ensure_ascii=False)
+        json.dumps(_sanitize_script_json(value), ensure_ascii=False, allow_nan=False)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")

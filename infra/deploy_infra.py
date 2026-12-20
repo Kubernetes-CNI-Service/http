@@ -101,8 +101,57 @@ class TeeStream:
         return getattr(self.terminal, "encoding", "utf-8")
 
 
+def _candidate_project_dir(file_path: Path) -> Path | None:
+    cand = Path(os.path.abspath(os.path.expanduser(str(file_path)))).parent
+    if not cand.is_dir():
+        return None
+    if (
+        cand.parent.name == "DAY0-Prepare"
+        and cand.name not in {"template", "activate-project", "tests"}
+        and not cand.name.startswith(".")
+    ):
+        return cand
+    if (cand / "99-output-infra").is_dir() or (cand / "99-output-ztp").is_dir():
+        return cand
+    if (cand / "01-global.yaml").is_file() and (cand / "02-devices_config.csv").is_file():
+        return cand
+    return None
+
+
+def _resolve_explicit_project(args: argparse.Namespace) -> Path | None:
+    if getattr(args, "global_file", DEFAULT_GLOBAL) != DEFAULT_GLOBAL:
+        proj = _candidate_project_dir(Path(args.global_file))
+        if proj is not None:
+            return proj
+    if getattr(args, "devices_file", DEFAULT_DEVICES) != DEFAULT_DEVICES:
+        proj = _candidate_project_dir(Path(args.devices_file))
+        if proj is not None:
+            return proj
+    return None
+
+
+def _validate_default_log_root_for_dry_run() -> None:
+    if infra_log_pending_state_names(SCRIPT_DIR.parent):
+        raise DeployError("infra log migration state pending; refusing writer")
+    log_link = SCRIPT_DIR / "logs"
+    try:
+        link_stat = log_link.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(link_stat.st_mode):
+        project = managed_infra_log_project(log_link, SCRIPT_DIR.parent / "DAY0-Prepare")
+        if project is None:
+            raise DeployError(f"foreign or invalid infra log link: {log_link}")
+        if project.name == "activate-project":
+            raise NoActiveProjectError(
+                f"no active project for infra logs (DAY0-Prepare/activate-project): {log_link}"
+            )
+    elif not stat.S_ISDIR(link_stat.st_mode):
+        raise DeployError(f"invalid infra log root: {log_link}")
+
+
 @contextmanager
-def _bound_log_root():
+def _bound_log_root(*, explicit_project: Path | None = None):
     """Pin a validated log owner while briefly holding the separate log lock.
 
     The workspace transaction lock is deliberately not acquired here.  No
@@ -116,28 +165,32 @@ def _bound_log_root():
         if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1:
             raise DeployError(f"invalid infra log lock: {lock_path}")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        if infra_log_pending_state_names(SCRIPT_DIR.parent):
-            raise DeployError("infra log migration state pending; refusing writer")
-        log_link = SCRIPT_DIR / "logs"
-        try:
-            link_stat = log_link.lstat()
-        except FileNotFoundError:
-            log_link.mkdir(mode=0o700)
-            link_stat = log_link.lstat()
-        if stat.S_ISLNK(link_stat.st_mode):
-            project = managed_infra_log_project(
-                log_link, SCRIPT_DIR.parent / "DAY0-Prepare"
-            )
-            if project is None:
-                raise DeployError(f"foreign or invalid infra log link: {log_link}")
-            if project.name == "activate-project":  # R-016 Q7: the managed link dangles after unsetup
-                raise NoActiveProjectError(
-                    f"no active project for infra logs (DAY0-Prepare/activate-project): {log_link}")
-            physical = project / "99-output-infra"
-        elif stat.S_ISDIR(link_stat.st_mode):
-            physical = log_link
+        if explicit_project is not None:
+            physical = explicit_project / "99-output-infra"
+            physical.mkdir(mode=0o700, parents=True, exist_ok=True)
         else:
-            raise DeployError(f"invalid infra log root: {log_link}")
+            if infra_log_pending_state_names(SCRIPT_DIR.parent):
+                raise DeployError("infra log migration state pending; refusing writer")
+            log_link = SCRIPT_DIR / "logs"
+            try:
+                link_stat = log_link.lstat()
+            except FileNotFoundError:
+                log_link.mkdir(mode=0o700)
+                link_stat = log_link.lstat()
+            if stat.S_ISLNK(link_stat.st_mode):
+                project = managed_infra_log_project(
+                    log_link, SCRIPT_DIR.parent / "DAY0-Prepare"
+                )
+                if project is None:
+                    raise DeployError(f"foreign or invalid infra log link: {log_link}")
+                if project.name == "activate-project":  # R-016 Q7: the managed link dangles after unsetup
+                    raise NoActiveProjectError(
+                        f"no active project for infra logs (DAY0-Prepare/activate-project): {log_link}")
+                physical = project / "99-output-infra"
+            elif stat.S_ISDIR(link_stat.st_mode):
+                physical = log_link
+            else:
+                raise DeployError(f"invalid infra log root: {log_link}")
         dir_fd = os.open(physical, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             root_stat = os.fstat(dir_fd)
@@ -153,11 +206,11 @@ def _bound_log_root():
         os.close(lock_fd)
 
 
-def run_with_log(prefix: str, callback: object) -> int:
+def run_with_log(prefix: str, callback: object, *, explicit_project: Path | None = None) -> int:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     log_name = f"{prefix}-{timestamp}-{os.getpid()}.log"
     original_stdout, original_stderr = sys.stdout, sys.stderr
-    with _bound_log_root() as (log_dir, dir_fd):
+    with _bound_log_root(explicit_project=explicit_project) as (log_dir, dir_fd):
         log_fd = os.open(
             log_name, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW,
             0o600, dir_fd=dir_fd,
@@ -1100,7 +1153,7 @@ def main(parsed_args: argparse.Namespace | None = None) -> int:
 
         failures: list[str] = []
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
-        with _bound_log_root() as (log_root, dir_fd):
+        with _bound_log_root(explicit_project=_resolve_explicit_project(args)) as (log_root, dir_fd):
             try:
                 os.mkdir("clients", mode=0o700, dir_fd=dir_fd)
             except FileExistsError:
@@ -1269,9 +1322,21 @@ if __name__ == "__main__":
     # Validate CLI arguments (and handle -h/--help, -v/--verbose, retired flags) BEFORE creating any log!
     _pre_args = parse_args()
     _activate_infra_exec_trace()
+    _explicit_proj = _resolve_explicit_project(_pre_args)
     try:
-        raise SystemExit(run_with_log("deploy_infra", lambda: main(_pre_args)))
+        if _pre_args.dry_run:
+            if _explicit_proj is not None:
+                raise SystemExit(main(_pre_args))
+            if not _pre_args.teardown or _pre_args.devices_file == DEFAULT_DEVICES:
+                _validate_default_log_root_for_dry_run()
+                raise SystemExit(main(_pre_args))
+        raise SystemExit(
+            run_with_log("deploy_infra", lambda: main(_pre_args), explicit_project=_explicit_proj)
+        )
     except NoActiveProjectError:
         print("[ERROR] 没有激活的项目（DAY0-Prepare/activate-project 不存在），infra 日志无处可写："
               "请先运行 01-a-setup.py <项目> 激活项目再执行，或在 unsetup 之前回滚客户端", file=sys.stderr)
+        raise SystemExit(1)
+    except DeployError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
         raise SystemExit(1)

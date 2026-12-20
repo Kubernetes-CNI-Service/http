@@ -374,22 +374,185 @@ def _classify_p2p_endpoint(device, port, *, context):
     )
 
 
+_VALID_SPLITTER_MODES = {
+    "1to1": "1to1",
+    "1x": "1to1",
+    "1to2": "1to2",
+    "2x": "1to2",
+    "1to4": "1to4",
+    "4x": "1to4",
+    "1to8": "1to8",
+    "8x": "1to8",
+}
+
+
+def _normalize_splitter_port_tokens(raw_port):
+    tok = str(raw_port or "").strip()
+    if not tok:
+        return ()
+    if tok == "*":
+        return ("*",)
+    m = re.fullmatch(r"(?:swp)?(\d+)(?:-(\d+))?", tok, re.IGNORECASE)
+    if m:
+        start = int(m.group(1))
+        end = int(m.group(2) or m.group(1))
+        if start <= end and end - start <= 256:
+            return tuple(str(n) for n in range(start, end + 1))
+    cleaned = re.sub(r"^swp", "", tok, flags=re.IGNORECASE)
+    return (cleaned.casefold(),)
+
+
+def _load_explicit_splitters(splitter_path):
+    """Load `p2p-rules/03-splitter.log` into `(explicit_exact, explicit_default)`."""
+    exact = {}
+    defaults = {}
+    if splitter_path is None or not os.path.isfile(splitter_path):
+        return exact, defaults
+    with open(splitter_path, encoding="utf-8-sig", newline="") as stream:
+        for raw_line in stream:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            # Support `device:swp63=2x,swp64=2x` compact form as well as CSV `device,port,1to4`
+            if ":" in line and "=" in line and not line.startswith("["):
+                dev_part, rest = line.split(":", 1)
+                dev_clean = dev_part.strip()
+                if not dev_clean:
+                    continue
+                dev_keys = {dev_clean.casefold(), _short_key(dev_clean)} - {""}
+                for assign in rest.split(","):
+                    assign = assign.strip()
+                    if "=" not in assign:
+                        continue
+                    p_tok, r_tok = (x.strip() for x in assign.split("=", 1))
+                    norm_mode = _VALID_SPLITTER_MODES.get(r_tok.casefold())
+                    if norm_mode is None:
+                        continue
+                    for p_norm in _normalize_splitter_port_tokens(p_tok):
+                        for dk in dev_keys:
+                            if p_norm == "*":
+                                defaults[dk] = norm_mode
+                            else:
+                                exact[(dk, p_norm)] = norm_mode
+                continue
+            parts = next(csv.reader([raw_line]))
+            if len(parts) < 3:
+                continue
+            device, port, splitter = (part.strip() for part in parts[:3])
+            norm_mode = _VALID_SPLITTER_MODES.get(splitter.casefold())
+            if not device or norm_mode is None:
+                continue
+            dev_keys = {device.casefold(), _short_key(device)} - {""}
+            for p_norm in _normalize_splitter_port_tokens(port):
+                for dk in dev_keys:
+                    if p_norm == "*":
+                        defaults[dk] = norm_mode
+                    else:
+                        exact[(dk, p_norm)] = norm_mode
+    return exact, defaults
+
+
+def _extract_csv_breakout_subports(csv_file):
+    """Extract `{hostname: {base_port_str: set_of_sub_indices}}` for Cumulus rows in `02-devices_config.csv`."""
+    subports_by_host = {}
+    if not csv_file or not os.path.isfile(csv_file):
+        return subports_by_host
+    try:
+        with open(csv_file, newline="", encoding="utf-8-sig") as stream:
+            reader = csv.reader(stream)
+            header = [str(v).strip().casefold() for v in next(reader, [])]
+            if "hostname" not in header or "type" not in header:
+                return subports_by_host
+            h_idx = header.index("hostname")
+            t_idx = header.index("type")
+            p_idxs = [
+                idx for idx, name in enumerate(header)
+                if name in {"bgp_ports", "bond_ports", "peerlink_ports", "vlan_ports"}
+            ]
+            for row in reader:
+                if not row:
+                    continue
+                host = row[h_idx].strip() if h_idx < len(row) else ""
+                dtype = row[t_idx].strip().casefold() if t_idx < len(row) else "eth"
+                if not host or dtype not in {"eth", "eth_spx", "spx"}:
+                    continue
+                host_map = subports_by_host.setdefault(host, {})
+                for col_idx in p_idxs:
+                    spec = row[col_idx].strip() if col_idx < len(row) else ""
+                    if not spec or spec.upper() == "NA":
+                        continue
+                    for token in re.split(r"[|/]", spec):
+                        token = token.strip()
+                        if not token:
+                            continue
+                        if re.fullmatch(r"(?:bond\d+s\d+){2,}", token, re.IGNORECASE):
+                            for base_s, sub_s in re.findall(r"bond(\d+)s(\d+)", token, re.IGNORECASE):
+                                host_map.setdefault(str(int(base_s)), set()).add(int(sub_s))
+                            continue
+                        m = re.fullmatch(
+                            r"(?:bond|swp)(\d+)(?:-(\d+))?s(\d+)(?:-(\d+))?",
+                            token,
+                            re.IGNORECASE,
+                        )
+                        if not m:
+                            continue
+                        p_start, p_end, s_start, s_end = m.groups()
+                        p0, p1 = int(p_start), int(p_end or p_start)
+                        s0, s1 = int(s_start), int(s_end or s_start)
+                        if p1 < p0 or s1 < s0:
+                            continue
+                        for p_num in range(p0, p1 + 1):
+                            host_map.setdefault(str(p_num), set()).update(range(s0, s1 + 1))
+    except Exception:
+        return {}
+    return subports_by_host
+
+
 def infer_splitter_profiles(records, inv_patterns, type_order,
-                            port_direct, port_switch):
-    """Infer breakout fanout for every device/base-port from all P2P rows.
+                            port_direct, port_switch, *,
+                            explicit_exact=None, explicit_default=None,
+                            configured_subports=None):
+    """Infer breakout fanout for every device/base-port from all P2P rows, `03-splitter.log`, and CSV ranges.
 
     A breakout is valid even when only some lanes have physical peers in P2P.
     Its notation determines the hardware breakout mode; absent lanes are later
     represented as unconnected AIR interfaces and are not validation errors.
     A row whose peer device is ``NA`` still contributes its real endpoint.
     """
+    explicit_exact = dict(explicit_exact or {})
+    explicit_default = dict(explicit_default or {})
+    configured_subports = dict(configured_subports or {})
     grouped = {}
     unsplit = set()
     display_names = {}
+    p2p_switch_keys = set()
     warnings = []
     switch_types = {
         key.split(":", 1)[0] for key in port_switch if ":" in key
     }
+
+    def _lookup_explicit(dev_name, base_port):
+        d_cf = str(dev_name).casefold()
+        d_sk = _short_key(dev_name)
+        b_cf = str(base_port).casefold()
+        for dk in (d_cf, d_sk):
+            if dk and (dk, b_cf) in explicit_exact:
+                return explicit_exact[(dk, b_cf)]
+        for dk in (d_cf, d_sk):
+            if dk and dk in explicit_default:
+                return explicit_default[dk]
+        return None
+
+    def _lookup_explicit_exact_only(dev_name, base_port):
+        d_cf = str(dev_name).casefold()
+        d_sk = _short_key(dev_name)
+        b_cf = str(base_port).casefold()
+        for dk in (d_cf, d_sk):
+            if dk and (dk, b_cf) in explicit_exact:
+                return explicit_exact[(dk, b_cf)]
+        return None
+
+    profiles = {}
 
     for record in records:
         for dev, port in ((record[0], record[1]), (record[2], record[3])):
@@ -398,18 +561,24 @@ def infer_splitter_profiles(records, inv_patterns, type_order,
             dev_type = get_device_type(dev, inv_patterns, type_order)
             if dev_type not in switch_types or f"{dev_type}:{port}" in port_direct:
                 continue
+            dev_cf = str(dev).casefold()
+            p2p_switch_keys.add(dev_cf)
             parts = [part.strip() for part in str(port).split("/")]
-            if len(parts) == 1:
-                key = (str(dev).casefold(), parts[0])
-                unsplit.add(key)
-                display_names.setdefault(key, str(dev))
-                continue
-            base, suffix = parts[0], tuple(parts[1:])
-            key = (str(dev).casefold(), base)
-            grouped.setdefault(key, set()).add(suffix)
+            base = parts[0]
+            key = (dev_cf, base)
             display_names.setdefault(key, str(dev))
+            if re.fullmatch(r"\d+", base):
+                exp_mode = _lookup_explicit_exact_only(dev, base) if len(parts) == 1 else _lookup_explicit(dev, base)
+                if exp_mode is not None:
+                    if exp_mode in {"1to2", "1to4", "1to8"}:
+                        profiles[key] = exp_mode
+                    continue
+            if len(parts) == 1:
+                unsplit.add(key)
+                continue
+            suffix = tuple(parts[1:])
+            grouped.setdefault(key, set()).add(suffix)
 
-    profiles = {}
     for key, suffixes in sorted(
         grouped.items(),
         key=lambda item: (_natural_key(item[0][0]), _natural_key(item[0][1])),
@@ -468,6 +637,56 @@ def infer_splitter_profiles(records, inv_patterns, type_order,
                 f"{dev}:{base} 的 {splitter_type} 缺少端口映射："
                 + ", ".join(unsupported)
             )
+
+    def _resolve_target_dev_key(raw_host):
+        h_cf = str(raw_host).casefold()
+        if h_cf in p2p_switch_keys:
+            return h_cf
+        h_sk = _short_key(raw_host)
+        if h_sk:
+            matches = [
+                pk for pk in sorted(p2p_switch_keys)
+                if pk == h_sk or pk.endswith("-" + h_sk) or _short_key(pk) == h_sk
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        return h_cf
+
+    # Apply explicit_exact rules on active P2P/CSV Ethernet switches (e.g. `border-01:swp63=2x` with `63s0` P2P rows)
+    active_host_tokens = set(p2p_switch_keys) | {h.casefold() for h in configured_subports}
+    for (rule_dev_k, rule_base), rule_mode in sorted(explicit_exact.items()):
+        if not re.fullmatch(r"\d+", rule_base) or rule_mode not in {"1to2", "1to4", "1to8"}:
+            continue
+        matched_owners = [
+            cand for cand in sorted(active_host_tokens)
+            if cand == rule_dev_k or _short_key(cand) == rule_dev_k or cand.endswith("-" + rule_dev_k)
+        ]
+        for owner_cand in matched_owners:
+            target_dk = _resolve_target_dev_key(owner_cand)
+            profiles.setdefault((target_dk, rule_base), rule_mode)
+
+    # Supplement uncabled configured breakout ports from `03-splitter.log` or unambiguous full subport ranges (`s0-1`/`s0-3`/`s0-7`)
+    for csv_host, port_subs_map in sorted(configured_subports.items(), key=lambda it: _natural_key(it[0])):
+        target_dk = _resolve_target_dev_key(csv_host)
+        for base_num, subs_set in sorted(port_subs_map.items(), key=lambda it: _natural_key(it[0])):
+            if not re.fullmatch(r"\d+", base_num):
+                continue
+            pkey = (target_dk, base_num)
+            if pkey in profiles:
+                continue
+            exp_m = _lookup_explicit(csv_host, base_num) or _lookup_explicit(target_dk, base_num)
+            if exp_m in {"1to2", "1to4", "1to8"}:
+                profiles[pkey] = exp_m
+                continue
+            if pkey in unsplit:
+                continue
+            if subs_set == {0, 1}:
+                profiles[pkey] = "1to2"
+            elif subs_set == {0, 1, 2, 3}:
+                profiles[pkey] = "1to4"
+            elif subs_set == {0, 1, 2, 3, 4, 5, 6, 7}:
+                profiles[pkey] = "1to8"
+
     return profiles, warnings
 
 
@@ -1141,21 +1360,35 @@ def _splitter_profiles_path(lldpq_file):
     return path[:-len("-lldpq.dot")] + "-splitter-profiles.json"
 
 
-def _splitter_source_hashes(workbook, inventory, port_mapping):
+def _splitter_source_hashes(workbook, inventory, port_mapping, splitter=None):
+    items = [
+        ("workbook_sha256", workbook),
+        ("inventory_sha256", inventory),
+        ("port_mapping_sha256", port_mapping),
+    ]
+    eff_splitter = splitter
+    if eff_splitter is None and port_mapping is not None:
+        cand = Path(port_mapping).parent / "03-splitter.log"
+        if cand.is_file():
+            eff_splitter = cand
+    if eff_splitter is not None and Path(eff_splitter).is_file():
+        items.append(("splitter_sha256", eff_splitter))
     return {
         key: hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        for key, path in (("workbook_sha256", workbook),
-                          ("inventory_sha256", inventory),
-                          ("port_mapping_sha256", port_mapping))
+        for key, path in items
     }
 
 
 def _write_splitter_profiles(lldpq_file, profiles, workbook, inventory,
-                             port_mapping, *, expected_hashes=None, dot_bytes=None):
+                             port_mapping, *, splitter=None, expected_hashes=None, dot_bytes=None):
     """Persist the already inferred authority; never infer mode a second time."""
-    hashes = _splitter_source_hashes(workbook, inventory, port_mapping)
+    hashes = _splitter_source_hashes(workbook, inventory, port_mapping, splitter=splitter)
     if expected_hashes is not None and hashes != expected_hashes:
         raise ValueError("P2P splitter profile inputs changed during generation; rerun P2P")
+    sidecar_hashes = {
+        k: hashes[k]
+        for k in ("workbook_sha256", "inventory_sha256", "port_mapping_sha256")
+    }
     entries = []
     for (device, base), profile in sorted(profiles.items()):
         if (not re.fullmatch(r"[0-9]+", base)
@@ -1165,7 +1398,7 @@ def _write_splitter_profiles(lldpq_file, profiles, workbook, inventory,
     document = dict(
         schema_version=1, source_workbook=Path(os.path.realpath(workbook)).name,
         lldpq_sha256=hashlib.sha256(Path(lldpq_file).read_bytes() if dot_bytes is None else dot_bytes).hexdigest(),
-        profiles=entries, **hashes,
+        profiles=entries, **sidecar_hashes,
     )
     destination = _splitter_profiles_path(lldpq_file)
     payload = (json.dumps(
@@ -1843,8 +2076,15 @@ def analyze_p2p_workbook(paths, port_map, workbook_binding, *, legacy_columns=Fa
         splitter_input_hashes = expected
         if confirm_unknown is not None:
             confirm_unknown()
+    explicit_exact, explicit_default = _load_explicit_splitters(
+        Path(port_map_file).parent / "03-splitter.log"
+    )
+    configured_subports = _extract_csv_breakout_subports(devices_config)
     splitter_profiles, splitter_warnings = infer_splitter_profiles(
-        records, inv_patterns, type_order, port_direct, port_switch
+        records, inv_patterns, type_order, port_direct, port_switch,
+        explicit_exact=explicit_exact,
+        explicit_default=explicit_default,
+        configured_subports=configured_subports,
     )
     print(f"推断出 {len(splitter_profiles)} 组拆分端口配置")
     if splitter_warnings:

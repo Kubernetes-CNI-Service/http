@@ -537,12 +537,18 @@ def _matching_import_record(target, key):
     if not os.path.lexists(STATE_ROOT):
         return None
     st = STATE_ROOT.lstat()
+    if os.geteuid() != 0 and stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o700:
+        return None
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
         raise ValueError("本机结果记录目录不安全")
     try:
         fd = os.open(STATE_ROOT / "records.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
+    except PermissionError:
+        if os.geteuid() != 0:
+            return None
+        raise
     match = None
     with os.fdopen(fd, "rb") as f:
         st = os.fstat(fd)
@@ -1068,7 +1074,7 @@ def main(argv=None):
         help=f"显式指定镜像来源目录 JSON 文件路径。取值格式：可读 JSON 路径。默认 {SITE_CATALOG}。约束：仅读取白名单与摘要。",
     )
     args = parser.parse_args(argv)
-    if os.geteuid() != 0:
+    if not args.check and os.geteuid() != 0:
         print("需要 root 身份执行镜像检查", file=sys.stderr)
         return 2
     raw_proj = args.project_dir or args.project_opt

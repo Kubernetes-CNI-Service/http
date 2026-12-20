@@ -258,22 +258,237 @@ def normalize_lldp_identity(value: str) -> str:
     return value.strip().rstrip(".").casefold()
 
 
+class _AliasLookupIndex:
+    """O(1) exact and short-name alias owner index for one `aliases` mapping."""
+
+    __slots__ = ("owner_by_name", "short_owner_by_name")
+
+    def __init__(self, aliases: Mapping[str, frozenset[str]] | None) -> None:
+        owner_by_name: dict[str, str] = {}
+        short_owner_by_name: dict[str, str] = {}
+        if aliases:
+            for canonical, alternate_names in aliases.items():
+                owner_by_name.setdefault(canonical, canonical)
+                norm_canon = normalize_lldp_identity(canonical)
+                if norm_canon:
+                    owner_by_name.setdefault(norm_canon, canonical)
+                if "." not in canonical:
+                    short_owner_by_name.setdefault(canonical, canonical)
+                    if norm_canon and "." not in norm_canon:
+                        short_owner_by_name.setdefault(norm_canon, canonical)
+                for alt in alternate_names:
+                    owner_by_name.setdefault(alt, canonical)
+                    norm_alt = normalize_lldp_identity(alt)
+                    if norm_alt:
+                        owner_by_name.setdefault(norm_alt, canonical)
+                    if "." not in alt:
+                        short_owner_by_name.setdefault(alt, canonical)
+                        if norm_alt and "." not in norm_alt:
+                            short_owner_by_name.setdefault(norm_alt, canonical)
+        self.owner_by_name = owner_by_name
+        self.short_owner_by_name = short_owner_by_name
+
+    def actual_owner(self, norm_actual: str) -> str | None:
+        owner = self.owner_by_name.get(norm_actual)
+        if owner is None and "." in norm_actual:
+            owner = self.short_owner_by_name.get(norm_actual.split(".", 1)[0])
+        return owner
+
+
+_EMPTY_ALIAS_INDEX = _AliasLookupIndex(None)
+_ALIAS_INDEX_CACHE: list[tuple[object, int, _AliasLookupIndex]] = []
+
+
+def _get_alias_index(aliases: Mapping[str, frozenset[str]] | None) -> _AliasLookupIndex:
+    if not aliases:
+        return _EMPTY_ALIAS_INDEX
+    size = len(aliases)
+    for cached_obj, cached_len, cached_idx in _ALIAS_INDEX_CACHE:
+        if cached_obj is aliases and cached_len == size:
+            return cached_idx
+    built = _AliasLookupIndex(aliases)
+    _ALIAS_INDEX_CACHE.insert(0, (aliases, size, built))
+    if len(_ALIAS_INDEX_CACHE) > 16:
+        _ALIAS_INDEX_CACHE.pop()
+    return built
+
+
+class _SnapshotLookupIndex:
+    """O(1) snapshot key resolver preserving exact `device_names_match` & ambiguity rules."""
+
+    __slots__ = ("alias_idx", "by_exact", "by_fqdn_short", "by_owner")
+
+    def __init__(self, snapshots: Mapping[str, object], alias_idx: _AliasLookupIndex) -> None:
+        self.alias_idx = alias_idx
+        by_exact: dict[str, list[str]] = {}
+        by_fqdn_short: dict[str, list[str]] = {}
+        by_owner: dict[str, list[str]] = {}
+        for actual in snapshots:
+            norm_actual = normalize_lldp_identity(actual)
+            if not norm_actual:
+                continue
+            by_exact.setdefault(norm_actual, []).append(actual)
+            if "." in norm_actual:
+                by_fqdn_short.setdefault(norm_actual.split(".", 1)[0], []).append(actual)
+            owner = alias_idx.actual_owner(norm_actual)
+            if owner:
+                by_owner.setdefault(owner, []).append(actual)
+        self.by_exact = by_exact
+        self.by_fqdn_short = by_fqdn_short
+        self.by_owner = by_owner
+
+    def resolve(self, expected: str) -> str | None:
+        expected_name = normalize_lldp_identity(expected)
+        if not expected_name:
+            return None
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for hit in self.by_exact.get(expected_name, ()):
+            if hit not in seen:
+                seen.add(hit)
+                candidates.append(hit)
+        if "." not in expected_name:
+            for hit in self.by_fqdn_short.get(expected_name, ()):
+                if hit not in seen:
+                    seen.add(hit)
+                    candidates.append(hit)
+        eo = self.alias_idx.owner_by_name.get(expected_name)
+        if eo:
+            for hit in self.by_owner.get(eo, ()):
+                if hit not in seen:
+                    seen.add(hit)
+                    candidates.append(hit)
+        if len(candidates) > 1:
+            raise ValueError(
+                f"multiple collected device identities match expected {expected!r}: "
+                + ", ".join(sorted(candidates))
+            )
+        return candidates[0] if candidates else None
+
+
+_SNAPSHOT_INDEX_CACHE: list[tuple[object, int, _AliasLookupIndex, _SnapshotLookupIndex]] = []
+
+
+class _SwitchSetIndex:
+    """O(1) equivalent of `any(device_names_match(actual, target, aliases) for actual in names)`."""
+
+    __slots__ = ("alias_idx", "exact_names", "fqdn_short_names", "alias_owners")
+
+    def __init__(self, names: Iterable[str], alias_idx: _AliasLookupIndex) -> None:
+        self.alias_idx = alias_idx
+        exact_names: set[str] = set()
+        fqdn_short_names: set[str] = set()
+        alias_owners: set[str] = set()
+        for raw in names:
+            norm = normalize_lldp_identity(raw)
+            if not norm:
+                continue
+            exact_names.add(norm)
+            if "." in norm:
+                fqdn_short_names.add(norm.split(".", 1)[0])
+            ao = alias_idx.actual_owner(norm)
+            if ao:
+                alias_owners.add(ao)
+        self.exact_names = exact_names
+        self.fqdn_short_names = fqdn_short_names
+        self.alias_owners = alias_owners
+
+    def contains(self, expected: str) -> bool:
+        expected_name = normalize_lldp_identity(expected)
+        if not expected_name:
+            return False
+        if expected_name in self.exact_names:
+            return True
+        if "." not in expected_name and expected_name in self.fqdn_short_names:
+            return True
+        if self.alias_owners:
+            eo = self.alias_idx.owner_by_name.get(expected_name)
+            if eo and eo in self.alias_owners:
+                return True
+        return False
+
+
+_SWITCH_INDEX_CACHE: list[tuple[object, int, _AliasLookupIndex, _SwitchSetIndex]] = []
+
+
+def _get_switch_set_index(
+    names: set[str] | Mapping[str, object],
+    aliases: Mapping[str, frozenset[str]] | None,
+) -> _SwitchSetIndex:
+    alias_idx = _get_alias_index(aliases)
+    size = len(names)
+    for cached_obj, cached_len, cached_alias_idx, cached_sw in _SWITCH_INDEX_CACHE:
+        if cached_obj is names and cached_len == size and cached_alias_idx is alias_idx:
+            return cached_sw
+    built = _SwitchSetIndex(names, alias_idx)
+    _SWITCH_INDEX_CACHE.insert(0, (names, size, alias_idx, built))
+    if len(_SWITCH_INDEX_CACHE) > 16:
+        _SWITCH_INDEX_CACHE.pop()
+    return built
+
+
+class _ExpectedEndpointsIndex:
+    """O(1) equivalent of `any(norm_if == exp_if and device_names_match(dev, exp_dev, aliases) ...)`."""
+
+    __slots__ = ("alias_idx", "devices_by_if", "ifs_by_owner")
+
+    def __init__(
+        self,
+        expected_endpoints: Iterable[tuple[str, str]],
+        aliases: Mapping[str, frozenset[str]] | None,
+    ) -> None:
+        alias_idx = _get_alias_index(aliases)
+        self.alias_idx = alias_idx
+        devices_by_if: dict[str, set[str]] = {}
+        ifs_by_owner: dict[str, set[str]] = {}
+        for exp_dev, exp_if in expected_endpoints:
+            norm_dev = normalize_lldp_identity(exp_dev)
+            norm_if = normalize_interface(exp_if)
+            if not norm_dev or not norm_if:
+                continue
+            devices_by_if.setdefault(norm_if, set()).add(norm_dev)
+            eo = alias_idx.owner_by_name.get(norm_dev)
+            if eo:
+                ifs_by_owner.setdefault(eo, set()).add(norm_if)
+        self.devices_by_if = devices_by_if
+        self.ifs_by_owner = ifs_by_owner
+
+    def is_expected(self, actual_device: str, actual_interface: str) -> bool:
+        norm_if = normalize_interface(actual_interface)
+        devs_on_if = self.devices_by_if.get(norm_if)
+        if not devs_on_if:
+            return False
+        actual_name = normalize_lldp_identity(actual_device)
+        if not actual_name:
+            return False
+        if actual_name in devs_on_if:
+            return True
+        if "." in actual_name and actual_name.split(".", 1)[0] in devs_on_if:
+            return True
+        ao = self.alias_idx.actual_owner(actual_name)
+        if ao and norm_if in self.ifs_by_owner.get(ao, ()):
+            return True
+        return False
+
+
 def matching_snapshot_key(
     snapshots: dict[str, dict[str, InterfaceState]],
     expected: str,
     aliases: Mapping[str, frozenset[str]] | None = None,
 ) -> str | None:
     """Resolve collected actual identity to one planned expected identity."""
-    candidates = [
-        actual for actual in snapshots
-        if device_names_match(actual, expected, aliases)
-    ]
-    if len(candidates) > 1:
-        raise ValueError(
-            f"multiple collected device identities match expected {expected!r}: "
-            + ", ".join(sorted(candidates))
-        )
-    return candidates[0] if candidates else None
+    if not snapshots:
+        return None
+    alias_idx = _get_alias_index(aliases)
+    size = len(snapshots)
+    for cached_obj, cached_len, cached_alias_idx, cached_snap in _SNAPSHOT_INDEX_CACHE:
+        if cached_obj is snapshots and cached_len == size and cached_alias_idx is alias_idx:
+            return cached_snap.resolve(expected)
+    built = _SnapshotLookupIndex(snapshots, alias_idx)
+    _SNAPSHOT_INDEX_CACHE.insert(0, (snapshots, size, alias_idx, built))
+    if len(_SNAPSHOT_INDEX_CACHE) > 16:
+        _SNAPSHOT_INDEX_CACHE.pop()
+    return built.resolve(expected)
 
 
 def normalize_interface(value: str) -> str:
@@ -281,22 +496,14 @@ def normalize_interface(value: str) -> str:
 
 
 def _alias_owner(name: str, aliases: Mapping[str, frozenset[str]]) -> str | None:
-    for canonical, alternate_names in aliases.items():
-        if name == canonical or name in alternate_names:
-            return canonical
-    return None
+    return _get_alias_index(aliases).owner_by_name.get(name)
 
 
 def _short_alias_owner_for_fqdn_actual(
     actual_short: str,
     aliases: Mapping[str, frozenset[str]],
 ) -> str | None:
-    for canonical, alternate_names in aliases.items():
-        if "." not in canonical and actual_short == canonical:
-            return canonical
-        if any("." not in alt and actual_short == alt for alt in alternate_names):
-            return canonical
-    return None
+    return _get_alias_index(aliases).short_owner_by_name.get(actual_short)
 
 
 def device_names_match(
@@ -317,14 +524,14 @@ def device_names_match(
     if "." in actual_name and "." not in expected_name:
         if actual_name.split(".", 1)[0] == expected_name:
             return True
-    alias_map = aliases or {}
-    actual_owner = _alias_owner(actual_name, alias_map)
-    if actual_owner is None and "." in actual_name:
-        actual_owner = _short_alias_owner_for_fqdn_actual(
-            actual_name.split(".", 1)[0], alias_map,
-        )
-    expected_owner = _alias_owner(expected_name, alias_map)
-    return bool(actual_owner and actual_owner == expected_owner)
+    if not aliases:
+        return False
+    alias_idx = _get_alias_index(aliases)
+    actual_owner = alias_idx.actual_owner(actual_name)
+    if actual_owner is None:
+        return False
+    expected_owner = alias_idx.owner_by_name.get(expected_name)
+    return actual_owner == expected_owner
 
 
 def natural_key(value: str) -> tuple[tuple[int, object], ...]:
@@ -1688,8 +1895,11 @@ def _augment_aliases_with_in_pass_host_bindings(
     if not host_index.entries:
         return {k: frozenset(v) for k, v in merged.items()}
 
+    sw_idx = _get_switch_set_index(eth_names, base_aliases)
+    host_idx = _get_switch_set_index(host_index.by_host, base_aliases)
+
     def is_switch(ep: Endpoint) -> bool:
-        return any(device_names_match(act, ep.device, base_aliases) for act in eth_names)
+        return sw_idx.contains(ep.device)
 
     known_p2p_names = {normalize_lldp_identity(ep.device) for lk in links for ep in (lk.left, lk.right)}
     proposed_p2p_to_actual: dict[str, set[str]] = {}
@@ -1700,9 +1910,9 @@ def _augment_aliases_with_in_pass_host_bindings(
         if l_sw == r_sw:
             continue
         sw_ep, host_ep = (lk.left, lk.right) if l_sw else (lk.right, lk.left)
-        if any(device_names_match(h, host_ep.device, base_aliases) for h in host_index.by_host):
+        if host_idx.contains(host_ep.device):
             continue
-        snap_key = matching_snapshot_key(dict(snapshots), sw_ep.device, base_aliases)
+        snap_key = matching_snapshot_key(snapshots, sw_ep.device, base_aliases)
         if snap_key is None:
             continue
         st = snapshots[snap_key].get(normalize_interface(sw_ep.interface))
@@ -2099,11 +2309,10 @@ def analyze_link(
     arp_mac_map: Mapping[str, list[HostInterfaceEntry]] | None = None,
     bond_expected_peers: Mapping[tuple[str, str], list[Endpoint]] | None = None,
 ) -> LinkResult | None:
+    sw_idx = _get_switch_set_index(eth_names, aliases)
+
     def is_switch(endpoint: Endpoint) -> bool:
-        return any(
-            device_names_match(actual, endpoint.device, aliases)
-            for actual in eth_names
-        )
+        return sw_idx.contains(endpoint.device)
 
     left_is_switch = is_switch(link.left)
     right_is_switch = is_switch(link.right)
@@ -2251,6 +2460,7 @@ def unexpected_lldp(
     expected_local_endpoints = {
         endpoint for link in expected for endpoint in link
     }
+    expected_idx = _ExpectedEndpointsIndex(expected_local_endpoints, aliases)
     unexpected: dict[tuple[str, str], UnexpectedLink] = {}
     for device, interfaces in snapshots.items():
         l2 = (switch_l2_states or {}).get(device)
@@ -2258,11 +2468,7 @@ def unexpected_lldp(
             local = Endpoint(device, state.name)
             if state.oper.casefold() != "up":
                 continue
-            planned = any(
-                normalize_interface(local.interface) == expected_interface
-                and device_names_match(device, expected_device, aliases)
-                for expected_device, expected_interface in expected_local_endpoints
-            )
+            planned = expected_idx.is_expected(device, local.interface)
             if not planned:
                 display_device = (display_names or {}).get(device, device)
                 rem_host = state.remote_host
@@ -2561,6 +2767,74 @@ def _load_attribution_module() -> Any:
     return None
 
 
+class _KnownDeviceKeyIndex:
+    """O(1) exact first-match index for `_canonical_dev_key`."""
+
+    __slots__ = (
+        "alias_idx",
+        "by_actual_owner_of_cand",
+        "by_exact",
+        "by_expected_owner_of_cand",
+        "by_fqdn_cand_short",
+        "by_short_cand",
+    )
+
+    def __init__(self, known_devices: Iterable[str], alias_idx: _AliasLookupIndex) -> None:
+        self.alias_idx = alias_idx
+        by_exact: dict[str, tuple[int, str]] = {}
+        by_short_cand: dict[str, tuple[int, str]] = {}
+        by_fqdn_cand_short: dict[str, tuple[int, str]] = {}
+        by_expected_owner_of_cand: dict[str, tuple[int, str]] = {}
+        by_actual_owner_of_cand: dict[str, tuple[int, str]] = {}
+        for idx, cand in enumerate(known_devices):
+            nc = normalize_lldp_identity(cand)
+            if not nc:
+                continue
+            item = (idx, nc)
+            by_exact.setdefault(nc, item)
+            if "." not in nc:
+                by_short_cand.setdefault(nc, item)
+            else:
+                by_fqdn_cand_short.setdefault(nc.split(".", 1)[0], item)
+            eo = alias_idx.owner_by_name.get(nc)
+            if eo:
+                by_expected_owner_of_cand.setdefault(eo, item)
+            ao = alias_idx.actual_owner(nc)
+            if ao:
+                by_actual_owner_of_cand.setdefault(ao, item)
+        self.by_exact = by_exact
+        self.by_short_cand = by_short_cand
+        self.by_fqdn_cand_short = by_fqdn_cand_short
+        self.by_expected_owner_of_cand = by_expected_owner_of_cand
+        self.by_actual_owner_of_cand = by_actual_owner_of_cand
+
+    def resolve(self, name: str) -> str:
+        norm = normalize_lldp_identity(name)
+        if not norm:
+            return ""
+        hits: list[tuple[int, str]] = []
+        if (h := self.by_exact.get(norm)) is not None:
+            hits.append(h)
+        if "." in norm:
+            if (h := self.by_short_cand.get(norm.split(".", 1)[0])) is not None:
+                hits.append(h)
+        else:
+            if (h := self.by_fqdn_cand_short.get(norm)) is not None:
+                hits.append(h)
+        ao = self.alias_idx.actual_owner(norm)
+        if ao and (h := self.by_expected_owner_of_cand.get(ao)) is not None:
+            hits.append(h)
+        eo = self.alias_idx.owner_by_name.get(norm)
+        if eo and (h := self.by_actual_owner_of_cand.get(eo)) is not None:
+            hits.append(h)
+        if hits:
+            return min(hits, key=lambda pair: pair[0])[1]
+        return norm.split(".", 1)[0] if "." in norm else norm
+
+
+_KNOWN_DEV_INDEX_CACHE: list[tuple[object, int, _AliasLookupIndex, _KnownDeviceKeyIndex]] = []
+
+
 def _canonical_dev_key(
     name: str,
     known_devices: Iterable[str],
@@ -2569,6 +2843,17 @@ def _canonical_dev_key(
     norm = normalize_lldp_identity(name)
     if not norm:
         return ""
+    if isinstance(known_devices, (list, tuple, set, frozenset, dict)):
+        alias_idx = _get_alias_index(aliases)
+        size = len(known_devices)
+        for c_obj, c_len, c_alias, c_idx in _KNOWN_DEV_INDEX_CACHE:
+            if c_obj is known_devices and c_len == size and c_alias is alias_idx:
+                return c_idx.resolve(name)
+        built = _KnownDeviceKeyIndex(known_devices, alias_idx)
+        _KNOWN_DEV_INDEX_CACHE.insert(0, (known_devices, size, alias_idx, built))
+        if len(_KNOWN_DEV_INDEX_CACHE) > 16:
+            _KNOWN_DEV_INDEX_CACHE.pop()
+        return built.resolve(name)
     for cand in known_devices:
         if device_names_match(name, cand, aliases) or device_names_match(cand, name, aliases):
             return normalize_lldp_identity(cand)
@@ -2757,13 +3042,10 @@ def write_report(
         endpoint_key(endpoint)
         for link in links for endpoint in (link.left, link.right)
     }
+    expected_ep_idx = _ExpectedEndpointsIndex(expected_endpoints, aliases)
 
     def endpoint_is_expected(actual_device: str, actual_interface: str) -> bool:
-        return any(
-            normalize_interface(actual_interface) == expected_interface
-            and device_names_match(actual_device, expected_device, aliases)
-            for expected_device, expected_interface in expected_endpoints
-        )
+        return expected_ep_idx.is_expected(actual_device, actual_interface)
 
     interface_status = []
     for device in sorted(snapshots, key=lambda item: natural_key(display_names.get(item, item))):
@@ -2783,8 +3065,10 @@ def write_report(
             return right, left
         return left, right
 
+    sw_idx = _get_switch_set_index(eth_names, aliases)
+
     def is_known_eth_switch(device_name: str) -> bool:
-        return any(device_names_match(actual, device_name, aliases) for actual in eth_names)
+        return sw_idx.contains(device_name)
 
     def state_fields(endpoint: Endpoint, *, fallback_host: str = "", fallback_port: str = "") -> dict[str, str]:
         snapshot_key = matching_snapshot_key(snapshots, endpoint.device, aliases)
@@ -3630,11 +3914,12 @@ def main(argv: Iterable[str] | None = None) -> int:
             )
 
             # Group planned peers per `(switch_snapshot_key, bond_norm)` for multi-member static bond checks.
+            sw_idx = _get_switch_set_index(eth_names, aliases)
             bond_expected_peers: dict[tuple[str, str], list[Endpoint]] = {}
             for lk in links:
                 for loc_ep, pr_ep in ((lk.left, lk.right), (lk.right, lk.left)):
                     sk = matching_snapshot_key(snapshots, loc_ep.device, aliases)
-                    if sk is None or any(device_names_match(a, pr_ep.device, aliases) for a in eth_names):
+                    if sk is None or sw_idx.contains(pr_ep.device):
                         continue
                     l2_sw = switch_l2_states.get(sk)
                     if l2_sw is None:

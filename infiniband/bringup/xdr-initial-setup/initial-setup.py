@@ -83,6 +83,7 @@ from typing import Callable, Optional
 
 
 NA_VALUES = {"", "na", "n/a", "none", "null", "tbd", "-"}
+P2P_PLACEHOLDER_VALUES = frozenset(NA_VALUES | {"empty"})
 IB_PORT_ALIASES = {"eth0", "mgmt", "management", "bmc"}
 DEFAULT_HOSTNAMES = {"", "nvos"}
 TRANSIT_DEVICE_TYPES = frozenset({"eth", "eth_spx", "spx", "ethernet", "eth_jump"})
@@ -1331,6 +1332,10 @@ def usable(value: str) -> bool:
     return clean(value).casefold() not in NA_VALUES
 
 
+def usable_p2p_token(value: str) -> bool:
+    return clean(value).casefold() not in P2P_PLACEHOLDER_VALUES
+
+
 def normalize_mac(value: str, *, field: str) -> str:
     """Return a lowercase colon-delimited MAC, or empty for an omitted value."""
     raw = "" if value is None else str(value)
@@ -2003,7 +2008,9 @@ def parse_p2p(path: Path, *, target_devices: Optional[dict[str, Device]] = None)
         for line in text.splitlines():
             match = DOT_LINK_RE.search(line)
             if match:
-                links.append(Link(*(clean(value) for value in match.groups())))
+                values = [clean(value) for value in match.groups()]
+                if all(usable_p2p_token(value) for value in values):
+                    links.append(Link(*values))
         if not links:
             raise SetupError(f"no links found in DOT file: {path}")
         return links
@@ -2030,14 +2037,16 @@ def parse_p2p(path: Path, *, target_devices: Optional[dict[str, Device]] = None)
             if len(row) <= max(positions.values()):
                 continue
             values = [clean(row[positions[name]]) for name in aliases]
-            if all(values):
+            if all(usable_p2p_token(value) for value in values):
                 links.append(Link(*values))
     else:
         for line in nonblank:
             fields = [clean(value) for value in line.split()]
             if len(fields) < 4 or fields[0].casefold() in {"name", "source", "srcdevice"}:
                 continue
-            links.append(Link(fields[0], fields[1], fields[-2], fields[-1]))
+            cand = (fields[0], fields[1], fields[-2], fields[-1])
+            if all(usable_p2p_token(value) for value in cand):
+                links.append(Link(*cand))
     if not links:
         raise SetupError(f"no usable links found in P2P file: {path}")
     return links
@@ -2154,7 +2163,7 @@ def parse_p2p_xlsx(path: Path, *, target_devices: Optional[dict[str, Device]] = 
                     if max(positions) >= len(data):
                         continue
                     values = [clean(data[index]) for index in positions]
-                    if all(usable(value) for value in values):
+                    if all(usable_p2p_token(value) for value in values):
                         dest_list.append(Link(*values))
                 break
         if intra_rack_raw and target_devices is not None:
@@ -2186,6 +2195,8 @@ def validate_p2p_links(links: list[Link]) -> None:
         right = (normalize_name(link.right_device), clean(link.right_port).casefold())
         if not all((*left, *right)):
             raise SetupError(f"P2P link {line_number} has an empty device or port")
+        if any(token in P2P_PLACEHOLDER_VALUES for token in (*left, *right)):
+            continue
         if left == right:
             raise SetupError(
                 f"P2P link {line_number} connects an endpoint to itself: "

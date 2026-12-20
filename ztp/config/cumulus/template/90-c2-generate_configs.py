@@ -2846,6 +2846,11 @@ def _collect_device_field_errors(devices_data, schema_version, source_lines):
         lo_ip = dev.get("lo_ip", "")
         if not (_csv_na(lo_ip) or not lo_ip):
             _chk(_csv_valid_ip(lo_ip), hostname, "lo_ip", lo_ip)
+        elif _template_requires_lo_ip(TEMPLATES_DIR, dev.get("template")):
+            _errs.append(
+                f"  行{source_lines.get(hostname, '?')} [{hostname}] "
+                f"template={dev.get('template') or '<empty>'}: built-in 模板要求填写有效的 lo_ip（不允许为空或 NA）"
+            )
         if dev.get("svi_ip"):
             _chk(_csv_valid_ip(dev["svi_ip"]),       hostname, "svi_ip",   dev["svi_ip"])
         if dev.get("bgp_asn") is not None:
@@ -3653,7 +3658,29 @@ def _generate_devices_yaml():
     _finalize_device_csv_publication(global_data, devices_data)
 
 
-# ── ETH: config generation (Jinja2) ──────────────────────────────────────────
+def _template_requires_lo_ip(templates_dir, template_hint) -> bool:
+    """Return True when a built-in Cumulus `.yaml.j2` template unconditionally renders `d.lo_ip`."""
+    if not templates_dir or not os.path.isdir(templates_dir):
+        return False
+    cleaned = str(template_hint or "").strip()
+    if not cleaned:
+        return False
+    if cleaned.endswith(".yaml.j2"):
+        cand_path = os.path.join(templates_dir, cleaned)
+    else:
+        cand_path = os.path.join(templates_dir, f"{cleaned}.yaml.j2")
+    if not os.path.isfile(cand_path):
+        try:
+            best_name, _ = _best_template(cleaned, "")
+            cand_path = os.path.join(templates_dir, best_name)
+        except Exception:
+            return False
+    try:
+        with open(cand_path, encoding="utf-8") as fh:
+            txt = fh.read()
+    except OSError:
+        return False
+    return "d.lo_ip" in txt and not bool(re.search(r"\{%-?\s*if\s+[^%]*\bd\.lo_ip\b", txt))
 
 def _bond_sort_key(name: str) -> list:
     return [int(x) for x in re.findall(r'\d+', name)]
@@ -3752,11 +3779,22 @@ def _compress_vlan_ids(vlan_ids) -> str:
     return ','.join(ranges)
 
 
-def _breakout_info(device: dict, parent: str, max_sub: int) -> tuple:
-    """P2P profile owns mode. Connected lanes only validate its bounds."""
+def _breakout_info(device: dict, parent: str, max_sub: int, *, observed_subs=None) -> tuple:
+    """P2P profile owns mode; uncabled full power-of-2 subport ranges (`s0-1`/`s0-3`/`s0-7`) infer mode."""
     profiles = device.get("splitter_profiles", {})
-    profile = profiles.get(parent) if isinstance(profiles, dict) else None
+    has_explicit = isinstance(profiles, dict) and parent in profiles
+    profile = profiles.get(parent) if has_explicit else None
     count = {"1to2": 2, "1to4": 4, "1to8": 8}.get(profile) if isinstance(profile, str) else None
+    if count is None and not has_explicit and observed_subs is not None:
+        if observed_subs == {0, 1}:
+            count = 2
+            profile = "1to2"
+        elif observed_subs == {0, 1, 2, 3}:
+            count = 4
+            profile = "1to4"
+        elif observed_subs == {0, 1, 2, 3, 4, 5, 6, 7}:
+            count = 8
+            profile = "1to8"
     if count is None:
         raise ValueError(
             f"splitter profile missing/invalid for {parent}; rerun P2P before generation"
@@ -3976,6 +4014,40 @@ def preprocess_device(dev: dict) -> dict:
     dev['computed_vlan_port_names'] = {
         item['name'] for item in dev['computed_vlan_ports']
     }
+    observed_subs_by_parent: dict = {}
+
+    def _record_subport_token(tok_str):
+        m_sub = re.match(r'^swp(\d+)s(\d+)$', str(tok_str))
+        if m_sub:
+            observed_subs_by_parent.setdefault(f"swp{m_sub.group(1)}", set()).add(int(m_sub.group(2)))
+
+    for p_tok in direct_port_vlans:
+        _record_subport_token(p_tok)
+    for nbr_tok in dev.get('bgp_neighbors', []):
+        if nbr_tok != 'peerlink.4094':
+            _record_subport_token(nbr_tok)
+    for bg_item in dev.get('bond_groups', []):
+        if isinstance(bg_item, dict):
+            for b_tok in bg_item.get('bond_list', ()):
+                if re.match(r'^bond\d+s\d+$', str(b_tok)):
+                    _record_subport_token(_bond_member(str(b_tok)))
+                elif re.fullmatch(r'(?:bond\d+s\d+){2,}', str(b_tok)):
+                    for b_num, s_num in re.findall(r'bond(\d+)s(\d+)', str(b_tok)):
+                        observed_subs_by_parent.setdefault(f"swp{b_num}", set()).add(int(s_num))
+    for b_tok in bond_vlans:
+        if re.match(r'^bond\d+s\d+$', str(b_tok)):
+            _record_subport_token(_bond_member(str(b_tok)))
+        elif re.fullmatch(r'(?:bond\d+s\d+){2,}', str(b_tok)):
+            for b_num, s_num in re.findall(r'bond(\d+)s(\d+)', str(b_tok)):
+                observed_subs_by_parent.setdefault(f"swp{b_num}", set()).add(int(s_num))
+    pp_early = dev.get('peerlink_ports', '') or ''
+    if pp_early:
+        try:
+            for pm_early in _expand_swp_range(pp_early):
+                _record_subport_token(pm_early)
+        except Exception:
+            pass
+
     if not bond_vlans:
         dev.setdefault('computed_bonds', [])
         direct_parent_maxsub = {}
@@ -3989,7 +4061,10 @@ def preprocess_device(dev: dict) -> dict:
                 )
         dev['parent_swps'] = {}
         for swp_name in sorted(direct_parent_maxsub, key=_bond_sort_key):
-            count, lanes = _breakout_info(dev, swp_name, direct_parent_maxsub[swp_name])
+            count, lanes = _breakout_info(
+                dev, swp_name, direct_parent_maxsub[swp_name],
+                observed_subs=observed_subs_by_parent.get(swp_name),
+            )
             dev['parent_swps'][swp_name] = {
                 'breakout': count,
                 'lanes': lanes,
@@ -4014,7 +4089,10 @@ def preprocess_device(dev: dict) -> dict:
         # rendering.  Parent breakout metadata must never mark unused lanes.
         evpn_cfg = None
         for swp_name in sorted(bgp_parent_maxsub.keys(), key=_bond_sort_key):
-            count, lanes = _breakout_info(dev, swp_name, bgp_parent_maxsub[swp_name])
+            count, lanes = _breakout_info(
+                dev, swp_name, bgp_parent_maxsub[swp_name],
+                observed_subs=observed_subs_by_parent.get(swp_name),
+            )
             is_evpn = (evpn_cfg == "all") or (isinstance(evpn_cfg, set) and swp_name in evpn_cfg)
             dev['bgp_uplink_parents'][swp_name] = {
                 'breakout': count, 'lanes': lanes,
@@ -4031,13 +4109,15 @@ def preprocess_device(dev: dict) -> dict:
         )
         for pm in dev['peerlink_member_list']:
             m_pm = re.match(r'^swp(\d+)s(\d+)$', pm)
-            if m_pm and f"swp{m_pm.group(1)}" in (dev.get('splitter_profiles') or {}):
+            if m_pm:
                 p_name = f"swp{m_pm.group(1)}"
-                p_sub = int(m_pm.group(2))
-                count, lanes = _breakout_info(dev, p_name, p_sub)
-                dev['parent_swps'].setdefault(p_name, {
-                    'breakout': count, 'lanes': lanes, 'subs': list(range(count)),
-                })
+                p_obs = observed_subs_by_parent.get(p_name)
+                if p_name in (dev.get('splitter_profiles') or {}) or p_obs in ({0, 1}, {0, 1, 2, 3}, {0, 1, 2, 3, 4, 5, 6, 7}):
+                    p_sub = int(m_pm.group(2))
+                    count, lanes = _breakout_info(dev, p_name, p_sub, observed_subs=p_obs)
+                    dev['parent_swps'].setdefault(p_name, {
+                        'breakout': count, 'lanes': lanes, 'subs': list(range(count)),
+                    })
         return dev
 
     computed_bonds = []
@@ -4128,7 +4208,10 @@ def preprocess_device(dev: dict) -> dict:
 
     parent_swps = {}
     for swp_name in sorted(parent_swp_maxsub.keys(), key=_bond_sort_key):
-        count, lanes = _breakout_info(dev, swp_name, parent_swp_maxsub[swp_name])
+        count, lanes = _breakout_info(
+            dev, swp_name, parent_swp_maxsub[swp_name],
+            observed_subs=observed_subs_by_parent.get(swp_name),
+        )
         parent_swps[swp_name] = {
             'breakout': count,
             'lanes':    lanes,
@@ -4157,7 +4240,10 @@ def preprocess_device(dev: dict) -> dict:
     evpn_cfg = None
     bgp_uplink_parents: dict = {}
     for swp_name in sorted(bgp_parent_maxsub.keys(), key=_bond_sort_key):
-        count, lanes = _breakout_info(dev, swp_name, bgp_parent_maxsub[swp_name])
+        count, lanes = _breakout_info(
+            dev, swp_name, bgp_parent_maxsub[swp_name],
+            observed_subs=observed_subs_by_parent.get(swp_name),
+        )
         is_evpn = (evpn_cfg == "all") or (isinstance(evpn_cfg, set) and swp_name in evpn_cfg)
         bgp_uplink_parents[swp_name] = {
             'breakout':    count,
@@ -4185,13 +4271,15 @@ def preprocess_device(dev: dict) -> dict:
     )
     for pm in dev['peerlink_member_list']:
         m_pm = re.match(r'^swp(\d+)s(\d+)$', pm)
-        if m_pm and f"swp{m_pm.group(1)}" in (dev.get('splitter_profiles') or {}):
+        if m_pm:
             p_name = f"swp{m_pm.group(1)}"
-            p_sub = int(m_pm.group(2))
-            count, lanes = _breakout_info(dev, p_name, p_sub)
-            parent_swps.setdefault(p_name, {
-                'breakout': count, 'lanes': lanes, 'subs': list(range(count)),
-            })
+            p_obs = observed_subs_by_parent.get(p_name)
+            if p_name in (dev.get('splitter_profiles') or {}) or p_obs in ({0, 1}, {0, 1, 2, 3}, {0, 1, 2, 3, 4, 5, 6, 7}):
+                p_sub = int(m_pm.group(2))
+                count, lanes = _breakout_info(dev, p_name, p_sub, observed_subs=p_obs)
+                parent_swps.setdefault(p_name, {
+                    'breakout': count, 'lanes': lanes, 'subs': list(range(count)),
+                })
 
     return dev
 
@@ -4624,6 +4712,12 @@ def render(env, global_vars, device_name, device_vars):
         tmpl = env.get_template(template_name)
     except TemplateNotFound:
         raise FileNotFoundError(f"模板不存在: 03-templates-j2/{template_name}")
+
+    raw_render_lo = str(device_vars.get("lo_ip") or "").strip()
+    if _template_requires_lo_ip(TEMPLATES_DIR, template_name) and (not raw_render_lo or _csv_na(raw_render_lo)):
+        raise ValueError(
+            f"{device_name}: 模板 '{template_name}' 要求提供有效的 lo_ip（不允许为空或 NA）"
+        )
 
     full = _load_generated_yaml(tmpl.render(d=device_vars, global_=global_vars, g=global_vars))
     minimum = (global_vars[_ETH_RENDER_MINIMUM] if _ETH_RENDER_MINIMUM in global_vars

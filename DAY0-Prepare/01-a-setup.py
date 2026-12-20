@@ -2442,11 +2442,25 @@ def _validate_eth_csv(path):
 
             # 按全局完整主机名及网络域分网短名去重（[t196u] & I-007 / v3.1.11 §6 P1-1 KEY）
             seen_full_hosts, seen_hosts, seen_eth0_mac, seen_sn = {}, {}, {}, {}
+            seen_macs = {"prod": {}, "air": {}}
             # IP -> [(row, hostname, type)]. One matching production/AIR pair
             # may intentionally share an address; every other duplicate stays
             # invalid, including a third row using the same address.
             seen_eth0_addr = {}
             seen_lo_ip = {}
+
+            def _record_env_mac(env_tag, mac_key, r_num, host_label, iface_name, *, eth0_already_flagged=False):
+                env_map = seen_macs[env_tag]
+                if mac_key in env_map:
+                    prev_r, prev_h, prev_if = env_map[mac_key]
+                    if iface_name == "eth0_mac" and eth0_already_flagged:
+                        return
+                    if prev_r == r_num:
+                        e(r_num, host_label, f"{iface_name} 与同行 {prev_if} 重复（{mac_key}）")
+                    else:
+                        e(r_num, host_label, f"{iface_name} 重复（首次行{prev_r} [{prev_h}] {prev_if}）")
+                else:
+                    env_map[mac_key] = (r_num, host_label, iface_name)
 
             for row_n, row in data_rows:
                 if not row or all(_vna(c) for c in row):
@@ -2563,10 +2577,18 @@ def _validate_eth_csv(path):
                     if key is None:
                         e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                     elif key:
-                        if key in seen_eth0_mac:
+                        dup_e0 = key in seen_eth0_mac
+                        if dup_e0:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
                             seen_eth0_mac[key] = row_n
+                        _record_env_mac("prod", key, row_n, hn, "eth0_mac", eth0_already_flagged=dup_e0)
+                    jump_eth1_mac = row[eth1_mac_col].strip() if len(row) > eth1_mac_col else ""
+                    key_j1 = _eth_mac(jump_eth1_mac)
+                    if key_j1 is None:
+                        e(row_n, hn, f"eth1_mac 无效：'{jump_eth1_mac}'")
+                    elif key_j1:
+                        _record_env_mac("prod", key_j1, row_n, hn, "eth1_mac")
                     continue
 
                 if is_ufm:
@@ -2584,10 +2606,12 @@ def _validate_eth_csv(path):
                     if key is None:
                         e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                     elif key:
-                        if key in seen_eth0_mac:
+                        dup_e0 = key in seen_eth0_mac
+                        if dup_e0:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
                             seen_eth0_mac[key] = row_n
+                        _record_env_mac("prod", key, row_n, hn, "eth0_mac", eth0_already_flagged=dup_e0)
                     continue
 
                 if is_server:
@@ -2605,10 +2629,12 @@ def _validate_eth_csv(path):
                     if key is None:
                         e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                     elif key:
-                        if key in seen_eth0_mac:
+                        dup_e0 = key in seen_eth0_mac
+                        if dup_e0:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
                             seen_eth0_mac[key] = row_n
+                        _record_env_mac("prod", key, row_n, hn, "eth0_mac", eth0_already_flagged=dup_e0)
                     continue
 
                 if is_air:
@@ -2627,10 +2653,18 @@ def _validate_eth_csv(path):
                     elif key is None:
                         e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                     else:
-                        if key in seen_eth0_mac:
+                        dup_e0 = key in seen_eth0_mac
+                        if dup_e0:
                             e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                         else:
                             seen_eth0_mac[key] = row_n
+                        _record_env_mac("air", key, row_n, hn, "eth0_mac", eth0_already_flagged=dup_e0)
+                    air_eth1_mac = row[eth1_mac_col].strip() if len(row) > eth1_mac_col else ""
+                    key_a1 = _eth_mac(air_eth1_mac)
+                    if key_a1 is None:
+                        e(row_n, hn, f"eth1_mac 无效：'{air_eth1_mac}'")
+                    elif key_a1:
+                        _record_env_mac("air", key_a1, row_n, hn, "eth1_mac")
                     continue
 
                 if is_nvos:
@@ -2670,10 +2704,12 @@ def _validate_eth_csv(path):
                 if key is None:
                     e(row_n, hn, f"eth0_mac 无效：'{eth0_mac}'")
                 elif key:
-                    if key in seen_eth0_mac:
+                    dup_e0 = key in seen_eth0_mac
+                    if dup_e0:
                         e(row_n, hn, f"eth0_mac 重复（首次行{seen_eth0_mac[key]}）")
                     else:
                         seen_eth0_mac[key] = row_n
+                    _record_env_mac("prod", key, row_n, hn, "eth0_mac", eth0_already_flagged=dup_e0)
 
                 # eth1（可选三元组）
                 eth1_ip  = row[eth1_ip_col].strip()  if len(row) > eth1_ip_col  else ""
@@ -2687,8 +2723,11 @@ def _validate_eth_csv(path):
                         e(row_n, hn, f"netmask(eth1) 无效：'{eth1_nm}'")
                     if not _vna(eth1_gw) and not _valid_ip(eth1_gw):
                         e(row_n, hn, f"eth1_gw 无效：'{eth1_gw}'")
-                if _eth_mac(eth1_mac) is None:
+                key_e1 = _eth_mac(eth1_mac)
+                if key_e1 is None:
                     e(row_n, hn, f"eth1_mac 无效：'{eth1_mac}'")
+                elif key_e1:
+                    _record_env_mac("prod", key_e1, row_n, hn, "eth1_mac")
 
                 # ── ETH/SPX 专属字段（NVOS 设备跳过）────────────────────────
                 if is_nvos:
@@ -3589,7 +3628,51 @@ def _detect_p2p_sheet_endpoint_sides(preview_rows):
     return None
 
 
-def _choose_p2p_side_name_col(name_cols, header_row, sample_rows, known_tokens):
+def _load_project_location_prefix_stripper(project_path):
+    """Load optional `location_prefix_regex` from `<project>/03-air-topology-policy.json` (read-only)."""
+    pol_path = Path(project_path) / "03-air-topology-policy.json"
+    try:
+        st = pol_path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 1024 * 1024:
+            return None
+        doc = json.loads(pol_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw_pat = None
+    ms = doc.get("mini_sampling")
+    if isinstance(ms, dict) and isinstance(ms.get("location_prefix_regex"), str):
+        raw_pat = ms["location_prefix_regex"].strip()
+    elif isinstance(doc.get("location_prefix_regex"), str):
+        raw_pat = doc["location_prefix_regex"].strip()
+    if not raw_pat:
+        return None
+    try:
+        compiled = re.compile(raw_pat, re.IGNORECASE)
+    except re.error:
+        return None
+
+    def _strip(name):
+        val = str(name or "").strip()
+        if not val:
+            return val
+        has_air = val.casefold().startswith("air-")
+        core = val[4:] if has_air else val
+        if "logical" in compiled.groupindex:
+            m = compiled.fullmatch(core)
+            if m is not None and m.group("logical"):
+                core = m.group("logical")
+        else:
+            subbed = compiled.sub("", core, count=1)
+            if subbed:
+                core = subbed
+        return f"AIR-{core}" if has_air else core
+
+    return _strip
+
+
+def _choose_p2p_side_name_col(name_cols, header_row, sample_rows, known_tokens, *, strip_fn=None):
     if len(name_cols) == 1 or not known_tokens:
         return name_cols[-1]
     best_col = name_cols[-1]
@@ -3602,9 +3685,16 @@ def _choose_p2p_side_name_col(name_cols, header_row, sample_rows, known_tokens):
             raw = _p2p_cell_text(row[col])
             if not raw or raw.casefold() in _P2P_EMPTY_DEVICE_TOKENS:
                 continue
-            skey = device_identity.short_key(raw)
-            norm = device_identity.normalize_alias_token(raw)
-            if skey in known_tokens or norm in known_tokens:
+            candidates = [raw]
+            if strip_fn is not None:
+                stripped = strip_fn(raw)
+                if stripped and stripped != raw:
+                    candidates.append(stripped)
+            if any(
+                device_identity.short_key(cand) in known_tokens
+                or device_identity.normalize_alias_token(cand) in known_tokens
+                for cand in candidates
+            ):
                 score += 1
         if score > best_score or (score == best_score and col == name_cols[-1]):
             best_score = score
@@ -3697,6 +3787,7 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
     except Exception:
         inv_sections = ()
 
+    strip_loc_fn = _load_project_location_prefix_stripper(project_path)
     role_cache = {}
 
     def _classify_role(dev_name):
@@ -3706,24 +3797,34 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
         if not inv_sections:
             role_cache[dev_name] = "unknown"
             return "unknown"
-        role = _topology_rules.resolve_inventory_device_type(dev_name, inv_sections)
-        if role != "unknown" or aliases is None:
-            role_cache[dev_name] = role
-            return role
-        for tok in (device_identity.normalize_alias_token(dev_name), device_identity.short_key(dev_name)):
-            if not tok:
-                continue
-            canon = aliases.alias_to_canonical.get(tok)
-            if canon:
-                cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
-                if cand_role != "unknown":
-                    role_cache[dev_name] = cand_role
-                    return cand_role
-            for mapped in aliases.canonical_to_aliases.get(tok, ()):
-                cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
-                if cand_role != "unknown":
-                    role_cache[dev_name] = cand_role
-                    return cand_role
+        name_variants = [dev_name]
+        if strip_loc_fn is not None:
+            stripped_dev = strip_loc_fn(dev_name)
+            if stripped_dev and stripped_dev != dev_name:
+                name_variants.append(stripped_dev)
+        for cand_name in name_variants:
+            role = _topology_rules.resolve_inventory_device_type(cand_name, inv_sections)
+            if role != "unknown":
+                role_cache[dev_name] = role
+                return role
+        if aliases is None:
+            role_cache[dev_name] = "unknown"
+            return "unknown"
+        for cand_name in name_variants:
+            for tok in (device_identity.normalize_alias_token(cand_name), device_identity.short_key(cand_name)):
+                if not tok:
+                    continue
+                canon = aliases.alias_to_canonical.get(tok)
+                if canon:
+                    cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
+                    if cand_role != "unknown":
+                        role_cache[dev_name] = cand_role
+                        return cand_role
+                for mapped in aliases.canonical_to_aliases.get(tok, ()):
+                    cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
+                    if cand_role != "unknown":
+                        role_cache[dev_name] = cand_role
+                        return cand_role
         role_cache[dev_name] = "unknown"
         return "unknown"
 
@@ -3738,24 +3839,26 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
         c_net, c_skey = device_identity.scoped_short_key(c_net_raw, c_host)
         csv_by_net_skey.setdefault((c_net, c_skey), []).append((c_net, c_host))
         c_norm = device_identity.normalize_alias_token(c_host)
+        csv_by_net_skey_dummy = c_norm
         csv_by_net_alias_tok.setdefault((c_net, c_skey), []).append((c_idx, c_net, c_host))
         if c_norm and c_norm != c_skey:
             csv_by_net_alias_tok.setdefault((c_net, c_norm), []).append((c_idx, c_net, c_host))
+        _ = csv_by_net_skey_dummy
 
-    def _resolve_in_net(dev_name, target_net):
-        skey = device_identity.short_key(dev_name)
+    def _resolve_single_name_in_net(cand_name, target_net):
+        skey = device_identity.short_key(cand_name)
         if skey:
             direct_hits = csv_by_net_skey.get((target_net, skey), ())
             if len(direct_hits) > 1:
                 formatted = ", ".join(f"{n}:{h}" for n, h in direct_hits)
                 raise device_identity.AmbiguousNameError(
-                    f"{dev_name!r} matches {len(direct_hits)} candidates: {formatted}"
+                    f"{cand_name!r} matches {len(direct_hits)} candidates: {formatted}"
                 )
             if len(direct_hits) == 1:
                 return direct_hits[0]
         if aliases is None:
             return None
-        norm_name = device_identity.normalize_alias_token(dev_name)
+        norm_name = device_identity.normalize_alias_token(cand_name)
         matched_canonicals = set()
         for tok in (norm_name, skey):
             if not tok:
@@ -3781,9 +3884,18 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
             ordered = [hits_by_idx[i] for i in sorted(hits_by_idx)]
             formatted = ", ".join(f"{n}:{h}" for n, h in ordered)
             raise device_identity.AmbiguousNameError(
-                f"{dev_name!r} matches {len(ordered)} candidates via aliases: {formatted}"
+                f"{cand_name!r} matches {len(ordered)} candidates via aliases: {formatted}"
             )
         return next(iter(hits_by_idx.values()))
+
+    def _resolve_in_net(dev_name, target_net):
+        hit = _resolve_single_name_in_net(dev_name, target_net)
+        if hit is not None or strip_loc_fn is None:
+            return hit
+        stripped_dev = strip_loc_fn(dev_name)
+        if stripped_dev and stripped_dev != dev_name:
+            return _resolve_single_name_in_net(stripped_dev, target_net)
+        return None
 
     known_tokens = {device_identity.short_key(hn) for _net, hn in csv_candidates}
     known_tokens.update(device_identity.normalize_alias_token(hn) for _net, hn in csv_candidates)
@@ -3809,8 +3921,8 @@ def _cross_check_p2p_workbook_against_csv(wb, proj_dir):
             continue
         data_start, header_row, (src_names, src_port), (dst_names, dst_port) = detected
         data_rows = all_rows[data_start:]
-        src_col = _choose_p2p_side_name_col(src_names, header_row, data_rows[:200], known_tokens)
-        dst_col = _choose_p2p_side_name_col(dst_names, header_row, data_rows[:200], known_tokens)
+        src_col = _choose_p2p_side_name_col(src_names, header_row, data_rows[:200], known_tokens, strip_fn=strip_loc_fn)
+        dst_col = _choose_p2p_side_name_col(dst_names, header_row, data_rows[:200], known_tokens, strip_fn=strip_loc_fn)
 
         s_upper = sheet_name.strip().upper()
         if s_upper.startswith(("TAN", "OOB")):
@@ -3942,6 +4054,7 @@ def _scan_p2p_unknown_devices(wb, proj_dir, *, max_samples=15):
         known_tokens.update(aliases.canonical_to_aliases.keys())
     known_tokens.discard("")
 
+    strip_loc_fn = _load_project_location_prefix_stripper(project_path)
     role_cache = {}
 
     def _classify_role(dev_name):
@@ -3951,24 +4064,34 @@ def _scan_p2p_unknown_devices(wb, proj_dir, *, max_samples=15):
         if not inv_sections:
             role_cache[dev_name] = "unknown"
             return "unknown"
-        role = _topology_rules.resolve_inventory_device_type(dev_name, inv_sections)
-        if role != "unknown" or aliases is None:
-            role_cache[dev_name] = role
-            return role
-        for tok in (device_identity.normalize_alias_token(dev_name), device_identity.short_key(dev_name)):
-            if not tok:
-                continue
-            canon = aliases.alias_to_canonical.get(tok)
-            if canon:
-                cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
-                if cand_role != "unknown":
-                    role_cache[dev_name] = cand_role
-                    return cand_role
-            for mapped in aliases.canonical_to_aliases.get(tok, ()):
-                cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
-                if cand_role != "unknown":
-                    role_cache[dev_name] = cand_role
-                    return cand_role
+        name_variants = [dev_name]
+        if strip_loc_fn is not None:
+            stripped_dev = strip_loc_fn(dev_name)
+            if stripped_dev and stripped_dev != dev_name:
+                name_variants.append(stripped_dev)
+        for cand_name in name_variants:
+            role = _topology_rules.resolve_inventory_device_type(cand_name, inv_sections)
+            if role != "unknown":
+                role_cache[dev_name] = role
+                return role
+        if aliases is None:
+            role_cache[dev_name] = "unknown"
+            return "unknown"
+        for cand_name in name_variants:
+            for tok in (device_identity.normalize_alias_token(cand_name), device_identity.short_key(cand_name)):
+                if not tok:
+                    continue
+                canon = aliases.alias_to_canonical.get(tok)
+                if canon:
+                    cand_role = _topology_rules.resolve_inventory_device_type(canon, inv_sections)
+                    if cand_role != "unknown":
+                        role_cache[dev_name] = cand_role
+                        return cand_role
+                for mapped in aliases.canonical_to_aliases.get(tok, ()):
+                    cand_role = _topology_rules.resolve_inventory_device_type(mapped, inv_sections)
+                    if cand_role != "unknown":
+                        role_cache[dev_name] = cand_role
+                        return cand_role
         role_cache[dev_name] = "unknown"
         return "unknown"
 
@@ -3989,8 +4112,8 @@ def _scan_p2p_unknown_devices(wb, proj_dir, *, max_samples=15):
             continue
         data_start, header_row, (src_names, src_port), (dst_names, dst_port) = detected
         data_rows = all_rows[data_start:]
-        src_col = _choose_p2p_side_name_col(src_names, header_row, data_rows[:200], known_tokens)
-        dst_col = _choose_p2p_side_name_col(dst_names, header_row, data_rows[:200], known_tokens)
+        src_col = _choose_p2p_side_name_col(src_names, header_row, data_rows[:200], known_tokens, strip_fn=strip_loc_fn)
+        dst_col = _choose_p2p_side_name_col(dst_names, header_row, data_rows[:200], known_tokens, strip_fn=strip_loc_fn)
 
         sheet_unknown = []
         sheet_seen = set()
@@ -4342,6 +4465,7 @@ def _validate_subnet_coverage_and_mixed_spx(
 
     switch_types = {"eth", "eth_spx", "spx", "ib", "nvl", "air"}
     prod_cumulus_by_subnet = {idx: [] for idx in range(len(parsed_subnets))}
+    transit_dynamic_by_type = {"nvl": [], "ib": []}
 
     for dev in dev_rows:
         if dev.type not in switch_types:
@@ -4356,12 +4480,15 @@ def _validate_subnet_coverage_and_mixed_spx(
         matched_indices = [
             idx for idx, s in enumerate(parsed_subnets) if ip_obj in s["network"]
         ]
-        if check_ip_coverage and (dhcp_enabled is not False or parsed_subnets):
+        if check_ip_coverage and dhcp_enabled is not False:
             if not matched_indices:
-                errors.append(
-                    f"  行{dev.lineno} [{dev.hostname}] (type={dev.type}) eth0_ip={dev.eth0_ip} "
-                    "未被 02-dhcp-subnet_config.csv 中任何子网覆盖"
-                )
+                if dev.type in {"nvl", "ib"}:
+                    transit_dynamic_by_type[dev.type].append(dev)
+                else:
+                    errors.append(
+                        f"  行{dev.lineno} [{dev.hostname}] (type={dev.type}) eth0_ip={dev.eth0_ip} "
+                        "未被 02-dhcp-subnet_config.csv 中任何子网覆盖"
+                    )
             else:
                 cov = parsed_subnets[matched_indices[0]]["network"]
                 if cov.prefixlen <= 30 and ip_obj in (cov.network_address, cov.broadcast_address):
@@ -4380,6 +4507,20 @@ def _validate_subnet_coverage_and_mixed_spx(
         if dev.type in {"eth", "eth_spx", "spx"}:
             for idx in matched_indices:
                 prod_cumulus_by_subnet[idx].append(dev)
+
+    for dtype in ("nvl", "ib"):
+        td_items = transit_dynamic_by_type[dtype]
+        if not td_items:
+            continue
+        compressed_hosts = _compress_host_list([d.hostname for d in td_items])
+        sample_hosts = ", ".join(compressed_hosts[:6])
+        if len(compressed_hosts) > 6:
+            sample_hosts += f" 等共 {len(td_items)} 台"
+        sample_ips = ", ".join(f"{d.hostname}({d.eth0_ip})" for d in td_items[:3])
+        warnings.append(
+            f"  [transit_dynamic] {len(td_items)} 台 type={dtype} 交换机（{sample_hosts}；示例 {sample_ips}）"
+            "的 eth0_ip 未在 02-dhcp-subnet_config.csv 子网内，将按外部 DHCP / transit_dynamic 处理"
+        )
 
     # REQ24 硬门禁：同生产子网混用目标 Cumulus 版本不同的 eth/eth_spx 与独立 spx，且存在无 eth0_mac 的纯 sn Cumulus 设备
     eth_ver, spx_ver = _extract_cumulus_target_versions(global_data)
@@ -4403,6 +4544,98 @@ def _validate_subnet_coverage_and_mixed_spx(
                 )
 
     return errors, warnings
+
+
+def _cumulus_template_requires_lo_ip(templates_dir: Path, template_hint: str) -> bool:
+    """Return True if a built-in Cumulus `.yaml.j2` template unconditionally renders `d.lo_ip`."""
+    if not templates_dir.is_dir():
+        return False
+    cleaned = str(template_hint or "").strip().casefold()
+    if not cleaned:
+        return False
+    cand = templates_dir / f"{cleaned}.yaml.j2"
+    if not cand.is_file():
+        # Match case-insensitively or by token overlap if non-exact hint was used
+        avail = sorted(p for p in templates_dir.glob("*.yaml.j2") if not p.name.startswith("_"))
+        exact_ci = [p for p in avail if p.stem.removesuffix(".yaml").casefold() == cleaned]
+        if exact_ci:
+            cand = exact_ci[0]
+        else:
+            hint_toks = {t for t in re.findall(r"[a-z]+", cleaned) if t}
+            best = None
+            best_score = (-1, 0)
+            for p in avail:
+                stem_toks = {t for t in re.findall(r"[a-z]+", p.stem.removesuffix(".yaml").casefold()) if t}
+                hit = len(stem_toks & hint_toks)
+                if hit > 0:
+                    sc = (hit, -len(stem_toks - hint_toks))
+                    if sc > best_score:
+                        best_score = sc
+                        best = p
+            if best is None:
+                return False
+            cand = best
+    try:
+        txt = cand.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return "d.lo_ip" in txt and not bool(re.search(r"\{%-?\s*if\s+[^%]*\bd\.lo_ip\b", txt))
+
+
+def _extract_cumulus_yaml_sources(global_data) -> dict[str, str]:
+    """Return effective `yaml-file.source` for `eth` and `spx` (defaulting to `'built-in'`)."""
+    eth_src = "built-in"
+    spx_src = ""
+    if isinstance(global_data, dict) and isinstance(global_data.get("switches"), list):
+        for entry in global_data["switches"]:
+            if not isinstance(entry, dict) or len(entry) != 1:
+                continue
+            fam, cfg = next(iter(entry.items()))
+            if not isinstance(cfg, dict):
+                continue
+            yf = cfg.get("yaml-file")
+            if isinstance(yf, dict) and isinstance(yf.get("source"), str) and yf["source"].strip():
+                src_val = yf["source"].strip().casefold()
+                if fam == "eth":
+                    eth_src = src_val
+                elif fam == "spx":
+                    spx_src = src_val
+    return {"eth": eth_src, "spx": spx_src or eth_src}
+
+
+def _validate_cumulus_template_and_lo_ip_for_validate(proj_dir, global_data, *, schema_version=2):
+    """Ensure Cumulus rows specify `template` and provide `lo_ip` when `built-in` template requires it."""
+    errs = []
+    csv_path = Path(proj_dir) / "02-devices_config.csv"
+    if not csv_path.is_file():
+        return errs
+    dev_rows = _read_devices_tolerant_for_validate(csv_path, schema_version)
+    if not dev_rows:
+        return errs
+    yaml_sources = _extract_cumulus_yaml_sources(global_data)
+    templates_dir = Path(ZTP) / "config/cumulus/template/03-templates-j2"
+
+    for dev in dev_rows:
+        if dev.type not in {"eth", "eth_spx", "spx", "air"}:
+            continue
+        tmpl_val = str(dev.template or "").strip()
+        if not tmpl_val or tmpl_val.casefold() in {"na", "n/a", "none", "null", "-"}:
+            errs.append(
+                f"  行{dev.lineno} [{dev.hostname}] (type={dev.type}) 必须显式指定 template，不允许 NA 或空值"
+            )
+            continue
+        if dev.type == "air":
+            continue
+        fam_key = "spx" if dev.type == "spx" else "eth"
+        if yaml_sources.get(fam_key, "built-in") == "built-in":
+            if _cumulus_template_requires_lo_ip(templates_dir, tmpl_val):
+                lo_val = str(dev.lo_ip or "").strip()
+                if not lo_val or _vna(lo_val):
+                    errs.append(
+                        f"  行{dev.lineno} [{dev.hostname}] (type={dev.type}, template={tmpl_val}) "
+                        "built-in 模板要求填写有效的 lo_ip（不允许为空或 NA）"
+                    )
+    return errs
 
 
 _EXCEL_SN_HEADER_KEYS = frozenset({
@@ -5671,9 +5904,71 @@ def _file_hint(fname):
     return "请提供真实文件内容（当前为占位空文件）"
 
 
+def _file_needs_initial_edit(fpath, fname, proj_dir):
+    """Return True only when `01*.yaml` / `02*.csv` still matches `template/` or carries placeholder markers."""
+    try:
+        raw_bytes = Path(fpath).read_bytes()
+    except OSError:
+        return True
+    if not raw_bytes.strip():
+        return True
+
+    fl = fname.lower()
+    # If DHCP is disabled in 01-global.yaml, 02-dhcp-subnet_config.csv does not need manual population.
+    if fl == "02-dhcp-subnet_config.csv":
+        gpath = Path(proj_dir) / "01-global.yaml"
+        if gpath.is_file():
+            try:
+                import yaml as _y_mod
+                gdoc = _y_mod.safe_load(gpath.read_text(encoding="utf-8"))
+                d_st = str((((gdoc or {}).get("common") or {}).get("mgmt") or {}).get("dhcp-server", {}).get("status") or "").strip().casefold()
+                if d_st == "disabled":
+                    return False
+            except Exception:
+                pass
+
+    tmpl_cand = Path(TEMPLATE_DIR) / fname
+    if tmpl_cand.is_file():
+        try:
+            if raw_bytes == tmpl_cand.read_bytes():
+                return True
+        except OSError:
+            pass
+
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    if fl.endswith(".csv"):
+        non_empty_data_rows = 0
+        try:
+            reader = csv.reader(io.StringIO(text))
+            next(reader, None)  # skip header
+            for r in reader:
+                if r and any(str(c or "").strip() for c in r):
+                    non_empty_data_rows += 1
+        except Exception:
+            pass
+        if non_empty_data_rows == 0:
+            return True
+        if re.search(r"\b(?:EXAMPLE-|CHANGE_ME|REPLACE_ME|TODO)\b", text):
+            return True
+        return False
+
+    if fl.endswith(".yaml"):
+        # Check for active (non-comment) placeholder credentials or markers
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code_part = stripped.split("#", 1)[0].strip()
+            if re.search(r"""(?:hashed-password|password)\s*:\s*(?:["']\*["']|"'\\*'"|'\\*'|"\*"|\*)\s*$""", code_part):
+                return True
+            if re.search(r"<Google_Spreadsheet_ID|CHANGE_ME|REPLACE_ME|\bTODO\b", code_part):
+                return True
+    return False
+
+
 def _print_next_steps(proj_dir):
     """setup 完成后扫描项目目录，提示用户需要填写的文件。"""
-    need_edit  = []   # 01*.yaml / 02*.csv
+    need_edit  = []   # 01*.yaml / 02*.csv（仅仍为模板/占位内容时提示）
     need_fill  = []   # 其他 size-0 文件
     unused_empty_pubkeys = _unused_empty_pubkeys(proj_dir)
     laptop_pub = os.path.join(proj_dir, "laptop.pub")
@@ -5692,7 +5987,8 @@ def _print_next_steps(proj_dir):
             continue
         if (fl.startswith("01") and fl.endswith(".yaml")) or \
            (fl.startswith("02") and fl.endswith(".csv")):
-            need_edit.append(fname)
+            if _file_needs_initial_edit(fpath, fname, proj_dir):
+                need_edit.append(fname)
         elif fl.endswith(".bin"):
             continue  # 兼容旧项目遗留文件；共享镜像只从 http/image/ 读取
         elif fl.endswith(".xlsx") and _P2P_SOURCE and \
@@ -6328,6 +6624,13 @@ def validate_project_static(proj_dir, *, p2p_file=None, switch_scope=None, stric
             )
             d_errs.extend(cov_e)
             d_warns.extend(cov_w)
+            d_errs.extend(
+                _validate_cumulus_template_and_lo_ip_for_validate(
+                    project_path,
+                    global_data,
+                    schema_version=schema_version,
+                )
+            )
             _add_check("02-devices_config.csv", d_errs, d_warns)
 
         # 5) SSH 公钥文件
