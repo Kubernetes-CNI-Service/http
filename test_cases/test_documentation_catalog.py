@@ -473,7 +473,21 @@ class DocumentationCatalogTests(unittest.TestCase):
                     f"published document lacks a path rule: {relative}",
                 )
 
-        # v3.1.23 D-04 & D-06: ONLY AGENTS.md, test_cases/*.md, and docs/scripts/**/*.md may exist as .md files
+        for relative in ("architecture-flow.md", "index.html"):
+            with self.subTest(doc_path_rule=relative):
+                metadata = (ROOT / relative).lstat()
+                self.assertTrue(stat.S_ISREG(metadata.st_mode), relative)
+                self.assertEqual(0o644, stat.S_IMODE(metadata.st_mode), relative)
+                ignored = _canonical_git(
+                    ROOT, "check-ignore", "--no-index", "--quiet", "--", relative,
+                )
+                self.assertEqual(1, ignored.returncode, relative)
+                self.assertTrue(
+                    any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns),
+                    f"published document lacks a path rule: {relative}",
+                )
+
+        # v3.1.23 D-04 & D-06: ONLY AGENTS.md, architecture-flow.md, test_cases/*.md, and docs/scripts/**/*.md may exist as .md files
         all_md = sorted(
             p.relative_to(ROOT).as_posix()
             for p in ROOT.rglob("*.md")
@@ -481,6 +495,7 @@ class DocumentationCatalogTests(unittest.TestCase):
         )
         expected_governance_md = {
             "AGENTS.md",
+            "architecture-flow.md",
             "test_cases/CASE_TEMPLATE.md",
             "test_cases/CHANGE_AWARE_TESTING.md",
             "test_cases/README.md",
@@ -500,7 +515,8 @@ class DocumentationCatalogTests(unittest.TestCase):
 
     def test_public_docs_do_not_link_to_ignored_internal_documents(self) -> None:
         pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-        for source in sorted((ROOT / "docs").rglob("*.md")):
+        public_mds = [ROOT / "architecture-flow.md", *sorted((ROOT / "docs").rglob("*.md"))]
+        for source in public_mds:
             for raw in pattern.findall(source.read_text(encoding="utf-8")):
                 destination = raw.strip().split()[0].strip("<>")
                 if not destination or destination.startswith(
@@ -522,9 +538,15 @@ class DocumentationCatalogTests(unittest.TestCase):
         self.assertTrue(scripts_readme_path.is_file(), "docs/scripts/README.md must exist")
         scripts_readme = scripts_readme_path.read_text(encoding="utf-8")
         self.assertIn("../../user-manual.html", scripts_readme)
+        self.assertIn("../../architecture-flow.md", scripts_readme)
         self.assertNotIn("../README.md", scripts_readme)
 
-        for md_path in sorted((ROOT / "docs/scripts").rglob("*.md")):
+        privacy_checked_docs = [
+            ROOT / "architecture-flow.md",
+            ROOT / "index.html",
+            *sorted((ROOT / "docs/scripts").rglob("*.md")),
+        ]
+        for md_path in privacy_checked_docs:
             text = md_path.read_text(encoding="utf-8")
             rel = md_path.relative_to(ROOT).as_posix()
             for raw_ip in re.findall(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])", text):

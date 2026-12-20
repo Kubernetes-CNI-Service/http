@@ -1502,21 +1502,40 @@ def _match_all_device_snapshots(
             alias_skey_owners.setdefault(sk, set()).add(h_norm)
 
     snap_meta: list[tuple[int, dict, str, str, bool]] = []
+    snaps_by_skey: dict[str, list[int]] = {}
     for idx, dev in enumerate(devices):
         raw_sh = str(dev.get("hostname") or "").strip()
         norm_sh = identity.normalize_alias_token(raw_sh)
         skey_sh = parser.short_key(raw_sh)
         has_dot = "." in raw_sh.rstrip(".")
         snap_meta.append((idx, dev, norm_sh, skey_sh, has_dot))
+        if skey_sh:
+            snaps_by_skey.setdefault(skey_sh, []).append(idx)
 
+    requested_norms = {
+        identity.normalize_alias_token(h)
+        for h in hosts
+        if identity.normalize_alias_token(h)
+    }
     outcomes: dict[str, tuple[dict | None, str | None]] = {}
     claimed_snaps: set[int] = set()
     blocked_snaps: set[int] = set()
 
+    # Inventory short-name uniqueness gate (I-007 rule 5)
+    for h_norm in scope_hosts:
+        skey_h = parser.short_key(h_norm)
+        rows = direct_skey_counts.get(skey_h, 0)
+        if rows > 1:
+            if h_norm in requested_norms:
+                say(f"{skey_h}: {rows} inventory rows share this short name; not matched (I-007 rule 5)")
+            outcomes[h_norm] = (None, "ambiguous inventory short name (I-007 rule 5)")
+
+    active_hosts = [h_norm for h_norm in scope_hosts if h_norm not in outcomes]
+
     # Pass 1: Exact normalized full-name / exact alias token 1-to-1 matching
     exact_snaps_by_host: dict[str, list[int]] = {}
     exact_hosts_by_snap: dict[int, list[str]] = {}
-    for h_norm in scope_hosts:
+    for h_norm in active_hosts:
         hits = [
             idx
             for idx, _dev, norm_sh, _skey_sh, _has_dot in snap_meta
@@ -1526,21 +1545,39 @@ def _match_all_device_snapshots(
         for idx in hits:
             exact_hosts_by_snap.setdefault(idx, []).append(h_norm)
 
-    for h_norm in scope_hosts:
+    for h_norm in active_hosts:
         hits = exact_snaps_by_host[h_norm]
         if len(hits) > 1:
-            say(f"{parser.short_key(h_norm)}: {len(hits)} snapshots share this name; not matched (I-007 rule 5)")
+            if h_norm in requested_norms:
+                say(f"{parser.short_key(h_norm)}: {len(hits)} snapshots share this short name; not matched (I-007 rule 5)")
             outcomes[h_norm] = (None, "ambiguous archive snapshot short name (I-007 rule 5)")
             blocked_snaps.update(hits)
         elif len(hits) == 1:
             s_idx = hits[0]
             claimants = exact_hosts_by_snap.get(s_idx, [])
-            if len(claimants) == 1:
-                outcomes[h_norm] = (devices[s_idx], None)
-                claimed_snaps.add(s_idx)
-            else:
+            if len(claimants) != 1:
                 outcomes[h_norm] = (None, "ambiguous archive snapshot alias match")
                 blocked_snaps.add(s_idx)
+                continue
+            skey_snap = snap_meta[s_idx][3]
+            same_skey_snaps = snaps_by_skey.get(skey_snap, []) if skey_snap else [s_idx]
+            has_unowned_sibling = any(
+                other_idx != s_idx
+                and not (
+                    len(exact_hosts_by_snap.get(other_idx, ())) == 1
+                    and exact_hosts_by_snap[other_idx][0] != h_norm
+                    and len(exact_snaps_by_host.get(exact_hosts_by_snap[other_idx][0], ())) == 1
+                )
+                for other_idx in same_skey_snaps
+            )
+            if has_unowned_sibling:
+                if h_norm in requested_norms:
+                    say(f"{skey_snap}: {len(same_skey_snaps)} snapshots share this short name; not matched (I-007 rule 5)")
+                outcomes[h_norm] = (None, "ambiguous archive snapshot short name (I-007 rule 5)")
+                blocked_snaps.update(same_skey_snaps)
+            else:
+                outcomes[h_norm] = (devices[s_idx], None)
+                claimed_snaps.add(s_idx)
 
     # Pass 2: Short-key and rack-prefix fallback ONLY on remaining unmatched hosts & unclaimed snapshots
     unmatched_hosts = [h_norm for h_norm in scope_hosts if h_norm not in outcomes]
@@ -1548,7 +1585,6 @@ def _match_all_device_snapshots(
     # 2a) Canonical short-key fallback (I-007 rules 4 & 5)
     for h_norm in list(unmatched_hosts):
         skey_h = parser.short_key(h_norm)
-        rows = direct_skey_counts.get(skey_h, 0)
         same_unclaimed = [
             idx
             for idx, _dev, norm_sh, skey_sh, has_dot in snap_meta
@@ -1557,11 +1593,6 @@ def _match_all_device_snapshots(
             and skey_sh == skey_h
             and not (has_dot and norm_sh in all_known_fqdns and norm_sh not in exact_tokens[h_norm])
         ]
-        if rows > 1:
-            if same_unclaimed:
-                say(f"{skey_h}: {rows} inventory rows share this short name; not matched (I-007 rule 5)")
-                outcomes[h_norm] = (None, "ambiguous inventory short name (I-007 rule 5)")
-            continue
         if not same_unclaimed:
             continue
         if len(alias_skey_owners.get(skey_h, ())) > 1:
@@ -1569,7 +1600,8 @@ def _match_all_device_snapshots(
             blocked_snaps.update(same_unclaimed)
             continue
         if len(same_unclaimed) > 1:
-            say(f"{skey_h}: {len(same_unclaimed)} snapshots share this short name; not matched (I-007 rule 5)")
+            if h_norm in requested_norms:
+                say(f"{skey_h}: {len(same_unclaimed)} snapshots share this short name; not matched (I-007 rule 5)")
             outcomes[h_norm] = (None, "ambiguous archive snapshot short name (I-007 rule 5)")
             blocked_snaps.update(same_unclaimed)
             continue

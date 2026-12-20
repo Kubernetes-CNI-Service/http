@@ -627,23 +627,29 @@ class D03ExecTraceCliWiringTests(unittest.TestCase):
             ("infra/check_infra.py", ["--devices-file", str(self.workdir / "missing.csv"), "--clients-only", "--output-dir", str(self.workdir / "chk-out")]),
         ]
 
-        # Run generate-monitor-html.py inside sbx_repo/monitor so HTTP_ROOT == sbx_repo and we never touch real monitor/monitor.html!
+        # Run generate-monitor-html.py and infra/{deploy_infra,check_infra}.py inside sbx_repo so
+        # HTTP_ROOT / SCRIPT_DIR == sbx_repo and we never touch real monitor/monitor.html or infra/logs!
         staged_mon_dir = sbx_repo / "monitor"
         staged_mon_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "monitor/generate-monitor-html.py", staged_mon_dir / "generate-monitor-html.py")
         (staged_mon_dir / "tools").symlink_to(ROOT / "monitor/tools", target_is_directory=True)
         (staged_mon_dir / "templates").symlink_to(ROOT / "monitor/templates", target_is_directory=True)
+        staged_infra_dir = sbx_repo / "infra"
+        staged_infra_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "infra/deploy_infra.py", staged_infra_dir / "deploy_infra.py")
+        shutil.copyfile(ROOT / "infra/check_infra.py", staged_infra_dir / "check_infra.py")
         if not os.path.lexists(sbx_repo / "tools"):
             (sbx_repo / "tools").symlink_to(ROOT / "tools", target_is_directory=True)
         if not os.path.lexists(sbx_repo / "ztp"):
             (sbx_repo / "ztp").symlink_to(ROOT / "ztp", target_is_directory=True)
 
+        staged_overrides = {
+            "monitor/generate-monitor-html.py": staged_mon_dir / "generate-monitor-html.py",
+            "infra/deploy_infra.py": staged_infra_dir / "deploy_infra.py",
+            "infra/check_infra.py": staged_infra_dir / "check_infra.py",
+        }
         for rel, args_list in invocations:
-            script_exec = (
-                staged_mon_dir / "generate-monitor-html.py"
-                if rel == "monitor/generate-monitor-html.py"
-                else ROOT / rel
-            )
+            script_exec = staged_overrides.get(rel, ROOT / rel)
             before_sessions = (
                 set((trace_dir / "sessions").iterdir())
                 if (trace_dir / "sessions").is_dir()

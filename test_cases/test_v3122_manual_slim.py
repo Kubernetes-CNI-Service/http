@@ -738,18 +738,20 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
         )
         expected_all_md = sorted([
             "AGENTS.md",
+            "architecture-flow.md",
             "test_cases/CASE_TEMPLATE.md",
             "test_cases/CHANGE_AWARE_TESTING.md",
             "test_cases/README.md",
             "test_cases/REAL_ENVIRONMENT.md",
             *expected_docs,
         ])
-        self.assertEqual(56, len(expected_all_md))
+        self.assertEqual(57, len(expected_all_md))
         self.assertEqual(expected_all_md, all_repo_md)
         self.assertFalse((ROOT / "examples").exists())
 
         scripts_index = (DOCS_ROOT / "scripts/README.md").read_text(encoding="utf-8")
         self.assertIn("../../user-manual.html", scripts_index)
+        self.assertIn("../../architecture-flow.md", scripts_index)
         self.assertNotIn("docs/README.md", scripts_index)
         self.assertIn("exec_trace", scripts_index)
 
@@ -836,6 +838,91 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
             doc_text = (ROOT / doc_rel).read_text(encoding="utf-8")
             with self.subTest(d03_exec_trace=doc_rel):
                 self.assertIn("exec_trace", doc_text)
+
+    def test_architecture_flow_md_and_index_html_load_centered_diagram(self) -> None:
+        arch_path = ROOT / "architecture-flow.md"
+        index_path = ROOT / "index.html"
+        self.assertTrue(arch_path.is_file(), "architecture-flow.md must exist at repository root")
+        arch_text = arch_path.read_text(encoding="utf-8")
+        index_text = index_path.read_text(encoding="utf-8")
+        manual_text = MANUAL_PATH.read_text(encoding="utf-8")
+
+        self.assertIn('href="architecture-flow.md"', manual_text)
+        self.assertIn('href="architecture-flow.md"', index_text)
+        self.assertIn('href="docs/scripts/README.md"', index_text)
+        self.assertIn("```mermaid", arch_text)
+        self.assertIn("DAY0-Prepare/11-load.py", arch_text)
+        self.assertIn("DAY0-Prepare/11-load.py", index_text)
+        self.assertIn('id="architecture-flow-diagram"', index_text)
+
+        for badge in (
+            "模板底座",
+            "项目输入",
+            "核心中枢 11-load.py",
+            "生成与发布产物",
+            "ZTP与Bringup开局",
+            "三网与UFM监控核线",
+            "Day-2增量运维与封存卸载",
+        ):
+            with self.subTest(badge=badge):
+                self.assertIn(badge, index_text)
+
+        for out_dir in (
+            "99-output-p2p/",
+            "99-output-eth/",
+            "99-output-ib_nvl/",
+            "99-output-dhcp/",
+            "99-output-ztp/",
+            "99-output-bringup/",
+            "99-output-monitor/",
+            "99-output-backup/",
+            "99-output-infra/",
+            "99-output-trace/",
+        ):
+            with self.subTest(out_dir=out_dir):
+                self.assertIn(out_dir, arch_text)
+                self.assertIn(out_dir.rstrip("/"), index_text)
+
+        # Every 1 of the 50 operator script docs must be linked from BOTH architecture-flow.md AND index.html
+        for cli_path in REQUIRED_OPERATOR_CLIS:
+            doc_rel = _script_to_doc_relpath(cli_path)
+            with self.subTest(cli=cli_path):
+                self.assertIn(f"({doc_rel})", arch_text, f"architecture-flow.md missing link to {doc_rel}")
+                self.assertIn(f'href="{doc_rel}"', index_text, f"index.html missing link to {doc_rel}")
+
+        # Zero broken relative links in architecture-flow.md
+        link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+        for raw in link_re.findall(arch_text):
+            dest = raw.strip().split()[0].strip("<>")
+            if not dest or dest.startswith(("#", "http://", "https://", "mailto:")):
+                continue
+            target_file = (arch_path.parent / dest.split("#", 1)[0]).resolve()
+            with self.subTest(arch_dest=dest):
+                self.assertTrue(target_file.exists(), f"broken link {dest} in architecture-flow.md")
+
+        # Zero external CDN links, zero test_cases/ or _*.py private libs, and zero retired scripts
+        self.assertNotRegex(index_text, r'<(?:script|link)[^>]+(?:src|href)=["\']https?://')
+        self.assertNotIn("test_cases/", index_text)
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_-])_[A-Za-z0-9_]+\.py\b", index_text))
+        forbidden_retired_tokens = (
+            "BUNDLE_WORKFLOWS.md",
+            "update-user-manual.py",
+            "update-root-readme.py",
+            "tar-for-upload",
+            "deploy-upload-archive",
+            "package-project-image",
+            "package-shared-artifacts",
+            "deploy-shared-artifacts",
+            "finish-project",
+            "sync-code.py",
+            "infra/docker/deploy.sh",
+            "Finished-projects",
+            "USER_MANUAL.md",
+        )
+        for token in forbidden_retired_tokens:
+            with self.subTest(retired_token=token):
+                self.assertNotIn(token, arch_text)
+                self.assertNotIn(token, index_text)
 
     def test_real_environment_22_col_xlsx_and_v3122_v3123_cards(self) -> None:
         text = REAL_ENV_PATH.read_text(encoding="utf-8")

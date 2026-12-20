@@ -15969,16 +15969,6 @@ def main(
     requested_argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
     _install_load_exec_trace(requested_argv)
-    if bool(
-        getattr(args, "diff", False)
-        or getattr(args, "refresh_topology", False)
-        or getattr(args, "replace_device", None) is not None
-    ):
-        try:
-            return _dispatch_delegated_or_diff(args)
-        except (LoadError, OSError, ValueError, RuntimeError) as exc:
-            print(f"[ERROR] {exc}", file=sys.stderr)
-            return 1
     import_selector = getattr(args, "import_configs", None)
     import_output_timestamp = (
         (import_started_at or datetime.now().astimezone()).strftime("%Y%m%d_%H%M%S")

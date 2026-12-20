@@ -7096,6 +7096,7 @@
     {
       "paths": [
         "AGENTS.md",
+        "architecture-flow.md",
         "index.html",
         "user-manual.html",
         "docs/scripts/README.md",

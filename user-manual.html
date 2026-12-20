@@ -215,6 +215,8 @@
   <div class="brand"><span class="brand-mark">HTTP-ZTP</span><span>Network Automation &amp; Monitoring Manual</span></div>
   <nav aria-label="全局导航">
     <a href="index.html">首页</a>
+    <a href="architecture-flow.md">架构全景图</a>
+    <a href="docs/scripts/README.md">脚本详解索引</a>
     <a href="monitor/monitor.html">Switch Status</a>
     <a href="monitor/monitor.html#panel-ztp">ZTP Status</a>
     <button type="button" id="theme-toggle" class="theme-btn" aria-label="切换深浅色主题">深/浅色</button>
@@ -263,7 +265,7 @@
 
       <section id="sec-deploy-modes" data-chapter>
         <h2>1. 部署模式总览与双闭环</h2>
-        <p>管理服务器严格采用「受管代码树 + <code>DAY0-Prepare/&lt;project&gt;/</code> 项目数据分离」架构。生产服务生命周期支持 <strong>Native/systemd</strong> 与 <strong>Ubuntu 24.04 通用 Docker 容器</strong> 两种互斥后端，以及面向存量已开局机房的<strong>纯监控 / 链路校验免 ZTP 模式</strong>。两种后端共享同一套项目输入、<code>/run/http-ztp/deployment.lock</code> 部署互斥锁（容器内独立运行态）与 <code>infra/apache/boundary.py</code> 动态公开白名单（<code># HTTP-ZTP-PUBLIC-BOUNDARY-V2</code>）。</p>
+        <p>管理服务器严格采用「受管代码树 + <code>DAY0-Prepare/&lt;project&gt;/</code> 项目数据分离」架构。生产服务生命周期支持 <strong>Native/systemd</strong> 与 <strong>Ubuntu 24.04 通用 Docker 容器</strong> 两种互斥后端，以及面向存量已开局机房的<strong>纯监控 / 链路校验免 ZTP 模式</strong>。两种后端共享同一套项目输入、<code>/run/http-ztp/deployment.lock</code> 部署互斥锁（容器内独立运行态）与 <code>infra/apache/boundary.py</code> 动态公开白名单（<code># HTTP-ZTP-PUBLIC-BOUNDARY-V2</code>）。以 <code>DAY0-Prepare/11-load.py</code> 为中枢覆盖全部 50 个可执行脚本、静态模板、项目输入与 <code>99-output-*</code> 产物的端到端架构流图详见 <a href="architecture-flow.md"><code>architecture-flow.md</code></a>（及 <a href="index.html#architecture-flow-diagram"><code>index.html</code> 首页可视化架构图</a>），单脚本 6 章节深度剖析详见 <a href="docs/scripts/README.md"><code>docs/scripts/README.md</code></a>。</p>
 
         <table>
           <thead><tr><th>部署模式</th><th>唯一生命周期入口</th><th>运行位置与权限隔离</th><th>核心适用场景</th></tr></thead>

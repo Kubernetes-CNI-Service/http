@@ -12690,10 +12690,12 @@ def _emit_owned_h4_apply_summary(path, *, evidence, writer_fd) -> bool:
 def _activate_exec_trace_if_repo(project_hint=None) -> None:
     try:
         script = _SELF_SOURCE_PATH
+        current_script = Path(__file__).resolve()
         repository = script.parents[3] if len(script.parents) > 3 else None
         if (
             repository is None
             or (script.parent / "tools").is_dir()
+            or (current_script.parent / "tools").is_dir()
             or not (repository / "tools" / "exec_trace.py").is_file()
         ):
             return
@@ -12782,7 +12784,6 @@ def main(*, method_cycle=None) -> int:
         jump_password_for = lambda hostname: jump_table.get(jump_key(hostname))  # noqa: E731
     # WP4/r6: mandatory even for read-only, plan and generation; fail before device contact.
     _import_tools("tools.device_identity")
-    _activate_exec_trace_if_repo(args.project_dir)
     hostname_ranges = _import_tools("tools.hostname_ranges")
     paths = _import_tools("tools.login_path")
     project = None
@@ -12810,6 +12811,8 @@ def main(*, method_cycle=None) -> int:
         project = args.project_dir.expanduser().resolve(strict=True)
         if not project.is_dir():
             raise SetupError("--project-dir must be a directory")
+        if method_cycle is None:
+            _activate_exec_trace_if_repo(project)
         if args.ib_csv is None:
             if target_type == "nvl":
                 args.ib_csv = (project / "nvsw.csv") if (project / "nvsw.csv").exists() else (project / "02-devices_config.csv")
@@ -12825,6 +12828,8 @@ def main(*, method_cycle=None) -> int:
                 args.p2p = candidates[0]
             else:
                 raise SetupError("project P2P workbook is missing or ambiguous; specify --p2p")
+    elif method_cycle is None:
+        _activate_exec_trace_if_repo(None)
     if args.plan and args.apply:
         raise SetupError("--plan cannot be combined with --apply")
     if args.generate_json and (args.plan or args.apply):

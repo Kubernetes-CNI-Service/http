@@ -1,5 +1,6 @@
 # 用户可执行功能脚本详细说明（50 篇总索引）
 
+- 全景架构与数据流图：[以 `11-load.py` 为核心的全链路架构与数据流规范 (`architecture-flow.md`)](../../architecture-flow.md) · [首页可视化架构总览 (`index.html`)](../../index.html)
 - 部署与运维操作手册：[离线完整版用户手册 (`user-manual.html`)](../../user-manual.html) · [第 7 章 CLI 速查索引](../../user-manual.html#sec-cli-reference)
 
 ## 文档定位与统一结构
