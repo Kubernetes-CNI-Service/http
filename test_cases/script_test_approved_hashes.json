@@ -24,7 +24,7 @@
       "root-entrypoint-workflow": "NOT COVERED (requires Linux EUID 0 private namespace)"
     },
     "schema_version": 1,
-    "snapshot_sha256": "d42f86a20423008f8a9f64d6dd0778f37eed018c967bc7d65dec5877db9ffd66"
+    "snapshot_sha256": "c8b9a76e9a252c54bb7521527035ab1ff6f860cdbfad3e5f4941bb4763e0b5f9"
   },
   "impact_manifest_sha256": "e3ca1ec3d0a8601c541f5db60ab057bb590b16d720b081b7784f082daeeb0ac4",
   "schema_version": 1,
@@ -727,7 +727,7 @@
     },
     "ztp/config/nvos/template/P2P/p2p-to-validation.py": {
       "canonical": "ztp/config/nvos/template/P2P/p2p-to-validation.py",
-      "sha256": "109b90c09a37870a47c9a4d8cc6720295380e03c640bcf4046837a0708da1c9d"
+      "sha256": "4538393edd3c9fa8c7c345e423d8bed1193cfda993cdaa445a7c1dc92633e5f2"
     },
     "ztp/manual-reset.py": {
       "canonical": "ztp/manual-reset.py",
@@ -783,7 +783,7 @@
     },
     "ztp/tools/p2p_standardize.py": {
       "canonical": "ztp/tools/p2p_standardize.py",
-      "sha256": "2d2e572e35aaecaf178c148710ac032207a726070e650b705f3ebf28616a5da8"
+      "sha256": "a689b08c3d934f4093baa387c3bc902d052f08fe05236e87ccef7d56ffc34aa5"
     },
     "ztp/tools/sample_links.py": {
       "canonical": "ztp/tools/sample_links.py",
@@ -1714,7 +1714,7 @@
     "test_cases.test_v3122_spx_dualhash": "4e83be08a925950e730b8bb89757525e4f79608c1390580786cb5bb1e4780a6a",
     "test_cases.test_v3122_ztp_sn_provision": "c29f096417d911ebe2496d45b591469e3228978129d603fe6335d1cf0e43c830",
     "test_cases.test_v3123_bringup_reentry_trace": "e502619fce1f83cf4583880a68eb8f6f56f49975973f396f7eb93acd8422fe10",
-    "test_cases.test_v3123_consistency_and_id_guard": "1cc31b74ff6598aa89113892ac950b6e1befe1409e1f5ed2117342fac394f9fc",
+    "test_cases.test_v3123_consistency_and_id_guard": "eb5b7dd9f173ad0c4cdd1ea5af29bdbee6618869fd6043351166ebab422de514",
     "test_cases.test_v3123_csv_ext_any_column": "e4db0800fad9eb3507df48541c1d435c809f786fbe9bc9eadd6dec7c09578fa8",
     "test_cases.test_v3123_device_replace_rma": "80693ce3da3ceaa6fedc6e54ec50d95df063815c54998f248f4b1aa16031ddb3",
     "test_cases.test_v3123_fb10_docker_bootstrap": "89192bb6065a601f2aa2434fa6d2e314422e82b329de3e672506efc356d9341d",
