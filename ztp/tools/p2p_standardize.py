@@ -1725,8 +1725,14 @@ def _detect_sheet_layout(
 def _choose_multi_name_label(
     parsed_sheets: Sequence[tuple[str, Sequence[tuple[int, Mapping[int, str]]], _DetectedSheetLayout]],
     known_short_keys: set[str],
+    primary_short_keys: Optional[set[str]] = None,
 ) -> dict[str, str]:
-    """Select the device-name column key for sheets with multiple candidate name columns per side."""
+    """Select the device-name column key for sheets with multiple candidate name columns per side.
+
+    Scores primary canonical `02-devices_config.csv` hostnames first per sheet so a physical
+    rack-label column mapped in `04-device-aliases.csv` never ties or overrides the canonical
+    hostname column, while still falling back to alias matches when a sheet uses only aliases.
+    """
     multi_sheets = [
         (sheet_name, rows, layout)
         for sheet_name, rows, layout in parsed_sheets
@@ -1742,10 +1748,14 @@ def _choose_multi_name_label(
                 chosen_by_sheet[sheet_name] = "legacy_fixed"
         return chosen_by_sheet
 
-    global_scores: Counter[str] = Counter()
-    per_sheet_scores: dict[str, Counter[str]] = {}
+    prim_keys = primary_short_keys if primary_short_keys is not None else known_short_keys
+    global_prim: Counter[str] = Counter()
+    global_all: Counter[str] = Counter()
+    per_sheet_prim: dict[str, Counter[str]] = {}
+    per_sheet_all: dict[str, Counter[str]] = {}
     for sheet_name, rows, layout in multi_sheets:
-        scores: Counter[str] = Counter()
+        s_prim: Counter[str] = Counter()
+        s_all: Counter[str] = Counter()
         for side in (layout.src_side, layout.dst_side):
             if len(side.names) <= 1:
                 continue
@@ -1753,24 +1763,28 @@ def _choose_multi_name_label(
                 key = _name_header_key(layout.header_values.get(col, ""))
                 if not key:
                     continue
-                matches = sum(
+                p_matches = sum(
+                    device_identity.short_key(vals.get(col, "")) in prim_keys
+                    for rno, vals in rows
+                    if rno > layout.header_row_1based
+                )
+                a_matches = sum(
                     device_identity.short_key(vals.get(col, "")) in known_short_keys
                     for rno, vals in rows
                     if rno > layout.header_row_1based
                 )
-                scores[key] += matches
-                global_scores[key] += matches
-        per_sheet_scores[sheet_name] = scores
+                s_prim[key] += p_matches
+                s_all[key] += a_matches
+                global_prim[key] += p_matches
+                global_all[key] += a_matches
+        per_sheet_prim[sheet_name] = s_prim
+        per_sheet_all[sheet_name] = s_all
 
-    global_winner = ""
-    if global_scores and max(global_scores.values()) > 0:
-        best_global = max(global_scores.values())
-        global_winners = sorted(k for k, v in global_scores.items() if v == best_global)
-        if len(global_winners) > 1:
-            raise ConversionError(
-                f"02-devices_config.csv names match several P2P columns equally: {global_winners}"
-            )
-        global_winner = global_winners[0]
+    eff_global = global_prim if (global_prim and max(global_prim.values()) > 0) else global_all
+    global_winners: list[str] = []
+    if eff_global and max(eff_global.values()) > 0:
+        best_global = max(eff_global.values())
+        global_winners = sorted(k for k, v in eff_global.items() if v == best_global)
 
     for sheet_name, _rows, layout in parsed_sheets:
         if not layout.detected_columns:
@@ -1781,7 +1795,9 @@ def _choose_multi_name_label(
                 layout.header_values.get(layout.src_side.names[-1], "")
             )
             continue
-        s_scores = per_sheet_scores.get(sheet_name, Counter())
+        sp = per_sheet_prim.get(sheet_name, Counter())
+        sa = per_sheet_all.get(sheet_name, Counter())
+        s_scores = sp if (sp and max(sp.values()) > 0) else sa
         if s_scores and max(s_scores.values()) > 0:
             best = max(s_scores.values())
             winners = sorted(k for k, v in s_scores.items() if v == best)
@@ -1790,8 +1806,12 @@ def _choose_multi_name_label(
                     f"02-devices_config.csv names match several P2P columns equally in {sheet_name!r}: {winners}"
                 )
             chosen_by_sheet[sheet_name] = winners[0]
-        elif global_winner:
-            chosen_by_sheet[sheet_name] = global_winner
+        elif global_winners:
+            if len(global_winners) > 1:
+                raise ConversionError(
+                    f"02-devices_config.csv names match several P2P columns equally: {global_winners}"
+                )
+            chosen_by_sheet[sheet_name] = global_winners[0]
         else:
             chosen_by_sheet[sheet_name] = _name_header_key(
                 layout.header_values.get(layout.src_side.names[-1], "")
@@ -2376,6 +2396,7 @@ def standardize_p2p_workbook(
     chosen_labels = _choose_multi_name_label(
         [(s_name, s_rows, s_layout) for _i, s_name, s_rows, s_layout in parsed_sheet_entries],
         known_short_keys,
+        primary_short_keys={device_identity.short_key(h) for _n, h in csv_candidates},
     )
 
     # First pass over extracted rows: classify raw endpoints & match devices
@@ -3767,7 +3788,11 @@ def _extract_concrete_p2p_oob_rows_from_bytes(
     if not parsed_sheets:
         return []
 
-    chosen_labels = _choose_multi_name_label(parsed_sheets, known_short_keys)
+    chosen_labels = _choose_multi_name_label(
+        parsed_sheets,
+        known_short_keys,
+        primary_short_keys={device_identity.short_key(h) for _n, h in csv_candidates},
+    )
     results: list[tuple[str, int, str, str, str, str, str, str]] = []
 
     for sheet_name, sheet_rows, layout in parsed_sheets:

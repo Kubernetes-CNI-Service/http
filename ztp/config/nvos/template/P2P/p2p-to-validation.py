@@ -374,7 +374,10 @@ def is_intra_rack_sheet_name(sheet_name: object) -> bool:
 
 
 def _extract_ib_links_stdlib(
-    input_path: Path, devices_path: Path, device_names: Optional[set[str]]
+    input_path: Path,
+    devices_path: Path,
+    device_names: Optional[set[str]],
+    primary_device_names: Optional[set[str]] = None,
 ) -> tuple[list[ExtractedLink], int, list[tuple[str, int]], str]:
     """Stdlib XML fallback used only when openpyxl / p2p_standardize is unavailable."""
     sheets: list[tuple[str, list[tuple[int, dict[int, str]]], int, tuple[tuple[tuple[int, ...], int], tuple[tuple[int, ...], int]]]] = []
@@ -417,14 +420,19 @@ def _extract_ib_links_stdlib(
 
     label, matches = "", 0
     if device_names:
-        scores: Counter[str] = Counter()
+        prim_set = primary_device_names if primary_device_names is not None else device_names
+        prim_scores: Counter[str] = Counter()
+        all_scores: Counter[str] = Counter()
         for _sheet, rows, h_idx, sides in sheets:
             hdr = rows[h_idx][1]
             for s_names, _port in sides:
                 for col in s_names:
                     key = name_header_key(hdr.get(col, ""))
-                    scores[key] += sum(device_name_key(v.get(col, "")) in device_names
-                                       for _n, v in rows[h_idx + 1:])
+                    prim_scores[key] += sum(device_name_key(v.get(col, "")) in prim_set
+                                            for _n, v in rows[h_idx + 1:])
+                    all_scores[key] += sum(device_name_key(v.get(col, "")) in device_names
+                                           for _n, v in rows[h_idx + 1:])
+        scores = prim_scores if (prim_scores and max(prim_scores.values()) > 0) else all_scores
         if scores and max(scores.values()) > 0:
             best = max(scores.values())
             winners = sorted(k for k, sc in scores.items() if sc == best)
@@ -483,7 +491,8 @@ def _extract_ib_links(
 ) -> tuple[list[ExtractedLink], int, list[tuple[str, int]], str]:
     p2p_std = _get_p2p_standardize()
     if p2p_std is None:
-        return _extract_ib_links_stdlib(input_path, devices_path, device_names)
+        prim_names = load_device_names(devices_path, aliases=None) if (device_names is not None and devices_path.is_file()) else None
+        return _extract_ib_links_stdlib(input_path, devices_path, device_names, primary_device_names=prim_names)
 
     try:
         model = p2p_std.standardize_p2p_workbook(

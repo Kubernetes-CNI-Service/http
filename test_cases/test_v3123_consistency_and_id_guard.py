@@ -946,6 +946,71 @@ class Audit23ConsistencyFixesTests(unittest.TestCase):
             self.assertIn("--location-json", f_argv)
             self.assertEqual(str(loc_in_proj.resolve()), f_argv[f_argv.index("--location-json") + 1])
 
+    def test_p2p_dual_name_columns_prefer_primary_csv_hostnames_over_aliases(self) -> None:
+        """Dual-column P2P sheets (`name` rack label + `hostname` canonical, or `old name` + `name`)
+        must select canonical `02-devices_config.csv` columns without tying when `04-device-aliases.csv`
+        maps every rack label to its canonical switch hostname."""
+        import openpyxl
+        from ztp.tools import p2p_standardize
+        from tools import device_identity
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            csv_path = base / "02-devices_config.csv"
+            csv_path.write_text(
+                "hostname,sn,type,template,eth0_ip,netmask,eth0_gw,eth0_mac\n"
+                "ns-leaf001.site.example.invalid,,eth,leaf,192.0.2.11,24,192.0.2.1,02:00:00:00:00:11\n"
+                "ns-spine001.site.example.invalid,,eth,spine,192.0.2.12,24,192.0.2.1,02:00:00:00:00:12\n"
+                "oob-leaf009.site.example.invalid,,eth,oob-leaf,192.0.2.13,24,192.0.2.1,02:00:00:00:00:13\n"
+                "ew-leaf001.site.example.invalid,,ib,NA,192.0.2.21,24,192.0.2.1,02:00:00:00:00:21\n"
+                "ew-spine001.site.example.invalid,,ib,NA,192.0.2.22,24,192.0.2.1,02:00:00:00:00:22\n",
+                encoding="utf-8",
+            )
+            alias_path = base / "04-device-aliases.csv"
+            alias_path.write_text(
+                "P2P Device Name,Alias,Generator Name\n"
+                "ns-leaf001.site.example.invalid,eth-102-01r05u31-gpu-lf-01,\n"
+                "ns-spine001.site.example.invalid,eth-102-01r07u08-sp-01,\n"
+                "oob-leaf009.site.example.invalid,oob-102-06r15u45-sw-lf-01,\n"
+                "ew-leaf001.site.example.invalid,ibsw-102-01r05u08-lf-01,\n"
+                "ew-spine001.site.example.invalid,ibsw-102-05r07u01-sp-01,\n",
+                encoding="utf-8",
+            )
+            aliases = device_identity.read_device_aliases(alias_path)
+
+            wb = openpyxl.Workbook()
+            ws_tan = wb.active
+            ws_tan.title = "TAN LF-SP"
+            ws_tan.append([None, None, None, "Source", None, None, None, None, None, None, None, "Dest"])
+            ws_tan.append(["Seq", "Bundle", "SEQ", "Room", "ROW", "rack", "U", "name", "Source hostname", "HCA/port", "Optic", "Room", "ROW", "rack", "U", "name", "Dest hostname", "port"])
+            ws_tan.append([1, "B1", 1, "102", "01", "05", "31", "eth-102-01r05u31-gpu-lf-01", "ns-leaf001", "37/1", "NA", "102", "01", "07", "08", "eth-102-01r07u08-sp-01", "ns-spine001", "1/1"])
+
+            ws_oob = wb.create_sheet("OOB Network-LF")
+            ws_oob.append([None, None, None, "Source", None, None, None, None, None, None, None, "Dest"])
+            ws_oob.append(["Seq", "Bundle", "SEQ", "Room", "ROW", "rack", "U", "old name", "name", "HCA/port", "Optic", "Room", "ROW", "rack", "U", "old name", "name", "port"])
+            ws_oob.append([1, "B2", 1, "102", "01", "05", "08", "ibsw-102-01r05u08-lf-01", "ew-leaf001.site.example.invalid", "mgmt", "NA", "102", "06", "15", "45", "oob-102-06r15u45-sw-lf-01", "oob-leaf009", "1"])
+
+            ws_ib = wb.create_sheet("EW CL-CS")
+            ws_ib.append([None, None, None, "Source", None, None, None, None, None, None, "Dest"])
+            ws_ib.append(["Seq", "Bundle", "SEQ", "Room", "ROW", "rack", "U", "old name", "name", "HCA/port", "Optic", "Room", "ROW", "rack", "U", "old name", "name", "port"])
+            ws_ib.append([1, "B3", 1, "ibsw", "102", "01", "05", "ibsw-102-01r05u08-lf-01", "ew-leaf001", "37/1", "NA", "ibsw", "102", "05", "07", "ibsw-102-05r07u01-sp-01", "ew-spine001", "1/1"])
+
+            xlsx_path = base / "p2p.xlsx"
+            wb.save(xlsx_path)
+
+            eth_model = p2p_standardize.standardize_p2p_workbook(
+                xlsx_path, sheet_scope="eth", devices_csv_path=csv_path, aliases=aliases
+            )
+            self.assertEqual(2, len(eth_model.links))
+            self.assertEqual(("ns-leaf001", "ns-spine001"), (eth_model.links[0].src_raw.raw_device, eth_model.links[0].dst_raw.raw_device))
+            self.assertEqual(("ew-leaf001.site.example.invalid", "oob-leaf009"), (eth_model.links[1].src_raw.raw_device, eth_model.links[1].dst_raw.raw_device))
+
+            ib_model = p2p_standardize.standardize_p2p_workbook(
+                xlsx_path, sheet_scope="ib", devices_csv_path=csv_path, aliases=aliases
+            )
+            self.assertEqual(1, len(ib_model.links))
+            self.assertEqual(("ew-leaf001", "ew-spine001"), (ib_model.links[0].src_raw.raw_device, ib_model.links[0].dst_raw.raw_device))
+
 
 if __name__ == "__main__":
     unittest.main()
