@@ -127,6 +127,7 @@ FORBIDDEN_ROOTS = frozenset(
     {
         ".agents",
         ".codex",
+        "Finished-projects",
         "download",
         "firmware",
         "image",

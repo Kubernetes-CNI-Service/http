@@ -186,7 +186,13 @@ class LegacyRetirementCensusTests(unittest.TestCase):
         for rel in RETIRED_EXACT_PATHS:
             self.assertFalse((ROOT / rel).exists(), f"retired file still on disk: {rel}")
         self.assertFalse((ROOT / "infra/docker").exists())
-        self.assertFalse((ROOT / "Finished-projects").exists())
+        self.assertEqual(
+            0,
+            subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(ROOT), "check-ignore", "-q", "Finished-projects/probe"],
+                check=False,
+            ).returncode,
+        )
         # Root .dockerignore belongs to WT-22-3B and must remain intact!
         self.assertTrue((ROOT / ".dockerignore").is_file())
         self.assertTrue((ROOT / "infra/requirements-issue-tracker-engine.txt").is_file())

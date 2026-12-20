@@ -136,6 +136,7 @@ core.*
 # Offline mirrors, transfer products and review/render artefacts
 /apps/*/
 /download/
+/Finished-projects/
 /package-imports/
 /outputs/
 /firmware/*
