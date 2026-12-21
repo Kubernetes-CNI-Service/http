@@ -1291,19 +1291,27 @@ class NvlinkPostCollectWorkflowTests(unittest.TestCase):
         eth_post = _load_script_module("wt3c2_eth_timeout_mod", ROOT / "ethernet/monitor/post-collect.py")
         nvl_post = _load_script_module("wt3c2_nvl_timeout_mod", ROOT / "nvlink/monitor/post-collect.py")
 
+        nvl_proj = self.root / "nvl-timeout-proj"
+        (nvl_proj / "99-output-monitor/nvlink/nvsw-info").mkdir(parents=True)
         nvl_archive = _make_tar_gz(
-            self.root / "20261217-0310.tar.gz",
+            nvl_proj / "99-output-monitor/nvlink/nvsw-info/20261217-0310.tar.gz",
             {"pod1-nvsw01.info": _write_nvlink_info_text("pod1-nvsw01").encode("utf-8")},
         )
         fake_html = self.root / "fake-generate-html.py"
         fake_html.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         buf = io.StringIO()
-        with mock.patch.object(nvl_post, "HTML_GENERATOR", fake_html), mock.patch.object(
+        with mock.patch.object(nvl_post, "OUTPUT_DIR", nvl_proj / "99-output-p2p"), mock.patch.object(
+            nvl_post, "STATUS_LINK", nvl_proj / "99-output-monitor/nvlink/nvsw-status"
+        ), mock.patch.object(
+            nvl_post, "NVSW_STATUS_LINK", nvl_proj / "99-output-monitor/nvlink/nvsw-status"
+        ), mock.patch.object(
+            nvl_post, "LEGACY_STATUS_LINK", nvl_proj / "99-output-monitor/nvlink/nvl-status"
+        ), mock.patch.object(nvl_post, "HTML_GENERATOR", fake_html), mock.patch.object(
             nvl_post.subprocess,
             "run",
             side_effect=subprocess.TimeoutExpired(cmd=["generate-monitor-html.py"], timeout=600),
         ), mock.patch("sys.stdout", buf):
-            rc_nvl = nvl_post.main(["--archive", str(nvl_archive)])
+            rc_nvl = nvl_post.main(["--archive", str(nvl_archive), "--project-dir", str(nvl_proj)])
         self.assertEqual(2, rc_nvl)
         self.assertIn("timed out", buf.getvalue().casefold())
 

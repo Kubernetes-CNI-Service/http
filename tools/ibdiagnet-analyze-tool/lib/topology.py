@@ -786,7 +786,7 @@ def parse_cvt_plan(
                 unclassified.append({
                     "SrcDevice": ends[0], "SrcPort_Alias": row["A-Port"],
                     "DstDevice": ends[1], "DstPort_Alias": row["Z-Port"],
-                    "Source-Ref": row["Source-Ref"], "Reason": "未归类：" + "、".join(missing),
+                    "Source-Ref": row["Source-Ref"], "Reason": "Unclassified: " + ", ".join(missing),
                 })
         links_sheet = links_sheet.loc[keep].copy()
 
@@ -1188,7 +1188,7 @@ def _compare_mapped_links(actual: pd.DataFrame, planned: pd.DataFrame, *,
                      & miswired["_ActualDstPortKey"].str.fullmatch(hca, na=False))
         if local_hca.any():
             miswired.loc[local_hca, "Operator action"] = (
-                "实测 HCA 与同批预期不符，请核查该服务器的本机配置；不要改动共用的 Server Profile。"
+                "Observed HCA differs from batch expectation; check local host configuration and do NOT modify the shared Server Profile."
             )
     missing = merged.loc[merged["_merge"] == "left_only"].copy()
     undefined = merged.loc[merged["_merge"] == "right_only"].copy()

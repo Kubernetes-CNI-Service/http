@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -12,11 +12,11 @@
 
 <div id="topbar">
   <h1>Network Monitor Dashboard</h1>
-  <span class="meta">生成时间：{{GEN_TIME}}</span>
+  <span class="meta">Generated: {{GEN_TIME}}</span>
 </div>
 <div id="factory-credentials-warning" class="factory-credentials-warning hidden"
      role="status" aria-live="polite">
-  Monitor 仍在使用初始认证凭据，请尽快轮换。
+  Monitor is still using initial factory credentials. Rotate them immediately.
 </div>
 
 <div id="tabs">
@@ -31,73 +31,72 @@
   <button class="tab"        onclick="switchTab('air')">AIR Diagram</button>
 </div>
 
-<!-- ═══ Tab 1: 交换机状态 ═══ -->
+<!-- === Tab 1: Switch Status === -->
 <div id="panel-eth" class="panel">
   <div id="eth-toolbar">
     <span class="eth-meta">
-      ETH：<strong>{{ETH_COUNT}} 台</strong>
-      &nbsp;·&nbsp;
-      IB：<strong>{{IB_COUNT}} 台</strong>
-      &nbsp;·&nbsp;
-      NV：<strong>{{NV_COUNT}} 台</strong>
-      &nbsp;·&nbsp;
-      未绑定/未分类：<strong>{{UNBOUND_COUNT}} 台</strong>
-      <br>ETH 数据源：<strong>{{ETH_SOURCE_ESCAPED}}</strong>
+      ETH: <strong>{{ETH_COUNT}}</strong>
+      &nbsp;|&nbsp;
+      IB: <strong>{{IB_COUNT}}</strong>
+      &nbsp;|&nbsp;
+      NV: <strong>{{NV_COUNT}}</strong>
+      &nbsp;|&nbsp;
+      Unbound/Unclassified: <strong>{{UNBOUND_COUNT}}</strong>
+      <br>ETH Source: <strong>{{ETH_SOURCE_ESCAPED}}</strong>
     </span>
     <span class="ztp-monitor-control">
       <span class="monitor-control-item">
         <span class="monitor-control-actions">
-          <button id="switch-collect-button" type="button" onclick="requestSwitchCollection()" disabled>信息收集</button>
+          <button id="switch-collect-button" type="button" onclick="requestSwitchCollection()" disabled>Collect Now</button>
         </span>
-        <small class="monitor-control-help">单次执行；开始后不可中断</small>
-        <span id="switch-collect-state" class="ztp-monitor-state" aria-live="polite">未知</span>
+        <small class="monitor-control-help">Single run; non-interruptible once started</small>
+        <span id="switch-collect-state" class="ztp-monitor-state" aria-live="polite">Unknown</span>
       </span>
       <span class="monitor-control-item">
         <span class="monitor-control-actions">
-          <label class="continuous-interval">收集周期
-            <input id="continuous-collection-interval" type="number" min="{{MIN_CONT_INTERVAL_MINUTES}}" max="{{MAX_CONT_INTERVAL_MINUTES}}" step="10" value="{{MIN_CONT_INTERVAL_MINUTES}}"> 分钟
+          <label class="continuous-interval">Interval
+            <input id="continuous-collection-interval" type="number" min="{{MIN_CONT_INTERVAL_MINUTES}}" max="{{MAX_CONT_INTERVAL_MINUTES}}" step="10" value="{{MIN_CONT_INTERVAL_MINUTES}}"> min
           </label>
-          <button id="continuous-collection-button" type="button" onclick="toggleContinuousCollection()" disabled>持续收集</button>
+          <button id="continuous-collection-button" type="button" onclick="toggleContinuousCollection()" disabled>Auto Collect</button>
         </span>
-        <small class="monitor-control-help">周期执行；停止只取消后续轮次</small>
-        <span id="continuous-collection-state" class="ztp-monitor-state" aria-live="polite">持续收集：未知</span>
+        <small class="monitor-control-help">Periodic run; stop cancels future rounds</small>
+        <span id="continuous-collection-state" class="ztp-monitor-state" aria-live="polite">Auto Collect: Unknown</span>
       </span>
       <span class="monitor-control-item">
         <span class="monitor-control-actions">
-          <button id="yaml-backup-button" type="button" onclick="openYamlBackupDialog('manual')" disabled>配置备份</button>
+          <button id="yaml-backup-button" type="button" onclick="openYamlBackupDialog('manual')" disabled>Backup Config</button>
         </span>
-        <small class="monitor-control-help">单次执行；开始后不可中断</small>
-        <span id="yaml-backup-state" class="ztp-monitor-state" aria-live="polite">备份：未知</span>
+        <small class="monitor-control-help">Single run; non-interruptible once started</small>
+        <span id="yaml-backup-state" class="ztp-monitor-state" aria-live="polite">Backup: Unknown</span>
       </span>
       <span class="monitor-control-item">
         <span class="monitor-control-actions">
-          <label class="continuous-interval">备份周期
-            <input id="continuous-backup-interval" type="number" min="{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}" max="{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}" step="10" value="{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}"> 分钟
+          <label class="continuous-interval">Interval
+            <input id="continuous-backup-interval" type="number" min="{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}" max="{{MAX_CONT_BACKUP_INTERVAL_MINUTES}}" step="10" value="{{MIN_CONT_BACKUP_INTERVAL_MINUTES}}"> min
           </label>
-          <button id="continuous-backup-button" type="button" onclick="toggleContinuousBackup()" disabled>持续备份</button>
+          <button id="continuous-backup-button" type="button" onclick="toggleContinuousBackup()" disabled>Auto Backup</button>
         </span>
-        <small class="monitor-control-help">周期执行；停止只取消后续轮次</small>
-        <span id="continuous-backup-state" class="ztp-monitor-state" aria-live="polite">持续备份：未知</span>
+        <small class="monitor-control-help">Periodic run; stop cancels future rounds</small>
+        <span id="continuous-backup-state" class="ztp-monitor-state" aria-live="polite">Auto Backup: Unknown</span>
       </span>
     </span>
     {{AUTO_REFRESH_ETH}}
     <div class="view-toggle">
-      <button id="btn-pie" class="vtbtn active" onclick="setView('pie')">饼图</button>
-      <button id="btn-list" class="vtbtn"       onclick="setView('list')">列表</button>
+      <button id="btn-pie" class="vtbtn active" onclick="setView('pie')">Pie</button>
+      <button id="btn-list" class="vtbtn"       onclick="setView('list')">List</button>
     </div>
-    <button id="btn-export-xlsx" type="button" class="dl-btn" onclick="downloadSwitchStatusXlsx()"{{EXPORT_XLSX_DISABLED}}>⬇ 导出 XLSX</button>
+    <button id="btn-export-xlsx" type="button" class="dl-btn" onclick="downloadSwitchStatusXlsx()"{{EXPORT_XLSX_DISABLED}}>Export XLSX</button>
   </div>
   <dialog id="yaml-backup-dialog" class="yaml-backup-dialog">
     <form onsubmit="submitYamlBackupDialog(event)">
-      <strong id="yaml-backup-dialog-title">配置备份</strong>
-      <label>交换机共享密码
+      <strong id="yaml-backup-dialog-title">Backup Config</strong>
+      <label>Shared Switch Password
         <input id="yaml-backup-password" type="password" autocomplete="current-password" maxlength="1024">
       </label>
-      <small>密码通过当前 HTTP 页面提交；持续备份时留在 root worker 内存，
-        单轮 SSH 认证期间会交给短生命子进程；留空时仅尝试 SSH key/免密 sudo。</small>
+      <small>Submitted via this HTTP session; kept only in root worker memory during auto-backup and passed to short-lived SSH helpers. Leave blank to use SSH key / passwordless sudo only.</small>
       <menu>
-        <button type="button" onclick="closeYamlBackupDialog()">取消</button>
-        <button type="submit">开始</button>
+        <button type="button" onclick="closeYamlBackupDialog()">Cancel</button>
+        <button type="submit">Start</button>
       </menu>
     </form>
   </dialog>
@@ -108,10 +107,10 @@
   </div>
   <div id="list-view" style="display:none">
     <div id="switch-list-controls">
-      <input id="eth-search" type="text" placeholder="按主机名筛选…" oninput="searchSwitches(this)">
-      <label class="switch-problems-first"><input id="switch-problems-first" type="checkbox" onchange="toggleProblemsFirst(this)">有问题的排前面</label>
-      <button id="switch-clear" type="button" onclick="clearSwitchFilters()">清除</button>
-      <button id="switch-copy-hosts" type="button" onclick="copyVisibleHostnames()">复制主机名</button>
+      <input id="eth-search" type="text" placeholder="Filter by hostname..." oninput="searchSwitches(this)">
+      <label class="switch-problems-first"><input id="switch-problems-first" type="checkbox" onchange="toggleProblemsFirst(this)">Problems First</label>
+      <button id="switch-clear" type="button" onclick="clearSwitchFilters()">Clear</button>
+      <button id="switch-copy-hosts" type="button" onclick="copyVisibleHostnames()">Copy Hostnames</button>
     </div>
     <div id="switch-pie-tag" aria-live="polite"></div>
     <table class="lst-tbl">
@@ -122,36 +121,36 @@
   </div>
 </div>
 
-<!-- ═══ Tab 2: SPX 链路 ═══ -->
+<!-- === Tab 2: SPX Link Monitor === -->
 <div id="panel-spx" class="panel">
   <div id="spx-topbar" class="link-topbar">
     <span class="link-meta">
-      最新快照：<strong>{{SPX_TS_STR}}</strong>
-      &nbsp;·&nbsp; 共 {{SPX_SNAP_COUNT}} 个快照（近3天）
+      Latest Snapshot: <strong>{{SPX_TS_STR}}</strong>
+      &nbsp;|&nbsp; {{SPX_SNAP_COUNT}} snapshots (last 3d)
     </span>
-    <span class="bdg bdg-chg" onclick="spx.filterBadge('chg')">{{SPX_STATS_CHANGED}} 变化</span>
-    <span class="bdg bdg-new" onclick="spx.filterBadge('new')">{{SPX_STATS_NEW}} 新增</span>
-    <span class="bdg bdg-rm"  onclick="spx.filterBadge('rm')" >{{SPX_STATS_REMOVED}} 消失</span>
-    <span class="bdg bdg-same"onclick="spx.filterBadge('same')">{{SPX_STATS_SAME}} 无变化</span>
+    <span class="bdg bdg-chg" onclick="spx.filterBadge('chg')">{{SPX_STATS_CHANGED}} Changed</span>
+    <span class="bdg bdg-new" onclick="spx.filterBadge('new')">{{SPX_STATS_NEW}} New</span>
+    <span class="bdg bdg-rm"  onclick="spx.filterBadge('rm')" >{{SPX_STATS_REMOVED}} Removed</span>
+    <span class="bdg bdg-same"onclick="spx.filterBadge('same')">{{SPX_STATS_SAME}} Unchanged</span>
     {{AUTO_REFRESH_SPX}}
   </div>
   <div id="spx-toolbar" class="link-toolbar">
-    <label>搜索：
+    <label>Search:
       <input id="spx-search" class="link-search" type="text"
-             placeholder="设备名 / 端口…" oninput="spx.applyFilters()">
+             placeholder="Device / Port..." oninput="spx.applyFilters()">
     </label>
-    <label>显示：
+    <label>Show:
       <select id="spx-show-sel" onchange="spx.onShowSelectChange(this.value)">
-        <option value="problems" selected>有问题行</option>
-        <option value="all">全部</option>
-        <option value="changes">仅变化行</option>
+        <option value="problems" selected>Problem Rows</option>
+        <option value="all">All Rows</option>
+        <option value="changes">Changed Rows</option>
       </select>
     </label>
     {{SPX_PROBLEM_BUTTONS}}
     <span id="spx-snap-note" class="link-snap-note">{{SPX_SNAP_NOTE}}</span>
     <span id="spx-row-info" class="row-info"></span>
-    <button type="button" class="dl-btn" onclick="spx.downloadCsv(false)">⬇ 导出 CSV</button>
-    <button type="button" class="dl-btn" onclick="spx.downloadCsv(true)">⬇ 导出有问题</button>
+    <button type="button" class="dl-btn" onclick="spx.downloadCsv(false)">Export CSV</button>
+    <button type="button" class="dl-btn" onclick="spx.downloadCsv(true)">Export Problems</button>
   </div>
   <div id="spx-wrap" class="link-wrap">
     <table id="spx-tbl" class="link-tbl">
@@ -161,36 +160,36 @@
   </div>
 </div>
 
-<!-- ═══ Tab 3: IB 链路 ═══ -->
+<!-- === Tab 3: IB Link Monitor === -->
 <div id="panel-ibl" class="panel">
   <div id="ibl-topbar" class="link-topbar">
     <span class="link-meta">
-      最新快照：<strong>{{IBL_TS_STR}}</strong>
-      &nbsp;·&nbsp; 共 {{IBL_SNAP_COUNT}} 个快照（近3天）
+      Latest Snapshot: <strong>{{IBL_TS_STR}}</strong>
+      &nbsp;|&nbsp; {{IBL_SNAP_COUNT}} snapshots (last 3d)
     </span>
-    <span class="bdg bdg-chg" onclick="ibl.filterBadge('chg')">{{IBL_STATS_CHANGED}} 变化</span>
-    <span class="bdg bdg-new" onclick="ibl.filterBadge('new')">{{IBL_STATS_NEW}} 新增</span>
-    <span class="bdg bdg-rm"  onclick="ibl.filterBadge('rm')" >{{IBL_STATS_REMOVED}} 消失</span>
-    <span class="bdg bdg-same"onclick="ibl.filterBadge('same')">{{IBL_STATS_SAME}} 无变化</span>
+    <span class="bdg bdg-chg" onclick="ibl.filterBadge('chg')">{{IBL_STATS_CHANGED}} Changed</span>
+    <span class="bdg bdg-new" onclick="ibl.filterBadge('new')">{{IBL_STATS_NEW}} New</span>
+    <span class="bdg bdg-rm"  onclick="ibl.filterBadge('rm')" >{{IBL_STATS_REMOVED}} Removed</span>
+    <span class="bdg bdg-same"onclick="ibl.filterBadge('same')">{{IBL_STATS_SAME}} Unchanged</span>
     {{AUTO_REFRESH_IBL}}
   </div>
   <div id="ibl-toolbar" class="link-toolbar">
-    <label>搜索：
+    <label>Search:
       <input id="ibl-search" class="link-search" type="text"
-             placeholder="设备名 / 端口…" oninput="ibl.applyFilters()">
+             placeholder="Device / Port..." oninput="ibl.applyFilters()">
     </label>
-    <label>显示：
+    <label>Show:
       <select id="ibl-show-sel" onchange="ibl.onShowSelectChange(this.value)">
-        <option value="problems" selected>有问题行</option>
-        <option value="all">全部</option>
-        <option value="changes">仅变化行</option>
+        <option value="problems" selected>Problem Rows</option>
+        <option value="all">All Rows</option>
+        <option value="changes">Changed Rows</option>
       </select>
     </label>
     {{IBL_PROBLEM_BUTTONS}}
     <span id="ibl-snap-note" class="link-snap-note">{{IBL_SNAP_NOTE}}</span>
     <span id="ibl-row-info" class="row-info"></span>
-    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(false)">⬇ 导出 CSV</button>
-    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(true)">⬇ 导出有问题</button>
+    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(false)">Export CSV</button>
+    <button type="button" class="dl-btn" onclick="ibl.downloadCsv(true)">Export Problems</button>
   </div>
   <div id="ibl-wrap" class="link-wrap">
     <table id="ibl-tbl" class="link-tbl">
@@ -200,36 +199,36 @@
   </div>
 </div>
 
-<!-- ═══ Tab 4: NVLink ═══ -->
+<!-- === Tab 4: NVLink Monitor === -->
 <div id="panel-nvl" class="panel">
   <div id="nvl-topbar" class="link-topbar">
     <span class="link-meta">
-      最新快照：<strong>{{NVL_TS_STR}}</strong>
-      &nbsp;·&nbsp; 共 {{NVL_SNAP_COUNT}} 个快照（近3天）
+      Latest Snapshot: <strong>{{NVL_TS_STR}}</strong>
+      &nbsp;|&nbsp; {{NVL_SNAP_COUNT}} snapshots (last 3d)
     </span>
-    <span class="bdg bdg-chg" onclick="nvl.filterBadge('chg')">{{NVL_STATS_CHANGED}} 变化</span>
-    <span class="bdg bdg-new" onclick="nvl.filterBadge('new')">{{NVL_STATS_NEW}} 新增</span>
-    <span class="bdg bdg-rm"  onclick="nvl.filterBadge('rm')" >{{NVL_STATS_REMOVED}} 消失</span>
-    <span class="bdg bdg-same"onclick="nvl.filterBadge('same')">{{NVL_STATS_SAME}} 无变化</span>
+    <span class="bdg bdg-chg" onclick="nvl.filterBadge('chg')">{{NVL_STATS_CHANGED}} Changed</span>
+    <span class="bdg bdg-new" onclick="nvl.filterBadge('new')">{{NVL_STATS_NEW}} New</span>
+    <span class="bdg bdg-rm"  onclick="nvl.filterBadge('rm')" >{{NVL_STATS_REMOVED}} Removed</span>
+    <span class="bdg bdg-same"onclick="nvl.filterBadge('same')">{{NVL_STATS_SAME}} Unchanged</span>
     {{AUTO_REFRESH_NVL}}
   </div>
   <div id="nvl-toolbar" class="link-toolbar">
-    <label>搜索：
+    <label>Search:
       <input id="nvl-search" class="link-search" type="text"
-             placeholder="设备名 / 端口…" oninput="nvl.applyFilters()">
+             placeholder="Device / Port..." oninput="nvl.applyFilters()">
     </label>
-    <label>显示：
+    <label>Show:
       <select id="nvl-show-sel" onchange="nvl.onShowSelectChange(this.value)">
-        <option value="problems" selected>有问题行</option>
-        <option value="all">全部</option>
-        <option value="changes">仅变化行</option>
+        <option value="problems" selected>Problem Rows</option>
+        <option value="all">All Rows</option>
+        <option value="changes">Changed Rows</option>
       </select>
     </label>
     {{NVL_PROBLEM_BUTTONS}}
     <span id="nvl-snap-note" class="link-snap-note">{{NVL_SNAP_NOTE}}</span>
     <span id="nvl-row-info" class="row-info"></span>
-    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(false)">⬇ 导出 CSV</button>
-    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(true)">⬇ 导出有问题</button>
+    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(false)">Export CSV</button>
+    <button type="button" class="dl-btn" onclick="nvl.downloadCsv(true)">Export Problems</button>
   </div>
   <div id="nvl-wrap" class="link-wrap">
     <table id="nvl-tbl" class="link-tbl">
@@ -239,47 +238,47 @@
   </div>
 </div>
 
-<!-- ═══ ZTP Status ═══ -->
+<!-- === ZTP Status === -->
 <div id="panel-ztp" class="panel">
   <div class="ztp-toolbar">
     <span class="ztp-meta">
-      项目：<strong>{{ZTP_PROJECT_ESCAPED}}</strong>
-      &nbsp;·&nbsp; Release：<strong>{{ZTP_RELEASE_ID_ESCAPED}}</strong>
-      &nbsp;·&nbsp; 发布：<strong>{{ZTP_RELEASE_TIME_ESCAPED}}</strong>
-      &nbsp;·&nbsp; 写入时间：<strong>{{ZTP_UPDATE_SUMMARY_ESCAPED}}</strong>
-      &nbsp;·&nbsp; {{ZTP_SUMMARY}}
+      Project: <strong>{{ZTP_PROJECT_ESCAPED}}</strong>
+      &nbsp;|&nbsp; Release: <strong>{{ZTP_RELEASE_ID_ESCAPED}}</strong>
+      &nbsp;|&nbsp; Published: <strong>{{ZTP_RELEASE_TIME_ESCAPED}}</strong>
+      &nbsp;|&nbsp; Updated: <strong>{{ZTP_UPDATE_SUMMARY_ESCAPED}}</strong>
+      &nbsp;|&nbsp; {{ZTP_SUMMARY}}
     </span>
     <span class="ztp-monitor-control">
-      <button id="ztp-monitor-toggle" type="button" onclick="toggleZtpMonitor()" disabled>检查中…</button>
-      <span id="ztp-monitor-state" class="ztp-monitor-state" aria-live="polite">未知</span>
+      <button id="ztp-monitor-toggle" type="button" onclick="toggleZtpMonitor()" disabled>Checking...</button>
+      <span id="ztp-monitor-state" class="ztp-monitor-state" aria-live="polite">Unknown</span>
     </span>
-    <span id="manual-ztp-state" class="ztp-monitor-state" aria-live="polite">手工 ZTP：检查中…</span>
+    <span id="manual-ztp-state" class="ztp-monitor-state" aria-live="polite">Manual ZTP: Checking...</span>
     {{AUTO_REFRESH_ZTP}}
-    <input id="ztp-search" type="text" placeholder="设备 / IP / MAC / 问题…" oninput="filterZtpStatus(); writeZtpHash()">
+    <input id="ztp-search" type="text" placeholder="Device / IP / MAC / Issue..." oninput="filterZtpStatus(); writeZtpHash()">
   </div>
   <div id="ztp-status-tags" aria-live="polite"></div>
   {{ZTP_WATCH_BANNER}}
   <div class="ztp-wrap">
     <table id="ztp-tbl" class="ztp-tbl">
       <thead><tr>
-        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(0,'text')">设备</th>
-        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(1,'text')">类型</th>
-        <th class="ztp-sortable" data-sort-kind="ip" aria-sort="none" title="在每个设备分组内排序；多地址取第一个显示地址" onclick="sortZtpStatus(2,'ip')">IP</th>
-        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(3,'text')">MAC</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(4,'status')">DHCP</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(5,'status')">Bootstrap</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(6,'status')">YAML 下载</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(7,'status')">SSH</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(8,'status')">网络</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(9,'status')">版本</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(10,'status')">YAML Apply</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(11,'status')">SSH Key</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(12,'status')">完成</th>
-        <th class="ztp-sortable" data-sort-kind="number" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(13,'number')">进度</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(14,'status')">时间同步</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(15,'status')">配置同步</th>
-        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="在每个设备分组内排序" onclick="sortZtpStatus(16,'status')">总体 / 诊断</th>
-        <th>操作</th>
+        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(0,'text')">Device</th>
+        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(1,'text')">Type</th>
+        <th class="ztp-sortable" data-sort-kind="ip" aria-sort="none" title="Sort within each group by primary displayed IP" onclick="sortZtpStatus(2,'ip')">IP</th>
+        <th class="ztp-sortable" data-sort-kind="text" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(3,'text')">MAC</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(4,'status')">DHCP</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(5,'status')">Bootstrap</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(6,'status')">YAML Fetch</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(7,'status')">SSH</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(8,'status')">Network</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(9,'status')">Version</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(10,'status')">YAML Apply</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(11,'status')">SSH Key</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(12,'status')">Complete</th>
+        <th class="ztp-sortable" data-sort-kind="number" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(13,'number')">Progress</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(14,'status')">Time Sync</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(15,'status')">Config Sync</th>
+        <th class="ztp-sortable" data-sort-kind="status" aria-sort="none" title="Sort within each device group" onclick="sortZtpStatus(16,'status')">Overall / Diagnosis</th>
+        <th>Actions</th>
       </tr></thead>
       <tbody>{{ZTP_ROWS}}</tbody>
     </table>
@@ -287,7 +286,7 @@
   </div>
 </div>
 
-<!-- ═══ Tab 5-6: Topology Validation ═══ -->
+<!-- === Tab 5-6: Topology Validation === -->
 {{ETHERNET_TOPOLOGY_PANEL}}
 {{INFINIBAND_TOPOLOGY_PANEL}}
 {{ETHERNET_DIAGRAM_PANEL}}

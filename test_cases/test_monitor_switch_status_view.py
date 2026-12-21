@@ -423,9 +423,9 @@ class SwitchStatusV2Tests(unittest.TestCase):
         pies = pies_of(document, "production-ib")
         self.assertEqual({"ib-ufm": (2, 0, 0), "ib-spine": (35, 0, 1), "ib-leaf": (62, 2, 4)},
                          {key: pie_counts(figure) for key, figure in pies.items()})
-        self.assertEqual("IB · Leaf（68）", pies["ib-leaf"].find("figcaption").text().strip())
-        self.assertEqual("IB · Spine（36）", pies["ib-spine"].find("figcaption").text().strip())
-        self.assertEqual("IB · UFM（2）", pies["ib-ufm"].find("figcaption").text().strip())
+        self.assertEqual("IB | Leaf (68)", pies["ib-leaf"].find("figcaption").text().strip())
+        self.assertEqual("IB | Spine (36)", pies["ib-spine"].find("figcaption").text().strip())
+        self.assertEqual("IB | UFM (2)", pies["ib-ufm"].find("figcaption").text().strip())
         rows = [row for row in rows_of(document) if row.attrs.get("data-group") == "production-ib"]
         self.assertEqual(106, len(rows))
         for key, figure in pies.items():
@@ -459,10 +459,10 @@ class SwitchStatusV2Tests(unittest.TestCase):
         header = [node for node in document.find_all("tr", cls="lst-grp")
                   if node.attrs.get("data-group") == "production-ib"]
         self.assertEqual(1, len(header))
-        self.assertEqual("Production / InfiniBand（106）", header[0].text().strip())
+        self.assertEqual("Production / InfiniBand (106)", header[0].text().strip())
         subheads = [node.text().strip() for node in document.find_all("tr", cls="lst-cat")
                     if node.attrs.get("data-group") == "production-ib"]
-        self.assertEqual(["UFM Servers（2）", "Spine（36）", "Leaf（68）"], subheads)
+        self.assertEqual(["UFM Servers (2)", "Spine (36)", "Leaf (68)"], subheads)
         self.assertNotIn("未采集 · 可能掉线", page_html(self.page, ib=devices))
 
     def test_group_buttons_fixed_order_grey_targets_and_zero_counts(self):
@@ -559,7 +559,7 @@ class SwitchStatusV2Tests(unittest.TestCase):
             self.assertNotIn(fragment, html)
         document = parse_html(html)
         toggles = document.find_all("button", cls="vtbtn")
-        self.assertEqual([("btn-pie", "饼图"), ("btn-list", "列表")],
+        self.assertEqual([("btn-pie", "Pie"), ("btn-list", "List")],
                          [(node.attrs.get("id"), node.text().strip()) for node in toggles])
 
     def test_list_top_controls_and_left_aligned_toolbars(self):
@@ -704,13 +704,13 @@ class SwitchStatusV3CpldTests(unittest.TestCase):
                 device, row = self.parsed(firmware)
                 self.assertEqual([], device.get("cpld_slots"))
                 cell = cpld_cell(row)
-                self.assertEqual("—", cell.text().strip())
+                self.assertEqual("-", cell.text().strip())
                 self.assertIsNone(cell.find("div", cls="cpld-detail"))
         missing = make_missing(self.page, "public-ib-leaf09.example.test", "IB")
         self.assertNotIn("cpld-short", self.page.render_sw_list_row(missing))
         ufm = ufm_server(self.page, "public-ufm01.example.test")
         cell = cpld_cell(row_for(parse_html(self.page.render_sw_list_row(ufm)), "public-ufm01.example.test"))
-        self.assertEqual("—", cell.text().strip())
+        self.assertEqual("-", cell.text().strip())
 
     def test_multiword_actual_fw_is_kept_whole(self):
         values = ["PUBLIC CPLD BUILD 7", "CPLD000232_REV0900"]
@@ -723,8 +723,8 @@ class SwitchStatusV3CpldTests(unittest.TestCase):
     def test_cpld_column_follows_ssd_and_values_are_escaped(self):
         html = page_html(self.page, ib=[self.parsed(cpld_table(OWNER_SIX))[0]])
         heads = [node.text() for node in parse_html(html).find_all("th")]
-        index = heads.index("SSD 版本")
-        self.assertEqual("CPLD 版本", heads[index + 1])
+        index = heads.index("SSD Version")
+        self.assertEqual("CPLD Version", heads[index + 1])
         hostile = ['CPLD000232_REV<b>"&']
         device, row = self.parsed(cpld_table(hostile))
         rendered = self.page.render_sw_list_row(device)
@@ -873,7 +873,7 @@ class SwitchStatusV4VersionTests(unittest.TestCase):
                                  "only a known difference or a health check makes a problem")
                 self.assertEqual(upgrade == "1", "hn-problem" in row.find("td").classes())
                 if "mismatch" in label or "count" in label:
-                    self.assertIn("型号与包不匹配", row.text())
+                    self.assertIn("Model/Package Mismatch", row.text())
         # A known difference is shown inverted with the target on hover, no arrow.
         row = self.row(ib_switch(self.page, host, version="25.04.0001"), "ib", targets)
         marked = row.find("span", cls="ver-diff")
@@ -907,7 +907,7 @@ class SwitchStatusV4VersionTests(unittest.TestCase):
         for device, family in ((ib_switch(self.page, "public-ib-leaf02.example.test"), "ib"),
                                (missing, "ib"), (eth, "eth")):
             row = self.row(device, family, {})
-            self.assertEqual("—", upgrade_cell(row).text().strip())
+            self.assertEqual("-", upgrade_cell(row).text().strip())
             self.assertEqual("0", row.attrs.get("data-upgrade"))
 
     def test_group_buttons_count_devices_once_and_grey_without_targets(self):
@@ -964,7 +964,7 @@ class SwitchStatusV4VersionTests(unittest.TestCase):
             self.assertIn("disabled", bare_buttons[name].attrs, name)
         self.assertNotIn("disabled", bare_buttons["check"].attrs)
         heads = [node.text() for node in document.find_all("th")]
-        self.assertEqual("组件需升级", heads[heads.index("健康") - 1])
+        self.assertEqual("Upgrade Needed", heads[heads.index("Health") - 1])
 
     def test_same_hostname_in_two_environments_counts_in_each_group_once(self):
         targets = self.targets()
@@ -1068,18 +1068,18 @@ class SwitchStatusV5InterfaceTests(unittest.TestCase):
                 cell = interface_cell(self.render(device, "eth", plan))
                 self.assertEqual((text, colour), interface_numbers(cell))
                 total = text.split("/")[2]
-                self.assertIn("实际可用 %s，P2P 规划 %d，设备总口数 %s" % (text.split("/")[0], planned, total),
+                self.assertIn("Active %s, Planned %d, Total %s" % (text.split("/")[0], planned, total),
                               cell.attrs.get("title", ""))
-                self.assertEqual("down first" in label, "(1↓)" in cell.text())
+                self.assertEqual("down first" in label, "(1 down)" in cell.text())
         # Owner 2026-11-20 item 1 (a): 112 Active, 32 Down/Disabled, planned 120.
         device = self.page.parse_info_file("public-ib-spine01.example.test",
                                            info_text("IB", interfaces=ib_ports(112, 32)), family="IB")
         cell = interface_cell(self.render(device, "ib", {"ib": {"counts": {"public-ib-spine01": 120},
                                                                   "reason": "CVT"}}))
         self.assertEqual(("112/120/144", ["i-warn"]), interface_numbers(cell))
-        self.assertIn("(32↓)", cell.text())
-        self.assertIn("实际可用 112，P2P 规划 120，设备总口数 144", cell.attrs.get("title", ""))
-        self.assertIn("Down接口", "".join(node.attrs.get("title", "") for node in cell.iter()))
+        self.assertIn("(32 down)", cell.text())
+        self.assertIn("Active 112, Planned 120, Total 144", cell.attrs.get("title", ""))
+        self.assertIn("Down ports", "".join(node.attrs.get("title", "") for node in cell.iter()))
         self.assertEqual("ok", self.render(device, "ib", None).attrs.get("data-bucket"),
                          "an interface fault never changes the health bucket")
 
@@ -1088,21 +1088,21 @@ class SwitchStatusV5InterfaceTests(unittest.TestCase):
         device = self.page.parse_info_file(host, info_text("ETH", interfaces=eth_ports(2, 1)), family="ETH")
         for plans, reason in (
                 (None, ""),
-                ({"eth": {"counts": None, "reason": "未找到当前 P2P 的 DOT（*-lldpq.dot）"}}, "DOT"),
-                ({"eth": {"counts": {"other01": 4}, "reason": "DOT"}}, "设备不在 P2P 里"),
-                ({"eth": {"counts": {"public-oob01": None}, "reason": "DOT"}}, "设备未在01-inventory归类")):
+                ({"eth": {"counts": None, "reason": "DOT (*-lldpq.dot) not found for current P2P"}}, "DOT"),
+                ({"eth": {"counts": {"other01": 4}, "reason": "DOT"}}, "Device is absent from P2P"),
+                ({"eth": {"counts": {"public-oob01": None}, "reason": "DOT"}}, "Device unclassified in 01-inventory")):
             with self.subTest(reason=reason):
                 cell = interface_cell(self.render(device, "eth", plans))
-                self.assertEqual(("2/—/3", ["i-ok"]), interface_numbers(cell))
+                self.assertEqual(("2/-/3", ["i-ok"]), interface_numbers(cell))
                 self.assertIn(reason, cell.attrs.get("title", ""))
         ufm = ufm_server(self.page, "public-ufm01.example.test")
         ufm.update(interfaces_up=3, interfaces_total=4)
         cell = interface_cell(self.render(ufm, "ib", {"ib": {"counts": {"public-ufm01": 9}, "reason": "CVT"}}))
-        self.assertEqual("3/—/4", interface_numbers(cell)[0])
+        self.assertEqual("3/-/4", interface_numbers(cell)[0])
         nvl = self.page.parse_info_file("pod1-nvsw01", info_text("NVLINK", interfaces=(
             "acp1 up 400G 256 nvl Active LinkUp\nacp2 up 400G 256 nvl Active LinkUp\n")), family="NVL")
         cell = interface_cell(self.render(nvl, "nvl", {"ib": {"counts": {"pod1-nvsw01": 2}, "reason": "CVT"}}))
-        self.assertEqual(("2/—/2", ["i-ok"]), interface_numbers(cell))
+        self.assertEqual(("2/-/2", ["i-ok"]), interface_numbers(cell))
 
     def test_same_short_name_in_two_networks_does_not_share_counts(self):
         plans = {"ib": {"counts": {"dup01": 4}, "reason": "CVT"},
@@ -1114,8 +1114,8 @@ class SwitchStatusV5InterfaceTests(unittest.TestCase):
         self.assertEqual("9/9/9", interface_numbers(interface_cell(self.render(eth, "eth", plans)))[0])
         html = page_html(self.page, ib=[ib])
         heads = [node.text() for node in parse_html(html).find_all("th")]
-        self.assertIn("接口 可用/规划/总数", heads)
-        self.assertNotIn("接口", heads)
+        self.assertIn("Interfaces (A/P/T)", heads)
+        self.assertNotIn("Interfaces", heads)
 
 
 class SwitchStatusV5PublicationOwnerTests(unittest.TestCase):
@@ -1372,17 +1372,17 @@ print(json.dumps({"plans": plans, "row": page.render_sw_list_row(device, "ib", N
         outcome = json.loads(result.stdout)
         plans = outcome["plans"]
         self.assertIsNone(plans["ib"]["counts"])
-        self.assertTrue(plans["ib"]["reason"].startswith("CVT 来源校验模块不可用："), plans["ib"])
+        self.assertTrue(plans["ib"]["reason"].startswith("CVT provenance verifier unavailable: "), plans["ib"])
         self.assertIn("ztp.tools.ib_topology_provenance", plans["ib"]["reason"])
         self.assertEqual({"oob01": 2, "leaf01": 1, "host01": None}, plans["eth"]["counts"])
         row = row_for(parse_html(outcome["row"]), "public-ib-leaf01.example.test")
         cell = interface_cell(row)
-        self.assertEqual("1/—/1", interface_numbers(cell)[0])
+        self.assertEqual("1/-/1", interface_numbers(cell)[0])
         self.assertIn(plans["ib"]["reason"], cell.attrs.get("title", ""))
         document = parse_html(published.read_text(encoding="utf-8"))
         ib_cell = interface_cell(row_for(document, "leaf01"))
-        self.assertEqual("1/—/1", interface_numbers(ib_cell)[0])
-        self.assertIn("CVT 来源校验模块不可用：ztp.tools.ib_topology_provenance", ib_cell.attrs["title"])
+        self.assertEqual("1/-/1", interface_numbers(ib_cell)[0])
+        self.assertIn("CVT provenance verifier unavailable: ztp.tools.ib_topology_provenance", ib_cell.attrs["title"])
         self.assertEqual("2/2/2", interface_numbers(interface_cell(row_for(document, "oob01")))[0])
 
     def test_a_changed_device_list_alone_keeps_the_planned_ib_count(self):

@@ -397,7 +397,7 @@ class StrictJsonOpticalDbmAndSwitchStatusTests(unittest.TestCase):
         sig_down, cls_down, tip_down = self.page.evaluate_interface_signal(
             "ib-sw01", "sw1p1", {"ib-sw01": parsed}, raw_state="down", alive=True
         )
-        self.assertEqual("—", sig_down)
+        self.assertEqual("-", sig_down)
         self.assertEqual("sig-na", cls_down)
         self.assertIn("-inf", tip_down)
 
@@ -945,6 +945,545 @@ class FeedbackReadOnlyGlobalSafetyAndBoundedReasonTests(unittest.TestCase):
             self.assertIn("feedback-error category=conversion published=false", err_text)
             self.assertIn("reason=", err_text)
             self.assertNotIn(canary, err_text)
+
+
+class EnglishUiUnifiedFlapUfmHaUnusedPortTests(unittest.TestCase):
+    """Contracts for Pure-English/ASCII UI & Online outputs, Unified Flapping, UFM 4/4/6, HA column, NVL pie rows, Unused Ports, and Codex R1-R9."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.page = _load_module("gen_mon_en_v3123", "monitor/generate-monitor-html.py")
+        cls.xlsx_mod = _load_module("sw_xlsx_en_v3123", "monitor/tools/switch_status_xlsx.py")
+        cls.dot_html = _load_module("dot_html_en_v3123", "monitor/tools/dot_to_html.py")
+        cls.miswire = _load_module("miswire_en_v3123", "tools/topology_miswire_attribution.py")
+        cls.alias_ext = _load_module("alias_ext_en_v3123", "monitor/tools/alias_extractor.py")
+        cls.sync_mod = _load_module("it_sync_en_v3123", "monitor/issue-tracker/issue-tracker-sync.py")
+
+    def test_pure_english_and_strict_ascii_across_pages_xlsx_and_miswire_attribution(self) -> None:
+        index_text = (ROOT / "index.html").read_text(encoding="utf-8")
+        bad_index = [ch for ch in index_text if ord(ch) > 127]
+        self.assertEqual([], bad_index[:10], "index.html must be 100% pure ASCII English")
+        self.assertIn('<html lang="en">', index_text)
+        self.assertIn('id="fabricstudio-web-card"', index_text)
+
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="en-dot-") as tmp:
+            tdir = Path(tmp)
+            dot_file = tdir / "demo-lldpq.dot"
+            html_file = tdir / "demo-lldpq.html"
+            dot_file.write_text('graph G {\n  "spine01":"swp1" -- "leaf01":"swp49";\n}\n', encoding="utf-8")
+            self.dot_html.convert(dot_file, output=html_file)
+            topo_html = html_file.read_text(encoding="utf-8")
+            self.assertEqual([], [ch for ch in topo_html if ord(ch) > 127][:10])
+
+        eth_sw = self.page.make_missing_switch("oob-leaf01", "ETH")
+        eth_sw.update({"template": "oob-leaf", "health": "ok", "version": "5.16.5", "serial": "SN1"})
+        miss_sw = self.page.make_missing_switch("oob-leaf02", "ETH")
+        miss_sw.update({"template": "oob-leaf"})
+        off_sw = dict(eth_sw, hostname="oob-leaf03", availability_state="Offline", last_success_display="2026-12-06 08:00:00", offline_elapsed_text="2h")
+        empty_stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
+        mon_html = self.page.build_html(
+            {}, "eth-device-status.json", 3, "", "-", 0,
+            {"air": [], "production": [eth_sw, miss_sw, off_sw]}, [],
+            "", "", empty_stats, None, 0,
+            "", "", empty_stats, None, 0,
+            "", "-", 0, [],
+            "", "", empty_stats, None, 0,
+            {}, {}, {}, {},
+            {"available": False, "counts": {}, "environment_updates": {}, "devices": []},
+        )
+        non_ascii = [(idx, line) for idx, line in enumerate(mon_html.splitlines(), 1) if any(ord(c) > 127 for c in line)]
+        self.assertEqual([], non_ascii[:5], f"monitor.html must be strict ASCII, found: {non_ascii[:3]}")
+        for expected_btn in ("Collect Now", "Auto Collect", "Backup Config", "Auto Backup", ">Pie<", ">List<", "Export XLSX"):
+            self.assertIn(expected_btn, mon_html)
+
+        # R7: XLSX headers AND missing/offline/unstarted rows must be 100% pure ASCII
+        self.assertTrue(all(ord(c) < 128 for h in self.xlsx_mod.DEFAULT_XLSX_HEADERS for c in h))
+        self.assertIn("HA", self.xlsx_mod.DEFAULT_XLSX_HEADERS)
+        self.assertNotIn("EVPN/MLAG Bond", self.xlsx_mod.DEFAULT_XLSX_HEADERS)
+        xlsx_rows = [
+            self.xlsx_mod.format_switch_xlsx_row(eth_sw, category_label="Production / Ethernet / OOB", family="eth"),
+            self.xlsx_mod.format_switch_xlsx_row(miss_sw, category_label="Production / Ethernet / OOB", family="eth"),
+            self.xlsx_mod.format_switch_xlsx_row(off_sw, category_label="Production / Ethernet / OOB", family="eth"),
+        ]
+        xlsx_bytes = self.xlsx_mod.build_switch_xlsx_bytes(xlsx_rows)
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes)) as zf:
+            sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        self.assertEqual([], [ch for ch in sheet_xml if ord(ch) > 127][:10])
+        self.assertIn("MISSING: No snapshot returned in current batch", sheet_xml)
+
+        # R6: Miswire attribution notes via real MiswiredEdgeInput & attribute_topology_anomalies are pure ASCII English
+        edges = [
+            self.miswire.MiswiredEdgeInput(
+                index=0, src_device="leaf01", src_port="swp1s0",
+                exp_dst_device="gpu01", exp_dst_port="eth0",
+                act_dst_device="gpu02", act_dst_port="eth0",
+                src_key_device="leaf01", src_key_port="swp1s0",
+                exp_dst_key_device="gpu01", exp_dst_key_port="eth0",
+                act_dst_key_device="gpu02", act_dst_key_port="eth0",
+                is_sw_sw=False,
+            ),
+            self.miswire.MiswiredEdgeInput(
+                index=1, src_device="leaf01", src_port="swp1s1",
+                exp_dst_device="gpu02", exp_dst_port="eth0",
+                act_dst_device="gpu01", act_dst_port="eth0",
+                src_key_device="leaf01", src_key_port="swp1s1",
+                exp_dst_key_device="gpu02", exp_dst_key_port="eth0",
+                act_dst_key_device="gpu01", act_dst_key_port="eth0",
+                is_sw_sw=False,
+            ),
+        ]
+        summary = self.miswire.attribute_topology_anomalies(miswired=edges, missing=[], undefined=[])
+        self.assertEqual(2, len(summary.miswired))
+        for attr in summary.miswired.values():
+            self.assertEqual("FIX-01", attr.fix_group)
+            self.assertIn("do NOT unplug", attr.suggested_action)
+            self.assertTrue(all(ord(c) < 128 for c in attr.suggested_action), attr.suggested_action)
+
+    def test_nvswitch_pies_grouped_by_parent_row_or_pod_and_unified_ha_column(self) -> None:
+        for fam in ("eth", "ib", "nvl"):
+            keys = [c["key"] for c in self.page.SWITCH_FAMILY_COLUMNS[fam]]
+            labels = {c["key"]: c["label"] for c in self.page.SWITCH_FAMILY_COLUMNS[fam]}
+            self.assertNotIn("unhealthy_port", keys)
+            self.assertNotIn("nmx_ct", keys)
+            self.assertIn("bond", keys)
+            self.assertEqual("HA", labels["bond"])
+
+        mk_nv = lambda hn, nmx="Yes": dict(
+            self.page.make_missing_switch(hn, "NVL"),
+            health="ok", version="25.02.2846", nmx_status=nmx, nmx_detail="cluster.state=enabled; apps=nmx-c=running",
+        )
+        nv_devs = [
+            mk_nv("nvlsw-102-r02rack06-sw01", "Yes"),
+            mk_nv("nvlsw-102-r02rack07-sw01", "No"),
+            mk_nv("nvlsw-202-r01rack03-sw01", "-"),
+        ]
+        view = self.page.render_switch_status({}, [], nv_devs, "")
+        pies_html = str(view["pies"])
+        rows_html = str(view["rows"])
+        self.assertIn("pie-row-group", pies_html)
+        self.assertIn("102-r02", pies_html)
+        self.assertIn("202-r01", pies_html)
+        self.assertIn('data-cat="nv-group-102-r02rack06"', pies_html)
+        self.assertIn('data-cat="nv-group-102-r02rack07"', pies_html)
+        self.assertIn("NMX: Yes", rows_html)
+        self.assertIn("NMX: No", rows_html)
+
+    def test_ufm_interfaces_4_4_6_excludes_ipoib_duplicate_and_computes_planned_ports(self) -> None:
+        sep = "####################################################"
+        ufm_txt = (
+            "====================================================\n"
+            "Device:       ufm01.example.test\n"
+            "Server Type:  UFM\n"
+            "Collect Time: 2026-12-06 08:03:00\n"
+            "====================================================\n"
+            f"{sep}\n# Execute Command: hostname\n{sep}\nufm01.example.test\n"
+            f"{sep}\n# Execute Command: ibstat\n{sep}\n"
+            "CA 'mlx5_0'\n\tCA type: MT4131\n\tFirmware version: 40.50.1002\n"
+            "\tPort 1:\n\t\tState: Active\n\t\tPhysical state: LinkUp\n\t\tSM lid: 1\n"
+            "CA 'mlx5_1'\n\tCA type: MT4131\n\tFirmware version: 40.50.1002\n"
+            "\tPort 1:\n\t\tState: Active\n\t\tPhysical state: LinkUp\n\t\tSM lid: 1\n"
+            f"{sep}\n# Execute Command: ip -br link\n{sep}\n"
+            "lo               UNKNOWN        00:00:00:00:00:00 <LOOPBACK,UP,LOWER_UP>\n"
+            "eno8303          UP             02:00:00:00:01:01 <BROADCAST,MULTICAST,UP,LOWER_UP>\n"
+            "eno12399np0      DOWN           02:00:00:00:01:02 <BROADCAST,MULTICAST>\n"
+            "eno8403          UP             02:00:00:00:01:03 <BROADCAST,MULTICAST,UP,LOWER_UP>\n"
+            "eno12409np1      DOWN           02:00:00:00:01:04 <BROADCAST,MULTICAST>\n"
+            "idrac            UNKNOWN        02:00:00:00:01:09 <BROADCAST,MULTICAST,UP,LOWER_UP>\n"
+            "docker0          DOWN           02:00:00:00:01:0a <NO-CARRIER,BROADCAST,MULTICAST,UP>\n"
+            "ib0              UP             02:00:00:00:01:11 <BROADCAST,MULTICAST,UP,LOWER_UP>\n"
+            "ib1              UP             02:00:00:00:01:12 <BROADCAST,MULTICAST,UP,LOWER_UP>\n"
+            f"{sep}\n# Execute Command: ip -br addr\n{sep}\n"
+            "lo               UNKNOWN        127.0.0.1/8\n"
+            "eno8303          UP             198.51.100.10/24\n"
+            "eno12399np0      DOWN\n"
+            "eno8403          UP             192.0.2.1/30\n"
+            "eno12409np1      DOWN\n"
+            "idrac            UNKNOWN        198.18.1.2/24\n"
+            "docker0          DOWN           198.18.0.1/16\n"
+            "ib0              UP             203.0.113.1/24\n"
+            "ib1              UP             203.0.113.2/24\n"
+            f"{sep}\n# Execute Command: systemctl is-active ufm-enterprise\n{sep}\nactive\n"
+        )
+        parsed = self.page.parse_ufm_info_file("ufm01.example.test", ufm_txt)
+        self.assertEqual(4, parsed["interfaces_up"])
+        self.assertEqual(6, parsed["interfaces_total"])
+        self.assertEqual([], parsed["interfaces_down"])
+
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="ufm-plan-") as tmp:
+            pdir = Path(tmp)
+            gfile = pdir / "01-global.yaml"
+            cfile = pdir / "02-devices_config.csv"
+            gfile.write_text(
+                "servers:\n"
+                "  - ufm:\n"
+                "      version: '2.6.1-5'\n"
+                "      vip: 198.51.100.13\n"
+                "      interfaces:\n"
+                "        alias:\n"
+                "          eth0: eno8303\n"
+                "          eth1: eno8403\n"
+                "        primary:\n"
+                "          ipmi:\n"
+                "            address: 198.51.100.9/24\n"
+                "          eno8403: 192.0.2.1/30\n"
+                "          ib0: 203.0.113.1/24\n"
+                "          ib1: 203.0.113.2/24\n"
+                "        secondary:\n"
+                "          ipmi:\n"
+                "            address: 198.51.100.11/24\n"
+                "          eno8403: 192.0.2.2/30\n"
+                "          ib0: 203.0.113.3/24\n"
+                "          ib1: 203.0.113.4/24\n",
+                encoding="utf-8",
+            )
+            cfile.write_text(
+                "hostname,type,template,eth0_ip,eth1_ip\n"
+                "ufm01.example.test,server_ufm,NA,198.51.100.10,\n"
+                "ufm02.example.test,server_ufm,NA,198.51.100.12,\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(self.page, "GLOBAL_FILE", gfile), \
+                    mock.patch.object(self.page, "IB_LOG", cfile), \
+                    mock.patch.object(self.page, "DEVICES_CSV", cfile):
+                plans = self.page.load_planned_ports(pdir / "99-output-p2p", pdir / "p2p.xlsx")
+                p_cnt, _ = self.page.planned_ports_for(parsed, "ib", plans)
+                self.assertEqual(4, p_cnt)
+                row_html = self.page.render_sw_list_row(parsed, "ib", {}, plans)
+                self.assertIn('<span class="if-a i-ok">4</span><span class="if-pt">/4/6</span>', row_html)
+                self.assertIn("eno8303", row_html)
+                self.assertIn("mlx5_0/1", row_html)
+
+    def test_unified_flapping_across_spx_ib_nvl_and_link_visuals_and_unused_ports(self) -> None:
+        from datetime import datetime, timedelta
+        import re as _re
+
+        self.assertEqual({"spx": 2, "ibl": 1, "nvl": 1}, self.page.FLAPPING_EVENT_MULTIPLIERS)
+
+        # Isolate each rule cleanly on IB (`ib-leaf01` uptime=30d, `ib-leaf02` uptime=2d, `ib-unplanned` absent from P2P):
+        #  - ib-leaf01:sw1p1: multi-interval oscillation (10 -> 11 -> 12 in 24h) -> FLAP (Rule 1 only)
+        #  - ib-leaf01:sw1p2: single-interval planned reboot (10 -> 12 -> 12 in 24h, +2 once, 12/30d=0.4/d) -> NO FLAP
+        #  - ib-leaf01:sw1p3: single-interval burst >= 3 (10 -> 13 -> 13 in 24h) -> FLAP (Rule 2a only)
+        #  - ib-leaf01:sw1p4: severe cumulative >= 50 with 0 delta (98 -> 98 -> 98) -> FLAP (Rule 3 severe total)
+        #  - ib-leaf01:sw1p6: confirmed unused port (not in P2P for ib-leaf01) down -> data-unused="1", excluded from Down!
+        #  - ib-leaf02:sw1p1: high uptime rate (15 -> 15 -> 15 over 2d = 7.5/d >= 3/d, < 50) -> FLAP (Rule 3 rate only)
+        #  - ib-unplanned:sw1p1: switch NOT in P2P plan, down -> NEVER marked unused, MUST count in Down!
+        ib_hdrs = [
+            "Hostname", "Interface", "Effective-BER", "Effective-Error",
+            "Carrier-Down-Count", "QP1-Drops-Receive", "QP1-Drops-Transmit", "State",
+        ]
+        now = datetime(2026, 12, 6, 8, 0)
+        t_6h = now - timedelta(hours=6)
+        t_12h = now - timedelta(hours=12)
+        mk_ib = lambda h, p, ber, dc, st="up": [h, p, ber, "0", str(dc), "0", "0", st]
+        s_12h = {
+            ("ib-leaf01", "sw1p1"): mk_ib("ib-leaf01", "sw1p1", "1E-254", 10),
+            ("ib-leaf01", "sw1p2"): mk_ib("ib-leaf01", "sw1p2", "1E-254", 10),
+            ("ib-leaf01", "sw1p3"): mk_ib("ib-leaf01", "sw1p3", "1E-254", 10),
+            ("ib-leaf01", "sw1p4"): mk_ib("ib-leaf01", "sw1p4", "1E-254", 98, "down"),
+            ("ib-leaf01", "sw1p6"): mk_ib("ib-leaf01", "sw1p6", "1E-254", 0, "down"),
+            ("ib-leaf02", "sw1p1"): mk_ib("ib-leaf02", "sw1p1", "1E-254", 15),
+            ("ib-unplanned", "sw1p1"): mk_ib("ib-unplanned", "sw1p1", "1E-254", 0, "down"),
+        }
+        s_6h = {
+            **s_12h,
+            ("ib-leaf01", "sw1p1"): mk_ib("ib-leaf01", "sw1p1", "1E-254", 11),
+            ("ib-leaf01", "sw1p2"): mk_ib("ib-leaf01", "sw1p2", "1E-254", 12),
+            ("ib-leaf01", "sw1p3"): mk_ib("ib-leaf01", "sw1p3", "1E-254", 13),
+        }
+        s_now = {
+            **s_6h,
+            ("ib-leaf01", "sw1p1"): mk_ib("ib-leaf01", "sw1p1", "1E-10", 12),
+        }
+        signals = {
+            "ib-leaf01": {
+                "sw1": {
+                    "module": "sw1", "present": True, "optical": True,
+                    "channels": {
+                        1: {"rx_dbm": -15.0, "rx_high": 2.0, "rx_low": -10.0, "tx_dbm": 0.5, "tx_high": 3.0, "tx_low": -6.0},
+                        2: {"rx_dbm": -1.0, "rx_high": 2.0, "rx_low": -10.0, "tx_dbm": 0.4, "tx_high": 3.0, "tx_low": -6.0},
+                    },
+                }
+            }
+        }
+        planned_ib_ports = {"ib-leaf01": {"sw1p1", "sw1p2", "sw1p3", "sw1p4"}, "ib-leaf02": {"sw1p1"}}
+        uptimes = {"ib-leaf01": "up 30 days, 2 hours", "ib-leaf02": "up 2 days"}
+        meta: dict[str, object] = {}
+        _, ib_tb, _, _ = self.page.build_link_content(
+            [(now, Path("n.csv"), s_now), (t_6h, Path("6.csv"), s_6h), (t_12h, Path("12.csv"), s_12h)],
+            ib_hdrs, s_now, now, [1, 24], self.page.IBL_WATCH_FIELDS,
+            transceiver_signals=signals, domain="ibl", meta_out=meta,
+            planned_port_map=planned_ib_ports, switch_uptimes=uptimes,
+        )
+        sig_lbl, _, sig_tip = self.page.evaluate_interface_signal(
+            "ib-leaf01", "sw1p1", signals, raw_state="up", alive=True, sibling_ports=["sw1p1"],
+        )
+        self.assertEqual("L", sig_lbl)
+        self.assertIn("\n", sig_tip)
+        self.assertNotIn("; ", sig_tip)
+
+        def row_probs(dev: str, port: str) -> set[str]:
+            m = _re.search(rf'<tr[^>]*data-dev="{dev}"[^>]*data-port="{port}"[^>]*>', ib_tb)
+            assert m is not None, (dev, port)
+            raw = _re.search(r'data-problems="([^"]*)"', m.group(0)).group(1)
+            return set(raw.split()) if raw else set()
+
+        self.assertEqual({"flap", "ber", "signal"}, row_probs("ib-leaf01", "sw1p1"))
+        self.assertNotIn("flap", row_probs("ib-leaf01", "sw1p2"))
+        self.assertIn("flap", row_probs("ib-leaf01", "sw1p3"))
+        self.assertIn("flap", row_probs("ib-leaf01", "sw1p4"))
+        self.assertIn("down", row_probs("ib-leaf01", "sw1p4"))
+        self.assertIn("flap", row_probs("ib-leaf02", "sw1p1"))
+        # Confirmed unused port sw1p6 -> data-unused="1", not in Down; unplanned switch -> NOT unused, counted in Down!
+        self.assertEqual(set(), row_probs("ib-leaf01", "sw1p6"))
+        self.assertEqual({"down"}, row_probs("ib-unplanned", "sw1p1"))
+        self.assertEqual(2, meta["problem_counts"]["down"])
+        self.assertEqual(1, meta["unused_count"])
+        self.assertRegex(ib_tb, r'<tr[^>]*data-unused="1"[^>]*data-dev="ib-leaf01"[^>]*data-port="sw1p6"')
+        self.assertNotRegex(ib_tb, r'<tr[^>]*data-unused="1"[^>]*data-dev="ib-unplanned"')
+
+        # Isolate >24h snapshot gap fallback with cumulative < 50 (10 -> 18 over 53h gap)
+        t_53h = now - timedelta(hours=53)
+        s_53h = {("ew-spine010", "sw58p2"): ["ew-spine010", "sw58p2", "1E-254", "0", "10", "0", "0", "up"]}
+        s_cur_53h = {("ew-spine010", "sw58p2"): ["ew-spine010", "sw58p2", "1E-254", "0", "18", "0", "0", "up"]}
+        meta_gap: dict[str, object] = {}
+        _, tb_gap, _, _ = self.page.build_link_content(
+            [(now, Path("c.csv"), s_cur_53h), (t_53h, Path("o.csv"), s_53h)],
+            ib_hdrs, s_cur_53h, now, [1, 24], self.page.IBL_WATCH_FIELDS,
+            domain="ibl", meta_out=meta_gap,
+        )
+        self.assertEqual(1, meta_gap["problem_counts"]["flap"])
+        self.assertIn("sig-bad", tb_gap)
+
+        # Also verify SPX (multiplier=2: 2 transitions = 1 down) and NVLink (Link-Downed, counter reset 40 -> 3 -> FLAP)
+        spx_hdrs = ["Hostname", "Interface", "Oper-Status", "Effective-BER", "Effective-Error", "Carrier-Transitions", "ECN-Marked", "PFC-Receive", "PFC-Send", "Peer"]
+        spx_12h = {("spx01", "swp1s0"): ["spx01", "swp1s0", "up", "1E-254", "0", "4", "0", "0", "0", "p"], ("spx01", "swp2s0"): ["spx01", "swp2s0", "up", "1E-254", "0", "4", "0", "0", "0", "p"]}
+        spx_6h = {("spx01", "swp1s0"): ["spx01", "swp1s0", "up", "1E-254", "0", "6", "0", "0", "0", "p"], ("spx01", "swp2s0"): ["spx01", "swp2s0", "up", "1E-254", "0", "6", "0", "0", "0", "p"]}
+        spx_now = {("spx01", "swp1s0"): ["spx01", "swp1s0", "up", "1E-254", "0", "8", "0", "0", "0", "p"], ("spx01", "swp2s0"): ["spx01", "swp2s0", "up", "1E-254", "0", "7", "0", "0", "0", "p"]}
+        m_spx: dict[str, object] = {}
+        self.page.build_link_content(
+            [(now, Path("n.csv"), spx_now), (t_6h, Path("6.csv"), spx_6h), (t_12h, Path("12.csv"), spx_12h)],
+            spx_hdrs, spx_now, now, [1, 24], self.page.SPX_WATCH_FIELDS, domain="spx", meta_out=m_spx,
+        )
+        # swp1s0: 4->6 (+1 down) and 6->8 (+1 down) => 2 intervals => FLAP; swp2s0: 4->6 (+1) and 6->7 (+0) => 1 interval => NO FLAP
+        self.assertEqual(1, m_spx["problem_counts"]["flap"])
+
+        nvl_hdrs = ["Hostname", "Interface", "Effective-BER", "Effective-Error", "Link-Downed", "QP1-Drops", "State"]
+        nvl_6h = {("nvl01", "acp1"): ["nvl01", "acp1", "1E-254", "0", "40", "0", "up"]}
+        nvl_now = {("nvl01", "acp1"): ["nvl01", "acp1", "1E-254", "0", "3", "0", "up"]}
+        m_nvl: dict[str, object] = {}
+        self.page.build_link_content(
+            [(now, Path("n.csv"), nvl_now), (t_6h, Path("6.csv"), nvl_6h)],
+            nvl_hdrs, nvl_now, now, [1, 24], self.page.NVL_WATCH_FIELDS, show_transceiver_temp=False, domain="nvl", meta_out=m_nvl,
+        )
+        self.assertEqual(1, m_nvl["problem_counts"]["flap"])
+
+        btns_html = self.page._render_link_problem_buttons("ibl", meta)
+        self.assertIn("High BER (1)", btns_html)
+        self.assertIn("Unhealthy (0)", btns_html)
+        self.assertIn("Unused (1)", btns_html)
+        self.assertNotIn("Unhealthy Port", btns_html)
+        self.assertNotIn("Unused Port", btns_html)
+        self.assertIn('class="unused-btn"', btns_html)
+
+        # Switch Status planned-down count excludes unused/unplanned ports (131/136/144 -> 5 down, NOT 13 down!)
+        ib_sw_sample = self.page.make_missing_switch("ew-leaf001", "IB")
+        ib_sw_sample.update({
+            "availability_state": "Online", "health": "OK",
+            "interfaces_up": 131, "interfaces_total": 144,
+            "interfaces_down_count": 13,
+            "interfaces_down": [f"sw{i}p1" for i in range(1, 6)] + [f"sw{i}p2" for i in range(60, 68)],
+        })
+        sample_plans = {
+            "ib": {
+                "counts": {"ew-leaf001": 136},
+                "ports": {"ew-leaf001": {f"sw{i}p1" for i in range(1, 137)}},
+                "reason": None,
+            }
+        }
+        sw_row_html = self.page.render_sw_list_row(ib_sw_sample, "ib", plans=sample_plans)
+        self.assertIn("(5 down)", sw_row_html)
+        self.assertNotIn("(13 down)", sw_row_html)
+        css_txt = (ROOT / "monitor/templates/monitor_styles.css").read_text(encoding="utf-8")
+        self.assertIn("tr.lst-cat.cat-hidden", css_txt)
+
+    def test_codex_r2_r3_and_r9_alias_ufm_collision_unproven_nvl_archive_and_unused_green_header(self) -> None:
+        # 1) R2: UFM FQDN in 02-devices_config.csv + short alias in CVT (`ufm-01`) must NOT self-collide
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="r2-ufm-") as tmp:
+            pdir = Path(tmp)
+            csv_p = pdir / "02-devices_config.csv"
+            csv_p.write_text("hostname,type,template,eth0_ip\nufm01.example.test,server_ufm,NA,198.51.100.10\n", encoding="utf-8")
+            alias_p = pdir / "04-device-aliases.csv"
+            alias_p.write_text("P2P Device Name,Alias\nufm01.example.test,ufm-01\n", encoding="utf-8")
+            snap_manual = self.alias_ext.device_identity.read_device_aliases(alias_p)
+            with mock.patch.object(self.alias_ext, "_planned_devices_from_cvt", return_value=[("ib", "ufm-01")]):
+                planned = self.alias_ext.collect_planned_devices(
+                    network="ib", cvt_path=pdir / "dummy-cvt.xlsx", devices_csv_path=csv_p, manual_aliases=snap_manual,
+                )
+            known_tokens = {self.alias_ext.device_identity.normalize_alias_token(h) for _, h in planned}
+            checked = self.alias_ext.device_identity.parse_device_aliases_bytes(
+                alias_p.read_bytes(), source_path=alias_p, known_canonicals=known_tokens,
+            )
+            self.assertEqual([], list(checked.diagnostics))
+
+        # 2) R3: NVL archive lacking collection.json scope proof is skipped by _collect_switch_issue_bundles
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="r3-nvl-") as tmp:
+            proj = Path(tmp)
+            (proj / "02-devices_config.csv").write_text("hostname,type,template\nnvl-sw01,nvl,NA\n", encoding="utf-8")
+            info_dir = proj / "99-output-monitor/nvlink/nvsw-info"
+            st_dir = proj / "99-output-monitor/nvlink/nvsw-status"
+            it_dir = proj / "99-output-monitor/nvlink/issue-tracker"
+            info_dir.mkdir(parents=True); st_dir.mkdir(parents=True); it_dir.mkdir(parents=True)
+            _write_tar_gz(info_dir / "20261112-0931.tar.gz", {"20261112-0931/other-sw.info": b"Device: other-sw\n"})
+            (st_dir / "nvl-device-status.json").write_text(json.dumps({
+                "schema": "switch-device-history-v1", "bundle_generation": "g1",
+                "devices": [{"hostname": "nvl-sw01", "collected": False}],
+            }), encoding="utf-8")
+            (it_dir / "nvl-switch-status.json").write_text(json.dumps({
+                "schema": self.sync_mod.SWITCH_SCHEMA, "bundle_generation": "g1",
+                "source": {"archive": "20261112-0931.tar.gz"},
+                "rows": [{"Host Name": "nvl-sw01", "Issue Description": "not_collected", "Status": "New"}],
+            }), encoding="utf-8")
+            bundles, covered, _ = self.sync_mod._collect_switch_issue_bundles(proj, ("nvl",), strict_subset_error=False)
+            self.assertEqual({}, bundles)
+            self.assertEqual(set(), covered)
+            with self.assertRaises(self.sync_mod.SyncError):
+                self.sync_mod._collect_switch_issue_bundles(proj, ("nvl",), strict_subset_error=True)
+
+        # 3) R9: Verify NodeJS makeCtx: `All Rows` enables `Unused Ports`, and `Unused Ports`-only NEVER marks a switch with Down port as green `grp-no-issue`!
+        import glob as _glob
+        node_bin = shutil.which("node") or next((p for p in [*_glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin/node")), "/opt/homebrew/bin/node", "/usr/local/bin/node"] if os.path.isfile(p)), None)
+        if node_bin:
+            app_js = (ROOT / "monitor/templates/monitor_app.js").read_text(encoding="utf-8")
+            start_i = app_js.index("function makeCtx(pfx)")
+            end_i = app_js.index("const spx = makeCtx('spx');")
+            harness = (
+                "const store = {};\n"
+                "function sessionGet(k){ return store[k] ?? null; }\n"
+                "function sessionSet(k,v){ store[k] = v; }\n"
+                "const CSS = { escape: s => s };\n"
+                "function mkCls(init=[]){ const s=new Set(init); return { add:(...x)=>x.forEach(k=>s.add(k)), remove:(...x)=>x.forEach(k=>s.delete(k)), toggle:(k,f)=>{ if(f===undefined) f=!s.has(k); if(f) s.add(k); else s.delete(k); return f; }, contains:k=>s.has(k) }; }\n"
+                "const els = {};\n"
+                "function reg(id, el){ els[id]=el; return el; }\n"
+                "const showSel = reg('ibl-show-sel', { value: 'problems' });\n"
+                "const unusedBtn = reg('ibl-unused-btn', { classList: mkCls(), setAttribute(){} });\n"
+                "['down','ber','signal','flap','temp','unhealthy'].forEach(p => reg('ibl-prob-'+p, { classList: mkCls(['active']), setAttribute(){} }));\n"
+                "reg('ibl-search', { value: '' }); reg('ibl-row-info', { innerHTML: '' });\n"
+                "const bdgA = { classList: mkCls(['hidden']) }, bdgB = { classList: mkCls(['hidden']) };\n"
+                "const grpA = { dataset:{dev:'swA',environment:'production'}, classList:mkCls(), querySelector:()=>bdgA };\n"
+                "const grpB = { dataset:{dev:'swB',environment:'production'}, classList:mkCls(), querySelector:()=>bdgB };\n"
+                "const rowA = { className:'', dataset:{dev:'swA',port:'sw1p1',problems:'down',hasProblem:'1'}, classList:mkCls() };\n"
+                "const rowB = { className:'', dataset:{dev:'swB',port:'sw1p6',problems:'',hasProblem:'0',unused:'1'}, classList:mkCls() };\n"
+                "const envRow = { dataset:{environment:'production'}, classList:mkCls() };\n"
+                "reg('ibl-tbody', { querySelectorAll: sel => sel.startsWith('tr:not(.grp)') ? [rowA,rowB] : (sel==='tr.grp' ? [grpA,grpB] : [envRow]) });\n"
+                "global.document = { getElementById: id => els[id] || null, querySelectorAll: () => [], querySelector: () => null };\n"
+                + app_js[start_i:end_i]
+                + "const ctx = makeCtx('ibl'); ctx.restoreSessionState(); ctx.applyFilters();\n"
+                "const s1 = { aHid: rowA.classList.contains('hidden'), bHid: rowB.classList.contains('hidden') };\n"
+                "ctx.onShowSelectChange('all');\n"
+                "const s2 = { aHid: rowA.classList.contains('hidden'), bHid: rowB.classList.contains('hidden'), unusedOn: unusedBtn.classList.contains('active') };\n"
+                "ctx.onShowSelectChange('problems'); ['down','ber','signal','flap','temp','unhealthy'].forEach(k=>ctx.toggleProblem(k)); ctx.toggleUnused();\n"
+                "const s3 = { aGrpGreen: grpA.classList.contains('grp-no-issue'), aGrpHid: grpA.classList.contains('hidden'), bHid: rowB.classList.contains('hidden') };\n"
+                "ctx.onShowSelectChange('problems'); ctx.toggleUnused(); ['down','ber','signal','flap','temp','unhealthy'].forEach(k=>ctx.toggleProblem(k));\n"
+                "const s4 = { aGrpGreen: grpA.classList.contains('grp-no-issue'), aGrpHid: grpA.classList.contains('hidden'), bHid: rowB.classList.contains('hidden') };\n"
+                "console.log(JSON.stringify({s1, s2, s3, s4}));\n"
+            )
+            cp = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True)
+            out = json.loads(cp.stdout.strip())
+            self.assertEqual({"aHid": False, "bHid": True}, out["s1"])
+            self.assertEqual({"aHid": False, "bHid": False, "unusedOn": True}, out["s2"])
+            self.assertEqual({"aGrpGreen": False, "aGrpHid": True, "bHid": False}, out["s3"])
+            self.assertEqual(out["s3"], out["s4"])
+
+    def test_codex_feedback18_n1_n2_r3_r4_n4_n5_n6_r7_contracts(self) -> None:
+        # N1: External NVLink archive without --project-dir MUST NOT write into active project OUTPUT_DIR!
+        nvl_post = _load_module("n1_nvl_post", ROOT / "nvlink/monitor/post-collect.py")
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="n1-iso-") as tmp:
+            base = Path(tmp)
+            active_proj = base / "DAY0-Prepare/active-proj"
+            (active_proj / "99-output-p2p").mkdir(parents=True)
+            active_st = active_proj / "99-output-monitor/nvlink/nvsw-status"
+            active_st.mkdir(parents=True)
+            sentinel_b = active_st / "latest-b.json"
+            sentinel_b.write_text('{"sentinel":true}\n', encoding="utf-8")
+            ext_arch = base / "external/20261217-0310.tar.gz"
+            _write_tar_gz(ext_arch, {"sw01.info": b"Device: sw01\n"})
+            with mock.patch.object(nvl_post, "OUTPUT_DIR", active_proj / "99-output-p2p"), mock.patch.object(
+                nvl_post, "STATUS_LINK", active_st
+            ), mock.patch.object(nvl_post, "NVSW_STATUS_LINK", active_st), mock.patch.object(
+                nvl_post, "LEGACY_STATUS_LINK", active_proj / "99-output-monitor/nvlink/nvl-status"
+            ):
+                proj_res, st_res = nvl_post._resolve_project_and_status_dir(archive=ext_arch)
+            self.assertIsNone(proj_res)
+            self.assertEqual((base / "external/nvsw-status").resolve(), st_res.resolve())
+            self.assertEqual('{"sentinel":true}\n', sentinel_b.read_text(encoding="utf-8"))
+
+        # R2 cross-domain guard: IB plan endpoint MUST NOT map onto an ETH/NVL switch row in CSV
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="r2-xdom-") as tmp:
+            pdir = Path(tmp)
+            csv_p = pdir / "02-devices_config.csv"
+            csv_p.write_text("hostname,type,template,eth0_ip\neth-only.site,eth,tan-leaf,198.51.100.11\n", encoding="utf-8")
+            alias_p = pdir / "04-device-aliases.csv"
+            alias_p.write_text("P2P Device Name,Alias\neth-only.site,ib-alias\n", encoding="utf-8")
+            snap_m = self.alias_ext.device_identity.read_device_aliases(alias_p)
+            with mock.patch.object(self.alias_ext, "_planned_devices_from_cvt", return_value=[("ib", "ib-alias")]):
+                planned_ib = self.alias_ext.collect_planned_devices(
+                    network="ib", cvt_path=pdir / "dummy-cvt.xlsx", devices_csv_path=csv_p, manual_aliases=snap_m,
+                )
+            self.assertNotIn(("ib", "eth-only.site"), planned_ib)
+
+        # R3 9-case matrix: empty collection.json, air env, string subset="true", list failed_count, missing archive -> ALL rejected!
+        with tempfile.TemporaryDirectory(dir=_owned_temp_root(), prefix="r3-mat-") as tmp:
+            pdir = Path(tmp)
+            for idx, meta_payload in enumerate([
+                {},
+                {"subset": False, "environment": "air", "planned_devices": ["nvl-sw01"]},
+                {"subset": "true", "planned_devices": ["nvl-sw01"]},
+                {"subset": False, "failed_count": [1], "planned_devices": ["nvl-sw01"]},
+                {"subset": False, "planned_devices": ["unrelated-sw99"]},
+            ]):
+                arch = pdir / f"c{idx}.tar.gz"
+                _write_tar_gz(arch, {"collection.json": json.dumps(meta_payload).encode("utf-8")})
+                is_sub, is_part, _ = self.sync_mod._inspect_collection_archive_completeness(
+                    arch, require_scope_proof=True, expected_hosts=["nvl-sw01"],
+                )
+                self.assertTrue(is_sub or is_part, f"matrix row {idx} must NOT pass scope proof: {meta_payload}")
+
+        # N5: Different FQDNs sharing short_key (`leaf.site-a` vs `leaf.site-b`) MUST NOT suppress Down/BER as Unused or borrow uptime!
+        from datetime import datetime, timedelta, timezone
+        now_ts = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc)
+        hdrs = ["Hostname", "Interface", "Effective-BER", "Effective-Error", "Carrier-Down-Count", "QP1-Drops-Receive", "QP1-Drops-Transmit", "State"]
+        snap_now = {("leaf.site-b", "sw1p2"): ["leaf.site-b", "sw1p2", "1E-12", "5", "12", "0", "0", "down"]}
+        meta_n5: dict[str, object] = {}
+        self.page.build_link_content(
+            [(now_ts, Path("20261206-0800.csv"), snap_now)], hdrs, snap_now, now_ts,
+            [1], ["Effective-Error", "Carrier-Down-Count"],
+            domain="ibl", meta_out=meta_n5,
+            planned_port_map={"leaf.site-a": {"sw1p1"}},
+            switch_uptimes={"leaf.site-b": "30 days", "leaf.site-a": "2 days"},
+        )
+        self.assertEqual(0, meta_n5["unused_count"])
+        self.assertEqual(1, meta_n5["problem_counts"]["down"])
+        self.assertEqual(1, meta_n5["problem_counts"]["ber"])
+        self.assertEqual(0, meta_n5["problem_counts"]["flap"])
+
+        # N6: Per-port Flapping window unaffected by unrelated snapshots + SPX 0->1->2->3->4 + parse_uptime_days months/unknown unit
+        self.assertEqual(32.0, self.page.parse_uptime_days("up 1 month, 2 days"))
+        self.assertEqual(90.0, self.page.parse_uptime_days("up 3 months"))
+        self.assertIsNone(self.page.parse_uptime_days("up 2 centuries, 3 days"))
+        t0 = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc)
+        p_key = ("sw1", "sw1p1")
+        s_1h = (t0 - timedelta(hours=1), "s1", {p_key: ["sw1", "sw1p1", "10"]})
+        s_5h_other = (t0 - timedelta(hours=5), "s5", {("other", "sw1p1"): ["other", "sw1p1", "0"]})
+        s_53h = (t0 - timedelta(hours=53), "s53", {p_key: ["sw1", "sw1p1", "12"]})
+        self.assertTrue(self.page.evaluate_port_flapping(p_key, "14", flap_idx=2, multiplier=1, latest_ts=t0, in_24h=[s_1h, s_5h_other], prior_valid=[s_1h, s_5h_other])[0])
+        self.assertTrue(self.page.evaluate_port_flapping(p_key, "23", flap_idx=2, multiplier=1, latest_ts=t0, in_24h=[s_5h_other], prior_valid=[s_5h_other, s_53h])[0])
+        spx_pts = [(t0 - timedelta(hours=4 - i), f"p{i}", {p_key: ["sw1", "sw1p1", str(i)]}) for i in range(4)]
+        spx_pts.reverse()
+        self.assertTrue(self.page.evaluate_port_flapping(p_key, "4", flap_idx=2, multiplier=2, latest_ts=t0, in_24h=spx_pts, prior_valid=spx_pts)[0])
+
+        # R7: _ascii_ui is lossless on unknown non-ASCII strings (no "??" collision)
+        self.assertNotEqual(self.page._ascii_ui("DC-甲"), self.page._ascii_ui("DC-乙"))
+        self.assertTrue(self.page._ascii_ui("DC-甲").isascii())
 
 
 if __name__ == "__main__":

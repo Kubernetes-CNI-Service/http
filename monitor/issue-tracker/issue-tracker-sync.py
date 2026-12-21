@@ -273,20 +273,40 @@ def _reject_json_nan(token: str) -> object:
     raise ValueError(f"non-standard JSON numeric token rejected: {token!r}")
 
 
-def _read_strict_json(path: Path, label: str) -> Any:
+def _read_strict_json_with_sha256(path: Path, label: str) -> tuple[Any, str]:
+    fd = -1
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SyncError(f"{label} must be a regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw_bytes = b"".join(chunks)
     except FileNotFoundError:
         raise SyncError(f"{label} is missing: {path}") from None
+    except SyncError:
+        raise
     except OSError as exc:
+        if exc.errno == getattr(os, "ELOOP", 62) or not path.is_file() or path.is_symlink():
+            raise SyncError(f"{label} must be a regular file: {path}") from None
         raise SyncError(f"cannot inspect {label} ({path}): {exc.strerror or exc}") from None
-    if not stat.S_ISREG(info.st_mode):
-        raise SyncError(f"{label} must be a regular file: {path}")
+    finally:
+        if fd >= 0:
+            os.close(fd)
     try:
-        raw_text = path.read_text(encoding="utf-8")
-        return json.loads(raw_text, parse_constant=_reject_json_nan)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        doc = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_nan)
+    except (UnicodeDecodeError, ValueError) as exc:
         raise SyncError(f"{label} is not valid strict JSON ({path.name}): {exc}") from None
+    return doc, hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _read_strict_json(path: Path, label: str) -> Any:
+    return _read_strict_json_with_sha256(path, label)[0]
 
 
 def _assert_no_display_columns(value: object, label: str) -> None:
@@ -937,11 +957,57 @@ def convert_ib(tgz: Path, cvt: Path, destination: Path, log: Callable[[str], Any
         counts.get("records"), counts.get("pass"), counts.get("fail"), counts.get("no_report")))
 
 
-def _inspect_collection_archive_completeness(archive: Path) -> tuple[bool, bool, str]:
+def _inspect_collection_archive_completeness(
+    archive: Path,
+    *,
+    require_scope_proof: bool = False,
+    expected_hosts: Iterable[str] = (),
+) -> tuple[bool, bool, str]:
     """Return `(is_subset, is_partial, detail)` from `collection.json` or sibling `.collection-plan.json`."""
     is_subset = False
     is_partial = False
+    has_scope_proof = False
     reasons: list[str] = []
+    exp_skeys = {
+        str(h).strip().rstrip(".").split(".", 1)[0].casefold()
+        for h in expected_hosts
+        if str(h or "").strip()
+    }
+
+    def _check_doc(doc: dict[str, Any], src_label: str) -> None:
+        nonlocal is_subset, is_partial, has_scope_proof
+        sub_val = doc.get("subset")
+        sel_val = doc.get("device_selector")
+        scope_mode = str(doc.get("scope_mode") or "").strip().casefold()
+        if sub_val is True or (sub_val is not None and sub_val is not False) or bool(sel_val) or scope_mode == "subset":
+            is_subset = True
+            reasons.append(f"{src_label} subset=true")
+        part_val = doc.get("partial")
+        fc_val = doc.get("failed_count", 0)
+        if part_val is not None and not isinstance(part_val, bool):
+            raise ValueError(f"{src_label} invalid partial type")
+        if fc_val is not None and (isinstance(fc_val, bool) or not isinstance(fc_val, int)):
+            raise ValueError(f"{src_label} invalid failed_count type")
+        if part_val is True or int(fc_val or 0) > 0:
+            is_partial = True
+            reasons.append(f"{src_label} partial=true")
+        env_val = str(doc.get("environment") or "").strip().casefold()
+        if env_val and env_val not in {"prod", "production"}:
+            is_partial = True
+            reasons.append(f"{src_label} non-production environment={env_val}")
+            return
+        planned_list = doc.get("planned_devices")
+        has_valid_plan = isinstance(planned_list, list) and len(planned_list) > 0 and all(isinstance(x, str) and x.strip() for x in planned_list)
+        if has_valid_plan and exp_skeys:
+            plan_skeys = {str(x).strip().rstrip(".").split(".", 1)[0].casefold() for x in planned_list}
+            if not (plan_skeys & exp_skeys):
+                is_partial = True
+                reasons.append(f"{src_label} planned_devices has zero overlap with project inventory")
+                return
+        if sub_val is False and (has_valid_plan or scope_mode in {"full", "all"}):
+            has_scope_proof = True
+        elif not require_scope_proof and sub_val is False:
+            has_scope_proof = True
 
     if archive.is_file() and archive.name.casefold().endswith((".tar.gz", ".tgz")):
         try:
@@ -957,15 +1023,12 @@ def _inspect_collection_archive_completeness(archive: Path) -> tuple[bool, bool,
                     raw_stream = tf.extractfile(member)
                     if raw_stream is not None:
                         meta = json.loads(raw_stream.read().decode("utf-8"), parse_constant=_reject_json_nan)
-                        if isinstance(meta, dict):
-                            if meta.get("subset") is True or bool(meta.get("device_selector")) or str(meta.get("scope_mode") or "").casefold() == "subset":
-                                is_subset = True
-                                reasons.append("collection.json subset=true")
-                            if meta.get("partial") is True or int(meta.get("failed_count") or 0) > 0:
-                                is_partial = True
-                                reasons.append("collection.json partial=true")
-        except (tarfile.TarError, OSError, UnicodeDecodeError, ValueError):
-            pass
+                        if not isinstance(meta, dict):
+                            raise ValueError("collection.json root is not an object")
+                        _check_doc(meta, "collection.json")
+        except (tarfile.TarError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            is_partial = True
+            reasons.append(f"corrupt archive metadata ({exc})")
 
     stem = archive.name
     for suf in (".tar.gz", ".tgz"):
@@ -976,22 +1039,31 @@ def _inspect_collection_archive_completeness(archive: Path) -> tuple[bool, bool,
     if plan_sidecar.is_file():
         try:
             pdoc = json.loads(plan_sidecar.read_text(encoding="utf-8"), parse_constant=_reject_json_nan)
-            if isinstance(pdoc, dict):
-                if pdoc.get("subset") is True:
-                    is_subset = True
-                    reasons.append(f"{plan_sidecar.name} subset=true")
-                if pdoc.get("partial") is True or int(pdoc.get("failed_count") or 0) > 0:
-                    is_partial = True
-                    reasons.append(f"{plan_sidecar.name} partial=true")
-        except (OSError, UnicodeDecodeError, ValueError):
-            pass
+            if not isinstance(pdoc, dict):
+                raise ValueError("collection-plan root is not an object")
+            _check_doc(pdoc, plan_sidecar.name)
+        except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            is_partial = True
+            reasons.append(f"corrupt {plan_sidecar.name} ({exc})")
+
+    if require_scope_proof and not has_scope_proof and not is_subset and not is_partial:
+        is_partial = True
+        reasons.append("archive lacks verified collection.json / .collection-plan.json full-scope proof")
 
     return is_subset, is_partial, ", ".join(reasons)
 
 
-def _assert_full_collection_archive(archive: Path, label: str) -> None:
-    """REQ16 guard: refuse online sync for `--devices` subset or partial archives."""
-    is_subset, is_partial, reason = _inspect_collection_archive_completeness(archive)
+def _assert_full_collection_archive(
+    archive: Path,
+    label: str,
+    *,
+    require_scope_proof: bool = False,
+    expected_hosts: Iterable[str] = (),
+) -> None:
+    """REQ16 + R3 guard: refuse online sync for `--devices` subset, partial, or unproven-scope archives."""
+    is_subset, is_partial, reason = _inspect_collection_archive_completeness(
+        archive, require_scope_proof=require_scope_proof, expected_hosts=expected_hosts,
+    )
     if is_subset:
         raise SyncError(
             f"{label}: refusing online sync from --devices subset archive {archive.name} "
@@ -999,8 +1071,8 @@ def _assert_full_collection_archive(archive: Path, label: str) -> None:
         )
     if is_partial:
         raise SyncError(
-            f"{label}: refusing online sync from partial/incomplete archive {archive.name} "
-            f"({reason or 'partial=true'}; online sync requires a complete collection round)"
+            f"{label}: refusing online sync from partial/unproven archive {archive.name} "
+            f"({reason or 'partial=true'}; online sync requires a verified complete collection round)"
         )
 
 
@@ -1102,7 +1174,7 @@ def consume_ib_b_group(
     """Strictly verify `ib-status/latest-b.json` (`ib-post-collect-b-v1`) and return `(source_input, inputs, circuits)`."""
     from ztp.tools.ib_topology_provenance import ProvenanceError, read_cvt_provenance, sidecar_path
 
-    b_receipt = _read_strict_json(b_path, "IB latest-b.json")
+    b_receipt, receipt_sha = _read_strict_json_with_sha256(b_path, "IB latest-b.json")
     if not isinstance(b_receipt, dict) or b_receipt.get("schema") != IB_POINT_B_SCHEMA:
         raise SyncError(f"IB: latest-b.json has invalid schema: {b_receipt.get('schema') if isinstance(b_receipt, dict) else type(b_receipt).__name__}")
     if b_receipt.get("project_key") != _project_key(project):
@@ -1230,6 +1302,11 @@ def consume_ib_b_group(
         raw_circuits = _read_strict_json(pay_path, "IB B-group payload")
         circuits = _validate_ib_cvt_circuits(raw_circuits)
 
+    # N2: single-read byte binding + recheck latest-b.json has not drifted mid-verification!
+    _, end_receipt_sha = _read_strict_json_with_sha256(b_path, "IB latest-b.json")
+    if end_receipt_sha != receipt_sha:
+        raise SyncError("IB: latest-b.json changed concurrently during verification; retry")
+
     # I-065: emit timeout partial-output notice before any early return (`unchanged`, `--convert-only`, `--precheck-only`).
     _maybe_log_ib_partial_notice(source_input, run_id, actual_input_sha, log)
 
@@ -1237,6 +1314,8 @@ def consume_ib_b_group(
     inputs = {
         "run_id": run_id,
         "collected_epoch": collected_ep,
+        "receipt_sha256": receipt_sha,
+        "aliases_all_verified": True,
         "input": {"name": source_input.name, "sha256": actual_input_sha},
         "planned": {"name": selected_cvt.name, "sha256": cvt_sha},
         "payload_sha256": pay_sha,
@@ -1805,17 +1884,42 @@ def _collect_switch_issue_bundles(
                     if isinstance(dev, dict) and dev.get("hostname"):
                         host_kinds.setdefault(str(dev["hostname"]).strip().casefold(), kind)
 
-        # REQ16 guard: never push switch status derived from a `--devices` subset or partial archive!
+        # REQ16 + R3 guard: never push switch status derived from subset, partial, or unproven-scope archives!
         src_info = doc.get("source") if isinstance(doc.get("source"), dict) else {}
         arch_name = str(src_info.get("archive") or "").strip()
+        exp_kind_hosts: list[str] = []
+        zero_overlap = False
+        if hist_path.is_file():
+            try:
+                h_devs = (hist_doc.get("devices") or []) if isinstance(hist_doc, dict) else []
+                exp_kind_hosts = [str(d.get("hostname") or "") for d in h_devs if isinstance(d, dict) and d.get("hostname")]
+                if h_devs and not any(isinstance(d, dict) and d.get("collected") is True for d in h_devs):
+                    zero_overlap = True
+            except Exception:
+                pass
+        if not exp_kind_hosts:
+            exp_kind_hosts = [str(it.get("hostname") or "") for it in (doc.get("issues") or []) if isinstance(it, dict) and it.get("hostname")]
+        need_proof = bool(zero_overlap or kind == "nvl")
         if arch_name:
             arch_path = monitor_dir / spec["network"] / spec["info_dir"] / arch_name
             if arch_path.is_file():
-                is_sub, is_part, why = _inspect_collection_archive_completeness(arch_path)
+                is_sub, is_part, _why = _inspect_collection_archive_completeness(
+                    arch_path, require_scope_proof=need_proof, expected_hosts=exp_kind_hosts,
+                )
                 if is_sub or is_part:
                     if strict_subset_error:
-                        _assert_full_collection_archive(arch_path, f"SWITCH ({kind})")
+                        _assert_full_collection_archive(
+                            arch_path, f"SWITCH ({kind})", require_scope_proof=need_proof, expected_hosts=exp_kind_hosts,
+                        )
                     continue
+            elif need_proof:
+                if strict_subset_error:
+                    raise SyncError(f"SWITCH ({kind}): source archive {arch_name} missing; cannot prove full-scope collection")
+                continue
+        elif need_proof:
+            if strict_subset_error:
+                raise SyncError(f"SWITCH ({kind}): switch-status lacks source.archive; cannot prove full-scope collection")
+            continue
 
         bundles[kind] = doc
         covered_kinds.add(kind)
@@ -1971,11 +2075,19 @@ def plan_eth_ib_switch_updates(
         next_nv_num += 1
 
         submit_date = issue.get("Submit Date") or datetime.now().astimezone().strftime("%Y-%m-%d")
-        data_updates.extend([
+        first_range_entry = (
             {
+                "range": f"'{SWITCH_SHEET_NAME}'!B{target_r}:D{target_r}",
+                "values": [[submit_date, "CVT", issue.get("Rack", "")]],
+            }
+            if slot_id
+            else {
                 "range": f"'{SWITCH_SHEET_NAME}'!A{target_r}:D{target_r}",
                 "values": [[allocated_id, submit_date, "CVT", issue.get("Rack", "")]],
-            },
+            }
+        )
+        data_updates.extend([
+            first_range_entry,
             {
                 "range": f"'{SWITCH_SHEET_NAME}'!F{target_r}:H{target_r}",
                 "values": [[host_disp, issue.get("OOB IP", ""), issue.get("SN", "")]],
@@ -2393,7 +2505,9 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 not args.resync
                 and not args.convert_only
                 and not args.precheck_only
-                and previous.get("inputs") == inputs
+                and isinstance(previous.get("inputs"), dict)
+                and {k: v for k, v in previous["inputs"].items() if k not in {"receipt_sha256", "aliases_all_verified"}}
+                == {k: v for k, v in inputs.items() if k not in {"receipt_sha256", "aliases_all_verified"}}
                 and previous.get("target") == target
             ):
                 log(f"IB: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
@@ -2435,7 +2549,9 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 not args.resync
                 and not args.convert_only
                 and not args.precheck_only
-                and previous.get("inputs") == inputs
+                and isinstance(previous.get("inputs"), dict)
+                and {k: v for k, v in previous["inputs"].items() if k not in {"receipt_sha256", "aliases_all_verified"}}
+                == {k: v for k, v in inputs.items() if k not in {"receipt_sha256", "aliases_all_verified"}}
                 and previous.get("target") == target
             ):
                 log(f"IB: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
@@ -2467,7 +2583,9 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 not args.resync
                 and not args.convert_only
                 and not args.precheck_only
-                and previous.get("inputs") == inputs
+                and isinstance(previous.get("inputs"), dict)
+                and {k: v for k, v in previous["inputs"].items() if k not in {"receipt_sha256", "aliases_all_verified"}}
+                == {k: v for k, v in inputs.items() if k not in {"receipt_sha256", "aliases_all_verified"}}
                 and previous.get("target") == target
             ):
                 log(f"ETH: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
@@ -2527,7 +2645,9 @@ def handle_domain(domain: Domain, *, project: Path, output: Path, config: Config
                 not args.resync
                 and not args.convert_only
                 and not args.precheck_only
-                and previous.get("inputs") == inputs
+                and isinstance(previous.get("inputs"), dict)
+                and {k: v for k, v in previous["inputs"].items() if k not in {"receipt_sha256", "aliases_all_verified"}}
+                == {k: v for k, v in inputs.items() if k not in {"receipt_sha256", "aliases_all_verified"}}
                 and previous.get("target") == target
             ):
                 log(f"ETH: {source_input.name} already synced at {previous.get('synced_at')}; skipped")
@@ -2625,6 +2745,49 @@ def main(argv: Iterable[str] | None = None) -> int:
         return 75
     try:
         failed = False
+        selected = (
+            [] if args.only == "switch"
+            else [config.domains[name] for name in DOMAINS if (args.only in (None, name)) and config.domains[name].enabled]
+        )
+        # R4 precheck-before-write: validate local B-group / alias gates for all selected domains BEFORE any remote Switch write!
+        if not args.convert_only and selected:
+            p2p_dir = project / "99-output-p2p"
+            silent_log = Log()
+            try:
+                for dom in selected:
+                    st_dir = monitor / NETWORK_DIRS[dom.name] / ("ib-status" if dom.name == "ib" else "eth-status")
+                    b_file = st_dir / "latest-b.json"
+                    if os.path.lexists(b_file):
+                        if dom.name == "ib":
+                            consume_ib_b_group(dom, project=project, p2p=p2p_dir, b_path=b_file, log=silent_log)
+                        else:
+                            dom_out = monitor / NETWORK_DIRS[dom.name] / OUTPUT_SUBDIR
+                            dom_out.mkdir(mode=0o750, parents=True, exist_ok=True)
+                            consume_eth_b_group(dom, project=project, p2p=p2p_dir, b_path=b_file, online=True, output=dom_out, log=silent_log)
+                    elif GENERATE_REPORT is not None and dom.name == "ib":
+                        if args.only == "ib" and newest_ib_input(project, dom.environment) is None:
+                            raise SyncError("IB: no input to sync")
+                        _verify_project_aliases(project, "IB")
+                    elif args.only == dom.name:
+                        if dom.name == "ib":
+                            raw_cand = newest_ib_input(project, dom.environment)
+                            if raw_cand is None:
+                                log(f"IB: no {dom.environment} ibdiagnet2.tgz in 99-output-monitor/infiniband/ufm-ibdiagnet (no qualified B-group in 99-output-monitor/infiniband/ib-status)")
+                            else:
+                                log("IB: no current qualified B-group in 99-output-monitor/infiniband/ib-status (run post-collect first)")
+                            raise SyncError("IB: no input to sync")
+                        raw_eth = newest_eth_input(project, dom.environment)
+                        if raw_eth is None:
+                            log(f"ETH: no {dom.environment} archive in 99-output-monitor/ethernet/eth-info (no qualified B-group in 99-output-monitor/ethernet/eth-status)")
+                            raise SyncError(f"{dom.name.upper()}: no input to sync")
+                        if st_dir.is_dir():
+                            log("ETH: no current qualified B-group in 99-output-monitor/ethernet/eth-status (run post-collect first)")
+                            raise SyncError(f"{dom.name.upper()}: no input to sync")
+                        _assert_full_collection_archive(raw_eth, "ETH")
+            except SyncError as exc:
+                log(f"ERROR: {exc}")
+                return 2
+
         try:
             sw_outcome = handle_switch_domain(
                 project=project,
@@ -2648,8 +2811,6 @@ def main(argv: Iterable[str] | None = None) -> int:
             if args.only == "switch":
                 return 1
 
-        selected = [config.domains[name] for name in DOMAINS
-                    if (args.only in (None, name)) and config.domains[name].enabled]
         for domain in selected:
             output = monitor / NETWORK_DIRS[domain.name] / OUTPUT_SUBDIR
             try:

@@ -268,7 +268,7 @@ class ConfigSyncAuthorityWorkflowTests(unittest.TestCase):
                     self.assertEqual(1, cell.count(title_marker))
                     tooltip = cell.split(title_marker, 1)[1].split('"', 1)[0]
                     expected_file = "02-devices_config.csv" if changed == "ib.csv" else "01-global.yaml"
-                    for text in (expected_file, "自 load 后已变", "重新 load"):
+                    for text in (expected_file, "changed since load", "rerun load"):
                         self.assertIn(text, tooltip)
                     self.assertNotIn("method-current-input-not-applied", tooltip)
                     if changed == "ib.csv":

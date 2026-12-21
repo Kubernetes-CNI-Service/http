@@ -1696,7 +1696,7 @@ class MonitorEvidenceAndModeContractTests(unittest.TestCase):
     def test_embedded_controls_do_not_prescribe_an_ambiguous_load_command(self):
         source = _read_monitor_page_sources()
         self.assertNotIn("需运行 load", source)
-        self.assertIn("需按当前后端恢复", source)
+        self.assertIn("recover via backend", source)
 
 
 class InventoryComponentAuthorityTests(unittest.TestCase):
@@ -1896,7 +1896,7 @@ FANupper        A3          M4      S4      OK     fan
             violations.append(f"structured inventory mismatch: {observed!r}")
         for fragment in (
             "PSU1/FAN (fail)", 'FAN&amp;&lt;&gt;&quot;7 (fail)',
-            "1/3", "(2↓)",
+            "1/3", "(2 down)",
         ):
             if fragment not in rendered:
                 violations.append(f"HTML omitted {fragment!r}")
@@ -3638,7 +3638,7 @@ print('{{"factory_records_active":true,"valid":true}}')
             'class="factory-credentials-warning hidden"',
             html,
         )
-        self.assertIn("Monitor 仍在使用初始认证凭据，请尽快轮换。", html)
+        self.assertIn("Monitor is still using initial factory credentials. Rotate them immediately.", html)
         self.assertIn("payload?.control_auth?.factory_records_active", html)
         self.assertIn(
             "warning.classList.toggle('hidden', factoryActive !== true);", html,
@@ -4089,16 +4089,16 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertIn("action: 'yaml_backup'", source)
         self.assertIn("body.set('password', password)", source)
         self.assertIn("new URLSearchParams", source)
-        self.assertIn("10 分钟冷却中", source)
+        self.assertIn("10m cooldown", source)
         self.assertIn("refreshYamlBackupControl();", source)
 
     def test_collection_toolbar_exposes_four_independent_controls(self):
         source = _read_monitor_page_sources()
         expected_controls = (
-            ('id="switch-collect-button"', "信息收集"),
-            ('id="continuous-collection-button"', "持续收集"),
-            ('id="yaml-backup-button"', "配置备份"),
-            ('id="continuous-backup-button"', "持续备份"),
+            ('id="switch-collect-button"', "Collect Now"),
+            ('id="continuous-collection-button"', "Auto Collect"),
+            ('id="yaml-backup-button"', "Backup Config"),
+            ('id="continuous-backup-button"', "Auto Backup"),
         )
         positions = []
         for marker, label in expected_controls:
@@ -4122,18 +4122,18 @@ print('{{"factory_records_active":true,"valid":true}}')
         running = source.split(
             "if (['queued', 'collecting'].includes(switchCollectionState)) {", 1,
         )[1].split("} else", 1)[0]
-        self.assertIn("button.textContent = '信息收集中…';", running)
+        self.assertIn("button.textContent = 'Collecting...';", running)
         self.assertIn("button.disabled = true;", running)
         self.assertNotIn("停止信息收集", source)
 
         self.assertEqual(4, source.count('class="monitor-control-item"'))
         for explanation in (
-            "单次执行；开始后不可中断",
-            "周期执行；停止只取消后续轮次",
+            "Single run; non-interruptible once started",
+            "Periodic run; stop cancels future rounds",
         ):
             self.assertIn(explanation, source)
-        self.assertIn("停止后续持续收集", source)
-        self.assertIn("停止后续持续备份", source)
+        self.assertIn("Stop Auto Collect", source)
+        self.assertIn("Stop Auto Backup", source)
         self.assertEqual(
             2,
             source.count(
@@ -4357,8 +4357,8 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertIn("action: 'continuous_collection_stop'", source)
         self.assertIn("action: 'continuous_backup_start'", source)
         self.assertIn("action: 'continuous_backup_stop'", source)
-        self.assertIn("持续收集：等待收集冷却", source)
-        self.assertIn("持续备份：等待备份冷却", source)
+        self.assertIn("Auto Collect: Waiting cooldown", source)
+        self.assertIn("Auto Backup: Waiting cooldown", source)
         self.assertNotIn("持续收集与备份", source)
 
     def test_yaml_backup_cgi_sends_password_only_to_memory_socket(self):
@@ -5298,13 +5298,13 @@ print('{{"factory_records_active":true,"valid":true}}')
             {"factory_records_active": True}, payload["control_auth"],
         )
         guidance = payload["error"]
-        self.assertIn("按当前后端恢复", guidance)
+        self.assertIn("recover via the active backend", guidance)
         self.assertIn("Native/systemd", guidance)
         self.assertIn("DAY0-Prepare/11-load.py", guidance)
         self.assertIn("--start-ztp-monitor", guidance)
         self.assertIn("Docker/Supervisor", guidance)
-        native = guidance.split("Native/systemd 执行 ", 1)[1].split(
-            "；Docker/Supervisor", 1
+        native = guidance.split("on Native/systemd run ", 1)[1].split(
+            "; on Docker/Supervisor", 1
         )[0]
         native_argv = shlex.split(native)
         self.assertEqual(
@@ -5332,7 +5332,7 @@ print('{{"factory_records_active":true,"valid":true}}')
             )
         self.assertIn("infra/docker/deploy.sh deploy", guidance)
         self.assertIn("deploy-preloaded <IMAGE_ID>", guidance)
-        self.assertIn("没有 source write", guidance)
+        self.assertIn("without source writes", guidance)
         self.assertIn("infra/docker/deploy.sh load", guidance)
 
     def test_control_files_reject_hardlinks_before_truncating(self):
@@ -6677,9 +6677,9 @@ print('{{"factory_records_active":true,"valid":true}}')
             encoding="utf-8",
         )
 
-        time_header = html_source.index(">时间同步</th>")
-        config_header = html_source.index(">配置同步</th>")
-        overall_header = html_source.index(">总体 / 诊断</th>")
+        time_header = html_source.index(">Time Sync</th>")
+        config_header = html_source.index(">Config Sync</th>")
+        overall_header = html_source.index(">Overall / Diagnosis</th>")
         self.assertLess(time_header, config_header)
         self.assertLess(config_header, overall_header)
         self.assertIn('data-config-sync="status"', html_source)
@@ -6687,11 +6687,11 @@ print('{{"factory_records_active":true,"valid":true}}')
         self.assertRegex(
             html_source,
             r'class="config-sync-button"[^>]*disabled[^>]*>'
-            r'配置同步</button>',
+            r'Config Sync</button>',
         )
         self.assertIn('onclick="requestConfigSync(this)"', html_source)
         for label in (
-            "未同步", "同步中", "已同步", "失败", "未知（未绑定身份）",
+            "Unsynced", "Syncing", "Synced", "Failed", "Unknown (Unbound)",
         ):
             self.assertIn(label, html_source)
         for state in (
@@ -6709,9 +6709,8 @@ print('{{"factory_records_active":true,"valid":true}}')
         manual_source = (ROOT / "ztp/manual-ztp.py").read_text(
             encoding="utf-8",
         )
-        warning = "本机手工配置若未出现在新生成配置中，将被删除"
-        self.assertIn(warning, html_source)
-        self.assertIn(warning, manual_source)
+        self.assertIn("local manual settings absent from rendered YAML will be removed", html_source)
+        self.assertIn("本机手工配置若未出现在新生成配置中，将被删除", manual_source)
         self.assertIn("nv config replace", manual_source)
         self.assertNotIn("nv config patch", manual_source)
 
@@ -7004,7 +7003,7 @@ class PublicationAndCollectorTests(unittest.TestCase):
         self.assertIn("Docker/Supervisor", rendered)
         self.assertIn("infra/docker/deploy.sh deploy", rendered)
         self.assertIn("deploy-preloaded &lt;IMAGE_ID&gt;", rendered)
-        self.assertIn("source write 后不得 load", rendered)
+        self.assertIn("do not run deploy.sh load after source writes", rendered)
 
     def test_ztp_sort_rows_publish_primary_ipv4_and_complete_status_metadata(self):
         stages = {

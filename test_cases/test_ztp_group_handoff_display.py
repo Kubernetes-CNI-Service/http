@@ -778,7 +778,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
             "devices": [device],
         })
         self.assertIn('data-environment="unknown"', rows)
-        self.assertIn("Unknown / 未归类", rows)
+        self.assertIn("Unknown", rows)
         self.assertIn("DISCOVERED-NVOS-020000000090", rows)
 
     def test_all_scope_loads_unknown_report_without_leaking_into_prod_scope(self):
@@ -852,7 +852,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
             '<tr class="lst-env" data-environment="unknown"', 1,
         )[1]
         self.assertNotIn(hostname, production)
-        self.assertIn("Unknown / 未归类（1）", unknown)
+        self.assertIn("Unknown (1)", unknown)
         self.assertIn(hostname, unknown)
 
     def test_release_identity_flows_from_report_to_dashboard_banner(self):
@@ -902,7 +902,7 @@ class EnvironmentDisplayTests(unittest.TestCase):
         toolbar = document.split('<div class="ztp-toolbar">', 1)[1].split(
             "</div>", 1,
         )[0]
-        self.assertIn(f"Release：<strong>{release_id}</strong>", toolbar)
+        self.assertIn(f"Release: <strong>{release_id}</strong>", toolbar)
         self.assertIn("2026-09-06 12:00:00 UTC+08:00", toolbar)
 
     def test_full_dashboard_emits_stable_sort_protocol_for_ztp_and_link_rows(self):
@@ -1131,7 +1131,7 @@ class CommittedMiniInventoryReaderWorkflowTests(unittest.TestCase):
         self.assertEqual([ufm["hostname"]], [device["hostname"] for device in status["runtime_diagnostics"]])
         diagnostics_html = HTML.render_runtime_inventory_diagnostics(status)
         self.assertIn(ufm["hostname"], diagnostics_html)
-        self.assertIn("不计入主 ZTP 进度", diagnostics_html)
+        self.assertIn("Excluded from Main ZTP Progress", diagnostics_html)
         self.assertNotIn(bcm["hostname"], diagnostics_html)
 
     def test_real_load_parent_commit_then_monitor_report_and_html_never_read_full_air_source(self):

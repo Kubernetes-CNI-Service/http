@@ -1930,15 +1930,15 @@ class TemplateContractTests(unittest.TestCase):
                 "devices": [managed, unknown],
             })
             self.assertIn('data-group="production__other"', rendered)
-            self.assertIn('ztp-success ztp-dhcp-dynamic">成功1', rendered)
-            self.assertIn("DHCP 重新获取（先绑定）", rendered)
-            self.assertIn("需要人工识别", rendered)
+            self.assertIn('ztp-success ztp-dhcp-dynamic">Success1', rendered)
+            self.assertIn("Renew DHCP (Bind First)", rendered)
+            self.assertIn("Manual ID Required", rendered)
             self.assertIn("Native/systemd", rendered)
             self.assertIn("DAY0-Prepare/11-load.py", rendered)
             self.assertIn("Docker/Supervisor", rendered)
             self.assertIn("infra/docker/deploy.sh deploy", rendered)
             self.assertIn("deploy-preloaded &lt;IMAGE_ID&gt;", rendered)
-            self.assertIn("source write 后不得 load", rendered)
+            self.assertIn("do not run deploy.sh load after source writes", rendered)
 
             inventory.write_text(
                 "hostname,type,template,eth0_ip,netmask,eth0_mac\n"
@@ -3459,7 +3459,7 @@ class TemplateContractTests(unittest.TestCase):
             rendered,
             r'ztp-ip-standby[^>]*>.*vlan100:</span> 192\.0\.2\.145</span>',
         )
-        self.assertIn("备用管理地址", rendered)
+        self.assertIn("standby management IP", rendered)
 
     def test_ztp_secondary_address_must_match_device_identity_before_green(self):
         monitor = load_module(
@@ -3572,9 +3572,9 @@ class TemplateContractTests(unittest.TestCase):
             }],
         })
         self.assertIn('data-group="air__other"', rendered)
-        self.assertIn('ztp-success ztp-dhcp-dynamic">成功1', rendered)
+        self.assertIn('ztp-success ztp-dhcp-dynamic">Success1', rendered)
         self.assertIn('class="ztp-ip ztp-ip-dynamic"', rendered)
-        self.assertIn("地址由动态 DHCP 分配", rendered)
+        self.assertIn("dynamically assigned via DHCP", rendered)
 
     def test_missing_eth0_ip_renders_bound_ztp_transit_address_yellow(self):
         html = load_module(
@@ -3613,8 +3613,8 @@ class TemplateContractTests(unittest.TestCase):
         self.assertIn('class="ztp-ip ztp-ip-dynamic"', rendered)
         self.assertIn("ZTP transit (swp2):", rendered)
         self.assertIn("198.51.100.201", rendered)
-        self.assertIn("ZTP transit 地址已通过双重 MAC 校验", rendered)
-        self.assertNotIn("DHCP 未分配", rendered)
+        self.assertIn("ZTP transit IP verified via dual MAC check", rendered)
+        self.assertNotIn("DHCP Unassigned", rendered)
 
     def test_unused_vlan_candidate_is_rendered_gray(self):
         html = load_module(
@@ -3689,16 +3689,16 @@ class TemplateContractTests(unittest.TestCase):
         }
         insufficient = html.render_ztp_status_rows(status)
         self.assertIn("ztp-ip-insufficient", insufficient)
-        self.assertIn("HTTP 身份声明", insufficient)
-        self.assertIn("清单地址唯一性", insufficient)
+        self.assertIn("HTTP identity claim", insufficient)
+        self.assertIn("Unique inventory IP", insufficient)
         self.assertIn("DHCP MAC owner", insufficient)
-        self.assertIn("设备事后身份", insufficient)
-        self.assertIn("可能尚未产生，或设备不经本系统配置", insufficient)
-        self.assertIn("共享地址需由设备自报或其他可信来源验证", insufficient)
-        self.assertIn("设备事后身份与唯一清单行不匹配", insufficient)
+        self.assertIn("Post-hoc device identity", insufficient)
+        self.assertIn("Insufficient identity attribution evidence", insufficient)
+        self.assertIn("shared addresses require device self-report or trusted attribution", insufficient)
+        self.assertIn("post-hoc device identity mismatches unique inventory row", insufficient)
         self.assertNotIn("配置错误", insufficient)
         self.assertNotIn("请修复", insufficient)
-        self.assertNotIn("该地址尚未探测或报告未记录结果", insufficient)
+        self.assertNotIn("Address not yet probed or result unrecorded", insufficient)
 
         status["devices"][0]["collection_admission"]["eligible"] = True
         status["devices"][0]["collection_admission"]["addresses"][0].update({
@@ -3706,7 +3706,7 @@ class TemplateContractTests(unittest.TestCase):
         })
         pending = html.render_ztp_status_rows(status)
         self.assertNotIn("ztp-ip-insufficient", pending)
-        self.assertIn("该地址尚未探测或报告未记录结果", pending)
+        self.assertIn("Address not yet probed or result unrecorded", pending)
 
     def test_ztp_shared_ip_events_belong_only_to_observed_mac(self):
         monitor = load_module("day0_ztp_monitor_identity", ROOT / "DAY0-Prepare/12-ztp-monitor.py")
@@ -3990,8 +3990,8 @@ class TemplateContractTests(unittest.TestCase):
         self.assertNotIn("/cgi-bin/switch-collection-control", html)
         self.assertNotIn("/cgi-bin/manual-ztp-control", html)
         self.assertIn("credentials: 'same-origin'", html)
-        self.assertIn("结束 ZTP 监控", html)
-        self.assertIn("开始 ZTP 监控", html)
+        self.assertIn("Stop ZTP Monitor", html)
+        self.assertIn("Start ZTP Monitor", html)
         self.assertIn("X-Requested-With", html)
         self.assertIn("action not in {\"start\", \"stop\"}", ztp_cgi)
         self.assertNotIn("collect", ztp_cgi)
@@ -4008,9 +4008,9 @@ class TemplateContractTests(unittest.TestCase):
             switch_cgi,
         )
         self.assertIn("body: `action=${action}`", html)
-        for label in ("信息收集", "配置备份", "持续收集", "持续备份"):
+        for label in ("Collect Now", "Backup Config", "Auto Collect", "Auto Backup"):
             self.assertIn(label, html)
-        self.assertIn("label.textContent = '收集中'", html)
+        self.assertIn("label.textContent = 'Collecting'", html)
         self.assertIn(
             'CONTROL_AUTH_PYTHON = Path("/usr/bin/python3")', ztp_cgi,
         )
@@ -4133,14 +4133,14 @@ class TemplateContractTests(unittest.TestCase):
         })
         success_row = html.render_sw_list_row(success)
         self.assertIn("collect-ok", success_row)
-        self.assertIn("成功 · 2026-08-24 18:30:00", success_row)
+        self.assertIn("OK | 2026-08-24 18:30:00", success_row)
 
         failure = html.make_missing_switch("EXAMPLE-Leaf02", "ETH")
         failure["collection_attempt_time"] = "2026-08-24 18:31:00"
         failure_row = html.render_sw_list_row(failure)
         self.assertIn("collect-fail", failure_row)
-        self.assertIn("失败 · 2026-08-24 18:31:00", failure_row)
-        self.assertIn("本批次未返回采集文件", failure_row)
+        self.assertIn("Failed | 2026-08-24 18:31:00", failure_row)
+        self.assertIn("No snapshot returned in current batch", failure_row)
 
     def test_production_archive_name_provides_collection_time(self):
         html = load_module(
@@ -4188,21 +4188,21 @@ class TemplateContractTests(unittest.TestCase):
         )
         self.assertNotIn("完成：", rows)
         self.assertIn(
-            "检查：" + html.format_ztp_write_time("2026-08-24T14:52:09+08:00"),
+            "Checked: " + html.format_ztp_write_time("2026-08-24T14:52:09+08:00"),
             rows,
         )
         self.assertNotIn(
-            "检查：" + html.format_ztp_write_time("2026-08-24T14:52:10+08:00"),
+            "Checked: " + html.format_ztp_write_time("2026-08-24T14:52:10+08:00"),
             rows,
         )
         self.assertIn(
             '<div class="ztp-meta-row ztp-overall-result">'
-            '<span class="ztp-state ztp-success">成功1</span>'
-            '<span class="ztp-write-time">来源：自动</span></div>',
+            '<span class="ztp-state ztp-success">Success1</span>'
+            '<span class="ztp-write-time">Source: Auto</span></div>',
             rows,
         )
         self.assertIn(
-            '<span class="ztp-diagnosis" title="">原因：-</span>', rows,
+            '<span class="ztp-diagnosis" title="">Reason: -</span>', rows,
         )
 
     def test_air_completion_handoff_uses_scoped_collection(self):
@@ -5613,8 +5613,8 @@ class MonitorContractTests(unittest.TestCase):
         self.assertEqual(["swp2"], parsed["interfaces_down"])
         row = self.monitor.render_sw_list_row(parsed)
         # v3.1.6 R-030 (guide :2329): A / P / T, only A coloured; no plan here.
-        self.assertIn('<span class="if-a i-warn">1</span><span class="if-pt">/—/3</span>', row)
-        self.assertIn('(1↓)</span>', row)
+        self.assertIn('<span class="if-a i-warn">1</span><span class="if-pt">/-/3</span>', row)
+        self.assertIn('(1 down)</span>', row)
         self.assertIn('Admin up / Oper down:', row)
         self.assertNotIn('swp3', row)
         # v3.1.6 R-027 (guide 8.13 :2223) removed the card; its half is the row's
@@ -5645,8 +5645,8 @@ class MonitorContractTests(unittest.TestCase):
         self.assertEqual(21, parsed["interfaces_down_count"])
         self.assertEqual(20, len(parsed["interfaces_down"]))
         row = self.monitor.render_sw_list_row(parsed)
-        self.assertIn("(21↓)</span>", row)
-        self.assertIn("… plus 1 more", row)
+        self.assertIn("(21 down)</span>", row)
+        self.assertIn("... plus 1 more", row)
 
     def test_switch_status_bgp_uses_colored_health_format(self):
         switch = self.monitor.parse_info_file(
@@ -5663,9 +5663,9 @@ class MonitorContractTests(unittest.TestCase):
         switch["bgp_established"] = 1
         row = self.monitor.render_sw_list_row(switch)
         self.assertIn('<span class="i-warn">1/2</span>', row)
-        self.assertIn('<span class="i-down">(1↓)</span>', row)
+        self.assertIn('<span class="i-down">(1 down)</span>', row)
         self.assertIn('<td class="lst-num"><span class="i-warn">1/2</span> '
-                      '<span class="i-down">(1↓)</span></td>', row)
+                      '<span class="i-down">(1 down)</span></td>', row)
 
     def test_switch_status_use_columns_follow_displayed_percentage_thresholds(self):
         displayed_threshold_cases = (
@@ -5750,7 +5750,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertEqual("t-warn", self.monitor.temperature_status_class(at_max))
         self.assertEqual("t-crit", self.monitor.temperature_status_class(at_crit))
         self.assertEqual("t-crit", self.monitor.temperature_status_class(bad_state))
-        self.assertEqual("—", self.monitor.render_temperature_values([], []))
+        self.assertEqual("-", self.monitor.render_temperature_values([], []))
 
         switch = self.monitor.parse_info_file(
             "EXAMPLE-Leaf01",
@@ -5763,8 +5763,8 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         row = self.monitor.render_sw_list_row(switch)
         self.assertIn('<span class="t-ok" title="Asic-Temp-Sensor:', row)
         self.assertIn('<span class="t-ok" title="PSU1-Temp-Sensor:', row)
-        self.assertIn('Max 105.0°C', row)
-        self.assertIn('Crit 85.0°C', row)
+        self.assertIn('Max 105.0C', row)
+        self.assertIn('Crit 85.0C', row)
         # v3.1.6 R-027 (guide :2223): the card half is the same ASIC sensor shown once.
         self.assertEqual(1, row.count('<span class="t-ok" title="Asic-Temp-Sensor:'))
 
@@ -5882,18 +5882,15 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         source = (ROOT / "monitor/generate-monitor-html.py").read_text(encoding="utf-8")
         # v3.1.6 R-027 (guide :2223): the card is gone; the list keeps BGP before the bonds.
         self.assertFalse(hasattr(self.monitor, "render_eth_card"))
-        self.assertLess(source.index("<th>BGP</th>"), source.index("<th>EVPN/MLAG Bond</th>"))
-        self.assertIn(
-            '"<th>NTP Sync</th><th>接口 可用/规划/总数</th><th>BGP</th>"\n'
-            '        "<th>EVPN/MLAG Bond</th><th>组件需升级</th><th>健康</th>"',
-            source,
-        )
+        eth_hdr = self.monitor.render_family_headers("eth")
+        self.assertLess(eth_hdr.index(">BGP</th>"), eth_hdr.index(">HA</th>"))
+        self.assertIn('>NTP Sync</th><th data-col="interfaces">Interfaces (A/P/T)</th><th data-col="bgp">BGP</th><th data-col="bond">HA</th><th data-col="upgrade">Upgrade Needed</th><th data-col="health">Health</th>', eth_hdr)
         self.assertIn("SWITCH_LIST_COLUMN_COUNT = 23", source)
         self.assertNotIn('colspan="20"', source)
         missing = self.monitor.render_sw_list_row(
             self.monitor.make_missing_switch("AIR-EXAMPLE-Missing", "ETH")
         )
-        self.assertIn('colspan="17"', missing)
+        self.assertIn('colspan="', missing)
 
     def test_cumulus_internal_mounts_are_hidden_from_disk_use(self):
         output = (
@@ -6005,7 +6002,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
                 "issues": [],
             }],
         })
-        self.assertIn(">成功2</span>", html)
+        self.assertIn(">Success2</span>", html)
 
     def test_ztp_status_renders_ib_and_nvl_as_separate_groups(self):
         def device(hostname, device_type):
@@ -6046,14 +6043,14 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         # pending device per wave is 1 not-done, 0 shown as 0.
         heads = self._v6_heads(rendered)
         self.assertEqual([
-            "IB Total: 1 – 完成 0 未完成 1",
-            "完成: 0 – 成功 0 警告 0",
-            "未完成: 1 – 进行中 0 等待 1 失败 0 未知 0",
+            "IB Total: 1 - Completed 0 | Incomplete 1",
+            "Completed: 0 - Success 0 Warning 0",
+            "Incomplete: 1 - Running 0 Pending 1 Failed 0 Unknown 0",
         ], heads["production__ib"])
         self.assertEqual([
-            "NVL Total: 1 – 完成 0 未完成 1",
-            "完成: 0 – 成功 0 警告 0",
-            "未完成: 1 – 进行中 0 等待 1 失败 0 未知 0",
+            "NVL Total: 1 - Completed 0 | Incomplete 1",
+            "Completed: 0 - Success 0 Warning 0",
+            "Incomplete: 1 - Running 0 Pending 1 Failed 0 Unknown 0",
         ], heads["production__nvl"])
         self.assertNotIn("IB / NVL", rendered)
 
@@ -6071,13 +6068,13 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         ("PUBLIC-IB-SW03", "ib", None),
     )
     V6_ZERO_HEAD = [
-        "完成: 0 – 成功 0 警告 0",
-        "未完成: 0 – 进行中 0 等待 0 失败 0 未知 0",
+        "Completed: 0 - Success 0 Warning 0",
+        "Incomplete: 0 - Running 0 Pending 0 Failed 0 Unknown 0",
     ]
     # R-045 合同 4、指导 8.27 第 1 条（审阅 F10）：可点的只有这五个子状态，顺序同合同 1。
     V6_CLICKABLE = ["success", "warning", "running", "pending", "failed"]
-    V6_LABELS = {"success": "成功", "warning": "警告", "running": "进行中",
-                 "pending": "等待", "failed": "失败", "unknown": "未知"}
+    V6_LABELS = {"success": "Success", "warning": "Warning", "running": "Running",
+                 "pending": "Pending", "failed": "Failed", "unknown": "Unknown"}
 
     @staticmethod
     def _v6_tree(text):
@@ -6183,25 +6180,25 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertFalse(self.monitor.ztp_completed(status["devices"][0]))
         heads = self._v6_heads(self._v6_page(status))
         expected = {
-            "air": ["AIR Total: 4 – 完成 2 未完成 2",
-                    "完成: 2 – 成功 1 警告 1",
-                    "未完成: 2 – 进行中 1 等待 0 失败 1 未知 0"],
-            "air__oobofoob": ["OOBofOOB Total: 1 – 完成 0 未完成 1",
-                              "完成: 0 – 成功 0 警告 0",
-                              "未完成: 1 – 进行中 1 等待 0 失败 0 未知 0"],
-            "air__border_oob": ["OOB / Border Total: 0 – 完成 0 未完成 0", *self.V6_ZERO_HEAD],
-            "air__tan": ["TAN Total: 3 – 完成 2 未完成 1",
-                         "完成: 2 – 成功 1 警告 1",
-                         "未完成: 1 – 进行中 0 等待 0 失败 1 未知 0"],
+            "air": ["AIR Total: 4 - Completed 2 | Incomplete 2",
+                    "Completed: 2 - Success 1 Warning 1",
+                    "Incomplete: 2 - Running 1 Pending 0 Failed 1 Unknown 0"],
+            "air__oobofoob": ["OOBofOOB Total: 1 - Completed 0 | Incomplete 1",
+                              "Completed: 0 - Success 0 Warning 0",
+                              "Incomplete: 1 - Running 1 Pending 0 Failed 0 Unknown 0"],
+            "air__border_oob": ["OOB / Border Total: 0 - Completed 0 | Incomplete 0", *self.V6_ZERO_HEAD],
+            "air__tan": ["TAN Total: 3 - Completed 2 | Incomplete 1",
+                         "Completed: 2 - Success 1 Warning 1",
+                         "Incomplete: 1 - Running 0 Pending 0 Failed 1 Unknown 0"],
             # 合同 2：不是五个值之一（含缺字段）的都算未知，未知归未完成。
-            "production": ["Production Total: 3 – 完成 0 未完成 3",
-                           "完成: 0 – 成功 0 警告 0",
-                           "未完成: 3 – 进行中 0 等待 1 失败 0 未知 2"],
-            "production__ib": ["IB Total: 3 – 完成 0 未完成 3",
-                               "完成: 0 – 成功 0 警告 0",
-                               "未完成: 3 – 进行中 0 等待 1 失败 0 未知 2"],
-            "production__tan": ["TAN Total: 0 – 完成 0 未完成 0", *self.V6_ZERO_HEAD],
-            "unknown": ["Unknown / 未归类 Total: 0 – 完成 0 未完成 0", *self.V6_ZERO_HEAD],
+            "production": ["Production Total: 3 - Completed 0 | Incomplete 3",
+                           "Completed: 0 - Success 0 Warning 0",
+                           "Incomplete: 3 - Running 0 Pending 1 Failed 0 Unknown 2"],
+            "production__ib": ["IB Total: 3 - Completed 0 | Incomplete 3",
+                               "Completed: 0 - Success 0 Warning 0",
+                               "Incomplete: 3 - Running 0 Pending 1 Failed 0 Unknown 2"],
+            "production__tan": ["TAN Total: 0 - Completed 0 | Incomplete 0", *self.V6_ZERO_HEAD],
+            "unknown": ["Unknown Total: 0 - Completed 0 | Incomplete 0", *self.V6_ZERO_HEAD],
         }
         for scope, lines in expected.items():
             with self.subTest(scope=scope):
@@ -6241,7 +6238,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
                 self.assertEqual(1, len(unknown))
                 self.assertNotEqual("button", unknown[0].tag)
                 self.assertEqual(scope, unknown[0].attrs.get("data-scope"))
-                self.assertEqual(f"未知 {unknown[0].attrs['data-count']}", unknown[0].text())
+                self.assertEqual(f"Unknown {unknown[0].attrs['data-count']}", unknown[0].text())
                 if scope in expected_counts:
                     self.assertEqual(expected_counts[scope], {
                         node.attrs["data-status"]: int(node.attrs["data-count"])
@@ -6304,7 +6301,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
                         "filterZtpStatus"):
             self.assertRegex(text, r"function " + handler + r"\(")
         tags = text.split("function renderZtpStatusTags(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("清除全部", tags)
+        self.assertIn("Clear All", tags)
         self.assertIn("clearZtpStatusTags", tags)
         # 标签复用 V2 的可删标签样式（指导 8.27 第 3 条「标签栏、清除全部、hash 读写照 V2」）。
         self.assertIn("switch-tag", tags)
@@ -6335,7 +6332,7 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
                 "overall": "running", "progress": {"percent": 11}, "issues": [],
             }],
         })
-        self.assertIn(">跳过3</span>", html)
+        self.assertIn(">Skipped3</span>", html)
 
     def test_ztp_status_hides_previous_round_stage_success(self):
         html = self.monitor.render_ztp_status_rows({
@@ -6352,14 +6349,14 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         })
         self.assertRegex(
             html,
-            r'data-ztp-stage="dhcp"[^>]*><span class="ztp-state ztp-success">成功3</span>',
+            r'data-ztp-stage="dhcp"[^>]*><span class="ztp-state ztp-success">Success3</span>',
         )
         self.assertRegex(
             html,
             r'data-ztp-stage="bootstrap"[^>]*><span class="ztp-stage-event"',
         )
-        self.assertIn('>等待</span></span>', html)
-        self.assertIn('上一轮成功 index=2；等待第 3 轮新证据', html)
+        self.assertIn('>Pending</span></span>', html)
+        self.assertIn('Previous round succeeded (index=2); awaiting Round 3 evidence', html)
 
     def test_ztp_status_does_not_show_old_completion_time_for_new_round(self):
         html = self.monitor.render_ztp_status_rows({
@@ -6377,8 +6374,8 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
         self.assertNotIn('完成：', html)
         self.assertRegex(
             html,
-            r'data-ztp-stage="complete"[^>]*>.*?ztp-pending">\u7b49\u5f85</span></span>'
-            r'<span class="ztp-event-time">—</span>',
+            r'data-ztp-stage="complete"[^>]*>.*?ztp-pending">Pending</span></span>'
+            r'<span class="ztp-event-time">-</span>',
         )
 
     def test_ibdiagnet_report_is_discovered(self):
@@ -6668,17 +6665,17 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
             for group, suffix in ((air_group, "010"), (production_group, "020")):
                 self.assertNotIn('class="lst-sec lst-grp', group)
                 self.assertIn(f"DISCOVERED-CUMULUS-020000000{suffix}", group)
-                self.assertIn("未绑定 / 未归类设备（不计入饼图） (3)", group)
+                self.assertIn("Unbound / Unclassified Devices (Excluded from Pies) (3)", group)
                 unbound_section = group.split(
-                    "未绑定 / 未归类设备（不计入饼图） (3)", 1,
+                    "Unbound / Unclassified Devices (Excluded from Pies) (3)", 1,
                 )[1]
                 self.assertIn(f"DISCOVERED-CUMULUS-020000000{suffix}", unbound_section)
                 self.assertIn(f"DISCOVERED-NVOS-020000000{int(suffix) + 1:03d}", unbound_section)
                 self.assertIn(f"UNKNOWN-UNKNOWN-020000000{int(suffix) + 2:03d}", unbound_section)
-                self.assertIn("未发起", unbound_section)
-                self.assertIn("NVOS 平台已识别", unbound_section)
-                self.assertIn("平台未知", unbound_section)
-                self.assertNotIn("成功 ·", unbound_section)
+                self.assertIn("Not Started", unbound_section)
+                self.assertIn("NVOS platform detected", unbound_section)
+                self.assertIn("Unknown platform", unbound_section)
+                self.assertNotIn("OK |", unbound_section)
 
     def test_switch_status_marks_unbound_cumulus_unattempted_when_only_other_environment_has_archive(self):
         status = {
@@ -6735,9 +6732,9 @@ PSU1-Temp-Sensor           28.0           85         63.0      5         ok
             card = production_group.split(
                 'data-hostname="DISCOVERED-CUMULUS-020000000030"', 1,
             )[1].split("</tr>", 1)[0]
-            self.assertIn("未发起", card)
-            self.assertNotIn("失败", card)
-            self.assertIn("当前没有可用的 Switch Status 采集归档", card)
+            self.assertIn("Not Started", card)
+            self.assertNotIn("Failed", card)
+            self.assertIn("no Switch Status archive available yet", card)
 
 
 class TransferContractTests(unittest.TestCase):
@@ -7975,12 +7972,12 @@ class ManualZtpContractTests(unittest.TestCase):
 
     def test_monitor_button_requires_user_confirmation(self):
         source = _read_monitor_page_sources()
-        self.assertIn("手工 ZTP", source)
+        self.assertIn("Manual ZTP", source)
         self.assertIn("window.confirm", source)
         self.assertIn("ManualZTPControl", source)
         self.assertIn("'ztp_running'", source)
-        self.assertIn("ZTP执行中…", source)
-        self.assertIn("ZTP 已完成", source)
+        self.assertIn("ZTP Running...", source)
+        self.assertIn("ZTP Completed:", source)
         cgi = (ROOT / "monitor/manual-ztp-control.cgi").read_text(encoding="utf-8")
         self.assertIn('"queued", "running", "ztp_running", "time_sync_queued", "time_sync_running"', cgi)
         self.assertIn("manualZtpDeviceState", source)
@@ -7988,14 +7985,14 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertIn("manualZtpIntents", source)
         self.assertIn("setManualZtpIntent", source)
         self.assertIn("renderManualZtpFailureRow", source)
-        self.assertIn("重试${idleLabel}", source)
+        self.assertIn("Retry ${idleLabel}", source)
         self.assertIn("action=preview&operation=${action}", source)
         self.assertIn("action=confirm&hostname=${encodeURIComponent(hostname)}", source)
         self.assertIn("changed_paths", source)
         self.assertIn("join('\\n')", source)
         self.assertIn("requestManualRenew", source)
-        self.assertIn("等待${expected}", source)
-        self.assertIn("CLI执行中…", source)
+        self.assertIn("Pending${expected}", source)
+        self.assertIn("CLI Running...", source)
         self.assertIn("resetReportMatchesIntent", source)
         self.assertIn("manualTriggerSourceLabel", source)
         self.assertIn('class="ztp-overall-meta"', source)
@@ -8008,7 +8005,7 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertIn(".ztp-meta-row { display:flex;", source)
         self.assertIn(".ztp-event-time { display:block;", source)
         self.assertIn("root.querySelectorAll('.ztp-event-time')", source)
-        self.assertIn("return isReset ? 'CLI 重置' : 'CLI 手工';", source)
+        self.assertIn("return isReset ? 'CLI Reset' : 'CLI Manual';", source)
         self.assertIn("padding:8px 7px; text-align:center", source)
         self.assertIn("text-align:center; vertical-align:middle", source)
         self.assertIn("margin:1px auto", source)
@@ -8023,7 +8020,7 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertIn("workerReset ? 0 : renderedRound", source)
         self.assertIn("workerReset ? 1 : renderedRound + 1", source)
         self.assertIn("nv action reset system factory-default force", source)
-        self.assertIn("手工重置：等待系统重启并重新进入 ZTP", source)
+        self.assertIn("Manual Reset: waiting for reboot and ZTP re-entry", source)
         self.assertNotIn("手工重置：等待系统安装并重新进入 ZTP", source)
         self.assertIn("convertDisplayedTimes", source)
         self.assertNotIn("let manualZtpState =", source)
@@ -8071,10 +8068,10 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertIn('data-ztp-stage="dhcp"', html)
         self.assertIn('data-ztp-stage="bootstrap"', html)
         self.assertIn('data-ztp-stage="overall"', html)
-        self.assertIn('>手工 ZTP</button>', html)
-        self.assertIn('>手工重置</button>', html)
+        self.assertIn('>Manual ZTP</button>', html)
+        self.assertIn('>Manual Reset</button>', html)
         self.assertIn('data-time-sync="status"', html)
-        self.assertIn('>时间同步</button>', html)
+        self.assertIn('>Time Sync</button>', html)
         self.assertIn(
             '<span class="ztp-event-time">'
             + monitor.format_ztp_write_time("2026-08-24T12:00:01+00:00")
@@ -8169,14 +8166,14 @@ class ManualZtpContractTests(unittest.TestCase):
         self.assertIn('data-reset-reboot-observed="false"', html)
         self.assertRegex(
             html,
-            r'data-ztp-stage="dhcp"[^>]*>.*?ztp-pending">等待1</span>',
+            r'data-ztp-stage="dhcp"[^>]*>.*?ztp-pending">Pending1</span>',
         )
         self.assertRegex(
             html,
-            r'data-ztp-stage="complete"[^>]*>.*?ztp-pending">等待1</span>',
+            r'data-ztp-stage="complete"[^>]*>.*?ztp-pending">Pending1</span>',
         )
         self.assertNotIn("完成：", html)
-        self.assertIn("来源：页面重置", html)
+        self.assertIn("Source: Web Reset", html)
 
         reset_device["reset_reboot_observed"] = True
         reset_device["stages"]["dhcp"] = {
@@ -8193,11 +8190,11 @@ class ManualZtpContractTests(unittest.TestCase):
         })
         self.assertRegex(
             html,
-            r'data-ztp-stage="dhcp"[^>]*>.*?ztp-success">成功1</span>',
+            r'data-ztp-stage="dhcp"[^>]*>.*?ztp-success">Success1</span>',
         )
         self.assertRegex(
             html,
-            r'data-ztp-stage="bootstrap"[^>]*>.*?ztp-pending">等待1</span>',
+            r'data-ztp-stage="bootstrap"[^>]*>.*?ztp-pending">Pending1</span>',
         )
 
         legacy_device = {

@@ -264,25 +264,25 @@ def attribute_topology_anomalies(
             assert cage_i is not None
             pattern = "splitter_flip"
             action = (
-                f"[Splitter-Flip 分光器分支反接] 交换机 {ei.src_device} 主笼位 {cage_i[0]} "
-                f"（{ei.src_port}/{ej.src_port}）正确，切勿拔动交换机侧主光模块；"
-                f"请仅在服务器侧互换 {ei.exp_dst_device}:{ei.exp_dst_port} 与 "
-                f"{ej.exp_dst_device}:{ej.exp_dst_port} 分支尾纤"
+                f"[Splitter-Flip] Switch {ei.src_device} cage {cage_i[0]} "
+                f"({ei.src_port}/{ej.src_port}) is seated properly - do NOT unplug the switch transceiver; "
+                f"swap breakout tails on the host side between {ei.exp_dst_device}:{ei.exp_dst_port} and "
+                f"{ej.exp_dst_device}:{ej.exp_dst_port}"
             )
             summary.counts["splitter_flip"] += 1
         else:
             pattern = "swap"
             if ei.src_key_device == ej.src_key_device:
                 action = (
-                    f"[Swap 两口对调] 双向确证交叉互插：请对调 {ei.src_device}:{ei.src_port} "
-                    f"与 {ej.src_device}:{ej.src_port} 跳线（一次对调恢复 2 条链路）"
+                    f"[Swap] Confirmed 2-way cross-connect: swap cables between {ei.src_device}:{ei.src_port} "
+                    f"and {ej.src_device}:{ej.src_port} (restores both links in 1 swap)"
                 )
             else:
                 action = (
-                    f"[Swap 两口对调] 双向确证交叉互插：请对调 "
-                    f"{ei.src_device}:{ei.src_port}（期望 {ei.exp_dst_device}:{ei.exp_dst_port}）与 "
-                    f"{ej.src_device}:{ej.src_port}（期望 {ej.exp_dst_device}:{ej.exp_dst_port}）"
-                    f"对应端跳线（一次对调恢复 2 条链路）"
+                    f"[Swap] Confirmed 2-way cross-connect: swap cables between "
+                    f"{ei.src_device}:{ei.src_port} (expected {ei.exp_dst_device}:{ei.exp_dst_port}) and "
+                    f"{ej.src_device}:{ej.src_port} (expected {ej.exp_dst_device}:{ej.exp_dst_port}) "
+                    f"(restores both links in 1 swap)"
                 )
             summary.counts["swap"] += 1
 
@@ -333,15 +333,15 @@ def attribute_topology_anomalies(
             next_group_num += 1
             if u.src_key_device == m.src_key_device:
                 action = (
-                    f"[Spare-Shift 插偏空口] 期望对端 {m.exp_dst_device}:{m.exp_dst_port} "
-                    f"实际在线于本机空口 {u.src_device}:{u.src_port}，"
-                    f"请将光纤从 {u.src_port} 移回 {m.src_port}（切勿误换光模块）"
+                    f"[Spare-Shift] Expected peer {m.exp_dst_device}:{m.exp_dst_port} "
+                    f"is online on local spare port {u.src_device}:{u.src_port}; "
+                    f"move fiber from {u.src_port} back to {m.src_port} (do NOT replace transceiver)"
                 )
             else:
                 action = (
-                    f"[Spare-Shift 插偏空口] 期望对端 {m.exp_dst_device}:{m.exp_dst_port} "
-                    f"实际在线于邻机空口 {u.src_device}:{u.src_port}，"
-                    f"请将光纤从 {u.src_device}:{u.src_port} 移回 {m.src_device}:{m.src_port}（切勿误换光模块）"
+                    f"[Spare-Shift] Expected peer {m.exp_dst_device}:{m.exp_dst_port} "
+                    f"is online on neighbor spare port {u.src_device}:{u.src_port}; "
+                    f"move fiber from {u.src_device}:{u.src_port} back to {m.src_device}:{m.src_port} (do NOT replace transceiver)"
                 )
             summary.missing[m.index] = RowAttribution(
                 fix_group=group_id,
@@ -349,7 +349,7 @@ def attribute_topology_anomalies(
                 pattern="spare_shift",
             )
             summary.undefined_notes[u.index] = (
-                f"[{group_id}] 对应规划链路 {m.src_device}:{m.src_port} 的插偏对端"
+                f"[{group_id}] Shifted peer belonging to planned link {m.src_device}:{m.src_port}"
             )
             summary.counts["spare_shift"] += 1
             summary.groups.append({
@@ -374,8 +374,8 @@ def attribute_topology_anomalies(
             summary.missing[m.index] = RowAttribution(
                 fix_group="",
                 suggested_action=(
-                    f"[待现场核实] 期望对端 {m.exp_dst_device} 出现在空口 {u0.src_device}:{u0.src_port}"
-                    "（证据不唯一或端口信息不全），请核对两端标签后再移线"
+                    f"[Verify On-Site] Expected peer {m.exp_dst_device} seen on spare port {u0.src_device}:{u0.src_port} "
+                    "(non-unique or partial port evidence); verify cable labels at both ends before moving"
                 ),
                 pattern="cautious_hint",
             )
@@ -397,7 +397,7 @@ def attribute_topology_anomalies(
             summary.miswired[e.index] = RowAttribution(
                 fix_group="",
                 suggested_action=(
-                    "[待现场核实] 聚合组级观测到非预期对端迹象，缺逐口独立证据，请现场逐根核对成员口标签后再调整"
+                    "[Verify On-Site] Unexpected peer seen at bond group level without per-port evidence; inspect member cable labels on-site before re-cabling"
                 ),
                 pattern="cautious_hint",
             )
@@ -415,12 +415,12 @@ def attribute_topology_anomalies(
             )
         )
         if ambiguous_multi or partial_cross:
-            peer_disp = f"{e.act_dst_device}:{e.act_dst_port}".strip(":") or "对端"
+            peer_disp = f"{e.act_dst_device}:{e.act_dst_port}".strip(":") or "peer"
             summary.miswired[e.index] = RowAttribution(
                 fix_group="",
                 suggested_action=(
-                    f"[待现场核实] 单边观测到对端 {peer_disp} 与其他规划异常口存在交叉迹象，"
-                    "因双向证据不完整，请现场核对两端标签后再调整跳线"
+                    f"[Verify On-Site] One-sided cross-connect sign involving {peer_disp} and another anomalous planned port; "
+                    "two-way evidence is incomplete - verify cable labels at both ends before swapping"
                 ),
                 pattern="cautious_hint",
             )

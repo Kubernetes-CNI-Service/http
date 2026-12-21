@@ -803,8 +803,8 @@ class HostLinkValidationTests(unittest.TestCase):
         # swp2 (unaggregated MLAG extern_learn) + swp6/swp7 (multi-member static bond20 group-only) -> Undefined!
         self.assertEqual({"swp2", "swp6", "swp7"}, set(undef_ports))
         for p_static in ("swp6", "swp7"):
-            self.assertIn("静态聚合组 bond20 已见目标主机 MAC", undef_ports[p_static][6])
-            self.assertIn("当前成员口缺逐口 LLDP/LACP 独立证据", undef_ports[p_static][6])
+            self.assertIn("Static bond bond20 learned target host MAC", undef_ports[p_static][6])
+            self.assertIn("lacks per-port LLDP/LACP evidence", undef_ports[p_static][6])
 
 
 class MiswireAttributionWorkflowTests(unittest.TestCase):
@@ -888,7 +888,7 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
         self.assertEqual(mis_by_port["swp10s0"][-2], mis_by_port["swp10s1"][-2])
         self.assertNotEqual(mis_by_port["swp1"][-2], mis_by_port["swp10s0"][-2])
         self.assertIn("Splitter-Flip", mis_by_port["swp10s0"][-1])
-        self.assertIn("切勿拔", mis_by_port["swp10s0"][-1])
+        self.assertIn("do NOT unplug", mis_by_port["swp10s0"][-1])
 
         # Spare-Shift on Missing swp20 points to spare port swp99!
         self.assertTrue(miss_by_port["swp20"][-2].startswith("FIX-"))
@@ -898,8 +898,8 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
 
         # Partial one-sided candidate on swp30 MUST NOT get definitive FIX-XX swap order!
         self.assertEqual("", mis_by_port["swp30"][-2])
-        self.assertIn("核", mis_by_port["swp30"][-1])
-        self.assertNotIn("一次对调恢复", mis_by_port["swp30"][-1])
+        self.assertIn("[Verify On-Site]", mis_by_port["swp30"][-1])
+        self.assertNotIn("restores both links", mis_by_port["swp30"][-1])
 
         # Wire JSON preserves lldp_results schema and carries miswire_attribution metadata
         wire = json.loads(payload_json.read_text(encoding="utf-8"))
@@ -981,7 +981,7 @@ class MiswireAttributionWorkflowTests(unittest.TestCase):
         self.assertTrue(mis_by_port["sw5p1"][-2].startswith("FIX-"))
         self.assertEqual(mis_by_port["sw5p1"][-2], mis_by_port["sw5p2"][-2])
         self.assertIn("Splitter-Flip", mis_by_port["sw5p1"][-1])
-        self.assertIn("切勿拔", mis_by_port["sw5p1"][-1])
+        self.assertIn("do NOT unplug", mis_by_port["sw5p1"][-1])
 
         # Spare-Shift on sw8p1 -> spare sw9p1
         self.assertTrue(miss_by_port["sw8p1"][-2].startswith("FIX-"))

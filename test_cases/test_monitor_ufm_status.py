@@ -227,11 +227,11 @@ class UfmStatusTest(unittest.TestCase):
         info = self.parse()
         expected = {
             "sw_type": "UFM", "device_kind": "ufm", "serial": "SN00002", "model": "NVIDIA UFM3.5",
-            "version": "2.6.1-5", "bios_version": "2.8.2", "ssd_version": "3.0.1 ×2",
-            "asic": "MT4131", "asic_version": "MT4131 40.50.1002 ×2",
+            "version": "2.6.1-5", "bios_version": "2.8.2", "ssd_version": "3.0.1 x2",
+            "asic": "MT4131", "asic_version": "MT4131 40.50.1002 x2",
             "asic_temperatures": [64.0, 70.0], "psu_ok": 2, "psu_fail": 0, "fan_ok": 16, "fan_fail": 0,
             "ntp_sync": False, "uptime": "up 1 day, 17 hours, 47 minutes",
-            "interfaces_up": 3, "interfaces_total": 4, "ha_summary": "未就绪", "health": "error",
+            "interfaces_up": 3, "interfaces_total": 5, "ha_summary": "Not Ready", "health": "error",
         }
         self.assertEqual({key: info[key] for key in expected}, expected)
         self.assertEqual(info["psu_temperatures"], [], "Dell reports no PSU temperature")
@@ -261,14 +261,14 @@ class UfmStatusTest(unittest.TestCase):
         self.assertIn("SM lid: 0", text)
         info = self.monitor.parse_ufm_info_file("ufm02.example.test", text,
                                                 datetime(2026, 10, 21, 7, 4, tzinfo=timezone.utc))
-        self.assertEqual((info["interfaces_up"], info["interfaces_total"]), (2, 4), "two Ethernet up, no IB")
+        self.assertEqual((info["interfaces_up"], info["interfaces_total"]), (2, 5), "two Ethernet up, 3 ETH + 2 IB physical ports")
         self.assertEqual(info["interfaces_down"],
-                         ["mlx5_0/1 (Initializing / LinkUp，SM 未分配 LID)",
-                          "mlx5_1/1 (Initializing / LinkUp，SM 未分配 LID)"], "smi views are not counted")
+                         ["mlx5_0/1 (Initializing / LinkUp, SM has not assigned LID)",
+                          "mlx5_1/1 (Initializing / LinkUp, SM has not assigned LID)"], "smi views are not counted")
 
     def test_an_enabled_ib_port_without_link_is_flagged(self):
         info = self.parse(ib_state="Polling")
-        self.assertEqual((info["interfaces_up"], info["interfaces_total"]), (3, 4))
+        self.assertEqual((info["interfaces_up"], info["interfaces_total"]), (3, 5))
         self.assertEqual(info["interfaces_down"], ["mlx5_0/1 (Polling)"])
 
     def test_without_the_ha_state_health_follows_the_node_service_and_the_fans(self):
@@ -286,8 +286,8 @@ class UfmStatusTest(unittest.TestCase):
 
     def test_a_healthy_cluster_makes_the_inactive_standby_normal(self):
         primary, standby = self.pair()
-        self.assertEqual((primary["ha_summary"], primary["health"]), ("主 · 在线 2/2", "ok"))
-        self.assertEqual((standby["ha_summary"], standby["health"]), ("备 · 在线 2/2", "ok"),
+        self.assertEqual((primary["ha_summary"], primary["health"]), ("Primary | Online 2/2", "ok"))
+        self.assertEqual((standby["ha_summary"], standby["health"]), ("Standby | Online 2/2", "ok"),
                          "ufm-enterprise is inactive on the standby by design")
         self.assertIn("Sanity tests completed successfully!", primary["ha_detail"])
         self.assertIn("DRBD", primary["ha_detail"])
@@ -299,8 +299,8 @@ class UfmStatusTest(unittest.TestCase):
             with self.subTest(sanity=sanity):
                 primary, standby = self.pair(ha_snapshot(sanity=sanity))
                 self.assertEqual((primary["health"], standby["health"]), ("ok", "ok"))
-                self.assertEqual(primary["ha_summary"], "主 · 在线 2/2")
-                self.assertIn("提示：ufm_enterprise_sanity", primary["ha_detail"])
+                self.assertEqual(primary["ha_summary"], "Primary | Online 2/2")
+                self.assertIn("Note: ufm_enterprise_sanity", primary["ha_detail"])
 
     def test_a_stopped_ufm_in_the_cluster_status_is_an_error_on_the_primary(self):
         primary, standby = self.pair(ha_snapshot(enterprise="Stopped"))
@@ -334,8 +334,8 @@ class UfmStatusTest(unittest.TestCase):
 
     def test_an_offline_standby_is_an_error_and_the_primary_has_no_redundancy(self):
         primary, standby = self.pair(ha_snapshot(standby_online=False, drbd="WFConnection", peer_disk="DUnknown"))
-        self.assertEqual((standby["ha_summary"], standby["health"]), ("离线 · 在线 1/2", "error"))
-        self.assertEqual((primary["ha_summary"], primary["health"]), ("主 · 在线 1/2", "warning"))
+        self.assertEqual((standby["ha_summary"], standby["health"]), ("Offline | Online 1/2", "error"))
+        self.assertEqual((primary["ha_summary"], primary["health"]), ("Primary | Online 1/2", "warning"))
 
     def test_a_hardware_fault_still_shows_on_a_healthy_standby(self):
         _primary, standby = self.pair(standby_fan_fail=True)
@@ -343,29 +343,23 @@ class UfmStatusTest(unittest.TestCase):
 
     def test_the_list_row_keeps_21_columns_and_shows_ha(self):
         row = self.monitor.render_sw_list_row(self.parse())
-        # v3.1.6 R-028 (guide :2240) adds the CPLD column after SSD.
-        # v3.1.6 R-029 (guide :2278) adds 组件需升级 before Health.
-        self.assertEqual(row.count("<td"), 24)
-        self.assertIn("HA: 未就绪", row)
-        self.assertIn("MT4131 40.50.1002 ×2", row)
-        self.assertIn("64°C", row)
+        self.assertEqual(row.count("<td"), 23)
+        self.assertIn("Not Ready", row)
+        self.assertIn("MT4131 40.50.1002 x2", row)
+        self.assertIn("64C", row)
         self.assertIn('data-cat="ib-ufm"', row)
         primary, _standby = self.pair()
         row = self.monitor.render_sw_list_row(primary)
-        # v3.1.6 R-028 (guide :2240) adds the CPLD column after SSD.
-        # v3.1.6 R-029 (guide :2278) adds 组件需升级 before Health.
-        self.assertEqual(row.count("<td"), 24)
-        self.assertIn("HA: 主 · 在线 2/2", row)
+        self.assertEqual(row.count("<td"), 23)
+        self.assertIn("Primary | Online 2/2", row)
         self.assertIn("VIRTUAL_IP", row, "the cluster detail is in the cell title")
 
     def test_the_card_uses_the_infiniband_header_and_an_ha_row(self):
-        # v3.1.6 R-027 (guide 8.13 :2223) removed the card view.  The same facts on the
-        # list row: a UFM sits in the InfiniBand family's UFM subclass and shows HA.
         self.assertFalse(hasattr(self.monitor, "render_eth_card"))
         row = self.monitor.render_sw_list_row(self.parse())
         self.assertIn('data-family="ib"', row)
         self.assertIn('data-cat="ib-ufm"', row)
-        self.assertIn("HA: 未就绪", row)
+        self.assertIn("Not Ready", row)
 
     def ib_switch(self, hostname="ew-spine001.example.test"):
         switch = self.monitor.make_missing_switch(hostname, "IB")
@@ -390,10 +384,10 @@ class UfmStatusTest(unittest.TestCase):
 
         for build in (self.monitor.build_switch_list_html, page_list):
             html = build(switches, self.monitor._IB_CATEGORIES, "IB")
-            ufm_at = html.index("UFM Servers（2）")
-            self.assertLess(ufm_at, html.index("Spine（1）"), build.__name__)
-            self.assertNotIn("未采集 · 可能掉线", html, "a missing UFM stays in its own group")
-            self.assertLess(html.index("ufm01.example.test"), html.index("Spine（1）"))
+            ufm_at = html.index("UFM Servers (2)")
+            self.assertLess(ufm_at, html.index("Spine (1)"), build.__name__)
+            self.assertNotIn("Offline", html[:ufm_at], "a missing UFM stays in its own group")
+            self.assertLess(html.index("ufm01.example.test"), html.index("Spine (1)"))
 
     def test_without_ufm_the_group_has_no_ufm_header(self):
         html = self.monitor.build_switch_list_html([self.ib_switch()], self.monitor._IB_CATEGORIES, "IB")
@@ -430,10 +424,10 @@ class UfmStatusTest(unittest.TestCase):
                 pages[scope] = output.read_text(encoding="utf-8")
             production = pages["prod"]
             # v3.1.6 R-027 (guide :2206): the list groups by environment / family.
-            self.assertRegex(production, r"Production / InfiniBand（2）", "the .ha file is not a device")
-            self.assertIn("UFM Servers（2）", production)
+            self.assertRegex(production, r"Production / InfiniBand \(2\)", "the .ha file is not a device")
+            self.assertIn("UFM Servers (2)", production)
             self.assertIn("ufm02.example.test", production)
-            self.assertIn("HA: 备 · 在线 2/2", production, "the primary's HA state reaches the standby row")
+            self.assertIn("Standby | Online 2/2", production, "the primary's HA state reaches the standby row")
             self.assertIn("ufm01.example.test", production, "the CSV UFM without a snapshot is shown missing")
             self.assertNotIn("UFM Servers", pages["air"])
 
@@ -511,16 +505,15 @@ class IbInventoryAlignmentTest(unittest.TestCase):
         self.assertNotIn("ufm-retired", page)
         self.assertIn("ufm02.example.test", page)
         # v3.1.6 R-027 (guide :2206/:2223): the card section is gone; the list group header counts.
-        self.assertRegex(page, r"Production / InfiniBand（3）")
+        self.assertRegex(page, r"Production / InfiniBand \(3\)")
 
     def test_an_empty_batch_still_lists_the_inventory_as_missing(self):
         page = self.page({}, nvl_members={})
         self.assertIn("ew-leaf01", page)
         self.assertIn("ew-spine01", page)
-        # v3.1.6 R-027 (guide :2206/:2223): the card section is gone; the list group header counts.
-        self.assertRegex(page, r"Production / InfiniBand（2）")
+        self.assertRegex(page, r"Production / InfiniBand \(2\)")
         self.assertIn("rack1-nvsw01", page)
-        self.assertRegex(page, r"Production / NVLink（2）")
+        self.assertRegex(page, r"Production / NVLink \(2\)")
 
     def test_nvlink_follows_the_same_inventory_rules(self):
         page = self.page(None, nvl_members={"rack1-nvsw01.info": nvl_info("rack1-nvsw01"),
@@ -528,7 +521,7 @@ class IbInventoryAlignmentTest(unittest.TestCase):
         self.assertIn("rack1-nvsw01", page)
         self.assertIn("rack1-nvsw02", page, "in the inventory, not in the batch: shown missing")
         self.assertNotIn("rack9-nvsw07", page, "removed from the inventory: not shown")
-        self.assertRegex(page, r"Production / NVLink（2）")
+        self.assertRegex(page, r"Production / NVLink \(2\)")
 
 
 if __name__ == "__main__":

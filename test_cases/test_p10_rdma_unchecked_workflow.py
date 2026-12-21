@@ -225,7 +225,7 @@ class RdmaUncheckedWorkflowTests(unittest.TestCase):
                                 self.assertEqual(1 if extra else 0, summary["Undefined"])
                                 self.assertEqual(1 if extra else 0, tab["counts"]["Undefined"])
                                 self.assertEqual("FAIL" if extra else "INCOMPLETE", tab["result"])
-                                self.assertIn("Production（10 条）" if extra else "Production（9 条）", visible(html))
+                                self.assertIn("Production (10 rows)" if extra else "Production (9 rows)", visible(html))
                                 if extra:
                                     rows = list(book["Undefined_Links"].values)[1:]
                                     self.assertEqual(1, len(rows))
@@ -272,7 +272,7 @@ class RdmaUncheckedWorkflowTests(unittest.TestCase):
                                 for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, re.S)))
             # §32.4/35.4: identify the affected server and tell the operator where to fix it.
             # Counts and the planned profile digest alone do not communicate a recovery action.
-            server_action = r"(?:核查|检查|修复?|修正|调整).{0,14}(?:本机|该机|服务器|该机配置)"
+            server_action = r"(?i:(?:verify|check|inspect|fix)).{0,28}(?i:(?:host|server))"
             self.assertRegex(" ".join(str(value) for value in bad[1]), server_action)
             self.assertTrue(any("amber" in visible(row) and re.search(server_action, visible(row))
                                 for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, re.S)))

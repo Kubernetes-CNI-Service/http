@@ -1,4 +1,4 @@
-// ── Auto-Refresh（两个 Status + 三个 Monitor 页面）──────────────────────────
+// -- Auto-Refresh (Status + Link Monitor tabs) --
 const TAB_NAMES = ['ztp','eth','etop','spx','itop','ibl','nvl','p2p','air'];
 const AUTO_REFRESH_TABS = new Set(['ztp','eth','spx','ibl','nvl']);
 const LINK_REFRESH_TABS = new Set(['spx', 'ibl', 'nvl']);
@@ -33,14 +33,13 @@ function formatControlError(error) {
   const originDenied = /invalid Host header|same-origin POST is required|cross-site control request rejected/.test(detail);
   const messages = [detail];
   if (transportFailed) messages.push(
-    'HTTP 响应未完整到达，提交结果未知；先查看控制状态，确认没有进行中的请求后再决定是否重试。'
+    'HTTP response was interrupted and submission status is unknown; check the control state before retrying.'
   );
   if (originDenied
       && ['127.0.0.1', 'localhost', '[::1]'].includes(hostname)) messages.push(
-    '同源安全校验拒绝了这次请求。普通 SSH -L 支持字面 127.0.0.1 和任意合法本机端口，'
-    + '但 Host/Origin 必须是同一个本机地址/端口，后端服务端口和认证仍须有效。'
-    + 'localhost、IPv6 或其它 127 地址不在该入口范围；请检查实际访问地址，'
-    + '也可使用原受管本机代理或管理服务器服务 IPv4 入口。'
+    'Same-origin security check rejected this request. Plain SSH -L supports literal 127.0.0.1 and any valid local port, '
+    + 'provided Host/Origin match that exact local address/port and backend auth remains valid. '
+    + 'localhost, IPv6, or other 127.x addresses are excluded; verify the browser URL or use the managed server IPv4.'
   );
   return messages.join(' ');
 }
@@ -62,6 +61,21 @@ let manualZtpStates = {};
 let manualZtpIntents = loadManualZtpIntents();
 let manualZtpPollTimer = null;
 const PAGE_SOURCE_TIME_ZONE = __TPL_PAGE_SOURCE_TIME_ZONE__;
+const _SOURCE_TZ_FORMATTER = (() => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: PAGE_SOURCE_TIME_ZONE, year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23',
+    });
+  } catch (_err) {
+    return new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    });
+  }
+})();
+const _TIME_CONVERT_CACHE = new Map();
 
 function sourceWallTimeToDate(dateText, timeText) {
   const dateParts = dateText.replaceAll('/', '-').split('-').map(Number);
@@ -71,14 +85,9 @@ function sourceWallTimeToDate(dateText, timeText) {
     timeParts[0], timeParts[1], timeParts[2] || 0
   );
   let guess = target;
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: PAGE_SOURCE_TIME_ZONE, year: 'numeric', month: '2-digit',
-    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
-    hourCycle: 'h23',
-  });
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const parts = Object.fromEntries(
-      formatter.formatToParts(new Date(guess))
+      _SOURCE_TZ_FORMATTER.formatToParts(new Date(guess))
         .filter(part => part.type !== 'literal')
         .map(part => [part.type, Number(part.value)])
     );
@@ -107,30 +116,44 @@ function localTimeText(date, includeSeconds = true) {
 function convertDisplayedTimes(root = document.body) {
   if (!root) return;
   const pattern = /(\d{4}[-/]\d{2}[-/]\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:(?:\s*UTC)?([+-]\d{2}:\d{2})|(Z))?/g;
-  const convert = text => String(text).replace(pattern, (match, dateText, timeText, offset, zulu) => {
+  const convertOne = (match, dateText, timeText, offset, zulu) => {
+    const cached = _TIME_CONVERT_CACHE.get(match);
+    if (cached !== undefined) return cached;
     const isoDate = dateText.replaceAll('/', '-');
     const date = offset || zulu
       ? new Date(`${isoDate}T${timeText}${zulu ? 'Z' : offset}`)
       : sourceWallTimeToDate(isoDate, timeText);
-    return Number.isNaN(date.valueOf()) ? match : localTimeText(date, timeText.length === 8);
-  });
+    const formatted = Number.isNaN(date.valueOf()) ? match : localTimeText(date, timeText.length === 8);
+    if (_TIME_CONVERT_CACHE.size < 4096) _TIME_CONVERT_CACHE.set(match, formatted);
+    return formatted;
+  };
+  const convert = text => {
+    const str = String(text);
+    if (!str.includes('-') && !str.includes('/')) return str;
+    return str.replace(pattern, convertOne);
+  };
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
+      const val = node.nodeValue || '';
+      if (val.length < 15 || (!val.includes('-') && !val.includes('/'))) return NodeFilter.FILTER_REJECT;
       const parent = node.parentElement;
       if (!parent || ['SCRIPT', 'STYLE', 'TEXTAREA'].includes(parent.tagName))
         return NodeFilter.FILTER_REJECT;
       pattern.lastIndex = 0;
-      const matched = pattern.test(node.nodeValue || '');
+      const matched = pattern.test(val);
       pattern.lastIndex = 0;
-      return matched
-        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      return matched ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
     },
   });
   const nodes = [];
   while (walker.nextNode()) nodes.push(walker.currentNode);
   nodes.forEach(node => { node.nodeValue = convert(node.nodeValue); });
   root.querySelectorAll('[title]').forEach(element => {
-    element.title = convert(element.title);
+    const orig = element.getAttribute('title') || '';
+    if (orig.length >= 15 && (orig.includes('-') || orig.includes('/'))) {
+      const next = convert(orig);
+      if (next !== orig) element.setAttribute('title', next);
+    }
   });
   root.querySelectorAll('.ztp-event-time').forEach(element => {
     const full = String(element.textContent || '').trim();
@@ -173,7 +196,7 @@ function collapseEnvironment(element) {
 function collapseLabel(element) {
   const title = element.querySelector?.('.topo-section-title') || element.querySelector?.('.grp-title');
   const raw = title?.textContent || element.cells?.[0]?.textContent || element.textContent || '';
-  return raw.replace(/[（(]\s*\d+(?:\s*\/\s*\d+)?(?:\s*台)?\s*[）)]\s*$/, '')
+  return raw.replace(/[\uFF08(]\s*\d+(?:\s*\/\s*\d+)?(?:\s*(?:devices|ports|rows|\u53F0))?\s*[\uFF09)]\s*$/i, '')
     .replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
@@ -260,15 +283,48 @@ function tabFromLocation() {
   return TAB_NAMES.includes(value) ? value : '';
 }
 
+let _initialPageHeadSig = null;
+async function _fetchPageHeadSig() {
+  try {
+    const resp = await fetch(window.location.pathname, {method: 'HEAD', credentials: 'same-origin', cache: 'no-store'});
+    if (!resp.ok) return null;
+    const etag = resp.headers.get('etag') || '';
+    const lm = resp.headers.get('last-modified') || '';
+    const cl = resp.headers.get('content-length') || '';
+    const sig = `${etag}|${lm}|${cl}`;
+    return sig === '||' ? null : sig;
+  } catch (_err) {
+    return null;
+  }
+}
+
 function reloadActiveTab() {
+  const forceReload = Boolean(arguments[0]);
   const tab = activeTabName();
   storageSet(ACTIVE_TAB_KEY, tab);
-  // Keep the Switch Status view, buttons, pie tag and search, and the ZTP Status
-  // tags and search (R-045), across the reload.
   const target = '#' + tab
     + (tab === 'eth' ? switchHashSuffix() : tab === 'ztp' ? ztpHashSuffix() : '');
   if (window.location.hash !== target)
     window.history.replaceState(null, '', window.location.pathname + window.location.search + target);
+  if (!forceReload && _initialPageHeadSig) {
+    _fetchPageHeadSig().then(curSig => {
+      if (curSig && curSig === _initialPageHeadSig) {
+        if (tab === 'ztp') {
+          refreshZtpMonitorControl();
+          refreshManualZtpControl();
+        } else if (tab === 'eth') {
+          refreshSwitchCollectionControl();
+          refreshYamlBackupControl();
+          refreshContinuousCollectionControl();
+          refreshContinuousBackupControl();
+        }
+        scheduleAutoRefresh();
+        return;
+      }
+      window.location.reload();
+    });
+    return;
+  }
   window.location.reload();
 }
 
@@ -410,14 +466,14 @@ function renderZtpMonitorControl(payload) {
   ztpMonitorState = alive ? (payload?.state === 'paused' ? 'paused' : 'running') : 'stopped';
   if (button) button.classList.remove('running', 'paused');
   if (ztpMonitorState === 'running') {
-    if (button) { button.textContent = '结束 ZTP 监控'; button.classList.add('running'); button.disabled = false; }
-    if (label) label.textContent = '运行中';
+    if (button) { button.textContent = 'Stop ZTP Monitor'; button.classList.add('running'); button.disabled = false; }
+    if (label) label.textContent = 'Running';
   } else if (ztpMonitorState === 'paused') {
-    if (button) { button.textContent = '开始 ZTP 监控'; button.classList.add('paused'); button.disabled = false; }
-    if (label) label.textContent = '已暂停';
+    if (button) { button.textContent = 'Start ZTP Monitor'; button.classList.add('paused'); button.disabled = false; }
+    if (label) label.textContent = 'Paused';
   } else {
-    if (button) { button.textContent = '监控未运行'; button.disabled = true; }
-    if (label) label.textContent = '需按当前后端恢复';
+    if (button) { button.textContent = 'Monitor Stopped'; button.disabled = true; }
+    if (label) label.textContent = 'Recover via backend';
   }
 }
 
@@ -432,7 +488,7 @@ async function refreshZtpMonitorControl() {
   } catch (error) {
     const button = document.getElementById('ztp-monitor-toggle');
     const label = document.getElementById('ztp-monitor-state');
-    if (button) { button.textContent = '控制不可用'; button.disabled = true; }
+    if (button) { button.textContent = 'Control Unavailable'; button.disabled = true; }
     if (label) label.textContent = String(error.message || error);
     return false;
   }
@@ -458,7 +514,7 @@ async function toggleZtpMonitor() {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     renderZtpMonitorControl(payload);
   } catch (error) {
-    window.alert(`ZTP 监控控制结果：${formatControlError(error)}`);
+    window.alert(`ZTP Monitor control result: ${formatControlError(error)}`);
     await refreshZtpMonitorControl();
   }
 }
@@ -469,7 +525,7 @@ async function requestSwitchCollection() {
       || ['queued', 'collecting', 'stopped'].includes(switchCollectionState)) return;
   const action = 'collect';
   button.disabled = true;
-  button.textContent = '提交中…';
+  button.textContent = 'Submitting...';
   try {
     const response = await fetch(SWITCH_COLLECTION_URL, {
       credentials: 'same-origin',
@@ -486,7 +542,7 @@ async function requestSwitchCollection() {
     renderSwitchCollectionControl(payload);
     window.setTimeout(pollSwitchCollection, 1000);
   } catch (error) {
-    window.alert(`信息收集请求结果：${formatControlError(error)}`);
+    window.alert(`Collection request result: ${formatControlError(error)}`);
     await refreshSwitchCollectionControl();
   }
 }
@@ -498,7 +554,7 @@ function failedDeviceSummary(payload) {
     .filter(Boolean);
   const count = Number.isInteger(payload?.failed_count)
     ? payload.failed_count : names.length;
-  return `${count} 台失败${names.length ? `：${names.join('、')}` : ''}`;
+  return `${count} failed${names.length ? `: ${names.join(', ')}` : ''}`;
 }
 
 function renderSwitchCollectionControl(payload) {
@@ -510,38 +566,38 @@ function renderSwitchCollectionControl(payload) {
   const remaining = Math.max(0, Number(payload?.remaining_seconds) || 0);
   switchCollectionCooling = remaining > 0;
   if (['queued', 'collecting'].includes(switchCollectionState)) {
-    button.textContent = '信息收集中…';
+    button.textContent = 'Collecting...';
     button.disabled = true;
-    label.textContent = '收集中';
+    label.textContent = 'Collecting';
   } else if (switchCollectionState === 'stopped') {
-    button.textContent = '收集服务未运行';
+    button.textContent = 'Collector Stopped';
     button.disabled = true;
-    label.textContent = '需按当前后端恢复';
+    label.textContent = 'Stopped (recover via backend)';
   } else if (switchCollectionCooling) {
-    button.textContent = '信息收集冷却中';
+    button.textContent = 'Cooldown';
     button.disabled = true;
     label.textContent = switchCollectionState === 'partial'
-      ? `完成但有警告（${failedDeviceSummary(payload)}）；10 分钟冷却中，约 ${Math.ceil(remaining / 60)} 分钟后可用`
-      : `Switch：10 分钟冷却中，约 ${Math.ceil(remaining / 60)} 分钟后可用`;
+      ? `Completed with warnings (${failedDeviceSummary(payload)}); 10m cooldown (~${Math.ceil(remaining / 60)}m left)`
+      : `Switch: 10m cooldown (~${Math.ceil(remaining / 60)}m left)`;
     window.setTimeout(refreshSwitchCollectionControl, Math.min(remaining, 60) * 1000);
   } else {
-    button.textContent = '信息收集';
+    button.textContent = 'Collect Now';
     button.disabled = false;
     if (switchCollectionState === 'success') {
       if (payload?.cooldown_skipped) {
-        label.textContent = `10 分钟冷却中：复用 ${payload?.last_success_at || '最近成功结果'}；`
-          + `下次允许 ${payload?.next_allowed_at || '—'}`;
+        label.textContent = `10m cooldown: reused ${payload?.last_success_at || 'latest snapshot'}; `
+          + `next allowed ${payload?.next_allowed_at || '-'}`;
       } else {
-        label.textContent = `上次成功：${payload?.finished_at || payload?.updated_at || '—'}`;
+        label.textContent = `Last OK: ${payload?.finished_at || payload?.updated_at || '-'}`;
       }
     } else if (switchCollectionState === 'partial') {
-      label.textContent = `完成但有警告：${failedDeviceSummary(payload)}`;
+      label.textContent = `Completed with warnings: ${failedDeviceSummary(payload)}`;
     } else if (switchCollectionState === 'failed') {
       const detail = payload?.failed_count ? failedDeviceSummary(payload)
-        : (payload?.reason || '未知原因');
-      label.textContent = `上次失败：${detail}`;
+        : (payload?.reason || 'unknown reason');
+      label.textContent = `Last failed: ${detail}`;
     } else {
-      label.textContent = '可手工采集';
+      label.textContent = 'Ready';
     }
   }
   convertDisplayedTimes(label);
@@ -560,7 +616,7 @@ async function refreshSwitchCollectionControl() {
     const button = document.getElementById('switch-collect-button');
     const label = document.getElementById('switch-collect-state');
     switchCollectionState = 'stopped';
-    if (button) { button.textContent = '收集控制不可用'; button.disabled = true; }
+    if (button) { button.textContent = 'Control Unavailable'; button.disabled = true; }
     if (label) label.textContent = String(error.message || error);
     return false;
   }
@@ -571,7 +627,7 @@ async function pollSwitchCollection() {
   if (['queued', 'collecting'].includes(switchCollectionState)) {
     window.setTimeout(pollSwitchCollection, 2000);
   } else if (['success', 'partial'].includes(switchCollectionState)) {
-    reloadActiveTab();
+    reloadActiveTab(true);
   }
 }
 
@@ -584,7 +640,7 @@ function openYamlBackupDialog(mode = 'manual') {
   if (!dialog || !input) return;
   input.value = '';
   if (title) title.textContent = mode === 'continuous'
-    ? '启动持续备份' : '配置备份';
+    ? 'Start Auto Backup' : 'Backup Config';
   dialog.showModal();
   input.focus();
 }
@@ -623,7 +679,7 @@ async function requestYamlBackup(password) {
   if (!button || continuousBackupEnabled || yamlBackupCooling
       || ['queued', 'collecting'].includes(yamlBackupState)) return;
   button.disabled = true;
-  button.textContent = '提交中…';
+  button.textContent = 'Submitting...';
   try {
     const body = new URLSearchParams({action: 'yaml_backup'});
     body.set('password', password);
@@ -641,7 +697,7 @@ async function requestYamlBackup(password) {
     renderYamlBackupControl(payload);
     window.setTimeout(pollYamlBackup, 1000);
   } catch (error) {
-    window.alert(`配置备份请求结果：${formatControlError(error)}`);
+    window.alert(`Config backup request result: ${formatControlError(error)}`);
     await refreshYamlBackupControl();
   }
 }
@@ -655,24 +711,24 @@ function renderYamlBackupControl(payload) {
   const remaining = Math.max(0, Number(payload?.remaining_seconds) || 0);
   yamlBackupCooling = remaining > 0;
   if (['queued', 'collecting'].includes(yamlBackupState)) {
-    button.textContent = '配置备份运行中…';
-    label.textContent = 'YAML：收集中';
+    button.textContent = 'Backing Up...';
+    label.textContent = 'YAML: Collecting';
   } else if (yamlBackupState === 'stopped') {
-    button.textContent = '配置备份不可用';
-    label.textContent = 'YAML：服务未运行';
+    button.textContent = 'Backup Unavailable';
+    label.textContent = 'YAML: Stopped';
   } else if (yamlBackupCooling) {
-    button.textContent = '配置备份冷却中';
+    button.textContent = 'Backup Cooldown';
     label.textContent = yamlBackupState === 'partial'
-      ? `YAML：完成但有警告（${failedDeviceSummary(payload)}）；10 分钟冷却中，约 ${Math.ceil(remaining / 60)} 分钟后可用`
-      : `YAML：10 分钟冷却中，约 ${Math.ceil(remaining / 60)} 分钟后可用`;
+      ? `YAML: Completed with warnings (${failedDeviceSummary(payload)}); 10m cooldown (~${Math.ceil(remaining / 60)}m left)`
+      : `YAML: 10m cooldown (~${Math.ceil(remaining / 60)}m left)`;
     window.setTimeout(refreshYamlBackupControl, Math.min(remaining, 60) * 1000);
   } else {
-    button.textContent = '配置备份';
+    button.textContent = 'Backup Config';
     label.textContent = yamlBackupState === 'partial'
-      ? `YAML：完成但有警告（${failedDeviceSummary(payload)}）`
+      ? `YAML: Completed with warnings (${failedDeviceSummary(payload)})`
       : (yamlBackupState === 'failed'
-        ? `YAML：上次失败（${payload?.failed_count ? failedDeviceSummary(payload) : (payload?.reason || '未知原因')}）`
-        : `YAML：${yamlBackupState === 'success' ? '上次成功' : '可手工备份'}`);
+        ? `YAML: Last failed (${payload?.failed_count ? failedDeviceSummary(payload) : (payload?.reason || 'unknown reason')})`
+        : `YAML: ${yamlBackupState === 'success' ? 'Last OK' : 'Ready'}`);
   }
   renderCollectionControls();
   convertDisplayedTimes(label);
@@ -691,7 +747,7 @@ async function refreshYamlBackupControl() {
   } catch (error) {
     yamlBackupState = 'stopped';
     const label = document.getElementById('yaml-backup-state');
-    if (label) label.textContent = `YAML：${error.message || error}`;
+    if (label) label.textContent = `YAML: ${error.message || error}`;
     renderCollectionControls();
     return false;
   }
@@ -702,7 +758,7 @@ async function pollYamlBackup() {
   if (['queued', 'collecting'].includes(yamlBackupState))
     window.setTimeout(pollYamlBackup, 2000);
   else if (['success', 'partial'].includes(yamlBackupState))
-    reloadActiveTab();
+    reloadActiveTab(true);
 }
 
 function renderContinuousCollectionControl(payload) {
@@ -719,19 +775,19 @@ function renderContinuousCollectionControl(payload) {
   if (label) {
     if (continuousCollectionEnabled) {
       if (continuousCollectionState === 'running') {
-        label.textContent = '持续收集：本轮运行中';
+        label.textContent = 'Auto Collect: Collecting';
       } else if (continuousCollectionState === 'stopping') {
-        label.textContent = '持续收集：停止中，等待当前信息收集完成';
+        label.textContent = 'Auto Collect: Stopping after current round';
       } else if (continuousCollectionState === 'waiting') {
         const remaining = Math.max(0, Number(payload?.remaining_seconds) || 0);
         label.textContent = remaining > 0
-          ? `持续收集：等待收集冷却结束（约 ${Math.ceil(remaining / 60)} 分钟）`
-          : '持续收集：已排队，等待信息收集完成';
+          ? `Auto Collect: Waiting cooldown (~${Math.ceil(remaining / 60)}m)`
+          : 'Auto Collect: Queued';
       } else {
-      label.textContent = `持续收集：已启用（${payload?.interval_minutes || __TPL_MIN_CONT_INTERVAL_MINUTES__} 分钟）`;
+        label.textContent = `Auto Collect: Enabled (${payload?.interval_minutes || __TPL_MIN_CONT_INTERVAL_MINUTES__} min)`;
       }
     } else {
-      label.textContent = '持续收集：未启用';
+      label.textContent = 'Auto Collect: Stopped';
     }
   }
   renderCollectionControls();
@@ -751,19 +807,19 @@ function renderContinuousBackupControl(payload) {
   if (label) {
     if (continuousBackupEnabled) {
       if (continuousBackupState === 'running') {
-        label.textContent = '持续备份：本轮运行中';
+        label.textContent = 'Auto Backup: Collecting';
       } else if (continuousBackupState === 'stopping') {
-        label.textContent = '持续备份：停止中，等待当前配置备份完成';
+        label.textContent = 'Auto Backup: Stopping after current round';
       } else if (continuousBackupState === 'waiting') {
         const remaining = Math.max(0, Number(payload?.remaining_seconds) || 0);
         label.textContent = remaining > 0
-          ? `持续备份：等待备份冷却结束（约 ${Math.ceil(remaining / 60)} 分钟）`
-          : '持续备份：已排队，等待配置备份完成';
+          ? `Auto Backup: Waiting cooldown (~${Math.ceil(remaining / 60)}m)`
+          : 'Auto Backup: Queued';
       } else {
-      label.textContent = `持续备份：已启用（${payload?.interval_minutes || __TPL_MIN_CONT_BACKUP_INTERVAL_MINUTES__} 分钟）`;
+        label.textContent = `Auto Backup: Enabled (${payload?.interval_minutes || __TPL_MIN_CONT_BACKUP_INTERVAL_MINUTES__} min)`;
       }
     } else {
-      label.textContent = '持续备份：未启用';
+      label.textContent = 'Auto Backup: Stopped';
     }
   }
   renderCollectionControls();
@@ -787,14 +843,14 @@ function renderCollectionControls() {
     || yamlBackupCooling || backupBusy || yamlBackupState === 'stopped';
   if (continuousCollectionButton) {
     continuousCollectionButton.textContent = continuousCollectionState === 'stopping'
-      ? '停止中…' : (continuousCollectionEnabled ? '停止后续持续收集' : '持续收集');
+      ? 'Stopping...' : (continuousCollectionEnabled ? 'Stop Auto Collect' : 'Auto Collect');
     continuousCollectionButton.disabled = continuousCollectionState === 'unknown'
       || continuousCollectionState === 'stopping'
       || (!continuousCollectionEnabled && collectionBusy);
   }
   if (continuousBackupButton) {
     continuousBackupButton.textContent = continuousBackupState === 'stopping'
-      ? '停止中…' : (continuousBackupEnabled ? '停止后续持续备份' : '持续备份');
+      ? 'Stopping...' : (continuousBackupEnabled ? 'Stop Auto Backup' : 'Auto Backup');
     continuousBackupButton.disabled = continuousBackupState === 'unknown'
       || continuousBackupState === 'stopping'
       || (!continuousBackupEnabled && backupBusy);
@@ -810,7 +866,7 @@ function continuousInterval(inputId) {
   const maximum = Number.parseInt(intervalNode?.max || '', 10);
   if (!Number.isInteger(interval) || !Number.isInteger(minimum)
       || !Number.isInteger(maximum) || interval < minimum || interval > maximum) {
-    window.alert(`循环间隔必须是 ${minimum} 到 ${maximum} 分钟的整数`);
+    window.alert(`Interval must be an integer between ${minimum} and ${maximum} minutes`);
     return null;
   }
   return interval;
@@ -836,7 +892,7 @@ async function requestContinuousCollectionStart() {
     renderContinuousCollectionControl(payload);
     window.setTimeout(pollContinuousCollection, 1000);
   } catch (error) {
-    window.alert(`持续收集启动请求结果：${formatControlError(error)}`);
+    window.alert(`Auto Collect start result: ${formatControlError(error)}`);
     await refreshContinuousCollectionControl();
   }
 }
@@ -862,7 +918,7 @@ async function requestContinuousBackupStart(password) {
     renderContinuousBackupControl(payload);
     window.setTimeout(pollContinuousBackup, 1000);
   } catch (error) {
-    window.alert(`持续备份启动请求结果：${formatControlError(error)}`);
+    window.alert(`Auto Backup start result: ${formatControlError(error)}`);
     await refreshContinuousBackupControl();
   }
 }
@@ -887,7 +943,7 @@ async function toggleContinuousCollection() {
     renderContinuousCollectionControl(payload);
     window.setTimeout(pollContinuousCollection, 1000);
   } catch (error) {
-    window.alert(`持续收集停止请求结果：${formatControlError(error)}`);
+    window.alert(`Auto Collect stop result: ${formatControlError(error)}`);
   }
 }
 
@@ -906,7 +962,7 @@ async function refreshContinuousCollectionControl() {
     continuousCollectionEnabled = false;
     continuousCollectionState = 'stopped';
     const label = document.getElementById('continuous-collection-state');
-    if (label) label.textContent = `持续收集：${error.message || error}`;
+    if (label) label.textContent = `Auto Collect: ${error.message || error}`;
     renderCollectionControls();
     return false;
   }
@@ -941,7 +997,7 @@ async function toggleContinuousBackup() {
     renderContinuousBackupControl(payload);
     window.setTimeout(pollContinuousBackup, 1000);
   } catch (error) {
-    window.alert(`持续备份停止请求结果：${formatControlError(error)}`);
+    window.alert(`Auto Backup stop result: ${formatControlError(error)}`);
   }
 }
 
@@ -960,7 +1016,7 @@ async function refreshContinuousBackupControl() {
     continuousBackupEnabled = false;
     continuousBackupState = 'stopped';
     const label = document.getElementById('continuous-backup-state');
-    if (label) label.textContent = `持续备份：${error.message || error}`;
+    if (label) label.textContent = `Auto Backup: ${error.message || error}`;
     renderCollectionControls();
     return false;
   }
@@ -1047,8 +1103,8 @@ function manualZtpDeviceState(hostname) {
 
 function manualTriggerSourceLabel(deviceState = {}, isReset = false) {
   const source = String(deviceState?.trigger_source || 'manual_web');
-  if (source.endsWith('_cli')) return isReset ? 'CLI 重置' : 'CLI 手工';
-  return isReset ? '页面重置' : '页面手工';
+  if (source.endsWith('_cli')) return isReset ? 'CLI Reset' : 'CLI Manual';
+  return isReset ? 'Web Reset' : 'Web Manual';
 }
 
 function resetReportMatchesIntent(row, deviceState = {}) {
@@ -1103,25 +1159,25 @@ function resetManualZtpRow(hostname, deviceState = {}, force = false) {
   // point onward the report is authoritative and may reveal stages gradually.
   if (!force && isReset && resetReportMatchesIntent(row, deviceState)) return;
   if (!force && !isReset && renderedRound > baselineRound) return;
-  const pending = '<span class="ztp-state ztp-pending">等待</span>'
-    + '<span class="ztp-event-time">—</span>';
+  const pending = '<span class="ztp-state ztp-pending">Pending</span>'
+    + '<span class="ztp-event-time">-</span>';
   row.querySelectorAll('[data-ztp-stage]').forEach(cell => {
     const stage = cell.dataset.ztpStage;
     const expected = Number(deviceState?.expected_round || (isReset ? 1 : baselineRound + 1));
     const sourceLabel = manualTriggerSourceLabel(deviceState, isReset);
     if (stage === 'dhcp') {
       cell.innerHTML = directCumulusBootstrap
-        ? `<span class="ztp-state ztp-skipped">跳过${expected}</span><span class="ztp-event-time">—</span>`
-        : `<span class="ztp-state ztp-pending">等待${expected}</span><span class="ztp-event-time">—</span>`;
+        ? `<span class="ztp-state ztp-skipped">Skipped${expected}</span><span class="ztp-event-time">-</span>`
+        : `<span class="ztp-state ztp-pending">Pending${expected}</span><span class="ztp-event-time">-</span>`;
     } else if (stage === 'progress') {
       cell.innerHTML = '<strong>0%</strong><div class="ztp-progress"><i style="width:0%"></i></div>';
     } else if (stage === 'overall') {
       cell.innerHTML = '<div class="ztp-overall-meta">'
-        + `<div class="ztp-meta-row ztp-overall-result"><span class="ztp-state ztp-running">${isReset ? '重置中' : '进行中'}${expected}</span><span class="ztp-write-time">来源：${sourceLabel}</span></div>`
-        + `<div class="ztp-meta-row"><span class="ztp-write-time">检查：等待状态刷新</span><span class="ztp-diagnosis">原因：${isReset ? '手工重置：等待系统重启并重新进入 ZTP' : '手工 ZTP：等待新一轮状态'}</span></div>`
+        + `<div class="ztp-meta-row ztp-overall-result"><span class="ztp-state ztp-running">${isReset ? 'Resetting' : 'Running'}${expected}</span><span class="ztp-write-time">Source: ${sourceLabel}</span></div>`
+        + `<div class="ztp-meta-row"><span class="ztp-write-time">Checked: Waiting for update</span><span class="ztp-diagnosis">Reason: ${isReset ? 'Manual Reset: waiting for reboot and ZTP re-entry' : 'Manual ZTP: waiting for next round'}</span></div>`
         + '</div>';
     } else {
-      cell.innerHTML = `<span class="ztp-state ztp-pending">等待${expected}</span><span class="ztp-event-time">—</span>`;
+      cell.innerHTML = `<span class="ztp-state ztp-pending">Pending${expected}</span><span class="ztp-event-time">-</span>`;
     }
   });
 }
@@ -1135,25 +1191,25 @@ function renderManualZtpFailureRow(hostname, deviceState) {
   const isReset = String(deviceState?.operation || '') === 'reset';
   const sourceLabel = manualTriggerSourceLabel(deviceState, isReset);
   if (!expectedRound || (!isReset && expectedRound <= renderedRound)) return;
-  const pending = '<span class="ztp-state ztp-pending">等待</span>'
-    + '<span class="ztp-event-time">—</span>';
+  const pending = '<span class="ztp-state ztp-pending">Pending</span>'
+    + '<span class="ztp-event-time">-</span>';
   row.querySelectorAll('[data-ztp-stage]').forEach(cell => {
     const stage = cell.dataset.ztpStage;
     if (stage === 'dhcp') return;
     if (stage === 'bootstrap') {
-      cell.innerHTML = '<span class="ztp-state ztp-failed">失败</span>'
-        + `<span class="ztp-event-time">${deviceState?.updated_at || '—'}</span>`;
+      cell.innerHTML = '<span class="ztp-state ztp-failed">Failed</span>'
+        + `<span class="ztp-event-time">${deviceState?.updated_at || '-'}</span>`;
     } else if (stage === 'progress') {
       cell.innerHTML = '<strong>0%</strong><div class="ztp-progress"><i style="width:0%"></i></div>';
     } else if (stage === 'overall') {
       cell.innerHTML = '<div class="ztp-overall-meta">'
-        + `<div class="ztp-meta-row ztp-overall-result"><span class="ztp-state ztp-failed">失败${expectedRound}</span><span class="ztp-write-time">来源：${sourceLabel}</span></div>`
-        + `<div class="ztp-meta-row"><span class="ztp-write-time">检查：${deviceState?.updated_at || '—'}</span><span class="ztp-diagnosis"></span></div>`
+        + `<div class="ztp-meta-row ztp-overall-result"><span class="ztp-state ztp-failed">Failed${expectedRound}</span><span class="ztp-write-time">Source: ${sourceLabel}</span></div>`
+        + `<div class="ztp-meta-row"><span class="ztp-write-time">Checked: ${deviceState?.updated_at || '-'}</span><span class="ztp-diagnosis"></span></div>`
         + '</div>';
       const diagnosis = cell.querySelector('.ztp-diagnosis');
       if (diagnosis) {
-        diagnosis.textContent = '原因：' + (
-          deviceState?.reason || (isReset ? '手工重置触发失败' : '手工 ZTP 触发失败')
+        diagnosis.textContent = 'Reason: ' + (
+          deviceState?.reason || (isReset ? 'Manual Reset trigger failed' : 'Manual ZTP trigger failed')
         );
         diagnosis.title = diagnosis.textContent;
       }
@@ -1256,26 +1312,26 @@ function renderManualZtpControl(payload) {
     if (timeSyncButton) {
       timeSyncButton.disabled = !alive || !manualEligible || workerBusy;
       timeSyncButton.classList.toggle('running', timeSyncBusy);
-      timeSyncButton.textContent = timeSyncBusy ? '同步中…'
-        : (device?.state === 'time_sync_success' ? '再次同步'
+      timeSyncButton.textContent = timeSyncBusy ? 'Syncing...'
+        : (device?.state === 'time_sync_success' ? 'Sync Again'
           : (device?.state === 'failed' && device?.operation === 'time-sync'
-            ? '重试时间同步' : '时间同步'));
+            ? 'Retry Time Sync' : 'Time Sync'));
     }
     if (configSyncButton) {
       configSyncButton.disabled = !alive || !manualEligible || workerBusy
         || previewReady;
       configSyncButton.classList.toggle('running', configSyncBusy);
-      configSyncButton.textContent = configSyncBusy ? '同步中…'
-        : (device?.state === 'config_sync_success' ? '再次同步'
+      configSyncButton.textContent = configSyncBusy ? 'Syncing...'
+        : (device?.state === 'config_sync_success' ? 'Sync Again'
           : (device?.state === 'failed' && configSyncOperation
-            ? '重试配置同步' : '配置同步'));
+            ? 'Retry Config Sync' : 'Config Sync'));
     }
     if (configSyncCell) {
-      const label = !manualEligible ? '未知（未绑定身份）'
-        : configSyncBusy ? '同步中'
-        : device?.state === 'config_sync_success' ? '已同步'
-        : (device?.state === 'failed' && configSyncOperation) ? '失败'
-        : '未同步';
+      const label = !manualEligible ? 'Unknown (Unbound)'
+        : configSyncBusy ? 'Syncing'
+        : device?.state === 'config_sync_success' ? 'Synced'
+        : (device?.state === 'failed' && configSyncOperation) ? 'Failed'
+        : 'Unsynced';
       const badge = !manualEligible ? 'unknown'
         : configSyncBusy ? 'running'
         : device?.state === 'config_sync_success' ? 'success'
@@ -1295,21 +1351,21 @@ function renderManualZtpControl(payload) {
     const activeSource = String((intent || device)?.trigger_source || 'manual_web');
     const activeOperation = String((intent || device)?.operation || 'ztp');
     const idleLabel = button.dataset.defaultAction === 'renew'
-      ? '重新获取 DHCP/ZTP' : '手工 ZTP';
+      ? 'Renew DHCP/ZTP' : 'Manual ZTP';
     if (!manualEligible) {
       button.textContent = managedDiscovery
-        ? 'DHCP 重新获取（先绑定）' : '需要人工识别';
+        ? 'Renew DHCP (Bind First)' : 'Manual ID Required';
     } else {
       button.textContent = previewing
-        ? (canceling ? '正在取消预检…' : '正在生成差异…')
-        : previewReady ? '查看差异并确认'
+        ? (canceling ? 'Cancelling Preview...' : 'Generating Diff...')
+        : previewReady ? 'Review Diff & Confirm'
         : active
-        ? (activeOperation === 'reset' ? 'ZTP不可用' : (activeSource === 'manual_cli' ? 'CLI执行中…' : 'ZTP执行中…'))
-        : failedAttempt ? `重试${idleLabel}` : idleLabel;
+        ? (activeOperation === 'reset' ? 'ZTP Unavailable' : (activeSource === 'manual_cli' ? 'CLI Running...' : 'ZTP Running...'))
+        : failedAttempt ? `Retry ${idleLabel}` : idleLabel;
     }
     if (resetButton) resetButton.textContent = active
-      ? (activeOperation === 'reset' ? '重置执行中…' : '重置不可用')
-      : (failedAttempt && activeOperation === 'reset' ? '重试手工重置' : '手工重置');
+      ? (activeOperation === 'reset' ? 'Resetting...' : 'Reset Unavailable')
+      : (failedAttempt && activeOperation === 'reset' ? 'Retry Manual Reset' : 'Manual Reset');
     if (active) {
       const view = {...(intent || {}), ...(operationBusy ? device : {})};
       resetManualZtpRow(hostname, view);
@@ -1325,30 +1381,30 @@ function renderManualZtpControl(payload) {
     if (canceling) cancellingDevices.push({button, device, intent});
   });
   if (!label) return;
-  if (!alive) label.textContent = '手工 ZTP：需按当前后端恢复';
+  if (!alive) label.textContent = 'Manual ZTP: Recover via backend';
   else if (activeDevices.length) {
     const names = activeDevices.map(device => device.hostname).filter(Boolean);
       const resetting = activeDevices.filter(device => String(device.operation || '') === 'reset').length;
-      label.textContent = `${resetting ? '重置/ZTP' : 'ZTP'} 执行中：${activeDevices.length} 台（${names.join('、')}）`;
+      label.textContent = `${resetting ? 'Reset/ZTP' : 'ZTP'} Running: ${activeDevices.length} (${names.join(', ')})`;
   } else if (timeSyncDevices.length) {
-    label.textContent = `交换机时间同步中：${timeSyncDevices.map(item => item.hostname).join('、')}`;
+    label.textContent = `Switch Time Sync Running: ${timeSyncDevices.map(item => item.hostname).join(', ')}`;
   } else if (configSyncDevices.length) {
-    label.textContent = `交换机配置同步中：${configSyncDevices.map(item => item.hostname).join('、')}`;
+    label.textContent = `Switch Config Sync Running: ${configSyncDevices.map(item => item.hostname).join(', ')}`;
   } else if (cancellingDevices.length) {
-    label.textContent = `正在取消配置差异预检：${cancellingDevices.length} 台`;
+    label.textContent = `Cancelling config diff preview: ${cancellingDevices.length}`;
   } else if (previewDevices.length) {
-    label.textContent = `配置差异预检完成，等待确认：${previewDevices.length} 台`;
+    label.textContent = `Config diff preview ready, awaiting confirmation: ${previewDevices.length}`;
   } else {
     const terminal = Object.values(manualZtpStates)
       .filter(device => ['success', 'failed'].includes(device?.state))
       .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))[0];
     if (terminal?.state === 'success')
       label.textContent = terminal.operation === 'reset'
-        ? `重置后 ZTP 已完成：${terminal.hostname || ''}（第 ${terminal.completed_round || terminal.expected_round || '?'} 轮）`
-        : `ZTP 已完成：${terminal.hostname || ''}（第 ${terminal.completed_round || terminal.expected_round || '?'} 轮）`;
+        ? `Post-Reset ZTP Completed: ${terminal.hostname || ''} (Round ${terminal.completed_round || terminal.expected_round || '?'})`
+        : `ZTP Completed: ${terminal.hostname || ''} (Round ${terminal.completed_round || terminal.expected_round || '?'})`;
     else if (terminal?.state === 'failed')
-      label.textContent = `手工${terminal.operation === 'reset' ? '重置' : ' ZTP'}失败：${terminal.hostname || ''}：${terminal.reason || '未知原因'}`;
-    else label.textContent = '手工 ZTP：可用';
+      label.textContent = `Manual ${terminal.operation === 'reset' ? 'Reset' : 'ZTP'} Failed: ${terminal.hostname || ''}: ${terminal.reason || 'unknown reason'}`;
+    else label.textContent = 'Manual ZTP: Ready';
   }
   convertDisplayedTimes(label);
   if (activeDevices.length && manualZtpPollTimer === null)
@@ -1373,7 +1429,7 @@ async function refreshManualZtpControl() {
     manualZtpStates = {};
     renderManualZtpControl({process_alive:false, devices:{}});
     const label = document.getElementById('manual-ztp-state');
-    if (label) label.textContent = `手工 ZTP 控制不可用：${error.message || error}`;
+    if (label) label.textContent = `Manual ZTP Unavailable: ${error.message || error}`;
     return false;
   }
 }
@@ -1394,8 +1450,8 @@ async function requestTimeSync(button) {
   if (!button || button.disabled) return;
   const hostname = button.dataset.hostname || '';
   if (!window.confirm(
-      `将通过身份校验后的 SSH，在 ${hostname} 上执行固定无参数 helper，`
-      + '从已渲染的管理服务器 ZTP URL 读取 HTTP Date 并设置系统时间；完成后会独立复测。继续？'
+      `Run the fixed read-HTTP-Date time-sync helper over identity-verified SSH on ${hostname} `
+      + 'and re-verify clock offset afterwards. Continue?'
   )) return;
   button.disabled = true;
   try {
@@ -1405,7 +1461,7 @@ async function requestTimeSync(button) {
     renderManualZtpControl(payload);
     scheduleManualZtpPoll(1000);
   } catch (error) {
-    window.alert(`时间同步提交结果：${formatControlError(error)}`);
+    window.alert(`Time Sync request result: ${formatControlError(error)}`);
     await refreshManualZtpControl();
   }
 }
@@ -1434,7 +1490,7 @@ async function confirmManualPreview(button, suppliedDevice = null, force = false
   const operationId = String(device.operation_id || '');
   const triggerId = String(device.trigger_id || '');
   if (!operationId || !triggerId) {
-    window.alert('预检结果缺少 operation_id/trigger_id，拒绝确认，请重新预检。');
+    window.alert('Preview result is missing operation_id/trigger_id; refusing confirmation. Run preview again.');
     return;
   }
   const promptKey = `${operationId}|${triggerId}`;
@@ -1445,42 +1501,42 @@ async function confirmManualPreview(button, suppliedDevice = null, force = false
   const warnings = Array.isArray(summary.warnings) ? summary.warnings : [];
   const pathText = paths.length
     ? paths.slice(0, 80).map(path => `  - ${path}`).join('\n')
-      + (summary.truncated ? '\n  - …（其余路径已省略）' : '')
-    : '  - 无结构差异';
+      + (summary.truncated ? '\n  - ... (remaining paths omitted)' : '')
+    : '  - No structural differences';
   const runtimeMatch = summary.runtime_matches_latest;
-  const runtimeMatchText = runtimeMatch === true ? '是'
-    : (runtimeMatch === false ? '否' : '未知');
+  const runtimeMatchText = runtimeMatch === true ? 'Yes'
+    : (runtimeMatch === false ? 'No' : 'Unknown');
   const reasonText = String(summary.comparison_reason || device.comparison_reason || '');
   const warningText = warnings.length
-    ? `\n警告：\n${warnings.map(item => `  - ${item}`).join('\n')}`
+    ? `\nWarnings:\n${warnings.map(item => `  - ${item}`).join('\n')}`
     : '';
   const effective = String(device.effective_operation || device.operation || 'ztp');
   const requested = String(device.requested_operation || 'trigger');
   const effectText = effective === 'reset'
-    ? '实际操作：nv action reset system factory-default force；系统配置和日志会被清除，设备随后重启。'
+    ? 'Effective action: nv action reset system factory-default force; clears config/logs and reboots.'
     : effective === 'replace-config'
-    ? '实际操作：完整 nv config replace；本机手工配置若未出现在新生成配置中，将被删除。'
+    ? 'Effective action: full nv config replace; local manual settings absent from rendered YAML will be removed.'
     : (['ib', 'nvl'].includes(String(button.dataset.deviceType || '').toLowerCase())
-      ? '实际操作：NVOS ZTP force；会重新经历 DHCP/NVOS bootstrap。'
-      : '实际操作：Cumulus 手工 bootstrap；不会伪造 DHCP 阶段。');
+      ? 'Effective action: NVOS ZTP force; re-runs DHCP/NVOS bootstrap.'
+      : 'Effective action: Cumulus manual bootstrap; preserves true DHCP stage state.');
   const accepted = window.confirm(
-    `只读预检已完成：${hostname}
+    `Read-only preview complete: ${hostname}
 `
-    + `请求：${requested}；${effectText}
+    + `Requested: ${requested}; ${effectText}
 `
-    + '比较来源：设备当前 nv config show 的规范化 NVUE 配置\n'
-    + `设备当前运行配置是否与 latest 一致：${runtimeMatchText}
+    + 'Comparison source: normalized NVUE output from device nv config show\n'
+    + `Running config matches latest rendered YAML: ${runtimeMatchText}
 `
-    + (reasonText ? `原因：${reasonText}
+    + (reasonText ? `Reason: ${reasonText}
 ` : '')
-    + `当前运行态新增行 ${summary.added_lines || 0}，删除行 ${summary.removed_lines || 0}${warningText}
+    + `Added lines: ${summary.added_lines || 0}, Removed lines: ${summary.removed_lines || 0}${warningText}
 
 `
-    + `当前运行配置变化路径（不显示配置值）：
+    + `Changed config paths (values redacted):
 ${pathText}
 
 `
-    + '确认后后台会用同一 ID 和服务端指纹重新预检；任何运行态配置、applied receipt、发布或身份变化都会拒绝执行。继续？'
+    + 'On confirmation, the backend re-verifies with the same ID and server digest; any drift in live config, receipt, release, or identity aborts execution. Continue?'
   );
   if (!accepted) {
     button.disabled = true;
@@ -1496,7 +1552,7 @@ ${pathText}
       scheduleManualZtpPoll(500);
     } catch (error) {
       manualPreviewPromptKeys.delete(promptKey);
-      window.alert(`取消预检提交结果：${formatControlError(error)}`);
+      window.alert(`Cancel preview result: ${formatControlError(error)}`);
       await refreshManualZtpControl();
     }
     return;
@@ -1532,7 +1588,7 @@ ${pathText}
     scheduleManualZtpPoll(1000);
   } catch (error) {
     manualPreviewPromptKeys.delete(promptKey);
-    window.alert(`确认提交结果：${formatControlError(error)}`);
+    window.alert(`Confirm request result: ${formatControlError(error)}`);
     await refreshManualZtpControl();
   }
 }
@@ -1555,13 +1611,13 @@ async function requestManualOperation(button, action) {
   );
   const priorManualCycleMarker = String(row?.dataset?.manualCycleMarker || '');
   const priorTriggerId = String(row?.dataset?.triggerId || '');
-  const operationLabel = action === 'renew' ? '重新获取 DHCP/ZTP'
-    : action === 'reset' ? '手工重置'
-    : action === 'replace-config' ? '配置同步' : '手工 ZTP';
+  const operationLabel = action === 'renew' ? 'Renew DHCP/ZTP'
+    : action === 'reset' ? 'Manual Reset'
+    : action === 'replace-config' ? 'Config Sync' : 'Manual ZTP';
   if (!window.confirm(
-      `即将对 ${hostname} 开始只读预检（${operationLabel}）。
+      `Start read-only precheck on ${hostname} (${operationLabel})?
 `
-      + '本阶段只核验 release/MAC/SSH 并比较 nv config show，不会修改或重启设备。继续？'
+      + 'This phase only verifies release/MAC/SSH and compares nv config show without modifying or rebooting the switch.'
   )) return;
   button.disabled = true;
   try {
@@ -1589,7 +1645,7 @@ async function requestManualOperation(button, action) {
     renderManualZtpControl(payload);
     scheduleManualZtpPoll(1000);
   } catch (error) {
-    window.alert(`${operationLabel}预检提交结果：${formatControlError(error)}`);
+    window.alert(`${operationLabel} preview request result: ${formatControlError(error)}`);
     await refreshManualZtpControl();
   }
 }
@@ -1604,7 +1660,7 @@ async function pollManualZtp() {
     .some(device => MANUAL_ZTP_BUSY_STATES.has(device?.state))
     || Object.keys(manualZtpIntents).length > 0;
   if (busy) scheduleManualZtpPoll(2000);
-  else reloadActiveTab();
+  else reloadActiveTab(true);
 }
 
 function scheduleManualZtpPoll(delay) {
@@ -1615,12 +1671,15 @@ function scheduleManualZtpPoll(delay) {
   }, delay);
 }
 
-// ── 选项卡切换 ───────────────────────────────────────────────────────────────
+const _initializedPanels = new Set();
+
+// -- Tab switching --
 function switchTab(name, persist = true) {
   document.querySelectorAll('.tab').forEach((b, i) =>
     b.classList.toggle('active', TAB_NAMES[i] === name));
   document.querySelectorAll('.panel').forEach(p =>
     p.classList.toggle('active', p.id === 'panel-' + name));
+  ensurePanelReady(name);
   if (persist) {
     storageSet(ACTIVE_TAB_KEY, name);
     window.history.replaceState(
@@ -1630,9 +1689,7 @@ function switchTab(name, persist = true) {
   scheduleAutoRefresh();
 }
 
-// ── ZTP Status 行头子状态筛选（R-045 V6，指导 8.27）────────────────────────────
-// 标签键＝范围|状态（范围是环境，或 环境__wave）；行显示＝（无标签或命中任一标签）且
-// 命中搜索。计数由 Python 写在 data-count，JS 只按 data-* 做并集、交集。
+// -- ZTP Status header status-tag filtering (R-045 V6) --
 const ZTP_HASH_KEYS = __TPL_ZTP_HASH_KEYS__;
 const ZTP_FILTER_STATUSES = __TPL_ZTP_FILTER_STATUSES__;
 let ztpStatusTags = [];
@@ -1656,7 +1713,7 @@ function filterZtpStatus() {
     row.classList.toggle('hidden', !show);
     if (show) visible++;
   });
-  // 只由搜索词造成的空分组照旧隐藏；按状态标签筛选时行头始终显示。
+  // Search-only empty groups hide; status-tag filtering keeps group headers visible.
   document.querySelectorAll('#panel-ztp .ztp-group').forEach(group => {
     const hasVisible = !q || Array.from(document.querySelectorAll(
       `#panel-ztp .ztp-row[data-group="${group.dataset.group}"]`
@@ -1686,11 +1743,11 @@ function renderZtpStatusTags() {
     const button = ztpStatusButton(tag);
     const chip = document.createElement('span');
     chip.className = 'switch-tag';
-    chip.textContent = button.dataset.scopeLabel + ' · ' + button.textContent + ' ';
+    chip.textContent = button.dataset.scopeLabel + ' | ' + button.textContent + ' ';
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'switch-tag-remove';
-    remove.textContent = '×';
+    remove.textContent = 'x';
     remove.onclick = () => removeZtpStatusTag(tag);
     chip.appendChild(remove);
     bar.appendChild(chip);
@@ -1698,7 +1755,7 @@ function renderZtpStatusTags() {
   if (ztpStatusTags.length) {
     const clear = document.createElement('button');
     clear.type = 'button';
-    clear.textContent = '清除全部';
+    clear.textContent = 'Clear All';
     clear.onclick = clearZtpStatusTags;
     bar.appendChild(clear);
   }
@@ -1808,7 +1865,7 @@ function cellSortValue(cell, fallbackKind = 'text') {
   const raw = cell.dataset.sortValue !== undefined
     ? cell.dataset.sortValue : cell.textContent.trim();
   let missing = cell.dataset.sortMissing === 'true'
-    || raw === '' || raw === '—' || raw.toLowerCase() === 'n/a';
+    || raw === '' || raw === '-' || raw === '\u2014' || raw.toLowerCase() === 'n/a';
   if (kind === 'number' || kind === 'ip' || kind === 'status') {
     const numeric = Number(raw);
     if (!Number.isFinite(numeric)) missing = true;
@@ -1881,11 +1938,21 @@ function sortZtpStatus(column, type, requestedDirection = null, persist = true) 
   if (persist) saveSortState('ztp', column, type, directionName);
 }
 
+function hydrateDeferredTbody(tbody) {
+  if (!tbody) return false;
+  const holder = tbody.querySelector(':scope > script.deferred-rows');
+  if (!holder) return false;
+  tbody.innerHTML = String(holder.textContent || '').replace(/<\\\/script/gi, '</script');
+  convertDisplayedTimes(tbody);
+  return true;
+}
+
 function toggleTopologySection(header) {
   const section = header.closest('.topo-section');
   if (!section) return;
   const collapsed = section.classList.toggle('collapsed');
   header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  if (!collapsed) hydrateDeferredTbody(section.querySelector('tbody'));
 }
 
 function handleTopologySectionKey(event, header) {
@@ -1899,7 +1966,7 @@ function matchesTopologyFilter(actual, rawFilter, requestedMode = 'contains', in
   const filter = (rawFilter || '').trim();
   if (input) input.classList.remove('filter-invalid');
   if (!filter) return true;
-  const shorthandExclude = filter.startsWith('!') || filter.startsWith('！');
+  const shorthandExclude = filter.startsWith('!') || filter.startsWith('\uFF01');
   const wanted = (shorthandExclude ? filter.slice(1) : filter).trim();
   if (!wanted) return true;
   const mode = shorthandExclude ? 'not_contains' : requestedMode;
@@ -1921,7 +1988,7 @@ function matchesTopologyFilter(actual, rawFilter, requestedMode = 'contains', in
 
 function hasTopologyFilterTerm(rawFilter) {
   const filter = (rawFilter || '').trim();
-  return filter.replace(/^[!！]/, '').trim() !== '';
+  return filter.replace(/^[!\uFF01]/, '').trim() !== '';
 }
 
 function resetTopologyFilters(prefix) {
@@ -1960,11 +2027,22 @@ function filterTopology(prefix) {
     const sectionCategory = section.dataset.category || '';
     const categoryOk = category === 'all' || category === sectionCategory;
     let sectionVisible = 0;
-    const dataRows = section.querySelectorAll('tr.topo-row');
     const columnFilters = Array.from(section.querySelectorAll('.topo-col-filter'));
     const hasColumnFilter = columnFilters.some(input => hasTopologyFilterTerm(input.value));
     columnFilters.forEach(input =>
       input.classList.toggle('filter-active', hasTopologyFilterTerm(input.value)));
+    const tbody = section.querySelector('tbody');
+    const deferredScript = tbody?.querySelector?.(':scope > script.deferred-rows');
+    if (deferredScript && (searchActive || status !== 'all' || hasColumnFilter || category === sectionCategory)) {
+      hydrateDeferredTbody(tbody);
+    } else if (deferredScript) {
+      const defTotal = Number(deferredScript.dataset.rowCount || section.querySelector('.topo-section-count')?.dataset.total || 0);
+      total += defTotal;
+      if (categoryOk) visible += defTotal;
+      section.classList.toggle('hidden', !categoryOk);
+      return;
+    }
+    const dataRows = section.querySelectorAll('tr.topo-row');
     dataRows.forEach(row => {
       const statusOk = status === 'all' || status === (row.dataset.status || '');
       const searchOk = matchesTopologyFilter(
@@ -2006,7 +2084,7 @@ function filterTopology(prefix) {
     || anyColumnFilter || anyModeChanged
   );
   const info = document.getElementById(prefix + '-row-info');
-  if (info) info.textContent = `${visible} / ${total} 条`;
+  if (info) info.textContent = `${visible} / ${total} rows`;
 }
 
 function toggleListEnvironment(header) {
@@ -2044,7 +2122,7 @@ function handleListSwitchTypeKey(event, header) {
   }
 }
 
-// ── Tab1: 子类折叠 ───────────────────────────────────────────────────────────
+// -- Tab1: Subcategory collapse --
 function _syncNestedCatCollapsedVisibility() {
   const stack = [];
   Array.from(document.getElementById('lst-body')?.children || []).forEach(row => {
@@ -2073,7 +2151,7 @@ function toggleCat(tr) {
 }
 
 
-// ── Tab1: Switch Status 饼图 / 列表、组按钮、饼图标签与地址栏 hash ─────────────
+// -- Tab1: Switch Status pie / list, group buttons, pie tags & URL hash --
 const SWITCH_HASH_KEYS = __SWITCH_HASH_KEYS__;
 const SWITCH_VIEWS = __SWITCH_VIEWS__;
 const SWITCH_GROUP_BUTTONS = __SWITCH_GROUP_BUTTONS__;
@@ -2227,12 +2305,12 @@ function applySwitchFilters() {
       const figure = switchPieFigure(pieGroup, pieCat);
       const chip = document.createElement('span');
       chip.className = 'switch-tag';
-      chip.textContent = '饼图：' + (figure?.dataset.label || pieCat) + ' · '
+      chip.textContent = 'Pie: ' + (figure?.dataset.label || pieCat) + ' | '
         + (SWITCH_BUCKET_LABELS[pieBucket] || pieBucket) + ' ';
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'switch-tag-remove';
-      remove.textContent = '×';
+      remove.textContent = 'x';
       remove.onclick = removeSwitchPieTag;
       chip.appendChild(remove);
       tag.appendChild(chip);
@@ -2333,7 +2411,7 @@ function toggleUnhealthyDetail(button) {
   button.setAttribute('aria-expanded', detail.hidden ? 'false' : 'true');
 }
 
-// ── P7-1: 分类型显示列菜单（7 个公共固定列不可隐藏，localStorage 独立持久化）────
+// -- P7-1: Per-family visible column picker (7 fixed columns, localStorage persisted) --
 function defaultFamilyVisibleSet(family) {
   const specs = Array.isArray(SWITCH_FAMILY_COLUMNS?.[family]) ? SWITCH_FAMILY_COLUMNS[family] : [];
   return new Set(
@@ -2431,7 +2509,7 @@ function initSwitchColumnPickers() {
   });
 }
 
-// ── P7-4: 未归类已登记设备浏览器本地手工归类（不改后端与饼图统计）────────────
+// -- P7-4: Browser-local manual reclassification for unclassified CSV switches --
 function loadManualReclassMap() {
   const raw = storageGet(SWITCH_MANUAL_RECLASS_KEY);
   if (!raw) return {};
@@ -2505,7 +2583,7 @@ function _ensureManualTargetCatRow(tbody, env, family, group, cat, catLabel) {
   catTr.onclick = () => toggleCat(catTr);
   const td = document.createElement('td');
   td.colSpan = Number(groupSec.cells?.[0]?.colSpan || 27);
-  td.textContent = `${catLabel}（手工归类）`;
+  td.textContent = `${catLabel} (Manual)`;
   catTr.appendChild(td);
   tbody.insertBefore(catTr, insertBeforeNode);
   return catTr;
@@ -2570,15 +2648,15 @@ function applyManualReclassifications() {
       if (validAssigned) {
         const badge = document.createElement('span');
         badge.className = 'sw-manual-badge';
-        badge.textContent = '手工';
+        badge.textContent = 'Manual';
         ctrl.appendChild(badge);
       }
       const sel = document.createElement('select');
       sel.className = 'sw-reclass-select';
-      sel.title = '浏览器本地手工归类（不修改后端与饼图统计）';
+      sel.title = 'Browser-local manual classification (does not modify backend or pie counts)';
       const defOpt = document.createElement('option');
       defOpt.value = '';
-      defOpt.textContent = validAssigned ? '切换子类…' : '手工归类…';
+      defOpt.textContent = validAssigned ? 'Change Subclass...' : 'Classify...';
       sel.appendChild(defOpt);
       options.forEach(opt => {
         const o = document.createElement('option');
@@ -2593,7 +2671,7 @@ function applyManualReclassifications() {
         const rst = document.createElement('button');
         rst.type = 'button';
         rst.className = 'sw-reclass-reset';
-        rst.textContent = '恢复自动';
+        rst.textContent = 'Reset';
         rst.onclick = () => resetManualReclassification(host);
         ctrl.appendChild(rst);
       }
@@ -2624,12 +2702,12 @@ function initSwitchStatus() {
 }
 
 
-// ── Tab2/3: 链路通用逻辑工厂 ─────────────────────────────────────────────────
+// -- Tab2/3/4: Shared Link Monitor Controller Factory --
 const MONITOR_LINK_META = __MONITOR_LINK_META__;
 const SWITCH_XLSX_PAYLOAD = __SWITCH_XLSX_PAYLOAD__;
 const BRINGUP_PROGRESS = __BRINGUP_PROGRESS__;
 
-// ── Switch Status XLSX 导出 ──────────────────────────────────────────────────
+// -- Switch Status XLSX Export --
 const _XLSX_CRC_TABLE = (() => {
   const tbl = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -2745,7 +2823,7 @@ function buildSwitchXlsxBytes(xlsxPayload) {
   const hdrs = (xlsxPayload?.headers || []).map(_xlsxSanitizeText);
   const dataRows = (xlsxPayload?.rows || []).map(row => {
     const arr = Array.from(row || [], _xlsxSanitizeText);
-    while (arr.length < hdrs.length) arr.push('—');
+    while (arr.length < hdrs.length) arr.push('-');
     return arr.slice(0, hdrs.length);
   });
   const allRows = [hdrs, ...dataRows];
@@ -2755,7 +2833,7 @@ function buildSwitchXlsxBytes(xlsxPayload) {
     const rowNum = rIdx + 1;
     const isHdr = rowNum === 1;
     const cellXml = cells.map((rawVal, cIdx) => {
-      const txt = rawVal !== '' ? rawVal : (isHdr ? '' : '—');
+      const txt = rawVal !== '' ? rawVal : (isHdr ? '' : '-');
       const styleIdx = isHdr ? 0 : (_xlsxNeedsQuotePrefix(txt) ? 2 : 1);
       const ref = `${_xlsxColLetters(cIdx)}${rowNum}`;
       return `<c r="${ref}" s="${styleIdx}" t="inlineStr"><is><t xml:space="preserve">${_xlsxXmlEscape(txt)}</t></is></c>`;
@@ -2813,7 +2891,7 @@ function buildSwitchXlsxBytes(xlsxPayload) {
     ['xl/worksheets/sheet1.xml', sheetXml],
   ]);
 }
-// ── END Switch Status XLSX 导出 ──────────────────────────────────────────────
+// -- END Switch Status XLSX Export --
 
 function downloadSwitchStatusXlsx() {
   if (!SWITCH_XLSX_PAYLOAD?.rows?.length) return;
@@ -2839,6 +2917,7 @@ function makeCtx(pfx) {
       : ['down', 'ber', 'signal', 'flap', 'temp'];
   let badge = null;
   let activeProbs = new Set(allProbs);
+  let showUnused = false;
   let showMode = 'problems';
   let scol = -1, sdir = 1;
 
@@ -2850,9 +2929,14 @@ function makeCtx(pfx) {
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
+    const unusedBtn = document.getElementById(`${pfx}-unused-btn`);
+    if (unusedBtn) {
+      unusedBtn.classList.toggle('active', showUnused);
+      unusedBtn.setAttribute('aria-pressed', showUnused ? 'true' : 'false');
+    }
     const showSel = document.getElementById(pfx + '-show-sel');
     if (showSel) {
-      if (activeProbs.size > 0) showSel.value = 'problems';
+      if (activeProbs.size > 0 || (showUnused && showMode === 'problems')) showSel.value = 'problems';
       else showSel.value = showMode === 'changes' ? 'changes' : 'all';
     }
     document.querySelectorAll('#' + pfx + '-topbar .bdg')
@@ -2864,6 +2948,7 @@ function makeCtx(pfx) {
   function saveSessionState() {
     sessionSet(sessionKey, JSON.stringify({
       probs: Array.from(activeProbs),
+      showUnused,
       showMode,
       badge,
     }));
@@ -2873,6 +2958,7 @@ function makeCtx(pfx) {
     const raw = sessionGet(sessionKey);
     if (!raw) {
       activeProbs = new Set(allProbs);
+      showUnused = false;
       showMode = 'problems';
       badge = null;
       syncToolbarUi();
@@ -2885,12 +2971,14 @@ function makeCtx(pfx) {
       }
       const validProbs = parsed.probs.filter(k => allProbs.includes(k));
       activeProbs = new Set(validProbs);
+      showUnused = Boolean(parsed.showUnused);
       showMode = activeProbs.size > 0
         ? 'problems'
-        : (parsed.showMode === 'changes' ? 'changes' : 'all');
+        : (parsed.showMode === 'changes' ? 'changes' : (parsed.showMode === 'problems' && showUnused ? 'problems' : 'all'));
       badge = ['chg', 'new', 'rm', 'same'].includes(parsed.badge) ? parsed.badge : null;
     } catch (_error) {
       activeProbs = new Set(allProbs);
+      showUnused = false;
       showMode = 'problems';
       badge = null;
     }
@@ -2908,7 +2996,19 @@ function makeCtx(pfx) {
     if (!allProbs.includes(probKey)) return;
     if (activeProbs.has(probKey)) activeProbs.delete(probKey);
     else activeProbs.add(probKey);
-    showMode = activeProbs.size > 0 ? 'problems' : 'all';
+    showMode = (activeProbs.size > 0 || showUnused) ? 'problems' : 'all';
+    saveSessionState();
+    syncToolbarUi();
+    applyFilters();
+  }
+
+  function toggleUnused() {
+    showUnused = !showUnused;
+    if (activeProbs.size > 0 || showUnused) {
+      if (showMode !== 'changes') showMode = 'problems';
+    } else if (showMode === 'problems') {
+      showMode = 'all';
+    }
     saveSessionState();
     syncToolbarUi();
     applyFilters();
@@ -2917,12 +3017,15 @@ function makeCtx(pfx) {
   function onShowSelectChange(mode) {
     if (mode === 'problems') {
       activeProbs = new Set(allProbs);
+      showUnused = false;
       showMode = 'problems';
     } else if (mode === 'changes') {
       activeProbs.clear();
+      showUnused = false;
       showMode = 'changes';
     } else {
       activeProbs.clear();
+      showUnused = true;
       showMode = 'all';
     }
     saveSessionState();
@@ -2938,10 +3041,24 @@ function makeCtx(pfx) {
     let vis = 0, total = 0;
     const devSearchBadgeHits = {};
     const devMatchingPorts = {};
-    const hasProbFilter = activeProbs.size > 0;
+    const devActualProbCount = {};
+    const hasProbFilter = activeProbs.size > 0 || (showUnused && showMode === 'problems');
 
     rows.forEach(tr => {
+      if (tr.classList?.contains('link-scope-warn')) return;
       const dev = tr.dataset.dev || '', port = tr.dataset.port || '';
+      const isUnused = tr.dataset.unused === '1';
+      const rowProbs = (tr.dataset.problems || '').split(' ').filter(Boolean);
+      if (pfx === 'ibl' && tr.dataset.unhealthy === '1' && !rowProbs.includes('unhealthy')) {
+        rowProbs.push('unhealthy');
+      }
+      if (!isUnused && (tr.dataset.hasProblem === '1' || rowProbs.length > 0)) {
+        devActualProbCount[dev] = (devActualProbCount[dev] || 0) + 1;
+      }
+      if (isUnused && !showUnused) {
+        tr.classList.add('hidden');
+        return;
+      }
       const cls = tr.className;
       const matchQ    = !q || dev.toLowerCase().includes(q) || port.toLowerCase().includes(q);
       const matchShow = showMode !== 'changes' ||
@@ -2956,15 +3073,11 @@ function makeCtx(pfx) {
       const baseOk = matchQ && matchShow && matchBadge;
       if (baseOk) devSearchBadgeHits[dev] = (devSearchBadgeHits[dev] || 0) + 1;
 
-      const rowProbs = (tr.dataset.problems || '').split(' ').filter(Boolean);
-      if (pfx === 'ibl' && tr.dataset.unhealthy === '1' && !rowProbs.includes('unhealthy')) {
-        rowProbs.push('unhealthy');
-      }
-      const matchProb = !hasProbFilter || rowProbs.some(k => activeProbs.has(k));
+      const matchProb = !hasProbFilter || (isUnused ? showUnused : rowProbs.some(k => activeProbs.has(k)));
       const ok = baseOk && matchProb;
 
       total++;
-      // 筛选严格只控制 hidden，与折叠状态 grp-hidden 完全解耦；x 统计所有匹配行。
+      // Filtering strictly controls .hidden, decoupled from collapse .grp-hidden.
       tr.classList.toggle('hidden', !ok);
       if (ok) {
         vis++;
@@ -2972,17 +3085,17 @@ function makeCtx(pfx) {
       }
     });
 
-    // B4: 通过搜索/徽章但无选中问题类别端口的设备保留绿色标题与“当前没有问题端口（共 N 个端口）”；
-    // 被搜索或徽章排除的设备照常隐藏，绝不误标绿色。
+    // B4 + R9: Green no-issue header ONLY when active problem filters are on AND device truly has 0 problem ports!
     tbody.querySelectorAll('tr.grp').forEach(g => {
       const dev = g.dataset.dev || '';
       const baseHits = devSearchBadgeHits[dev] || 0;
       const probHits = devMatchingPorts[dev] || 0;
+      const actualProbs = devActualProbCount[dev] || 0;
       const noIssueBadge = g.querySelector('.grp-no-issue-badge');
       if (probHits > 0) {
         g.classList.remove('hidden', 'grp-no-issue');
         noIssueBadge?.classList.add('hidden');
-      } else if (hasProbFilter && baseHits > 0) {
+      } else if (activeProbs.size > 0 && baseHits > 0 && actualProbs === 0) {
         g.classList.remove('hidden');
         g.classList.add('grp-no-issue');
         noIssueBadge?.classList.remove('hidden');
@@ -3004,7 +3117,7 @@ function makeCtx(pfx) {
     const rowInfo = document.getElementById(pfx + '-row-info');
     if (rowInfo) {
       rowInfo.innerHTML =
-        `<span class="row-vis">${vis}</span> / <span class="row-total">${total}</span> 端口`;
+        `<span class="row-vis">${vis}</span> / <span class="row-total">${total}</span> ports`;
     }
   }
 
@@ -3118,10 +3231,12 @@ function makeCtx(pfx) {
 
   function initCollapse() {
     document.querySelectorAll('#' + pfx + '-tbody tr.grp').forEach(g => {
+      if (g.dataset.collapseBound === '1') return;
+      g.dataset.collapseBound = '1';
       g.addEventListener('click', () => {
         const dev = g.dataset.dev;
         const col = g.classList.toggle('collapsed');
-        // 收起严格只控制 grp-hidden，不修改筛选 hidden，确保计数与导出完全独立。
+        // Collapse strictly toggles grp-hidden, decoupled from filter hidden.
         document.querySelectorAll(
           '#' + pfx + '-tbody tr[data-dev="' + CSS.escape(dev) + '"]:not(.grp)'
         ).forEach(r => {
@@ -3132,7 +3247,7 @@ function makeCtx(pfx) {
   }
 
   return {
-    filterBadge, toggleProblem, onShowSelectChange, applyFilters, srt: doSort,
+    filterBadge, toggleProblem, toggleUnused, onShowSelectChange, applyFilters, srt: doSort,
     downloadCsv, initCollapse, restoreSort, restoreSessionState,
   };
 }
@@ -3157,7 +3272,7 @@ function restoreSortState() {
   nvl.restoreSort(state.nvl);
 }
 
-// ── 列排序入口（被 thead onclick="srt(this,N)" 调用）─────────────────────────
+// -- Column sort entry (called by thead onclick="srt(this,N)") --
 function srt(th, col) {
   const panel = th.closest('.panel');
   if (panel && panel.id === 'panel-ibl') ibl.srt(th, col);
@@ -3165,15 +3280,15 @@ function srt(th, col) {
   else spx.srt(th, col);
 }
 
-// ── 所有列表表头拖拽调整列宽 ────────────────────────────────────────────────
-function initColumnResize() {
-  document.querySelectorAll(
+// -- Drag-to-resize column headers across all tables --
+function initColumnResize(scopeRoot = document) {
+  scopeRoot.querySelectorAll(
     '.lst-tbl tr.lst-repeat-head th, .link-tbl thead th, .topo-tbl thead tr:first-child th'
   ).forEach(th => {
     if (th.querySelector(':scope > .col-resizer')) return;
     const handle = document.createElement('span');
     handle.className = 'col-resizer';
-    handle.title = '拖动调整列宽；双击恢复自动宽度';
+    handle.title = 'Drag to resize column; double-click to reset auto width';
     th.appendChild(handle);
 
     handle.addEventListener('mousedown', event => {
@@ -3212,34 +3327,73 @@ function initColumnResize() {
   });
 }
 
-// ── 初始化 ────────────────────────────────────────────────────────────────────
+function ensurePanelReady(name) {
+  if (_initializedPanels.has(name)) return;
+  _initializedPanels.add(name);
+  const panel = document.getElementById('panel-' + name);
+  if (!panel) return;
+  convertDisplayedTimes(panel);
+  initColumnResize(panel);
+  if (name === 'eth') {
+    initSwitchStatus();
+  } else if (name === 'ztp') {
+    initZtpStatusFilter();
+    const sortSt = readSortState().ztp;
+    if (sortSt && Number.isInteger(sortSt.column) && sortSt.column >= 0
+        && ['text', 'ip', 'status', 'number'].includes(sortSt.kind)
+        && ['ascending', 'descending'].includes(sortSt.direction)) {
+      const hdr = document.getElementById('ztp-tbl')?.tHead?.rows[0]?.cells[sortSt.column];
+      if (hdr?.dataset.sortKind === sortSt.kind) sortZtpStatus(sortSt.column, sortSt.kind, sortSt.direction, false);
+    }
+  } else if (name === 'spx' || name === 'ibl' || name === 'nvl') {
+    hydrateDeferredTbody(document.getElementById(name + '-tbody'));
+    const ctx = name === 'spx' ? spx : (name === 'ibl' ? ibl : nvl);
+    ctx.initCollapse();
+    ctx.restoreSort(readSortState()[name]);
+    ctx.restoreSessionState();
+    ctx.applyFilters();
+  } else if (name === 'etop') {
+    filterTopology('etop-topo');
+  } else if (name === 'itop') {
+    filterTopology('itop-topo');
+  }
+  const savedCollapse = loadCollapseState();
+  panel.querySelectorAll(COLLAPSE_TOGGLE_SELECTOR).forEach(el => {
+    const key = collapseStateKey(el);
+    if (key && savedCollapse[key] && !isCollapseElementClosed(el)) el.click();
+  });
+}
+
+let _collapseListenersBound = false;
+function bindGlobalCollapseListeners() {
+  if (_collapseListenersBound) return;
+  _collapseListenersBound = true;
+  const remember = event => {
+    const element = event.target.closest?.(COLLAPSE_TOGGLE_SELECTOR);
+    if (element) window.setTimeout(() => saveCollapseElement(element), 0);
+  };
+  document.addEventListener('click', remember);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') remember(event);
+  });
+}
+
+// -- Initialization --
+convertDisplayedTimes();
+bindGlobalCollapseListeners();
 initAutoRefresh();
-initSwitchStatus();
-initZtpStatusFilter();
+ensurePanelReady(activeTabName());
+restoreSortState();
+_fetchPageHeadSig().then(sig => { _initialPageHeadSig = sig; });
 refreshZtpMonitorControl();
 refreshSwitchCollectionControl();
 refreshYamlBackupControl();
 refreshContinuousCollectionControl();
 refreshContinuousBackupControl();
 refreshManualZtpControl();
-convertDisplayedTimes();
 document.querySelectorAll('iframe').forEach(frame => {
   frame.addEventListener('load', () => {
     try { convertDisplayedTimes(frame.contentDocument?.body); }
     catch (_error) { /* a future cross-origin diagram remains isolated */ }
   });
 });
-initColumnResize();
-spx.initCollapse();
-ibl.initCollapse();
-nvl.initCollapse();
-initCollapsePersistence();
-restoreSortState();
-spx.restoreSessionState();
-ibl.restoreSessionState();
-nvl.restoreSessionState();
-spx.applyFilters();
-ibl.applyFilters();
-nvl.applyFilters();
-filterTopology('etop-topo');
-filterTopology('itop-topo');

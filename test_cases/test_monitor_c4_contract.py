@@ -357,7 +357,7 @@ class MonitorC4ParserContracts(unittest.TestCase):
                     for render in (self.page.render_sw_list_row,):
                         text = render(parsed)
                         if not up:
-                            self.assertIn("Down接口", text)
+                            self.assertIn("Down ports", text)
                             self.assertNotIn("Admin up / Oper down", text)
         eth = self.page.parse_info_file("public-switch.example.test", info_text("ETH",
             interfaces="swp1s0 down down 400G 9216 swp\nswp2s0 up down 400G 9216 swp\n"))
@@ -426,7 +426,7 @@ class MonitorC4ParserContracts(unittest.TestCase):
                 self.assertEqual((1, 0), (stats["changed"], stats["same"]))
                 self.assertEqual(3, head.count('class="diff-sub"'))
                 self.assertIn("Signal", head)
-                self.assertIn("Link↓", head)
+                self.assertIn("Link-Dn", head)
                 self.assertIn("QP1", head)
                 self.assertIn('colspan="11"', body)
                 self.assertIn('class="r-chg"', body)

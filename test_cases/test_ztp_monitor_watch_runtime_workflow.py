@@ -341,8 +341,8 @@ class MonitorWatchRuntimeWorkflowTests(unittest.TestCase):
         }
         rendered = self._build_html(status)
         self.assertIn('id="ztp-watch-unhealthy-banner"', rendered)
-        self.assertIn("页面显示的是上次成功结果", rendered)
-        self.assertIn("可能已过期", rendered)
+        self.assertIn("showing last successful snapshot", rendered)
+        self.assertIn("may be stale", rendered)
         self.assertIn("runtime-transport", rendered)
         self.assertIn("temporary &lt;transport&gt; failure", rendered)
         self.assertNotIn("temporary <transport> failure", rendered)
@@ -407,7 +407,7 @@ class MonitorWatchRuntimeWorkflowTests(unittest.TestCase):
             loaded["devices"] = []
             rendered = self._build_html(loaded)
             self.assertIn('id="ztp-watch-unhealthy-banner"', rendered)
-            self.assertIn("页面显示的是上次成功结果", rendered)
+            self.assertIn("showing last successful snapshot", rendered)
             self.assertIn("temporary &lt;transport&gt; failure", rendered)
             for field, value in (("project", "other-site"), ("scope", "air")):
                 with self.subTest(mismatched_sidecar=field):

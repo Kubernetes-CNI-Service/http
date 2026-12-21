@@ -297,7 +297,7 @@ class MiniTargetProducerWorkflowTests(unittest.TestCase):
         self.assertNotIn(UFM_RUNTIME, parsed.ztp)
         if runtime:
             self.assertIn(UFM_RUNTIME, document)
-            self.assertIn("不计入主 ZTP 进度", document)
+            self.assertIn("Excluded from Main ZTP Progress", document)
         self.assertTrue(stat.S_ISREG(page.lstat().st_mode))
         self.assertFalse(list(html_dir.glob(".monitor.html.*")))
         for path, before in self.before.items():

@@ -856,13 +856,13 @@ class V3122DocsAndRealEnvironmentContractsTests(unittest.TestCase):
         self.assertIn('id="architecture-flow-diagram"', index_text)
 
         for badge in (
-            "模板底座",
-            "项目输入",
-            "核心中枢 11-load.py",
-            "生成与发布产物",
-            "ZTP与Bringup开局",
-            "三网与UFM监控核线",
-            "Day-2增量运维与封存卸载",
+            "Template Base",
+            "Project Inputs",
+            "Core Hub 11-load.py",
+            "Generated Artifacts",
+            "ZTP &amp; Bringup",
+            "Fabric &amp; UFM Monitor",
+            "Day-2 Ops &amp; Teardown",
         ):
             with self.subTest(badge=badge):
                 self.assertIn(badge, index_text)

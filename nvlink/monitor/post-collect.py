@@ -1040,20 +1040,8 @@ def _resolve_project_and_status_dir(
     if explicit_project is not None:
         proj = explicit_project.expanduser().resolve()
         return proj, _resolve_project_nvsw_status_dir(proj)
-    if OUTPUT_DIR.is_dir():
-        resolved_out = OUTPUT_DIR.resolve()
-        if resolved_out.name == "99-output-p2p":
-            candidate_proj = resolved_out.parent
-            if (
-                (candidate_proj / "99-output-monitor").is_dir()
-                or candidate_proj.parent.name == "DAY0-Prepare"
-                or NVSW_STATUS_LINK.is_dir()
-                or STATUS_LINK.is_dir()
-                or LEGACY_STATUS_LINK.is_dir()
-            ):
-                return candidate_proj, _resolve_project_nvsw_status_dir(candidate_proj)
-    if archive is not None:
-        resolved_arch = archive.resolve()
+    resolved_arch = archive.expanduser().resolve() if archive is not None else None
+    if resolved_arch is not None:
         if (
             len(resolved_arch.parents) >= 4
             and resolved_arch.parent.name == "nvsw-info"
@@ -1062,19 +1050,54 @@ def _resolve_project_and_status_dir(
         ):
             candidate_proj = resolved_arch.parents[3]
             return candidate_proj, _resolve_project_nvsw_status_dir(candidate_proj)
+
+    def _archive_belongs_to_active(cand: Path) -> bool:
+        if resolved_arch is None:
+            return True
+        try:
+            resolved_arch.relative_to(cand.resolve())
+            return True
+        except ValueError:
+            pass
+        nvsw_info_link = Path(__file__).resolve().parent / "nvsw-info"
+        if nvsw_info_link.is_dir():
+            try:
+                resolved_arch.relative_to(nvsw_info_link.resolve())
+                return True
+            except ValueError:
+                pass
+        return False
+
+    if OUTPUT_DIR.is_dir():
+        resolved_out = OUTPUT_DIR.resolve()
+        if resolved_out.name == "99-output-p2p":
+            candidate_proj = resolved_out.parent
+            if _archive_belongs_to_active(candidate_proj) and (
+                (candidate_proj / "99-output-monitor").is_dir()
+                or candidate_proj.parent.name == "DAY0-Prepare"
+                or NVSW_STATUS_LINK.is_dir()
+                or STATUS_LINK.is_dir()
+                or LEGACY_STATUS_LINK.is_dir()
+            ):
+                return candidate_proj, _resolve_project_nvsw_status_dir(candidate_proj)
     if STATUS_LINK.is_dir():
         resolved_status = STATUS_LINK.resolve()
         if len(resolved_status.parents) >= 3 and resolved_status.parents[1].name == "99-output-monitor":
-            return resolved_status.parents[2], ensure_status_dir(resolved_status)
+            cand = resolved_status.parents[2]
+            if _archive_belongs_to_active(cand):
+                return cand, ensure_status_dir(resolved_status)
     if LEGACY_STATUS_LINK.is_dir():
         resolved_legacy = LEGACY_STATUS_LINK.resolve()
         if len(resolved_legacy.parents) >= 3 and resolved_legacy.parents[1].name == "99-output-monitor":
             candidate_proj = resolved_legacy.parents[2]
-            if (candidate_proj / "99-output-monitor/nvlink/nvsw-status").is_dir():
-                return candidate_proj, ensure_status_dir(
-                    candidate_proj / "99-output-monitor/nvlink/nvsw-status"
-                )
-            return candidate_proj, ensure_status_dir(resolved_legacy)
+            if _archive_belongs_to_active(candidate_proj):
+                if (candidate_proj / "99-output-monitor/nvlink/nvsw-status").is_dir():
+                    return candidate_proj, ensure_status_dir(
+                        candidate_proj / "99-output-monitor/nvlink/nvsw-status"
+                    )
+                return candidate_proj, ensure_status_dir(resolved_legacy)
+    if resolved_arch is not None:
+        return None, ensure_status_dir(resolved_arch.parent / "nvsw-status")
     return None, None
 
 
@@ -1299,6 +1322,7 @@ def _publish_nvl_point_b(
     if status_dir.name == "nvsw-status":
         legacy_dir = status_dir.parent / "nvl-status"
         if legacy_dir.is_dir() and not legacy_dir.is_symlink():
+            ensure_status_dir(legacy_dir)
             _atomic_write_json(legacy_dir / per_run_receipt.name, record, mode=0o640)
             _atomic_write_json(legacy_dir / "latest-b.json", record, mode=0o640)
             _rotate_status_archive(legacy_dir)

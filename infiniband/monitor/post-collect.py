@@ -1584,11 +1584,17 @@ def _execute_ib_round(
                     devices_csv_path=project / "02-devices_config.csv",
                 )
                 snap = ext_res.snapshot
+                diag_codes = [f"L{d.lineno}:{d.reason}" for d in snap.diagnostics[:20]]
                 aliases_info = {
                     "path": str(ext_res.aliases_path) if snap.state != "missing" else None,
                     "sha256": snap.sha256 or "",
                     "all_verified": ext_res.all_verified,
                 }
+                if diag_codes:
+                    aliases_info["diagnostic_codes"] = diag_codes
+                if not ext_res.all_verified:
+                    extra_reasons = list(ext_res.diagnostics[:10]) + diag_codes
+                    log(f"[AUTOALIAS] WARN: 04-device-aliases.csv verification failed ({', '.join(extra_reasons) or 'unverified'})")
             except ImportError:
                 if aliases_file is not None and aliases_file.is_file():
                     try:

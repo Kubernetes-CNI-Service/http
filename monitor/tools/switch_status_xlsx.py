@@ -23,30 +23,30 @@ import zipfile
 SHEET_NAME = "Switch Status"
 
 SWITCH_STATUS_21_COLUMNS: tuple[str, ...] = (
-    "主机名",
+    "Hostname",
     "SN",
-    "型号",
-    "SW 版本",
-    "BIOS 版本",
-    "SSD 版本",
-    "ASIC 版本",
-    "ASIC 温度",
-    "PSU 温度",
+    "Model",
+    "SW Version",
+    "BIOS Version",
+    "SSD Version",
+    "ASIC Version",
+    "ASIC Temp",
+    "PSU Temp",
     "PSU",
     "FAN",
     "CPU Use",
     "Disk Use",
     "Mem Use",
     "NTP Sync",
-    "接口",
+    "Interfaces",
     "BGP",
-    "EVPN/MLAG Bond",
-    "健康",
+    "HA",
+    "Health",
     "Uptime",
-    "采集",
+    "Collection",
 )
 
-DEFAULT_XLSX_HEADERS: tuple[str, ...] = ("分类", *SWITCH_STATUS_21_COLUMNS)
+DEFAULT_XLSX_HEADERS: tuple[str, ...] = ("Category", *SWITCH_STATUS_21_COLUMNS)
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
@@ -104,7 +104,7 @@ def build_switch_xlsx_filename(scope: str, gen_time_slug: str) -> str:
 
 def _plain_temperature_text(details: list[dict], values: list[float]) -> str:
     sensors = details or [{"current": v} for v in values]
-    return "/".join(f"{float(s['current']):.0f}°C" for s in sensors) if sensors else "—"
+    return "/".join(f"{float(s['current']):.0f}C" for s in sensors) if sensors else "-"
 
 
 def _plain_component_summary(sw: dict, comp_type: str) -> str:
@@ -112,10 +112,10 @@ def _plain_component_summary(sw: dict, comp_type: str) -> str:
     fail_cnt = int(sw.get(f"{comp_type}_fail", 0) or 0)
     total = ok_cnt + fail_cnt
     if not total:
-        return "—"
+        return "-"
     text = f"{ok_cnt}/{total}"
     if fail_cnt:
-        text += f" ({fail_cnt}↓)"
+        text += f" ({fail_cnt} down)"
         failed_names = [
             f"{comp.get('name')} ({str(comp.get('state')).casefold()})"
             for comp in (sw.get("inventory_components") or [])
@@ -131,7 +131,7 @@ def _plain_component_summary(sw: dict, comp_type: str) -> str:
 
 def _plain_disk_text(disk_use: object) -> str:
     if not isinstance(disk_use, dict) or not disk_use:
-        return "—"
+        return "-"
     paths = sorted(disk_use, key=lambda p: (p != "/", p.count("/"), _nat_parts(p)))
     return "  ".join(f"{{ {p}: {float(disk_use[p]):.0f}% }}" for p in paths)
 
@@ -141,15 +141,27 @@ def _plain_bgp_text(sw: dict) -> str:
         return "N/A"
     total = int(sw.get("bgp_total") or 0)
     if not total:
-        return "—"
+        return "-"
     est = int(sw.get("bgp_established") or 0)
     down = max(0, total - est)
-    return f"{est}/{total} ({down}↓)" if down else f"{est}/{total}"
+    return f"{est}/{total} ({down} down)" if down else f"{est}/{total}"
+
+
+def _normalize_ufm_ha_text(raw: object) -> str:
+    txt = str(raw or "").strip()
+    if not txt or txt in {"未就绪", "Not Ready", "-"}:
+        return "Not Ready"
+    for zh, en in (("不在集群", "Not in Cluster"), ("离线", "Offline"), ("主", "Primary"), ("备", "Standby"), ("在线", "Online")):
+        txt = txt.replace(zh, en)
+    return txt.replace(" · ", " | ").replace("—", "-")
 
 
 def _plain_bond_text(sw: dict) -> str:
     if sw.get("device_kind") == "ufm":
-        return f"HA: {sw.get('ha_summary') or '未就绪'}"
+        return _normalize_ufm_ha_text(sw.get("ha_summary"))
+    if sw.get("sw_type") == "NVL":
+        val = str(sw.get("nmx_status") or "-").replace("—", "-").strip() or "-"
+        return f"NMX: {val}" if val in {"Yes", "No"} else "-"
     if sw.get("sw_type") != "ETH":
         return "N/A"
     parts = [
@@ -157,7 +169,21 @@ def _plain_bond_text(sw: dict) -> str:
         for prefix, label in (("evpn", "EVPN"), ("mlag", "MLAG"))
         if int(sw.get(f"{prefix}_bond_total") or 0)
     ]
-    return " / ".join(parts) if parts else "—"
+    return " / ".join(parts) if parts else "-"
+
+
+_BUILTIN_REASON_MAP = {
+    "本批次未返回采集文件": "No snapshot returned in current batch",
+    "本批次未返回 UFM 采集文件": "No UFM snapshot returned in current batch",
+    "本轮未返回采集数据": "No snapshot returned in current round",
+    "本轮未选中采集且记录期内尚无成功采集": "Not selected in current round; no prior successful snapshot",
+    "本轮未选中采集；保留上次离线记录": "Not selected in current round; keeping last offline state",
+}
+
+
+def _norm_reason(raw: object, default: str) -> str:
+    txt = str(raw or "").strip() or default
+    return _BUILTIN_REASON_MAP.get(txt, txt).replace("—", "-").replace("；", "; ").replace("：", ": ")
 
 
 def format_switch_xlsx_row(
@@ -175,48 +201,61 @@ def format_switch_xlsx_row(
     )
     h = str(sw.get("health") or "").lower()
     is_missing = h == "missing" and avail != "Offline"
-    hostname = str(sw.get("hostname") or "—")
-    serial = str(sw.get("serial") or "—")
-    uptime = str(sw.get("uptime") or "—")
-    c_time = str(sw.get("collect_time") or sw.get("collection_attempt_time") or "—")
+    hostname = str(sw.get("hostname") or "-").replace("—", "-")
+    serial = str(sw.get("serial") or "-").replace("—", "-")
+    uptime = str(sw.get("uptime") or "-").replace("—", "-")
+    c_time = str(sw.get("collect_time") or sw.get("collection_attempt_time") or "-").replace("—", "-")
 
     if avail == "Offline":
         health_text = "Offline"
-        last_disp = str(sw.get("last_success_display") or sw.get("collect_time") or "—")
+        last_disp = str(sw.get("last_success_display") or sw.get("collect_time") or "-").replace("—", "-")
         elapsed_raw = str(sw.get("offline_elapsed_text") or "").strip()
-        elapsed_part = f"（已过 {elapsed_raw}）" if elapsed_raw else ""
-        reason_disp = str(sw.get("collection_error") or "本轮未返回采集数据")
-        collect_text = f"Offline · 上次成功 {last_disp}{elapsed_part}（旧数据；本轮未采得：{reason_disp}）"
+        elapsed_part = f" ({elapsed_raw} ago)" if elapsed_raw else ""
+        reason_disp = _norm_reason(sw.get("collection_error"), "No snapshot returned in current round")
+        collect_text = f"Offline | Last OK {last_disp}{elapsed_part} (Cached; missed: {reason_disp})"
     elif is_missing:
         health_text = "MISSING" if sw.get("sw_type") == "UFM" else "NOT OK"
         attempted = bool(sw.get("collection_attempted", True))
-        reason_disp = str(sw.get("collection_error") or "本批次未返回采集文件")
-        collect_text = f"{'失败' if attempted else '未发起'} · {c_time}（MISSING：{reason_disp}）"
+        reason_disp = _norm_reason(sw.get("collection_error"), "No snapshot returned in current batch")
+        collect_text = f"{'Failed' if attempted else 'Not Started'} | {c_time} (MISSING: {reason_disp})"
     else:
         health_text = (
             (h.upper() if h else "N/A") if sw.get("sw_type") == "UFM"
             else ("OK" if h == "ok" else "NOT OK")
         )
-        collect_text = f"成功 · {c_time}"
+        collect_text = f"OK | {c_time}"
 
     if is_missing:
         return [
             category_label, hostname, serial,
-            *(["—"] * 16),
+            *(["-"] * 16),
             health_text, uptime, collect_text,
         ]
 
     if sw.get("interfaces_total"):
         up = int(sw.get("interfaces_up") or 0)
         total = int(sw.get("interfaces_total") or 0)
-        downs = list(sw.get("interfaces_down") or [])
-        down_count = int(sw.get("interfaces_down_count", len(downs)) or 0)
+        downs = list(sw.get("interfaces_down_all") or sw.get("interfaces_down") or [])
+        raw_down_cnt = int(sw.get("interfaces_down_count", len(downs)) or 0)
         planned = planned_ports_fn(sw, family, plans)[0] if planned_ports_fn is not None else None
-        if_text = f"{up}/{'—' if planned is None else planned}/{total}"
+        skey = str(sw.get("hostname") or "").strip().rstrip(".").split(".", 1)[0].casefold()
+        plan_ports_map = ((plans or {}).get(family) or {}).get("ports") if isinstance(plans, dict) and family in {"eth", "ib"} else None
+        raw_dev_plan = plan_ports_map.get(skey) if isinstance(plan_ports_map, dict) else None
+        dev_plan_set = set(raw_dev_plan) if raw_dev_plan else None
+        if dev_plan_set and planned is not None and len(downs) == raw_down_cnt:
+            down_count = sum(1 for p in downs if str(p).split()[0].strip().casefold() in dev_plan_set)
+        elif dev_plan_set and planned is not None:
+            down_count = max(
+                sum(1 for p in downs if str(p).split()[0].strip().casefold() in dev_plan_set),
+                max(0, int(planned) - up),
+            )
+        else:
+            down_count = raw_down_cnt
+        if_text = f"{up}/{'-' if planned is None else planned}/{total}"
         if down_count:
-            if_text += f" ({down_count}↓)"
+            if_text += f" ({down_count} down)"
     else:
-        if_text = "—"
+        if_text = "-"
 
     cpu_val = sw.get("cpu_use")
     mem_val = sw.get("mem_use")
@@ -225,19 +264,19 @@ def format_switch_xlsx_row(
         category_label,
         hostname,
         serial,
-        str(sw.get("model") or sw.get("system_type") or "—"),
-        str(sw.get("version") or "—"),
-        str(sw.get("bios_version") or "—"),
-        str(sw.get("ssd_version") or "—"),
-        str(sw.get("asic_version") or "—"),
+        str(sw.get("model") or sw.get("system_type") or "-").replace("—", "-"),
+        str(sw.get("version") or "-").replace("—", "-"),
+        str(sw.get("bios_version") or "-").replace("—", "-"),
+        str(sw.get("ssd_version") or "-").replace("—", "-").replace("×", "x"),
+        str(sw.get("asic_version") or "-").replace("—", "-").replace("×", "x"),
         _plain_temperature_text(sw.get("asic_temperature_details", []), sw.get("asic_temperatures", [])),
         _plain_temperature_text(sw.get("psu_temperature_details", []), sw.get("psu_temperatures", [])),
         _plain_component_summary(sw, "psu"),
         _plain_component_summary(sw, "fan"),
-        f"{float(cpu_val):.0f}%" if cpu_val is not None else "—",
+        f"{float(cpu_val):.0f}%" if cpu_val is not None else "-",
         _plain_disk_text(sw.get("disk_use", {})),
-        f"{float(mem_val):.0f}%" if mem_val is not None else "—",
-        "Yes" if ntp_val is True else ("No" if ntp_val is False else "—"),
+        f"{float(mem_val):.0f}%" if mem_val is not None else "-",
+        "Yes" if ntp_val is True else ("No" if ntp_val is False else "-"),
         if_text,
         _plain_bgp_text(sw),
         _plain_bond_text(sw),
@@ -293,7 +332,7 @@ def build_switch_xlsx_bytes(
     for raw_row in rows:
         cells = [sanitize_xlsx_text(val) for val in raw_row]
         if len(cells) < col_count:
-            cells.extend(["—"] * (col_count - len(cells)))
+            cells.extend(["-"] * (col_count - len(cells)))
         elif len(cells) > col_count:
             cells = cells[:col_count]
         normalized_rows.append(cells)
@@ -308,7 +347,7 @@ def build_switch_xlsx_bytes(
         is_header = row_num == 1
         cell_xml_parts: list[str] = []
         for col_idx, raw_val in enumerate(row_values):
-            text_val = raw_val if raw_val != "" else ("—" if not is_header else "")
+            text_val = raw_val if raw_val != "" else ("-" if not is_header else "")
             if is_header:
                 style_idx = 0
             elif requires_quote_prefix(text_val):

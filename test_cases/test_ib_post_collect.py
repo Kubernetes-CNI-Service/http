@@ -345,12 +345,13 @@ class IbPagePartialNoticeTest(unittest.TestCase):
         return tab, self.page.render_topology_panel(tab, "itop", "InfiniBand")
 
     def test_a_timed_out_run_shows_the_suffix_after_the_original_text_in_orange(self):
+        exp_sfx = " (Timed out, partial output)"
         for rc in ("124", "137"):
             with self.subTest(rc=rc):
                 tab, html = self.publish(rc, PARTIAL_NOTICE)
-                self.assertEqual(f"UFM ufm01 · ibdiagnet · run-id {RUN_ID}{PAGE_SUFFIX}", tab["collection"])
-                self.assertRegex(html, re.escape(f"采集：<strong>UFM ufm01 · ibdiagnet · run-id {RUN_ID}")
-                                 + r"(?:</strong>)?\s*<span class=\"i-warn\">" + re.escape(PAGE_SUFFIX) + "</span>")
+                self.assertEqual(f"UFM ufm01 | ibdiagnet | run-id {RUN_ID}{exp_sfx}", tab["collection"])
+                self.assertRegex(html, re.escape(f"Collection: <strong>UFM ufm01 | ibdiagnet | run-id {RUN_ID}")
+                                 + r"(?:</strong>)?<span class=\"i-warn\">" + re.escape(exp_sfx) + "</span>")
         # the existing warning colour: .i-warn is orange (#e67e22)
         self.assertRegex((ROOT / "monitor/templates/monitor_styles.css").read_text(encoding="utf-8"),
                          r"\.i-warn \{ color: #e67e22;")
@@ -360,8 +361,8 @@ class IbPagePartialNoticeTest(unittest.TestCase):
         for rc, reason in (("0", ""), ("1", ""), ("124", ""), ("137", "")):
             with self.subTest(rc=rc, reason=reason):
                 tab, html = self.publish(rc, reason)
-                self.assertEqual(f"UFM ufm01 · ibdiagnet · run-id {RUN_ID}", tab["collection"])
-                self.assertNotIn(PAGE_SUFFIX, html)
+                self.assertEqual(f"UFM ufm01 | ibdiagnet | run-id {RUN_ID}", tab["collection"])
+                self.assertNotIn("timed out, partial output", html)
 
     def test_the_reason_is_not_markup_and_a_receipt_for_other_bytes_shows_nothing(self):
         tab, html = self.publish("124", "<script>alert(1)</script>")
@@ -552,7 +553,7 @@ sys.setprofile(observe)
                     self.assertIn('"eth-b-one":"swp17"', (output / "fabric-blue-lldpq.dot").read_text())
                 else:
                     why = {"bad-zip": r"(?i:zip)", "bad-inventory": r"inventory section",
-                           "02-port-mapping.log": r"(?:port map|02-port-mapping\.log)", "02-devices_config.csv": r"未找到.*DOT"}
+                           "02-port-mapping.log": r"(?:port map|02-port-mapping\.log)", "02-devices_config.csv": r"DOT.*not found"}
                     self.assertRegex(first_log, r"\[PLAN-ETH\][^\n]*" + why.get(d23, re.escape(d23)))
                 if d23 in ("intact", "air-template-no-oob.json", "lldpq-template.dot"):
                     # ETH-only omissions must not block IB publication.
@@ -566,13 +567,13 @@ sys.setprofile(observe)
                     # device CSV neither family has any selected devices.
                     self.assertEqual([], list(output.iterdir()), first_log)
                     reason = {"bad-zip": r"(?i:zip)", "bad-inventory": r"inventory section",
-                              "02-devices_config.csv": r"未找到.*CVT"}
+                              "02-devices_config.csv": r"CVT.*not found"}
                     self.assertRegex(first_log, r"\[PLAN-IB\][^\n]*" + reason.get(d23, re.escape(d23)))
                 return
             if d24 == "no-load-lock":
                 self.assertFalse(os.path.lexists(lock), "the page must not create a deployment lock before load")
                 self.assertEqual([], list(output.iterdir()))
-                self.assertIn("部署锁不存在（本项目尚未 load），本次不生成", first_log)
+                self.assertIn("Deployment lock absent (project not yet loaded); skipped generation", first_log)
                 return
             if d24 == "read-lock":
                 self.assertTrue(cvt.is_file() and proof.is_file())
@@ -591,7 +592,7 @@ sys.setprofile(observe)
                 (monitor / "99-output-p2p").unlink()
                 (monitor / "99-output-p2p").symlink_to(other)
                 refresh()
-                self.assertIn("不属于当前项目", (root / "read-lock-reason").read_text())
+                self.assertIn("does not belong to active project", (root / "read-lock-reason").read_text())
                 self.assertEqual(before, {p.name: p.read_bytes() for p in other.iterdir()})
                 return
             self.assertTrue(cvt.is_file() and proof.is_file(),
@@ -603,7 +604,7 @@ sys.setprofile(observe)
 
             if d24 == "missing-openpyxl":
                 self.assertRegex(first_log, r"\[ETH-DOT\] 未生成：[^\n]*openpyxl")
-                self.assertRegex(first_log, r"\[PLAN-ETH\][^\n]*本次未生成：[^\n]*openpyxl")
+                self.assertRegex(first_log, r"\[PLAN-ETH\][^\n]*skipped conversion: [^\n]*openpyxl")
                 self.assertEqual(record["cvt_sha256"], hashlib.sha256(cvt.read_bytes()).hexdigest())
                 for suffix in ("-lldpq.dot", "-description-intent.json", "-splitter-profiles.json"):
                     self.assertFalse(any(output.glob("*" + suffix)), "ETH must leave its missing product absent")
@@ -817,8 +818,8 @@ sys.setprofile(observe)
             self.assertEqual(0, tab["counts"]["Missing"] + tab["counts"]["Miswired"] + tab["counts"]["Undefined"])
             self.assertEqual("PASS", tab["result"])
             # Owner 2026-10-22: the IB Link Validation page names the run, the UFM and whether it degraded.
-            self.assertEqual(f"UFM ufm01 · ibdiagnet · run-id {RUN_ID}", tab["collection"])
-            self.assertIn(f"采集：<strong>UFM ufm01 · ibdiagnet · run-id {RUN_ID}</strong>",
+            self.assertEqual(f"UFM ufm01 | ibdiagnet | run-id {RUN_ID}", tab["collection"])
+            self.assertIn(f"Collection: <strong>UFM ufm01 | ibdiagnet | run-id {RUN_ID}</strong>",
                           page.render_topology_panel(tab, "itop", "InfiniBand"))
             receipt_path = output / report_name.replace(".xlsx", ".receipt.json")
             receipt = json.loads(receipt_path.read_text())

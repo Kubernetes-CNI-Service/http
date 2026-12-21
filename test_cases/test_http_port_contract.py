@@ -85,8 +85,8 @@ class HttpPortDirectTests(unittest.TestCase):
             cgi.main()
         payload, status = respond.call_args.args
         self.assertEqual("409 Conflict", status)
-        native = payload["error"].split("Native/systemd 执行 ", 1)[1].split(
-            "；Docker/Supervisor", 1
+        native = payload["error"].split("on Native/systemd run ", 1)[1].split(
+            "; on Docker/Supervisor", 1
         )[0]
         argv = shlex.split(native)
         self.assertEqual(

@@ -424,7 +424,7 @@ class WT3D2Bug04AndBug08Tests(unittest.TestCase):
 
         row_html = self.page.render_sw_list_row(parsed, "eth")
         self.assertIn('<span class="i-warn">1/3</span>', row_html)
-        self.assertIn("(2↓)", row_html)
+        self.assertIn("(2 down)", row_html)
 
         # Mutation flip check (.15 §2.3): disabling _parse_dash_columns MUST fail to count
         # blank-Hostname Down neighbors (confirming fixed-width slicing is load-bearing).
@@ -1324,15 +1324,15 @@ class WT3D2FrontendControlErrorTests(unittest.TestCase):
         # Required C218 + F19 guidance strings inside formatControlError
         helper_block = html[helper_idx : html.index("\n}\n", helper_idx) + 3]
         self.assertIn("error instanceof TypeError", helper_block)
-        self.assertIn("HTTP 响应未完整到达，提交结果未知", helper_block)
+        self.assertIn("HTTP response was interrupted and submission status is unknown", helper_block)
         self.assertIn(
             "invalid Host header|same-origin POST is required|cross-site control request rejected",
             helper_block,
         )
         self.assertIn("['127.0.0.1', 'localhost', '[::1]']", helper_block)
-        self.assertIn("普通 SSH -L 支持字面 127.0.0.1 和任意合法本机端口", helper_block)
-        self.assertIn("Host/Origin 必须是同一个本机地址/端口", helper_block)
-        self.assertIn("localhost、IPv6 或其它 127 地址不在该入口范围", helper_block)
+        self.assertIn("Plain SSH -L supports literal 127.0.0.1 and any valid local port", helper_block)
+        self.assertIn("Host/Origin match that exact local address/port", helper_block)
+        self.assertIn("localhost, IPv6, or other 127.x addresses are excluded", helper_block)
 
         # Verify all 10 required functions (11 catch alert sites, since confirmManualPreview has 2)
         expected_alert_counts = (
@@ -1399,20 +1399,20 @@ console.log(JSON.stringify(out));
             check=True,
         )
         results = json.loads(proc.stdout)
-        self.assertIn("HTTP 响应未完整到达，提交结果未知", results["transport_service_ip"])
-        self.assertNotIn("普通 SSH -L", results["transport_service_ip"])
+        self.assertIn("HTTP response was interrupted and submission status is unknown", results["transport_service_ip"])
+        self.assertNotIn("Plain SSH -L", results["transport_service_ip"])
         self.assertEqual("same-origin POST is required", results["origin_service_ip"])
 
         for host in ("127.0.0.1", "localhost", "[::1]", "LOCALHOST"):
             with self.subTest(host=host):
                 msg = results[f"origin_{host}"]
                 self.assertIn("invalid Host header", msg)
-                self.assertIn("普通 SSH -L 支持字面 127.0.0.1 和任意合法本机端口", msg)
-                self.assertIn("localhost、IPv6 或其它 127 地址不在该入口范围", msg)
+                self.assertIn("Plain SSH -L supports literal 127.0.0.1 and any valid local port", msg)
+                self.assertIn("localhost, IPv6, or other 127.x addresses are excluded", msg)
                 # Transport failure on loopback warns about unknown commit, not origin denial
                 t_msg = results[f"transport_{host}"]
-                self.assertIn("HTTP 响应未完整到达，提交结果未知", t_msg)
-                self.assertNotIn("同源安全校验拒绝了这次请求", t_msg)
+                self.assertIn("HTTP response was interrupted and submission status is unknown", t_msg)
+                self.assertNotIn("Same-origin security check rejected this request", t_msg)
 
 
 if __name__ == "__main__":

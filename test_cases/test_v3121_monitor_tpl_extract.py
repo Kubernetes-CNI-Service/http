@@ -64,25 +64,25 @@ V3116_DOT_TO_HTML_LINES = 962
 MIN_NET_LINE_REDUCTION = 1500
 
 BASELINE_DOT_LLDPQ = (
-    63000,
-    "8748dfd9152ff5d1719321d06d06487746aed02df17e6a2975917f4c14313d3e",
+    63003,
+    "8f9f52f32bd13e4a502b3200fc8b5e7adfbfb4ac64ee2a1dbddc017555f50bff",
 )
 BASELINE_DOT_AIR = (
-    62329,
-    "248c3c1669dd67dff43e780ea43e8f43336b79ad8e500183d134f0b56fc32e77",
+    62332,
+    "491003b5ca17f4766f4590aaf253521c55b8b678d13e4fcda291b997205fc43f",
 )
 BASELINE_MONITOR_HTML = {
     "all": (
-        342225,
-        "2dd69aaa3baa068c554dda8856bc6933d7bb2355c4e74233e1217fe749d6fef0",
+        345362,
+        "75b3c646815fec1da4c916bf513551e9c80d04525b532ca02c8e82df4006cf8c",
     ),
     "prod": (
-        327450,
-        "63bb557d4eabeb8073067719479065d9b451fcd2d137c53ab36ad1a7be389973",
+        330779,
+        "48240c44d229ae540bda0f8d233d3b5a2779fee5bd9d54502a7992755bf80ee3",
     ),
     "air": (
-        267203,
-        "006fc42db6aed9afadd1444e87917864f8ed546bf814192bd4a07777012ccd68",
+        270934,
+        "daa1afc93fbe6aa75b3b9afc35240e01b2b81bd8188d8f12f4055e50ace5d83c",
     ),
 }
 
@@ -918,16 +918,16 @@ class MonitorTemplateParityAndWorkflowTests(unittest.TestCase):
             self.assertTrue(output_html.is_file())
             html_text = output_html.read_text(encoding="utf-8")
 
-            # Normalize the live wall-clock timestamps (`生成时间：...` and newly generated diagram `修改时间：...`)
-            # and verify exact byte-for-byte parity with the pre-refactor baseline!
+            # Normalize the live wall-clock timestamps (`Generated: ...` and newly generated diagram `Modified: ...`)
+            # and verify exact byte-for-byte parity with the pure-ASCII English baseline!
             normalized = re.sub(
-                r"(生成时间：)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+                r"(Generated: )\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
                 r"\g<1>2026-12-01 02:00:00",
                 html_text,
                 count=1,
             )
             normalized = re.sub(
-                r"(修改时间：<strong>)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+                r"(Modified: <strong>)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
                 r"\g<1>2026-12-01 01:30:00",
                 normalized,
             )

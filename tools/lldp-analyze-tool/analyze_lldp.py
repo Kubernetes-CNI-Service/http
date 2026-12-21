@@ -2064,7 +2064,7 @@ def _evaluate_sw_other_without_lldp(
     if host_index is None or not host_index.present or l2 is None:
         return (
             "NO_LLDP",
-            f"P2P 主机口待核验 (期望 {peer.device}:{peer.interface})："
+            f"Host port pending verification (expected {peer.device}:{peer.interface}): "
             f"{local.device}:{local.interface} is up but has no LLDP neighbor and no 04-host-interfaces.csv/FDB evidence",
             "",
             "",
@@ -2113,8 +2113,8 @@ def _evaluate_sw_other_without_lldp(
             )
         return (
             "NO_LLDP",
-            f"P2P 主机口待核验 (期望 {peer.device}:{peer.interface})："
-            f"{local.device}:{local.interface} 无 LLDP 且本口尚未学习到已登记主机 MAC",
+            f"Host port pending verification (expected {peer.device}:{peer.interface}): "
+            f"{local.device}:{local.interface} has no LLDP neighbor and has not learned any registered host MAC",
             "",
             "",
             "per_port",
@@ -2142,7 +2142,7 @@ def _evaluate_sw_other_without_lldp(
         ):
             return (
                 "NO_LLDP",
-                f"LACP 聚合组 {bond_disp} 成员口 {local.interface} 未协商进入活动聚合组，拒绝借用组级/跨叶 extern_learn MAC (期望 {peer.device}:{peer.interface})",
+                f"LACP bond {bond_disp} member {local.interface} has not negotiated into active aggregator; refusing group/peer-leaf extern_learn MAC (expected {peer.device}:{peer.interface})",
                 "",
                 "",
                 "per_port",
@@ -2177,7 +2177,7 @@ def _evaluate_sw_other_without_lldp(
         if not agg_consistent:
             return (
                 "NO_LLDP",
-                f"LACP 聚合组 {bond_disp} 成员口 {local.interface} Aggregator/Partner 与主组不一致，待现场核验 (期望 {peer.device}:{peer.interface})",
+                f"LACP bond {bond_disp} member {local.interface} Aggregator/Partner mismatches active group; verify on-site (expected {peer.device}:{peer.interface})",
                 "",
                 "",
                 "per_port",
@@ -2210,7 +2210,7 @@ def _evaluate_sw_other_without_lldp(
             )
         return (
             "NO_LLDP",
-            f"LACP 聚合组 {bond_disp} 成员口 {local.interface} 已入组但尚未解析到目标主机 MAC (期望 {peer.device}:{peer.interface})",
+            f"LACP bond {bond_disp} member {local.interface} joined aggregator but target host MAC not yet resolved (expected {peer.device}:{peer.interface})",
             "",
             "",
             "per_port",
@@ -2222,7 +2222,7 @@ def _evaluate_sw_other_without_lldp(
         if mii and mii != "up":
             return (
                 "NO_LLDP",
-                f"静态聚合组 {bond_disp} 成员口 {local.interface} MII Status={mii}，待核验",
+                f"Static bond {bond_disp} member {local.interface} MII Status={mii}; pending verification",
                 "",
                 "",
                 "per_port",
@@ -2257,7 +2257,7 @@ def _evaluate_sw_other_without_lldp(
             )
         return (
             "NO_LLDP",
-            f"单成员静态聚合组 {bond_disp} ({local.interface}) 尚未学习到已登记主机 MAC (期望 {peer.device}:{peer.interface})",
+            f"Single-member static bond {bond_disp} ({local.interface}) has not yet learned registered host MAC (expected {peer.device}:{peer.interface})",
             "",
             "",
             "per_port",
@@ -2273,7 +2273,7 @@ def _evaluate_sw_other_without_lldp(
         b0 = truly_foreign[0]
         return (
             "WRONG_HOST_MAC",
-            f"{local.device}:{local.interface} (静态聚合组 {bond_disp}) sees {b0.hostname}:{b0.interface}, expected {peer.device}:{peer.interface}",
+            f"{local.device}:{local.interface} (static bond {bond_disp}) sees {b0.hostname}:{b0.interface}, expected {peer.device}:{peer.interface}",
             b0.hostname,
             b0.interface,
             "group_only",
@@ -2281,14 +2281,14 @@ def _evaluate_sw_other_without_lldp(
     if st_good:
         return (
             "NO_LLDP",
-            f"静态聚合组 {bond_disp} 已见目标主机 MAC，当前成员口缺逐口 LLDP/LACP 独立证据 (期望 {peer.device}:{peer.interface})",
+            f"Static bond {bond_disp} learned target host MAC, but member {local.interface} lacks per-port LLDP/LACP evidence (expected {peer.device}:{peer.interface})",
             "",
             "",
             "group_only",
         )
     return (
         "NO_LLDP",
-        f"多成员静态聚合组 {bond_disp} ({local.interface}) 无逐口 LLDP 且未见目标主机 MAC (期望 {peer.device}:{peer.interface})",
+        f"Multi-member static bond {bond_disp} ({local.interface}) has no per-port LLDP and no target host MAC (expected {peer.device}:{peer.interface})",
         "",
         "",
         "group_only",

@@ -135,7 +135,10 @@ FORMULA_COLUMNS = ("RU", "Model")                     # the sheet looks them up 
 COMPUTE_TYPES = {"ib", "nvl", "spx", "server_ufm"}
 FABRIC_PREFIXES = (("OOB", ("border", "oob")), ("Inband", ("tan",)), ("Storage", ("storage",)))
 PAGE_RED_WITHOUT_THRESHOLD_C = 85.0                  # generate-monitor-html.py temperature_status_class
-UFM_HA_ROLES = {"主": "primary", "备": "standby", "离线": "offline", "在线": "online", "不在集群": "not in cluster"}
+UFM_HA_ROLES = {
+    "主": "primary", "备": "standby", "离线": "offline", "在线": "online", "不在集群": "not in cluster",
+    "Primary": "primary", "Standby": "standby", "Offline": "offline", "Online": "online", "Not in Cluster": "not in cluster",
+}
 SERIAL_NA_WORDS = frozenset({
     "", "na", "n/a", "none", "null", "tbd", "-", "unknown",
     "not specified", "unspecified", "to be filled by o.e.m.", "default string",
@@ -1283,14 +1286,15 @@ def ufm_health_issue(info: dict, *, hardware: bool) -> dict | None:
     warning; that warning alone is not a second problem."""
     health = str(info.get("health") or "").casefold()
     summary = str(info.get("ha_summary") or "")
-    if summary and summary != "未就绪":                   # apply_ufm_ha_status ran for this UFM
+    if summary and summary not in {"未就绪", "Not Ready", "-"}:  # apply_ufm_ha_status ran for this UFM
         if info.get("ha_ok"):
             return None
         state = health if health in ("error", "warning") else "warning"
-        role, _, online = summary.partition(" · ")
-        text = f"UFM HA {state}: {UFM_HA_ROLES.get(role.strip(), role.strip())}"
+        sep = " | " if " | " in summary else " · "
+        role, _, online = summary.partition(sep)
+        text = f"UFM HA {state}: {UFM_HA_ROLES.get(role.strip(), role.strip().lower())}"
         if online.strip():
-            text += ", " + online.strip().replace("在线", "online")
+            text += ", " + online.strip().replace("在线", "online").replace("Online", "online")
         return dict(kind="ha", component="ufm-ha", state=state, priority="High" if state == "error" else "Medium",
                     text=text, detail=str(info.get("ha_detail") or ""))
     if health == "error":
@@ -2402,7 +2406,7 @@ def build_bundle(
                     is_sb = bool(
                         isinstance(snap_dict, dict)
                         and (
-                            str(snap_dict.get("ha_summary") or "").startswith("备")
+                            str(snap_dict.get("ha_summary") or "").startswith(("Standby", "备"))
                             or str(snap_dict.get("ha_role") or "").casefold() == "standby"
                         )
                     )
@@ -2459,7 +2463,7 @@ def build_bundle(
                 is_sb = bool(
                     info is not None
                     and (
-                        str(info.get("ha_summary") or "").startswith("备")
+                        str(info.get("ha_summary") or "").startswith(("Standby", "备"))
                         or str(info.get("ha_role") or "").casefold() == "standby"
                     )
                 )

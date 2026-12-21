@@ -748,12 +748,42 @@ def collect_planned_devices(
         except (OSError, ValueError, zipfile.BadZipFile, p2p_standardize.ConversionError):
             pass
 
+    csv_items = _planned_devices_from_csv(Path(devices_csv_path)) if devices_csv_path is not None else []
+    allowed_csv_nets = (
+        {"ib", "server"} if net == "ib"
+        else {"eth", "server"} if net == "eth"
+        else {"nvl", "server"} if net == "nvl"
+        else {net, "server"}
+    )
+    csv_canon_by_token: dict[str, str] = {}
+    ambig_csv_tokens: set[str] = set()
+    for n_kind, h in csv_items:
+        if n_kind not in allowed_csv_nets:
+            continue
+        tok = device_identity.normalize_alias_token(h)
+        if not tok:
+            continue
+        if tok in csv_canon_by_token and csv_canon_by_token[tok].casefold() != h.casefold():
+            ambig_csv_tokens.add(tok)
+        else:
+            csv_canon_by_token[tok] = h
+    for bad_t in ambig_csv_tokens:
+        csv_canon_by_token.pop(bad_t, None)
+
+    def _resolve_plan_item(item_net: str, host: str) -> tuple[str, str]:
+        if manual_aliases is not None and csv_canon_by_token:
+            tok = device_identity.normalize_alias_token(host)
+            if tok and tok not in csv_canon_by_token and tok not in ambig_csv_tokens:
+                mapped_canon = manual_aliases.alias_to_canonical.get(tok)
+                if mapped_canon and mapped_canon in csv_canon_by_token:
+                    return (item_net, csv_canon_by_token[mapped_canon])
+        return (item_net, host)
+
     if dot_path is not None:
-        raw_items.extend(_planned_devices_from_dot(Path(dot_path)))
+        raw_items.extend(_resolve_plan_item(n, h) for n, h in _planned_devices_from_dot(Path(dot_path)))
     if cvt_path is not None:
-        raw_items.extend(_planned_devices_from_cvt(Path(cvt_path)))
-    if devices_csv_path is not None:
-        csv_items = _planned_devices_from_csv(Path(devices_csv_path))
+        raw_items.extend(_resolve_plan_item(n, h) for n, h in _planned_devices_from_cvt(Path(cvt_path)))
+    if csv_items:
         existing_skeys = {
             (n, device_identity.short_key(h))
             for n, h in raw_items

@@ -1979,13 +1979,12 @@ def main():
     if action == "start" and not alive:
         respond(authenticated({
             "error": (
-                "monitor process is not running；请按当前后端恢复：Native/systemd 执行 "
+                "monitor process is not running; recover via the active backend: on Native/systemd run "
                 "sudo python3 DAY0-Prepare/11-load.py DAY0-Prepare/<project> "
-                "--start-ztp-monitor --host-role=management-server；"
-                "Docker/Supervisor 如有 source write，执行 "
-                "infra/docker/deploy.sh deploy，或对与 live 来源身份链匹配且经验证的"
-                "镜像执行 infra/docker/deploy.sh deploy-preloaded <IMAGE_ID>；仅在没有 "
-                "source write 且已有运行中的 inactive 控制容器时执行 "
+                "--start-ztp-monitor --host-role=management-server; "
+                "on Docker/Supervisor with source writes run "
+                "infra/docker/deploy.sh deploy (or deploy-preloaded <IMAGE_ID> for a verified image); "
+                "without source writes on an existing inactive control container run "
                 "infra/docker/deploy.sh load"
             ),
             "state": "stopped", "process_alive": False,

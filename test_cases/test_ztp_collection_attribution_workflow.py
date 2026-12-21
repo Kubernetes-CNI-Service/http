@@ -196,7 +196,7 @@ class CollectionAttributionWorkflowTests(unittest.TestCase):
                     )[0]
                     self.assertEqual(
                         hostname not in expected_collected,
-                        "当前身份归属证据不足" in row,
+                        "Insufficient identity attribution evidence" in row,
                     )
 
     def test_verified_cache_still_requires_current_exact_observation(self):

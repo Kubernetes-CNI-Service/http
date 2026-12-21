@@ -137,12 +137,12 @@ class SwitchStatusV2Workflow(unittest.TestCase):
             self.assertIn("FATAL", badge_of(row_for(document, "public-ib-leaf02"))[2].attrs.get("title", ""))
             # CSV ib + header NVLINK counts the sw* ports (guide :2202).
             leaf02 = row_for(document, "public-ib-leaf02").text()
-            self.assertIn("(1↓)", leaf02)
-            self.assertIn("Down接口", "".join(node.attrs.get("title", "") for node in
+            self.assertIn("(1 down)", leaf02)
+            self.assertIn("Down ports", "".join(node.attrs.get("title", "") for node in
                                                row_for(document, "public-ib-leaf02").iter()))
             missing = row_for(document, "public-ib-spine02")
             self.assertIn("lst-row-miss", missing.classes())
-            self.assertIn("本批次未返回采集文件", missing.text())
+            self.assertIn("No snapshot returned in current batch", missing.text())
             # The CSV row without a classifiable template stays out of the pies.
             self.assertIsNone(row_for(document, "public-eth-odd01").attrs.get("data-group"))
             notice = document.find("div", cls="pie-unclassified")
@@ -192,7 +192,7 @@ class SwitchStatusV3Workflow(unittest.TestCase):
             })
             document = parse_html(generate_page(self, page, project))
             heads = [node.text() for node in document.find_all("th")]
-            self.assertEqual("CPLD 版本", heads[heads.index("SSD 版本") + 1])
+            self.assertEqual("CPLD Version", heads[heads.index("SSD Version") + 1])
             leaf01 = V.cpld_cell(row_for(document, "public-ib-leaf01"))
             self.assertEqual("232_0900/383_1001/389_0600/368_0300", V.cpld_short(leaf01))
             self.assertEqual(" ".join("CPLD%d=%s" % (n, value) for n, value in enumerate(V.OWNER_SIX, 1)),
@@ -235,8 +235,8 @@ class SwitchStatusV3V4Workflow(unittest.TestCase):
             html = generate_page(self, page, project)
             document = parse_html(html)
             heads = [node.text() for node in document.find_all("th")]
-            self.assertEqual("CPLD 版本", heads[heads.index("SSD 版本") + 1])
-            self.assertEqual("组件需升级", heads[heads.index("健康") - 1])
+            self.assertEqual("CPLD Version", heads[heads.index("SSD Version") + 1])
+            self.assertEqual("Upgrade Needed", heads[heads.index("Health") - 1])
             leaf01 = row_for(document, "public-ib-leaf01")
             leaf02 = row_for(document, "public-ib-leaf02")
             leaf03 = row_for(document, "public-ib-leaf03")
@@ -290,9 +290,9 @@ class SwitchStatusV5Workflow(unittest.TestCase):
             self.assertEqual([sentinel], list(output.iterdir()))
             self.assertEqual(b"PUBLIC unrelated product\n", sentinel.read_bytes())
             cell = V.interface_cell(row_for(document, "leaf01"))
-            self.assertEqual("1/—/1", V.interface_numbers(cell)[0])
+            self.assertEqual("1/-/1", V.interface_numbers(cell)[0])
             self.assertIn("CVT", cell.attrs.get("title", ""))
-            self.assertIn("本次为手工提权刷新，不生成", cell.attrs.get("title", ""))
+            self.assertIn("skipped conversion (--no-p2p-convert)", cell.attrs.get("title", ""))
 
     def _render_manual_page(self, project):
         page = load_page("_switch_status_v5r_manual_page")
@@ -402,7 +402,7 @@ class SwitchStatusV5Workflow(unittest.TestCase):
             before = product_snapshot()
             valid = V.interface_cell(row_for(self._render_manual_page(project), "leaf01"))
             self.assertEqual("1/2/1", V.interface_numbers(valid)[0])
-            self.assertEqual("实际可用 1，P2P 规划 2，设备总口数 1", valid.attrs.get("title"))
+            self.assertEqual("Active 1, Planned 2, Total 1", valid.attrs.get("title"))
             self.assertEqual(before, product_snapshot())
 
             # Change only the attested P2P source; both old CVT artifacts must remain intact.
@@ -410,10 +410,10 @@ class SwitchStatusV5Workflow(unittest.TestCase):
             write_input(("sw1p1",))
             self.assertNotEqual(p2p_before, workbook.read_bytes())
             stale = V.interface_cell(row_for(self._render_manual_page(project), "leaf01"))
-            self.assertEqual("1/—/1", V.interface_numbers(stale)[0])
+            self.assertEqual("1/-/1", V.interface_numbers(stale)[0])
             self.assertEqual(
-                "实际可用 1，P2P 规划 —，设备总口数 1\n规划数："
-                "CVT 已过期或来源记录无效：p2p source bytes changed；本次为手工提权刷新，不生成",
+                "Active 1, Planned -, Total 1\nPlan: "
+                "CVT stale or provenance invalid: p2p source bytes changed; skipped conversion (--no-p2p-convert)",
                 stale.attrs.get("title"),
             )
             self.assertEqual(before, product_snapshot())
@@ -484,13 +484,13 @@ class SwitchStatusV5Workflow(unittest.TestCase):
             numbers = V.interface_numbers(V.interface_cell(row_for(document, "leaf01")))
             self.assertEqual(("4/3/4", ["i-mid"]), numbers)
             other = V.interface_cell(row_for(document, "leaf02"))
-            self.assertEqual("4/—/4", V.interface_numbers(other)[0])
-            self.assertIn("设备不在 P2P 里", other.attrs.get("title", ""))
+            self.assertEqual("4/-/4", V.interface_numbers(other)[0])
+            self.assertIn("Device is absent from P2P", other.attrs.get("title", ""))
             # The P2P changes after the CVT was published: the CVT is stale, P is a dash.
             workbook.write_bytes(workbook.read_bytes() + b"\n")
             stale = parse_html(generate_page(self, page, project, P2P_INPUT_LINK=project / "p2p.xlsx"))
             cell = V.interface_cell(row_for(stale, "leaf01"))
-            self.assertEqual("4/—/4", V.interface_numbers(cell)[0])
+            self.assertEqual("4/-/4", V.interface_numbers(cell)[0])
             self.assertIn("CVT", cell.attrs.get("title", ""))
             self.assertEqual(before[:1], listing()[:1])
 

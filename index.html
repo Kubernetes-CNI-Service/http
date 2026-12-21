@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Staging 服务器 · HTTP-ZTP v3.1.23 总览与全景架构</title>
+<title>Staging Server | HTTP-ZTP v3.1.23 Overview &amp; Architecture</title>
 <style>
   :root {
     --bg: #f3f6fa;
@@ -37,7 +37,7 @@
   }
   * { box-sizing: border-box; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     background: var(--bg);
     margin: 0;
     padding: 32px 22px 64px;
@@ -54,7 +54,6 @@
   }
   .hero-sub { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
 
-  /* 顶部快捷入口卡片 */
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 14px; margin-bottom: 30px; }
   .card {
     background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
@@ -67,7 +66,6 @@
   .card h2 { font-size: 15.5px; margin: 0; color: var(--brand-blue); }
   .card p { font-size: 13px; color: var(--muted); margin: 0; line-height: 1.48; }
 
-  /* 全景架构可视化主容器 */
   .arch-board {
     background: var(--surface);
     border: 1px solid var(--line);
@@ -83,7 +81,6 @@
   .arch-head p { font-size: 13px; color: var(--muted); margin: 0; }
   .legend { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
 
-  /* 分类徽章 */
   .badge {
     display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 700;
     padding: 3px 10px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap;
@@ -96,7 +93,6 @@
   .badge-mon  { color: var(--mon-ink);  background: var(--mon-bg);  border-color: var(--mon-border); }
   .badge-ops  { color: var(--ops-ink);  background: var(--ops-bg);  border-color: var(--ops-border); }
 
-  /* 分层双列与单列泳道 */
   .lane-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .lane-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
   .lane-box {
@@ -118,7 +114,6 @@
   }
   .pill-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 
-  /* 可点击脚本 / 输入 / 模板 / 产物胶囊 */
   a.pill {
     display: inline-flex; align-items: center; gap: 4px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -137,7 +132,6 @@
   a.pill-ops  { color: var(--ops-ink);  background: var(--ops-bg);  border-color: var(--ops-border); }
   .flow-arrow-inline { font-weight: 700; color: #6c7c8e; font-size: 12.5px; padding: 0 2px; }
 
-  /* 层间流向 SVG 连接带 */
   .connector-band {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 8px 0; color: #435568; font-size: 12px; font-weight: 600; text-align: center;
@@ -148,7 +142,6 @@
     padding: 2px 14px; margin-top: -4px; font-size: 11.8px; color: #2d3e50;
   }
 
-  /* 核心中枢 11-load.py 高亮容器 */
   .hub-centerpiece {
     background: linear-gradient(180deg, var(--hub-bg) 0%, #ffffff 46%);
     border: 2px solid var(--hub-border);
@@ -163,7 +156,6 @@
   .hub-banner-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .hub-banner-note { font-size: 12.5px; color: #365214; font-weight: 600; }
 
-  /* 11-load.py 六步流水线网格 */
   .steps-grid {
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
   }
@@ -178,7 +170,6 @@
   }
   .step-desc { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.45; }
 
-  /* Day-2 三大增量转发分支栏 */
   .branches-bar {
     background: #f8fbf2; border: 1px solid #cfe2ae; border-radius: 8px; padding: 11px 13px;
   }
@@ -204,62 +195,62 @@
 <div class="page-wrap">
   <header class="hero-header">
     <div class="hero-title-row">
-      <h1>Staging HTTP/HTTPS 服务器</h1>
+      <h1>Staging HTTP/HTTPS Server</h1>
       <span class="ver-pill">HTTP-ZTP v3.1.23</span>
     </div>
-    <p class="hero-sub">选择实时监控面板，或查阅离线部署运维手册、50 篇可执行脚本深度详解与以 <code>DAY0-Prepare/11-load.py</code> 为核心的全链路架构流图：</p>
+    <p class="hero-sub">Open the live Network Monitor Dashboard, or browse the offline User Manual, 50 operator script references, and the end-to-end architecture centered on <code>DAY0-Prepare/11-load.py</code>:</p>
 
     <div class="cards">
       <a class="card" href="monitor/monitor.html">
-        <h2>网络监控面板</h2>
-        <p>查看以太网、InfiniBand 与 NVLink 交换机状态、UFM 不健康端口、光功率及拓扑核线报告。</p>
+        <h2>Network Monitor Dashboard</h2>
+        <p>View Ethernet, InfiniBand, and NVLink switch status, optical DOM signals, link counters, and topology validation reports.</p>
       </a>
       <a class="card" href="monitor/monitor.html#panel-ztp">
-        <h2>ZTP 信息</h2>
-        <p>查看 DHCP 六项指纹关联的设备六阶段 ZTP 实时时间线与未认领队列。</p>
+        <h2>ZTP Status</h2>
+        <p>Inspect 9-stage ZTP timelines correlated via 6-option DHCP fingerprints and unassociated discovery queues.</p>
       </a>
       <a class="card" href="user-manual.html">
         <h2>User Manual</h2>
-        <p>查看完整离线版部署与运维手册：Native 与 Ubuntu 24.04 Docker 双闭环、输入契约及可复制 Runbook。</p>
+        <p>Offline deployment and operations handbook covering Native/systemd and Ubuntu 24.04 Docker workflows, input contracts, and runbooks.</p>
       </a>
       <a class="card" href="docs/scripts/README.md">
-        <h2>可执行脚本详解索引</h2>
-        <p>浏览面向操作员开放的全部 50 个可执行脚本 6 章节深度架构、状态机与参数排障说明。</p>
+        <h2>Executable Scripts Index</h2>
+        <p>Detailed 6-section architecture, state-machine, and CLI troubleshooting reference for all 50 operator scripts.</p>
       </a>
       <a class="card" href="architecture-flow.md">
-        <h2>架构全景文档 (Markdown)</h2>
-        <p>打开以 <code>11-load.py</code> 为中枢的 Mermaid + ASCII 双视图端到端数据流、模板输入与 <code>99-output-*</code> 契约表。</p>
+        <h2>Architecture Flow (Markdown)</h2>
+        <p>End-to-end Mermaid + ASCII data/control flow centered on <code>11-load.py</code>, template inputs, and <code>99-output-*</code> contracts.</p>
       </a>
       <a class="card" id="fabricstudio-web-card" href="#" target="_blank" rel="noopener noreferrer" hidden>
         <h2>Fabric Studio</h2>
-        <p>打开独立运行的 Fabric Studio Web 规划与配置生成入口。</p>
+        <p>Open the standalone Fabric Studio web planning and configuration portal.</p>
       </a>
     </div>
   </header>
 
-  <section class="arch-board" id="architecture-flow-diagram" aria-label="以 11-load.py 为核心的全景架构与数据流图">
+  <section class="arch-board" id="architecture-flow-diagram" aria-label="End-to-end system architecture centered on 11-load.py">
     <div class="arch-head">
       <div>
-        <h2>全景系统架构与端到端数据/控制流图（以 <code>DAY0-Prepare/11-load.py</code> 为核心中枢）</h2>
-        <p>点击图中任意脚本、模板、输入文件或 <code>99-output-*</code> 产物胶囊，即可直达对应深度技术说明文档（完整表格与双视图见 <a href="architecture-flow.md"><code>architecture-flow.md</code></a>）。</p>
+        <h2>System Architecture &amp; End-to-End Data/Control Flow (Centered on <code>DAY0-Prepare/11-load.py</code>)</h2>
+        <p>Click any script, template, project input, or <code>99-output-*</code> pill below to open its technical reference (full tables and dual diagrams in <a href="architecture-flow.md"><code>architecture-flow.md</code></a>).</p>
       </div>
-      <div class="legend" aria-label="图例">
-        <span class="badge badge-tpl">模板底座</span>
-        <span class="badge badge-in">项目输入</span>
-        <span class="badge badge-hub">核心中枢 11-load.py</span>
-        <span class="badge badge-out">生成与发布产物</span>
-        <span class="badge badge-prov">ZTP与Bringup开局</span>
-        <span class="badge badge-mon">三网与UFM监控核线</span>
-        <span class="badge badge-ops">Day-2增量运维与封存卸载</span>
+      <div class="legend" aria-label="Legend">
+        <span class="badge badge-tpl">Template Base</span>
+        <span class="badge badge-in">Project Inputs</span>
+        <span class="badge badge-hub">Core Hub 11-load.py</span>
+        <span class="badge badge-out">Generated Artifacts</span>
+        <span class="badge badge-prov">ZTP &amp; Bringup</span>
+        <span class="badge badge-mon">Fabric &amp; UFM Monitor</span>
+        <span class="badge badge-ops">Day-2 Ops &amp; Teardown</span>
       </div>
     </div>
 
-    <!-- ==================== 第 1 层：上游静态模板底座 + 项目输入与前置准备 ==================== -->
+    <!-- ==================== Layer 1: Upstream Templates + Project Inputs ==================== -->
     <div class="lane-grid-2">
       <div class="lane-box tpl-lane">
-        <h3 class="lane-title"><span class="badge badge-tpl">模板底座</span>上游第 1 层 — 静态模板与不可变规则种子</h3>
+        <h3 class="lane-title"><span class="badge badge-tpl">Template Base</span>Upstream Layer 1 - Static Templates &amp; Immutable Rule Seeds</h3>
         <div class="sub-group">
-          <div class="sub-group-label"><span>项目骨架与 P2P 转换规则种子 (<code>DAY0-Prepare/template/</code>)</span></div>
+          <div class="sub-group-label"><span>Project Skeleton &amp; P2P Conversion Rule Seeds (<code>DAY0-Prepare/template/</code>)</span></div>
           <div class="pill-row">
             <a class="pill pill-tpl" href="DAY0-Prepare/template/01-global.yaml">template/01-global.yaml</a>
             <a class="pill pill-tpl" href="DAY0-Prepare/template/02-devices_config.csv">template/02-devices_config.csv</a>
@@ -275,7 +266,7 @@
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>交换机开局模板、离线监控前端与虚拟环境哈希锁</span></div>
+          <div class="sub-group-label"><span>Switch Provisioning Templates, Offline Monitor Frontend &amp; Venv Hash Locks</span></div>
           <div class="pill-row">
             <a class="pill pill-tpl" href="ztp/config/cumulus/default.yaml">cumulus/default.yaml</a>
             <a class="pill pill-tpl" href="ztp/config/cumulus/default_5.16.5.yaml">cumulus/default_5.16.5.yaml</a>
@@ -291,12 +282,12 @@
       </div>
 
       <div class="lane-box in-lane">
-        <h3 class="lane-title"><span class="badge badge-in">项目输入</span>上游第 2 层 — <code>DAY0-Prepare/&lt;project&gt;/</code> 输入、介质与前置工具</h3>
+        <h3 class="lane-title"><span class="badge badge-in">Project Inputs</span>Upstream Layer 2 - <code>DAY0-Prepare/&lt;project&gt;/</code> Inputs, Media &amp; Prep Tools</h3>
         <div class="sub-group">
-          <div class="sub-group-label"><span>项目核心清单、拓扑、主机资产与共享只读介质</span></div>
+          <div class="sub-group-label"><span>Core Inventory, Topology, Host Assets &amp; Shared Read-Only Media</span></div>
           <div class="pill-row">
             <a class="pill pill-in" href="user-manual.html#day0-global-yaml">01-global.yaml</a>
-            <a class="pill pill-in" href="user-manual.html#day0-csv-and-tables">02-devices_config.csv (任意列 sn)</a>
+            <a class="pill pill-in" href="user-manual.html#day0-csv-and-tables">02-devices_config.csv (any-column sn)</a>
             <a class="pill pill-in" href="user-manual.html#day0-csv-and-tables">02-dhcp-subnet_config.csv</a>
             <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">p2p.xlsx / p2p/*.xlsx</a>
             <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">04-device-aliases.csv (Generator Name)</a>
@@ -304,12 +295,12 @@
             <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">laptop.pub / mgmt-server.pub</a>
             <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">import-configs/{eth,spx,ib,nvl}/</a>
             <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">fabricstudio/*</a>
-            <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">cre.json · bcm-admin.{pem,key}</a>
-            <a class="pill pill-in" href="user-manual.html#day0-runtime-patterns">image/*.bin · firmware/*.cab/*.vme · apps/ubuntu-24.04/</a>
+            <a class="pill pill-in" href="architecture-flow.md#layer-2-project-inputs">cre.json | bcm-admin.{pem,key}</a>
+            <a class="pill pill-in" href="user-manual.html#day0-runtime-patterns">image/*.bin | firmware/*.cab/*.vme | apps/ubuntu-24.04/</a>
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>项目初始化、1s 静态体检、资产同步与基础设施准备脚本（9 个）</span></div>
+          <div class="sub-group-label"><span>Project Init, 1s Static Validation, Asset Sync &amp; Infrastructure Prep Scripts (9)</span></div>
           <div class="pill-row">
             <a class="pill pill-in" href="docs/scripts/DAY0-Prepare/01-a-setup.md">DAY0-Prepare/01-a-setup.py (--validate)</a>
             <a class="pill pill-in" href="docs/scripts/tools/password-update.md">tools/password-update.py</a>
@@ -325,32 +316,31 @@
       </div>
     </div>
 
-    <!-- 汇聚流向连接器：上游双路 ──▶ 核心中枢 11-load.py -->
     <div class="connector-band" aria-hidden="true">
       <svg viewBox="0 0 680 34" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M160 2 V15 H340 V28" stroke="#588f00" stroke-width="2.2" stroke-linecap="round"/>
         <path d="M520 2 V15 H340 V28" stroke="#1d74c4" stroke-width="2.2" stroke-linecap="round"/>
         <polygon points="340,33 334,24 346,24" fill="#588f00"/>
       </svg>
-      <span class="connector-caption">▼ 汇聚静态模板底座 + 项目输入清单与镜像制品 · 获取独占部署锁进入核心编排中枢 ▼</span>
+      <span class="connector-caption">[v] Converge static templates + project inputs &amp; OS images | Acquire exclusive deployment lock into Core Hub [v]</span>
     </div>
 
-    <!-- ==================== 第 2 层：核心中枢 DAY0-Prepare/11-load.py ==================== -->
+    <!-- ==================== Layer 2: Core Hub DAY0-Prepare/11-load.py ==================== -->
     <div class="hub-centerpiece">
       <div class="hub-banner">
         <div class="hub-banner-main">
-          <span class="badge badge-hub">核心中枢 11-load.py</span>
+          <span class="badge badge-hub">Core Hub 11-load.py</span>
           <a class="pill pill-hub" href="docs/scripts/DAY0-Prepare/11-load.md">DAY0-Prepare/11-load.py</a>
-          <span class="flow-arrow-inline">◄══ 容器宿主壳</span>
+          <span class="flow-arrow-inline">&lt;== Container Host Wrapper</span>
           <a class="pill pill-hub" href="docs/scripts/host-tools/deploy.md">host-tools/deploy.sh</a>
         </div>
-        <div class="hub-banner-note">独占部署锁 <code>/run/http-ztp/deployment.lock</code> · Schema 4 <code>.restore-pending</code> 中断自愈 · Apache 零断流保活</div>
+        <div class="hub-banner-note">Exclusive Lock <code>/run/http-ztp/deployment.lock</code> | Schema 4 <code>.restore-pending</code> Self-Healing | Zero-Downtime Apache Reload</div>
       </div>
 
       <div class="steps-grid">
         <div class="step-card">
-          <div class="step-head"><span class="step-num">1</span>输入门禁与管理公钥注入</div>
-          <p class="step-desc">锁内双重校验 <code>--expected-input-digest</code>，冻结旧代次 <code>A</code>，切换 <code>activate-project</code>，强校验并注入管理公钥与引导脚本。</p>
+          <div class="step-head"><span class="step-num">1</span>Input Gate &amp; Mgmt SSH Key Injection</div>
+          <p class="step-desc">Double-verify <code>--expected-input-digest</code> under lock, freeze generation <code>A</code>, switch <code>activate-project</code>, validate &amp; inject SSH keys and bootstrap scripts.</p>
           <div class="pill-row">
             <a class="pill pill-in" href="docs/scripts/DAY0-Prepare/01-a-setup.md">01-a-setup.py</a>
             <a class="pill pill-tpl" href="ztp/templates/ztp-bootstrap.sh">ztp-bootstrap_*.sh</a>
@@ -358,31 +348,31 @@
         </div>
 
         <div class="step-card">
-          <div class="step-head"><span class="step-num">2</span>P2P 拓扑与基准工作簿转换</div>
-          <p class="step-desc">将 <code>p2p.xlsx</code> 转换为以太网 LLDPQ/AIR DOT、端口拆分描述、<code>p2p-air.json</code> 及 IB/NVLink CVT 验证工作簿。</p>
+          <div class="step-head"><span class="step-num">2</span>P2P Topology &amp; Validation Workbook Build</div>
+          <p class="step-desc">Convert <code>p2p.xlsx</code> into Ethernet LLDPQ/AIR DOT, splitter profiles, <code>p2p-air.json</code>, and IB/NVLink CVT validation workbooks.</p>
           <div class="pill-row">
             <a class="pill pill-hub" href="docs/scripts/ztp/config/cumulus/template/P2P/b-xlsx_to_dot.md">b-xlsx_to_dot.py</a>
             <a class="pill pill-hub" href="docs/scripts/ztp/config/nvos/template/P2P/p2p-to-validation.md">p2p-to-validation.py</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-p2p/</a>
           </div>
         </div>
 
         <div class="step-card">
-          <div class="step-head"><span class="step-num">3</span>三网交换机 YAML 配置渲染</div>
-          <p class="step-desc">支持内置 Jinja2、零修改 Fabric Studio 合并与外部导入三源策略，按家族生成 Cumulus 与 NVOS 设备配置。</p>
+          <div class="step-head"><span class="step-num">3</span>Multi-Fabric Switch YAML Rendering</div>
+          <p class="step-desc">Render Cumulus and NVOS configurations via built-in Jinja2 templates, zero-touch Fabric Studio merge, or external imported batches.</p>
           <div class="pill-row">
             <a class="pill pill-hub" href="docs/scripts/ztp/config/cumulus/template/90-c2-generate_configs.md">cumulus/90-c2-generate_configs.py</a>
             <a class="pill pill-hub" href="docs/scripts/ztp/config/nvos/template/90-c2-generate_configs.md">nvos/90-c2-generate_configs.py</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-eth/</a>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-ib_nvl/</a>
           </div>
         </div>
 
         <div class="step-card">
-          <div class="step-head"><span class="step-num">4</span>身份映射与防篡改侧车切换</div>
-          <p class="step-desc">建立 <code>&lt;mac&gt;.yaml</code> 与 <code>sn-&lt;SN&gt;.yaml</code> 链接，签发含 <code>yaml_sha256</code> 的 <code>.id/.mode/.spx</code> 侧车并原子切换 <code>latest_yaml</code>。</p>
+          <div class="step-head"><span class="step-num">4</span>Identity Binding &amp; Tamper-Evident Sidecars</div>
+          <p class="step-desc">Publish <code>&lt;mac&gt;.yaml</code> and <code>sn-&lt;SN&gt;.yaml</code> links, sign <code>.id/.mode/.spx</code> sidecars with <code>yaml_sha256</code>, and atomically flip <code>latest_yaml</code>.</p>
           <div class="pill-row">
             <a class="pill pill-hub" href="docs/scripts/ztp/config/cumulus/d-hostname2mac.md">cumulus/d-hostname2mac.py</a>
             <a class="pill pill-hub" href="docs/scripts/ztp/config/nvos/d-hostname2mac.md">nvos/d-hostname2mac.py</a>
@@ -390,18 +380,18 @@
         </div>
 
         <div class="step-card">
-          <div class="step-head"><span class="step-num">5</span>DHCP 渲染与单 IP 租约门禁</div>
-          <p class="step-desc">生成 6-Option 指纹日志模板与分网 <code>hosts</code>，执行单 IP 活跃租约冲突门禁与 <code>dhcpd -t</code> 校验后原子发布。</p>
+          <div class="step-head"><span class="step-num">5</span>DHCP Rendering &amp; Lease Conflict Gate</div>
+          <p class="step-desc">Generate 6-option fingerprint logging templates and per-subnet hosts, enforce single-IP active lease checks and <code>dhcpd -t</code> validation before publish.</p>
           <div class="pill-row">
             <a class="pill pill-hub" href="docs/scripts/ztp/config/isc-dhcp-server/c1-generate_dhcp.md">c1-generate_dhcp.py</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-dhcp/</a>
           </div>
         </div>
 
         <div class="step-card">
-          <div class="step-head"><span class="step-num">6</span>父清单提交与零断流服务编排</div>
-          <p class="step-desc">提交 <code>current-release.json</code>，执行 Apache 动态白名单零断流保活与 DHCP 重载，拉起采集 Worker、ZTP 监控并同步 <code>/etc/hosts</code>。</p>
+          <div class="step-head"><span class="step-num">6</span>Parent Manifest Commit &amp; Service Orchestration</div>
+          <p class="step-desc">Commit <code>current-release.json</code>, reload Apache allowlists &amp; DHCP without dropping connections, start workers, ZTP monitor, and sync <code>/etc/hosts</code>.</p>
           <div class="pill-row">
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-ztp/current-release.json</a>
             <a class="pill pill-prov" href="docs/scripts/DAY0-Prepare/12-ztp-monitor.md">12-ztp-monitor.py</a>
@@ -410,30 +400,30 @@
       </div>
 
       <div class="branches-bar">
-        <div class="branches-title">三大高频 Day-2 增量转发分支（直接由 <code>11-load.py</code> 统一路由）</div>
+        <div class="branches-title">Three High-Frequency Day-2 Incremental Branches (Routed Directly by <code>11-load.py</code>)</div>
         <div class="lane-grid-3">
           <div class="branch-card">
-            <strong>1. 只读沙盒变更预览 (<code>11-load.py --diff</code>)</strong>
-            <span>免 <code>sudo</code> 预渲染六类变更桶、输出 <code>input_digest_sha256</code> 与保留范围的 <code>next_apply_command</code>。</span>
+            <strong>1. Read-Only Sandbox Diff Preview (<code>11-load.py --diff</code>)</strong>
+            <span>Sudo-free pre-render across 6 change buckets with <code>input_digest_sha256</code> and scope-preserving <code>next_apply_command</code>.</span>
             <div class="pill-row">
               <a class="pill pill-hub" href="docs/scripts/DAY0-Prepare/11-load.md">DAY0-Prepare/11-load.py --diff</a>
             </div>
           </div>
           <div class="branch-card">
-            <strong>2. 2 秒免 sudo 拓扑热刷新 (<code>--refresh-topology</code>)</strong>
-            <span>原地更新 <code>99-output-p2p/</code>、重算核线报告与 <code>monitor.html</code>，输出 <code>[CONFIG-DRIFT-NOTICE]</code>。</span>
+            <strong>2. 2s Sudo-Free Topology Hot Refresh (<code>--refresh-topology</code>)</strong>
+            <span>In-place update of <code>99-output-p2p/</code>, validation workbooks, and <code>monitor.html</code> with <code>[CONFIG-DRIFT-NOTICE]</code>.</span>
             <div class="pill-row">
               <a class="pill pill-ops" href="docs/scripts/tools/topology_refresh.md">tools/topology_refresh.py</a>
-              <span class="flow-arrow-inline">→</span>
+              <span class="flow-arrow-inline">-&gt;</span>
               <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-p2p/</a>
             </div>
           </div>
           <div class="branch-card">
-            <strong>3. 五步幂等 RMA 换机清障 (<code>--replace-device</code>)</strong>
-            <span>冻结双端 <code>replace-journal.json</code>，清旧密钥/回执、写换机截止线并回退单机状态位。</span>
+            <strong>3. 5-Step Idempotent RMA Replacement (<code>--replace-device</code>)</strong>
+            <span>Freeze dual-copy <code>replace-journal.json</code>, clear stale keys/receipts, write replacement cutoff, and reset per-device stage state.</span>
             <div class="pill-row">
               <a class="pill pill-ops" href="docs/scripts/tools/device_lifecycle.md">tools/device_lifecycle.py</a>
-              <span class="flow-arrow-inline">→</span>
+              <span class="flow-arrow-inline">-&gt;</span>
               <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-ztp/</a>
             </div>
           </div>
@@ -441,7 +431,6 @@
       </div>
     </div>
 
-    <!-- 分发流向连接器：核心中枢 11-load.py ──▶ 下游双执行平面 -->
     <div class="connector-band" aria-hidden="true">
       <svg viewBox="0 0 680 34" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M340 2 V15 H165 V28" stroke="#7848b0" stroke-width="2.2" stroke-linecap="round"/>
@@ -449,15 +438,15 @@
         <polygon points="165,33 159,24 171,24" fill="#7848b0"/>
         <polygon points="515,33 509,24 521,24" fill="#cf780a"/>
       </svg>
-      <span class="connector-caption">▼ 发布代次提交生效后 · 并行驱动下游开局升级平面与三网持续监控核线平面 ▼</span>
+      <span class="connector-caption">[v] Release Committed | Drive Provisioning/Bringup Plane &amp; Multi-Fabric Monitoring Plane in Parallel [v]</span>
     </div>
 
-    <!-- ==================== 第 3 层：下游开局升级平面 + 持续监控核线平面 ==================== -->
+    <!-- ==================== Layer 3: Provisioning Plane + Monitoring Plane ==================== -->
     <div class="lane-grid-2">
       <div class="lane-box prov-lane">
-        <h3 class="lane-title"><span class="badge badge-prov">ZTP与Bringup开局</span>下游第 1 层 — 自动 ZTP 与 IB / NVLink / UFM 开局升级平面</h3>
+        <h3 class="lane-title"><span class="badge badge-prov">ZTP &amp; Bringup</span>Downstream Plane 1 - Auto ZTP &amp; IB / NVLink / UFM Bringup &amp; Upgrade</h3>
         <div class="sub-group">
-          <div class="sub-group-label"><span>自动 ZTP 六阶段时间线监控与受控手工触发/重置（3 个）</span></div>
+          <div class="sub-group-label"><span>9-Stage Auto ZTP Timeline Monitor &amp; Guarded Manual Trigger/Reset (3)</span></div>
           <div class="pill-row">
             <a class="pill pill-prov" href="docs/scripts/DAY0-Prepare/12-ztp-monitor.md">DAY0-Prepare/12-ztp-monitor.py</a>
             <a class="pill pill-prov" href="docs/scripts/ztp/manual-ztp.md">ztp/manual-ztp.py</a>
@@ -465,10 +454,10 @@
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>IB XDR 交换机与 UFM HA 一站式编排（5 个 · <code>device-state.json</code> v2）</span></div>
+          <div class="sub-group-label"><span>IB XDR Switch &amp; UFM HA End-to-End Orchestration (5 | <code>device-state.json</code> v2)</span></div>
           <div class="pill-row">
             <a class="pill pill-prov" href="docs/scripts/infiniband/bringup/bringup.md">infiniband/bringup/bringup.py</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-prov" href="docs/scripts/infiniband/bringup/xdr-initial-setup/initial-setup.md">xdr-initial-setup/initial-setup.py</a>
             <a class="pill pill-prov" href="docs/scripts/infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.md">helper-prepare-eth-jump.sh</a>
             <a class="pill pill-prov" href="docs/scripts/infiniband/bringup/xdr-upgrade/upgrade.md">xdr-upgrade/upgrade.py</a>
@@ -477,39 +466,39 @@
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>GB200 NVLink 开局、同机柜 1 拖 8 接力升级与 NMX 控制面（3 个）</span></div>
+          <div class="sub-group-label"><span>GB200/GB300 NVLink Bringup, Rack 1-to-8 Relay Upgrade &amp; NMX Control Plane (3)</span></div>
           <div class="pill-row">
             <a class="pill pill-prov" href="docs/scripts/nvlink/bringup/initial-setup/initial-setup.md">nvlink/bringup/initial-setup/initial-setup.py</a>
-            <a class="pill pill-prov" href="docs/scripts/nvlink/bringup/upgrade/upgrade.md">nvlink/bringup/upgrade/upgrade.py (1拖8接力)</a>
+            <a class="pill pill-prov" href="docs/scripts/nvlink/bringup/upgrade/upgrade.md">nvlink/bringup/upgrade/upgrade.py (1-to-8 relay)</a>
             <a class="pill pill-prov" href="docs/scripts/nvlink/bringup/nmx-setup/nmx-setup.md">nvlink/bringup/nmx-setup/nmx-setup.py</a>
           </div>
         </div>
       </div>
 
       <div class="lane-box mon-lane">
-        <h3 class="lane-title"><span class="badge badge-mon">三网与UFM监控核线</span>下游第 2 层 — 持续采集、拓扑核线、大盘与工单同步</h3>
+        <h3 class="lane-title"><span class="badge badge-mon">Fabric &amp; UFM Monitor</span>Downstream Plane 2 - Continuous Collection, Validation, Dashboard &amp; Issue Sync</h3>
         <div class="sub-group">
-          <div class="sub-group-label"><span>三网与 UFM 统一快速采集（<code>COL-ID-GUARD</code> 身份守卫 + UFM 6-REST/Telemetry）</span></div>
+          <div class="sub-group-label"><span>Unified Multi-Fabric &amp; UFM Collection (<code>COL-ID-GUARD</code> + UFM 6-REST/Telemetry)</span></div>
           <div class="pill-row">
             <a class="pill pill-mon" href="docs/scripts/monitor/collector-cron.md">monitor/collector-cron.py</a>
             <a class="pill pill-mon" href="docs/scripts/ethernet/monitor/cron.md">ethernet/monitor/cron.sh</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-monitor/</a>
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>后处理 LLDP/ibdiagnet 核线分析与设备健康汇总（三口径 <code>Unhealthy Port</code> + 换机截止线）</span></div>
+          <div class="sub-group-label"><span>Post-Collection LLDP/ibdiagnet Validation &amp; Device Health Aggregation</span></div>
           <div class="pill-row">
             <a class="pill pill-mon" href="architecture-flow.md#downstream-2-monitoring">{ethernet,infiniband,nvlink}/monitor/post-collect</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-mon" href="docs/scripts/monitor/issue-tracker/switch-status.md">monitor/issue-tracker/switch-status.py</a>
           </div>
         </div>
         <div class="sub-group">
-          <div class="sub-group-label"><span>单页离线监控大盘渲染与在线 Google Sheets 工单增量同步双出口</span></div>
+          <div class="sub-group-label"><span>Single-Page Offline Dashboard Rendering &amp; Google Sheets Issue Tracker Sync</span></div>
           <div class="pill-row">
             <a class="pill pill-mon" href="docs/scripts/monitor/generate-monitor-html.md">monitor/generate-monitor-html.py</a>
-            <span class="flow-arrow-inline">→</span>
+            <span class="flow-arrow-inline">-&gt;</span>
             <a class="pill pill-out" href="monitor/monitor.html">monitor/monitor.html</a>
             <a class="pill pill-mon" href="docs/scripts/monitor/issue-tracker/issue-tracker-sync.md">monitor/issue-tracker/issue-tracker-sync.py</a>
           </div>
@@ -517,22 +506,21 @@
       </div>
     </div>
 
-    <!-- 收尾流向连接器 -->
     <div class="connector-band" aria-hidden="true">
       <svg viewBox="0 0 680 34" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M165 2 V15 H340 V28" stroke="#a84263" stroke-width="2" stroke-dasharray="4 3" stroke-linecap="round"/>
         <path d="M515 2 V15 H340 V28" stroke="#a84263" stroke-width="2" stroke-dasharray="4 3" stroke-linecap="round"/>
         <polygon points="340,33 334,24 346,24" fill="#a84263"/>
       </svg>
-      <span class="connector-caption">▼ 全链路横切运行黑匣子追踪 · 秒级只读体检诊断 · 实机备份对比 · 结项停服封存与安全卸除 ▼</span>
+      <span class="connector-caption">[v] Cross-Cutting Execution Trace | Read-Only Health Doctor | Live Config Backup &amp; Diff | Project Archive &amp; Safe Teardown [v]</span>
     </div>
 
-    <!-- ==================== 第 4 层：横切治理、备份归档与停服卸载层 ==================== -->
+    <!-- ==================== Layer 4: Cross-Cutting Ops, Backup, Archive & Teardown ==================== -->
     <div class="lane-box ops-lane">
-      <h3 class="lane-title"><span class="badge badge-ops">Day-2增量运维与封存卸载</span>横切与收尾层 — 运行黑匣子、体检采证、配置备份回传与停服卸除（14 个脚本）</h3>
+      <h3 class="lane-title"><span class="badge badge-ops">Day-2 Ops &amp; Teardown</span>Cross-Cutting &amp; Lifecycle Plane - Execution Trace, Diagnostics, Backup &amp; Teardown (14 Scripts)</h3>
       <div class="lane-grid-3">
         <div class="sub-group">
-          <div class="sub-group-label"><span>横切执行黑匣子与全局只读体检采证（6 个）</span></div>
+          <div class="sub-group-label"><span>Execution Blackbox Trace &amp; Read-Only Server Health Diagnostics (6)</span></div>
           <div class="pill-row">
             <a class="pill pill-ops" href="docs/scripts/tools/exec_trace.md">tools/exec_trace.py</a>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-trace/</a>
@@ -546,19 +534,19 @@
         </div>
 
         <div class="sub-group">
-          <div class="sub-group-label"><span>实机配置备份比对与全景封存回传（4 个）</span></div>
+          <div class="sub-group-label"><span>Live Config Backup, Drift Feedback &amp; Full Project Archive/Import (4)</span></div>
           <div class="pill-row">
             <a class="pill pill-ops" href="docs/scripts/ztp/backup/yaml-collect.md">ztp/backup/yaml-collect.py</a>
             <a class="pill pill-out" href="architecture-flow.md#runtime-outputs-contract">99-output-backup/</a>
             <a class="pill pill-ops" href="docs/scripts/ztp/optimize/feedback.md">ztp/optimize/feedback.py</a>
             <a class="pill pill-ops" href="docs/scripts/tools/tar-for-download.md">tools/tar-for-download.py [--stop-services]</a>
-            <span class="flow-arrow-inline">⇄</span>
+            <span class="flow-arrow-inline">&lt;-&gt;</span>
             <a class="pill pill-ops" href="docs/scripts/tools/import-from-download.md">tools/import-from-download.py</a>
           </div>
         </div>
 
         <div class="sub-group">
-          <div class="sub-group-label"><span>Native 单入口热修与受管服务安全卸除（4 个）</span></div>
+          <div class="sub-group-label"><span>Single-Entry Hotfix &amp; Managed Service Safe Unload/Teardown (4)</span></div>
           <div class="pill-row">
             <a class="pill pill-ops" href="docs/scripts/tools/hotfix.md">tools/hotfix.py</a>
             <a class="pill pill-ops" href="docs/scripts/DAY0-Prepare/13-unload.md">DAY0-Prepare/13-unload.py</a>

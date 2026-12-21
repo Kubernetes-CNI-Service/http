@@ -421,7 +421,7 @@ class EthBgpFooterAndEvpnContinuationTests(unittest.TestCase):
 
         row_html = self.page.render_sw_list_row(parsed, "eth")
         self.assertIn("133/140", row_html)
-        self.assertIn("(7↓)", row_html)
+        self.assertIn("(7 down)", row_html)
 
 
 class CustomerP2PHeaderVariantsTests(unittest.TestCase):

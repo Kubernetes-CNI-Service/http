@@ -65,28 +65,28 @@ SEP = "#" * 52
 XLSX_MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
 EXPECTED_XLSX_HEADERS = [
-    "分类",
-    "主机名",
+    "Category",
+    "Hostname",
     "SN",
-    "型号",
-    "SW 版本",
-    "BIOS 版本",
-    "SSD 版本",
-    "ASIC 版本",
-    "ASIC 温度",
-    "PSU 温度",
+    "Model",
+    "SW Version",
+    "BIOS Version",
+    "SSD Version",
+    "ASIC Version",
+    "ASIC Temp",
+    "PSU Temp",
     "PSU",
     "FAN",
     "CPU Use",
     "Disk Use",
     "Mem Use",
     "NTP Sync",
-    "接口",
+    "Interfaces",
     "BGP",
-    "EVPN/MLAG Bond",
-    "健康",
+    "HA",
+    "Health",
     "Uptime",
-    "采集",
+    "Collection",
 ]
 
 
@@ -482,7 +482,7 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         self.assertIn("UFM_Unhealthy", ibl_meta["export_headers"])
         self.assertIn("UFM_Condition", ibl_meta["export_headers"])
         self.assertIn("1h Eff-Err", ibl_meta["export_headers"])
-        self.assertIn("1d Carrier↓", ibl_meta["export_headers"])
+        self.assertIn("1d Carrier-Dn", ibl_meta["export_headers"])
         self.assertIn("7d QP1-Tx", ibl_meta["export_headers"])
         self.assertEqual({"down": 1, "ber": 1, "signal": 0, "flap": 1, "temp": 0, "unhealthy": 0}, ibl_meta["problem_counts"])
         self.assertEqual(2, ibl_meta["problem_union_count"])
@@ -507,7 +507,7 @@ class LinkNewAndFlappingDirectTests(unittest.TestCase):
         # 3) Independent sessionStorage, filter/collapse separation, B4 badge, 10m auto-refresh
         self.assertIn("window.sessionStorage", html_text)
         self.assertIn("network-monitor:link-ui:", html_text)
-        self.assertIn("当前没有问题端口（共", html_text)
+        self.assertIn("No problem ports (", html_text)
         self.assertIn("LINK_REFRESH_TABS = new Set(['spx', 'ibl', 'nvl'])", html_text)
         self.assertIn("LINK_REFRESH_MIGRATED_KEY", html_text)
         for pfx in ("spx", "ibl", "nvl"):
@@ -712,7 +712,7 @@ console.log(JSON.stringify(out));
         self.assertTrue(res["default_r2_hidden"])
         self.assertTrue(res["default_r3_hidden"])
         self.assertTrue(res["b4_grp2_visible"])
-        self.assertIn('<span class="row-vis">1</span> / <span class="row-total">3</span> 端口', res["default_info"])
+        self.assertIn('<span class="row-vis">1</span> / <span class="row-total">3</span> ports', res["default_info"])
         self.assertTrue(res["collapsed_r1_grp_hidden"])
         self.assertTrue(res["collapsed_r1_not_filter_hidden"])
         self.assertEqual(res["default_info"], res["collapsed_info"])
@@ -881,7 +881,7 @@ class SwitchStatusFiveStateDirectTests(unittest.TestCase):
         offline_html = self.page.render_sw_list_row(by_host["ib-spine01"], "ib")
         self.assertIn(">Offline<", offline_html)
         self.assertIn("2026-12-01 01:00:00", offline_html)
-        self.assertIn("旧数据", offline_html)
+        self.assertIn("Cached", offline_html)
         self.assertIn("SSH timeout", offline_html)
 
     def test_corrupt_or_cross_project_status_json_fails_closed_without_raw_archive_fallback(self) -> None:
@@ -1306,7 +1306,7 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
             )
             (out / "ethernet/spx-link/20261201-0300.csv").write_text(
                 "Hostname,Interface,Oper-Status,Effective-BER,Effective-Error,Carrier-Transitions,ECN-Marked,PFC-Receive,PFC-Send,Peer\n"
-                "tan-leaf01,swp1,up,1E-254,0,5,0,0,0,peer:swp1\n"
+                "tan-leaf01,swp1,up,1E-254,0,8,0,0,0,peer:swp1\n"
                 "tan-leaf01,swp2,polling,1E-12,3,1,0,0,0,peer:swp2\n",
                 encoding="utf-8",
             )
@@ -1368,7 +1368,7 @@ class MonitorEndToEndWorkflowTests(unittest.TestCase):
             node_bin = shutil.which("node")
             if node_bin:
                 js_fn_match = re.search(
-                    r"// ── Switch Status XLSX 导出.*?// ── END Switch Status XLSX 导出",
+                    r"// -- Switch Status XLSX Export --.*?// -- END Switch Status XLSX Export --",
                     html_r2,
                     flags=re.DOTALL,
                 )

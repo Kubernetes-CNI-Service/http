@@ -76,7 +76,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   <div id="title">{{TOPOLOGY_TITLE}}</div>
   <div id="stats"></div>
   <div id="searchWrap"><input id="search" type="search" placeholder="Search device..." aria-label="Search device" autocomplete="off"><div id="searchResults" role="listbox"></div></div>
-  <button id="zoomOut" title="Zoom out">−</button>
+  <button id="zoomOut" title="Zoom out">-</button>
   <button id="zoomIn" title="Zoom in">+</button>
   <button id="fitAll" title="Fit the complete topology">Fit all</button>
   <button id="fitSelected" title="Fit highlighted devices" disabled>Fit selection</button>
@@ -450,7 +450,7 @@ function nodeLabel(group,label,node) {
 }
 function drawServerGroups() {
   serverGroupsGroup.replaceChildren();
-  for(const group of serverGroups){group.el=svgEl('g',{class:'server-group'});group.box=svgEl('rect');group.title=svgEl('text');group.title.textContent=group.uniform?`${group.label} × ${group.members.length}`:group.label;group.el.append(group.box,group.title);group.el.addEventListener('pointerdown',ev=>startGroupDrag(ev,group));group.el.addEventListener('click',ev=>{ev.stopPropagation();selectServerGroup(group);});serverGroupsGroup.appendChild(group.el);}
+  for(const group of serverGroups){group.el=svgEl('g',{class:'server-group'});group.box=svgEl('rect');group.title=svgEl('text');group.title.textContent=group.uniform?`${group.label} x ${group.members.length}`:group.label;group.el.append(group.box,group.title);group.el.addEventListener('pointerdown',ev=>startGroupDrag(ev,group));group.el.addEventListener('click',ev=>{ev.stopPropagation();selectServerGroup(group);});serverGroupsGroup.appendChild(group.el);}
 }
 function connectionSide(node,other) {
   const ownRank=ROLES.indexOf(node.role),otherRank=ROLES.indexOf(other.role);if(otherRank<ownRank)return 'top';if(otherRank>ownRank)return 'bottom';if(other.x<node.x)return 'left';if(other.x>node.x)return 'right';return other.y<node.y?'top':'bottom';
@@ -480,7 +480,7 @@ function updateServerGroupBounds() {
   }
 }
 function updateGroupTitle(group,minX,maxX,maxY) {
-  const label=group.uniform?`${group.label} × ${group.members.length}`:group.label,maxWidth=maxX-minX-24,middle=label.length/2,cuts=[...label.matchAll(/[-_ ]/g)].map(match=>match.index).filter(index=>index>2&&index<label.length-3);let lines=[label];
+  const label=group.uniform?`${group.label} x ${group.members.length}`:group.label,maxWidth=maxX-minX-24,middle=label.length/2,cuts=[...label.matchAll(/[-_ ]/g)].map(match=>match.index).filter(index=>index>2&&index<label.length-3);let lines=[label];
   if(label.length*33*.58>maxWidth){const cut=cuts.length?cuts.sort((a,b)=>Math.abs(a-middle)-Math.abs(b-middle))[0]:Math.floor(middle);lines=[label.slice(0,cut+1).trim(),label.slice(cut+1).trim()];}
   const longest=Math.max(...lines.map(line=>line.length)),fontSize=Math.max(1,Math.min(33,maxWidth/Math.max(1,longest*.58))),lineHeight=fontSize*1.18,x=(minX+maxX)/2;group.title.style.fontSize=`${fontSize}px`;group.title.replaceChildren();lines.forEach((line,index)=>{const span=svgEl('tspan',{x,y:maxY+36+index*lineHeight});span.textContent=line;group.title.appendChild(span);});
 }
@@ -623,14 +623,14 @@ function highlightPaths(activeNodes,activeEdges) {
 function selectNode(n) {
   clearSelection();selected=n.id;const connected=visibleEdgesForNode(n),activeNodes=new Set([n.id]),activeEdges=new Set();
   connected.forEach(e=>{activeNodes.add(e.source);activeNodes.add(e.target);activeEdges.add(e.id);});highlightPaths(activeNodes,activeEdges);elevateFocus(activeNodes,activeEdges);
-  details.innerHTML=`<b>${escapeText(n.id)}</b><div>${connected.length} neighboring device(s)</div>`+connected.map(e=>{const mine=e.source===n.id?e.source_label:e.target_label,other=e.source===n.id?e.target:e.source,theirs=e.source===n.id?e.target_label:e.source_label;return `<div class="pair">${escapeText(mine)} ↔ ${escapeText(other)} : ${escapeText(theirs)}</div>`}).join('');details.style.display='block';
+  details.innerHTML=`<b>${escapeText(n.id)}</b><div>${connected.length} neighboring device(s)</div>`+connected.map(e=>{const mine=e.source===n.id?e.source_label:e.target_label,other=e.source===n.id?e.target:e.source,theirs=e.source===n.id?e.target_label:e.source_label;return `<div class="pair">${escapeText(mine)} &lt;-&gt; ${escapeText(other)} : ${escapeText(theirs)}</div>`}).join('');details.style.display='block';
 }
-function selectEdge(e) {clearSelection();const activeNodes=new Set(e.bundleMemberIds||[e.source,e.target]),activeEdges=new Set([e.id]);highlightPaths(activeNodes,activeEdges);elevateFocus(activeNodes,activeEdges);const rows=e.links.map(x=>`<div class="pair">${escapeText(x.source_device||e.source)}:${escapeText(x.source_port)} ↔ ${escapeText(x.target_device||e.target)}:${escapeText(x.target_port)}</div>`).join('');details.innerHTML=`<b>${e.count} physical link(s)</b>${rows}`;details.style.display='block';}
+function selectEdge(e) {clearSelection();const activeNodes=new Set(e.bundleMemberIds||[e.source,e.target]),activeEdges=new Set([e.id]);highlightPaths(activeNodes,activeEdges);elevateFocus(activeNodes,activeEdges);const rows=e.links.map(x=>`<div class="pair">${escapeText(x.source_device||e.source)}:${escapeText(x.source_port)} &lt;-&gt; ${escapeText(x.target_device||e.target)}:${escapeText(x.target_port)}</div>`).join('');details.innerHTML=`<b>${e.count} physical link(s)</b>${rows}`;details.style.display='block';}
 function selectServerGroup(group) {
   clearSelection();const activeNodes=new Set(group.members.map(n=>n.id)),activeEdges=new Set();
   graph.edges.filter(e=>e.el&&(activeNodes.has(e.source)||activeNodes.has(e.target))).forEach(e=>{activeEdges.add(e.id);activeNodes.add(e.source);activeNodes.add(e.target);});
   highlightPaths(activeNodes,activeEdges);group.el.classList.add('selected');elevateFocus(activeNodes,activeEdges,[group]);
-  details.innerHTML=`<b>${escapeText(group.label)}</b><div>${group.members.length} grouped device(s)${group.uniform?' · one shared connection pattern shown':''} · drag this frame to move them together</div>`;details.style.display='block';
+  details.innerHTML=`<b>${escapeText(group.label)}</b><div>${group.members.length} grouped device(s)${group.uniform?' | one shared connection pattern shown':''} | drag this frame to move them together</div>`;details.style.display='block';
 }
 function selectZone(zone,guide) {
   clearSelection();selectedZone=zone;guide.parts.forEach(part=>part.classList.add('selected'));const regionalNodes=new Set(graph.nodes.filter(n=>n.zones.includes(zone)&&!TOP_ROLES.includes(n.role)).map(n=>n.id)),activeNodes=new Set(regionalNodes),activeEdges=new Set();
@@ -642,7 +642,7 @@ function selectZone(zone,guide) {
   for(const e of graph.edges.filter(e=>e.el&&!edgeTouchesHiddenZone(e))){const a=nodeMap.get(e.source),b=nodeMap.get(e.target);if(TOP_ROLES.includes(a.role)&&TOP_ROLES.includes(b.role)&&(activeNodes.has(a.id)||activeNodes.has(b.id))){activeEdges.add(e.id);activeNodes.add(a.id);activeNodes.add(b.id);}}
   highlightPaths(activeNodes,activeEdges);elevateFocus(activeNodes,activeEdges);updateHideButton();
   const topCount=[...activeNodes].filter(id=>TOP_ROLES.includes(nodeMap.get(id).role)).length;
-  details.innerHTML=`<b>${ZONES[zone]} network</b><div>${regionalNodes.size} regional device(s) · ${topCount} connected FW/Border · ${activeEdges.size} highlighted link(s)</div>`;details.style.display='block';
+  details.innerHTML=`<b>${ZONES[zone]} network</b><div>${regionalNodes.size} regional device(s) | ${topCount} connected FW/Border | ${activeEdges.size} highlighted link(s)</div>`;details.style.display='block';
 }
 document.getElementById('ports').onclick=()=>{const visible=effectivePortsVisible();portsManuallySet=true;portsVisible=!visible;updatePortVisibility();};
 document.getElementById('hideZone').onclick=()=>{
@@ -650,7 +650,7 @@ document.getElementById('hideZone').onclick=()=>{
   else if(hiddenZones.size)hiddenZones.clear();
   applyZoneVisibility();
 };
-document.getElementById('save').onclick=ev=>{if(savePositions()){ev.target.classList.remove('dirty');ev.target.textContent='Saved ✓';setTimeout(()=>{ev.target.textContent='Save layout';},1400);}};
+document.getElementById('save').onclick=ev=>{if(savePositions()){ev.target.classList.remove('dirty');ev.target.textContent='Saved [OK]';setTimeout(()=>{ev.target.textContent='Save layout';},1400);}};
 document.getElementById('reset').onclick=()=>{localStorage.removeItem(savedKey);hiddenZones.clear();initialPositions();fitView();draw();clearSelection();const save=document.getElementById('save');save.classList.remove('dirty');save.textContent='Save layout';};
 document.getElementById('zoomIn').onclick=()=>zoomAtCenter(1.25);
 document.getElementById('zoomOut').onclick=()=>zoomAtCenter(.8);
@@ -675,7 +675,7 @@ const welcome=document.getElementById('welcome');function closeWelcome(persist=f
 document.getElementById('helpButton').onclick=()=>{welcome.hidden=false;};document.getElementById('welcomeClose').onclick=()=>closeWelcome(false);document.getElementById('welcomeDismiss').onclick=()=>closeWelcome(true);
 addEventListener('resize',()=>{width=innerWidth;height=innerHeight;});
 initialPositions();draw();fitView();
-document.getElementById('stats').textContent=`${graph.nodes.length} devices · ${graph.edges.filter(e=>e.el).length} displayed links · ${graph.edges.reduce((s,e)=>s+(e._base?.count??e.count),0)} physical links`;
+document.getElementById('stats').textContent=`${graph.nodes.length} devices | ${graph.edges.filter(e=>e.el).length} displayed links | ${graph.edges.reduce((s,e)=>s+(e._base?.count??e.count),0)} physical links`;
 updateHideButton();
 try{welcome.hidden=localStorage.getItem(welcomeKey)==='1';}catch(_){welcome.hidden=false;}
 </script>

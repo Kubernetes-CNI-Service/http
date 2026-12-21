@@ -484,14 +484,10 @@ class UfmObsUnhealthyPortDirectTests(unittest.TestCase):
             self.assertEqual("unavailable", snap_unavail["status"])
 
     def test_switch_status_ufm_and_ib_columns_states_and_strict_zero_pkey_scope(self) -> None:
-        # Verify IB family column spec includes `unhealthy_port` checked by default (`fixed=False, default=True`)
-        ib_col_map = {c["key"]: c for c in self.page.SWITCH_FAMILY_COLUMNS["ib"]}
-        self.assertIn("unhealthy_port", ib_col_map)
-        self.assertEqual("Unhealthy Port", ib_col_map["unhealthy_port"]["label"])
-        self.assertFalse(ib_col_map["unhealthy_port"]["fixed"])
-        self.assertTrue(ib_col_map["unhealthy_port"]["default"])
-        self.assertNotIn("unhealthy_port", {c["key"] for c in self.page.SWITCH_FAMILY_COLUMNS["eth"]})
-        self.assertNotIn("unhealthy_port", {c["key"] for c in self.page.SWITCH_FAMILY_COLUMNS["nvl"]})
+        # Owner 2026-12-21: `Unhealthy Port` column removed from Switch Status across all families (retained on IB Link Monitor)
+        for fam in ("eth", "ib", "nvl"):
+            self.assertNotIn("unhealthy_port", {c["key"] for c in self.page.SWITCH_FAMILY_COLUMNS[fam]})
+            self.assertIn("bond", {c["key"] for c in self.page.SWITCH_FAMILY_COLUMNS[fam]})
 
         # Strict Scope: ZERO PKey column, tab, or button anywhere!
         for fam, cols in self.page.SWITCH_FAMILY_COLUMNS.items():
@@ -515,52 +511,41 @@ class UfmObsUnhealthyPortDirectTests(unittest.TestCase):
             )
             return [ufm1, ufm2], [sw_leaf1, sw_leaf2]
 
-        # Case A: Legacy archive (`legacy_absent`) -> UFM Active = `未采集`, Standby = `— (Standby)`, IB = `—`
+        # Case A: Legacy archive (`legacy_absent`) -> status preserved in correlation model
         ufms, ibs = make_cluster()
-        self.page.correlate_ufm_unhealthy_ports(
+        corr_leg = self.page.correlate_ufm_unhealthy_ports(
             {"present": False, "status": "legacy_absent", "records": []}, ufm_servers=ufms, ib_switches=ibs
         )
-        self.assertEqual("未采集", self._row_cells_by_key(self.page.render_sw_list_row(ufms[0], "ib"))["unhealthy_port"].text().strip())
-        self.assertEqual("— (Standby)", self._row_cells_by_key(self.page.render_sw_list_row(ufms[1], "ib"))["unhealthy_port"].text().strip())
-        self.assertEqual("—", self._row_cells_by_key(self.page.render_sw_list_row(ibs[0], "ib"))["unhealthy_port"].text().strip())
+        self.assertEqual("legacy_absent", corr_leg["status"])
+        self.assertIn("Primary | Online 2/2", self._row_cells_by_key(self.page.render_sw_list_row(ufms[0], "ib"))["bond"].text())
+        self.assertIn("Standby | Online 2/2", self._row_cells_by_key(self.page.render_sw_list_row(ufms[1], "ib"))["bond"].text())
 
-        # Case B: `incomplete` / `failed` -> UFM Active = `采集异常` (NEVER 0!), Standby = `— (Standby)`, IB = `采集异常`
+        # Case B: `incomplete` / `failed` -> identity_sufficient is False
         for bad_st in ("incomplete", "failed"):
             ufms, ibs = make_cluster()
-            self.page.correlate_ufm_unhealthy_ports(
+            corr_bad = self.page.correlate_ufm_unhealthy_ports(
                 {"present": True, "status": bad_st, "records": [], "error": "timeout"}, ufm_servers=ufms, ib_switches=ibs
             )
-            u1_cell = self._row_cells_by_key(self.page.render_sw_list_row(ufms[0], "ib"))["unhealthy_port"]
-            u2_cell = self._row_cells_by_key(self.page.render_sw_list_row(ufms[1], "ib"))["unhealthy_port"]
-            ib_cell = self._row_cells_by_key(self.page.render_sw_list_row(ibs[0], "ib"))["unhealthy_port"]
-            self.assertEqual("采集异常", u1_cell.text().strip())
-            self.assertNotEqual("0", u1_cell.text().strip())
-            self.assertEqual("— (Standby)", u2_cell.text().strip())
-            self.assertEqual("采集异常", ib_cell.text().strip())
+            self.assertEqual(bad_st, corr_bad["status"])
+            self.assertFalse(corr_bad["identity_sufficient"])
 
-        # Case C: `complete` + `0` records + sufficient identity -> green `0` on Active UFM and IB switches; Standby `— (Standby)`
+        # Case C: `complete` + `0` records + sufficient identity -> complete & identity_sufficient True
         ufms, ibs = make_cluster()
-        self.page.correlate_ufm_unhealthy_ports(
+        corr_ok = self.page.correlate_ufm_unhealthy_ports(
             {"present": True, "status": "complete", "records": []}, ufm_servers=ufms, ib_switches=ibs
         )
-        u1_ok = self._row_cells_by_key(self.page.render_sw_list_row(ufms[0], "ib"))["unhealthy_port"]
-        u2_ok = self._row_cells_by_key(self.page.render_sw_list_row(ufms[1], "ib"))["unhealthy_port"]
-        ib_ok = self._row_cells_by_key(self.page.render_sw_list_row(ibs[0], "ib"))["unhealthy_port"]
-        self.assertEqual("0", u1_ok.text().strip())
-        self.assertTrue(u1_ok.find_all("span", cls="unh-ok"))
-        self.assertEqual("— (Standby)", u2_ok.text().strip())
-        self.assertEqual("0", ib_ok.text().strip())
-        self.assertTrue(ib_ok.find_all("span", cls="unh-ok"))
+        self.assertEqual("complete", corr_ok["status"])
+        self.assertTrue(corr_ok["identity_sufficient"])
+        self.assertEqual(0, corr_ok["total_records"])
 
-        # Case D: `complete` + `0` records BUT GUID conflict between two IB switches (`identity_sufficient == False`) -> NEVER green 0!
+        # Case D: `complete` + `0` records BUT GUID conflict between two IB switches (`identity_sufficient == False`)
         ufms_conf, ibs_conf = make_cluster()
         ibs_conf[1]["ib_guids"] = list(ibs_conf[0]["ib_guids"])  # Duplicate GUID conflict!
         corr_conf = self.page.correlate_ufm_unhealthy_ports(
             {"present": True, "status": "complete", "records": []}, ufm_servers=ufms_conf, ib_switches=ibs_conf
         )
         self.assertFalse(corr_conf["identity_sufficient"])
-        self.assertNotEqual("0", self._row_cells_by_key(self.page.render_sw_list_row(ufms_conf[0], "ib"))["unhealthy_port"].text().strip())
-        self.assertNotEqual("0", self._row_cells_by_key(self.page.render_sw_list_row(ibs_conf[0], "ib"))["unhealthy_port"].text().strip())
+        self.assertFalse(ibs_conf[0]["ib_unhealthy_view"]["identity_sufficient"])
 
     def test_fb10_d1_26_records_4sw_7host_15unknown_both_ends_and_peer_only_preserves_ib_ok(self) -> None:
         with tempfile.TemporaryDirectory(dir=_owned_tmp_base()) as tmp:
@@ -606,64 +591,23 @@ class UfmObsUnhealthyPortDirectTests(unittest.TestCase):
             self.assertGreaterEqual(corr["dedup_unhealthy_ports"], 12)
             self.assertEqual(14, corr["resolved_link_ports"])  # 1(spine01)+2(spine02)+2(leaf01)+3(leaf02)+1(leaf03)+5(leaf04)=14
 
-            # 1) UFM Active Master badge & 10-column expandable detail table
             before_ufm1 = copy.deepcopy(ufm1)
             u1_row_html = self.page.render_sw_list_row(ufm1, "ib")
             self.assertEqual(before_ufm1, ufm1, "render_sw_list_row must never mutate device dict")
-            u1_cell = self._row_cells_by_key(u1_row_html)["unhealthy_port"]
-            u1_badge = u1_cell.find_all("span", cls="unh-badge")[0]
-            self.assertEqual("26 (4 sw / 7 host / 15 unknown)", u1_badge.text().strip())
-            detail_tbl = u1_cell.find_all("table", cls="unh-detail-tbl")[0]
-            hdrs = [th.text().strip() for th in detail_tbl.find_all("th")]
-            self.assertEqual(
-                [
-                    "UnhealthyNode", "UnhealthyNodeType", "Port",
-                    "PeerNode", "PeerNodeType", "PeerPort",
-                    "Condition", "State", "IdentityStatus", "StatusTime",
-                ],
-                hdrs,
-            )
-            body_rows = detail_tbl.find_all("tbody")[0].find_all("tr")
-            self.assertEqual(26, len(body_rows))
+            self.assertNotIn("unh-cell", u1_row_html, "Switch Status row no longer renders Unhealthy Port column")
 
-            # 2) IB switches:
             by_host = {sw["hostname"]: sw for sw in ib_switches}
+            self.assertEqual(2, by_host["ib-leaf01"]["ib_unhealthy_view"]["self_count"])
+            self.assertEqual(1, by_host["ib-spine01"]["ib_unhealthy_view"]["self_count"])
+            self.assertEqual(3, by_host["ib-leaf02"]["ib_unhealthy_view"]["peer_host_count"])
+            self.assertEqual(1, by_host["ib-leaf03"]["ib_unhealthy_view"]["peer_unknown_count"])
+            self.assertEqual(0, by_host["ib-leaf05"]["ib_unhealthy_view"]["self_count"])
 
-            # ib-leaf01 has 2 self switch ports (`1/12/1` both-ends-unhealthy + `1/14/2`) -> red `2 (sw)` (NOT double-counted!)
-            leaf1_cells = self._row_cells_by_key(self.page.render_sw_list_row(by_host["ib-leaf01"], "ib"))
-            leaf1_badge = leaf1_cells["unhealthy_port"].find_all("span", cls="unh-badge")[0]
-            self.assertEqual("2 (sw)", leaf1_badge.text().strip())
-            self.assertIn("unh-sw", leaf1_badge.classes())
-            self.assertIn("1/12/1", leaf1_cells["unhealthy_port"].text())
-            self.assertIn("SYMBOL_BER", leaf1_cells["unhealthy_port"].text())
-
-            # ib-spine01 (other end of both-ends-unhealthy link `1/1/1`) -> red `1 (sw)`
-            spine1_badge = self._row_cells_by_key(self.page.render_sw_list_row(by_host["ib-spine01"], "ib"))["unhealthy_port"].find_all("span", cls="unh-badge")[0]
-            self.assertEqual("1 (sw)", spine1_badge.text().strip())
-            self.assertIn("unh-sw", spine1_badge.classes())
-
-            # ib-leaf02 has ONLY 3 peer HCA hits -> amber `3 (peer-host)` while Health stays `OK` (`ok` bucket)!
-            leaf2_row_dom = _parse_dom(self.page.render_sw_list_row(by_host["ib-leaf02"], "ib")).find_all("tr")[0]
-            self.assertEqual("ok", leaf2_row_dom.attrs.get("data-bucket"))
-            leaf2_cells = self._row_cells_by_key(self.page.render_sw_list_row(by_host["ib-leaf02"], "ib"))
-            leaf2_badge = leaf2_cells["unhealthy_port"].find_all("span", cls="unh-badge")[0]
-            self.assertEqual("3 (peer-host)", leaf2_badge.text().strip())
-            self.assertIn("unh-peer", leaf2_badge.classes())
-            self.assertEqual("OK", leaf2_cells["health"].text().strip())
-
-            # ib-leaf03 has ONLY 1 peer Unknown hit -> amber `1 (peer-unknown)` while Health stays `OK` (`ok` bucket)!
-            leaf3_row_dom = _parse_dom(self.page.render_sw_list_row(by_host["ib-leaf03"], "ib")).find_all("tr")[0]
-            self.assertEqual("ok", leaf3_row_dom.attrs.get("data-bucket"))
-            leaf3_cells = self._row_cells_by_key(self.page.render_sw_list_row(by_host["ib-leaf03"], "ib"))
-            leaf3_badge = leaf3_cells["unhealthy_port"].find_all("span", cls="unh-badge")[0]
-            self.assertEqual("1 (peer-unknown)", leaf3_badge.text().strip())
-            self.assertIn("unh-peer", leaf3_badge.classes())
-            self.assertEqual("OK", leaf3_cells["health"].text().strip())
-
-            # ib-leaf05 has 0 hits on complete snapshot -> green `0`!
-            leaf5_cells = self._row_cells_by_key(self.page.render_sw_list_row(by_host["ib-leaf05"], "ib"))
-            self.assertEqual("0", leaf5_cells["unhealthy_port"].text().strip())
-            self.assertTrue(leaf5_cells["unhealthy_port"].find_all("span", cls="unh-ok"))
+            # Peer-only unhealthy hits preserve Switch Status `OK` (`ok` bucket)!
+            for h_ok in ("ib-leaf02", "ib-leaf03"):
+                r_dom = _parse_dom(self.page.render_sw_list_row(by_host[h_ok], "ib")).find_all("tr")[0]
+                self.assertEqual("ok", r_dom.attrs.get("data-bucket"))
+                self.assertEqual("OK", self._row_cells_by_key(self.page.render_sw_list_row(by_host[h_ok], "ib"))["health"].text().strip())
 
             # Verify full HTML also contains zero `PKey` UI elements
             stats = {"changed": 0, "new": 0, "removed": 0, "same": 0}
@@ -725,7 +669,7 @@ const SWITCH_COLS_KEY_PREFIX = 'network-monitor:switch-cols:';
 const pickerIb = {{ dataset: {{ family: 'ib' }} }};
 const defaultIb = Array.from(loadFamilyVisibleColumns('ib'));
 const defaultEth = Array.from(loadFamilyVisibleColumns('eth'));
-toggleSwitchColumn({{ checked: false, dataset: {{ col: 'unhealthy_port' }}, closest: () => pickerIb }});
+toggleSwitchColumn({{ checked: false, dataset: {{ col: 'asic_lid' }}, closest: () => pickerIb }});
 const afterHideIb = Array.from(loadFamilyVisibleColumns('ib'));
 const storedIbRaw = store.get('network-monitor:switch-cols:ib');
 const ethUnchanged = store.get('network-monitor:switch-cols:eth') ?? null;
@@ -750,12 +694,13 @@ console.log(JSON.stringify({{
         res = json.loads(
             subprocess.run([self.node_bin, "-e", driver], capture_output=True, text=True, timeout=20, check=True).stdout
         )
-        self.assertIn("unhealthy_port", res["defaultIb"], "Unhealthy Port must be checked by default on IB")
-        self.assertNotIn("unhealthy_port", res["defaultEth"], "ETH does not have Unhealthy Port column")
-        self.assertNotIn("unhealthy_port", res["afterHideIb"], "Unhealthy Port can be unchecked on IB")
+        self.assertNotIn("unhealthy_port", res["defaultIb"], "Unhealthy Port removed from Switch Status IB columns")
+        self.assertIn("asic_lid", res["defaultIb"])
+        self.assertNotIn("asic_lid", res["defaultEth"])
+        self.assertNotIn("asic_lid", res["afterHideIb"])
         self.assertIsNotNone(res["storedIbRaw"])
         self.assertIsNone(res["ethUnchanged"], "IB column picker localStorage is isolated from ETH")
-        self.assertIn("unhealthy_port", res["afterResetIb"], "恢复默认 re-enables Unhealthy Port")
+        self.assertIn("asic_lid", res["afterResetIb"], "Reset re-enables ASIC LID")
         self.assertTrue(res["expandedOpen"])
         self.assertTrue(res["expandedClosed"])
 
@@ -912,7 +857,7 @@ console.log(JSON.stringify({{
             spx_panel = html.split('id="panel-spx"', 1)[1].split('id="panel-ibl"', 1)[0]
             nvl_panel = html.split('id="panel-nvl"', 1)[1].split('id="panel-ztp"', 1)[0]
             self.assertIn('id="ibl-prob-unhealthy"', ibl_panel)
-            self.assertIn("Unhealthy Port (3)", ibl_panel)
+            self.assertIn("Unhealthy (3)", ibl_panel)
             self.assertNotIn("prob-unhealthy", spx_panel)
             self.assertNotIn("prob-unhealthy", nvl_panel)
 
@@ -924,11 +869,8 @@ console.log(JSON.stringify({{
             self.assertEqual(4, ibl_meta["problem_union_count"])  # 3 unhealthy + 1 down
 
             sw_rows = {r.attrs.get("data-hostname"): r for r in dom.find_all("tr", cls="lst-row")}
-            self.assertIn("3 (2 sw / 1 host / 0 unknown)", sw_rows["ufm01"].text())
-            self.assertIn("— (Standby)", sw_rows["ufm02"].text())
-            self.assertIn("1 (sw)", sw_rows["ib-spine01"].text())
-            self.assertIn("1 (sw)", sw_rows["ib-leaf01"].text())
-            self.assertIn("1 (peer-host)", sw_rows["ib-leaf02"].text())
+            self.assertIn("Primary | Online 2/2", sw_rows["ufm01"].text())
+            self.assertIn("Standby | Online 2/2", sw_rows["ufm02"].text())
             self.assertEqual("ok", sw_rows["ib-leaf02"].attrs.get("data-bucket"))
 
             # 3) IB Link rows carry `data-unhealthy="1"` + compact `UFM-Unhealthy` badge + tooltip
@@ -1255,7 +1197,7 @@ class Fb10N6PairedGenerationMismatchTests(unittest.TestCase):
                 status_dir_label="eth-status",
             )
             self.assertTrue(err_torn, "G2/G1 mismatch MUST produce non-empty error HTML")
-            self.assertIn("历史与问题状态不同步，请执行拓扑/状态重算", err_torn)
+            self.assertIn("Status Generation Out of Sync - Recompute Required", err_torn)
             self.assertIn("G2", err_torn)
             self.assertIn("G1", err_torn)
             self.assertEqual(1, len(items_torn), "page remains usable with device list preserved")
@@ -1297,7 +1239,7 @@ class Fb10N6PairedGenerationMismatchTests(unittest.TestCase):
             dom = _parse_dom(rendered_html)
             banners = dom.find_all("div", cls="status-desync-banner")
             self.assertGreaterEqual(len(banners), 2, "both ETH G2/G1 and IB unpaired rollback error must render banners")
-            self.assertIn("历史与问题状态不同步，请执行拓扑/状态重算", banners[0].text())
+            self.assertIn("Status Generation Out of Sync - Recompute Required", banners[0].text())
             # Recompute / collection entry remains intact and usable on the page!
             self.assertTrue(dom.find_all("button", id="switch-collect-button"))
             self.assertIn("switch-status.py", banners[0].text())

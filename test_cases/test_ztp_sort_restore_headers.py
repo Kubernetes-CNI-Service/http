@@ -160,7 +160,7 @@ class ZtpRestoreColumn16GuideTests(unittest.TestCase):
         parser = ZtpHeaders()
         parser.feed(self.page)
         overall = parser.headers[16]
-        self.assertEqual("总体 / 诊断", parser.texts[16].strip())
+        self.assertEqual("Overall / Diagnosis", parser.texts[16].strip())
         self.assertEqual("status", overall["data-sort-kind"])
         self.assertIn("ztp-sortable", overall["class"].split())
         self.assertEqual("sortZtpStatus(16,'status')", overall["onclick"])

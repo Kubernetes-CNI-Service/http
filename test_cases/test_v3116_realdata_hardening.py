@@ -694,7 +694,7 @@ class BackupSetupProjectRulesAndMonitorAirTests(unittest.TestCase):
             rendered = output.read_text(encoding="utf-8")
             self.assertIn("AIR-oob-leaf01", rendered)
             self.assertNotIn("AIR-oob-leaf99", rendered)
-            self.assertIn("找到 2 个近3天 CSV 文件", log_file.read_text(encoding="utf-8"))
+            self.assertIn("Found 2 3-day CSV snapshots", log_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -89,7 +89,7 @@ class BackupDialogDirectTests(unittest.TestCase):
         self.assertLess(opened.index("input.value = '';"), opened.index("dialog.showModal();"))
         self.assertIn("input.focus();", opened)
         self.assertIn('type="password" autocomplete="current-password" maxlength="1024"', self.page)
-        self.assertIn('onclick="closeYamlBackupDialog()">取消</button>', self.page)
+        self.assertIn('onclick="closeYamlBackupDialog()">Cancel</button>', self.page)
 
     def test_both_actions_keep_original_control_auth_headers_and_no_replay(self):
         for name, action in (("requestYamlBackup", "yaml_backup"), ("requestContinuousBackupStart", "continuous_backup_start")):

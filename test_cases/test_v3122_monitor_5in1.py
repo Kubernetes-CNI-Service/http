@@ -304,10 +304,10 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
         pickers = dom.find_all("details", cls="sw-col-picker")
         self.assertEqual(["eth", "ib", "nvl"], [p.attrs.get("data-family") for p in pickers])
         for picker in pickers:
-            self.assertIn("显示列", picker.find_all("summary")[0].text())
+            self.assertIn("Columns", picker.find_all("summary")[0].text())
             reset_btns = picker.find_all("button", cls="sw-col-reset")
             self.assertEqual(1, len(reset_btns))
-            self.assertIn("恢复默认", reset_btns[0].text())
+            self.assertIn("Reset", reset_btns[0].text())
             fixed_inputs = [
                 inp for inp in picker.find_all("input")
                 if inp.attrs.get("data-col") in expected_fixed
@@ -436,7 +436,7 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
         self.assertEqual("ok", self.page.switch_status_bucket(nv_legacy))
         self.assertEqual([], self.sw_status.device_issues(nv_legacy, ufm=False))
         legacy_cells = self._row_cells_by_key(self.page.render_sw_list_row(nv_legacy, "nvl"), "nvl")
-        self.assertEqual("未采集", legacy_cells["leaking"].text().strip())
+        self.assertEqual("Uncollected", legacy_cells["leaking"].text().strip())
 
         # 2) All 3 sensors ok -> green NO!
         leak_ok = "Name          State\n------------  -----\nleakage1      ok\nleakage2      ok\nleakage_rope  ok\n"
@@ -506,11 +506,11 @@ class P7ColumnPickerAndMetricsDirectTests(unittest.TestCase):
         self.assertEqual("Yes", self.page.parse_nmx_status(cfg_enabled, apps_running)["display"])
         self.assertEqual("No", self.page.parse_nmx_status(cfg_disabled, apps_none)["display"])
         self.assertEqual("No", self.page.parse_nmx_status(cfg_unset, apps_none)["display"])
-        # Contradictory or missing -> "—"
-        self.assertEqual("—", self.page.parse_nmx_status(cfg_enabled, apps_none)["display"])
-        self.assertEqual("—", self.page.parse_nmx_status(cfg_disabled, apps_running)["display"])
-        self.assertEqual("—", self.page.parse_nmx_status(cfg_enabled, None)["display"])
-        self.assertEqual("—", self.page.parse_nmx_status("", apps_running)["display"])
+        # Contradictory or missing -> "-"
+        self.assertEqual("-", self.page.parse_nmx_status(cfg_enabled, apps_none)["display"])
+        self.assertEqual("-", self.page.parse_nmx_status(cfg_disabled, apps_running)["display"])
+        self.assertEqual("-", self.page.parse_nmx_status(cfg_enabled, None)["display"])
+        self.assertEqual("-", self.page.parse_nmx_status("", apps_running)["display"])
 
     def test_p7_4_manual_reclassification_metadata_and_validation(self) -> None:
         tan = self.page.parse_info_file("tan-leaf01", "Switch Type: ETH (SN5600)\n", family="ETH")
@@ -878,7 +878,7 @@ class Req17OpticalSignalAndReq18TopologyTests(unittest.TestCase):
         def sig_cell(port: str):
             return rows_by_port[port].find_all("td", cls="c-sig")[0]
 
-        self.assertEqual("—", sig_cell("sw1p1").text().strip(), "unplugged Down port must NOT be misclassified as L")
+        self.assertEqual("-", sig_cell("sw1p1").text().strip(), "unplugged Down port must NOT be misclassified as L")
         self.assertNotIn("signal", (rows_by_port["sw1p1"].attrs.get("data-problems") or "").split())
         self.assertIn("dBm", sig_cell("sw1p1").attrs.get("title", ""))
 
@@ -901,7 +901,7 @@ class Req17OpticalSignalAndReq18TopologyTests(unittest.TestCase):
         self.assertEqual("?", sig_cell("sw5p1").text().strip())
         self.assertNotIn("signal", (rows_by_port["sw5p1"].attrs.get("data-problems") or "").split())
 
-        self.assertEqual("—", sig_cell("sw6p1").text().strip())
+        self.assertEqual("-", sig_cell("sw6p1").text().strip())
         self.assertEqual(3, meta_out["problem_counts"]["signal"])  # sw2p1 (H), sw3p1 (L), sw4p1 (H/L)
 
         # Verify Bad Signal button exists on ALL 3 link toolbars (SPX, IBL, NVL) right next to Down/Bad BER!
@@ -933,14 +933,14 @@ class Req17OpticalSignalAndReq18TopologyTests(unittest.TestCase):
                         "Miswired_Links",
                         [
                             ["SU/POD", "Status", "Device A", "Interface A", "Detail", "Source Ref", "Fix_Group", "Suggested_Action"],
-                            ["POD1", "FAIL", "leaf01", "swp2", "wrong peer", "TAN!2", "FIX-01", "对调 leaf01:swp2 与 leaf01:swp3"],
+                            ["POD1", "FAIL", "leaf01", "swp2", "wrong peer", "TAN!2", "FIX-01", "Swap leaf01:swp2 <-> leaf01:swp3"],
                         ],
                     ),
                     (
                         "Missing_Links",
                         [
                             ["SU/POD", "Status", "Device A", "Interface A", "Detail", "Source Ref", "Fix_Group", "Suggested_Action"],
-                            ["POD1", "FAIL", "leaf01", "swp4", "port down", "TAN!4", "FIX-02", "将 leaf01:swp99 尾纤移回原设计口 leaf01:swp4"],
+                            ["POD1", "FAIL", "leaf01", "swp4", "port down", "TAN!4", "FIX-02", "Move fiber from leaf01:swp99 back to leaf01:swp4"],
                         ],
                     ),
                 ],
@@ -952,7 +952,7 @@ class Req17OpticalSignalAndReq18TopologyTests(unittest.TestCase):
                         "Miswired_Links",
                         [
                             ["SU/POD", "SrcDevice", "SrcPort", "Actual_DstDevice", "Actual_DstPort", "Fix_Group", "Suggested_Action"],
-                            ["SU1", "ib-leaf01", "sw1p1", "gpu01", "mlx5_1", "FIX-03", "切勿拔动交换机主模块，仅在服务器侧互换分支尾纤"],
+                            ["SU1", "ib-leaf01", "sw1p1", "gpu01", "mlx5_1", "FIX-03", "do NOT unplug switch cage; swap server breakout fibers only"],
                         ],
                     ),
                 ],
@@ -963,9 +963,9 @@ class Req17OpticalSignalAndReq18TopologyTests(unittest.TestCase):
             ib_html = self.page.render_topology_panel(ib_topo, "itop", "InfiniBand")
 
             for chunk, expected_fg, expected_action in (
-                (eth_html, "FIX-01", "对调 leaf01:swp2 与 leaf01:swp3"),
-                (eth_html, "FIX-02", "将 leaf01:swp99 尾纤移回原设计口 leaf01:swp4"),
-                (ib_html, "FIX-03", "切勿拔动交换机主模块，仅在服务器侧互换分支尾纤"),
+                (eth_html, "FIX-01", "Swap leaf01:swp2 &lt;-&gt; leaf01:swp3"),
+                (eth_html, "FIX-02", "Move fiber from leaf01:swp99 back to leaf01:swp4"),
+                (ib_html, "FIX-03", "do NOT unplug switch cage; swap server breakout fibers only"),
             ):
                 self.assertIn("<th>Fix_Group</th>", chunk)
                 self.assertIn("<th>Suggested_Action</th>", chunk)

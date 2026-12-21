@@ -161,7 +161,7 @@ if [[ "$SW_TYPE" == "SPX" ]]; then
         nv show interface "$i" counter         > "$c"
 
         ber=$(awk '$1=="effective-ber" {print $2; exit}' "$a")
-        error=$(awk '$1=="effective-errors" {print $2; exit}' "$a")
+        error=$(awk '$1=="effective-errors" || $1=="effective-error" {print $2; exit}' "$a")
         carrier=$(awk '$1=="carrier-transitions" {print $2; exit}' "$b")
         change_date=; change_time=
         read -r change_date change_time < <(
@@ -201,7 +201,7 @@ elif [[ "$SW_TYPE" == "IB" ]]; then
         nv show interface "$i" counter         > "$c"
 
         ber=$(awk '$1=="effective-ber" {print $2; exit}' "$a")
-        error=$(awk '$1=="effective-errors" {print $2; exit}' "$a")
+        error=$(awk '$1=="effective-errors" || $1=="effective-error" {print $2; exit}' "$a")
         carrier=$(awk '$1=="carrier-down-count" {print $2; exit}' "$c")
         qp1_receive=; qp1_transmit=
         read -r qp1_receive qp1_transmit < <(
@@ -288,7 +288,7 @@ elif [[ "$SW_TYPE" == "NVLINK" ]]; then
         nv show interface "$i" link counters   > "$c"
 
         ber=$(awk '$1=="effective-ber" {print $2; exit}' "$a")
-        error=$(awk '$1=="effective-errors" {print $2; exit}' "$a")
+        error=$(awk '$1=="effective-errors" || $1=="effective-error" {print $2; exit}' "$a")
         link_downed=$(awk '$1=="link-downed" {print $2; exit}' "$c")
         qp1_drops=$(awk '$1=="qp1-drops" {print $2; exit}' "$c")
         state=$(awk -v iface="$i" '$1==iface {print $2; exit}' "$d")

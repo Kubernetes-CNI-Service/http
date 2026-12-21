@@ -27,7 +27,7 @@ from test_cases.test_ufm_monitor_cron_workflow import UFMS, VIP, UfmCronCase
 ROOT = Path(__file__).resolve().parents[1]
 # I-065 fixed expectations (Q-056, http dev material section 6 C1 :296-297)
 PARTIAL_NOTICE = "ibdiagnet timed out after 900s; partial output"
-PAGE_SUFFIX = "（超时，部分结果）"
+PAGE_SUFFIX = " (Timed out, partial output)"
 HOLDER = UFMS["ufm02.example.test"][0]   # ufm02 holds the VIP
 
 # The offline analyzer: a fixed workbook as the report, with the provenance the real one writes.
@@ -129,7 +129,7 @@ class UfmPartialNoticeWorkflowTest(UfmCronCase):
         self.assertEqual(receipt["done"]["sha256"], record["done"]["sha256"])
         # receipt -> IB Link Validation page
         collection, html = self.page_view()
-        original = f"UFM ufm02 · ibdiagnet · run-id {run_id}"
+        original = f"UFM ufm02 | ibdiagnet | run-id {run_id}"
         line = f"[IB] {PARTIAL_NOTICE} (run-id {run_id})"
         text = self.local_sync()
         if notice:
@@ -192,7 +192,7 @@ class UfmPartialNoticeWorkflowTest(UfmCronCase):
         self.assertNotEqual(first, record["run_id"])
         self.assertEqual((record["outcome"], record["reason"]), ("ok", ""))
         collection, html = self.page_view()
-        self.assertEqual(f"UFM ufm02 · ibdiagnet · run-id {record['run_id']}", collection)
+        self.assertEqual(f"UFM ufm02 | ibdiagnet | run-id {record['run_id']}", collection)
         self.assertNotIn(PAGE_SUFFIX, html)
         text = self.local_sync()
         self.assertNotIn("partial output", text)

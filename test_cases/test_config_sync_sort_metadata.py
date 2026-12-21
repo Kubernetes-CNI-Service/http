@@ -99,7 +99,7 @@ class ConfigSyncTypedSortTests(unittest.TestCase):
         consumer = function(self.page, "cellSortValue")
         self.assertIn("if (!cell) return {kind: fallbackKind, value: '', missing: true};", consumer)
         self.assertIn("cell.dataset.sortMissing === 'true'", consumer)
-        self.assertIn("raw === '' || raw === '—' || raw.toLowerCase() === 'n/a'", consumer)
+        self.assertIn("raw === '' || raw === '-' || raw === '\\u2014' || raw.toLowerCase() === 'n/a'", consumer)
         self.assertIn("if (!Number.isFinite(numeric)) missing = true;", consumer)
         compare = function(self.page, "compareSortValues")
         self.assertIn("return left.missing ? 1 : -1;", compare)

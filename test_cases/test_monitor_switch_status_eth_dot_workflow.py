@@ -347,8 +347,8 @@ class EthernetPageProducts(unittest.TestCase):
                 self.assertEqual(old[untouched.name], untouched.read_bytes())
             doc = view.parse_html((self.root/"monitor/monitor.html").read_text())
             cell = view.interface_cell(view.row_for(doc, "leaf01"))
-            self.assertEqual("—", view.interface_numbers(cell)[0].split("/")[1])
-            self.assertIn("复原未完成", cell.attrs.get("title", ""))
+            self.assertEqual("-", view.interface_numbers(cell)[0].split("/")[1])
+            self.assertIn("restore incomplete", cell.attrs.get("title", ""))
         else:
             # §3.3 F: no old target at publication; the failed unlink is the
             # actual rollback here, never a fabricated .keep.tmp restoration.
@@ -408,8 +408,8 @@ class EthernetPageProducts(unittest.TestCase):
 
         doc = view.parse_html((self.root / "monitor/monitor.html").read_text())
         ib = view.interface_cell(view.row_for(doc, "ib01"))
-        self.assertEqual("1/—/1", view.interface_numbers(ib)[0])
-        self.assertIn("本次未生成：" + reason, ib.attrs.get("title", ""))
+        self.assertEqual("1/-/1", view.interface_numbers(ib)[0])
+        self.assertIn("skipped conversion: " + reason, ib.attrs.get("title", ""))
         self.assertFalse(any(self.paths["output"].glob("rack-links-cvt.xlsx*")))
         self.assertIn('"leaf01":"swp11"', self.leaves[0].read_text())
         eth = view.interface_cell(view.row_for(doc, "leaf01"))
@@ -461,8 +461,8 @@ class EthernetPageProducts(unittest.TestCase):
                             for line in self.page.LOG_FILE.read_text().splitlines()))
         doc = view.parse_html((self.root / "monitor/monitor.html").read_text())
         cell = view.interface_cell(view.row_for(doc, "leaf01"))
-        self.assertEqual("—", view.interface_numbers(cell)[0].split("/")[1])
-        self.assertIn(reason, cell.attrs.get("title", ""))
+        self.assertEqual("-", view.interface_numbers(cell)[0].split("/")[1])
+        self.assertIn("sheet TAN-Legacy: header auto-detection failed; pass explicitly only for legacy workbooks --legacy-columns", cell.attrs.get("title", ""))
 
     def test_unknown_eth_devices_keep_literal_ports_and_show_unclassified_plan_without_stdin(self):
         from openpyxl import load_workbook
@@ -491,12 +491,12 @@ class EthernetPageProducts(unittest.TestCase):
         for endpoint in ('"leaf01":"swp11"', '"leaf02":"swp11"', '"amber":"P2"', '"birch":"P3"'):
             self.assertIn(endpoint, dot)
         doc = view.parse_html((self.root / "monitor/monitor.html").read_text())
-        for name, expected in (("leaf01", "1"), ("leaf02", "1"), ("amber", "—"), ("birch", "—")):
+        for name, expected in (("leaf01", "1"), ("leaf02", "1"), ("amber", "-"), ("birch", "-")):
             with self.subTest(device=name):
                 cell = view.interface_cell(view.row_for(doc, name))
                 self.assertEqual(expected, view.interface_numbers(cell)[0].split("/")[1])
-                if expected == "—":
-                    self.assertIn("未在01-inventory归类", cell.attrs.get("title", ""))
+                if expected == "-":
+                    self.assertIn("unclassified in 01-inventory", cell.attrs.get("title", ""))
 
     def test_page_inventory_drift_after_render_preserves_the_previous_eth_triplet(self):
         from test_cases import test_monitor_switch_status_view as view
@@ -547,5 +547,5 @@ class EthernetPageProducts(unittest.TestCase):
         self.assertTrue(any(line.endswith("[ETH-DOT] 未生成：" + reason) for line in log))
         doc = view.parse_html((self.root / "monitor/monitor.html").read_text())
         cell = view.interface_cell(view.row_for(doc, "leaf01"))
-        self.assertEqual("—", view.interface_numbers(cell)[0].split("/")[1])
+        self.assertEqual("-", view.interface_numbers(cell)[0].split("/")[1])
         self.assertIn(reason, cell.attrs.get("title", ""))
