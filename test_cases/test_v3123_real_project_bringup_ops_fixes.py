@@ -886,5 +886,60 @@ class DeployInfraLogIsolationTests(unittest.TestCase):
         self.assertEqual(1, len(list((self.proj_other / "99-output-infra").glob("deploy_infra-*.log"))))
 
 
+class InitialSetupWorkerExitSigtermSafetyTests(unittest.TestCase):
+    """`_worker_entry` must restore `signal.SIG_DFL` on `SIGTERM` before returning so a late
+    `SIGTERM` delivered during `multiprocessing/popen_fork.py`'s `finally: os._exit(code)` never
+    raises `SetupError` across `os._exit` or escapes `Process.start()` into the caller.
+    """
+
+    def test_worker_entry_restores_sigterm_default_before_returning(self) -> None:
+        import multiprocessing
+        import signal
+        from types import SimpleNamespace
+        from unittest import mock
+        from test_cases.module_loader import load_script
+
+        init_mod = load_script(
+            "v3123_worker_sigterm_safety",
+            ROOT / "infiniband/bringup/xdr-initial-setup/initial-setup.py",
+        )
+        parent_conn, child_conn = multiprocessing.Pipe()
+        self.addCleanup(parent_conn.close)
+        task = SimpleNamespace(
+            target=SimpleNamespace(ib=SimpleNamespace(hostname="EXAMPLE-IB002")),
+            ethernet_password="eth-secret-placeholder",
+        )
+        args = SimpleNamespace(verbose=False)
+        stop_event = multiprocessing.Event()
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_stdin = sys.stdin
+        prev_getpass = init_mod.getpass.getpass
+        try:
+            with mock.patch.object(
+                init_mod,
+                "execute_ib_task",
+                return_value={"hostname": "EXAMPLE-IB002", "outcome": "NOT_ATTEMPTED", "direct_rows": []},
+            ):
+                init_mod._worker_entry(
+                    child_conn, task, args, None, "ib-secret-placeholder", None, [], None, False, stop_event, ()
+                )
+            self.assertEqual(signal.SIG_DFL, signal.getsignal(signal.SIGTERM))
+            self.assertTrue(parent_conn.poll(1.0))
+            kind, payload = parent_conn.recv()
+            self.assertEqual("result", kind)
+            self.assertEqual("EXAMPLE-IB002", payload["hostname"])
+        finally:
+            try:
+                if sys.stdin is not prev_stdin:
+                    sys.stdin.close()
+            except OSError:
+                pass
+            sys.stdin = prev_stdin
+            init_mod.getpass.getpass = prev_getpass
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+
+
 if __name__ == "__main__":
     unittest.main()

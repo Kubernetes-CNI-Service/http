@@ -176,8 +176,7 @@ NV_LOG       = DEVICES_CSV
 
 def load_display_timezone(path: Optional[Path] = None):
     """Read the active project's display timezone with a safe local fallback."""
-    if path is None:
-        path = GLOBAL_FILE
+    path = path or GLOBAL_FILE
     timezone_name = os.environ.get("MONITOR_TIMEZONE", "").strip()
     if not timezone_name and path.is_file():
         try:
@@ -345,8 +344,7 @@ def rotate_own_log() -> None:
 @contextmanager
 def generation_lock(path: Optional[Path] = None):
     """Serialize all readers/builders that publish the shared monitor page."""
-    if path is None:
-        path = GENERATION_LOCK
+    path = path or GENERATION_LOCK
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = (
         os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
@@ -456,8 +454,7 @@ def _in_selected_air_targets(hostname: str, selected_inventory) -> bool:
 
 def load_ztp_inventory(path: Optional[Path] = None) -> dict[str, dict[str, str]]:
     """Return current type/template metadata used to enrich older ZTP reports."""
-    if path is None:
-        path = DEVICES_CSV
+    path = path or DEVICES_CSV
     selected_inventory = committed_mini_inventory(path)
     paths = [selected_inventory.effective_path if selected_inventory is not None else path]
     try:
@@ -524,15 +521,8 @@ def load_ztp_inventory(path: Optional[Path] = None) -> dict[str, dict[str, str]]
 
 
 def load_dynamic_air_inventory(path: Optional[Path] = None) -> list[dict[str, str]]:
-    """Return AIR-only topology devices, including unresolved DHCP clients.
-
-    These devices intentionally do not exist in the static project inventory
-    when they have no Production counterpart.  Switch Status still needs their
-    identity so it can render an explicit Missing placeholder before a DHCP
-    lease (and therefore an SSH target) is available.
-    """
-    if path is None:
-        path = DEVICES_CSV
+    """Return AIR-only topology devices, including unresolved DHCP clients."""
+    path = path or DEVICES_CSV
     selected_inventory = committed_mini_inventory(path)
     try:
         active_source = None
@@ -593,15 +583,9 @@ def _load_ztp_watch_state(directory: Path, *, projects: list[str], scope: str) -
     return payload
 
 
-def load_ztp_status(
-    directory: Optional[Path] = None, inventory: Optional[Path] = None,
-    scope: str = "all",
-) -> dict:
+def load_ztp_status(directory: Optional[Path] = None, inventory: Optional[Path] = None, scope: str = "all") -> dict:
     """分别读取 AIR 与 Production 的最新结构化报告并合并设备。"""
-    if directory is None:
-        directory = ZTP_STATUS_DIR
-    if inventory is None:
-        inventory = DEVICES_CSV
+    directory, inventory = directory or ZTP_STATUS_DIR, inventory or DEVICES_CSV
     selected_inventory = committed_mini_inventory(inventory)
     if not directory.is_dir():
         return {"available": False, "source": "（无数据）", "generated_at": "—",
@@ -3371,18 +3355,12 @@ def _is_neg_inf_dbm(raw_val: str) -> bool:
 
 def _extract_dbm_value(raw_val: str) -> Optional[float]:
     m = re.search(r"(?:/\s*)?([-+]?(?:\d+(?:\.\d+)?|inf|nan))\s*dBm\b", raw_val.strip(), re.IGNORECASE)
-    if not m:
-        return None
-    val = float(m.group(1))
+    val = float(m.group(1)) if m else float("nan")
     return val if math.isfinite(val) else None
 
 
 def _empty_lane() -> dict[str, object]:
-    return {
-        "rx_dbm": None, "rx_high": None, "rx_low": None,
-        "tx_dbm": None, "tx_high": None, "tx_low": None,
-        "rx_los": False, "rx_no_light": False, "tx_no_light": False,
-    }
+    return {"rx_dbm": None, "rx_high": None, "rx_low": None, "tx_dbm": None, "tx_high": None, "tx_low": None, "rx_los": False, "rx_no_light": False, "tx_no_light": False}
 
 
 def parse_transceiver_signals(text: str) -> dict[str, dict[str, object]]:
@@ -3503,9 +3481,7 @@ def evaluate_interface_signal(
         if v is None:
             return "-inf" if zero_light else "n/a"
         fv = float(v)
-        if not math.isfinite(fv):
-            return "-inf" if fv < 0 else "n/a"
-        return f"{fv:.2f}"
+        return f"{fv:.2f}" if math.isfinite(fv) else ("-inf" if fv < 0 else "n/a")
 
     tip_parts, has_high, has_low, incomplete = [], False, False, False
     connected = str(raw_state or "").strip().casefold() in {"up", "active", "linkup", "init", "armed"}
@@ -5660,13 +5636,8 @@ def _target_text(value: object) -> str:
 
 
 def load_version_targets(path: Optional[Path] = None) -> dict[str, dict[str, object]]:
-    """各族各组件的目标版本：{"eth"|"ib"|"nvl"|"ufm": {"sw"|"bios"|"ssd"|"cpld": 值}}。
-
-    CPLD 目标是 burn 文件名里每次出现的 CPLD<id>_REV<rev> 段，保原顺序与重复，
-    第 i 段对应 CPLD<i>。读不到的字段只让对应组件没有目标，不影响别的族和整页。
-    """
-    if path is None:
-        path = GLOBAL_FILE
+    """各族各组件的目标版本：{"eth"|"ib"|"nvl"|"ufm": {"sw"|"bios"|"ssd"|"cpld": 值}}。"""
+    path = path or GLOBAL_FILE
     try:
         import yaml
     except ImportError:
@@ -5851,13 +5822,9 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_planned_ports(directory: Optional[Path] = None,
-                       p2p_input: Optional[Path] = None) -> dict[str, dict[str, object]]:
+def load_planned_ports(directory: Optional[Path] = None, p2p_input: Optional[Path] = None) -> dict[str, dict[str, object]]:
     """{"ib"|"eth": {"counts": {短名: 口数或 None} | None, "reason": 文字}}。"""
-    if directory is None:
-        directory = P2P_OUTPUT_DIR
-    if p2p_input is None:
-        p2p_input = P2P_INPUT_LINK
+    directory, p2p_input = directory or P2P_OUTPUT_DIR, p2p_input or P2P_INPUT_LINK
     result: dict[str, dict[str, object]] = {}
     try:
         current_p2p = p2p_input.resolve(strict=True) if p2p_input.is_file() else None
@@ -7993,32 +7960,18 @@ def _sanitize_script_json(obj: object) -> object:
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
         return {k: _sanitize_script_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_script_json(v) for v in obj]
-    return obj
+    return [_sanitize_script_json(v) for v in obj] if isinstance(obj, (list, tuple)) else obj
 
 
 def _json_for_script(value: object) -> str:
     """Serialize *value* as HTML-entity-safe RFC-8259 JSON for `<script>` embedding."""
-    return (
-        json.dumps(_sanitize_script_json(value), ensure_ascii=False, allow_nan=False)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
+    raw = json.dumps(_sanitize_script_json(value), ensure_ascii=False, allow_nan=False)
+    return raw.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def _default_empty_link_meta(domain: str) -> dict[str, object]:
     cats = LINK_PROBLEM_CATEGORIES.get(domain, LINK_PROBLEM_CATEGORIES["nvl"])
-    return {
-        "domain": domain,
-        "export_headers": [],
-        "export_rows": [],
-        "problem_counts": {k: 0 for k, _ in cats},
-        "problem_union_count": 0,
-        "total_ports": 0,
-        "flap_span_text": "",
-    }
+    return {"domain": domain, "export_headers": [], "export_rows": [], "problem_counts": {k: 0 for k, _ in cats}, "problem_union_count": 0, "total_ports": 0, "flap_span_text": ""}
 
 
 def _render_link_problem_buttons(domain: str, meta: dict[str, object]) -> str:

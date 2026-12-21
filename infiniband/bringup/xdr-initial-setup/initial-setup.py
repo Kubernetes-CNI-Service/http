@@ -11012,6 +11012,7 @@ def _worker_entry(connection, task, args, policy, initial_password, services, ke
     log = _STANDARD_LOG
     def terminated(_signum, _frame):
         global _TASK_DEADLINE
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         _TASK_DEADLINE = 0.0
         raise SetupError("worker task terminated; any attempted write requires verification, not replay")
     signal.signal(signal.SIGTERM, terminated)
@@ -11024,6 +11025,7 @@ def _worker_entry(connection, task, args, policy, initial_password, services, ke
                                      initial_password, services, keys, management_private_key, authorized)
         connection.send(("result", record))
     except BaseException as exc:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         try:
             connection.send(("result", {"hostname": task.target.ib.hostname, "outcome": "FAILED",
                 "reason": redact_worker_text(type(exc).__name__ + ": " + str(exc)),
@@ -11031,6 +11033,7 @@ def _worker_entry(connection, task, args, policy, initial_password, services, ke
         except (OSError, EOFError):
             pass
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         connection.close()
 
 

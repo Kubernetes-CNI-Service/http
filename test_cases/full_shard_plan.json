@@ -513,7 +513,8 @@
       "test_cases.test_ztp_group_handoff_display",
       "test_cases.test_ztp_monitor_watch_resilience",
       "test_cases.test_ztp_release_core_review",
-      "test_cases.test_helper_info_collect_full"
+      "test_cases.test_helper_info_collect_full",
+      "test_cases.test_ufm_monitor_cron_workflow::test_cases.test_ufm_monitor_cron_workflow.UfmCronCleanupCustodyContractTests.test_fake_sender_waits_for_independent_admission_ack_or_fails_on_its_eof"
     ]
   },
   "slices": {
@@ -574,7 +575,8 @@
     "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_phase_split_hostkey_warning_requires_both_active_reads": "R611/WP3: real owned ActiveReadWorld PTY startup, 8 s producer/read acknowledgement and reap; isolate scheduling without changing deadlines or assertions.",
     "test_cases.test_initial_setup_direct_transport_workflow::test_cases.test_initial_setup_direct_transport_workflow.DirectTransportWorkflowTests.test_real_readonly_expiry_cancels_before_pam_writes": "R611/WP3: real owned PhaseWorld PTY startup, 8 s peer handshake and reap; isolate scheduling without changing deadlines or assertions.",
     "test_cases.test_helper_info_collect_full": "R1 WP20: 逐条真实计时（--commands 1s、两次 sleep 3 对 5s），含真实进程组回收与类夹具，整模块串行；不改原超时与断言。",
-    "test_cases.test_ibsw_upgrade_connection_drops_workflow": "v3.1.16 WP-6: 真实upgrade-component.sh与upgrade-owned-runner.sh子进程在FAST(ssh_check=0.3, ladder_budget=4.0, deadline=15.0)预算下做SFTP断连恢复，并发负载下易超紧时间预算，整模块迁入串行安静车道；原期限与业务断言不变。"
+    "test_cases.test_ibsw_upgrade_connection_drops_workflow": "v3.1.16 WP-6: 真实upgrade-component.sh与upgrade-owned-runner.sh子进程在FAST(ssh_check=0.3, ladder_budget=4.0, deadline=15.0)预算下做SFTP断连恢复，并发负载下易超紧时间预算，整模块迁入串行安静车道；原期限与业务断言不变。",
+    "test_cases.test_ufm_monitor_cron_workflow::test_cases.test_ufm_monitor_cron_workflow.UfmCronCleanupCustodyContractTests.test_fake_sender_waits_for_independent_admission_ack_or_fails_on_its_eof": "v3.1.23: 新写出的可执行桩 fixture.bin/ssh (chmod 0700) 在 broker.settimeout(2) 预算下首次启动并经 AF_UNIX SCM_RIGHTS 传递描述符，8 车道高并发下易受 Defender/进程启动竞争超 2 s，单条迁入串行安静车道；原超时与断言不变。"
   },
   "runtime_skips": {},
   "leftover_allowlist": {}

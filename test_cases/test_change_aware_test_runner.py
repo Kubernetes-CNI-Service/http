@@ -3409,6 +3409,8 @@ FROZEN_QUIET_CASES = (
     "test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_at_yaml_stage_without_blocking",
     "test_cases.test_ztp_applied_receipt::"
     "test_cases.test_ztp_applied_receipt.AppliedReceiptPersistenceTests.test_writer_rejects_fifo_rebound_before_stage_fsync_without_blocking",
+    "test_cases.test_ufm_monitor_cron_workflow::"
+    "test_cases.test_ufm_monitor_cron_workflow.UfmCronCleanupCustodyContractTests.test_fake_sender_waits_for_independent_admission_ack_or_fails_on_its_eof",
 )
 
 
