@@ -24,14 +24,14 @@
       "root-entrypoint-workflow": "NOT COVERED (requires Linux EUID 0 private namespace)"
     },
     "schema_version": 1,
-    "snapshot_sha256": "c8b9a76e9a252c54bb7521527035ab1ff6f860cdbfad3e5f4941bb4763e0b5f9"
+    "snapshot_sha256": "d69f601eb0d808f8a5cd21076b6fc55493de8567bc5d9d7363e31283b4414f66"
   },
-  "impact_manifest_sha256": "e3ca1ec3d0a8601c541f5db60ab057bb590b16d720b081b7784f082daeeb0ac4",
+  "impact_manifest_sha256": "9632d32d4c7009ef4c95df660e0c6ef8a2afe7d0e97dbe240b5382306a5d6403",
   "schema_version": 1,
   "scripts": {
     "DAY0-Prepare/01-a-setup.py": {
       "canonical": "DAY0-Prepare/01-a-setup.py",
-      "sha256": "e7f5f67597f2ba12e0927c355a241f74ba485f3fe0d7cb43d13c9aa589271026"
+      "sha256": "6a6d4804cff46075daec8bf77f0fc8e5a67ec2ec77f8783a3e4717bbd4fb3b9d"
     },
     "DAY0-Prepare/02-unsetup.py": {
       "canonical": "DAY0-Prepare/02-unsetup.py",
@@ -39,7 +39,7 @@
     },
     "DAY0-Prepare/11-load.py": {
       "canonical": "DAY0-Prepare/11-load.py",
-      "sha256": "c266f4a752767cfa0111b3b79354668a0c0284f87fc68fec1014bf5b6a30f4f8"
+      "sha256": "080eb4c7eb9f79216de480904412d0a146deb2f74d70c56bc3b526f847e03a4e"
     },
     "DAY0-Prepare/12-ztp-monitor.py": {
       "canonical": "DAY0-Prepare/12-ztp-monitor.py",
@@ -63,7 +63,7 @@
     },
     "ethernet/monitor/analyze-tool": {
       "canonical": "tools/lldp-analyze-tool/analyze_lldp.py",
-      "sha256": "1d708881ff3d0b65221b9f4ccb725d1c6ded7cbdc7e1a9b119cd93b3ee8c473c"
+      "sha256": "7cd9ee5110bd7893ff92ae23f0d7606fa09cb7197cc1303f72683ffd6a51e508"
     },
     "ethernet/monitor/cron.sh": {
       "canonical": "ethernet/monitor/cron.sh",
@@ -107,7 +107,7 @@
     },
     "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py": {
       "canonical": "infiniband/bringup/ufm-setup-upgrade/ufm-setup-upgrade.py",
-      "sha256": "69dbcac002272a7c25c17e7ff97fa7f380adc7990017ad26fd9740474829bc49"
+      "sha256": "28681058d36a76c2a9bba42a5f49f437c2534566d341a0b720aa6740a1d9af00"
     },
     "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh": {
       "canonical": "infiniband/bringup/xdr-initial-setup/helper-prepare-eth-jump.sh",
@@ -115,7 +115,7 @@
     },
     "infiniband/bringup/xdr-initial-setup/initial-setup.py": {
       "canonical": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-      "sha256": "bdb780559704c42efefa5ea05929f5db4ae76a2fbba8fbc499bb622657fd2116"
+      "sha256": "568d6299f008145f6782442f2132dda129ea919d65c8c1c5314ed3afccdc2be5"
     },
     "infiniband/bringup/xdr-upgrade/ibsw-check.sh": {
       "canonical": "infiniband/bringup/xdr-upgrade/ibsw-check.sh",
@@ -131,7 +131,7 @@
     },
     "infiniband/bringup/xdr-upgrade/upgrade.py": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.py",
-      "sha256": "1351177a4ac7be9c14b13ecced27ed8c158606cf15c9375af78c7e503bd874b9"
+      "sha256": "fa6285a6b7d074501b212bcd8457840f1fded2963260ae985f852d697e88222f"
     },
     "infiniband/bringup/xdr-upgrade/upgrade.sh": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.sh",
@@ -179,7 +179,7 @@
     },
     "infra/deploy_infra.py": {
       "canonical": "infra/deploy_infra.py",
-      "sha256": "91acdd104476578b41d774e8646a2691f9568e48cf8f9739e4af3c8b0ed922fc"
+      "sha256": "836288f13395183a0041127cf1570883fb0fd441af1714da170255f2758f21ac"
     },
     "infra/deps.py": {
       "canonical": "infra/deps.py",
@@ -203,7 +203,7 @@
     },
     "monitor/generate-monitor-html.py": {
       "canonical": "monitor/generate-monitor-html.py",
-      "sha256": "290b2a7e720a0901310ca11050d90cd903538e0f6b14b8d78ee3f9bafdbd6b0e"
+      "sha256": "c56a0ab840e12f7f6de7954fb3e1af74c7623f8a28b61af07915ab2b6e5ae27a"
     },
     "monitor/issue-tracker/cabletracker/cabletracker_runner.py": {
       "canonical": "monitor/issue-tracker/cabletracker/cabletracker_runner.py",
@@ -227,7 +227,7 @@
     },
     "monitor/issue-tracker/switch-status.py": {
       "canonical": "monitor/issue-tracker/switch-status.py",
-      "sha256": "7e1d2a20f911441af601aee1316a212bd2c880f343fbd3f2686365b09f9a4801"
+      "sha256": "05a6b8074911f39106b53fce8012577478262f5070270614d23f19e7ccd72305"
     },
     "monitor/issue-tracker/update-engine.py": {
       "canonical": "monitor/issue-tracker/update-engine.py",
@@ -291,7 +291,7 @@
     },
     "nvlink/bringup/initial-setup/initial-setup.py": {
       "canonical": "infiniband/bringup/xdr-initial-setup/initial-setup.py",
-      "sha256": "bdb780559704c42efefa5ea05929f5db4ae76a2fbba8fbc499bb622657fd2116"
+      "sha256": "568d6299f008145f6782442f2132dda129ea919d65c8c1c5314ed3afccdc2be5"
     },
     "nvlink/bringup/nmx-setup/nmx-setup.py": {
       "canonical": "nvlink/bringup/nmx-setup/nmx-setup.py",
@@ -299,7 +299,7 @@
     },
     "nvlink/bringup/upgrade/upgrade.py": {
       "canonical": "infiniband/bringup/xdr-upgrade/upgrade.py",
-      "sha256": "1351177a4ac7be9c14b13ecced27ed8c158606cf15c9375af78c7e503bd874b9"
+      "sha256": "fa6285a6b7d074501b212bcd8457840f1fded2963260ae985f852d697e88222f"
     },
     "nvlink/monitor/cron.sh": {
       "canonical": "ethernet/monitor/cron.sh",
@@ -379,7 +379,7 @@
     },
     "tools/device_lifecycle.py": {
       "canonical": "tools/device_lifecycle.py",
-      "sha256": "75403b40330fbae2bc3af5bdb51fff45e354ebeae8d21dacb70b2e2e793921b8"
+      "sha256": "02c5832d9dd1b207acd4fb2dd137c02d70727f64f6d65b5741045f39e841e8b2"
     },
     "tools/devices_csv.py": {
       "canonical": "tools/devices_csv.py",
@@ -423,7 +423,7 @@
     },
     "tools/generation_report.py": {
       "canonical": "tools/generation_report.py",
-      "sha256": "a9837b467c6e0e0c168a6cf22c766a056cd950ffbd75989639f66a1c2aea7fbb"
+      "sha256": "9da503ac1bca0e9c7879becbaeee1a81b71c6c6b18385ddd7c0a179f225bbfeb"
     },
     "tools/h4_host_role.py": {
       "canonical": "tools/h4_host_role.py",
@@ -447,7 +447,7 @@
     },
     "tools/http-doctor.py": {
       "canonical": "tools/http-doctor.py",
-      "sha256": "44104fcc1e3199d08f0929e1e89195d3a1d10d8197494af7a76090ff3e34a354"
+      "sha256": "d1ee559ecb47e8fd74575b0e7eb5dd8f4567b95b5c6b2e43ea6e817748757466"
     },
     "tools/ib_bringup_runtime_guard.py": {
       "canonical": "tools/ib_bringup_runtime_guard.py",
@@ -591,7 +591,7 @@
     },
     "tools/lldp-analyze-tool/analyze_lldp.py": {
       "canonical": "tools/lldp-analyze-tool/analyze_lldp.py",
-      "sha256": "1d708881ff3d0b65221b9f4ccb725d1c6ded7cbdc7e1a9b119cd93b3ee8c473c"
+      "sha256": "7cd9ee5110bd7893ff92ae23f0d7606fa09cb7197cc1303f72683ffd6a51e508"
     },
     "tools/lldp-analyze-tool/build_report.py": {
       "canonical": "tools/lldp-analyze-tool/build_report.py",
@@ -639,7 +639,7 @@
     },
     "tools/os-image-download.py": {
       "canonical": "tools/os-image-download.py",
-      "sha256": "36f27b58924a53c885668a4163b0de7e6d952dddab8f51668ba1c435f29e93cd"
+      "sha256": "7acf241d8460a100cb1c874c7f7a7712125f8e884c12e6305f4ee972bbd5cab6"
     },
     "tools/os_image_transfer.py": {
       "canonical": "tools/os_image_transfer.py",
@@ -683,7 +683,7 @@
     },
     "tools/topology_refresh.py": {
       "canonical": "tools/topology_refresh.py",
-      "sha256": "99568a2809d911162e8e03baf60138f20234ba85fff089734f4ff0a07dc9523e"
+      "sha256": "f54a8b493006432cbba49d5637589563a01e7e6235380f29d9bc78b6924aa08c"
     },
     "tools/ufm_rest_snapshot.py": {
       "canonical": "tools/ufm_rest_snapshot.py",
@@ -707,11 +707,11 @@
     },
     "ztp/config/cumulus/template/90-c2-generate_configs.py": {
       "canonical": "ztp/config/cumulus/template/90-c2-generate_configs.py",
-      "sha256": "16f9cb79d6d14071d7a030c9e8f340da6a2ba46e5f1f7318023edd5c37e374c4"
+      "sha256": "7e8e204740d6b8bbd67d27dc1568ca1ef19820aa9fe7b9482b1f984140c19aba"
     },
     "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py": {
       "canonical": "ztp/config/cumulus/template/P2P/b-xlsx_to_dot.py",
-      "sha256": "a005e2f62319fbc3177307947f84e0a931d6844b7763420c2cf8c78424b2b8d3"
+      "sha256": "3ac35b825e1c946ec4696e5e77ff391b0e47353306a86e6f6d31be2d4f8a124d"
     },
     "ztp/config/isc-dhcp-server/c1-generate_dhcp.py": {
       "canonical": "ztp/config/isc-dhcp-server/c1-generate_dhcp.py",
@@ -723,7 +723,7 @@
     },
     "ztp/config/nvos/template/90-c2-generate_configs.py": {
       "canonical": "ztp/config/cumulus/template/90-c2-generate_configs.py",
-      "sha256": "16f9cb79d6d14071d7a030c9e8f340da6a2ba46e5f1f7318023edd5c37e374c4"
+      "sha256": "7e8e204740d6b8bbd67d27dc1568ca1ef19820aa9fe7b9482b1f984140c19aba"
     },
     "ztp/config/nvos/template/P2P/p2p-to-validation.py": {
       "canonical": "ztp/config/nvos/template/P2P/p2p-to-validation.py",
@@ -739,7 +739,7 @@
     },
     "ztp/optimize/feedback.py": {
       "canonical": "ztp/optimize/feedback.py",
-      "sha256": "76f094e494c6554bbca71c8384d1925bde8464a2d338461d7f3f9448df21cf16"
+      "sha256": "0fe31911a0fe85845976aa5ff59a47ccbd053692bbd504c87f23a544a30ec9c5"
     },
     "ztp/templates/ztp-bootstrap.sh": {
       "canonical": "ztp/templates/ztp-bootstrap.sh",
@@ -1153,7 +1153,7 @@
     "test_cases/fixtures/public-project/01-global.yaml.example": "539fc9ba304e21c465e2dcbbb1bdb8e2afb1063d421e3f947b05add144733928",
     "test_cases/fixtures/public-project/02-devices_config.csv.example": "29be52a23309b415d8cbd9b314844aa4a4e6a0ad70f32b7bcce510a13fa39fd1",
     "test_cases/fixtures/public-project/02-dhcp-subnet_config.csv.example": "f99e2e7e1ff7b7fb2089c1fe6bda42ac24394c0d04f89bfab3cc0dacd72b097c",
-    "test_cases/full_shard_plan.json": "d70ce6822dc0c93caf9d95ab156f198360e6fc2601576613064c15422ea0db39",
+    "test_cases/full_shard_plan.json": "0446622fb626829e34cbd774aa78bf5867cb9696e8d594bf578efa72766e7087",
     "test_cases/ibsw_linux_fixture_tools.py": "daca91990e4ca3a3b75e664337d2b6d3edc7566f8054144c0e27fd4c2a4a309d",
     "test_cases/ibsw_switch_sim.py": "d957fbe3cb562584251387b16110b613aa6d7b81844155de8c7b7a04d59fd64f",
     "test_cases/ibsw_upgrade_runtime_fixture.py": "1a6d2bce087669eb2208ef92a26d19871579276bcfeeb6681ad11cadb5bf2810",
@@ -1348,7 +1348,7 @@
     "test_cases.test_backup_zero_target_contract": "61091b3fb5f478af457692e9afff3475b9b88aa1f724f6af3a0e7ee19d84a3c2",
     "test_cases.test_bootstrap_config_fetch_contract": "aeafac668ab97273c7eb7908e1cc8fee5eb250dd1ff765970f7588d753f9c832",
     "test_cases.test_bootstrap_config_fetch_workflow": "9be3667421d0f6fc008156631334d8e4d7eb07893d7e26248030b75270ab0149",
-    "test_cases.test_change_aware_test_runner": "d18848134ea422d89da40e6fb6aeaa2182e5ece359949aad26de66831e18f061",
+    "test_cases.test_change_aware_test_runner": "a52e43bb42461559a39cc69bf6c6a50525a7e88a8b0deebcbff70b004d0d7808",
     "test_cases.test_collection_archive": "ff3704783d0f832b2eac7cc98908c218d6e92d8cf748c69e8430d49f4757add0",
     "test_cases.test_collection_cycle_contract": "7c60cc1c7f2c40426ec0dd97d0a945183e1a62f2357b850bb2f5bf22651a24f8",
     "test_cases.test_collection_cycle_handoff_workflow": "be48326c8d1dc3283008b1d2199d34673097b41b7a7b6cf9eb9ba394e88e8e4d",
@@ -1724,6 +1724,9 @@
     "test_cases.test_v3123_load_diff_drift": "e8f0772116d869ceb5357b8815b17b702616d6811f67c097ccfd5765a4f686ec",
     "test_cases.test_v3123_mk_exec_trace": "7406e041b3c82c14f3fb7afaeb32df92b21fbfc1cb49e7674ac813352228d2bc",
     "test_cases.test_v3123_owner_drift_closure": "588294edfd2dbc83f7f280a078f4257391ef72744f4763fad9374604b341527e",
+    "test_cases.test_v3123_real_project_bringup_ops_fixes": "ffd875f70f56185d0bcd8146e72f66a4afc984b2d6a428c6df2029c9e2cc57ed",
+    "test_cases.test_v3123_real_project_load_fixes": "5c1e47b5d7e37f170077d75ab2015615fba505a0b6d35a4088cb439fc634bb35",
+    "test_cases.test_v3123_real_project_monitor_scale_fixes": "2e6cd4308fe2bf6d9aa417a49088a2ca736664e7d07a1b8eafc47c4713d2faad",
     "test_cases.test_v3123_topology_refresh": "0857d4972e52a95cc60f161fdedf9a9d7edc9b73bae68a76199190a8ac0d39ee",
     "test_cases.test_v3123_ufm_obs_collector": "57be695a13b3030f51d99d3a895db3cd10f85ba50407c8285dce3d55f35c8c2c",
     "test_cases.test_v3123_ufm_obs_unhealthy_port": "f15e7ac24471906a9d03d8c5de45ebd18d9b497111cc6e80306346530bba0b3f",
