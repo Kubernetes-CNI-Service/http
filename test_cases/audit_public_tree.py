@@ -980,8 +980,8 @@ def inspect_regular_data(relative: str, data: bytes) -> list[Finding]:
             return findings
         return [Finding("binary-artifact", relative, "synthetic P2P workbook changed")]
     if relative == INTRA_RACK_TEMPLATE_WORKBOOK:
-        if len(data) == 13951 and hashlib.sha256(data).hexdigest() == (
-            "60945a41459e5c17dc9b91a9c10ad6f8315a8fc7df3f8282ac91d7af50610b73"
+        if len(data) == 17491 and hashlib.sha256(data).hexdigest() == (
+            "3839b6c36cbcb8e3eaf33979404f584994288e02c0331ffe52640b55eef7f500"
         ):
             return findings
         return [Finding("binary-artifact", relative, "synthetic intra-rack template workbook changed")]

@@ -1625,7 +1625,7 @@ class P2pHotConversionAndDoctorZtpDisabledTests(unittest.TestCase):
             self.assertEqual(200003, saved["next_seq"]["ib"])
             self.assertEqual(100001, saved["next_seq"]["eth"])
 
-        # 3) Standard DAY0-Prepare/template/intra-rack.xlsx contains both OEM templates and zero customer names
+        # 3) Standard DAY0-Prepare/template/intra-rack.xlsx contains all 4 OEM templates and zero customer names
         tpl_wb = openpyxl.load_workbook(ROOT / "DAY0-Prepare/template/intra-rack.xlsx", data_only=True)
         self.assertEqual(["Summary", "OEM_Rules", "Rack_Templates", "Rack_Instances"], tpl_wb.sheetnames)
         rt_rows = list(tpl_wb["Rack_Templates"].iter_rows(min_row=2, values_only=True))
@@ -1633,8 +1633,15 @@ class P2pHotConversionAndDoctorZtpDisabledTests(unittest.TestCase):
         for row in rt_rows:
             if row and row[0] and not str(row[0]).startswith("#"):
                 counts[str(row[0])] = counts.get(str(row[0]), 0) + 1
-        self.assertEqual(80, counts.get("Gigabyte_GB300_NVL72"))
-        self.assertEqual(72, counts.get("NVIDIA_Ref_GB300_NVL72"))
+        self.assertEqual(
+            {
+                "Gigabyte_GB300_NVL72": 80,
+                "Dell_GB300_NVL72": 62,
+                "Foxconn_GB300_NVL72": 72,
+                "Supermicro_B300_HGX_9Node": 33,
+            },
+            counts,
+        )
         tpl_wb.close()
 
 

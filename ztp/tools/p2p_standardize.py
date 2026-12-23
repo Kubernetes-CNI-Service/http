@@ -4823,7 +4823,8 @@ def _auto_bind_intra_rack_from_project(
                         elif "nvlsw" in low_combo or "-nvl-" in low_combo or rl_v == "nvl":
                             grp["nvl"].append((seq_num or u_num, dev_name))
                         elif rl_v not in {"lf", "sp", "leaf", "spine"} and not dev_name.casefold().startswith(("ew-", "ns-", "ibsw-", "eth-", "psu-")) and (
-                            "-ct-" in low_combo or "gb300" in low_combo or "gb200" in low_combo or "-ctr-" in low_combo
+                            "-ct-" in low_combo or "gb300" in low_combo or "gb200" in low_combo
+                            or "b300" in low_combo or "b200" in low_combo or "hgx" in low_combo or "-ctr-" in low_combo
                         ):
                             grp["trays"].append((u_num * 100 + seq_num, dev_name))
             finally:
@@ -4860,7 +4861,7 @@ def _auto_bind_intra_rack_from_project(
             n_trays = int(rule.get("trays", "18") or "18")
             n_tors = int(rule.get("tors", "2") or "2")
             psu_mode = rule.get("psu_mode", "auto").casefold()
-            if kw and kw not in tag_text.casefold():
+            if kw and not re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", tag_text.casefold()):
                 continue
             if len(tors) != n_tors or len(trays) != n_trays:
                 continue
